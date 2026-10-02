@@ -75,7 +75,10 @@ On Windows, run the PowerShell 7.2+ workalike from the checkout. Hermes' home is
 symbolic links are not permitted (Windows Developer Mode allows them); Hermes follows
 both. It has the same preflight, refusals, and activation/migration output as
 `install.sh`, and it never edits `config.yaml` or deletes anything.
-`tests/test_install_parity.py` runs both scripts on the same scenarios and checks that.
+`tests/test_install_parity.py` runs both scripts on the same scenarios and checks that. It
+and the behavior tests in `tests/test_install_ps1.py` need Windows, `pwsh` and Git for
+Windows' bash, so they run locally; CI runs on Linux and only checks that `install.ps1`
+parses and that its help renders.
 To link several profiles to one checkout, run it once per profile; one `git pull` then
 updates every profile.
 
@@ -84,13 +87,15 @@ Intentional differences from `install.sh`:
 | Area | `install.sh` | `install.ps1` | Why |
 |---|---|---|---|
 | Default home | `$HOME/.hermes` | `%LOCALAPPDATA%\hermes` (plus `HERMES_DATA_DIR_SUFFIX`) | Hermes' own default on Windows |
-| `HERMES_HOME` | used as written | `~`, `$VAR`, `${VAR}`, `%VAR%` expanded; relative, drive-relative (`C:x`) or still-unexpanded values refused | Hermes expands it the same way and would resolve a relative path against its own working directory, not yours |
-| Profile name | any string | trimmed and lowercased, then must match `^[a-z0-9][a-z0-9_-]{0,63}$` | Hermes' `-p` rule; a rooted value such as `D:\x` would otherwise install outside the home |
+| `HERMES_HOME` | used as written | `~`, `$VAR`, `${VAR}`, `%VAR%` expanded; relative, drive-relative (`C:x`), device (`\\?\`, `\\.\`) or still-unexpanded values refused | Hermes expands it the same way and would resolve a relative path against its own working directory, not yours |
+| Profile name | any string | trimmed and lowercased, then must match `^[a-z0-9][a-z0-9_-]{0,63}$`; non-ASCII names are refused | Hermes' `-p` rule; a rooted value such as `D:\x` would otherwise install outside the home |
+| Blank value | empty `HERMES_HOME`/`HERMES_PROFILE` means unset | the same for the environment variables; an explicitly passed blank `-HermesHome`/`-HermesProfile` is refused | An empty script variable must not silently install into the default home |
 | Link kind | symlink | symlink, else a directory junction (`Note:` says why) | Symlinks need Developer Mode or elevation and paths under 260 characters |
 | Refusal noun | `symlink` | `symlink` or `junction`, whichever it is | Names the actual link |
 | Path identity | exact string compare after `pwd -P` | every link and junction resolved, case-insensitive | Windows paths are case-insensitive |
-| Unreadable `config.yaml` | `grep:` error, install continues | `install.ps1:` error, install continues | Same behavior; the message comes from a different tool |
-| Extras | none | `-WhatIf`/`-Confirm`, `-LinkType`, `Get-Help`; refuses a checkout without its bundled skill; re-checks both links after creating them | PowerShell conventions and additive safety checks |
+| Unreadable `config.yaml` | `grep:` error, install continues | `install.ps1:` error plus a pointer to the migration steps, install continues | Same behavior; the message comes from a different tool |
+| Link creation | `ln -s` | link made under a temporary sibling name, then renamed into place | Never replaces anything that appears at the target meanwhile |
+| Extras | none | `-WhatIf`/`-Confirm` (declining any step exits 1 and lists what was and was not created), `-LinkType`, `Get-Help`; refuses a checkout without its bundled skill; re-checks both links after creating them | PowerShell conventions and additive safety checks |
 | Runtime | bash | PowerShell 7.2+ | `ResolveLinkTarget` needs .NET 6 |
 
 ## Activate
