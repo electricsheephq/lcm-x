@@ -6,6 +6,8 @@ including the `v1.0.0-beta.*` prereleases, have none. GitHub Releases are publis
 
 ## Unreleased
 
+- Install (Windows): `scripts/install.ps1` is a PowerShell 7.2+ workalike of `install.sh`. It resolves the Hermes home the way Hermes does (`HERMES_HOME`, else `%LOCALAPPDATA%\hermes`), keeps the same preflight, refusals, canonical-profile rules, activation/migration output and host step (with the Hermes CLI on `PATH`: `plugins enable hermes-lcm-x`, then the local-embeddings companion pinned to the checkout's commit), and links with symbolic links, falling back to directory junctions when symbolic links are not permitted. It deletes nothing, and the commands it prints use PowerShell syntax. The parity tests run both installers against a logging `hermes` stub and never reach a real Hermes CLI.
+
 ## v0.31.0 (deeper compaction toward a target, and background leaf preparation that keeps out of the way)
 
 Both new behaviours are off by default: `LCM_DEPTH_TARGET_RATIO` defaults to 0 (no depth target) and

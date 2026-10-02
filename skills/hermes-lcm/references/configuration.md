@@ -33,6 +33,14 @@ An existing source checkout can install profile-aware plugin and skill links wit
 the [source installer](https://github.com/electricsheephq/lcm-x/blob/main/scripts/install.sh). Run it from that checkout;
 set `HERMES_PROFILE=myprofile` to select a named profile.
 
+On Windows (PowerShell 7.2+), use the equivalent `install.ps1`; Hermes' home is
+`%LOCALAPPDATA%\hermes` unless `HERMES_HOME` is set:
+
+```powershell
+.\scripts\install.ps1
+.\scripts\install.ps1 -HermesProfile myprofile
+```
+
 The installer exposes both:
 
 - `plugins/hermes-lcm-x` for plugin loading;
