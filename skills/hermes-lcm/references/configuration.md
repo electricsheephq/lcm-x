@@ -33,8 +33,10 @@ An existing source checkout can install profile-aware plugin and skill links wit
 the [source installer](https://github.com/electricsheephq/lcm-x/blob/main/scripts/install.sh). Run it from that checkout;
 set `HERMES_PROFILE=myprofile` to select a named profile.
 
-On Windows (PowerShell 7.2+), use the equivalent `install.ps1`; Hermes' home is
-`%LOCALAPPDATA%\hermes` unless `HERMES_HOME` is set:
+On Windows, use the equivalent `install.ps1`; Hermes' home is
+`%LOCALAPPDATA%\hermes` unless `HERMES_HOME` is set. Invoke it with `pwsh`, not
+`powershell`: on a stock Windows box `powershell` is 5.1, which the script's
+`#Requires -Version 7.2` refuses before it runs a single line.
 
 ```powershell
 .\scripts\install.ps1
@@ -45,7 +47,10 @@ On Windows (PowerShell 7.2+), use the equivalent `install.ps1`; Hermes' home is
 A profile name is trimmed and lowercased as `hermes -p` does and must be a valid Hermes
 profile name. `install.ps1` uses symbolic links, or directory junctions where symbolic
 links are not permitted; its deliberate differences from `install.sh` are listed in
-`docs/operator-guide.md` ("Windows installer").
+`docs/operator-guide.md` ("Windows installer"). Junctions need no elevation; symbolic
+links need Developer Mode or an elevated shell, and `-LinkType Auto` falls back to a
+junction and reports why rather than failing. Verify either kind with
+`Get-Item <path> -Force | Select-Object LinkType,Target`.
 
 The installer exposes both:
 
@@ -67,6 +72,49 @@ The installer requires canonical lowercase, unpadded ASCII profile names
 `HERMES_PROFILE=default` with the source installer for `Default` or
 `HERMES_PROFILE=work` with the source installer for padded `Work`; other spellings are
 refused before links or host calls. Native Hermes CLI aliases remain available.
+
+## Where a setting goes
+
+An LCM setting has three possible homes. Choosing the wrong one fails silently.
+
+| Home | Example | Notes |
+|---|---|---|
+| Environment variable | `LCM_CONTEXT_THRESHOLD=0.6` | Highest precedence; the `LCM_*` name must be exact |
+| `config.yaml`, top-level `lcm:` section | `lcm:` / `  context_threshold: 0.6` | Only four keys are read here |
+| `config.yaml`, `compression.threshold` | `compression:` / `  threshold: 0.5` | Hermes-wide; LCM reads it only as a fallback |
+
+Exactly four keys are valid under `lcm:`: `context_threshold`,
+`model_thresholds`, `summary_reasoning_effort`, `expansion_reasoning_effort`.
+Every other `LCM_*` control listed under "High-impact controls" below is
+**environment-only** and has no `config.yaml` key at all. Do not invent one.
+
+Context-threshold precedence, highest first: the `LCM_CONTEXT_THRESHOLD` env var,
+then `lcm.context_threshold`, then `compression.threshold`. The last is skipped
+when `compression.enabled` is false, so a disabled Hermes compressor does not leak
+its threshold into LCM.
+
+**Never nest an LCM key under `context:`.** `context.engine` is the only LCM
+setting that lives there; a spelling such as `context.lcm_context_threshold` is
+read by nothing and is silently inert. The engine looks for a *top-level* `lcm:`
+section, so a key nested anywhere else never reaches it. A dead key of this shape
+is worth deleting rather than leaving beside the working one, because two keys
+that appear to set the same thing and disagree is the next trap.
+
+`hermes config set lcm.<key> <value>` writes the key correctly but prints
+`is not a recognized config key — it was saved anyway`. That notice is expected,
+not a failure: Hermes validates against its own core schema and has no knowledge
+of a plugin's namespace. The value does reach `config.yaml`, which LCM-X reads
+directly. Do not "fix" the warning and do not conclude the setting did not land;
+confirm it in `config.yaml`, then in `lcm_status`.
+
+The engine resolves its whole config once, at construction. A `config.yaml` edit
+therefore does not affect the running session — `lcm_status` keeps reporting the
+old value and the old `context_threshold_source` until Hermes restarts. A source
+that still names `config_yaml:compression.threshold` after you set
+`lcm.context_threshold` means "not restarted yet", not "key ignored".
+
+Read the effective value from `lcm_status` before and after any change, not from
+`config.yaml` — see `references/diagnostics.md`.
 
 ## High-impact controls
 

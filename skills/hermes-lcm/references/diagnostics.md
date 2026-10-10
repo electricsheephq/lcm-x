@@ -81,6 +81,25 @@ Cleanup apply is separately feature-gated. Never infer permission to enable it f
   in [Session lifecycle](session-lifecycle.md).
   The check scans at most 20,000 in-scope rows, the most recently written sessions first, and reports a partial count past that limit.
 - LOCAL catch-up: `/lcm status` exposes `embedding_incremental_last_pass`; doctor readiness includes the database's maintenance outcome. `model_preparing`, `model_unavailable`, `lease_held`, `circuit_open` and `row_backoff` describe deferred work; `no_progress`, `model_prepare_exhausted`, refusal/error or `queue_capacity_exhausted` need inspection. Summary coverage alone does not certify chunk coverage. Full-text recall remains available while semantic coverage is incomplete.
+- **A setting you added has no effect, and `ignored_config_yaml_lcm_keys` is
+  empty.** An empty ignore list only means nothing extra sits inside the top-level
+  `lcm:` section; it is not proof your key was recognized. A key nested under
+  `context:` (for example `context.lcm_context_threshold`) sits outside the section
+  the engine reads, so it is neither honored nor reported. Confirm the home and
+  spelling from `lcm_status.config_sources`, which names the exact source per field
+  (`env`, `config_yaml:lcm.context_threshold`, `config_yaml:compression.threshold`,
+  or `default`). Trust `config_sources` over `config.yaml` when the two disagree.
+- **`lifecycle_fragmentation` warns with `stale_lifecycle_current` /
+  `stale_lifecycle_finalized` counts that grow between restarts.** Expected
+  bookkeeping, not corruption: the lifecycle table keeps one row per conversation,
+  and a conversation that never ingested a message keeps a row pointing at a session
+  with no raw messages and no summary nodes. Confirm by the arithmetic —
+  `lifecycle_rows - distinct_message_sessions` approximates the stale count — and by
+  reading one sample session with `lcm_load_session`, which returns zero messages.
+  The rows are tiny and the report is read-only; leave them unless an explicit
+  backup-first cleanup flow exists. Unclean gateway shutdowns (SIGKILL, adapter
+  crash) skip the finalize step and add one row per restart, so a steadily rising
+  count points at the exit path, not at LCM.
 - Unbound status after restart: send a normal message, then check again.
 - `LCM shutdown drain timed out ... child=<12 hex> has up to N handed-over row(s) not yet stored ... (#2483)`: a delegated
   child's early store was still waiting on a busy database when the engine shut down. Those rows are lost only if

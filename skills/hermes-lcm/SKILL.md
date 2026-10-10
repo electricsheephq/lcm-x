@@ -19,7 +19,8 @@ Start here:
 
 Reference map:
 
-- Configuration and activation: `references/configuration.md`
+- Configuration, activation, and installation (both installers): `references/configuration.md`
+- Contributing a change upstream: `references/upstream-contribution.md`
 - Free Voyage AI setup: [Free cloud embeddings](references/configuration.md#free-cloud-embeddings-voyage-ai)
 - Architecture and data ownership: `references/architecture.md`
 - Diagnostics and safe operator workflow: `references/diagnostics.md`
@@ -37,3 +38,5 @@ Working rules:
 - Do not treat open-cardinality results as complete without product-verifiable enumeration or coverage.
 - Use `lcm_compile_evidence` when a historical answer needs several named facets, exact operands, conflict handling, or latest-state selection; treat its semantic proposal as untrusted until the product returns validated evidence.
 - Keep default-off entity, assertion, query-view, adaptive-retrieval, and destructive operator paths default-off unless the user explicitly asks to enable them.
+- A setting has three homes (env var, top-level `lcm:` in `config.yaml`, `compression.threshold`); a key in the wrong home is silently inert. `hermes config set lcm.<key>` warns that the key is unrecognized — that notice is expected for a plugin namespace, not a failure.
+- Read the effective value from `lcm_status`, not from `config.yaml`: the engine resolves its config once at construction, so an edit applies only after a restart.
