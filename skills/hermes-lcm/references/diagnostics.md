@@ -99,7 +99,12 @@ Cleanup apply is separately feature-gated. Never infer permission to enable it f
   The rows are tiny and the report is read-only; leave them unless an explicit
   backup-first cleanup flow exists. Unclean gateway shutdowns (SIGKILL, adapter
   crash) skip the finalize step and add one row per restart, so a steadily rising
-  count points at the exit path, not at LCM.
+  count points at the exit path, not at LCM. The count is self-limiting on
+  current versions: automatic GC for empty lifecycle rows is on by default
+  (`LCM_EMPTY_LIFECYCLE_GC_ENABLED=true`), firing at
+  `LCM_EMPTY_LIFECYCLE_GC_THRESHOLD` rows (default `200`) for rows at least
+  `LCM_EMPTY_LIFECYCLE_GC_MAX_AGE_HOURS` old (default `24`). A warn well under the
+  threshold is expected and needs no action; do not hand-prune ahead of it.
 - Unbound status after restart: send a normal message, then check again.
 - `LCM shutdown drain timed out ... child=<12 hex> has up to N handed-over row(s) not yet stored ... (#2483)`: a delegated
   child's early store was still waiting on a busy database when the engine shut down. Those rows are lost only if

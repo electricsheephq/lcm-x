@@ -88,10 +88,29 @@ Exactly four keys are valid under `lcm:`: `context_threshold`,
 Every other `LCM_*` control listed under "High-impact controls" below is
 **environment-only** and has no `config.yaml` key at all. Do not invent one.
 
+The split is not importance, it is host-adjacency. The four YAML keys are the
+ones that mirror or extend a Hermes concept an operator already edits
+(`compression.threshold`, per-model routing, the auxiliary task's reasoning
+effort). The env-only ones are LCM-internal tuning Hermes core has no opinion
+about. So "env-only" does **not** mean less significant: `LCM_MODEL_THRESHOLDS`
+and `LCM_ABSOLUTE_THRESHOLD_TOKENS` are env-only and are the two most important
+knobs on a large-window profile. Decide by "does Hermes already have this
+concept?", never by perceived weight.
+
 Context-threshold precedence, highest first: the `LCM_CONTEXT_THRESHOLD` env var,
 then `lcm.context_threshold`, then `compression.threshold`. The last is skipped
 when `compression.enabled` is false, so a disabled Hermes compressor does not leak
 its threshold into LCM.
+
+For an environment-only key, write it in `$HERMES_HOME/.env` (bare `KEY=value`),
+not a per-platform shell profile. That one path is `~/.hermes/.env` on Linux and
+macOS and `%LOCALAPPDATA%\hermes\.env` on Windows, it loads at startup before
+plugins, and it *overrides* stale shell exports — so the same file is the whole
+config on every platform the user moves between. `terminal.env_passthrough` in
+`config.yaml` is unrelated: it is an allowlist for vars forwarded into sandboxed
+`terminal`/`execute_code` children and does nothing for plugin config. Confirm the
+value arrived by reading it back from `lcm_status.config` after a restart, not
+from the file.
 
 **Never nest an LCM key under `context:`.** `context.engine` is the only LCM
 setting that lives there; a spelling such as `context.lcm_context_threshold` is
@@ -115,6 +134,43 @@ that still names `config_yaml:compression.threshold` after you set
 
 Read the effective value from `lcm_status` before and after any change, not from
 `config.yaml` — see `references/diagnostics.md`.
+
+## Multiplexed gateways and profiles
+
+When Hermes runs with `gateway.multiplex_profiles: true`, one process serves
+several profiles and each routed turn carries its profile in a **context-local**
+override (`hermes_constants.get_hermes_home_override()`, a ContextVar).
+`os.environ["HERMES_HOME"]` is **not** mutated per routed turn — it stays pinned
+at the launch home.
+
+LCM-X resolves its config from `os.environ["HERMES_HOME"]`, not from the
+override. Two consequences, both verified by reading the code and the on-disk
+state rather than inferred:
+
+- **Every routed profile reads the launch profile's `config.yaml`.** Per-profile
+  `lcm:` keys, `compression.threshold`, and `compression.enabled` are inert under
+  multiplexing. A profile that sets `compression.enabled: false` does not get the
+  LCM-default fallback that key would normally trigger; it gets the launch
+  profile's value.
+- **All profiles share one `lcm.db`.** The engine receives `hermes_home` once at
+  registration (gateway startup), before any profile is routed, so it binds the
+  launch home's database. Sibling profiles' turns land in it.
+
+Recognize the state without guessing: `lcm_status.runtime_identity.hermes_home`
+names the home actually in use, and per-profile `profiles/*/lcm.db` files sit at
+one identical small size (empty schema from a startup) while the launch home's
+`lcm.db` grows.
+
+**What to do about it.** Put LCM configuration in the launch profile's
+`$HERMES_HOME/.env`, not in per-profile `config.yaml`: `LCM_*` env vars are
+process-wide and do reach the plugin, so they apply to every routed profile and
+to the shared store. Confirm which profile is launch by comparing
+`lcm_status.runtime_identity.hermes_home` against the profile you expect. Treat a
+per-profile `config.yaml` LCM key as documentation, not as a live setting, and
+say so rather than letting a file that reads correctly imply an effect it does
+not have. Upstream is inconsistent here (the database path is override-aware in
+one place, config resolution is not), so do not assume it will stay this way —
+re-check after an upgrade.
 
 ## High-impact controls
 
@@ -247,7 +303,55 @@ returns a catchable I/O error. Invalid or negative values use the default with
 one WARNING per process. `/lcm doctor` reports effective `sqlite_mmap_bytes`,
 including SQLite's cap. Example: `LCM_SQLITE_MMAP_SIZE=0 hermes` after restarting.
 
-Change one tuning variable at a time, then re-check `lcm_status`, context pressure, summary health, latency, and actual answer quality.
+Change one tuning variable at a time: apply it, restart Hermes, then re-check
+`lcm_status` (including its `config` and `config_sources` blocks), context
+pressure, DB health (`lcm_doctor`, lifecycle rows, message-count continuity),
+summary health, latency, and actual answer quality before changing the next one.
+An iterative setting is a gate for everything downstream of it, so finish the
+sweep rather than batching several changes and guessing which one moved the
+result. A release upgrade can apply several defaults at once by itself; verify
+those as a group, but still add each new setting singly.
+
+### Large context windows
+
+A fraction scales the trigger with each route's window, so a large window delays
+compaction far more than the default intends. The default `0.75` suits windows up
+to about 272k tokens; on a true 1M window it fires at 750000 prompt tokens.
+
+```text
+compaction trigger = effective context window * LCM_CONTEXT_THRESHOLD
+LCM_CONTEXT_THRESHOLD = desired compaction trigger / effective context window
+```
+
+| Effective window | Desired trigger | Threshold |
+|---|---|---|
+| 128000 | 96000 | 0.75 |
+| 200000 | 140000 | 0.70 |
+| 400000 | 240000 | 0.60 |
+| 1000000 | 250000 | 0.25 |
+| 1000000 | 400000 | 0.40 |
+| 1000000 | 600000 | 0.60 |
+
+For a true 1M window: `0.20`-`0.30` when cost and latency matter more than live
+context, `0.35`-`0.50` as the balanced default for a long-running agent, `0.60+`
+to keep more raw history active. Tune against the *effective* `context_length`
+from `lcm_status`, not the provider's advertised maximum.
+
+Two levers, and they differ in scope:
+
+- `LCM_ABSOLUTE_THRESHOLD_TOKENS` pins one trigger for every route (docs cite
+  `130000` for coding agents). It also applies to routes with a smaller window, so
+  keep it below the smallest window in use. A positive value overrides the
+  ratio-derived trigger after window math and suppresses the Codex GPT-5.5 ratio
+  auto-raise. Leave `0` for ratio behavior.
+- `LCM_MODEL_THRESHOLDS="name:frac,name:frac"` gives individual routes their own
+  fraction, e.g. `"glm-5.3:0.115"` for ~115k on a 1M window while every other
+  route is unchanged. Prefer this on a profile that switches between windows of
+  very different sizes, which is exactly where one shared fraction puts the
+  trigger much later on the big route than intended.
+
+Do not read the host's own compression percentage as agreement with LCM; trust
+live `lcm_status` after a normal message has bound the session.
 
 The uniform boolean/integer/float environment loader keeps defaults for malformed
 values and reports them through `config_source_warnings` in `lcm_status`,
