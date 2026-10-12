@@ -105,6 +105,37 @@ Cleanup apply is separately feature-gated. Never infer permission to enable it f
   `LCM_EMPTY_LIFECYCLE_GC_THRESHOLD` rows (default `200`) for rows at least
   `LCM_EMPTY_LIFECYCLE_GC_MAX_AGE_HOURS` old (default `24`). A warn well under the
   threshold is expected and needs no action; do not hand-prune ahead of it.
+- **A threshold change does not move the trigger the way the fraction implies.**
+  `threshold_tokens = context_length × threshold`, so a wrong `context_length`
+  moves the trigger by the same factor, and an `LCM_MODEL_THRESHOLDS` fraction
+  multiplies the wrong window rather than correcting it (a route assumed to be
+  `256000` compacts at `0.40 × 256000 = 102400`, not `0.40 × 1048576 = 419430`).
+  Hermes probes the provider's `/v1/models` for the real window and caches it;
+  the log line `Cached context length <model>@<base_url> -> N tokens` is the
+  probe succeeding. When it fails it logs `Could not determine context length
+  for model '<model>' (base_url=…) — falling back to 256,000 tokens` and uses
+  that fallback silently, which is the dangerous case: a 1M route then compacts
+  at roughly a quarter of the intended point. Read `lcm_status.context_length`
+  and `context_length_source` before trusting `threshold_tokens`, and pin the
+  window with `model.context_length` in `config.yaml` (the override the warning
+  itself names) when the probe cannot supply it. A model absent from the static
+  context table in `agent/model_metadata.py` is not automatically broken — the
+  live probe usually covers it — but one that is absent *and* fails the probe is
+  being compacted against a guessed window.
+- **A large-window model compacts far earlier than its window implies.** Check
+  the agent log for `Could not determine context length for model '<id>' ...
+  falling back to 256,000 tokens`. Hermes probes the provider's `/v1/models`
+  for the real window and caches it; when that entry omits `context_length` the
+  probe fails, Hermes warns once per model+endpoint and assumes 256,000. LCM then
+  computes its trigger from 256k, so `LCM_CONTEXT_THRESHOLD=0.75` compacts at
+  192k on a model that may actually serve 1M — a 4x error with no signal beyond
+  that log line. Confirm with `lcm_status.context_length` and
+  `context_length_source`; a value of exactly 256000 on a model you believe is
+  1M is the tell. Pin `model.context_length` in config.yaml to make it
+  deterministic, and do so in the same session you add any provider whose model
+  metadata is unknown. A delisted or renamed model fails this probe every time
+  (62 consecutive warnings over four days in one observed case), so a per-model
+  `LCM_MODEL_THRESHOLDS` key alone does not protect the trigger.
 - Unbound status after restart: send a normal message, then check again.
 - `LCM shutdown drain timed out ... child=<12 hex> has up to N handed-over row(s) not yet stored ... (#2483)`: a delegated
   child's early store was still waiting on a busy database when the engine shut down. Those rows are lost only if
