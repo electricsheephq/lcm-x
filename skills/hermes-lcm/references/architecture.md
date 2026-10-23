@@ -108,6 +108,32 @@ Model preparation warms only the shared model; owner-tracked jobs register store
 The one-intra-op-thread ORT setting for `BAAI/bge-small-en-v1.5` intentionally applies process-wide to background maintenance, manual backfill, and foreground query embeddings through the shared model cache.
 The ready queue admits 64 databases and retains up to 64 overflow databases for automatic re-admission. Exhausting both bounded banks explicitly refuses admission with a database-scoped reason.
 
+## Storage and corpora
+
+The engine binds **one store to one database** (`_bind_storage` binds store, DAG,
+lifecycle, and assertion stores to a single SQLite file). Hermes also has a
+singular context-engine slot (`register_context_engine`), so one engine instance
+owns one database. Multiple databases would require either multiple Hermes
+instances or a multi-store engine — neither is supported.
+
+Separation is achieved through **multiple corpora in the same database**, not
+through multiple databases:
+
+- `summary` corpus — generated leaf summaries, embedded and searched separately;
+- `chunks` corpus — raw message text, chunked by `--policy`
+  (`conversational` | `heads` | `full`), with its own backfill and vector table.
+
+Query-time fusion (RRF) runs across corpora and arms. A third corpus (for
+example a tool-trace corpus) would be the natural extension: same database,
+different table, different content policy, fused at query time.
+
+For oversized tool results, the boundary moves to the filesystem: payloads over
+`LCM_LARGE_OUTPUT_EXTERNALIZATION_THRESHOLD_CHARS` (default `12000`) are stored as
+restricted files (`0o600` / `0o700`) under `lcm-large-outputs/` and the row holds
+an `[Externalized payload: …]` reference. This is the file-level tier — the
+point at which filesystem ACLs apply. On Windows, the POSIX mode is emulated;
+verify the real permission with the platform's own ACL tools.
+
 ## V4 derived state
 
 The V4 branch adds same-database, default-off assertion/query-view state and provider-neutral reasoning/evidence components. They remain subordinate to raw messages:

@@ -168,9 +168,17 @@ to the shared store. Confirm which profile is launch by comparing
 `lcm_status.runtime_identity.hermes_home` against the profile you expect. Treat a
 per-profile `config.yaml` LCM key as documentation, not as a live setting, and
 say so rather than letting a file that reads correctly imply an effect it does
-not have. Upstream is inconsistent here (the database path is override-aware in
-one place, config resolution is not), so do not assume it will stay this way —
-re-check after an upgrade.
+not have.
+
+**Upstream status (v0.28.1+):** this was fixed upstream. `_hermes_config_path()`
+now uses `get_hermes_home()` (the override-aware accessor) instead of
+`os.environ["HERMES_HOME"]`, and a `lcm_env()` function handles secret-scope
+routing for multiplexed profiles. On v0.26.0 and earlier the bug is live and
+the workaround above is required. After upgrading, verify with
+`lcm_status.runtime_identity.hermes_home` that a routed profile now reports
+its own home rather than the launch home. If it does, the workaround is no
+longer needed — but the `.env`-first rule above remains good practice because
+`LCM_*` env vars are process-wide regardless of the config path fix.
 
 ## High-impact controls
 
