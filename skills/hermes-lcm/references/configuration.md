@@ -44,8 +44,11 @@ On Windows, use the equivalent `install.ps1`; Hermes' home is
 .\scripts\install.ps1 -HermesProfile myprofile -WhatIf   # preview only
 ```
 
-A profile name is trimmed and lowercased as `hermes -p` does and must be a valid Hermes
-profile name. `install.ps1` uses symbolic links, or directory junctions where symbolic
+Profile names must be canonical, as for `install.sh` (`Work` or ` work ` is refused with
+exit code 2), and `default` is the home itself. With the Hermes CLI on `PATH`, both
+installers then enable `hermes-lcm-x` through it and install the local-embeddings companion
+pinned to the checkout's commit; the commands `install.ps1` prints use PowerShell syntax.
+`install.ps1` uses symbolic links, or directory junctions where symbolic
 links are not permitted; its deliberate differences from `install.sh` are listed in
 `docs/operator-guide.md` ("Windows installer"). Junctions need no elevation; symbolic
 links need Developer Mode or an elevated shell, and `-LinkType Auto` falls back to a

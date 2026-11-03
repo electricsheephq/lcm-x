@@ -4,7 +4,8 @@ Each scenario builds the same fixture twice (one per script) under its own root,
 script with the same HERMES_HOME / HERMES_PROFILE environment, and compares by tier:
 
 - Tier 1 (behavior): exit code, the resulting tree (links compared by where they resolve),
-  and nothing that existed before is deleted or edited.
+  the Hermes CLI calls made (a logging stub; the real CLI is never reachable), and nothing
+  that existed before is deleted or edited.
 - Tier 2 (wording): stdout and stderr are equal after the normalizations listed in
   ALLOWED_ADAPTATIONS, and nothing else.
 
@@ -16,9 +17,10 @@ bash is found by explicit path (LCMX_BASH, else Git for Windows), never as bare 
 which on Windows can be the WSL launcher.
 """
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Callable
+import atexit
 import os
 import re
 import shutil
@@ -28,7 +30,7 @@ import tempfile
 
 import pytest
 
-from tests.test_install_ps1 import PWSH, _clean_env, _remove_links, _snapshot
+from tests.test_install_ps1 import PWSH, _clean_env, _remove_links, _rmtree, _snapshot
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 INSTALL_SH = REPO_ROOT / "scripts" / "install.sh"
@@ -44,6 +46,10 @@ ALLOWED_ADAPTATIONS = {
     "line endings": "CRLF vs LF on the console",
     "unreadable config message": "install.sh relays grep's own error text; install.ps1 prints the "
     ".NET message. Both name the file on stderr and go on.",
+    "invocation syntax": "install.sh prints bash command lines (HERMES_HOME=<home> hermes -p <profile>, "
+    "VAR=value ./scripts/install.sh); install.ps1 prints the PowerShell equivalents "
+    "($env:HERMES_HOME='<home>'; hermes -p <profile>, .\\scripts\\install.ps1 -HermesHome '<home>'). "
+    "The harness reduces both to the home, profile and arguments they carry, so those still must agree.",
 }
 
 
@@ -96,6 +102,13 @@ class Fixture:
     home: Path
     profile: str | None = None
     lock: Path | None = None
+    # HERMES_HOME as passed, when it is not `home` (a profile-shaped home).
+    home_env: Path | None = None
+    # A Hermes CLI on PATH (the logging stub), or none at all.
+    cli: bool = True
+    # The checkout resolves a commit (via a shared GIT_DIR, so no .git lands in the tree).
+    pinned: bool = False
+    extra_env: tuple[tuple[str, str], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -219,9 +232,53 @@ def _unreadable_config(root: Path) -> Fixture:
     return Fixture(fixture.root, fixture.checkout, fixture.home, lock=config)
 
 
+def _with(build: Callable[[Path], Fixture], **changes) -> Callable[[Path], Fixture]:
+    def variant(root: Path) -> Fixture:
+        return replace(build(root), **changes)
+    return variant
+
+
+def _profile_named(name: str) -> Callable[[Path], Fixture]:
+    return _with(_fresh, profile=name)
+
+
+def _profile_shaped_home(root: Path) -> Fixture:
+    fixture = _fresh(root)
+    return replace(fixture, home_env=fixture.home / "profiles" / "work")
+
+
+def _companion_present(root: Path) -> Fixture:
+    fixture = replace(_fresh(root), pinned=True)
+    (fixture.home / "plugins" / "hermes-lcm-x-local-embeddings").mkdir(parents=True)
+    return fixture
+
+
+def _companion_symlink(root: Path) -> Fixture:
+    fixture = replace(_fresh(root), pinned=True)
+    (root / "elsewhere").mkdir()
+    _symlink(fixture.home / "plugins" / "hermes-lcm-x-local-embeddings", root / "elsewhere")
+    return fixture
+
+
 SCENARIOS = [
     Scenario("fresh", _fresh),
     Scenario("profile", _profile),
+    # install.sh v0.29 host step: enable through the CLI, pin the companion to the checkout.
+    Scenario("pinned-companion", _with(_fresh, pinned=True)),
+    Scenario("pinned-companion-profile", _with(_profile, pinned=True)),
+    Scenario("companion-present", _companion_present),
+    Scenario("companion-symlink", _companion_symlink),
+    Scenario("companion-install-fails", _with(_fresh, pinned=True, extra_env=(("LCMX_HERMES_INSTALL_EXIT", "1"),))),
+    Scenario("enable-fails", _with(_fresh, extra_env=(("LCMX_HERMES_ENABLE_EXIT", "3"),))),
+    Scenario("no-cli", _with(_fresh, cli=False)),
+    Scenario("legacy-install-no-cli", _with(lambda r: _legacy_install(r), cli=False)),
+    # Profile selection.
+    Scenario("explicit-default-profile", _profile_named("default")),
+    Scenario("non-canonical-profile", _profile_named("Work")),
+    Scenario("padded-profile", _profile_named(" work")),
+    Scenario("profile-shaped-home", _profile_shaped_home),
+    Scenario("profile-shaped-home-same-profile", _with(_profile_shaped_home, profile="work")),
+    Scenario("profile-shaped-home-conflict", _with(_profile_shaped_home, profile="other")),
     Scenario("idempotent", _fresh, runs=2),
     Scenario("idempotent-profile", _profile, runs=2),
     Scenario("skill-conflict", _skill_conflict),
@@ -254,10 +311,44 @@ _PS_WRAPPER = (
 )
 
 
+_pinned_git_dir: Path | None = None
+
+
+def _shared_git_dir() -> Path:
+    """One repository with one commit, outside every fixture root. GIT_DIR points both scripts'
+    `git -C <checkout> rev-parse HEAD` at it, so both pin the same SHA and no .git (whose index
+    carries timestamps) lands in the trees the harness compares."""
+    global _pinned_git_dir
+    if _pinned_git_dir is None:
+        base = Path(tempfile.mkdtemp(prefix="lcmx-pin-"))
+        atexit.register(_rmtree, base)
+        repo = base / "repo"
+        git = ["git", "-c", "user.name=lcmx", "-c", "user.email=lcmx@example.invalid", "-c", "commit.gpgsign=false"]
+        subprocess.run([*git, "init", "-q", str(repo)], check=True, capture_output=True)
+        subprocess.run([*git, "-C", str(repo), "commit", "-q", "--allow-empty", "-m", "pin"],
+                       check=True, capture_output=True)
+        _pinned_git_dir = repo / ".git"
+    return _pinned_git_dir
+
+
+def _log_path(root: Path) -> Path:
+    # Beside the root, never inside it: the log is not part of the installed tree.
+    return root.parent / f"{root.name}.hermes-calls.log"
+
+
 def _environment(fixture: Fixture) -> dict[str, str]:
-    env = _clean_env(HERMES_HOME=str(fixture.home), MSYS="winsymlinks:nativestrict")
+    env = _clean_env(
+        hermes_stub=fixture.cli,
+        HERMES_HOME=str(fixture.home_env or fixture.home),
+        MSYS="winsymlinks:nativestrict",
+        LCMX_HERMES_LOG=str(_log_path(fixture.root)),
+    )
+    env.pop("GIT_DIR", None)
+    if fixture.pinned:
+        env["GIT_DIR"] = str(_shared_git_dir())
     if fixture.profile:
         env["HERMES_PROFILE"] = fixture.profile
+    env.update(fixture.extra_env)
     return env
 
 
@@ -292,8 +383,51 @@ def _run_locked(kind: str, fixture: Fixture) -> Run:
             msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, size)
 
 
-def _normalize(text: str, root: Path) -> str:
+_PS_LITERAL = r"'(?:[^']|'')*'"
+
+
+def _sh_word(token: str) -> str:
+    # The inverse of bash's printf %q for the words these scripts quote (no $'...' forms).
+    return re.sub(r"\\(.)", r"\1", token)
+
+
+def _ps_word(token: str) -> str:
+    return token[1:-1].replace("''", "'") if token.startswith("'") else token
+
+
+# Invocation syntax: each script's command lines reduced to the values they carry.
+_INVOCATIONS = {
+    "sh": (
+        (r"HERMES_HOME=(\S+) hermes -p (\S+)", "<hermes home={0} profile={1}>"),
+        (r"HERMES_HOME=(\S+) HERMES_PROFILE=(\S+) \./scripts/install\.sh", "<installer home={0} profile={1}>"),
+        (r"HERMES_HOME=(\S+) \./scripts/install\.sh", "<installer home={0}>"),
+        (r"HERMES_PROFILE=(\S+) \./scripts/install\.sh", "<installer profile={0}>"),
+        (r"HERMES_HOME=(\S+) selects (\S+) but HERMES_PROFILE=(\S+?)\.(?=\s)",
+         "HERMES_HOME={0} selects {1} but HERMES_PROFILE={2}."),
+    ),
+    "ps1": (
+        (rf"\$env:HERMES_HOME=({_PS_LITERAL}); hermes -p (\S+)", "<hermes home={0} profile={1}>"),
+        (rf"\.\\scripts\\install\.ps1 -HermesHome ({_PS_LITERAL}) -HermesProfile ({_PS_LITERAL})",
+         "<installer home={0} profile={1}>"),
+        (rf"\.\\scripts\\install\.ps1 -HermesHome ({_PS_LITERAL})", "<installer home={0}>"),
+        (r"\.\\scripts\\install\.ps1 -HermesProfile (\S+)", "<installer profile={0}>"),
+        (rf"HERMES_HOME=({_PS_LITERAL}) selects ({_PS_LITERAL}) but HERMES_PROFILE=({_PS_LITERAL})\.",
+         "HERMES_HOME={0} selects {1} but HERMES_PROFILE={2}."),
+    ),
+}
+
+
+def _invocations(text: str, kind: str) -> str:
+    word = _sh_word if kind == "sh" else _ps_word
+    for pattern, canonical in _INVOCATIONS[kind]:
+        text = re.sub(pattern, lambda m: canonical.format(*(word(g) for g in m.groups())), text)
+    return text
+
+
+def _normalize(text: str, root: Path, kind: str | None = None) -> str:
     text = text.replace("\r\n", "\n")  # line endings
+    if kind is not None:
+        text = _invocations(text, kind)  # invocation syntax
     text = text.replace("\\", "/")  # path separators
     windows_root = str(root).replace("\\", "/")
     msys_root = "/" + windows_root[0].lower() + windows_root[2:]  # MSYS drive form
@@ -326,6 +460,12 @@ def _execute(scenario: Scenario, kind: str, root: Path) -> tuple[Fixture, list[R
     return fixture, runs, before, _snapshot(root)
 
 
+def _cli_calls(root: Path) -> list[str]:
+    log = _log_path(root)
+    lines = log.read_text(encoding="utf-8", errors="replace").splitlines() if log.exists() else []
+    return [_normalize(line, root) for line in lines]
+
+
 @pytest.mark.parametrize("scenario", SCENARIOS, ids=lambda s: s.name)
 def test_install_ps1_matches_install_sh(scenario, roots):
     for adaptation in scenario.adaptations:
@@ -340,15 +480,17 @@ def test_install_ps1_matches_install_sh(scenario, roots):
     assert ps_after == sh_after
     for before, after in ((sh_before, sh_after), (ps_before, ps_after)):
         assert {k: v for k, v in after.items() if k in before} == before, "an existing entry changed"
+    # Same host calls, with the same HERMES_HOME, in the same order.
+    assert _cli_calls(ps_root) == _cli_calls(sh_root)
 
     for sh, ps in zip(sh_runs, ps_runs):
         # Tier 2: the same words, modulo ALLOWED_ADAPTATIONS.
-        assert _normalize(ps.stdout, ps_root) == _normalize(sh.stdout, sh_root)
+        assert _normalize(ps.stdout, ps_root, "ps1") == _normalize(sh.stdout, sh_root, "sh")
         if "unreadable config message" in scenario.adaptations:
             for run, fixture in ((sh, sh_fixture), (ps, ps_fixture)):
                 assert str(fixture.lock).replace("\\", "/") in _normalize(run.stderr, Path("/nowhere"))
         else:
-            assert _normalize(ps.stderr, ps_root) == _normalize(sh.stderr, sh_root)
+            assert _normalize(ps.stderr, ps_root, "ps1") == _normalize(sh.stderr, sh_root, "sh")
 
 
 def test_harness_detects_a_wording_change(roots):
@@ -365,10 +507,21 @@ def test_harness_detects_a_wording_change(roots):
     mutated = _run("ps1", fixture)
 
     assert mutated.returncode == 0, mutated.stderr
-    assert _normalize(mutated.stdout, ps_root) != _normalize(sh_runs[0].stdout, sh_root)
+    assert _normalize(mutated.stdout, ps_root, "ps1") != _normalize(sh_runs[0].stdout, sh_root, "sh")
+
+
+def test_invocation_syntax_keeps_the_values_it_reduces():
+    # The normalization must not erase a wrong home or profile.
+    sh = r"Retry: HERMES_HOME=C:\\h hermes -p work plugins list"
+    assert _invocations(sh, "sh") == r"Retry: <hermes home=C:\h profile=work> plugins list"
+    assert _invocations("Retry: $env:HERMES_HOME='C:\\h'; hermes -p work plugins list", "ps1") \
+        == _invocations(sh, "sh")
+    assert _invocations("Retry: $env:HERMES_HOME='C:\\other'; hermes -p work plugins list", "ps1") \
+        != _invocations(sh, "sh")
+    assert _invocations("x .\\scripts\\install.ps1 -HermesHome 'a''b' alone", "ps1") == "x <installer home=a'b> alone"
 
 
 def test_every_allowed_adaptation_is_used_or_built_in():
-    built_in = {"script name", "path separators", "MSYS drive form", "line endings"}
+    built_in = {"script name", "path separators", "MSYS drive form", "line endings", "invocation syntax"}
     used = {a for s in SCENARIOS for a in s.adaptations}
     assert set(ALLOWED_ADAPTATIONS) == built_in | used

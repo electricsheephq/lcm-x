@@ -267,17 +267,17 @@ git clone https://github.com/electricsheephq/lcm-x "$env:LOCALAPPDATA\hermes\plu
 .\scripts\install.ps1 -HermesProfile myprofile
 ```
 
-`install.ps1` does what `install.sh` does: the same preflight, the same refusals and
-migration output, and it never edits `config.yaml` or deletes anything. It creates
-symbolic links, and falls back to directory junctions when symbolic links are not
-permitted (turn on Windows Developer Mode to allow them); Hermes follows both. It
-also accepts `-HermesHome <full path>`, `-LinkType Auto|SymbolicLink|Junction`, and
-`-WhatIf` to preview the install without creating anything (`Get-Help
+`install.ps1` does what `install.sh` does: the same preflight, refusals, profile rules
+and migration output, and the same host step (with the Hermes CLI on PATH it enables
+the core and installs the pinned local-embeddings companion; it deletes nothing). The
+commands it prints for you to run use PowerShell syntax. It creates symbolic links, and
+falls back to directory junctions when symbolic links are not permitted (turn on Windows
+Developer Mode to allow them); Hermes follows both. It also accepts
+`-HermesHome <full path>`, `-LinkType Auto|SymbolicLink|Junction`, and `-WhatIf` to
+preview the install, host calls included, without changing anything (`Get-Help
 .\scripts\install.ps1 -Full` lists every option). `HERMES_HOME` may use `~`, `$VAR`,
-`${VAR}` or `%VAR%` as Hermes does, but a relative or half-expanded path is refused. A
-profile name is trimmed and lowercased as `hermes -p` does and must then be a valid
-Hermes profile name (lowercase letters, digits, `_` and `-`). The deliberate
-differences from `install.sh` are listed in the
+`${VAR}` or `%VAR%` as Hermes does, but a relative or half-expanded path is refused.
+The deliberate differences from `install.sh` are listed in the
 [operator guide](docs/operator-guide.md#windows-installer).
 
 Run `scripts/install.sh` (or `scripts\install.ps1`) even when the checkout already lives at the canonical

@@ -11,12 +11,17 @@
     a link to this checkout, and prints the activation and migration steps. The refusals,
     the activation block and the migration block use install.sh's wording.
 
-    It never edits config.yaml and never deletes anything.
+    Like install.sh, it then hands enablement to the Hermes CLI when one is on PATH:
+    `hermes -p <profile> plugins enable hermes-lcm-x` (which updates config.yaml), and
+    `hermes -p <profile> plugins install` for the optional local-embeddings companion, pinned
+    to this checkout's commit. The host owns the companion's dependency-consent prompt. The
+    link setup never deletes anything, and a separate older copy's enablement is left alone.
 
     Hermes home is resolved the way Hermes resolves it: -HermesHome / HERMES_HOME (with ~,
     $VAR, ${VAR} and %VAR% expanded), else %LOCALAPPDATA%\hermes on Windows (or ~/.hermes
-    elsewhere). With -HermesProfile / HERMES_PROFILE the target is
-    <hermes-home>\profiles\<profile>.
+    elsewhere). A profile-shaped home (<root>\profiles\<name>) selects that profile under
+    <root>. With -HermesProfile / HERMES_PROFILE the target is <hermes-home>\profiles\<profile>;
+    the profile `default` is the home itself.
 
     Symbolic links need Windows Developer Mode or an elevated shell. When they are not
     permitted, a directory junction (no privilege needed) is used instead. Hermes follows
@@ -28,9 +33,9 @@
 
 .PARAMETER HermesProfile
     Install into this profile instead of the default one. Defaults to $env:HERMES_PROFILE.
-    The name is trimmed and lowercased as `hermes -p` does, and must then match Hermes's
-    profile-name rule: lowercase letters, digits, underscore and hyphen, starting with a
-    letter or digit, up to 64 characters.
+    The name must already be canonical, as install.sh requires: 1-64 lowercase ASCII letters
+    and digits, with _ or - allowed after the first character, and no padding. `Work` or
+    ` work ` is refused (exit code 2) rather than silently rewritten.
 
 .PARAMETER LinkType
     Auto (default) tries a symbolic link and falls back to a junction on Windows.
@@ -53,8 +58,10 @@
 
 .NOTES
     Requires PowerShell 7.2 or newer. Exit code 0 on success, 1 when the install is refused
-    or fails; refusals are written to stderr. Deliberate differences from install.sh are
-    listed in docs/operator-guide.md ("Windows installer").
+    or fails, 2 for a non-canonical or conflicting profile, and the Hermes CLI's own exit code
+    when `plugins enable` fails; refusals are written to stderr. Command lines it prints for
+    you to run use PowerShell syntax. Deliberate differences from install.sh are listed in
+    docs/operator-guide.md ("Windows installer").
 #>
 [CmdletBinding(SupportsShouldProcess)]
 param(
@@ -81,15 +88,65 @@ else {
 ) | Select-Object -Unique
 # $NAME, ${NAME} or %NAME% (name characters as in Python's ntpath.expandvars).
 $VariableReference = '\$([A-Za-z0-9_-]+)|\$\{([^}]+)\}|%([^%]+)%'
-# hermes_cli/main.py _PROFILE_NAME_RE.
-$ProfileNamePattern = '^[a-z0-9][a-z0-9_-]{0,63}$'
+# install.sh's canonical-profile rule (hermes_cli/main.py _PROFILE_NAME_RE, without the
+# trimming and casefolding `hermes -p` does). \z, not $: $ would accept a trailing newline.
+$ProfileNamePattern = '^[a-z0-9][a-z0-9_-]{0,63}\z'
+$Companion = 'hermes-lcm-x-local-embeddings'
+$CompanionSource = "electricsheephq/lcm-x/companions/$Companion"
 
 function Exit-Install {
-    # install.sh's `echo ... >&2; exit 1`: plain stderr lines and exit code 1, not an error
+    # install.sh's `echo ... >&2; exit N`: plain stderr lines and an exit code, not an error
     # record, so shells and CI see the same thing they get from install.sh.
-    param([Parameter(Mandatory)][string[]]$Message)
+    param([Parameter(Mandatory)][string[]]$Message, [int]$Code = 1)
     foreach ($line in $Message) { [Console]::Error.WriteLine($line) }
-    exit 1
+    exit $Code
+}
+
+function Format-PSLiteral {
+    # A single-quoted PowerShell string literal, so a printed command can be pasted as is.
+    param([Parameter(Mandatory)][AllowEmptyString()][string]$Value)
+    return "'" + $Value.Replace("'", "''") + "'"
+}
+
+function Get-HermesCli {
+    # The Hermes CLI install.sh's `command -v hermes` would find. Only files Windows can run
+    # (an extension listed in PATHEXT) count: an extensionless POSIX shim next to hermes.exe
+    # must not be "run" through its file association.
+    $runnable = ([string]$env:PATHEXT).Split(';', [StringSplitOptions]::RemoveEmptyEntries)
+    foreach ($command in @(Get-Command -Name hermes -CommandType Application -ErrorAction SilentlyContinue)) {
+        if (-not $IsWindows -or ($command.Extension -and $runnable -contains $command.Extension)) {
+            return $command
+        }
+    }
+    return $null
+}
+
+function Get-CheckoutCommit {
+    # install.sh's `git -C "$REPO_ROOT" rev-parse HEAD`, accepted only as a full 40-hex SHA.
+    $git = Get-Command -Name git -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    if (-not $git) { return $null }
+    $output = & $git.Source -C $RepoRoot rev-parse HEAD 2>$null
+    if ($LASTEXITCODE -ne 0) { return $null }
+    $sha = (@($output) -join "`n").Trim()
+    if ($sha -cmatch '^[0-9a-f]{40}\z') { return $sha }
+    return $null
+}
+
+function Invoke-HermesCli {
+    # Runs `hermes -p <profile> <arguments>` with HERMES_HOME set for that call only (install.sh
+    # exports it; a PowerShell script would leak it into the caller's session). The CLI's output
+    # flows through as the script's own; its exit code lands in $script:HermesExitCode.
+    param([Parameter(Mandatory)][string[]]$Arguments)
+    $previousHome = [Environment]::GetEnvironmentVariable('HERMES_HOME')
+    $env:HERMES_HOME = $HermesHomeDir
+    try {
+        $PSNativeCommandUseErrorActionPreference = $false
+        & $HermesCli.Source -p $InstallProfile @Arguments
+        $script:HermesExitCode = $LASTEXITCODE
+    }
+    finally {
+        [Environment]::SetEnvironmentVariable('HERMES_HOME', $previousHome)
+    }
 }
 
 function Get-ItemOrNull {
@@ -344,23 +401,45 @@ else {
 }
 $HermesHomeDir = [IO.Path]::GetFullPath($HermesHomeDir)
 
-$TargetRoot = $HermesHomeDir
-# Like install.sh's [[ -n "$HERMES_PROFILE" ]]: any non-empty value selects a profile.
-if ($HermesProfile.Length -gt 0) {
-    # `hermes -p` trims and casefolds the name, then accepts only _PROFILE_NAME_RE
-    # (hermes_cli/main.py). Lowercasing gives the same result for every ASCII name; a
-    # non-ASCII name that casefolds to ASCII (a sharp s becomes ss) is refused instead, which
-    # is the safe direction. Validating also matters for safety: Path.Combine silently drops
-    # the home for a rooted value such as D:\x or \\host\share.
-    $profileName = $HermesProfile.Trim().ToLowerInvariant()
-    if ($profileName -cnotmatch $ProfileNamePattern) {
-        Exit-Install @(
-            "Invalid Hermes profile name: '$HermesProfile'"
-            'Hermes profile names use lowercase letters, digits, underscore and hyphen, start with a letter' +
-            ' or digit, and are at most 64 characters (after trimming and lowercasing, as hermes -p does).'
+# Like install.sh: any non-empty HERMES_PROFILE selects a profile, else `default`.
+$InstallProfile = if ($HermesProfile.Length -gt 0) { $HermesProfile } else { 'default' }
+# A profile-shaped home, <root>\profiles\<name>, selects that profile under <root>. (Windows
+# path names are case-insensitive, so `Profiles` is the same directory and counts too.)
+$homeTrimmed = $HermesHomeDir.TrimEnd($PathSeparators)
+$homeParent = Split-Path -Parent $homeTrimmed
+if ($homeParent -and [string]::Equals((Split-Path -Leaf $homeParent), 'profiles', $PathComparison)) {
+    $homeProfile = Split-Path -Leaf $homeTrimmed
+    $installRoot = Split-Path -Parent $homeParent
+    if ($HermesProfile.Length -gt 0 -and $HermesProfile -cne $homeProfile) {
+        Exit-Install -Code 2 @(
+            ("Conflicting profile selection: HERMES_HOME=$(Format-PSLiteral $HermesHomeDir) selects" +
+                " $(Format-PSLiteral $homeProfile) but HERMES_PROFILE=$(Format-PSLiteral $HermesProfile)." +
+                " Use .\scripts\install.ps1 -HermesHome $(Format-PSLiteral $installRoot)" +
+                " -HermesProfile $(Format-PSLiteral $HermesProfile), or" +
+                " .\scripts\install.ps1 -HermesHome $(Format-PSLiteral $HermesHomeDir) alone.")
         )
     }
-    $TargetRoot = [IO.Path]::Combine($HermesHomeDir, 'profiles', $profileName)
+    $HermesHomeDir = $installRoot
+    $InstallProfile = $homeProfile
+}
+# The host strips and casefolds aliases; require the canonical ASCII spelling before choosing
+# paths so enablement and the legacy guard use the same home. Validating also matters for
+# safety: Path.Combine silently drops the home for a rooted value such as D:\x or \\host\share.
+if ($InstallProfile -cnotmatch $ProfileNamePattern) {
+    Exit-Install -Code 2 @(
+        'HERMES_PROFILE must be canonical: 1-64 lowercase ASCII letters/digits, with _ or - after the first character; no padding.'
+        ('Use .\scripts\install.ps1 -HermesProfile default instead of Default;' +
+            ' use .\scripts\install.ps1 -HermesProfile work instead of padded Work.')
+    )
+}
+# What the printed hints tell you to run: the PowerShell spelling of install.sh's
+# `HERMES_HOME=<home> hermes -p <profile>`.
+$HermesCommand = "`$env:HERMES_HOME=$(Format-PSLiteral $HermesHomeDir); hermes -p $InstallProfile"
+$TargetRoot = if ($InstallProfile -ceq 'default') {
+    $HermesHomeDir
+}
+else {
+    [IO.Path]::Combine($HermesHomeDir, 'profiles', $InstallProfile)
 }
 
 $PluginTarget = [IO.Path]::Combine($TargetRoot, 'plugins', 'hermes-lcm-x')
@@ -379,7 +458,7 @@ $SkillSourcePhysical = Get-PhysicalPath -Path $SkillSource
 # LCM-X 0.23.x and earlier installed as plugins/hermes-lcm (#471). Hermes matches
 # plugins.enabled against the manifest name, not the directory, so an existing link to
 # this checkout is reused instead of adding a second copy that would register the engine
-# twice. Nothing here edits config or deletes files.
+# twice. The link setup never deletes files; host verbs own enablement.
 $LegacyPluginTarget = [IO.Path]::Combine($TargetRoot, 'plugins', 'hermes-lcm')
 $LegacySkillTarget = [IO.Path]::Combine($TargetRoot, 'skills', 'hermes-lcm')
 $LegacyLeftovers = [System.Collections.Generic.List[string]]::new()
@@ -501,6 +580,53 @@ if (-not $WhatIfPreference) {
     }
 }
 
+# Core stays linked and dependency-free. Only the host's install verb owns the companion's
+# dependency-consent prompt; neither a console nor this script is consent. Each CLI call asks
+# ShouldProcess, so -WhatIf lists it and -Confirm can skip it.
+$HermesCli = Get-HermesCli
+$script:HermesExitCode = 0
+if ($HermesCli) {
+    if (-not $LegacyPluginSeparate) {
+        if ($PSCmdlet.ShouldProcess("hermes -p $InstallProfile plugins enable hermes-lcm-x", 'Run')) {
+            Invoke-HermesCli -Arguments @('plugins', 'enable', 'hermes-lcm-x')
+            # install.sh runs under `set -e`: a failed enable ends the install with its exit code.
+            if ($script:HermesExitCode -ne 0) { exit $script:HermesExitCode }
+        }
+    }
+    else {
+        'Separate older copy preserved; migrate below before enabling hermes-lcm-x.'
+    }
+    # Both supported host pins accept repository subdirectories, not local dirs. An explicit
+    # pinned install moves with install --force --ref, never update.
+    $CompanionTarget = [IO.Path]::Combine($TargetRoot, 'plugins', $Companion)
+    $LcmXRef = Get-CheckoutCommit
+    $companionItem = Get-ItemOrNull -Path $CompanionTarget
+    if (-not $LcmXRef) {
+        "Cannot pin the optional companion without a Git commit; supply the core's published full commit SHA. Retry: $HermesCommand plugins install $CompanionSource --ref <LCM-X-40-character-SHA>"
+    }
+    elseif (Test-IsLink $companionItem) {
+        "Preserving companion $(Get-LinkNoun -Item $companionItem): $CompanionTarget"
+        'This host cannot replace an external symlink. Move only this link aside by hand,'
+        'keeping its target intact, then run:'
+        "  $HermesCommand plugins install $CompanionSource --ref $LcmXRef"
+    }
+    elseif ($companionItem) {
+        "Companion already present; preserving $CompanionTarget. To replace explicitly:"
+        "  $HermesCommand plugins install $CompanionSource --force --ref $LcmXRef"
+    }
+    elseif ($PSCmdlet.ShouldProcess("hermes -p $InstallProfile plugins install $CompanionSource --ref $LcmXRef", 'Run')) {
+        Invoke-HermesCli -Arguments @('plugins', 'install', $CompanionSource, '--ref', $LcmXRef)
+        if ($script:HermesExitCode -ne 0) {
+            "Optional companion install failed. Retry: $HermesCommand plugins install $CompanionSource --ref $LcmXRef"
+        }
+    }
+}
+else {
+    "Hermes CLI unavailable; after installing Hermes and checking legacy migration, run: $HermesCommand plugins enable hermes-lcm-x"
+    "Then run: $HermesCommand plugins install $CompanionSource --ref <LCM-X-40-character-SHA>"
+}
+"If the companion is disabled, run: $HermesCommand plugins enable $Companion"
+
 $InstalledHeading = if ($WhatIfPreference) { 'What if: hermes-lcm-x would be installed at:' } else {
     'Installed hermes-lcm-x at:'
 }
@@ -522,7 +648,7 @@ context:
 
 Verification:
   1. Restart Hermes.
-  2. Run: hermes plugins list
+  2. Run: $HermesCommand plugins list
   3. Confirm the plugin list includes hermes-lcm-x and the selected context engine is lcm-x.
   4. Confirm the available skills include hermes-lcm.
 "@
@@ -541,7 +667,7 @@ if ($LegacyConfig -or $UsingLegacyPlugin -or $LegacyLeftovers.Count -gt 0) {
     @"
 
 MIGRATION from hermes-lcm (LCM-X 0.23.x and earlier) - BREAKING in 0.24.0.
-install.ps1 does not edit config.yaml and does not delete anything.
+install.ps1 leaves a separate older copy's enablement unchanged and deletes nothing.
 Run exactly one LCM copy, and change the config while Hermes is stopped:
   1. Stop Hermes.
   2. In $ConfigFile replace hermes-lcm with hermes-lcm-x
@@ -559,7 +685,7 @@ Run exactly one LCM copy, and change the config while Hermes is stopped:
         '     plugins/hermes-lcm is this checkout, so also keeping hermes-lcm listed is harmless.'
     }
     @"
-  3. Start Hermes; confirm 'hermes plugins list' shows hermes-lcm-x enabled and the log shows
+  3. Start Hermes; confirm '$HermesCommand plugins list' shows hermes-lcm-x enabled and the log shows
      "LCM plugin loaded $EmDash lossless context management active".
 "@
     if ($LegacyLeftovers.Count -gt 0) {
@@ -575,3 +701,8 @@ lcm.db and their compacted content may not be recoverable. Update the config
 before restarting Hermes after the update.
 "@
 }
+
+# Success. Explicit, because a script that just ends leaves the last native exit code
+# (git rev-parse in a checkout without a commit: 128; a failed optional companion install)
+# in $LASTEXITCODE, and a caller running `& .\scripts\install.ps1` would read that as failure.
+exit 0

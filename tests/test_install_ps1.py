@@ -7,6 +7,7 @@ test_packaging_install.py covers. The syntax test runs wherever ``pwsh`` exists.
 """
 
 from pathlib import Path
+import atexit
 import hashlib
 import os
 import shutil
@@ -68,11 +69,88 @@ def hermes_home(tmp_path):
     _remove_links(tmp_path)
 
 
-def _clean_env(**extra: str) -> dict[str, str]:
-    """Process env without any HERMES_* so the user's own settings never leak in."""
-    env = {k: v for k, v in os.environ.items() if not k.upper().startswith("HERMES_")}
+# Both installers call the Hermes CLI (`plugins enable`, the companion's `plugins install`).
+# A test must never reach the developer's real CLI: it is slow, networked, and nothing proves
+# it stays inside the fixture home. _clean_env removes every PATH entry that holds a `hermes`
+# and puts these stubs first. Each stub prints one line, appends `home=<HERMES_HOME>
+# args=<args>` to $LCMX_HERMES_LOG when set, and exits with $LCMX_HERMES_ENABLE_EXIT /
+# $LCMX_HERMES_INSTALL_EXIT for `plugins enable` / `plugins install` (default 0).
+_HERMES_STUB_SH = """#!/bin/sh
+if [ -n "$LCMX_HERMES_LOG" ]; then printf 'home=%s args=%s\\n' "$HERMES_HOME" "$*" >> "$LCMX_HERMES_LOG"; fi
+echo "hermes stub: $*"
+case "$3 $4" in
+  "plugins enable") exit "${LCMX_HERMES_ENABLE_EXIT:-0}" ;;
+  "plugins install") exit "${LCMX_HERMES_INSTALL_EXIT:-0}" ;;
+esac
+exit 0
+"""
+_HERMES_STUB_CMD = "\n".join((
+    "@echo off",
+    'if defined LCMX_HERMES_LOG >>"%LCMX_HERMES_LOG%" echo home=%HERMES_HOME% args=%*',
+    "echo hermes stub: %*",
+    'if "%3 %4"=="plugins enable" if defined LCMX_HERMES_ENABLE_EXIT exit /b %LCMX_HERMES_ENABLE_EXIT%',
+    'if "%3 %4"=="plugins install" if defined LCMX_HERMES_INSTALL_EXIT exit /b %LCMX_HERMES_INSTALL_EXIT%',
+    "exit /b 0",
+    "",
+))
+_HERMES_NAMES = ("hermes", "hermes.exe", "hermes.cmd", "hermes.bat", "hermes.ps1", "hermes.com")
+# MSYS path-conversion switches a host shell may export; with them git.exe would receive
+# install.sh's /c/... paths unconverted.
+_MSYS_CONVERSION = {"MSYS_NO_PATHCONV", "MSYS2_ARG_CONV_EXCL", "MSYS2_ENV_CONV_EXCL"}
+_stub_dir: Path | None = None
+
+
+def _rmtree(path: Path) -> None:
+    """Remove a test-owned temp tree, read-only files included (git marks its objects
+    read-only, and Windows refuses to delete those)."""
+    def clear_and_retry(function, target, _error):
+        os.chmod(target, stat.S_IWRITE)
+        function(target)
+    shutil.rmtree(path, onexc=clear_and_retry)
+
+
+def _hermes_stub_dir() -> Path:
+    global _stub_dir
+    if _stub_dir is None:
+        _stub_dir = Path(tempfile.mkdtemp(prefix="lcmx-hermes-stub-"))
+        atexit.register(_rmtree, _stub_dir)
+        (_stub_dir / "hermes").write_bytes(_HERMES_STUB_SH.encode("ascii"))
+        (_stub_dir / "hermes.cmd").write_bytes(_HERMES_STUB_CMD.encode("ascii").replace(b"\n", bytes((13, 10))))
+    return _stub_dir
+
+
+def _without_hermes(path_value: str) -> list[str]:
+    return [
+        entry for entry in path_value.split(os.pathsep)
+        if entry and not any(os.path.isfile(os.path.join(entry, name)) for name in _HERMES_NAMES)
+    ]
+
+
+def _clean_env(*, hermes_stub: bool = True, **extra: str) -> dict[str, str]:
+    """Process env without any HERMES_* so the user's own settings never leak in, and with no
+    real Hermes CLI reachable: PATH keeps only entries without one, led by the test stub
+    unless hermes_stub=False (the "CLI unavailable" path)."""
+    env = {
+        k: v for k, v in os.environ.items()
+        if not k.upper().startswith(("HERMES_", "LCMX_HERMES_")) and k.upper() not in _MSYS_CONVERSION
+    }
+    path_key = next((k for k in env if k.upper() == "PATH"), "PATH")
+    entries = _without_hermes(env.get(path_key, ""))
+    if hermes_stub:
+        entries.insert(0, str(_hermes_stub_dir()))
+    env[path_key] = os.pathsep.join(entries)
+    env.pop("ORIGINAL_PATH", None)  # a login bash restores this, real CLI included
     env.update(extra)
     return env
+
+
+def test_clean_env_reaches_only_the_stub_cli():
+    env = _clean_env()
+    path_value = next(v for k, v in env.items() if k.upper() == "PATH")
+    found = shutil.which("hermes", path=path_value)
+    assert found is not None and Path(found).parent == _hermes_stub_dir()
+    assert shutil.which("hermes", path=next(v for k, v in _clean_env(hermes_stub=False).items()
+                                             if k.upper() == "PATH")) is None
 
 
 def _assert_sandboxed(args: tuple[str, ...], env: dict[str, str]) -> None:
@@ -496,14 +574,18 @@ def test_install_fails_clearly_when_bundled_skill_is_missing(hermes_home, tmp_pa
 @windows_pwsh_only
 @pytest.mark.parametrize(
     "profile",
-    ["D:\\evil", "\\\\host\\share", "..\\..\\x", "a/b", "-x", "_x", "a b", "x" * 65, "C:x", "Stra\u00dfe"],
+    ["D:\\evil", "\\\\host\\share", "..\\..\\x", "a/b", "-x", "_x", "a b", "x" * 65, "C:x", "Stra\u00dfe",
+     # install.sh requires the canonical spelling; `hermes -p` would trim and casefold these, but
+     # an installer that rewrote them could enable one profile while linking another.
+     "Upper", "  Mixed-Case  ", " work"],
 )
 def test_install_rejects_profile_names_hermes_would_not_accept(hermes_home, profile):
     # Path.Combine drops the home for a rooted profile, so this used to install anywhere.
     result = _install(hermes_home, f"-HermesProfile:{profile}")
 
-    assert result.returncode != 0
-    assert f"Invalid Hermes profile name: '{profile}'" in result.stderr
+    assert result.returncode == 2, result.stderr
+    assert "HERMES_PROFILE must be canonical" in result.stderr
+    assert ".\\scripts\\install.ps1 -HermesProfile default instead of Default" in result.stderr
     assert not hermes_home.exists(), "nothing may be created for a rejected profile"
 
 
@@ -513,17 +595,15 @@ def test_install_refuses_whitespace_profile_from_environment_instead_of_using_de
     # default home just because the name is blank.
     result = _run_ps1(INSTALL_PS1, env=_clean_env(HERMES_HOME=str(hermes_home), HERMES_PROFILE=" "))
 
-    assert result.returncode != 0
-    assert "Invalid Hermes profile name" in result.stderr
+    assert result.returncode == 2
+    assert "HERMES_PROFILE must be canonical" in result.stderr
     assert not hermes_home.exists()
 
 
 @windows_pwsh_only
 @pytest.mark.parametrize(
     ("profile", "directory"),
-    [("default", "default"), ("a-b_c9", "a-b_c9"), ("x" * 64, "x" * 64),
-     # `hermes -p` trims and casefolds before validating, so these name the same profile.
-     ("Upper", "upper"), ("  Mixed-Case  ", "mixed-case")],
+    [("a-b_c9", "a-b_c9"), ("x" * 64, "x" * 64), ("0x", "0x")],
 )
 def test_install_accepts_every_profile_name_hermes_accepts(hermes_home, profile, directory):
     result = _install(hermes_home, "-HermesProfile", profile)
@@ -533,6 +613,16 @@ def test_install_accepts_every_profile_name_hermes_accepts(hermes_home, profile,
     assert [p.name for p in (hermes_home / "profiles").iterdir()] == [directory]
     assert (profile_root / "plugins" / "hermes-lcm-x").resolve() == REPO_ROOT.resolve()
     assert str(profile_root / "plugins" / "hermes-lcm-x") in result.stdout
+
+
+@windows_pwsh_only
+def test_explicit_default_profile_targets_the_home_itself(hermes_home):
+    # install.sh: an unset or explicit `default` profile is the home root, never profiles\default.
+    result = _install(hermes_home, "-HermesProfile", "default")
+
+    assert result.returncode == 0, result.stderr
+    assert (hermes_home / "plugins" / "hermes-lcm-x").resolve() == REPO_ROOT.resolve()
+    assert not (hermes_home / "profiles").exists()
 
 
 @windows_pwsh_only
@@ -868,7 +958,9 @@ def test_whatif_on_an_existing_install_plans_no_changes(hermes_home):
     result = _install(hermes_home, "-WhatIf")
 
     assert result.returncode == 0, result.stderr
-    assert "Performing the operation" not in result.stdout
+    # Nothing to create; the host calls are idempotent and still listed, as install.sh reruns them.
+    assert 'Performing the operation "Create' not in result.stdout
+    assert '"Run" on target "hermes -p default plugins enable hermes-lcm-x"' in result.stdout
     assert _snapshot(hermes_home) == before
 
 
@@ -891,7 +983,8 @@ def test_comment_based_help_documents_every_parameter_and_example():
         assert parameter in help_text, parameter
     assert help_text.count("-------------------------- EXAMPLE") == 3
     assert "-HermesProfile myprofile -WhatIf" in help_text
-    assert "never edits config.yaml and never deletes anything" in help_text
+    assert "link setup never deletes anything" in help_text
+    assert "plugins enable hermes-lcm-x" in help_text
 
 
 @windows_pwsh_only
@@ -957,3 +1050,170 @@ def test_two_profiles_link_one_checkout_and_rerun_idempotently(hermes_home):
         assert (root / "plugins" / "hermes-lcm-x").resolve() == REPO_ROOT.resolve()
         assert (root / "skills" / "hermes-lcm-x").resolve() == (REPO_ROOT / "skills" / "hermes-lcm").resolve()
     assert not (hermes_home / "plugins").exists(), "a profile install must not touch the default home"
+
+
+# --- Host CLI step (install.sh v0.29: `plugins enable`, pinned companion install) ---------
+
+
+def _calls(log: Path) -> list[str]:
+    return log.read_text(encoding="utf-8").splitlines() if log.exists() else []
+
+
+def _head_sha() -> str:
+    return subprocess.run(
+        ["git", "-C", str(REPO_ROOT), "rev-parse", "HEAD"], check=True, capture_output=True, text=True
+    ).stdout.strip()
+
+
+@windows_pwsh_only
+def test_install_enables_core_and_pins_companion_through_the_host_cli(tmp_path, hermes_home):
+    log = tmp_path / "hermes-calls.log"
+    env = _clean_env(HERMES_HOME=str(hermes_home), LCMX_HERMES_LOG=str(log))
+
+    result = _run_ps1(INSTALL_PS1, env=env)
+
+    assert result.returncode == 0, result.stderr
+    sha = _head_sha()
+    assert _calls(log) == [
+        f"home={hermes_home} args=-p default plugins enable hermes-lcm-x",
+        f"home={hermes_home} args=-p default plugins install "
+        f"electricsheephq/lcm-x/companions/hermes-lcm-x-local-embeddings --ref {sha}",
+    ]
+    assert "hermes stub: -p default plugins enable hermes-lcm-x" in result.stdout
+    command = f"$env:HERMES_HOME='{hermes_home}'; hermes -p default"
+    assert f"If the companion is disabled, run: {command} plugins enable hermes-lcm-x-local-embeddings" in result.stdout
+    assert f"2. Run: {command} plugins list" in result.stdout
+
+
+@windows_pwsh_only
+def test_host_cli_sees_hermes_home_but_the_callers_session_does_not_keep_it(tmp_path, hermes_home):
+    # install.sh exports HERMES_HOME inside its own process; a .ps1 runs in the caller's session,
+    # so it must restore whatever the session had.
+    log = tmp_path / "hermes-calls.log"
+    command = (
+        "$env:HERMES_HOME = $null;"
+        "& $env:LCMX_SCRIPT -HermesHome $env:LCMX_HOME | Out-Null;"
+        "'after=[' + $env:HERMES_HOME + ']'"
+    )
+    env = _clean_env(LCMX_SCRIPT=str(INSTALL_PS1), LCMX_HOME=str(hermes_home), LCMX_HERMES_LOG=str(log))
+    _assert_sandboxed(("-HermesHome", str(hermes_home)), env)
+
+    result = subprocess.run(
+        [PWSH, "-NoProfile", "-NonInteractive", "-Command", command],
+        cwd=tempfile.gettempdir(), env=env, check=False, capture_output=True, text=True, encoding="utf-8",
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert "after=[]" in result.stdout
+    assert all(line.startswith(f"home={hermes_home} ") for line in _calls(log)), _calls(log)
+
+
+@windows_pwsh_only
+def test_failed_enable_ends_the_install_with_the_cli_exit_code(tmp_path, hermes_home):
+    log = tmp_path / "hermes-calls.log"
+    env = _clean_env(HERMES_HOME=str(hermes_home), LCMX_HERMES_LOG=str(log), LCMX_HERMES_ENABLE_EXIT="3")
+
+    result = _run_ps1(INSTALL_PS1, env=env)
+
+    assert result.returncode == 3  # install.sh's `set -e`
+    assert [line.split(" args=")[1] for line in _calls(log)] == ["-p default plugins enable hermes-lcm-x"]
+    assert "Installed hermes-lcm-x at:" not in result.stdout
+    assert (hermes_home / "plugins" / "hermes-lcm-x").resolve() == REPO_ROOT.resolve(), "links stay"
+
+
+@windows_pwsh_only
+def test_failed_companion_install_prints_the_retry_and_succeeds(tmp_path, hermes_home):
+    env = _clean_env(HERMES_HOME=str(hermes_home), LCMX_HERMES_INSTALL_EXIT="1")
+
+    result = _run_ps1(INSTALL_PS1, env=env)
+
+    assert result.returncode == 0, result.stderr
+    assert "Optional companion install failed. Retry: $env:HERMES_HOME=" in result.stdout
+    assert f"--ref {_head_sha()}" in result.stdout
+
+
+@windows_pwsh_only
+def test_without_a_cli_the_install_prints_the_host_commands_to_run(tmp_path, hermes_home):
+    result = _run_ps1(INSTALL_PS1, env=_clean_env(hermes_stub=False, HERMES_HOME=str(hermes_home)))
+
+    assert result.returncode == 0, result.stderr
+    assert "Hermes CLI unavailable; after installing Hermes and checking legacy migration, run:" in result.stdout
+    assert "plugins install electricsheephq/lcm-x/companions/hermes-lcm-x-local-embeddings" \
+        " --ref <LCM-X-40-character-SHA>" in result.stdout
+
+
+@windows_pwsh_only
+def test_an_extensionless_hermes_shim_is_not_a_cli(tmp_path, hermes_home):
+    # Next to hermes.exe a POSIX `hermes` script is common. Windows cannot run it; it must not be
+    # "run" through a file association, and on its own it means the CLI is unavailable.
+    shim_dir = tmp_path / "shim"
+    shim_dir.mkdir()
+    (shim_dir / "hermes").write_text("#!/bin/sh\necho should-not-run\n", encoding="ascii")
+    env = _clean_env(hermes_stub=False, HERMES_HOME=str(hermes_home))
+    path_key = next(k for k in env if k.upper() == "PATH")
+    env[path_key] = str(shim_dir) + os.pathsep + env[path_key]
+
+    result = _run_ps1(INSTALL_PS1, env=env)
+
+    assert result.returncode == 0, result.stderr
+    assert "should-not-run" not in result.stdout
+    assert "Hermes CLI unavailable" in result.stdout
+
+
+@windows_pwsh_only
+def test_whatif_lists_the_host_calls_without_running_them(tmp_path, hermes_home):
+    log = tmp_path / "hermes-calls.log"
+    env = _clean_env(LCMX_HERMES_LOG=str(log))
+
+    result = _install(hermes_home, "-WhatIf", env=env)
+
+    assert result.returncode == 0, result.stderr
+    assert _calls(log) == []
+    assert 'What if: Performing the operation "Run" on target "hermes -p default plugins enable hermes-lcm-x".' \
+        in result.stdout
+
+
+@windows_pwsh_only
+def test_existing_companion_is_preserved_and_not_reinstalled(tmp_path, hermes_home):
+    log = tmp_path / "hermes-calls.log"
+    companion = hermes_home / "plugins" / "hermes-lcm-x-local-embeddings"
+    companion.mkdir(parents=True)
+
+    result = _run_ps1(INSTALL_PS1, env=_clean_env(HERMES_HOME=str(hermes_home), LCMX_HERMES_LOG=str(log)))
+
+    assert result.returncode == 0, result.stderr
+    assert [line.split(" args=")[1] for line in _calls(log)] == ["-p default plugins enable hermes-lcm-x"]
+    assert f"Companion already present; preserving {companion}. To replace explicitly:" in result.stdout
+    assert f"plugins install electricsheephq/lcm-x/companions/hermes-lcm-x-local-embeddings --force --ref" \
+        in result.stdout
+
+
+@windows_pwsh_only
+def test_profile_shaped_home_selects_that_profile_under_its_root(tmp_path):
+    root = tmp_path / "root"
+    log = tmp_path / "hermes-calls.log"
+    try:
+        result = _run_ps1(
+            INSTALL_PS1,
+            env=_clean_env(HERMES_HOME=str(root / "profiles" / "work"), LCMX_HERMES_LOG=str(log)),
+        )
+
+        assert result.returncode == 0, result.stderr
+        assert (root / "profiles" / "work" / "plugins" / "hermes-lcm-x").resolve() == REPO_ROOT.resolve()
+        assert _calls(log)[0] == f"home={root} args=-p work plugins enable hermes-lcm-x"
+        assert f"$env:HERMES_HOME='{root}'; hermes -p work plugins list" in result.stdout
+    finally:
+        _remove_links(tmp_path)
+
+
+@windows_pwsh_only
+def test_profile_shaped_home_with_a_different_profile_is_refused(tmp_path):
+    home = tmp_path / "root" / "profiles" / "work"
+
+    result = _run_ps1(INSTALL_PS1, env=_clean_env(HERMES_HOME=str(home), HERMES_PROFILE="other"))
+
+    assert result.returncode == 2
+    assert f"Conflicting profile selection: HERMES_HOME='{home}' selects 'work' but HERMES_PROFILE='other'." \
+        in result.stderr
+    assert f".\\scripts\\install.ps1 -HermesHome '{tmp_path / 'root'}' -HermesProfile 'other'" in result.stderr
+    assert not (tmp_path / "root").exists()
