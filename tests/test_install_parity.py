@@ -424,14 +424,39 @@ def _invocations(text: str, kind: str) -> str:
     return text
 
 
-def _normalize(text: str, root: Path, kind: str | None = None) -> str:
+def _msys_root_forms(root: Path, env: dict[str, str] | None = None) -> list[str]:
+    """MSYS spellings of `root`: the drive form, plus whatever cygpath reports.
+
+    MSYS maps the Windows temp directory to /tmp through a `usertemp` mount, so the sh
+    side may print `/tmp/...` even when pytest's tmp_path is under %LOCALAPPDATA%\\Temp.
+    cygpath resolves that mapping at runtime, so the normalizer follows wherever
+    TEMP/TMP actually point instead of assuming one location.
+    """
+    windows_root = str(root).replace("\\", "/")
+    forms = ["/" + windows_root[0].lower() + windows_root[2:]]
+    cygpath = shutil.which("cygpath")
+    if cygpath:
+        try:
+            result = subprocess.run(
+                [cygpath, "-u", str(root)],
+                capture_output=True, text=True, check=True,
+                env=env if env is not None else os.environ,
+            )
+            resolved = result.stdout.strip().replace("\\", "/")
+            if resolved:
+                forms.append(resolved)
+        except (OSError, subprocess.CalledProcessError):
+            pass
+    return forms
+
+
+def _normalize(text: str, root: Path, kind: str | None = None, env: dict[str, str] | None = None) -> str:
     text = text.replace("\r\n", "\n")  # line endings
     if kind is not None:
         text = _invocations(text, kind)  # invocation syntax
     text = text.replace("\\", "/")  # path separators
     windows_root = str(root).replace("\\", "/")
-    msys_root = "/" + windows_root[0].lower() + windows_root[2:]  # MSYS drive form
-    for form in (windows_root, msys_root):
+    for form in (windows_root, *_msys_root_forms(root, env)):
         text = re.sub(re.escape(form), "<root>", text, flags=re.IGNORECASE)
     return re.sub(r"\binstall\.(?:sh|ps1)\b", "<installer>", text)  # script name
 
@@ -473,6 +498,8 @@ def test_install_ps1_matches_install_sh(scenario, roots):
     sh_root, ps_root = roots
     sh_fixture, sh_runs, sh_before, sh_after = _execute(scenario, "sh", sh_root)
     ps_fixture, ps_runs, ps_before, ps_after = _execute(scenario, "ps1", ps_root)
+    sh_env = _environment(sh_fixture)
+    ps_env = _environment(ps_fixture)
 
     for sh, ps in zip(sh_runs, ps_runs):
         # Tier 1: same outcome, same tree, nothing deleted or edited.
@@ -485,12 +512,12 @@ def test_install_ps1_matches_install_sh(scenario, roots):
 
     for sh, ps in zip(sh_runs, ps_runs):
         # Tier 2: the same words, modulo ALLOWED_ADAPTATIONS.
-        assert _normalize(ps.stdout, ps_root, "ps1") == _normalize(sh.stdout, sh_root, "sh")
+        assert _normalize(ps.stdout, ps_root, "ps1", ps_env) == _normalize(sh.stdout, sh_root, "sh", sh_env)
         if "unreadable config message" in scenario.adaptations:
             for run, fixture in ((sh, sh_fixture), (ps, ps_fixture)):
                 assert str(fixture.lock).replace("\\", "/") in _normalize(run.stderr, Path("/nowhere"))
         else:
-            assert _normalize(ps.stderr, ps_root, "ps1") == _normalize(sh.stderr, sh_root, "sh")
+            assert _normalize(ps.stderr, ps_root, "ps1", ps_env) == _normalize(sh.stderr, sh_root, "sh", sh_env)
 
 
 def test_harness_detects_a_wording_change(roots):
@@ -507,7 +534,7 @@ def test_harness_detects_a_wording_change(roots):
     mutated = _run("ps1", fixture)
 
     assert mutated.returncode == 0, mutated.stderr
-    assert _normalize(mutated.stdout, ps_root, "ps1") != _normalize(sh_runs[0].stdout, sh_root, "sh")
+    assert _normalize(mutated.stdout, ps_root, "ps1", ps_env) != _normalize(sh_runs[0].stdout, sh_root, "sh", sh_env)
 
 
 def test_invocation_syntax_keeps_the_values_it_reduces():
