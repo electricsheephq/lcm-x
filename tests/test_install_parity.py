@@ -524,8 +524,10 @@ def test_harness_detects_a_wording_change(roots):
     # Guard against a harness that normalizes everything away: a one-word change to
     # install.ps1's activation block must fail the comparison.
     sh_root, ps_root = roots
-    _, sh_runs, _, _ = _execute(Scenario("fresh", _fresh), "sh", sh_root)
+    sh_fixture, sh_runs, _, _ = _execute(Scenario("fresh", _fresh), "sh", sh_root)
     fixture = _fresh(ps_root)
+    sh_env = _environment(sh_fixture)
+    ps_env = _environment(fixture)
     script = fixture.checkout / "scripts" / "install.ps1"
     text = script.read_text(encoding="utf-8")
     assert "Discoverable skill:" in text
