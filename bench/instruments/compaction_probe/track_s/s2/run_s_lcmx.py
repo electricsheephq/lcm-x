@@ -132,6 +132,22 @@ def actual_horizon(events, source, checkpoint):
 def carry_room(carry):
     return carry.get("empty_no_room", "empty_no_room" in carry.values()) if carry else None
 
+_NO_SWEEP = object()
+
+def depth_target_record(pre, post):
+    """G1: the depth-target outcome of THIS compress() from the engine's `_last_threshold_full_sweep`. The engine
+    rebinds that dict only when a threshold sweep runs, so `sweep_this_event` = the dict object was replaced
+    (`post is not pre`); the four outcome fields are read only then, else null. A missing attribute = all null."""
+    if post is _NO_SWEEP:
+        return dict.fromkeys(("sweep_this_event", "depth_target_active", "depth_target_met", "stop_reason",
+                              "whole_prompt_tokens_after"))
+    swept = post is not pre
+    sweep = post if swept and isinstance(post, dict) else None
+    get = (lambda k: sweep.get(k)) if sweep is not None else (lambda k: None)  # noqa: E731
+    return {"sweep_this_event": swept, "depth_target_active": None if sweep is None else "depth_target_tokens" in sweep,
+            "depth_target_met": get("depth_target_met"), "stop_reason": get("stop_reason"),
+            "whole_prompt_tokens_after": get("whole_prompt_tokens_after")}
+
 def replay_estimate(tokens):
     return max(60, tokens / float(os.environ.get("S2_REPLAY_TOKENS_PER_SECOND", "333")))
 
@@ -200,6 +216,7 @@ class Run:
         SKIPS.n = 0
         t_start, m0 = time.time(), time.monotonic()
         seam.set_event(len(self.events) + 1, row["turn"])
+        pre_sweep = getattr(self.engine, "_last_threshold_full_sweep", _NO_SWEEP)  # G1: compared after compress()
         new = self.engine.compress(view, current_tokens=cur + self.args.fixed_load_tokens, force=forced)
         wall = round(time.monotonic() - m0, 3)
         calls, sums = seam.take()
@@ -237,6 +254,7 @@ class Run:
         self.events.append(ev)
         carry = getattr(self.engine, "_last_user_carry", None)
         ev["empty_no_room"] = carry_room(carry) if isinstance(carry, dict) else None
+        ev.update(depth_target_record(pre_sweep, getattr(self.engine, "_last_threshold_full_sweep", _NO_SWEEP)))
         cdir = self.dir / "continuity"  # S6 A2: the assembled context the next model call receives after this event
         cdir.mkdir(exist_ok=True)
         (cdir / f"event-{n}.json").write_text(json.dumps({"event": n, "row_index": i, "source": "system slot + view "
