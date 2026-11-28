@@ -313,11 +313,11 @@ Expected signals:
 - ordinary skill discovery includes `hermes-lcm`; plugin-qualified explicit
   loading is `hermes-lcm-x:hermes-lcm` on hosts that support plugin skills
 
-Example output for v0.30.4 from a host that registers all 16 tools and lists only LCM-X, with all three opt-in flags enabled:
+Example output for v0.30.5 from a host that registers all 16 tools and lists only LCM-X, with all three opt-in flags enabled:
 
 ```text
 Plugins (1):
-  ✓ hermes-lcm-x v0.30.4 (16 tools)
+  ✓ hermes-lcm-x v0.30.5 (16 tools)
 
 Provider Plugins:
   Context Engine: lcm-x
@@ -325,7 +325,11 @@ Provider Plugins:
 
 Older `v0.23.x` stable tags report `hermes-lcm v0.23.x (15 tools)` and
 engine `lcm`. Version text alone is not release proof; verify the loaded commit
-and tag. `0.30.4` is a patch release on
+and tag. `0.30.5` is a patch release on
+[v0.30.4](https://github.com/electricsheephq/lcm-x/releases/tag/v0.30.4); its fixes were first tagged as
+`v0.30.5-rc1`. Its rollback target is `v0.30.4` (see its release notes), and it adds no schema change. When
+compaction moves a session's rows to its gateway conversation, it writes new keys into the existing `metadata`
+table, which v0.30.4 ignores, so take the backup first. `0.30.4` is a patch release on
 [v0.30.2](https://github.com/electricsheephq/lcm-x/releases/tag/v0.30.2) that also carries the v0.30.3 hotfix, rebuilt for this line;
 its own fixes were first tagged as `v0.30.4-rc1`. Its rollback target is `v0.30.3` (see its release notes),
 and it adds no schema change. It does store recall-only rows: after a rollback, v0.30.3 keeps them in a
