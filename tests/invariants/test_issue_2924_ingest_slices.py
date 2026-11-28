@@ -6,6 +6,7 @@ would store unstored behind the cursor, and a restart after a yield stores what 
 
 import hashlib
 import json
+import re
 import time as real_time
 from collections import Counter
 from contextlib import contextmanager
@@ -46,10 +47,28 @@ def _convo(tag, turns, uid=False):
     return out
 
 
+def _externalized_convo(tag, turns):
+    """#2975's tool shape: name only (no tool_name) and an externalized result, which a cold walk does not read as
+    its own stored row, so every cold bind stores such a list again."""
+    out = []
+    for k in range(turns):
+        cid = f"call_{tag}_{k}"
+        out += [{"role": "user", "content": f"{tag} q {k}"},
+                {"role": "assistant", "content": None, "tool_calls": [
+                    {"id": cid, "type": "function", "function": {"name": "terminal", "arguments": "{}"}}]},
+                {"role": "tool", "tool_call_id": cid, "name": "terminal", "content": "R" * 20_000 + f" {tag} {k}"},
+                {"role": "assistant", "content": f"{tag} a {k}"}]
+    return out
+
+
+_REF = re.compile(r"\d{8}_\d{6}_(.+?)_([0-9a-f]{12})_[0-9a-f]{16}\.json")
+
+
 def _digests(rows):
-    return [hashlib.sha256(json.dumps([r.get("role"), r.get("content"), r.get("tool_call_id"), r.get("tool_calls"),
-                                       r.get("tool_name")], sort_keys=True, default=str).encode()).hexdigest()
-            for r in rows]
+    """By content: an externalized ref's write stamp and unique id differ per write (its content hash is kept)."""
+    return [hashlib.sha256(_REF.sub(r"<T>_\1_\2_<N>.json", json.dumps(
+        [r.get("role"), r.get("content"), r.get("tool_call_id"), r.get("tool_calls"), r.get("tool_name")],
+        sort_keys=True, default=str)).encode()).hexdigest() for r in rows]
 
 
 class _SliceClock:
@@ -108,6 +127,10 @@ def _shapes(uid):
         "copies_mid_only": (history, new[:20] + history[1:40] + new[20:]),
         # A stale window from inside the stored tail, then new rows: a restart could not find a cut by the tail.
         "tail_window": (history, history[-20:-15] + new),
+        # T1-661 #2: a restart would store the cut slice again (the #2975 shape), so the batch is stored whole.
+        "restart_unrecognised": (
+            [{"role": "system", "content": "sys"}] + _externalized_convo("h", 10),
+            [{"role": "system", "content": "sys"}] + _externalized_convo("h", 10) + _externalized_convo("n", 10)),
     }
 
 
@@ -140,7 +163,8 @@ def _run(slices, root, history, incoming, *, k=None, mode="once"):
 
 @pytest.mark.parametrize("uid", ["on", "off"])
 @pytest.mark.parametrize("mode", ["warm", "cold", "yield"])
-@pytest.mark.parametrize("shape", ["copies_in_batch", "copies_mid_only", "no_match", "tail_window"])
+@pytest.mark.parametrize("shape", ["copies_in_batch", "copies_mid_only", "no_match", "tail_window",
+                                   "restart_unrecognised"])
 @pytest.mark.parametrize("k", [1, 3])
 def test_yield_then_follow_ups_store_what_one_ingest_stores(slices, tmp_path, monkeypatch, uid, mode, shape, k):
     monkeypatch.setenv("LCM_HOST_MESSAGE_UID", uid)
@@ -159,7 +183,7 @@ def test_yield_then_follow_ups_store_what_one_ingest_stores(slices, tmp_path, mo
         previous_cursor, previous_rows = cursor, rows
     if mode != "yield":
         assert len(passes) - 1 <= 3
-    if shape in ("copies_in_batch", "tail_window"):
+    if shape in ("copies_in_batch", "tail_window", "restart_unrecognised"):
         # A restart at any cut would read the store differently (suppressed pairs to the end; a prefix proved off
         # the stored tail), so the first slice is the whole list.
         assert len(passes) == 1

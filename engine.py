@@ -8318,7 +8318,7 @@ class LCMEngine(
             width = min(cursor, 8)
             tail = self._store.get_session_tail(self._session_id, limit=width)
             if [self._message_replay_identity(row, stored_row=True) for row in tail] != [
-                    self._message_replay_identity(row) for row in reader[cursor - width:cursor]]:
+                    self._message_replay_identity(row, strip_carrier=False) for row in reader[cursor - width:cursor]]:
                 return n, "restart_unaligned"
         while end < n:
             replayed = self._replayed_tool_segment_indexes_after_cursor(
@@ -8329,6 +8329,22 @@ class LCMEngine(
             while end < n and str(messages[end].get("role") or "") == "tool":
                 end += 1
         return end, "restart_replay" if end >= n else ""
+
+    def _ingest_slice_recognised(self, reader, stored, store_ids):
+        """#2924 (T1-661): read back the rows a cut slice just wrote, as a cold restart's walk reads its stored tail,
+        and compare each with the host row it came from, as the walk projects that row. The width is every row the
+        slice stored (the restart's tail match runs back from the cut over all of them; the rows before the cursor
+        were compared before the write), so one unrecognised row anywhere in the slice makes it unsafe to cut."""
+        if not store_ids or not all(store_ids):
+            return False
+        rows = self._store.get_session_tail(self._session_id, limit=len(store_ids))
+        if [int(row["store_id"]) for row in rows] != [int(sid) for sid in store_ids]:
+            return False
+        return not any(
+            self._matches_ignore_message_patterns(row, stored_row=True)
+            or self._message_replay_identity(row, stored_row=True, allow_pruned_tool_alias=False)
+            != self._message_replay_identity(reader[idx], strip_carrier=False)
+            for (idx, _msg), row in zip(stored, rows))
 
     @staticmethod
     def _ingest_slice_end(messages, cursor, size, stored, decided, whole=""):
@@ -9794,6 +9810,7 @@ class LCMEngine(
             anchor_plan=anchor_plan,
             anchor_remainders=anchor_remainders,
         )
+        cut = None
         if slice_rows and prepared is not None:
             # #2924: cut the store step; from here on this transaction is an ordinary ingest of messages[:end].
             end, prepared["slice_whole"] = self._ingest_slice_end(
@@ -9806,35 +9823,18 @@ class LCMEngine(
                 if empty_session_placeholder_budget or empty_session_placeholder_ordinals else "")
             if end < n:
                 started, before = _perf_counter(), end
-                end, why = self._ingest_slice_restart_end(
-                    reconcile_messages if reconciled_existing_session else self._warm_cold_reader_replay_messages(
-                        messages, fresh_replay_messages, ignored_original_messages, scan_start),
-                    messages, cursor, end, consumed_pairs)
+                reader = (reconcile_messages if reconciled_existing_session else self._warm_cold_reader_replay_messages(
+                    messages, fresh_replay_messages, ignored_original_messages, scan_start))
+                end, why = self._ingest_slice_restart_end(reader, messages, cursor, end, consumed_pairs)
+                kept = {idx for idx, _row in messages_to_store_with_index}
+                if end < n and not all(idx in kept for idx in range(cursor, end)):
+                    end, why = n, "restart_unrecognised"  # a restart's tail match needs every row before the cut
                 prepared["slice_restart"] = (end != before, _perf_counter() - started)
                 if why:
                     prepared["slice_whole"] = why
-            if end < n:
-                prepared["slice_end"] = n = end
-                same = active_replay_messages is replay_messages
-                messages, reconcile_messages = messages[:end], reconcile_messages[:end]
-                replay_messages, fresh_replay_messages = replay_messages[:end], fresh_replay_messages[:end]
-                active_replay_messages = replay_messages if same else active_replay_messages[:end]
-                ignored_original_messages = copy.copy(ignored_original_messages)  # keeps its store-id map
-                del ignored_original_messages[end:]
-                messages_to_store_with_index = [(idx, row) for idx, row in messages_to_store_with_index if idx < end]
-                new_messages, original_new_messages = replay_messages[cursor:], messages[cursor:]
-                host_uids = self._host_uid_capture(messages, reconcile_messages, 0 if reconciled_existing_session
-                                                   else min(scan_start, cursor), cursor, anchor_plan,
-                                                   replayed_tool_segment_indexes)
-                if host_uids and uid_recognition:
-                    host_uids["fetched"] = uid_fetched
-                attempt = getattr(self, "_ingest_ledger_attempt", None)
-                if attempt is not None:
-                    prepared["slice_carry"] = {key: attempt.get(key) for key in (
-                        "cursor0_batch", "replay_sessions", "recovery_probe")}
-                    # The view this ingest records is the prefix's (16-byte chain digest per row).
-                    attempt.update(entries=attempt["entries"][:end], stamps=attempt["stamps"][:end],
-                                   chain=attempt["chain"][:16 * end])
+                cut = end if end < n else None
+        to_store = messages_to_store_with_index if cut is None else [
+            (idx, row) for idx, row in messages_to_store_with_index if idx < cut]
 
         if not messages_to_store_with_index:
             if prepared is not None:
@@ -9854,22 +9854,57 @@ class LCMEngine(
                 self._ingest_ledger_attempt = None
         protected_messages, active_replay_messages = self._protect_ingest_rows(
             messages=messages,
-            messages_to_store_with_index=messages_to_store_with_index,
+            messages_to_store_with_index=to_store,
             active_replay_messages=active_replay_messages,
             replay_messages=replay_messages,
             view_only=(prepared or {}).get("view_only"),
         )
-        if prepared is not None:
-            prepared.update(protected=protected_messages, replay=replay_messages)
-
         store_ids = self._store_ingest_rows(
-            messages_to_store_with_index=messages_to_store_with_index,
+            messages_to_store_with_index=to_store,
             protected_messages=protected_messages,
-            sender_originals=[(idx, messages[idx]) for idx, _msg in messages_to_store_with_index],
+            sender_originals=[(idx, messages[idx]) for idx, _msg in to_store],
             sender_excluded=anchor_remainders,
             after_commit=after_commit,
             view_only=(prepared or {}).get("view_only"),
         )
+        if cut is not None and not self._ingest_slice_recognised(reader, to_store, store_ids):
+            # #2924 (T1-661): a restart would not read the stored slice as the host's rows and would store them
+            # again: store the rest now, in this transaction, so the batch is stored whole as on the base.
+            rest = [(idx, row) for idx, row in messages_to_store_with_index if idx >= cut]
+            more, active_replay_messages = self._protect_ingest_rows(
+                messages=messages, messages_to_store_with_index=rest, active_replay_messages=active_replay_messages,
+                replay_messages=replay_messages, view_only=(prepared or {}).get("view_only"))
+            store_ids = [*store_ids, *self._store_ingest_rows(
+                messages_to_store_with_index=rest, protected_messages=more,
+                sender_originals=[(idx, messages[idx]) for idx, _msg in rest], sender_excluded=anchor_remainders,
+                after_commit=after_commit, view_only=(prepared or {}).get("view_only"))]
+            protected_messages = [*protected_messages, *more]
+            prepared["slice_whole"], cut = "restart_unrecognised", None
+        if cut is not None:
+            end = cut
+            prepared["slice_end"] = n = end
+            same = active_replay_messages is replay_messages
+            messages, reconcile_messages = messages[:end], reconcile_messages[:end]
+            replay_messages, fresh_replay_messages = replay_messages[:end], fresh_replay_messages[:end]
+            active_replay_messages = replay_messages if same else active_replay_messages[:end]
+            ignored_original_messages = copy.copy(ignored_original_messages)  # keeps its store-id map
+            del ignored_original_messages[end:]
+            messages_to_store_with_index = [(idx, row) for idx, row in messages_to_store_with_index if idx < end]
+            new_messages, original_new_messages = replay_messages[cursor:], messages[cursor:]
+            host_uids = self._host_uid_capture(messages, reconcile_messages, 0 if reconciled_existing_session
+                                               else min(scan_start, cursor), cursor, anchor_plan,
+                                               replayed_tool_segment_indexes)
+            if host_uids and uid_recognition:
+                host_uids["fetched"] = uid_fetched
+            attempt = getattr(self, "_ingest_ledger_attempt", None)
+            if attempt is not None:
+                prepared["slice_carry"] = {key: attempt.get(key) for key in (
+                    "cursor0_batch", "replay_sessions", "recovery_probe")}
+                # The view this ingest records is the prefix's (16-byte chain digest per row).
+                attempt.update(entries=attempt["entries"][:end], stamps=attempt["stamps"][:end],
+                               chain=attempt["chain"][:16 * end])
+        if prepared is not None:
+            prepared.update(protected=protected_messages, replay=replay_messages)
         attribution["rows_written"] = len(store_ids)
         if prepared is not None:
             prepared["stored_ids"] = tuple(store_ids)
