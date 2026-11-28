@@ -269,7 +269,8 @@ def test_projection_revalidates_rewritten_placeholder(tmp_path, monkeypatch, cha
 
     cursor, visits, _, _ = _compare(
         tmp_path, monkeypatch, stored, incoming, project, observe_projection=observe,
-        configure=_per_candidate_loop,
+        # in-place-structured starts with list content, so it reaches the loop through the facts' eligibility.
+        configure=None if change == "in-place-structured" else _per_candidate_loop,
     )
     assert cursor == 2
     assert visits == [4, 3, 2]

@@ -2236,8 +2236,17 @@ class ReconcileMixin:
             if _IGNORED_REPLAY_PLACEHOLDER_RE.fullmatch(text.strip()):
                 return False  # the ignored-placeholder check reads the live ledger per candidate
             identity = run.active_identity(msg)
-            literal = (self._literal_pruned_replay_identity(run, msg)
-                       if id(msg) in run.pruned_source_ids else identity)
+            if id(msg) in run.pruned_source_ids:
+                calls, *labels = fields[2], *fields[3:]
+                if (role != "tool" or content != _HERMES_PRUNED_TOOL_PLACEHOLDER
+                        or (calls is not None and not (type(calls) is list and not calls))
+                        or any(label is not None and type(label) is not str for label in labels)):
+                    # Outside _literal_pruned_replay_identity's memo rule its literal identity is computed live
+                    # (with calls it can read the store's survival projection), so the loop runs.
+                    return False
+                literal = self._literal_pruned_replay_identity(run, msg)
+            else:
+                literal = identity
             if facts.first_quarantined == len(run.messages) and self._is_quarantined_assistant_replay_identity(identity):
                 facts.first_quarantined = index
             facts.vis_pos.append(index)

@@ -284,3 +284,63 @@ def test_marker_rewrite_between_candidates_reruns_on_the_default_path(tmp_path, 
         assert (cursor, getattr(reader, "_walk_reruns", 0)) == (0, 1)
     finally:
         reader.shutdown()
+
+
+def test_singleton_replay_with_a_rewritten_placeholder_gets_the_loop_answer(tmp_path, monkeypatch):
+    """Review finding (Astra, round 1): with a one-row store, singleton replay evidence re-reads the host row,
+    so before the T1-657 re-read the facts mixed walk-start and live state. A placeholder rewritten between
+    candidates now gives the loop's answer on the default path (0 here: the answer is stored again)."""
+    from tests.test_issue_10_persisted_output_spillover import SESSION_ID, _engine
+
+    stored = [{"role": "assistant", "content": "Only answer"}]
+    writer, _ = _engine(tmp_path)
+    writer._ingest_messages(stored)
+    rows = writer._store.get_session_messages(SESSION_ID)
+    writer.shutdown()
+
+    def walk(facts_on):
+        target = {"role": "assistant", "content": VOLATILE}
+        incoming = [dict(stored[0]), target, {"role": "user", "content": "Fresh turn"}]
+        reader, _ = _engine(tmp_path)
+        project = reader._project_replay_candidate
+
+        def visit(run, candidate):
+            if candidate.cursor == 2:
+                monkeypatch.setitem(target, "content", "Ordinary text")
+            project(run, candidate)
+
+        monkeypatch.setattr(reader, "_project_replay_candidate", visit)
+        if not facts_on:
+            monkeypatch.setattr(reader, "_build_walk_projection", lambda run: False)
+        try:
+            tail = [reader._message_replay_identity(row, stored_row=True, allow_pruned_tool_alias=False)
+                    for row in rows]
+            return reader._find_reconciled_cursor_for_store_tail(
+                incoming, tail, stored_tail_rows=rows, allow_empty_prefix=True,
+                session_count=len(rows), raw_session_count=len(rows))
+        finally:
+            reader.shutdown()
+            monkeypatch.undo()
+
+    assert walk(facts_on=True) == walk(facts_on=False) == 0
+
+
+def test_pruned_row_with_tool_calls_makes_the_facts_ineligible(tmp_path):
+    """Review finding (Astra, round 1): a pruned row whose literal identity is computed live (non-empty
+    tool calls can read the store's survival projection) must leave the walk on the loop."""
+    from hermes_lcm import reconcile
+
+    engine = _engine(tmp_path, "pruned-calls")
+    try:
+        row = {"role": "tool", "tool_call_id": "c", "content": PRUNED,
+               "tool_calls": [{"id": "c", "function": {"name": "t", "arguments": "{}"}}]}
+        plain = {"role": "user", "content": "q"}
+        run = reconcile._TailReplayRun([plain, row], [], None, False, 0)
+        run.scaffold_ids, run.scaffold_positions = set(), []
+        run.pruned_source_ids = {id(row)}
+        run.active_identity = lambda m: (m["role"], m["content"], m.get("tool_call_id", ""), "", "")
+        assert engine._build_walk_projection(run) is False
+        run.pruned_source_ids = set()
+        assert engine._build_walk_projection(run) is not False
+    finally:
+        engine.shutdown()
