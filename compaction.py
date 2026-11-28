@@ -126,9 +126,12 @@ def _counted_compaction(operation):
             # This call's generated pairs win over a caller-supplied keyword: they match the copy made here.
             result = operation(self, messages, *args, **{**kwargs, **host_view})
             # #2924: a deadline yield hands the host back its own list, not the canonical copy.
-            yielded = result is messages and self._last_compression_status == "deadline_yield"
+            # The mark names this call's own list on this thread, so a child or later call never inherits it.
+            yielded = result is messages and getattr(self._thread_context, "deadline_yield_list", None) is messages
             return raw if result is _OWNER_REFUSED or yielded else result
         finally:
+            if getattr(self._thread_context, "deadline_yield_list", None) is messages:
+                self._thread_context.deadline_yield_list = None
             with self._compaction_gate:
                 self._compaction_inflight -= 1
                 self._compaction_gate.notify_all()
@@ -1026,7 +1029,7 @@ class CompactionMixin:
                 return messages
             occurrences = self._compress_occurrences
             self._compress_occurrences = None
-            if self._last_compression_status == "deadline_yield":
+            if getattr(self._thread_context, "deadline_yield_list", None) is messages:
                 return messages
             scope = _UID_DROP_INPUT.get()
             restore_trimmed = False
@@ -2767,20 +2770,26 @@ class CompactionMixin:
                     == getattr(self, "_compression_working_attempt_generation", None)
                     == getattr(self, "_compression_attempt_generation", None))
 
-    def _deadline_yield_eligible(self, state: _CompressionState, force: bool, recovery_attempt: bool) -> bool:
+    def _deadline_yield_eligible(self, state: _CompressionState, messages, force: bool, recovery_attempt: bool) -> bool:
         """#2924: decided before ingest from what _begin_compression set. A held or over-window request keeps the
         ordinary exit fit; post-tool unchanged output spends a host attempt, so only automatic pre-API passes yield."""
         if force or recovery_attempt or state.force_overflow or state.hold_fit_only_requested:
             return False
-        if (self._config.survival_fit and (ceiling := self._survival_ceiling()) is not None
-                and (state.observed_prompt_tokens or 0) >= ceiling):
+        if not self._is_host_pre_api_compression():
             return False
-        return self._is_host_pre_api_compression()
+        if self._config.survival_fit and (ceiling := self._survival_ceiling()) is not None and (
+                (state.observed_prompt_tokens or 0) >= ceiling or self._survival_measure(messages) >= ceiling):
+            return False  # the host's estimate or the list itself is at the ceiling: the exit fit runs
+        return True
 
-    def _yield_after_ingest(self, state: _CompressionState) -> bool:
+    def _yield_after_ingest(self, state: _CompressionState, messages) -> bool:
         now = time.monotonic()
         if not state.deadline_eligible or now < state.sweep_deadline:
             return False
+        # The base's exit sets the cursor to the returned list's length; a yield returns the host's list, so the cursor
+        # must not stay past it (a host list shorter than the cursor would make its next new row look stored).
+        self._ingest_cursor = min(self._ingest_cursor, len(messages))
+        self._thread_context.deadline_yield_list = messages
         self._last_compression_status = "deadline_yield"
         self._pressure_yield_invocation_verdict = "neutral"
         logger.info("LCM compaction deadline yield: check=after_ingest elapsed=%.1fs", now - state.budget.t0)
@@ -2797,7 +2806,7 @@ class CompactionMixin:
         # #2924: the same clock governs the post-ingest check and summary admission.
         state.budget = self._foreground_budget or self._new_foreground_budget()
         state.sweep_deadline = state.budget.t0 + state.budget.hard
-        state.deadline_eligible = self._deadline_yield_eligible(state, force, recovery_attempt)
+        state.deadline_eligible = self._deadline_yield_eligible(state, messages, force, recovery_attempt)
         # Step 1: Ingest new messages into the immutable store. Work from a
         # replay-safe view so quarantined assistant loops do not enter summaries
         # or provider context after the durable row has been written.
@@ -2810,7 +2819,7 @@ class CompactionMixin:
         if self._compress_binding_changed():
             return "return", messages
         self._snapshot_compression_input(getattr(self._thread_context, "compress_refusal", None))
-        if self._yield_after_ingest(state):
+        if self._yield_after_ingest(state, messages):
             return "return", messages
         state.working_messages = self._without_known_head_copies(state.working_messages)
         retained_hold = (not force and not recovery_attempt and not state.force_overflow

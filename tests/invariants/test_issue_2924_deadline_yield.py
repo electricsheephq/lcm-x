@@ -240,21 +240,36 @@ def test_t5_host_uses_three_attempts_without_rearming(engine, monkeypatch, host_
     assert [(verdict, progress) for _, verdict, progress in host.verdicts] == [("aborted_no_progress", False)] * 3
 
 
+_CY, _HD = "config_yaml:compression.context_timeout_seconds", "hermes_default:compression.context_timeout_seconds"
+
+
+# Hermes resolves an enabled watchdog to at least max(idle, auxiliary timeout, 300 s); an absent key keeps its default
+# (enabled), and an explicit zero, negative or NaN idle disables it. With no Hermes config, LCM-X keeps its own bound.
 @pytest.mark.parametrize(("value", "auxiliary", "configured_hard", "idle", "hard", "source"), [
-    ("20", None, None, 300, 120, "config_yaml:compression.context_timeout_seconds"),
-    ("400", None, 500, 400, 360, "config_yaml:compression.context_timeout_seconds"),
-    ("100", 600, 700, 600, 540, "config_yaml:compression.context_timeout_seconds"),
-    pytest.param("60", '"NaN"', None, 60, 30, "config_yaml:compression.context_timeout_seconds", id="nan-aux"),
-    ("0", 600, 700, 0, 700, "config_yaml:compression.context_timeout_seconds"),
-    ("-1", None, 500, -1, 500, "config_yaml:compression.context_timeout_seconds"),
-    ("bad", None, 500, 0, 500, "default"),
-    (None, None, 500, 0, 500, "default"),
+    ("20", None, None, 300, 120, _CY),
+    ("400", None, 500, 400, 360, _CY),
+    ("100", 600, 700, 600, 540, _CY),
+    pytest.param("60", '"NaN"', None, 300, 120, _CY, id="nan-aux"),
+    pytest.param("20", 0, 500, 300, 270, _CY, id="zero-aux"),
+    pytest.param("20", -5, 500, 300, 270, _CY, id="negative-aux"),
+    pytest.param("20", "false", 500, 300, 270, _CY, id="false-aux"),
+    pytest.param("20", '"${AUX}"', 500, 300, 270, _CY, id="env-ref-aux"),
+    pytest.param("true", None, 500, 300, 270, _CY, id="bool-idle"),
+    ("0", 600, 700, 0, 700, _CY),
+    ("-1", None, 500, 0, 500, _CY),
+    pytest.param(".nan", None, 500, 0, 500, _CY, id="nan-idle"),
+    pytest.param(".inf", None, 500, 0, 500, _CY, id="inf-idle"),
+    pytest.param("bad", None, 500, 300, 270, _HD, id="unreadable-idle-keeps-hermes-default"),
+    pytest.param("<absent>", None, 500, 300, 270, _HD, id="absent-key"),
+    pytest.param("<list>", None, 500, 300, 270, _HD, id="non-dict-section"),
+    pytest.param(None, None, 500, 0, 500, "default", id="no-hermes-config"),
 ])
 def test_t6_host_idle_margin(engine, tmp_path, monkeypatch, value, auxiliary, configured_hard, idle, hard, source):
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     monkeypatch.setenv("LCM_SUMMARY_TIMEOUT_MS", "900000")
     if value is not None:
-        config = f"compression:\n  context_timeout_seconds: {value}\n"
+        config = {"<absent>": "compression:\n  enabled: true\n", "<list>": "compression:\n  - 1\n"}.get(
+            value, f"compression:\n  context_timeout_seconds: {value}\n")
         if auxiliary is not None:
             config += f"auxiliary:\n  compression:\n    timeout: {auxiliary}\n"
         (tmp_path / "config.yaml").write_text(config)
@@ -268,3 +283,48 @@ def test_t6_host_idle_margin(engine, tmp_path, monkeypatch, value, auxiliary, co
     assert budget.configured_timeout == 900
     assert engine._config.hermes_context_timeout_seconds == idle
     assert engine._config.config_sources["hermes_context_timeout_seconds"] == source
+
+
+def test_yield_on_a_shorter_host_list_keeps_the_next_new_row(engine, view, monkeypatch, host_dispatch):
+    # Review A1: the base's exit sets the cursor to the returned list's length. A yield returns the host's list, so a
+    # cursor left past a shorter list would make the next row at that position look stored (a lost user message).
+    engine._ingest_messages(view[:3])
+    assert engine._ingest_cursor == 3
+    with monkeypatch.context() as patch:
+        _late_ingest(engine, patch)
+        with host_dispatch("pre_api"):
+            assert engine.compress(view[:2], current_tokens=8000) is not None
+        assert engine.last_compression_status == "deadline_yield"
+    assert engine._ingest_cursor == 2
+    following = [*view[:2], {"role": "user", "content": "a new user message after the yield"}]
+    engine._ingest_messages(following)
+    assert "a new user message after the yield" in [row["content"] for row in stored_rows(engine)]
+
+
+def test_a_later_call_never_inherits_a_yield(engine, view, monkeypatch, host_dispatch):
+    # Review A2: the raw-list return belongs to the yielding call only, not to the engine's last status.
+    with monkeypatch.context() as patch:
+        _late_ingest(engine, patch)
+        with host_dispatch("pre_api"):
+            engine.compress(view, current_tokens=8000)
+    assert engine.last_compression_status == "deadline_yield"
+    assert getattr(engine._thread_context, "deadline_yield_list", None) is None
+    raw = deepcopy(view)
+    raw[0]["content"] += "\ud800"  # the canonical copy differs from the raw list
+    monkeypatch.setattr(engine, "_compaction_is_closing", lambda: True)
+    result = engine.compress(raw, current_tokens=8000)
+    assert result is not raw and result != raw
+
+
+def test_a_list_measured_over_the_ceiling_never_yields(engine, monkeypatch, host_dispatch):
+    # Review A6: a host estimate under the survival ceiling does not make an over-ceiling list eligible.
+    engine.context_length = 6_000
+    ceiling = engine._survival_ceiling()
+    view = [row for i in range(16) for row in _turn(f"T{i}", 100.0 + i)]
+    assert engine._survival_measure(view) > ceiling
+    _late_ingest(engine, monkeypatch)
+    with host_dispatch("pre_api"):
+        result = engine.compress(view, current_tokens=ceiling - 1)
+    assert engine.last_compression_status != "deadline_yield"
+    assert result and engine._survival_measure(result) <= ceiling
+    assert _digests(stored_rows(engine)) == _digests(view)
