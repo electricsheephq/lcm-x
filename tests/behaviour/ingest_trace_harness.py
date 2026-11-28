@@ -66,6 +66,8 @@ DIAGNOSTIC_ATTRIBUTES = frozenset({
     "_compress_commit_publication", "_compress_commit_reason",
     # T1-604b checks the runtime counter and wall-clock time through /lcm status.
     "_sidecar_recovery_failures",
+    # #2924 T1-657: how many restart walks ran again on the per-candidate loop (a row changed mid-walk).
+    "_walk_reruns",
 })
 # FROZEN inventory, never generated from _ingest_messages at observation time.
 OBSERVED_ATTRIBUTES = frozenset({
