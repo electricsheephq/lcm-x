@@ -72,6 +72,7 @@ OBSERVED_ATTRIBUTES = frozenset({
 CACHE_ATTRIBUTES = frozenset({
     "_replay_identity_memo",  # #2856 live identity memo: output-neutral by its own oracle and the session differential
     "_storage_ready",  # read only by the identity wrapper, to leave the memo off until storage is open
+    "_walk_reruns",  # #2924 T1-657: a write-only count of walks rerun on the loop; nothing reads it for an output
 })
 # Attempt-local receipt state is covered by the #1250 replay invariants. It
 # is reset at transaction entry and is not a durable or published observation.
