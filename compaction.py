@@ -2139,6 +2139,33 @@ class CompactionMixin:
                 raise leaf_prep.PromotionRejected("coverage_digest_mismatch")
         return revalidate
 
+    def _maybe_adopt_idle_window_frontier(self) -> None:
+        """#2938: on the first pass after a bind, or while backed off from another window, take over the
+        published frontier of a window of this session that is not live (idle beyond the grace window, its
+        process gone, or this engine's own earlier binding). A live window is never adopted from."""
+        if not (self._frontier_adoption_pending or self._session_owner_backoff is not None):
+            return
+        self._frontier_adoption_pending = False
+        if not self._session_id or not self._conversation_id or self._bypasses_lcm_context_management():
+            return
+        try:
+            if self._current_binding_is_delegate():
+                return
+            adoption = self._lifecycle.adopt_idle_window_frontier(
+                self._conversation_id, self._session_id, self._window_token)
+        except sqlite3.Error:
+            logger.debug("LCM could not check frontier adoption", exc_info=True)
+            return
+        if not adoption:
+            return
+        self._frontier_holder().publish_frontier(int(adoption["frontier"]))
+        self._session_owner_backoff = None
+        self._last_frontier_adoption = dict(adoption, conversation=self._conversation_id)
+        logger.info(
+            "LCM adopted the published frontier of window %s for session %s (reason=%s, frontier %d->%d)",
+            adoption["from"], self._session_id, adoption["reason"], adoption["prior"], adoption["frontier"],
+        )
+
     def _other_window_publication_backoff(
         self, working_messages: List[Dict[str, Any]],
     ) -> LifecycleOtherWindowConflictError | None:
@@ -4685,6 +4712,7 @@ class CompactionMixin:
             return result
         working_messages = state.working_messages
         ingest_cleanup_changed_active_context = state.ingest_cleanup_changed_active_context
+        self._maybe_adopt_idle_window_frontier()
         # Recheck on the ingested view even if the stub-first exit takes the pass.
         other_window_conflict = (
             self._other_window_publication_backoff(working_messages)
