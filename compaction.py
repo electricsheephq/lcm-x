@@ -1335,8 +1335,8 @@ class CompactionMixin:
     def _new_foreground_budget(self) -> ForegroundBudget:
         soft, hard = self._foreground_budget_seconds()
         idle = self._config.hermes_context_timeout_seconds
-        if idle > 0:
-            hard = min(hard, idle - max(30.0, 0.1 * idle))
+        if idle > 0:  # a short host limit keeps half of itself rather than a non-positive bound (#2924 review)
+            hard = min(hard, max(idle - max(30.0, 0.1 * idle), 0.5 * idle))
         return ForegroundBudget(soft=min(soft, hard), hard=hard, configured_timeout=self._config.summary_timeout_ms / 1000,
                                 estimates=self.__dict__.setdefault("_foreground_estimates", ForegroundEstimates()))
 

@@ -1,6 +1,7 @@
 """#2924 Step A: deadline yields preserve committed ingest (I1, I2, I11)."""
 
 import hashlib
+import os
 import sys
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -251,6 +252,7 @@ _CY, _HD = "config_yaml:compression.context_timeout_seconds", "hermes_default:co
     ("400", None, 500, 400, 360, _CY),
     ("100", 600, 700, 600, 540, _CY),
     pytest.param("60", '"NaN"', None, 60, 30, _CY, id="nan-aux-raises-nothing"),
+    pytest.param("20", '"NaN"', None, 20, 10, _CY, id="short-limit-keeps-half"),
     pytest.param("60", ".inf", 500, 0, 500, _CY, id="inf-aux-never-fires"),
     pytest.param("20", 0, 500, 300, 270, _CY, id="zero-aux"),
     pytest.param("20", -5, 500, 300, 270, _CY, id="negative-aux"),
@@ -354,3 +356,19 @@ def test_a_reentrant_call_keeps_the_outer_yield_mark(engine, view, monkeypatch, 
             result = engine.compress(view, current_tokens=8000)
     assert inner, "the reentrant call ran"
     assert result is view
+
+
+def test_an_unreadable_profile_keeps_the_lcm_bound(tmp_path, monkeypatch):
+    # Review round 3: a profile file that exists but cannot be read is not an empty profile.
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    config_file = tmp_path / "config.yaml"
+    config_file.write_text("compression:\n  context_timeout_seconds: 400\n")
+    config_file.chmod(0)
+    try:
+        if os.access(config_file, os.R_OK):
+            pytest.skip("this user can read a mode-000 file")
+        config = LCMConfig.from_env()
+    finally:
+        config_file.chmod(0o600)
+    assert config.hermes_context_timeout_seconds == 0.0
+    assert config.config_sources["hermes_context_timeout_seconds"] == "default"

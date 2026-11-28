@@ -537,12 +537,24 @@ _SUPPORTED_LCM_CONFIG_YAML_KEYS = {
 }
 
 
-def _load_hermes_config_yaml_for_env(env: Mapping[str, str] | None = None) -> dict[str, Any]:
+def _load_hermes_config_yaml_for_env(env: Mapping[str, str] | None = None, *, with_presence: bool = False):
+    """The profile's Hermes config. With ``with_presence``, also whether its file could be read (#2924)."""
     env = lcm_env() if env is None else env
     if env is not os.environ:
         home = env.get("HERMES_HOME")
-        return _load_hermes_config_yaml(Path(home) / "config.yaml") if home else {}
-    return _load_hermes_config_yaml()
+        path = Path(home) / "config.yaml" if home else None
+        cfg = _load_hermes_config_yaml(path) if path is not None else {}
+    else:
+        path = _hermes_config_path() if with_presence else None
+        cfg = _load_hermes_config_yaml()
+    if not with_presence:
+        return cfg
+    try:
+        path.read_bytes()
+        readable = True
+    except Exception:
+        readable = False
+    return cfg, readable
 
 
 def _ignored_lcm_config_yaml_keys(
@@ -750,18 +762,9 @@ def _hermes_context_timeout_seconds_with_source(*, env: Mapping[str, str] | None
     profile, an idle of NaN (Hermes then times out at once, whatever LCM-X does) or an infinite limit, LCM-X keeps its
     own bound.
     """
-    if env is None or env is os.environ:
-        path = _hermes_config_path()
-    else:
-        home = env.get("HERMES_HOME")
-        path = Path(home) / "config.yaml" if home else None
-    try:
-        readable = path is not None and path.is_file()
-    except OSError:
-        readable = False
+    cfg, readable = _load_hermes_config_yaml_for_env(env, with_presence=True)
     if not readable:
         return 0.0, "default"
-    cfg = _load_hermes_config_yaml_for_env(env)
     compression = cfg.get("compression")
     compression = compression if isinstance(compression, dict) else {}
     value = compression.get("context_timeout_seconds")
