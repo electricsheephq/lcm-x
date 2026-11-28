@@ -1068,6 +1068,7 @@ class LifecycleStateStore:
 
     def _window_adoption_reason(
         self, conn: sqlite3.Connection, other: LifecycleState, session_id: str, engine_token: str, now: float,
+        bound_elsewhere=None,
     ) -> str | None:
         """Why another binding of this session is not live, or None when it is (never adopt from it)."""
         row = conn.execute("SELECT value FROM metadata WHERE key = ?",
@@ -1087,8 +1088,10 @@ class LifecycleStateStore:
                 record = None
         if record is not None and record.get("host") == _process_host():
             if (pid == os.getpid() and record.get("engine") == engine_token
-                    and (other.current_bound_at or 0) <= bound_at):
-                return "left"  # this engine made the latest bind of that window, and has rebound since
+                    and (other.current_bound_at or 0) <= bound_at
+                    and not (bound_elsewhere and bound_elsewhere(session_id, other.conversation_id))):
+                return "left"  # this engine made the latest bind of that window, has rebound since, and no other
+                # live engine of this process is bound to it
             if pid != os.getpid() and not _pid_running(pid):
                 return "gone"
         stored = conn.execute(
@@ -1104,6 +1107,7 @@ class LifecycleStateStore:
     @_synchronized
     def adopt_idle_window_frontier(
         self, conversation_id: str | None, session_id: str | None, engine_token: str, *, now: float | None = None,
+        bound_elsewhere=None,
     ) -> dict[str, Any] | None:
         """#2938: take over the published frontier of a non-live window of the same session.
 
@@ -1149,23 +1153,27 @@ class LifecycleStateStore:
                 conn.rollback()
                 return None
             frontier, other = max(candidates, key=lambda item: (item[0], item[1].conversation_id))
-            reason = self._window_adoption_reason(conn, other, session_id, engine_token, now)
+            reason = self._window_adoption_reason(conn, other, session_id, engine_token, now, bound_elsewhere)
             if reason is None:
                 conn.rollback()
                 return None
             # Rule 44: adopt only the prefix every row of which a summary node of this session covers.
+            covered = """
+                SELECT source.value FROM summary_nodes AS node, json_each(node.source_ids) AS source
+                WHERE node.session_id = ? AND node.source_type = 'messages'
+            """  # evaluated once (uncorrelated), as the re-own selection does
             gap = conn.execute(
-                """
-                SELECT MIN(m.store_id) FROM messages AS m
-                WHERE m.session_id = ? AND m.store_id > ? AND m.store_id <= ?
-                  AND NOT EXISTS (
-                      SELECT 1 FROM summary_nodes AS node, json_each(node.source_ids) AS source
-                      WHERE node.session_id = ? AND node.source_type = 'messages' AND source.value = m.store_id)
-                """,
+                "SELECT MIN(store_id) FROM messages WHERE session_id = ? AND store_id > ? AND store_id <= ? "
+                f"AND store_id NOT IN ({covered})",
                 (session_id, start, frontier, session_id),
             ).fetchone()[0]
             if gap is not None:
-                frontier = int(gap) - 1
+                # Cut on the session's last covered row before the gap (store ids are global across sessions).
+                last = conn.execute(
+                    "SELECT MAX(store_id) FROM messages WHERE session_id = ? AND store_id > ? AND store_id < ?",
+                    (session_id, start, int(gap)),
+                ).fetchone()[0]
+                frontier = int(last) if last is not None else start
             if frontier <= start:
                 conn.rollback()
                 return None

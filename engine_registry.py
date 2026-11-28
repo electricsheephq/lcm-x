@@ -23,6 +23,8 @@ _ACTIVE_ENGINE_REGISTRY_LOCK = threading.RLock()
 _ACTIVE_ENGINE_COLD_START_LOCK = threading.RLock()
 _ACTIVE_ENGINES_BY_SESSION_ID = weakref.WeakValueDictionary()
 _ACTIVE_ENGINES_BY_CONVERSATION_ID = weakref.WeakValueDictionary()
+# #2938: every engine that has bound in this process (the maps above keep only the last binder per key).
+_BOUND_ENGINES = weakref.WeakSet()
 
 
 class ActiveEngineUseStatus(str, Enum):
@@ -293,3 +295,19 @@ def use_cold_lcm_engine(
 
     outer = use_lcm_engine(engine, claim_and_use, timeout=timeout)
     return outer.value if outer.used else outer
+
+
+def engine_bound_in_process(session_id: str, conversation_id: str, *, exclude: Any = None) -> bool:
+    """#2938: whether another live engine in this process is bound to (session, conversation), directly or as its
+    foreground. A window bound here is never adopted from by the "left" rule."""
+    with _ACTIVE_ENGINE_REGISTRY_LOCK:
+        engines = list(_BOUND_ENGINES)
+    for engine in engines:
+        if engine is exclude or engine is None or getattr(engine, "_stable_use_closed", False):
+            continue
+        if (str(getattr(engine, "_session_id", "") or "") == session_id
+                and str(getattr(engine, "_conversation_id", "") or "") == conversation_id):
+            return True
+        if _engine_matches_foreground_binding(engine, session_id, conversation_id):
+            return True
+    return False
