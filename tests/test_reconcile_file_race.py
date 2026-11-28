@@ -13,6 +13,13 @@ from tests.test_issue_1090_replay_prefix_scaling import NOTE
 from tests.test_issue_772_replay_keeps_host_stubs import CLEARED
 
 
+def _per_candidate_loop(reader, patch):
+    """#2924 2b: these cells rewrite a host row between candidates from a test hook, standing in for another
+    thread; no walk path rewrites a row. They pin the per-candidate loop (#2959), which still runs whenever
+    the whole-list facts are ineligible; the facts' snapshot semantics are pinned in test_issue_2924_walk_projection."""
+    patch.setattr(reader, "_build_walk_projection", lambda run: False)
+
+
 class NoMemo(dict):
     def __setitem__(self, key, value):
         pass
@@ -58,6 +65,8 @@ def _compare(
                         run.cleanup_identities = NoMemo()
                         if hasattr(run, "projection_rows"):
                             run.projection_rows = NoMemo()
+                        if hasattr(run, "walk_projection"):
+                            run.walk_projection = False  # #2924 2b: the oracle bypasses the whole-list facts too
 
                 def visit(run, candidate):
                     visits.append(candidate.cursor)
@@ -150,7 +159,8 @@ def test_reconcile_marker_between_candidates(tmp_path, monkeypatch, change):
             moved.rename(spill)
 
     try:
-        cursor, visits, recovery, _ = _compare(tmp_path, monkeypatch, stored, incoming, project, reset)
+        cursor, visits, recovery, _ = _compare(tmp_path, monkeypatch, stored, incoming, project, reset,
+                                               configure=_per_candidate_loop if change == "rewrite" else None)
     finally:
         sys.set_int_max_str_digits(original_limit)
     assert visits[:2] == [3, 2]
@@ -176,6 +186,7 @@ def test_literal_pruned_cursor_oracle(tmp_path, monkeypatch, case):
     # A role-keyed cache with full validation would still thrash between a and b.
     cursor, *_ = _compare(
         tmp_path, monkeypatch, older + suffix, incoming, project, pin_literals=case == "literal-call-id",
+        configure=_per_candidate_loop if rewrite else None,
     )
     assert cursor == len(suffix) - bool(rewrite)
 
@@ -247,6 +258,7 @@ def test_projection_revalidates_rewritten_placeholder(tmp_path, monkeypatch, cha
 
     cursor, visits, _, _ = _compare(
         tmp_path, monkeypatch, stored, incoming, project, observe_projection=observe,
+        configure=_per_candidate_loop,
     )
     assert cursor == 2
     assert visits == [4, 3, 2]
@@ -418,6 +430,7 @@ def test_projection_build_work_is_linear(tmp_path, monkeypatch):
         run.scaffold_ids = set()
         run.scaffold_positions = []
         run.active_identity = identity
+        run.walk_projection = False  # #2924 2b: this cell pins the per-candidate loop's build (the fallback path)
         for run_field, _ in fields:
             setattr(run, run_field, CountedList())
         monkeypatch.setattr(reconcile, "text_content_for_pattern_matching", count_text)

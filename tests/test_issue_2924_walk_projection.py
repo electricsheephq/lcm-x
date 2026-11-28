@@ -158,3 +158,86 @@ def test_walk_projection_matches_the_per_candidate_loop(tmp_path, monkeypatch, n
     monkeypatch.setattr(ReconcileMixin, "_build_walk_projection", lambda self, run: False)
     without = _cold_ingest(tmp_path, "slow", hist, incoming)
     assert with_facts == without
+
+
+def test_walk_projection_reads_rows_as_of_walk_start(tmp_path, monkeypatch):
+    """A host row rewritten between candidates (by another thread; no walk path rewrites a row) is read as
+    of walk start: the same snapshot the walk's prepared identities already take. The per-candidate loop's
+    revalidation stays pinned in test_reconcile_file_race for the paths where the facts are ineligible."""
+    from tests.test_issue_10_persisted_output_spillover import SESSION_ID, _engine
+
+    stored = [{"role": "user", "content": "Question"}, {"role": "assistant", "content": "Answer"}]
+    target = {"role": "assistant", "content": VOLATILE, "tool_call_id": "previous"}
+    incoming = [*[dict(m) for m in stored], target, {"role": "user", "content": "Fresh question"}]
+    writer, _ = _engine(tmp_path)
+    writer._ingest_messages(stored)
+    rows = writer._store.get_session_messages(SESSION_ID)
+    writer.shutdown()
+    reader, _ = _engine(tmp_path)
+    project = reader._project_replay_candidate
+    seen = {}
+
+    def visit(run, candidate):
+        if candidate.cursor == 3:
+            monkeypatch.setitem(target, "role", "user")
+            monkeypatch.setitem(target, "content", "New output")
+        project(run, candidate)
+        seen[candidate.cursor] = (candidate.walk_counts is not None,
+                                  any(row is target for row in candidate.candidate_identity_messages))
+
+    monkeypatch.setattr(reader, "_project_replay_candidate", visit)
+    try:
+        tail = [reader._message_replay_identity(row, stored_row=True, allow_pruned_tool_alias=False) for row in rows]
+        cursor = reader._find_reconciled_cursor_for_store_tail(
+            incoming, tail, stored_tail_rows=rows, allow_empty_prefix=True,
+            session_count=len(rows), raw_session_count=len(rows))
+    finally:
+        reader.shutdown()
+    # The decision is the one the list as it stood at walk start gives (cursor 3, the volatile placeholder
+    # filtered), where the per-candidate loop gives 2. #2931 accepted reading a racing row "as of some
+    # instant"; here that instant is the walk's start.
+    assert cursor == 3
+    assert seen[4] == (True, False) and seen[3] == (True, False)
+    assert 2 not in seen
+
+
+def test_walk_projection_build_is_linear(tmp_path, monkeypatch):
+    """The facts read each row once per walk, and every candidate gets the same in-place buffers."""
+    from hermes_lcm import reconcile
+    from tests.test_issue_10_persisted_output_spillover import _engine
+
+    reader, _ = _engine(tmp_path)
+    messages = [{"role": "assistant" if i % 2 else "user", "content": f"Row {i}"} for i in range(64)]
+    counts = dict(text=0, regex=0, identity=0)
+    text = reconcile.text_content_for_pattern_matching
+    volatile = reader._is_volatile_ignored_quarantine_placeholder
+
+    def count_text(content):
+        counts["text"] += 1
+        return text(content)
+
+    def count_volatile(msg, text):
+        counts["regex"] += msg["role"] == "assistant"
+        return volatile(msg, text)
+
+    def identity(msg):
+        counts["identity"] += 1
+        return msg["role"], msg["content"], "", "", ""
+
+    buffers = set()
+    try:
+        run = reconcile._TailReplayRun(messages, [], None, False, 0)
+        run.scaffold_ids, run.scaffold_positions, run.pruned_source_ids = set(), [], set()
+        run.active_identity = identity
+        monkeypatch.setattr(reconcile, "text_content_for_pattern_matching", count_text)
+        monkeypatch.setattr(reader, "_is_volatile_ignored_quarantine_placeholder", count_volatile)
+        for cursor in range(len(messages), 0, -1):
+            candidate = reconcile._TailReplayCandidate(cursor, messages[:cursor])
+            reader._project_replay_candidate(run, candidate)
+            assert candidate.walk_counts == (cursor, cursor)
+            assert candidate.candidate_prefix == [(m["role"], m["content"], "", "", "") for m in messages[:cursor]]
+            buffers.add((id(candidate.candidate_visible_messages), id(candidate.candidate_prefix)))
+    finally:
+        reader.shutdown()
+    assert counts == {"text": 64, "regex": 32, "identity": 64}
+    assert len(buffers) == 1
