@@ -1377,6 +1377,7 @@ class CompactionMixin:
             escaped = getattr(self, "_compress_escaped", []) if not bypassed else []
             if exited:  # #671: the free cuts reached the target before any model call
                 reason = "stub_first_exit"
+            slices = getattr(budget, "ingest_slices", None)  # #2924: set only on an eligible pass (the stop line)
             logger.info("LCM compaction stop: reason=%s leaves=%d progress=%s elapsed=%.1fs pre=%.1fs calls=%.1fs "
                         "finalize=%.1fs backlog_tokens=%d%s%s%s%s%s", reason, budget.leaves, budget.progress or "none", elapsed,
                         pre, calls, finalize,
@@ -1386,7 +1387,9 @@ class CompactionMixin:
                         "backlog_rows={backlog_rows}".format(**exited) if exited else "",
                         " blocked=store_id:%d,role:%s,kind:%s" % blocked[:3] if blocked else empty_input,  # #1162
                         f" failure={self._survival_fit_reason}" if reason == "error" and self._survival_fit_reason else "",
-                        " escaped=store_id:%d,role:%s,kind:%s,n:%d" % (*escaped[0], len(escaped)) if escaped else "")
+                        (" escaped=store_id:%d,role:%s,kind:%s,n:%d" % (*escaped[0], len(escaped)) if escaped else "")
+                        + (" ingest=walk:{walk_seconds:.1f}s,slices:{slices},rows:{rows_stored},left:{rows_left},"
+                        "reruns:{walk_reruns},whole:{whole}".format(**slices) if slices else ""))
         except Exception:
             logger.debug("LCM compaction stop line failed", exc_info=True)
         if reason == "deadline_yield" or self._bypasses_lcm_context_management():
@@ -2779,11 +2782,17 @@ class CompactionMixin:
 
     def _yield_after_ingest(self, state: _CompressionState) -> bool:
         now = time.monotonic()
-        if not state.deadline_eligible or now < state.sweep_deadline:
+        if not state.deadline_eligible:
+            return False
+        # #2924: the sliced ingest's own record; a partial ingest always ends the pass, whatever the clock says now.
+        status = state.budget.ingest_slices = getattr(self, "_last_ingest_deadline_status", None)
+        partial = bool(status and status.get("yielded"))
+        if not partial and now < state.sweep_deadline:
             return False
         self._last_compression_status = "deadline_yield"
         self._pressure_yield_invocation_verdict = "neutral"
-        logger.info("LCM compaction deadline yield: check=after_ingest elapsed=%.1fs", now - state.budget.t0)
+        logger.info("LCM compaction deadline yield: check=%s elapsed=%.1fs", "between_slices" if partial
+                    else "after_ingest", now - state.budget.t0)
         return True
 
     def _ingest_compression_view(self, state: _CompressionState,
@@ -2803,7 +2812,10 @@ class CompactionMixin:
         # or provider context after the durable row has been written.
         span_started = time.monotonic()
         try:
-            state.working_messages = self._ingest_messages(messages, **({"host_pairs": host_pairs} if host_pairs else {}))
+            # #2924: an eligible pass stores in committed slices and may stop between two at the deadline.
+            state.working_messages = self._ingest_messages(
+                messages, **({"host_pairs": host_pairs} if host_pairs else {}),
+                **({"deadline": state.sweep_deadline} if state.deadline_eligible else {}))
             self._record_ingest_success()
         finally:  # #1127: ingest and reconcile, untimed by the sweep steps; a raised lock wait is theirs too
             self._pre_leaf_span("ingest", span_started)

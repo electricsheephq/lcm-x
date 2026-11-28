@@ -68,6 +68,9 @@ DIAGNOSTIC_ATTRIBUTES = frozenset({
     "_sidecar_recovery_failures",
     # #2924 T1-657: how many restart walks ran again on the per-candidate loop (a row changed mid-walk).
     "_walk_reruns",
+    # #2924: the sliced ingest's wall-clock status (walk seconds) and its per-pass scratch (the first slice's cut
+    # and the ledger batch decision later slices keep), popped before the pass returns; the rows are observed.
+    "_walk_seconds", "_last_ingest_deadline_status", "_ingest_slice_cut", "_ingest_slice_carry",
 })
 # FROZEN inventory, never generated from _ingest_messages at observation time.
 OBSERVED_ATTRIBUTES = frozenset({

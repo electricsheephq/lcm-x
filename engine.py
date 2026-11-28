@@ -302,6 +302,8 @@ _SESSION_END_BUSY_TIMEOUT_MS = 50
 # #2466's presence-window limit is not on main yet; bound this conflict scan independently.
 _COLD_TAIL_CONFLICT_SCAN_ROWS = 10_000
 _SESSION_DIAGNOSTIC_LOG_MAX = 4096
+# #2924 (T1-655): the most new rows one committed slice of a deadline-bounded ingest stores.
+_INGEST_SLICE_ROWS = 2000
 _SHUTDOWN_COMPACTION_WAIT_MAX_S = 86400.0
 
 
@@ -7990,6 +7992,8 @@ class LCMEngine(
         no_view: bool = False,
         retried_tail: Dict[str, Any] | None = None,
         host_pairs=(),
+        deadline: float | None = None,
+        slice_rows: int | None = None,
     ) -> List[Dict[str, Any]]:
         """Persist new messages to the store.
 
@@ -8002,7 +8006,12 @@ class LCMEngine(
         Returns a replay-safe copy of ``messages`` with obviously broken
         assistant loops replaced by quarantine placeholders. Existing callers may
         ignore the return value when they only need durable persistence.
+
+        ``deadline`` (a ``time.monotonic()`` value; #2924) stores new rows in committed slices and stops between
+        two slices once it has passed; ``slice_rows`` asks one transaction to cut its store step (both internal).
         """
+        if deadline is not None:
+            return self._ingest_messages_in_slices(messages, deadline, host_pairs=host_pairs)
         if self._store._transaction_owner.owns_connection(self._store._conn):
             raise _SqliteSavepointError("Foreground ingest cannot join an enclosing transaction")
         if not self._current_binding_stores_nothing():
@@ -8106,19 +8115,22 @@ class LCMEngine(
                         active, finish = self._ingest_messages_transaction(
                             messages, after_commit, attribution,
                             prepared=prepared, telemetry=record,
-                            allow_session_end_replay_proof=allow_session_end_replay_proof, host_pairs=host_pairs)
+                            allow_session_end_replay_proof=allow_session_end_replay_proof, host_pairs=host_pairs,
+                            **({"slice_rows": slice_rows} if slice_rows else {}))
                         if self._ingest_ledger_attempt is not None:
                             self._write_ingest_ledger(self._ingest_ledger_attempt, after_commit, attribution)
-                        self._link_stored_todo_replays(messages, prepared.get("stored_at", {}))
+                        # #2924: a cut first slice ingested messages[:slice_end]; no later row is bound here.
+                        view = messages[:prepared["slice_end"]] if "slice_end" in prepared else messages
+                        self._link_stored_todo_replays(view, prepared.get("stored_at", {}))
 
                         @lru_cache(maxsize=1)
                         def replay_store_ids():
-                            return self._get_store_id_map_for_messages(messages)
+                            return self._get_store_id_map_for_messages(view)
 
                         stored_at = prepared.get("stored_at", {})
                         self._persist_ingest_sidecars(
-                            self._session_id, self._conversation_id, self._session_platform, messages,
-                            lambda i: stored_at.get(i) or replay_store_ids().get(id(messages[i])),
+                            self._session_id, self._conversation_id, self._session_platform, view,
+                            lambda i: stored_at.get(i) or replay_store_ids().get(id(view[i])),
                         )
                     emission_committed = True
                     if ledger_prepared is not None:
@@ -8241,12 +8253,69 @@ class LCMEngine(
                 self._ingest_telemetry(self._record_ingest_attempt, record, sample, attribution)
                 if prepared.get("sender_update"):
                     sender_capture.try_update(self)
+                if slice_rows:
+                    self._ingest_slice_cut = (prepared.get("slice_end", len(messages)), prepared.get("slice_whole", ""),
+                                              prepared.get("slice_carry"))
                 try:
                     return finish()
                 except Exception as exc:
                     self._record_ingest_failure("post-commit replay cache", exc)
                     return active
             raise AssertionError("unreachable ingest retry state")
+
+    def _ingest_messages_in_slices(self, messages, deadline, *, host_pairs=()):
+        """#2924 (T1-655 B): store new rows in committed slices; check ``deadline`` between slices only.
+
+        The first slice is one transaction over the whole list (the cursor walk and every decision see it all)
+        whose store step is cut; later slices are ordinary warm ingests of growing prefixes, the host's own
+        growing-list path. A passed deadline with rows left stops at the last committed slice and marks the
+        status ``yielded``; the caller ends its pass, and the next ingest continues warm from that cursor."""
+        pairs = {"host_pairs": host_pairs} if host_pairs else {}
+        n, size = len(messages), _INGEST_SLICE_ROWS
+
+        def written():
+            return int((getattr(self, "_last_ingest_attribution", None) or {}).get("rows_written", 0))
+
+        walk, reruns = getattr(self, "_walk_seconds", 0.0), getattr(self, "_walk_reruns", 0)
+        status = self._last_ingest_deadline_status = dict(
+            slices=0, rows_stored=0, rows_left=0, yielded=False, whole="", walk_seconds=0.0, walk_reruns=0)
+        try:
+            self._ingest_slice_cut = None
+            active = self._ingest_messages(messages, slice_rows=size, **pairs)
+            end, status["whole"], self._ingest_slice_carry = self.__dict__.pop("_ingest_slice_cut", None) or (n, "", None)
+            status["slices"], status["rows_stored"] = 1, written()
+            while end < n and not self._compress_binding_changed():
+                if time.monotonic() >= deadline:
+                    status.update(yielded=True, rows_left=n - end)
+                    break
+                end = min(n, end + size)
+                while end < n and str(messages[end].get("role") or "") == "tool":
+                    end += 1  # never cut between a call and its results
+                active = self._ingest_messages(messages[:end], **pairs)
+                status["slices"] += 1
+                status["rows_stored"] += written()
+        finally:
+            self.__dict__.pop("_ingest_slice_carry", None)
+            self.__dict__.pop("_ingest_slice_cut", None)
+            status.update(walk_seconds=getattr(self, "_walk_seconds", 0.0) - walk,
+                          walk_reruns=getattr(self, "_walk_reruns", 0) - reruns)
+        return active
+
+    @staticmethod
+    def _ingest_slice_end(messages, cursor, size, stored, decided, whole=""):
+        """#2924: where a first slice's store step ends. Past every row a whole-list decision touched or the plan
+        did not store (so each row after the cut is a plain new row), and never between a call and its results.
+        Returns (end, why the slice is the whole list, empty when it is cut)."""
+        n = len(messages)
+        if whole or cursor + size >= n:
+            return n, whole or "fits"
+        kept = {idx for idx, _row in stored}
+        touched = max([idx for group in decided for idx in group if idx >= cursor]
+                      + [idx for idx in range(cursor, n) if idx not in kept], default=-1)
+        end = max(cursor + size, touched + 1)
+        while end < n and str(messages[end].get("role") or "") == "tool":
+            end += 1
+        return (end, "") if end < n else (n, "decisions" if touched + 1 >= n else "tool_run")
 
     @staticmethod
     def _log_ingest_route(session, route, cursor, reason, ids, pairs=(0, 0)):
@@ -8690,7 +8759,7 @@ class LCMEngine(
                     flag = getattr(store, "_pending_relation_schema", False)
                     try:
                         with _sqlite_savepoint(conn, abort_on_cleanup_failure=True, owner_active=True, foreground_ingest=True):
-                            first = min(attempt["stored"].values())
+                            first = attempt.get("cursor0_first") or min(attempt["stored"].values())
                             # A copy and its target share the session and the conversation: a same-session rebind
                             # to another conversation never spends the earlier conversation's rows.
                             new_rows = list(conn.execute(
@@ -9117,7 +9186,8 @@ class LCMEngine(
                 self._ingest_ledger_observations = collector
 
     def _ingest_messages_transaction(self, messages, after_commit, attribution, *,
-                                     allow_session_end_replay_proof=False, prepared=None, telemetry=None, host_pairs=()):
+                                     allow_session_end_replay_proof=False, prepared=None, telemetry=None, host_pairs=(),
+                                     slice_rows=None):
         """Today's classifier and evidence; caller owns COMMIT and retry.
 
         Store-dependent protection/token counts are part of lock_hold_ms, and
@@ -9578,6 +9648,8 @@ class LCMEngine(
                 self._ingest_ledger_attempt["replay_sessions"] = [self._session_id, *ancestors]
                 self._ingest_ledger_attempt["matched"] = {
                     idx: int(rows[0]["store_id"]) for idx, rows in (anchor_plan or {}).get("matched", {}).items() if len(rows) == 1}
+                # #2924: a later slice keeps the cut first slice's batch decision (its rows are that batch's rows).
+                self._ingest_ledger_attempt.update(self.__dict__.get("_ingest_slice_carry") or {})
             except Exception as exc:
                 self._ledger_count("ledger.prepare_failed", exc)
                 self._ingest_ledger_attempt = None
@@ -9693,6 +9765,38 @@ class LCMEngine(
             anchor_plan=anchor_plan,
             anchor_remainders=anchor_remainders,
         )
+        if slice_rows and prepared is not None:
+            # #2924: cut the store step; from here on this transaction is an ordinary ingest of messages[:end].
+            end, prepared["slice_whole"] = self._ingest_slice_end(
+                messages, cursor, slice_rows, messages_to_store_with_index,
+                [replayed_tool_segment_indexes, new_prefix_occurrences, unchanged_prefix_occurrences,
+                 provisional_tool_rewind, restamp_metadata, self._reowned_receipt_pairs, ledger_run["pairs"],
+                 anchor_remainders, *((anchor_plan or {}).get(key) or () for key in (
+                     "replayed", "remainders", "matched", "explained", "kept_results", "positional"))],
+                "boundary_pending" if compression_boundary_ingest_pending else "placeholder_evidence"
+                if empty_session_placeholder_budget or empty_session_placeholder_ordinals else "")
+            if end < n:
+                prepared["slice_end"] = n = end
+                same = active_replay_messages is replay_messages
+                messages, reconcile_messages = messages[:end], reconcile_messages[:end]
+                replay_messages, fresh_replay_messages = replay_messages[:end], fresh_replay_messages[:end]
+                active_replay_messages = replay_messages if same else active_replay_messages[:end]
+                ignored_original_messages = copy.copy(ignored_original_messages)  # keeps its store-id map
+                del ignored_original_messages[end:]
+                messages_to_store_with_index = [(idx, row) for idx, row in messages_to_store_with_index if idx < end]
+                new_messages, original_new_messages = replay_messages[cursor:], messages[cursor:]
+                host_uids = self._host_uid_capture(messages, reconcile_messages, 0 if reconciled_existing_session
+                                                   else min(scan_start, cursor), cursor, anchor_plan,
+                                                   replayed_tool_segment_indexes)
+                if host_uids and uid_recognition:
+                    host_uids["fetched"] = uid_fetched
+                attempt = getattr(self, "_ingest_ledger_attempt", None)
+                if attempt is not None:
+                    prepared["slice_carry"] = {key: attempt.get(key) for key in (
+                        "cursor0_batch", "replay_sessions", "recovery_probe")}
+                    # The view this ingest records is the prefix's (16-byte chain digest per row).
+                    attempt.update(entries=attempt["entries"][:end], stamps=attempt["stamps"][:end],
+                                   chain=attempt["chain"][:16 * end])
 
         if not messages_to_store_with_index:
             if prepared is not None:
@@ -9746,6 +9850,8 @@ class LCMEngine(
         stored_at = {idx: store_id for (idx, _msg), store_id in zip(messages_to_store_with_index, store_ids)}
         if prepared is not None:
             prepared["stored_at"] = stored_at
+            if prepared.get("slice_carry") is not None:  # the batch's first row, as one whole-list ingest saw it
+                prepared["slice_carry"]["cursor0_first"] = min((sid for sid in store_ids if sid), default=None)
         if getattr(self, "_ingest_ledger_attempt", None) is not None:
             self._ingest_ledger_attempt["stored"] = stored_at
             # The remainder too: whole-row externalization replaces a large generated row's marker bytes.

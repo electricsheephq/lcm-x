@@ -470,6 +470,7 @@ OBSERVED_ATTRIBUTES = (
     "_last_condensation_suppressed_reason",
     "_last_gate_tokens",
     "_last_hidden_backlog",
+    "_last_ingest_deadline_status",
     "_last_leaf_content_filter_error",
     "_last_leaf_level_3_verbatim",
     "_last_leaf_summary_model",
