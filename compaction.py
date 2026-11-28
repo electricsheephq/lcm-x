@@ -32,6 +32,7 @@ from typing import Any, Callable, Dict, List, Literal, Optional
 
 from .config import uid_recognition_enabled
 from .dag import SummaryNode
+from .engine_registry import engine_bound_in_process
 from .config import ingest_ledger_mode
 from .escalation import (
     _THRESHOLD_FULL_SWEEP_MIN_CALL_SECONDS,
@@ -2104,7 +2105,9 @@ class CompactionMixin:
             if self._current_binding_is_delegate():
                 return
             adoption = self._lifecycle.adopt_idle_window_frontier(
-                self._conversation_id, self._session_id, self._window_token)
+                self._conversation_id, self._session_id, self._window_token,
+                bound_elsewhere=lambda session, conversation: engine_bound_in_process(
+                    session, conversation, exclude=self))
         except sqlite3.Error:
             logger.debug("LCM could not check frontier adoption", exc_info=True)
             return

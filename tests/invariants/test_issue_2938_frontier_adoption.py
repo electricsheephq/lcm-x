@@ -7,7 +7,6 @@ a gone, ended, idle or pre-fix (unrecorded) one is, and only one window publishe
 from collections import Counter
 from contextlib import ExitStack
 from hashlib import sha256
-import logging
 import os
 import threading
 import time
@@ -260,3 +259,19 @@ def test_racing_publication_of_the_displaced_window_stages_nothing(open_engine, 
     assert _leaves(gateway) == nodes + 1
     covered = Counter(s for n in gateway._dag.get_session_nodes(S) for s in n.source_ids)
     assert all(count == 1 for count in covered.values()), "two leaves cover one row"
+
+
+def test_left_rule_never_adopts_while_another_engine_of_this_process_serves_that_window(open_engine):
+    """Review F1: E2 binds (S, S), E1 binds it too (the record now names E1), E1 moves to the gateway; E2 serves."""
+    second = open_engine()
+    own, host = _seed(second)
+    first = open_engine()
+    first.on_session_start(S, platform="gui", context_length=200_000)
+    assert _record(first, S)["engine"] == first._window_token
+    _bind_gateway(first)
+    first.ingest(own + turns("gw", 10, 50000))
+    first.compress(own + turns("gw", 10, 50000))
+    assert first.last_compression_status == "error"
+    assert first.get_status()["last_compression_failure_reason"] == "session_owned_by_other_window"
+    assert _state(first, S).current_session_id == S
+    assert first._store.read_metadata_json(f"adopted_frontier:{G}") is None
