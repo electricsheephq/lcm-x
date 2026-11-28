@@ -61,6 +61,7 @@ def host_dispatch(engine, monkeypatch):
 
 def test_t1_slow_ingest_yields_after_commit(engine, view, monkeypatch, caplog, host_dispatch):
     engine._config.foreground_hard_seconds = 2
+    view[0]["content"] += "\ud800"  # The canonical view is a different list.
     ingest = engine._ingest_messages
     now = 100.0
 

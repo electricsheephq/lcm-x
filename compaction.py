@@ -125,7 +125,9 @@ def _counted_compaction(operation):
         else:
             # This call's generated pairs win over a caller-supplied keyword: they match the copy made here.
             result = operation(self, messages, *args, **{**kwargs, **host_view})
-            return raw if result is _OWNER_REFUSED else result
+            # #2924: a deadline yield hands the host back its own list, not the canonical copy.
+            yielded = result is messages and self._last_compression_status == "deadline_yield"
+            return raw if result is _OWNER_REFUSED or yielded else result
         finally:
             with self._compaction_gate:
                 self._compaction_inflight -= 1
