@@ -1,0 +1,160 @@
+"""#2924 part 2b: the restart walk's whole-list projection facts give, on every cursor, exactly the
+lists and answers of the per-candidate projection loop (#2959), and whole ingests store the same rows."""
+
+import json
+import random
+
+import pytest
+
+from hermes_lcm.config import LCMConfig
+from hermes_lcm.engine import LCMEngine
+from hermes_lcm.reconcile import ReconcileMixin
+
+PRUNED = "[Old tool output cleared to save context space]"
+VOLATILE = ("[LCM active replay placeholder: assistant output quarantined; kind=quarantined_assistant_output; "
+            "reason=loop; scope=ignored_message_pattern; field=content; chars=5; bytes=5; sha256=0123456789abcdef]")
+ANCHOR_FIELDS = ("candidate_has_tool_anchor", "candidate_has_lossy_redacted_replay_identity",
+                 "candidate_ends_with_replayed_tool_result", "matches_tool_anchored_stale_window",
+                 "matches_sanitized_tail", "matches_raw_tail", "has_durable_compacted_snapshot_replay")
+
+
+def _pair(tag, i, long):
+    cid = f"call_{tag}_{i}"
+    return [
+        {"role": "assistant", "content": "", "tool_calls": [
+            {"id": cid, "type": "function", "function": {"name": "terminal", "arguments": json.dumps({"i": i})}}]},
+        {"role": "tool", "tool_call_id": cid, "name": "terminal", "tool_name": "terminal",
+         "content": f"{tag} result {i} " + "x" * ((220 if long else 0) + i % 30)},
+    ]
+
+
+def _convo(tag, turns, long=False, rng=None):
+    out = []
+    for k in range(turns):
+        out.append({"role": "user", "content": f"{tag} question {k}"})
+        for i in range(3):
+            out += _pair(tag, k * 100 + i, long)
+        if rng is not None and rng.random() < 0.2:
+            out.append({"role": "assistant", "content": VOLATILE})
+        out.append({"role": "assistant", "content": f"{tag} answer {k}"})
+    return out
+
+
+def _inputs():
+    rng = random.Random(2924)
+    hist = [{"role": "system", "content": "sys"}] + _convo("h", 10, long=True)
+    pruned = [dict(m) for m in hist]
+    for m in pruned:
+        if m.get("role") == "tool" and int(m["tool_call_id"].rsplit("_", 1)[1]) % 2 == 0:
+            m["content"] = PRUNED
+    new = [{"role": "user", "content": "brand new question"}]
+    yield "full_replay", hist, hist + new
+    yield "pruned_replay", hist, pruned + new
+    yield "tail_window", hist, hist[-20:-15] + new
+    yield "pruned_tail_window", hist, pruned[-20:-12] + new
+    yield "window_user_window", hist, hist[-19:-15] + new + hist[-19:-15]
+    yield "no_overlap", hist, _convo("n", 3, long=True, rng=rng)
+    lossy = _convo("l", 3, long=True)
+    lossy[6]["content"] = "ok [LCM sensitive redaction: name=password_assignment; chars=6] done"
+    yield "lossy_rows", hist, lossy + hist[-19:-15] + new
+    yield "lossy_window", hist, [dict(hist[-19], content="")] + hist[-18:-15] + lossy[5:8] + hist[-19:-15]
+    marker = ("<persisted-output>\nThis tool result was too large (6,000 characters, 5.9 KB).\n"
+              "Full output saved to: /nonexistent-lcmx-2924/call_m.txt\n"
+              "Use the read_file tool with offset and limit to access specific sections of this output.\n\n"
+              "Preview (first 30 chars):\nFULL\n...\n</persisted-output>")
+    marked = _convo("p", 3, long=True)
+    marked[6]["content"] = marker
+    yield "persisted_marker_rows", hist, marked + hist[-19:-15] + new
+    yield "persisted_marker_window", hist, hist[-19:-15] + marked[5:7] + new
+    adj = [m for m in hist if not (m["role"] == "assistant" and "answer" in m["content"])]
+    tool_at = max(j for j in range(len(adj) - 20, len(adj) - 1)
+                  if adj[j]["role"] == "tool" and adj[j + 1]["role"] == "user")
+    # #259 shape: a stored window whose tool anchor is followed directly by a stored user turn.
+    yield "user_right_after_anchor", adj, adj[tool_at - 1 : tool_at + 2] + new
+    yield "user_right_after_anchor_two", adj, adj[tool_at - 3 : tool_at + 2]
+    yield "volatile_rows", hist, _convo("v", 4, long=True, rng=random.Random(1)) + new
+    for seed in range(6):
+        r = random.Random(seed)
+        start = r.randrange(len(pruned) - 8)
+        yield f"random_{seed}", hist, pruned[start : start + r.randint(3, 30)] + _convo("r", r.randint(0, 2), rng=r)
+
+
+def _engine(tmp_path, name):
+    config = LCMConfig(embeddings_enabled=False)
+    config.database_path = str(tmp_path / f"{name}.db")
+    engine = LCMEngine(config=config, hermes_home=str(tmp_path / "home"))
+    engine._session_id = "walk-session"
+    return engine
+
+
+def _cold_ingest(tmp_path, name, hist, incoming):
+    first = _engine(tmp_path, name)
+    first._ingest_messages(hist)
+    first.shutdown()
+    cold = _engine(tmp_path, name)
+    cold._ingest_cursor_needs_reconcile = True
+    cold._ingest_messages(incoming)
+    rows = cold._store.get_session_messages("walk-session", limit=10 ** 6)
+    out = ([(r["role"], r["content"], r.get("tool_call_id")) for r in rows], cold._ingest_cursor,
+           (cold.get_status() or {}).get("ingest_reconciliation"))
+    cold.shutdown()
+    return out
+
+
+@pytest.mark.parametrize("name,hist,incoming", list(_inputs()), ids=[c[0] for c in _inputs()])
+def test_walk_projection_matches_the_per_candidate_loop(tmp_path, monkeypatch, name, hist, incoming):
+    project = ReconcileMixin._project_replay_candidate
+    anchors = ReconcileMixin._collect_replay_anchors
+    checked = {"fast": 0}
+
+    def project_both(self, run, candidate):
+        project(self, run, candidate)
+        if candidate.walk_counts is None:
+            return
+        checked["fast"] += 1
+        fast = {key: getattr(candidate, key) for key in (
+            "candidate_visible_messages", "candidate_identity_messages", "candidate_visible_prefix",
+            "candidate_prefix", "filtered_candidate_placeholders", "candidate_has_scaffold_evidence",
+            "candidate_has_quarantined_replay_evidence")}
+        fast = {key: list(value) if isinstance(value, list) else value for key, value in fast.items()}
+        facts, run.walk_projection = run.walk_projection, False
+        try:
+            slow = type(candidate)(cursor=candidate.cursor, candidate_messages=candidate.candidate_messages)
+            project(self, run, slow)
+        finally:
+            run.walk_projection = facts
+        for key, value in fast.items():
+            other = getattr(slow, key)
+            if key.endswith("_messages"):
+                assert len(value) == len(other) and all(a is b for a, b in zip(value, other)), key
+            else:
+                assert value == other, key
+        # The literal lists the walk reads on the fast path.
+        literal = [self._literal_pruned_replay_identity(run, m) if id(m) in run.pruned_source_ids
+                   else run.active_identity(m) for m in slow.candidate_visible_messages]
+        by_id = {id(m): i for m, i in zip(slow.candidate_visible_messages, literal)}
+        assert facts.buffers[2] == literal
+        assert facts.buffers[5] == [by_id[id(m)] for m in slow.candidate_identity_messages]
+        texts = [run.persisted_marker_text(m) for m in slow.candidate_identity_messages]
+        assert list(facts.marker_texts(candidate.walk_counts[1])) == [t for t in texts if t]
+        assert facts.has_marker(candidate.walk_counts[1]) == any(texts)
+
+    def anchors_both(self, run, candidate):
+        anchors(self, run, candidate)
+        if candidate.walk_counts is None:
+            return
+        fast = {key: getattr(candidate, key) for key in ANCHOR_FIELDS}
+        counts, candidate.walk_counts = candidate.walk_counts, None
+        try:
+            anchors(self, run, candidate)
+            assert {key: getattr(candidate, key) for key in ANCHOR_FIELDS} == fast
+        finally:
+            candidate.walk_counts = counts
+
+    monkeypatch.setattr(ReconcileMixin, "_project_replay_candidate", project_both)
+    monkeypatch.setattr(ReconcileMixin, "_collect_replay_anchors", anchors_both)
+    with_facts = _cold_ingest(tmp_path, "fast", hist, incoming)
+    assert checked["fast"] > 0
+    monkeypatch.setattr(ReconcileMixin, "_build_walk_projection", lambda self, run: False)
+    without = _cold_ingest(tmp_path, "slow", hist, incoming)
+    assert with_facts == without
