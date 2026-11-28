@@ -69,12 +69,13 @@ def _compare(
                         if hasattr(run, "walk_projection"):
                             run.walk_projection = False  # #2924 2b: the oracle bypasses the whole-list facts too
 
-                projections = []
+                projections, passes = [], [1]
 
                 def visit(run, candidate):
                     # T1-657: a walk that read whole-list facts runs again on the per-candidate loop when a
                     # row changed during it, so candidates are visited twice; the cells assert on the final pass.
                     if visits and candidate.cursor >= visits[-1]:
+                        passes[0] += 1
                         for record in (visits, recovery, cleanup, projections):
                             record.clear()
                     visits.append(candidate.cursor)
@@ -102,6 +103,8 @@ def _compare(
                     session_count=len(rows), raw_session_count=len(rows))
                 for projection in projections:
                     observe_projection(projection)
+                if project is None:
+                    assert passes[0] == 1, "a walk with no row change must not run again"
             observations.append((cursor, visits, recovery, cleanup))
             literal_counts.append(literals)
             assert visits
@@ -269,8 +272,7 @@ def test_projection_revalidates_rewritten_placeholder(tmp_path, monkeypatch, cha
 
     cursor, visits, _, _ = _compare(
         tmp_path, monkeypatch, stored, incoming, project, observe_projection=observe,
-        # in-place-structured starts with list content, so it reaches the loop through the facts' eligibility.
-        configure=None if change == "in-place-structured" else _per_candidate_loop,
+        configure=_per_candidate_loop,
     )
     assert cursor == 2
     assert visits == [4, 3, 2]

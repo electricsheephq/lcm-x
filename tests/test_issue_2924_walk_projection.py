@@ -160,7 +160,7 @@ def test_walk_projection_matches_the_per_candidate_loop(tmp_path, monkeypatch, n
     assert with_facts == without
 
 
-@pytest.mark.parametrize("change", ["role", "content-and-call-id", "structured"])
+@pytest.mark.parametrize("change", ["role", "content-and-call-id", "structured", "in-place-structured"])
 def test_walk_projection_rerun_when_a_row_changes_during_the_walk(tmp_path, monkeypatch, change):
     """T1-657: a row rewritten between candidates (by another thread; no walk path rewrites a row) is caught by
     the one re-read after the walk, and the walk runs again on the per-candidate loop: the loop's answer."""
@@ -168,6 +168,8 @@ def test_walk_projection_rerun_when_a_row_changes_during_the_walk(tmp_path, monk
 
     stored = [{"role": "user", "content": "Question"}, {"role": "assistant", "content": "Answer"}]
     target = {"role": "assistant", "content": VOLATILE, "tool_call_id": "previous"}
+    if change == "in-place-structured":
+        target["content"] = [{"type": "text", "text": VOLATILE}]
     incoming = [*[dict(m) for m in stored], target, {"role": "user", "content": "Fresh question"}]
     writer, _ = _engine(tmp_path)
     writer._ingest_messages(stored)
@@ -185,6 +187,8 @@ def test_walk_projection_rerun_when_a_row_changes_during_the_walk(tmp_path, monk
             if rewrite and candidate.cursor == 3:
                 if change == "role":
                     monkeypatch.setitem(target, "role", "user")
+                elif change == "in-place-structured":
+                    monkeypatch.setitem(target["content"][0], "text", "New output")
                 else:
                     monkeypatch.setitem(target, "content", [{"type": "text", "text": "New output"}]
                                         if change == "structured" else "New output")
@@ -315,14 +319,16 @@ def test_singleton_replay_with_a_rewritten_placeholder_gets_the_loop_answer(tmp_
         try:
             tail = [reader._message_replay_identity(row, stored_row=True, allow_pruned_tool_alias=False)
                     for row in rows]
-            return reader._find_reconciled_cursor_for_store_tail(
+            cursor = reader._find_reconciled_cursor_for_store_tail(
                 incoming, tail, stored_tail_rows=rows, allow_empty_prefix=True,
                 session_count=len(rows), raw_session_count=len(rows))
+            return cursor, getattr(reader, "_walk_reruns", 0)
         finally:
             reader.shutdown()
             monkeypatch.undo()
 
-    assert walk(facts_on=True) == walk(facts_on=False) == 0
+    assert walk(facts_on=True) == (0, 1)
+    assert walk(facts_on=False) == (0, 0)
 
 
 def test_pruned_row_with_tool_calls_makes_the_facts_ineligible(tmp_path):
@@ -344,3 +350,58 @@ def test_pruned_row_with_tool_calls_makes_the_facts_ineligible(tmp_path):
         assert engine._build_walk_projection(run) is not False
     finally:
         engine.shutdown()
+
+
+def test_tool_calls_appended_in_place_during_the_walk_are_seen(tmp_path):
+    """Review round 2 (Astra): list fields are snapshotted by value, so an in-place append is a change."""
+    from hermes_lcm import reconcile
+
+    engine = _engine(tmp_path, "calls-in-place")
+    try:
+        row = {"role": "tool", "tool_call_id": "c", "content": PRUNED, "tool_calls": []}
+        run = reconcile._TailReplayRun([{"role": "user", "content": "q"}, row], [], None, False, 0)
+        run.scaffold_ids, run.scaffold_positions = set(), []
+        run.pruned_source_ids = set()
+        run.active_identity = lambda m: (m["role"], m["content"], m.get("tool_call_id", ""), "", "")
+        facts = engine._build_walk_projection(run)
+        assert facts and facts.rows_unchanged()
+        row["tool_calls"].append({"id": "c", "function": {"name": "t", "arguments": "{}"}})
+        assert not facts.rows_unchanged()
+    finally:
+        engine.shutdown()
+
+
+def test_switching_to_the_loop_mid_walk_still_reruns(tmp_path, monkeypatch):
+    """Review round 2 (Astra): a row changes after the facts were built, then the walk switches to the loop
+    (digit limit changed): the walk runs again on the loop from the start, so no candidate keeps a stale answer."""
+    import sys as _sys
+    from tests.test_issue_10_persisted_output_spillover import SESSION_ID, _engine as _spill_engine
+
+    stored = [{"role": "user", "content": "Question"}, {"role": "assistant", "content": "Answer"}]
+    incoming = [dict(m) for m in stored] + [{"role": "assistant", "content": "Other"},
+                                            {"role": "user", "content": "Fresh"}]
+    writer, _ = _spill_engine(tmp_path)
+    writer._ingest_messages(stored)
+    rows = writer._store.get_session_messages(SESSION_ID)
+    writer.shutdown()
+    reader, _ = _spill_engine(tmp_path)
+    project = reader._project_replay_candidate
+    original = _sys.get_int_max_str_digits()
+
+    def visit(run, candidate):
+        if candidate.cursor == 3 and run.walk_projection:
+            monkeypatch.setitem(incoming[2], "content", VOLATILE)  # a row changes after the facts were built
+        if candidate.cursor == 2 and run.walk_projection:
+            _sys.set_int_max_str_digits(original + 1000 if original else 5000)  # then the walk switches to the loop
+        project(run, candidate)
+
+    monkeypatch.setattr(reader, "_project_replay_candidate", visit)
+    try:
+        tail = [reader._message_replay_identity(row, stored_row=True, allow_pruned_tool_alias=False) for row in rows]
+        reader._find_reconciled_cursor_for_store_tail(
+            incoming, tail, stored_tail_rows=rows, allow_empty_prefix=True,
+            session_count=len(rows), raw_session_count=len(rows))
+        assert getattr(reader, "_walk_reruns", 0) == 1
+    finally:
+        _sys.set_int_max_str_digits(original)
+        reader.shutdown()

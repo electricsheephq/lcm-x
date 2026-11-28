@@ -438,11 +438,13 @@ class _WalkProjection:
     # T1-657: each row's replay-identity fields as the facts read them (identity first, then equality).
     snapshot: list[tuple[Dict[str, Any], tuple]] = field(default_factory=list)
 
-    def rows_unchanged(self) -> bool:
-        """True when every row the facts read still has the fields they read (one O(n) pass after a walk)."""
-        if sys.get_int_max_str_digits() != self.digit_limit:
-            return False
+    def rows_same(self) -> bool:
+        """True when every row the facts read still has the fields they read (one O(n) pass)."""
         return all(tuple(map(msg.get, _REPLAY_IDENTITY_FIELDS)) == fields for msg, fields in self.snapshot)
+
+    def rows_unchanged(self) -> bool:
+        """``rows_same`` under the digit limit the facts were built with (the check after a walk)."""
+        return sys.get_int_max_str_digits() == self.digit_limit and self.rows_same()
 
     def counts(self, cursor: int) -> tuple[int, int]:
         return bisect_left(self.vis_pos, cursor), bisect_left(self.np_pos, cursor)
@@ -529,6 +531,8 @@ class _TailReplayRun:
     projection_rows: dict[int, _ReplayProjectionRow] = field(default_factory=dict, init=False)
     # #2924 2b: None until built; False when a row's projection may read live state (2959's loop runs).
     walk_projection: Any = field(default=None, init=False)
+    walk_facts: Any = field(default=None, init=False)  # the facts once built, kept if the walk switches to the loop
+    walk_facts_stale: bool = field(default=False, init=False)  # a row the facts read had changed by that switch
     projection_visible: list[Dict[str, Any]] = field(default_factory=list, init=False)
     projection_identity_messages: list[Dict[str, Any]] = field(default_factory=list, init=False)
     projection_visible_prefix: list[tuple[str, str, str, str, str]] = field(default_factory=list, init=False)
@@ -2229,9 +2233,12 @@ class ReconcileMixin:
                 return False
             fields = tuple(map(msg.get, _REPLAY_IDENTITY_FIELDS))
             role, content = fields[0], fields[1]
-            if type(role) is not str or type(content) is not str:
+            if type(role) is not str or not (content is None or type(content) in (str, list)):
                 return False
-            facts.snapshot.append((msg, fields))
+            # List-valued fields (structured parts, tool calls) are snapshotted by value, so the post-walk re-read
+            # also sees a change made in place; other values compare by identity, then equality.
+            facts.snapshot.append((msg, tuple(copy.deepcopy(value) if type(value) is list else value
+                                              for value in fields)))
             text = text_content_for_pattern_matching(content) or ""
             if _IGNORED_REPLAY_PLACEHOLDER_RE.fullmatch(text.strip()):
                 return False  # the ignored-placeholder check reads the live ledger per candidate
@@ -2279,7 +2286,11 @@ class ReconcileMixin:
         facts = run.walk_projection
         if facts is None:
             facts = run.walk_projection = self._build_walk_projection(run)
+            if facts:
+                run.walk_facts = facts
         if facts and facts.digit_limit != sys.get_int_max_str_digits():
+            # The candidates so far read the facts; they stand only if no row had changed by now.
+            run.walk_facts_stale = not facts.rows_same()
             facts = run.walk_projection = False
         if facts:
             # #2924 2b: the same lists 2959's loop builds, read from whole-list facts.
@@ -2911,8 +2922,10 @@ class ReconcileMixin:
         per-candidate loop (#2959), which reads each row on every candidate."""
         runs: list[_TailReplayRun] = []
         cursor = self._walk_store_tail(messages, stored_tail, runs=runs, **kwargs)
-        facts = runs[0].walk_projection if runs else None
-        if facts and not facts.rows_unchanged():
+        run = runs[0] if runs else None
+        facts = run.walk_facts if run else None
+        # A walk that switched to the loop part-way (a digit-limit change) was checked at the switch.
+        if facts and (run.walk_facts_stale if run.walk_projection is not facts else not facts.rows_unchanged()):
             self._walk_reruns = getattr(self, "_walk_reruns", 0) + 1
             logger.info("LCM restart walk ran again on the per-candidate loop: a row changed during the walk "
                         "(session=%s incoming=%d cursor=%s)", self._session_id, len(messages), cursor)
