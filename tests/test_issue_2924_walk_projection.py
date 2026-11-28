@@ -405,3 +405,24 @@ def test_switching_to_the_loop_mid_walk_still_reruns(tmp_path, monkeypatch):
     finally:
         _sys.set_int_max_str_digits(original)
         reader.shutdown()
+
+
+def test_snapshot_sees_a_nested_type_change_and_unencodable_content_keeps_the_loop(tmp_path):
+    """Review round 3 (Astra): the re-read sees 1 becoming true inside a list, and a list the snapshot cannot
+    encode (a memoryview part) leaves the walk on the loop instead of raising."""
+    from hermes_lcm import reconcile
+
+    engine = _engine(tmp_path, "snapshot-types")
+    try:
+        row = {"role": "assistant", "content": [{"type": "text", "text": "a", "n": 1}]}
+        run = reconcile._TailReplayRun([{"role": "user", "content": "q"}, row], [], None, False, 0)
+        run.scaffold_ids, run.scaffold_positions, run.pruned_source_ids = set(), [], set()
+        run.active_identity = lambda m: (m["role"], str(m["content"]), "", "", "")
+        facts = engine._build_walk_projection(run)
+        assert facts and facts.rows_same()
+        row["content"][0]["n"] = True
+        assert not facts.rows_same()
+        row["content"] = [{"type": "text", "text": "a"}, memoryview(b"x")]
+        assert engine._build_walk_projection(run) is False
+    finally:
+        engine.shutdown()

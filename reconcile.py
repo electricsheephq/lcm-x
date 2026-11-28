@@ -408,6 +408,17 @@ class _ReplayProjectionRow:
     quarantined_identity: bool
 
 
+def _walk_snapshot_fields(msg: Dict[str, Any]) -> tuple:
+    """A row's replay-identity fields for the walk facts' re-read (#2924 T1-657). A list (structured parts,
+    tool calls) is kept as canonical JSON, so an in-place change, including a type change such as 1 to true,
+    is seen; a scalar is kept with its type. Raises when a list cannot be encoded."""
+    return tuple(
+        ("json", json.dumps(value, sort_keys=True, ensure_ascii=False, separators=(",", ":")))
+        if type(value) is list else (type(value), value)
+        for value in map(msg.get, _REPLAY_IDENTITY_FIELDS)
+    )
+
+
 @dataclass(eq=False, repr=False)
 class _WalkProjection:
     """Whole-list projection facts for one restart walk (#2924 part 2b).
@@ -440,7 +451,10 @@ class _WalkProjection:
 
     def rows_same(self) -> bool:
         """True when every row the facts read still has the fields they read (one O(n) pass)."""
-        return all(tuple(map(msg.get, _REPLAY_IDENTITY_FIELDS)) == fields for msg, fields in self.snapshot)
+        try:
+            return all(_walk_snapshot_fields(msg) == fields for msg, fields in self.snapshot)
+        except Exception:  # a field that cannot be encoded now (or changed while read): treat it as changed
+            return False
 
     def rows_unchanged(self) -> bool:
         """``rows_same`` under the digit limit the facts were built with (the check after a walk)."""
@@ -2235,10 +2249,10 @@ class ReconcileMixin:
             role, content = fields[0], fields[1]
             if type(role) is not str or not (content is None or type(content) in (str, list)):
                 return False
-            # List-valued fields (structured parts, tool calls) are snapshotted by value, so the post-walk re-read
-            # also sees a change made in place; other values compare by identity, then equality.
-            facts.snapshot.append((msg, tuple(copy.deepcopy(value) if type(value) is list else value
-                                              for value in fields)))
+            try:
+                facts.snapshot.append((msg, _walk_snapshot_fields(msg)))
+            except Exception:  # a list that cannot be encoded (or changed while read): the loop runs
+                return False
             text = text_content_for_pattern_matching(content) or ""
             if _IGNORED_REPLAY_PLACEHOLDER_RE.fullmatch(text.strip()):
                 return False  # the ignored-placeholder check reads the live ledger per candidate
