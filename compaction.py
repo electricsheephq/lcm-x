@@ -218,6 +218,7 @@ class _CompressionState:
     threshold_full_sweep_active: bool = False
     budget: Optional[ForegroundBudget] = None
     sweep_deadline: float = 0.0
+    deadline_eligible: bool = False  # #2924: an automatic pre-API pass may yield at the ingest deadline
     sweep_target_tokens: int = 0
     sweep_summary_prefix_before: int = 0
     critical_budget_pressure: bool = False
@@ -1023,6 +1024,8 @@ class CompactionMixin:
                 return messages
             occurrences = self._compress_occurrences
             self._compress_occurrences = None
+            if self._last_compression_status == "deadline_yield":
+                return messages
             scope = _UID_DROP_INPUT.get()
             restore_trimmed = False
             guarded_restore = stubbed_guard_restore = None
@@ -1321,7 +1324,10 @@ class CompactionMixin:
 
     def _new_foreground_budget(self) -> ForegroundBudget:
         soft, hard = self._foreground_budget_seconds()
-        return ForegroundBudget(soft=soft, hard=hard, configured_timeout=self._config.summary_timeout_ms / 1000,
+        idle = self._config.hermes_context_timeout_seconds
+        if idle > 0:
+            hard = min(hard, idle - max(30.0, 0.1 * idle))
+        return ForegroundBudget(soft=min(soft, hard), hard=hard, configured_timeout=self._config.summary_timeout_ms / 1000,
                                 estimates=self.__dict__.setdefault("_foreground_estimates", ForegroundEstimates()))
 
     def _finish_foreground_budget(self, budget: ForegroundBudget, result, observed=None, *, automatic=False) -> None:
@@ -1381,8 +1387,8 @@ class CompactionMixin:
                         " escaped=store_id:%d,role:%s,kind:%s,n:%d" % (*escaped[0], len(escaped)) if escaped else "")
         except Exception:
             logger.debug("LCM compaction stop line failed", exc_info=True)
-        if self._bypasses_lcm_context_management():
-            return  # B5: a bypassed pass owns a local budget; the bound conversation's zero-leaf streak is never its own
+        if reason == "deadline_yield" or self._bypasses_lcm_context_management():
+            return  # A yield or a bypass adds no observation to the conversation's zero-leaf streak.
         try:  # #1162: consecutive over-threshold passes that ran a leaf selection and stored no leaf (in memory)
             streaks, key = self.__dict__.setdefault("_zero_leaf_streaks", {}), self._hold_conversation_key()
             if budget.leaves or (observed if isinstance(observed, (int, float)) else count_messages_tokens(
@@ -2743,6 +2749,41 @@ class CompactionMixin:
         )
         return "next", None
 
+    def _is_host_pre_api_compression(self) -> bool:
+        # Hermes sets the seed under its compression lease, then sets the dispatch generation
+        # for the worker's call to compress(). A seed can outlive its attempt or be replaced
+        # by a retry, so require the active dispatch and its generation on this engine.
+        seed = getattr(self, "_compression_telemetry_seed", None)
+        if self._compress_owner_depth != 1 or not isinstance(seed, dict) or seed.get("trigger_source") != "pre_api":
+            return False
+        host = sys.modules.get("agent.conversation_compression")
+        dispatch = getattr(host, "_COMPRESSOR_ATTEMPT_GENERATION", None)
+        if not isinstance(dispatch, ContextVar):
+            return False
+        generation = dispatch.get(None)
+        return bool(generation and generation == getattr(self, "_compression_cancelled_check_owner", None)
+                    == getattr(self, "_compression_working_attempt_generation", None)
+                    == getattr(self, "_compression_attempt_generation", None))
+
+    def _deadline_yield_eligible(self, state: _CompressionState, force: bool, recovery_attempt: bool) -> bool:
+        """#2924: decided before ingest from what _begin_compression set. A held or over-window request keeps the
+        ordinary exit fit; post-tool unchanged output spends a host attempt, so only automatic pre-API passes yield."""
+        if force or recovery_attempt or state.force_overflow or state.hold_fit_only_requested:
+            return False
+        if (self._config.survival_fit and (ceiling := self._survival_ceiling()) is not None
+                and (state.observed_prompt_tokens or 0) >= ceiling):
+            return False
+        return self._is_host_pre_api_compression()
+
+    def _yield_after_ingest(self, state: _CompressionState) -> bool:
+        now = time.monotonic()
+        if not state.deadline_eligible or now < state.sweep_deadline:
+            return False
+        self._last_compression_status = "deadline_yield"
+        self._pressure_yield_invocation_verdict = "neutral"
+        logger.info("LCM compaction deadline yield: check=after_ingest elapsed=%.1fs", now - state.budget.t0)
+        return True
+
     def _ingest_compression_view(self, state: _CompressionState,
                                  messages: List[Dict[str, Any]],
                                  current_tokens: int = None,
@@ -2751,6 +2792,10 @@ class CompactionMixin:
         """Ingest the replay view and honor cleanup-only or held requests."""
         if self._compaction_is_closing():
             return "return", messages
+        # #2924: the same clock governs the post-ingest check and summary admission.
+        state.budget = self._foreground_budget or self._new_foreground_budget()
+        state.sweep_deadline = state.budget.t0 + state.budget.hard
+        state.deadline_eligible = self._deadline_yield_eligible(state, force, recovery_attempt)
         # Step 1: Ingest new messages into the immutable store. Work from a
         # replay-safe view so quarantined assistant loops do not enter summaries
         # or provider context after the durable row has been written.
@@ -2763,6 +2808,8 @@ class CompactionMixin:
         if self._compress_binding_changed():
             return "return", messages
         self._snapshot_compression_input(getattr(self._thread_context, "compress_refusal", None))
+        if self._yield_after_ingest(state):
+            return "return", messages
         state.working_messages = self._without_known_head_copies(state.working_messages)
         retained_hold = (not force and not recovery_attempt and not state.force_overflow
                          and self._retained_stop_hold_active())
@@ -2889,12 +2936,10 @@ class CompactionMixin:
             and self.threshold_tokens > 0
             and state.estimated_active_tokens >= self.threshold_tokens
         )
-        # #605: one clock from compress() entry; the hard bound keeps today's step checks.
-        state.budget = self._foreground_budget or self._new_foreground_budget()
+        # #605: one clock from compress() entry (set before ingest, #2924); the hard bound keeps today's step checks.
         state.budget.sweep_active = state.threshold_full_sweep_active
         if force or state.force_overflow:  # #605: the soft target is for automatic compactions; these keep the hard bound
             state.budget.soft = 0.0
-        state.sweep_deadline = state.budget.t0 + state.budget.hard
         configured_sweep_target = int(self._config.summary_prefix_target_tokens)
         if configured_sweep_target > 0:
             state.sweep_target_tokens = configured_sweep_target
