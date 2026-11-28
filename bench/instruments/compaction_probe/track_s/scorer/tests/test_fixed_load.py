@@ -21,12 +21,14 @@ MODES = {
     "checkpoints": ["--checkpoints", "2,4"],
     "unsupported": [],
 }
-# SHA-256 over the ordered file names and file-byte digests from main at 4dd077a6.
+# SHA-256 over the ordered file names and file-byte digests from main at 4dd077a6, re-pinned for G1: the only
+# change is four null depth-target keys per event (depth_target_active, depth_target_met, stop_reason,
+# whole_prompt_tokens_after); "unsupported" writes no events and keeps its main pin.
 MAIN_OUTPUTS = {
-    "probes": "83d0cbfe444133f8253107806a898c6f68e2f4ac35657c36ee77abfbee5a5094",
-    "full-stream": "28eacd455effcdc048f88f05108d04ced440cb84f9f582a3b680e39dd2f9b528",
-    "prefix60k": "e34794f1e2b3be3a118e01c23a36e24fe31c327a6ae8b3edd490a1d31d73e833",
-    "checkpoints": "8519fc355c7503413ed150e000bbac0900b53d467eb8c9fecd62de0ef34e61a6",
+    "probes": "961a580487fceb71a00093da34d3c5ec84d2b0f69d23343059fe69f70b4eb10d",
+    "full-stream": "cd774d11506868bc2702f2c7351d3ce8fb9189c7345bc95df74e6d4ff95a36cc",
+    "prefix60k": "899d43d981f2de622b0bf68ca7e0b14e02e2524cb5c05acce3a19091e0825f67",
+    "checkpoints": "4e5512d9fe1d6fbe0eda4628a53d67a0e44dbb4dff408869f477577a8a205ce5",
     "unsupported": "f2425c246e8dde4d7abdafb0c7a89485372daa05cba784cce6851425cf788920",
 }
 
@@ -200,3 +202,37 @@ def test_negative_load_is_argparse_error(replay, capsys):
         run("probes", "--fixed-load-tokens", "-1")
     assert exc.value.code == 2
     assert "--fixed-load-tokens must be non-negative" in capsys.readouterr().err
+
+
+DEPTH_KEYS = ("depth_target_active", "depth_target_met", "stop_reason", "whole_prompt_tokens_after")
+
+
+@pytest.mark.parametrize("sweep", ["missing", "no-target", "target"])
+def test_event_records_depth_target_outcome(replay, monkeypatch, sweep):
+    """G1: event() records the engine's depth-target outcome; an engine without the attribute records nulls."""
+    runner, run = replay
+    state = dict(depth_target_tokens=200_000, depth_target_met=True, stop_reason="depth_target_met",
+                 whole_prompt_tokens_after=187_500, fixed_load_tokens=18_768, leaf_passes=3)
+    if sweep == "no-target":
+        state = dict(status="never_run", stop_reason="")
+
+    class Engine(FakeEngine):
+        def __init__(self, db, sid):
+            super().__init__(db, sid)
+            if sweep != "missing":
+                self._last_threshold_full_sweep = state
+
+    monkeypatch.setattr(sys.modules[__name__], "FakeEngine", Engine)
+    files, engine = run("probes")
+    assert hasattr(engine, "_last_threshold_full_sweep") is (sweep != "missing")
+    events = json.loads(files["summary.json"])["events"]
+    assert events
+    want = {
+        "missing": dict.fromkeys(DEPTH_KEYS),
+        "no-target": dict(depth_target_active=False, depth_target_met=None, stop_reason="",
+                          whole_prompt_tokens_after=None),
+        "target": dict(depth_target_active=True, depth_target_met=True, stop_reason="depth_target_met",
+                       whole_prompt_tokens_after=187_500),
+    }[sweep]
+    for event in events:
+        assert {key: event[key] for key in DEPTH_KEYS} == want

@@ -132,6 +132,15 @@ def actual_horizon(events, source, checkpoint):
 def carry_room(carry):
     return carry.get("empty_no_room", "empty_no_room" in carry.values()) if carry else None
 
+def depth_target_record(sweep):
+    """G1: the depth-target outcome from the engine's `_last_threshold_full_sweep`. An engine without the attribute
+    records nulls; depth_target_active is False when the sweep dict carries no depth target."""
+    sweep = sweep if isinstance(sweep, dict) else None
+    get = (lambda k: sweep.get(k)) if sweep is not None else (lambda k: None)  # noqa: E731
+    return {"depth_target_active": None if sweep is None else "depth_target_tokens" in sweep,
+            "depth_target_met": get("depth_target_met"), "stop_reason": get("stop_reason"),
+            "whole_prompt_tokens_after": get("whole_prompt_tokens_after")}
+
 def replay_estimate(tokens):
     return max(60, tokens / float(os.environ.get("S2_REPLAY_TOKENS_PER_SECOND", "333")))
 
@@ -237,6 +246,7 @@ class Run:
         self.events.append(ev)
         carry = getattr(self.engine, "_last_user_carry", None)
         ev["empty_no_room"] = carry_room(carry) if isinstance(carry, dict) else None
+        ev.update(depth_target_record(getattr(self.engine, "_last_threshold_full_sweep", None)))
         cdir = self.dir / "continuity"  # S6 A2: the assembled context the next model call receives after this event
         cdir.mkdir(exist_ok=True)
         (cdir / f"event-{n}.json").write_text(json.dumps({"event": n, "row_index": i, "source": "system slot + view "
