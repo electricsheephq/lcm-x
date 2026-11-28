@@ -160,10 +160,10 @@ def test_walk_projection_matches_the_per_candidate_loop(tmp_path, monkeypatch, n
     assert with_facts == without
 
 
-def test_walk_projection_reads_rows_as_of_walk_start(tmp_path, monkeypatch):
-    """A host row rewritten between candidates (by another thread; no walk path rewrites a row) is read as
-    of walk start: the same snapshot the walk's prepared identities already take. The per-candidate loop's
-    revalidation stays pinned in test_reconcile_file_race for the paths where the facts are ineligible."""
+@pytest.mark.parametrize("change", ["role", "content-and-call-id", "structured"])
+def test_walk_projection_rerun_when_a_row_changes_during_the_walk(tmp_path, monkeypatch, change):
+    """T1-657: a row rewritten between candidates (by another thread; no walk path rewrites a row) is caught by
+    the one re-read after the walk, and the walk runs again on the per-candidate loop: the loop's answer."""
     from tests.test_issue_10_persisted_output_spillover import SESSION_ID, _engine
 
     stored = [{"role": "user", "content": "Question"}, {"role": "assistant", "content": "Answer"}]
@@ -173,32 +173,44 @@ def test_walk_projection_reads_rows_as_of_walk_start(tmp_path, monkeypatch):
     writer._ingest_messages(stored)
     rows = writer._store.get_session_messages(SESSION_ID)
     writer.shutdown()
-    reader, _ = _engine(tmp_path)
-    project = reader._project_replay_candidate
-    seen = {}
 
-    def visit(run, candidate):
-        if candidate.cursor == 3:
-            monkeypatch.setitem(target, "role", "user")
-            monkeypatch.setitem(target, "content", "New output")
-        project(run, candidate)
-        seen[candidate.cursor] = (candidate.walk_counts is not None,
-                                  any(row is target for row in candidate.candidate_identity_messages))
+    def walk(rewrite):
+        reader, _ = _engine(tmp_path)
+        project = reader._project_replay_candidate
+        passes = []
 
-    monkeypatch.setattr(reader, "_project_replay_candidate", visit)
-    try:
-        tail = [reader._message_replay_identity(row, stored_row=True, allow_pruned_tool_alias=False) for row in rows]
-        cursor = reader._find_reconciled_cursor_for_store_tail(
-            incoming, tail, stored_tail_rows=rows, allow_empty_prefix=True,
-            session_count=len(rows), raw_session_count=len(rows))
-    finally:
-        reader.shutdown()
-    # The decision is the one the list as it stood at walk start gives (cursor 3, the volatile placeholder
-    # filtered), where the per-candidate loop gives 2. #2931 accepted reading a racing row "as of some
-    # instant"; here that instant is the walk's start.
-    assert cursor == 3
-    assert seen[4] == (True, False) and seen[3] == (True, False)
-    assert 2 not in seen
+        def visit(run, candidate):
+            if not passes or candidate.cursor >= passes[-1][-1][0]:
+                passes.append([])
+            if rewrite and candidate.cursor == 3:
+                if change == "role":
+                    monkeypatch.setitem(target, "role", "user")
+                else:
+                    monkeypatch.setitem(target, "content", [{"type": "text", "text": "New output"}]
+                                        if change == "structured" else "New output")
+                    monkeypatch.setitem(target, "tool_call_id", "new-call")
+            project(run, candidate)
+            passes[-1].append((candidate.cursor, candidate.walk_counts is not None))
+
+        monkeypatch.setattr(reader, "_project_replay_candidate", visit)
+        try:
+            tail = [reader._message_replay_identity(row, stored_row=True, allow_pruned_tool_alias=False)
+                    for row in rows]
+            cursor = reader._find_reconciled_cursor_for_store_tail(
+                incoming, tail, stored_tail_rows=rows, allow_empty_prefix=True,
+                session_count=len(rows), raw_session_count=len(rows))
+            return cursor, passes, getattr(reader, "_walk_reruns", 0)
+        finally:
+            reader.shutdown()
+            monkeypatch.undo()
+
+    # Unchanged rows: one pass on the facts, no rerun.
+    cursor, passes, reruns = walk(rewrite=False)
+    assert (cursor, reruns) == (3, 0) and passes == [[(4, True), (3, True)]]
+    # A row rewritten at cursor 3: the facts' pass is discarded and the loop decides (cursor 2, as on the loop).
+    cursor, passes, reruns = walk(rewrite=True)
+    assert (cursor, reruns) == (2, 1)
+    assert passes == [[(4, True), (3, True)], [(4, False), (3, False), (2, False)]]
 
 
 def test_walk_projection_build_is_linear(tmp_path, monkeypatch):
@@ -241,3 +253,34 @@ def test_walk_projection_build_is_linear(tmp_path, monkeypatch):
         reader.shutdown()
     assert counts == {"text": 64, "regex": 32, "identity": 64}
     assert len(buffers) == 1
+
+
+def test_marker_rewrite_between_candidates_reruns_on_the_default_path(tmp_path, monkeypatch):
+    """The marker-rewrite cell of test_reconcile_file_race on the default path: the re-read catches the
+    rewrite and the loop's final cursor (0: the marker now names a missing spill) stands."""
+    from tests.test_issue_10_persisted_output_spillover import SESSION_ID, _engine, _marker, _messages, _write_output
+
+    spill = tmp_path / "hermes" / "cache" / "spillover" / "call_spill.txt"
+    stored = _messages(_write_output(spill))
+    incoming = [dict(m) for m in stored] + [{"role": "user", "content": "Fresh turn"}]
+    writer, _ = _engine(tmp_path)
+    writer._ingest_messages(stored)
+    rows = writer._store.get_session_messages(SESSION_ID)
+    writer.shutdown()
+    reader, _ = _engine(tmp_path)
+    project = reader._project_replay_candidate
+
+    def visit(run, candidate):
+        if candidate.cursor == 2:
+            monkeypatch.setitem(incoming[1], "content", _marker(spill.with_name("missing.txt")))
+        project(run, candidate)
+
+    monkeypatch.setattr(reader, "_project_replay_candidate", visit)
+    try:
+        tail = [reader._message_replay_identity(row, stored_row=True, allow_pruned_tool_alias=False) for row in rows]
+        cursor = reader._find_reconciled_cursor_for_store_tail(
+            incoming, tail, stored_tail_rows=rows, allow_empty_prefix=True,
+            session_count=len(rows), raw_session_count=len(rows))
+        assert (cursor, getattr(reader, "_walk_reruns", 0)) == (0, 1)
+    finally:
+        reader.shutdown()

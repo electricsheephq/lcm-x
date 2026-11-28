@@ -1,6 +1,7 @@
 """Cursor and row preservation with the #2924 walk memo enabled and bypassed."""
 
 from copy import deepcopy
+from types import SimpleNamespace
 import subprocess
 import sys
 
@@ -14,9 +15,9 @@ from tests.test_issue_772_replay_keeps_host_stubs import CLEARED
 
 
 def _per_candidate_loop(reader, patch):
-    """#2924 2b: these cells rewrite a host row between candidates from a test hook, standing in for another
-    thread; no walk path rewrites a row. They pin the per-candidate loop (#2959), which still runs whenever
-    the whole-list facts are ineligible; the facts' snapshot semantics are pinned in test_issue_2924_walk_projection."""
+    """These cells assert the per-candidate loop's own revalidation (its state on candidates before and after a
+    hook rewrites a row). On the default path the T1-657 re-read reruns the walk on this loop, so the final
+    cursor is the same; test_issue_2924_walk_projection pins that rerun on the default path."""
     patch.setattr(reader, "_build_walk_projection", lambda run: False)
 
 
@@ -68,13 +69,22 @@ def _compare(
                         if hasattr(run, "walk_projection"):
                             run.walk_projection = False  # #2924 2b: the oracle bypasses the whole-list facts too
 
+                projections = []
+
                 def visit(run, candidate):
+                    # T1-657: a walk that read whole-list facts runs again on the per-candidate loop when a
+                    # row changed during it, so candidates are visited twice; the cells assert on the final pass.
+                    if visits and candidate.cursor >= visits[-1]:
+                        for record in (visits, recovery, cleanup, projections):
+                            record.clear()
                     visits.append(candidate.cursor)
                     if project is not None:
                         project(candidate, recovery, patch)
                     project_candidate(run, candidate)
                     if observe_projection is not None:
-                        observe_projection(candidate)
+                        projections.append(SimpleNamespace(**{
+                            key: list(value) if isinstance(value, list) else value
+                            for key, value in vars(candidate).items()}))
 
                 def observe_recovery(run, candidate):
                     collect(run, candidate)
@@ -90,6 +100,8 @@ def _compare(
                 cursor = reader._find_reconciled_cursor_for_store_tail(
                     incoming, tail, stored_tail_rows=rows, allow_empty_prefix=True,
                     session_count=len(rows), raw_session_count=len(rows))
+                for projection in projections:
+                    observe_projection(projection)
             observations.append((cursor, visits, recovery, cleanup))
             literal_counts.append(literals)
             assert visits
@@ -186,7 +198,6 @@ def test_literal_pruned_cursor_oracle(tmp_path, monkeypatch, case):
     # A role-keyed cache with full validation would still thrash between a and b.
     cursor, *_ = _compare(
         tmp_path, monkeypatch, older + suffix, incoming, project, pin_literals=case == "literal-call-id",
-        configure=_per_candidate_loop if rewrite else None,
     )
     assert cursor == len(suffix) - bool(rewrite)
 

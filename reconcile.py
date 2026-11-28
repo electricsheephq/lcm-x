@@ -435,6 +435,14 @@ class _WalkProjection:
     np_user_idx: list[int]
     buffers: list[list] = field(default_factory=list)
     buffer_counts: tuple[int, int] = (-1, -1)
+    # T1-657: each row's replay-identity fields as the facts read them (identity first, then equality).
+    snapshot: list[tuple[Dict[str, Any], tuple]] = field(default_factory=list)
+
+    def rows_unchanged(self) -> bool:
+        """True when every row the facts read still has the fields they read (one O(n) pass after a walk)."""
+        if sys.get_int_max_str_digits() != self.digit_limit:
+            return False
+        return all(tuple(map(msg.get, _REPLAY_IDENTITY_FIELDS)) == fields for msg, fields in self.snapshot)
 
     def counts(self, cursor: int) -> tuple[int, int]:
         return bisect_left(self.vis_pos, cursor), bisect_left(self.np_pos, cursor)
@@ -2219,9 +2227,11 @@ class ReconcileMixin:
                 continue
             if type(msg) is not dict:
                 return False
-            role, content = msg.get("role"), msg.get("content")
+            fields = tuple(map(msg.get, _REPLAY_IDENTITY_FIELDS))
+            role, content = fields[0], fields[1]
             if type(role) is not str or type(content) is not str:
                 return False
+            facts.snapshot.append((msg, fields))
             text = text_content_for_pattern_matching(content) or ""
             if _IGNORED_REPLAY_PLACEHOLDER_RE.fullmatch(text.strip()):
                 return False  # the ignored-placeholder check reads the live ledger per candidate
@@ -2885,6 +2895,22 @@ class ReconcileMixin:
         return identity
 
     def _find_reconciled_cursor_for_store_tail(
+        self, messages: List[Dict[str, Any]], stored_tail: list[tuple[str, str, str, str, str]], **kwargs,
+    ) -> int | None:
+        """The restart cursor walk. T1-657: a walk that read whole-list facts re-reads, once, the fields of
+        every row those facts read; if a row changed during the walk, the walk runs again on the
+        per-candidate loop (#2959), which reads each row on every candidate."""
+        runs: list[_TailReplayRun] = []
+        cursor = self._walk_store_tail(messages, stored_tail, runs=runs, **kwargs)
+        facts = runs[0].walk_projection if runs else None
+        if facts and not facts.rows_unchanged():
+            self._walk_reruns = getattr(self, "_walk_reruns", 0) + 1
+            logger.info("LCM restart walk ran again on the per-candidate loop: a row changed during the walk "
+                        "(session=%s incoming=%d cursor=%s)", self._session_id, len(messages), cursor)
+            cursor = self._walk_store_tail(messages, stored_tail, per_candidate_loop=True, **kwargs)
+        return cursor
+
+    def _walk_store_tail(
         self,
         messages: List[Dict[str, Any]],
         stored_tail: list[tuple[str, str, str, str, str]],
@@ -2897,6 +2923,8 @@ class ReconcileMixin:
         content_cut: int | None = None,
         cut_budget: int | None = None,
         uid_cursor: int = 0,
+        per_candidate_loop: bool = False,
+        runs: list | None = None,
     ) -> int | None:
         run = _TailReplayRun(
             messages=messages,
@@ -2906,6 +2934,10 @@ class ReconcileMixin:
             raw_session_count=raw_session_count,
         )
         self._prepare_tail_replay_run(run)
+        if per_candidate_loop:
+            run.walk_projection = False
+        if runs is not None:
+            runs.append(run)
         messages = run.messages
         active_identity = run.active_identity
         pruned_source_ids = run.pruned_source_ids
