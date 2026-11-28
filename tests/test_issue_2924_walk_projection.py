@@ -72,6 +72,12 @@ def _inputs():
     # #259 shape: a stored window whose tool anchor is followed directly by a stored user turn.
     yield "user_right_after_anchor", adj, adj[tool_at - 1 : tool_at + 2] + new
     yield "user_right_after_anchor_two", adj, adj[tool_at - 3 : tool_at + 2]
+    shaped = [dict(m, content=None) if m.get("tool_calls") else dict(m) for m in hist]
+    for m in shaped[2::10]:
+        if m["role"] == "tool":
+            m["content"] = [{"type": "text", "text": m["content"]}]
+    yield "none_and_list_content_replay", shaped, shaped + new
+    yield "none_and_list_content_window", shaped, shaped[-20:-14] + new
     yield "volatile_rows", hist, _convo("v", 4, long=True, rng=random.Random(1)) + new
     for seed in range(6):
         r = random.Random(seed)
@@ -426,3 +432,37 @@ def test_snapshot_sees_a_nested_type_change_and_unencodable_content_keeps_the_lo
         assert engine._build_walk_projection(run) is False
     finally:
         engine.shutdown()
+
+
+def test_a_limit_change_during_a_facts_candidate_reruns(tmp_path, monkeypatch):
+    """Review (Claude, guard delta): a lasting digit-limit change made while a candidate reads the facts
+    (after its projection) marks the walk stale, so it runs again on the loop."""
+    import sys as _sys
+    from tests.test_issue_10_persisted_output_spillover import SESSION_ID, _engine as _spill_engine
+
+    stored = [{"role": "user", "content": "Question"}, {"role": "assistant", "content": "Answer"}]
+    incoming = [dict(m) for m in stored] + [{"role": "assistant", "content": "Other"},
+                                            {"role": "user", "content": "Fresh"}]
+    writer, _ = _spill_engine(tmp_path)
+    writer._ingest_messages(stored)
+    rows = writer._store.get_session_messages(SESSION_ID)
+    writer.shutdown()
+    reader, _ = _spill_engine(tmp_path)
+    project = reader._project_replay_candidate
+    original = _sys.get_int_max_str_digits()
+
+    def visit(run, candidate):
+        project(run, candidate)
+        if candidate.cursor == 4 and candidate.walk_counts is not None:
+            _sys.set_int_max_str_digits(original + 1000 if original else 5000)
+
+    monkeypatch.setattr(reader, "_project_replay_candidate", visit)
+    try:
+        tail = [reader._message_replay_identity(row, stored_row=True, allow_pruned_tool_alias=False) for row in rows]
+        reader._find_reconciled_cursor_for_store_tail(
+            incoming, tail, stored_tail_rows=rows, allow_empty_prefix=True,
+            session_count=len(rows), raw_session_count=len(rows))
+        assert getattr(reader, "_walk_reruns", 0) == 1
+    finally:
+        _sys.set_int_max_str_digits(original)
+        reader.shutdown()

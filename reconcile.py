@@ -2304,7 +2304,7 @@ class ReconcileMixin:
                 run.walk_facts = facts
         if facts and facts.digit_limit != sys.get_int_max_str_digits():
             # The candidates so far read the facts; they stand only if no row had changed by now.
-            run.walk_facts_stale = not facts.rows_same()
+            run.walk_facts_stale = run.walk_facts_stale or not facts.rows_same()
             facts = run.walk_projection = False
         if facts:
             # #2924 2b: the same lists 2959's loop builds, read from whole-list facts.
@@ -3001,6 +3001,9 @@ class ReconcileMixin:
             cuts_left -= 1
             candidate_messages = messages[:cursor]
             candidate = _TailReplayCandidate(cursor=cursor, candidate_messages=candidate_messages)
+            if run.walk_projection and run.walk_projection.digit_limit != sys.get_int_max_str_digits():
+                # The limit changed while the previous candidate read the facts: that answer may be stale.
+                run.walk_facts_stale = True
             self._project_replay_candidate(run, candidate)
             candidate_visible_messages = candidate.candidate_visible_messages
             filtered_candidate_placeholders = candidate.filtered_candidate_placeholders
