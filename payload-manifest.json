@@ -1,12 +1,12 @@
 {
-  "source_sha": "0ab1160716f1c5167d17885a92aaa1ed10b0919f",
-  "tooling_sha": "0ab1160716f1c5167d17885a92aaa1ed10b0919f",
+  "source_sha": "ddbdaebc000e05f6c150966a2fdd580c8cc5097e",
+  "tooling_sha": "ff544e6d51138fd00482f9083daf1e1e0b573f70",
   "allowlist_sha256": "83b8bf2418d229639abd5bd72bae468b6263549fa601bb763943864add830f07",
   "builder_version": 2,
   "tooling_dirty": false,
   "readme_omitted_links": [],
   "file_count": 127,
-  "total_bytes": 5127886,
+  "total_bytes": 5183919,
   "files": [
     {
       "path": "LICENSE",
@@ -16,7 +16,7 @@
     {
       "path": "README.md",
       "bytes": 1094,
-      "sha256": "34508eede073a3bfb9bbc0b882ecfc1070254bac99c2ba4d4711de321345181f"
+      "sha256": "8f8701d7773b3d8c05907ca8927d16dc4ad24fdb8af049c4f1b4a5529a4857b0"
     },
     {
       "path": "__init__.py",
@@ -90,8 +90,8 @@
     },
     {
       "path": "command_doctor.py",
-      "bytes": 41350,
-      "sha256": "619ad6f045ff5d3eb70a1ad427387b37e0662c7987bdfbab094b0e2f9f3fc92f"
+      "bytes": 47589,
+      "sha256": "52f0bc30238dd22115705e254d37daedd21707bc2ebd45eec32ce0fc12e8aaf7"
     },
     {
       "path": "command_router.py",
@@ -100,13 +100,13 @@
     },
     {
       "path": "command_status.py",
-      "bytes": 14735,
-      "sha256": "4b92791b6b308c7bed4b59b2e9969a1156213200b358282950d2db6d9e3da479"
+      "bytes": 14896,
+      "sha256": "ce9423e9c1a16a3851cfc67546f846e66b9a71a85ddcdf90b9e14560195f4f5c"
     },
     {
       "path": "compaction.py",
-      "bytes": 264128,
-      "sha256": "4ea176afa4290a4d213325db6f5fdb71f271e34d070006d8a2b8f5c72e2b8794"
+      "bytes": 268891,
+      "sha256": "478a4b86458e3152bafaafd3bdc2a2ec9e6753b88f0dc2ddff89c7db6c6b5f0c"
     },
     {
       "path": "compaction_policy.py",
@@ -140,13 +140,13 @@
     },
     {
       "path": "db_bootstrap.py",
-      "bytes": 167943,
-      "sha256": "5cb560a9235ef19ef7da519798c1dfa22698a226ae5199ffba6ad842bafb3475"
+      "bytes": 169098,
+      "sha256": "a186fa72bd78800682c5e95c959df5f8f549d7257d054ce02fd97ee6e3e8e2c7"
     },
     {
       "path": "diagnostics.py",
-      "bytes": 23436,
-      "sha256": "0835d644fcadfab71634937ebf848c1b0e630af24a51dbc56000097d2746b412"
+      "bytes": 23858,
+      "sha256": "0f0596c6362d546abb20f7227c2df54a9b6a7122098e0b1ef6b40f69296ab640"
     },
     {
       "path": "embedding_maintenance.py",
@@ -165,8 +165,8 @@
     },
     {
       "path": "engine.py",
-      "bytes": 732822,
-      "sha256": "4b626c5bb117e8e4df36bd59d453f8f61a3b58e440e4e24eb5399196eb730e4f"
+      "bytes": 738340,
+      "sha256": "a140eaf84527ee359cbb597ebd726fd0d234502e281266c17cd5a131b595a7f4"
     },
     {
       "path": "engine_registry.py",
@@ -255,8 +255,8 @@
     },
     {
       "path": "host_uid.py",
-      "bytes": 44864,
-      "sha256": "4affd8318651b22f5a91c39b6c64649ebac773484a7b023a3c20529f3a2ffade"
+      "bytes": 45332,
+      "sha256": "97efc0ed0deca11df2e9fbc7570284c238602f89eb6e996a2431c38e92921d64"
     },
     {
       "path": "host_uid_emit.py",
@@ -330,8 +330,8 @@
     },
     {
       "path": "lifecycle_state.py",
-      "bytes": 49108,
-      "sha256": "033bf4cb6a58b9076e89fc896f2aa7d616470e66d9abf619bbd457bb30f382b5"
+      "bytes": 57421,
+      "sha256": "a7eb103f9c87f95d1fb6a42258eae3a051f59d1bc80e736c3903e4ce522e90b6"
     },
     {
       "path": "maintenance.py",
@@ -381,7 +381,7 @@
     {
       "path": "plugin.yaml",
       "bytes": 887,
-      "sha256": "a9f3c6cf175844579e3953626b5c5e4b125ebb54e1256d59a93c5e35fc6e54d0"
+      "sha256": "f9a03690180432a16300345f95063bbd22e022c9477560cc710ed6eed77c97ee"
     },
     {
       "path": "plugin_identity.py",
@@ -430,8 +430,8 @@
     },
     {
       "path": "reconcile.py",
-      "bytes": 251535,
-      "sha256": "a9ce27a31770b4ed84c558af550d0528d285bf75a6762ad3b24033e48201ff45"
+      "bytes": 276542,
+      "sha256": "6df1f9d52f9da1f159d9bb97bd67d4887abb8bf547e88a27965dd4cf8daecf17"
     },
     {
       "path": "recorder.py",
@@ -445,8 +445,8 @@
     },
     {
       "path": "reset_state.py",
-      "bytes": 5263,
-      "sha256": "88b7e56cd2f30ccde332286c96547fffbba60db05e76c91aa296019103dad6f6"
+      "bytes": 5306,
+      "sha256": "c7eca201b45b406dd24cf6587fc4a5b3c6ae083b858f5589f2061fa4c934361f"
     },
     {
       "path": "retrieval_context.py",
@@ -535,13 +535,13 @@
     },
     {
       "path": "skills/hermes-lcm/references/configuration.md",
-      "bytes": 50133,
-      "sha256": "3bc4105a66f11bd0432446fbb8f2d4fe71a6768a95503137ce6f80e495bd8d96"
+      "bytes": 50457,
+      "sha256": "8ad4ecbec926b1b5cb29efac8cddb0dc01501d41fb8d67abec01ebf60da31795"
     },
     {
       "path": "skills/hermes-lcm/references/diagnostics.md",
-      "bytes": 11054,
-      "sha256": "0f58b367b818447b1e45249c86b146fb2de4d8cc9793d7fb87343ae92f0dfaeb"
+      "bytes": 11939,
+      "sha256": "3f488a486838a64ad577779db12de98b050fbbcb8c1c20744889148f5b9e55f7"
     },
     {
       "path": "skills/hermes-lcm/references/recall-policy.md",
@@ -555,8 +555,8 @@
     },
     {
       "path": "skills/hermes-lcm/references/session-lifecycle.md",
-      "bytes": 7970,
-      "sha256": "0c2733d76c03f504c1ca0af1674de878ce3b60f3ecbd1f74f620131188558f77"
+      "bytes": 10584,
+      "sha256": "caab791839d13acc484a044bcf825de6285915b4673e5ab91b046c176f0ade62"
     },
     {
       "path": "sqlite_session.py",
@@ -625,8 +625,8 @@
     },
     {
       "path": "tools.py",
-      "bytes": 277004,
-      "sha256": "d34eefe57a1d20007310f3a5ea3eac8a7b468efab4446a76a0f6ee16fd4d51e1"
+      "bytes": 277125,
+      "sha256": "5a4253440bf293024f45e7a67c143908aa3c7e7522cf4f8aee2b3ee16ab20aab"
     },
     {
       "path": "trajectory_store.py",
