@@ -6,6 +6,27 @@ including the `v1.0.0-beta.*` prereleases, have none. GitHub Releases are publis
 
 ## Unreleased
 
+## v0.30.5 (compaction makes progress again when a session's first rows were stored under its session id)
+
+- Fix: compaction publishes again for a session whose early rows were stored under its session id and that later
+  bound to its gateway conversation. On v0.30.0 to v0.30.4 every pass of such a session paid for a summary call and
+  published nothing; nothing was lost. Publication now moves the session's own rows to the gateway conversation, in
+  its own transaction, and only when that conversation is bound to the session. It never moves rows already covered
+  by a summary, a helper agent's rows or another conversation's rows, and it deletes, copies and reorders no row
+  (#1250, by #3125).
+- Fix: when a session moves from its session id to its gateway conversation, its latest un-summarized turn is no
+  longer stored a second time (#1250).
+- Fix: a window bound to the session id that comes back does not store the moved rows again. It skips a row only on
+  an equal timestamp or, with `LCM_HOST_MESSAGE_UID=on`, the same message UID and bytes; a new message with the same
+  text is still stored (#1250).
+- New: when two windows compact the same session, the one that lost rows to the other shows the reason
+  `session_owned_by_other_window` in `/lcm status` and `/lcm doctor`, logs one warning, and stops paying for summary
+  calls that would be refused until it publishes or restarts (#1250).
+- New: `/lcm doctor` counts possible copies from two windows on one session (`two_window_replay_copies`), read-only
+  (#1250).
+- No schema change and no new setting; the move writes new keys into the existing `metadata` table. Keep one window
+  compacting a given session until v0.31.0 (#2938). The known issues are in the v0.30.5 release notes.
+
 ## v0.30.4 (a user message kept in the prompt and in the store after compaction)
 
 - Fix: a message the host carried only in a hidden `api_content` field is now stored once, as a recall-only row
