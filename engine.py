@@ -8255,7 +8255,7 @@ class LCMEngine(
                     sender_capture.try_update(self)
                 if slice_rows:
                     self._ingest_slice_cut = (prepared.get("slice_end", len(messages)), prepared.get("slice_whole", ""),
-                                              prepared.get("slice_carry"))
+                                              prepared.get("slice_carry"), prepared.get("slice_restart"))
                 try:
                     return finish()
                 except Exception as exc:
@@ -8278,11 +8278,15 @@ class LCMEngine(
 
         walk, reruns = getattr(self, "_walk_seconds", 0.0), getattr(self, "_walk_reruns", 0)
         status = self._last_ingest_deadline_status = dict(
-            slices=0, rows_stored=0, rows_left=0, yielded=False, whole="", walk_seconds=0.0, walk_reruns=0)
+            slices=0, rows_stored=0, rows_left=0, yielded=False, whole="", walk_seconds=0.0, walk_reruns=0,
+            restart_moved=False, restart_check_seconds=0.0)
         try:
             self._ingest_slice_cut = None
             active = self._ingest_messages(messages, slice_rows=size, **pairs)
-            end, status["whole"], self._ingest_slice_carry = self.__dict__.pop("_ingest_slice_cut", None) or (n, "", None)
+            end, status["whole"], self._ingest_slice_carry, restart = (
+                self.__dict__.pop("_ingest_slice_cut", None) or (n, "", None, None))
+            if restart is not None:  # the restart check moved the cut (or made the slice whole), and its cost
+                status["restart_moved"], status["restart_check_seconds"] = restart
             status["slices"], status["rows_stored"] = 1, written()
             while end < n and not self._compress_binding_changed():
                 if time.monotonic() >= deadline:
@@ -8300,6 +8304,21 @@ class LCMEngine(
             status.update(walk_seconds=getattr(self, "_walk_seconds", 0.0) - walk,
                           walk_reruns=getattr(self, "_walk_reruns", 0) - reruns)
         return active
+
+    def _ingest_slice_restart_end(self, reader, messages, end, consumed_pairs):
+        """#2924: a cold restart at cursor ``end`` suppresses durable tool pairs it finds replayed after a cursor
+        above 0, which a whole-list ingest at cursor 0 stores (#259). Move the cut past every such pair, never
+        before a tool row, until stable; ``len(messages)`` means the slice is the whole list, as on the base."""
+        n = len(messages)
+        while end < n:
+            replayed = self._replayed_tool_segment_indexes_after_cursor(
+                reader, end, **({"consumed_pairs": consumed_pairs} if consumed_pairs else {}))
+            if not replayed:
+                break
+            end = max(replayed) + 1
+            while end < n and str(messages[end].get("role") or "") == "tool":
+                end += 1
+        return end
 
     @staticmethod
     def _ingest_slice_end(messages, cursor, size, stored, decided, whole=""):
@@ -9775,6 +9794,15 @@ class LCMEngine(
                      "replayed", "remainders", "matched", "explained", "kept_results", "positional"))],
                 "boundary_pending" if compression_boundary_ingest_pending else "placeholder_evidence"
                 if empty_session_placeholder_budget or empty_session_placeholder_ordinals else "")
+            if end < n:
+                started, before = _perf_counter(), end
+                end = self._ingest_slice_restart_end(
+                    reconcile_messages if reconciled_existing_session else self._warm_cold_reader_replay_messages(
+                        messages, fresh_replay_messages, ignored_original_messages, scan_start),
+                    messages, end, consumed_pairs)
+                prepared["slice_restart"] = (end != before, _perf_counter() - started)
+                if end >= n:
+                    prepared["slice_whole"] = "restart_replay"
             if end < n:
                 prepared["slice_end"] = n = end
                 same = active_replay_messages is replay_messages
