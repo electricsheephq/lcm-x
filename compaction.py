@@ -110,6 +110,7 @@ def _counted_compaction(operation):
                 return messages
             self._compaction_inflight += 1
         raw = messages
+        restore_mark, outer_mark = False, None
         try:
             messages, host_view = self._canonical_host_view(messages)
         except Exception as exc:
@@ -124,14 +125,18 @@ def _counted_compaction(operation):
             return messages
         else:
             # This call's generated pairs win over a caller-supplied keyword: they match the copy made here.
+            # #2924: the yield mark belongs to this invocation; a reentrant call starts clear and restores it.
+            outer_mark, self._thread_context.deadline_yield_list = (
+                getattr(self._thread_context, "deadline_yield_list", None), None)
+            restore_mark = True
             result = operation(self, messages, *args, **{**kwargs, **host_view})
             # #2924: a deadline yield hands the host back its own list, not the canonical copy.
             # The mark names this call's own list on this thread, so a child or later call never inherits it.
             yielded = result is messages and getattr(self._thread_context, "deadline_yield_list", None) is messages
             return raw if result is _OWNER_REFUSED or yielded else result
         finally:
-            if getattr(self._thread_context, "deadline_yield_list", None) is messages:
-                self._thread_context.deadline_yield_list = None
+            if restore_mark:
+                self._thread_context.deadline_yield_list = outer_mark
             with self._compaction_gate:
                 self._compaction_inflight -= 1
                 self._compaction_gate.notify_all()

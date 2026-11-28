@@ -1145,8 +1145,9 @@ What the main knobs do:
   only. When the profile has a Hermes `config.yaml`, LCM-X reads the host idle limit the way Hermes resolves it, and
   caps the budget at that limit minus the greater of 30 seconds and 10% of the limit. A missing or unreadable
   `compression.context_timeout_seconds` keeps the Hermes default, which is enabled. An enabled limit is raised to at
-  least a finite positive `auxiliary.compression.timeout` and to at least 300 seconds. A zero, negative or NaN value
-  disables the limit, and LCM-X then uses its own hard bound, as it does when no Hermes config can be read.
+  least the greater of `auxiliary.compression.timeout` and 300 seconds (a NaN auxiliary value raises nothing). A zero
+  or negative value disables the limit, and LCM-X then uses its own hard bound, as it does when the profile has no
+  `config.yaml`, when the limit is infinite, or when it is NaN (Hermes then times out at once, whatever LCM-X does).
   An auxiliary timeout written as an environment reference uses the 300-second floor. When ingest reaches the
   deadline on an identified automatic pre-API pass, the pass reports `deadline_yield`, returns the original host
   list, and keeps the committed ingest. Post-tool passes, calls without an identifiable trigger, manual compression,

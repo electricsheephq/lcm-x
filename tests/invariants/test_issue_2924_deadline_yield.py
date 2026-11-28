@@ -243,13 +243,15 @@ def test_t5_host_uses_three_attempts_without_rearming(engine, monkeypatch, host_
 _CY, _HD = "config_yaml:compression.context_timeout_seconds", "hermes_default:compression.context_timeout_seconds"
 
 
-# Hermes resolves an enabled watchdog to at least max(idle, auxiliary timeout, 300 s); an absent key keeps its default
-# (enabled), and an explicit zero, negative or NaN idle disables it. With no Hermes config, LCM-X keeps its own bound.
+# Hermes resolves an enabled watchdog to max(idle, max(auxiliary timeout, 300 s)) unless that is NaN; a readable profile
+# without the key keeps its default (enabled); zero or negative disables it. With no readable profile, a NaN idle or an
+# infinite limit, LCM-X keeps its own bound.
 @pytest.mark.parametrize(("value", "auxiliary", "configured_hard", "idle", "hard", "source"), [
     ("20", None, None, 300, 120, _CY),
     ("400", None, 500, 400, 360, _CY),
     ("100", 600, 700, 600, 540, _CY),
-    pytest.param("60", '"NaN"', None, 300, 120, _CY, id="nan-aux"),
+    pytest.param("60", '"NaN"', None, 60, 30, _CY, id="nan-aux-raises-nothing"),
+    pytest.param("60", ".inf", 500, 0, 500, _CY, id="inf-aux-never-fires"),
     pytest.param("20", 0, 500, 300, 270, _CY, id="zero-aux"),
     pytest.param("20", -5, 500, 300, 270, _CY, id="negative-aux"),
     pytest.param("20", "false", 500, 300, 270, _CY, id="false-aux"),
@@ -262,13 +264,15 @@ _CY, _HD = "config_yaml:compression.context_timeout_seconds", "hermes_default:co
     pytest.param("bad", None, 500, 300, 270, _HD, id="unreadable-idle-keeps-hermes-default"),
     pytest.param("<absent>", None, 500, 300, 270, _HD, id="absent-key"),
     pytest.param("<list>", None, 500, 300, 270, _HD, id="non-dict-section"),
+    pytest.param("<empty>", None, 500, 300, 270, _HD, id="empty-profile-keeps-hermes-default"),
     pytest.param(None, None, 500, 0, 500, "default", id="no-hermes-config"),
 ])
 def test_t6_host_idle_margin(engine, tmp_path, monkeypatch, value, auxiliary, configured_hard, idle, hard, source):
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     monkeypatch.setenv("LCM_SUMMARY_TIMEOUT_MS", "900000")
     if value is not None:
-        config = {"<absent>": "compression:\n  enabled: true\n", "<list>": "compression:\n  - 1\n"}.get(
+        config = {"<absent>": "compression:\n  enabled: true\n", "<list>": "compression:\n  - 1\n",
+                  "<empty>": "{}\n"}.get(
             value, f"compression:\n  context_timeout_seconds: {value}\n")
         if auxiliary is not None:
             config += f"auxiliary:\n  compression:\n    timeout: {auxiliary}\n"
@@ -328,3 +332,25 @@ def test_a_list_measured_over_the_ceiling_never_yields(engine, monkeypatch, host
     assert engine.last_compression_status != "deadline_yield"
     assert result and engine._survival_measure(result) <= ceiling
     assert _digests(stored_rows(engine)) == _digests(view)
+
+
+def test_a_reentrant_call_keeps_the_outer_yield_mark(engine, view, monkeypatch, host_dispatch):
+    # Review round 2: the mark belongs to its invocation; a call reentering with the canonical list neither takes the
+    # outer yield's exit nor clears the outer mark.
+    view[0]["content"] += "\ud800"  # the canonical copy differs from the raw list
+    original = engine._yield_after_ingest
+    inner = []
+
+    def reenter(state, messages):
+        yielded = original(state, messages)
+        if yielded:
+            inner.append(engine.compress(messages, current_tokens=8000))
+        return yielded
+
+    monkeypatch.setattr(engine, "_yield_after_ingest", reenter)
+    with monkeypatch.context() as patch:
+        _late_ingest(engine, patch)
+        with host_dispatch("pre_api"):
+            result = engine.compress(view, current_tokens=8000)
+    assert inner, "the reentrant call ran"
+    assert result is view
