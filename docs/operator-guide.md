@@ -1148,7 +1148,11 @@ What the main knobs do:
   Other literal auxiliary timeout values leave the idle limit at its configured value. LCM-X uses its own hard bound
   if the host limit is disabled or unreadable. If the host enforces an unreadable limit, keep the hard bound below it by the
   same margin. When ingest reaches the deadline on an identified automatic pre-API pass, the pass reports
-  `deadline_yield`, returns the original host list, and keeps the committed ingest. Post-tool passes, calls without
+  `deadline_yield`, returns the original host list, and keeps the committed ingest. On such a pass ingest stores new
+  rows in committed slices of at most 2,000 rows and checks the deadline between slices, so a long restart batch can
+  stop part-way; the next pass continues from the last committed slice. The first slice always runs, and a batch whose
+  cut a restart could read differently is stored whole. The stop line then carries
+  `ingest=walk:<s>,slices:<n>,rows:<n>,left:<n>,reruns:<n>,whole:<reason>`. Post-tool passes, calls without
   an identifiable trigger, manual compression, forced overflow recovery, and host recovery attempts continue through
   their normal paths. So do automatic passes held for a fit or at an enabled survival fit ceiling.
   When no call fits, a forced overflow recovery assembles to its cap with
