@@ -106,6 +106,8 @@ def _shapes(uid):
         # T1-661: a cursor-0 batch re-sending stored rows in its middle and at its end.
         "copies_in_batch": (history, new[:20] + history[1:40] + new[20:] + history[40:70]),
         "copies_mid_only": (history, new[:20] + history[1:40] + new[20:]),
+        # A stale window from inside the stored tail, then new rows: a restart could not find a cut by the tail.
+        "tail_window": (history, history[-20:-15] + new),
     }
 
 
@@ -138,7 +140,7 @@ def _run(slices, root, history, incoming, *, k=None, mode="once"):
 
 @pytest.mark.parametrize("uid", ["on", "off"])
 @pytest.mark.parametrize("mode", ["warm", "cold", "yield"])
-@pytest.mark.parametrize("shape", ["copies_in_batch", "copies_mid_only", "no_match"])
+@pytest.mark.parametrize("shape", ["copies_in_batch", "copies_mid_only", "no_match", "tail_window"])
 @pytest.mark.parametrize("k", [1, 3])
 def test_yield_then_follow_ups_store_what_one_ingest_stores(slices, tmp_path, monkeypatch, uid, mode, shape, k):
     monkeypatch.setenv("LCM_HOST_MESSAGE_UID", uid)
@@ -157,8 +159,9 @@ def test_yield_then_follow_ups_store_what_one_ingest_stores(slices, tmp_path, mo
         previous_cursor, previous_rows = cursor, rows
     if mode != "yield":
         assert len(passes) - 1 <= 3
-    if shape == "copies_in_batch":
-        # Re-sent stored pairs run to the end, so a restart at any cut would suppress rows: one whole slice.
+    if shape in ("copies_in_batch", "tail_window"):
+        # A restart at any cut would read the store differently (suppressed pairs to the end; a prefix proved off
+        # the stored tail), so the first slice is the whole list.
         assert len(passes) == 1
 
 

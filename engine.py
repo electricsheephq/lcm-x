@@ -8305,11 +8305,21 @@ class LCMEngine(
                           walk_reruns=getattr(self, "_walk_reruns", 0) - reruns)
         return active
 
-    def _ingest_slice_restart_end(self, reader, messages, end, consumed_pairs):
-        """#2924: a cold restart at cursor ``end`` suppresses durable tool pairs it finds replayed after a cursor
-        above 0, which a whole-list ingest at cursor 0 stores (#259). Move the cut past every such pair, never
-        before a tool row, until stable; ``len(messages)`` means the slice is the whole list, as on the base."""
+    def _ingest_slice_restart_end(self, reader, messages, cursor, end, consumed_pairs):
+        """#2924 (T1-661): a cut must leave a store that a cold restart reads as this ingest did.
+
+        A restart finds the cut by the stored tail, so rows before ``cursor`` that this ingest proved anywhere
+        but at the stored tail (a stale window) make the slice the whole list. A restart at a cursor above 0 also
+        suppresses durable tool pairs it finds replayed after it, which a whole-list ingest at cursor 0 stores
+        (#259): the cut moves past every such pair, never before a tool row, until stable. Returns (end, the
+        reason the slice is the whole list, or "")."""
         n = len(messages)
+        if cursor > 0:
+            width = min(cursor, 8)
+            tail = self._store.get_session_tail(self._session_id, limit=width)
+            if [self._message_replay_identity(row, stored_row=True) for row in tail] != [
+                    self._message_replay_identity(row) for row in reader[cursor - width:cursor]]:
+                return n, "restart_unaligned"
         while end < n:
             replayed = self._replayed_tool_segment_indexes_after_cursor(
                 reader, end, **({"consumed_pairs": consumed_pairs} if consumed_pairs else {}))
@@ -8318,7 +8328,7 @@ class LCMEngine(
             end = max(replayed) + 1
             while end < n and str(messages[end].get("role") or "") == "tool":
                 end += 1
-        return end
+        return end, "restart_replay" if end >= n else ""
 
     @staticmethod
     def _ingest_slice_end(messages, cursor, size, stored, decided, whole=""):
@@ -9796,13 +9806,13 @@ class LCMEngine(
                 if empty_session_placeholder_budget or empty_session_placeholder_ordinals else "")
             if end < n:
                 started, before = _perf_counter(), end
-                end = self._ingest_slice_restart_end(
+                end, why = self._ingest_slice_restart_end(
                     reconcile_messages if reconciled_existing_session else self._warm_cold_reader_replay_messages(
                         messages, fresh_replay_messages, ignored_original_messages, scan_start),
-                    messages, end, consumed_pairs)
+                    messages, cursor, end, consumed_pairs)
                 prepared["slice_restart"] = (end != before, _perf_counter() - started)
-                if end >= n:
-                    prepared["slice_whole"] = "restart_replay"
+                if why:
+                    prepared["slice_whole"] = why
             if end < n:
                 prepared["slice_end"] = n = end
                 same = active_replay_messages is replay_messages
