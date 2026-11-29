@@ -1150,14 +1150,15 @@ What the main knobs do:
   or negative value disables the limit, and LCM-X then uses its own hard bound, as it does when the profile's
   `config.yaml` is missing or cannot be read, when the limit is infinite, or when it is NaN (Hermes then times out at once, whatever LCM-X does).
   An auxiliary timeout written as an environment reference uses the 300-second floor. When ingest reaches the
-  deadline on an identified automatic pre-API pass, the pass reports `deadline_yield`, returns the original host
-  list, and keeps the committed ingest. Post-tool passes, calls without an identifiable trigger, manual compression,
+  deadline on an identified automatic pre-API pass, the pass reports `deadline_yield`, keeps the committed ingest and
+  takes the ordinary no-leaf exit: no summary call starts, and it returns the list an ordinary pass returns. It adds
+  nothing to the zero-leaf streak and arms no automatic-compaction hold, so the next pass continues from the ingest. Post-tool passes, calls without an identifiable trigger, manual compression,
   forced overflow recovery, and host recovery attempts continue through their normal paths. So do automatic passes
   held for a fit, and passes whose host estimate or measured list is at an enabled survival fit ceiling.
   The yield needs a Hermes that tags pre-API compression dispatches (`trigger_source` `pre_api`), as upstream Hermes
   does from `63f68522` (2026-11-07); on an older host no pass is eligible and behaviour equals the base. On such a host
   a yield spends that compression attempt, and Hermes's preflight gate then sees the same request pressure and stops
-  further pre-API passes for the turn, so the request goes to the provider with the host's list. Every pass that ingests logs `walk=<s> reruns=<n>` on its
+  further pre-API passes for the turn, so the request goes to the provider with the list that pass returned. Every pass that ingests logs `walk=<s> reruns=<n>` on its
   `LCM compaction stop:` line: the restart walk's seconds and reruns for that pass.
   When no call fits, a forced overflow recovery assembles to its cap with
   no call, and a recovery attempt is fitted under the threshold; time never makes
