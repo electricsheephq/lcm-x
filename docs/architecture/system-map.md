@@ -613,7 +613,7 @@ Each item is a reader's finding, unchanged. Ids `S<n>-D<nn>` are added here for 
 
 ## What the architecture review decides here
 
-From the frozen review plan (v1.5, sections 2, 6 and 7). One line per question. The review's decision record will update this table. Labels: D0 is today's compaction as configured; D33 and D12 are deep compaction to a third and to 0.12 of the window; DM is one merged summary with an index; D-TT is a time-tiered prefix; V-DM, V-TT and V-XS are agent views over those designs (V-XS crosses sessions).
+From the frozen review plan (v1.5, sections 2, 6 and 7). One line per question. The review's decision record will update this table; its tracking issue is #3147. Labels: D0 is today's compaction as configured; D33 and D12 are deep compaction to a third and to 0.12 of the window; DM is one merged summary with an index; D-TT is a time-tiered prefix; V-DM, V-TT and V-XS are agent views over those designs (V-XS crosses sessions).
 
 | Subsystem | Plan question | Decision it can change |
 |---|---|---|
