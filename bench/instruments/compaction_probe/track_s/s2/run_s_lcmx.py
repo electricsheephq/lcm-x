@@ -114,6 +114,8 @@ def select_rows(sdir: Path, checkpoint: str, slice_n: int | None):
 
 def to_msg(row: dict) -> dict:
     msg = {"role": row["role"], "content": row["content"]}
+    if "timestamp" in row:
+        msg["timestamp"] = row["timestamp"]
     if row["role"] == "tool":
         msg["tool_call_id"] = row["tool_call_id"]
     if row["role"] == "assistant" and row.get("tool_calls"):
