@@ -2798,6 +2798,10 @@ class CompactionMixin:
         # known head copies), must equal it. Otherwise the ordinary pass runs, as on the base (#2924 review).
         if self._sanitize_active_context_messages(state.working_messages) != messages:
             return False
+        # The no-leaf exit also drops trailing replies recorded as dependent on a filtered generated row, and that match
+        # writes its record. The gate must not run it, so a pass with any such record keeps the ordinary path (read only).
+        if self._load_generated_ignored_dependent_reply_records():
+            return False
         # The base's exit sets the cursor to the returned list's length; a yield returns the host's list, so the cursor
         # must not stay past it (a host list shorter than the cursor would make its next new row look stored).
         self._ingest_cursor = min(self._ingest_cursor, len(messages))

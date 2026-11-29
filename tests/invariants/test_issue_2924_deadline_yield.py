@@ -440,3 +440,18 @@ def test_a_list_that_needs_tool_pair_repair_never_yields(engine, view, monkeypat
             engine.compress(listed, current_tokens=8000)
     assert engine.last_compression_status != "deadline_yield"
     sweep.assert_called_once()
+
+
+def test_a_pass_with_dependent_reply_records_never_yields(engine, view, monkeypatch, host_dispatch):
+    # Review: the no-leaf exit drops trailing replies recorded as dependent on a filtered generated row, and that
+    # match writes its record. The gate cannot run it without the write, so any such record keeps the ordinary pass.
+    engine._write_generated_ignored_dependent_reply_records([{"store": "0123456789abcdef", "content": "fedcba9876543210"}])
+    assert engine._load_generated_ignored_dependent_reply_records()
+    sweep = Mock(wraps=engine._prepare_compression_sweep)
+    monkeypatch.setattr(engine, "_prepare_compression_sweep", sweep)
+    with monkeypatch.context() as patch:
+        _late_ingest(engine, patch)
+        with host_dispatch("pre_api"):
+            engine.compress(view, current_tokens=8000)
+    assert engine.last_compression_status != "deadline_yield"
+    sweep.assert_called_once()
