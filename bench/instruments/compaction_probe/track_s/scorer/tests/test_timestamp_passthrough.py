@@ -86,6 +86,7 @@ def test_real_engine_full_stream_observed_at(tmp_path):
         "LCM_EMBEDDINGS_ENABLED=false\n"
         "LCM_TEMPORAL_ROLLUPS_ENABLED=true\n"
     )
+    spans = {}
     for label in ("dated", "undated"):
         home = tmp_path / f"home-{label}"
         home.mkdir()
@@ -117,10 +118,26 @@ def test_real_engine_full_stream_observed_at(tmp_path):
             stored = db.execute(
                 "SELECT role, content, observed_at, observed_at_source FROM messages ORDER BY store_id"
             ).fetchall()
+            bounds = db.execute("SELECT MIN(earliest_at), MAX(latest_at) FROM summary_nodes").fetchone()
+            days = {day for (day,) in db.execute("SELECT period_start FROM lcm_rollups WHERE period_kind = 'day'")}
+            spans[label] = bounds, days
+            ingest_bounds = db.execute("SELECT MIN(timestamp), MAX(timestamp) FROM messages").fetchone()
         assert len(stored) == len(fed), f"{label}: fed {len(fed)} rows, stored {len(stored)} rows after compaction"
         if label == "dated":
             assert stored == [(r["role"], r["content"], r["timestamp"], "host_message_timestamp") for r in fed]
             dates = {datetime.fromtimestamp(r[2], timezone.utc).date() for r in stored}
             assert len(dates) > 1
+            host_days = {date.isoformat() for date in dates}
         else:
             assert stored == [(r["role"], r["content"], None, None) for r in fed]
+
+            (low, high), _ = spans[label]
+            assert ingest_bounds[0] <= low <= high <= ingest_bounds[1]
+
+    (low, high), days = spans["dated"]
+    assert low is not None and high is not None, "no dated summary bounds"
+    on_host_time = fed[0]["timestamp"] <= low <= high <= fed[-1]["timestamp"] and host_days <= days
+    if not on_host_time:
+        pytest.xfail(f"product dates summary nodes by ingest time: {(low, high)}, rollup days {sorted(days)}; "
+                     f"expected LoCoMo days {sorted(host_days)}")
+    pytest.fail("summary nodes now follow host time; replace the expected-failure guard with an assertion")
