@@ -537,12 +537,24 @@ _SUPPORTED_LCM_CONFIG_YAML_KEYS = {
 }
 
 
-def _load_hermes_config_yaml_for_env(env: Mapping[str, str] | None = None) -> dict[str, Any]:
+def _load_hermes_config_yaml_for_env(env: Mapping[str, str] | None = None, *, with_presence: bool = False):
+    """The profile's Hermes config. With ``with_presence``, also whether its file could be read (#2924)."""
     env = lcm_env() if env is None else env
     if env is not os.environ:
         home = env.get("HERMES_HOME")
-        return _load_hermes_config_yaml(Path(home) / "config.yaml") if home else {}
-    return _load_hermes_config_yaml()
+        path = Path(home) / "config.yaml" if home else None
+        cfg = _load_hermes_config_yaml(path) if path is not None else {}
+    else:
+        path = _hermes_config_path() if with_presence else None
+        cfg = _load_hermes_config_yaml()
+    if not with_presence:
+        return cfg
+    try:
+        path.read_bytes()
+        readable = True
+    except Exception:
+        readable = False
+    return cfg, readable
 
 
 def _ignored_lcm_config_yaml_keys(
@@ -708,6 +720,12 @@ def _lcm_absolute_threshold_tokens_with_source(
     return value, source, warning
 
 
+# Hermes defaults (agent/conversation_compression_deadline.py, agent/auxiliary_client.py).
+_HERMES_DEFAULT_CONTEXT_TIMEOUT_SECONDS = 120.0
+_HERMES_COMPRESSION_TIMEOUT_FLOOR_SECONDS = 300.0
+_HERMES_DEFAULT_AUX_TIMEOUT_SECONDS = 30.0
+
+
 def _hermes_auxiliary_compression_timeout_value(cfg: dict[str, Any]) -> Any:
     auxiliary = cfg.get("auxiliary")
     compression = auxiliary.get("compression") if isinstance(auxiliary, dict) else None
@@ -735,33 +753,43 @@ def _hermes_auxiliary_compression_timeout_ms_with_source(
         return default, "default"
 
 
-def _hermes_context_timeout_seconds_with_source(
-    auxiliary_timeout_ms: int, *, env: Mapping[str, str] | None = None
-) -> tuple[float, str]:
-    """Read the profile's effective host idle limit. Zero means no readable limit."""
-    cfg = _load_hermes_config_yaml_for_env(env)
+def _hermes_context_timeout_seconds_with_source(*, env: Mapping[str, str] | None = None) -> tuple[float, str]:
+    """Read the profile's effective host idle limit, as Hermes resolves it. Zero means no limit to keep under.
+
+    Mirrors Hermes ``resolve_context_compression_timeouts`` with ``_effective_aux_timeout``: a readable profile without
+    the key uses the default idle (enabled); zero or negative disables the watchdog; an enabled limit is raised to
+    max(auxiliary timeout, 300 s) when that is above zero (a NaN auxiliary value raises nothing). With no readable
+    profile, an idle of NaN (Hermes then times out at once, whatever LCM-X does) or an infinite limit, LCM-X keeps its
+    own bound.
+    """
+    cfg, readable = _load_hermes_config_yaml_for_env(env, with_presence=True)
+    if not readable:
+        return 0.0, "default"
     compression = cfg.get("compression")
-    value = compression.get("context_timeout_seconds") if isinstance(compression, dict) else None
-    if value is not None and not isinstance(value, bool):
+    compression = compression if isinstance(compression, dict) else {}
+    value = compression.get("context_timeout_seconds")
+    seconds, source = _HERMES_DEFAULT_CONTEXT_TIMEOUT_SECONDS, "hermes_default:compression.context_timeout_seconds"
+    if value is not None:
         try:
-            seconds = float(value)
-            if math.isfinite(seconds):
-                if seconds > 0:
-                    raw_aux = _hermes_auxiliary_compression_timeout_value(cfg)
-                    # An unresolved Hermes environment reference uses the default floor.
-                    if raw_aux is None or (isinstance(raw_aux, str) and "${" in raw_aux):
-                        seconds = max(seconds, 300.0)
-                    else:
-                        try:
-                            aux_seconds = float(raw_aux)
-                        except (TypeError, ValueError, OverflowError):
-                            aux_seconds = 0.0
-                        if math.isfinite(aux_seconds) and aux_seconds > 0:
-                            seconds = max(seconds, auxiliary_timeout_ms / 1000, 300.0)
-                return seconds, "config_yaml:compression.context_timeout_seconds"
+            seconds, source = float(value), "config_yaml:compression.context_timeout_seconds"
         except (TypeError, ValueError, OverflowError):
-            pass
-    return 0.0, "default"
+            pass  # Hermes keeps its default for an unreadable value
+    if not (seconds > 0):
+        return 0.0, source  # disabled (zero, negative) or NaN
+    aux = _HERMES_DEFAULT_AUX_TIMEOUT_SECONDS
+    raw_aux = _hermes_auxiliary_compression_timeout_value(cfg)
+    if raw_aux is not None:
+        if isinstance(raw_aux, str) and "${" in raw_aux:
+            aux = 0.0  # LCM-X reads the YAML literal, not Hermes's expansion: the floor applies (#2928 tradeoff)
+        else:
+            try:
+                aux = float(raw_aux)
+            except (TypeError, ValueError, OverflowError):
+                pass
+    aux = max(aux, _HERMES_COMPRESSION_TIMEOUT_FLOOR_SECONDS)  # Hermes's argument order: a NaN stays NaN
+    if aux > 0:
+        seconds = max(seconds, aux)
+    return (0.0 if math.isinf(seconds) else seconds), source
 
 
 def hermes_auxiliary_compression_max_concurrency(hermes_home: str = "") -> int | None:
@@ -1829,9 +1857,7 @@ class LCMConfig:
             default_source=summary_timeout_source,
         )
         _record("summary_timeout_ms", source, warning)
-        c.hermes_context_timeout_seconds, source = _hermes_context_timeout_seconds_with_source(
-            summary_timeout_default if summary_timeout_source != "default" else 0, env=env
-        )
+        c.hermes_context_timeout_seconds, source = _hermes_context_timeout_seconds_with_source(env=env)
         _record("hermes_context_timeout_seconds", source)
         c.summary_prompt_version, source, warning = _parse_int_env_with_source(
             "LCM_SUMMARY_PROMPT_VERSION", c.summary_prompt_version

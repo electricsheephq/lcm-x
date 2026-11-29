@@ -1142,19 +1142,21 @@ What the main knobs do:
   The same budget covers a compaction with the sweep off, a manual `/compress`, a
   forced overflow recovery and a host recovery attempt, and their condensation
   passes; a manual `/compress` and a forced overflow recovery use the hard bound
-  only. A positive Hermes `compression.context_timeout_seconds` caps the budget at the effective host idle limit
-  minus the greater of 30 seconds and 10% of the limit. A finite positive Hermes `auxiliary.compression.timeout`
-  raises the idle limit to at least that value and 300 seconds. An unset auxiliary timeout uses the 300-second floor.
-  Other literal auxiliary timeout values leave the idle limit at its configured value. LCM-X uses its own hard bound
-  if the host limit is disabled or unreadable. If the host enforces an unreadable limit, keep the hard bound below it by the
-  same margin. When ingest reaches the deadline on an identified automatic pre-API pass, the pass reports
-  `deadline_yield`, returns the original host list, and keeps the committed ingest. On such a pass ingest stores new
-  rows in committed slices of at most 2,000 rows and checks the deadline between slices, so a long restart batch can
-  stop part-way; the next pass continues from the last committed slice. The first slice always runs, and a batch whose
-  cut a restart could read differently is stored whole. The stop line then carries
-  `ingest=walk:<s>,slices:<n>,rows:<n>,left:<n>,reruns:<n>,whole:<reason>`. Post-tool passes, calls without
-  an identifiable trigger, manual compression, forced overflow recovery, and host recovery attempts continue through
-  their normal paths. So do automatic passes held for a fit or at an enabled survival fit ceiling.
+  only. When the profile has a Hermes `config.yaml`, LCM-X reads the host idle limit the way Hermes resolves it, and
+  caps the budget at that limit minus the greater of 30 seconds and 10% of the limit. A missing or unreadable
+  `compression.context_timeout_seconds` keeps the Hermes default, which is enabled. An enabled limit is raised to at
+  least the greater of `auxiliary.compression.timeout` and 300 seconds (a NaN auxiliary value raises nothing). A zero
+  or negative value disables the limit, and LCM-X then uses its own hard bound, as it does when the profile has no
+  `config.yaml`, when the limit is infinite, or when it is NaN (Hermes then times out at once, whatever LCM-X does).
+  An auxiliary timeout written as an environment reference uses the 300-second floor. When ingest reaches the
+  deadline on an identified automatic pre-API pass, the pass reports `deadline_yield`, returns the original host
+  list, and keeps the committed ingest. On such a pass ingest stores new rows in committed slices of
+  at most 2,000 rows and checks the deadline between slices, so a long restart batch can stop part-way; the next pass
+  continues from the last committed slice. The first slice always runs, and a batch whose cut a restart could read
+  differently is stored whole. The stop line then carries
+  `ingest=walk:<s>,slices:<n>,rows:<n>,left:<n>,reruns:<n>,whole:<reason>`. Post-tool passes, calls without an identifiable trigger, manual compression,
+  forced overflow recovery, and host recovery attempts continue through their normal paths. So do automatic passes
+  held for a fit, and passes whose host estimate or measured list is at an enabled survival fit ceiling.
   When no call fits, a forced overflow recovery assembles to its cap with
   no call, and a recovery attempt is fitted under the threshold; time never makes
   a level 3 cut.
