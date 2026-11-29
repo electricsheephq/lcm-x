@@ -636,7 +636,9 @@ def main():
         view_tokens = run.ntok([run.sysmsg] + cp["view"])
         prompt_tokens = view_tokens + summary.get("fixed_load_tokens", 0)
         boundaries = ([b for b in run.session_boundaries if b["row_index"] <= cp["row"]]
-                      if args.new_at else None)
+                      if getattr(args, "new_at", None) else None)
+        cp_sids = cp.get("sids") or (run.sid,)
+        cp_slots = ", ".join("?" * len(cp_sids))
         (cp["dir"] / "summary.json").write_text(json.dumps({**summary, "stop_row_index": cp["row"], "checkpoint": cp["row"],
             **({"session_boundaries": boundaries} if boundaries is not None else {}),
             **({"checkpoint_id": cp["checkpoint"]["id"]} if "checkpoint" in cp and isinstance(cp["checkpoint"]["id"], str) else {}),
@@ -644,7 +646,7 @@ def main():
             "final_context": {"rows": len(cp["view"]), "tokens": view_tokens}, "summary_blocks": res[0]["summary_blocks"] if res else None,
             **({"summary_tokens": cp["summary_tokens"], "prompt_tokens": prompt_tokens} if "summary_tokens" in cp else {}),
             "store_summaries": db_ro(cp["db"]).execute(
-                f"SELECT COUNT(*) FROM summary_nodes WHERE session_id IN ({sessions.sid_slots(cp['sids'])})", cp["sids"]).fetchone()[0],
+                f"SELECT COUNT(*) FROM summary_nodes WHERE session_id IN ({cp_slots})", cp_sids).fetchone()[0],
             "final_continuity": continuity(man, run.system, cp["view"]), "reader_readback": reader.readback, "status": cp_status,
             "isolation": {"snapshot_sha256_before_probes": sha0, "snapshot_sha256_after_probes": sha1}, "finished": time.time()}, indent=1, default=str))
         print(f"wrote {cp['dir']} ({len(res)} rows)", flush=True)

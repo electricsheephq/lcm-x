@@ -26,7 +26,7 @@ from test_fixed_load import replay  # noqa: F401
     ("1", ["--seed-db", "unused"], "cannot be combined", None),
     ("1", ["--prefix60k"], "cannot be combined", None),
 ])
-def test_refusal_before_engine(replay, monkeypatch, capsys, flag, extra, reason, next_row):
+def test_refusal_before_engine(replay, monkeypatch, capsys, flag, extra, reason, next_row):  # noqa: F811
     runner, run = replay
     mode = "probes"
     if reason.startswith("preceding"):
@@ -58,7 +58,7 @@ def test_refusal_before_engine(replay, monkeypatch, capsys, flag, extra, reason,
         run(mode, "--new-at", "6" if mode == "full-stream" else "1")
 
 
-def test_refuses_effective_depth_before_engine(replay, monkeypatch, capsys):
+def test_refuses_effective_depth_before_engine(replay, monkeypatch, capsys):  # noqa: F811
     runner, run = replay
     cfg = SimpleNamespace(new_session_retain_depth=1)
     m = runner.seam.load_engine(None)
@@ -74,7 +74,7 @@ def test_refuses_effective_depth_before_engine(replay, monkeypatch, capsys):
     assert run("full-stream", "--new-at", "3")[1] is not None
 
 
-def test_rollover_at_rows_and_pin_without_flag(replay, monkeypatch):
+def test_rollover_at_rows_and_pin_without_flag(replay, monkeypatch):  # noqa: F811
     runner, run = replay
     m = runner.seam.load_engine(None)
     monkeypatch.setattr(m.config.LCMConfig, "from_env", lambda: SimpleNamespace(new_session_retain_depth=2))
@@ -118,7 +118,7 @@ def test_rollover_at_rows_and_pin_without_flag(replay, monkeypatch):
         assert record["store_summaries"] == (1 if i == 0 else 2)
 
 
-def test_h_namespace_replays(replay):
+def test_h_namespace_replays(replay):  # noqa: F811
     runner, _ = replay
     args = SimpleNamespace(seed="1", run="1", checkpoints="2,4", context_length=runner.DEFAULT_CTX,
                            threshold=.75, lane="fake", reader="fake", batches=0, slice=None,
@@ -134,7 +134,7 @@ def test_h_namespace_replays(replay):
     assert checkpoints == [2, 4]
 
 
-def test_receipts_select_run_sessions(replay):
+def test_receipts_select_run_sessions(replay):  # noqa: F811
     runner, _ = replay
     sdir = runner.MATERIAL / "seed-1"
     engine = fixed.FakeEngine(sdir / "store.db", "first")
@@ -182,7 +182,7 @@ def test_probe_clone_binds_snapshot_session_and_first_conversation(monkeypatch, 
 
 
 @pytest.mark.parametrize("arm", ["C0", "C1"])
-def test_refuses_control_arm_before_engine(replay, monkeypatch, capsys, arm):
+def test_refuses_control_arm_before_engine(replay, monkeypatch, capsys, arm):  # noqa: F811
     runner, _ = replay
     monkeypatch.setattr(sys, "argv", ["run_s_lcmx.py", "--arm", arm, "--seed", "1", "--new-at", "1"])
     monkeypatch.setattr(runner.seam, "load_engine", lambda _arm: pytest.fail("engine loader reached"))
