@@ -17,6 +17,7 @@ from hermes_lcm import compaction as compaction_module
 from hermes_lcm import engine as engine_module
 from hermes_lcm import externalize as externalize_module
 from hermes_lcm.reconcile import _PRESERVED_OBJECTIVE_CONTEXT_PREFIX
+from hermes_lcm.tokens import count_messages_tokens
 from hermes_lcm.config import LCMConfig
 from tests.harness import engine_context, pin_char_counter, stored_rows
 from tests.test_issue_2863_host_contract import Host, ModelClock
@@ -393,25 +394,27 @@ def _twin(tmp_path, **overrides):
         yield eng
 
 
-def _late_pass(eng, rows, monkeypatch, trigger, summary_calls):
+def _late_pass(eng, rows, monkeypatch, trigger, summary_calls, tokens=8000):
     before = len(summary_calls)
     with monkeypatch.context() as patch:
         _late_ingest(eng, patch)
         with _dispatch(eng, trigger):
-            result = eng.compress(deepcopy(rows), current_tokens=8000)
+            result = eng.compress(deepcopy(rows), current_tokens=tokens)
     return result, eng.last_compression_status, len(summary_calls) - before
 
 
-def _same_as_ordinary(engine, tmp_path, rows, monkeypatch, summary_calls, *, setup=lambda eng: None, **overrides):
+def _same_as_ordinary(engine, tmp_path, rows, monkeypatch, summary_calls, *, setup=lambda eng: None, tokens=8000,
+                      check=lambda twin: None, **overrides):
     """T1-674: a pass past its deadline after ingest returns what the ordinary pass returns (a post-tool pass, which
     never yields) and stores the same rows, by count and digest multiset; it reports a yield and calls no summariser."""
     for key, value in overrides.items():
         setattr(engine._config, key, value)
     setup(engine)
-    got, status, calls = _late_pass(engine, rows, monkeypatch, "pre_api", summary_calls)
+    got, status, calls = _late_pass(engine, rows, monkeypatch, "pre_api", summary_calls, tokens)
     with _twin(tmp_path, **overrides) as twin:
         setup(twin)
-        want, ordinary, _ = _late_pass(twin, rows, monkeypatch, "post_tool", summary_calls)
+        want, ordinary, _ = _late_pass(twin, rows, monkeypatch, "post_tool", summary_calls, tokens)
+        check(twin)
         assert [{**row, "content": _unref(row.get("content"))} for row in got] == [
             {**row, "content": _unref(row.get("content"))} for row in want]
         assert Counter(_digests(stored_rows(engine))) == Counter(_digests(stored_rows(twin)))
@@ -493,12 +496,28 @@ def test_a_yield_keeps_the_backlog_placeholder_filter(engine, view, tmp_path, mo
 
 
 @pytest.mark.parametrize("sweep", [True, False], ids=["sweep-on", "sweep-off"])
-def test_a_yield_keeps_the_first_role_repair(engine, view, tmp_path, monkeypatch, host_dispatch, summary_calls, sweep):
-    # Astra 4: a list with no system anchor that starts with a long assistant row; with the stub-first exit on, the
-    # ordinary assembly drops the leading assistant, which the gate's sanitizer accepted.
-    rows = [{"role": "assistant", "content": "an earlier answer " * 400}, *view]
-    _same_as_ordinary(engine, tmp_path, rows, monkeypatch, summary_calls,
-                      stub_first_exit_target_ratio=0.9, threshold_full_sweep_enabled=sweep)
+def test_a_yield_keeps_the_first_role_repair(engine, tmp_path, monkeypatch, host_dispatch, summary_calls, sweep):
+    # Astra 4: a list with no system anchor that starts with a long assistant row. The stub-first exit's assembly drops
+    # the leading assistant, which the gate's sanitizer accepted. The ordinary twin must take that exit (T1-674 review
+    # Nit: the earlier shape left before the stub-first trial), so the shape is #671's tool-heavy list over threshold.
+    from tests.test_issue_671_stub_first_exit import THRESHOLD, payload_of, tool_pair
+    rows = [{"role": "assistant", "content": "an earlier answer " * 400}]
+    for i in range(5):
+        rows += [{"role": "user", "content": f"turn {i}"}, *tool_pair(f"call-{i}", payload_of(3_000, f"w{i}x"))]
+    rows += [{"role": "user", "content": "latest ask"}, {"role": "assistant", "content": "latest answer"}]
+    stubbing = dict(large_output_externalization_enabled=True, large_output_externalization_threshold_chars=1_000_000,
+                    large_output_active_replay_stubbing_enabled=True, leaf_chunk_tokens=1_000,
+                    fresh_tail_pressure_yield_enabled=False, threshold_full_sweep_enabled=sweep)
+
+    def setup(eng):
+        eng.threshold_tokens = THRESHOLD
+
+    def took_the_stub_first_exit(twin):
+        assert twin.get_status()["last_stub_first_exit"]
+
+    got = _same_as_ordinary(engine, tmp_path, rows, monkeypatch, summary_calls, setup=setup,
+                            tokens=count_messages_tokens(rows), check=took_the_stub_first_exit, **stubbing)
+    assert got[0]["role"] != "assistant"
 
 
 def test_a_slow_ingest_that_cleans_the_list_yields_its_cleaned_copy(engine, view, tmp_path, monkeypatch, host_dispatch,

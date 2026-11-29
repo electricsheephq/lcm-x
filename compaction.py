@@ -1387,10 +1387,11 @@ class CompactionMixin:
                         f" host={budget.host:.1f}s" if budget.host > 0 else "",
                         " tokens_before={tokens_before} tokens_after={tokens_after} target={target_tokens} "
                         "backlog_rows={backlog_rows}".format(**exited) if exited else "",
+                        # T1-671: the walk sits before the #1162 tail fields, which readers take as the line's end.
+                        " walk=%.2fs reruns=%d" % walk if (walk := getattr(budget, "walk", None)) else "",
                         " blocked=store_id:%d,role:%s,kind:%s" % blocked[:3] if blocked else empty_input,  # #1162
                         f" failure={self._survival_fit_reason}" if reason == "error" and self._survival_fit_reason else "",
-                        " escaped=store_id:%d,role:%s,kind:%s,n:%d" % (*escaped[0], len(escaped)) if escaped else "",
-                        " walk=%.2fs reruns=%d" % walk if (walk := getattr(budget, "walk", None)) else "")  # T1-671
+                        " escaped=store_id:%d,role:%s,kind:%s,n:%d" % (*escaped[0], len(escaped)) if escaped else "")
         except Exception:
             logger.debug("LCM compaction stop line failed", exc_info=True)
         if yielded or self._bypasses_lcm_context_management():

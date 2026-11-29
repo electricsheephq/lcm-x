@@ -1152,7 +1152,7 @@ What the main knobs do:
   An auxiliary timeout written as an environment reference uses the 300-second floor. When ingest reaches the
   deadline on an identified automatic pre-API pass, the pass reports `deadline_yield`, keeps the committed ingest and
   takes the ordinary no-leaf exit: no summary call starts, and it returns the list an ordinary pass returns. It adds
-  nothing to the zero-leaf streak and arms no automatic-compaction hold, so the next pass continues from the ingest. Post-tool passes, calls without an identifiable trigger, manual compression,
+  nothing to the zero-leaf streak and arms neither time-budget hold, so the next pass continues from the ingest. Post-tool passes, calls without an identifiable trigger, manual compression,
   forced overflow recovery, and host recovery attempts continue through their normal paths. So do automatic passes
   held for a fit, and passes whose host estimate or measured list is at an enabled survival fit ceiling.
   The yield needs a Hermes that tags pre-API compression dispatches (`trigger_source` `pre_api`), as upstream Hermes
