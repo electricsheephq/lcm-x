@@ -1154,8 +1154,10 @@ What the main knobs do:
   list, and keeps the committed ingest. Post-tool passes, calls without an identifiable trigger, manual compression,
   forced overflow recovery, and host recovery attempts continue through their normal paths. So do automatic passes
   held for a fit, and passes whose host estimate or measured list is at an enabled survival fit ceiling.
-  The yield needs a Hermes that tags pre-API compression dispatches (`trigger_source` `pre_api`); on an older host no
-  pass is eligible and behaviour equals the base. Every pass that ingests logs `walk=<s> reruns=<n>` on its
+  The yield needs a Hermes that tags pre-API compression dispatches (`trigger_source` `pre_api`), as upstream Hermes
+  does from `63f68522` (2026-11-07); on an older host no pass is eligible and behaviour equals the base. On such a host
+  a yield spends that compression attempt, and Hermes's preflight gate then sees the same request pressure and stops
+  further pre-API passes for the turn, so the request goes to the provider with the host's list. Every pass that ingests logs `walk=<s> reruns=<n>` on its
   `LCM compaction stop:` line: the restart walk's seconds and reruns for that pass.
   When no call fits, a forced overflow recovery assembles to its cap with
   no call, and a recovery attempt is fitted under the threshold; time never makes
