@@ -550,8 +550,7 @@ def _load_hermes_config_yaml_for_env(env: Mapping[str, str] | None = None, *, wi
     if not with_presence:
         return cfg
     try:
-        path.read_bytes()
-        readable = True
+        readable = path is not None and path.is_file() and os.access(path, os.R_OK)
     except Exception:
         readable = False
     return cfg, readable
