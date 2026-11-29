@@ -18,7 +18,7 @@ G1_FIELDS = ("sweep_this_event", "depth_target_active", "depth_target_met", "sto
              "whole_prompt_tokens_after")
 
 
-def min_fill(sysmsg, view, config, fixed_load, m):
+def min_fill(sysmsg, view, config, fixed_load, m, boundary=None):
     from hermes_lcm.fresh_tail import resolve_fresh_tail_boundary
 
     # Older product pins defined the same pattern on the engine.
@@ -27,11 +27,16 @@ def min_fill(sysmsg, view, config, fixed_load, m):
     raw_start = 0
     for index, message in enumerate(view):
         content = message.get("content")
-        if isinstance(content, str) and header.search(content):
+        first = content[0] if isinstance(content, list) and content else content
+        if isinstance(first, dict) and first.get("type") == "text":
+            content = first.get("text")
+        leading = content.lstrip() if isinstance(content, str) else ""
+        found = header.match(leading) if message.get("role") in ("user", "assistant") else None
+        if found and "[Expand for details:" in leading[found.end():]:
             raw_start = index + 1
-    tail = resolve_fresh_tail_boundary(
-        view[raw_start:], fresh_tail_count=config.fresh_tail_count,
-        fresh_tail_max_tokens=config.fresh_tail_max_tokens,
+    raw = view[raw_start:]
+    tail = boundary(raw) if boundary else resolve_fresh_tail_boundary(
+        raw, fresh_tail_count=config.fresh_tail_count, fresh_tail_max_tokens=config.fresh_tail_max_tokens,
     )
     system = m.tokens.count_message_tokens(sysmsg)
     reserve = config.proactive_recall_budget_tokens if config.proactive_recall_enabled else 0
@@ -61,7 +66,8 @@ def messages_sha256(db, session_id):
 def before_event(run, view):
     if sys.modules.get("hermes_lcm") is None:
         return None
-    parts = min_fill(run.sysmsg, view, run.engine._config, run.args.fixed_load_tokens, run.m)
+    parts = min_fill(run.sysmsg, view, run.engine._config, run.args.fixed_load_tokens, run.m,
+                     boundary=getattr(run.engine, "_fresh_tail_boundary", None))
     if not run.events:
         parts["messages_sha256"] = messages_sha256(run.db, run.sid)
     return parts

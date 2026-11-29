@@ -53,6 +53,19 @@ def test_floor_parts_and_controls(product):
     assert floor.min_fill(*args, 11, m)["min_achievable_fill_tokens"] == 41
 
 
+@pytest.mark.parametrize(("role", "content"), [
+    ("user", "Quote: " + test_fixed_load.SUMMARY),
+    ("assistant", test_fixed_load.SUMMARY.split("\n")[0] + "\n"),
+    ("tool", test_fixed_load.SUMMARY),
+])
+def test_noncarrier_does_not_cut_tail(product, role, content):
+    view = [dict(role="assistant", content=test_fixed_load.SUMMARY),
+            dict(role="user", content="abc"), dict(role=role, content=content)]
+    m = SimpleNamespace(tokens=SimpleNamespace(count_message_tokens=lambda row: len(row["content"])))
+    got = floor.min_fill(dict(role="system", content=""), view, product, 0, m)
+    assert (got["protected_tail_messages"], got["protected_tail_tokens"]) == (2, 3 + len(content))
+
+
 def test_driver_writes_sidecar_without_changing_receipts(replay, product, monkeypatch):
     runner, run = replay
 
@@ -131,6 +144,7 @@ driver = sys.argv[1]
 runner = runpy.run_path(driver)
 try:
     m = runner["seam"].load_engine()
+    m.tokens._encoder_ready = True
 except ModuleNotFoundError as exc:
     if exc.name.startswith("hermes_lcm."):
         raise
@@ -159,6 +173,24 @@ assert parts["protected_tail_tokens"] > m.tokens.count_message_tokens(result)
 """)
 
 
+@pytest.mark.parametrize(("count", "cap"), [(0, 24000), (24, 0), (24, 24000)])
+def test_real_floor_uses_engine_tail_cap(tmp_path, count, cap):
+    real_product(tmp_path, f"""
+from types import MethodType, SimpleNamespace
+cls = m.engine.LCMEngine
+config = SimpleNamespace(fresh_tail_count={count}, fresh_tail_max_tokens={cap},
+                         proactive_recall_enabled=False, proactive_recall_budget_tokens=0)
+engine = SimpleNamespace(_config=config, context_length=272000, _pressure_yield_tail_token_limit=0)
+for name in ("_effective_fresh_tail_max_tokens", "_fresh_tail_boundary"):
+    setattr(engine, name, MethodType(getattr(cls, name), engine))
+view = [dict(role="user", content="word " * 9000)] * 30
+run = SimpleNamespace(engine=engine, args=SimpleNamespace(fixed_load_tokens=0),
+                      sysmsg=dict(role="system", content=""), m=m, events=[None])
+parts = runner["floor"].before_event(run, view)
+assert parts["protected_tail_tokens"] == engine._fresh_tail_boundary(view).tokens, parts
+""")
+
+
 def test_real_replay_records_floor_for_each_sweep(tmp_path, monkeypatch):
     material = tmp_path / "seed-1"
     material.mkdir()
@@ -176,13 +208,15 @@ def test_real_replay_records_floor_for_each_sweep(tmp_path, monkeypatch):
     monkeypatch.delenv("S2_RUN_ROOT", raising=False)
     real_product(tmp_path, """
 from pathlib import Path
-from hermes_lcm.summary_prefix import _LCM_SUMMARY_PART_HEADER_RE
-expected = {}
+marker = m.engine.LCMEngine._lcm_generated_marker
+expected, carriers = {}, []
 original = runner["Run"].event
 
 def observe(run, view, *args, **kwargs):
     # The fixture has a one-message tail and no tool calls.
-    raw = view[-1:] if not _LCM_SUMMARY_PART_HEADER_RE.search(view[-1]["content"]) else []
+    summaries = [msg for msg in view if marker(msg) == "summary"]
+    carriers.extend(summaries)
+    raw = [] if summaries and view[-1] is summaries[-1] else view[-1:]
     expected[len(run.events)] = m.tokens.count_message_tokens(run.sysmsg) + 17 + m.tokens.count_messages_tokens(raw)
     return original(run, view, *args, **kwargs)
 
@@ -190,6 +224,7 @@ runner["Run"].event = observe
 sys.argv = [driver, "--arm", "LCMX-env-file", "--seed", "1", "--lane", "fake", "--reader", "fake",
             "--full-stream", "--context-length", "1000", "--fixed-load-tokens", "17"]
 runner["main"]()
+assert carriers, "fixture did not see any engine summary carriers"
 out = Path("lcmx-runs/LCMX-env-file/seed-1/1")
 events = json.loads((out / "summary.json").read_text())["events"]
 assert any(event["depth_target_active"] for event in events), events
