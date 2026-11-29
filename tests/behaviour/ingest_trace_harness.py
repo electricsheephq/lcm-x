@@ -68,6 +68,8 @@ DIAGNOSTIC_ATTRIBUTES = frozenset({
     "_sidecar_recovery_failures",
     # #2924 T1-657: how many restart walks ran again on the per-candidate loop (a row changed mid-walk).
     "_walk_reruns",
+    # #2924 T1-670: restart-walk seconds, reported on the deadline yield line only.
+    "_walk_seconds",
 })
 # FROZEN inventory, never generated from _ingest_messages at observation time.
 OBSERVED_ATTRIBUTES = frozenset({

@@ -229,6 +229,7 @@ class _CompressionState:
     budget: Optional[ForegroundBudget] = None
     sweep_deadline: float = 0.0
     deadline_eligible: bool = False  # #2924: an automatic pre-API pass may yield at the ingest deadline
+    walk_before: tuple = (0.0, 0)  # #2924: restart-walk seconds and reruns before this pass's ingest
     sweep_target_tokens: int = 0
     sweep_summary_prefix_before: int = 0
     critical_budget_pressure: bool = False
@@ -2797,7 +2798,11 @@ class CompactionMixin:
         self._thread_context.deadline_yield_list = messages
         self._last_compression_status = "deadline_yield"
         self._pressure_yield_invocation_verdict = "neutral"
-        logger.info("LCM compaction deadline yield: check=after_ingest elapsed=%.1fs", now - state.budget.t0)
+        walk_seconds = getattr(self, "_walk_seconds", 0.0) - state.walk_before[0]
+        walk_reruns = getattr(self, "_walk_reruns", 0) - state.walk_before[1]
+        self._last_deadline_yield = {"walk_seconds": walk_seconds, "walk_reruns": walk_reruns}
+        logger.info("LCM compaction deadline yield: check=after_ingest elapsed=%.1fs walk=%.2fs reruns=%d",
+                    now - state.budget.t0, walk_seconds, walk_reruns)
         return True
 
     def _ingest_compression_view(self, state: _CompressionState,
@@ -2812,6 +2817,7 @@ class CompactionMixin:
         state.budget = self._foreground_budget or self._new_foreground_budget()
         state.sweep_deadline = state.budget.t0 + state.budget.hard
         state.deadline_eligible = self._deadline_yield_eligible(state, messages, force, recovery_attempt)
+        state.walk_before = (getattr(self, "_walk_seconds", 0.0), getattr(self, "_walk_reruns", 0))
         # Step 1: Ingest new messages into the immutable store. Work from a
         # replay-safe view so quarantined assistant loops do not enter summaries
         # or provider context after the durable row has been written.

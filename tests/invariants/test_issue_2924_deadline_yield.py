@@ -372,3 +372,19 @@ def test_an_unreadable_profile_keeps_the_lcm_bound(tmp_path, monkeypatch):
         config_file.chmod(0o600)
     assert config.hermes_context_timeout_seconds == 0.0
     assert config.config_sources["hermes_context_timeout_seconds"] == "default"
+
+
+def test_a_cold_restart_yield_reports_its_walk(tmp_path, view, monkeypatch, caplog, host_dispatch, engine):
+    # T1-670: the yield line records the restart walk's seconds and reruns, so a field read can see the walk.
+    engine._ingest_messages(view[:6])
+    engine._ingest_cursor = 0
+    engine._ingest_cursor_needs_reconcile = True
+    with monkeypatch.context() as patch, caplog.at_level("INFO", logger="hermes_lcm.compaction"):
+        _late_ingest(engine, patch)
+        with host_dispatch("pre_api"):
+            engine.compress(view, current_tokens=8000)
+    assert engine.last_compression_status == "deadline_yield"
+    status = engine._last_deadline_yield
+    assert status["walk_seconds"] > 0 and status["walk_reruns"] == 0
+    line = next(m for m in caplog.messages if "check=after_ingest" in m)
+    assert " walk=" in line and " reruns=0" in line
