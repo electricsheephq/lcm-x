@@ -1387,7 +1387,7 @@ class CompactionMixin:
             if exited:  # #671: the free cuts reached the target before any model call
                 reason = "stub_first_exit"
             logger.info("LCM compaction stop: reason=%s leaves=%d progress=%s elapsed=%.1fs pre=%.1fs calls=%.1fs "
-                        "finalize=%.1fs backlog_tokens=%d%s%s%s%s%s", reason, budget.leaves, budget.progress or "none", elapsed,
+                        "finalize=%.1fs backlog_tokens=%d%s%s%s%s%s%s", reason, budget.leaves, budget.progress or "none", elapsed,
                         pre, calls, finalize,
                         self._raw_backlog_tokens(result) if isinstance(result, list) and not bypassed else 0,
                         f" host={budget.host:.1f}s" if budget.host > 0 else "",
@@ -1395,7 +1395,8 @@ class CompactionMixin:
                         "backlog_rows={backlog_rows}".format(**exited) if exited else "",
                         " blocked=store_id:%d,role:%s,kind:%s" % blocked[:3] if blocked else empty_input,  # #1162
                         f" failure={self._survival_fit_reason}" if reason == "error" and self._survival_fit_reason else "",
-                        " escaped=store_id:%d,role:%s,kind:%s,n:%d" % (*escaped[0], len(escaped)) if escaped else "")
+                        " escaped=store_id:%d,role:%s,kind:%s,n:%d" % (*escaped[0], len(escaped)) if escaped else "",
+                        " walk=%.2fs reruns=%d" % walk if (walk := getattr(budget, "walk", None)) else "")  # T1-671
         except Exception:
             logger.debug("LCM compaction stop line failed", exc_info=True)
         if reason == "deadline_yield" or self._bypasses_lcm_context_management():
@@ -2798,8 +2799,7 @@ class CompactionMixin:
         self._thread_context.deadline_yield_list = messages
         self._last_compression_status = "deadline_yield"
         self._pressure_yield_invocation_verdict = "neutral"
-        walk_seconds = getattr(self, "_walk_seconds", 0.0) - state.walk_before[0]
-        walk_reruns = getattr(self, "_walk_reruns", 0) - state.walk_before[1]
+        walk_seconds, walk_reruns = getattr(state.budget, "walk", (0.0, 0))
         self._last_deadline_yield = {"walk_seconds": walk_seconds, "walk_reruns": walk_reruns}
         logger.info("LCM compaction deadline yield: check=after_ingest elapsed=%.1fs walk=%.2fs reruns=%d",
                     now - state.budget.t0, walk_seconds, walk_reruns)
@@ -2827,6 +2827,9 @@ class CompactionMixin:
             self._record_ingest_success()
         finally:  # #1127: ingest and reconcile, untimed by the sweep steps; a raised lock wait is theirs too
             self._pre_leaf_span("ingest", span_started)
+            # T1-671: this pass's restart-walk cost, for the stop line of every pass that ingested.
+            state.budget.walk = (getattr(self, "_walk_seconds", 0.0) - state.walk_before[0],
+                                 getattr(self, "_walk_reruns", 0) - state.walk_before[1])
         if self._compress_binding_changed():
             return "return", messages
         self._snapshot_compression_input(getattr(self._thread_context, "compress_refusal", None))

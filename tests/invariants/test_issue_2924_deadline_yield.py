@@ -388,3 +388,16 @@ def test_a_cold_restart_yield_reports_its_walk(tmp_path, view, monkeypatch, capl
     assert status["walk_seconds"] > 0 and status["walk_reruns"] == 0
     line = next(m for m in caplog.messages if "check=after_ingest" in m)
     assert " walk=" in line and " reruns=0" in line
+
+
+def test_every_pass_reports_its_walk_on_the_stop_line(engine, view, caplog):
+    # T1-671: the stop line of every pass that ingested carries the restart walk's seconds and reruns, yield or not,
+    # so the #3142 trigger (a field walk above 60 s) can be read on hosts that never tag a pre-API dispatch.
+    engine._ingest_messages(view[:6])
+    engine._ingest_cursor = 0
+    engine._ingest_cursor_needs_reconcile = True
+    with caplog.at_level("INFO", logger="hermes_lcm.compaction"):
+        engine.compress(view, current_tokens=8000)
+    assert engine.last_compression_status != "deadline_yield"
+    stop = [m for m in caplog.messages if m.startswith("LCM compaction stop:")]
+    assert stop and " walk=" in stop[-1] and " reruns=0" in stop[-1]
