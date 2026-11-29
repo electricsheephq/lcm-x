@@ -8,7 +8,7 @@ This map is built from six code readers' claims. Each claim carries file:line ev
 
 ## A turn's life
 
-The host calls the model, then the `post_llm_call` hook stores the turn. On a later turn the trigger starts a compaction pass. The pass builds leaves and condensed nodes in the summary DAG and assembles the next prompt. Side paths: rollups, recall tools, summariser routing, background preparation, restart reconcile, and sessions and lineage.
+The host calls the model, then the `post_llm_call` hook stores the turn (auxiliary and bypassed sessions go to an in-memory prefix memo instead, S1-C04). On a later turn the trigger starts a compaction pass. The pass builds leaves and condensed nodes in the summary DAG and assembles the next prompt. Side paths: rollups, recall tools, summariser routing, background preparation, restart reconcile, and sessions and lineage.
 
 ```mermaid
 flowchart TD
@@ -36,7 +36,7 @@ flowchart TD
   MSG -->|S2-C03| PF{"should_compress_preflight: ingest and count"}
   GATE -->|S2-C05| CMP["compress: one owner per engine"]
   PF -->|S2-C05| CMP
-  CMP -->|S2-C12| TAIL["protected fresh tail, 24 rows / 24,000 tokens"]
+  CMP -->|S2-C12| TAIL["protected fresh tail, target 24 rows / 24,000 tokens"]
   TAIL -->|S2-C14| CHUNK["oldest raw chunk outside the tail"]
   CHUNK -->|S2-C16| SUMR["S3 leaf summariser with rescue"]
   SUMR -->|S3-C08| ROUTE["route chain, circuit breaker, spend guard"]
@@ -76,7 +76,7 @@ The model call itself has no claim of its own. Its edges cite `S1-C01` (the hook
 
 ## S1 Ingest, store and restart reconcile
 
-Every host turn ends up in one function, `LCMEngine._ingest_messages`. It is reached from the `post_llm_call` hook, from interrupted turns, from compression preflight, from the session-end flush and from LCM tool calls. Only one ingest runs per store at a time. By default the transaction starts lazily and takes the write lock only at the first write.
+On the normal path, every host turn ends up in one function, `LCMEngine._ingest_messages`; auxiliary and bypassed sessions are kept in a prefix memo and not stored (S1-C04). It is reached from the `post_llm_call` hook, from interrupted turns, from compression preflight, from the session-end flush and from LCM tool calls. Only one ingest runs per store at a time. By default the transaction starts lazily and takes the write lock only at the first write.
 
 The cursor that says which host rows are already stored lives only in memory. After a restart, the next ingest rebuilds it from the stored tail, the commit proof and the frontier. If nothing matches, it stores the whole batch again rather than risk losing rows. Rows are filtered, protected (redaction is opt-in, large payloads are externalized) and appended as `messages` rows. A shadow ledger records digests and bindings in the same transaction. The ranked P2 classifier exists but is not wired in.
 
@@ -152,7 +152,7 @@ flowchart TD
 
 Compaction starts in one of two ways. The host gate compares the host's prompt size with `threshold_tokens`. The preflight path first ingests the turn and counts tokens itself. Only one compaction pass owns an engine at a time.
 
-A pass keeps the newest messages as a protected fresh tail (by default the last 24 messages, within 24,000 tokens). It then summarises the oldest raw chunk outside that tail into a depth-0 leaf. It writes the leaf and the frontier advance in one transaction, and repeats up to 12 times within 120 s. Condensation merges same-depth frontier nodes into a node one level higher. Assembly then builds the prompt: the system anchor, one summary block with every uncondensed node (deepest first), an optional recall block, and the tail. A final fit keeps the result under budget and records the commit proof that S1 and S6 use.
+A pass keeps the newest messages as a protected fresh tail (by default a target of the last 24 messages within 24,000 tokens; the newest message is kept even when it alone exceeds the cap, and keeping tool calls with their results can make the tail exceed either limit). It then summarises the oldest raw chunk outside that tail into a depth-0 leaf. It writes the leaf and the frontier advance in one transaction, and repeats up to 12 times within 120 s. Condensation merges same-depth frontier nodes into a node one level higher. Assembly then builds the prompt: the system anchor, one summary block built from the uncondensed frontier nodes (deepest first; selected within a budget, at most 100 per depth considered, so a large frontier is not shown in full, S2-C26), an optional recall block, and the tail. A final fit keeps the result under budget and records the commit proof that S1 and S6 use.
 
 Opt-in and not on the default path: the depth target, dynamic chunking, background leaf preparation, proactive recall and the assembly caps. `chunking.py` is embedding chunking for S5.
 
@@ -229,7 +229,7 @@ flowchart TD
 
 ## S3 Summariser routing and background preparation
 
-Every LCM summary is a call to the host's auxiliary client. The route is the configured `summary_model` followed by its fallbacks; an empty model means the host's default route. Escalation tries a detailed summary, then bullets at half the budget, then a deterministic truncation.
+Every model-written LCM summary is a call to the host's auxiliary client; escalation can also end in a deterministic truncation, or keep a small source verbatim, with no model call (S3-C07). The route is the configured `summary_model` followed by its fallbacks; an empty model means the host's default route. Escalation tries a detailed summary, then bullets at half the budget, then a deterministic truncation.
 
 A circuit breaker skips failing routes, keyed per route and per caller. A spend guard (24 calls per 600 s by default) forces the no-cost truncation when it trips. Foreground leaves retry with smaller chunks inside the time budget of their compaction pass. Background preparation is off by default. When on, one daemon thread per process summarises old backlog ahead of time into an in-memory cache. Compaction publishes those prepared leaves with no summariser call after it re-checks them inside the publishing transaction.
 
@@ -613,7 +613,7 @@ Each item is a reader's finding, unchanged. Ids `S<n>-D<nn>` are added here for 
 
 ## What the architecture review decides here
 
-From the frozen review plan (v1.5, sections 2, 6 and 7). One line per question.
+From the frozen review plan (v1.5, sections 2, 6 and 7). One line per question. The review's decision record will update this table. Labels: D0 is today's compaction as configured; D33 and D12 are deep compaction to a third and to 0.12 of the window; DM is one merged summary with an index; D-TT is a time-tiered prefix; V-DM, V-TT and V-XS are agent views over those designs (V-XS crosses sessions).
 
 | Subsystem | Plan question | Decision it can change |
 |---|---|---|
