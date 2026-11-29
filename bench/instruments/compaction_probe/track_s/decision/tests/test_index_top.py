@@ -161,3 +161,10 @@ def test_first_session_target_survives_session_boundaries(make_run, tmp_path, mo
     assert result["target_store_ids"] == list(range(1, 21))
     assert [row["present"] for row in result["events"]] == [True, False]
     assert result["verdict"] == "FAIL"
+
+
+def test_short_first_session_is_inconclusive(make_run):
+    run = make_run("short", [*LEAVES, TOP], [block(1, 6)])
+    assert score(run, dict(RULES, target_rows=24))["verdict"] == "PASS"
+    result = score(run, dict(RULES, target_rows=25))
+    assert (result["verdict"], result.get("reason")) == ("INCONCLUSIVE", "first session shorter than target_rows")

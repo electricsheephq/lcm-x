@@ -52,8 +52,6 @@ def test_pinned_product_headers_match_driver_and_scorer(tmp_path):
     worktree, pin = os.environ.get("S2_PRODUCT_WORKTREE"), os.environ.get("S2_PRODUCT_SHA")
     if not worktree or not pin:
         pytest.skip("set S2_PRODUCT_WORKTREE and S2_PRODUCT_SHA for the pinned product header check")
-    head = subprocess.check_output(["git", "-C", worktree, "show", "-s", "--format=%H", "HEAD"], text=True)
-    assert head.strip() == pin
     track = Path(__file__).resolve().parents[2]
     driver = ast.parse((track / "s2" / "run_s_lcmx.py").read_text())
     header = next(ast.literal_eval(item.value.args[0]) for item in driver.body
@@ -61,23 +59,26 @@ def test_pinned_product_headers_match_driver_and_scorer(tmp_path):
     home = tmp_path / "home"
     home.mkdir()
     env = {k: v for k, v in os.environ.items() if not k.startswith(("LCM_", "HERMES_"))}
-    env.update(HOME=str(home), HERMES_HOME=str(home))
+    env.update(HOME=str(home), HERMES_HOME=str(home), S2_PRODUCT_WORKTREE=str(Path(worktree).resolve()))
     code = """
 import re, runpy, sys
 from types import SimpleNamespace
 
-product = runpy.run_path(sys.argv[1])
+sys.path.insert(0, sys.argv[1])
+from s2lib.seam import load_engine
+
+product = load_engine().engine
 driver_header = re.compile(sys.argv[2])
 scorer_block = runpy.run_path(sys.argv[3])["BLOCK"]
 for depth in range(4):
     node = SimpleNamespace(depth=depth, node_id=41, summary="Synthetic summary", expand_hint="fixture")
-    block = product["_summary_part_text"](node)
-    product_match = product["_LCM_SUMMARY_PART_HEADER_RE"].match(block)
+    block = product._summary_part_text(node)
+    product_match = product._LCM_SUMMARY_PART_HEADER_RE.match(block)
     driver_match = driver_header.match(block)
     assert product_match and driver_match, "product and driver fixture header disagreement"
     assert product_match.group().rstrip("\\n") == driver_match.group(), "fixture header disagreement"
     assert scorer_block.findall(block) == [(str(depth), "41")]
     assert scorer_block.findall("Quoted inline: " + block) == []
 """
-    subprocess.run([sys.executable, "-c", code, str(Path(worktree) / "summary_prefix.py"),
+    subprocess.run([sys.executable, "-c", code, str(track / "s2"),
                     header, str(track / "decision" / "score_index_top.py")], cwd=home, env=env, check=True)

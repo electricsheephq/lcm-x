@@ -119,6 +119,8 @@ def score(run_dir, rules):
     target = target_store_ids(run_dir, summary, count)
     if target is None:
         return dict(result, reason="row map unmatched")
+    if len(target) < count:
+        return dict(result, reason="first session shorter than target_rows")
 
     ledger = {node["node_id"]: node for node in json_lines(ledger_file)}
     window = summary["context_length"]
