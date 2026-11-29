@@ -18,7 +18,7 @@ DEFAULT_CTX = 272_000  # the engine is told this window; threshold = the arm's L
 HOST_MODEL = "eval-s2-host"
 sys.path.insert(0, str(S2))
 sys.path.insert(0, str(S2.parent))
-from s2lib import arms as A, reader as R, seam, deep  # noqa: E402
+from s2lib import arms as A, reader as R, seam, deep, lineage  # noqa: E402
 import checkpoints as CP  # noqa: E402
 
 SUMMARY_RE = re.compile(r"\[[^\[\]\n]*Summary \(d\d+, node \d+\)\]")  # engine.py:5189/7394 summary part header (S7 D7)
@@ -226,6 +226,7 @@ class Run:
                 f"SELECT {', '.join('n.' + x for x in cols)}, p.escalation_level, n.summary FROM summary_nodes n LEFT JOIN "
                 "summary_node_provenance p ON p.node_id = n.node_id WHERE n.node_id > ? AND n.session_id = ? ORDER BY n.node_id",
                 (before, self.sid))]
+        lineage.append_nodes(self.dir, len(self.events), self.sid, nodes)
         n, hist = len(self.events), {}
         for nd in nodes:
             self.node_event[nd["node_id"]] = n
