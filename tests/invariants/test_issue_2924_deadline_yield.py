@@ -295,15 +295,16 @@ def test_t6_host_idle_margin(engine, tmp_path, monkeypatch, value, auxiliary, co
 def test_yield_on_a_shorter_host_list_keeps_the_next_new_row(engine, view, monkeypatch, host_dispatch):
     # Review A1: the base's exit sets the cursor to the returned list's length. A yield returns the host's list, so a
     # cursor left past a shorter list would make the next row at that position look stored (a lost user message).
-    engine._ingest_messages(view[:3])
-    assert engine._ingest_cursor == 3
+    # Both prefixes end on complete turns, so the exit's sanitizer leaves them as they are and the pass may yield.
+    engine._ingest_messages(view[:6])
+    assert engine._ingest_cursor == 6
     with monkeypatch.context() as patch:
         _late_ingest(engine, patch)
         with host_dispatch("pre_api"):
-            assert engine.compress(view[:2], current_tokens=8000) is not None
+            assert engine.compress(view[:4], current_tokens=8000) is not None
         assert engine.last_compression_status == "deadline_yield"
-    assert engine._ingest_cursor == 2
-    following = [*view[:2], {"role": "user", "content": "a new user message after the yield"}]
+    assert engine._ingest_cursor == 4
+    following = [*view[:4], {"role": "user", "content": "a new user message after the yield"}]
     engine._ingest_messages(following)
     assert "a new user message after the yield" in [row["content"] for row in stored_rows(engine)]
 
@@ -423,3 +424,19 @@ def test_a_slow_ingest_that_cleans_the_list_never_yields(engine, view, monkeypat
             engine.compress(view, current_tokens=8000)
     assert engine.last_compression_status != "deadline_yield"
     sweep.assert_called_once()  # the ordinary pass ran on ingest's cleaned copy
+
+
+def test_a_list_that_needs_tool_pair_repair_never_yields(engine, view, monkeypatch, host_dispatch):
+    # NeonDiff review: an orphan tool result survives ingest unchanged, but the ordinary exit's sanitizer removes it
+    # (I8). A yield would return it to the host, so a list the exits would repair keeps the ordinary pass.
+    orphan = {"role": "tool", "tool_call_id": "call_orphan_2924", "content": "a result with no call"}
+    listed = [*view[:4], orphan, *view[4:]]
+    assert engine._sanitize_active_context_messages(listed) != listed
+    sweep = Mock(wraps=engine._prepare_compression_sweep)
+    monkeypatch.setattr(engine, "_prepare_compression_sweep", sweep)
+    with monkeypatch.context() as patch:
+        _late_ingest(engine, patch)
+        with host_dispatch("pre_api"):
+            engine.compress(listed, current_tokens=8000)
+    assert engine.last_compression_status != "deadline_yield"
+    sweep.assert_called_once()

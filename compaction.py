@@ -2793,6 +2793,11 @@ class CompactionMixin:
         now = time.monotonic()
         if not state.deadline_eligible or now < state.sweep_deadline:
             return False
+        # A yield returns the host's list unchanged, so it applies only when the ordinary exit would return that same list:
+        # ingest's replay-safe copy (quarantine, redaction), sanitized as the exits sanitize it (tool-pair repair, I8, and
+        # known head copies), must equal it. Otherwise the ordinary pass runs, as on the base (#2924 review).
+        if self._sanitize_active_context_messages(state.working_messages) != messages:
+            return False
         # The base's exit sets the cursor to the returned list's length; a yield returns the host's list, so the cursor
         # must not stay past it (a host list shorter than the cursor would make its next new row look stored).
         self._ingest_cursor = min(self._ingest_cursor, len(messages))
@@ -2833,9 +2838,7 @@ class CompactionMixin:
         if self._compress_binding_changed():
             return "return", messages
         self._snapshot_compression_input(getattr(self._thread_context, "compress_refusal", None))
-        # A yield returns the host's list unchanged, so it applies only when ingest changed nothing in it: a quarantined
-        # loop or a redacted row in ingest's replay-safe copy keeps the ordinary pass, as on the base (#2924 review).
-        if state.working_messages == messages and self._yield_after_ingest(state, messages):
+        if self._yield_after_ingest(state, messages):
             return "return", messages
         state.working_messages = self._without_known_head_copies(state.working_messages)
         retained_hold = (not force and not recovery_attempt and not state.force_overflow
