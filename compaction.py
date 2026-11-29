@@ -2833,7 +2833,9 @@ class CompactionMixin:
         if self._compress_binding_changed():
             return "return", messages
         self._snapshot_compression_input(getattr(self._thread_context, "compress_refusal", None))
-        if self._yield_after_ingest(state, messages):
+        # A yield returns the host's list unchanged, so it applies only when ingest changed nothing in it: a quarantined
+        # loop or a redacted row in ingest's replay-safe copy keeps the ordinary pass, as on the base (#2924 review).
+        if state.working_messages == messages and self._yield_after_ingest(state, messages):
             return "return", messages
         state.working_messages = self._without_known_head_copies(state.working_messages)
         retained_hold = (not force and not recovery_attempt and not state.force_overflow

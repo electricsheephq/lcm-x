@@ -402,3 +402,24 @@ def test_every_pass_reports_its_walk_on_the_stop_line(engine, view, caplog):
     assert engine.last_compression_status != "deadline_yield"
     stop = [m for m in caplog.messages if m.startswith("LCM compaction stop:")]
     assert stop and " walk=" in stop[-1] and " reruns=0" in stop[-1]
+
+
+def test_a_slow_ingest_that_cleans_the_list_never_yields(engine, view, monkeypatch, host_dispatch):
+    # NeonDiff review: ingest's replay-safe copy can differ from the host's list (a quarantined loop, a redacted row).
+    # A yield would return the host's list and drop that cleanup, so such a pass keeps the ordinary path.
+    ingest = engine._ingest_messages
+    marker = "[quarantined by the stand-in]"
+
+    def cleaning(messages, *args, **kwargs):
+        replay = ingest(messages, *args, **kwargs)
+        return [{**replay[0], "content": marker}, *replay[1:]]
+
+    monkeypatch.setattr(engine, "_ingest_messages", cleaning)
+    sweep = Mock(wraps=engine._prepare_compression_sweep)
+    monkeypatch.setattr(engine, "_prepare_compression_sweep", sweep)
+    with monkeypatch.context() as patch:
+        _late_ingest(engine, patch)  # wraps the cleaning ingest and makes it slow
+        with host_dispatch("pre_api"):
+            engine.compress(view, current_tokens=8000)
+    assert engine.last_compression_status != "deadline_yield"
+    sweep.assert_called_once()  # the ordinary pass ran on ingest's cleaned copy
