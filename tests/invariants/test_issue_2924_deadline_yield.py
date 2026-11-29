@@ -2,7 +2,9 @@
 
 import hashlib
 import os
+import re
 import sys
+from collections import Counter
 from contextlib import contextmanager
 from contextvars import ContextVar
 from copy import deepcopy
@@ -13,22 +15,30 @@ import pytest
 
 from hermes_lcm import compaction as compaction_module
 from hermes_lcm import engine as engine_module
+from hermes_lcm import externalize as externalize_module
+from hermes_lcm.reconcile import _PRESERVED_OBJECTIVE_CONTEXT_PREFIX
 from hermes_lcm.config import LCMConfig
 from tests.harness import engine_context, pin_char_counter, stored_rows
 from tests.test_issue_2863_host_contract import Host, ModelClock
 from tests.test_issue_581_582_store_complete_survival import _turn
 
 
+_CFG = dict(window=200_000, conversation_id="C", context_threshold=0.001, fresh_tail_count=2, leaf_chunk_tokens=400,
+            summary_model="probe", embeddings_enabled=False, threshold_full_sweep_enabled=True)
+
+
 @pytest.fixture
-def engine(tmp_path, monkeypatch):
-    pin_char_counter(monkeypatch)
+def summary_calls(monkeypatch):
+    calls = []
     monkeypatch.setattr(engine_module, "summarize_with_escalation", lambda **_: (
-        "Earlier turns.\nExpand for details about: synthetic turns", 1))
-    with engine_context(
-        tmp_path, window=200_000, conversation_id="C", context_threshold=0.001,
-        fresh_tail_count=2, leaf_chunk_tokens=400, summary_model="probe",
-        embeddings_enabled=False, threshold_full_sweep_enabled=True,
-    ) as eng:
+        calls.append(1) or "Earlier turns.\nExpand for details about: synthetic turns", 1))
+    return calls
+
+
+@pytest.fixture
+def engine(tmp_path, monkeypatch, summary_calls):
+    pin_char_counter(monkeypatch)
+    with engine_context(tmp_path, **_CFG) as eng:
         yield eng
 
 
@@ -43,26 +53,28 @@ def host_dispatch(engine, monkeypatch):
     monkeypatch.setitem(sys.modules, "agent.conversation_compression",
                         SimpleNamespace(_COMPRESSOR_ATTEMPT_GENERATION=generation))
 
-    @contextmanager
-    def dispatch(trigger):
-        attempt = getattr(engine, "_compression_attempt_generation", 0) + 1
-        engine._compression_attempt_generation = attempt
-        engine._compression_telemetry_seed = {"trigger_source": trigger}
-        engine._compression_cancelled_check_owner = attempt
-        engine._compression_working_attempt_generation = attempt
-        token = generation.set(attempt)
-        try:
-            yield
-        finally:
-            generation.reset(token)
-            engine._compression_cancelled_check_owner = None
-
-    return dispatch
+    return lambda trigger: _dispatch(engine, trigger)
 
 
-def test_t1_slow_ingest_yields_after_commit(engine, view, monkeypatch, caplog, host_dispatch):
+@contextmanager
+def _dispatch(eng, trigger):
+    """A Hermes dispatch of ``eng``'s compressor with the given trigger, as host 63f68522 tags it."""
+    generation = sys.modules["agent.conversation_compression"]._COMPRESSOR_ATTEMPT_GENERATION
+    attempt = getattr(eng, "_compression_attempt_generation", 0) + 1
+    eng._compression_attempt_generation = attempt
+    eng._compression_telemetry_seed = {"trigger_source": trigger}
+    eng._compression_cancelled_check_owner = attempt
+    eng._compression_working_attempt_generation = attempt
+    token = generation.set(attempt)
+    try:
+        yield
+    finally:
+        generation.reset(token)
+        eng._compression_cancelled_check_owner = None
+
+
+def test_t1_slow_ingest_yields_after_commit(engine, view, monkeypatch, caplog, host_dispatch, summary_calls):
     engine._config.foreground_hard_seconds = 2
-    view[0]["content"] += "\ud800"  # The canonical view is a different list.
     ingest = engine._ingest_messages
     now = 100.0
 
@@ -73,16 +85,14 @@ def test_t1_slow_ingest_yields_after_commit(engine, view, monkeypatch, caplog, h
         return result
 
     monkeypatch.setattr(engine, "_ingest_messages", slow)
-    sweep = Mock(wraps=engine._prepare_compression_sweep)
-    monkeypatch.setattr(engine, "_prepare_compression_sweep", sweep)
     before = deepcopy(view)
     with monkeypatch.context() as patch, caplog.at_level("INFO", logger="hermes_lcm.compaction"):
         patch.setattr(compaction_module.time, "monotonic", lambda: now)
         with host_dispatch("pre_api"):
             result = engine.compress(view, current_tokens=8000)
     assert engine.last_compression_status == "deadline_yield"
-    assert result is view and view == before
-    sweep.assert_not_called()
+    assert result == view and view == before and not summary_calls  # T1-674: the ordinary no-leaf exit
+    assert not engine._dag.get_session_nodes(engine._session_id)
     assert engine._ingest_cursor == len(view)
     assert engine._foreground_budget is None
     assert sum("check=after_ingest" in line for line in caplog.messages) == 1
@@ -175,7 +185,13 @@ def test_slow_ingest_still_fits_automatic_passes(engine, monkeypatch, held, host
 
 
 def _digests(rows):
-    return [(row["role"], hashlib.sha256((row["content"] or "").encode()).hexdigest()) for row in rows]
+    return [(row["role"], hashlib.sha256(_unref(row["content"] or "").encode("utf-8", "surrogatepass")).hexdigest())
+            for row in rows]
+
+
+def _unref(content):
+    """An externalized payload's file name carries its write time, so two engines' copies differ only there."""
+    return re.sub(r"ref=[^;\]\s]+", "ref=*", content) if isinstance(content, str) else content
 
 
 def test_t3_next_pass_keeps_each_row_once_and_publishes(engine, view, monkeypatch, host_dispatch):
@@ -309,21 +325,6 @@ def test_yield_on_a_shorter_host_list_keeps_the_next_new_row(engine, view, monke
     assert "a new user message after the yield" in [row["content"] for row in stored_rows(engine)]
 
 
-def test_a_later_call_never_inherits_a_yield(engine, view, monkeypatch, host_dispatch):
-    # Review A2: the raw-list return belongs to the yielding call only, not to the engine's last status.
-    with monkeypatch.context() as patch:
-        _late_ingest(engine, patch)
-        with host_dispatch("pre_api"):
-            engine.compress(view, current_tokens=8000)
-    assert engine.last_compression_status == "deadline_yield"
-    assert getattr(engine._thread_context, "deadline_yield_list", None) is None
-    raw = deepcopy(view)
-    raw[0]["content"] += "\ud800"  # the canonical copy differs from the raw list
-    monkeypatch.setattr(engine, "_compaction_is_closing", lambda: True)
-    result = engine.compress(raw, current_tokens=8000)
-    assert result is not raw and result != raw
-
-
 def test_a_list_measured_over_the_ceiling_never_yields(engine, monkeypatch, host_dispatch):
     # Review A6: a host estimate under the survival ceiling does not make an over-ceiling list eligible.
     engine.context_length = 6_000
@@ -336,28 +337,6 @@ def test_a_list_measured_over_the_ceiling_never_yields(engine, monkeypatch, host
     assert engine.last_compression_status != "deadline_yield"
     assert result and engine._survival_measure(result) <= ceiling
     assert _digests(stored_rows(engine)) == _digests(view)
-
-
-def test_a_reentrant_call_keeps_the_outer_yield_mark(engine, view, monkeypatch, host_dispatch):
-    # Review round 2: the mark belongs to its invocation; a call reentering with the canonical list neither takes the
-    # outer yield's exit nor clears the outer mark.
-    view[0]["content"] += "\ud800"  # the canonical copy differs from the raw list
-    original = engine._yield_after_ingest
-    inner = []
-
-    def reenter(state, messages):
-        yielded = original(state, messages)
-        if yielded:
-            inner.append(engine.compress(messages, current_tokens=8000))
-        return yielded
-
-    monkeypatch.setattr(engine, "_yield_after_ingest", reenter)
-    with monkeypatch.context() as patch:
-        _late_ingest(engine, patch)
-        with host_dispatch("pre_api"):
-            result = engine.compress(view, current_tokens=8000)
-    assert inner, "the reentrant call ran"
-    assert result is view
 
 
 def test_an_unreadable_profile_keeps_the_lcm_bound(tmp_path, monkeypatch):
@@ -405,53 +384,143 @@ def test_every_pass_reports_its_walk_on_the_stop_line(engine, view, caplog):
     assert stop and " walk=" in stop[-1] and " reruns=0" in stop[-1]
 
 
-def test_a_slow_ingest_that_cleans_the_list_never_yields(engine, view, monkeypatch, host_dispatch):
+@contextmanager
+def _twin(tmp_path, **overrides):
+    """A second engine with the same settings in its own home, for the ordinary pass a yield is compared with."""
+    home = tmp_path / "ordinary"
+    home.mkdir()
+    with engine_context(home, **{**_CFG, **overrides}) as eng:
+        yield eng
+
+
+def _late_pass(eng, rows, monkeypatch, trigger, summary_calls):
+    before = len(summary_calls)
+    with monkeypatch.context() as patch:
+        _late_ingest(eng, patch)
+        with _dispatch(eng, trigger):
+            result = eng.compress(deepcopy(rows), current_tokens=8000)
+    return result, eng.last_compression_status, len(summary_calls) - before
+
+
+def _same_as_ordinary(engine, tmp_path, rows, monkeypatch, summary_calls, *, setup=lambda eng: None, **overrides):
+    """T1-674: a pass past its deadline after ingest returns what the ordinary pass returns (a post-tool pass, which
+    never yields) and stores the same rows, by count and digest multiset; it reports a yield and calls no summariser."""
+    for key, value in overrides.items():
+        setattr(engine._config, key, value)
+    setup(engine)
+    got, status, calls = _late_pass(engine, rows, monkeypatch, "pre_api", summary_calls)
+    with _twin(tmp_path, **overrides) as twin:
+        setup(twin)
+        want, ordinary, _ = _late_pass(twin, rows, monkeypatch, "post_tool", summary_calls)
+        assert [{**row, "content": _unref(row.get("content"))} for row in got] == [
+            {**row, "content": _unref(row.get("content"))} for row in want]
+        assert Counter(_digests(stored_rows(engine))) == Counter(_digests(stored_rows(twin)))
+    assert ordinary != "deadline_yield"
+    assert status == "deadline_yield" and calls == 0
+    return got
+
+
+def test_before_the_deadline_a_pre_api_pass_is_the_ordinary_pass(engine, view, tmp_path, host_dispatch, summary_calls):
+    # Positive control, the other way: an eligible pass that ingests in time is not a yield and publishes as the base.
+    with host_dispatch("pre_api"):
+        got = engine.compress(deepcopy(view), current_tokens=8000)
+    assert engine.last_compression_status != "deadline_yield" and summary_calls
+    calls = len(summary_calls)
+    with _twin(tmp_path) as twin:
+        with _dispatch(twin, "post_tool"):
+            want = twin.compress(deepcopy(view), current_tokens=8000)
+        assert got == want and got != view
+        assert Counter(_digests(stored_rows(engine))) == Counter(_digests(stored_rows(twin)))
+    assert len(summary_calls) == 2 * calls
+
+
+def test_a_yield_returns_the_canonical_copy(engine, view, tmp_path, monkeypatch, host_dispatch, summary_calls):
+    # Astra (sanitize review) 2: the gate checked the canonical copy, but the yield handed back the host's raw list.
+    view[0]["content"] += "\ud800"
+    got = _same_as_ordinary(engine, tmp_path, view, monkeypatch, summary_calls)
+    assert got[0] != view[0]
+
+
+def test_a_yield_reads_no_dependent_reply_record_of_its_own(engine, view, tmp_path, monkeypatch, host_dispatch,
+                                                           summary_calls):
+    # Astra 5: the gate's own record read turned a failed read into "no records". The yield now reads only as the
+    # ordinary exit reads, so a recorded trailing reply is trimmed or kept exactly as there.
+    loads = []
+
+    def setup(eng):
+        eng._write_generated_ignored_dependent_reply_records([{"store": "0123456789abcdef", "content": "fedcba9876543210"}])
+        load, count = eng._load_generated_ignored_dependent_reply_records, {"n": 0}
+        loads.append(count)
+
+        def counted(*args, **kwargs):
+            count["n"] += 1
+            return load(*args, **kwargs)
+
+        monkeypatch.setattr(eng, "_load_generated_ignored_dependent_reply_records", counted)
+
+    _same_as_ordinary(engine, tmp_path, view, monkeypatch, summary_calls, setup=setup)
+    assert loads[0]["n"] == loads[1]["n"]
+
+
+def test_a_yield_writes_no_payload_file_of_its_own(engine, view, tmp_path, monkeypatch, host_dispatch, summary_calls):
+    # Astra 1: the gate's sanitizer call could externalize an inline payload in a preserved objective, writing a file
+    # nothing references. The yield writes exactly the files the ordinary pass writes.
+    writes, marks = [], []
+    original = externalize_module._write_externalized_payload
+    monkeypatch.setattr(externalize_module, "_write_externalized_payload",
+                        lambda path, payload: (writes.append(path), original(path, payload))[1])
+    objective = {"role": "user", "content": _PRESERVED_OBJECTIVE_CONTEXT_PREFIX
+                 + "\nfinish the chart from data:image/png;base64," + "iVBORw0KGgo" * 600}
+    rows = [*view[:4], objective, *view[4:]]
+    _same_as_ordinary(engine, tmp_path, rows, monkeypatch, summary_calls, setup=lambda eng: marks.append(len(writes)))
+    assert marks[1] - marks[0] == len(writes) - marks[1]
+
+
+def test_a_yield_keeps_the_backlog_placeholder_filter(engine, view, tmp_path, monkeypatch, host_dispatch, summary_calls):
+    # Astra 3: with the sweep off, a recognised ignored placeholder outside the fresh tail survives ingest and the
+    # sanitizer; the ordinary pass's backlog filter removes it (and may record the reply after it).
+    digest = "0123456789abcdef"
+    placeholder = {"role": "user", "content": (
+        "[LCM active replay placeholder: message ignored; kind=ignored_message; scope=ignored_message_pattern; "
+        f"field=content; chars=10; bytes=10; sha256={digest}]")}
+    rows = [*view[:4], placeholder, *view[4:]]
+
+    def setup(eng):
+        eng._generated_ignored_active_replay_placeholder_hashes = {digest}
+
+    _same_as_ordinary(engine, tmp_path, rows, monkeypatch, summary_calls, setup=setup,
+                      threshold_full_sweep_enabled=False)
+
+
+@pytest.mark.parametrize("sweep", [True, False], ids=["sweep-on", "sweep-off"])
+def test_a_yield_keeps_the_first_role_repair(engine, view, tmp_path, monkeypatch, host_dispatch, summary_calls, sweep):
+    # Astra 4: a list with no system anchor that starts with a long assistant row; with the stub-first exit on, the
+    # ordinary assembly drops the leading assistant, which the gate's sanitizer accepted.
+    rows = [{"role": "assistant", "content": "an earlier answer " * 400}, *view]
+    _same_as_ordinary(engine, tmp_path, rows, monkeypatch, summary_calls,
+                      stub_first_exit_target_ratio=0.9, threshold_full_sweep_enabled=sweep)
+
+
+def test_a_slow_ingest_that_cleans_the_list_yields_its_cleaned_copy(engine, view, tmp_path, monkeypatch, host_dispatch,
+                                                                    summary_calls):
     # NeonDiff review: ingest's replay-safe copy can differ from the host's list (a quarantined loop, a redacted row).
-    # A yield would return the host's list and drop that cleanup, so such a pass keeps the ordinary path.
-    ingest = engine._ingest_messages
     marker = "[quarantined by the stand-in]"
 
-    def cleaning(messages, *args, **kwargs):
-        replay = ingest(messages, *args, **kwargs)
-        return [{**replay[0], "content": marker}, *replay[1:]]
+    def setup(eng):
+        ingest = eng._ingest_messages
 
-    monkeypatch.setattr(engine, "_ingest_messages", cleaning)
-    sweep = Mock(wraps=engine._prepare_compression_sweep)
-    monkeypatch.setattr(engine, "_prepare_compression_sweep", sweep)
-    with monkeypatch.context() as patch:
-        _late_ingest(engine, patch)  # wraps the cleaning ingest and makes it slow
-        with host_dispatch("pre_api"):
-            engine.compress(view, current_tokens=8000)
-    assert engine.last_compression_status != "deadline_yield"
-    sweep.assert_called_once()  # the ordinary pass ran on ingest's cleaned copy
+        def cleaning(messages, *args, **kwargs):
+            replay = ingest(messages, *args, **kwargs)
+            return [{**replay[0], "content": marker}, *replay[1:]]
+
+        monkeypatch.setattr(eng, "_ingest_messages", cleaning)
+
+    _same_as_ordinary(engine, tmp_path, view, monkeypatch, summary_calls, setup=setup)
 
 
-def test_a_list_that_needs_tool_pair_repair_never_yields(engine, view, monkeypatch, host_dispatch):
-    # NeonDiff review: an orphan tool result survives ingest unchanged, but the ordinary exit's sanitizer removes it
-    # (I8). A yield would return it to the host, so a list the exits would repair keeps the ordinary pass.
+def test_a_list_that_needs_tool_pair_repair_yields_the_repair(engine, view, tmp_path, monkeypatch, host_dispatch,
+                                                             summary_calls):
+    # NeonDiff review: an orphan tool result survives ingest unchanged; the ordinary exit's sanitizer removes it (I8).
     orphan = {"role": "tool", "tool_call_id": "call_orphan_2924", "content": "a result with no call"}
     listed = [*view[:4], orphan, *view[4:]]
-    assert engine._sanitize_active_context_messages(listed) != listed
-    sweep = Mock(wraps=engine._prepare_compression_sweep)
-    monkeypatch.setattr(engine, "_prepare_compression_sweep", sweep)
-    with monkeypatch.context() as patch:
-        _late_ingest(engine, patch)
-        with host_dispatch("pre_api"):
-            engine.compress(listed, current_tokens=8000)
-    assert engine.last_compression_status != "deadline_yield"
-    sweep.assert_called_once()
-
-
-def test_a_pass_with_dependent_reply_records_never_yields(engine, view, monkeypatch, host_dispatch):
-    # Review: the no-leaf exit drops trailing replies recorded as dependent on a filtered generated row, and that
-    # match writes its record. The gate cannot run it without the write, so any such record keeps the ordinary pass.
-    engine._write_generated_ignored_dependent_reply_records([{"store": "0123456789abcdef", "content": "fedcba9876543210"}])
-    assert engine._load_generated_ignored_dependent_reply_records()
-    sweep = Mock(wraps=engine._prepare_compression_sweep)
-    monkeypatch.setattr(engine, "_prepare_compression_sweep", sweep)
-    with monkeypatch.context() as patch:
-        _late_ingest(engine, patch)
-        with host_dispatch("pre_api"):
-            engine.compress(view, current_tokens=8000)
-    assert engine.last_compression_status != "deadline_yield"
-    sweep.assert_called_once()
+    assert orphan not in _same_as_ordinary(engine, tmp_path, listed, monkeypatch, summary_calls)

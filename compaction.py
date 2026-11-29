@@ -110,7 +110,6 @@ def _counted_compaction(operation):
                 return messages
             self._compaction_inflight += 1
         raw = messages
-        restore_mark, outer_mark = False, None
         try:
             messages, host_view = self._canonical_host_view(messages)
         except Exception as exc:
@@ -125,18 +124,9 @@ def _counted_compaction(operation):
             return messages
         else:
             # This call's generated pairs win over a caller-supplied keyword: they match the copy made here.
-            # #2924: the yield mark belongs to this invocation; a reentrant call starts clear and restores it.
-            outer_mark, self._thread_context.deadline_yield_list = (
-                getattr(self._thread_context, "deadline_yield_list", None), None)
-            restore_mark = True
             result = operation(self, messages, *args, **{**kwargs, **host_view})
-            # #2924: a deadline yield hands the host back its own list, not the canonical copy.
-            # The mark names this call's own list on this thread, so a child or later call never inherits it.
-            yielded = result is messages and getattr(self._thread_context, "deadline_yield_list", None) is messages
-            return raw if result is _OWNER_REFUSED or yielded else result
+            return raw if result is _OWNER_REFUSED else result
         finally:
-            if restore_mark:
-                self._thread_context.deadline_yield_list = outer_mark
             with self._compaction_gate:
                 self._compaction_inflight -= 1
                 self._compaction_gate.notify_all()
@@ -1035,8 +1025,6 @@ class CompactionMixin:
                 return messages
             occurrences = self._compress_occurrences
             self._compress_occurrences = None
-            if getattr(self._thread_context, "deadline_yield_list", None) is messages:
-                return messages
             scope = _UID_DROP_INPUT.get()
             restore_trimmed = False
             guarded_restore = stubbed_guard_restore = None
@@ -1106,7 +1094,9 @@ class CompactionMixin:
             result = self._keep_host_compress_rows(messages, result, no_progress=restore_no_progress_host_rows)
             if restore_no_progress_host_rows:
                 self._ingest_cursor = len(result)
+            # #2924 (T1-674): a deadline yield arms no hold; the host's next attempt resumes from committed ingest.
             pending_no_progress = (self._no_progress_candidate and not bypass_cooldown
+                    and not getattr(budget, "deadline_yield", False)
                     and self._last_compression_status != "error" and len(result) >= len(messages)) and (
                     count_messages_tokens(result) >= count_messages_tokens(messages))
             if binding_changed():
@@ -1344,7 +1334,7 @@ class CompactionMixin:
     def _finish_foreground_budget(self, budget: ForegroundBudget, result, observed=None, *, automatic=False) -> None:
         """#605 K8: one INFO stop line per compaction, its seconds adding up to the elapsed time; a compaction
         that made a summariser call records its finalize wall (last call end to return) for the next reserve."""
-        reason = ""
+        reason, yielded = "", False
         try:
             ended = time.monotonic()
             elapsed = ended - budget.t0
@@ -1386,6 +1376,10 @@ class CompactionMixin:
             escaped = getattr(self, "_compress_escaped", []) if not bypassed else []
             if exited:  # #671: the free cuts reached the target before any model call
                 reason = "stub_first_exit"
+            # #2924 (T1-674): the pass reached its deadline after ingest and took the ordinary no-leaf exit.
+            yielded = bool(getattr(budget, "deadline_yield", False)) and not budget.leaves and reason != "error"
+            if yielded:
+                reason = self._last_compression_status = "deadline_yield"
             logger.info("LCM compaction stop: reason=%s leaves=%d progress=%s elapsed=%.1fs pre=%.1fs calls=%.1fs "
                         "finalize=%.1fs backlog_tokens=%d%s%s%s%s%s%s", reason, budget.leaves, budget.progress or "none", elapsed,
                         pre, calls, finalize,
@@ -1399,7 +1393,7 @@ class CompactionMixin:
                         " walk=%.2fs reruns=%d" % walk if (walk := getattr(budget, "walk", None)) else "")  # T1-671
         except Exception:
             logger.debug("LCM compaction stop line failed", exc_info=True)
-        if reason == "deadline_yield" or self._bypasses_lcm_context_management():
+        if yielded or self._bypasses_lcm_context_management():
             return  # A yield or a bypass adds no observation to the conversation's zero-leaf streak.
         try:  # #1162: consecutive over-threshold passes that ran a leaf selection and stored no leaf (in memory)
             streaks, key = self.__dict__.setdefault("_zero_leaf_streaks", {}), self._hold_conversation_key()
@@ -2789,30 +2783,18 @@ class CompactionMixin:
             return False  # the host's estimate or the list itself is at the ceiling: the exit fit runs
         return True
 
-    def _yield_after_ingest(self, state: _CompressionState, messages) -> bool:
+    def _note_deadline_after_ingest(self, state: _CompressionState) -> None:
+        """#2924 (T1-674): an eligible pass past its deadline after ingest takes the ordinary no-leaf exit (the budget
+        admits no summary call); the finish reports it as a deadline yield and adds nothing to the zero-leaf streak."""
         now = time.monotonic()
         if not state.deadline_eligible or now < state.sweep_deadline:
-            return False
-        # A yield returns the host's list unchanged, so it applies only when the ordinary exit would return that same list:
-        # ingest's replay-safe copy (quarantine, redaction), sanitized as the exits sanitize it (tool-pair repair, I8, and
-        # known head copies), must equal it. Otherwise the ordinary pass runs, as on the base (#2924 review).
-        if self._sanitize_active_context_messages(state.working_messages) != messages:
-            return False
-        # The no-leaf exit also drops trailing replies recorded as dependent on a filtered generated row, and that match
-        # writes its record. The gate must not run it, so a pass with any such record keeps the ordinary path (read only).
-        if self._load_generated_ignored_dependent_reply_records():
-            return False
-        # The base's exit sets the cursor to the returned list's length; a yield returns the host's list, so the cursor
-        # must not stay past it (a host list shorter than the cursor would make its next new row look stored).
-        self._ingest_cursor = min(self._ingest_cursor, len(messages))
-        self._thread_context.deadline_yield_list = messages
-        self._last_compression_status = "deadline_yield"
-        self._pressure_yield_invocation_verdict = "neutral"
+            return
+        state.budget.deadline_yield = True
+        self._pressure_yield_invocation_verdict = "neutral"  # unless the rest of the pass observes the tail
         walk_seconds, walk_reruns = getattr(state.budget, "walk", (0.0, 0))
         self._last_deadline_yield = {"walk_seconds": walk_seconds, "walk_reruns": walk_reruns}
         logger.info("LCM compaction deadline yield: check=after_ingest elapsed=%.1fs walk=%.2fs reruns=%d",
                     now - state.budget.t0, walk_seconds, walk_reruns)
-        return True
 
     def _ingest_compression_view(self, state: _CompressionState,
                                  messages: List[Dict[str, Any]],
@@ -2842,8 +2824,7 @@ class CompactionMixin:
         if self._compress_binding_changed():
             return "return", messages
         self._snapshot_compression_input(getattr(self._thread_context, "compress_refusal", None))
-        if self._yield_after_ingest(state, messages):
-            return "return", messages
+        self._note_deadline_after_ingest(state)
         state.working_messages = self._without_known_head_copies(state.working_messages)
         retained_hold = (not force and not recovery_attempt and not state.force_overflow
                          and self._retained_stop_hold_active())
@@ -3539,7 +3520,8 @@ class CompactionMixin:
                     ", ".join(f"{step}={seconds:.1f}s" for step, seconds in state.sweep_step_seconds.items()),
                 )
                 if (not state.force_overflow and state.pre_leaf_condensation_passes == 0
-                        and state.budget.hung_route is None):  # #909: stored condensation is progress
+                        and state.budget.hung_route is None  # #909: stored condensation is progress
+                        and not getattr(state.budget, "deadline_yield", False)):  # #2924: a yield arms no hold
                     self._start_sweep_budget_hold()
             self._refresh_raw_backlog_debt(
                 state.working_messages,
