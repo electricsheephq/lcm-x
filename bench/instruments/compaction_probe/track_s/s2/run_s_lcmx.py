@@ -18,7 +18,7 @@ DEFAULT_CTX = 272_000  # the engine is told this window; threshold = the arm's L
 HOST_MODEL = "eval-s2-host"
 sys.path.insert(0, str(S2))
 sys.path.insert(0, str(S2.parent))
-from s2lib import arms as A, reader as R, seam, deep  # noqa: E402
+from s2lib import arms as A, reader as R, seam, deep, floor  # noqa: E402
 import checkpoints as CP  # noqa: E402
 
 SUMMARY_RE = re.compile(r"\[[^\[\]\n]*Summary \(d\d+, node \d+\)\]")  # engine.py:5189/7394 summary part header (S7 D7)
@@ -212,6 +212,7 @@ class Run:
     def event(self, view, cur, i, row, forced):
         with db_ro(self.db) as c:
             before = c.execute("SELECT COALESCE(MAX(node_id), 0) FROM summary_nodes").fetchone()[0]
+        floor_before = floor.before_event(self, view)
         seam.take()
         SKIPS.n = 0
         t_start, m0 = time.time(), time.monotonic()
@@ -255,6 +256,7 @@ class Run:
         carry = getattr(self.engine, "_last_user_carry", None)
         ev["empty_no_room"] = carry_room(carry) if isinstance(carry, dict) else None
         ev.update(depth_target_record(pre_sweep, getattr(self.engine, "_last_threshold_full_sweep", _NO_SWEEP)))
+        floor.append_event(self, ev, floor_before)
         cdir = self.dir / "continuity"  # S6 A2: the assembled context the next model call receives after this event
         cdir.mkdir(exist_ok=True)
         (cdir / f"event-{n}.json").write_text(json.dumps({"event": n, "row_index": i, "source": "system slot + view "

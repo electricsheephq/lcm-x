@@ -1,0 +1,203 @@
+import json
+import os
+import re
+import sqlite3
+import subprocess
+import sys
+from contextlib import closing
+from pathlib import Path
+from types import ModuleType, SimpleNamespace
+
+import fixtures as fx
+import pytest
+import test_fixed_load
+from test_eval2_harness import TRACK
+from test_fixed_load import replay as replay
+
+sys.path.insert(0, str(TRACK / "s2"))
+from s2lib import floor  # noqa: E402
+
+
+@pytest.fixture
+def product(monkeypatch):
+    def boundary(raw, *, fresh_tail_count, fresh_tail_max_tokens):
+        assert fresh_tail_max_tokens == 24_000
+        tail = raw[-fresh_tail_count:]
+        return SimpleNamespace(count=len(tail), tokens=sum(len(row["content"]) for row in tail))
+
+    for name, attrs in {
+        "hermes_lcm": {"__path__": []},
+        "hermes_lcm.fresh_tail": {"resolve_fresh_tail_boundary": boundary},
+        "hermes_lcm.summary_prefix": {"_LCM_SUMMARY_PART_HEADER_RE": re.compile(r"\[Recent Summary \(d0, node 1\)\]\n")},
+    }.items():
+        module = ModuleType(name)
+        vars(module).update(attrs)
+        monkeypatch.setitem(sys.modules, name, module)
+    return SimpleNamespace(fresh_tail_count=2, fresh_tail_max_tokens=24_000,
+                           proactive_recall_enabled=False, proactive_recall_budget_tokens=23)
+
+
+def test_floor_parts_and_controls(product):
+    summary = dict(role="assistant", content=test_fixed_load.SUMMARY)
+    view = [dict(summary), dict(role="user", content="skip"), summary, dict(role="user", content="xyz")]
+    m = SimpleNamespace(tokens=SimpleNamespace(count_message_tokens=lambda msg: len(msg["content"])))
+    args = (dict(role="system", content="abcd"), view, product)
+    original = floor.min_fill(*args, 0, m)
+    assert original == dict(system_tokens=4, fixed_load_tokens=0, protected_tail_tokens=3,
+                            protected_tail_messages=1, recall_reserve_tokens=0, min_achievable_fill_tokens=7)
+    summary["content"] += "x" * 10_000
+    assert floor.min_fill(*args, 0, m) == original
+    assert floor.min_fill(*args, 11, m)["min_achievable_fill_tokens"] == 18
+    product.proactive_recall_enabled = True
+    assert floor.min_fill(*args, 11, m)["min_achievable_fill_tokens"] == 41
+
+
+def test_driver_writes_sidecar_without_changing_receipts(replay, product, monkeypatch):
+    runner, run = replay
+
+    class Engine(test_fixed_load.FakeEngine):
+        _config = product
+        _last_threshold_full_sweep = {}
+
+        def __init__(self, db, sid):
+            super().__init__(db, sid)
+            with closing(sqlite3.connect(db)) as conn, conn:
+                for column in ("tool_call_id", "tool_calls", "tool_name"):
+                    conn.execute(f"ALTER TABLE messages ADD COLUMN {column} TEXT")
+                conn.execute("INSERT INTO messages (store_id, role, content, session_id) VALUES (1, 'user', 'pre', ?)",
+                             (sid,))
+            self.before = floor.messages_sha256(db, sid)
+
+        def compress(self, view, **kwargs):
+            if not self.calls:
+                self._last_threshold_full_sweep = dict(depth_target_tokens=100, fixed_load_tokens=12,
+                                                       depth_target_met=False, stop_reason="soft_target_reached",
+                                                       whole_prompt_tokens_after=205)
+                runner.seam.CALLS.extend([dict(error="stub error"), dict(error=None)])
+            with closing(sqlite3.connect(self.db)) as conn, conn:
+                conn.execute("UPDATE messages SET content = 'post'")
+            return super().compress(view, **kwargs)
+
+    with monkeypatch.context() as no_product:
+        no_product.delitem(sys.modules, "hermes_lcm")
+        run("probes")
+    assert not Path("default/fixture/seed-1/1/min-fill.jsonl").exists()
+    monkeypatch.setattr(test_fixed_load, "FakeEngine", Engine)
+    tokens = SimpleNamespace(count_message_tokens=lambda row: len(row["content"]),
+                             count_messages_tokens=test_fixed_load.view_tokens, count_tokens=len,
+                             _get_encoder=lambda: None)
+    config = runner.seam.load_engine(None).config
+    monkeypatch.setattr(runner.seam, "load_engine", lambda arm: SimpleNamespace(tokens=tokens, config=config))
+    files, engine = run("probes", "--fixed-load-tokens", "7")
+    got = runner.jlines(Path("declared/fixture/seed-1/1/min-fill.jsonl"))
+    summary = json.loads(files["summary.json"])
+    assert len(got) == len(summary["events"]) >= 2
+    for receipt, event in zip(got, summary["events"]):
+        assert "min_achievable_fill_tokens" not in event
+        assert all(receipt[key] == event[key] for key in ("event", "row_index", *floor.G1_FIELDS))
+    assert got[0]["messages_sha256"] == engine.before != floor.messages_sha256(engine.db, engine.sid)
+    assert got[0]["summariser_calls"] == dict(total=2, errored=1)
+    assert (got[0]["depth_target_tokens"], got[0]["engine_fixed_load_tokens"], got[0]["fixed_load_tokens"]) == (100, 12, 7)
+    assert got[0]["target_at_or_above_min_fill"] is False
+    assert all("messages_sha256" not in record and record["depth_target_tokens"] is None
+               and record["engine_fixed_load_tokens"] is None for record in got[1:])
+
+
+def test_event0_digest_matches_arms_and_detects_one_byte(tmp_path):
+    db = tmp_path / "store.db"
+    with closing(sqlite3.connect(db)) as conn, conn:
+        conn.execute("CREATE TABLE messages (store_id INTEGER PRIMARY KEY, session_id, role, content, "
+                     "tool_call_id, tool_calls, tool_name, timestamp)")
+        for arm, time in [("a", 1), ("b", 2)]:
+            conn.execute("INSERT INTO messages VALUES (NULL, ?, 'assistant', '', NULL, 'call', NULL, ?)", (arm, time))
+            conn.execute("INSERT INTO messages VALUES (NULL, ?, 'tool', 'value', 'call', NULL, 'lookup', ?)", (arm, time))
+    first = floor.messages_sha256(db, "a")
+    assert first == floor.messages_sha256(db, "b")
+    with closing(sqlite3.connect(db)) as conn, conn:
+        conn.execute("UPDATE messages SET content = 'Value' WHERE session_id = 'b' AND role = 'tool'")
+    assert first != floor.messages_sha256(db, "b")
+
+
+def real_product(tmp_path, code):
+    if not all(os.environ.get(key) for key in ("S2_PRODUCT_WORKTREE", "S2_PRODUCT_SHA")):
+        pytest.skip("S2_PRODUCT_WORKTREE and S2_PRODUCT_SHA are required")
+    (home := tmp_path / "empty-home").mkdir()
+    env = {key: value for key, value in os.environ.items() if not key.startswith(("LCM_", "HERMES_"))}
+    env.update(HOME=str(home), HERMES_HOME=str(home), TRACK_S_OUT=str(tmp_path), TRACK_S_MATERIAL=str(tmp_path))
+    setup = """
+import json, runpy, sys
+driver = sys.argv[1]
+runner = runpy.run_path(driver)
+try:
+    m = runner["seam"].load_engine()
+except ModuleNotFoundError as exc:
+    if exc.name.startswith("hermes_lcm."):
+        raise
+    sys.exit(f"missing product dependency: {exc}")
+"""
+    result = subprocess.run([sys.executable, "-c", setup + code, str(TRACK / "s2/run_s_lcmx.py")],
+                            cwd=tmp_path, env=env, capture_output=True, text=True, timeout=60)
+    if result.stderr.startswith("missing product dependency:"):
+        pytest.skip(result.stderr.strip())
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_real_floor_keeps_tool_group(tmp_path):
+    real_product(tmp_path, """
+from types import SimpleNamespace
+system = dict(role="system", content="Fixture instructions")
+opener = dict(role="assistant", content="", tool_calls=[
+    dict(id="call", type="function", function=dict(name="lookup", arguments="{}"))])
+result = dict(role="tool", content="Fixture result", tool_call_id="call")
+config = SimpleNamespace(fresh_tail_count=1, fresh_tail_max_tokens=1,
+                         proactive_recall_enabled=False, proactive_recall_budget_tokens=0)
+parts = runner["floor"].min_fill(system, [dict(role="user", content="Old"), opener, result], config, 0, m)
+assert parts["protected_tail_messages"] == 2
+assert parts["protected_tail_tokens"] == m.tokens.count_messages_tokens([opener, result])
+assert parts["protected_tail_tokens"] > m.tokens.count_message_tokens(result)
+""")
+
+
+def test_real_replay_records_floor_for_each_sweep(tmp_path, monkeypatch):
+    material = tmp_path / "seed-1"
+    material.mkdir()
+    rows = [dict(id="system", turn=0, role="system", content="Synthetic instructions")]
+    rows.extend(dict(id=str(index), turn=index // 2, role="user" if index % 2 else "assistant",
+                     content=f"Fixture {index}: " + "words for compaction " * 50) for index in range(1, 21))
+    fx.wl(material / "transcript.jsonl", rows)
+    fx.wj(material / "facts.json", [])
+    fx.wj(material / "material.manifest.json",
+          dict(continuity=[], decision_checkpoint=dict(row_index=len(rows) - 1, tokens=2_000)))
+    (env_file := tmp_path / "synthetic.env").write_text(
+        "LCM_DEPTH_TARGET_RATIO=0.2\nLCM_CONTEXT_THRESHOLD=0.5\nLCM_FRESH_TAIL_COUNT=1\n"
+        "LCM_EMBEDDINGS_ENABLED=false\nLCM_TEMPORAL_ROLLUPS_ENABLED=false\nLCM_SUMMARY_SPEND_MAX_CALLS=0\n")
+    monkeypatch.setenv("S2_ARM_ENV_FILE", str(env_file))
+    monkeypatch.delenv("S2_RUN_ROOT", raising=False)
+    real_product(tmp_path, """
+from pathlib import Path
+from hermes_lcm.summary_prefix import _LCM_SUMMARY_PART_HEADER_RE
+expected = {}
+original = runner["Run"].event
+
+def observe(run, view, *args, **kwargs):
+    # The fixture has a one-message tail and no tool calls.
+    raw = view[-1:] if not _LCM_SUMMARY_PART_HEADER_RE.search(view[-1]["content"]) else []
+    expected[len(run.events)] = m.tokens.count_message_tokens(run.sysmsg) + 17 + m.tokens.count_messages_tokens(raw)
+    return original(run, view, *args, **kwargs)
+
+runner["Run"].event = observe
+sys.argv = [driver, "--arm", "LCMX-env-file", "--seed", "1", "--lane", "fake", "--reader", "fake",
+            "--full-stream", "--context-length", "1000", "--fixed-load-tokens", "17"]
+runner["main"]()
+out = Path("lcmx-runs/LCMX-env-file/seed-1/1")
+events = json.loads((out / "summary.json").read_text())["events"]
+assert any(event["depth_target_active"] for event in events), events
+recorded = {line["event"]: line for line in runner["jlines"](out / "min-fill.jsonl")}
+assert set(recorded) == {event["event"] for event in events}
+for event in events:
+    receipt = recorded[event["event"]]
+    assert receipt["min_achievable_fill_tokens"] == expected[event["event"]]
+    if event["depth_target_active"]:
+        assert receipt["depth_target_tokens"] == 200
+        assert receipt["target_at_or_above_min_fill"] == (200 >= expected[event["event"]])
+""")
