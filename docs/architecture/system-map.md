@@ -8,7 +8,7 @@ This map is built from six code readers' claims. Each claim carries file:line ev
 
 ## A turn's life
 
-The host calls the model, then the `post_llm_call` hook stores the turn (auxiliary and bypassed sessions go to an in-memory prefix memo instead, S1-C04). On a later turn the trigger starts a compaction pass. The pass builds leaves and condensed nodes in the summary DAG and assembles the next prompt. Side paths: rollups, recall tools, summariser routing, background preparation, restart reconcile, and sessions and lineage.
+The host calls the model, then the `post_llm_call` hook stores the turn. Auxiliary and bypassed sessions go to an in-memory prefix memo instead (S1-C04), except a delegated child the engine bypasses: its rows are still stored under its own id (S1). On a later turn the trigger starts a compaction pass. The pass builds leaves and condensed nodes in the summary DAG and assembles the next prompt. Side paths: rollups, recall tools, summariser routing, background preparation, restart reconcile, and sessions and lineage.
 
 ```mermaid
 flowchart TD
@@ -76,7 +76,7 @@ The model call itself has no claim of its own. Its edges cite `S1-C01` (the hook
 
 ## S1 Ingest, store and restart reconcile
 
-On the normal path, every host turn ends up in one function, `LCMEngine._ingest_messages`; auxiliary and bypassed sessions are kept in a prefix memo and not stored (S1-C04). It is reached from the `post_llm_call` hook, from interrupted turns, from compression preflight, from the session-end flush and from LCM tool calls. Only one ingest runs per store at a time. By default the transaction starts lazily and takes the write lock only at the first write.
+On the normal path, every host turn ends up in one function, `LCMEngine._ingest_messages`. It is reached from the `post_llm_call` hook, from interrupted turns, from compression preflight, from the session-end flush and from LCM tool calls. `ingest()` keeps auxiliary and bypassed sessions in a prefix memo instead of the store (S1-C04), with one exception: a delegated child that the engine bypasses still has its new rows stored under its own id, though LCM does not manage its context. `_store_delegate_child_turn` does that (`aux_session.py:1285-1312`); it runs after the hook's ingest, after a resident-engine conflict, during the child's bypassed compression and at session end (`__init__.py:861-888`, `__init__.py:920-932`, `aux_session.py:1090-1100`, `engine.py:5441-5506`). Only one ingest runs per store at a time. By default the transaction starts lazily and takes the write lock only at the first write.
 
 The cursor that says which host rows are already stored lives only in memory. After a restart, the next ingest rebuilds it from the stored tail, the commit proof and the frontier. If nothing matches, it stores the whole batch again rather than risk losing rows. Rows are filtered, protected (redaction is opt-in, large payloads are externalized) and appended as `messages` rows. A shadow ledger records digests and bindings in the same transaction. The ranked P2 classifier exists but is not wired in.
 
