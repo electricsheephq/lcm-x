@@ -6,6 +6,7 @@ import json
 import math
 from pathlib import Path
 import random
+import re
 import sys
 
 import pytest
@@ -214,8 +215,10 @@ def test_rules_require_exact_keys(mutate):
         b1.parse_rules(json.dumps(rules))
 
 
-def test_cli_receipts_reports_and_repeatability(tmp_path, monkeypatch):
+@pytest.fixture
+def cli_receipts(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
+
     def write(name, value):
         Path(name).write_text(json.dumps(value) + "\n")
         return name
@@ -233,6 +236,75 @@ def test_cli_receipts_reports_and_repeatability(tmp_path, monkeypatch):
         manifest.append(dict(reader=reader, reader_arm=arm, design=design, seed=seed, score_file=score, share_dir=str(share)))
     args = ["--cells", write("cells.json", manifest), "--rules", write("rules.json", RULES),
             "--feasibility", write("floor.json", floor)]
+    return manifest, args, write, floor
+
+
+@pytest.mark.parametrize(("edits", "error"), [
+    pytest.param([(1, "receipt", {"arm": "LCMX-env-file-open"})], "receipt arm", id="wrong-arm"),
+    pytest.param([(1, "receipt", {"arm": "unrelated-plain"})], "receipt arm", id="unrelated-arm"),
+    pytest.param([(1, "receipt", {"reader": READERS[0]})], "reader.*receipts", id="mixed-reader"),
+    pytest.param([(1, "receipt", {"reader": None})], "records no reader", id="null-reader"),
+    pytest.param([(i, "receipt", {"reader": READERS[0]}) for i in range(1, 12, 2)],
+                 "share one recorded reader", id="shared-reader"),
+    pytest.param([(1, "row", {"share_dir": None})], "272k window", id="no-window"),
+    pytest.param([(1, "summary", {"context_length": 1000000})], "272k window", id="scored-1m"),
+    pytest.param([(1, "row", {"score_file": "missing-score.json"})],
+                 r"missing-score\.json", id="missing-score"),
+    pytest.param([(1, "row", {"share_dir": "missing-share"})],
+                 r"missing-share/summary\.json", id="missing-summary"),
+])
+def test_rejects_wrong_cell_evidence(cli_receipts, edits, error, capsys):
+    manifest, args, write, _ = cli_receipts
+    b1.main(args)
+    assert b1.load(Path("b1-verdict.json"))["step5"]["verdict"] == "PASS"
+    for index, kind, patch in edits:
+        row = manifest[index]
+        if kind == "row":
+            row.update(patch)
+        else:
+            path = Path(row["score_file"]) if kind == "receipt" else Path(row["share_dir"]) / "summary.json"
+            write(path, b1.load(path) | patch)
+    write("cells.json", manifest)
+    with pytest.raises(SystemExit) as exc:
+        b1.main(args)
+    assert exc.value.code == 2
+    assert re.search(error, capsys.readouterr().err)
+    if edits[0][1] == "summary":
+        manifest[1]["score_file"] = None
+        write("cells.json", manifest)
+        b1.main(args)  # Unscored 1M rows remain valid mechanics-only inputs.
+
+
+@pytest.mark.parametrize(("issue", "reason"), [
+    pytest.param("UNRUN: run status FAILED", "missing or incomplete evidence", id="unrun"),
+    pytest.param("UNTESTED: no checkpoint", "missing or incomplete evidence", id="untested"),
+    pytest.param("INCOMPLETE: READER_TRUNCATED", "all bounds within 0.05", id="truncated-item"),
+    pytest.param(None, "missing or incomplete evidence", id="null-score"),
+])
+def test_run_and_item_status(cli_receipts, issue, reason):
+    manifest, args, write, _ = cli_receipts
+    row = manifest[3]  # Reader 2's D33 seed 1.
+    path = Path(row["score_file"])
+    receipt = b1.load(path)
+    if issue is None:
+        row["score_file"] = None
+        write("cells.json", manifest)
+    else:
+        receipt["metrics"]["facts_kept"]["issues"] = [issue]
+        if issue.startswith("INCOMPLETE"):
+            # A boolean success must not mask the item's truncation class.
+            receipt["probes"][fact_id(row["seed"], 0)] = {"class": "READER_TRUNCATED", "success": True}
+        write(path, receipt)
+    b1.main(args)
+    result = b1.load(Path("b1-verdict.json"))
+    assert result["step5"]["reason"] == reason
+    cell = result["cells"][1]
+    assert cell["dropped"] == (1 if issue == "INCOMPLETE: READER_TRUNCATED" else 0)
+    assert cell["missing_seeds"] == ([] if issue == "INCOMPLETE: READER_TRUNCATED" else [1])
+
+
+def test_cli_receipts_reports_and_repeatability(cli_receipts):
+    manifest, args, write, floor = cli_receipts
     key = manifest[1]
     score = b1.load(Path(key["score_file"]))
     fact = fact_id(key["seed"], 0)
