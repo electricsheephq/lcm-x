@@ -88,7 +88,8 @@ def test_rows_questions_and_manifest(tmp_path, sample):
     assert [row["role"] for row in rows[1:]] == ["user", "assistant", "user", "assistant"]
     assert [row["dia_id"] for row in rows[1:]] == ["D1:1", "D1:2", "D1:3", "D2:1"]
     assert all(row["tool_call_id"] is None for row in rows)
-    assert rows[2]["content"] == "A picture\n[Image: an apple]"
+    assert rows[2]["content"] == "B: A picture\n[Image: an apple]"
+    assert [row["speaker"] for row in rows[1:]] == ["A", "B", "A", "B"]
     timestamps = [row["timestamp"] for row in rows[1:]]
     # 2024-01-01 00:00:00 UTC = 1704067200; 23:58 is 86280 seconds later.
     assert timestamps == [1704153480, 1704153570, 1704153599, 1704153660]
@@ -150,3 +151,20 @@ def test_relative_and_hedged_golds_stay_unparseable(sample):
         assert (question["gold_parseable"], question["gold_date"]) == (False, None)
     control = questions[-1]
     assert (control["gold_parseable"], control["gold_date"]) == (True, "2023-06")
+
+
+def test_speaker_names_reach_the_stored_text(sample):
+    # Swapping the two participants' names must change what the reader and the store see.
+    rows, _, _, _ = conversation_material(sample, 1)
+    again, _, _, _ = conversation_material(json.loads(json.dumps(sample)), 1)
+    assert rows == again
+    swap = {"A": "B", "B": "A"}
+    conv = sample["conversation"]
+    conv["speaker_a"], conv["speaker_b"] = swap[conv["speaker_a"]], swap[conv["speaker_b"]]
+    for key in ("session_1", "session_2"):
+        for turn in conv[key]:
+            turn["speaker"] = swap[turn["speaker"]]
+    swapped, _, _, _ = conversation_material(sample, 1)
+    assert [row["role"] for row in swapped] == [row["role"] for row in rows]
+    assert [row["content"] for row in swapped[1:]] != [row["content"] for row in rows[1:]]
+    assert swapped[1]["content"] == "B: First note"

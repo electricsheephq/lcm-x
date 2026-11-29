@@ -61,10 +61,12 @@ def conversation_material(item: dict, offset: int) -> tuple[list, list, dict, in
                 raise ValueError(f"duplicate dialogue ID in sample {item['sample_id']} at {key} row {k}")
             evidence_index[dia_id] = index
             role = "user" if turn["speaker"] == conv["speaker_a"] else "assistant"
-            content = turn["text"]
+            # The speaker's name leads the stored text (fmp's default speaker-prefix store text,
+            # bench/fmp/delivery.py), so recall over the store can tell the participants apart.
+            content = f"{turn['speaker']}: {turn['text']}"
             if turn.get("blip_caption"):
                 content += "\n[Image: " + turn["blip_caption"] + "]"
-            rows.append(dict(id=f"R{index}", turn=index, role=role, content=content,
+            rows.append(dict(id=f"R{index}", turn=index, role=role, content=content, speaker=turn["speaker"],
                              tool_call_id=None, timestamp=stamp, locomo_session=key, dia_id=dia_id))
         if len(rows) > first_row:
             sessions[key] = dict(first_row=first_row, last_row=len(rows) - 1)
