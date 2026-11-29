@@ -198,6 +198,8 @@ assert set(recorded) == {event["event"] for event in events}
 for event in events:
     receipt = recorded[event["event"]]
     assert receipt["min_achievable_fill_tokens"] == expected[event["event"]]
+    assert receipt["floor_kind"] == "lower_bound_summary_prefix_excluded"
+    assert isinstance(receipt["post_pass"]["frontier_nodes_by_depth"], dict)
     if event["depth_target_active"]:
         assert receipt["depth_target_tokens"] == 200
         assert receipt["target_at_or_above_min_fill"] == (200 >= expected[event["event"]])
