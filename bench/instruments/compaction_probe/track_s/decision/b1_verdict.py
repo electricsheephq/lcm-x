@@ -2,7 +2,8 @@
 
 Paths in cells.json are relative to that file. Use an array of cells or an object
 with "cells" and "presets". Presets map design labels to deep rows with
-target_active, last_unmet_cause, wait_p90 and default_wait_p90. A null score_file
+target_active, last_unmet_cause, wait_p90, default_wait_p90 and event0_matched
+(whether the preset matched D0 before the first pass). A null score_file
 declares a cell that did not run or a mechanics-only replay.
 """
 import argparse
@@ -74,15 +75,15 @@ def read_cells(path, checkpoint):
     document = load(path)
     entries = document if isinstance(document, list) else document["cells"]
     presets = {} if isinstance(document, list) else document.get("presets", {})
-    cells, depths = {}, {}
+    cells, depths, identities = {}, {}, {}
     for row in entries:
         key = cell_key(row)
-        _, arm, design, seed = key
+        reader, arm, design, seed = key
         if arm not in ARMS or type(seed) is not int or seed not in SEEDS:
             raise ValueError(f"invalid cell: {key}")
         depths.setdefault(design, None)
         share, window = None, None
-        if row["share_dir"]:
+        if row["share_dir"] is not None:
             file = path.parent / row["share_dir"] / "summary.json"
             if file.is_file():
                 summary = load(file)
@@ -95,22 +96,45 @@ def read_cells(path, checkpoint):
                 window = summary.get("context_length")
                 if cp == checkpoint and type(tokens) is int and type(prompt) is int and 0 <= tokens <= prompt and prompt:
                     share = Fraction(tokens, prompt)
-        if design == "D12" or window == 1000000:
+            else:
+                raise ValueError(f"missing summary.json for {key}: {row['share_dir']}/summary.json")
+        if design == "D12" or (window == 1000000 and row["score_file"] is None):
             continue
         if key in cells:
             raise ValueError(f"duplicate cell: {key}")
         score = None
-        if row["score_file"]:
+        if row["score_file"] is not None:
             file = path.parent / row["score_file"]
             if file.is_file():
-                score = load(file)
-                recorded_row = score.get("checkpoint_row", score.get("checkpoint_id"))
-                if score["schema"] != "score-s-v1" or recorded_row != checkpoint:
+                if window != 272000:
+                    raise ValueError(f"scored cell {key} has no 272k window record")
+                receipt = load(file)
+                recorded_row = receipt.get("checkpoint_row", receipt.get("checkpoint_id"))
+                if receipt["schema"] != "score-s-v1" or recorded_row != checkpoint:
                     raise ValueError(f"wrong score schema or checkpoint for {key}")
+                recorded_arm = receipt.get("arm")
+                expected_arm = "LCMX-env-file-open" if arm == "open" else "LCMX-env-file"
+                if recorded_arm != expected_arm:
+                    raise ValueError(f"score receipt arm {recorded_arm!r} does not match {key}")
+                issues = receipt["metrics"]["facts_kept"]["issues"]
+                if not isinstance(issues, list) or not all(isinstance(issue, str) for issue in issues):
+                    raise ValueError(f"invalid facts_kept issues for {key}")
+                if any(issue.startswith(("UNRUN:", "UNTESTED:")) for issue in issues):
+                    cells[key] = (None, share)
+                    continue
+                identity = receipt.get("reader")
+                if not isinstance(identity, str) or not identity.strip():
+                    raise ValueError(f"score receipt records no reader for {key}")
+                if identities.setdefault(reader, identity) != identity:
+                    raise ValueError(f"reader {reader} has receipts from different recorded readers")
                 # Deep material reserves indices 0–4 for facts and 5–9 for traps.
                 pattern = re.compile(rf"S{seed}-F\d{{2}}-[0-4]")
-                score = {fact: probe for fact, probe in score["probes"].items() if pattern.fullmatch(fact)}
+                score = {fact: probe for fact, probe in receipt["probes"].items() if pattern.fullmatch(fact)}
+            else:
+                raise ValueError(f"missing score_file for {key}: {row['score_file']}")
         cells[key] = (score, share)
+    if len(set(identities.values())) != len(identities):
+        raise ValueError("two reader labels share one recorded reader")
     return cells, presets, depths
 
 
@@ -242,10 +266,12 @@ def preset_eligibility(cells, readers, deep):
     active, cause = deep.get("target_active"), deep.get("last_unmet_cause")
     wait, default = deep.get("wait_p90"), deep.get("default_wait_p90")
     measured = wait is not None and default is not None
-    if (any(map(point_miss, cells)) or cause not in (None, "untested", "n/a", "floor_not_recorded")
+    matched = deep.get("event0_matched") is True
+    if ((matched and any(map(point_miss, cells))) or cause not in (None, "untested", "n/a", "floor_not_recorded")
             or (measured and wait > default)):
         return "not eligible"
-    if active is True and "last_unmet_cause" in deep and cause is None and measured and bounds_pass(cells, readers):
+    if (matched and active is True and "last_unmet_cause" in deep and cause is None and measured
+            and bounds_pass(cells, readers)):
         return "eligible"
     return "not decided"
 

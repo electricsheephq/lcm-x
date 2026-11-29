@@ -190,17 +190,19 @@ def test_preset_eligibility():
     for reader, arm, design, seed in list(cells):
         if design == "D33":
             cells[reader, arm, "preset-1", seed] = cells[reader, arm, design, seed]
-    deep = dict(target_active=True, last_unmet_cause=None, wait_p90=3, default_wait_p90=3)
+    deep = dict(target_active=True, last_unmet_cause=None, wait_p90=3, default_wait_p90=3, event0_matched=True)
 
     def eligibility(**overrides):
         return evaluate(cells, floor, presets={"preset-1": deep | overrides})["presets"]["preset-1"]
     assert eligibility() == "eligible"
+    assert eligibility(event0_matched=False) == eligibility(event0_matched=None) == "not decided"
     assert eligibility(target_active=False) == "not decided"
     assert eligibility(wait_p90=4) == "not eligible"
     assert eligibility(last_unmet_cause="time_budget_stop") == "not eligible"
     for i in range(4):
         probe(cells, "preset-1", 1, i, False)
     assert eligibility() == "not eligible"
+    assert eligibility(event0_matched=False) == "not decided"
 
 
 @pytest.mark.parametrize("mutate", [lambda r: r.pop("rng_seed"), lambda r: r.update(extra=True)])
@@ -221,10 +223,12 @@ def test_cli_receipts_reports_and_repeatability(tmp_path, monkeypatch):
     manifest = []
     for i, ((reader, arm, design, seed), (probes, _)) in enumerate(cells.items()):
         probes[f"S{seed}-F01-9"] = {"class": "HALLUCINATE", "answer": "private fixture text"}
-        score = write(f"score-{i}.json", dict(schema="score-s-v1", checkpoint_row=1023, checkpoint_id=None, probes=probes))
+        score = write(f"score-{i}.json", dict(schema="score-s-v1", checkpoint_row=1023, probes=probes,
+                                             arm="LCMX-env-file", reader=reader,
+                                             metrics={"facts_kept": {"issues": []}}))
         share = Path(f"share-{i}")
         share.mkdir()
-        write(share / "summary.json", dict(checkpoint=1023, summary_tokens=50, prompt_tokens=100,
+        write(share / "summary.json", dict(checkpoint=1023, context_length=272000, summary_tokens=50, prompt_tokens=100,
                                          events=[dict(nodes=[dict(depth=i % 4)])]))
         manifest.append(dict(reader=reader, reader_arm=arm, design=design, seed=seed, score_file=score, share_dir=str(share)))
     args = ["--cells", write("cells.json", manifest), "--rules", write("rules.json", RULES),
@@ -254,3 +258,16 @@ def test_cli_receipts_reports_and_repeatability(tmp_path, monkeypatch):
     assert result["feasibility"] == floor and result["max_dag_depth"] == {"D0": 1, "D33": 3}
     assert b"private fixture text" not in b"".join(first)
     assert all(title in first[1] for title in (b"Step 5", b"Lower bound", b"2833", b"Presets", b"Feasibility", b"DAG depth"))
+
+
+    for fields, error in (({"share_dir": None}, "272k window"),
+                          ({"share_dir": "missing"}, "missing summary.json"),
+                          ({"score_file": "missing"}, "missing score_file")):
+        write("cells.json", [manifest[0] | fields, *manifest[1:]])
+        with pytest.raises(ValueError, match=error):
+            b1.read_cells(Path("cells.json"), 1023)
+    write("cells.json", manifest)
+    score["metrics"]["facts_kept"]["issues"] = ["UNRUN: run status FAILED"]
+    write(key["score_file"], score)
+    loaded, _, _ = b1.read_cells(Path("cells.json"), 1023)
+    assert loaded[b1.cell_key(key)][0] is None
