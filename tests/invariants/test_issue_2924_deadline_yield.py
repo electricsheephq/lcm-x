@@ -524,3 +524,42 @@ def test_a_list_that_needs_tool_pair_repair_yields_the_repair(engine, view, tmp_
     orphan = {"role": "tool", "tool_call_id": "call_orphan_2924", "content": "a result with no call"}
     listed = [*view[:4], orphan, *view[4:]]
     assert orphan not in _same_as_ordinary(engine, tmp_path, listed, monkeypatch, summary_calls)
+
+
+@pytest.mark.parametrize("sweep", [True, False], ids=["sweep-on", "sweep-off"])
+def test_only_the_ordinary_exit_arms_the_holds(engine, view, tmp_path, monkeypatch, host_dispatch, summary_calls,
+                                               sweep):
+    # T1-674 addendum 1 (i), both ways: past the deadline the ordinary no-leaf exit arms the 600 s sweep hold and the
+    # no_progress hold, so the next automatic pass is held; a yield arms neither (design T4).
+    engine._config.threshold_full_sweep_enabled = sweep
+    _late_pass(engine, view, monkeypatch, "pre_api", summary_calls)
+    assert engine.last_compression_status == "deadline_yield"
+    assert not engine._sweep_budget_hold_active() and engine._no_progress_hold is None
+    assert not engine._automatic_compression_blocked()
+    with _twin(tmp_path, threshold_full_sweep_enabled=sweep) as twin:
+        _late_pass(twin, view, monkeypatch, "post_tool", summary_calls)
+        assert twin.last_compression_status != "deadline_yield"
+        assert twin._sweep_budget_hold_active() and twin._no_progress_hold[1] == "no_progress"
+        assert twin._automatic_compression_blocked()
+
+
+def test_after_yields_on_a_growing_list_the_next_pass_compacts_as_on_the_base(engine, tmp_path, monkeypatch,
+                                                                               host_dispatch, summary_calls):
+    # T1-674 addendum 1 (ii): consecutive yields on a growing list, then a pass that cannot yield (the host's automatic
+    # trigger) compacts as on the base: an engine that stored the same lists by plain ingest returns the same list and
+    # holds the same rows by digest multiset (T1-661).
+    lists = [[row for i in range(n) for row in _turn(f"T{i}", 100.0 + i, tool=i == 0)] for n in (4, 6, 8, 10)]
+    for rows in lists[:-1]:
+        _late_pass(engine, rows, monkeypatch, "pre_api", summary_calls)
+        assert engine.last_compression_status == "deadline_yield"
+    assert not summary_calls
+    with _dispatch(engine, "auto"):
+        got = engine.compress(deepcopy(lists[-1]), current_tokens=8000)
+    assert summary_calls and engine._last_compress_leaves[1] > 0
+    with _twin(tmp_path) as twin:
+        for rows in lists[:-1]:
+            twin._ingest_messages(deepcopy(rows))
+        with _dispatch(twin, "auto"):
+            want = twin.compress(deepcopy(lists[-1]), current_tokens=8000)
+        assert got == want and got != lists[-1]
+        assert Counter(_digests(stored_rows(engine))) == Counter(_digests(stored_rows(twin)))
