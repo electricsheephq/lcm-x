@@ -1,0 +1,256 @@
+"""Synthetic B1 receipts and counterexamples for the ordered verdict."""
+from fractions import Fraction
+import hashlib
+from itertools import product
+import json
+import math
+from pathlib import Path
+import random
+import sys
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import b1_verdict as b1  # noqa: E402
+
+READERS = ("reader-1", "reader-2")
+RULES = dict(checkpoint=1023, reader_arms="plain", resamples=200, rng_seed=7, qualify_rule="met_all",
+             incomplete_items="drop_paired", incomplete_max_share=0.05, judge_classes=["HALLUCINATE"])
+
+
+def fact_id(seed, index):
+    return f"S{seed}-F{index // 5:02d}-{index % 5}"
+
+
+def receipts(arms=("plain",), n=20):
+    cells, runs = {}, []
+    for arm, seed, design in product(arms, (1, 2, 3), ("D0", "D33")):
+        run = dict(arm="LCMX-env-file" if arm == "plain" else "LCMX-env-file-open",
+                   seed=seed, run="r1", context_length=272000, ratio=0.33 if design == "D33" else 0,
+                   event0=dict(row_index=8, tokens=136001, digest="a" * 64),
+                   last_unmet_cause=None, floor=dict(min=100, max=120, last=110), events=[{"cause": None}])
+        runs.append(dict(run, target_active=design == "D33", met_any=design == "D33",
+                         met_all=design == "D33", qualifies=design == "D33"))
+        for reader in READERS:
+            probes = {fact_id(seed, i): dict(success=True, **{"class": "CORRECT"}) for i in range(n)}
+            cells[reader, arm, design, seed] = probes, Fraction(1, 2)
+    return cells, dict(schema="b1-feasibility-v1", runs=runs)
+
+
+def evaluate(cells, floor, judged=None, presets=None, **overrides):
+    return b1.evaluate(cells, presets or {}, floor, judged or {}, RULES | overrides)
+
+
+def probe(cells, design, seed, index, success, cls="CORRECT", reader=READERS[0], arm="plain"):
+    cells[reader, arm, design, seed][0][fact_id(seed, index)] = {"class": cls, "success": success}
+
+
+def reference(strata, draws, seed, *, stratified):
+    rng = random.Random(seed)
+    pools = list(strata.values()) if stratified else [sum(strata.values(), [])]
+    means = []
+    for _ in range(draws):
+        sample = []
+        for pool in pools:
+            sample.extend(pool[int(rng.random() * len(pool))] for _ in pool)
+        means.append(sum(sample) / len(sample))
+    return sorted(means)[math.ceil(draws * .05) - 1]
+
+
+def test_zero_and_two_item_bootstraps():
+    assert b1.statistic({1: [0], 2: [0, 0]}, 50, 7)["lower_bound"] == 0
+    # Four equally likely draws produce sums of -2, 0, 0, +2.
+    two = b1.statistic({1: [-1, 1]}, 200, 7)
+    assert two["point"] == 0 and two["lower_bound"] == -1 and two["upper_loss_bound"] == 1
+    assert b1.statistic({1: [-1], 2: [1]}, 200, 7)["lower_bound"] == 0
+
+
+def test_independent_bootstrap_and_unstratified_control():
+    strata = {1: [-1], 2: [0, 0], 3: [1, 1, 1, 1, 1, 1, 1]}
+    expected = reference(strata, 1000, 13, stratified=True)
+    assert expected == b1.statistic(strata, 1000, 13)["lower_bound"] == 0.6
+    assert reference(strata, 1000, 13, stratified=False) != expected
+
+
+def test_rng_reproducibility_and_sensitivity():
+    def encoded(seed):
+        return json.dumps(b1.statistic({1: [-1, 1]}, 1, seed)).encode()
+    assert encoded(1) == encoded(1)
+    assert json.loads(encoded(1))["lower_bound"] == 0
+    assert json.loads(encoded(2))["lower_bound"] == 1
+
+
+def test_unqualified_seeds_and_floor_receipt_override():
+    cells, floor = receipts()
+    target = floor["runs"][-1]
+    target.update(qualifies=False, met_all=False)
+    result = evaluate(cells, floor)
+    assert result["step5"] == {"verdict": "INCONCLUSIVE", "reason": "untested at 272k"}
+    assert result["qualifying_seeds"] == [1, 2]
+    assert result["qualifying_seed_cells"][0]["n_per_seed"] == {1: 20, 2: 20, 3: 0}
+    # The alternate rule qualifies this otherwise identical cell.
+    assert evaluate(cells, floor, qualify_rule="met_any")["step5"]["verdict"] == "PASS"
+    target.update(qualifies=True, met_all=True, events=[{"cause": "floor_not_recorded"}, {"cause": None}])
+    assert evaluate(cells, floor)["step5"]["reason"] == "untested at 272k"
+    target["events"][0]["cause"] = None
+    assert evaluate(cells, floor)["step5"]["verdict"] == "PASS"
+
+
+@pytest.mark.parametrize("field,value", [("row_index", 9), ("tokens", 136002), ("digest", "b" * 64)])
+def test_event0_pairing(field, value):
+    cells, floor = receipts()
+    for i in range(4):
+        probe(cells, "D33", 1, i, False)
+    target = floor["runs"][1]
+    original = target["event0"][field]
+    target["event0"][field] = value
+    assert evaluate(cells, floor)["step5"]["reason"] == "unmatched pair"
+    target["event0"][field] = None
+    assert evaluate(cells, floor)["step5"]["reason"] == "missing or incomplete evidence"
+    target["event0"][field] = original
+    assert evaluate(cells, floor)["step5"]["verdict"] == "FAIL"
+
+
+def test_point_failure_precedes_missing_reader_and_judge():
+    cells, floor = receipts()
+    del cells[READERS[1], "plain", "D33", 2]
+    probe(cells, "D33", 1, 0, False, "HALLUCINATE", reader=READERS[1])
+    assert evaluate(cells, floor)["step5"]["reason"] == "missing or incomplete evidence"
+    for i in range(4):
+        probe(cells, "D33", 1, i, False)
+    assert evaluate(cells, floor)["step5"]["verdict"] == "FAIL"
+    # An unjudged item in the measured reader invalidates that point.
+    probe(cells, "D33", 2, 0, False, "HALLUCINATE")
+    assert evaluate(cells, floor, incomplete_items="miss")["step5"]["verdict"] == "INCONCLUSIVE"
+
+
+def test_bound_miss_and_inclusive_pass():
+    cells, floor = receipts()
+    for i in range(3):
+        probe(cells, "D33", 1, i, False)
+    result = evaluate(cells, floor)
+    assert result["cells"][0]["point"] == -.05
+    assert result["step5"]["reason"] == "bound outside 0.05"
+    for i in (1, 2):
+        probe(cells, "D33", 1, i, True)
+    result = evaluate(cells, floor)
+    assert result["cells"][0]["lower_bound"] == -.05
+    assert result["step5"]["verdict"] == "PASS"
+
+
+@pytest.mark.parametrize("cls", ["READER_TRUNCATED", "INCOMPLETE", "MISSING"])
+def test_incomplete_policies_and_paired_drop_cap(cls):
+    cells, floor = receipts()
+    for i in range(3):
+        probe(cells, "D33", 1, i, False, cls)
+    result = evaluate(cells, floor)
+    cell = result["cells"][0]
+    assert (cell["incomplete"], cell["dropped"], cell["n"], cell["point"]) == (3, 3, 57, 0)
+    assert result["step5"]["verdict"] == "PASS"
+    assert evaluate(cells, floor, incomplete_items="inconclusive")["step5"]["verdict"] == "INCONCLUSIVE"
+    miss = evaluate(cells, floor, incomplete_items="miss")["cells"][0]
+    assert (miss["n"], miss["point"], miss["dropped"]) == (60, -.05, 0)
+    probe(cells, "D0", 1, 3, False, cls)
+    assert evaluate(cells, floor)["step5"]["verdict"] == "INCONCLUSIVE"
+    miss = evaluate(cells, floor, incomplete_items="miss")["cells"][0]
+    assert miss["point_count"] == -2
+
+
+def test_reader_arm_modes():
+    cells, floor = receipts(("plain", "open"))
+    for i in range(4):
+        probe(cells, "D33", 1, i, False, arm="open")
+    assert evaluate(cells, floor)["step5"]["verdict"] == "PASS"
+    assert evaluate(cells, floor, reader_arms="open")["step5"]["verdict"] == "FAIL"
+    each = evaluate(cells, floor, reader_arms="each")
+    assert each["step5"]["verdict"] == "FAIL" and len(each["cells"]) == 4
+    pooled = evaluate(cells, floor, reader_arms="pooled")["cells"][0]
+    assert (pooled["n"], pooled["point_count"], pooled["n_per_seed"]) == (120, -4, {1: 20, 2: 20, 3: 20})
+
+
+def test_share_only_changes_band_and_band_is_point_based():
+    cells, floor = receipts()
+    for i in range(3):
+        probe(cells, "D33", 1, i, False)
+    at_band = evaluate(cells, floor)
+    assert at_band["band"][0]["verdict"] == "PASS"
+    assert at_band["step5"]["reason"] == "bound outside 0.05"
+    probe(cells, "D33", 1, 3, False)
+    above_band = evaluate(cells, floor)
+    assert above_band["band"][0]["verdict"] == "FAIL"
+    key = (READERS[1], "plain", "D33", 1)
+    cells[key] = cells[key][0], Fraction(49, 100)
+    low_share = evaluate(cells, floor)
+    assert all(r["verdict"] == "INCONCLUSIVE" for r in low_share["band"])
+    assert low_share["step5"] == above_band["step5"]
+
+
+def test_preset_eligibility():
+    cells, floor = receipts()
+    for reader, arm, design, seed in list(cells):
+        if design == "D33":
+            cells[reader, arm, "preset-1", seed] = cells[reader, arm, design, seed]
+    deep = dict(target_active=True, last_unmet_cause=None, wait_p90=3, default_wait_p90=3)
+
+    def eligibility(**overrides):
+        return evaluate(cells, floor, presets={"preset-1": deep | overrides})["presets"]["preset-1"]
+    assert eligibility() == "eligible"
+    assert eligibility(target_active=False) == "not decided"
+    assert eligibility(wait_p90=4) == "not eligible"
+    assert eligibility(last_unmet_cause="time_budget_stop") == "not eligible"
+    for i in range(4):
+        probe(cells, "preset-1", 1, i, False)
+    assert eligibility() == "not eligible"
+
+
+@pytest.mark.parametrize("mutate", [lambda r: r.pop("rng_seed"), lambda r: r.update(extra=True)])
+def test_rules_require_exact_keys(mutate):
+    assert b1.parse_rules(json.dumps(RULES)) == RULES
+    rules = RULES.copy()
+    mutate(rules)
+    with pytest.raises(ValueError, match="rules keys"):
+        b1.parse_rules(json.dumps(rules))
+
+
+def test_cli_receipts_reports_and_repeatability(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    def write(name, value):
+        Path(name).write_text(json.dumps(value) + "\n")
+        return name
+    cells, floor = receipts()
+    manifest = []
+    for i, ((reader, arm, design, seed), (probes, _)) in enumerate(cells.items()):
+        probes[f"S{seed}-F01-9"] = {"class": "HALLUCINATE", "answer": "private fixture text"}
+        score = write(f"score-{i}.json", dict(schema="score-s-v1", checkpoint_row=1023, checkpoint_id=None, probes=probes))
+        share = Path(f"share-{i}")
+        share.mkdir()
+        write(share / "summary.json", dict(checkpoint=1023, summary_tokens=50, prompt_tokens=100,
+                                         events=[dict(nodes=[dict(depth=i % 4)])]))
+        manifest.append(dict(reader=reader, reader_arm=arm, design=design, seed=seed, score_file=score, share_dir=str(share)))
+    args = ["--cells", write("cells.json", manifest), "--rules", write("rules.json", RULES),
+            "--feasibility", write("floor.json", floor)]
+    key = manifest[1]
+    score = b1.load(Path(key["score_file"]))
+    fact = fact_id(key["seed"], 0)
+    score["probes"][fact] = {"class": "HALLUCINATE", "success": False}
+    write(key["score_file"], score)
+    b1.main(args)
+    output, card = Path("b1-verdict.json"), Path("b1-verdict.md")
+    unjudged = json.loads(output.read_bytes())
+    assert unjudged["step5"]["verdict"] == "INCONCLUSIVE" and unjudged["cells"][1]["unjudged"] == 1
+    judge_key = {k: key[k] for k in ("reader", "reader_arm", "design", "seed")}
+    with Path("judged.jsonl").open("w") as handle:
+        for fact, success in ((fact, True), (fact_id(key["seed"], 1), False)):
+            handle.write(json.dumps(dict(judge_key, fact_id=fact, success=success)) + "\n")
+    judged_args = args + ["--judged", "judged.jsonl"]
+    b1.main(judged_args)
+    first = output.read_bytes(), card.read_bytes()
+    b1.main(judged_args)
+    assert first == (output.read_bytes(), card.read_bytes())
+    result = json.loads(first[0])
+    assert result["step5"]["verdict"] == "PASS"
+    assert result["cells"][1]["n"] == 60 and result["cells"][1]["point"] == 0
+    assert result["rules_sha256"] == hashlib.sha256(Path("rules.json").read_bytes()).hexdigest()
+    assert result["feasibility"] == floor and result["max_dag_depth"] == {"D0": 1, "D33": 3}
+    assert b"private fixture text" not in b"".join(first)
+    assert all(title in first[1] for title in (b"Step 5", b"Lower bound", b"2833", b"Presets", b"Feasibility", b"DAG depth"))
