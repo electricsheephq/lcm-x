@@ -25,7 +25,7 @@ flowchart TD
   RESET["on_session_reset"] -->|S6-C13| DAG
 
   MODEL["Host model call with the assembled prompt"] -->|S1-C01| HOOK["post_llm_call hook"]
-  HOOK -->|S1-C01| ING["S1 ingest: _ingest_messages, one per store under the write lock"]
+  HOOK -->|S1-C01 normal path| ING["S1 ingest: _ingest_messages, one per store under the write lock"]
   HOOK -.->|S1-C04 auxiliary or bypassed| MEMO["in-memory prefix memo, not stored"]
   HOOK -.->|bypassed delegated child, after ingest| DCS["_store_delegate_child_turn, once a parent link resolves"]
   DCS -.->|under the child id, not managed| MSG
