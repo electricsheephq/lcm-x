@@ -246,14 +246,15 @@ _CY, _HD = "config_yaml:compression.context_timeout_seconds", "hermes_default:co
 
 # Hermes resolves an enabled watchdog to max(idle, max(auxiliary timeout, 300 s)) unless that is NaN; a readable profile
 # without the key keeps its default (enabled); zero or negative disables it. With no readable profile, a NaN idle or an
-# infinite limit, LCM-X keeps its own bound.
+# infinite limit, LCM-X keeps its own bound. NaN and inf are written bare: every YAML loader reads them as strings and
+# float() parses them alike in LCM-X and Hermes (a YAML `.inf` literal needs PyYAML, which CI's test job lacks).
 @pytest.mark.parametrize(("value", "auxiliary", "configured_hard", "idle", "hard", "source"), [
     ("20", None, None, 300, 120, _CY),
     ("400", None, 500, 400, 360, _CY),
     ("100", 600, 700, 600, 540, _CY),
     pytest.param("60", '"NaN"', None, 60, 30, _CY, id="nan-aux-raises-nothing"),
     pytest.param("20", '"NaN"', None, 20, 10, _CY, id="short-limit-keeps-half"),
-    pytest.param("60", ".inf", 500, 0, 500, _CY, id="inf-aux-never-fires"),
+    pytest.param("60", "inf", 500, 0, 500, _CY, id="inf-aux-never-fires"),
     pytest.param("20", 0, 500, 300, 270, _CY, id="zero-aux"),
     pytest.param("20", -5, 500, 300, 270, _CY, id="negative-aux"),
     pytest.param("20", "false", 500, 300, 270, _CY, id="false-aux"),
@@ -261,8 +262,8 @@ _CY, _HD = "config_yaml:compression.context_timeout_seconds", "hermes_default:co
     pytest.param("true", None, 500, 300, 270, _CY, id="bool-idle"),
     ("0", 600, 700, 0, 700, _CY),
     ("-1", None, 500, 0, 500, _CY),
-    pytest.param(".nan", None, 500, 0, 500, _CY, id="nan-idle"),
-    pytest.param(".inf", None, 500, 0, 500, _CY, id="inf-idle"),
+    pytest.param("nan", None, 500, 0, 500, _CY, id="nan-idle"),
+    pytest.param("inf", None, 500, 0, 500, _CY, id="inf-idle"),
     pytest.param("bad", None, 500, 300, 270, _HD, id="unreadable-idle-keeps-hermes-default"),
     pytest.param("<absent>", None, 500, 300, 270, _HD, id="absent-key"),
     pytest.param("<list>", None, 500, 300, 270, _HD, id="non-dict-section"),
