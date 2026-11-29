@@ -8,6 +8,8 @@ EVENT_FIELDS = ("event", "row_index", "tokens_at_trigger", "sweep_this_event", "
 
 
 def missed_cause(event):
+    """Name the cause of a missed target. The floor is a lower bound (floor.FLOOR_KIND), so `engine_stopped_short`
+    means the miss was not proved unreachable, not that the engine could have gone lower."""
     if event.get("target_at_or_above_min_fill") is False:
         return "target_below_min_fill"
     reason = (event.get("stop_reason") or "").lower()
@@ -55,6 +57,7 @@ def read_run(directory):
         "last_unmet_cause": ("n/a" if not ratio else "untested" if not activated else causes[-1] if causes else None),
         "floor": {"min": min(floors, default=None), "max": max(floors, default=None),
                   "last": floors[-1] if floors else None},
+        "floor_kind": "lower_bound_summary_prefix_excluded",
         "target_tokens": targets[-1] if targets else None,
         "event0": {"row_index": first.get("row_index"), "tokens": first.get("tokens_at_trigger"),
                    "digest": first.get("messages_sha256")},

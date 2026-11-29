@@ -65,6 +65,7 @@ def test_cli_aggregates_and_requires_every_active_event(tmp_path):
         "LCMX-env-file", "seed-1", "1", 0.33, 272_000,
     )
     assert first["floor"] == {"min": 29_000, "max": 31_000, "last": 29_000}
+    assert first["floor_kind"] == "lower_bound_summary_prefix_excluded"
     assert first["event0"] == {"row_index": 2, "tokens": 151_000, "digest": "a" * 64}
     assert first["target_tokens"] == 89_760
     assert first["met_any"] and first["met_all"] and first["qualifies"]

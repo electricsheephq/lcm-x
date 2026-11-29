@@ -44,7 +44,8 @@ def test_floor_parts_and_controls(product):
     args = (dict(role="system", content="abcd"), view, product)
     original = floor.min_fill(*args, 0, m)
     assert original == dict(system_tokens=4, fixed_load_tokens=0, protected_tail_tokens=3,
-                            protected_tail_messages=1, recall_reserve_tokens=0, min_achievable_fill_tokens=7)
+                            protected_tail_messages=1, recall_reserve_tokens=0, min_achievable_fill_tokens=7,
+                            floor_kind=floor.FLOOR_KIND)
     summary["content"] += "x" * 10_000
     assert floor.min_fill(*args, 0, m) == original
     assert floor.min_fill(*args, 11, m)["min_achievable_fill_tokens"] == 18
@@ -201,3 +202,13 @@ for event in events:
         assert receipt["depth_target_tokens"] == 200
         assert receipt["target_at_or_above_min_fill"] == (200 >= expected[event["event"]])
 """)
+
+
+@pytest.mark.parametrize(("depths", "condensable"), [([2], False), ([3, 1, 0], False), ([1, 1], True), ([0, 2, 0], True)])
+def test_post_pass_frontier_facts(tmp_path, depths, condensable):
+    engine = SimpleNamespace(_summary_frontier_nodes=lambda: [SimpleNamespace(depth=d) for d in depths])
+    facts = floor.post_pass(engine, {"summary_prefix_tokens_after": 900})
+    counts = {str(d): depths.count(d) for d in sorted(set(depths))}
+    assert facts == dict(summary_prefix_tokens_after=900, frontier_nodes_by_depth=counts, frontier_condensable=condensable)
+    assert floor.post_pass(SimpleNamespace(), {}) == dict(summary_prefix_tokens_after=None,
+                                                          frontier_nodes_by_depth=None, frontier_condensable=None)

@@ -1,10 +1,19 @@
-"""Content-free receipts for the pre-pass Track S prompt floor."""
+"""Content-free receipts for the pre-pass Track S prompt floor.
+
+The recorded floor is a LOWER BOUND on the minimum achievable fill: system + fixed load + protected fresh tail +
+recall reserve, with the summary prefix left out (SPEC-b1-floor, as the review tools' engine-run floor defines it).
+A target below it is proved unreachable. A target at or above it is not proved reachable: a summary frontier that the
+engine cannot condense (no two frontier nodes at one depth) still renders. The post-pass frontier facts recorded
+beside each receipt are descriptive only.
+"""
+from collections import Counter
 from contextlib import closing
 import hashlib
 import json
 import sqlite3
 import sys
 
+FLOOR_KIND = "lower_bound_summary_prefix_excluded"
 G1_FIELDS = ("sweep_this_event", "depth_target_active", "depth_target_met", "stop_reason",
              "whole_prompt_tokens_after")
 
@@ -33,6 +42,7 @@ def min_fill(sysmsg, view, config, fixed_load, m):
         "protected_tail_messages": tail.count,
         "recall_reserve_tokens": reserve,
         "min_achievable_fill_tokens": system + fixed_load + tail.tokens + reserve,
+        "floor_kind": FLOOR_KIND,
     }
 
 
@@ -72,6 +82,18 @@ def append_event(run, event, parts):
         **parts,
         "target_at_or_above_min_fill": None if target is None else target >= parts["min_achievable_fill_tokens"],
         "summariser_calls": {"total": len(calls), "errored": sum(bool(c.get("error") or c.get("exception")) for c in calls)},
+        "post_pass": post_pass(run.engine, sweep),
     }
     with (run.dir / "min-fill.jsonl").open("a") as sidecar:
         sidecar.write(json.dumps(record) + "\n")
+
+
+def post_pass(engine, sweep):
+    """Descriptive facts after the pass: the summary prefix left and whether any frontier depth can still condense."""
+    nodes = getattr(engine, "_summary_frontier_nodes", None)
+    depths = Counter(node.depth for node in nodes()) if callable(nodes) else None
+    return {
+        "summary_prefix_tokens_after": sweep.get("summary_prefix_tokens_after"),
+        "frontier_nodes_by_depth": None if depths is None else {str(d): n for d, n in sorted(depths.items())},
+        "frontier_condensable": None if depths is None else any(n >= 2 for n in depths.values()),
+    }
