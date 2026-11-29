@@ -1393,7 +1393,6 @@ class LCMConfig:
     # cuts a call short when less time is left.
     summary_timeout_ms: int = 120_000
     expansion_timeout_ms: int = 120_000
-    hermes_context_timeout_seconds: float = 0.0  # effective host idle limit, if enabled
 
     # -- Storage ---
     database_path: str = ""       # empty = HERMES_HOME/lcm.db; LCM_DATABASE_PATH may override
@@ -1636,6 +1635,8 @@ class LCMConfig:
     # Below this share of the model window, wait until turn start to compact. Zero disables deferral.
     # Appended last so positional LCMConfig(...) construction keeps every earlier field's position.
     turn_start_defer_ceiling: float = 0.0
+    # #2924: the effective host idle limit, if enabled; appended last for the same reason.
+    hermes_context_timeout_seconds: float = 0.0
 
     def __post_init__(self):
         self.turn_start_defer_ceiling = _parse_turn_start_defer_ceiling(
