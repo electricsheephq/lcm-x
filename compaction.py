@@ -2030,13 +2030,16 @@ class CompactionMixin:
         db_path, conversation_id = str(self._store.db_path), self._conversation_id
         state = self._lifecycle.get_by_conversation(conversation_id)
         chain = leaf_prep.ready_chain(db_path, conversation_id, int(getattr(state, "current_frontier_store_id", 0) or 0))
-        bounds = leaf_prep.levels(self.threshold_tokens, self.context_length,
-                                  self._working_leaf_chunk_tokens(raw_tokens_outside_tail))
+        bounds = leaf_prep.levels(
+            self.threshold_tokens, self.context_length, self._working_leaf_chunk_tokens(raw_tokens_outside_tail),
+            depth_target_ratio=self._config.depth_target_ratio if depth_target_tokens else 0.0,
+            fresh_tail_max_tokens=self._effective_fresh_tail_max_tokens(),
+        )
         if not chain or bounds is None:
             return None
         if depth_target_tokens:
             estimated_active_tokens += depth_recall_reserve
-        if estimated_active_tokens + depth_load_addend <= (depth_target_tokens or bounds[1]):
+        if estimated_active_tokens + depth_load_addend <= max(depth_target_tokens, bounds[1]):
             return None
         leaf = chain[0]
         if leaf.session_id != self._session_id:
@@ -3542,8 +3545,11 @@ class CompactionMixin:
     ) -> None:
         """Settle the leaf stop without changing a committed partial result."""
         if state.promoted_leaves:
+            estimated_prompt = state.estimated_active_tokens + state.depth_load_addend
+            if state.depth_target_tokens and self._config.proactive_recall_enabled:
+                estimated_prompt += int(self._config.proactive_recall_budget_tokens)
             logger.info("LCM promoted %d prepared leaves: tokens_freed=%d low_water=%d at_low_water=%s",
-                        state.promoted_leaves, state.prep_freed, int(state.prep_low_water), state.estimated_active_tokens <= state.prep_low_water)
+                        state.promoted_leaves, state.prep_freed, int(state.prep_low_water), estimated_prompt <= state.prep_low_water)
         self._end_pre_leaf_phase(state.budget, "leaf" if state.leaf_compacted_this_turn else "stopped")
         if state.no_call_only:  # #628: this pass stored no leaf while every route is refused
             state.sweep_stop_reason, state.sweep_raw_drained = "summary_route_unavailable", False

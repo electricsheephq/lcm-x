@@ -251,7 +251,8 @@ def host_unit_boundary(
 
 
 def levels(
-    threshold_tokens: int, context_length: int, chunk_tokens: int
+    threshold_tokens: int, context_length: int, chunk_tokens: int, *,
+    depth_target_ratio: float = 0.0, fresh_tail_max_tokens: int = 0,
 ) -> Optional[tuple[float, float]]:
     """(P, L) in host units, or None when preparation is off for this window (D-10)."""
     window, threshold = int(context_length or 0), int(threshold_tokens or 0)
@@ -261,6 +262,12 @@ def levels(
     low_water = threshold - max(2 * chunk_tokens, 0.1 * window)
     if prepare <= 0.30 * window or low_water <= 0:
         return None
+    if 0 < depth_target_ratio < 1:
+        target = round(depth_target_ratio * window)
+        if 0 < target < low_water:
+            # Leaves cannot reclaim the protected tail. Reserve its token cap,
+            # without letting an oversized cap reduce legacy preparation.
+            low_water = min(low_water, max(target, fresh_tail_max_tokens))
     return prepare, low_water
 
 
@@ -566,7 +573,11 @@ class _LeafPrep:
         chunk_tokens = working_leaf_chunk_tokens(
             config, job.context_length, count_messages_tokens(messages)
         )
-        bounds = levels(job.threshold_tokens, job.context_length, chunk_tokens)
+        bounds = levels(
+            job.threshold_tokens, job.context_length, chunk_tokens,
+            depth_target_ratio=config.depth_target_ratio if config.threshold_full_sweep_enabled else 0.0,
+            fresh_tail_max_tokens=job.fresh_tail_max_tokens,
+        )
         if bounds is None or job.tokens < bounds[0]:
             return
         need = (
