@@ -859,8 +859,8 @@ _LEAF_PREP = _LeafPrep()
 class compress_in_flight:
     """Marks a foreground ``compress()`` pass in flight while preparation is on, so no prep call starts during it.
 
-    A context manager rather than a decorator: ``compress`` keeps its own code object and frames, which the
-    recorder watches and the host's frame checks read."""
+    A context manager rather than a decorator: ``compress`` keeps its own code object and frame, which the
+    recorder watches and walks for ``self``."""
 
     __slots__ = ("_on",)
 

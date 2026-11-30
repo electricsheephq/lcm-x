@@ -3279,27 +3279,27 @@ class LCMEngine(
         admission = []
         with leaf_prep.compress_in_flight(self._config):  # no prep call starts during a foreground pass
             result = super().compress(messages, *args, **kwargs, _lcm_admission=admission)
-        if admission != [True]:
-            result = self._keep_host_compress_rows(messages, result)
-        if result is messages or not isinstance(result, list):
-            return result
-        with_api = {id(row): row for row in result if isinstance(row, dict) and "api_content" in row}
-        if not with_api:
-            return result
+            if admission != [True]:
+                result = self._keep_host_compress_rows(messages, result)
+            if result is messages or not isinstance(result, list):
+                return result
+            with_api = {id(row): row for row in result if isinstance(row, dict) and "api_content" in row}
+            if not with_api:
+                return result
 
-        input_pairs = [(row.get("content"), row["api_content"]) for row in messages
-                       if isinstance(row, dict) and "api_content" in row]
-        input_pairs += [(canonical_value(content), canonical_value(api)) for content, api in input_pairs]
-        # Index ordinary text pairs, and compare structured values by equality.
-        text_pairs = {(content, api) for content, api in input_pairs
-                      if isinstance(content, str) and isinstance(api, str)}
-        for row in with_api.values():
-            content, api = row.get("content"), row["api_content"]
-            matches = text_pairs if isinstance(content, str) and isinstance(api, str) else input_pairs
-            if (content, api) not in matches:
-                # A caller-owned row necessarily matched its own pair above.
-                row.pop("api_content")
-        return result
+            input_pairs = [(row.get("content"), row["api_content"]) for row in messages
+                           if isinstance(row, dict) and "api_content" in row]
+            input_pairs += [(canonical_value(content), canonical_value(api)) for content, api in input_pairs]
+            # Index ordinary text pairs, and compare structured values by equality.
+            text_pairs = {(content, api) for content, api in input_pairs
+                          if isinstance(content, str) and isinstance(api, str)}
+            for row in with_api.values():
+                content, api = row.get("content"), row["api_content"]
+                matches = text_pairs if isinstance(content, str) and isinstance(api, str) else input_pairs
+                if (content, api) not in matches:
+                    # A caller-owned row necessarily matched its own pair above.
+                    row.pop("api_content")
+            return result
 
     def ingest(self, messages: List[Dict[str, Any]], *, host_pairs=()) -> None:
         """Persist messages to the durable store every turn.
