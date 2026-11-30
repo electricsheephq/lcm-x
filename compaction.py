@@ -2390,9 +2390,16 @@ class CompactionMixin:
             rows, anchor_source_messages, override, persist=False,
             choose_stub_replay=partial(self._choose_stub_replay, messages, cap, overhead, trial_target, recall),
         )
-        trial_tokens = self._survival_measure(candidate) + overhead + recall
+        candidate_tokens = trial_tokens = self._survival_measure(candidate) + overhead + recall
+        if trial_target < target and trial_tokens > target:
+            # The depth chooser may have rejected a host splice that fits the ordinary target.
+            candidate = self._assemble_committed_compaction_context(
+                rows, anchor_source_messages, override, persist=False,
+                choose_stub_replay=partial(self._choose_stub_replay, messages, cap, overhead, target, recall),
+            )
+            candidate_tokens = self._survival_measure(candidate) + overhead + recall
         if (
-            trial_tokens > target
+            candidate_tokens > target
             or (cap is not None and count_messages_tokens(candidate) + recall > cap)
             or self._committed_replay_drops(working_messages, start, **(
                 {"uid_first": False} if uid_recognition_enabled(self) else {}))[0]  # #457
