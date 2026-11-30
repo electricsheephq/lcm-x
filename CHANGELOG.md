@@ -6,6 +6,36 @@ including the `v1.0.0-beta.*` prereleases, have none. GitHub Releases are publis
 
 ## Unreleased
 
+## v0.31.0 (deeper compaction toward a target, and background leaf preparation that keeps out of the way)
+
+Both new behaviours are off by default: `LCM_DEPTH_TARGET_RATIO` defaults to 0 (no depth target) and
+`LCM_BACKGROUND_LEAF_PREP_ENABLED` defaults to false. With both unset, compaction behaves as on v0.30.4 plus the fixes below.
+
+- Fix: the same compaction fixes as v0.30.5. Compaction publishes again for a session whose early rows were stored under
+  its session id and that later bound to its gateway conversation, and the moved rows are not stored a second time. This
+  includes the `session_owned_by_other_window` reason in `/lcm status` and `/lcm doctor` and the read-only
+  `two_window_replay_copies` doctor count (#1250, ported by #3131).
+- New: `LCM_DEPTH_TARGET_RATIO` lets an automatic compaction pass keep going until the prompt is down to that share of the
+  model window, instead of stopping just under the trigger. `LCM_SUMMARY_PREFIX_TARGET_RATIO` sets the summary budget as a
+  share of the window when the tokens setting is unset (#2838).
+- Fix: depth-target passes leave room for proactive recall. They stop once a committed summary already meets the target,
+  and they treat a target equal to the trigger as off. If the fallback path fails after the publication lock, they return
+  through the replay-safe recovery path (#2848, #2842).
+- New: with a depth target set, a pass can continue toward it after its first stored leaf or condensed node, within a
+  bounded catch-up budget. Explicit foreground settings of 60 s soft and 120 s hard count as defaults (#2878).
+- Fix: an automatic pre-API pass whose ingest uses up the foreground budget reports `deadline_yield` and takes the ordinary
+  no-leaf exit, so no summary call starts. Ingest stays committed. Every pass that ingests logs `walk=` and `reruns=` on its
+  `LCM compaction stop:` line. The yield needs a Hermes that tags pre-API compression dispatches (upstream from 63f68522); on
+  older hosts behaviour equals the base (#2924).
+- New: when a depth target is set below the default low water, background leaf preparation aims at the target itself. The
+  fresh tail stays protected.
+- Fix: background preparation can summarise a stored preserved objective or task list inside a leaf. The foreground takes
+  over if the prepared coverage differs from what the host shows.
+- Changed: background leaf preparation yields to active turns and to foreground compaction. It pauses across the profile
+  for the configured spend backoff after a quota or billing refusal. It logs each call's token estimate, duration and
+  outcome (#787).
+- No schema change. The rollback target is v0.30.4.
+
 ## v0.30.4 (a user message kept in the prompt and in the store after compaction)
 
 - Fix: a message the host carried only in a hidden `api_content` field is now stored once, as a recall-only row

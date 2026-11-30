@@ -141,12 +141,11 @@ copy-paste setups per agent type. Externalization and temporal rollups are on by
 ## Project status
 
 This tree is
-[`v0.30.4`](https://github.com/electricsheephq/lcm-x/releases/tag/v0.30.4)
-(plugin `hermes-lcm-x`, engine `lcm-x`), a patch release on v0.30.2 that also carries the v0.30.3 hotfix,
-first tagged as the `v0.30.4-rc1` release candidate. The [releases page](https://github.com/electricsheephq/lcm-x/releases) marks the latest stable release.
-After a compaction pass that makes no progress, LCM-X hands the host back its own user rows unchanged;
-a message the host carried only in a hidden `api_content` field is now stored; and the recall tools skip a
-proven copy of the summary head.
+[`v0.31.0`](https://github.com/electricsheephq/lcm-x/releases/tag/v0.31.0)
+(plugin `hermes-lcm-x`, engine `lcm-x`), a minor release on v0.30.4 that also carries the v0.30.5 compaction fixes,
+first tagged as the `v0.31.0-rc1` release candidate. The [releases page](https://github.com/electricsheephq/lcm-x/releases) marks the latest stable release.
+Compaction can now work down to a depth target instead of stopping just under its trigger, and background leaf
+preparation yields to turns and pauses on quota or billing refusals; both are off by default.
 See [project status](docs/project-status.md) for the release summary,
 the disclosed qualification decisions and current work.
 It requires Hermes 0.21.3 or newer (#1080). It carries
@@ -164,7 +163,7 @@ installed stable product.
 
 v0.30.0 was cut on the `release/v0.30.x` maintenance branch (its candidates from rc4 on),
 not from `main`; v0.30.x patch releases are cut from that line. Its first patch release, v0.30.1 (the first v0.30.x release train),
-carries `hermes-lcm-x v0.30.1`, which the `v0.30.1-rc1` tag carried first, on top of `v0.30.0`; the `v0.30.2` patch release carries `hermes-lcm-x v0.30.2`; the `v0.30.3` hotfix, cut from its own branch, carries `hermes-lcm-x v0.30.3`; and the `v0.30.4` patch release carries `hermes-lcm-x v0.30.4`, which the `v0.30.4-rc1` tag carried first. The `v0.30.0` tag carries
+carries `hermes-lcm-x v0.30.1`, which the `v0.30.1-rc1` tag carried first, on top of `v0.30.0`; the `v0.30.2` patch release carries `hermes-lcm-x v0.30.2`; the `v0.30.3` hotfix, cut from its own branch, carries `hermes-lcm-x v0.30.3`; the `v0.30.4` patch release carries `hermes-lcm-x v0.30.4`, which the `v0.30.4-rc1` tag carried first; and the `v0.31.0` minor release, cut from the `release/v0.31.0` branch, carries `hermes-lcm-x v0.31.0`, which the `v0.31.0-rc1` tag carried first. The `v0.30.0` tag carries
 `hermes-lcm-x v0.30.0`, and the `main` line keeps that identity in `plugin.yaml` until its
 own next release.
 An identity is never a restamp of any past commit's own recorded identity
@@ -344,11 +343,11 @@ Expected signals:
 - the normal available-skills index includes `hermes-lcm`; current hosts can
   also resolve the explicit plugin-qualified skill `hermes-lcm-x:hermes-lcm`
 
-Example output for v0.30.4 from a host that registers all 16 tools and lists only LCM-X, with all three opt-in flags enabled:
+Example output for v0.31.0 from a host that registers all 16 tools and lists only LCM-X, with all three opt-in flags enabled:
 
 ```text
 Plugins (1):
-  ✓ hermes-lcm-x v0.30.4 (16 tools)
+  ✓ hermes-lcm-x v0.31.0 (16 tools)
 
 Provider Plugins:
   Context Engine: lcm-x
