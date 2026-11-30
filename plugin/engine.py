@@ -2471,13 +2471,18 @@ class LCMEngine(
             node_max = self._dag._conn.execute(
                 "SELECT COALESCE(MAX(node_id), 0) FROM summary_nodes WHERE session_id = ?",
                 (self._session_id,)).fetchone()[0]
+            config_values = [getattr(self._config, name) for name in names]
+            for name in ("depth_target_ratio", "summary_prefix_target_ratio"):
+                value = getattr(self._config, name)
+                if value != 0:
+                    config_values.append((name, value))
             state = [replay, bound_store[2], message_max,
                      self._store_complete_frontier(),
                      node_max,
                      pressure, tokens // 1024, tokens, int(self.context_length or 0), self.threshold_tokens,
                      yield_ready,
                      route,
-                     [getattr(self._config, name) for name in names]]
+                     config_values]
             return hashlib.sha256(json.dumps(state, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
         except Exception:
             self._no_progress_metadata_warning()
@@ -3102,6 +3107,8 @@ class LCMEngine(
     def on_turn_complete(self, messages: List[Dict[str, Any]], usage=None, **meta) -> None:
         """Persist stopped turns on the already-bound engine (#1623)."""
         try:
+            if self._config.background_leaf_prep_enabled:
+                leaf_prep._LEAF_PREP.mark_turn(self._session_id, str(meta.get("turn_id") or ""))
             # Stopped turns can skip post_llm_call and stopped-tail ingest.
             if not self._bypasses_lcm_context_management():
                 self._turn_start_defer_mid_turn_id = None
@@ -3270,28 +3277,29 @@ class LCMEngine(
     def compress(self, messages, *args, **kwargs):
         # Share the actual admission decision with the backstop after the pass.
         admission = []
-        result = super().compress(messages, *args, **kwargs, _lcm_admission=admission)
-        if admission != [True]:
-            result = self._keep_host_compress_rows(messages, result)
-        if result is messages or not isinstance(result, list):
-            return result
-        with_api = {id(row): row for row in result if isinstance(row, dict) and "api_content" in row}
-        if not with_api:
-            return result
+        with leaf_prep.compress_in_flight(self._config):  # no prep call starts during a foreground pass
+            result = super().compress(messages, *args, **kwargs, _lcm_admission=admission)
+            if admission != [True]:
+                result = self._keep_host_compress_rows(messages, result)
+            if result is messages or not isinstance(result, list):
+                return result
+            with_api = {id(row): row for row in result if isinstance(row, dict) and "api_content" in row}
+            if not with_api:
+                return result
 
-        input_pairs = [(row.get("content"), row["api_content"]) for row in messages
-                       if isinstance(row, dict) and "api_content" in row]
-        input_pairs += [(canonical_value(content), canonical_value(api)) for content, api in input_pairs]
-        # Index ordinary text pairs, and compare structured values by equality.
-        text_pairs = {(content, api) for content, api in input_pairs
-                      if isinstance(content, str) and isinstance(api, str)}
-        for row in with_api.values():
-            content, api = row.get("content"), row["api_content"]
-            matches = text_pairs if isinstance(content, str) and isinstance(api, str) else input_pairs
-            if (content, api) not in matches:
-                # A caller-owned row necessarily matched its own pair above.
-                row.pop("api_content")
-        return result
+            input_pairs = [(row.get("content"), row["api_content"]) for row in messages
+                           if isinstance(row, dict) and "api_content" in row]
+            input_pairs += [(canonical_value(content), canonical_value(api)) for content, api in input_pairs]
+            # Index ordinary text pairs, and compare structured values by equality.
+            text_pairs = {(content, api) for content, api in input_pairs
+                          if isinstance(content, str) and isinstance(api, str)}
+            for row in with_api.values():
+                content, api = row.get("content"), row["api_content"]
+                matches = text_pairs if isinstance(content, str) and isinstance(api, str) else input_pairs
+                if (content, api) not in matches:
+                    # A caller-owned row necessarily matched its own pair above.
+                    row.pop("api_content")
+            return result
 
     def ingest(self, messages: List[Dict[str, Any]], *, host_pairs=()) -> None:
         """Persist messages to the durable store every turn.
@@ -5546,6 +5554,8 @@ class LCMEngine(
                 pass
 
     def on_session_end(self, session_id: str, messages: List[Dict[str, Any]]) -> None:
+        if self._config.background_leaf_prep_enabled:
+            leaf_prep._LEAF_PREP.mark_turn(session_id)
         started = time.perf_counter()
         sender_capture.retire(self)
         admission_started = time.perf_counter()
@@ -11248,6 +11258,7 @@ class LCMEngine(
         pass_budget: int,
         deadline: float,
         focus_topic: Optional[str] = None,
+        on_stored: Callable[[int, int], None] | None = None,
     ) -> tuple[int, str]:
         """Condense an oversized summary frontier within the remaining sweep budget."""
         passes = 0
@@ -11303,6 +11314,10 @@ class LCMEngine(
                 if _is_sqlite_locked_error(exc):
                     setattr(exc, "lcm_completed_condensation_passes", passes)
                 raise
+            if on_stored is not None:
+                on_stored(before, after)
+                if budget is not None:
+                    deadline = budget.step_deadline
             if after >= before:
                 return passes, "condensation_no_progress"
         return passes, "summary_prefix_target_reached"

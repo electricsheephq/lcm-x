@@ -25,6 +25,8 @@ import re
 import sqlite3
 import sys
 import threading
+import time
+from bisect import bisect_left
 from collections import Counter
 from dataclasses import dataclass, field
 from functools import lru_cache
@@ -289,6 +291,55 @@ def _contains_identity_window(
     )
 
 
+def _identity_window_positions(
+    haystack: list[tuple[str, str, str, str, str]],
+) -> dict[str, list[int]]:
+    """Positions of each ``tool_call_id`` (identity field 2) in ``haystack``, ascending."""
+    positions: dict[str, list[int]] = {}
+    for index, identity in enumerate(haystack):
+        positions.setdefault(identity[2], []).append(index)
+    return positions
+
+
+def _contains_anchored_identity_window(
+    haystack: list[tuple[str, str, str, str, str]],
+    needle: list[tuple[str, str, str, str, str]],
+    literal_prefix: list[tuple[str, str, str, str, str]] | None,
+    anchor: int,
+    positions: dict[str, list[int]],
+) -> bool:
+    """``_contains_identity_window`` restricted to the starts aligned on ``needle[anchor]`` (#2924).
+
+    Any matching window has, at ``anchor``, a row equal to the anchor's literal or admissible form,
+    so its ``tool_call_id`` is one of those two forms' ids. ``positions`` (from
+    ``_identity_window_positions(haystack)``) yields exactly those starts, and each one runs the
+    same comparison as the full scan, so the answer is the full scan's.
+    """
+    if not needle or len(needle) > len(haystack):
+        return False
+    width = len(needle)
+    if not 0 <= anchor < width or (literal_prefix and len(literal_prefix) != width):
+        return _contains_identity_window(haystack, needle, literal_prefix)
+    last_start = len(haystack) - width
+    keys = {needle[anchor][2]}
+    if literal_prefix:
+        keys.add(literal_prefix[anchor][2])
+    starts = sorted({
+        position - anchor
+        for key in keys
+        for position in positions.get(key, ())
+        if 0 <= position - anchor <= last_start
+    })
+    if not literal_prefix or literal_prefix == needle:
+        return any(haystack[start : start + width] == needle for start in starts)
+    return any(
+        ReconcileMixin._matches_store_tail_suffix(
+            haystack[start : start + width], needle, literal_prefix,
+        )
+        for start in starts
+    )
+
+
 def _has_lossy_redacted_identity(identity: tuple[str, str, str, str, str]) -> bool:
     """True when redaction collapsed any matched half of a replay identity.
 
@@ -336,6 +387,110 @@ class _UidStoreMap(dict):
         return self._legacy().get(message_id)
 
 
+# Keep the syntax in sync with PlaceholderLedgerMixin._is_ignored_active_replay_placeholder.
+# A match still needs the live ledger check.
+_IGNORED_REPLAY_PLACEHOLDER_RE = re.compile(
+    r"\[LCM active replay placeholder: message ignored; "
+    r"kind=ignored_message; "
+    r"scope=ignored_message_pattern; field=content; "
+    r"chars=\d+; bytes=\d+; sha256=[0-9a-f]{16}\]"
+)
+
+
+@dataclass(frozen=True, slots=True)
+class _ReplayProjectionRow:
+    role: Any
+    content: Any
+    digit_limit: int
+    text: str
+    volatile_placeholder: bool
+    possible_ignored_placeholder: bool
+    identity: tuple[str, str, str, str, str]
+    quarantined_identity: bool
+
+
+def _walk_snapshot_fields(msg: Dict[str, Any]) -> tuple:
+    """A row's replay-identity fields for the walk facts' re-read (#2924 T1-657). A list (structured parts,
+    tool calls) is kept as canonical JSON, so an in-place change, including a type change such as 1 to true,
+    is seen; a scalar is kept with its type. Raises when a list cannot be encoded."""
+    return tuple(
+        ("json", json.dumps(value, sort_keys=True, ensure_ascii=False, separators=(",", ":")))
+        if type(value) is list else (type(value), value)
+        for value in map(msg.get, _REPLAY_IDENTITY_FIELDS)
+    )
+
+
+@dataclass(eq=False, repr=False)
+class _WalkProjection:
+    """Whole-list projection facts for one restart walk (#2924 part 2b).
+
+    Built once when no ignore pattern is configured and no row can be a ledger-checked ignored
+    placeholder, so each row's projection depends on the row alone. Candidate ``k`` is the prefix
+    ``messages[:k]``; its lists are the leading entries below ``k`` (positions ascending), handed out
+    as buffers truncated in place because the walk's cursor only descends.
+    """
+
+    digit_limit: int
+    vis_pos: list[int]
+    vis_msgs: list[Dict[str, Any]]
+    vis_ids: list[tuple[str, str, str, str, str]]
+    lit_vis: list[tuple[str, str, str, str, str]]
+    np_pos: list[int]
+    np_msgs: list[Dict[str, Any]]
+    np_ids: list[tuple[str, str, str, str, str]]
+    lit_np: list[tuple[str, str, str, str, str]]
+    first_quarantined: int
+    np_marker_idx: list[int]
+    np_marker_text: list[str]
+    np_first_lossy: int
+    np_anchor_idx: list[int]
+    np_user_idx: list[int]
+    buffers: list[list] = field(default_factory=list)
+    buffer_counts: tuple[int, int] = (-1, -1)
+    # T1-657: each row's replay-identity fields as the facts read them (identity first, then equality).
+    snapshot: list[tuple[Dict[str, Any], tuple]] = field(default_factory=list)
+
+    def rows_same(self) -> bool:
+        """True when every row the facts read still has the fields they read (one O(n) pass)."""
+        try:
+            return all(_walk_snapshot_fields(msg) == fields for msg, fields in self.snapshot)
+        except Exception:  # a field that cannot be encoded now (or changed while read): treat it as changed
+            return False
+
+    def rows_unchanged(self) -> bool:
+        """``rows_same`` under the digit limit the facts were built with (the check after a walk)."""
+        return sys.get_int_max_str_digits() == self.digit_limit and self.rows_same()
+
+    def counts(self, cursor: int) -> tuple[int, int]:
+        return bisect_left(self.vis_pos, cursor), bisect_left(self.np_pos, cursor)
+
+    def lists(self, vc: int, nc: int) -> list[list]:
+        """[visible, visible ids, literal visible, identity msgs, identity ids, literal identity]."""
+        if not self.buffers or vc > self.buffer_counts[0] or nc > self.buffer_counts[1]:
+            self.buffers = [list(self.vis_msgs), list(self.vis_ids), list(self.lit_vis),
+                            list(self.np_msgs), list(self.np_ids), list(self.lit_np)]
+        for index, buffer in enumerate(self.buffers):
+            del buffer[(vc if index < 3 else nc):]
+        self.buffer_counts = (vc, nc)
+        return self.buffers
+
+    def anchor_indexes(self, nc: int) -> list[int]:
+        return self.np_anchor_idx[: bisect_left(self.np_anchor_idx, nc)]
+
+    def has_user_between(self, after: int, nc: int) -> bool:
+        index = bisect_left(self.np_user_idx, after + 1)
+        return index < len(self.np_user_idx) and self.np_user_idx[index] < nc
+
+    def has_marker(self, nc: int) -> bool:
+        return bool(self.np_marker_idx) and self.np_marker_idx[0] < nc
+
+    def marker_texts(self, nc: int):
+        for index, text in zip(self.np_marker_idx, self.np_marker_text):
+            if index >= nc:
+                return
+            yield text
+
+
 @dataclass(eq=False, repr=False)
 class _TailReplayRun:
     """Stack-local inputs and prepared identities for one tail replay scan."""
@@ -377,6 +532,26 @@ class _TailReplayRun:
         tuple[str, str, str, str, str], tuple[str, str, str, str, str]
     ] = field(default_factory=dict, init=False)
     generationless_sanitized_tail: list[tuple[str, str, str, str, str]] | None = field(default=None, init=False)
+    # #2924: tool_call_id -> positions, built once per walk for each tail the window search reads.
+    window_positions: dict[int, tuple[list, int, dict[str, list[int]]]] = field(default_factory=dict, init=False)
+
+    def tail_window_positions(self, haystack: list[tuple[str, str, str, str, str]]) -> dict[str, list[int]]:
+        entry = self.window_positions.get(id(haystack))
+        if entry is None or entry[0] is not haystack or entry[1] != len(haystack):
+            entry = (haystack, len(haystack), _identity_window_positions(haystack))
+            self.window_positions[id(haystack)] = entry
+        return entry[2]
+
+    scaffold_positions: list[int] = field(init=False)
+    projection_rows: dict[int, _ReplayProjectionRow] = field(default_factory=dict, init=False)
+    # #2924 2b: None until built; False when a row's projection may read live state (2959's loop runs).
+    walk_projection: Any = field(default=None, init=False)
+    walk_facts: Any = field(default=None, init=False)  # the facts once built, kept if the walk switches to the loop
+    walk_facts_stale: bool = field(default=False, init=False)  # a row the facts read had changed by that switch
+    projection_visible: list[Dict[str, Any]] = field(default_factory=list, init=False)
+    projection_identity_messages: list[Dict[str, Any]] = field(default_factory=list, init=False)
+    projection_visible_prefix: list[tuple[str, str, str, str, str]] = field(default_factory=list, init=False)
+    projection_prefix: list[tuple[str, str, str, str, str]] = field(default_factory=list, init=False)
 
     def persisted_marker_text(self, msg: Dict[str, Any]) -> str:
         role = msg.get("role")
@@ -411,6 +586,7 @@ class _TailReplayCandidate:
     candidate_visible_prefix: list[tuple[str, str, str, str, str]] = field(init=False)
     candidate_prefix: list[tuple[str, str, str, str, str]] = field(init=False)
     literal_prefix: list[tuple[str, str, str, str, str]] = field(init=False)
+    walk_counts: tuple[int, int] | None = None  # #2924 2b: (visible, identity) counts on the walk projection
     matches_sanitized_tail: bool = field(init=False)
     matches_raw_tail: bool = field(init=False)
     has_durable_compacted_snapshot_replay: bool = field(init=False)
@@ -2041,6 +2217,7 @@ class ReconcileMixin:
         run.occurrence_by_id = occurrence_by_id
         run.v4 = v4
         run.scaffold_ids = scaffold_ids
+        run.scaffold_positions = [index for index, msg in enumerate(messages) if id(msg) in scaffold_ids]
         run.objective_ids = objective_ids
         run.active_identity = active_identity
         run.pruned_source_ids = pruned_source_ids
@@ -2058,67 +2235,193 @@ class ReconcileMixin:
         run.session_end_prefix_digests = session_end_prefix_digests
 
 
+    def _build_walk_projection(self, run: _TailReplayRun) -> _WalkProjection | bool:
+        """Whole-list projection facts, or False when a row's projection can read live state (#2924 2b)."""
+        if self._compiled_ignore_message_patterns:
+            return False
+        limit = sys.get_int_max_str_digits()
+        facts = _WalkProjection(limit, [], [], [], [], [], [], [], [], len(run.messages), [], [], 0, [], [])
+        for index, msg in enumerate(run.messages):
+            if id(msg) in run.scaffold_ids:
+                continue
+            if type(msg) is not dict:
+                return False
+            fields = tuple(map(msg.get, _REPLAY_IDENTITY_FIELDS))
+            role, content = fields[0], fields[1]
+            if type(role) is not str or not (content is None or type(content) in (str, list)):
+                return False
+            try:
+                facts.snapshot.append((msg, _walk_snapshot_fields(msg)))
+            except Exception:  # a list that cannot be encoded (or changed while read): the loop runs
+                return False
+            text = text_content_for_pattern_matching(content) or ""
+            if _IGNORED_REPLAY_PLACEHOLDER_RE.fullmatch(text.strip()):
+                return False  # the ignored-placeholder check reads the live ledger per candidate
+            identity = run.active_identity(msg)
+            if id(msg) in run.pruned_source_ids:
+                calls, *labels = fields[2], *fields[3:]
+                if (role != "tool" or content != _HERMES_PRUNED_TOOL_PLACEHOLDER
+                        or (calls is not None and not (type(calls) is list and not calls))
+                        or any(label is not None and type(label) is not str for label in labels)):
+                    # Outside _literal_pruned_replay_identity's memo rule its literal identity is computed live
+                    # (with calls it can read the store's survival projection), so the loop runs.
+                    return False
+                literal = self._literal_pruned_replay_identity(run, msg)
+            else:
+                literal = identity
+            if facts.first_quarantined == len(run.messages) and self._is_quarantined_assistant_replay_identity(identity):
+                facts.first_quarantined = index
+            facts.vis_pos.append(index)
+            facts.vis_msgs.append(msg)
+            facts.vis_ids.append(identity)
+            facts.lit_vis.append(literal)
+            if self._is_volatile_ignored_quarantine_placeholder({"role": role}, text):
+                continue
+            position = len(facts.np_pos)
+            facts.np_pos.append(index)
+            facts.np_msgs.append(msg)
+            facts.np_ids.append(identity)
+            facts.lit_np.append(literal)
+            if marker := run.persisted_marker_text(msg):
+                facts.np_marker_idx.append(position)
+                facts.np_marker_text.append(marker)
+            if facts.np_first_lossy == position and not _has_lossy_redacted_identity(identity):
+                facts.np_first_lossy = position + 1
+            if identity[0] == "tool" and identity[2] and id(msg) not in run.pruned_source_ids:
+                facts.np_anchor_idx.append(position)
+            if identity[0] == "user":
+                facts.np_user_idx.append(position)
+        if sys.get_int_max_str_digits() != limit:
+            return False
+        return facts
+
     def _project_replay_candidate(
         self, run: _TailReplayRun, candidate: _TailReplayCandidate,
     ) -> None:
-        candidate_messages = candidate.candidate_messages
-        scaffold_ids = run.scaffold_ids
-        active_identity = run.active_identity
-
-        candidate_visible_messages = [
-            msg
-            for msg in candidate_messages
-            if id(msg) not in scaffold_ids
-            and not self._matches_ignore_message_patterns(msg)
-        ]
-        candidate_non_placeholder_messages = [
-            msg
-            for msg in candidate_visible_messages
-            if not self._is_volatile_ignored_quarantine_placeholder(
-                msg,
-                text_content_for_pattern_matching(msg.get("content")) or "",
+        facts = run.walk_projection
+        if facts is None:
+            facts = run.walk_projection = self._build_walk_projection(run)
+            if facts:
+                run.walk_facts = facts
+        if facts and facts.digit_limit != sys.get_int_max_str_digits():
+            # The candidates so far read the facts; they stand only if no row had changed by now.
+            run.walk_facts_stale = run.walk_facts_stale or not facts.rows_same()
+            facts = run.walk_projection = False
+        if facts:
+            # #2924 2b: the same lists 2959's loop builds, read from whole-list facts.
+            vc, nc = facts.counts(candidate.cursor)
+            visible, visible_prefix, _literal_visible, identity_messages, prefix, _literal = facts.lists(vc, nc)
+            first_quarantined = min(facts.first_quarantined, candidate.cursor)
+            has_quarantined = first_quarantined < candidate.cursor
+            for index in run.scaffold_positions:
+                if index >= first_quarantined:
+                    break
+                if self._is_quarantined_assistant_replay_identity(run.active_identity(run.messages[index])):
+                    has_quarantined = True
+                    break
+            candidate.walk_counts = (vc, nc)
+            candidate.candidate_visible_messages = visible
+            candidate.filtered_candidate_placeholders = nc < vc
+            candidate.candidate_has_scaffold_evidence = (
+                bool(run.scaffold_positions) and run.scaffold_positions[0] < candidate.cursor
             )
-            and not self._is_ignored_active_replay_placeholder(
-                msg,
-                text_content_for_pattern_matching(msg.get("content")) or "",
-            )
-            and not (
-                self._compiled_ignore_message_patterns
-                and self._is_quarantined_assistant_replay_identity(
-                    active_identity(msg)
+            candidate.candidate_has_quarantined_replay_evidence = has_quarantined
+            candidate.candidate_identity_messages = identity_messages
+            candidate.candidate_visible_prefix = visible_prefix
+            candidate.candidate_prefix = prefix
+            return
+        visible = run.projection_visible
+        identity_messages = run.projection_identity_messages
+        visible_prefix = run.projection_visible_prefix
+        prefix = run.projection_prefix
+        visible_count = identity_count = 0
+        first_quarantined = candidate.cursor
+        limit = sys.get_int_max_str_digits()
+        for index, msg in enumerate(candidate.candidate_messages):
+            row_id = id(msg)
+            if row_id in run.scaffold_ids:
+                continue
+            role, content = msg.get("role"), msg.get("content")
+            row = run.projection_rows.get(row_id)
+            if (
+                row is None
+                or (role is not row.role and (type(role) is not str or role != row.role))
+                or (content is not row.content and (type(content) is not str or content != row.content))
+                or row.digit_limit != limit
+            ):
+                text = text_content_for_pattern_matching(content) or ""
+                cacheable = type(msg) is dict and type(role) is str and type(content) is str
+                # Every non-scaffold row has a prepared occurrence identity. The
+                # fallback on scaffold rows can read externalized data and stays live.
+                identity = run.active_identity(msg)
+                row = _ReplayProjectionRow(
+                    role, content, limit, text,
+                    # Use the same role sample as the key when publishing a memo entry.
+                    self._is_volatile_ignored_quarantine_placeholder({"role": role} if cacheable else msg, text),
+                    bool(_IGNORED_REPLAY_PLACEHOLDER_RE.fullmatch(text.strip())),
+                    identity, self._is_quarantined_assistant_replay_identity(identity),
                 )
-                and self._matches_ignore_message_patterns(msg, stored_row=True)
-            )
-        ]
-        filtered_candidate_placeholders = len(candidate_non_placeholder_messages) < len(candidate_visible_messages)
-        candidate_has_scaffold_evidence = any(
-            id(msg) in scaffold_ids for msg in candidate_messages
-        )
-        candidate_has_quarantined_replay_evidence = any(
-            self._is_quarantined_assistant_replay_identity(active_identity(msg))
-            for msg in candidate_messages
-        )
-        candidate_identity_messages = (
-            candidate_non_placeholder_messages
-            if candidate_non_placeholder_messages or filtered_candidate_placeholders
-            else candidate_visible_messages
-        )
-        candidate_visible_prefix = [
-            active_identity(msg)
-            for msg in candidate_visible_messages
-        ]
-        candidate_prefix = [
-            active_identity(msg)
-            for msg in candidate_identity_messages
-        ]
+                if cacheable:
+                    run.projection_rows[row_id] = row
+            if row.quarantined_identity and first_quarantined == candidate.cursor:
+                first_quarantined = index
 
-        candidate.candidate_visible_messages = candidate_visible_messages
-        candidate.filtered_candidate_placeholders = filtered_candidate_placeholders
-        candidate.candidate_has_scaffold_evidence = candidate_has_scaffold_evidence
-        candidate.candidate_has_quarantined_replay_evidence = candidate_has_quarantined_replay_evidence
-        candidate.candidate_identity_messages = candidate_identity_messages
-        candidate.candidate_visible_prefix = candidate_visible_prefix
-        candidate.candidate_prefix = candidate_prefix
+            # The empty text/pattern cases are deterministic. Configured regexes
+            # can time out, so those searches still run against the live patterns.
+            if (row.text and self._compiled_ignore_message_patterns
+                    and self._matches_ignore_message_patterns(msg)):
+                continue
+            if visible_count == len(visible):
+                visible.append(msg)
+                visible_prefix.append(row.identity)
+            elif visible[visible_count] is not msg or visible_prefix[visible_count] is not row.identity:
+                visible[visible_count] = msg
+                visible_prefix[visible_count] = row.identity
+            visible_count += 1
+
+            if (
+                row.volatile_placeholder
+                or (row.possible_ignored_placeholder
+                    and self._is_ignored_active_replay_placeholder(msg, row.text))
+                or (
+                    self._compiled_ignore_message_patterns
+                    and self._is_quarantined_assistant_replay_identity(run.active_identity(msg))
+                    and self._matches_ignore_message_patterns(msg, stored_row=True)
+                )
+            ):
+                continue
+            if identity_count == len(identity_messages):
+                identity_messages.append(msg)
+                prefix.append(row.identity)
+            elif identity_messages[identity_count] is not msg or prefix[identity_count] is not row.identity:
+                identity_messages[identity_count] = msg
+                prefix[identity_count] = row.identity
+            identity_count += 1
+
+        # All consumers finish within this cursor iteration. Rewrite only slots
+        # whose membership moved, then discard the unused suffix in place.
+        del visible[visible_count:]
+        del visible_prefix[visible_count:]
+        del identity_messages[identity_count:]
+        del prefix[identity_count:]
+
+        has_quarantined = first_quarantined < candidate.cursor
+        for index in run.scaffold_positions:
+            if index >= first_quarantined:
+                break
+            if self._is_quarantined_assistant_replay_identity(run.active_identity(run.messages[index])):
+                has_quarantined = True
+                break
+
+        candidate.candidate_visible_messages = visible
+        candidate.filtered_candidate_placeholders = identity_count < visible_count
+        candidate.candidate_has_scaffold_evidence = (
+            bool(run.scaffold_positions) and run.scaffold_positions[0] < candidate.cursor
+        )
+        candidate.candidate_has_quarantined_replay_evidence = has_quarantined
+        candidate.candidate_identity_messages = identity_messages
+        candidate.candidate_visible_prefix = visible_prefix
+        candidate.candidate_prefix = prefix
 
     def _collect_replay_anchors(
         self, run: _TailReplayRun, candidate: _TailReplayCandidate,
@@ -2191,11 +2494,12 @@ class ReconcileMixin:
         # #773: a host-pruned tool row that took its stored row's identity matches that row by
         # construction, not by content, so it is never an anchor: a genuinely new call that reuses
         # an id and whose result is literally the placeholder text is persisted, not advanced over.
+        facts = run.walk_projection if candidate.walk_counts is not None else None
         candidate_tool_anchor_indexes = [
             index
             for index, (msg, identity) in enumerate(zip(candidate_identity_messages, candidate_prefix))
             if identity[0] == "tool" and identity[2] and id(msg) not in pruned_source_ids
-        ]
+        ] if facts is None else facts.anchor_indexes(candidate.walk_counts[1])
         candidate_has_tool_anchor = bool(candidate_tool_anchor_indexes)
         # ...and that exact-identity match is only evidence when EVERY
         # identity the terms below advance over is lossless. A lossy
@@ -2212,7 +2516,7 @@ class ReconcileMixin:
         # ``replayed_tool_result`` advance over the second real call.
         candidate_has_lossy_redacted_replay_identity = any(
             _has_lossy_redacted_identity(identity) for identity in candidate_prefix
-        )
+        ) if facts is None else facts.np_first_lossy < candidate.walk_counts[1]
         candidate_tool_identities = {
             candidate_prefix[index] for index in candidate_tool_anchor_indexes
         }
@@ -2240,16 +2544,20 @@ class ReconcileMixin:
         # boundary at which a repeated window stops being provably replay
         # and becomes an ambiguous delta, which main persists by design
         # (#259 -- visible duplication is preferred over silent loss).
-        candidate_has_user_after_tool_anchor = candidate_has_tool_anchor and any(
+        candidate_has_user_after_tool_anchor = candidate_has_tool_anchor and (any(
             identity[0] == "user"
             for identity in candidate_prefix[candidate_tool_anchor_indexes[-1] + 1 :]
-        )
+        ) if facts is None else facts.has_user_between(candidate_tool_anchor_indexes[-1], candidate.walk_counts[1]))
         matches_tool_anchored_stale_window = (
             candidate_has_tool_anchor
             and not candidate_has_user_after_tool_anchor
-            and (
-                _contains_identity_window(sanitized_replay_tail, candidate_prefix, literal_prefix)
-                or _contains_identity_window(stored_tail, candidate_prefix, literal_prefix)
+            and any(
+                # #2924: only starts aligned on the last tool anchor can match; same answer as a full scan.
+                _contains_anchored_identity_window(
+                    tail, candidate_prefix, literal_prefix,
+                    candidate_tool_anchor_indexes[-1], run.tail_window_positions(tail),
+                )
+                for tail in (sanitized_replay_tail, stored_tail)
             )
         )
 
@@ -2272,7 +2580,9 @@ class ReconcileMixin:
         candidate_prefix = candidate.candidate_prefix
         matches_raw_tail = candidate.matches_raw_tail
 
-        candidate_has_persisted_marker = any(map(run.persisted_marker_text, candidate_identity_messages))
+        facts = run.walk_projection if candidate.walk_counts is not None else None
+        candidate_has_persisted_marker = (any(map(run.persisted_marker_text, candidate_identity_messages))
+                                          if facts is None else facts.has_marker(candidate.walk_counts[1]))
         matches_durable_persisted_output_full_replay = self._matches_persisted_output_durable_full_replay(
             candidate_identity_messages,
             candidate_prefix,
@@ -2287,6 +2597,9 @@ class ReconcileMixin:
             )
             is None
             for msg in candidate_identity_messages
+        ) if facts is None else any(
+            recover_hermes_persisted_output_with_file_stat(text, hermes_home=self._hermes_home) is None
+            for text in facts.marker_texts(candidate.walk_counts[1])
         )
         matches_inline_generation_cleanup_tail = False
         if candidate_has_unrecoverable_persisted_marker:
@@ -2617,6 +2930,26 @@ class ReconcileMixin:
         return identity
 
     def _find_reconciled_cursor_for_store_tail(
+        self, messages: List[Dict[str, Any]], stored_tail: list[tuple[str, str, str, str, str]], **kwargs,
+    ) -> int | None:
+        """The restart cursor walk. T1-657: a walk that read whole-list facts re-reads, once, the fields of
+        every row those facts read; if a row changed during the walk, the walk runs again on the
+        per-candidate loop (#2959), which reads each row on every candidate."""
+        runs: list[_TailReplayRun] = []
+        started = time.perf_counter()
+        cursor = self._walk_store_tail(messages, stored_tail, runs=runs, **kwargs)
+        run = runs[0] if runs else None
+        facts = run.walk_facts if run else None
+        # A walk that switched to the loop part-way (a digit-limit change) was checked at the switch.
+        if facts and (run.walk_facts_stale if run.walk_projection is not facts else not facts.rows_unchanged()):
+            self._walk_reruns = getattr(self, "_walk_reruns", 0) + 1
+            logger.info("LCM restart walk ran again on the per-candidate loop: a row changed during the walk "
+                        "(session=%s incoming=%d cursor=%s)", self._session_id, len(messages), cursor)
+            cursor = self._walk_store_tail(messages, stored_tail, per_candidate_loop=True, **kwargs)
+        self._walk_seconds = getattr(self, "_walk_seconds", 0.0) + time.perf_counter() - started  # #2924 status
+        return cursor
+
+    def _walk_store_tail(
         self,
         messages: List[Dict[str, Any]],
         stored_tail: list[tuple[str, str, str, str, str]],
@@ -2629,6 +2962,8 @@ class ReconcileMixin:
         content_cut: int | None = None,
         cut_budget: int | None = None,
         uid_cursor: int = 0,
+        per_candidate_loop: bool = False,
+        runs: list | None = None,
     ) -> int | None:
         run = _TailReplayRun(
             messages=messages,
@@ -2638,6 +2973,10 @@ class ReconcileMixin:
             raw_session_count=raw_session_count,
         )
         self._prepare_tail_replay_run(run)
+        if per_candidate_loop:
+            run.walk_projection = False
+        if runs is not None:
+            runs.append(run)
         messages = run.messages
         active_identity = run.active_identity
         pruned_source_ids = run.pruned_source_ids
@@ -2665,6 +3004,9 @@ class ReconcileMixin:
             cuts_left -= 1
             candidate_messages = messages[:cursor]
             candidate = _TailReplayCandidate(cursor=cursor, candidate_messages=candidate_messages)
+            if run.walk_projection and run.walk_projection.digit_limit != sys.get_int_max_str_digits():
+                # The limit changed while the previous candidate read the facts: that answer may be stale.
+                run.walk_facts_stale = True
             self._project_replay_candidate(run, candidate)
             candidate_visible_messages = candidate.candidate_visible_messages
             filtered_candidate_placeholders = candidate.filtered_candidate_placeholders
@@ -2683,13 +3025,16 @@ class ReconcileMixin:
                     return cursor
                 continue
 
-            literal_visible_prefix = [
-                self._literal_pruned_replay_identity(run, msg)
-                if id(msg) in pruned_source_ids else active_identity(msg)
-                for msg in candidate_visible_messages
-            ]
-            literal_by_id = {id(msg): identity for msg, identity in zip(candidate_visible_messages, literal_visible_prefix)}
-            literal_prefix = [literal_by_id[id(msg)] for msg in candidate_identity_messages]
+            if candidate.walk_counts is not None:  # #2924 2b: the walk projection's literal lists
+                literal_visible_prefix, literal_prefix = run.walk_projection.buffers[2], run.walk_projection.buffers[5]
+            else:
+                literal_visible_prefix = [
+                    self._literal_pruned_replay_identity(run, msg)
+                    if id(msg) in pruned_source_ids else active_identity(msg)
+                    for msg in candidate_visible_messages
+                ]
+                literal_by_id = {id(msg): identity for msg, identity in zip(candidate_visible_messages, literal_visible_prefix)}
+                literal_prefix = [literal_by_id[id(msg)] for msg in candidate_identity_messages]
             candidate.literal_prefix = literal_prefix
             self._collect_replay_anchors(run, candidate)
             matches_sanitized_tail = candidate.matches_sanitized_tail
@@ -2716,6 +3061,10 @@ class ReconcileMixin:
                 )
                 is None
                 for msg in candidate_identity_messages
+            ) if candidate.walk_counts is None else any(
+                # #2924 2b: only marker rows, in order; each file stat still runs live.
+                recover_hermes_persisted_output_with_file_stat(text, hermes_home=self._hermes_home) is None
+                for text in run.walk_projection.marker_texts(candidate.walk_counts[1])
             )
             if (matches_visible_sanitized_tail or matches_visible_raw_tail) and not early_candidate_has_unrecoverable_persisted_marker:
                 return cursor
