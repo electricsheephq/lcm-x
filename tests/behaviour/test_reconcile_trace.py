@@ -49,7 +49,7 @@ def test_observed_attribute_inventory_is_complete() -> None:
 
 def test_cache_attribute_inventory_is_pinned() -> None:
     # Each name is read but never snapshotted; one more needs this edit and a reason beside it in the harness.
-    assert CACHE_ATTRIBUTES == frozenset({"_replay_identity_memo", "_storage_ready"})
+    assert CACHE_ATTRIBUTES == frozenset({"_replay_identity_memo", "_storage_ready", "_walk_reruns"})
     assert not CACHE_ATTRIBUTES & OBSERVED_ATTRIBUTES
 
 
