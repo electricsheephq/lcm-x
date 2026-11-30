@@ -1,6 +1,8 @@
 """Prepared leaf publication and foreground condensation with a synthetic route."""
 
 import sqlite3
+from copy import deepcopy
+from itertools import zip_longest
 
 import pytest
 
@@ -18,6 +20,7 @@ from tests.test_787_slice1_background_leaf_prep import (
 )
 from tests.test_787_slice1_background_leaf_prep import _isolated as _isolated
 from tests.test_787_slice1_background_leaf_prep import provider as provider
+from tests.test_host_uid_shadow import _state_db
 from tests.test_issue_605_foreground_budget import _depth_0_nodes
 from tests.test_issue_605_foreground_budget import clock as clock
 
@@ -376,71 +379,130 @@ def _lock_condensation(engine, monkeypatch, events):
 
 
 def test_pre_leaf_condensation_lock_returns_published_leaves_with_their_prefix(
-    sweep, monkeypatch, provider, clock,
+    sweep, monkeypatch, provider, clock, lock_uid_mode,
 ):
     view = _view(35)
+    for i, row in enumerate(view[1:], start=1):
+        row["message_uid"] = f"raw-{i}"
     control = sweep(leaves=1, max_assembly_tokens=60_000)
-    control_leaf, = _prepare(control, view, 1)
-    active = _publish_one_before_sweep(control, view, 55_000)
+    _bind_lock_host(control)
+    _prepare(control, deepcopy(view), 1)
+    active = _publish_one_before_sweep(control, deepcopy(view), 55_000)
     control_events = []
     _lock_condensation(control, monkeypatch, control_events)
     expected = control.compress(active, current_tokens=55_000)
     assert control_events == ["lock"]
-    published = next(node for node in control._summary_frontier_nodes()
-                     if node.source_ids == list(control_leaf.covered_store_ids))
-    assert any(f"Summary (d0, node {published.node_id})" in row.get("content", "") for row in expected), [
-        row.get("content", "")[:350] for row in expected[:3]
-    ]
 
     engine = sweep(leaves=1, max_assembly_tokens=60_000)
-    chain = _prepare(engine, view, 1)
+    _bind_lock_host(engine)
+    assert engine._uid_recognition_enabled() == (lock_uid_mode == "on")
+    leaf, = _prepare(engine, view, 1)
+    expected_input = deepcopy(view)
     events = _trace(monkeypatch, provider, clock, seconds=5)
     _lock_condensation(engine, monkeypatch, events)
     result = engine.compress(view, current_tokens=55_000)
 
-    assert _frontier(engine) == _frontier(control) == chain[0].covered_end
+    published = next(node for node in engine._summary_frontier_nodes()
+                     if tuple(node.source_ids) == leaf.covered_store_ids)
+    assert any(f"Summary (d0, node {published.node_id})" in row.get("content", "") for row in result)
+    raw_store_ids = {row["content"]: row["store_id"] for row in engine._store.get_session_messages("S")}
+    raw_input = {row["content"]: row for row in expected_input[1:]}
+    expected_raw = [row for body, row in raw_input.items() if raw_store_ids[body] not in published.source_ids]
+    returned_raw = [raw_input[row["content"]] for row in result if row.get("content") in raw_input]
+    _assert_same_lock_rows(returned_raw, expected_raw)
+    _assert_same_lock_rows([engine._public_compression_row(row) for row in result],
+                           [control._public_compression_row(row) for row in expected])
+    assert _frontier(engine) == _frontier(control) == leaf.covered_end
     assert events == ["promote", "lock"]
-    assert [engine._public_compression_row(row) for row in result] == [
-        control._public_compression_row(row) for row in expected
-    ]
     status = engine._last_threshold_full_sweep
     assert status["leaf_passes"] == 1 and status["stop_reason"] == "sqlite_publication_locked"
 
 
+@pytest.fixture(params=["on", "off"], ids=["uid-on", "uid-off"])
+def lock_uid_mode(request, monkeypatch):
+    monkeypatch.setenv("LCM_HOST_MESSAGE_UID", request.param)
+    return request.param
+
+
+def _bind_lock_host(engine):
+    _state_db(engine._state_db_path().parent, [("S", None, None)])
+
+
+def _assert_same_lock_rows(result, expected):
+    def identity(row):
+        return (row.get("message_uid") or row.get("tool_call_id"), row["role"]) if row else None
+
+    differences = [(i, identity(actual), identity(wanted))
+                   for i, (actual, wanted) in enumerate(zip_longest(result, expected)) if actual != wanted]
+    if differences:
+        pytest.fail(f"result == expected: lengths {len(result)} and {len(expected)}; "
+                    f"differing positions (index, result ID/role, expected ID/role): {differences}", pytrace=False)
+
+
+def _trace_uid_trim(engine, monkeypatch, events):
+    trim = engine._drop_uid_covered_live_rows
+
+    def record_trim(rows):
+        trimmed = trim(rows)
+        if len(trimmed) < len(rows):
+            events.append("uid-trim")
+        return trimmed
+
+    monkeypatch.setattr(engine, "_drop_uid_covered_live_rows", record_trim)
+
+
+@pytest.mark.parametrize("ready", [False, True], ids=["no-chain", "refused-chain"])
 def test_pre_leaf_lock_after_refused_chain_keeps_rc1_input_after_replay_probe(
-    sweep, monkeypatch, provider, clock, _isolated,
+    sweep, monkeypatch, _isolated, lock_uid_mode, ready,
 ):
-    outputs = []
-    for ready in (False, True):
-        with monkeypatch.context() as case:
-            engine = sweep(leaves=1)
-            view = _view(8) + _emission_crossing(engine)[1:]
-            _prepare(engine, view, 1)
-            _publish_one_before_sweep(engine, view, 55_000)
-            frontier = _frontier(engine)
-            if ready:
-                _split_assistant_emissions(case)
-                engine._config.background_leaf_prep_max_calls = 3
-                _prepare(engine, view, 3)
-            merged = _merged(engine, view)
-            events = []
-            replay_drops = engine._committed_replay_drops
+    engine = sweep(leaves=1)
+    _bind_lock_host(engine)
+    view = _view(8) + _emission_crossing(engine)[1:]
+    # Leave the rest of the published leaf unstamped so pass 0 still adopts committed replay.
+    view[1]["message_uid"] = "covered-user"
+    _prepare(engine, view, 1)
+    _publish_one_before_sweep(engine, view, 55_000)
+    frontier = _frontier(engine)
+    if ready:
+        _split_assistant_emissions(monkeypatch)
+        engine._config.background_leaf_prep_max_calls = 3
+        _prepare(engine, view, 3)
+    merged = _merged(engine, view)
+    expected = deepcopy(merged)
+    events = []
+    _trace_uid_trim(engine, monkeypatch, events)
+    admit = engine._admit_leaf_and_adopt_replay
+    fail_open = engine._fail_open_after_publication_failure
+    fallback_trim = []
 
-            def record_replay(*args, **kwargs):
-                replay = replay_drops(*args, **kwargs)
-                if replay[0]:
-                    events.append("replay")
-                return replay
+    def record_adoption(state, *args):
+        action = admit(state, *args)
+        if state.resumed_prefix:
+            events.append("replay")
+        return action
 
-            case.setattr(engine, "_committed_replay_drops", record_replay)
-            _lock_condensation(engine, case, events)
-            result = engine.compress(merged, current_tokens=count_messages_tokens(view))
-            status = engine._last_threshold_full_sweep
-            assert status["leaf_passes"] == 0 and status["stop_reason"] == "sqlite_publication_locked"
-            assert _frontier(engine) == frontier
-            outputs.append(result)
-            assert result == merged
-            assert engine._zero_leaf_streak_status() is None
-            assert events == (["replay", "lock"] if ready else ["lock"])
-    assert outputs[0] == outputs[1]
-    assert _isolated.counters["rejected_host_unit_split"] == 3
+    def record_fallback(*args, **kwargs):
+        scope = compaction._UID_DROP_INPUT.get()
+        fallback_trim.append(bool(scope and scope.uid_trimmed))
+        return fail_open(*args, **kwargs)
+
+    monkeypatch.setattr(engine, "_admit_leaf_and_adopt_replay", record_adoption)
+    monkeypatch.setattr(engine, "_fail_open_after_publication_failure", record_fallback)
+    _lock_condensation(engine, monkeypatch, events)
+    result = engine.compress(merged, current_tokens=count_messages_tokens(view))
+
+    # Run the no-chain control against rc1 as well: the lock returns this same untrimmed input.
+    _assert_same_lock_rows(result, expected)
+    assert fallback_trim == [False]
+    assert compaction._UID_DROP_INPUT.get() is None
+    status = engine._last_threshold_full_sweep
+    assert status["leaf_passes"] == 0 and status["stop_reason"] == "sqlite_publication_locked"
+    assert _frontier(engine) == frontier
+    assert engine._zero_leaf_streak_status() is None
+    before_lock = []
+    if ready:
+        if lock_uid_mode == "on":
+            before_lock.append("uid-trim")
+        before_lock.append("replay")
+    assert events == [*before_lock, "lock"]
+    assert _isolated.counters["rejected_host_unit_split"] == (3 if ready else 0)
