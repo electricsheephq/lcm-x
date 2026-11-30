@@ -1139,6 +1139,9 @@ def _invoke_summary_llm_routes(
     sets ``provenance["context_length_error"]``, so the caller can retry a smaller chunk."""
     chain = _summary_model_chain(model, fallback_models)
     skipped = 0
+    invoke = _invoke_summary_attempt
+    if route_key_prefix == "prep:" and (wrap := getattr(spend_guard, "wrap_attempt", None)) is not None:
+        invoke = wrap(invoke, source_tokens, accepts_result)
     for candidate_model in chain:
         route_key = route_key_prefix + candidate_model
         if circuit_breaker is not None and not circuit_breaker.allows(route_key):
@@ -1178,7 +1181,7 @@ def _invoke_summary_llm_routes(
             catchup_deadline = min(budget.step_deadline - budget.leaf_reserve, time.monotonic() + call_timeout)
             budget.catchup_call_deadline = catchup_deadline
         try:
-            attempt = _invoke_summary_attempt(
+            attempt = invoke(
                 prompt, max_tokens, model=candidate_model, timeout=call_timeout,
                 reasoning_effort=reasoning_effort, budget=budget,
             )

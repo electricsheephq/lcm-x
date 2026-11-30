@@ -1,0 +1,1 @@
+- Changed: Background leaf preparation yields to active turns and foreground compaction, and logs per-call token estimates, duration and outcome.

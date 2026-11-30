@@ -24,8 +24,10 @@ import logging
 import re
 import sqlite3
 import threading
+import time
 from collections import Counter, OrderedDict
 from dataclasses import dataclass, field
+from functools import wraps
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -56,6 +58,7 @@ _PER_CONVERSATION = 16
 _PER_PROCESS = 64
 _SCAN_LIMIT = 2000
 _MIN_FOREGROUND_SLOTS = 2
+_TURN_MARK_MAX_SECONDS = 3600
 _ROW_COLUMNS = (
     "store_id, session_id, source, role, content, tool_call_id, "
     "tool_calls, tool_name, timestamp, token_estimate, pinned, conversation_id, "
@@ -319,11 +322,34 @@ class _LeafPrep:
         self._worker: Optional[threading.Thread] = None
         self._running = False
         self._call_slot = threading.BoundedSemaphore(1)
+        self._turns: dict[tuple[str, str], float] = {}
+        self._compressing = 0
         # one worker spend guard per profile (Hermes home, store), kept across other profiles' jobs
         self._spend_guards: "OrderedDict[tuple, tuple]" = OrderedDict()
         self.counters: Counter = Counter()
 
     # -- turn thread ---------------------------------------------------------------------------------------
+
+    def mark_turn(self, session_id, turn_id=None, *, active=False):
+        with self._condition:
+            if active:
+                now = time.monotonic()
+                self._prune_turns(now)
+                self._turns[session_id, turn_id] = now + _TURN_MARK_MAX_SECONDS
+            elif turn_id is None:  # session end balances all remaining marks for this session
+                for key in [key for key in self._turns if key[0] == session_id]:
+                    del self._turns[key]
+            else:
+                self._turns.pop((session_id, turn_id), None)
+
+    def _prune_turns(self, now):
+        for key in [key for key, deadline in self._turns.items() if deadline <= now]:
+            del self._turns[key]
+
+    def _foreground_active(self):
+        with self._condition:
+            self._prune_turns(time.monotonic())
+            return bool(self._turns or self._compressing)
 
     def generation(self, db_path: str) -> int:
         with self._condition:
@@ -610,6 +636,8 @@ class _LeafPrep:
         if guard is None:
             return
         while freed < need and len(chain) < _PER_CONVERSATION and position < len(rows):
+            if self._foreground_active():
+                return
             if _is_stored_preserved_context(rows[position]):
                 return  # the foreground decides whether to exclude or cover a preserved row at the head
             remaining = messages[position:]
@@ -656,7 +684,7 @@ class _LeafPrep:
                     config=config,
                     focus_topic=job.focus_topic,
                     circuit_breaker=job.breaker,
-                    spend_guard=guard,
+                    spend_guard=_PrepCall(self, guard, job.conversation_id, len(chain) + 1),
                     serialize=lambda batch, budget_tokens=None: _serialize_leaf_input(
                         batch,
                         config=config,
@@ -775,7 +803,53 @@ class _LeafPrep:
             return True
 
 
+@dataclass
+class _PrepCall:
+    state: _LeafPrep
+    guard: Any
+    conversation_id: str
+    leaf: int
+
+    def try_record_call(self):
+        from .engine import LeafPrepUnavailable
+
+        with self.state._condition:
+            if self.state._foreground_active():
+                raise LeafPrepUnavailable("foreground turn in flight")
+            return self.guard.try_record_call()
+
+    def wrap_attempt(self, invoke, source_tokens, accepts_result):
+        def attempt(prompt, max_tokens, **kwargs):
+            result = invoke(prompt, max_tokens, **kwargs)
+            accepted = result.text and (accepts_result is None or accepts_result(result.text))
+            logger.info(
+                "LCM background leaf preparation call: conversation=%s leaf=%d input_tokens=%d "
+                "source_tokens=%d summary_tokens=%d seconds=%.3f outcome=%s",
+                self.conversation_id, self.leaf, count_tokens(prompt), source_tokens or 0,
+                count_tokens(result.text or ""), time.monotonic() - result.timing.started,
+                "accepted" if accepted else "failed",
+            )
+            return result
+        return attempt
+
+
 _LEAF_PREP = _LeafPrep()
+
+
+def yield_during_compress(compress):
+    @wraps(compress)
+    def guarded(engine, *args, **kwargs):
+        if not engine._config.background_leaf_prep_enabled:
+            return compress(engine, *args, **kwargs)
+        state = _LEAF_PREP
+        with state._condition:
+            state._compressing += 1
+        try:
+            return compress(engine, *args, **kwargs)
+        finally:
+            with state._condition:
+                state._compressing -= 1
+    return guarded
 
 
 def enqueue_after_turn(engine, history) -> bool:

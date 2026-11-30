@@ -3107,6 +3107,8 @@ class LCMEngine(
     def on_turn_complete(self, messages: List[Dict[str, Any]], usage=None, **meta) -> None:
         """Persist stopped turns on the already-bound engine (#1623)."""
         try:
+            if self._config.background_leaf_prep_enabled:
+                leaf_prep._LEAF_PREP.mark_turn(self._session_id, str(meta.get("turn_id") or ""))
             # Stopped turns can skip post_llm_call and stopped-tail ingest.
             if not self._bypasses_lcm_context_management():
                 self._turn_start_defer_mid_turn_id = None
@@ -3272,6 +3274,7 @@ class LCMEngine(
         return result
 
     @wraps(CompactionMixin.compress)
+    @leaf_prep.yield_during_compress
     def compress(self, messages, *args, **kwargs):
         # Share the actual admission decision with the backstop after the pass.
         admission = []
@@ -5551,6 +5554,8 @@ class LCMEngine(
                 pass
 
     def on_session_end(self, session_id: str, messages: List[Dict[str, Any]]) -> None:
+        if self._config.background_leaf_prep_enabled:
+            leaf_prep._LEAF_PREP.mark_turn(session_id)
         started = time.perf_counter()
         sender_capture.retire(self)
         admission_started = time.perf_counter()
