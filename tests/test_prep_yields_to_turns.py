@@ -63,6 +63,30 @@ def test_hook_yields_to_turn_and_resumes_after_interruption(hooks, provider, mon
     assert provider.on("lcm-leaf-prep") > 1
 
 
+def test_next_turn_ends_the_mark_a_lost_turn_left(hooks, provider):
+    # Hermes ends some turns (an interrupt mid-call, exhausted retries) with no post_llm_call or on_turn_complete.
+    ctx, engine, prep = hooks
+    view = _crossing_view(engine)
+    engine.ingest(view)
+    engine.last_prompt_tokens = engine.threshold_tokens + 1
+    pre = ctx.hooks["pre_llm_call"][0]
+    post = ctx.hooks["post_llm_call"][0]
+
+    def run_job():
+        engine._prepare_leaves_after_turn(view)
+        assert prep._LEAF_PREP.wait_idle(10)
+
+    pre(session_id="OTHER", turn_id="x")  # control: another session's turn in flight still pauses preparation
+    pre(session_id="S", turn_id="lost")  # this turn ends with no hook at all
+    pre(session_id="S", turn_id="next")
+    post(session_id="S", turn_id="next")
+    run_job()
+    assert not provider.calls
+    post(session_id="OTHER", turn_id="x")
+    run_job()
+    assert provider.on("lcm-leaf-prep") >= 1  # the lost turn's mark did not outlive S's next turn
+
+
 def test_foreground_compress_yields_and_releases_on_error(engine, provider, monkeypatch):
     view = _crossing_view(engine)
 

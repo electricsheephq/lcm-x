@@ -3274,11 +3274,11 @@ class LCMEngine(
         return result
 
     @wraps(CompactionMixin.compress)
-    @leaf_prep.yield_during_compress
     def compress(self, messages, *args, **kwargs):
         # Share the actual admission decision with the backstop after the pass.
         admission = []
-        result = super().compress(messages, *args, **kwargs, _lcm_admission=admission)
+        with leaf_prep.compress_in_flight(self._config):  # no prep call starts during a foreground pass
+            result = super().compress(messages, *args, **kwargs, _lcm_admission=admission)
         if admission != [True]:
             result = self._keep_host_compress_rows(messages, result)
         if result is messages or not isinstance(result, list):

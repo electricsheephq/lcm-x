@@ -27,7 +27,6 @@ import threading
 import time
 from collections import Counter, OrderedDict
 from dataclasses import dataclass, field
-from functools import wraps
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -336,6 +335,10 @@ class _LeafPrep:
             if active:
                 now = time.monotonic()
                 self._prune_turns(now)
+                # One turn runs per session: a new turn ends any mark its last turn left. Hermes ends some
+                # turns (an interrupt mid-call, exhausted retries) without post_llm_call or on_turn_complete.
+                for key in [key for key in self._turns if key[0] == session_id]:
+                    del self._turns[key]
                 self._turns[session_id, turn_id] = now + _TURN_MARK_MAX_SECONDS
             elif turn_id is None:  # session end balances all remaining marks for this session
                 for key in [key for key in self._turns if key[0] == session_id]:
@@ -853,20 +856,28 @@ class _PrepCall:
 _LEAF_PREP = _LeafPrep()
 
 
-def yield_during_compress(compress):
-    @wraps(compress)
-    def guarded(engine, *args, **kwargs):
-        if not engine._config.background_leaf_prep_enabled:
-            return compress(engine, *args, **kwargs)
-        state = _LEAF_PREP
-        with state._condition:
-            state._compressing += 1
-        try:
-            return compress(engine, *args, **kwargs)
-        finally:
-            with state._condition:
-                state._compressing -= 1
-    return guarded
+class compress_in_flight:
+    """Marks a foreground ``compress()`` pass in flight while preparation is on, so no prep call starts during it.
+
+    A context manager rather than a decorator: ``compress`` keeps its own code object and frames, which the
+    recorder watches and the host's frame checks read."""
+
+    __slots__ = ("_on",)
+
+    def __init__(self, config):
+        self._on = bool(getattr(config, "background_leaf_prep_enabled", False))
+
+    def __enter__(self):
+        if self._on:
+            with _LEAF_PREP._condition:
+                _LEAF_PREP._compressing += 1
+        return self
+
+    def __exit__(self, *_exc):
+        if self._on:
+            with _LEAF_PREP._condition:
+                _LEAF_PREP._compressing -= 1
+        return False
 
 
 def enqueue_after_turn(engine, history) -> bool:
