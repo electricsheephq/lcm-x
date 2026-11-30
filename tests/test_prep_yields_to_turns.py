@@ -2,9 +2,11 @@
 
 import importlib
 import re
+from types import SimpleNamespace
 
 import pytest
 
+from hermes_lcm import escalation, leaf_prep, summary_attempt
 from hermes_lcm.compaction import CompactionMixin
 from tests import test_787_slice1_background_leaf_prep as prep_cases
 from tests.test_787_slice1_background_leaf_prep import WINDOW, _crossing_view, _turn_end
@@ -95,3 +97,55 @@ def test_one_info_per_model_call_and_no_prep_while_disabled(engine, provider, ca
         r"LCM background leaf preparation call: conversation=conv leaf=\d+ input_tokens=\d+ "
         r"source_tokens=\d+ summary_tokens=0 seconds=\d+\.\d+ outcome=failed", line,
     ) for line in lines)
+
+
+@pytest.mark.parametrize("status,message", [(429, "synthetic limit"), (None, "No credit remaining")])
+def test_quota_stop_and_resume(engine, provider, monkeypatch, caplog, status, message):
+    now = SimpleNamespace(value=100.0)
+    for module in (leaf_prep, escalation):
+        monkeypatch.setattr(module, "time", SimpleNamespace(monotonic=lambda: now.value))
+    view = _crossing_view(engine)
+    caplog.set_level("INFO")
+    provider.result = RuntimeError("ordinary provider failure")
+    _turn_end(engine, view)
+    assert not engine._summary_circuit_breaker.allows("prep:")
+    caplog.clear()
+
+    engine._config.summary_model, engine._config.summary_fallback_models = "primary", ["fallback"]
+    provider.result = RuntimeError(message)
+    provider.result.status_code = status
+    before = provider.on("lcm-leaf-prep")
+    _turn_end(engine, view)
+    assert provider.on("lcm-leaf-prep") == before + 1
+    assert [r.message for r in caplog.records if r.levelname == "WARNING"] == [
+        "LCM background leaf preparation quota stop: conversation=conv leaf=1 backoff_seconds=1800"
+    ]
+    assert sum(line.endswith("outcome=quota_stop") for line in caplog.messages) == 1
+    assert escalation._invoke_summary_llm_chain("synthetic foreground", 50) is None
+    assert provider.on("MainThread") == 1
+
+    provider.result = prep_cases.SUMMARY
+    engine.on_session_start("next", platform="telegram", conversation_id="next", context_length=WINDOW)
+    now.value += 1799
+    _turn_end(engine, view)
+    assert provider.on("lcm-leaf-prep") == before + 1
+    now.value += 1
+    _turn_end(engine, view)
+    assert provider.on("lcm-leaf-prep") > before + 1
+
+
+@pytest.mark.parametrize("message,status,legacy,quota", [
+    ("unknown model: rate-limit", 404, (True, False, False), True),
+    ("unknown model: credit", 404, (True, False, False), True),
+    ("unknown model: insufficient capacity", 404, (False, False, False), False),
+    ("context length exceeded: billing", 400, (False, True, False), True),
+    ("content_filter", 400, (False, False, True), False),
+    ("status code 429: too many tokens", None, (False, False, False), True),
+])
+def test_quota_classifier_preserves_existing_shapes(message, status, legacy, quota):
+    error = RuntimeError(message)
+    error.response = SimpleNamespace(status_code=status)
+    assert (summary_attempt.is_summary_route_config_error(error),
+            summary_attempt.is_summary_context_length_error(error),
+            summary_attempt.is_summary_content_filter_error(error)) == legacy
+    assert summary_attempt.is_summary_quota_error(error) is quota
