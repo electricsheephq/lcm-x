@@ -386,6 +386,12 @@ class _LeafPrep:
                 self.counters["wasted"] += len(self._cache.pop(key))
             self._condition.notify_all()
 
+    def has_cached_leaf(self, db_path: str, conversation_id: str, frontier: int | None) -> bool:
+        """Probe the cache without refreshing recency or evicting stale leaves."""
+        with self._condition:
+            leaves = self._cache.get((str(db_path), conversation_id), ())
+            return any(frontier is None or leaf.start_frontier == frontier for leaf in leaves)
+
     def ready_chain(
         self, db_path: str, conversation_id: str, frontier: int
     ) -> List[PreparedLeaf]:
@@ -938,6 +944,10 @@ def discard(db_path) -> None:
 
 def ready_chain(db_path, conversation_id: str, frontier: int) -> List[PreparedLeaf]:
     return _LEAF_PREP.ready_chain(str(db_path), conversation_id, frontier)
+
+
+def has_cached_leaf(db_path, conversation_id: str, frontier: int | None = None) -> bool:
+    return _LEAF_PREP.has_cached_leaf(str(db_path), conversation_id, frontier)
 
 
 def reject(db_path, conversation_id: str, leaves, reason: str) -> None:
