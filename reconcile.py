@@ -289,6 +289,55 @@ def _contains_identity_window(
     )
 
 
+def _identity_window_positions(
+    haystack: list[tuple[str, str, str, str, str]],
+) -> dict[str, list[int]]:
+    """Positions of each ``tool_call_id`` (identity field 2) in ``haystack``, ascending."""
+    positions: dict[str, list[int]] = {}
+    for index, identity in enumerate(haystack):
+        positions.setdefault(identity[2], []).append(index)
+    return positions
+
+
+def _contains_anchored_identity_window(
+    haystack: list[tuple[str, str, str, str, str]],
+    needle: list[tuple[str, str, str, str, str]],
+    literal_prefix: list[tuple[str, str, str, str, str]] | None,
+    anchor: int,
+    positions: dict[str, list[int]],
+) -> bool:
+    """``_contains_identity_window`` restricted to the starts aligned on ``needle[anchor]`` (#2924).
+
+    Any matching window has, at ``anchor``, a row equal to the anchor's literal or admissible form,
+    so its ``tool_call_id`` is one of those two forms' ids. ``positions`` (from
+    ``_identity_window_positions(haystack)``) yields exactly those starts, and each one runs the
+    same comparison as the full scan, so the answer is the full scan's.
+    """
+    if not needle or len(needle) > len(haystack):
+        return False
+    width = len(needle)
+    if not 0 <= anchor < width or (literal_prefix and len(literal_prefix) != width):
+        return _contains_identity_window(haystack, needle, literal_prefix)
+    last_start = len(haystack) - width
+    keys = {needle[anchor][2]}
+    if literal_prefix:
+        keys.add(literal_prefix[anchor][2])
+    starts = sorted({
+        position - anchor
+        for key in keys
+        for position in positions.get(key, ())
+        if 0 <= position - anchor <= last_start
+    })
+    if not literal_prefix or literal_prefix == needle:
+        return any(haystack[start : start + width] == needle for start in starts)
+    return any(
+        ReconcileMixin._matches_store_tail_suffix(
+            haystack[start : start + width], needle, literal_prefix,
+        )
+        for start in starts
+    )
+
+
 def _has_lossy_redacted_identity(identity: tuple[str, str, str, str, str]) -> bool:
     """True when redaction collapsed any matched half of a replay identity.
 
@@ -377,6 +426,15 @@ class _TailReplayRun:
         tuple[str, str, str, str, str], tuple[str, str, str, str, str]
     ] = field(default_factory=dict, init=False)
     generationless_sanitized_tail: list[tuple[str, str, str, str, str]] | None = field(default=None, init=False)
+    # #2924: tool_call_id -> positions, built once per walk for each tail the window search reads.
+    window_positions: dict[int, tuple[list, int, dict[str, list[int]]]] = field(default_factory=dict, init=False)
+
+    def tail_window_positions(self, haystack: list[tuple[str, str, str, str, str]]) -> dict[str, list[int]]:
+        entry = self.window_positions.get(id(haystack))
+        if entry is None or entry[0] is not haystack or entry[1] != len(haystack):
+            entry = (haystack, len(haystack), _identity_window_positions(haystack))
+            self.window_positions[id(haystack)] = entry
+        return entry[2]
 
     def persisted_marker_text(self, msg: Dict[str, Any]) -> str:
         role = msg.get("role")
@@ -2247,9 +2305,13 @@ class ReconcileMixin:
         matches_tool_anchored_stale_window = (
             candidate_has_tool_anchor
             and not candidate_has_user_after_tool_anchor
-            and (
-                _contains_identity_window(sanitized_replay_tail, candidate_prefix, literal_prefix)
-                or _contains_identity_window(stored_tail, candidate_prefix, literal_prefix)
+            and any(
+                # #2924: only starts aligned on the last tool anchor can match; same answer as a full scan.
+                _contains_anchored_identity_window(
+                    tail, candidate_prefix, literal_prefix,
+                    candidate_tool_anchor_indexes[-1], run.tail_window_positions(tail),
+                )
+                for tail in (sanitized_replay_tail, stored_tail)
             )
         )
 
