@@ -2032,14 +2032,13 @@ class CompactionMixin:
         chain = leaf_prep.ready_chain(db_path, conversation_id, int(getattr(state, "current_frontier_store_id", 0) or 0))
         bounds = leaf_prep.levels(
             self.threshold_tokens, self.context_length, self._working_leaf_chunk_tokens(raw_tokens_outside_tail),
-            depth_target_ratio=self._config.depth_target_ratio if depth_target_tokens else 0.0,
-            fresh_tail_max_tokens=self._effective_fresh_tail_max_tokens(),
         )
         if not chain or bounds is None:
             return None
         if depth_target_tokens:
             estimated_active_tokens += depth_recall_reserve
-        if estimated_active_tokens + depth_load_addend <= max(depth_target_tokens, bounds[1]):
+        promotion_target = depth_target_tokens or bounds[1]
+        if estimated_active_tokens + depth_load_addend <= promotion_target:
             return None
         leaf = chain[0]
         if leaf.session_id != self._session_id:
@@ -2060,7 +2059,7 @@ class CompactionMixin:
                 covered = list(leaf.covered_store_ids)  # review r1 F1: the summary's text and the consumption
                 if self._prepared_chunk_consumption(chunk, working_messages, accounted_ids,
                                                     dependent_reply_message_ids) == (covered, covered):
-                    return leaf, chunk, bounds[1]
+                    return leaf, chunk, promotion_target
             reason = "host_unit_split"
         self._reject_prepared_chain(leaf, reason)
         return None

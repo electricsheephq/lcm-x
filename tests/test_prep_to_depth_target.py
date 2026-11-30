@@ -6,6 +6,7 @@ from types import SimpleNamespace
 import pytest
 
 from hermes_lcm import escalation, leaf_prep, tokens
+from hermes_lcm.config import LCMConfig
 from tests.test_787_slice1_background_leaf_prep import (
     CHUNK,
     WINDOW,
@@ -17,17 +18,17 @@ from tests.test_787_slice1_background_leaf_prep import (
 from tests.test_787_slice1_background_leaf_prep import _isolated as _isolated
 from tests.test_787_slice1_background_leaf_prep import provider as provider
 
-TRIGGER, LOW_WATER, FLOOR, DEPTH = 45_000, 39_000, 8_000, 32_000
+TRIGGER, LOW_WATER, TAIL_CAP, DEPTH = 45_000, 39_000, 8_000, 32_000
 
 
 @pytest.fixture
 def run(tmp_path, provider):
     engines = []
 
-    def start(**settings):
+    def start(*, fresh_tail_max_tokens=TAIL_CAP, **settings):
         engine = _engine(
             tmp_path / str(len(engines)),
-            fresh_tail_max_tokens=FLOOR,
+            fresh_tail_max_tokens=fresh_tail_max_tokens,
             foreground_soft_seconds=150,
             foreground_hard_seconds=200,
             **settings,
@@ -63,8 +64,9 @@ def test_deeper_job_resumes_after_cadence_and_stops_at_sixteen(
 ):
     legacy, view = run()
     _turn_end(legacy, view)
+    depth = 9_000
     engine, view = run(
-        depth_target_ratio=0.05,
+        depth_target_ratio=depth / WINDOW,
         background_leaf_prep_max_calls=4,
         background_leaf_prep_window_s=60,
         summary_spend_backoff_seconds=60,
@@ -80,8 +82,8 @@ def test_deeper_job_resumes_after_cadence_and_stops_at_sixteen(
         assert len(_chain(engine)) == calls == expected
     assert len(_chain(legacy)) < len(_chain(engine))
     assert leaf_prep.levels(
-        TRIGGER, WINDOW, CHUNK, depth_target_ratio=0.05, fresh_tail_max_tokens=FLOOR
-    ) == (36_000, FLOOR)
+        TRIGGER, WINDOW, CHUNK, depth_target_ratio=depth / WINDOW
+    ) == (36_000, depth)
 
 
 def test_pass_promotes_to_shared_low_water(run, provider, monkeypatch, caplog):
@@ -118,6 +120,32 @@ def test_pass_promotes_to_shared_low_water(run, provider, monkeypatch, caplog):
     assert depth["whole_prompt_tokens_after"] <= DEPTH <= baseline
     assert tokens.count_messages_tokens(result) <= baseline
     assert f"low_water={DEPTH} at_low_water=True" in caplog.text
+
+
+@pytest.mark.parametrize(
+    "cap, effective_cap", [(40_000, 40_000), (0, 30_000)], ids=["explicit", "auto"]
+)
+def test_tail_cap_above_depth_does_not_cut_promotion_short(
+    run, monkeypatch, caplog, cap, effective_cap
+):
+    depth = 20_000
+    monkeypatch.setenv("LCM_FRESH_TAIL_MAX_TOKENS", str(cap))
+    engine, view = run(
+        depth_target_ratio=depth / WINDOW,
+        fresh_tail_max_tokens=LCMConfig.from_env().fresh_tail_max_tokens,
+    )
+    assert engine._effective_fresh_tail_max_tokens() == effective_cap
+    _turn_end(engine, view)
+    prepared = len(_chain(engine))
+    with caplog.at_level(logging.INFO):
+        engine.compress(view, current_tokens=tokens.count_messages_tokens(view))
+    sweep = engine._last_threshold_full_sweep
+
+    # On dbd1e558 the same history and settings promoted nine and ended at 20,346.
+    assert sweep["promoted_leaves"] >= 9
+    assert sweep["whole_prompt_tokens_after"] <= 20_346
+    assert 9 < prepared <= 16
+    assert f"low_water={depth} " in caplog.text
 
 
 def test_publication_rejects_stale_deeper_suffix_without_losing_rows(run, _isolated):

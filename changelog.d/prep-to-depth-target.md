@@ -1,3 +1,3 @@
-Background leaf preparation now uses `LCM_DEPTH_TARGET_RATIO` to build deeper
-chains for automatic threshold sweeps. Promotion uses the same low water, with
-room reserved for the fresh tail.
+When `LCM_DEPTH_TARGET_RATIO` sets a target below the default low water,
+background leaf preparation and promotion aim at the depth target itself.
+The fresh tail remains protected.
