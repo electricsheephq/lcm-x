@@ -3,9 +3,10 @@
 Turn end (the post_llm_call hook, after its ingest) only enqueues a snapshot: the binding, the durable frontier,
 a copy of the config, the host token count and a ``contextvars.copy_context()``. One daemon thread per process
 runs the jobs, each inside its enqueue-time context. A job never touches the live engine: it opens its own
-read-only SQLite connection, reads the owned rows above the durable frontier (never the fresh tail, never a row
-the foreground would exclude: it stops before one), and summarises one chunk per leaf through the foreground's
+read-only SQLite connection, reads the owned rows above the durable frontier (never the fresh tail), and
+summarises one chunk per leaf through the foreground's
 summariser with that snapshot, its own breaker keys (``prep:``), its own spend guard and no foreground budget.
+Stored preserved context can appear inside a leaf. At a leaf head the worker stops and lets the foreground decide.
 
 Prepared leaves live in a bounded in-memory cache. At the crossing, compress() promotes the longest chain that
 starts at the durable frontier through the fenced publication, re-checking each leaf's coverage digest and route
@@ -185,30 +186,31 @@ _SUMMARY_SCAFFOLD = re.compile(
 )
 
 
-def excluded_from_summary_input(
-    row: Dict[str, Any], session_id: str, dependent_records
-) -> bool:
-    """Review r1 F1: a stored row the leaf loop keeps out of its summary input (a marked ignored-dependent reply,
-    an active-replay placeholder, replay scaffold). Preparation stops before it; read-only and conservative: the
-    foreground decides such rows."""
-    from .compress_run import CompressRun
-    from .placeholder_ledger import PlaceholderLedgerMixin
+def _is_stored_preserved_context(row: Dict[str, Any]) -> bool:
     from .reconcile import (
         _PRESERVED_OBJECTIVE_CONTEXT_PREFIX,
         _PRESERVED_TODO_CONTEXT_PREFIX,
-        ReconcileMixin,
     )
+
+    text = text_content_for_pattern_matching(row.get("content")) or ""
+    return row.get("role") != "tool" and text.lstrip().startswith(
+        (_PRESERVED_OBJECTIVE_CONTEXT_PREFIX, _PRESERVED_TODO_CONTEXT_PREFIX)
+    )
+
+
+def excluded_from_summary_input(
+    row: Dict[str, Any], session_id: str, dependent_records
+) -> bool:
+    """Stop the eligible prefix at a marked ignored-dependent reply, active-replay placeholder or summary scaffold."""
+    from .compress_run import CompressRun
+    from .placeholder_ledger import PlaceholderLedgerMixin
+    from .reconcile import ReconcileMixin
 
     role = str(row.get("role") or "")
     text = text_content_for_pattern_matching(row.get("content")) or ""
     if text.strip().startswith("[LCM active replay placeholder:"):
         return True
-    if role != "tool" and (
-        text.lstrip().startswith(
-            (_PRESERVED_OBJECTIVE_CONTEXT_PREFIX, _PRESERVED_TODO_CONTEXT_PREFIX)
-        )
-        or ("[Expand for details:" in text and _SUMMARY_SCAFFOLD.search(text))
-    ):
+    if role != "tool" and "[Expand for details:" in text and _SUMMARY_SCAFFOLD.search(text):
         return True
     if role not in ("assistant", "tool") or not dependent_records:
         return False
@@ -608,6 +610,8 @@ class _LeafPrep:
         if guard is None:
             return
         while freed < need and len(chain) < _PER_CONVERSATION and position < len(rows):
+            if _is_stored_preserved_context(rows[position]):
+                return  # the foreground decides whether to exclude or cover a preserved row at the head
             remaining = messages[position:]
             if count_messages_tokens(remaining) < chunk_tokens:
                 return  # never a partial chunk: the next turn brings more rows
@@ -716,9 +720,10 @@ class _LeafPrep:
             freed += leaf.source_tokens - leaf.summary_tokens
 
     def _eligible_prefix(self, conn, job: _Job, rows, messages):
-        """(leading system prompt ids, rows, messages): the rows up to the first one the foreground would exclude
-        or this slice cannot account for: a later stored system prompt, a row a summary already covers, or another
-        session's row of this conversation (carry)."""
+        """Return leading system IDs and candidate rows up to the first unsupported row.
+
+        Preserved context stays eligible here. The worker checks for it at each leaf start.
+        """
         if not rows:
             return (), rows, messages
         ids = [int(row["store_id"]) for row in rows]
