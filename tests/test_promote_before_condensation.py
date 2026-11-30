@@ -1,8 +1,11 @@
 """Prepared leaf publication and foreground condensation with a synthetic route."""
 
+import sqlite3
+
 import pytest
 
-from hermes_lcm import leaf_prep
+from hermes_lcm import compaction, leaf_prep
+from hermes_lcm import engine as engine_module
 from hermes_lcm.tokens import count_messages_tokens
 from tests.test_787_slice1_background_leaf_prep import (
     SUMMARY,
@@ -65,18 +68,19 @@ def _trace(monkeypatch, provider, clock, *, seconds):
     return events
 
 
+def _seed_estimate(engine, seconds):
+    for _ in range(8):
+        engine._foreground_estimates.record_call(engine._primary_summary_route(), seconds)
+
+
 def test_two_slow_condensations_leave_no_call_budget_but_three_leaves_publish(
     sweep, monkeypatch, provider, clock, caplog, _isolated,
 ):
     engine = sweep()
     view = _view(110)
     chain = _prepare(engine, view, 3)
-    engine._config.extraction_enabled = engine._config.assertion_extraction_enabled = True
-    for hook in ("_run_pre_compaction_extraction", "_schedule_pre_compaction_assertions"):
-        monkeypatch.setattr(engine, hook, lambda *_a, **_kw: pytest.fail("promotion started extraction"))
     events = _trace(monkeypatch, provider, clock, seconds=(25, 40))
-    for _ in range(8):
-        engine._foreground_estimates.record_call(engine._primary_summary_route(), 25)
+    _seed_estimate(engine, 25)
     samples_before = engine._foreground_estimates.calls.copy()
 
     result = engine.compress(view, current_tokens=55_000)
@@ -99,8 +103,7 @@ def test_no_ready_chain_keeps_base_calls_and_result(sweep, monkeypatch, provider
         engine = sweep(background_leaf_prep_enabled=enabled)
         engine.ingest(view)
         events = _trace(monkeypatch, provider, clock, seconds=(25, 40))
-        for _ in range(8):
-            engine._foreground_estimates.record_call(engine._primary_summary_route(), 25)
+        _seed_estimate(engine, 25)
         outputs.append(engine.compress(view, current_tokens=55_000))
         assert events == ["condense", "condense"]
         assert engine._last_threshold_full_sweep["leaf_passes"] == 0
@@ -133,9 +136,7 @@ def test_step_deadline_prevents_the_next_promotion(sweep, monkeypatch, provider,
 def test_refused_chain_preserves_foreground_fallback(sweep, monkeypatch, provider, clock, caplog, _isolated, route_closes):
     engine = sweep()
     view = _emission_crossing(engine)
-    monkeypatch.setattr(leaf_prep, "host_unit_boundary", lambda previous, following: bool(
-        previous and following and previous.get("role") == following.get("role") == "assistant"
-    ))
+    _split_assistant_emissions(monkeypatch)
     chain = _prepare(engine, view, 3)
     events = _trace(monkeypatch, provider, clock, seconds=1)
     if route_closes:
@@ -190,3 +191,256 @@ def test_promotion_then_pre_leaf_condensation_then_foreground_leaf(sweep, monkey
     status = engine._last_threshold_full_sweep
     assert status["pre_leaf_condensation_passes"] == first_leaf - 1
     assert status["leaf_passes"] >= 2
+
+
+@pytest.mark.parametrize(("estimate", "condensations"), [(50, 1), (60, 1), (115, 0)])
+def test_prioritized_leaves_keep_rc1_condensation_admission(
+    sweep, monkeypatch, provider, clock, estimate, condensations, caplog,
+):
+    engine = sweep()
+    view = _view(110)
+    _prepare(engine, view, 3)
+    events = _trace(monkeypatch, provider, clock, seconds=(25, 40, 25))
+    _seed_estimate(engine, estimate)
+
+    engine.compress(view, current_tokens=55_000)
+
+    status = engine._last_threshold_full_sweep
+    assert status["pre_leaf_condensation_passes"] == condensations
+    # At 115 s the condensation reservation leaves under 15 s, so the first
+    # admissible model call is the foreground leaf once the reservation lifts.
+    first_foreground_leaf = estimate == 115
+    assert events == ["promote"] * 3 + ["condense"] * condensations + ["leaf"] * first_foreground_leaf
+    assert status["leaf_passes"] == 3 + first_foreground_leaf
+    assert any(f"leaves={status['leaf_passes']} progress=leaf" in line for line in caplog.messages)
+
+
+@pytest.mark.parametrize("ratio", [0.3, 0.5])
+def test_promotions_do_not_open_pre_leaf_depth_catchup(sweep, monkeypatch, provider, clock, ratio):
+    engine = sweep(leaves=2, depth_target_ratio=ratio, proactive_recall_enabled=False)
+    view = _view(110)
+    _prepare(engine, view, 2)
+    events = _trace(monkeypatch, provider, clock, seconds=45)
+    _seed_estimate(engine, 25)
+    summarize = provider.result
+    condensation_walls = []
+
+    def timed(prompt):
+        start = clock.offset
+        result = summarize(prompt)
+        if events[-1] == "condense":
+            condensation_walls.append((start, clock.offset))
+        return result
+
+    provider.result = timed
+    engine.compress(view, current_tokens=engine.threshold_tokens + 1)
+
+    assert condensation_walls == [(0, 45)]
+    assert engine._last_threshold_full_sweep["pre_leaf_condensation_passes"] == 1
+    assert events[:3] == ["promote", "promote", "condense"]
+
+
+def test_decision_extraction_keeps_rc1_order(sweep, monkeypatch, provider, clock):
+    engine = sweep(leaves=1, extraction_enabled=True)
+    view = _view(110)
+    _prepare(engine, view, 1)
+    events = _trace(monkeypatch, provider, clock, seconds=5)
+    monkeypatch.setattr(engine_module, "extract_before_compaction", lambda **kwargs: events.append("extract"))
+    monkeypatch.setattr(compaction, "_THRESHOLD_FULL_SWEEP_MAX_PASSES", 4)
+    _seed_estimate(engine, 25)
+
+    engine.compress(view, current_tokens=55_000)
+
+    assert events == ["condense"] * 3 + ["extract", "promote", "extract", "leaf"]
+
+
+def test_prioritized_leaves_still_schedule_assertions(sweep, monkeypatch, provider, clock):
+    engine = sweep(assertion_extraction_enabled=True)
+    view = _view(110)
+    chain = _prepare(engine, view, 3)
+    events = _trace(monkeypatch, provider, clock, seconds=(25, 40))
+    _seed_estimate(engine, 25)
+    scheduled = []
+
+    def schedule(messages):
+        events.append("schedule")
+        scheduled.append(engine._get_store_ids_for_messages(messages))
+
+    monkeypatch.setattr(engine, "_schedule_pre_compaction_assertions", schedule)
+    engine.compress(view, current_tokens=55_000)
+
+    assert events == ["schedule", "promote"] * 3 + ["condense", "condense"]
+    assert scheduled == [list(leaf.covered_store_ids) for leaf in chain]
+
+
+def test_prepared_leaf_outside_prioritized_promotion_still_extracts(sweep, monkeypatch, provider, clock):
+    engine = sweep(leaves=1, extraction_enabled=True)
+    view = _view(110)
+    _prepare(engine, view, 1)
+    engine._config.threshold_full_sweep_enabled = False
+    events = _trace(monkeypatch, provider, clock, seconds=5)
+    monkeypatch.setattr(engine_module, "extract_before_compaction", lambda **kwargs: events.append("extract"))
+
+    engine.compress(view, current_tokens=55_000)
+
+    assert events[:2] == ["extract", "promote"]
+
+
+def test_pre_leaf_warning_still_includes_condensation_after_promotions(
+    sweep, monkeypatch, provider, clock, caplog,
+):
+    engine = sweep()
+    view = _view(110)
+    _prepare(engine, view, 3)
+    events = _trace(monkeypatch, provider, clock, seconds=121)
+
+    engine.compress(view, current_tokens=55_000)
+
+    assert events == ["promote"] * 3 + ["condense"]
+    warning = next(line for line in caplog.messages if line.startswith("LCM pre-leaf phase ran past the hard bound"))
+    assert "total=121.0s (budget 120s)" in warning
+    assert "condensation=121.0s" in warning
+
+
+def _split_assistant_emissions(monkeypatch):
+    monkeypatch.setattr(leaf_prep, "host_unit_boundary", lambda previous, following: bool(
+        previous and following and previous.get("role") == following.get("role") == "assistant"
+    ))
+
+
+def test_first_refused_chain_keeps_rc1_admission_and_zero_leaf_streak(
+    sweep, monkeypatch, provider, clock, _isolated,
+):
+    engine = sweep()
+    view = _emission_crossing(engine)
+    _split_assistant_emissions(monkeypatch)
+    _prepare(engine, view, 3)
+    events = _trace(monkeypatch, provider, clock, seconds=(25, 40))
+    _seed_estimate(engine, 25)
+    merged = _merged(engine, view)
+    finished = engine._finish_foreground_budget
+    selected = []
+
+    def finish(budget, *args, **kwargs):
+        selected.append(budget.selected)
+        return finished(budget, *args, **kwargs)
+
+    monkeypatch.setattr(engine, "_finish_foreground_budget", finish)
+    result = engine.compress(merged, current_tokens=count_messages_tokens(view))
+
+    assert events == ["condense", "condense"]
+    assert selected == [False]
+    assert engine._zero_leaf_streak_status() is None
+    assert engine._last_threshold_full_sweep["stop_reason"] == "soft_target_reached"
+    assert engine._last_threshold_full_sweep["leaf_passes"] == 0
+    assert _frontier(engine) == 0 and result == merged
+
+
+def _publish_one_before_sweep(engine, view, current_tokens):
+    engine._config.threshold_full_sweep_enabled = False
+    _seed_estimate(engine, 115)
+    result = engine.compress(view, current_tokens=current_tokens)
+    engine._config.threshold_full_sweep_enabled = True
+    assert _frontier(engine) > 0
+    return result
+
+
+def test_priority_uses_lifecycle_frontier_when_the_hint_has_a_stale_leaf(
+    sweep, monkeypatch, provider, clock, _isolated,
+):
+    engine = sweep(leaves=1)
+    view = _view(110)
+    stale, = _prepare(engine, view, 1)
+    active = _publish_one_before_sweep(engine, view, 55_000)
+    frontier = _frontier(engine)
+    engine._config.background_leaf_prep_max_calls = 2
+    chain = _prepare(engine, active, 2)
+    assert chain[0].start_frontier == frontier
+    engine._config.summary_prefix_target_tokens = engine._summary_frontier_tokens() + 1
+    engine._last_compacted_store_id = stale.start_frontier
+    _isolated._cache[(str(engine._store.db_path), "conv")].append(stale)
+    events = _trace(monkeypatch, provider, clock, seconds=5)
+
+    engine.compress(active, current_tokens=55_000)
+
+    assert events[:2] == ["promote", "promote"]
+    assert _frontier(engine) >= chain[-1].covered_end
+
+
+def _lock_condensation(engine, monkeypatch, events):
+    def lock(*args, **kwargs):
+        events.append("lock")
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(engine, "_condense_summary_nodes", lock)
+
+
+def test_pre_leaf_condensation_lock_returns_published_leaves_with_their_prefix(
+    sweep, monkeypatch, provider, clock,
+):
+    view = _view(35)
+    control = sweep(leaves=1, max_assembly_tokens=60_000)
+    control_leaf, = _prepare(control, view, 1)
+    active = _publish_one_before_sweep(control, view, 55_000)
+    control_events = []
+    _lock_condensation(control, monkeypatch, control_events)
+    expected = control.compress(active, current_tokens=55_000)
+    assert control_events == ["lock"]
+    published = next(node for node in control._summary_frontier_nodes()
+                     if node.source_ids == list(control_leaf.covered_store_ids))
+    assert any(f"Summary (d0, node {published.node_id})" in row.get("content", "") for row in expected), [
+        row.get("content", "")[:350] for row in expected[:3]
+    ]
+
+    engine = sweep(leaves=1, max_assembly_tokens=60_000)
+    chain = _prepare(engine, view, 1)
+    events = _trace(monkeypatch, provider, clock, seconds=5)
+    _lock_condensation(engine, monkeypatch, events)
+    result = engine.compress(view, current_tokens=55_000)
+
+    assert _frontier(engine) == _frontier(control) == chain[0].covered_end
+    assert events == ["promote", "lock"]
+    assert [engine._public_compression_row(row) for row in result] == [
+        control._public_compression_row(row) for row in expected
+    ]
+    status = engine._last_threshold_full_sweep
+    assert status["leaf_passes"] == 1 and status["stop_reason"] == "sqlite_publication_locked"
+
+
+def test_pre_leaf_lock_after_refused_chain_keeps_rc1_input_after_replay_probe(
+    sweep, monkeypatch, provider, clock, _isolated,
+):
+    outputs = []
+    for ready in (False, True):
+        with monkeypatch.context() as case:
+            engine = sweep(leaves=1)
+            view = _view(8) + _emission_crossing(engine)[1:]
+            _prepare(engine, view, 1)
+            _publish_one_before_sweep(engine, view, 55_000)
+            frontier = _frontier(engine)
+            if ready:
+                _split_assistant_emissions(case)
+                engine._config.background_leaf_prep_max_calls = 3
+                _prepare(engine, view, 3)
+            merged = _merged(engine, view)
+            events = []
+            replay_drops = engine._committed_replay_drops
+
+            def record_replay(*args, **kwargs):
+                replay = replay_drops(*args, **kwargs)
+                if replay[0]:
+                    events.append("replay")
+                return replay
+
+            case.setattr(engine, "_committed_replay_drops", record_replay)
+            _lock_condensation(engine, case, events)
+            result = engine.compress(merged, current_tokens=count_messages_tokens(view))
+            status = engine._last_threshold_full_sweep
+            assert status["leaf_passes"] == 0 and status["stop_reason"] == "sqlite_publication_locked"
+            assert _frontier(engine) == frontier
+            outputs.append(result)
+            assert result == merged
+            assert engine._zero_leaf_streak_status() is None
+            assert events == (["replay", "lock"] if ready else ["lock"])
+    assert outputs[0] == outputs[1]
+    assert _isolated.counters["rejected_host_unit_split"] == 3
