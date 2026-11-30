@@ -11,7 +11,7 @@ from pathlib import Path
 
 import pytest
 
-from hermes_lcm import engine as engine_module, plugin_identity
+from hermes_lcm import engine as engine_module, leaf_prep, plugin_identity
 from hermes_lcm.aux_session import _DELEGATE_SOURCE
 from hermes_lcm.command_doctor import _doctor_text
 from hermes_lcm.command_status import _status_text
@@ -68,7 +68,8 @@ def _hook_for(engine):
         if isinstance(node, ast.FunctionDef) and node.name in {"_engine_bound_session_id", "_on_post_llm_call"}
     ]
     namespace = dict(
-        engine=engine, active=True, _identity=plugin_identity, nullcontext=nullcontext,
+        engine=engine, config=engine._config, leaf_prep=leaf_prep, active=True, _identity=plugin_identity,
+        nullcontext=nullcontext,
         logger=logging.getLogger(__name__), ActiveEngineUseStatus=ActiveEngineUseStatus,
         use_active_lcm_engine=use_active_lcm_engine, use_cold_lcm_engine=use_cold_lcm_engine,
         use_lcm_engine=use_lcm_engine,
