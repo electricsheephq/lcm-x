@@ -369,3 +369,15 @@ def test_pre_leaf_condensation_credits_its_saving_before_the_first_leaf(make_eng
     status = _sweep(engine)
     assert status["pre_leaf_condensation_passes"] == 1
     assert status["whole_prompt_tokens_after"] <= status["depth_target_tokens"]
+
+
+@pytest.mark.parametrize(("host_hard", "expected"), [(130.0, 120.0), (150.0, 130.0), (float("inf"), 190.0)])
+def test_open_catchup_never_ends_before_the_closed_budget(host_hard, expected):
+    from hermes_lcm.escalation import ForegroundBudget, ForegroundEstimates
+
+    budget = ForegroundBudget(soft=60.0, hard=120.0, configured_timeout=120.0, estimates=ForegroundEstimates(),
+                              host_hard=host_hard)
+    assert budget.step_deadline - budget.t0 == 120.0
+    budget.catchup_open = True
+    assert budget.step_deadline - budget.t0 == expected
+

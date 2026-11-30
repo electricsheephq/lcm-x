@@ -166,7 +166,9 @@ class ForegroundBudget:
     @property
     def step_deadline(self) -> float:
         if self.catchup_open:
-            return self.t0 + min(_DEPTH_CATCHUP_SECONDS, self.host_hard) - max(self.reserve, _DEPTH_CATCHUP_MIN_RESERVE)
+            # The host idle cap never makes an open catch-up end before the closed budget would.
+            return max(self.t0 + self.hard, self.t0 + min(_DEPTH_CATCHUP_SECONDS, self.host_hard)
+                       - max(self.reserve, _DEPTH_CATCHUP_MIN_RESERVE))
         return self.t0 + self.hard
 
     def end_catchup(self) -> None:
