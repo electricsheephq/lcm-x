@@ -40,11 +40,31 @@ _ROUTE_CONFIG_ERROR_TOKENS = (
 )
 # Generic tokens count only when the message also names a model (a bare 404 or a missing file is not one).
 _ROUTE_CONFIG_ERROR_GENERIC_TOKENS = ("not_found_error", "does not exist", "not supported when using")
+_RATE_LIMIT_STATUS = 429
+_RATE_LIMIT_TOKENS = ("rate limit", "rate_limit", "too many requests", "quota")
+_BILLING_TOKENS = ("billing", "payment", "free tier")
+_CREDIT, _INSUFFICIENT = "credit", "insufficient"
 _NOT_ROUTE_CONFIG_TOKENS = (
-    "context length", "context_length", "context window", "maximum context", "too many tokens", "rate limit",
-    "rate_limit", "too many requests", "billing", "credits", "insufficient", "quota", "payment", "free tier",
+    "context length", "context_length", "context window", "maximum context", "too many tokens",
+    *_RATE_LIMIT_TOKENS, *_BILLING_TOKENS, f"{_CREDIT}s", _INSUFFICIENT,
     "timed out", "timeout",
 )
+
+
+def is_summary_quota_error(exc: BaseException | None) -> bool:
+    """Identify a provider quota or billing refusal for background preparation."""
+    if exc is None or isinstance(exc, TimeoutError):
+        return False
+    message = str(exc).lower()
+    status = getattr(exc, "status_code", None) or getattr(getattr(exc, "response", None), "status_code", None)
+    if status is None and (match := _STATUS_IN_MESSAGE_RE.search(message)):
+        status = int(match.group(1))
+    if status in (402, _RATE_LIMIT_STATUS) or getattr(exc, "status", None) in (402, _RATE_LIMIT_STATUS):
+        return True
+    normalized = re.sub(r"[-_\s]+", " ", message)
+    return any(token in normalized for token in (*_RATE_LIMIT_TOKENS, *_BILLING_TOKENS, f"{_INSUFFICIENT} funds")) or (
+        re.search(rf"\b{_CREDIT}s?\b", normalized) is not None
+    )
 
 
 def is_summary_route_config_error(exc: BaseException | None) -> bool:
@@ -69,7 +89,6 @@ _CONTEXT_LENGTH_ERROR_TOKENS = (
     "token limit", "prompt is too long", "input too long", "request too large", "context limit",
     "maximum number of tokens",
 )
-_NOT_CONTEXT_LENGTH_TOKENS = ("rate limit", "rate_limit", "too many requests", "quota")
 
 
 def is_summary_context_length_error(exc: BaseException | None) -> bool:
@@ -81,10 +100,10 @@ def is_summary_context_length_error(exc: BaseException | None) -> bool:
     message = str(exc).lower()
     if status is None and (match := _STATUS_IN_MESSAGE_RE.search(message)):
         status = int(match.group(1))
-    if status == 429 or getattr(exc, "status", None) == 429:
+    if status == _RATE_LIMIT_STATUS or getattr(exc, "status", None) == _RATE_LIMIT_STATUS:
         return False
     normalized = re.sub(r"[-_\s]+", " ", message)
-    if any(token.replace("_", " ") in normalized for token in _NOT_CONTEXT_LENGTH_TOKENS):
+    if any(token.replace("_", " ") in normalized for token in _RATE_LIMIT_TOKENS):
         return False
     return any(token in message for token in _CONTEXT_LENGTH_ERROR_TOKENS)
 

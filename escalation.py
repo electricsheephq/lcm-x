@@ -22,7 +22,7 @@ from typing import Callable, Optional
 
 from . import tokens as _token_module
 from .model_routing import apply_lcm_model_route, apply_lcm_reasoning_effort
-from .summary_attempt import SummaryAttempt, SummaryContentFilterError, SummaryTiming
+from .summary_attempt import SummaryAttempt, SummaryContentFilterError, SummaryTiming, is_summary_quota_error
 # Re-exported for existing callers.
 from .summary_attempt import is_summary_content_filter_error, is_summary_context_length_error, is_summary_route_config_error  # noqa: F401
 from .summary_outcome import SummaryOutcomeFacts, SummaryOutcomeKind, classify_summary_outcome, is_budget_cut
@@ -735,6 +735,12 @@ def _check_summary_contract(content: str, nonce: str, max_tokens: int) -> tuple[
     return body, "", tuple(tolerated)
 
 
+def _log_summary_error(error: Exception) -> None:
+    if getattr(_summary_call, "prep", False) and is_summary_quota_error(error):
+        return  # prep logs a content-free warning at its stop boundary
+    (logger.debug if is_summary_route_config_error(error) else logger.warning)("LLM summarization failed: %s", error)
+
+
 def _call_llm_for_summary(prompt: str, max_tokens: int,
                            model: str = "", timeout: float | None = None,
                            reasoning_effort: str = "") -> Optional[str]:
@@ -786,7 +792,7 @@ def _call_llm_for_summary(prompt: str, max_tokens: int,
         return validated
     except Exception as e:
         _summary_call.error = e
-        (logger.debug if is_summary_route_config_error(e) else logger.warning)("LLM summarization failed: %s", e)
+        _log_summary_error(e)
         return None
 
 
@@ -830,8 +836,7 @@ def _invoke_summary_attempt(
         )
     except Exception as exc:
         _summary_call.error = exc
-        (logger.debug if is_summary_route_config_error(exc) else logger.warning)(
-            "LLM summarization failed: %s", exc)
+        _log_summary_error(exc)
         result = None
     finally:
         _summary_call.stream_deadline = None
@@ -1135,6 +1140,10 @@ def _invoke_summary_llm_routes(
     sets ``provenance["context_length_error"]``, so the caller can retry a smaller chunk."""
     chain = _summary_model_chain(model, fallback_models)
     skipped = 0
+    invoke = _invoke_summary_attempt
+    wrap = getattr(spend_guard, "wrap_attempt", None) if route_key_prefix == "prep:" else None
+    if wrap is not None:
+        invoke = wrap(invoke, source_tokens, accepts_result)
     for candidate_model in chain:
         route_key = route_key_prefix + candidate_model
         if circuit_breaker is not None and not circuit_breaker.allows(route_key):
@@ -1173,12 +1182,15 @@ def _invoke_summary_llm_routes(
         if catchup_refusal:
             catchup_deadline = min(budget.step_deadline - budget.leaf_reserve, time.monotonic() + call_timeout)
             budget.catchup_call_deadline = catchup_deadline
+        previous_prep = getattr(_summary_call, "prep", False)
+        _summary_call.prep = wrap is not None
         try:
-            attempt = _invoke_summary_attempt(
+            attempt = invoke(
                 prompt, max_tokens, model=candidate_model, timeout=call_timeout,
                 reasoning_effort=reasoning_effort, budget=budget,
             )
         finally:
+            _summary_call.prep = previous_prep
             if catchup_refusal:
                 del budget.catchup_call_deadline
         result, route, error = attempt.text, attempt.route, attempt.error
