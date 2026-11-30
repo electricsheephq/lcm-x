@@ -1,0 +1,1 @@
+- Changed: in a compaction pass that has prepared leaves ready, the leaves now publish before the summary prefix is condensed. Publishing a prepared leaf makes no model call, so it is admitted by the step deadline only. Passes with preparation off, or with decision extraction on, keep the previous order (#787, by #3187).
