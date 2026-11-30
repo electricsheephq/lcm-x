@@ -377,7 +377,7 @@ def test_open_catchup_never_ends_before_the_closed_budget(host_hard, expected):
 
     budget = ForegroundBudget(soft=60.0, hard=120.0, configured_timeout=120.0, estimates=ForegroundEstimates(),
                               host_hard=host_hard)
-    assert budget.step_deadline - budget.t0 == 120.0
+    assert budget.step_deadline - budget.t0 == pytest.approx(120.0)
     budget.catchup_open = True
-    assert budget.step_deadline - budget.t0 == expected
+    assert budget.step_deadline - budget.t0 == pytest.approx(expected)
 
