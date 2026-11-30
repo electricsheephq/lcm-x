@@ -34,6 +34,9 @@ Both new behaviours are off by default: `LCM_DEPTH_TARGET_RATIO` defaults to 0 (
 - Changed: background leaf preparation yields to active turns and to foreground compaction. It pauses across the profile
   for the configured spend backoff after a quota or billing refusal. It logs each call's token estimate, duration and
   outcome (#787).
+- Changed: in a compaction pass that has prepared leaves ready, the leaves now publish before the summary prefix is
+  condensed. Publishing a prepared leaf makes no model call, so it is admitted by the step deadline only. Passes with
+  preparation off, or with decision extraction on, keep the previous order (#787, by #3187).
 - No schema change. The rollback target is v0.30.4.
 
 ## v0.30.4 (a user message kept in the prompt and in the store after compaction)
