@@ -139,9 +139,11 @@ class ForegroundBudget:
 
     catchup_open = catchup_ended = False
 
-    def __init__(self, *, soft: float, hard: float, configured_timeout: float, estimates: ForegroundEstimates):
+    def __init__(self, *, soft: float, hard: float, configured_timeout: float, estimates: ForegroundEstimates,
+                 host_hard: float = float("inf")):
         self.t0 = time.monotonic()
         self.soft, self.hard, self.configured_timeout, self.estimates = soft, hard, configured_timeout, estimates
+        self.host_hard = host_hard
         self.reserve = estimates.finalize_reserve()
         self.leaf_reserve = 0.0  # #909: scoped to pre-leaf condensation; released before the leaf loop
         self.slot_taken = self.sweep_active = False
@@ -164,7 +166,7 @@ class ForegroundBudget:
     @property
     def step_deadline(self) -> float:
         if self.catchup_open:
-            return self.t0 + _DEPTH_CATCHUP_SECONDS - max(self.reserve, _DEPTH_CATCHUP_MIN_RESERVE)
+            return self.t0 + min(_DEPTH_CATCHUP_SECONDS, self.host_hard) - max(self.reserve, _DEPTH_CATCHUP_MIN_RESERVE)
         return self.t0 + self.hard
 
     def end_catchup(self) -> None:

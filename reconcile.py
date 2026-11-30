@@ -25,6 +25,7 @@ import re
 import sqlite3
 import sys
 import threading
+import time
 from bisect import bisect_left
 from collections import Counter
 from dataclasses import dataclass, field
@@ -2935,6 +2936,7 @@ class ReconcileMixin:
         every row those facts read; if a row changed during the walk, the walk runs again on the
         per-candidate loop (#2959), which reads each row on every candidate."""
         runs: list[_TailReplayRun] = []
+        started = time.perf_counter()
         cursor = self._walk_store_tail(messages, stored_tail, runs=runs, **kwargs)
         run = runs[0] if runs else None
         facts = run.walk_facts if run else None
@@ -2944,6 +2946,7 @@ class ReconcileMixin:
             logger.info("LCM restart walk ran again on the per-candidate loop: a row changed during the walk "
                         "(session=%s incoming=%d cursor=%s)", self._session_id, len(messages), cursor)
             cursor = self._walk_store_tail(messages, stored_tail, per_candidate_loop=True, **kwargs)
+        self._walk_seconds = getattr(self, "_walk_seconds", 0.0) + time.perf_counter() - started  # #2924 status
         return cursor
 
     def _walk_store_tail(

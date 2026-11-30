@@ -118,6 +118,17 @@ def test_k1_five_leaves_are_published_in_one_compress(make_engine, monkeypatch, 
     assert provider.budget.estimates.calls == {"": [25, 25]}
 
 
+def test_depth_catchup_reserves_time_before_the_hermes_idle_limit(make_engine, monkeypatch, install_provider):
+    engine, view = _case(make_engine, monkeypatch, hermes_context_timeout_seconds=180)
+    provider = install_provider(engine, *((25, SUMMARY),) * 5)
+
+    _compress(engine, view)
+
+    assert _sweep(engine)["depth_target_met"]
+    assert len(provider.calls) == 5
+    assert max(deadline for _, _, deadline, _ in provider.calls) <= 180 - 30 - 20
+
+
 def _publication_time(engine, monkeypatch, clock):
     publish = engine._publish_leaf_node
 

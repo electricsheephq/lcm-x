@@ -1146,7 +1146,26 @@ What the main knobs do:
   The same budget covers a compaction with the sweep off, a manual `/compress`, a
   forced overflow recovery and a host recovery attempt, and their condensation
   passes; a manual `/compress` and a forced overflow recovery use the hard bound
-  only. When no call fits, a forced overflow recovery assembles to its cap with
+  only. When the profile has a Hermes `config.yaml`, LCM-X reads the host idle limit the way Hermes resolves it, and
+  caps the budget at that limit minus the greater of 30 seconds and 10% of the limit, but never below half the
+  limit. The cap also applies to the depth-target catch-up budget. A missing or unreadable
+  `compression.context_timeout_seconds` keeps the Hermes default, which is enabled. An enabled limit is raised to at
+  least the greater of `auxiliary.compression.timeout` and 300 seconds (a NaN auxiliary value raises nothing). A zero
+  or negative value disables the limit, and LCM-X then uses its own hard bound, as it does when the profile's
+  `config.yaml` is missing or cannot be read, when the limit is infinite, or when it is NaN (Hermes then times out at once, whatever LCM-X does).
+  An auxiliary timeout written as an environment reference uses the 300-second floor. When ingest reaches the
+  deadline on an identified automatic pre-API pass, the pass reports `deadline_yield`, keeps the committed ingest and
+  takes the ordinary no-leaf exit: no summary call starts, and it returns the list an ordinary pass returns. It adds
+  nothing to the zero-leaf streak and arms neither time-budget hold, so the next pass continues from the ingest. Post-tool passes, calls without an identifiable trigger, manual compression,
+  forced overflow recovery, and host recovery attempts continue through their normal paths. So do automatic passes
+  held for a fit, and passes whose host estimate or measured list is at an enabled survival fit ceiling.
+  The yield needs a Hermes that tags pre-API compression dispatches (`trigger_source` `pre_api`), as upstream Hermes
+  does from `63f68522` (2026-11-07). On a host with those dispatch tags,
+  a yield spends that compression attempt, and Hermes's preflight gate then sees the same request pressure and stops
+  further pre-API passes for the turn, so the request goes to the provider with the list that pass returned. Every pass that ingests logs `walk=<s> reruns=<n>` on its
+  `LCM compaction stop:` line: the restart walk's seconds and reruns for that pass.
+  On older hosts, the idle cap and walk timing still apply, and no pass is eligible to yield.
+  When no call fits, a forced overflow recovery assembles to its cap with
   no call, and a recovery attempt is fitted under the threshold; time never makes
   a level 3 cut.
 - With the full sweep off, a leaf is sized to at most max(`LCM_LEAF_CHUNK_TOKENS`,
