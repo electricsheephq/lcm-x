@@ -5,6 +5,7 @@ import logging
 import pytest
 
 from hermes_lcm import host_uid_emit, leaf_prep, tokens
+from hermes_lcm.compaction import CompactionMixin
 from hermes_lcm.identity_anchor import _composite_relation
 from tests.test_787_slice1_background_leaf_prep import (
     SUMMARY,
@@ -255,6 +256,36 @@ def test_open_call_with_retained_result_fix_only(engine, _isolated, monkeypatch,
     observed = _observe_open_call(engine, _isolated, monkeypatch, caplog, kind, control=False)
     _pin(observed, "refused", reason="host_unit_split", site="match",
          tried=f"{2 if kind == 'n4-two-calls' else 3}:none:removed_tool_group")
+
+
+@pytest.mark.parametrize("boundary", [None, "user", "end"],
+                         ids=["same-span", "next-user", "end-of-list"])
+def test_retained_caller_after_removed_orphan_fix_only(boundary):
+    answer = _result("answer")
+    later_caller = _caller("later-caller", 0)
+    later_answer = _result("later-answer")
+    retained = {
+        None: [later_caller, later_answer],
+        "user": [later_caller, _row("next-turn", "user"), later_answer],
+        "end": [later_caller],
+    }[boundary]
+    assert CompactionMixin._prepared_host_group_intact([answer], [answer, *retained]) is (boundary is None)
+
+
+def test_retained_result_after_removed_caller_fix_only():
+    caller = _caller("caller", 0)
+    assert not CompactionMixin._prepared_host_group_intact([caller], [caller, _result("answer")])
+
+
+@pytest.mark.parametrize("control", [False, True], ids=["reused-id", "different-id-control"])
+def test_n6_removed_orphan_before_retained_pair(engine, _isolated, monkeypatch, caplog, control):
+    rows = [_result("orphan", 130)]
+    call_id = "different-call" if control else _CALL_ID
+    later = [_caller("later-caller", 1800, call_id), _result("later-answer", call_id=call_id)]
+    history, leaf = _prepare_slice(engine, rows, later)
+    _assert_budget(engine, rows, rows)
+    observed = _observe(engine, _isolated, monkeypatch, caplog, history, leaf, rows)
+    assert observed[0] == "promoted"
 
 
 @pytest.mark.parametrize("control", [False, True], ids=["two-composites", "one-composite-control"])
