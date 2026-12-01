@@ -29,6 +29,7 @@ import json
 import logging
 import sqlite3
 import time
+import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -38,7 +39,6 @@ from .maintenance import backup_database
 from .store import (
     delete_chunk_inflight,
     delete_host_uid_bindings,
-    delete_ingest_ledger_rows,
     delete_message_relations,
 )
 
@@ -273,14 +273,29 @@ class ArchiveScopeMismatch(RuntimeError):
     """The archived store-id set no longer matches the database scope; deletion must not run."""
 
 
+def _row_digest(row: dict[str, Any]) -> str:
+    """sha256 over the canonical JSON of one raw-row dict; detects any post-export change."""
+    return hashlib.sha256(
+        json.dumps(row, sort_keys=True, default=str).encode("utf-8")
+    ).hexdigest()
+
+
 def _export_archive(engine, candidates: list[dict[str, Any]], *, days: int) -> dict[str, Any]:
     """Write the gzip JSONL archive and manifest; every line is a full raw row dict."""
     store = engine._store
     conn = store.connection
     archive_dir = Path(engine.backup_dir()) / ARCHIVE_SUBDIR
-    run_ts = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+    # Second-granularity stamps collide between concurrent or rapid runs; the uuid
+    # suffix makes each run's artifacts distinct, and the existence guard below refuses
+    # to replace artifacts even if paths somehow coincide.
+    run_ts = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime()) + "-" + uuid.uuid4().hex[:6]
     archive_path = archive_dir / f"{store.db_path.stem}-retention-{run_ts}.jsonl.gz"
     manifest_path = archive_dir / f"{store.db_path.stem}-retention-{run_ts}.manifest.json"
+    tmp_path = archive_path.with_suffix(".tmp")
+    if archive_path.exists() or manifest_path.exists() or tmp_path.exists():
+        return {"error": "refusing to overwrite existing retention archive artifacts",
+                "archive_path": "", "manifest_path": "", "manifest": None,
+                "archive_sha256": "", "rows": 0}
     manifest: dict[str, Any] = {
         "schema": MANIFEST_SCHEMA,
         "tool": "lcm doctor retention archive apply",
@@ -292,10 +307,8 @@ def _export_archive(engine, candidates: list[dict[str, Any]], *, days: int) -> d
         "archive_rows": 0,
         "archive_sha256": "",
     }
-    tmp_path: Path | None = None
     try:
         archive_dir.mkdir(parents=True, exist_ok=True)
-        tmp_path = archive_path.with_suffix(".tmp")
         digest = hashlib.sha256()
         row_total = 0
         with gzip.open(tmp_path, "wb") as handle:
@@ -307,15 +320,18 @@ def _export_archive(engine, candidates: list[dict[str, Any]], *, days: int) -> d
                     (session_id,),
                 )
                 store_ids = []
+                row_digests = {}
                 for row in rows:
                     store_ids.append(int(row["store_id"]))
+                    row_digests[str(int(row["store_id"]))] = _row_digest(row)
                     line = json.dumps({"session_id": session_id, "row": row},
-                                      sort_keys=True).encode("utf-8") + b"\n"
+                                      sort_keys=True, default=str).encode("utf-8") + b"\n"
                     digest.update(line)
                     handle.write(line)
                 manifest["sessions"][session_id] = {
                     "row_count": len(rows),
                     "store_ids": store_ids,
+                    "row_digests": row_digests,
                 }
                 row_total += len(rows)
         manifest["archive_rows"] = row_total
@@ -357,33 +373,65 @@ def _verify_archive(archive_path: str, manifest: dict[str, Any]) -> dict[str, An
     return {"error": None}
 
 
-def _delete_archived_rows(engine, manifest: dict[str, Any]) -> int:
-    """Delete exactly the archived raw rows in one transaction; raise on any scope drift."""
+def _delete_archived_rows(engine, manifest: dict[str, Any], *, days: int) -> int:
+    """Delete exactly the archived raw rows in one transaction; raise on any scope drift.
+
+    Three in-transaction re-checks run under the write lock before the first DELETE:
+    a full eligibility re-scan (frontier, pins, coverage, assertion refs, lifecycle and
+    age must still hold), the live store-id set per session, and a sha256 digest of
+    every live row against the export manifest. Any drift raises ArchiveScopeMismatch
+    and the transaction rolls back with the database unchanged.
+    """
     store = engine._store
     conn = store.connection
     session_ids = sorted(manifest["sessions"])
     scope_exists = ("SELECT 1 FROM temp.lcm_retention_archive_scope AS scope"
                     " WHERE scope.session_id = messages.session_id")
     with store._write_lock, store.atomic(immediate=True):
+        rescan = scan_archive_candidates(engine, days=days)
+        if rescan["error"]:
+            raise ArchiveScopeMismatch(
+                f"eligibility re-scan inside the delete transaction failed: {rescan['error']};"
+                " no rows were deleted"
+            )
+        rescoped = {str(item["session_id"]) for item in rescan["candidates"]}
+        if rescoped != set(session_ids):
+            raise ArchiveScopeMismatch(
+                "eligible scope changed between export and delete "
+                f"(manifest {len(session_ids)} sessions, live scope {len(rescoped)});"
+                " no rows were deleted"
+            )
+        for session_id in session_ids:
+            facts = manifest["sessions"][session_id]
+            digests = facts["row_digests"]
+            live_ids = set()
+            for row in _rows(
+                conn,
+                "SELECT * FROM messages WHERE session_id = ? ORDER BY store_id",
+                (session_id,),
+            ):
+                store_id = int(row["store_id"])
+                live_ids.add(store_id)
+                if digests.get(str(store_id)) != _row_digest(dict(row)):
+                    raise ArchiveScopeMismatch(
+                        f"row {store_id} of session {session_id} changed after export;"
+                        " no rows were deleted"
+                    )
+            if live_ids != set(facts["store_ids"]):
+                raise ArchiveScopeMismatch(
+                    f"archive/database scope mismatch for session {session_id}; "
+                    "no rows were deleted"
+                )
         conn.execute("DROP TABLE IF EXISTS temp.lcm_retention_archive_scope")
         conn.execute("CREATE TEMP TABLE lcm_retention_archive_scope"
                      " (session_id TEXT PRIMARY KEY) WITHOUT ROWID")
         conn.executemany("INSERT INTO temp.lcm_retention_archive_scope (session_id) VALUES (?)",
                          [(session_id,) for session_id in session_ids])
-        live: dict[str, set[int]] = {session_id: set() for session_id in session_ids}
-        for row in conn.execute(
-            "SELECT session_id, store_id FROM messages WHERE EXISTS (" + scope_exists + ")"
-        ):
-            live[str(row[0])].add(int(row[1]))
-        for session_id, facts in manifest["sessions"].items():
-            if live.get(session_id, set()) != set(facts["store_ids"]):
-                raise ArchiveScopeMismatch(
-                    f"archive/database scope mismatch for session {session_id}; "
-                    "no rows were deleted"
-                )
         rows_sql = "SELECT store_id FROM messages WHERE EXISTS (" + scope_exists + ")"
         deleted_store_ids = sorted(int(row[0]) for row in conn.execute(rows_sql))
-        delete_ingest_ledger_rows(conn, rows_sql)
+        # The ingest ledger / occurrence_bindings rows are deliberately PRESERVED:
+        # they carry replay identity for archived rows, and no archive-aware identity
+        # path exists yet. Deleting them is a doctrine decision outside this slice.
         delete_message_relations(conn, rows_sql)
         delete_host_uid_bindings(conn, rows_sql)
         delete_chunk_inflight(conn, rows_sql)
@@ -412,8 +460,9 @@ def run_archive_apply(engine) -> dict[str, Any]:
     """Archive-verified deletion of summarized raw rows. Opt-in, backup-first, never automatic.
 
     Order is load-bearing: gate -> preview -> full SQLite backup -> gzip JSONL archive ->
-    readback verification -> single-transaction delete with a live scope re-check. Any
-    failure before the delete leaves the database byte-identical in row content.
+    readback verification -> single-transaction delete that re-scan re-checks eligibility
+    and compares a sha256 digest of every live row against the manifest. Any failure
+    before the delete leaves the database byte-identical in row content.
     """
     config = getattr(engine, "_config", None)
     days = int(getattr(config, "retention_archive_days", 30))
@@ -460,7 +509,7 @@ def run_archive_apply(engine) -> dict[str, Any]:
 
     facts = _page_facts(engine)
     try:
-        deleted = _delete_archived_rows(engine, export["manifest"])
+        deleted = _delete_archived_rows(engine, export["manifest"], days=days)
     except (ArchiveScopeMismatch, sqlite3.Error) as exc:
         result["error"] = str(exc)
         result["archive_path"] = export["archive_path"]

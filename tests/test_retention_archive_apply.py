@@ -2,8 +2,10 @@
 
 The apply path may remove raw message rows only when (a) the opt-in flag is on, (b) a full
 SQLite backup succeeded, (c) every candidate row round-tripped through a gzip JSONL archive
-whose readback hash matches the manifest, and (d) the in-transaction scope set still equals
-the archived set. Summary nodes, rollups, lifecycle state, and session lineage never leave.
+whose readback hash matches the manifest, and (d) inside the delete transaction a full
+eligibility re-scan, the live store-id sets, and a sha256 digest of every live row all
+still match the export manifest. Summary nodes, rollups, lifecycle state, session lineage,
+and ingest-ledger bindings never leave.
 """
 
 from __future__ import annotations
@@ -129,6 +131,7 @@ def test_apply_archives_verifies_backs_up_then_deletes_only_raw_rows(tmp_path):
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
         assert manifest["schema"] == 1
         assert sorted(manifest["sessions"]["T"]["store_ids"]) == sorted(ids)
+        assert sorted(manifest["sessions"]["T"]["row_digests"]) == sorted(str(i) for i in ids)
         assert manifest["archive_sha256"] == result["archive_sha256"]
 
         assert Path(result["backup_path"]).exists()
@@ -171,6 +174,32 @@ def test_relation_side_tables_go_with_the_archived_rows(tmp_path):
         engine.shutdown()
 
 
+def test_ingest_ledger_rows_survive_apply(tmp_path):
+    # Replay identity outlives the raw rows: occurrence_bindings keep their rows
+    # (store.py doctrine: "bindings are kept forever except explicit forget/purge").
+    engine, ids = _apply_engine(tmp_path)
+    try:
+        conn = engine._store.connection
+        if not conn.execute("SELECT 1 FROM sqlite_master WHERE name='occurrence_bindings'").fetchone():
+            conn.execute(
+                "CREATE TABLE occurrence_bindings (occ_id INTEGER PRIMARY KEY AUTOINCREMENT,"
+                " lineage TEXT NOT NULL, ordinal INTEGER, store_id INTEGER,"
+                " identity_digest BLOB NOT NULL, stamp TEXT, disposition TEXT NOT NULL,"
+                " tag TEXT, key_rank INTEGER, view_seq INTEGER NOT NULL)")
+        conn.execute(
+            "INSERT INTO occurrence_bindings (lineage, ordinal, store_id, identity_digest,"
+            " disposition, view_seq) VALUES ('test-lineage', 0, ?, x'00', 'stored', 0)", (ids[0],))
+        conn.commit()
+        result = retention.run_archive_apply(engine)
+        assert result["status"] == "ok", result
+        assert conn.execute(
+            "SELECT COUNT(*) FROM messages WHERE session_id = 'T'").fetchone()[0] == 0
+        assert conn.execute("SELECT COUNT(*) FROM occurrence_bindings WHERE lineage = 'test-lineage'"
+                            " AND store_id = ?", (ids[0],)).fetchone()[0] == 1
+    finally:
+        engine.shutdown()
+
+
 # -- failure paths must delete nothing ----------------------------------------------------
 
 
@@ -188,7 +217,9 @@ def test_archive_verification_failure_deletes_nothing(tmp_path, monkeypatch):
         engine.shutdown()
 
 
-def test_scope_mismatch_between_archive_and_database_deletes_nothing(tmp_path, monkeypatch):
+def test_manifest_tampering_fails_readback_verification(tmp_path, monkeypatch):
+    # Exercises the readback verifier: a manifest that disagrees with the archive
+    # file must abort before the delete transaction is ever entered.
     engine, ids = _apply_engine(tmp_path)
     try:
         original = retention._export_archive
@@ -202,9 +233,64 @@ def test_scope_mismatch_between_archive_and_database_deletes_nothing(tmp_path, m
         monkeypatch.setattr(retention, "_export_archive", truncated)
         result = retention.run_archive_apply(engine)
         assert result["status"] == "error"
-        assert "mismatch" in result["error"]
+        assert "readback" in result["error"]
         assert engine._store.connection.execute(
             "SELECT COUNT(*) FROM messages WHERE session_id = 'T'").fetchone()[0] == 3
+    finally:
+        engine.shutdown()
+
+
+def test_row_value_drift_between_export_and_delete_aborts(tmp_path, monkeypatch):
+    # Live row content changes after export while ids and coverage still match:
+    # verification must pass, and the in-transaction row digest must abort the
+    # delete with nothing removed.
+    engine, ids = _apply_engine(tmp_path)
+    captured: dict = {}
+    try:
+        original_verify = retention._verify_archive
+
+        def tamper_then_verify(archive_path, manifest):
+            captured["verification"] = original_verify(archive_path, manifest)
+            conn = engine._store.connection
+            conn.execute("UPDATE messages SET content = ? WHERE store_id = ?",
+                         ("tampered after export", ids[1]))
+            conn.commit()
+            return captured["verification"]
+
+        monkeypatch.setattr(retention, "_verify_archive", tamper_then_verify)
+        result = retention.run_archive_apply(engine)
+        assert captured["verification"]["error"] is None  # the archive itself verified fine
+        assert result["status"] == "error"
+        assert "changed after export" in result["error"]
+        assert engine._store.connection.execute(
+            "SELECT COUNT(*) FROM messages WHERE session_id = 'T'").fetchone()[0] == 3
+    finally:
+        engine.shutdown()
+
+
+def test_new_live_row_between_export_and_delete_aborts(tmp_path, monkeypatch):
+    # A row landing in an archived session after export resets age and uncovers
+    # rows: the in-transaction eligibility re-scan must drop the session from
+    # scope and abort, deleting nothing.
+    engine, ids = _apply_engine(tmp_path)
+    captured: dict = {}
+    try:
+        original_verify = retention._verify_archive
+
+        def append_then_verify(archive_path, manifest):
+            captured["verification"] = original_verify(archive_path, manifest)
+            engine._store.append(
+                "T", {"role": "user", "content": "late arrival" + PAD, "timestamp": time.time()},
+                token_estimate=10, conversation_id="conv-t")
+            return captured["verification"]
+
+        monkeypatch.setattr(retention, "_verify_archive", append_then_verify)
+        result = retention.run_archive_apply(engine)
+        assert captured["verification"]["error"] is None
+        assert result["status"] == "error"
+        assert "eligible scope changed" in result["error"]
+        assert engine._store.connection.execute(
+            "SELECT COUNT(*) FROM messages WHERE session_id = 'T'").fetchone()[0] == 4
     finally:
         engine.shutdown()
 
