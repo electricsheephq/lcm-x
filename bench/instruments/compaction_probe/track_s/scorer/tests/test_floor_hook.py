@@ -1,4 +1,6 @@
+import hashlib
 import json
+import logging
 import os
 import re
 import sqlite3
@@ -45,7 +47,7 @@ def test_floor_parts_and_controls(product):
     original = floor.min_fill(*args, 0, m)
     assert original == dict(system_tokens=4, fixed_load_tokens=0, protected_tail_tokens=3,
                             protected_tail_messages=1, recall_reserve_tokens=0, min_achievable_fill_tokens=7,
-                            floor_kind=floor.FLOOR_KIND)
+                            floor_kind=floor.FLOOR_KIND, proof_withheld=[])
     summary["content"] += "x" * 10_000
     assert floor.min_fill(*args, 0, m) == original
     assert floor.min_fill(*args, 11, m)["min_achievable_fill_tokens"] == 18
@@ -66,12 +68,47 @@ def test_noncarrier_does_not_cut_tail(product, role, content):
     assert (got["protected_tail_messages"], got["protected_tail_tokens"]) == (2, 3 + len(content))
 
 
-def test_driver_writes_sidecar_without_changing_receipts(replay, product, monkeypatch):
+@pytest.mark.parametrize(("view", "enabled", "threshold", "reasons"), [
+    ([dict(role="user", content="abc"), dict(role="tool", content="x" * 10_000)], True, None,
+     ["tail_tool_result_may_stub"]),
+    ([dict(role="user", content="abc"), dict(role="tool", content="x" * 9999)], True, None, []),
+    ([dict(role="tool", content="abc")], True, 3, ["tail_tool_result_may_stub"]),
+    ([dict(role="tool", content="abc")], False, 3, []),
+    ([dict(role="tool", content="xxx"), dict(role="user", content="a"), dict(role="user", content="b")], True, 3, []),
+    ([dict(role="assistant", content="Objective\n\n" + test_fixed_load.SUMMARY)], False, None,
+     ["tail_row_carries_summary"]),
+    ([dict(role="user", content="Objective\n\n" + test_fixed_load.SUMMARY), dict(role="tool", content="xxx")], True, 3,
+     ["tail_row_carries_summary", "tail_tool_result_may_stub"]),
+], ids=["default-cutoff", "below-cutoff", "configured-cutoff", "disabled", "outside-tail", "objective", "both"])
+def test_floor_withholds_proof_for_shrinkable_tail(tmp_path, product, view, enabled, threshold, reasons):
+    product.large_output_active_replay_stubbing_enabled = enabled
+    if threshold is not None:
+        product.large_output_active_replay_stub_threshold_tokens = threshold
+    m = SimpleNamespace(tokens=SimpleNamespace(count_message_tokens=lambda row: len(row["content"])))
+    parts = floor.min_fill(dict(role="system", content=""), view, product, 0, m)
+    assert parts["protected_tail_tokens"] == sum(len(row["content"]) for row in view[-2:])
+    event = dict.fromkeys(floor.G1_FIELDS)
+    event.update(event=0, row_index=0, tokens_at_trigger=100_000, sweep_this_event=True, summariser_calls=[])
+    run = SimpleNamespace(dir=tmp_path, engine=SimpleNamespace(_last_threshold_full_sweep=dict(depth_target_tokens=0)))
+    floor.append_event(run, event, parts)
+    record = json.loads((tmp_path / "min-fill.jsonl").read_text())
+    assert record["proof_withheld"] == reasons
+    assert record["target_at_or_above_min_fill"] is (None if reasons else False)
+
+
+@pytest.fixture
+def floor_replay(replay, product, monkeypatch):
     runner, run = replay
+    logger = logging.getLogger("hermes_lcm")
+    original_level = logger.level
+    monkeypatch.setattr(logger, "handlers", logger.handlers.copy())
+    monkeypatch.setattr(runner, "logging", SimpleNamespace(FileHandler=lambda path: logging.NullHandler(),
+                                                           getLogger=logging.getLogger, INFO=logging.INFO))
 
     class Engine(test_fixed_load.FakeEngine):
         _config = product
         _last_threshold_full_sweep = {}
+        pressure_yield = False
 
         def __init__(self, db, sid):
             super().__init__(db, sid)
@@ -80,10 +117,12 @@ def test_driver_writes_sidecar_without_changing_receipts(replay, product, monkey
                     conn.execute(f"ALTER TABLE messages ADD COLUMN {column} TEXT")
                 conn.execute("INSERT INTO messages (store_id, role, content, session_id) VALUES (1, 'user', 'pre', ?)",
                              (sid,))
-            self.before = floor.messages_sha256(db, sid)
 
         def compress(self, view, **kwargs):
             if not self.calls:
+                if self.pressure_yield:
+                    logging.getLogger("hermes_lcm.engine").warning(
+                        "LCM fresh tail yielded under sustained pressure (%d blocked observation(s))", 2)
                 self._last_threshold_full_sweep = dict(depth_target_tokens=100, fixed_load_tokens=12,
                                                        depth_target_met=False, stop_reason="soft_target_reached",
                                                        whole_prompt_tokens_after=205)
@@ -92,44 +131,106 @@ def test_driver_writes_sidecar_without_changing_receipts(replay, product, monkey
                 conn.execute("UPDATE messages SET content = 'post'")
             return super().compress(view, **kwargs)
 
-    with monkeypatch.context() as no_product:
-        no_product.delitem(sys.modules, "hermes_lcm")
-        run("probes")
-    assert not Path("default/fixture/seed-1/1/min-fill.jsonl").exists()
     monkeypatch.setattr(test_fixed_load, "FakeEngine", Engine)
     tokens = SimpleNamespace(count_message_tokens=lambda row: len(row["content"]),
                              count_messages_tokens=test_fixed_load.view_tokens, count_tokens=len,
                              _get_encoder=lambda: None)
     config = runner.seam.load_engine(None).config
     monkeypatch.setattr(runner.seam, "load_engine", lambda arm: SimpleNamespace(tokens=tokens, config=config))
-    files, engine = run("probes", "--fixed-load-tokens", "7")
-    got = runner.jlines(Path("declared/fixture/seed-1/1/min-fill.jsonl"))
-    summary = json.loads(files["summary.json"])
-    assert len(got) == len(summary["events"]) >= 2
-    for receipt, event in zip(got, summary["events"]):
+    yield runner, run, Engine
+    logger.setLevel(original_level)
+
+
+def test_driver_writes_sidecar_without_changing_receipts(floor_replay, tmp_path, monkeypatch):
+    runner, run, _ = floor_replay
+    args = ("probes", "--fixed-load-tokens", "7")
+    out = Path("declared/fixture/seed-1/1")
+
+    def receipts():
+        paths = [out / "summary.json", *(path for path in (out / "continuity").rglob("*") if path.is_file())]
+        return {str(path.relative_to(out)): path.read_bytes() for path in paths}
+
+    with monkeypatch.context() as no_product:
+        no_product.delitem(sys.modules, "hermes_lcm")
+        assert runner.floor.before_event(None, []) is None
+    run(*args)
+    files = receipts()
+    floor_disabled = tmp_path / "floor-disabled"
+    floor_disabled.mkdir()
+    with monkeypatch.context() as disabled:
+        disabled.chdir(floor_disabled)
+        disabled.setattr(runner.floor, "before_event", lambda *args: None)
+        run(*args)
+        disabled_files = receipts()
+        assert not (out / "min-fill.jsonl").exists()
+    assert files == disabled_files
+    got = runner.jlines(out / "min-fill.jsonl")
+    events = json.loads(files["summary.json"])["events"]
+    assert len(got) == len(events) >= 2
+    assert {name for name in files if name.startswith("continuity/")} == {
+        f"continuity/event-{event['event']}.json" for event in events
+    }
+    for receipt, event in zip(got, events):
         assert "min_achievable_fill_tokens" not in event
         assert all(receipt[key] == event[key] for key in ("event", "row_index", *floor.G1_FIELDS))
-    assert got[0]["messages_sha256"] == engine.before != floor.messages_sha256(engine.db, engine.sid)
+        assert receipt["proof_withheld"] == []
+    before = hashlib.sha256(b'["user","pre",null,null,null]\n').hexdigest()
+    assert got[0]["messages_sha256"] == got[0]["messages_sha256_raw"] == before
     assert got[0]["summariser_calls"] == dict(total=2, errored=1)
     assert (got[0]["depth_target_tokens"], got[0]["engine_fixed_load_tokens"], got[0]["fixed_load_tokens"]) == (100, 12, 7)
     assert got[0]["target_at_or_above_min_fill"] is False
-    assert all("messages_sha256" not in record and record["depth_target_tokens"] is None
+    assert all("messages_sha256" not in record and "messages_sha256_raw" not in record
+               and record["depth_target_tokens"] is None
                and record["engine_fixed_load_tokens"] is None for record in got[1:])
 
 
-def test_event0_digest_matches_arms_and_detects_one_byte(tmp_path):
+def test_pressure_yield_withholds_proof_for_only_the_current_event(floor_replay):
+    runner, run, engine = floor_replay
+    engine.pressure_yield = True
+    run("probes")
+    first, *later = runner.jlines(Path("default/fixture/seed-1/1/min-fill.jsonl"))
+    assert first["min_achievable_fill_tokens"] > first["depth_target_tokens"]
+    assert first["proof_withheld"] == ["pressure_yield_armed"]
+    assert first["target_at_or_above_min_fill"] is None
+    assert later and all(record["proof_withheld"] == [] for record in later)
+
+
+def test_event0_digest_matches_arms_and_detects_one_byte(tmp_path, product):
+    def placeholder(payload, stamp, nonce):
+        digest = hashlib.sha256(payload.encode()).hexdigest()[:12]
+        ref = f"{stamp}_lookup_v2_{digest}_{nonce}.json"
+        return ('[Externalized tool output: tool=lookup_v2; tool_call_id=call; chars=100004; bytes=100004; '
+                f'read it with lcm_expand(externalized_ref="{ref}"); ref={ref}]')
+
     db = tmp_path / "store.db"
+    payload = "x" * 100_004
+    content_a = placeholder(payload, "20261201_221032", "18e383a074bb8230")
+    content_b = placeholder(payload, "20261202_093021", "18e3d8683d2c6850")
     with closing(sqlite3.connect(db)) as conn, conn:
         conn.execute("CREATE TABLE messages (store_id INTEGER PRIMARY KEY, session_id, role, content, "
                      "tool_call_id, tool_calls, tool_name, timestamp)")
-        for arm, time in [("a", 1), ("b", 2)]:
+        for arm, time, content in [("a", 1, content_a), ("b", 2, content_b)]:
             conn.execute("INSERT INTO messages VALUES (NULL, ?, 'assistant', '', NULL, 'call', NULL, ?)", (arm, time))
-            conn.execute("INSERT INTO messages VALUES (NULL, ?, 'tool', 'value', 'call', NULL, 'lookup', ?)", (arm, time))
-    first = floor.messages_sha256(db, "a")
-    assert first == floor.messages_sha256(db, "b")
+            conn.execute("INSERT INTO messages VALUES (NULL, ?, 'tool', ?, 'call', NULL, 'lookup', ?)",
+                         (arm, content, time))
+            conn.execute("INSERT INTO messages VALUES (NULL, ?, 'user', 'value', NULL, NULL, NULL, ?)", (arm, time))
+    run = SimpleNamespace(engine=SimpleNamespace(_config=product), args=SimpleNamespace(fixed_load_tokens=0),
+                          sysmsg=dict(role="system", content=""), db=db, sid="a", events=[],
+                          m=SimpleNamespace(tokens=SimpleNamespace(count_message_tokens=lambda msg: len(msg["content"]))))
+    first = floor.before_event(run, [])
+    run.sid = "b"
+    second = floor.before_event(run, [])
+    assert first["messages_sha256"] == second["messages_sha256"]
+    assert floor.messages_sha256(db, "a") == first["messages_sha256"]
+    assert first["messages_sha256_raw"] != second["messages_sha256_raw"]
+    changed_payload = placeholder("y" + payload[1:], "20261202_093021", "18e3d8683d2c6850")
     with closing(sqlite3.connect(db)) as conn, conn:
-        conn.execute("UPDATE messages SET content = 'Value' WHERE session_id = 'b' AND role = 'tool'")
-    assert first != floor.messages_sha256(db, "b")
+        conn.execute("UPDATE messages SET content = ? WHERE session_id = 'b' AND role = 'tool'", (changed_payload,))
+    assert first["messages_sha256"] != floor.before_event(run, [])["messages_sha256"]
+    with closing(sqlite3.connect(db)) as conn, conn:
+        conn.execute("UPDATE messages SET content = ? WHERE session_id = 'b' AND role = 'tool'", (content_b,))
+        conn.execute("UPDATE messages SET content = 'Value' WHERE session_id = 'b' AND role = 'user'")
+    assert first["messages_sha256"] != floor.before_event(run, [])["messages_sha256"]
 
 
 def real_product(tmp_path, code):

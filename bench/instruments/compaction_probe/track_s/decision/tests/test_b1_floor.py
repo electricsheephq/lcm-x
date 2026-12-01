@@ -34,10 +34,14 @@ def run_dir(tmp_path, *events, ratio=0.33, missing=()):
     (dict(stop_reason="summary_route_unavailable", target_at_or_above_min_fill=False,
           min_achievable_fill_tokens=92_000), "target_below_min_fill"),
     (dict(stop_reason="summary_route_unavailable"), "summariser_route_failed"),
-    (dict(stop_reason="soft_target_reached", summariser_calls=dict(total=2, errored=2)), "summariser_route_failed"),
-    (dict(stop_reason="time_budget_exhausted"), "time_budget_stop"),
+    (dict(stop_reason="soft_target_reached", summariser_calls=dict(total=2, errored=2)), "time_budget_stop"),
+    (dict(stop_reason="time_budget_exhausted", summariser_calls=dict(total=1, errored=1)), "time_budget_stop"),
     (dict(stop_reason="soft_target_reached", summariser_calls=dict(total=2, errored=1)), "time_budget_stop"),
-    (dict(stop_reason="foreground deadline crossed"), "time_budget_stop"),
+    (dict(stop_reason="leaf_summary_error", summariser_calls=dict(total=2, errored=1)), "summariser_route_failed"),
+    (dict(stop_reason="summary_result_rejected"), "summariser_route_failed"),
+    (dict(stop_reason="condensation_error"), "summariser_route_failed"),
+    (dict(summariser_calls=dict(total=1, errored=1)), "summariser_route_failed"),
+    (dict(stop_reason="foreground deadline crossed"), "engine_stopped_short"),
     ({}, "engine_stopped_short"),
 ])
 def test_missed_causes(tmp_path, fields, cause):
@@ -90,3 +94,21 @@ def test_missing_sweep_receipt_disqualifies(tmp_path):
     assert record["events"][1]["cause"] is None
     assert record["floor"] == dict(min=None, max=None, last=None)
     assert record["met_all"] and not record["qualifies"]
+
+
+def test_last_active_miss_survives_later_missing_inactive_receipt(tmp_path):
+    directory = run_dir(tmp_path, dict(stop_reason="time_budget_exhausted"),
+                        dict(depth_target_active=False, depth_target_met=None), missing=(1,))
+    record = read_run(directory)
+    assert [event["cause"] for event in record["events"]] == ["time_budget_stop", "floor_not_recorded"]
+    assert record["last_unmet_cause"] == "time_budget_stop"
+    assert record["qualifies"] is False
+
+
+@pytest.mark.parametrize("reason", [
+    "pressure_yield_armed", "tail_tool_result_may_stub", "tail_row_carries_summary",
+])
+def test_withheld_floor_does_not_prove_target_unreachable(tmp_path, reason):
+    report = read_run(run_dir(tmp_path, dict(target_at_or_above_min_fill=None, proof_withheld=[reason],
+                                           depth_target_tokens=10_000)))
+    assert report["last_unmet_cause"] == "engine_stopped_short"

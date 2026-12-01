@@ -13,11 +13,13 @@ def missed_cause(event):
     if event.get("target_at_or_above_min_fill") is False:
         return "target_below_min_fill"
     reason = (event.get("stop_reason") or "").lower()
-    calls = event.get("summariser_calls") or {}
-    if reason == "summary_route_unavailable" or (calls.get("total") and calls["total"] == calls.get("errored")):
+    if reason in {"summary_route_unavailable", "leaf_summary_error", "summary_result_rejected", "condensation_error"}:
         return "summariser_route_failed"
-    if reason in {"time_budget_exhausted", "soft_target_reached"} or "deadline" in reason:
+    if reason in {"time_budget_exhausted", "soft_target_reached"}:
         return "time_budget_stop"
+    calls = event.get("summariser_calls") or {}
+    if calls.get("total") and calls["total"] == calls.get("errored"):
+        return "summariser_route_failed"
     return "engine_stopped_short"
 
 
@@ -47,6 +49,8 @@ def read_run(directory):
     met_any = any(event["depth_target_met"] for event in activated)
     met_all = bool(activated) and all(event["depth_target_met"] for event in activated)
     causes = [event["cause"] for event in events if event["cause"]]
+    last_cause = next((event["cause"] for event in reversed(activated)
+                       if not event["depth_target_met"] and event["cause"]), causes[-1] if causes else None)
     floors = [event["min_achievable_fill_tokens"] for event in events if "min_achievable_fill_tokens" in event]
     targets = [event["depth_target_tokens"] for event in activated if event.get("depth_target_tokens") is not None]
     first = next((event for event in events if event["event"] == 0), {})
@@ -54,7 +58,7 @@ def read_run(directory):
         "arm": arm["name"], "seed": summary["seed"], "run": summary["run"],
         "ratio": ratio, "context_length": summary["context_length"],
         "target_active": bool(activated), "met_any": met_any, "met_all": met_all,
-        "last_unmet_cause": ("n/a" if not ratio else "untested" if not activated else causes[-1] if causes else None),
+        "last_unmet_cause": ("n/a" if not ratio else "untested" if not activated else last_cause),
         "floor": {"min": min(floors, default=None), "max": max(floors, default=None),
                   "last": floors[-1] if floors else None},
         "floor_kind": "lower_bound_summary_prefix_excluded",

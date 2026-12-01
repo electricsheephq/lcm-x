@@ -2,20 +2,42 @@
 
 The recorded floor is a LOWER BOUND on the minimum achievable fill: system + fixed load + protected fresh tail +
 recall reserve, with the summary prefix left out (SPEC-b1-floor, as the review tools' engine-run floor defines it).
-A target below it is proved unreachable. A target at or above it is not proved reachable: a summary frontier that the
-engine cannot condense (no two frontier nodes at one depth) still renders. The post-pass frontier facts recorded
-beside each receipt are descriptive only.
+A target below the floor is proved unreachable when the proof is available. If compression can shrink the measured
+tail, the receipt keeps the measurement and withholds the comparison. A target at or above the floor may still be
+unreachable because a retained summary frontier still renders. The post-pass frontier facts are descriptive only.
 """
 from collections import Counter
 from contextlib import closing
 import hashlib
 import json
+import re
 import sqlite3
 import sys
 
 FLOOR_KIND = "lower_bound_summary_prefix_excluded"
 G1_FIELDS = ("sweep_this_event", "depth_target_active", "depth_target_met", "stop_reason",
              "whole_prompt_tokens_after")
+_EXTERNALIZED_REF = re.compile(
+    r"(\[(?:Externalized|GC'd externalized) (?:tool output|payload):[^\n]*?;\s*ref=)"
+    r"(\d{8}_\d{6}_([A-Za-z0-9_.-]{1,48}_[0-9a-f]{12})_[0-9a-f]+\.json)\]"
+)
+
+
+def _without_ref_times(match):
+    head, ref, stable = match.groups()
+    stable += ".json"
+    # Current placeholders repeat the ref in a read hint. Structured stored content can escape its quotes.
+    for quote in ('"', r'\"'):
+        head = head.replace(f"externalized_ref={quote}{ref}{quote}", f"externalized_ref={quote}{stable}{quote}")
+    return f"{head}{stable}]"
+
+
+def _tail_carries_summary(row, header):
+    content = row.get("content")
+    if isinstance(content, list):
+        content = "\n".join(part["text"] for part in content if isinstance(part, dict)
+                            and part.get("type") == "text" and isinstance(part.get("text"), str))
+    return isinstance(content, str) and header.search(content.lstrip(), 1) is not None
 
 
 def min_fill(sysmsg, view, config, fixed_load, m, boundary=None):
@@ -38,6 +60,14 @@ def min_fill(sysmsg, view, config, fixed_load, m, boundary=None):
     tail = boundary(raw) if boundary else resolve_fresh_tail_boundary(
         raw, fresh_tail_count=config.fresh_tail_count, fresh_tail_max_tokens=config.fresh_tail_max_tokens,
     )
+    protected = raw[len(raw) - tail.count:]
+    proof_withheld = []
+    if any(row.get("role") in ("user", "assistant") and _tail_carries_summary(row, header) for row in protected):
+        proof_withheld.append("tail_row_carries_summary")
+    if getattr(config, "large_output_active_replay_stubbing_enabled", False):
+        threshold = max(1, getattr(config, "large_output_active_replay_stub_threshold_tokens", 10_000) or 0)
+        if any(row.get("role") == "tool" and m.tokens.count_message_tokens(row) >= threshold for row in protected):
+            proof_withheld.append("tail_tool_result_may_stub")
     system = m.tokens.count_message_tokens(sysmsg)
     reserve = config.proactive_recall_budget_tokens if config.proactive_recall_enabled else 0
     return {
@@ -48,19 +78,30 @@ def min_fill(sysmsg, view, config, fixed_load, m, boundary=None):
         "recall_reserve_tokens": reserve,
         "min_achievable_fill_tokens": system + fixed_load + tail.tokens + reserve,
         "floor_kind": FLOOR_KIND,
+        "proof_withheld": proof_withheld,
     }
 
 
 def messages_sha256(db, session_id):
     """Hash the ordered row values whose equality is required across arms."""
-    digest = hashlib.sha256()
+    return _message_digests(db, session_id)["messages_sha256"]
+
+
+def _message_digests(db, session_id):
+    """Hash normalized and raw rows from the same ordered store read."""
+    digest, raw_digest = hashlib.sha256(), hashlib.sha256()
     with closing(sqlite3.connect(f"{db.resolve().as_uri()}?mode=ro", uri=True)) as conn:
-        for row in conn.execute(
+        for role, content, *tool_fields in conn.execute(
             "SELECT role, content, tool_call_id, tool_calls, tool_name "
             "FROM messages WHERE session_id = ? ORDER BY store_id", (session_id,),
         ):
-            digest.update((json.dumps(row, separators=(",", ":")) + "\n").encode())
-    return digest.hexdigest()
+            raw = (json.dumps((role, content, *tool_fields), separators=(",", ":")) + "\n").encode()
+            raw_digest.update(raw)
+            normalized = _EXTERNALIZED_REF.sub(_without_ref_times, content) if isinstance(content, str) else content
+            if normalized != content:
+                raw = (json.dumps((role, normalized, *tool_fields), separators=(",", ":")) + "\n").encode()
+            digest.update(raw)
+    return {"messages_sha256": digest.hexdigest(), "messages_sha256_raw": raw_digest.hexdigest()}
 
 
 def before_event(run, view):
@@ -69,11 +110,11 @@ def before_event(run, view):
     parts = min_fill(run.sysmsg, view, run.engine._config, run.args.fixed_load_tokens, run.m,
                      boundary=getattr(run.engine, "_fresh_tail_boundary", None))
     if not run.events:
-        parts["messages_sha256"] = messages_sha256(run.db, run.sid)
+        parts.update(_message_digests(run.db, run.sid))
     return parts
 
 
-def append_event(run, event, parts):
+def append_event(run, event, parts, *, pressure_yield=False):
     if parts is None:
         return
     sweep = getattr(run.engine, "_last_threshold_full_sweep", None)
@@ -81,12 +122,16 @@ def append_event(run, event, parts):
         sweep = {}
     target = sweep.get("depth_target_tokens")
     calls = event["summariser_calls"]
+    reasons = parts["proof_withheld"] + (["pressure_yield_armed"] if pressure_yield else [])
     record = {
         **{key: event[key] for key in ("event", "row_index", "tokens_at_trigger", *G1_FIELDS)},
         "depth_target_tokens": target,
         "engine_fixed_load_tokens": sweep.get("fixed_load_tokens"),
         **parts,
-        "target_at_or_above_min_fill": None if target is None else target >= parts["min_achievable_fill_tokens"],
+        "proof_withheld": sorted(reasons),
+        "target_at_or_above_min_fill": (
+            None if target is None or reasons else target >= parts["min_achievable_fill_tokens"]
+        ),
         "summariser_calls": {"total": len(calls), "errored": sum(bool(c.get("error") or c.get("exception")) for c in calls)},
         "post_pass": post_pass(run.engine, sweep),
     }
