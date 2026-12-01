@@ -9,12 +9,16 @@ including the `v1.0.0-beta.*` prereleases, have none. GitHub Releases are publis
 ## v0.31.0 (deeper compaction toward a target, and background leaf preparation that keeps out of the way)
 
 Both new behaviours are off by default: `LCM_DEPTH_TARGET_RATIO` defaults to 0 (no depth target) and
-`LCM_BACKGROUND_LEAF_PREP_ENABLED` defaults to false. With both unset, compaction behaves as on v0.30.4 plus the fixes below.
+`LCM_BACKGROUND_LEAF_PREP_ENABLED` defaults to false. With both unset, compaction behaves as on v0.30.4 plus the fixes below,
+and of the new code only the idle cap and the walk fields apply: the host idle cap keeps the foreground hard bound below the
+profile's `compression.context_timeout_seconds` (no effect at default settings), and every pass that ingests logs `walk=`
+and `reruns=`.
 
 - Fix: the same compaction fixes as v0.30.5. Compaction publishes again for a session whose early rows were stored under
   its session id and that later bound to its gateway conversation, and the moved rows are not stored a second time. This
-  includes the `session_owned_by_other_window` reason in `/lcm status` and `/lcm doctor` and the read-only
-  `two_window_replay_copies` doctor count (#1250, ported by #3131).
+  includes the `session_owned_by_other_window` reason, which `/lcm status` shows as `last_compression_failure_reason` and
+  `/lcm doctor` explains in plain words on its `compaction:` line, and the read-only `two_window_replay_copies` doctor
+  count (#1250, ported by #3131).
 - New: `LCM_DEPTH_TARGET_RATIO` lets an automatic compaction pass keep going until the prompt is down to that share of the
   model window, instead of stopping just under the trigger. `LCM_SUMMARY_PREFIX_TARGET_RATIO` sets the summary budget as a
   share of the window when the tokens setting is unset (#2838).
