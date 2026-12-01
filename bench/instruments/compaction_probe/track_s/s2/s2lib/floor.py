@@ -17,13 +17,17 @@ import sys
 FLOOR_KIND = "lower_bound_summary_prefix_excluded"
 G1_FIELDS = ("sweep_this_event", "depth_target_active", "depth_target_met", "stop_reason",
              "whole_prompt_tokens_after")
-# The placeholder head may hold a quoted preview or read hint (which can contain "]"), but never crosses an unquoted "]",
-# so ordinary text that only imitates a placeholder is not rewritten. The ref is externalize.py's minted filename shape
-# (_GENERATED_PAYLOAD_REF_RE: any stub, then the 12-hex content digest and the time-ns suffix).
+# The placeholder head may hold a quoted preview or read hint (which can contain "]"), plain or JSON-escaped (\"...\"),
+# but never crosses an unquoted "]", so ordinary text that only imitates a placeholder is not rewritten. The ref is
+# externalize.py's minted filename shape (_GENERATED_PAYLOAD_REF_RE: a stub, the 12-hex content digest, the time-ns
+# suffix) restricted to the characters the product's own ref reader accepts (extract_externalized_refs: no ";", "]",
+# "/" or "\"), except that a tool-call stub may keep single interior spaces (externalize.py keeps them in the stub).
+_REF_CHAR = r"[^;\]\s/\\]"
+_REF_CHARS = rf"(?:{_REF_CHAR}+(?: {_REF_CHAR}+)*)"
 _EXTERNALIZED_REF = re.compile(
     r"(\[(?:Externalized|GC'd externalized) (?:tool output|payload|LCM ingest payload):"
-    r"(?:[^\]\n\"]|\"(?:[^\"\\\n]|\\.)*\")*?;\s*ref=)"
-    r"(\d{8}_\d{6}_([^\]\s]+_[0-9a-f]{12})_[0-9a-f]+\.json)\]"
+    r"(?:\\\"(?:[^\"\\\n]|\\[^\"])*\\\"|\"(?:[^\"\\\n]|\\.)*\"|\\[^\"]|[^\]\n\"\\])*?;\s*ref=)"
+    rf"(\d{{8}}_\d{{6}}_({_REF_CHARS}_[0-9a-f]{{12}})_[0-9a-f]+\.json)\]"
 )
 
 
@@ -37,10 +41,14 @@ def _without_ref_times(match):
 
 
 def _content_text(row):
+    """A tool row's content as the engine counts it: the string, or the serialized parts (never raises)."""
     content = row.get("content")
-    if isinstance(content, list):
-        return "".join(part.get("text", "") for part in content if isinstance(part, dict) and part.get("type") == "text")
-    return content if isinstance(content, str) else ""
+    if isinstance(content, str):
+        return content
+    try:
+        return json.dumps(content, ensure_ascii=False, sort_keys=True, default=str)
+    except (TypeError, ValueError):
+        return str(content)
 
 
 def _tail_carries_summary(row, header):
@@ -111,9 +119,12 @@ def _message_digests(db, session_id):
         ):
             raw = (json.dumps((role, content, *tool_fields), separators=(",", ":")) + "\n").encode()
             raw_digest.update(raw)
-            normalized = _EXTERNALIZED_REF.sub(_without_ref_times, content) if isinstance(content, str) else content
-            if normalized != content:
-                raw = (json.dumps((role, normalized, *tool_fields), separators=(",", ":")) + "\n").encode()
+            # Every hashed text field is normalized: ingest protection also externalizes payloads inside tool-call
+            # arguments, so `tool_calls` can carry minted refs too.
+            fields = [_EXTERNALIZED_REF.sub(_without_ref_times, value) if isinstance(value, str) else value
+                      for value in (content, *tool_fields)]
+            if fields != [content, *tool_fields]:
+                raw = (json.dumps((role, *fields), separators=(",", ":")) + "\n").encode()
             digest.update(raw)
     return {"messages_sha256": digest.hexdigest(), "messages_sha256_raw": raw_digest.hexdigest()}
 

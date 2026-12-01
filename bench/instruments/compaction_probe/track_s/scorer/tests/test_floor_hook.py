@@ -263,6 +263,70 @@ def test_digest_leaves_text_that_only_imitates_a_placeholder():
     assert norm(text("ff")) == text("ff") and norm(text("ff")) != norm(text("ee"))
 
 
+def _norm(text):
+    return floor._EXTERNALIZED_REF.sub(floor._without_ref_times, text)
+
+
+def _tool_output(stamp, nonce, stub="S1-CALL00001", digest="abcdefabcdef"):
+    ref = f"{stamp}_{stub}_{digest}_{nonce}.json"
+    return (f"[Externalized tool output: tool=lookup; tool_call_id={stub}; chars=100004; bytes=100004; "
+            f'read it with lcm_expand(externalized_ref="{ref}"); ref={ref}]')
+
+
+def test_digest_normalizes_json_escaped_read_hints():
+    # List-shaped content is stored as JSON text, so the read hint's quotes arrive escaped.
+    first, second = (json.dumps([dict(type="text", text=_tool_output(stamp, nonce))])
+                     for stamp, nonce in (("20261201_221032", "18e3"), ("20261202_093021", "18e4")))
+    assert first != second and _norm(first) == _norm(second)
+    assert "20261201_221032" not in _norm(first)
+    changed = json.dumps([dict(type="text", text=_tool_output("20261201_221032", "18e3", digest="abcdefabcde0"))])
+    assert _norm(changed) != _norm(first)
+
+
+def test_digest_keeps_slash_refs_that_the_product_cannot_read():
+    # The product's ref reader refuses "/" in a ref, so such text is not a minted placeholder: keep its bytes.
+    def doc(name):
+        return f"[Externalized payload: literal; ref=20261201_221032_examples/demo_abcdefabcdef_{name}.json]"
+    assert _norm(doc("ff")) == doc("ff") and _norm(doc("ff")) != _norm(doc("ee"))
+
+
+def test_digest_normalizes_a_stub_with_interior_spaces():
+    first, second = (_tool_output(stamp, nonce, stub="call 7") for stamp, nonce in
+                     (("20261201_221032", "18e3"), ("20261202_093021", "18e4")))
+    assert _norm(first) == _norm(second) and "20261201_221032" not in _norm(first)
+
+
+def test_digest_normalizes_refs_inside_tool_call_arguments(tmp_path):
+    def ingest_ref(stamp, nonce):
+        return (f"[Externalized LCM ingest payload: kind=raw; field=arguments.body; chars=90000; bytes=90000; "
+                f"ref={stamp}_payload_assistant_abcdefabcdef_{nonce}.json]")
+    db = tmp_path / "store.db"
+    with closing(sqlite3.connect(db)) as conn, conn:
+        conn.execute("CREATE TABLE messages (store_id INTEGER PRIMARY KEY, session_id, role, content, "
+                     "tool_call_id, tool_calls, tool_name)")
+        for arm, stamp, nonce in (("a", "20261201_221032", "18e3"), ("b", "20261202_093021", "18e4")):
+            calls = json.dumps([dict(id="c1", function=dict(name="write", arguments=json.dumps(
+                dict(body=ingest_ref(stamp, nonce)))))])
+            conn.execute("INSERT INTO messages VALUES (NULL, ?, 'assistant', '', NULL, ?, NULL)", (arm, calls))
+    first, second = floor._message_digests(db, "a"), floor._message_digests(db, "b")
+    assert first["messages_sha256"] == second["messages_sha256"]
+    assert first["messages_sha256_raw"] != second["messages_sha256_raw"]
+
+
+@pytest.mark.parametrize("content", [
+    [dict(type="text", text={"value": "x" * 40})],
+    [dict(type="output_text", text="x" * 40)],
+], ids=["nested-text-value", "output-text"])
+def test_stub_check_counts_list_content_and_never_raises(product, content):
+    product.large_output_active_replay_stubbing_enabled = True
+    product.large_output_externalization_enabled = True
+    product.large_output_active_replay_stub_threshold_tokens = 30
+    m = SimpleNamespace(tokens=SimpleNamespace(count_message_tokens=lambda row: 1, count_tokens=len))
+    view = [dict(role="user", content="abc"), dict(role="tool", content=content, tool_call_id="c1")]
+    parts = floor.min_fill(dict(role="system", content=""), view, product, 0, m)
+    assert parts["proof_withheld"] == ["tail_tool_result_may_stub"]
+
+
 def real_product(tmp_path, code):
     if not all(os.environ.get(key) for key in ("S2_PRODUCT_WORKTREE", "S2_PRODUCT_SHA")):
         pytest.skip("S2_PRODUCT_WORKTREE and S2_PRODUCT_SHA are required")
