@@ -17,12 +17,38 @@ import re
 SEEDS = (1, 2, 3)
 ARMS = ("plain", "open")
 INCOMPLETE = {"READER_TRUNCATED", "INCOMPLETE", "MISSING"}
+ARM_NAMES = {"plain": "LCMX-env-file", "open": "LCMX-env-file-open"}
+DESIGN_RATIOS = {"D0": 0.0, "D33": 0.33}
 RULE_KEYS = {"checkpoint", "reader_arms", "resamples", "rng_seed", "qualify_rule",
              "incomplete_items", "incomplete_max_share", "judge_classes"}
 
 
 def load(path):
     return json.loads(path.read_bytes())
+
+
+def seed_number(value):
+    """Seeds are recorded as "seed-N" by the driver and its reports; accept that form or a bare integer."""
+    if type(value) is int:
+        return value
+    match = re.fullmatch(r"seed-([0-9]+)", value) if isinstance(value, str) else None
+    return int(match.group(1)) if match else None
+
+
+def check_replay(key, summary):
+    """Bind a share directory's summary to the cell it is listed for (arm, seed and depth-target ratio)."""
+    reader, arm, design, seed = key
+    recorded_arm = (summary.get("arm") or {}).get("name") if isinstance(summary.get("arm"), dict) else summary.get("arm")
+    if recorded_arm != ARM_NAMES[arm] or seed_number(summary.get("seed")) != seed:
+        raise ValueError(f"summary.json for {key} records arm {recorded_arm!r}, seed {summary.get('seed')!r}")
+    if design in DESIGN_RATIOS:
+        env = summary.get("effective_lcm_env") or (summary.get("arm") or {}).get("env") or {}
+        try:
+            ratio = float(env.get("LCM_DEPTH_TARGET_RATIO", 0))
+        except (TypeError, ValueError):
+            ratio = None
+        if ratio != DESIGN_RATIOS[design]:
+            raise ValueError(f"summary.json for {key} records depth-target ratio {ratio!r}, not {DESIGN_RATIOS[design]}")
 
 
 def parse_rules(raw):
@@ -75,7 +101,7 @@ def read_cells(path, checkpoint):
     document = load(path)
     entries = document if isinstance(document, list) else document["cells"]
     presets = {} if isinstance(document, list) else document.get("presets", {})
-    cells, depths, identities = {}, {}, {}
+    cells, depths, identities, sources = {}, {}, {}, {}
     for row in entries:
         key = cell_key(row)
         reader, arm, design, seed = key
@@ -86,7 +112,12 @@ def read_cells(path, checkpoint):
         if row["share_dir"] is not None:
             file = path.parent / row["share_dir"] / "summary.json"
             if file.is_file():
+                # Both readers read one replay, so a summary may serve one arm, design and seed only.
+                replay = (arm, design, seed)
+                if sources.setdefault(file.resolve(), replay) != replay:
+                    raise ValueError(f"{key} reuses the summary of {sources[file.resolve()]}")
                 summary = load(file)
+                check_replay(key, summary)
                 depth = max((node["depth"] for event in summary.get("events", [])
                              for node in event.get("nodes", []) if node.get("depth") is not None), default=None)
                 if depth is not None:
@@ -106,6 +137,8 @@ def read_cells(path, checkpoint):
         if row["score_file"] is not None:
             file = path.parent / row["score_file"]
             if file.is_file():
+                if sources.setdefault(file.resolve(), key) != key:
+                    raise ValueError(f"{key} reuses the score receipt of {sources[file.resolve()]}")
                 if window != 272000:
                     raise ValueError(f"scored cell {key} has no 272k window record")
                 receipt = load(file)
@@ -113,9 +146,10 @@ def read_cells(path, checkpoint):
                 if receipt["schema"] != "score-s-v1" or recorded_row != checkpoint:
                     raise ValueError(f"wrong score schema or checkpoint for {key}")
                 recorded_arm = receipt.get("arm")
-                expected_arm = "LCMX-env-file-open" if arm == "open" else "LCMX-env-file"
-                if recorded_arm != expected_arm:
+                if recorded_arm != ARM_NAMES[arm]:
                     raise ValueError(f"score receipt arm {recorded_arm!r} does not match {key}")
+                if seed_number(receipt.get("seed")) != seed:
+                    raise ValueError(f"score receipt seed {receipt.get('seed')!r} does not match {key}")
                 issues = receipt["metrics"]["facts_kept"]["issues"]
                 if not isinstance(issues, list) or not all(isinstance(issue, str) for issue in issues):
                     raise ValueError(f"invalid facts_kept issues for {key}")
@@ -160,8 +194,11 @@ def feasibility_gate(report, arms, rule):
         if row["context_length"] != 272000 or row["ratio"] not in (0, 0.33):
             continue
         design = "D33" if row["ratio"] else "D0"
-        arm = "open" if row["arm"].endswith("-open") else "plain"
-        key = (arm, row["seed"], design)
+        arm = {name: label for label, name in ARM_NAMES.items()}.get(row["arm"])
+        seed = seed_number(row["seed"])
+        if arm is None or seed is None:
+            continue  # Another arm's run, or a smoke seed: not B1 evidence.
+        key = (arm, seed, design)
         if key in runs:
             raise ValueError(f"duplicate feasibility run: {key}")
         runs[key] = row
@@ -176,7 +213,10 @@ def feasibility_gate(report, arms, rule):
             default = runs.get((arm, seed, "D0"))
             target = runs.get((arm, seed, "D33"))
             floor_missing |= any(cause(run, "floor_not_recorded") for run in (default, target) if run)
+            # A seed qualifies with its target active and no named stop cause, under either rule (B1 card).
             qualifies &= bool(target and target["target_active"] and target[rule]
+                              and target.get("last_unmet_cause") is None
+                              and not any(event.get("cause") for event in target["events"])
                               and (rule == "met_any" or target["qualifies"]))
             if default and target:
                 before, after = default["event0"], target["event0"]
@@ -230,9 +270,11 @@ def paired_cell(cells, judged, rules, reader, arms, design, matched):
             strata[seed].append(sum(map(bool, successes[1::2])) - sum(map(bool, successes[::2])))
 
     limit = Fraction(str(rules["incomplete_max_share"]))
+    # The cap counts dropped items, or under "miss" the incomplete items scored as misses.
+    capped = counts["incomplete"] if rules["incomplete_items"] == "miss" else counts["dropped"]
     complete = (not missing and all(strata.values()) and not counts["unjudged"]
                 and not (rules["incomplete_items"] == "inconclusive" and counts["incomplete"])
-                and counts["dropped"] <= limit * counts["items"])
+                and capped <= limit * counts["items"])
     return {"reader": reader, "reader_arm": arms[0] if len(arms) == 1 else "pooled",
             "complete": complete, "missing_seeds": missing, **counts,
             "n_per_seed": {seed: len(strata.get(seed, [])) for seed in SEEDS},
@@ -267,7 +309,9 @@ def preset_eligibility(cells, readers, deep):
     wait, default = deep.get("wait_p90"), deep.get("default_wait_p90")
     measured = wait is not None and default is not None
     matched = deep.get("event0_matched") is True
-    if ((matched and any(map(point_miss, cells))) or cause not in (None, "untested", "n/a", "floor_not_recorded")
+    # A summariser route failure is a failed measurement, not a named stop cause: "not decided" (B1 card).
+    unnamed = (None, "untested", "n/a", "floor_not_recorded", "summariser_route_failed")
+    if ((matched and any(map(point_miss, cells))) or cause not in unnamed
             or (measured and wait > default)):
         return "not eligible"
     if (matched and active is True and "last_unmet_cause" in deep and cause is None and measured
