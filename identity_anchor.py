@@ -1720,7 +1720,8 @@ class IdentityAnchorMixin:
     # -- R4: coverage bound to the summarizer input ----------------------------
 
     def _identity_anchor_summary_input(self, chunk, full_map, view=(), raw_chunk=(), budget=None,
-                                       accounted_ids=(), copy_lookup=None, prepared_witnesses=None) -> Optional[list]:
+                                       accounted_ids=(), copy_lookup=None, prepared_witnesses=None, *,
+                                       prepared_end=None, fresh_tail_start=None) -> Optional[list]:
         """The summarizer input for ``chunk`` built TOGETHER with what each input row may claim:
         ``[(input_row, [store_id, ...]), ...]``, ``[]`` (no leaf can start), or None (today's input).
         - A live composite LCM recorded (R2 witness) claims its constituents: their text is in it.
@@ -1838,7 +1839,8 @@ class IdentityAnchorMixin:
         floor = count_messages_tokens(charged_chunk)
         return self._store_complete_input(chunk, claims, full_map, view, raw_chunk, frontier, carry,
                                           floor if budget is None else max(budget, floor), accounted_ids,
-                                          copy_lookup=copy_lookup, allow_retained_escape=self._retained_escape_enabled)
+                                          copy_lookup=copy_lookup, allow_retained_escape=self._retained_escape_enabled,
+                                          prepared_end=prepared_end, fresh_tail_start=fresh_tail_start)
 
     def _retained_escape_memo(self) -> dict:
         """Escape-covered identities for the session and its compression ancestors; never a source claim."""
