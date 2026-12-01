@@ -1073,6 +1073,16 @@ def _host_stream_deadline_seam() -> bool:
         getattr(host, "_current_aux_stream_deadline", None))
 
 
+def _active_host_stream_deadline() -> float:
+    if _host_stream_deadline_seam():
+        from agent.auxiliary_client import _current_aux_stream_deadline
+
+        deadline = _current_aux_stream_deadline()
+        if isinstance(deadline, (float, int)):
+            return deadline
+    return float("inf")
+
+
 def _host_stream_deadline_scope(deadline: float | None):
     """#605 D4: run the call inside min(host deadline, budget deadline) where the host exports the seam."""
     if deadline is None:

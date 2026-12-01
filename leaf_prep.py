@@ -556,18 +556,17 @@ class _LeafPrep:
             return
         if time.monotonic() < self._quota_until.get((job.hermes_home, job.db_path), 0):
             return
-        if (
-            hermes_auxiliary_compression_max_concurrency(job.hermes_home) == 1
-        ):  # D-7: the host's single aux slot
+        host_width = hermes_auxiliary_compression_max_concurrency(job.hermes_home)
+        if host_width == 1:  # D-7: the host's single aux slot
             return
         uri = Path(job.db_path).resolve().as_uri() + "?mode=ro"
         conn = sqlite3.connect(uri, uri=True, timeout=5.0, check_same_thread=False)
         try:
-            self._prepare_on(job, conn)
+            self._prepare_on(job, conn, host_width)
         finally:
             conn.close()
 
-    def _prepare_on(self, job: _Job, conn: sqlite3.Connection) -> None:
+    def _prepare_on(self, job: _Job, conn: sqlite3.Connection, host_width: int | None) -> None:
         from .compaction import select_oldest_leaf_chunk
         from .engine import (
             LeafPrepUnavailable,
@@ -579,6 +578,7 @@ class _LeafPrep:
             summarize_leaf_chunk_with_rescue,
         )
         from .escalation import summary_route_available
+        from .foreground_prefetch import release_preparation_slot, reserve_preparation_slot
         from .head_copy import is_known_head_copy
 
         config = job.config
@@ -690,6 +690,9 @@ class _LeafPrep:
                 blocking=False
             ):  # D-7: one worker model call per process
                 return
+            if not reserve_preparation_slot(host_width):
+                self._call_slot.release()
+                return
             try:
                 if self.generation(job.db_path) != job.generation:
                     return
@@ -730,6 +733,7 @@ class _LeafPrep:
                 )
                 return
             finally:
+                release_preparation_slot()
                 self._call_slot.release()
             if result.level == 3 and not result.level_3_verbatim:
                 return  # a truncation is never prepared; the foreground decides about level 3 (#652)

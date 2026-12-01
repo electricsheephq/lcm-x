@@ -13,6 +13,7 @@ from . import leaf_prep
 from .config import hermes_auxiliary_compression_max_concurrency, profile_bound
 from .escalation import (
     SweepBudgetExhausted,
+    _active_host_stream_deadline,
     _summary_call,
     _summary_model_chain,
     summarize_with_escalation,
@@ -28,14 +29,38 @@ _DIRECT_CALL_HEADROOM = 1.0  # Leave time to dispatch the direct call after a wa
 _PREPARATION_GRACE = 0.25
 _WORKER_LOCK = Lock()
 _ACTIVE_WORKERS = 0
+_ACTIVE_PREPARATIONS = 0
+
+
+def _widths(config, hermes_home):
+    width = max(1, min(4, getattr(config, "foreground_prefetch_width", 1)))
+    if width == 1:
+        return 1, None
+    host_width = hermes_auxiliary_compression_max_concurrency(hermes_home)
+    return (width if host_width is None else max(1, min(width, host_width))), host_width
 
 
 def effective_width(config, hermes_home):
-    width = max(1, min(4, getattr(config, "foreground_prefetch_width", 1)))
-    if width == 1:
-        return 1
-    host_width = hermes_auxiliary_compression_max_concurrency(hermes_home)
-    return width if host_width is None else max(1, min(width, host_width))
+    return _widths(config, hermes_home)[0]
+
+
+def reserve_preparation_slot(host_width):
+    global _ACTIVE_PREPARATIONS
+
+    with _WORKER_LOCK:
+        # Leave one host slot for a new direct call, even after the
+        # watchdog has released preparation's foreground exclusion mark.
+        if host_width is not None and host_width > 1 and _ACTIVE_WORKERS + _ACTIVE_PREPARATIONS >= host_width - 1:
+            return False
+        _ACTIVE_PREPARATIONS += 1
+        return True
+
+
+def release_preparation_slot():
+    global _ACTIVE_PREPARATIONS
+
+    with _WORKER_LOCK:
+        _ACTIVE_PREPARATIONS -= 1
 
 
 def is_planning(engine):
@@ -148,6 +173,13 @@ def _planning_engine(engine):
 
 def plan_successors(engine, state, leaf, dependent_ids, limit):
     """Reuse the foreground input path on a private view with a virtual frontier."""
+    return _plan_read_only(
+        engine, state, dependent_ids,
+        lambda shadow, state, ids: _plan_successors(shadow, state, leaf, ids, limit),
+    ) or []
+
+
+def _plan_read_only(engine, state, dependent_ids, plan):
     from .externalize import _payload_lookup_memo
     from .store_complete import _UID_COPY_SOURCES, _UID_DROP_INPUT
 
@@ -163,14 +195,26 @@ def plan_successors(engine, state, leaf, dependent_ids, limit):
             _UID_DROP_INPUT.set(scope)
         state_copy = copy.copy(state)
         state_copy.budget = copy.copy(state.budget)
-        return _plan_successors(shadow, state_copy, leaf, set(dependent_ids), limit)
+        return plan(shadow, state_copy, set(dependent_ids))
 
     # A speculative input that cannot be read is disposable. Let the real loop
     # run its normal input path, including any diagnostics and required writes.
     try:
         return copy_context().run(run)
     except Exception:
-        return []
+        return None
+
+
+def _prediction_request(engine, state, leaf):
+    if leaf.prepared is not None or not leaf.summary_input_chunk:
+        return None
+    text, clipped = engine._serialize_ordered_leaf_input(leaf.summary_input_chunk, leaf.summary_order, dry_run=True)
+    if not clipped and verbatim_source(text, engine._config.l3_truncate_tokens):
+        return None
+    source_tokens = count_messages_tokens(leaf.summary_input_chunk)
+    return leaf_request(
+        engine._config, text, source_tokens, engine._leaf_target_tokens(source_tokens), state.focus_topic, clipped,
+    )
 
 
 def _plan_successors(engine, state, leaf, dependent_ids, limit):
@@ -184,17 +228,10 @@ def _plan_successors(engine, state, leaf, dependent_ids, limit):
         if any(owner._conn.refused for owner in (engine._store, engine._dag, engine._lifecycle)):
             break
         leaf = next_leaf
-        if leaf.prepared is not None or not leaf.summary_input_chunk:
-            # Leave any pressure-dependent promotion or filter-only step to
-            # the real iteration before speculating about later requests.
+        request = _prediction_request(engine, state, leaf)
+        if request is None:
             break
-        text, clipped = engine._serialize_ordered_leaf_input(leaf.summary_input_chunk, leaf.summary_order, dry_run=True)
-        if not clipped and verbatim_source(text, engine._config.l3_truncate_tokens):
-            break
-        source_tokens = count_messages_tokens(leaf.summary_input_chunk)
-        requests.append(leaf_request(
-            engine._config, text, source_tokens, engine._leaf_target_tokens(source_tokens), state.focus_topic, clipped,
-        ))
+        requests.append(request)
     return requests
 
 
@@ -295,7 +332,7 @@ class _Speculation:
             with _WORKER_LOCK:
                 # Count even timed-out providers until they physically return.
                 # One slot stays available for the foreground call.
-                if _ACTIVE_WORKERS >= self.owner.width - 1:
+                if self.owner._worker_capacity() <= 0:
                     raise SweepBudgetExhausted("speculative summary capacity unavailable")
                 _ACTIVE_WORKERS += 1
                 self.started = True
@@ -331,8 +368,9 @@ class _Speculation:
 
 
 class ForegroundPrefetch:
-    def __init__(self, width):
+    def __init__(self, width, host_width=None):
         self.width = width
+        self.host_width = host_width
         self.lock = Lock()
         self.pool = None
         self.jobs = {}
@@ -340,12 +378,25 @@ class ForegroundPrefetch:
         self.disabled = False
         self.planned = self.hits = 0
 
+    @classmethod
+    def for_config(cls, config, hermes_home):
+        width, host_width = _widths(config, hermes_home)
+        return cls(width, host_width) if width > 1 else None
+
+    def _worker_capacity(self):
+        # Call under _WORKER_LOCK. Width limits speculative workers; the
+        # configured host limit also counts the background preparer.
+        capacity = self.width - 1 - _ACTIVE_WORKERS
+        if self.host_width is not None:
+            capacity = min(capacity, self.host_width - 1 - _ACTIVE_WORKERS - _ACTIVE_PREPARATIONS)
+        return capacity
+
     def prepare(self, engine, state, leaf, dependent_ids):
         self.pending = []
         if self.disabled or state.budget.catchup_open:
             return
         with _WORKER_LOCK:
-            capacity = self.width - 1 - _ACTIVE_WORKERS
+            capacity = self._worker_capacity()
         limit = min(capacity, state.max_leaf_passes - state.leaf_passes - 1)
         if limit > 0:
             self.pending = plan_successors(engine, state, leaf, dependent_ids, limit)
@@ -406,6 +457,76 @@ class ForegroundPrefetch:
         return (bool(self.jobs) and not self.disabled and not budget.catchup_open
                 and time.monotonic() <= budget.summary_deadline())
 
+    def reserve_leaf(self, engine, state, leaf, dependent_ids):
+        """Resolve a matching paid-for result before a refused iteration runs live selection."""
+        def preview(shadow, preview_state, ids):
+            preview_leaf = type(leaf)()
+            if not _plan_input(shadow, preview_state, preview_leaf, ids):
+                return None
+            if any(owner._conn.refused for owner in (shadow._store, shadow._dag, shadow._lifecycle)):
+                return None
+            return _prediction_request(shadow, preview_state, preview_leaf)
+
+        request = _plan_read_only(engine, state, dependent_ids, preview)
+        if request is None:
+            return None
+        key = _key(request)
+        future = self.jobs.pop(key, None)
+        if future is None:
+            return None
+        breaker = engine._summary_circuit_breaker
+        cached = self._wait_for_prediction(key, future, state.budget, breaker, prediction_only=True)
+        with self.lock:
+            return (key, cached) if self._can_replay(key, cached, state.budget, breaker) else None
+
+    def confirm_leaf(self, engine, state, leaf):
+        """Check the actual selection again before extraction or payload writes."""
+        key, cached = leaf.prediction
+        try:
+            request = _prediction_request(engine, state, leaf)
+        except Exception:
+            return None
+        with self.lock:
+            if request is not None and _key(request) == key and self._can_replay(
+                key, cached, state.budget, engine._summary_circuit_breaker,
+            ):
+                return cached
+        return None
+
+    def replay_leaf(self, engine, cached, budget):
+        result, speculation = cached
+        provenance = {}
+        with self.lock:
+            self._replay(speculation, budget, engine._summary_circuit_breaker, provenance)
+            self.hits += 1
+        summary, level = result
+        return summary, level, provenance["model"]
+
+    def _wait_for_prediction(self, key, future, budget, breaker, primary_route=None, *, prediction_only=False):
+        route = self._eligible_model(key, breaker)
+        host_deadline = float("inf") if future.done() else _active_host_stream_deadline()
+        now = time.monotonic()
+        wait = 0.0
+        if route is not None:
+            cutoff = budget.latest_summary_start(route)
+            if primary_route is not None:
+                cutoff = min(cutoff, budget.latest_summary_start(primary_route))
+            # Past the direct cutoff the cache is the only way this leaf
+            # can finish. Otherwise preserve time for the direct fallback.
+            deadline = budget.summary_deadline() if prediction_only or now > cutoff else cutoff - _DIRECT_CALL_HEADROOM
+            wait = min(deadline, host_deadline) - now
+        try:
+            cached = future.result(timeout=max(0.0, wait))
+        except Exception:
+            self.stop()
+            return None
+        return cached if time.monotonic() <= host_deadline else None
+
+    def _can_replay(self, key, cached, budget, breaker):
+        return (cached is not None and not self.disabled
+                and self._eligible_model(key, breaker) == cached[1].model
+                and time.monotonic() <= budget.summary_deadline())
+
     def summarize(self, summarize, *, budget, circuit_breaker, spend_guard, provenance, primary_route=None, **kwargs):
         arguments = dict(budget=budget, circuit_breaker=circuit_breaker, spend_guard=spend_guard, provenance=provenance)
         if self.disabled or budget.catchup_open:
@@ -416,37 +537,14 @@ class ForegroundPrefetch:
         key = _key(kwargs)
         future = self.jobs.pop(key, None)
         if future is not None:
-            route = self._eligible_model(key, circuit_breaker)
-            waiting = not future.done()
-            if waiting and self.jobs:
+            if not future.done() and self.jobs:
                 self._start(budget, circuit_breaker, spend_guard, reserved=1)
-            # Keep one physical slot for a direct call, even if a provider
-            # ignores its timeout. The next direct leaf seeds a new group.
-            now = time.monotonic()
-            wait = 0.0
-            if route is not None:
-                cutoff = budget.latest_summary_start(route)
-                if primary_route is not None:
-                    cutoff = min(cutoff, budget.latest_summary_start(primary_route))
-                # Past the direct cutoff the cache is the only way this leaf
-                # can finish. Otherwise preserve time for the direct fallback.
-                wait = (budget.summary_deadline() - now if now > cutoff
-                        else cutoff - now - _DIRECT_CALL_HEADROOM)
-            try:
-                cached = future.result(timeout=max(0.0, wait))
-            except Exception:
-                self.stop()
-                cached = None
-            if cached is not None:
-                result, speculation = cached
-                with self.lock:
-                    current_model = self._eligible_model(key, circuit_breaker)
-                    hit = (not self.disabled and current_model == speculation.model
-                           and time.monotonic() <= budget.summary_deadline())
-                    if hit:
-                        self._replay(speculation, budget, circuit_breaker, provenance)
-                        self.hits += 1
-                if hit:
+            cached = self._wait_for_prediction(key, future, budget, circuit_breaker, primary_route)
+            with self.lock:
+                if self._can_replay(key, cached, budget, circuit_breaker):
+                    result, speculation = cached
+                    self._replay(speculation, budget, circuit_breaker, provenance)
+                    self.hits += 1
                     return result
             if cached is not None or self.jobs:
                 self.stop()
