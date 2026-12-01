@@ -24,6 +24,7 @@ COMMON_ENV = {"LCM_CONTEXT_THRESHOLD": "0.5", "LCM_SUMMARY_REASONING_EFFORT": "l
 DEFAULTED_ENV_PREFIXES = ("LCM_FRESH_TAIL_", "LCM_LEAF_CHUNK_")
 # Storage paths the driver sets inside each run directory (s2lib/arms.py HARNESS_KEYS); they are not arm settings.
 HARNESS_KEYS = ("LCM_DATABASE_PATH", "LCM_HERMES_BASE_DIR")
+CP_RUN_KEYS = ("arm", "seed", "run", "context_length", "effective_lcm_env", "worktree_head")
 # Causes that are not a named stop cause (preset rule, B1 card).
 UNNAMED_CAUSES = (None, "untested", "n/a", "floor_not_recorded", "summariser_route_failed")
 DESIGN_BY_RATIO = {0.0: "D0", 0.33: "D33", 0.12: "D12"}
@@ -141,6 +142,9 @@ def read_runs(run_dirs, material_root, presets, checkpoint):
 
         cpdir = directory / f"cp-{checkpoint}"
         cp = load(cpdir / "summary.json") if cpdir.is_dir() else None
+        # The checkpoint must belong to its run before any of its events are read (D12 dmax included).
+        if cp is not None and any(cp.get(key) != summary.get(key) for key in CP_RUN_KEYS):
+            raise ValueError(f"{cpdir}: checkpoint metadata differs from its run")
         # B1's deepest depth per design: the whole run, not only the scored checkpoint's event prefix.
         depth = None if window == 1000000 else max((node["depth"] for record in (summary, cp or {}) for event in record.get("events", [])
                      for node in event.get("nodes", []) if node.get("depth") is not None), default=None)
@@ -160,12 +164,13 @@ def read_runs(run_dirs, material_root, presets, checkpoint):
         for record, path in ((summary, directory), (cp, cpdir)):
             if record.get("material_sha256") != digests[seed]:
                 raise ValueError(f"material digest mismatch: {path}/summary.json")
-        if any(cp.get(key) != summary.get(key) for key in ("arm", "seed", "run", "context_length", "effective_lcm_env",
-                                                    "worktree_head")):
-            raise ValueError(f"{cpdir}: checkpoint metadata differs from its run")
+        # The scorer picks result rows by arm and kind; each one must come from this checkpoint.
+        stale = [row.get("checkpoint_row") for row in map(json.loads, filter(str.strip, (
+            (cpdir / "results.jsonl").read_text().splitlines() if (cpdir / "results.jsonl").exists() else [])))
+            if row.get("arm") == arm_name and row.get("kind") == "probe" and row.get("checkpoint_row") != checkpoint]
+        if stale:
+            raise ValueError(f"{cpdir}: result rows from checkpoint {stale[0]!r}, not {checkpoint}")
         receipt = score(material, cpdir, arm_name)
-        if str(receipt.get("run")) != "1":
-            raise ValueError(f"{cpdir}: scored answers come from run {receipt.get('run')!r}, not run r1")
         if receipt.get("checkpoint_row", receipt.get("checkpoint_id")) != checkpoint:
             raise ValueError(f"{cpdir}: wrong score checkpoint")
         facts = receipt["metrics"]["facts_kept"]
@@ -179,6 +184,8 @@ def read_runs(run_dirs, material_root, presets, checkpoint):
             # No measurement (or no reader to key it by): a missing cell, so pairing sees it and the ordered rule
             # can still use another reader's complete point loss. A failed pin's placeholder never counts as a reader.
             continue
+        if str(receipt.get("run")) != "1":
+            raise ValueError(f"{cpdir}: scored answers come from run {receipt.get('run')!r}, not run r1")
         run["reader"] = identity
         cell = (identity, ARM_LABELS[arm_name], design, seed)
         if cell in sources:
@@ -215,19 +222,25 @@ def bind_judged(judged_rows, cells):
         probe = ((cells.get(key[:4]) or (None, None))[0] or {}).get(key[4])
         if probe is None:
             raise ValueError(f"judged row {key} names no scored answer in these run directories")
+        if probe.get("answer") is None:
+            raise ValueError(f"judged row {key} judges an item with no recorded answer")
         if answer_sha256(probe) != digest:
             raise ValueError(f"judged row {key} judged a different answer than the scored one")
         judged[key] = success
     return judged
 
 
-def check_presets(presets, feasibility):
-    """A preset's target state and stop cause come from its own runs; a hand-written value that differs refuses."""
+def check_presets(presets, feasibility, arms=ARMS):
+    """A preset's target state and stop cause come from its own runs on the compared reader arms; a hand-written value
+    that differs refuses."""
     derived = {}
     for label, deep in presets.items():
-        rows = [row for row in feasibility["runs"] if row["design"] == label and row["context_length"] == 272000]
+        rows = [row for row in feasibility["runs"] if row["design"] == label and row["context_length"] == 272000
+                and ARM_LABELS.get(row["arm"]) in arms]
         active = bool(rows) and all(row["target_active"] for row in rows)
-        causes = {row["last_unmet_cause"] for row in rows} - {None}
+        causes = {row["last_unmet_cause"] for row in rows}
+        causes |= {event.get("cause") for row in rows for event in row.get("events", [])}
+        causes -= {None}
         named = sorted(str(c) for c in causes if c not in UNNAMED_CAUSES)
         cause = named[0] if named else (sorted(map(str, causes))[0] if causes else None)
         for field, value in (("target_active", active), ("last_unmet_cause", cause)):
@@ -480,7 +493,8 @@ def main(argv=None):
         presets = load(args.presets) if args.presets else {}
         cells, depths, feasibility = read_runs(args.run_dirs, args.material, presets, rules["checkpoint"])
         identities = {reader: reader for reader, _, _, _ in cells}
-        presets = check_presets(presets, feasibility)
+        mode = rules["reader_arms"]
+        presets = check_presets(presets, feasibility, (mode,) if mode in ARMS else ARMS)
         judged = bind_judged(read_judged(args.judged, rules["checkpoint"]), cells)
         result = evaluate(cells, presets, feasibility, judged, rules)
         result.update(schema="b1-verdict-v1", checkpoint=rules["checkpoint"],
