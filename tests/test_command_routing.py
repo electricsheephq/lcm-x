@@ -22,8 +22,7 @@ HELP = """LCM command help
 - /lcm doctor source: read-only scan for legacy blank-source rows
 - /lcm doctor source apply: backup-first normalization of legacy blank-source rows to unknown
 - /lcm doctor retention: read-only retention analysis for stored session footprint and age
-- /lcm doctor retention archive: read-only whole-database preview of archive-first raw-row retention
-- /lcm doctor retention archive apply: backup- and archive-first delete of fully summarized raw rows (requires LCM_RETENTION_ARCHIVE_ENABLED=true)
+- /lcm doctor retention archive: read-only whole-database preview of archive-first raw-row retention and per-table footprint
 - /lcm backup: create a timestamped SQLite backup before any future cleanup workflow
 - /lcm rotate: preview a tail-preserving in-place compact of the active session (read-only)
 - /lcm rotate apply: refused on Hermes (#1141); use /compress here N
@@ -41,7 +40,7 @@ DOCTOR_ERROR = (
     "`clean lifecycle apply`, `repair`, `repair apply`, `repair schema-stamp`, "
     "`repair schema-stamp apply`, `source`, `source apply`, and `retention` as "
     "extra subcommands, plus `repair level3`, `repair level3 apply`, "
-    "`retention archive`, and `retention archive apply`."
+    "and `retention archive`."
 )
 ERRORS = {
     "status": "`/lcm status` does not accept extra arguments.",
@@ -63,7 +62,6 @@ HANDLER_CASES = (
     ("doctor source", "_doctor_source_text", None),
     ("doctor retention", "_doctor_retention_text", None),
     ("doctor retention archive", "_doctor_retention_archive_text", None),
-    ("doctor retention archive apply", "_doctor_retention_archive_apply_text", None),
     ("DOCTOR RETENTION ARCHIVE", "_doctor_retention_archive_text", None),
     ("doctor clean apply", "_doctor_clean_apply_text", None),
     ("doctor clean lifecycle", "_doctor_clean_lifecycle_text", None),

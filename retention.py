@@ -1,46 +1,32 @@
-"""Row-level retention for ``lcm.db``: opt-in, archive-first aging of summarized raw messages.
+"""Row-level retention analysis for ``lcm.db``: read-only eligibility preview and footprint.
 
 Invariant I2 treats stored raw rows as the source of truth, and no supported path bounds
-``lcm.db`` growth: sessions accumulate raw message rows forever. This module gives operators
-a growth valve that respects the same doctrine. Raw message rows leave the live store only
-when they are provably non-authoritative — every row of the session is already absorbed into
-a leaf summary node, the whole session sits below the conversation's published lifecycle
-frontier, nothing is pinned, no assertion source references it, and it has aged past a
-configured threshold — and only after durable evidence exists: a gzip JSONL archive that is
-read back and hash-verified, plus a full SQLite backup, both completed before the first
-DELETE.
+``lcm.db`` growth: sessions accumulate raw message rows forever. This module is the diagnostic
+half of a growth valve that respects the same doctrine. ``scan_archive_candidates`` reports —
+without touching anything — which sessions are already non-authoritative: every row absorbed
+into a leaf summary, the whole session below the conversation's published lifecycle frontier,
+nothing pinned, no assertion source referencing it, aged past a configured threshold.
+``scan_db_footprint`` breaks the file down per table (dbstat when available) and counts the
+externalized payload store, so operators can see where growth actually lives.
 
-Summary nodes, temporal rollups, lifecycle state, and session lineage are never archived or
-deleted, so DAG walk-down and recall provenance keep pointing at stable node ids. Only
-raw-row content moves to the archive files under the LCM backup directory.
+No mutation path ships here. A row-deleting apply would change what recall and resume see and
+must land together with that doctrine discussion and a recall-visible archive readback; until
+then this module only measures. Nothing runs automatically.
 
-Nothing here runs automatically. ``/lcm doctor retention archive`` is the read-only preview;
-``/lcm doctor retention archive apply`` requires ``LCM_RETENTION_ARCHIVE_ENABLED=true``
-(see docs/operator-guide.md). Deleted rows return to the SQLite freelist; with the default
-``auto_vacuum=none`` the file reuses those pages in place and does not shrink — growth
-stops, size does not. Shrinking requires rewriting a backup offline, off the hot connection.
+The whole-database ``/lcm rotate`` snapshot remains the only supported way to reset a store,
+and deleted-then-vacuumed pages on a live holder-blocked database do not shrink the file;
+growth control must be designed with those two facts in mind (see docs/operator-guide.md).
 """
 
 from __future__ import annotations
 
-import gzip
-import hashlib
-import json
 import logging
 import sqlite3
 import time
-import uuid
-from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
 from .engine_registry import live_bound_session_ids
-from .maintenance import backup_database
-from .store import (
-    delete_chunk_inflight,
-    delete_host_uid_bindings,
-    delete_message_relations,
-)
 
 logger = logging.getLogger(__name__)
 
@@ -48,7 +34,6 @@ logger = logging.getLogger(__name__)
 # lineage); literal here so the gate holds on every lineage without an import cycle risk.
 SIDECAR_SESSION_PREFIX = "lcm-sidecar:"
 
-MANIFEST_SCHEMA = 1
 ARCHIVE_SUBDIR = "retention"
 MAX_PREVIEW_CANDIDATES = 10
 
@@ -269,280 +254,60 @@ def scan_archive_candidates(engine, *, days: int | None = None) -> dict[str, Any
     return result
 
 
-class ArchiveScopeMismatch(RuntimeError):
-    """The archived store-id set no longer matches the database scope; deletion must not run."""
+def scan_db_footprint(engine) -> dict[str, Any]:
+    """Per-table byte breakdown of lcm.db, plus the externalized payload store.
 
-
-def _row_digest(row: dict[str, Any]) -> str:
-    """sha256 over the canonical JSON of one raw-row dict; detects any post-export change."""
-    return hashlib.sha256(
-        json.dumps(row, sort_keys=True, default=str).encode("utf-8")
-    ).hexdigest()
-
-
-def _export_archive(engine, candidates: list[dict[str, Any]], *, days: int) -> dict[str, Any]:
-    """Write the gzip JSONL archive and manifest; every line is a full raw row dict."""
-    store = engine._store
-    conn = store.connection
-    archive_dir = Path(engine.backup_dir()) / ARCHIVE_SUBDIR
-    # Second-granularity stamps collide between concurrent or rapid runs; the uuid
-    # suffix makes each run's artifacts distinct, and the existence guard below refuses
-    # to replace artifacts even if paths somehow coincide.
-    run_ts = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime()) + "-" + uuid.uuid4().hex[:6]
-    archive_path = archive_dir / f"{store.db_path.stem}-retention-{run_ts}.jsonl.gz"
-    manifest_path = archive_dir / f"{store.db_path.stem}-retention-{run_ts}.manifest.json"
-    tmp_path = archive_path.with_suffix(".tmp")
-    if archive_path.exists() or manifest_path.exists() or tmp_path.exists():
-        return {"error": "refusing to overwrite existing retention archive artifacts",
-                "archive_path": "", "manifest_path": "", "manifest": None,
-                "archive_sha256": "", "rows": 0}
-    manifest: dict[str, Any] = {
-        "schema": MANIFEST_SCHEMA,
-        "tool": "lcm doctor retention archive apply",
-        "created_at": datetime.now(timezone.utc).isoformat(),
-        "database_path": str(store.db_path),
-        "days": days,
-        "sessions": {},
-        "archive": archive_path.name,
-        "archive_rows": 0,
-        "archive_sha256": "",
-    }
-    try:
-        archive_dir.mkdir(parents=True, exist_ok=True)
-        digest = hashlib.sha256()
-        row_total = 0
-        with gzip.open(tmp_path, "wb") as handle:
-            for candidate in candidates:
-                session_id = candidate["session_id"]
-                rows = _rows(
-                    conn,
-                    "SELECT * FROM messages WHERE session_id = ? ORDER BY store_id",
-                    (session_id,),
-                )
-                store_ids = []
-                row_digests = {}
-                for row in rows:
-                    store_ids.append(int(row["store_id"]))
-                    row_digests[str(int(row["store_id"]))] = _row_digest(row)
-                    line = json.dumps({"session_id": session_id, "row": row},
-                                      sort_keys=True, default=str).encode("utf-8") + b"\n"
-                    digest.update(line)
-                    handle.write(line)
-                manifest["sessions"][session_id] = {
-                    "row_count": len(rows),
-                    "store_ids": store_ids,
-                    "row_digests": row_digests,
-                }
-                row_total += len(rows)
-        manifest["archive_rows"] = row_total
-        manifest["archive_sha256"] = digest.hexdigest()
-        tmp_path.replace(archive_path)
-        manifest_path.write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n",
-                                 encoding="utf-8")
-    except (sqlite3.Error, OSError) as exc:
-        if tmp_path is not None:
-            try:
-                tmp_path.unlink(missing_ok=True)
-            except OSError:
-                pass
-        return {"error": f"archive export failed: {exc}", "archive_path": "",
-                "manifest_path": "", "manifest": None, "archive_sha256": "", "rows": 0}
-    return {"error": None, "archive_path": str(archive_path), "manifest_path": str(manifest_path),
-            "manifest": manifest, "archive_sha256": manifest["archive_sha256"], "rows": row_total}
-
-
-def _verify_archive(archive_path: str, manifest: dict[str, Any]) -> dict[str, Any]:
-    """Re-read the archive from disk and recompute every durability claim before any DELETE."""
-    try:
-        digest = hashlib.sha256()
-        seen: dict[str, list[int]] = {}
-        with gzip.open(archive_path, "rb") as handle:
-            for line in handle:
-                digest.update(line)
-                record = json.loads(line.decode("utf-8"))
-                seen.setdefault(str(record["session_id"]), []).append(int(record["row"]["store_id"]))
-    except (OSError, sqlite3.Error, ValueError, KeyError) as exc:
-        return {"error": f"archive readback failed: {exc}"}
-    if digest.hexdigest() != manifest["archive_sha256"]:
-        return {"error": "readback hash mismatch"}
-    for session_id, facts in manifest["sessions"].items():
-        if sorted(seen.get(session_id, [])) != sorted(facts["store_ids"]):
-            return {"error": f"readback store-id set mismatch for session {session_id}"}
-    if sum(seen_total for seen_total in map(len, seen.values())) != manifest["archive_rows"]:
-        return {"error": "readback row total mismatch"}
-    return {"error": None}
-
-
-def _delete_archived_rows(engine, manifest: dict[str, Any], *, days: int) -> int:
-    """Delete exactly the archived raw rows in one transaction; raise on any scope drift.
-
-    Three in-transaction re-checks run under the write lock before the first DELETE:
-    a full eligibility re-scan (frontier, pins, coverage, assertion refs, lifecycle and
-    age must still hold), the live store-id set per session, and a sha256 digest of
-    every live row against the export manifest. Any drift raises ArchiveScopeMismatch
-    and the transaction rolls back with the database unchanged.
+    Uses SQLite's dbstat virtual table when available; a compiled-out dbstat or a
+    locked one degrades to file-level facts only and says so via ``source``. This
+    is read-only and deliberately cheap: it makes the preview actionable, so an
+    operator can see whether growth lives in raw rows, FTS indexes, summaries, or
+    payload files before choosing any policy.
     """
     store = engine._store
     conn = store.connection
-    session_ids = sorted(manifest["sessions"])
-    scope_exists = ("SELECT 1 FROM temp.lcm_retention_archive_scope AS scope"
-                    " WHERE scope.session_id = messages.session_id")
-    with store._write_lock, store.atomic(immediate=True):
-        rescan = scan_archive_candidates(engine, days=days)
-        if rescan["error"]:
-            raise ArchiveScopeMismatch(
-                f"eligibility re-scan inside the delete transaction failed: {rescan['error']};"
-                " no rows were deleted"
-            )
-        rescoped = {str(item["session_id"]) for item in rescan["candidates"]}
-        if rescoped != set(session_ids):
-            raise ArchiveScopeMismatch(
-                "eligible scope changed between export and delete "
-                f"(manifest {len(session_ids)} sessions, live scope {len(rescoped)});"
-                " no rows were deleted"
-            )
-        for session_id in session_ids:
-            facts = manifest["sessions"][session_id]
-            digests = facts["row_digests"]
-            live_ids = set()
-            for row in _rows(
-                conn,
-                "SELECT * FROM messages WHERE session_id = ? ORDER BY store_id",
-                (session_id,),
-            ):
-                store_id = int(row["store_id"])
-                live_ids.add(store_id)
-                if digests.get(str(store_id)) != _row_digest(dict(row)):
-                    raise ArchiveScopeMismatch(
-                        f"row {store_id} of session {session_id} changed after export;"
-                        " no rows were deleted"
-                    )
-            if live_ids != set(facts["store_ids"]):
-                raise ArchiveScopeMismatch(
-                    f"archive/database scope mismatch for session {session_id}; "
-                    "no rows were deleted"
-                )
-        conn.execute("DROP TABLE IF EXISTS temp.lcm_retention_archive_scope")
-        conn.execute("CREATE TEMP TABLE lcm_retention_archive_scope"
-                     " (session_id TEXT PRIMARY KEY) WITHOUT ROWID")
-        conn.executemany("INSERT INTO temp.lcm_retention_archive_scope (session_id) VALUES (?)",
-                         [(session_id,) for session_id in session_ids])
-        rows_sql = "SELECT store_id FROM messages WHERE EXISTS (" + scope_exists + ")"
-        deleted_store_ids = sorted(int(row[0]) for row in conn.execute(rows_sql))
-        # The ingest ledger / occurrence_bindings rows are deliberately PRESERVED:
-        # they carry replay identity for archived rows, and no archive-aware identity
-        # path exists yet. Deleting them is a doctrine decision outside this slice.
-        delete_message_relations(conn, rows_sql)
-        delete_host_uid_bindings(conn, rows_sql)
-        delete_chunk_inflight(conn, rows_sql)
-        cursor = conn.execute("DELETE FROM messages WHERE EXISTS (" + scope_exists + ")")
-        archive_chunks = getattr(engine, "_archive_chunks_for_messages", None)
-        if callable(archive_chunks) and deleted_store_ids:
-            archive_chunks(deleted_store_ids, connection=conn)
-        conn.execute("DROP TABLE temp.lcm_retention_archive_scope")
-        return int(cursor.rowcount or 0)
-
-
-def _page_facts(engine) -> dict[str, Any]:
-    conn = engine._store.connection
+    footprint: dict[str, Any] = {
+        "source": "unavailable", "db_path": str(store.db_path),
+        "file_bytes": 0, "page_size": 0, "page_count": 0, "freelist_pages": 0,
+        "auto_vacuum": -1, "tables": [], "payload_dir": "", "payload_files": 0,
+        "payload_bytes": 0, "error": None,
+    }
     try:
-        return {
-            "auto_vacuum": int(conn.execute("PRAGMA auto_vacuum").fetchone()[0]),
-            "pages_before": int(conn.execute("PRAGMA page_count").fetchone()[0]),
-            "pages_after": int(conn.execute("PRAGMA page_count").fetchone()[0]),
-            "freelist_after": int(conn.execute("PRAGMA freelist_count").fetchone()[0]),
-        }
+        footprint["page_size"] = int(conn.execute("PRAGMA page_size").fetchone()[0])
+        footprint["page_count"] = int(conn.execute("PRAGMA page_count").fetchone()[0])
+        footprint["freelist_pages"] = int(conn.execute("PRAGMA freelist_count").fetchone()[0])
+        footprint["auto_vacuum"] = int(conn.execute("PRAGMA auto_vacuum").fetchone()[0])
+        footprint["file_bytes"] = footprint["page_count"] * footprint["page_size"]
+    except sqlite3.Error as exc:
+        footprint["error"] = f"page facts failed: {exc}"
+        return footprint
+    try:
+        rows = _rows(conn, """
+            SELECT m.name AS name, m.type AS kind, COUNT(s.pageno) AS pages
+            FROM dbstat s
+            JOIN sqlite_master m ON m.name = s.name
+            GROUP BY m.name
+            ORDER BY pages DESC, name ASC
+        """)
+        footprint["source"] = "dbstat"
+        footprint["tables"] = [
+            {"name": r["name"], "kind": r["kind"], "pages": int(r["pages"]),
+             "bytes": int(r["pages"]) * footprint["page_size"]}
+            for r in rows[:20]
+        ]
     except sqlite3.Error:
-        return {"auto_vacuum": -1, "pages_before": -1, "pages_after": -1, "freelist_after": -1}
-
-
-def run_archive_apply(engine) -> dict[str, Any]:
-    """Archive-verified deletion of summarized raw rows. Opt-in, backup-first, never automatic.
-
-    Order is load-bearing: gate -> preview -> full SQLite backup -> gzip JSONL archive ->
-    readback verification -> single-transaction delete that re-scan re-checks eligibility
-    and compares a sha256 digest of every live row against the manifest. Any failure
-    before the delete leaves the database byte-identical in row content.
-    """
-    config = getattr(engine, "_config", None)
-    days = int(getattr(config, "retention_archive_days", 30))
-    result: dict[str, Any] = {
-        "status": "error", "error": None, "days": days, "backup_path": "", "backup_size": 0,
-        "archive_path": "", "manifest_path": "", "archived_sessions": 0, "archived_messages": 0,
-        "archive_sha256": "", "messages_deleted": 0, "pages_before": 0, "pages_after": 0,
-        "freelist_after": 0, "auto_vacuum": 0, "notes": [],
-    }
-    if not getattr(config, "retention_archive_enabled", False):
-        result["status"] = "denied"
-        result["error"] = "retention archive apply is disabled by default"
-        result["note"] = ("set LCM_RETENTION_ARCHIVE_ENABLED=true only in trusted operator "
-                          "environments")
-        result["notes"] = [result["note"] + "; no rows were deleted"]
-        return result
-
-    scan = scan_archive_candidates(engine, days=days)
-    if scan["error"]:
-        result["error"] = f"retention scan failed: {scan['error']}"
-        return result
-    if not scan["candidates"]:
-        result["status"] = "noop"
-        result["notes"] = ["no sessions are eligible; nothing was archived or deleted"]
-        return result
-
-    backup = backup_database(engine)
-    if backup.get("error"):
-        result["error"] = f"backup failed: {backup['error']}"
-        return result
-    result["backup_path"] = str(backup.get("backup_path", ""))
-    result["backup_size"] = int(backup.get("backup_size") or 0)
-
-    export = _export_archive(engine, scan["candidates"], days=days)
-    if export["error"]:
-        result["error"] = export["error"]
-        return result
-
-    verification = _verify_archive(export["archive_path"], export["manifest"])
-    if verification["error"]:
-        result["error"] = f"archive verification failed: {verification['error']}"
-        result["archive_path"] = export["archive_path"]
-        return result
-
-    facts = _page_facts(engine)
+        # dbstat is a compile-time option and can also refuse under lock pressure;
+        # the file-level facts above remain valid.
+        footprint["source"] = "file-only"
     try:
-        deleted = _delete_archived_rows(engine, export["manifest"], days=days)
-    except (ArchiveScopeMismatch, sqlite3.Error) as exc:
-        result["error"] = str(exc)
-        result["archive_path"] = export["archive_path"]
-        result["notes"] = ["apply rolled back; the database is unchanged and the backup remains valid"]
-        return result
+        from .externalize import get_large_output_storage_dir
 
-    after = _page_facts(engine)
-    result["status"] = "ok"
-    result["error"] = None
-    result["archived_sessions"] = len(export["manifest"]["sessions"])
-    result["archived_messages"] = int(export["manifest"]["archive_rows"])
-    result["archive_path"] = export["archive_path"]
-    result["manifest_path"] = export["manifest_path"]
-    result["archive_sha256"] = export["archive_sha256"]
-    result["messages_deleted"] = deleted
-    result["auto_vacuum"] = after["auto_vacuum"]
-    result["pages_before"] = facts["pages_before"]
-    result["pages_after"] = after["pages_after"]
-    result["freelist_after"] = after["freelist_after"]
-    if after["auto_vacuum"] != 0 and after["freelist_after"] > 0:
-        try:
-            conn = engine._store.connection
-            conn.execute("PRAGMA incremental_vacuum")
-            conn.commit()
-        except sqlite3.Error:
-            logger.debug("incremental vacuum after retention archive failed", exc_info=True)
-        after = _page_facts(engine)
-        result["pages_after"] = after["pages_after"]
-        result["freelist_after"] = after["freelist_after"]
-    result["notes"] = [
-        "summary nodes, temporal rollups, lifecycle state, and session lineage remain in the"
-        " live store; archived raw rows are recallable from the JSONL archive files",
-        ("reclaimed pages return to the freelist and are reused in place; with auto_vacuum=none"
-         " the file stops growing but does not shrink (rewrite the backup offline to shrink)"),
-    ]
-    return result
+        payload_dir = get_large_output_storage_dir(
+            engine._config, getattr(engine, "_hermes_home", ""), create=False)
+        footprint["payload_dir"] = str(payload_dir)
+        if payload_dir.is_dir():
+            files = [p for p in payload_dir.rglob("*") if p.is_file()]
+            footprint["payload_files"] = len(files)
+            footprint["payload_bytes"] = sum(p.stat().st_size for p in files)
+    except Exception:  # noqa: BLE001 - payload store may be foreign, remote, or absent
+        logger.debug("payload footprint scan failed", exc_info=True)
+    return footprint

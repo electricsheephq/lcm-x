@@ -201,7 +201,41 @@ def test_preview_command_renders_read_only_output(tmp_path):
         assert "status: preview" in text
         assert "eligible_sessions: 1" in text
         assert "note: read-only preview" in text
-        assert "summary nodes, rollups, lifecycle state and session lineage" in text
+        assert "footprint:" in text
+        assert "db_file:" in text
+        assert "externalized_payloads:" in text
+        assert "no row-deleting apply ships" in text
+    finally:
+        engine.shutdown()
+
+
+def test_footprint_breaks_the_database_down_per_table(tmp_path):
+    engine = _engine(tmp_path / "lcm.db", tmp_path / "home")
+    try:
+        _seed(engine, "old-clean", conversation="conv-a")
+        for i in range(30):
+            engine._store.append(
+                "S", {"role": "user", "content": f"bulk {i} " + " pad" * 60,
+                      "timestamp": time.time()},
+                token_estimate=50, conversation_id="conv")
+        engine._store.connection.commit()
+        fp = retention.scan_db_footprint(engine)
+        assert fp["error"] is None
+        assert fp["db_path"] == str(tmp_path / "lcm.db")
+        assert fp["page_size"] > 0 and fp["page_count"] > 0
+        assert fp["file_bytes"] == fp["page_count"] * fp["page_size"]
+        # dbstat is compile-time optional; either source is honest, but the
+        # breakdown must appear exactly when the source claims it.
+        names = {t["name"] for t in fp["tables"]}
+        if fp["source"] == "dbstat":
+            assert "messages" in names
+            assert all(t["bytes"] == t["pages"] * fp["page_size"] for t in fp["tables"])
+            assert sorted((t["pages"] for t in fp["tables"]), reverse=True)[:5] == \
+                [t["pages"] for t in fp["tables"][:5]]
+        else:
+            assert fp["source"] == "file-only"
+            assert fp["tables"] == []
+        assert fp["payload_dir"]
     finally:
         engine.shutdown()
 

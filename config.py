@@ -1102,7 +1102,6 @@ ENV_FIELD_SPECS: tuple[_EnvFieldSpec, ...] = (
     _EnvFieldSpec("embedding_query_spend_backoff_seconds", "LCM_EMBEDDING_QUERY_SPEND_BACKOFF_SECONDS", float),
     _EnvFieldSpec("new_session_retain_depth", "LCM_NEW_SESSION_RETAIN_DEPTH", int),
     _EnvFieldSpec("doctor_clean_apply_enabled", "LCM_DOCTOR_CLEAN_APPLY_ENABLED", bool),
-    _EnvFieldSpec("retention_archive_enabled", "LCM_RETENTION_ARCHIVE_ENABLED", bool),
     _EnvFieldSpec("retention_archive_days", "LCM_RETENTION_ARCHIVE_DAYS", int),
     _EnvFieldSpec("empty_lifecycle_gc_enabled", "LCM_EMPTY_LIFECYCLE_GC_ENABLED", bool),
     _EnvFieldSpec("empty_lifecycle_gc_threshold", "LCM_EMPTY_LIFECYCLE_GC_THRESHOLD", int),
@@ -1549,16 +1548,11 @@ class LCMConfig:
     # Safety gate: destructive `/lcm doctor clean apply` workflow is disabled by default.
     doctor_clean_apply_enabled: bool = False
 
-    # -- Retention archive ---
-    # Opt-in gate: destructive `/lcm doctor retention archive apply` is disabled
-    # by default. Raw message rows leave the live store only after a full SQLite
-    # backup plus a write-verified gzip JSONL archive, and only for sessions
-    # fully covered by summary nodes and past the published frontier. Summary
-    # nodes, temporal rollups, lifecycle state and session lineage always
-    # remain (docs/operator-guide.md).
-    retention_archive_enabled: bool = False
-    # A session's summarized raw rows become archive-eligible only after it
-    # has been quiet for at least this many days.
+    # -- Retention analysis ---
+    # Read-only age threshold for `/lcm doctor retention archive`: a session's
+    # fully summarized raw rows are reported as archive-eligible only after it
+    # has been quiet for at least this many days. No mutation path ships with
+    # this setting (docs/operator-guide.md).
     retention_archive_days: int = 30
 
     # -- Lifecycle GC ---

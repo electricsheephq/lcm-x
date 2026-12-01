@@ -31,7 +31,6 @@ ROUTES = (
     Route(("doctor", "repair", "schema-stamp"), "_doctor_repair_schema_stamp_text"),
     Route(("doctor", "repair", "schema-stamp", "apply"), "_doctor_repair_schema_stamp_apply_text"),
     Route(("doctor", "source", "apply"), "_doctor_source_apply_text"),
-    Route(("doctor", "retention", "archive", "apply"), "_doctor_retention_archive_apply_text"),
     Route(("doctor", "retention", "archive"), "_doctor_retention_archive_text"),
     Route(("backup",), "_backup_text"),
     Route(("rotate",), "_rotate_text"),
@@ -51,7 +50,7 @@ FALLBACK_HELP = {
         "`clean lifecycle apply`, `repair`, `repair apply`, `repair schema-stamp`, "
         "`repair schema-stamp apply`, `source`, `source apply`, and `retention` as "
         "extra subcommands, plus `repair level3`, `repair level3 apply`, "
-        "`retention archive`, and `retention archive apply`."
+        "and `retention archive`."
     ),
     "backup": "`/lcm backup` does not accept extra arguments.",
     "rotate": "`/lcm rotate` accepts an optional `apply` subcommand.",

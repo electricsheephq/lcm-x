@@ -98,7 +98,7 @@ from .chunking import (
 from .embedding_maintenance import clear_incremental_embedding_failures
 from .embedding_maintenance import incremental_embedding_state as incremental_embedding_state
 from .engine_registry import live_bound_session_ids
-from .retention import MAX_PREVIEW_CANDIDATES, run_archive_apply, scan_archive_candidates
+from .retention import MAX_PREVIEW_CANDIDATES, scan_archive_candidates, scan_db_footprint
 from .embedding_provider import (
     EmbeddedDocumentBatch,
     EmbeddingProviderError,
@@ -521,8 +521,7 @@ def _help_text(error: str | None = None) -> str:
         "- /lcm doctor source: read-only scan for legacy blank-source rows",
         "- /lcm doctor source apply: backup-first normalization of legacy blank-source rows to unknown",
         "- /lcm doctor retention: read-only retention analysis for stored session footprint and age",
-        "- /lcm doctor retention archive: read-only whole-database preview of archive-first raw-row retention",
-        "- /lcm doctor retention archive apply: backup- and archive-first delete of fully summarized raw rows (requires LCM_RETENTION_ARCHIVE_ENABLED=true)",
+        "- /lcm doctor retention archive: read-only whole-database preview of archive-first raw-row retention and per-table footprint",
         "- /lcm backup: create a timestamped SQLite backup before any future cleanup workflow",
         "- /lcm rotate: preview a tail-preserving in-place compact of the active session (read-only)",
         "- /lcm rotate apply: refused on Hermes (#1141); use /compress here N",
@@ -1442,37 +1441,29 @@ def _doctor_retention_archive_text(engine) -> str:
             lines.append(f"  ... {len(scan['candidates']) - MAX_PREVIEW_CANDIDATES} more")
     else:
         lines.append("result: no sessions are eligible for retention archiving")
+    fp = scan_db_footprint(engine)
+    lines.append("footprint:")
+    lines.append(f"  db_file: {fp['file_bytes']} bytes ({fp['page_count']} pages, "
+                 f"{fp['freelist_pages']} free, auto_vacuum={fp['auto_vacuum']})")
+    if fp["error"]:
+        lines.append(f"  error: {fp['error']}")
+    if fp["source"] == "dbstat":
+        for item in fp["tables"][:10]:
+            lines.append(f"  - {item['name']}: {item['bytes']} bytes")
+    else:
+        lines.append("  per-table breakdown unavailable (dbstat compiled out or locked); "
+                     "file-level facts only")
+    lines.append(f"  externalized_payloads: {fp['payload_files']} file(s), "
+                 f"{_archive_bytes_label(fp['payload_bytes'])} under {fp['payload_dir']}")
     lines += [
-        "note: read-only preview — no rows were deleted",
+        "note: read-only preview — nothing was deleted or modified",
         "note: eligibility requires every raw row covered by a summary node, below the "
         "published frontier, unpinned, assertion-free, aged, and unbound",
-        "note: apply deletes only archived raw message rows; summary nodes, rollups, "
-        "lifecycle state and session lineage remain",
-        f"note: apply requires LCM_RETENTION_ARCHIVE_ENABLED=true and writes archives to "
-        f"{scan['archive_dir']}",
+        "note: per-table bytes are dbstat page counts x page_size; the payload store holds "
+        "externalized tool output that lives outside lcm.db",
+        "note: no row-deleting apply ships in this build; /lcm rotate remains the only "
+        "supported store reset",
     ]
-    return "\n".join(lines)
-
-
-def _doctor_retention_archive_apply_text(engine) -> str:
-    result = run_archive_apply(engine)
-    lines = ["LCM doctor retention archive apply", f"status: {result['status']}"]
-    if result["error"]:
-        lines.append(f"error: {result['error']}")
-    for key, label in (
-        ("days", "retention_days"), ("backup_path", "backup_path"),
-        ("backup_size", "backup_size"), ("archive_path", "archive_path"),
-        ("manifest_path", "manifest_path"), ("archived_sessions", "archived_sessions"),
-        ("archived_messages", "archived_messages"), ("archive_sha256", "archive_sha256"),
-        ("messages_deleted", "messages_deleted"),
-    ):
-        if result.get(key):
-            lines.append(f"{label}: {result[key]}")
-    if result["status"] == "ok":
-        lines.append(f"pages: {result['pages_before']} -> {result['pages_after']} "
-                     f"(freelist={result['freelist_after']}, auto_vacuum={result['auto_vacuum']})")
-    for note in result["notes"]:
-        lines.append(f"note: {note}")
     return "\n".join(lines)
 
 

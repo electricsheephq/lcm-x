@@ -402,7 +402,6 @@ without changing its behavior until removal.
 | `LCM_EMBEDDING_QUERY_SPEND_BACKOFF_SECONDS` | `float` | `60.0` | — | — |
 | `LCM_NEW_SESSION_RETAIN_DEPTH` | `int` | `2` | — | — |
 | `LCM_DOCTOR_CLEAN_APPLY_ENABLED` | `bool` | `false` | — | — |
-| `LCM_RETENTION_ARCHIVE_ENABLED` | `bool` | `false` | — | — |
 | `LCM_RETENTION_ARCHIVE_DAYS` | `int` | `30` | `>= 1` | — |
 | `LCM_EMPTY_LIFECYCLE_GC_ENABLED` | `bool` | `true` | — | — |
 | `LCM_EMPTY_LIFECYCLE_GC_THRESHOLD` | `int` | `200` | — | — |

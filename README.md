@@ -662,6 +662,9 @@ Available commands:
 - `/lcm doctor source apply` - backup-first normalization of legacy blank-source
   rows to `unknown`
 - `/lcm doctor retention` - read-only retention analysis
+- `/lcm doctor retention archive` - read-only whole-database preview of summarized,
+  frontier-below, aged raw-row candidates plus a per-table footprint of `lcm.db` and
+  the externalized payload store; nothing is deleted or modified
 - `/lcm backup` - timestamped SQLite backup. The snapshot holds the database only; copy the externalized payload directory named in the output alongside it when moving a backup to another host.
 - `/lcm rotate` - read-only preview of an in-place tail-preserving compact of
   the active session
