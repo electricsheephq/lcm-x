@@ -555,7 +555,7 @@ def test_derivation_refusals(cli_runs, capsys, case, message):
     }
     if case == "cp-head":
         patch_json(directory / "cp-1023/summary.json", worktree_head="f" * 40)
-    elif case in ("head", "no-head"):
+    elif case in ("head", "no-head", "window"):
         for path in (directory / "summary.json", directory / "cp-1023/summary.json"):
             patch_json(path, **updates[case])
     elif case == "metadata":
@@ -634,6 +634,122 @@ def test_a_judged_row_for_an_answer_not_scored_refuses(cli_runs, capsys):
     with pytest.raises(SystemExit) as exc:
         run_cli(runs.values(), "--judged", "judged.jsonl")
     assert exc.value.code == 2 and "names no scored answer" in capsys.readouterr().err
+
+
+def test_a_d12_checkpoint_from_another_head_refuses(cli_runs, capsys):
+    runs, create = cli_runs
+    d12 = create("mechanics-only", "plain", "D12", 1)
+    event, = b1.load(d12 / "cp-1023/summary.json")["events"]
+    patch_json(d12 / "cp-1023/summary.json", worktree_head="f" * 40, events=[event | dict(nodes=[{"depth": 9}])])
+    with pytest.raises(SystemExit) as exc:
+        run_cli([*runs.values(), d12])
+    assert exc.value.code == 2 and "differs from its run" in capsys.readouterr().err
+
+
+def test_an_empty_checkpoint_after_a_failed_pin_is_a_missing_cell(cli_runs):
+    runs, _ = cli_runs
+    change_answers(runs[READERS[0], "plain", "D33", 1], 4, "I do not know")
+    cp = runs[READERS[1], "plain", "D33", 2] / "cp-1023"
+    patch_json(cp / "summary.json", reader_readback=dict(model="UNREAD", effort="UNREAD", pin_ok=False), status="FAILED")
+    (cp / "results.jsonl").write_text("")
+    result = run_cli(runs.values())
+    assert result["step5"] == {"verdict": "FAIL", "reason": "point loss exceeds 0.05"}
+
+
+def test_a_named_preset_stop_counts_even_before_a_later_route_failure(cli_runs):
+    runs, create = cli_runs
+    digest = "a" * 64
+    write(Path("presets.json"), {"preset-1": dict(env_file_sha256=digest, wait_p90=3, default_wait_p90=3,
+                                                 event0_matched=True)})
+    presets = [create(reader, arm, "preset-1", seed, ratio="0.2", digest=digest)
+               for reader, arm, seed in product(READERS, ("plain", "open"), b1.SEEDS)]
+    event, = b1.load(presets[0] / "summary.json")["events"]
+    stop = dict(sweep_this_event=False, depth_target_met=False)
+    patch_json(presets[0] / "summary.json", events=[
+        event, event | stop | dict(event=1, row_index=1024, stop_reason="time_budget_exhausted"),
+        event | stop | dict(event=2, row_index=1100, stop_reason="summary_route_unavailable"),
+    ])
+    result = run_cli([*runs.values(), *presets], "--presets", "presets.json")
+    assert result["presets"] == {"preset-1": "not eligible"}
+
+
+def test_a_judged_row_for_an_item_with_no_answer_refuses(cli_runs, capsys):
+    runs, _ = cli_runs
+    directory = runs[READERS[0], "plain", "D33", 1]
+    fact = fact_id(1, 0)
+    write_rows(directory / "cp-1023/results.jsonl", [row for row in result_rows(directory) if row["probe_id"] != fact])
+    write_rows(Path("judged.jsonl"), [dict(reader=READERS[0], reader_arm="plain", design="D33", seed=1, fact_id=fact,
+                                           checkpoint=1023, success=True, answer_sha256=b1.answer_sha256({}))])
+    with pytest.raises(SystemExit) as exc:
+        run_cli(runs.values(), "--judged", "judged.jsonl")
+    assert exc.value.code == 2 and "no recorded answer" in capsys.readouterr().err
+
+
+def test_result_rows_from_another_checkpoint_refuse(cli_runs, capsys):
+    runs, _ = cli_runs
+    directory = runs[READERS[0], "plain", "D33", 1]
+    write_rows(directory / "cp-1023/results.jsonl", [row | dict(checkpoint_row=900) for row in result_rows(directory)])
+    with pytest.raises(SystemExit) as exc:
+        run_cli(runs.values())
+    assert exc.value.code == 2 and "result rows from checkpoint 900" in capsys.readouterr().err
+
+
+def test_preset_fields_come_only_from_the_compared_reader_arms(cli_runs):
+    runs, create = cli_runs
+    write(Path("rules.json"), RULES | {"reader_arms": "plain"})
+    digest = "a" * 64
+    write(Path("presets.json"), {"preset-1": dict(env_file_sha256=digest, wait_p90=3, default_wait_p90=3,
+                                                 event0_matched=True)})
+    presets = {(reader, arm, seed): create(reader, arm, "preset-1", seed, ratio="0.2", digest=digest)
+               for reader, arm, seed in product(READERS, ("plain", "open"), b1.SEEDS)}
+    unused = presets[READERS[0], "open", 1] / "summary.json"
+    event, = b1.load(unused)["events"]
+    patch_json(unused, events=[event, event | dict(event=1, row_index=1024, sweep_this_event=False,
+                                                   depth_target_met=False, stop_reason="time_budget_exhausted")])
+    result = run_cli([*runs.values(), *presets.values()], "--presets", "presets.json")
+    assert result["presets"] == {"preset-1": "eligible"}
+
+
+@pytest.mark.parametrize("change", ["no-kind", "mixed-run"])
+def test_every_scored_row_comes_from_this_checkpoint_of_run_r1(cli_runs, capsys, change):
+    runs, _ = cli_runs
+    directory = runs[READERS[0], "plain", "D33", 1]
+    rows = result_rows(directory)
+    if change == "no-kind":
+        rows[1].pop("kind")
+        rows[1]["checkpoint_row"] = 900
+    else:
+        rows[1]["run"] = "2"
+    write_rows(directory / "cp-1023/results.jsonl", rows)
+    with pytest.raises(SystemExit) as exc:
+        run_cli(runs.values())
+    assert exc.value.code == 2 and ("checkpoint 900" if change == "no-kind" else "not run r1") in capsys.readouterr().err
+
+
+def test_a_judged_row_for_a_blank_answer_refuses(cli_runs, capsys):
+    runs, _ = cli_runs
+    directory = runs[READERS[0], "plain", "D33", 1]
+    fact = fact_id(1, 0)
+    change_answers(directory, 1, "  ")
+    write_rows(Path("judged.jsonl"), [dict(reader=READERS[0], reader_arm="plain", design="D33", seed=1, fact_id=fact,
+                                           checkpoint=1023, success=True, answer_sha256=scored_answer(directory, fact))])
+    with pytest.raises(SystemExit) as exc:
+        run_cli(runs.values(), "--judged", "judged.jsonl")
+    assert exc.value.code == 2 and "no recorded answer" in capsys.readouterr().err
+
+
+def test_an_omitted_answer_in_a_judge_class_is_a_miss_not_unjudged(cli_runs):
+    runs, _ = cli_runs
+    change_answers(runs[READERS[0], "plain", "D33", 1], 1, None)
+    cell = next(c for c in run_cli(runs.values())["cells"] if c["reader"] == READERS[0] and c["reader_arm"] == "plain")
+    assert (cell["unjudged"], cell["point_count"], cell["complete"]) == (0, -1, True)
+
+
+def test_a_checkpoint_without_its_summary_is_a_missing_cell(cli_runs):
+    runs, _ = cli_runs
+    (runs[READERS[0], "plain", "D33", 1] / "cp-1023/summary.json").unlink()
+    result = run_cli(runs.values())
+    assert result["step5"] == {"verdict": "INCONCLUSIVE", "reason": "missing or incomplete evidence"}
 
 
 def test_duplicate_derived_cell_names_both_directories(cli_runs, capsys):
