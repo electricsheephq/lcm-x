@@ -4351,7 +4351,7 @@ class CompactionMixin:
         self._last_compacted_store_id = leaf.published_frontier
         published_ids = set(leaf.source_store_ids)
         escaped = [row for row in leaf.pending_escapes if row[0] in published_ids]
-        self._record_retained_escape(escaped)
+        self._record_retained_escape(escaped, state.host_messages)  # #2819: copies in view keep coverage
         if escaped and not self._compress_escaped:
             sid, role, kind = escaped[0]
             more = ", +%d more: %s" % (len(escaped) - 1, ",".join(str(s[0]) for s in escaped[1:])) if len(escaped) > 1 else ""

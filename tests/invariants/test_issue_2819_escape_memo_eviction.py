@@ -179,3 +179,95 @@ def test_2819_fresh_engine_after_708_escapes(tmp_path, summaries, lines):
         assert all(engine._identity_anchor_covered_view(m, {}, frontier) for m in copies)
     finally:
         engine.shutdown()
+
+
+def _older_field(tmp_path, lines):
+    """#3202's refused rows (2460-2520) sit below the 708-row batch (from 3158): an EARLIER escape's copies,
+    still in the view, are what the big batch evicted. Store order E1..E60, D, R1..R708, X, tail; host order
+    D, X, the E copies, the R copies, tail. Pass 1's chunk is D and escapes E; 20 new rows move X out of the
+    fresh tail, and pass 2's chunk is X and escapes the 708 R rows."""
+    from tests.test_host_uid_shadow import _state_db
+
+    _state_db(tmp_path, [("S", None, None)])
+    tail_count = 20 + 60 + ESCAPED + 2
+    engine = _engine(tmp_path, False, **{**SETTINGS, "fresh_tail_count": tail_count})
+    early = [{"role": "user", "content": f"[E{i:04d}] earlier retained {i}", "message_uid": f"early-{i:04d}",
+              "timestamp": 1.0 + i / 100} for i in range(1, 61)]
+    d_rows = [_chunk_row(i) | {"content": f"[D{i:02d}] first chunk {i}"} for i in range(10)]
+    retained = [_retained(i) for i in range(1, ESCAPED + 1)]
+    x_rows = [_chunk_row(i) | {"content": f"[X{i:02d}] second chunk {i}", "timestamp": 6_000.0 + i} for i in range(20)]
+    tail = [{"role": "user", "content": "[tail] latest question", "timestamp": 9_000.0},
+            {"role": "assistant", "content": "[tail] latest answer", "timestamp": 9_001.0}]
+    engine.ingest([*early, *d_rows, *retained, *x_rows, *tail])
+    view = [*d_rows, *x_rows, *[dict(r) for r in early], *[dict(r) for r in retained], *tail]
+    engine._ingest_cursor = len(view)
+    view, first = _pass(engine, view, lines)
+    assert first["escaped"] == 60, first["warnings"]
+    view = [*view, *_new_turns("G", 10, 8_000.0)]
+    engine.ingest(view)
+    engine._ingest_cursor = len(view)
+    view, second = _pass(engine, view, lines)
+    assert second["escaped"] == ESCAPED, second["warnings"]
+    early_ids = [int(r["store_id"]) for r in _rows(engine)][:60]
+    head = next(i for i, m in enumerate(view) if "[E0001]" in m.get("content", ""))
+    assert [m["content"][-12:] for m in view[head + 1:head + 60]][-1].endswith("retained 60")
+    _later_budget(engine, view[head:])
+    engine._config.fresh_tail_count = tail_count
+    return engine, view, early_ids, head
+
+
+def test_2819_older_escape_copies_survive_a_later_708_batch(tmp_path, summaries, lines):
+    engine, view, early_ids, head = _older_field(tmp_path, lines)
+    try:
+        frontier = _frontier(engine)
+        assert set(early_ids) <= set(engine._retained_escape_memo().values())
+        assert all(engine._identity_anchor_covered_view(m, {}, frontier) for m in view[head:head + 60])
+        before, added, trace = len(_rows(engine)), 0, []
+        view = [*view, *_new_turns("N", 400, 10_000.0)]  # the E and R copies leave the fresh tail
+        engine.ingest(view)
+        engine._ingest_cursor = len(view)
+        added += 800
+        for turn in range(5):
+            view = [*view, *_new_turns(f"P{turn}-", 1, 30_000.0 + 10 * turn)]
+            added += 2
+            engine.ingest(view)
+            engine._ingest_cursor = len(view)
+            view, step = _pass(engine, view, lines)
+            trace.append((step["reason"], step["frontier"]))
+        assert not any(reason == LINEAGE for reason, _f in trace), trace
+        assert trace[-1][1] > frontier, trace
+        assert len(_rows(engine)) == before + added
+    finally:
+        engine.shutdown()
+
+
+def test_2819_guard_still_refuses_a_copy_with_no_memo_proof(tmp_path):
+    """Control (the #2815 P5 probe, with a view): rows whose host copies are NOT in the view handed to the
+    writer are still trimmed to the 256 highest ids, and an evicted copy, which has no memo entry and no
+    lineage, is still refused. Only rows with a copy in view are pinned."""
+    from hermes_lcm.compaction import _CompressionState, _LeafState
+    from hermes_lcm.dag import SummaryNode
+    from tests.invariants.test_issue_2815_part2_prefix_retry import build, digest, node_sources, row
+
+    engine = build(tmp_path)
+    try:
+        stored = [row(i) for i in range(1, 601)]
+        engine.ingest(stored)
+        copies = [dict(m) for m in stored]
+        for start in range(0, 600, 50):
+            engine._record_retained_escape([(sid, "user", "shown") for sid in range(start + 1, start + 51)],
+                                           copies[300:])
+        assert set(engine._retained_escape_memo().values()) == set(range(45, 601))  # 301..600 pinned, then the 256 highest of the rest
+        engine._dag.add_node(SummaryNode(session_id="S", summary="synthetic covered originals",
+                                         source_ids=list(range(1, 601)), token_count=5, created_at=1.0))
+        engine._last_compacted_store_id = 600
+        before, before_nodes = digest(engine), node_sources(engine)
+        assert not engine._identity_anchor_covered_view(copies[0], {}, 600)
+        assert engine._identity_anchor_covered_view(copies[300], {}, 600)
+        state = _CompressionState(working_messages=[copies[0]])
+        action, result = engine._prepare_leaf_input(state, _LeafState(to_compact=[copies[0]]), set(), lambda *_a: 0)
+        assert (action, result) == ("break", None)
+        assert state.noop_reason == LINEAGE
+        assert digest(engine) == before and node_sources(engine) == before_nodes
+    finally:
+        engine.shutdown()
