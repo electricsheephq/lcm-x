@@ -125,6 +125,11 @@ function Get-CheckoutCommit {
     # install.sh's `git -C "$REPO_ROOT" rev-parse HEAD`, accepted only as a full 40-hex SHA.
     $git = Get-Command -Name git -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
     if (-not $git) { return $null }
+    # A caller may set $PSNativeCommandUseErrorActionPreference = $true; then a native
+    # git failure (exit 128 on a checkout without .git) becomes a terminating error
+    # under $ErrorActionPreference = 'Stop' and the $LASTEXITCODE check never runs.
+    # Same local override Invoke-HermesCli uses; the exit-code check below stays.
+    $PSNativeCommandUseErrorActionPreference = $false
     $output = & $git.Source -C $RepoRoot rev-parse HEAD 2>$null
     if ($LASTEXITCODE -ne 0) { return $null }
     $sha = (@($output) -join "`n").Trim()

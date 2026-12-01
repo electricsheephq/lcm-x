@@ -115,6 +115,9 @@ def _hermes_stub_dir() -> Path:
         _stub_dir = Path(tempfile.mkdtemp(prefix="lcmx-hermes-stub-"))
         atexit.register(_rmtree, _stub_dir)
         (_stub_dir / "hermes").write_bytes(_HERMES_STUB_SH.encode("ascii"))
+        if os.name != "nt":
+            # shutil.which() needs the execute bit on POSIX for the extensionless stub.
+            os.chmod(_stub_dir / "hermes", 0o755)
         (_stub_dir / "hermes.cmd").write_bytes(_HERMES_STUB_CMD.encode("ascii").replace(b"\n", bytes((13, 10))))
     return _stub_dir
 
@@ -1184,7 +1187,7 @@ def test_existing_companion_is_preserved_and_not_reinstalled(tmp_path, hermes_ho
     assert result.returncode == 0, result.stderr
     assert [line.split(" args=")[1] for line in _calls(log)] == ["-p default plugins enable hermes-lcm-x"]
     assert f"Companion already present; preserving {companion}. To replace explicitly:" in result.stdout
-    assert f"plugins install electricsheephq/lcm-x/companions/hermes-lcm-x-local-embeddings --force --ref" \
+    assert "plugins install electricsheephq/lcm-x/companions/hermes-lcm-x-local-embeddings --force --ref" \
         in result.stdout
 
 
