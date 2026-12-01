@@ -1,0 +1,421 @@
+"""Prepared leaves must account for every host row their publication removes."""
+
+import json
+import logging
+import random
+import time
+from collections import Counter
+from copy import deepcopy
+from types import SimpleNamespace
+
+import pytest
+
+from hermes_lcm import escalation, host_uid_emit, leaf_prep
+from tests.harness import engine_context, pin_char_counter
+from tests.invariants.test_p1e_cold_tails import committed_rows
+from tests.test_host_uid_shadow import _m, _state_db
+
+pytestmark = pytest.mark.issue(3191)
+START = 1_795_000_000
+PROMPT = 20_520
+SUMMARY = "Earlier turns.\nExpand for details about: turns"
+
+
+@pytest.fixture(params=["on", None], ids=["uids-on", "uids-unset"])
+def uid_mode(monkeypatch, request):
+    if request.param is None:
+        monkeypatch.delenv("LCM_HOST_MESSAGE_UID", raising=False)
+    else:
+        monkeypatch.setenv("LCM_HOST_MESSAGE_UID", request.param)
+    return request.param
+
+
+@pytest.fixture(autouse=True)
+def offline(monkeypatch):
+    pin_char_counter(monkeypatch)
+    monkeypatch.setattr(escalation, "_invoke_summary_llm", lambda *a, **k: SUMMARY)
+    monkeypatch.setattr(leaf_prep, "hermes_auxiliary_compression_max_concurrency", lambda _home: 2)
+    monkeypatch.setattr(leaf_prep, "time", SimpleNamespace(monotonic=lambda: 100.0))
+    monkeypatch.setattr(time, "time", lambda: float(START))
+    monkeypatch.setattr(time, "monotonic", lambda: 100.0)
+    monkeypatch.setattr(time, "perf_counter", lambda: 100.0)
+
+
+def _home(path):
+    home = path / "home"
+    home.mkdir(parents=True)
+    _state_db(home, [("S", None, None)])
+
+
+def _session(path, *, budget=300, sweep=False, **overrides):
+    settings = dict(
+        window=40_000, conversation_id="conv", platform="telegram",
+        fresh_tail_count=2, leaf_chunk_tokens=budget, dynamic_leaf_chunk_enabled=True,
+        dynamic_leaf_chunk_max=budget, temporal_rollups_enabled=False,
+        embeddings_enabled=False, background_leaf_prep_enabled=True, context_threshold=0.5,
+        threshold_full_sweep_enabled=sweep, depth_target_ratio=0.0,
+    )
+    return engine_context(path, **(settings | overrides))
+
+
+def _message(label, length=100, role="user", **extra):
+    return _m(role, f"row {label} " + "x" * length, START + label * 10, f"row-{label}", **extra)
+
+
+def _rows(engine):
+    return committed_rows(engine._store.db_path, "S")
+
+
+def _prepare(engine, monkeypatch, through):
+    prep = leaf_prep._LeafPrep()
+    monkeypatch.setattr(leaf_prep, "_LEAF_PREP", prep)
+    ids = tuple(range(1, through + 1))
+    prep._cache[str(engine._store.db_path), "conv"] = [
+        leaf_prep.PreparedLeaf(
+            "S", "conv", engine._store_complete_frontier(), ids,
+            leaf_prep.committed_coverage_digest(engine._store.connection, ids),
+            leaf_prep.route_fingerprint(engine._config), SUMMARY, 1, "stub", 250, 12,
+        ),
+    ]
+    return prep
+
+
+def _observe_publications(engine, monkeypatch):
+    published = []
+    publish = engine._publish_leaf_node
+
+    def observe(node, **kwargs):
+        excluded = set(kwargs["publication_excluded_store_ids"])
+        proofs = {copy: source for copy, source in engine._store_complete_copy_exclusion_proofs.items()
+                  if copy in excluded}
+        result = publish(node, **kwargs)
+        published.append((tuple(node.source_ids), proofs))
+        return result
+
+    monkeypatch.setattr(engine, "_publish_leaf_node", observe)
+    return published
+
+
+def _shape(row, content=None):
+    calls = row.get("tool_calls") or []
+    if isinstance(calls, str):
+        calls = json.loads(calls)
+    return (
+        row["role"], row["content"] if content is None else content,
+        row.get("tool_call_id") or "", row.get("tool_name") or row.get("name") or "",
+        json.dumps(calls, sort_keys=True),
+    )
+
+
+def _missing(engine, rows, output, published, composites=(), *, above=0):
+    """Count surviving payloads by occurrence. Excluded copies require a publication proof."""
+    by_id = {row["store_id"]: row for row in rows}
+    accounted = Counter(sid for sources, copies in published for sid in (*sources, *copies))
+    assert all(count == 1 for count in accounted.values()), accounted
+    parts_by_shape = {_shape(merged): parts for merged, parts in composites}
+    retained = Counter()
+    for row in output:
+        remainder = engine._generated_context_carrier_remainder(row)
+        content = row["content"] if remainder is None else remainder
+        parts = parts_by_shape.get(_shape(row, content))
+        if parts is None:
+            retained[_shape(row, content)] += 1
+        else:
+            retained.update(map(_shape, parts))
+
+    missing = []
+    for sid, row in by_id.items():
+        if sid <= above or sid in accounted:
+            continue
+        shape = _shape(row)
+        if retained[shape]:
+            retained[shape] -= 1
+        else:
+            missing.append(sid)
+    return missing
+
+
+def _covers_or_retains_twins(engine, rows, output, published, composites, twins):
+    by_id = {row["store_id"]: row for row in rows}
+    sources = {sid for covered, _ in published for sid in covered}
+    missing = _missing(engine, rows, output, published, composites)
+    # A fixture twin may still have the identical bound occurrence in the list
+    # or already covered. Publication must eventually have its own proof.
+    for copy, bound in twins.items():
+        assert _shape(by_id[copy]) == _shape(by_id[bound])
+        if copy in missing and (bound in sources or bound not in missing):
+            missing.remove(copy)
+    return missing
+
+
+def _barrier_view(twins):
+    head = [_message(i, 460, "assistant" if i % 2 else "user") for i in range(4)]
+    echo = _message(4, 17, "assistant")
+    rest = [_message(i, 62) for i in range(5, 12)]
+    retained = [_message(i, 12, "assistant" if i % 2 else "user") for i in range(12, 30)]
+    call = _message(30, 0, "assistant", tool_calls=[
+        {"id": "lookup", "type": "function", "function": {"name": "lookup", "arguments": "{}"}},
+    ])
+    result = _message(31, 14, "tool", tool_call_id="lookup")
+    history = [*head, echo, *rest, *retained, call, result]
+    copies = [{k: v for k, v in row.items() if k not in ("message_uid", "timestamp")} for row in (call, result)]
+    prompts = [_message(34, 2600), _message(35, 40)]
+    backlog = [_message(i, 90, "assistant" if i % 2 else "user") for i in range(36, 82)]
+    composite = _m("user", "\n\n".join(row["content"] for row in prompts), prompts[0]["timestamp"])
+    return [*history, *copies] if twins else history, history, prompts, backlog, composite
+
+
+@pytest.mark.parametrize("with_twins", [True, False], ids=["barrier-twins", "barrier"])
+def test_barrier_keeps_both_prompts_across_two_passes(tmp_path, monkeypatch, caplog, uid_mode, with_twins):
+    _home(tmp_path)
+    prep = leaf_prep._LeafPrep()
+    monkeypatch.setattr(leaf_prep, "_LEAF_PREP", prep)
+    seed, history, prompts, backlog, composite = _barrier_view(with_twins)
+    with _session(tmp_path, budget=720, sweep=False) as warm:
+        warm.ingest(deepcopy(seed))
+
+    with _session(tmp_path, budget=720, sweep=False) as cold, caplog.at_level(logging.INFO):
+        assert cold._ingest_cursor_needs_reconcile and cold._ingest_cursor == 0
+        cold.ingest(deepcopy(history))
+        assert cold._ingest_cursor == len(history)
+        ingested = [*history, *prompts, *backlog]
+        cold.ingest(deepcopy(ingested))
+        view = [*history[:12], composite, *history[12:], *backlog]
+        rows = _rows(cold)
+        prompt_ids = [row["store_id"] for row in rows if row["content"] in {p["content"] for p in prompts}]
+        assert prompt_ids == ([35, 36] if with_twins else [33, 34])
+        assert len(view) == 79
+        old_frontier = cold._store_complete_frontier()
+        assert old_frontier == 0
+        cold.last_prompt_tokens = PROMPT
+        cold._prepare_leaves_after_turn(ingested)
+        assert prep.wait_idle(10)
+        chain = prep.ready_chain(cold._store.db_path, "conv", old_frontier)
+        assert len(chain) == 4, prep.status()
+
+        published = _observe_publications(cold, monkeypatch)
+        output = cold.compress(view, current_tokens=PROMPT)
+        assert _rows(cold) == rows
+        assert cold._last_compression_status == "compacted"
+        # Exit assembly merges the narration directly before the retained tool call.
+        narration, call = history[-3:-1]
+        emission = dict(call, content="\n".join(row["content"].strip() for row in (narration, call)))
+        composites = [(composite, prompts), (emission, [narration, call])]
+        twins = {33: 31, 34: 32} if with_twins else {}
+        missing = _covers_or_retains_twins(cold, rows, output, published, composites, twins)
+        composite_returned = any(composite["content"] in row["content"] for row in output)
+        assert not missing, (missing, composite_returned, prompt_ids, published)
+        assert prep.counters["promoted"] == 0, (composite_returned, prompt_ids, published)
+        assert prep.counters["rejected_host_unit_split"] == len(chain)
+        assert "reason=host_unit_split" in caplog.text
+        assert published == [(tuple(range(1, 13)), {})]
+        assert not prep.has_cached_leaf(cold._store.db_path, "conv", None)
+
+        cold.note_turn_complete()
+        output = cold.compress(output, current_tokens=PROMPT)
+        assert _rows(cold) == rows
+        missing = _missing(cold, rows, output, published, composites)
+        proofs = {sid: proof for _, copies in published for sid, proof in copies.items()}
+        assert not missing and proofs == twins, (missing, proofs, twins, published)
+
+
+def _reconciled(engine, monkeypatch, stored):
+    engine.ingest(deepcopy(stored))
+    monkeypatch.setattr(engine, "_ingest_messages", lambda messages, **kwargs: messages)
+    return _rows(engine)
+
+
+def _omit_mapping(engine, monkeypatch, row):
+    mapper = engine._get_store_id_map_for_messages
+
+    def without_row(messages, *args, **kwargs):
+        mapped = mapper(messages, *args, **kwargs)
+        mapped.pop(id(row), None)
+        return mapped
+
+    monkeypatch.setattr(engine, "_get_store_id_map_for_messages", without_row)
+
+
+def _observe_matches(engine, monkeypatch):
+    match = engine._match_prepared_leaf
+    observations = []
+
+    def observe(candidate, *args, **kwargs):
+        mapped = engine._compress_run.store_ids_by_message_id
+        tried = []
+
+        def observe_consumption(chunk, *a, **k):
+            result = consumption(chunk, *a, **k)
+            tried.append((len(chunk), result))
+            return result
+
+        consumption = engine._prepared_chunk_consumption
+        with monkeypatch.context() as patch:
+            patch.setattr(engine, "_prepared_chunk_consumption", observe_consumption)
+            result = match(candidate, *args, **kwargs)
+        if tried:
+            observations.append((
+                tuple(mapped.get(id(row)) for row in candidate), tried,
+                None if result is None else len(result[1]),
+            ))
+        return result
+
+    monkeypatch.setattr(engine, "_match_prepared_leaf", observe)
+    return observations
+
+
+def test_unmapped_row_after_prepared_range_survives(tmp_path, monkeypatch, uid_mode):
+    _home(tmp_path)
+    stored = [_message(i, 9_300 if i < 2 else 100) for i in range(7)]
+    first, second, unmapped, *tail = stored
+    # Pass a reconciled row with no mapping or stamp, as the matcher receives it.
+    row = {"role": "user", "content": unmapped["content"]}
+    view = [first, second, row, *tail]
+    with _session(tmp_path) as engine:
+        rows = _reconciled(engine, monkeypatch, stored)
+        _omit_mapping(engine, monkeypatch, row)
+        prep = _prepare(engine, monkeypatch, 2)
+        matches = _observe_matches(engine, monkeypatch)
+        published = _observe_publications(engine, monkeypatch)
+        output = engine.compress(view, current_tokens=PROMPT)
+        missing = _missing(engine, rows, output, published)
+        assert 3 not in missing, (missing, matches, published)
+        assert matches[0] == ((1, 2, None, 4, 5), [(3, None), (2, ([1, 2], [1, 2]))], 2)
+        assert prep.counters["promoted"] == 1
+
+
+def _composite(engine, rows, *ids):
+    parts = [rows[sid - 1] for sid in ids]
+    stamp = parts[0]["observed_at"]
+    assert engine._store.add_message_relations([[
+        (ids[0], "composite", part["store_id"], i, stamp) for i, part in enumerate(parts)
+    ]]) == len(parts)
+    return _m("user", "\n\n".join(row["content"] for row in parts), stamp), parts
+
+
+def _map_head(engine, monkeypatch, composite, sid):
+    mapper = engine._get_store_id_map_for_messages
+
+    def map_composite(messages, *args, **kwargs):
+        mapped = mapper(messages, *args, **kwargs)
+        if any(row is composite for row in messages):
+            mapped[id(composite)] = sid
+        return mapped
+
+    monkeypatch.setattr(engine, "_get_store_id_map_for_messages", map_composite)
+
+
+@pytest.mark.parametrize("mapped", [False, True], ids=["T3-unmapped", "T4-mapped"])
+def test_partial_prompt_witness_rejects_prepared_leaf(tmp_path, monkeypatch, uid_mode, mapped):
+    _home(tmp_path)
+    stored = [_message(i, 2_600 if i == 4 else 100) for i in range(9)]
+    with _session(tmp_path) as engine:
+        rows = _reconciled(engine, monkeypatch, stored)
+        composite, parts = _composite(engine, rows, 2, 5)
+        if mapped:
+            composite["message_uid"] = stored[1]["message_uid"]
+            # Use the mapped-head premise from the packet's reference cell.
+            _map_head(engine, monkeypatch, composite, 2)
+        view = [stored[0], composite, stored[3], stored[2], *stored[5:]]
+        prep = _prepare(engine, monkeypatch, 2)
+        matches = _observe_matches(engine, monkeypatch)
+        published = _observe_publications(engine, monkeypatch)
+        output = engine.compress(view, current_tokens=PROMPT)
+        visible = any(composite["content"] in row["content"] for row in output)
+        missing = _missing(engine, rows, output, published, [(composite, parts)])
+        assert prep.counters["promoted"] == 0, (matches, published, visible, missing)
+        assert prep.counters["rejected_host_unit_split"] == 1
+        # The foreground's own selection has a separate coverage path.
+        print("after prepared rejection:", matches, published, visible, missing)
+
+
+def test_partial_assistant_merge_with_absorbed_uid(tmp_path, monkeypatch, uid_mode):
+    _home(tmp_path)
+    monkeypatch.setattr(host_uid_emit, "_host_uid_capability", True)
+    stored = [_message(i, role="assistant" if i in (1, 4) else "user") for i in range(9)]
+    with _session(tmp_path) as engine:
+        rows = _reconciled(engine, monkeypatch, stored)
+        view = engine._sanitize_active_context_messages([
+            stored[0], stored[1], stored[4], stored[3], stored[2], *stored[5:],
+        ])
+        assistant = view[1]
+        assert assistant["message_uid"] == stored[1]["message_uid"]
+        assert assistant["_absorbed_message_uids"] == [stored[4]["message_uid"]]
+        assert assistant["content"] == "\n".join(stored[index]["content"].strip() for index in (1, 4))
+        prep = _prepare(engine, monkeypatch, 2)
+        matches = _observe_matches(engine, monkeypatch)
+        published = _observe_publications(engine, monkeypatch)
+        output = engine.compress(view, current_tokens=PROMPT)
+        missing = _missing(engine, rows, output, published, [(assistant, [stored[1], stored[4]])])
+        print("assistant merge:", prep.status(), matches, published, missing)
+        assert prep.counters["promoted"] == 0
+        assert prep.counters["rejected_host_unit_split"] == 1
+        assert 5 in {sid for sources, _ in published for sid in sources}
+        assert 5 not in missing, (matches, published, missing)
+
+
+@pytest.mark.parametrize("merged", [True, False], ids=["merged-uid-prompt", "in-order"])
+def test_fully_represented_rows_still_promote(tmp_path, monkeypatch, uid_mode, merged):
+    _home(tmp_path)
+    stored = [_message(i) for i in range(8)]
+    with _session(tmp_path) as engine:
+        rows = _reconciled(engine, monkeypatch, stored)
+        composites = []
+        if merged:
+            composite, parts = _composite(engine, rows, 2, 3)
+            composite["message_uid"] = stored[1]["message_uid"]
+            view = [stored[0], composite, *stored[3:]]
+            composites = [(composite, parts)]
+        else:
+            view = stored
+        prep = _prepare(engine, monkeypatch, 3)
+        matches = _observe_matches(engine, monkeypatch)
+        published = _observe_publications(engine, monkeypatch)
+        output = engine.compress(view, current_tokens=PROMPT)
+        assert prep.counters["promoted"] == 1, (matches, published, prep.status())
+        assert published[0] == ((1, 2, 3), {})
+        assert not _missing(engine, rows, output, published, composites)
+
+
+@pytest.mark.parametrize("shape", ["unmapped", "inside", "partly-inside", "outside"])
+def test_generated_prepared_publication_preserves_rows(tmp_path, monkeypatch, uid_mode, shape):
+    failures = []
+    promotions = 0
+    for seed in range(25):  # 25 seeds × four shapes × two UID modes
+        rng = random.Random(seed)
+        path = tmp_path / str(seed)
+        _home(path)
+        through = rng.randint(3, 5)
+        stored = [_message(i, rng.randint(2_500, 2_700) if i == through + 1 else rng.randint(55, 125))
+                  for i in range(12)]
+        if uid_mode is None:
+            stored = [{k: v for k, v in row.items() if k != "message_uid"} for row in stored]
+        with _session(path) as engine, monkeypatch.context() as patch:
+            rows = _reconciled(engine, patch, stored)
+            view = list(stored)
+            composites = []
+            if shape == "unmapped":
+                row = {"role": "user", "content": f"Unmapped host payload {seed}"}
+                view.insert(rng.randrange(1, through + 1), row)
+            else:
+                first, second = {
+                    "inside": (rng.randrange(2, through), through),
+                    "partly-inside": (2, through + 2),
+                    "outside": (through + 2, through + 3),
+                }[shape]
+                row, parts = _composite(engine, rows, first, second)
+                composites = [(row, parts)]
+                view = [m for sid, m in enumerate(stored, 1) if sid not in (first, second)]
+                position = first - 1 if first <= through else rng.randrange(1, through)
+                view.insert(position, row)
+            prep = _prepare(engine, patch, through)
+            published = _observe_publications(engine, patch)
+            output = engine.compress(view, current_tokens=PROMPT)
+            if prep.counters["promoted"]:
+                promotions += 1
+                frontier = engine._store_complete_frontier()
+                missing = _missing(engine, rows, output, published, composites, above=frontier)
+                if missing:
+                    failures.append((seed, frontier, missing))
+    print("generated promotions:", uid_mode, shape, promotions)
+    assert not failures, (uid_mode, shape, failures)

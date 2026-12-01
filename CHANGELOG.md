@@ -6,6 +6,8 @@ including the `v1.0.0-beta.*` prereleases, have none. GitHub Releases are publis
 
 ## Unreleased
 
+- With background leaf preparation enabled, LCM-X summarises a range in the foreground whenever its prepared leaf would remove a message the prepared summary did not read (Refs #3191).
+
 ## v0.31.0 (deeper compaction toward a target, and background leaf preparation that keeps out of the way)
 
 Both new behaviours are off by default: `LCM_DEPTH_TARGET_RATIO` defaults to 0 (no depth target) and

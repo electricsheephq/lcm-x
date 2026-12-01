@@ -2066,6 +2066,26 @@ class CompactionMixin:
         self._reject_prepared_chain(leaf, reason)
         return None
 
+    def _prepared_rows_represented(self, removed, anchored, dependents, coverage, witnesses):
+        """Check each removed host row against the prepared leaf's sources."""
+        full_map = self._compress_run.store_ids_by_message_id or {}
+        represented = set(coverage)
+        claimed = {id(row): ids for row, ids in anchored or () if ids}
+        for row in removed:
+            row_id = id(row)
+            if row_id in dependents:
+                continue
+            witness = witnesses.get(row_id, ())
+            if witness is None or not represented.issuperset(witness):
+                return False
+            if full_map.get(row_id) in represented:
+                continue
+            if (ids := claimed.get(row_id)) and represented.issuperset(ids):
+                continue
+            if not self._retained_escape_covered_view(row):
+                return False
+        return True
+
     def _prepared_chunk_consumption(self, chunk, working_messages, accounted_ids, dependent_reply_message_ids):
         """(summary lineage ids, consumed ids) of a leaf over ``chunk``, built as the leaf loop builds its input and
         claims; None when no leaf can start there. The loop's store-complete state is restored afterwards."""
@@ -2080,17 +2100,24 @@ class CompactionMixin:
         if recognize:
             self._store_complete_substitutes = {}
         try:
+            witnesses = {}
             anchored_input = self._identity_anchor_summary_input(
                 selected_input, self._compress_run.store_ids_by_message_id, working_messages, chunk,
                 budget=max(1, int(self._config.leaf_chunk_tokens)), accounted_ids=list(accounted_ids),
+                prepared_witnesses=witnesses,
             )
             if anchored_input == []:
                 return None
             summary_input_chunk, sources, anchor_claims = self._leaf_summary_input(anchored_input, selected_input)
             if not summary_input_chunk:
                 return None
-            consumption = tuple(self._leaf_consumption(chunk, summary_input_chunk, sources, anchored_input, anchor_claims,
-                                                       dependent_reply_message_ids)[3:])
+            _, _, removed, lineage, consumed = self._leaf_consumption(
+                chunk, summary_input_chunk, sources, anchored_input, anchor_claims, dependent_reply_message_ids,
+            )
+            if not self._prepared_rows_represented(
+                removed, anchored_input, dependent_reply_message_ids, lineage, witnesses,
+            ):
+                return None
             # #1142 r3/r4: an unmapped start must resolve to durable rows the prepared leaf read.
             full_map = self._compress_run.store_ids_by_message_id or {}
             claiming = {id(m) for m, claims in anchored_input or () if claims}
@@ -2101,9 +2128,9 @@ class CompactionMixin:
                     first_ids = [store_id for message in summary_input_chunk
                                  if self._message_replay_identity(message) == first_identity
                                  for store_id in anchor_claims.get(id(message), ())]
-                if not first_ids or not set(first_ids).issubset(consumption[1]):
+                if not first_ids or not set(first_ids).issubset(consumed):
                     return None
-            return consumption
+            return lineage, consumed
         finally:
             self._store_complete_excluded, self._store_complete_cut = saved
             (self._store_complete_blocked, self._store_complete_empty_reason, self._store_complete_escaped,
@@ -4605,10 +4632,12 @@ class CompactionMixin:
         if uid_recognition_enabled(self):
             self._store_complete_substitutes = {}
         step_started = time.monotonic() if state.threshold_full_sweep_active else 0.0
+        witnesses = {} if leaf.prepared is not None else None
         leaf.anchored_input = self._identity_anchor_summary_input(
             selected_input, self._compress_run.store_ids_by_message_id, state.working_messages, leaf.selected_raw_chunk,
             budget=max(1, int(self._config.leaf_chunk_tokens)), accounted_ids=leaf.publication_excluded_store_ids,
             copy_lookup=leaf.copy_lookup[0] if leaf.copy_lookup else None,
+            **({"prepared_witnesses": witnesses} if witnesses is not None else {}),
         )
         if state.threshold_full_sweep_active and sweep_step_done("identity_anchor", step_started) >= state.budget.step_deadline:
             state.sweep_stop_reason = "time_budget_exhausted"
@@ -4631,9 +4660,17 @@ class CompactionMixin:
         rank = self._store_complete_order  # #2007: carrier rows are new dicts; rank their source rows
         order = {id(m): rank.get(id(leaf.sources.get(id(m), m))) for m in leaf.summary_input_chunk}
         leaf.summary_order = order if rank and None not in order.values() else None
-        if leaf.prepared is not None and (not leaf.summary_input_chunk or tuple(self._leaf_consumption(
-                leaf.selected_raw_chunk, leaf.summary_input_chunk, leaf.sources, leaf.anchored_input, leaf.anchor_claims,
-                dependent_reply_message_ids)[3:]) != (list(leaf.prepared.covered_store_ids),) * 2):
+        if leaf.prepared is not None:
+            if leaf.summary_input_chunk:
+                _, _, removed, lineage, consumed = self._leaf_consumption(
+                    leaf.selected_raw_chunk, leaf.summary_input_chunk, leaf.sources, leaf.anchored_input,
+                    leaf.anchor_claims, dependent_reply_message_ids,
+                )
+                covered = list(leaf.prepared.covered_store_ids)
+                if lineage == consumed == covered and self._prepared_rows_represented(
+                    removed, leaf.anchored_input, dependent_reply_message_ids, covered, witnesses,
+                ):
+                    return "next", None
             self._reject_prepared_chain(leaf.prepared, "host_unit_split")  # the pass reruns on its own chunk
             return "continue", None
         return "next", None
