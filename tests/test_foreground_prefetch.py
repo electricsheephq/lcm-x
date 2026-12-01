@@ -6,6 +6,8 @@ import re
 import sys
 import threading
 import time
+from concurrent.futures import Future
+from copy import copy, deepcopy
 from dataclasses import asdict
 from collections import Counter
 from types import ModuleType, SimpleNamespace
@@ -20,13 +22,15 @@ COUNTS = re.compile(r"LCM foreground prefetch: width=(\d+) planned=(\d+) hits=(\
 
 
 class Provider:
-    def __init__(self, *, mode="", rendezvous=0, clock=None):
+    def __init__(self, *, mode="", rendezvous=0, clock=None, waves=0):
         self.mode = mode
         self.barrier = threading.Barrier(rendezvous, timeout=2) if rendezvous else None
         self.clock = clock
+        self.waves = waves
         self.lock = threading.Lock()
         self.calls = []
         self.active = self.peak = 0
+        self.full = []
 
     def __call__(self, *, messages, route_info, timeout=None, **_kwargs):
         opener = re.search(r'<lcm-summary nonce="[0-9a-f]{32}">', messages[0]["content"])[0]
@@ -39,9 +43,11 @@ class Provider:
             foreground_number = sum(not row[0] for row in self.calls)
             self.active += 1
             self.peak = max(self.peak, self.active)
+            if self.barrier and self.active == self.barrier.parties:
+                self.full.append(number)
         started = self.clock.monotonic() if self.clock is not None else 0
         try:
-            if self.barrier and number <= self.barrier.parties:
+            if self.barrier and number <= max(1, self.waves) * self.barrier.parties:
                 self.barrier.wait()
             if self.mode == "shrink" and not worker and foreground_number <= 2:
                 raise RuntimeError("maximum context length exceeded")
@@ -81,10 +87,11 @@ class Clock:
 
 
 def run(tmp_path, monkeypatch, caplog, width, *, shape="ordinary", mode="", soft=0,
-        rendezvous=0, host_width=4, catchup=False, clock=None, instrument=None):
+        rendezvous=0, host_width=4, catchup=False, clock=None, instrument=None, waves=0,
+        spend_limit=100):
     caplog.clear()
     pin_char_counter(monkeypatch)
-    provider = Provider(mode=mode, rendezvous=rendezvous, clock=clock)
+    provider = Provider(mode=mode, rendezvous=rendezvous, clock=clock, waves=waves)
     with monkeypatch.context() as patch:
         auxiliary = ModuleType("agent.auxiliary_client")
         auxiliary.call_llm = provider
@@ -102,14 +109,16 @@ def run(tmp_path, monkeypatch, caplog, width, *, shape="ordinary", mode="", soft
 
                 patch.setattr(prefetch_module.ForegroundPrefetch, "_replay", staticmethod(settle_wall))
         with engine_context(
-            tmp_path, window=200_000, conversation_id="conv", platform="telegram",
-            fresh_tail_count=2, leaf_chunk_tokens=400, context_threshold=0.001,
+            tmp_path, window=20_000 if shape == "refused-prepared" else 200_000,
+            conversation_id="conv", platform="telegram",
+            fresh_tail_count=2, leaf_chunk_tokens=400,
+            context_threshold=0.5 if shape == "refused-prepared" else 0.001,
             threshold_full_sweep_enabled=True, temporal_rollups_enabled=False,
             background_leaf_prep_enabled=False, embeddings_enabled=False,
             large_output_externalization_enabled=False, large_output_active_replay_stubbing_enabled=False,
             max_assembly_tokens=100_000, l3_truncate_tokens=2, custom_instructions="Keep synthetic labels.",
             foreground_soft_seconds=soft, foreground_hard_seconds=185, summary_timeout_ms=60_000,
-            summary_model="synthetic", summary_spend_max_calls=100,
+            summary_model="synthetic", summary_spend_max_calls=spend_limit,
         ) as engine:
             engine._config.foreground_prefetch_width = width
             home = tmp_path / "home"
@@ -119,10 +128,34 @@ def run(tmp_path, monkeypatch, caplog, width, *, shape="ordinary", mode="", soft
                 {"role": role, "content": f"{role} synthetic turn {turn}:" + " alpha beta gamma delta" * 28}
                 for turn in range(10) for role in ("user", "assistant")
             ]
+            if shape == "refused-prepared":
+                stored[1]["tool_calls"] = [
+                    {"id": "tool-1", "type": "function", "function": {"name": "lookup", "arguments": "{}"}},
+                ]
+                stored.insert(2, {"role": "tool", "tool_call_id": "tool-1", "content": "synthetic result"})
             view = stored[-2:] if shape in {"hidden", "restart"} else stored
             engine.ingest(stored)
             if shape == "restart":
                 engine.on_session_start("S", conversation_id="conv", context_length=200_000, platform="telegram")
+            if shape == "refused-prepared":
+                from hermes_lcm import leaf_prep
+                from tests.test_issue_3191_prepared_match_guard import _prepare
+
+                engine.on_session_start("S", conversation_id="conv", context_length=20_000, platform="telegram")
+                prep = _prepare(engine, patch, 2)
+                pending = prep._cache[str(engine._store.db_path), "conv"][0]
+                assert pending.covered_store_ids == (1, 2)
+                engine._config.background_leaf_prep_enabled = True
+                rejections = []
+                reject = engine._reject_prepared_chain
+
+                def record_refusal(leaf, reason):
+                    if leaf is pending and not getattr(engine, "_foreground_prefetch_planning", False):
+                        rejections.append(reason)
+                    return reject(leaf, reason)
+
+                patch.setattr(engine, "_reject_prepared_chain", record_refusal)
+                patch.setattr(leaf_prep, "promoted", lambda *_args: pytest.fail("fixture must refuse preparation"))
             if shape in {"hidden", "restart"}:
                 engine._ingest_cursor = len(view)
             if catchup:
@@ -140,13 +173,17 @@ def run(tmp_path, monkeypatch, caplog, width, *, shape="ordinary", mode="", soft
                     metadata.pop(field, None)
                 metadata.update(model=kwargs["model"], level=kwargs["level"])
                 publications.append((node.source_ids, node.summary, metadata, frontier))
+                if clock is not None:
+                    provider.last_publication = clock.now
                 return result
 
             patch.setattr(engine, "_publish_leaf_node", record)
             if instrument is not None:
                 instrument(engine, patch)
             with caplog.at_level(logging.INFO, logger="hermes_lcm"):
-                returned = engine.compress(view, current_tokens=10_000)
+                returned = engine.compress(view, current_tokens=13_000 if shape == "refused-prepared" else 10_000)
+            if shape == "refused-prepared":
+                assert rejections == ["host_unit_split"]
             assert provider.active == 0
     lines = [COUNTS.fullmatch(record.getMessage()) for record in caplog.records
              if record.getMessage().startswith("LCM foreground prefetch:")]
@@ -163,7 +200,7 @@ def test_t1_two_foreground_calls_in_flight(tmp_path, monkeypatch, caplog):
     assert counts[2] > 0
 
 
-@pytest.mark.parametrize("shape", ["ordinary", "hidden", "restart"])
+@pytest.mark.parametrize("shape", ["ordinary", "hidden", "restart", "refused-prepared"])
 def test_t2_full_pass_publication_parity(tmp_path, monkeypatch, caplog, shape):
     base = run(tmp_path / "serial", monkeypatch, caplog, 1, shape=shape)
     assert len(base[0]) >= 2
@@ -182,7 +219,7 @@ def test_t2_time_bound_stores_more_identical_leaves(tmp_path, monkeypatch, caplo
 
 
 def test_t3_planner_leaves_no_trace(tmp_path, monkeypatch, caplog):
-    from hermes_lcm import foreground_prefetch
+    from hermes_lcm import externalize, foreground_prefetch
 
     original = foreground_prefetch.plan_successors
     checked = []
@@ -192,8 +229,12 @@ def test_t3_planner_leaves_no_trace(tmp_path, monkeypatch, caplog):
             connections = (engine._store.connection, engine._dag._conn, engine._lifecycle._conn)
             return (
                 [list(connection.iterdump()) for connection in connections],
-                dict(vars(state.budget)), dict(engine._compress_run.store_ids_by_message_id or {}),
+                deepcopy({key: value for key, value in vars(state.budget).items()
+                          if key not in {"prefetch", "estimates"}}),
+                deepcopy((state.budget.estimates.calls, state.budget.estimates.finalize)),
+                dict(engine._compress_run.store_ids_by_message_id or {}),
                 engine._last_compacted_store_id, len(caplog.records),
+                deepcopy(externalize._WARNED_EXTERNALIZATION_PATHS),
             )
 
         before = snapshot()
@@ -212,6 +253,11 @@ def test_t4_rescue_misprediction_falls_back(tmp_path, monkeypatch, caplog):
     wide = run(tmp_path / "wide", monkeypatch, caplog, 2, shape="hidden", mode="shrink", rendezvous=2)
     assert wide[:2] == base[:2]
     assert wide[2][3] >= 1
+    worker = [call[2] for call in wide[3].calls if call[0]]
+    direct = [call[2] for call in wide[3].calls if not call[0]]
+    assert len(wide[0][0][0]) < len(run(tmp_path / "whole", monkeypatch, caplog, 1, shape="hidden")[0][0][0])
+    assert worker and worker[0] != direct[3]  # The first post-rescue leaf made its own call.
+    assert wide[2][2] == 0
 
 
 @pytest.mark.parametrize("mode", ["raise", "timeout"])
@@ -224,7 +270,7 @@ def test_t5_failure_isolated_and_stops_prefetch(tmp_path, monkeypatch, caplog, m
 
 
 @pytest.mark.parametrize("reason", ["soft", "catchup", "late"])
-def test_t6_honors_budget_and_drains_workers(tmp_path, monkeypatch, caplog, reason):
+def test_t6_honors_budget_and_drops_late_results(tmp_path, monkeypatch, caplog, reason):
     wide = run(tmp_path, monkeypatch, caplog, 2, mode=reason, soft=12 if reason == "soft" else 0,
                catchup=reason == "catchup", clock=Clock(), rendezvous=2 if reason == "late" else 0)
     if reason == "late":
@@ -265,3 +311,204 @@ def test_t9_discarded_calls_bounded(tmp_path, monkeypatch, caplog, width):
     assert planned == sum(call[0] for call in provider.calls)
     assert 0 < wasted == planned - hits <= width
     assert leaves
+
+
+def _request():
+    from hermes_lcm.foreground_prefetch import leaf_request
+
+    return leaf_request(LCMConfig(summary_model="synthetic", l3_truncate_tokens=2),
+                        "A synthetic source with enough room for a shorter answer." * 20,
+                        1000, 100, "", False)
+
+
+def _budget(clock, monkeypatch, *, soft=0):
+    from hermes_lcm.escalation import ForegroundBudget, ForegroundEstimates
+
+    monkeypatch.setattr(time, "monotonic", clock.monotonic)
+    budget = ForegroundBudget(soft=soft, hard=180, configured_timeout=60, estimates=ForegroundEstimates())
+    budget.slot_taken = True
+    budget.progress = "leaf"
+    return budget
+
+
+def test_f1a_close_returns_before_blocked_call_and_keeps_prep_excluded(monkeypatch, caplog):
+    from hermes_lcm import escalation, foreground_prefetch, leaf_prep
+    from hermes_lcm.engine import LeafPrepUnavailable
+
+    scheduler = leaf_prep._LeafPrep()
+    monkeypatch.setattr(leaf_prep, "_LEAF_PREP", scheduler)
+    entered, release, closed = (threading.Event() for _ in range(3))
+
+    def blocked(*_args, **_kwargs):
+        entered.set()
+        assert release.wait(5)
+        return "short answer"
+
+    monkeypatch.setattr(escalation, "_invoke_summary_llm", blocked)
+    prefetch = foreground_prefetch.ForegroundPrefetch(2)
+    budget = _budget(Clock(), monkeypatch)
+    prefetch.pending = [_request()]
+    with leaf_prep.compress_in_flight(LCMConfig(background_leaf_prep_enabled=True)):
+        prefetch._start(budget, None, None)
+        future, = prefetch.jobs.values()
+        assert entered.wait(2)
+
+    def close():
+        prefetch.close()
+        closed.set()
+
+    caplog.set_level(logging.INFO, logger="hermes_lcm.foreground_prefetch")
+    closer = threading.Thread(target=close)
+    closer.start()
+    try:
+        assert closed.wait(1), "pass exit joined a discarded provider call"
+        assert not future.done()
+        assert scheduler._foreground_active()
+        prep = leaf_prep._PrepCall(scheduler, escalation.SummarySpendGuard(), "conv", 1, ("home", "profile"))
+        with pytest.raises(LeafPrepUnavailable, match="foreground turn in flight"):
+            prep.try_record_call()
+        assert any("planned=1 hits=0 wasted=1" in row.message for row in caplog.records)
+    finally:
+        release.set()
+        closer.join(2)
+        late = future.result(timeout=2)
+    assert not closer.is_alive()
+    assert not scheduler._foreground_active()
+    assert late is None
+
+
+def test_f1b_wait_preserves_admission_for_direct_call(monkeypatch):
+    from hermes_lcm import foreground_prefetch
+
+    clock = Clock()
+    budget = _budget(clock, monkeypatch, soft=50)
+    budget.estimates.record_call("synthetic", 20)
+    clock.now = 25
+    request = _request()
+    prefetch = foreground_prefetch.ForegroundPrefetch(2)
+
+    class StalledFuture(Future):
+        def result(self, timeout=None):
+            clock.now += timeout
+            raise TimeoutError
+
+    prefetch.jobs[foreground_prefetch._key(request)] = StalledFuture()
+
+    def direct(**_kwargs):
+        assert budget.admit("synthetic") > 0
+        return "direct", 1
+
+    assert prefetch.summarize(direct, budget=budget, circuit_breaker=None, spend_guard=None,
+                              provenance={}, **request) == ("direct", 1)
+    assert clock.now <= 30
+
+
+@pytest.mark.parametrize("target", ["depth", "threshold", "chunk"])
+def test_f1c_planner_stops_at_predicted_loop_target(tmp_path, monkeypatch, caplog, target):
+    from hermes_lcm import foreground_prefetch
+
+    original = foreground_prefetch.plan_successors
+    predicted = []
+
+    def at_target(engine, state, leaf, dependent_ids, limit):
+        baseline = original(engine, state, leaf, dependent_ids, limit)
+        if not predicted:
+            assert baseline
+            trial = copy(state)
+            if target == "depth":
+                trial.depth_target_tokens = trial.estimated_active_tokens - 1
+                predicted.append(original(engine, trial, leaf, dependent_ids, limit))
+                return baseline
+            trial.threshold_full_sweep_active = trial.force_overflow = trial.deferred_maintenance_active = False
+            with monkeypatch.context() as patch:
+                patch.setattr(engine._config, "dynamic_leaf_chunk_enabled", True)
+                patch.setattr(engine._config, "dynamic_leaf_chunk_max", engine._config.leaf_chunk_tokens)
+                if target == "threshold":
+                    trial.estimated_active_tokens = engine.threshold_tokens + 1
+                else:
+                    # Selection can proceed under this flag; the real
+                    # post-publication chunk minimum still stops the loop.
+                    trial.fit_would_strand = True
+                    patch.setattr(engine, "_working_leaf_chunk_tokens", lambda raw_tokens: raw_tokens + 1)
+                predicted.append(original(engine, trial, leaf, dependent_ids, limit))
+        return baseline
+
+    monkeypatch.setattr(foreground_prefetch, "plan_successors", at_target)
+    run(tmp_path, monkeypatch, caplog, 2)
+    assert predicted == [[]]
+
+
+@pytest.mark.parametrize("width", [2, 3])
+def test_f2_full_width_repeats_across_nine_leaves(tmp_path, monkeypatch, caplog, width):
+    clock = Clock()
+    leaves, _, counts, provider = run(tmp_path, monkeypatch, caplog, width,
+                                      clock=clock, rendezvous=width, waves=9 // width)
+    assert len(leaves) == 9
+    assert provider.peak == width
+    assert len(provider.full) >= 9 // width
+    published = {summary.split("digest ", 1)[1].split(".", 1)[0] for _, summary, _, _ in leaves}
+    assert published <= {call[2] for call in provider.calls}
+    assert provider.last_publication == pytest.approx(((9 + width - 1) // width) * 20)
+    assert counts[3] <= width
+
+
+def test_f3_worker_admission_reads_live_estimate(monkeypatch):
+    from hermes_lcm import escalation, foreground_prefetch
+
+    clock = Clock()
+    budget = _budget(clock, monkeypatch, soft=50)
+    budget.estimates.record_call("synthetic", 15)
+    clock.now = 10
+    calls = []
+    monkeypatch.setattr(escalation, "_invoke_summary_llm", lambda *a, **k: calls.append(a) or "short answer")
+
+    class DelayedPool:
+        def submit(self, run, *args):
+            self.start = lambda: run(*args)
+            return Future()
+
+    prefetch = foreground_prefetch.ForegroundPrefetch(2)
+    prefetch.pool = DelayedPool()
+    prefetch.pending = [_request()]
+    prefetch._start(budget, None, None)
+    budget.estimates.record_call("synthetic", 35)
+    clock.now = 25
+    assert prefetch.pool.start() is None
+    assert not calls and prefetch.planned == 0
+    assert not prefetch.disabled
+    assert budget.stop_reason == "" and not budget.summary_failure
+
+
+def test_f4_parallel_pass_uses_one_spend_slot(tmp_path, monkeypatch, caplog):
+    observed = {}
+
+    def observe_guard(engine, _patch):
+        observed["guard"] = engine._summary_spend_guard
+
+    leaves, _, counts, _ = run(tmp_path, monkeypatch, caplog, 3, spend_limit=4, instrument=observe_guard)
+    assert counts[2] >= 2
+    assert len(leaves) == 9
+    guard = observed["guard"]
+    assert guard.remaining() == 3
+    assert [guard.try_record_call() for _ in range(4)] == [True, True, True, False]
+
+
+def test_f5_dry_run_does_not_consume_payload_path_warning(tmp_path, monkeypatch, caplog):
+    from hermes_lcm import externalize
+    from hermes_lcm.engine import LeafPrepUnavailable
+
+    monkeypatch.delenv("LCM_HERMES_BASE_DIR", raising=False)
+    monkeypatch.setattr(externalize, "_WARNED_EXTERNALIZATION_PATHS", set())
+    tool = {"role": "tool", "tool_call_id": "lookup-1", "content": "synthetic payload" * 100}
+    outside = tmp_path / "outside"
+    with engine_context(tmp_path / "engine", large_output_externalization_enabled=True,
+                        large_output_externalization_threshold_chars=100,
+                        large_output_externalization_path=str(outside)) as engine:
+        with pytest.raises(LeafPrepUnavailable):
+            engine._serialize_ordered_leaf_input([tool], None, dry_run=True)
+        assert not outside.exists()
+        assert not externalize._WARNED_EXTERNALIZATION_PATHS
+        assert not any("outside the hermes_home base" in row.message for row in caplog.records)
+        engine._serialize_ordered_leaf_input([tool], None)
+        assert externalize._WARNED_EXTERNALIZATION_PATHS == {str(outside.resolve())}
+        assert sum("outside the hermes_home base" in row.message for row in caplog.records) == 1

@@ -111,16 +111,21 @@ def _p90(samples: list[float], cold: float) -> float:
 class ForegroundEstimates:
     """#605: process-local walls of the last 8 summariser calls per route and of the last 8 finalize steps."""
 
+    _calls_lock = threading.Lock()
+
     def __init__(self):
         self.calls: dict[str, list[float]] = {}
         self.finalize: list[float] = []
 
     def record_call(self, route_key: str, wall: float) -> None:
-        self.calls[route_key] = [*self.calls.get(route_key, []), wall][-8:]
+        with self._calls_lock:
+            self.calls[route_key] = [*self.calls.get(route_key, []), wall][-8:]
 
     def call_estimate(self, route_key: str, ceiling: float) -> float:
         """p90 of the route's last calls (30 s cold), at least 15 s, at most ``ceiling``."""
-        return min(max(_p90(self.calls.get(route_key, []), 30.0), _THRESHOLD_FULL_SWEEP_MIN_CALL_SECONDS), ceiling)
+        with self._calls_lock:
+            samples = self.calls.get(route_key, [])
+        return min(max(_p90(samples, 30.0), _THRESHOLD_FULL_SWEEP_MIN_CALL_SECONDS), ceiling)
 
     def record_finalize(self, wall: float) -> None:
         self.finalize = [*self.finalize, wall][-8:]
@@ -162,6 +167,15 @@ class ForegroundBudget:
 
     def estimate(self, route_key: str) -> float:
         return self.estimates.call_estimate(route_key, min(self.configured_timeout, self.hard - self.reserve))
+
+    def summary_deadline(self) -> float:
+        """The closed foreground window for speculative summaries."""
+        return min(self.usable_deadline, self.t0 + self.soft) if self.soft > 0 else self.usable_deadline
+
+    def latest_summary_start(self, route_key: str) -> float:
+        if not self.progress:
+            return self.usable_deadline - _THRESHOLD_FULL_SWEEP_MIN_CALL_SECONDS
+        return self.summary_deadline() - self.estimate(route_key)
 
     @property
     def step_deadline(self) -> float:
@@ -1174,7 +1188,9 @@ def _invoke_summary_llm_routes(
             continue
         call_timeout, budget_bound = timeout, False
         catchup_refusal, catchup_deadline = "", None
-        if budget is not None:  # #605: admitted before the call, so nothing is recorded or spent
+        if speculation is not None:
+            call_timeout = speculation.begin(budget, route_key, timeout, spend_guard)
+        elif budget is not None:  # #605: admitted before the call, so nothing is recorded or spent
             if getattr(budget, "catchup_open", False):
                 timeout_limit, catchup_refusal = budget.admit_attempt(route_key)
             else:
@@ -1189,17 +1205,7 @@ def _invoke_summary_llm_routes(
         # Check the spend guard per-route so a mid-chain trip stops the
         # remaining fallbacks instead of over-spending by up to len(chain)-1.
         # #605: a foreground compaction takes one slot, at its first admitted call.
-        if speculation is not None:
-            now = time.monotonic()
-            speculation.deadline = min(budget.usable_deadline, now + call_timeout)
-            if budget.soft > 0:
-                speculation.deadline = min(speculation.deadline, budget.t0 + budget.soft)
-            call_timeout = speculation.deadline - now
-            if call_timeout <= 0:
-                raise SweepBudgetExhausted("speculative summary unavailable")
-            if not speculation.begin(spend_guard):
-                raise SweepBudgetExhausted("speculative summary unavailable")
-        elif spend_guard is not None and not (budget is not None and budget.slot_taken):
+        if speculation is None and spend_guard is not None and not (budget is not None and budget.slot_taken):
             if not spend_guard.try_record_call():
                 logger.warning(
                     "LCM summary spend guard active; skipping LLM summarization and "

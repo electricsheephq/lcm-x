@@ -3127,7 +3127,7 @@ class CompactionMixin:
             budget.end_catchup()
         else:
             if (prefetch := getattr(budget, "prefetch", None)) is not None:
-                prefetch.drain()
+                prefetch.discard()
             budget.catchup_open = True
 
     @staticmethod

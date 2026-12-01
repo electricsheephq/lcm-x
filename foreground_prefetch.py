@@ -7,13 +7,24 @@ from concurrent.futures import ThreadPoolExecutor
 from contextvars import copy_context
 from dataclasses import dataclass
 from threading import Lock
+from types import SimpleNamespace
 
+from . import leaf_prep
 from .config import hermes_auxiliary_compression_max_concurrency, profile_bound
-from .escalation import _summary_call, _summary_model_chain, summarize_with_escalation, verbatim_source
+from .escalation import (
+    SweepBudgetExhausted,
+    _summary_call,
+    _summary_model_chain,
+    summarize_with_escalation,
+    verbatim_source,
+)
 from .store import MessageStore
 from .tokens import count_messages_tokens
 
 logger = logging.getLogger(__name__)
+
+_PREFETCH_ACTIVITY = SimpleNamespace(background_leaf_prep_enabled=True)
+_DIRECT_CALL_HEADROOM = 0.1  # Leave time to dispatch the direct call after a wait expires.
 
 
 def effective_width(config, hermes_home):
@@ -197,7 +208,31 @@ def _advance_virtual_frontier(engine, state, leaf, dependent_ids):
     state.working_messages = state.working_messages[:start] + state.working_messages[end:]
     state.pressure_messages = state.pressure_messages[:start] + state.pressure_messages[end:]
     state.no_call_only = False
-    return True
+
+    # Forecast the remaining pressure before the unknown summary is added.
+    # An early stop here only leaves the next real leaf to the direct path.
+    freed = count_messages_tokens(consumed_host)
+    if state.depth_target_tokens:
+        freed = int(round(freed * state.depth_token_scale))
+    state.estimated_active_tokens = max(0, state.estimated_active_tokens - freed)
+    if engine._depth_target_reached(state):
+        return False
+    if state.threshold_full_sweep_active:
+        return True  # _plan_input checks both raw and hidden backlog.
+    if not engine._config.dynamic_leaf_chunk_enabled:
+        return False
+    if state.force_overflow:
+        return True
+    if (not state.deferred_maintenance_active and 0 < engine.threshold_tokens
+            and state.estimated_active_tokens < engine.threshold_tokens):
+        return False
+    leading = engine._leading_anchor_count(state.working_messages)
+    tail = engine._fresh_tail_start(state.working_messages)
+    if tail <= leading:
+        return False
+    raw_tokens = count_messages_tokens(state.pressure_messages[leading:tail])
+    return (raw_tokens >= engine._working_leaf_chunk_tokens(raw_tokens)
+            or (state.deferred_maintenance_active and state.critical_budget_pressure))
 
 
 def _plan_input(engine, state, leaf, dependent_ids):
@@ -234,15 +269,24 @@ class _Speculation:
     attempt: object = None
     model: str = ""
     deadline: float = 0.0
+    started: bool = False
 
-    def begin(self, spend_guard):
-        # Admission precedes spend. Reservations and pass cancellation share a
-        # lock so nothing can start once a failure or shutdown has been seen.
+    def begin(self, budget, route_key, timeout, spend_guard):
+        # Share the slot the foreground already acquired. Read the current
+        # route estimate here, after the worker has reached the call boundary.
         with self.owner.lock:
-            if self.owner.disabled or (spend_guard is not None and not spend_guard.try_record_call()):
-                return False
+            if self.owner.disabled or (spend_guard is not None and not budget.slot_taken):
+                raise SweepBudgetExhausted("speculative summary unavailable")
+            budget.admit(route_key)
+            now = time.monotonic()
+            self.deadline = budget.summary_deadline()
+            if timeout is not None:
+                self.deadline = min(self.deadline, now + timeout)
+            if self.deadline <= now:
+                raise SweepBudgetExhausted("speculative summary unavailable")
+            self.started = True
             self.owner.planned += 1
-            return True
+            return self.deadline - now
 
 
 class ForegroundPrefetch:
@@ -263,7 +307,7 @@ class ForegroundPrefetch:
         if limit > 0:
             self.pending = plan_successors(engine, state, leaf, dependent_ids, limit)
 
-    def _start(self, budget, breaker, spend_guard):
+    def _start(self, budget, breaker, spend_guard, *, reserved=0):
         pending, self.pending = self.pending, []
         with self.lock:
             if self.disabled or not pending or budget.catchup_open:
@@ -276,15 +320,13 @@ class ForegroundPrefetch:
                     return
             run = profile_bound(self._run)
             for request in pending:
-                if len(self.jobs) >= self.width - 1:
+                if len(self.jobs) + reserved >= self.width - 1:
                     break
                 key = _key(request)
                 if key not in self.jobs:
-                    # Each worker gets scalar pass state and its own estimate
-                    # history. Only the foreground records a sample on a hit.
+                    # The pass fields are private to each worker. The shared
+                    # route history synchronizes reads with foreground samples.
                     local_budget = copy.copy(budget)
-                    local_budget.estimates = copy.copy(budget.estimates)
-                    local_budget.estimates.calls = dict(budget.estimates.calls)
                     local_budget.progress = "leaf"
                     local_budget.prefetch = None
                     request["fallback_models"] = tuple(request["fallback_models"] or ())
@@ -298,13 +340,21 @@ class ForegroundPrefetch:
         speculation = budget.speculation = _Speculation(self)
         _summary_call.speculative = True
         try:
-            result = summarize_with_escalation(
-                **request, timeout=budget.configured_timeout, budget=budget,
-                circuit_breaker=breaker, spend_guard=spend_guard,
-            )
+            # A stalled worker can outlive compress(). Hold the preparation
+            # exclusion for the lifetime of the worker call itself.
+            with leaf_prep.compress_in_flight(_PREFETCH_ACTIVITY):
+                result = summarize_with_escalation(
+                    **request, timeout=budget.configured_timeout, budget=budget,
+                    circuit_breaker=breaker, spend_guard=spend_guard,
+                )
             if speculation.attempt is None:
                 raise _PlanDeclined()
-            return result, speculation
+            with self.lock:
+                return None if self.disabled else (result, speculation)
+        except SweepBudgetExhausted:
+            if speculation.started:
+                self.stop()
+            return None
         except BaseException:
             self.stop()
             return None
@@ -319,24 +369,31 @@ class ForegroundPrefetch:
         key = _key(kwargs)
         future = self.jobs.pop(key, None)
         if future is not None:
-            deadline = min(budget.usable_deadline, budget.t0 + budget.soft) if budget.soft > 0 else budget.usable_deadline
+            route = self._eligible_model(key, circuit_breaker)
+            waiting = not future.done()
+            if waiting and self.jobs:
+                self._start(budget, circuit_breaker, spend_guard, reserved=1)
+            # Keep one physical slot for a direct call, even if a provider
+            # ignores its timeout. The next direct leaf seeds a new group.
+            wait = 0.0 if route is None else budget.latest_summary_start(route) - time.monotonic()
             try:
-                cached = future.result(timeout=max(0.0, deadline - time.monotonic()))
+                cached = future.result(timeout=max(0.0, wait - _DIRECT_CALL_HEADROOM))
             except Exception:
+                self.stop()
                 cached = None
             if cached is not None:
                 result, speculation = cached
                 with self.lock:
-                    current_model = next((model for model in key[4] if circuit_breaker is None
-                                          or circuit_breaker.allows(model, prune=False)), None)
-                    hit = not self.disabled and current_model == speculation.model and time.monotonic() <= deadline
+                    current_model = self._eligible_model(key, circuit_breaker)
+                    hit = (not self.disabled and current_model == speculation.model
+                           and time.monotonic() <= budget.summary_deadline())
                     if hit:
                         self._replay(speculation, budget, circuit_breaker, provenance)
                         self.hits += 1
                 if hit:
-                    self._start(budget, circuit_breaker, spend_guard)
                     return result
-            self.stop()
+            if cached is not None or self.jobs:
+                self.stop()
         elif self.jobs:
             # A rescue or a different selection invalidated this window. A
             # fresh window could repeatedly waste calls on the same pass.
@@ -345,6 +402,10 @@ class ForegroundPrefetch:
             **arguments, **kwargs,
             on_admitted=lambda: self._start(budget, circuit_breaker, spend_guard),
         )
+
+    @staticmethod
+    def _eligible_model(key, breaker):
+        return next((model for model in key[4] if breaker is None or breaker.allows(model, prune=False)), None)
 
     @staticmethod
     def _replay(speculation, budget, breaker, provenance):
@@ -367,15 +428,15 @@ class ForegroundPrefetch:
         with self.lock:
             self.disabled = True
 
-    def drain(self):
+    def discard(self):
         self.stop()
         if self.pool is not None:
-            self.pool.shutdown(wait=True, cancel_futures=True)
+            self.pool.shutdown(wait=False, cancel_futures=True)
             self.pool = None
         self.jobs.clear()
         self.pending.clear()
 
     def close(self):
-        self.drain()
+        self.discard()
         logger.info("LCM foreground prefetch: width=%d planned=%d hits=%d wasted=%d",
                     self.width, self.planned, self.hits, self.planned - self.hits)

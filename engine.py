@@ -3392,8 +3392,12 @@ class LCMEngine(
         if order and all(id(message) in order for message in batch):
             batch = sorted(batch, key=lambda message: order[id(message)])
         if dry_run:
+            # An explicit path resolves without the home default. Omitting
+            # the home leaves its warn-once check to the foreground serializer;
+            # the explicit containment base is still enforced.
+            home = "" if self._config.large_output_externalization_path else self._hermes_home
             return _serialize_leaf_input(
-                batch, config=self._config, hermes_home=self._hermes_home,
+                batch, config=self._config, hermes_home=home,
                 session_id=self._session_id, externalize_write=False, **budget,
             )
         return self._serialize_messages_with_clip(batch, **budget)
