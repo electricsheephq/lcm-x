@@ -11,6 +11,8 @@ from types import SimpleNamespace
 import pytest
 
 from hermes_lcm import escalation, externalize, host_uid_emit, leaf_prep
+from hermes_lcm.compaction import _has_embedded_payload_marker
+from hermes_lcm.message_content import normalize_content_value
 from tests.harness import engine_context, pin_char_counter
 from tests.invariants.test_p1e_cold_tails import committed_rows
 from tests.test_host_uid_shadow import _m, _state_db
@@ -562,6 +564,82 @@ def test_prepared_structured_payload_marker(tmp_path, monkeypatch, uid_mode, ext
         else:
             assert prep.counters["promoted"] == 0, (matches, published)
             assert prep.counters["rejected_host_unit_split"] == 1
+
+
+def _split_marker_before_ref(marker, appended):
+    head, ref = marker.rsplit("; ref=", 1)
+    return [{"type": "text", "text": head}, {"type": "text", "text": f"; ref={ref} {appended}"}]
+
+
+_MARKER_HEAD = "[Externalized payload: kind=raw_payload"
+_MARKER_REF = "fixture.json"
+_MARKER = f"{_MARKER_HEAD}; ref={_MARKER_REF}]"
+_APPENDED = "Keep this instruction."
+
+
+@pytest.mark.parametrize(
+    "content, replay_ref, embedded",
+    [
+        pytest.param(_MARKER, _MARKER_REF, False, id="string-only"),
+        pytest.param(f"{_MARKER} {_APPENDED}", _MARKER_REF, True, id="string-with-text"),
+        pytest.param([{"type": "text", "text": _MARKER}], _MARKER_REF, False, id="text-part-only"),
+        pytest.param([_MARKER], _MARKER_REF, False, id="bare-string-list"),
+        pytest.param(_split_marker_before_ref(_MARKER, _APPENDED), _MARKER_REF, True, id="split-before-ref"),
+        pytest.param([{"type": "output_text", "text": _MARKER, "extra": _APPENDED}],
+                     _MARKER_REF, True, id="output-text-extra-field"),
+        pytest.param([{"type": "text", "text": f"{_MARKER_HEAD};"},
+                      {"type": "text", "text": f"ref={_MARKER_REF}] {_APPENDED}"}],
+                     None, False, id="split-after-semicolon"),
+        pytest.param([{"type": "text", "text": _MARKER}, {"type": "text", "text": _APPENDED}],
+                     _MARKER_REF, True, id="marker-part-then-text"),
+    ],
+)
+def test_payload_marker_guard_follows_replay_text(content, replay_ref, embedded):
+    assert externalize.extract_externalized_ref(normalize_content_value(content)) == replay_ref
+    assert _has_embedded_payload_marker(content) is embedded
+
+
+@pytest.mark.parametrize("shape", ["split-before-ref", "bare-string-list", "output-text-extra-field"])
+def test_prepared_structured_payload_marker_replay_shapes(tmp_path, monkeypatch, uid_mode, shape):
+    _home(tmp_path)
+    stored = [_message(i, 1_200 if i == 4 else 100) for i in range(9)]
+    if uid_mode is None:
+        for row in stored:
+            row.pop("message_uid")
+    with _session(tmp_path, large_output_externalization_enabled=True,
+                  large_output_externalization_threshold_chars=50_000) as engine:
+        rows = _reconciled(engine, monkeypatch, stored)
+        marker = _payload_marker(engine, stored[1])
+        appended = stored[4]["content"]
+        if shape == "bare-string-list":
+            content = [marker]
+        elif shape == "split-before-ref":
+            content = _split_marker_before_ref(marker, appended)
+        else:
+            content = [{"type": "output_text", "text": marker, "extra": appended}]
+        host_row = dict(stored[1], content=content)
+        view = ([stored[0], host_row, *stored[2:]] if shape == "bare-string-list"
+                else [stored[0], host_row, stored[3], stored[2], *stored[5:]])
+        assert engine._message_replay_identity(host_row) == engine._message_replay_identity(stored[1])
+        prep = _prepare(engine, monkeypatch, 2)
+        matches = _observe_matches(engine, monkeypatch)
+        published = _observe_publications(engine, monkeypatch)
+        output = engine.compress(view, current_tokens=PROMPT)
+        assert matches[0][0][:2] == (1, 2), matches
+        retained = any(appended in (normalize_content_value(row["content"]) or "") for row in output)
+        # Compare structured output and committed rows using the same serialized content.
+        normalized_output = [dict(row, content=normalize_content_value(row["content"])) for row in output]
+        missing = _missing(engine, rows, normalized_output, published)
+        if retained and 5 in missing:
+            missing.remove(5)
+        if shape == "bare-string-list":
+            assert prep.counters["promoted"] == 1, (matches, published)
+            assert published[0] == ((1, 2), {})
+        else:
+            assert prep.counters["promoted"] == 0, (matches, published, retained, missing)
+            assert prep.counters["rejected_host_unit_split"] == 1
+        if shape == "split-before-ref":
+            assert not missing, (matches, published, missing)
 
 
 def _observe_retained_escape_guard(engine, monkeypatch):

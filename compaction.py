@@ -45,14 +45,13 @@ from .escalation import (
 from .externalize import (
     _is_standalone_externalized_placeholder,
     extract_externalized_ref,
-    has_embedded_externalized_placeholder,
     ingest_payload_writes,
     is_externalized_placeholder,
     payload_lookup_scope,
 )
 from .fresh_tail import tool_group_safe_end
 from .host_uid import _uid_recognition_pass
-from .ingest_protection import _walk_string_values, redact_sensitive_value
+from .ingest_protection import redact_sensitive_value
 from . import ingest_ledger, leaf_prep
 from .lifecycle_state import (
     LifecycleBindingChangedError,
@@ -113,15 +112,16 @@ _OWNER_REFUSED = object()
 
 
 def _has_embedded_payload_marker(content):
-    if isinstance(content, str):
-        return has_embedded_externalized_placeholder(content)
-    if isinstance(content, list):
-        if len(content) == 1 and _part_type(content[0]) in _TEXT_PART_TYPES:
-            text = text_content_for_pattern_matching(content)
-            if text and _is_standalone_externalized_placeholder(text) and extract_externalized_ref(text):
-                return False
-        return any(extract_externalized_ref(text) for text in _walk_string_values(content))
-    return bool(extract_externalized_ref(normalize_content_value(content) or ""))
+    # Replay identity extracts the ref from the whole serialized content.
+    replay_text = content if isinstance(content, str) else normalize_content_value(content)
+    if not extract_externalized_ref(replay_text or ""):
+        return False
+    if isinstance(content, list) and len(content) == 1:
+        content = content[0]
+        if (isinstance(content, dict) and content.keys() <= {"type", "text", "cache_control"}
+                and _part_type(content) in _TEXT_PART_TYPES):
+            content = content.get("text")
+    return not (isinstance(content, str) and _is_standalone_externalized_placeholder(content))
 
 
 def _counted_compaction(operation):
