@@ -224,6 +224,7 @@
     "extraction_model": "",
     "extraction_output_path": "",
     "foreground_hard_seconds": 0.0,
+    "foreground_prefetch_width": 1,
     "foreground_soft_seconds": 60.0,
     "fresh_tail_count": 24,
     "fresh_tail_max_tokens": 24000,

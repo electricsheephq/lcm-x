@@ -99,6 +99,7 @@ CONFIG_ROWS = (
     ('summary_spend_window_seconds', 'LCM_SUMMARY_SPEND_WINDOW_SECONDS', 'float', 600.0),
     ('summary_spend_backoff_seconds', 'LCM_SUMMARY_SPEND_BACKOFF_SECONDS', 'float', 1800.0),
     # config._parse_int_env -> LCMConfig.from_env (construction time).
+    ('foreground_prefetch_width', 'LCM_FOREGROUND_PREFETCH_WIDTH', 'int', 1),
     ('fresh_tail_pressure_yield_min_observations', 'LCM_FRESH_TAIL_PRESSURE_YIELD_MIN_OBSERVATIONS', 'int', 3),
     ('incremental_max_depth', 'LCM_INCREMENTAL_MAX_DEPTH', 'int', 3),
     ('condensation_fanin', 'LCM_CONDENSATION_FANIN', 'int', 4),
@@ -183,6 +184,7 @@ EXTRA_CONFIG_ROWS = (
 
 # from_env has validation after the primitive reader for these fields.
 SPECIAL = {
+    "foreground_prefetch_width": (1,) * 15 + (4,),
     "recall_snippet_window_hits": (D, D, D, D, 1, 0, D, D, D, D, D, D, D, D, D, 25),
     "recall_extra_entries": (D, D, D, D, 1, 0, D, D, D, D, D, D, D, D, D, 25),
     "embeddings_enabled": FLAG,  # R3: unset local ON; invalid/blank stays OFF.

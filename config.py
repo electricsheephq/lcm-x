@@ -1025,6 +1025,7 @@ ENV_FIELD_SPECS: tuple[_EnvFieldSpec, ...] = (
     _EnvFieldSpec("summary_prefix_target_tokens", "LCM_SUMMARY_PREFIX_TARGET_TOKENS", int),
     _EnvFieldSpec("foreground_soft_seconds", "LCM_FOREGROUND_SOFT_SECONDS", float),
     _EnvFieldSpec("foreground_hard_seconds", "LCM_FOREGROUND_HARD_SECONDS", float),
+    _EnvFieldSpec("foreground_prefetch_width", "LCM_FOREGROUND_PREFETCH_WIDTH", int),
     _EnvFieldSpec("l2_budget_ratio", "LCM_L2_BUDGET_RATIO", float),
     _EnvFieldSpec("l3_truncate_tokens", "LCM_L3_TRUNCATE_TOKENS", int),
     _EnvFieldSpec("max_assembly_tokens", "LCM_MAX_ASSEMBLY_TOKENS", int),
@@ -1644,6 +1645,7 @@ class LCMConfig:
     turn_start_defer_ceiling: float = 0.0
     # #2924: the effective host idle limit, if enabled; appended last for the same reason.
     hermes_context_timeout_seconds: float = 0.0
+    foreground_prefetch_width: int = 1  # Speculative foreground leaf calls, capped at four.
 
     def __post_init__(self):
         self.turn_start_defer_ceiling = _parse_turn_start_defer_ceiling(
@@ -1987,6 +1989,7 @@ class LCMConfig:
 
         if not raw_provider and not model_only:
             c.embedding_provider = "fastembed"
+        c.foreground_prefetch_width = max(1, min(4, c.foreground_prefetch_width))
         c.config_sources = config_sources
         c.config_source_warnings = config_source_warnings
         return c
