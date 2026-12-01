@@ -301,6 +301,7 @@ without changing its behavior until removal.
 | `LCM_SUMMARY_PREFIX_TARGET_TOKENS` | `int` | `0` | — | — |
 | `LCM_FOREGROUND_SOFT_SECONDS` | `float` | `60.0` | — | — |
 | `LCM_FOREGROUND_HARD_SECONDS` | `float` | `0.0` | — | — |
+| `LCM_FOREGROUND_PREFETCH_WIDTH` | `int` | `1` | — | — |
 | `LCM_L2_BUDGET_RATIO` | `float` | `0.5` | — | — |
 | `LCM_L3_TRUNCATE_TOKENS` | `int` | `512` | — | — |
 | `LCM_MAX_ASSEMBLY_TOKENS` | `int` | `0` | — | — |

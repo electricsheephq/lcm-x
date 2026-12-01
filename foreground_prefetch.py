@@ -1,0 +1,381 @@
+"""Per-pass lookahead for foreground leaf summaries."""
+
+import copy
+import logging
+import time
+from concurrent.futures import ThreadPoolExecutor
+from contextvars import copy_context
+from dataclasses import dataclass
+from threading import Lock
+
+from .config import hermes_auxiliary_compression_max_concurrency, profile_bound
+from .escalation import _summary_call, _summary_model_chain, summarize_with_escalation, verbatim_source
+from .store import MessageStore
+from .tokens import count_messages_tokens
+
+logger = logging.getLogger(__name__)
+
+
+def effective_width(config, hermes_home):
+    width = max(1, min(4, getattr(config, "foreground_prefetch_width", 1)))
+    if width == 1:
+        return 1
+    host_width = hermes_auxiliary_compression_max_concurrency(hermes_home)
+    return width if host_width is None else max(1, min(width, host_width))
+
+
+def is_planning(engine):
+    return getattr(engine, "_foreground_prefetch_planning", False)
+
+
+def leaf_request(config, text, source_tokens, token_budget, focus, clipped):
+    """The stable inputs to escalation, shared by the real and predicted leaves."""
+    return dict(
+        text=text, source_tokens=source_tokens, token_budget=token_budget, depth=0,
+        model=config.summary_model, fallback_models=config.summary_fallback_models,
+        reasoning_effort=config.summary_reasoning_effort, l2_budget_ratio=config.l2_budget_ratio,
+        l3_truncate_tokens=config.l3_truncate_tokens, focus_topic=focus or "",
+        custom_instructions=config.custom_instructions,
+        prompt_version=getattr(config, "summary_prompt_version", 1),
+        verbatim_small_source=not clipped,
+    )
+
+
+def _key(request):
+    return (
+        request["text"], request["source_tokens"], request["token_budget"], request["depth"],
+        tuple(_summary_model_chain(request["model"], request["fallback_models"])),
+        request["reasoning_effort"], request["l2_budget_ratio"], request["l3_truncate_tokens"],
+        request["focus_topic"], request["custom_instructions"], request["prompt_version"],
+        request["verbatim_small_source"],
+    )
+
+
+class _PlanDeclined(Exception):
+    """The real path requires a side effect lookahead must leave to the caller."""
+
+
+class _ReadOnlyConnection:
+    """Borrow a connection without letting the planner change its transaction."""
+
+    def __init__(self, connection):
+        self._connection = connection
+        self.refused = False
+
+    def execute(self, sql, parameters=()):
+        query = sql.lstrip().upper()
+        if not query.startswith("SELECT ") and query not in ("PRAGMA DATABASE_LIST", "PRAGMA DATA_VERSION"):
+            self._refuse()
+        return self._connection.execute(sql, parameters)
+
+    @property
+    def total_changes(self):
+        return self._connection.total_changes
+
+    def _refuse(self, *_args, **_kwargs):
+        self.refused = True
+        raise _PlanDeclined()
+
+    def __getattr__(self, name):
+        self._refuse()
+
+
+class _PlanningStore(MessageStore):
+    def __init__(self, store):
+        vars(self).update(vars(store))
+        self._conn = _ReadOnlyConnection(store.connection)
+        for name in ("_ingest_folded_tail_reads", "_carried_relation_connections",
+                     "_memory_relation_connections", "_memory_relation_generations"):
+            if name in vars(store):
+                vars(self)[name] = copy.copy(vars(store)[name])
+
+    def close(self):
+        pass  # The live MessageStore owns the connection.
+
+    def _ensure_identity_anchor_schema(self):
+        if not getattr(self, "_identity_anchor_schema_ready", False):
+            self._identity_anchor_schema_ready = bool(self.connection.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='message_relations'"
+            ).fetchone())
+        if not self._identity_anchor_schema_ready:
+            self._conn._refuse()
+
+    def add_message_relations(self, groups):
+        self._conn._refuse()
+
+
+def _planning_engine(engine):
+    shadow = copy.copy(engine)  # LCMEngine.__copy__ also separates its FrontierState.
+    shadow._foreground_prefetch_planning = True
+    shadow._compress_run = copy.copy(engine._compress_run)
+    shadow._store = _PlanningStore(engine._store)
+    for name in ("_dag", "_lifecycle"):
+        owner = copy.copy(getattr(engine, name))
+        owner._conn = _ReadOnlyConnection(owner._conn)
+        owner.close = lambda: None  # The shadow does not own the borrowed connection.
+        setattr(shadow, name, owner)
+    shadow._replay_identity_memo = None
+    for name in (
+        "_host_rewrite_overrides", "_host_uid_lineage_cache", "_retained_escape_memos",
+        "_identity_anchor_text_memo", "_pruned_tool_source_identities", "_unattributed_leaf_warned",
+        "_hidden_backlog_unknown_warned", "_open_tool_group_cut_logged", "_contiguity_hole_logged",
+        "_zero_leaf_streaks", "_hidden_only_streaks",
+    ):
+        if name in vars(engine):
+            vars(shadow)[name] = copy.copy(vars(engine)[name])
+    for name in ("_host_rewrite_store", "_pruned_tool_source_store"):
+        if vars(engine).get(name) is engine._store:
+            vars(shadow)[name] = shadow._store
+    recognize = engine._uid_recognition_enabled()
+    shadow._uid_recognition_enabled = lambda: recognize
+    shadow._write_generated_ignored_dependent_reply_records = shadow._store._conn._refuse
+    return shadow
+
+
+def plan_successors(engine, state, leaf, dependent_ids, limit):
+    """Reuse the foreground input path on a private view with a virtual frontier."""
+    from .externalize import _payload_lookup_memo
+    from .store_complete import _UID_COPY_SOURCES, _UID_DROP_INPUT
+
+    def run():
+        _payload_lookup_memo.set({})
+        _UID_COPY_SOURCES.set({} if _UID_COPY_SOURCES.get() is not None else None)
+        shadow = _planning_engine(engine)
+        if (scope := _UID_DROP_INPUT.get()) is not None and scope.owner is engine:
+            scope = copy.copy(scope)
+            scope.owner = shadow
+            scope.removed = scope.removed.copy()
+            scope.scaffold_ids = scope.scaffold_ids.copy()
+            _UID_DROP_INPUT.set(scope)
+        state_copy = copy.copy(state)
+        state_copy.budget = copy.copy(state.budget)
+        return _plan_successors(shadow, state_copy, leaf, set(dependent_ids), limit)
+
+    # A speculative input that cannot be read is disposable. Let the real loop
+    # run its normal input path, including any diagnostics and required writes.
+    try:
+        return copy_context().run(run)
+    except Exception:
+        return []
+
+
+def _plan_successors(engine, state, leaf, dependent_ids, limit):
+    requests = []
+    for _ in range(limit):
+        if not _advance_virtual_frontier(engine, state, leaf, dependent_ids):
+            break
+        next_leaf = type(leaf)()
+        if not _plan_input(engine, state, next_leaf, dependent_ids):
+            break
+        if any(owner._conn.refused for owner in (engine._store, engine._dag, engine._lifecycle)):
+            break
+        leaf = next_leaf
+        if leaf.prepared is not None or not leaf.summary_input_chunk:
+            # Leave any pressure-dependent promotion or filter-only step to
+            # the real iteration before speculating about later requests.
+            break
+        text, clipped = engine._serialize_ordered_leaf_input(leaf.summary_input_chunk, leaf.summary_order, dry_run=True)
+        if not clipped and verbatim_source(text, engine._config.l3_truncate_tokens):
+            break
+        source_tokens = count_messages_tokens(leaf.summary_input_chunk)
+        requests.append(leaf_request(
+            engine._config, text, source_tokens, engine._leaf_target_tokens(source_tokens), state.focus_topic, clipped,
+        ))
+    return requests
+
+
+def _advance_virtual_frontier(engine, state, leaf, dependent_ids):
+    compacted = leaf.summary_input_chunk or leaf.selected_raw_chunk
+    _, _, consumed_host, _, consumed_ids = engine._leaf_consumption(
+        leaf.selected_raw_chunk, compacted, leaf.sources, leaf.anchored_input, leaf.anchor_claims, dependent_ids,
+    )
+    if not consumed_ids:
+        return False
+    engine._last_compacted_store_id = engine._foreground_prefetch_frontier = max(consumed_ids)
+    start = leaf.leading_anchor_count
+    end = start + len(consumed_host)
+    state.working_messages = state.working_messages[:start] + state.working_messages[end:]
+    state.pressure_messages = state.pressure_messages[:start] + state.pressure_messages[end:]
+    state.no_call_only = False
+    return True
+
+
+def _plan_input(engine, state, leaf, dependent_ids):
+    def ignore_sweep_clock(_step, _started):
+        return float("-inf")
+
+    working = state.working_messages
+    leading = leaf.candidate_start = leaf.leading_anchor_count = engine._leading_anchor_count(working)
+    leaf.fresh_tail_start = engine._fresh_tail_start(working)
+    leaf.publication_excluded_store_ids = engine._get_store_ids_for_messages(working[:leading]) if leading else []
+    if leaf.fresh_tail_start <= leading:
+        if engine._maybe_engage_fresh_tail_pressure_yield(state.pressure_messages, state.observed_prompt_tokens, 0):
+            return False
+        leaf.hidden_backlog = engine._store_complete_backlog(working, leading, leaf.copy_lookup)
+        if not leaf.hidden_backlog:
+            return False
+    if leading < leaf.fresh_tail_start:
+        head = working[leading]
+        occurrences = engine._compress_occurrences
+        scaffold = (engine._is_replayed_context_scaffold_message(head) if occurrences is None else
+                    occurrences.get(id(head), (None, ()))[1] is None)
+        if scaffold:
+            return False
+    if engine._filter_leaf_backlog(state, leaf, dependent_ids, ignore_sweep_clock)[0] != "next":
+        return False
+    if engine._select_leaf_candidate(state, leaf, dependent_ids)[0] != "next" or leaf.prepared is not None:
+        return False
+    return engine._prepare_leaf_input(state, leaf, dependent_ids, ignore_sweep_clock)[0] == "next"
+
+
+@dataclass
+class _Speculation:
+    owner: "ForegroundPrefetch"
+    attempt: object = None
+    model: str = ""
+    deadline: float = 0.0
+
+    def begin(self, spend_guard):
+        # Admission precedes spend. Reservations and pass cancellation share a
+        # lock so nothing can start once a failure or shutdown has been seen.
+        with self.owner.lock:
+            if self.owner.disabled or (spend_guard is not None and not spend_guard.try_record_call()):
+                return False
+            self.owner.planned += 1
+            return True
+
+
+class ForegroundPrefetch:
+    def __init__(self, width):
+        self.width = width
+        self.lock = Lock()
+        self.pool = None
+        self.jobs = {}
+        self.pending = []
+        self.disabled = False
+        self.planned = self.hits = 0
+
+    def prepare(self, engine, state, leaf, dependent_ids):
+        self.pending = []
+        if self.disabled or state.budget.catchup_open:
+            return
+        limit = min(self.width - 1, state.max_leaf_passes - state.leaf_passes - 1)
+        if limit > 0:
+            self.pending = plan_successors(engine, state, leaf, dependent_ids, limit)
+
+    def _start(self, budget, breaker, spend_guard):
+        pending, self.pending = self.pending, []
+        with self.lock:
+            if self.disabled or not pending or budget.catchup_open:
+                return
+            if self.pool is None:
+                try:
+                    self.pool = ThreadPoolExecutor(max_workers=self.width - 1, thread_name_prefix="lcm-foreground-prefetch")
+                except Exception:
+                    self.disabled = True
+                    return
+            run = profile_bound(self._run)
+            for request in pending:
+                if len(self.jobs) >= self.width - 1:
+                    break
+                key = _key(request)
+                if key not in self.jobs:
+                    # Each worker gets scalar pass state and its own estimate
+                    # history. Only the foreground records a sample on a hit.
+                    local_budget = copy.copy(budget)
+                    local_budget.estimates = copy.copy(budget.estimates)
+                    local_budget.estimates.calls = dict(budget.estimates.calls)
+                    local_budget.progress = "leaf"
+                    local_budget.prefetch = None
+                    request["fallback_models"] = tuple(request["fallback_models"] or ())
+                    try:
+                        self.jobs[key] = self.pool.submit(run, request, local_budget, breaker, spend_guard)
+                    except Exception:
+                        self.disabled = True
+                        break
+
+    def _run(self, request, budget, breaker, spend_guard):
+        speculation = budget.speculation = _Speculation(self)
+        _summary_call.speculative = True
+        try:
+            result = summarize_with_escalation(
+                **request, timeout=budget.configured_timeout, budget=budget,
+                circuit_breaker=breaker, spend_guard=spend_guard,
+            )
+            if speculation.attempt is None:
+                raise _PlanDeclined()
+            return result, speculation
+        except BaseException:
+            self.stop()
+            return None
+        finally:
+            _summary_call.speculative = False
+
+    def summarize(self, summarize, *, budget, circuit_breaker, spend_guard, provenance, **kwargs):
+        arguments = dict(budget=budget, circuit_breaker=circuit_breaker, spend_guard=spend_guard, provenance=provenance)
+        if self.disabled or budget.catchup_open:
+            return summarize(**arguments, **kwargs)
+
+        key = _key(kwargs)
+        future = self.jobs.pop(key, None)
+        if future is not None:
+            deadline = min(budget.usable_deadline, budget.t0 + budget.soft) if budget.soft > 0 else budget.usable_deadline
+            try:
+                cached = future.result(timeout=max(0.0, deadline - time.monotonic()))
+            except Exception:
+                cached = None
+            if cached is not None:
+                result, speculation = cached
+                with self.lock:
+                    current_model = next((model for model in key[4] if circuit_breaker is None
+                                          or circuit_breaker.allows(model, prune=False)), None)
+                    hit = not self.disabled and current_model == speculation.model and time.monotonic() <= deadline
+                    if hit:
+                        self._replay(speculation, budget, circuit_breaker, provenance)
+                        self.hits += 1
+                if hit:
+                    self._start(budget, circuit_breaker, spend_guard)
+                    return result
+            self.stop()
+        elif self.jobs:
+            # A rescue or a different selection invalidated this window. A
+            # fresh window could repeatedly waste calls on the same pass.
+            self.stop()
+        return summarize(
+            **arguments, **kwargs,
+            on_admitted=lambda: self._start(budget, circuit_breaker, spend_guard),
+        )
+
+    @staticmethod
+    def _replay(speculation, budget, breaker, provenance):
+        attempt, model = speculation.attempt, speculation.model
+        _summary_call.route, _summary_call.error, _summary_call.contract = (
+            dict(attempt.route), attempt.error, attempt.contract,
+        )
+        _summary_call.stream_deadline = None
+        if breaker is not None:
+            if attempt.route:
+                breaker.note_route(model, attempt.route)
+            breaker.record_success(model)
+        provenance["model"] = model
+        started, ended = attempt.timing.started, attempt.timing.ended
+        budget.estimates.record_call(model, ended - started)
+        budget.first_call_started = min(budget.first_call_started if budget.first_call_started is not None else started, started)
+        budget.last_call_ended = max(budget.last_call_ended if budget.last_call_ended is not None else ended, ended)
+
+    def stop(self):
+        with self.lock:
+            self.disabled = True
+
+    def drain(self):
+        self.stop()
+        if self.pool is not None:
+            self.pool.shutdown(wait=True, cancel_futures=True)
+            self.pool = None
+        self.jobs.clear()
+        self.pending.clear()
+
+    def close(self):
+        self.drain()
+        logger.info("LCM foreground prefetch: width=%d planned=%d hits=%d wasted=%d",
+                    self.width, self.planned, self.hits, self.planned - self.hits)

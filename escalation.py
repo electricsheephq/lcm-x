@@ -740,6 +740,8 @@ def _unwrap_summary_contract(content: str, nonce: str, max_tokens: int) -> str:
 
 
 def _log_summary_error(error: Exception) -> None:
+    if getattr(_summary_call, "speculative", False):
+        return
     if getattr(_summary_call, "prep", False) and is_summary_quota_error(error):
         return  # prep logs a content-free warning at its stop boundary
     (logger.debug if is_summary_route_config_error(error) else logger.warning)("LLM summarization failed: %s", error)
@@ -752,6 +754,7 @@ def _call_llm_for_summary(prompt: str, max_tokens: int,
     route_info: dict = {}
     _summary_call.route, _summary_call.error = route_info, None
     _summary_call.contract = ""
+    speculative = getattr(_summary_call, "speculative", False)
     try:
         from agent.auxiliary_client import call_llm
         messages, contract_nonce = _summary_contract_messages(prompt)
@@ -774,10 +777,10 @@ def _call_llm_for_summary(prompt: str, max_tokens: int,
         content = response.choices[0].message.content
         if not isinstance(content, str):
             content = str(content) if content else ""
-        if not content.strip():
+        if not content.strip() and not speculative:
             logger.warning("LCM summary discarded empty output (model=%s); escalating", model or "<default>")
         sanitized = _sanitize_reasoning_summary(content)
-        if content.strip() and not sanitized:
+        if content.strip() and not sanitized and not speculative:
             logger.warning(
                 "LCM summary discarded reasoning-only output (model=%s); escalating",
                 model or "<default>",
@@ -785,13 +788,14 @@ def _call_llm_for_summary(prompt: str, max_tokens: int,
         validated, failed_check, tolerated = _check_summary_contract(sanitized, contract_nonce, max_tokens)
         if sanitized and contract_nonce and not validated:
             _summary_call.contract = failed_check
-            logger.warning(
-                "LCM summary discarded output that violated the integrity contract "
-                "(model=%s, check=%s); escalating",
-                model or "<default>", failed_check,
-            )
-            logger.info("LCM summary contract shape: check=%s last_line=%s", failed_check, _summary_contract_shape(sanitized))
-        elif validated and tolerated:
+            if not speculative:
+                logger.warning(
+                    "LCM summary discarded output that violated the integrity contract "
+                    "(model=%s, check=%s); escalating",
+                    model or "<default>", failed_check,
+                )
+                logger.info("LCM summary contract shape: check=%s last_line=%s", failed_check, _summary_contract_shape(sanitized))
+        elif validated and tolerated and not speculative:
             logger.info("LCM summary contract: tolerated %s (model=%s)", "+".join(tolerated), model or "<default>")
         return validated
     except Exception as e:
@@ -825,6 +829,9 @@ def _invoke_summary_attempt(
     _summary_call.route, _summary_call.error = {}, None  # #682: filled by _call_llm_for_summary
     _summary_call.contract = ""
     _summary_call.stream_deadline = budget.usable_deadline if budget is not None else None
+    speculation = getattr(budget, "speculation", None)
+    if speculation is not None:
+        _summary_call.stream_deadline = speculation.deadline
     catchup_deadline = getattr(budget, "catchup_call_deadline", None)
     if catchup_deadline is not None:
         _summary_call.stream_deadline = catchup_deadline
@@ -1087,6 +1094,7 @@ def _invoke_summary_llm_chain(
     budget: ForegroundBudget | None = None,
     verbatim_small_source: bool = False,
     context_length_rescue: bool = False,
+    on_admitted: Callable[[], None] | None = None,
 ) -> Optional[str]:
     """Record failures only when the whole route chain ends without a usable result."""
     chain_error = None
@@ -1107,6 +1115,7 @@ def _invoke_summary_llm_chain(
             deadline=deadline, route_key_prefix=route_key_prefix, budget=budget,
             verbatim_small_source=verbatim_small_source, context_length_rescue=context_length_rescue,
             note_error=note_error,
+            **({"on_admitted": on_admitted} if on_admitted is not None else {}),
         )
     except Exception:
         if budget is not None and chain_error:
@@ -1136,6 +1145,7 @@ def _invoke_summary_llm_routes(
     budget: ForegroundBudget | None = None,
     verbatim_small_source: bool = False,
     context_length_rescue: bool = False,
+    on_admitted: Callable[[], None] | None = None,
 ) -> Optional[str]:
     """``deadline`` (absolute ``time.monotonic()``) bounds every route attempt (#666); a foreground ``budget``
     (#605) replaces it: it admits each attempt and caps its timeout at the usable time left.
@@ -1143,6 +1153,7 @@ def _invoke_summary_llm_routes(
     ``context_length_rescue`` (#751; the leaf rescue only): a context-length refusal is no circuit failure and
     sets ``provenance["context_length_error"]``, so the caller can retry a smaller chunk."""
     chain = _summary_model_chain(model, fallback_models)
+    speculation = getattr(budget, "speculation", None)
     skipped = 0
     invoke = _invoke_summary_attempt
     wrap = getattr(spend_guard, "wrap_attempt", None) if route_key_prefix == "prep:" else None
@@ -1150,7 +1161,11 @@ def _invoke_summary_llm_routes(
         invoke = wrap(invoke, source_tokens, accepts_result)
     for candidate_model in chain:
         route_key = route_key_prefix + candidate_model
-        if circuit_breaker is not None and not circuit_breaker.allows(route_key):
+        if speculation is not None:
+            if circuit_breaker is not None and not circuit_breaker.allows(route_key, prune=False):
+                skipped += 1
+                continue
+        elif circuit_breaker is not None and not circuit_breaker.allows(route_key):
             skipped += 1
             (logger.debug if circuit_breaker.in_config_episode(route_key) else logger.warning)(
                 "LCM summary route skipped by open circuit: %s",
@@ -1174,7 +1189,17 @@ def _invoke_summary_llm_routes(
         # Check the spend guard per-route so a mid-chain trip stops the
         # remaining fallbacks instead of over-spending by up to len(chain)-1.
         # #605: a foreground compaction takes one slot, at its first admitted call.
-        if spend_guard is not None and not (budget is not None and budget.slot_taken):
+        if speculation is not None:
+            now = time.monotonic()
+            speculation.deadline = min(budget.usable_deadline, now + call_timeout)
+            if budget.soft > 0:
+                speculation.deadline = min(speculation.deadline, budget.t0 + budget.soft)
+            call_timeout = speculation.deadline - now
+            if call_timeout <= 0:
+                raise SweepBudgetExhausted("speculative summary unavailable")
+            if not speculation.begin(spend_guard):
+                raise SweepBudgetExhausted("speculative summary unavailable")
+        elif spend_guard is not None and not (budget is not None and budget.slot_taken):
             if not spend_guard.try_record_call():
                 logger.warning(
                     "LCM summary spend guard active; skipping LLM summarization and "
@@ -1183,6 +1208,9 @@ def _invoke_summary_llm_routes(
                 break
             if budget is not None:
                 budget.slot_taken = True
+        if on_admitted is not None:
+            on_admitted()
+            on_admitted = None
         if catchup_refusal:
             catchup_deadline = min(budget.step_deadline - budget.leaf_reserve, time.monotonic() + call_timeout)
             budget.catchup_call_deadline = catchup_deadline
@@ -1199,6 +1227,14 @@ def _invoke_summary_llm_routes(
                 del budget.catchup_call_deadline
         result, route, error = attempt.text, attempt.route, attempt.error
         started, ended = attempt.timing.started, attempt.timing.ended
+        if speculation is not None:
+            # Only a timely accepted result may be replayed. A speculative
+            # rejection or transport error never records a route or budget event.
+            if (error is not None or not result or (accepts_result is not None and not accepts_result(result))
+                    or ended > speculation.deadline):
+                raise SweepBudgetExhausted("speculative summary unavailable")
+            speculation.attempt, speculation.model = attempt, candidate_model
+            return result
         if error is not None and not catchup_refusal:
             note_error(error)
         if catchup_refusal:
@@ -1293,6 +1329,8 @@ def _invoke_summary_llm_routes(
                 circuit_breaker.record_failure(route_key)
             elif outcome.kind is SummaryOutcomeKind.REJECTION:
                 circuit_breaker.record_rejection(route_key)
+    if speculation is not None:
+        raise SweepBudgetExhausted("speculative summary unavailable")
     if skipped == len(chain):
         (logger.debug if all(circuit_breaker.in_config_episode(route_key_prefix + m) for m in chain) else logger.warning)(
             "LCM summary fallback chain exhausted: all routes are temporarily open")
@@ -1477,6 +1515,7 @@ def summarize_with_escalation(
     budget: ForegroundBudget | None = None,
     verbatim_small_source: bool = False,
     context_length_rescue: bool = False,
+    on_admitted: Callable[[], None] | None = None,
 ) -> tuple[str, int]:
     """Run 3-level escalation. Returns (summary, level_used).
 
@@ -1523,6 +1562,7 @@ def summarize_with_escalation(
         budget=budget,
         verbatim_small_source=whole_if_not_shorter,
         context_length_rescue=context_length_rescue,
+        **({"on_admitted": on_admitted} if on_admitted is not None else {}),
     )
 
     if l1_result:

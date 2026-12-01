@@ -90,6 +90,9 @@ class StoreCompleteMixin:
     def _store_complete_frontier(self) -> int:
         """The publication frontier (the lifecycle row), never below the in-process marker. A frontier
         moved by `/lcm rotate apply` (the backup-first operator command) is honoured by design."""
+        override = getattr(self, "_foreground_prefetch_frontier", None)
+        if override is not None:
+            return override
         state = self._lifecycle.get_by_conversation(self._conversation_id) if self._conversation_id else None
         return max(int(self._last_compacted_store_id or 0), int(getattr(state, "current_frontier_store_id", 0) or 0))
 
@@ -451,7 +454,7 @@ class StoreCompleteMixin:
             len(set(loose) - self._store_complete_node_covered(loose) - copies), truncated)
         if result:
             self._compress_run.store_ids_by_message_id = full_map
-        elif truncated:
+        elif truncated and not getattr(self, "_foreground_prefetch_planning", False):
             key = self._hold_conversation_key()
             if key not in self._hidden_backlog_unknown_warned:
                 self._hidden_backlog_unknown_warned.add(key)
@@ -683,7 +686,7 @@ class StoreCompleteMixin:
                                                   allow_retained_escape=allow_retained_escape,
                                                   lift_allowed=lift_allowed, prefix_retry=prefix_retry,
                                                   retry_allowed=retry_allowed, retry_budget=retry_budget)
-            else:  # the documented oversized-group exception: admitted as read
+            elif not getattr(self, "_foreground_prefetch_planning", False):  # admitted as read
                 logger.warning("LCM store-complete leaf: a first tool group is still open after a %d-row scan; "
                                "admitted as read (frontier=%d)", _SCAN_LIMIT * scale, frontier)
         # Contiguity: every owned row up to the leaf's last row is accounted for, else the leaf ends
@@ -777,7 +780,8 @@ class StoreCompleteMixin:
                         complete = False
                         continue
                     scope = _UID_DROP_INPUT.get()
-                    if restore or scope is None or not scope.open_tool_group_logged:
+                    if (not getattr(self, "_foreground_prefetch_planning", False)
+                            and (restore or scope is None or not scope.open_tool_group_logged)):
                         logger.info("LCM store-complete leaf: first tool group remains open caller_store_id=%d pending=%d%s",
                                     caller_id, count, " reason=contiguity" if restore else "")
                         if scope is not None and scope.owner is self:
@@ -821,7 +825,7 @@ class StoreCompleteMixin:
             retry = (prefix_retry and holder is not None and retry_allowed
                      and self._retained_escape_enabled)  # Refs #2815: escape frames too, top caller permitting
             logged = self.__dict__.setdefault("_contiguity_hole_logged", set())
-            if str(self._conversation_id or "") not in logged:
+            if not getattr(self, "_foreground_prefetch_planning", False) and str(self._conversation_id or "") not in logged:
                 logged.add(str(self._conversation_id or ""))
                 logger.info(
                     "LCM contiguity hole: conversation=%s hole_store_id=%d role=%s taken_not_emitted=%d "
@@ -923,9 +927,10 @@ class StoreCompleteMixin:
         self._store_complete_excluded = [store_id for store_id in excluded if store_id < last]
         self._store_complete_copy_exclusion_proofs = {c: t for c, t in copy_proofs.items() if c < last}
         self._store_complete_cut = emitted < len(chunk) or not complete
-        logger.info(
-            "LCM store-complete leaf: frontier=%d last=%d rows=%d host_rows=%d/%d hidden=%d excluded=%d copies=%d cut=%s",
-            frontier, last, len(out), emitted, len(chunk), len(out) - emitted,
-            len(self._store_complete_excluded), len(self._store_complete_copy_exclusion_proofs), self._store_complete_cut,
-        )
+        if not getattr(self, "_foreground_prefetch_planning", False):
+            logger.info(
+                "LCM store-complete leaf: frontier=%d last=%d rows=%d host_rows=%d/%d hidden=%d excluded=%d copies=%d cut=%s",
+                frontier, last, len(out), emitted, len(chunk), len(out) - emitted,
+                len(self._store_complete_excluded), len(self._store_complete_copy_exclusion_proofs), self._store_complete_cut,
+            )
         return out

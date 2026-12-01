@@ -151,6 +151,7 @@ from .message_patterns import compile_message_patterns, matches_message_pattern
 from . import aux_session as _aux_session
 from .aux_session import _DELEGATE_SOURCE, AuxiliarySessionMixin, DelegateChildMixin, drain_live_child_stores
 from .placeholder_ledger import PlaceholderLedgerMixin
+from .foreground_prefetch import leaf_request
 from .reconcile import _COMPACTION_COMMIT_PROOF_METADATA_PREFIX, ReconcileMixin, _PRESERVED_OBJECTIVE_CONTEXT_PREFIX
 from .reconcile import _HERMES_PRUNED_TOOL_PLACEHOLDER, _emission_identity, _strip_volatile_host_scaffolding
 from .reconcile import _hermes_salvage_protected_positions
@@ -621,29 +622,22 @@ def summarize_leaf_chunk_with_rescue(
                     raise SweepBudgetExhausted("threshold full sweep time budget exhausted")
                 timeout_seconds = min(timeout_seconds, remaining_seconds)
             provenance: dict[str, str] = {}
-            summary_text, level = summarize_with_escalation(
-                text=serialized,
-                source_tokens=source_tokens,
-                token_budget=token_budget,
-                depth=0,
-                model=config.summary_model,
-                fallback_models=config.summary_fallback_models,
-                reasoning_effort=config.summary_reasoning_effort,
+            prefetch = getattr(budget, "prefetch", None)
+            summary_kwargs = dict(
+                **leaf_request(config, serialized, source_tokens, token_budget, focus_topic, clipped),
                 circuit_breaker=circuit_breaker,
                 spend_guard=spend_guard,
                 timeout=timeout_seconds,
-                l2_budget_ratio=config.l2_budget_ratio,
-                l3_truncate_tokens=config.l3_truncate_tokens,
-                focus_topic=focus_topic or "",
-                custom_instructions=config.custom_instructions,
-                prompt_version=getattr(config, "summary_prompt_version", 1),
                 provenance=provenance,
                 **({"budget": budget} if budget is not None else
                    {"deadline": deadline} if deadline is not None else {}),  # #666/#605: every attempt
                 **({"route_key_prefix": route_key_prefix} if route_key_prefix else {}),  # #787: prep keys
-                verbatim_small_source=not clipped,  # #605 F2; #947: clipped input is not whole
                 # #751: a refusal for size reaches the rescue below; without a smaller chunk it counts as before
                 context_length_rescue=can_rescue,
+            )
+            summary_text, level = (
+                summarize_with_escalation(**summary_kwargs) if prefetch is None else
+                prefetch.summarize(summarize_with_escalation, **summary_kwargs)
             )
             if level == 3 and provenance.get("context_length_error") and summary_text != serialized and can_rescue:
                 if admit_rescue is not None and not admit_rescue(rescue_chunk):  # #1147 r1: refuse before retry.
@@ -3369,10 +3363,8 @@ class LCMEngine(
         """The foreground leaf summariser: the live values in, the provenance written back (#441, #652)."""
         order = getattr(self, "_leaf_summary_order", None)
 
-        def serialize(batch, **budget):  # #2007: a host-reordered leaf, or its rescue prefix, is read in store order
-            if order and all(id(m) in order for m in batch):
-                batch = sorted(batch, key=lambda m: order[id(m)])
-            return self._serialize_messages_with_clip(batch, **budget)
+        def serialize(batch, **budget):
+            return self._serialize_ordered_leaf_input(batch, order, **budget)
 
         result = summarize_leaf_chunk_with_rescue(
             initial_chunk,
@@ -3394,6 +3386,17 @@ class LCMEngine(
             self._last_leaf_content_filter_error = result.content_filter_error
             self._last_leaf_level_3_verbatim = result.level_3_verbatim
         return result.chunk, result.source_tokens, result.summary, result.level, result.attempts
+
+    def _serialize_ordered_leaf_input(self, batch, order, *, dry_run=False, **budget):
+        # #2007: read the actual input or any rescue prefix in store order.
+        if order and all(id(message) in order for message in batch):
+            batch = sorted(batch, key=lambda message: order[id(message)])
+        if dry_run:
+            return _serialize_leaf_input(
+                batch, config=self._config, hermes_home=self._hermes_home,
+                session_id=self._session_id, externalize_write=False, **budget,
+            )
+        return self._serialize_messages_with_clip(batch, **budget)
 
     # -- ContextEngine optional methods ------------------------------------
 
@@ -3993,6 +3996,8 @@ class LCMEngine(
         min_observations = max(
             1, int(self._config.fresh_tail_pressure_yield_min_observations)
         )
+        if getattr(self, "_foreground_prefetch_planning", False):
+            return self._pressure_yield_blocked_streak >= min_observations
         if self._pressure_yield_blocked_streak < min_observations:
             logger.info(
                 "LCM fresh tail blocked under pressure (observation %d/%d): "
@@ -12554,7 +12559,7 @@ class LCMEngine(
         cap, reserve_floor_disabled = assembly_token_cap(
             self.context_length, self._config.max_assembly_tokens, self._config.reserve_tokens_floor,
         )
-        if reserve_floor_disabled:
+        if reserve_floor_disabled and not getattr(self, "_foreground_prefetch_planning", False):
             logger.warning(
                 "LCM reserve_tokens_floor=%d disables reserve-based assembly cap because context_length=%d",
                 self._config.reserve_tokens_floor,

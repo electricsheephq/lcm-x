@@ -50,6 +50,7 @@ from .externalize import (
     payload_lookup_scope,
 )
 from .fresh_tail import tool_group_safe_end
+from .foreground_prefetch import ForegroundPrefetch, effective_width, is_planning
 from .host_uid import _uid_recognition_pass
 from .ingest_protection import redact_sensitive_value
 from . import ingest_ledger, leaf_prep
@@ -348,6 +349,8 @@ def select_oldest_leaf_chunk(
 class CompactionMixin:
     def _warn_unattributed_leaf(self, rows) -> None:
         # #1147 r1: share the warn-once refusal across admission, rescue and publication.
+        if is_planning(self):
+            return
         frontier = self._store_complete_frontier()
         warning_key = (self._conversation_id, frontier)
         if warning_key not in self._unattributed_leaf_warned:
@@ -1036,15 +1039,23 @@ class CompactionMixin:
             # (forced overflow is decided in _compress_impl and still summarises).
             self._compaction_request.hold_fit_only_requested = bool(not force and not bypass_cooldown and self._hold_fit_only_applies(
                 current_tokens if current_tokens is not None else count_messages_tokens(messages)))
-            with self._fresh_tail_pressure_yield_invocation(binding_changed):
-                result = self._compress_impl(
-                    messages,
-                    current_tokens=current_tokens,
-                    focus_topic=focus_topic,
-                    force=force,
-                    recovery_attempt=bypass_cooldown,
-                    **({"host_pairs": host_pairs} if host_pairs else {}),
-                )
+            width = effective_width(self._config, self._hermes_home)
+            prefetch = None
+            if width > 1:
+                prefetch = budget.prefetch = ForegroundPrefetch(width)
+            try:
+                with self._fresh_tail_pressure_yield_invocation(binding_changed):
+                    result = self._compress_impl(
+                        messages,
+                        current_tokens=current_tokens,
+                        focus_topic=focus_topic,
+                        force=force,
+                        recovery_attempt=bypass_cooldown,
+                        **({"host_pairs": host_pairs} if host_pairs else {}),
+                    )
+            finally:
+                if prefetch is not None:
+                    prefetch.close()
             if uid_binding is None and binding_changed():  # #2851: main's place when the uid mode is not active
                 return messages
             if self._compaction_is_closing():
@@ -2049,8 +2060,16 @@ class CompactionMixin:
         if not self._session_id or not self._conversation_id or not candidate_raw:
             return None
         db_path, conversation_id = str(self._store.db_path), self._conversation_id
-        state = self._lifecycle.get_by_conversation(conversation_id)
-        chain = leaf_prep.ready_chain(db_path, conversation_id, int(getattr(state, "current_frontier_store_id", 0) or 0))
+        if is_planning(self):
+            # Peek without pruning or moving the prepared cache in its LRU.
+            scheduler = leaf_prep._LEAF_PREP
+            frontier = self._store_complete_frontier()
+            with scheduler._condition:
+                chain = [candidate for candidate in scheduler._cache.get((db_path, conversation_id), ())
+                         if candidate.start_frontier == frontier]
+        else:
+            state = self._lifecycle.get_by_conversation(conversation_id)
+            chain = leaf_prep.ready_chain(db_path, conversation_id, int(getattr(state, "current_frontier_store_id", 0) or 0))
         bounds = leaf_prep.levels(
             self.threshold_tokens, self.context_length, self._working_leaf_chunk_tokens(raw_tokens_outside_tail),
         )
@@ -2162,6 +2181,8 @@ class CompactionMixin:
 
     def _reject_prepared_chain(self, leaf, reason: str) -> None:
         """#787: the first rejection ends the chain from ``leaf`` on, each leaf counted under ``reason``."""
+        if is_planning(self):
+            return
         db_path, conversation_id = str(self._store.db_path), str(self._conversation_id or "")
         chain = leaf_prep.ready_chain(db_path, conversation_id, leaf.start_frontier) or [leaf]
         leaf_prep.reject(db_path, conversation_id, chain, reason)
@@ -3105,6 +3126,8 @@ class CompactionMixin:
         if self._depth_target_reached(state):
             budget.end_catchup()
         else:
+            if (prefetch := getattr(budget, "prefetch", None)) is not None:
+                prefetch.drain()
             budget.catchup_open = True
 
     @staticmethod
@@ -4164,7 +4187,7 @@ class CompactionMixin:
 
     def _summarize_selected_leaf(
         self, state: _CompressionState, leaf: _LeafState,
-        sweep_step_done: Callable[[str, float], float],
+        sweep_step_done: Callable[[str, float], float], *, prefetch_dependents: set[int] | None = None,
     ) -> tuple[Literal["next", "break", "continue", "return"], Optional[List[Dict[str, Any]]]]:
         """Summarize this selected leaf, preserving its call-scoped rescue hook."""
         sources, anchor_claims = leaf.sources, leaf.anchor_claims
@@ -4216,6 +4239,8 @@ class CompactionMixin:
 
             if not promoting:
                 self._end_pre_leaf_phase(state.budget, "first_leaf")
+            if prefetch_dependents is not None and leaf.prepared is None:
+                state.budget.prefetch.prepare(self, state, leaf, prefetch_dependents)
             step_started = time.monotonic() if state.threshold_full_sweep_active else 0.0
             self._last_leaf_level_3_verbatim = False
             self._last_leaf_content_filter_error = False
@@ -5010,7 +5035,10 @@ class CompactionMixin:
                 leaf.prepared = prepared
                 leaf.sources = sources
                 leaf.anchor_claims = anchor_claims
-                action, result = self._summarize_selected_leaf(state, leaf, sweep_step_done)
+                action, result = self._summarize_selected_leaf(
+                    state, leaf, sweep_step_done,
+                    **({"prefetch_dependents": dependent_reply_message_ids} if getattr(budget, "prefetch", None) else {}),
+                )
                 sweep_stop_reason = state.sweep_stop_reason
                 noop_reason = state.noop_reason
                 unattributed_leaf_refused = state.unattributed_leaf_refused
