@@ -558,6 +558,8 @@ def _serialize_leaf_input(
 
 
 def _log_leaf_summary_input(serialized: str, source_tokens: int, message_count: int) -> None:
+    # A pre-fetched leaf only: the ordinary path logs from summarize_leaf_chunk_with_rescue itself,
+    # so a caller-aware log format at width 1 is unchanged.
     logger.info(  # #611 recorder: the serialized summariser input of this leaf call
         "LCM leaf summary input: input_tokens=%d source_tokens=%d messages=%d",
         count_tokens(serialized), source_tokens, message_count,
@@ -599,7 +601,10 @@ def summarize_leaf_chunk_with_rescue(
             serialize(attempt_chunk, budget_tokens=clip_budget)
         )
         token_budget = leaf_target_tokens(source_tokens)
-        _log_leaf_summary_input(serialized, source_tokens, len(attempt_chunk))
+        logger.info(  # #611 recorder: the serialized summariser input of this leaf call
+            "LCM leaf summary input: input_tokens=%d source_tokens=%d messages=%d",
+            count_tokens(serialized), source_tokens, len(attempt_chunk),
+        )
 
         # #751: a size refusal is excused only when a smaller chunk can still be tried
         rescue_chunk = (
