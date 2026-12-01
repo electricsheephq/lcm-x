@@ -16,7 +16,10 @@ import ipaddress
 import json
 import logging
 import os
-import pwd
+try:  # Windows: pwd is POSIX-only; guarded so import succeeds there (#3178).
+    import pwd
+except ModuleNotFoundError:
+    pwd = None
 import re
 import socket
 import sqlite3

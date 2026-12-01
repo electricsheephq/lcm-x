@@ -1,6 +1,9 @@
 """Immutable replica views. Only this standard-library process edits private copies."""
 from contextlib import closing, ExitStack
-import fcntl
+try:  # Windows: fcntl is POSIX-only; guarded so import succeeds there (#3178).
+    import fcntl
+except ModuleNotFoundError:
+    fcntl = None
 import hashlib
 import json
 import os
