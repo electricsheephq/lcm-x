@@ -3373,7 +3373,10 @@ class CompactionMixin:
         if state.threshold_full_sweep_active and time.monotonic() >= state.budget.step_deadline:
             state.sweep_stop_reason = "time_budget_exhausted"
             return "break", None
-        if not state.preparing_promotion and not self._admit_foreground_leaf_call(state, leaf_passes):
+        prefetch = getattr(state.budget, "prefetch", None)
+        # A paid-for result can still fit even when a new provider call cannot start.
+        if (not state.preparing_promotion and not (prefetch and prefetch.has_candidates(state.budget))
+                and not self._admit_foreground_leaf_call(state, leaf_passes)):
             return "break", None
         route_stop = self._summary_route_stop_applies(state.force_overflow)
         # #640: the first pass adopts a committed summary (#457) before the route stop; adoption needs no route.
@@ -4191,6 +4194,10 @@ class CompactionMixin:
     ) -> tuple[Literal["next", "break", "continue", "return"], Optional[List[Dict[str, Any]]]]:
         """Summarize this selected leaf, preserving its call-scoped rescue hook."""
         sources, anchor_claims = leaf.sources, leaf.anchor_claims
+        if (prefetch_dependents is not None and not state.preparing_promotion
+                and (not leaf.summary_input_chunk or leaf.prepared is not None)
+                and not self._admit_foreground_leaf_call(state, state.leaf_passes)):
+            return "break", None
         if not leaf.summary_input_chunk:
             leaf.compacted_chunk = leaf.selected_raw_chunk
             leaf.source_tokens = count_messages_tokens(leaf.selected_raw_chunk)

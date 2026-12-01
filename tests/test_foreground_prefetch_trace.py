@@ -23,6 +23,21 @@ MULTI_LEAF_CASES = {
     "publish-advance-dynamic-empty", "publish-advance-deferred-short", "selection-pressure-sweep",
 }
 
+SPLIT_PASS_CASES = {
+    "resume-unadopted-commit", "retained-tail-occurrence-escape", "replayed-summary-scaffold",
+}
+
+# Keep call-number-dependent clock, interruption and SQLite effects on the
+# foreground thread. These cases prove fallback instead of a cache hit.
+SCRIPTED_WORKER_FAILURES = {
+    "finish-repeat-condensation-skipped": "reject the first two condensation calls",
+    "finish-post-drain-read-error": "deny a lifecycle read after the scripted commit",
+    "budget-partial-pass": "advance the foreground clock per direct call",
+    "resume-after-interruption": "interrupt the second call before retry",
+    "post-leaf-condensation-rejected": "reject calls after the leaf phase",
+    "post-leaf-publication-conflict": "change row ownership on the second call",
+}
+
 
 @pytest.mark.parametrize("case", [case for case in harness.SCENARIOS if case.name in MULTI_LEAF_CASES],
                          ids=lambda case: case.name)
@@ -37,10 +52,8 @@ def test_t2_trace_publication_parity(case, tmp_path, monkeypatch):
         digest = harness.fingerprint(self.canonical.text(prompt))[:12]
         stable = f"Earlier turns, digest {digest}.\nExpand for details about: turns"
         if threading.current_thread().name.startswith("lcm-foreground-prefetch"):
-            if self.case.mode != "healthy":
-                # Scripted scenarios mutate the store or clock on specific
-                # foreground calls. Leave those effects to the real loop.
-                raise RuntimeError("scripted case requires foreground")
+            if reason := SCRIPTED_WORKER_FAILURES.get(self.case.name):
+                raise RuntimeError(reason)
             return stable
         response = original_provider(self, prompt, *args, **kwargs)
         return stable if response and response.startswith("Earlier turns, call ") else response
@@ -77,7 +90,7 @@ def test_t2_trace_publication_parity(case, tmp_path, monkeypatch):
     monkeypatch.setattr(LCMEngine, "_compress_impl", compress)
     monkeypatch.setattr(ForegroundPrefetch, "_replay", staticmethod(replay))
 
-    def observe(width):
+    def observe(scenario, width):
         publications.clear()
         counts = []
 
@@ -88,28 +101,38 @@ def test_t2_trace_publication_parity(case, tmp_path, monkeypatch):
 
         logger = logging.getLogger("hermes_lcm.foreground_prefetch")
         level, handler = logger.level, CaptureCounts()
-        overrides = tuple(dict(case.overrides, foreground_prefetch_width=width).items())
+        overrides = tuple(dict(scenario.overrides, foreground_prefetch_width=width).items())
         # The golden observer disables propagation on plugin loggers.
         logger.addHandler(handler)
         logger.setLevel(logging.INFO)
         try:
-            events = harness.observe(replace(case, overrides=overrides), tmp_path / str(width))
+            events = harness.observe(replace(scenario, overrides=overrides),
+                                     tmp_path / ("sweep" if scenario.sweep else "regular") / str(width))
         finally:
             logger.removeHandler(handler)
             logger.setLevel(level)
             handler.close()
         returned = [event for event in events if event.startswith(("return ", "raise "))]
-        print(f"{case.name} width={width}: leaves={len(publications)} counts={counts}")
+        print(f"{scenario.name} sweep={scenario.sweep} width={width}: leaves={len(publications)} counts={counts}")
         return list(publications), returned, counts
 
-    baseline, returned, counts = observe(1)
-    assert len(baseline) >= 2
-    assert not counts
-    for width in (2, 3):
-        wide, wide_returned, counts = observe(width)
-        assert wide == baseline
-        assert wide_returned == returned
-        assert counts
-        for effective, planned, hits, wasted in counts:
-            assert effective == width
-            assert 0 <= wasted == planned - hits <= width
+    def compare(scenario, *, require_hit):
+        baseline, returned, counts = observe(scenario, 1)
+        assert len(baseline) >= 2
+        assert not counts
+        for width in (2, 3):
+            wide, wide_returned, counts = observe(scenario, width)
+            assert wide == baseline
+            assert wide_returned == returned
+            assert counts
+            if require_hit:
+                assert any(hits > 0 for _, _, hits, _ in counts)
+            for effective, planned, hits, wasted in counts:
+                assert effective == width
+                assert 0 <= wasted == planned - hits <= width
+
+    compare(case, require_hit=case.name not in SCRIPTED_WORKER_FAILURES and case.name not in SPLIT_PASS_CASES)
+    if case.name in SPLIT_PASS_CASES:
+        # observed, for the owner: the golden shapes publish once per pass.
+        # Keep their parity checks and enable a sweep to exercise real hits.
+        compare(replace(case, sweep=True), require_hit=True)

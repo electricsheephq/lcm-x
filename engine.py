@@ -614,15 +614,16 @@ def summarize_leaf_chunk_with_rescue(
             can_rescue = True
         try:
             timeout_seconds = config.summary_timeout_ms / 1000
+            prefetch = getattr(budget, "prefetch", None)
             if budget is not None:  # #605: the chain caps each attempt; refuse here before any work
-                budget.admit(primary_route())
+                if prefetch is None:
+                    budget.admit(primary_route())
             elif deadline is not None:
                 remaining_seconds = deadline - time.monotonic()
                 if remaining_seconds < _THRESHOLD_FULL_SWEEP_MIN_CALL_SECONDS:
                     raise SweepBudgetExhausted("threshold full sweep time budget exhausted")
                 timeout_seconds = min(timeout_seconds, remaining_seconds)
             provenance: dict[str, str] = {}
-            prefetch = getattr(budget, "prefetch", None)
             summary_kwargs = dict(
                 **leaf_request(config, serialized, source_tokens, token_budget, focus_topic, clipped),
                 circuit_breaker=circuit_breaker,
@@ -637,7 +638,7 @@ def summarize_leaf_chunk_with_rescue(
             )
             summary_text, level = (
                 summarize_with_escalation(**summary_kwargs) if prefetch is None else
-                prefetch.summarize(summarize_with_escalation, **summary_kwargs)
+                prefetch.summarize(summarize_with_escalation, primary_route=primary_route(), **summary_kwargs)
             )
             if level == 3 and provenance.get("context_length_error") and summary_text != serialized and can_rescue:
                 if admit_rescue is not None and not admit_rescue(rescue_chunk):  # #1147 r1: refuse before retry.

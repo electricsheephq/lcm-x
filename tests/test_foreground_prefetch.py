@@ -216,6 +216,7 @@ def test_t2_time_bound_stores_more_identical_leaves(tmp_path, monkeypatch, caplo
         wide = run(tmp_path / str(width), monkeypatch, caplog, width, soft=62, clock=Clock(), rendezvous=width)
         assert len(wide[0]) > len(base[0])
         assert wide[0][:len(base[0])] == base[0]
+        assert wide[2] and wide[2][2] > 0
 
 
 def test_t3_planner_leaves_no_trace(tmp_path, monkeypatch, caplog):
@@ -377,6 +378,64 @@ def test_f1a_close_returns_before_blocked_call_and_keeps_prep_excluded(monkeypat
     assert late is None
 
 
+def test_g1a_waits_for_slower_worker_after_direct_cutoff(monkeypatch):
+    from hermes_lcm import foreground_prefetch
+
+    clock = Clock()
+    budget = _budget(clock, monkeypatch, soft=35)
+    budget.estimates.record_call("synthetic", 20)
+    clock.now = 20  # The direct member took 20 s. The prediction takes 25 s.
+    request = _request()
+    prefetch = foreground_prefetch.ForegroundPrefetch(2)
+    speculation = SimpleNamespace(model="synthetic")
+
+    class SlowerFuture(Future):
+        def result(self, timeout=None):
+            if clock.now + timeout < 25:
+                raise TimeoutError
+            clock.now = 25
+            return ("predicted", 1), speculation
+
+    prefetch.jobs[foreground_prefetch._key(request)] = SlowerFuture()
+    monkeypatch.setattr(prefetch, "_replay", lambda *_args: None)
+
+    def direct(**_kwargs):
+        return "direct", budget.admit("synthetic")
+
+    assert prefetch.summarize(direct, budget=budget, circuit_breaker=None, spend_guard=None,
+                              provenance={}, **request) == ("predicted", 1)
+    assert prefetch.hits == 1 and clock.now == 25
+
+
+def test_g1a_full_pass_reaches_paid_for_leaf_after_cutoff(tmp_path, monkeypatch, caplog):
+    from hermes_lcm import foreground_prefetch
+
+    clock = Clock()
+    original_submit = foreground_prefetch.ThreadPoolExecutor.submit
+    futures = []
+
+    def submit(pool, *args):
+        future = original_submit(pool, *args)
+        futures.append(future)
+        return future
+
+    original_complete = clock.complete
+
+    def complete(end, *, worker):
+        if worker:
+            end += 5
+        elif futures:
+            for future in futures:
+                future.result(timeout=2)
+        original_complete(end, worker=worker)
+
+    monkeypatch.setattr(clock, "complete", complete)
+    monkeypatch.setattr(foreground_prefetch.ThreadPoolExecutor, "submit", submit)
+    leaves, _, counts, _ = run(tmp_path, monkeypatch, caplog, 2, soft=35, clock=clock, rendezvous=2)
+    assert len(leaves) == 2
+    assert counts == (2, 1, 1, 0)
+
+
 def test_f1b_wait_preserves_admission_for_direct_call(monkeypatch):
     from hermes_lcm import foreground_prefetch
 
@@ -395,12 +454,106 @@ def test_f1b_wait_preserves_admission_for_direct_call(monkeypatch):
     prefetch.jobs[foreground_prefetch._key(request)] = StalledFuture()
 
     def direct(**_kwargs):
+        clock.now += 0.2  # Dispatch after the wait expired.
         assert budget.admit("synthetic") > 0
         return "direct", 1
 
     assert prefetch.summarize(direct, budget=budget, circuit_breaker=None, spend_guard=None,
                               provenance={}, **request) == ("direct", 1)
     assert clock.now <= 30
+
+
+def test_g2_forever_blocked_worker_releases_prep_at_deadline(monkeypatch):
+    from hermes_lcm import escalation, foreground_prefetch, leaf_prep
+
+    scheduler = leaf_prep._LeafPrep()
+    monkeypatch.setattr(leaf_prep, "_LEAF_PREP", scheduler)
+    clock = Clock()
+    budget = _budget(clock, monkeypatch, soft=35)
+    entered, release = threading.Event(), threading.Event()
+    observed, timers = [], []
+
+    class ManualTimer:
+        def __init__(self, interval, callback):
+            self.deadline = clock.now + interval
+            self.callback = callback
+            self.cancelled = False
+
+        def start(self):
+            timers.append(self)
+
+        def cancel(self):
+            self.cancelled = True
+
+    def blocked(*_args, timeout, **_kwargs):
+        observed.append((timeout, escalation._summary_call.stream_deadline))
+        entered.set()
+        release.wait()  # Ignore both deadlines. Only test teardown can unblock it.
+        return "short answer"
+
+    monkeypatch.setattr(foreground_prefetch, "Timer", ManualTimer, raising=False)
+    monkeypatch.setattr(escalation, "_invoke_summary_llm", blocked)
+    prefetch = foreground_prefetch.ForegroundPrefetch(2)
+    prefetch.pending = [_request()]
+    prefetch._start(budget, None, None)
+    future, = prefetch.jobs.values()
+    try:
+        assert entered.wait(2)
+        prefetch.close()
+        assert observed == [(35, 35)]
+        assert scheduler._foreground_active()
+        clock.now = 36
+        for timer in timers:
+            assert 35 <= timer.deadline <= clock.now
+            if not timer.cancelled:
+                timer.callback()
+        assert not future.done()
+        assert not scheduler._foreground_active()
+    finally:
+        if prefetch.pool is not None:
+            prefetch.close()
+        release.set()
+        future.result(timeout=2)
+    assert scheduler._compressing == 0
+
+
+def test_g3_next_pass_counts_worker_that_outlived_previous_pass(monkeypatch):
+    from hermes_lcm import escalation, foreground_prefetch
+
+    clock = Clock()
+    entered, release = threading.Event(), threading.Event()
+    request = _request()
+    predictions = []
+
+    def blocked(*_args, **_kwargs):
+        entered.set()
+        release.wait()
+        return "short answer"
+
+    def plan(*_args):
+        predictions.append(request)
+        return [request]
+
+    monkeypatch.setattr(escalation, "_invoke_summary_llm", blocked)
+    monkeypatch.setattr(foreground_prefetch, "plan_successors", plan)
+    previous = foreground_prefetch.ForegroundPrefetch(2)
+    previous.pending = [request]
+    previous._start(_budget(clock, monkeypatch), None, None)
+    future, = previous.jobs.values()
+    following = foreground_prefetch.ForegroundPrefetch(2)
+    state = SimpleNamespace(budget=_budget(clock, monkeypatch), max_leaf_passes=3, leaf_passes=0)
+    try:
+        assert entered.wait(2)
+        previous.close()
+        following.prepare(None, state, None, ())
+        assert not predictions and not following.pending
+    finally:
+        if previous.pool is not None:
+            previous.close()
+        release.set()
+        future.result(timeout=2)
+    following.prepare(None, state, None, ())
+    assert predictions == following.pending == [request]
 
 
 @pytest.mark.parametrize("target", ["depth", "threshold", "chunk"])
