@@ -1453,16 +1453,19 @@ def _doctor_retention_archive_text(engine) -> str:
     else:
         lines.append("  per-table breakdown unavailable (dbstat compiled out or locked); "
                      "file-level facts only")
-    lines.append(f"  externalized_payloads: {fp['payload_files']} file(s), "
-                 f"{_archive_bytes_label(fp['payload_bytes'])} under {fp['payload_dir']}")
+    if fp["payload_status"] == "unavailable":
+        lines.append(f"  externalized_payloads: unavailable ({fp['payload_error']})")
+    else:
+        lines.append(f"  externalized_payloads: {fp['payload_files']} file(s), "
+                     f"{_archive_bytes_label(fp['payload_bytes'])} under {fp['payload_dir']}")
     lines += [
         "note: read-only preview — nothing was deleted or modified",
         "note: eligibility requires every raw row covered by a summary node, below the "
         "published frontier, unpinned, assertion-free, aged, and unbound",
         "note: per-table bytes are dbstat page counts x page_size; the payload store holds "
         "externalized tool output that lives outside lcm.db",
-        "note: no row-deleting apply ships in this build; /lcm rotate remains the only "
-        "supported store reset",
+        "note: no row-deleting apply ships in this build; there is no supported store "
+        "reset (/lcm rotate is a read-only preview; its apply is refused, #1141)",
     ]
     return "\n".join(lines)
 

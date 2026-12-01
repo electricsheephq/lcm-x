@@ -13,9 +13,10 @@ No mutation path ships here. A row-deleting apply would change what recall and r
 must land together with that doctrine discussion and a recall-visible archive readback; until
 then this module only measures. Nothing runs automatically.
 
-The whole-database ``/lcm rotate`` snapshot remains the only supported way to reset a store,
-and deleted-then-vacuumed pages on a live holder-blocked database do not shrink the file;
-growth control must be designed with those two facts in mind (see docs/operator-guide.md).
+There is no supported way to reset a store: ``/lcm rotate`` previews a tail-preserving
+in-place compact but is read-only, and its apply is refused on Hermes (#1141). Deleted-
+then-vacuumed pages on a live holder-blocked database also do not shrink the file; growth
+control must be designed with those two facts in mind (see docs/operator-guide.md).
 """
 
 from __future__ import annotations
@@ -139,7 +140,7 @@ def _archive_inventory(engine) -> tuple[str, int, int]:
 
 
 def scan_archive_candidates(engine, *, days: int | None = None) -> dict[str, Any]:
-    """Read-only whole-database preview of rows that may leave the live store losslessly.
+    """Read-only whole-database preview of raw rows already covered by leaf summaries.
 
     A session is eligible only when every gate holds: not bound by any live engine in this
     process, not a sidecar lane, not the current session of its conversation's lifecycle
@@ -269,7 +270,8 @@ def scan_db_footprint(engine) -> dict[str, Any]:
         "source": "unavailable", "db_path": str(store.db_path),
         "file_bytes": 0, "page_size": 0, "page_count": 0, "freelist_pages": 0,
         "auto_vacuum": -1, "tables": [], "payload_dir": "", "payload_files": 0,
-        "payload_bytes": 0, "error": None,
+        "payload_bytes": 0, "payload_status": "ok", "payload_error": None,
+        "error": None,
     }
     try:
         footprint["page_size"] = int(conn.execute("PRAGMA page_size").fetchone()[0])
@@ -308,6 +310,13 @@ def scan_db_footprint(engine) -> dict[str, Any]:
             files = [p for p in payload_dir.rglob("*") if p.is_file()]
             footprint["payload_files"] = len(files)
             footprint["payload_bytes"] = sum(p.stat().st_size for p in files)
-    except Exception:  # noqa: BLE001 - payload store may be foreign, remote, or absent
+    except Exception as exc:  # noqa: BLE001 - payload store may be foreign, remote, or absent
         logger.debug("payload footprint scan failed", exc_info=True)
+        # A failed scan is unknown, not an empty store: report it as unavailable
+        # so the operator never reads "0 files, 0 bytes" where the truth is a failure.
+        footprint["payload_status"] = "unavailable"
+        footprint["payload_error"] = f"{type(exc).__name__}: {exc}"
+        footprint["payload_dir"] = ""
+        footprint["payload_files"] = 0
+        footprint["payload_bytes"] = 0
     return footprint

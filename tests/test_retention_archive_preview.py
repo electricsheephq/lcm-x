@@ -1,8 +1,9 @@
 """Whole-database retention archive preview: eligibility gates, protection, and reason accounting.
 
 The preview is read-only and answers one question the per-session `/lcm doctor retention`
-cannot: which closed sessions can leave their raw message rows with zero information loss
-(already summarized, past the frontier, aged, unprotected). Every ineligible session must
+cannot: which closed sessions have every raw row already covered by a leaf summary and sit
+below the published frontier, aged and unprotected (coverage by summaries — not a claim
+that the summary can reconstruct the rows). Every ineligible session must
 carry a first-failing reason; nothing here may mutate the store.
 """
 
@@ -205,6 +206,10 @@ def test_preview_command_renders_read_only_output(tmp_path):
         assert "db_file:" in text
         assert "externalized_payloads:" in text
         assert "no row-deleting apply ships" in text
+        # The footer must not point operators at a reset that does not exist:
+        # /lcm rotate is preview-only and its apply is refused (#1141).
+        assert "no supported store reset" in text
+        assert "only supported store reset" not in text
     finally:
         engine.shutdown()
 
@@ -236,6 +241,7 @@ def test_footprint_breaks_the_database_down_per_table(tmp_path):
             assert fp["source"] == "file-only"
             assert fp["tables"] == []
         assert fp["payload_dir"]
+        assert fp["payload_status"] == "ok"
     finally:
         engine.shutdown()
 
@@ -251,5 +257,31 @@ def test_preview_fails_closed_when_lifecycle_state_is_absent(tmp_path):
         scan = retention.scan_archive_candidates(engine)
         assert scan["error"] is None
         assert scan["candidates"] == []
+    finally:
+        engine.shutdown()
+
+
+def test_footprint_reports_payload_scan_failure_as_unavailable(tmp_path, monkeypatch):
+    """A failed payload-store scan must read as UNKNOWN, never as an empty store."""
+    from hermes_lcm import externalize
+    from hermes_lcm.command import handle_lcm_command
+
+    def _boom(*args, **kwargs):
+        raise OSError("payload store unreachable")
+
+    monkeypatch.setattr(externalize, "get_large_output_storage_dir", _boom)
+    engine = _engine(tmp_path / "lcm.db", tmp_path / "home")
+    try:
+        _seed(engine, "old-clean", conversation="conv-a")
+        fp = retention.scan_db_footprint(engine)
+        assert fp["payload_status"] == "unavailable"
+        assert "unreachable" in fp["payload_error"]
+        # Failed-scan fields must not masquerade as measured zeros.
+        assert fp["payload_dir"] == "" and fp["payload_files"] == 0
+        text = handle_lcm_command("doctor retention archive", engine)
+        payload_line = next(
+            line for line in text.splitlines() if "externalized_payloads:" in line)
+        assert payload_line.strip().startswith("externalized_payloads: unavailable")
+        assert "unreachable" in payload_line
     finally:
         engine.shutdown()
