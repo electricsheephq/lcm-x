@@ -1,11 +1,4 @@
-"""Compute B1 verdicts from offline Track S receipts.
-
-Paths in cells.json are relative to that file. Use an array of cells or an object
-with "cells" and "presets". Presets map design labels to deep rows with
-target_active, last_unmet_cause, wait_p90, default_wait_p90 and event0_matched
-(whether the preset matched D0 before the first pass). A null score_file
-declares a cell that did not run or a mechanics-only replay.
-"""
+"""Compute B1 verdicts offline from Track S driver run directories."""
 import argparse
 from fractions import Fraction
 import hashlib
@@ -13,12 +6,18 @@ import json
 from pathlib import Path
 import random
 import re
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scorer"))
+from b1_feasibility import read_run  # noqa: E402
+from score_s import score  # noqa: E402
 
 SEEDS = (1, 2, 3)
 ARMS = ("plain", "open")
 INCOMPLETE = {"READER_TRUNCATED", "INCOMPLETE", "MISSING"}
-ARM_NAMES = {"plain": "LCMX-env-file", "open": "LCMX-env-file-open"}
-DESIGN_RATIOS = {"D0": 0.0, "D33": 0.33}
+ARM_LABELS = {"LCMX-env-file": "plain", "LCMX-env-file-open": "open"}
+SEED_LABELS = {f"seed-{seed}": seed for seed in SEEDS}
+DESIGN_BY_RATIO = {0.0: "D0", 0.33: "D33", 0.12: "D12"}
 RULE_KEYS = {"checkpoint", "reader_arms", "resamples", "rng_seed", "qualify_rule",
              "incomplete_items", "incomplete_max_share", "judge_classes"}
 
@@ -33,40 +32,6 @@ def seed_number(value):
         return value
     match = re.fullmatch(r"seed-([0-9]+)", value) if isinstance(value, str) else None
     return int(match.group(1)) if match else None
-
-
-def replay_run_id(directory):
-    """The driver's run_id for the replay whose checkpoint directory this is (results.jsonl rows carry it)."""
-    file = directory / "results.jsonl"
-    ids = {json.loads(line).get("run_id") for line in file.read_text().splitlines() if line.strip()} if file.is_file() else set()
-    return ids.pop() if len(ids) == 1 else None
-
-
-def check_feasibility_runs(replay_runs, report):
-    """The feasibility row for a scored replay must be that replay's own run, not another run of the same seed."""
-    names = {name: label for label, name in ARM_NAMES.items()}
-    for row in report["runs"]:
-        if row["context_length"] != 272000 or row["ratio"] not in (0, 0.33):
-            continue
-        replay = (names.get(row["arm"]), "D33" if row["ratio"] else "D0", seed_number(row["seed"]))
-        if replay in replay_runs and str(row["run"]) != str(replay_runs[replay]):
-            raise ValueError(f"feasibility run {row['run']!r} for {replay} is not the scored run {replay_runs[replay]!r}")
-
-
-def check_replay(key, summary):
-    """Bind a share directory's summary to the cell it is listed for (arm, seed and depth-target ratio)."""
-    reader, arm, design, seed = key
-    recorded_arm = (summary.get("arm") or {}).get("name") if isinstance(summary.get("arm"), dict) else summary.get("arm")
-    if recorded_arm != ARM_NAMES[arm] or seed_number(summary.get("seed")) != seed:
-        raise ValueError(f"summary.json for {key} records arm {recorded_arm!r}, seed {summary.get('seed')!r}")
-    if design in DESIGN_RATIOS:
-        env = summary.get("effective_lcm_env") or (summary.get("arm") or {}).get("env") or {}
-        try:
-            ratio = float(env.get("LCM_DEPTH_TARGET_RATIO", 0))
-        except (TypeError, ValueError):
-            ratio = None
-        if ratio != DESIGN_RATIOS[design]:
-            raise ValueError(f"summary.json for {key} records depth-target ratio {ratio!r}, not {DESIGN_RATIOS[design]}")
 
 
 def parse_rules(raw):
@@ -86,7 +51,7 @@ def parse_rules(raw):
             or type(rules["incomplete_max_share"]) not in (int, float)
             or not 0 <= rules["incomplete_max_share"] <= 1
             or not isinstance(rules["judge_classes"], list) or not rules["judge_classes"]
-            or not all(isinstance(name, str) for name in rules["judge_classes"])):
+            or not all(name in ("HALLUCINATE", "ABSTAIN") for name in rules["judge_classes"])):
         raise ValueError("invalid rules value")
     return rules
 
@@ -111,90 +76,95 @@ def within(count, n):
     return 20 * count >= -n
 
 
-def cell_key(row):
-    return row["reader"], row["reader_arm"], row["design"], row["seed"]
+def material_digest(material):
+    manifest = material / "material.manifest.json"
+    raw = manifest.read_bytes()
+    for filename, digest in json.loads(raw).get("shas", {}).items():
+        if hashlib.sha256((material / filename).read_bytes()).hexdigest() != digest:
+            raise ValueError(f"material digest mismatch: {material / filename}")
+    return hashlib.sha256(raw).hexdigest()
 
 
-def read_cells(path, checkpoint):
-    document = load(path)
-    entries = document if isinstance(document, list) else document["cells"]
-    presets = {} if isinstance(document, list) else document.get("presets", {})
-    cells, depths, identities, sources, replay_runs = {}, {}, {}, {}, {}
-    for row in entries:
-        key = cell_key(row)
-        reader, arm, design, seed = key
-        if arm not in ARMS or type(seed) is not int or seed not in SEEDS:
-            raise ValueError(f"invalid cell: {key}")
+def read_runs(run_dirs, material_root, presets, checkpoint):
+    preset_digests = {}
+    for label, preset in presets.items():
+        digest = preset["env_file_sha256"]
+        if label in DESIGN_BY_RATIO.values() or not digest or digest in preset_digests:
+            raise ValueError(f"invalid or ambiguous preset digest for {label!r}")
+        preset_digests[digest] = label
+
+    cells, depths, sources, digests = {}, {}, {}, {}
+    runs = []
+    for name in run_dirs:
+        directory = Path(name)
+        summary = load(directory / "summary.json")
+        arm = summary["arm"]
+        arm_name, seed_label, window = arm["name"], summary["seed"], summary["context_length"]
+        if arm_name not in ARM_LABELS or seed_label not in SEED_LABELS:
+            raise ValueError(f"{name}: invalid B1 arm {arm_name!r} or seed {seed_label!r}")
+        seed = SEED_LABELS[seed_label]
+        design = preset_digests.get((arm.get("env_file") or {}).get("sha256"))
+        if design is None:
+            key = "LCM_DEPTH_TARGET_RATIO"
+            value = (summary.get("effective_lcm_env") or {}).get(key, (arm.get("env") or {}).get(key, 0))
+            try:
+                design = DESIGN_BY_RATIO[float(value)]
+            except (TypeError, ValueError, KeyError) as exc:
+                raise ValueError(f"{name}: unsupported depth-target ratio {value!r}") from exc
+        run = read_run(directory) | {"design": design, "reader": None}
+        runs.append(run)
+
+        cpdir = directory / f"cp-{checkpoint}"
+        cp = load(cpdir / "summary.json") if cpdir.is_dir() else None
+        depth = max((node["depth"] for event in (cp if cp is not None else summary).get("events", [])
+                     for node in event.get("nodes", []) if node.get("depth") is not None), default=None)
         depths.setdefault(design, None)
-        share, window, share_dir = None, None, None
-        if row["share_dir"] is not None:
-            share_dir = path.parent / row["share_dir"]
-            file = share_dir / "summary.json"
-            if file.is_file():
-                # Both readers read one replay, so a summary may serve one arm, design and seed only.
-                replay = (arm, design, seed)
-                if sources.setdefault(file.resolve(), replay) != replay:
-                    raise ValueError(f"{key} reuses the summary of {sources[file.resolve()]}")
-                summary = load(file)
-                check_replay(key, summary)
-                depth = max((node["depth"] for event in summary.get("events", [])
-                             for node in event.get("nodes", []) if node.get("depth") is not None), default=None)
-                if depth is not None:
-                    depths[design] = max(depth, depths[design] or 0)
-                tokens, prompt = summary.get("summary_tokens"), summary.get("prompt_tokens")
-                cp = summary.get("checkpoint", summary.get("checkpoint_id"))
-                window = summary.get("context_length")
-                if window == 272000 and design in DESIGN_RATIOS:
-                    replay_runs[arm, design, seed] = summary.get("run")
-                if cp == checkpoint and type(tokens) is int and type(prompt) is int and 0 <= tokens <= prompt and prompt:
-                    share = Fraction(tokens, prompt)
-            else:
-                raise ValueError(f"missing summary.json for {key}: {row['share_dir']}/summary.json")
-        if design == "D12" or (window == 1000000 and row["score_file"] is None):
+        if depth is not None:
+            depths[design] = max(depth, depths[design] or 0)
+        if design == "D12" or window == 1000000:
             continue
-        if key in cells:
-            raise ValueError(f"duplicate cell: {key}")
-        score = None
-        if row["score_file"] is not None:
-            file = path.parent / row["score_file"]
-            if file.is_file():
-                if sources.setdefault(file.resolve(), key) != key:
-                    raise ValueError(f"{key} reuses the score receipt of {sources[file.resolve()]}")
-                if window != 272000:
-                    raise ValueError(f"scored cell {key} has no 272k window record")
-                receipt = load(file)
-                recorded_row = receipt.get("checkpoint_row", receipt.get("checkpoint_id"))
-                if receipt["schema"] != "score-s-v1" or recorded_row != checkpoint:
-                    raise ValueError(f"wrong score schema or checkpoint for {key}")
-                recorded_arm = receipt.get("arm")
-                if recorded_arm != ARM_NAMES[arm]:
-                    raise ValueError(f"score receipt arm {recorded_arm!r} does not match {key}")
-                if seed_number(receipt.get("seed")) != seed:
-                    raise ValueError(f"score receipt seed {receipt.get('seed')!r} does not match {key}")
-                issues = receipt["metrics"]["facts_kept"]["issues"]
-                if not isinstance(issues, list) or not all(isinstance(issue, str) for issue in issues):
-                    raise ValueError(f"invalid facts_kept issues for {key}")
-                if any(issue.startswith(("UNRUN:", "UNTESTED:")) for issue in issues):
-                    cells[key] = (None, share)
-                    continue
-                # A scored receipt must score the replay its share directory names: each replay has its own run_id.
-                # (An UNRUN or UNTESTED receipt above stays a not-run cell.)
-                if receipt.get("run_id") is None or receipt.get("run_id") != replay_run_id(share_dir):
-                    raise ValueError(f"score receipt for {key} is not bound to the replay in {row['share_dir']}")
-                identity = receipt.get("reader")
-                if not isinstance(identity, str) or not identity.strip():
-                    raise ValueError(f"score receipt records no reader for {key}")
-                if identities.setdefault(reader, identity) != identity:
-                    raise ValueError(f"reader {reader} has receipts from different recorded readers")
-                # Deep material reserves indices 0–4 for facts and 5–9 for traps.
-                pattern = re.compile(rf"S{seed}-F\d{{2}}-[0-4]")
-                score = {fact: probe for fact, probe in receipt["probes"].items() if pattern.fullmatch(fact)}
-            else:
-                raise ValueError(f"missing score_file for {key}: {row['score_file']}")
-        cells[key] = (score, share)
-    if len(set(identities.values())) != len(identities):
-        raise ValueError("two reader labels share one recorded reader")
-    return cells, presets, depths, dict(reader_identities=identities, replay_runs=replay_runs)
+        if window != 272000:
+            raise ValueError(f"{name}: scored runs require a 272k window")
+        if cp is None:
+            continue  # No reader identity to key this cell. Pairing sees the missing score.
+
+        material = material_root / seed_label
+        if seed not in digests:
+            digests[seed] = material_digest(material)
+        for record, path in ((summary, directory), (cp, cpdir)):
+            if record.get("material_sha256") != digests[seed]:
+                raise ValueError(f"material digest mismatch: {path}/summary.json")
+        if any(cp.get(key) != summary.get(key) for key in ("arm", "seed", "run", "context_length", "effective_lcm_env")):
+            raise ValueError(f"{cpdir}: checkpoint metadata differs from its run")
+        receipt = score(material, cpdir, arm_name)
+        if receipt.get("checkpoint_row", receipt.get("checkpoint_id")) != checkpoint:
+            raise ValueError(f"{cpdir}: wrong score checkpoint")
+        facts = receipt["metrics"]["facts_kept"]
+        unrun = any(issue.startswith(("UNRUN:", "UNTESTED:")) for issue in facts["issues"])
+        identity = receipt.get("reader")
+        if identity is None:
+            identity = (receipt.get("reader_readback") or {}).get("model")
+        if identity is None and unrun:
+            continue
+        if not isinstance(identity, str) or not identity.strip():
+            raise ValueError(f"{cpdir}: score records no reader")
+        run["reader"] = identity
+        cell = (identity, ARM_LABELS[arm_name], design, seed)
+        if cell in sources:
+            raise ValueError(f"duplicate cell {cell}: {sources[cell]} and {name}")
+        sources[cell] = name
+        tokens, prompt = cp.get("summary_tokens"), cp.get("prompt_tokens")
+        share = Fraction(tokens, prompt) if type(tokens) is int and type(prompt) is int and 0 <= tokens <= prompt and prompt else None
+        probes = None
+        if not unrun:
+            # Deep material reserves indices 0–4 for facts and 5–9 for traps.
+            pattern = re.compile(rf"S{seed}-F\d{{2}}-[0-4]")
+            probes = {fact: probe for fact, probe in receipt["probes"].items() if pattern.fullmatch(fact)}
+            for fact in facts["lost_before_compaction"]["ids"]:
+                if pattern.fullmatch(fact):
+                    probes[fact] = {"class": "MISS", "success": False}
+        cells[cell] = probes, share
+    return cells, depths, {"schema": "b1-feasibility-v1", "runs": runs}
 
 
 def read_judged(path):
@@ -204,7 +174,7 @@ def read_judged(path):
             if not line.strip():
                 continue
             row = json.loads(line)
-            key = (*cell_key(row), row["fact_id"])
+            key = (row["reader"], row["reader_arm"], row["design"], row["seed"], row["fact_id"])
             if key in judged or type(row["success"]) is not bool:
                 raise ValueError(f"invalid or duplicate judged item: {key}")
             judged[key] = row["success"]
@@ -216,41 +186,49 @@ def feasibility_gate(report, arms, rule):
         raise ValueError("expected b1-feasibility-v1")
     runs = {}
     for row in report["runs"]:
-        if row["context_length"] != 272000 or row["ratio"] not in (0, 0.33):
+        design = row["design"] if "design" in row else DESIGN_BY_RATIO.get(row["ratio"])
+        if row["context_length"] != 272000 or design not in ("D0", "D33"):
             continue
-        design = "D33" if row["ratio"] else "D0"
-        arm = {name: label for label, name in ARM_NAMES.items()}.get(row["arm"])
-        seed = seed_number(row["seed"])
+        arm, seed = ARM_LABELS.get(row["arm"]), seed_number(row["seed"])
         if arm is None or seed is None:
             continue  # Another arm's run, or a smoke seed: not B1 evidence.
         key = (arm, seed, design)
-        if key in runs:
+        group = runs.setdefault(key, [])
+        if group and "reader" not in row:
             raise ValueError(f"duplicate feasibility run: {key}")
-        runs[key] = row
+        group.append(row)
 
     def cause(run, name):
         return run.get("last_unmet_cause") == name or any(e.get("cause") == name for e in run["events"])
+
+    def measured(run):
+        # A seed qualifies with its target active and no named stop cause, under either rule (B1 card).
+        return (run["target_active"] and run[rule] and run.get("last_unmet_cause") is None
+                and not any(event.get("cause") for event in run["events"])
+                and (rule == "met_any" or run["qualifies"]))
 
     qualified, matched, mismatch, floor_missing = [], set(), False, False
     for seed in SEEDS:
         qualifies = True
         for arm in arms:
-            default = runs.get((arm, seed, "D0"))
-            target = runs.get((arm, seed, "D33"))
-            floor_missing |= any(cause(run, "floor_not_recorded") for run in (default, target) if run)
-            # A seed qualifies with its target active and no named stop cause, under either rule (B1 card).
-            qualifies &= bool(target and target["target_active"] and target[rule]
-                              and target.get("last_unmet_cause") is None
-                              and not any(event.get("cause") for event in target["events"])
-                              and (rule == "met_any" or target["qualifies"]))
-            if default and target:
-                before, after = default["event0"], target["event0"]
+            defaults = runs.get((arm, seed, "D0"), [])
+            targets = runs.get((arm, seed, "D33"), [])
+            floor_missing |= any(cause(run, "floor_not_recorded") for run in defaults + targets)
+            qualifies &= bool(targets) and all(map(measured, targets))
+            # An unscored directory can report a stop, but cannot supply another reader's pair.
+            by_reader = {run.get("reader"): run for run in defaults
+                         if run.get("reader") is not None or "reader" not in run}
+            for target in targets:
+                reader = target.get("reader")
+                if reader not in by_reader or (reader is None and "reader" in target):
+                    continue
+                before, after = by_reader[reader]["event0"], target["event0"]
                 fields = ("row_index", "tokens", "digest")
                 differences = [before[k] != after[k] for k in fields if before.get(k) is not None
                                and after.get(k) is not None]
                 mismatch |= any(differences)
                 if len(differences) == len(fields) and not any(differences):
-                    matched.add((arm, seed))
+                    matched.add((reader, arm, seed))
         if qualifies:
             qualified.append(seed)
     return qualified, matched, mismatch, floor_missing
@@ -273,7 +251,8 @@ def paired_cell(cells, judged, rules, reader, arms, design, matched):
     for seed in SEEDS:
         keys = [(reader, arm, variant, seed) for arm in arms for variant in ("D0", design)]
         scores = [cells.get(key, (None, None))[0] for key in keys]
-        if not all(scores) or (matched is not None and any((arm, seed) not in matched for arm in arms)):
+        if not all(scores) or (matched is not None and any(
+                (reader, arm, seed) not in matched and (None, arm, seed) not in matched for arm in arms)):
             missing.append(seed)
             continue
         strata[seed] = []
@@ -373,7 +352,7 @@ def evaluate(cells, presets, feasibility, judged, rules):
         bands.append({"reader": cell["reader"], "verdict": band,
                       "point": cell["point"], "lower_bound": cell["lower_bound"],
                       "min_summary_share": float(minimum) if minimum is not None else None})
-    subset = {(arm, seed) for arm, seed in matched if seed in qualified}
+    subset = {(reader, arm, seed) for reader, arm, seed in matched if seed in qualified}
     descriptions = compare("D33", comparisons, subset) if reason == "untested at 272k" and qualified else []
     return dict(cells=scored, step5={"verdict": verdict, "reason": reason}, qualifying_seeds=qualified,
                 qualifying_seed_cells=descriptions, band=bands,
@@ -409,26 +388,29 @@ def markdown(result):
                      for r in result["feasibility"]["runs"])),
               "## DAG depth\n\n", table(("Design", "Maximum depth"), result["max_dag_depth"].items()),
               "## Readers (as recorded in the score receipts)\n\n",
-              table(("Reader", "Recorded reader"), sorted(result["reader_identities"].items()))]
+              table(("Reader", "Recorded reader"), sorted(result["reader_identities"].items())),
+              "## Run directories\n\n", table(("Directory",), ((name,) for name in result["run_dirs"]))]
     return "".join(lines)
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    for name in ("cells", "feasibility", "rules"):
-        parser.add_argument(f"--{name}", required=True, type=Path)
+    parser.add_argument("--rules", required=True, type=Path)
+    parser.add_argument("--material", required=True, type=Path)
     parser.add_argument("--judged", type=Path)
+    parser.add_argument("--presets", type=Path)
+    parser.add_argument("run_dirs", nargs="+", metavar="RUN_DIR")
     args = parser.parse_args(argv)
     try:
         raw = args.rules.read_bytes()
         rules = parse_rules(raw)
-        cells, presets, depths, provenance = read_cells(args.cells, rules["checkpoint"])
-        feasibility = load(args.feasibility)
-        check_feasibility_runs(provenance["replay_runs"], feasibility)
+        presets = load(args.presets) if args.presets else {}
+        cells, depths, feasibility = read_runs(args.run_dirs, args.material, presets, rules["checkpoint"])
+        identities = {reader: reader for reader, _, _, _ in cells}
         result = evaluate(cells, presets, feasibility, read_judged(args.judged), rules)
         result.update(schema="b1-verdict-v1", checkpoint=rules["checkpoint"],
                       rules_sha256=hashlib.sha256(raw).hexdigest(), feasibility=feasibility,
-                      max_dag_depth=depths, reader_identities=provenance["reader_identities"])
+                      max_dag_depth=depths, reader_identities=identities, run_dirs=args.run_dirs)
         rendered = markdown(result)
     except (KeyError, TypeError, ValueError, OSError) as exc:
         parser.error(str(exc))
