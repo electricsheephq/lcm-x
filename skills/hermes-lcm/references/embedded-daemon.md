@@ -1,7 +1,7 @@
 # Hindsight embedded daemon: uv environment ownership
 
 Established 2026-11-27 on a Hermes deployment host, written during incident
-follow-up and revised after principal-engineer review.
+follow-up and revised after review.
 
 **Authoritative copy:** this file in the repository. It ships as a runtime
 payload asset via the release payload-asset allowlist, and the plugin bundle is the
@@ -106,8 +106,12 @@ avail, daemon restarted through the clean with zero downloads. Before removing,
 verify no env references the archives: `find <tool dirs> <cache>/environments-v2
 -type l | grep <archive-hash>` and a `/proc/*/exe` scan; a CPU tool env
 never links a CUDA archive. `uv cache clean <cache> torch` is safe when the
-live envs are +cpu — the constraint pins +cpu, so a rebuild cannot pull
-cu132 back.
+live envs are +cpu. The +cpu protection holds only while a pinned tool env
+exists (uv reuses it) or after a rebuild through the recipe below; a fresh
+resolution with the pinned env missing — the manager's `uv tool uvx` fallback
+above — runs WITHOUT the constraint and re-pulls CUDA. So if an env is lost,
+restore it with the rebuild recipe below rather than letting the fallback
+re-resolve.
 
 ## Drift checks / restore recipe
 
@@ -125,21 +129,30 @@ cu132 back.
 - Torch can be re-pinned by bumping the single line in
   `constraints.txt` to a `+cpu` version listed at
   `https://download.pytorch.org/whl/cpu/torch/`.
-- To rebuild the pinned tool install deliberately:
-  `UV_TOOL_DIR=~/.hermes/installs/hindsight-tool uv tool install \
-  --constraints ~/.hermes/installs/hindsight-tool/constraints.txt \
-  --index https://download.pytorch.org/whl/cpu --index-strategy unsafe-best-match \
-  hindsight-api==0.10.3`
+- To rebuild a pinned tool install deliberately, rebuild the env your
+  spawner actually uses — both, if both spawn paths are live. Hermes tool
+  dir (spawn that inherited `~/.hermes/.env`):
+
+  ```bash
+  UV_TOOL_DIR=~/.hermes/installs/hindsight-tool uv tool install \
+    --constraints ~/.hermes/installs/hindsight-tool/constraints.txt \
+    --index https://download.pytorch.org/whl/cpu --index-strategy unsafe-best-match \
+    hindsight-api==0.10.3
+  ```
+
+  Default uv tool dir (spawn WITHOUT `UV_TOOL_DIR`; recreates
+  `~/.local/share/uv/tools/hindsight-api`; same pin, with `UV_TOOL_DIR`
+  unset so uv resolves the default dir):
+
+  ```bash
+  env -u UV_TOOL_DIR uv tool install \
+    --constraints ~/.hermes/installs/hindsight-tool/constraints.txt \
+    --index https://download.pytorch.org/whl/cpu --index-strategy unsafe-best-match \
+    hindsight-api==0.10.3
+  ```
+
   (exact-version argument; add `--force` to recreate an existing env.
   Verified against uv 0.13.6.)
-
-## Where this note lives
-
-`references/embedded-daemon.md` in this repository's `skills/hermes-lcm/`
-skill — an allowlisted payload asset. Installed skill copies are seeded from the
-bundle, so nothing needs per-installation syncing any more; before it landed
-here, the note existed only as an untracked file in one deployed checkout and
-was dropped by routine git maintenance, which is why it is upstream.
 
 ## Related surfaces
 
