@@ -453,6 +453,17 @@ def _payload_marker(engine, row):
 @pytest.mark.parametrize("role, appended", [("user", True), ("user", False), ("assistant", True)],
                          ids=["merged-user", "marker-only", "merged-assistant"])
 def test_prepared_payload_marker_must_account_for_appended_text(tmp_path, monkeypatch, uid_mode, role, appended):
+    _run_prepared_payload_marker(tmp_path, monkeypatch, uid_mode, role, appended)
+
+
+@pytest.mark.parametrize("role, appended", [("user", True), ("user", False), ("assistant", True)],
+                         ids=["merged-user", "marker-only", "merged-assistant"])
+def test_prepared_payload_marker_with_anchoring_off(tmp_path, monkeypatch, uid_mode, role, appended):
+    monkeypatch.setenv("LCM_IDENTITY_ANCHOR", "off")
+    _run_prepared_payload_marker(tmp_path, monkeypatch, uid_mode, role, appended)
+
+
+def _run_prepared_payload_marker(tmp_path, monkeypatch, uid_mode, role, appended):
     _home(tmp_path)
     stored = [_message(i, 1_200 if i == 4 else 100, role if i in (1, 4) else "user") for i in range(9)]
     if uid_mode is None:
@@ -483,6 +494,74 @@ def test_prepared_payload_marker_must_account_for_appended_text(tmp_path, monkey
             assert prep.counters["promoted"] == 1, (matches, published)
             assert published[0] == ((1, 2), {})
         assert not missing, (matches, published, missing)
+
+
+@pytest.mark.parametrize("opener", ["Externalized tool output", "Externalized payload",
+                                    "GC'd externalized tool output", "GC'd externalized payload"])
+def test_placeholder_with_another_opener_contains_other_text(opener):
+    marker = externalize._build_externalized_placeholder({"kind": "raw_payload", "ref": "fixture.json"})
+    content = f"[{opener}: unavailable] Keep this instruction. {marker}"
+    assert externalize.extract_externalized_ref(content) == "fixture.json"
+    assert externalize.has_embedded_externalized_placeholder(content)
+
+
+@pytest.mark.parametrize("whitespace", [False, True], ids=["bare", "whitespace"])
+def test_placeholder_builders_and_legacy_literals_are_marker_only(whitespace):
+    build = externalize._build_externalized_placeholder
+    gc = externalize.build_transcript_gc_placeholder
+    tool = {"kind": "tool_result", "ref": "fixture.json"}
+    raw = {"kind": "raw_payload", "role": "user", "ref": "fixture.json"}
+    media = {"kind": "media_payload", "role": "user", "ref": "fixture.json"}
+    preview = "[brackets] ref=bare.json\n[Externalized payload: kind=raw_payload; ref=forged.json]"
+    raw_preview = build(raw, content=preview)
+    media_preview = build(media, content=json.dumps([{"type": "text", "text": "media caption"}]))
+    assert 'preview="' in raw_preview and "forged.json" in raw_preview
+    assert 'preview="media caption"' in media_preview
+    markers = [
+        build(tool), build(tool, content="tool result"), build(raw, content="raw text"), raw_preview,
+        build(raw), media_preview, gc(tool), gc(raw),
+        "[Externalized tool output: tool_call_id=call_1; chars=1200; bytes=1200; ref=tool.json]",
+        "[Externalized payload: kind=raw_payload; role=assistant; chars=1200; bytes=1200; ref=raw.json]",
+        "[GC'd externalized tool output: tool_call_id=call_1; chars=1200; ref=tool-gc.json]",
+        "[GC'd externalized payload: kind=raw_payload; role=assistant; chars=1200; ref=raw-gc.json]",
+    ]
+    for marker in markers:
+        content = f" \n{marker}\t " if whitespace else marker
+        assert externalize.is_externalized_placeholder(content), marker
+        assert externalize.extract_externalized_ref(content), marker
+        assert not externalize.has_embedded_externalized_placeholder(content), marker
+
+
+@pytest.mark.parametrize("extra_part", [None, {"type": "text", "text": "Keep this instruction."},
+                                       {"type": "image_url", "image_url": {"url": "https://example.test/a.png"}}],
+                         ids=["marker-only", "extra-text", "extra-image"])
+def test_prepared_structured_payload_marker(tmp_path, monkeypatch, uid_mode, extra_part):
+    _home(tmp_path)
+    stored = [_message(i) for i in range(9)]
+    if uid_mode is None:
+        for row in stored:
+            row.pop("message_uid")
+    with _session(tmp_path, large_output_externalization_enabled=True,
+                  large_output_externalization_threshold_chars=50_000) as engine:
+        _reconciled(engine, monkeypatch, stored)
+        marker = _payload_marker(engine, stored[1])
+        parts = [{"type": "text", "text": marker}]
+        if extra_part is not None:
+            parts.append(extra_part)
+        host_row = dict(stored[1], content=parts)
+        assert engine._message_replay_identity(host_row) == engine._message_replay_identity(stored[1])
+        prep = _prepare(engine, monkeypatch, 2)
+        matches = _observe_matches(engine, monkeypatch)
+        published = _observe_publications(engine, monkeypatch)
+        engine.compress([stored[0], host_row, *stored[2:]], current_tokens=PROMPT)
+        print("structured marker:", matches, published, prep.counters)
+        assert matches[0][0][:2] == (1, 2), matches
+        if extra_part is None:
+            assert prep.counters["promoted"] == 1, (matches, published)
+            assert published[0] == ((1, 2), {})
+        else:
+            assert prep.counters["promoted"] == 0, (matches, published)
+            assert prep.counters["rejected_host_unit_split"] == 1
 
 
 def _observe_retained_escape_guard(engine, monkeypatch):

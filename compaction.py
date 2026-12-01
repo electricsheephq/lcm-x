@@ -42,10 +42,17 @@ from .escalation import (
     UnattributedRescueRefused,
     _summary_call,
 )
-from .externalize import ingest_payload_writes, is_externalized_placeholder, payload_lookup_scope
+from .externalize import (
+    _is_standalone_externalized_placeholder,
+    extract_externalized_ref,
+    has_embedded_externalized_placeholder,
+    ingest_payload_writes,
+    is_externalized_placeholder,
+    payload_lookup_scope,
+)
 from .fresh_tail import tool_group_safe_end
 from .host_uid import _uid_recognition_pass
-from .ingest_protection import redact_sensitive_value
+from .ingest_protection import _walk_string_values, redact_sensitive_value
 from . import ingest_ledger, leaf_prep
 from .lifecycle_state import (
     LifecycleBindingChangedError,
@@ -53,7 +60,7 @@ from .lifecycle_state import (
     LifecyclePublicationConflictError,
 )
 from .message_analysis import _is_codex_interim, _tool_call_id
-from .message_content import text_content_for_pattern_matching
+from .message_content import _TEXT_PART_TYPES, _part_type, normalize_content_value, text_content_for_pattern_matching
 from .reconcile import (
     _COMPACTION_COMMIT_PROOF_METADATA_PREFIX,
     _COMPACTION_COMMIT_PROOF_VERSION,
@@ -103,6 +110,18 @@ _THRESHOLD_FULL_SWEEP_PARTIAL_STOP_REASONS = frozenset({
 
 # The owner guard's refusal: the caller gets its own list back, never the canonical copy (#2783 on this tree).
 _OWNER_REFUSED = object()
+
+
+def _has_embedded_payload_marker(content):
+    if isinstance(content, str):
+        return has_embedded_externalized_placeholder(content)
+    if isinstance(content, list):
+        if len(content) == 1 and _part_type(content[0]) in _TEXT_PART_TYPES:
+            text = text_content_for_pattern_matching(content)
+            if text and _is_standalone_externalized_placeholder(text) and extract_externalized_ref(text):
+                return False
+        return any(extract_externalized_ref(text) for text in _walk_string_values(content))
+    return bool(extract_externalized_ref(normalize_content_value(content) or ""))
 
 
 def _counted_compaction(operation):
@@ -2075,6 +2094,9 @@ class CompactionMixin:
             row_id = id(row)
             if row_id in dependents:
                 continue
+            # Replay identity can replace the whole row with the marker's payload.
+            if _has_embedded_payload_marker(row.get("content")):
+                return False
             witness = witnesses.get(row_id, ())
             if witness is None or not represented.issuperset(witness):
                 return False
