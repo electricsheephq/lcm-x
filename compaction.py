@@ -304,7 +304,8 @@ class _LeafState:
     selected_raw_chunk: List[Dict[str, Any]] = field(default_factory=list)
     prepared: Any = None
     prediction: Any = None
-    direct_refusal: str = ""
+    refused_state: Optional[_CompressionState] = None
+    refused_uid_scope: Optional[_UidDropState] = None
     pending_escapes: list = field(default_factory=list)
     sources: Dict[int, Dict[str, Any]] = field(default_factory=dict)
     anchor_claims: Dict[int, List[int]] = field(default_factory=dict)
@@ -3385,7 +3386,11 @@ class CompactionMixin:
                         return "break", None
                     if self._compress_binding_changed() or self._compaction_is_closing():
                         return "return", state.host_messages
-                    leaf.direct_refusal = state.sweep_stop_reason
+                    leaf.refused_state = copy.copy(state)
+                    if (scope := _UID_DROP_INPUT.get()) is not None and scope.owner is self:
+                        leaf.refused_uid_scope = copy.copy(scope)
+                        leaf.refused_uid_scope.removed = scope.removed.copy()
+                        leaf.refused_uid_scope.scaffold_ids = scope.scaffold_ids.copy()
                     state.sweep_stop_reason, state.noop_reason, state.budget.stop_reason = prior_stop
             elif not self._admit_foreground_leaf_call(state, leaf_passes):
                 return "break", None
@@ -4209,7 +4214,6 @@ class CompactionMixin:
         if leaf.prediction is not None:
             cached = state.budget.prefetch.confirm_leaf(self, state, leaf)
             if cached is None:
-                state.sweep_stop_reason = state.budget.stop_reason = leaf.direct_refusal
                 return "break", None
         if not leaf.summary_input_chunk:
             leaf.compacted_chunk = leaf.selected_raw_chunk
@@ -4273,12 +4277,20 @@ class CompactionMixin:
                 if state.threshold_full_sweep_active:
                     summary_kwargs["deadline"] = state.sweep_deadline
                 if cached is not None:
-                    leaf.summary_text, leaf.level, self._last_leaf_summary_model = state.budget.prefetch.replay_leaf(
-                        self, cached, state.budget,
-                    )
+                    from .engine import _log_leaf_summary_input
+
+                    key, _ = leaf.prediction
+                    replayed = state.budget.prefetch.replay_leaf(self, key, cached, state.budget)
+                    if replayed is None:
+                        return "break", None
+                    leaf.refused_state = None
+                    leaf.summary_text, leaf.level, model = replayed
                     leaf.compacted_chunk = leaf.summary_input_chunk
                     leaf.source_tokens = count_messages_tokens(leaf.compacted_chunk)
                     leaf.rescue_attempts = 1
+                    _log_leaf_summary_input(key[0], leaf.source_tokens, len(leaf.compacted_chunk))
+                    if not self._compress_binding_changed():
+                        self._last_leaf_summary_model = model
                 else:
                     (
                         leaf.compacted_chunk,
@@ -4993,6 +5005,10 @@ class CompactionMixin:
                     return result
                 leading_anchor_count = leaf.leading_anchor_count
 
+                if leaf.refused_state is not None:
+                    prior_dependents = dependent_reply_message_ids.copy()
+                    prior_ignored = self._compress_dropped_ignored_rows
+                    prior_selected = budget.selected
                 action, result = self._filter_leaf_backlog(
                     state, leaf, dependent_reply_message_ids, sweep_step_done,
                 )
@@ -5074,6 +5090,23 @@ class CompactionMixin:
                     state, leaf, sweep_step_done,
                     **({"prefetch_dependents": dependent_reply_message_ids} if getattr(budget, "prefetch", None) else {}),
                 )
+                if action == "break" and leaf.refused_state is not None:
+                    # The directly refused iteration never gets to trim or select rows.
+                    state = leaf.refused_state
+                    working_messages, pressure_messages = state.working_messages, state.pressure_messages
+                    dropped_replayed_scaffold_messages = state.dropped_replayed_scaffold_messages
+                    estimated_active_tokens = state.estimated_active_tokens
+                    resumed_prefix, resumed_ahead = state.resumed_prefix, state.resumed_ahead
+                    focus_topic, prep_low_water = state.focus_topic, state.prep_low_water
+                    no_call_only, refused_input = state.no_call_only, state.refused_input
+                    sweep_raw_drained = state.sweep_raw_drained
+                    budget.stop_reason = state.sweep_stop_reason
+                    self._compress_dropped_ignored_rows = prior_ignored
+                    budget.selected = prior_selected
+                    dependent_reply_message_ids.clear()
+                    dependent_reply_message_ids.update(prior_dependents)
+                    if leaf.refused_uid_scope is not None:
+                        _UID_DROP_INPUT.set(leaf.refused_uid_scope)
                 sweep_stop_reason = state.sweep_stop_reason
                 noop_reason = state.noop_reason
                 unattributed_leaf_refused = state.unattributed_leaf_refused

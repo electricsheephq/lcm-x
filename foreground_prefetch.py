@@ -493,13 +493,15 @@ class ForegroundPrefetch:
                 return cached
         return None
 
-    def replay_leaf(self, engine, cached, budget):
-        result, speculation = cached
+    def replay_leaf(self, engine, key, cached, budget):
+        breaker = engine._summary_circuit_breaker
         provenance = {}
         with self.lock:
-            self._replay(speculation, budget, engine._summary_circuit_breaker, provenance)
+            if not self._can_replay(key, cached, budget, breaker):
+                return None
+            (summary, level), speculation = cached
+            self._replay(speculation, budget, breaker, provenance)
             self.hits += 1
-        summary, level = result
         return summary, level, provenance["model"]
 
     def _wait_for_prediction(self, key, future, budget, breaker, primary_route=None, *, prediction_only=False):
@@ -520,7 +522,10 @@ class ForegroundPrefetch:
         except Exception:
             self.stop()
             return None
-        return cached if time.monotonic() <= host_deadline else None
+        if time.monotonic() > host_deadline:
+            self.stop()
+            return None
+        return cached
 
     def _can_replay(self, key, cached, budget, breaker):
         return (cached is not None and not self.disabled
