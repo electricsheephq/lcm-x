@@ -47,6 +47,7 @@ from .recognition_matching import (
     _reroute_for_null as _reroute_for_null,
 )
 from .config import identity_anchor_enabled, uid_recognition_enabled
+from .externalize import has_embedded_externalized_placeholder
 from .fresh_tail import tool_group_safe_end
 from .message_content import canonical_value, normalize_content_value, text_content_for_pattern_matching
 from .store import _normalize_observed_at
@@ -1823,6 +1824,11 @@ class IdentityAnchorMixin:
                 claims[id(message)] = ids
             elif groups and prepared_witnesses is not None:
                 prepared_witnesses[id(message)] = None
+        if prepared_witnesses is not None:
+            for message in chunk:
+                # Replay identity can replace the whole row with the marker's payload.
+                if has_embedded_externalized_placeholder(normalize_content_value(message.get("content")) or ""):
+                    prepared_witnesses[id(message)] = None
         # #563: a claim never jumps a row a live row after this chunk maps (a later pass publishes that
         # row; the claim would leave a hole below it). The claim stays pending: gap-fill rehydrates it.
         inside = {id(message) for message in [*chunk, *raw_chunk]}

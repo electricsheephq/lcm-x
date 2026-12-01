@@ -925,6 +925,16 @@ def is_externalized_placeholder(text: str) -> bool:
     return bool(_EXTERNALIZED_REF_RE.fullmatch(stripped))
 
 
+def has_embedded_externalized_placeholder(text: str) -> bool:
+    """Return true when replay can extract a marker from a larger text."""
+    if not extract_externalized_refs(text):
+        return False
+    stripped = text.strip()
+    # A fullmatch can backtrack past the first marker into a later ref field.
+    match = _EXTERNALIZED_REF_RE.match(stripped)
+    return match is None or match.end() != len(stripped)
+
+
 def load_externalized_payload(ref: str, *, config, hermes_home: str = "") -> Dict[str, Any] | None:
     if not ref or Path(ref).name != ref:
         return None

@@ -10,7 +10,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from hermes_lcm import escalation, host_uid_emit, leaf_prep
+from hermes_lcm import escalation, externalize, host_uid_emit, leaf_prep
 from tests.harness import engine_context, pin_char_counter
 from tests.invariants.test_p1e_cold_tails import committed_rows
 from tests.test_host_uid_shadow import _m, _state_db
@@ -62,6 +62,18 @@ def _message(label, length=100, role="user", **extra):
     return _m(role, f"row {label} " + "x" * length, START + label * 10, f"row-{label}", **extra)
 
 
+def _observe_summary_inputs(monkeypatch):
+    inputs = []
+    invoke = escalation._invoke_summary_llm
+
+    def observe(prompt, *args, **kwargs):
+        inputs.append(prompt)
+        return invoke(prompt, *args, **kwargs)
+
+    monkeypatch.setattr(escalation, "_invoke_summary_llm", observe)
+    return inputs
+
+
 def _rows(engine):
     return committed_rows(engine._store.db_path, "S")
 
@@ -69,10 +81,11 @@ def _rows(engine):
 def _prepare(engine, monkeypatch, through):
     prep = leaf_prep._LeafPrep()
     monkeypatch.setattr(leaf_prep, "_LEAF_PREP", prep)
-    ids = tuple(range(1, through + 1))
+    frontier = engine._store_complete_frontier()
+    ids = tuple(range(frontier + 1, through + 1))
     prep._cache[str(engine._store.db_path), "conv"] = [
         leaf_prep.PreparedLeaf(
-            "S", "conv", engine._store_complete_frontier(), ids,
+            "S", "conv", frontier, ids,
             leaf_prep.committed_coverage_digest(engine._store.connection, ids),
             leaf_prep.route_fingerprint(engine._config), SUMMARY, 1, "stub", 250, 12,
         ),
@@ -168,14 +181,7 @@ def _barrier_view(twins):
 @pytest.mark.parametrize("with_twins", [True, False], ids=["barrier-twins", "barrier"])
 def test_barrier_summarizes_and_eventually_publishes_both_prompts(tmp_path, monkeypatch, caplog, uid_mode, with_twins):
     _home(tmp_path)
-    summary_inputs = []
-    invoke_summary = escalation._invoke_summary_llm
-
-    def observe_summary(prompt, *args, **kwargs):
-        summary_inputs.append(prompt)
-        return invoke_summary(prompt, *args, **kwargs)
-
-    monkeypatch.setattr(escalation, "_invoke_summary_llm", observe_summary)
+    summary_inputs = _observe_summary_inputs(monkeypatch)
     prep = leaf_prep._LeafPrep()
     monkeypatch.setattr(leaf_prep, "_LEAF_PREP", prep)
     seed, history, prompts, backlog, composite = _barrier_view(with_twins)
@@ -347,6 +353,7 @@ def _map_head(engine, monkeypatch, composite, sid):
 @pytest.mark.parametrize("mapped", [False, True], ids=["T3-unmapped", "T4-mapped"])
 def test_partial_prompt_witness_rejects_prepared_leaf(tmp_path, monkeypatch, uid_mode, mapped):
     _home(tmp_path)
+    summary_inputs = _observe_summary_inputs(monkeypatch)
     stored = [_message(i, 2_600 if i == 4 else 100) for i in range(9)]
     with _session(tmp_path) as engine:
         rows = _reconciled(engine, monkeypatch, stored)
@@ -359,12 +366,24 @@ def test_partial_prompt_witness_rejects_prepared_leaf(tmp_path, monkeypatch, uid
         prep = _prepare(engine, monkeypatch, 2)
         matches = _observe_matches(engine, monkeypatch)
         published = _observe_publications(engine, monkeypatch)
+        removing_inputs = []
+        advance = engine._advance_after_leaf
+
+        def observe_advance(state, leaf, sweep_step_done):
+            if any(row is composite for row in leaf.source_lookup_chunk):
+                assert leaf.prepared is None
+                removing_inputs.extend(summary_inputs)
+            summary_inputs.clear()
+            return advance(state, leaf, sweep_step_done)
+
+        monkeypatch.setattr(engine, "_advance_after_leaf", observe_advance)
         output = engine.compress(view, current_tokens=PROMPT)
         visible = any(composite["content"] in row["content"] for row in output)
         missing = _missing(engine, rows, output, published, [(composite, parts)])
         assert prep.counters["promoted"] == 0, (matches, published, visible, missing)
         assert prep.counters["rejected_host_unit_split"] == 1
-        # The foreground's own selection has a separate coverage path.
+        assert not visible
+        assert any(composite["content"] in prompt for prompt in removing_inputs), removing_inputs
         print("after prepared rejection:", matches, published, visible, missing)
 
 
@@ -372,14 +391,20 @@ def test_partial_assistant_merge_with_absorbed_uid(tmp_path, monkeypatch, uid_mo
     _home(tmp_path)
     monkeypatch.setattr(host_uid_emit, "_host_uid_capability", True)
     stored = [_message(i, role="assistant" if i in (1, 4) else "user") for i in range(9)]
+    if uid_mode is None:
+        for row in stored:
+            row.pop("message_uid")
     with _session(tmp_path) as engine:
         rows = _reconciled(engine, monkeypatch, stored)
         view = engine._sanitize_active_context_messages([
             stored[0], stored[1], stored[4], stored[3], stored[2], *stored[5:],
         ])
         assistant = view[1]
-        assert assistant["message_uid"] == stored[1]["message_uid"]
-        assert assistant["_absorbed_message_uids"] == [stored[4]["message_uid"]]
+        if uid_mode == "on":
+            assert assistant["message_uid"] == stored[1]["message_uid"]
+            assert assistant["_absorbed_message_uids"] == [stored[4]["message_uid"]]
+        else:
+            assert all("message_uid" not in row and "_absorbed_message_uids" not in row for row in view)
         assert assistant["content"] == "\n".join(stored[index]["content"].strip() for index in (1, 4))
         prep = _prepare(engine, monkeypatch, 2)
         matches = _observe_matches(engine, monkeypatch)
@@ -416,10 +441,153 @@ def test_fully_represented_rows_still_promote(tmp_path, monkeypatch, uid_mode, m
         assert not _missing(engine, rows, output, published, composites)
 
 
+def _payload_marker(engine, row):
+    externalized = externalize.maybe_externalize_payload(
+        row["content"], role=row["role"], session_id="S", config=engine._config,
+        hermes_home=engine._hermes_home, force=True,
+    )
+    assert externalized is not None
+    return externalized["placeholder"]
+
+
+@pytest.mark.parametrize("role, appended", [("user", True), ("user", False), ("assistant", True)],
+                         ids=["merged-user", "marker-only", "merged-assistant"])
+def test_prepared_payload_marker_must_account_for_appended_text(tmp_path, monkeypatch, uid_mode, role, appended):
+    _home(tmp_path)
+    stored = [_message(i, 1_200 if i == 4 else 100, role if i in (1, 4) else "user") for i in range(9)]
+    if uid_mode is None:
+        for row in stored:
+            row.pop("message_uid")
+    with _session(tmp_path, large_output_externalization_enabled=True,
+                  large_output_externalization_threshold_chars=50_000) as engine:
+        rows = _reconciled(engine, monkeypatch, stored)
+        marker = _payload_marker(engine, stored[1])
+        first = dict(stored[1], content=f" \n{marker}\t ")
+        merged = dict(first, content=marker + ("\n\n" if role == "user" else "\n") + stored[4]["content"])
+        view = ([stored[0], merged, stored[3], stored[2], *stored[5:]] if appended
+                else [stored[0], first, *stored[2:]])
+        assert engine._message_replay_identity(view[1]) == engine._message_replay_identity(stored[1])
+        prep = _prepare(engine, monkeypatch, 2)
+        matches = _observe_matches(engine, monkeypatch)
+        published = _observe_publications(engine, monkeypatch)
+        output = engine.compress(view, current_tokens=PROMPT)
+        retained = any(stored[4]["content"] in row["content"] for row in output)
+        missing = _missing(engine, rows, output, published, [(merged, [stored[1], stored[4]])])
+        if retained and 5 in missing:
+            missing.remove(5)  # The exit view can still carry the full appended text in a rewritten row.
+        print("payload marker:", matches, published, retained, missing)
+        if appended:
+            assert prep.counters["promoted"] == 0, (matches, published, retained, missing)
+            assert prep.counters["rejected_host_unit_split"] == 1
+        else:
+            assert prep.counters["promoted"] == 1, (matches, published)
+            assert published[0] == ((1, 2), {})
+        assert not missing, (matches, published, missing)
+
+
+def _observe_retained_escape_guard(engine, monkeypatch):
+    seen = []
+    represented = engine._prepared_rows_represented
+    escape_covered = engine._retained_escape_covered_view
+
+    def observe(removed, anchored, dependents, coverage, witnesses):
+        hits = []
+
+        def observe_escape(row):
+            covered = escape_covered(row)
+            hits.append((row["content"], covered))
+            return covered
+
+        with monkeypatch.context() as patch:
+            patch.setattr(engine, "_retained_escape_covered_view", observe_escape)
+            result = represented(removed, anchored, dependents, coverage, witnesses)
+        seen.append((tuple(coverage), tuple(hits), result))
+        return result
+
+    monkeypatch.setattr(engine, "_prepared_rows_represented", observe)
+    return seen
+
+
+def test_prepared_payload_marker_cannot_use_retained_escape(tmp_path, monkeypatch):
+    _home(tmp_path)
+    stored = [_message(i) for i in range(9)]
+    with _session(tmp_path, large_output_externalization_enabled=True,
+                  large_output_externalization_threshold_chars=50_000) as engine:
+        engine.ingest(deepcopy(stored[:4]))
+        _prepare(engine, monkeypatch, 2)
+        engine.compress(stored[:4], current_tokens=PROMPT)
+        assert engine._store_complete_frontier() == 2
+        engine.note_turn_complete()
+        _reconciled(engine, monkeypatch, stored)
+        engine._record_retained_escape([(2, "user", "shown")])
+        marker = _payload_marker(engine, stored[1])
+        merged = {"role": "user", "content": marker + "\n\n" + stored[4]["content"]}
+        assert engine._retained_escape_covered_view(merged)
+        prep = _prepare(engine, monkeypatch, 4)
+        matches = _observe_matches(engine, monkeypatch)
+        escape_checks = _observe_retained_escape_guard(engine, monkeypatch)
+        view = [stored[2], merged, stored[3], *stored[4:]]
+        engine.compress(view, current_tokens=PROMPT)
+        print("marker escape:", prep.status(), matches,
+              [(coverage, [covered for _, covered in hits], represented)
+               for coverage, hits, represented in escape_checks])
+        assert prep.counters["promoted"] == 0, (matches, escape_checks)
+        assert prep.counters["rejected_host_unit_split"] == 1
+        assert escape_checks[0] == ((3, 4), (), False)
+
+
+def test_prepared_leaf_over_retained_escape_rows(tmp_path, monkeypatch, caplog):
+    _home(tmp_path)
+    monkeypatch.setenv("LCM_HOST_MESSAGE_UID", "on")
+    seed, history, prompts, backlog, _ = _barrier_view(twins=True)
+    replay = deepcopy(history)
+    replay[0].pop("message_uid")
+    replay[4]["message_uid"] = "restart-row-4"
+    replay[4].pop("timestamp")
+    replay.insert(0, _message(32, 3))
+    view = [*replay[1:13], *prompts, *replay[13:], *backlog]
+    with _session(tmp_path, budget=720) as warm:
+        warm.ingest(deepcopy(seed))
+
+    with _session(tmp_path, budget=720) as engine, caplog.at_level(logging.INFO):
+        engine.ingest(deepcopy(replay))
+        engine.ingest(deepcopy(view))
+        prep = leaf_prep._LeafPrep()
+        monkeypatch.setattr(leaf_prep, "_LEAF_PREP", prep)
+        published = _observe_publications(engine, monkeypatch)
+        first = engine.compress(view, current_tokens=PROMPT)
+        frontier = engine._store_complete_frontier()
+        escaped = [row for row in first if engine._retained_escape_covered_view(row)]
+        assert frontier == 38
+        assert len(escaped) == 13
+        assert published[0] == (tuple(range(1, 6)), {})
+        assert set(range(13, 33)).issubset(published[1][0])
+        assert any("leaf includes 20 retained row(s) whole" in line for line in caplog.messages)
+        engine.note_turn_complete()
+        engine.last_prompt_tokens = PROMPT
+        engine._prepare_leaves_after_turn(view)
+        assert prep.wait_idle(10)
+        chain = prep.ready_chain(engine._store.db_path, "conv", frontier)
+        assert [leaf.covered_store_ids for leaf in chain] == [tuple(range(39, 63))]
+        matches = _observe_matches(engine, monkeypatch)
+        escape_checks = _observe_retained_escape_guard(engine, monkeypatch)
+        second = engine.compress(first, current_tokens=PROMPT)
+        narration, call = history[-3:-1]
+        emission = "\n".join(row["content"].strip() for row in (narration, call))
+        print("retained escape:", frontier, len(escaped), matches[0][1:], escape_checks, published[-1])
+        assert escape_checks == [(tuple(range(39, 63)), ((emission, False),), False)]
+        assert matches[0][1:] == ([(26, None)], None)
+        assert prep.counters["promoted"] == 0
+        assert prep.counters["rejected_host_unit_split"] == 1
+        assert published[-1] == (tuple(range(39, 62)), {})
+        assert len(second) == 24
+
+
 @pytest.mark.parametrize("shape", ["unmapped", "inside", "partly-inside", "outside"])
 def test_generated_prepared_publication_preserves_rows(tmp_path, monkeypatch, uid_mode, shape):
     failures = []
     promotions = 0
+    summary_inputs = _observe_summary_inputs(monkeypatch)
     for seed in range(25):  # 25 seeds × four shapes × two UID modes
         rng = random.Random(seed)
         path = tmp_path / str(seed)
@@ -449,7 +617,12 @@ def test_generated_prepared_publication_preserves_rows(tmp_path, monkeypatch, ui
                 view.insert(position, row)
             prep = _prepare(engine, patch, through)
             published = _observe_publications(engine, patch)
+            summary_inputs.clear()
             output = engine.compress(view, current_tokens=PROMPT)
+            if shape == "unmapped":
+                assert any(row["content"] in message["content"] for message in output) or any(
+                    row["content"] in prompt for prompt in summary_inputs
+                ), (uid_mode, seed, published)
             if prep.counters["promoted"]:
                 promotions += 1
                 frontier = engine._store_complete_frontier()
@@ -457,4 +630,6 @@ def test_generated_prepared_publication_preserves_rows(tmp_path, monkeypatch, ui
                 if missing:
                     failures.append((seed, frontier, missing))
     print("generated promotions:", uid_mode, shape, promotions)
+    if shape == "inside":
+        assert promotions > 0, (uid_mode, shape)
     assert not failures, (uid_mode, shape, failures)
