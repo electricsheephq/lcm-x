@@ -18,7 +18,7 @@ DEFAULT_CTX = 272_000  # the engine is told this window; threshold = the arm's L
 HOST_MODEL = "eval-s2-host"
 sys.path.insert(0, str(S2))
 sys.path.insert(0, str(S2.parent))
-from s2lib import arms as A, reader as R, seam, deep  # noqa: E402
+from s2lib import arms as A, reader as R, seam, deep, sessions  # noqa: E402
 import checkpoints as CP  # noqa: E402
 
 SUMMARY_RE = re.compile(r"\[[^\[\]\n]*Summary \(d\d+, node \d+\)\]")  # engine.py:5189/7394 summary part header (S7 D7)
@@ -37,7 +37,7 @@ class SpendSkips(logging.Handler):  # S8: spend-guard skips (no model call) per 
     def emit(self, r): self.n += "spend guard active" in r.getMessage()  # noqa: E704
 SKIPS = SpendSkips()
 
-def apply_env(env: dict, home: Path, db: Path):
+def apply_env(env: dict, home: Path, db: Path, *, create_home=True):
     """The arm's config reaches the engine only through its own `LCM_*` env inputs; storage stays inside the run."""
     for k in [k for k in os.environ if k.startswith("LCM_")]:
         del os.environ[k]
@@ -46,7 +46,8 @@ def apply_env(env: dict, home: Path, db: Path):
     os.environ.update(A.SECRET_ENV)
     if NO_VOYAGE[0]:  # fake lane / dry run: without the key no embedding request can be made
         os.environ.pop("VOYAGE_API_KEY", None)
-    home.mkdir(parents=True, exist_ok=True)
+    if create_home:
+        home.mkdir(parents=True, exist_ok=True)
 
 NO_VOYAGE = [False]
 EMBED_ON = lambda env: (env or {}).get("LCM_EMBEDDINGS_ENABLED", "").lower() in ("1", "true", "yes", "on")  # noqa: E731
@@ -91,9 +92,10 @@ def config_dict(cfg) -> dict:
     values["embedding_model"] = resolve_model(cfg.embedding_provider, cfg.embedding_model)
     return json.loads(json.dumps(values, default=str))
 
-def new_engine(m, home: Path, sid: str, ctx: int):
+def new_engine(m, home: Path, sid: str, ctx: int, *, conversation_id: str | None = None):
     e = m.engine.LCMEngine(config=m.config.LCMConfig.from_env(), hermes_home=str(home))
-    e.on_session_start(sid, platform="eval", conversation_id=sid, model=HOST_MODEL, provider="eval", context_length=ctx)
+    e.on_session_start(sid, platform="eval", conversation_id=sid if conversation_id is None else conversation_id,
+                       model=HOST_MODEL, provider="eval", context_length=ctx)
     e.update_model(model=HOST_MODEL, context_length=ctx, provider="eval")
     return e
 
@@ -164,6 +166,7 @@ class Run:
         self.m, self.arm, self.seed, self.args, self.sdir, self.rows, self.man, self.dir = \
             m, arm, seed, args, sdir, rows, man, run_dir
         self.home, self.db, self.sid = run_dir / "hermes-home", run_dir / "lcm.db", f"s2-{arm['name']}-{seed}-r{args.run}"
+        self.sids, self.session_boundaries = [self.sid], []
         self.system = "\n".join(r["content"] for r in rows if r["role"] == "system")
         self.sysmsg = {"role": "system", "content": self.system}
         self.events, self.node_event, self.receipts_out, self.gates = [], {}, [], 0
@@ -178,10 +181,18 @@ class Run:
     def replay(self):
         suffix = self.man.get("smoke_suffix") or {}
         force_row = suffix.get("row_id") if suffix.get("action") == "force_compaction_after_row" else None
+        new_at = getattr(self.args, "new_at", None)
         view = []
         for i, row in enumerate(self.rows):
             if row["role"] == "system":
                 continue  # host instructions: the assembled context's system slot, never an ingested row
+            if new_at and i in new_at:
+                boundary = sessions.rollover(self.engine, lambda: db_ro(self.db), self.sids, view, i,
+                                             HOST_MODEL, self.args.context_length)
+                self.session_boundaries.append(boundary)
+                self.sid = boundary["new_sid"]
+                self.sids.append(self.sid)
+                view = []
             view.append(to_msg(row))
             nxt = self.rows[i + 1] if i + 1 < len(self.rows) else None
             if nxt is None or nxt["role"] == "assistant" or i in self.cps:  # a model call next (a probe at a checkpoint)
@@ -209,7 +220,8 @@ class Run:
         out = self.dir / f"cp-{cp['id']}"
         db, home = clone_store(self.db, self.home, out / "store")
         self.snaps.append(dict(row=cp["row_index"], checkpoint=cp, dir=out, db=db, home=home, view=list(view),
-                               admission=adm, receipts=list(self.receipts_out), n_events=len(self.events)))
+                               admission=adm, receipts=list(self.receipts_out), n_events=len(self.events),
+                               sid=self.sid, sids=tuple(self.sids)))
 
     def event(self, view, cur, i, row, forced):
         with db_ro(self.db) as c:
@@ -276,10 +288,12 @@ class Run:
                 payloads.append((p.name, jload(p)))
             except (OSError, json.JSONDecodeError):
                 continue
+        sids = getattr(self, "sids", None) or [self.sid]
+        slots = ", ".join("?" * len(sids))
         with db_ro(self.db) as c:
-            msgs = c.execute("SELECT store_id, role, content FROM messages WHERE session_id = ?", (self.sid,)).fetchall()
+            msgs = c.execute(f"SELECT store_id, role, content FROM messages WHERE session_id IN ({slots})", sids).fetchall()
             nodes = {r[0]: (r[1], r[2], set(json.loads(r[3] or "[]"))) for r in c.execute(
-                "SELECT node_id, depth, source_type, source_ids FROM summary_nodes WHERE session_id = ?", (self.sid,))}
+                f"SELECT node_id, depth, source_type, source_ids FROM summary_nodes WHERE session_id IN ({slots})", sids)}
         fed = {r["id"]: i for i, r in enumerate(rows)}
         for t in self.man.get("receipt_targets", []):
             rec = {"id": t["id"], "kind": t["kind"], "row_id": t["row_id"]}
@@ -293,15 +307,15 @@ class Run:
                            refs=[{"ref": n, "content_chars": p.get("content_chars"),
                                   "fact_tag_in_payload": f"[{t['id']}]" in (p.get("content") or "")} for n, p in hit])
             else:
-                sids = {sid for sid, _r, content in msgs if f"[{t['id']}]" in (content or "")}
-                chain, front = [], {n for n, (_d, st, src) in nodes.items() if st == "messages" and src & sids}
+                store_ids = {sid for sid, _r, content in msgs if f"[{t['id']}]" in (content or "")}
+                chain, front = [], {n for n, (_d, st, src) in nodes.items() if st == "messages" and src & store_ids}
                 while front:
                     chain += sorted(front)
                     front = {n for n, (_d, st, src) in nodes.items() if st == "nodes" and src & front}
                 evs = sorted({self.node_event[n] for n in chain if n in self.node_event})
                 after = [x for x in evs if self.events[x]["row_index"] >= fed[t["row_id"]]]
                 need = t.get("required_events", 2)
-                rec.update(store_ids=sorted(sids), chain=[{"node_id": n, "depth": nodes[n][0]} for n in chain],
+                rec.update(store_ids=sorted(store_ids), chain=[{"node_id": n, "depth": nodes[n][0]} for n in chain],
                            events=evs, events_after_supersession=len(after), required_events=need,
                            status="PASS" if len(after) >= need else "UNTESTED",
                            reason=None if len(after) >= need else f"{len(after)} event(s) after supersession < {need}")
@@ -398,7 +412,9 @@ def probe(run: Run, view: list[dict], reader, is_store: bool, src=None) -> list[
                     clone_id = f"clones/{b['id']}{suffix}"
                     cdb, chome = clone_store(src_db, src_home, out / clone_id)
                     apply_env(run.arm["env"], chome, cdb)
-                    tools_engine = new_engine(run.m, chome, run.sid, run.args.context_length)
+                    sid = src.get("sid", run.sid) if src else run.sid
+                    conversation_id = (src["sids"] if src else run.sids)[0]
+                    tools_engine = new_engine(run.m, chome, sid, run.args.context_length, conversation_id=conversation_id)
                     st = tools_engine.get_status()
                     clone_info = {"store_messages": st.get("store_messages"), "dag_nodes": st.get("dag_nodes")}
                 answers, cap_hit = {}, False
@@ -489,15 +505,17 @@ def main():
                     "run's store before the engine starts; needs --full-stream")
     ap.add_argument("--prefix60k", action="store_true", help="S6 A3: replay to the frozen prefix60k row, the arm's "
                     "own compaction fires once there (LCM_ABSOLUTE_THRESHOLD_TOKENS = view tokens at that gate); no probes")
+    ap.add_argument("--new-at", metavar="ROW1,ROW2", help="start new sessions before these 0-based user rows")
     args = ap.parse_args()
     if args.fixed_load_tokens < 0:
         ap.error("--fixed-load-tokens must be non-negative")
+    if args.new_at is not None and (args.seed_db or args.prefix60k):
+        ap.error("--new-at cannot be combined with --seed-db or --prefix60k")
     seam.set_fault(args.fault_hang)
     if args.seed_db and not args.full_stream or args.full_stream and (args.checkpoints or args.prefix60k):
         raise SystemExit("--seed-db needs --full-stream; --full-stream excludes --checkpoints and --prefix60k")
     NO_VOYAGE[0] = args.lane == "fake" or args.dry_run
     arm = A.resolve(args.arm) if args.arm != "ALL" else None
-    m = seam.load_engine(arm)
     sdir = MATERIAL / ("smoke-seed-1" if args.seed == "smoke-1" else f"seed-{args.seed}")
     rows, man, stop = select_rows(sdir, args.checkpoint, args.slice)
     if args.checkpoints:  # the replay runs to the last checkpoint row (row 304 = the end of the seed material)
@@ -510,8 +528,16 @@ def main():
         rows = jlines(sdir / "transcript.jsonl")
         stop = len(rows) - 1 if args.slice is None else max(i for i, r in enumerate(rows) if r["turn"] <= args.slice)
         rows = rows[:stop + 1]
+    if args.new_at is not None:
+        if arm and arm["kind"] == "control":
+            ap.error(f"--new-at is not supported for control arm {arm['name']}")
+        try:
+            args.new_at = sessions.validate_boundaries(args.new_at, rows)
+        except ValueError as exc:
+            ap.error(str(exc))
+    m = seam.load_engine(arm)
     if args.dry_run:
-        return dry_run(m, args, rows, stop)
+        return dry_run(m, args, rows, stop, ap.error)
     arm, seed = A.resolve(args.arm), ("smoke-1" if args.seed == "smoke-1" else f"seed-{args.seed}")
     if not NO_VOYAGE[0] and EMBED_ON(arm["env"]) and not (A.SECRET_ENV or os.environ.get("VOYAGE_API_KEY")):
         raise SystemExit("ENVIRONMENT_BLOCKED: the arm turns embeddings on but no VOYAGE_API_KEY is set")
@@ -528,23 +554,33 @@ def main():
                "population": "prefix60k" if args.prefix60k else "full-stream"}
     if args.fixed_load_tokens:
         summary["fixed_load_tokens"] = args.fixed_load_tokens
+    if args.new_at:
+        summary["session_boundaries"] = []
     if arm["unsupported"]:
         summary.update(status="UNSUPPORTED", reason=arm["unsupported"])
         (run_dir / "summary.json").write_text(json.dumps(summary, indent=1))
         return print(f"{arm['name']}: UNSUPPORTED - {arm['unsupported']}")
+    run, is_store = Run(m, arm, seed, args, sdir, rows, man, run_dir), arm["kind"] != "control"
+    if args.new_at:
+        apply_env(arm["env"], run.home, run.db, create_home=False)
+        config = m.config.LCMConfig.from_env()
+        sessions.require_retain_depth(config, ap.error)
+        run.home.mkdir(exist_ok=True)
+        summary["session_boundaries"] = run.session_boundaries
     handler = logging.FileHandler(run_dir / "engine.log")
     logging.getLogger("hermes_lcm").addHandler(handler)
     logging.getLogger("hermes_lcm").addHandler(SKIPS)
     logging.getLogger("hermes_lcm").setLevel(logging.INFO)
-    run, is_store = Run(m, arm, seed, args, sdir, rows, man, run_dir), arm["kind"] != "control"
     summary["session_id"] = run.sid
     if args.seed_db:  # before the engine exists; the material then runs as a new session in that store
         summary["seed_db"] = seed_store(Path(args.seed_db), run.db, run.sid)
         (run_dir / "seed.json").write_text(json.dumps(summary["seed_db"], indent=1))
-    apply_env(arm["env"], run.home, run.db)
+    if not args.new_at:
+        apply_env(arm["env"], run.home, run.db)
+        config = m.config.LCMConfig.from_env()
     summary["effective_lcm_env"] = {k: v for k, v in sorted(os.environ.items()) if k.startswith("LCM_")}
     summary["voyage_key_present"] = bool(os.environ.get("VOYAGE_API_KEY"))
-    (run_dir / "config.json").write_text(json.dumps({**config_dict(m.config.LCMConfig.from_env()),
+    (run_dir / "config.json").write_text(json.dumps({**config_dict(config),
                                                      "harness_overrides": summary["harness_overrides"]}, indent=1, sort_keys=True))
     summary["tokenizer"] = "tiktoken" if m.tokens._get_encoder() is not None else "char-estimate"
     isolation = {}
@@ -601,12 +637,18 @@ def main():
         (cp["dir"] / "results.jsonl").write_text("".join(json.dumps(r) + "\n" for r in res))
         view_tokens = run.ntok([run.sysmsg] + cp["view"])
         prompt_tokens = view_tokens + summary.get("fixed_load_tokens", 0)
+        boundaries = ([b for b in run.session_boundaries if b["row_index"] <= cp["row"]]
+                      if getattr(args, "new_at", None) else None)
+        cp_sids = cp.get("sids") or (run.sid,)
+        cp_slots = ", ".join("?" * len(cp_sids))
         (cp["dir"] / "summary.json").write_text(json.dumps({**summary, "stop_row_index": cp["row"], "checkpoint": cp["row"],
+            **({"session_boundaries": boundaries} if boundaries is not None else {}),
             **({"checkpoint_id": cp["checkpoint"]["id"]} if "checkpoint" in cp and isinstance(cp["checkpoint"]["id"], str) else {}),
             "events": evs, "receipts": cp["receipts"], "admission": cp["admission"], "reader_calls": run.reader_calls,
             "final_context": {"rows": len(cp["view"]), "tokens": view_tokens}, "summary_blocks": res[0]["summary_blocks"] if res else None,
             **({"summary_tokens": cp["summary_tokens"], "prompt_tokens": prompt_tokens} if "summary_tokens" in cp else {}),
-            "store_summaries": db_ro(cp["db"]).execute("SELECT COUNT(*) FROM summary_nodes WHERE session_id = ?", (run.sid,)).fetchone()[0],
+            "store_summaries": db_ro(cp["db"]).execute(
+                f"SELECT COUNT(*) FROM summary_nodes WHERE session_id IN ({cp_slots})", cp_sids).fetchone()[0],
             "final_continuity": continuity(man, run.system, cp["view"]), "reader_readback": reader.readback, "status": cp_status,
             "isolation": {"snapshot_sha256_before_probes": sha0, "snapshot_sha256_after_probes": sha1}, "finished": time.time()}, indent=1, default=str))
         print(f"wrote {cp['dir']} ({len(res)} rows)", flush=True)
@@ -628,7 +670,7 @@ def main():
     print(f"wrote {run_dir}/results.jsonl ({len(results)} rows), summary.json, config.json")
     return 1 if summary["status"] == "FAILED" else 0
 
-def dry_run(m, args, rows, stop):
+def dry_run(m, args, rows, stop, error):
     out_dir = TS / "s2" / "dry-run"
     out_dir.mkdir(exist_ok=True)
     defaults = config_dict(m.config.LCMConfig())  # the printed line = every value the arm moves off the default
@@ -648,7 +690,10 @@ def dry_run(m, args, rows, stop):
         tmp = Path(tempfile.mkdtemp(prefix="s2-dry-"))  # $TMPDIR, deleted below
         try:
             apply_env(arm["env"], tmp / "hermes-home", tmp / "lcm.db")
-            cfg = config_dict(m.config.LCMConfig.from_env())
+            config = m.config.LCMConfig.from_env()
+            if args.new_at:
+                sessions.require_retain_depth(config, error)
+            cfg = config_dict(config)
             if A.is_env_file_arm(name):  # D5-A: the effective env must be the file's LCM_* set plus the harness keys only
                 lcm = {k: v for k, v in sorted(os.environ.items()) if k.startswith("LCM_")}
                 same = {k: v for k, v in lcm.items() if k not in A.HARNESS_KEYS} == arm["env"] and set(A.HARNESS_KEYS) <= set(lcm)
