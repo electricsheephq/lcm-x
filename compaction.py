@@ -2142,25 +2142,42 @@ class CompactionMixin:
         return None
 
     @staticmethod
-    def _prepared_host_group_intact(removed, working_messages):
-        """Check tool pairs across the prefix the prepared leaf would actually remove."""
+    def _prepared_host_group_intact(removed, working_messages, anchored_input=None):
+        """Check tool pairs across the prefix the prepared leaf reads or removes."""
         if not removed:
             return True
-        callers, unmatched_results = set(), set()
-        for row in removed:
+        rows = removed
+        if anchored_input:
+            # The anchor walk keeps the host rows in order and inserts stored rows.
+            # Merge in unread removals at their positions among the host rows.
+            host_positions = {id(row): i for i, row in enumerate(removed)}
+            rows, host_start = [], 0
+            for row, _ in anchored_input:
+                if (host_position := host_positions.get(id(row))) is not None:
+                    rows.extend(removed[host_start:host_position])
+                    host_start = host_position + 1
+                rows.append(row)
+            rows.extend(removed[host_start:])
+
+        open_calls, closed_calls, orphan_results = set(), set(), set()
+        for row in rows:
             role = row.get("role")
             if role in ("user", "system"):
-                callers.clear()
-                unmatched_results.clear()
+                open_calls.clear()
+                closed_calls.clear()
+                orphan_results.clear()
             elif role == "assistant":
                 opens = {_tool_call_id(call) for call in row.get("tool_calls") or ()} - {""}
-                callers.update(opens)
-                unmatched_results.difference_update(opens)
+                open_calls.update(opens)
+                closed_calls.difference_update(opens)
             elif role == "tool":
                 result = str(row.get("tool_call_id") or "").strip()
-                if result and result not in callers:
-                    unmatched_results.add(result)
-        if not callers and not unmatched_results:
+                if result in open_calls:
+                    open_calls.remove(result)
+                    closed_calls.add(result)
+                elif result and result not in closed_calls:
+                    orphan_results.add(result)
+        if not open_calls and not orphan_results:
             return True
         end = next(i + 1 for i, row in enumerate(working_messages) if row is removed[-1])
         for row in working_messages[end:]:
@@ -2169,10 +2186,10 @@ class CompactionMixin:
                 break
             if role == "assistant":
                 opens = {_tool_call_id(call) for call in row.get("tool_calls") or ()} - {""}
-                if opens & unmatched_results:
+                if opens & orphan_results:
                     return False
-                callers.difference_update(opens)  # a reused ID belongs to the newer caller
-            elif role == "tool" and str(row.get("tool_call_id") or "").strip() in callers:
+                open_calls.difference_update(opens)  # a reused ID belongs to the newer caller
+            elif role == "tool" and str(row.get("tool_call_id") or "").strip() in open_calls:
                 return False
         return True
 
@@ -2233,7 +2250,9 @@ class CompactionMixin:
             _, _, removed, lineage, consumed = self._leaf_consumption(
                 chunk, summary_input_chunk, sources, anchored_input, anchor_claims, dependent_reply_message_ids,
             )
-            if prepared_end is not None and not self._prepared_host_group_intact(removed, working_messages):
+            if prepared_end is not None and not self._prepared_host_group_intact(
+                removed, working_messages, anchored_input,
+            ):
                 none_reason = "removed_tool_group"
                 return None
             if not self._prepared_rows_represented(
@@ -4890,7 +4909,7 @@ class CompactionMixin:
                 consumption = lineage, consumed
                 reason = ""
                 if lineage == consumed == covered:
-                    if not self._prepared_host_group_intact(removed, state.working_messages):
+                    if not self._prepared_host_group_intact(removed, state.working_messages, leaf.anchored_input):
                         reason = "removed_tool_group"
                     elif self._prepared_rows_represented(
                         removed, leaf.anchored_input, dependent_reply_message_ids, covered, witnesses,
