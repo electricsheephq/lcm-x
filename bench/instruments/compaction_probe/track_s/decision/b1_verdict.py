@@ -17,6 +17,9 @@ ARMS = ("plain", "open")
 INCOMPLETE = {"READER_TRUNCATED", "INCOMPLETE", "MISSING"}
 ARM_LABELS = {"LCMX-env-file": "plain", "LCMX-env-file-open": "open"}
 SEED_LABELS = {f"seed-{seed}": seed for seed in SEEDS}
+# B1 card, Arms: the common env-file lines every D0, D33 and D12 run carries; only the depth-target ratio differs.
+COMMON_ENV = {"LCM_CONTEXT_THRESHOLD": "0.5", "LCM_SUMMARY_REASONING_EFFORT": "low", "LCM_SUMMARY_SPEND_MAX_CALLS": "0",
+              "LCM_TEMPORAL_ROLLUPS_ENABLED": "false", "LCM_INCREMENTAL_MAX_DEPTH": "3", "LCM_CONDENSATION_FANIN": "4"}
 DESIGN_BY_RATIO = {0.0: "D0", 0.33: "D33", 0.12: "D12"}
 RULE_KEYS = {"checkpoint", "reader_arms", "resamples", "rng_seed", "qualify_rule",
              "incomplete_items", "incomplete_max_share", "judge_classes"}
@@ -94,7 +97,7 @@ def read_runs(run_dirs, material_root, presets, checkpoint):
         preset_digests[digest] = label
 
     cells, depths, sources, digests = {}, {}, {}, {}
-    runs = []
+    runs, design_envs, heads = [], {}, {}
     for name in run_dirs:
         directory = Path(name)
         summary = load(directory / "summary.json")
@@ -102,7 +105,10 @@ def read_runs(run_dirs, material_root, presets, checkpoint):
         arm_name, seed_label, window = arm["name"], summary["seed"], summary["context_length"]
         if arm_name not in ARM_LABELS or seed_label not in SEED_LABELS:
             raise ValueError(f"{name}: invalid B1 arm {arm_name!r} or seed {seed_label!r}")
+        if str(summary.get("run")) != "1":
+            raise ValueError(f"{name}: B1 uses run r1 only (no extension run), got run {summary.get('run')!r}")
         seed = SEED_LABELS[seed_label]
+        heads[name] = summary.get("worktree_head")
         design = preset_digests.get((arm.get("env_file") or {}).get("sha256"))
         if design is None:
             key = "LCM_DEPTH_TARGET_RATIO"
@@ -111,14 +117,22 @@ def read_runs(run_dirs, material_root, presets, checkpoint):
                 design = DESIGN_BY_RATIO[float(value)]
             except (TypeError, ValueError, KeyError) as exc:
                 raise ValueError(f"{name}: unsupported depth-target ratio {value!r}") from exc
+            # A design is its whole env file, not its ratio alone: an unlisted preset with a design's ratio refuses.
+            env = (arm.get("env") or {}) | (summary.get("effective_lcm_env") or {})
+            wrong = sorted(k for k, v in COMMON_ENV.items() if str(env.get(k)) != v)
+            if wrong:
+                raise ValueError(f"{name}: env differs from the card's common lines for {design} ({', '.join(wrong)}); "
+                                 "a preset run needs its env-file sha in --presets")
+            design_envs[name] = tuple(sorted((k, str(v)) for k, v in env.items() if k != key))
         run = read_run(directory) | {"design": design, "reader": None}
         runs.append(run)
 
         cpdir = directory / f"cp-{checkpoint}"
         cp = load(cpdir / "summary.json") if cpdir.is_dir() else None
-        depth = max((node["depth"] for event in (cp if cp is not None else summary).get("events", [])
+        # B1's deepest depth per design: the whole run, not only the scored checkpoint's event prefix.
+        depth = None if window == 1000000 else max((node["depth"] for record in (summary, cp or {}) for event in record.get("events", [])
                      for node in event.get("nodes", []) if node.get("depth") is not None), default=None)
-        depths.setdefault(design, None)
+        depths.setdefault(design, None)  # The 1M row is mechanics only: it never supplies the 272k dmax.
         if depth is not None:
             depths[design] = max(depth, depths[design] or 0)
         if design == "D12" or window == 1000000:
@@ -144,10 +158,11 @@ def read_runs(run_dirs, material_root, presets, checkpoint):
         identity = receipt.get("reader")
         if identity is None:
             identity = (receipt.get("reader_readback") or {}).get("model")
-        if identity is None and unrun:
+        pin_failed = (cp.get("reader_readback") or {}).get("pin_ok") is False or identity == "UNREAD"
+        if unrun or pin_failed or not isinstance(identity, str) or not identity.strip():
+            # No measurement (or no reader to key it by): a missing cell, so pairing sees it and the ordered rule
+            # can still use another reader's complete point loss. A failed pin's placeholder never counts as a reader.
             continue
-        if not isinstance(identity, str) or not identity.strip():
-            raise ValueError(f"{cpdir}: score records no reader")
         run["reader"] = identity
         cell = (identity, ARM_LABELS[arm_name], design, seed)
         if cell in sources:
@@ -162,22 +177,58 @@ def read_runs(run_dirs, material_root, presets, checkpoint):
             probes = {fact: probe for fact, probe in receipt["probes"].items() if pattern.fullmatch(fact)}
             for fact in facts["lost_before_compaction"]["ids"]:
                 if pattern.fullmatch(fact):
-                    probes[fact] = {"class": "MISS", "success": False}
+                    probes[fact] = {"class": "MISS", "success": False, "answer": (probes.get(fact) or {}).get("answer")}
         cells[cell] = probes, share
+    if len(set(design_envs.values())) > 1:
+        raise ValueError("D0, D33 and D12 runs differ in env-file lines other than the depth-target ratio: "
+                         + ", ".join(sorted(design_envs)))
+    if len(set(heads.values())) > 1:
+        raise ValueError("run directories come from different product heads: "
+                         + ", ".join(f"{name}={head}" for name, head in sorted(heads.items())))
     return cells, depths, {"schema": "b1-feasibility-v1", "runs": runs}
 
 
-def read_judged(path):
+def answer_sha256(probe):
+    return hashlib.sha256(json.dumps(probe.get("answer"), ensure_ascii=False).encode()).hexdigest()
+
+
+def bind_judged(judged_rows, cells):
+    """Each judged row names the answer it judged; a row whose answer is not the scored one refuses."""
+    judged = {}
+    for key, (success, digest) in judged_rows.items():
+        probe = ((cells.get(key[:4]) or (None, None))[0] or {}).get(key[4])
+        if probe is not None and answer_sha256(probe) != digest:
+            raise ValueError(f"judged row {key} judged a different answer than the scored one")
+        judged[key] = success
+    return judged
+
+
+def check_presets(presets, feasibility):
+    """A preset's hand-written deep row must agree with its own runs' feasibility rows."""
+    for label, deep in presets.items():
+        rows = [row for row in feasibility["runs"] if row["design"] == label and row["context_length"] == 272000]
+        if deep.get("target_active") is True and not (rows and all(row["target_active"] for row in rows)):
+            raise ValueError(f"preset {label}: target_active true, but its runs show it inactive or missing")
+        if "last_unmet_cause" in deep and deep["last_unmet_cause"] is None:
+            causes = sorted({str(row["last_unmet_cause"]) for row in rows if row["last_unmet_cause"] is not None})
+            if causes:
+                raise ValueError(f"preset {label}: no stop cause recorded, but its runs show {', '.join(causes)}")
+
+
+def read_judged(path, checkpoint):
     judged = {}
     if path:
         for line in path.read_text().splitlines():
             if not line.strip():
                 continue
             row = json.loads(line)
+            if row.get("checkpoint") != checkpoint:
+                raise ValueError(f"judged row for checkpoint {row.get('checkpoint')!r}, rules use {checkpoint}")
             key = (row["reader"], row["reader_arm"], row["design"], row["seed"], row["fact_id"])
-            if key in judged or type(row["success"]) is not bool:
-                raise ValueError(f"invalid or duplicate judged item: {key}")
-            judged[key] = row["success"]
+            digest = row.get("answer_sha256")
+            if key in judged or type(row["success"]) is not bool or not isinstance(digest, str):
+                raise ValueError(f"invalid or duplicate judged item (each needs success and answer_sha256): {key}")
+            judged[key] = row["success"], digest
     return judged
 
 
@@ -407,7 +458,9 @@ def main(argv=None):
         presets = load(args.presets) if args.presets else {}
         cells, depths, feasibility = read_runs(args.run_dirs, args.material, presets, rules["checkpoint"])
         identities = {reader: reader for reader, _, _, _ in cells}
-        result = evaluate(cells, presets, feasibility, read_judged(args.judged), rules)
+        check_presets(presets, feasibility)
+        judged = bind_judged(read_judged(args.judged, rules["checkpoint"]), cells)
+        result = evaluate(cells, presets, feasibility, judged, rules)
         result.update(schema="b1-verdict-v1", checkpoint=rules["checkpoint"],
                       rules_sha256=hashlib.sha256(raw).hexdigest(), feasibility=feasibility,
                       max_dag_depth=depths, reader_identities=identities, run_dirs=args.run_dirs)
