@@ -9,7 +9,10 @@ from __future__ import annotations
 import argparse
 import contextlib
 from datetime import datetime, timezone
-import fcntl
+try:  # Windows: fcntl is POSIX-only; guarded so import succeeds there (#3178).
+    import fcntl
+except ModuleNotFoundError:
+    fcntl = None
 from functools import partial
 import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
