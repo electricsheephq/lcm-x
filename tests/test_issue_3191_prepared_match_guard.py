@@ -166,8 +166,16 @@ def _barrier_view(twins):
 
 
 @pytest.mark.parametrize("with_twins", [True, False], ids=["barrier-twins", "barrier"])
-def test_barrier_keeps_both_prompts_across_two_passes(tmp_path, monkeypatch, caplog, uid_mode, with_twins):
+def test_barrier_summarizes_and_eventually_publishes_both_prompts(tmp_path, monkeypatch, caplog, uid_mode, with_twins):
     _home(tmp_path)
+    summary_inputs = []
+    invoke_summary = escalation._invoke_summary_llm
+
+    def observe_summary(prompt, *args, **kwargs):
+        summary_inputs.append(prompt)
+        return invoke_summary(prompt, *args, **kwargs)
+
+    monkeypatch.setattr(escalation, "_invoke_summary_llm", observe_summary)
     prep = leaf_prep._LeafPrep()
     monkeypatch.setattr(leaf_prep, "_LEAF_PREP", prep)
     seed, history, prompts, backlog, composite = _barrier_view(with_twins)
@@ -211,12 +219,43 @@ def test_barrier_keeps_both_prompts_across_two_passes(tmp_path, monkeypatch, cap
         assert published == [(tuple(range(1, 13)), {})]
         assert not prep.has_cached_leaf(cold._store.db_path, "conv", None)
 
+        pass_two_summary_start = len(summary_inputs)
         cold.note_turn_complete()
         output = cold.compress(output, current_tokens=PROMPT)
         assert _rows(cold) == rows
-        missing = _missing(cold, rows, output, published, composites)
+        assert not any(composite["content"] in row["content"] for row in output)
+        assert any(
+            all(prompt["content"] in summary_input for prompt in prompts)
+            for summary_input in summary_inputs[pass_two_summary_start:]
+        )
+        missing = set(_missing(cold, rows, output, published, composites, above=old_frontier))
+        published_ids = {sid for covered, copies in published for sid in (*covered, *copies)}
+        # A twin's identical payload can still be in the view through its bound row.
+        retained_twins = {copy for copy, bound in twins.items()
+                          if bound > old_frontier and bound not in missing | published_ids}
+        unaccounted = missing.difference(prompt_ids, retained_twins)
+        assert not unaccounted, (sorted(unaccounted), published)
+
+        # The foreground can read the merged prompts before claiming their stored rows.
+        frontier = cold._store_complete_frontier()
+        for _ in range(8):
+            if frontier >= max(prompt_ids):
+                break
+            cold.note_turn_complete()
+            output = cold.compress(output, current_tokens=PROMPT)
+            frontier = cold._store_complete_frontier()
+        assert frontier >= max(prompt_ids), (frontier, prompt_ids, published)
+
+        sources = {sid for covered, _ in published for sid in covered}
         proofs = {sid: proof for _, copies in published for sid, proof in copies.items()}
-        assert not missing and proofs == twins, (missing, proofs, twins, published)
+        uncovered = [row["store_id"] for row in rows if row["store_id"] <= frontier
+                     and row["store_id"] not in sources and row["store_id"] not in proofs]
+        assert not uncovered, (uncovered, frontier, published)
+        assert sources.issuperset(prompt_ids), (prompt_ids, sources)
+        assert proofs == twins, (proofs, twins, published)
+        # _missing also rejects repeated publication of any source or proven copy ID.
+        missing = _missing(cold, rows, output, published, composites)
+        assert not missing, (missing, published)
 
 
 def _reconciled(engine, monkeypatch, stored):
