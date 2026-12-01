@@ -1855,7 +1855,7 @@ class IdentityAnchorMixin:
         """#2819: past the cap, a row whose host copy is still in ``view`` (the list the host handed to
         compress) keeps its digests; only rows with no copy in view are trimmed to the 256 highest ids. An
         evicted digest turns its live copy back into an unmapped row with no lineage, and every later pass
-        refuses it (#3202). The kept rows are bounded by the view's length."""
+        refuses it (#3202). The kept rows are at most the view's distinct digests plus 256."""
         if not escaped:
             return
         try:

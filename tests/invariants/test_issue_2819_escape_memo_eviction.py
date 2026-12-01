@@ -28,13 +28,15 @@ ESCAPED = 708
 CAP = 256
 LINEAGE = "selected leaf chunk lacks raw store lineage"
 TAIL = ESCAPED + 2  # the R copies and the last turn start inside the fresh tail; the first chunk is the C rows
+REDACT = dict(sensitive_patterns_enabled=True, sensitive_patterns=["password_assignment"])
 LATER_CHUNK = 58  # #3202's refused chunks held 58 host rows
 SETTINGS = dict(fresh_tail_count=TAIL, leaf_chunk_tokens=200_000, dynamic_leaf_chunk_max=200_000,
                 dynamic_leaf_chunk_enabled=False)
 
 
-def _retained(i: int) -> dict:
-    return {"role": "user", "content": f"[R{i:04d}] retained occurrence {i}", "message_uid": f"retained-{i:04d}",
+def _retained(i: int, secret: bool = False) -> dict:
+    tail = f" password=hunter{i:04d}secret" if secret else ""
+    return {"role": "user", "content": f"[R{i:04d}] retained occurrence {i}{tail}", "message_uid": f"retained-{i:04d}",
             "timestamp": 10.0 + i}
 
 
@@ -49,7 +51,7 @@ def _new_turns(tag: str, n: int, ts: float) -> list[dict]:
         {"role": "assistant", "content": f"[{tag}{i:03d}] new answer", "timestamp": ts + 2 * i + 1})]
 
 
-def _field(tmp_path):
+def _field(tmp_path, secret: bool = False):
     """Store order: R1..R708, then C rows, then the tail. Host order: C rows first, then every R copy, then the
     tail. The first chunk is the C rows outside the fresh tail; the walk from frontier 0 meets each R row the
     tail still shows and escapes it whole. Later turns push the R copies out of the tail, to the head of
@@ -57,8 +59,8 @@ def _field(tmp_path):
     from tests.test_host_uid_shadow import _state_db
 
     _state_db(tmp_path, [("S", None, None)])
-    engine = _engine(tmp_path, False, **SETTINGS)
-    retained = [_retained(i) for i in range(1, ESCAPED + 1)]
+    engine = _engine(tmp_path, False, **SETTINGS, **(REDACT if secret else {}))
+    retained = [_retained(i, secret) for i in range(1, ESCAPED + 1)]
     chunk = [_chunk_row(i) for i in range(20)]
     tail = [{"role": "user", "content": "[tail] latest question", "timestamp": 9_000.0},
             {"role": "assistant", "content": "[tail] latest answer", "timestamp": 9_001.0}]
@@ -83,8 +85,8 @@ def _pass(engine, view, lines, clear_holds=True):
                   "warnings": warnings}
 
 
-def _escape_once(tmp_path, lines):
-    engine, view = _field(tmp_path)
+def _escape_once(tmp_path, lines, secret=False):
+    engine, view = _field(tmp_path, secret)
     view, first = _pass(engine, view, lines)
     ids = [int(r["store_id"]) for r in _rows(engine)]
     retained_ids = ids[:ESCAPED]
@@ -92,7 +94,7 @@ def _escape_once(tmp_path, lines):
     assert first["frontier"] >= ids[ESCAPED + 19]  # the R rows and every C row are covered
     # The host keeps every escaped copy, right after the summary: the head of the next oldest-first chunk.
     # (The first copy is glued behind the summary as one user carrier.)
-    assert view[0]["content"].startswith("[Recent Summary") and view[0]["content"].endswith("[R0001] retained occurrence 1")
+    assert view[0]["content"].startswith("[Recent Summary") and "[R0001] retained occurrence 1" in view[0]["content"]
     assert [m["content"][:7] for m in view[1:ESCAPED]] == [f"[R{i:04d}]" for i in range(2, ESCAPED + 1)]
     _later_budget(engine, view)
     return engine, view, retained_ids
@@ -126,9 +128,15 @@ def test_2819_708_escapes_keep_every_host_copy_covered(tmp_path, summaries, line
         engine.shutdown()
 
 
-def test_2819_later_passes_progress_after_708_escapes(tmp_path, summaries, lines):
-    engine, view, _retained_ids = _escape_once(tmp_path, lines)
+@pytest.mark.parametrize("secret", [False, True], ids=["plain", "redacted"])
+def test_2819_later_passes_progress_after_708_escapes(tmp_path, summaries, lines, secret):
+    """``redacted``: ingest rewrites each R row (a password assignment), so the replay view that selection
+    reads differs from the host list; the writer pins against both."""
+    engine, view, _retained_ids = _escape_once(tmp_path, lines, secret)
     try:
+        if secret:
+            stored = next(r for r in _rows(engine) if r["content"].startswith("[R0002]"))
+            assert "hunter0002secret" not in stored["content"]
         before = len(_rows(engine))
         frontier = _frontier(engine)
         trace = []
