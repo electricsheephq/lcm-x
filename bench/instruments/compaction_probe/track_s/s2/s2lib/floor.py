@@ -17,9 +17,13 @@ import sys
 FLOOR_KIND = "lower_bound_summary_prefix_excluded"
 G1_FIELDS = ("sweep_this_event", "depth_target_active", "depth_target_met", "stop_reason",
              "whole_prompt_tokens_after")
+# The placeholder head may hold a quoted preview or read hint (which can contain "]"), but never crosses an unquoted "]",
+# so ordinary text that only imitates a placeholder is not rewritten. The ref is externalize.py's minted filename shape
+# (_GENERATED_PAYLOAD_REF_RE: any stub, then the 12-hex content digest and the time-ns suffix).
 _EXTERNALIZED_REF = re.compile(
-    r"(\[(?:Externalized|GC'd externalized) (?:tool output|payload):[^\n]*?;\s*ref=)"
-    r"(\d{8}_\d{6}_([A-Za-z0-9_.-]{1,48}_[0-9a-f]{12})_[0-9a-f]+\.json)\]"
+    r"(\[(?:Externalized|GC'd externalized) (?:tool output|payload|LCM ingest payload):"
+    r"(?:[^\]\n\"]|\"(?:[^\"\\\n]|\\.)*\")*?;\s*ref=)"
+    r"(\d{8}_\d{6}_([^\]\s]+_[0-9a-f]{12})_[0-9a-f]+\.json)\]"
 )
 
 
@@ -30,6 +34,13 @@ def _without_ref_times(match):
     for quote in ('"', r'\"'):
         head = head.replace(f"externalized_ref={quote}{ref}{quote}", f"externalized_ref={quote}{stable}{quote}")
     return f"{head}{stable}]"
+
+
+def _content_text(row):
+    content = row.get("content")
+    if isinstance(content, list):
+        return "".join(part.get("text", "") for part in content if isinstance(part, dict) and part.get("type") == "text")
+    return content if isinstance(content, str) else ""
 
 
 def _tail_carries_summary(row, header):
@@ -64,9 +75,12 @@ def min_fill(sysmsg, view, config, fixed_load, m, boundary=None):
     proof_withheld = []
     if any(row.get("role") in ("user", "assistant") and _tail_carries_summary(row, header) for row in protected):
         proof_withheld.append("tail_row_carries_summary")
-    if getattr(config, "large_output_active_replay_stubbing_enabled", False):
+    # The engine stubs a textual tool result at first sight when its CONTENT tokens exceed the threshold and both
+    # replay stubbing and externalization are on (engine.py, the active-replay stub check).
+    if (getattr(config, "large_output_active_replay_stubbing_enabled", False)
+            and getattr(config, "large_output_externalization_enabled", False)):
         threshold = max(1, getattr(config, "large_output_active_replay_stub_threshold_tokens", 10_000) or 0)
-        if any(row.get("role") == "tool" and m.tokens.count_message_tokens(row) >= threshold for row in protected):
+        if any(row.get("role") == "tool" and m.tokens.count_tokens(_content_text(row)) > threshold for row in protected):
             proof_withheld.append("tail_tool_result_may_stub")
     system = m.tokens.count_message_tokens(sysmsg)
     reserve = config.proactive_recall_budget_tokens if config.proactive_recall_enabled else 0

@@ -69,24 +69,30 @@ def test_noncarrier_does_not_cut_tail(product, role, content):
 
 
 @pytest.mark.parametrize(("view", "enabled", "threshold", "reasons"), [
-    ([dict(role="user", content="abc"), dict(role="tool", content="x" * 10_000)], True, None,
+    ([dict(role="user", content="abc"), dict(role="tool", content="x" * 10_001)], True, None,
      ["tail_tool_result_may_stub"]),
-    ([dict(role="user", content="abc"), dict(role="tool", content="x" * 9999)], True, None, []),
-    ([dict(role="tool", content="abc")], True, 3, ["tail_tool_result_may_stub"]),
-    ([dict(role="tool", content="abc")], False, 3, []),
-    ([dict(role="tool", content="xxx"), dict(role="user", content="a"), dict(role="user", content="b")], True, 3, []),
+    # The engine stubs only above the threshold, on content tokens; message overhead does not count.
+    ([dict(role="user", content="abc"), dict(role="tool", content="x" * 10_000)], True, None, []),
+    ([dict(role="tool", content="abcd")], True, 3, ["tail_tool_result_may_stub"]),
+    ([dict(role="tool", content="abcd")], False, 3, []),
+    ([dict(role="tool", content="abcd")], "no-externalization", 3, []),
+    ([dict(role="tool", content="xxxx"), dict(role="user", content="a"), dict(role="user", content="b")], True, 3, []),
     ([dict(role="assistant", content="Objective\n\n" + test_fixed_load.SUMMARY)], False, None,
      ["tail_row_carries_summary"]),
-    ([dict(role="user", content="Objective\n\n" + test_fixed_load.SUMMARY), dict(role="tool", content="xxx")], True, 3,
+    ([dict(role="user", content="Objective\n\n" + test_fixed_load.SUMMARY), dict(role="tool", content="xxxx")], True, 3,
      ["tail_row_carries_summary", "tail_tool_result_may_stub"]),
-], ids=["default-cutoff", "below-cutoff", "configured-cutoff", "disabled", "outside-tail", "objective", "both"])
+], ids=["default-cutoff", "at-cutoff", "configured-cutoff", "disabled", "externalization-off", "outside-tail",
+        "objective", "both"])
 def test_floor_withholds_proof_for_shrinkable_tail(tmp_path, product, view, enabled, threshold, reasons):
-    product.large_output_active_replay_stubbing_enabled = enabled
+    product.large_output_active_replay_stubbing_enabled = bool(enabled)
+    product.large_output_externalization_enabled = enabled is True
     if threshold is not None:
         product.large_output_active_replay_stub_threshold_tokens = threshold
-    m = SimpleNamespace(tokens=SimpleNamespace(count_message_tokens=lambda row: len(row["content"])))
+    # Message tokens carry an overhead the engine's content check does not count.
+    m = SimpleNamespace(tokens=SimpleNamespace(count_message_tokens=lambda row: len(row["content"]) + 4,
+                                               count_tokens=len))
     parts = floor.min_fill(dict(role="system", content=""), view, product, 0, m)
-    assert parts["protected_tail_tokens"] == sum(len(row["content"]) for row in view[-2:])
+    assert parts["protected_tail_tokens"] == sum(len(row["content"]) for row in view[-2:])  # the fixture's boundary
     event = dict.fromkeys(floor.G1_FIELDS)
     event.update(event=0, row_index=0, tokens_at_trigger=100_000, sweep_this_event=True, summariser_calls=[])
     run = SimpleNamespace(dir=tmp_path, engine=SimpleNamespace(_last_threshold_full_sweep=dict(depth_target_tokens=0)))
@@ -231,6 +237,30 @@ def test_event0_digest_matches_arms_and_detects_one_byte(tmp_path, product):
         conn.execute("UPDATE messages SET content = ? WHERE session_id = 'b' AND role = 'tool'", (content_b,))
         conn.execute("UPDATE messages SET content = 'Value' WHERE session_id = 'b' AND role = 'user'")
     assert first["messages_sha256"] != floor.before_event(run, [])["messages_sha256"]
+
+
+@pytest.mark.parametrize("ref_stub", ["call+7", "payload_user_" + "s" * 50, "lookup_v2"])
+@pytest.mark.parametrize("head", [
+    "[Externalized tool output: tool=lookup_v2; tool_call_id=call; chars=100004; "
+    'read it with lcm_expand(externalized_ref="{ref}"); ',
+    "[Externalized LCM ingest payload: kind=raw; field=content; chars=100004; bytes=100004; ",
+    '[Externalized payload: kind=raw_payload; role=user; preview="a ] b"; ',
+], ids=["tool-output", "ingest-payload", "preview-with-bracket"])
+def test_digest_normalizes_every_minted_ref_shape(head, ref_stub):
+    def placeholder(stamp, nonce, digest="abcdefabcdef"):
+        ref = f"{stamp}_{ref_stub}_{digest}_{nonce}.json"
+        return head.format(ref=ref) + f"ref={ref}]"
+    norm = lambda text: floor._EXTERNALIZED_REF.sub(floor._without_ref_times, text)  # noqa: E731
+    first, second = placeholder("20261201_221032", "18e383a0"), placeholder("20261202_093021", "18e3d868")
+    assert first != second and norm(first) == norm(second)
+    assert norm(placeholder("20261201_221032", "18e383a0", "abcdefabcde0")) != norm(first)
+
+
+def test_digest_leaves_text_that_only_imitates_a_placeholder():
+    def text(name):
+        return f"Docs: [Externalized payload: example] (literal filename; ref=20261201_221032_x_abcdefabcdef_{name}.json]"
+    norm = lambda value: floor._EXTERNALIZED_REF.sub(floor._without_ref_times, value)  # noqa: E731
+    assert norm(text("ff")) == text("ff") and norm(text("ff")) != norm(text("ee"))
 
 
 def real_product(tmp_path, code):
