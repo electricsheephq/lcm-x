@@ -327,6 +327,61 @@ def test_stub_check_counts_list_content_and_never_raises(product, content):
     assert parts["proof_withheld"] == ["tail_tool_result_may_stub"]
 
 
+def test_digest_head_never_crosses_an_escaped_bracket():
+    def doc(name):
+        return rf"[Externalized payload: example\] unrelated; ref=20261201_221032_x_abcdefabcdef_{name}.json]"
+    assert _norm(doc("ff")) == doc("ff") and _norm(doc("ff")) != _norm(doc("ee"))
+
+
+def _digests_for(tmp_path, rows):
+    db = tmp_path / "store.db"
+    with closing(sqlite3.connect(db)) as conn, conn:
+        conn.execute("CREATE TABLE messages (store_id INTEGER PRIMARY KEY, session_id, role, content, "
+                     "tool_call_id, tool_calls, tool_name)")
+        for arm, row in rows:
+            conn.execute("INSERT INTO messages VALUES (NULL, ?, ?, ?, ?, ?, ?)", (arm, *row))
+    return floor._message_digests(db, "a"), floor._message_digests(db, "b")
+
+
+def test_digest_keeps_call_identity_fields_as_stored(tmp_path):
+    # A placeholder-shaped tool_call_id is the call's identity: a change in it must still separate the pair.
+    def literal(stamp):
+        return f"[Externalized tool output: x; ref={stamp}_c_abcdefabcdef_ff.json]"
+    first, second = _digests_for(tmp_path, [
+        ("a", ("tool", "value", literal("20261201_221032"), None, "lookup")),
+        ("b", ("tool", "value", literal("20261202_093021"), None, "lookup")),
+    ])
+    assert first["messages_sha256"] != second["messages_sha256"]
+
+
+def test_digest_normalizes_a_twice_escaped_read_hint_in_tool_call_arguments(tmp_path):
+    def calls(stamp, nonce):
+        arguments = json.dumps(dict(body=_tool_output(stamp, nonce, stub="call+7")))
+        return json.dumps([dict(id="c1", type="function", function=dict(name="write", arguments=arguments))])
+    first, second = _digests_for(tmp_path, [
+        ("a", ("assistant", "", None, calls("20261201_221032", "18e3"), None)),
+        ("b", ("assistant", "", None, calls("20261202_093021", "18e4"), None)),
+    ])
+    assert first["messages_sha256"] == second["messages_sha256"]
+    assert first["messages_sha256_raw"] != second["messages_sha256_raw"]
+
+
+def test_stub_check_withholds_on_content_it_cannot_measure(product, monkeypatch):
+    product.large_output_active_replay_stubbing_enabled = True
+    product.large_output_externalization_enabled = True
+    product.large_output_active_replay_stub_threshold_tokens = 10_000
+    deep = [[["x"]]]
+
+    def too_deep(*args, **kwargs):
+        raise RecursionError("maximum recursion depth exceeded")  # what deep nesting raises on Python 3.11
+
+    monkeypatch.setattr(floor.json, "dumps", too_deep)
+    m = SimpleNamespace(tokens=SimpleNamespace(count_message_tokens=lambda row: 1, count_tokens=len))
+    view = [dict(role="user", content="abc"), dict(role="tool", content=deep, tool_call_id="c1")]
+    parts = floor.min_fill(dict(role="system", content=""), view, product, 0, m)
+    assert parts["proof_withheld"] == ["tail_tool_result_may_stub"]
+
+
 def real_product(tmp_path, code):
     if not all(os.environ.get(key) for key in ("S2_PRODUCT_WORKTREE", "S2_PRODUCT_SHA")):
         pytest.skip("S2_PRODUCT_WORKTREE and S2_PRODUCT_SHA are required")

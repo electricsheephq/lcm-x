@@ -26,7 +26,7 @@ _REF_CHAR = r"[^;\]\s/\\]"
 _REF_CHARS = rf"(?:{_REF_CHAR}+(?: {_REF_CHAR}+)*)"
 _EXTERNALIZED_REF = re.compile(
     r"(\[(?:Externalized|GC'd externalized) (?:tool output|payload|LCM ingest payload):"
-    r"(?:\\\"(?:[^\"\\\n]|\\[^\"])*\\\"|\"(?:[^\"\\\n]|\\.)*\"|\\[^\"]|[^\]\n\"\\])*?;\s*ref=)"
+    r"(?:\\\"(?:[^\"\\\n]|\\[^\"])*\\\"|\"(?:[^\"\\\n]|\\.)*\"|\\[^\"\]]|[^\]\n\"\\])*?;\s*ref=)"
     rf"(\d{{8}}_\d{{6}}_({_REF_CHARS}_[0-9a-f]{{12}})_[0-9a-f]+\.json)\]"
 )
 
@@ -34,10 +34,9 @@ _EXTERNALIZED_REF = re.compile(
 def _without_ref_times(match):
     head, ref, stable = match.groups()
     stable += ".json"
-    # Current placeholders repeat the ref in a read hint. Structured stored content can escape its quotes.
-    for quote in ('"', r'\"'):
-        head = head.replace(f"externalized_ref={quote}{ref}{quote}", f"externalized_ref={quote}{stable}{quote}")
-    return f"{head}{stable}]"
+    # Current placeholders repeat the ref in a read hint, whose quotes may be escaped once or twice (list content and
+    # tool-call arguments are stored as JSON text). The exact minted name is rewritten wherever it appears in the head.
+    return f"{head.replace(ref, stable)}{stable}]"
 
 
 def _content_text(row):
@@ -47,8 +46,8 @@ def _content_text(row):
         return content
     try:
         return json.dumps(content, ensure_ascii=False, sort_keys=True, default=str)
-    except (TypeError, ValueError):
-        return str(content)
+    except (TypeError, ValueError, RecursionError):
+        return None  # Not measurable here: the caller withholds the proof.
 
 
 def _tail_carries_summary(row, header):
@@ -88,7 +87,11 @@ def min_fill(sysmsg, view, config, fixed_load, m, boundary=None):
     if (getattr(config, "large_output_active_replay_stubbing_enabled", False)
             and getattr(config, "large_output_externalization_enabled", False)):
         threshold = max(1, getattr(config, "large_output_active_replay_stub_threshold_tokens", 10_000) or 0)
-        if any(row.get("role") == "tool" and m.tokens.count_tokens(_content_text(row)) > threshold for row in protected):
+        def may_stub(row):
+            text = _content_text(row)
+            return text is None or m.tokens.count_tokens(text) > threshold
+
+        if any(row.get("role") == "tool" and may_stub(row) for row in protected):
             proof_withheld.append("tail_tool_result_may_stub")
     system = m.tokens.count_message_tokens(sysmsg)
     reserve = config.proactive_recall_budget_tokens if config.proactive_recall_enabled else 0
@@ -119,12 +122,14 @@ def _message_digests(db, session_id):
         ):
             raw = (json.dumps((role, content, *tool_fields), separators=(",", ":")) + "\n").encode()
             raw_digest.update(raw)
-            # Every hashed text field is normalized: ingest protection also externalizes payloads inside tool-call
-            # arguments, so `tool_calls` can carry minted refs too.
+            # `content` and `tool_calls` are normalized: ingest protection also externalizes payloads inside tool-call
+            # arguments. `tool_call_id` and `tool_name` identify the call and are hashed as stored.
+            tool_call_id, tool_calls, tool_name = tool_fields
             fields = [_EXTERNALIZED_REF.sub(_without_ref_times, value) if isinstance(value, str) else value
-                      for value in (content, *tool_fields)]
-            if fields != [content, *tool_fields]:
-                raw = (json.dumps((role, *fields), separators=(",", ":")) + "\n").encode()
+                      for value in (content, tool_calls)]
+            if fields != [content, tool_calls]:
+                raw = (json.dumps((role, fields[0], tool_call_id, fields[1], tool_name), separators=(",", ":"))
+                       + "\n").encode()
             digest.update(raw)
     return {"messages_sha256": digest.hexdigest(), "messages_sha256_raw": raw_digest.hexdigest()}
 
