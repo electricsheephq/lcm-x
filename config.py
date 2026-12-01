@@ -829,6 +829,7 @@ _ENV_RANGES = {
     "survival_reserve": (0.0, 0.9, True),
     "leaf_chunk_tokens": (1, None, True),
     "summary_timeout_ms": (0, None, False),
+    "retention_archive_days": (1, None, True),
 }
 
 
@@ -850,6 +851,8 @@ def _warn_env_range(name: str, value: Any, warnings: list[str]) -> None:
         effect += f"; treated as {minimum} for leaf sizing"
     elif name == "summary_timeout_ms":
         effect += "; summary calls receive a timeout of <=0 s; only pre-compaction extraction is floored at 0.001 s"
+    elif name == "retention_archive_days":
+        effect += "; retention archive eligibility gets no age floor below 1 day"
     warnings.append(f"out-of-range env {key}={repr(raw)[:40]} (must be {bounds}); {effect}")
 
 
@@ -1099,6 +1102,8 @@ ENV_FIELD_SPECS: tuple[_EnvFieldSpec, ...] = (
     _EnvFieldSpec("embedding_query_spend_backoff_seconds", "LCM_EMBEDDING_QUERY_SPEND_BACKOFF_SECONDS", float),
     _EnvFieldSpec("new_session_retain_depth", "LCM_NEW_SESSION_RETAIN_DEPTH", int),
     _EnvFieldSpec("doctor_clean_apply_enabled", "LCM_DOCTOR_CLEAN_APPLY_ENABLED", bool),
+    _EnvFieldSpec("retention_archive_enabled", "LCM_RETENTION_ARCHIVE_ENABLED", bool),
+    _EnvFieldSpec("retention_archive_days", "LCM_RETENTION_ARCHIVE_DAYS", int),
     _EnvFieldSpec("empty_lifecycle_gc_enabled", "LCM_EMPTY_LIFECYCLE_GC_ENABLED", bool),
     _EnvFieldSpec("empty_lifecycle_gc_threshold", "LCM_EMPTY_LIFECYCLE_GC_THRESHOLD", int),
     _EnvFieldSpec("temporal_rollups_enabled", "LCM_TEMPORAL_ROLLUPS_ENABLED", bool),
@@ -1543,6 +1548,18 @@ class LCMConfig:
     new_session_retain_depth: int = 2
     # Safety gate: destructive `/lcm doctor clean apply` workflow is disabled by default.
     doctor_clean_apply_enabled: bool = False
+
+    # -- Retention archive ---
+    # Opt-in gate: destructive `/lcm doctor retention archive apply` is disabled
+    # by default. Raw message rows leave the live store only after a full SQLite
+    # backup plus a write-verified gzip JSONL archive, and only for sessions
+    # fully covered by summary nodes and past the published frontier. Summary
+    # nodes, temporal rollups, lifecycle state and session lineage always
+    # remain (docs/operator-guide.md).
+    retention_archive_enabled: bool = False
+    # A session's summarized raw rows become archive-eligible only after it
+    # has been quiet for at least this many days.
+    retention_archive_days: int = 30
 
     # -- Lifecycle GC ---
     # Enables automatic pruning of lifecycle rows for sessions that never

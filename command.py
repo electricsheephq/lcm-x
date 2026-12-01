@@ -98,6 +98,7 @@ from .chunking import (
 from .embedding_maintenance import clear_incremental_embedding_failures
 from .embedding_maintenance import incremental_embedding_state as incremental_embedding_state
 from .engine_registry import live_bound_session_ids
+from .retention import MAX_PREVIEW_CANDIDATES, run_archive_apply, scan_archive_candidates
 from .embedding_provider import (
     EmbeddedDocumentBatch,
     EmbeddingProviderError,
@@ -520,6 +521,8 @@ def _help_text(error: str | None = None) -> str:
         "- /lcm doctor source: read-only scan for legacy blank-source rows",
         "- /lcm doctor source apply: backup-first normalization of legacy blank-source rows to unknown",
         "- /lcm doctor retention: read-only retention analysis for stored session footprint and age",
+        "- /lcm doctor retention archive: read-only whole-database preview of archive-first raw-row retention",
+        "- /lcm doctor retention archive apply: backup- and archive-first delete of fully summarized raw rows (requires LCM_RETENTION_ARCHIVE_ENABLED=true)",
         "- /lcm backup: create a timestamped SQLite backup before any future cleanup workflow",
         "- /lcm rotate: preview a tail-preserving in-place compact of the active session (read-only)",
         "- /lcm rotate apply: refused on Hermes (#1141); use /compress here N",
@@ -1390,6 +1393,86 @@ def _doctor_retention_text(engine) -> str:
     lines.append("note: stale sessions are listed before fresh ones; within each bucket, candidates are sorted by footprint (tokens/nodes/messages), with protected current-session entries listed after non-protected ones")
     lines.append("note: read-only analysis only — no rows were deleted")
     lines.append("note: if you prune later, create a safety snapshot first with `/lcm backup`")
+    lines.append("note: for whole-database archive-first retention of summarized raw rows, "
+                 "see `/lcm doctor retention archive`")
+    return "\n".join(lines)
+
+
+def _archive_bytes_label(value: int) -> str:
+    if value >= 1_000_000:
+        return f"{value} (~{value / 1_000_000:.1f} MB)"
+    if value >= 1_000:
+        return f"{value} (~{value / 1_000:.1f} kB)"
+    return str(value)
+
+
+def _doctor_retention_archive_text(engine) -> str:
+    days: int | None = None
+    scan = scan_archive_candidates(engine, days=days)
+    lines = ["LCM doctor retention archive"]
+    if scan["error"]:
+        lines += [
+            "status: error", f"error: {scan['error']}",
+                  "note: read-only preview — no rows were deleted"]
+        return "\n".join(lines)
+    lines += [
+        "status: preview",
+        f"database_path: {engine._store.db_path}",
+        f"retention_days: {scan['days']}",
+        f"sessions_total: {scan['sessions_total']}",
+        f"protected_sessions: {scan['protected_sessions']}",
+        f"eligible_sessions: {len(scan['candidates'])}",
+        f"eligible_messages: {scan['candidate_messages']}",
+        f"eligible_content_bytes: {_archive_bytes_label(scan['candidate_content_bytes'])}",
+        f"existing_archives: {scan['archive_files']} file(s), "
+        f"{_archive_bytes_label(scan['archive_bytes'])} under {scan['archive_dir']}",
+    ]
+    if scan["excluded"]:
+        lines.append("excluded: " + ", ".join(
+            f"{reason}={count}" for reason, count in scan["excluded"].items()))
+    if scan["candidates"]:
+        lines.append("eligible_sessions (oldest first):")
+        for item in scan["candidates"][:MAX_PREVIEW_CANDIDATES]:
+            lines.append(
+                f"  - {item['session_id']}: messages={item['message_count']} "
+                f"tokens={item['token_total']} bytes~={item['content_bytes']} "
+                f"age_days={item['age_days']:.1f} conversation={item['conversation_id']}"
+            )
+        if len(scan["candidates"]) > MAX_PREVIEW_CANDIDATES:
+            lines.append(f"  ... {len(scan['candidates']) - MAX_PREVIEW_CANDIDATES} more")
+    else:
+        lines.append("result: no sessions are eligible for retention archiving")
+    lines += [
+        "note: read-only preview — no rows were deleted",
+        "note: eligibility requires every raw row covered by a summary node, below the "
+        "published frontier, unpinned, assertion-free, aged, and unbound",
+        "note: apply deletes only archived raw message rows; summary nodes, rollups, "
+        "lifecycle state and session lineage remain",
+        f"note: apply requires LCM_RETENTION_ARCHIVE_ENABLED=true and writes archives to "
+        f"{scan['archive_dir']}",
+    ]
+    return "\n".join(lines)
+
+
+def _doctor_retention_archive_apply_text(engine) -> str:
+    result = run_archive_apply(engine)
+    lines = ["LCM doctor retention archive apply", f"status: {result['status']}"]
+    if result["error"]:
+        lines.append(f"error: {result['error']}")
+    for key, label in (
+        ("days", "retention_days"), ("backup_path", "backup_path"),
+        ("backup_size", "backup_size"), ("archive_path", "archive_path"),
+        ("manifest_path", "manifest_path"), ("archived_sessions", "archived_sessions"),
+        ("archived_messages", "archived_messages"), ("archive_sha256", "archive_sha256"),
+        ("messages_deleted", "messages_deleted"),
+    ):
+        if result.get(key):
+            lines.append(f"{label}: {result[key]}")
+    if result["status"] == "ok":
+        lines.append(f"pages: {result['pages_before']} -> {result['pages_after']} "
+                     f"(freelist={result['freelist_after']}, auto_vacuum={result['auto_vacuum']})")
+    for note in result["notes"]:
+        lines.append(f"note: {note}")
     return "\n".join(lines)
 
 
