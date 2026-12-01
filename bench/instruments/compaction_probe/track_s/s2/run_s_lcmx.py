@@ -18,7 +18,7 @@ DEFAULT_CTX = 272_000  # the engine is told this window; threshold = the arm's L
 HOST_MODEL = "eval-s2-host"
 sys.path.insert(0, str(S2))
 sys.path.insert(0, str(S2.parent))
-from s2lib import arms as A, reader as R, seam, deep, lineage, sessions  # noqa: E402
+from s2lib import arms as A, reader as R, seam, deep, floor, lineage, sessions  # noqa: E402
 import checkpoints as CP  # noqa: E402
 
 SUMMARY_RE = re.compile(r"\[[^\[\]\n]*Summary \(d\d+, node \d+\)\]")  # engine.py:5189/7394 summary part header (S7 D7)
@@ -36,6 +36,16 @@ class SpendSkips(logging.Handler):  # S8: spend-guard skips (no model call) per 
     n = 0
     def emit(self, r): self.n += "spend guard active" in r.getMessage()  # noqa: E704
 SKIPS = SpendSkips()
+
+class PressureYields(logging.Handler):
+    n = 0
+
+    def emit(self, record):
+        if record.getMessage().startswith("LCM fresh tail yielded under sustained pressure"):
+            self.n += 1
+
+
+PRESSURE_YIELDS = PressureYields()
 
 def apply_env(env: dict, home: Path, db: Path, *, create_home=True):
     """The arm's config reaches the engine only through its own `LCM_*` env inputs; storage stays inside the run."""
@@ -224,8 +234,10 @@ class Run:
                                sid=self.sid, sids=tuple(self.sids)))
 
     def event(self, view, cur, i, row, forced):
+        PRESSURE_YIELDS.n = 0
         with db_ro(self.db) as c:
             before = c.execute("SELECT COALESCE(MAX(node_id), 0) FROM summary_nodes").fetchone()[0]
+        floor_before = floor.before_event(self, view)
         seam.take()
         SKIPS.n = 0
         t_start, m0 = time.time(), time.monotonic()
@@ -233,6 +245,7 @@ class Run:
         pre_sweep = getattr(self.engine, "_last_threshold_full_sweep", _NO_SWEEP)  # G1: compared after compress()
         new = self.engine.compress(view, current_tokens=cur + self.args.fixed_load_tokens, force=forced)
         wall = round(time.monotonic() - m0, 3)
+        pressure_yield = PRESSURE_YIELDS.n > 0
         calls, sums = seam.take()
         cols = ("node_id", "depth", "source_type", "source_ids", "token_count", "source_token_count")
         with db_ro(self.db) as c:
@@ -270,6 +283,7 @@ class Run:
         carry = getattr(self.engine, "_last_user_carry", None)
         ev["empty_no_room"] = carry_room(carry) if isinstance(carry, dict) else None
         ev.update(depth_target_record(pre_sweep, getattr(self.engine, "_last_threshold_full_sweep", _NO_SWEEP)))
+        floor.append_event(self, ev, floor_before, pressure_yield=pressure_yield)
         cdir = self.dir / "continuity"  # S6 A2: the assembled context the next model call receives after this event
         cdir.mkdir(exist_ok=True)
         (cdir / f"event-{n}.json").write_text(json.dumps({"event": n, "row_index": i, "source": "system slot + view "
@@ -571,6 +585,7 @@ def main():
     handler = logging.FileHandler(run_dir / "engine.log")
     logging.getLogger("hermes_lcm").addHandler(handler)
     logging.getLogger("hermes_lcm").addHandler(SKIPS)
+    logging.getLogger("hermes_lcm").addHandler(PRESSURE_YIELDS)
     logging.getLogger("hermes_lcm").setLevel(logging.INFO)
     summary["session_id"] = run.sid
     if args.seed_db:  # before the engine exists; the material then runs as a new session in that store
