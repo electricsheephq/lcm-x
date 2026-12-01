@@ -141,7 +141,8 @@ def read_runs(run_dirs, material_root, presets, checkpoint):
         runs.append(run)
 
         cpdir = directory / f"cp-{checkpoint}"
-        cp = load(cpdir / "summary.json") if cpdir.is_dir() else None
+        # A checkpoint without its summary (the driver writes it last) did not finish: a missing cell.
+        cp = load(cpdir / "summary.json") if (cpdir / "summary.json").is_file() else None
         # The checkpoint must belong to its run before any of its events are read (D12 dmax included).
         if cp is not None and any(cp.get(key) != summary.get(key) for key in CP_RUN_KEYS):
             raise ValueError(f"{cpdir}: checkpoint metadata differs from its run")
@@ -164,12 +165,16 @@ def read_runs(run_dirs, material_root, presets, checkpoint):
         for record, path in ((summary, directory), (cp, cpdir)):
             if record.get("material_sha256") != digests[seed]:
                 raise ValueError(f"material digest mismatch: {path}/summary.json")
-        # The scorer picks result rows by arm and kind; each one must come from this checkpoint.
-        stale = [row.get("checkpoint_row") for row in map(json.loads, filter(str.strip, (
-            (cpdir / "results.jsonl").read_text().splitlines() if (cpdir / "results.jsonl").exists() else [])))
-            if row.get("arm") == arm_name and row.get("kind") == "probe" and row.get("checkpoint_row") != checkpoint]
-        if stale:
-            raise ValueError(f"{cpdir}: result rows from checkpoint {stale[0]!r}, not {checkpoint}")
+        # The scorer picks result rows by arm and kind (an absent kind counts as a probe); each one must come from this
+        # checkpoint of run r1.
+        lines = (cpdir / "results.jsonl").read_text().splitlines() if (cpdir / "results.jsonl").exists() else []
+        for row in map(json.loads, filter(str.strip, lines)):
+            if row.get("arm") != arm_name or row.get("kind", "probe") != "probe":
+                continue
+            if row.get("checkpoint_row") != checkpoint:
+                raise ValueError(f"{cpdir}: result rows from checkpoint {row.get('checkpoint_row')!r}, not {checkpoint}")
+            if str(row.get("run")) != "1":
+                raise ValueError(f"{cpdir}: result rows from run {row.get('run')!r}, not run r1")
         receipt = score(material, cpdir, arm_name)
         if receipt.get("checkpoint_row", receipt.get("checkpoint_id")) != checkpoint:
             raise ValueError(f"{cpdir}: wrong score checkpoint")
@@ -222,7 +227,7 @@ def bind_judged(judged_rows, cells):
         probe = ((cells.get(key[:4]) or (None, None))[0] or {}).get(key[4])
         if probe is None:
             raise ValueError(f"judged row {key} names no scored answer in these run directories")
-        if probe.get("answer") is None:
+        if unanswered(probe.get("answer")):
             raise ValueError(f"judged row {key} judges an item with no recorded answer")
         if answer_sha256(probe) != digest:
             raise ValueError(f"judged row {key} judged a different answer than the scored one")
@@ -320,10 +325,17 @@ def feasibility_gate(report, arms, rule):
     return qualified, matched, mismatch, floor_missing
 
 
+def unanswered(answer):
+    """The driver's unanswered rule: no answer, or only whitespace."""
+    return answer is None or isinstance(answer, str) and not answer.strip()
+
+
 def item_value(probe, key, judged, judge_classes):
     if probe is None:
         return None, False
     cls = probe["class"]
+    if cls in judge_classes and "answer" in probe and unanswered(probe["answer"]):
+        return False, False  # Nothing for the judge to read: a missing answer is a miss (score_s rule).
     if cls in judge_classes and key not in judged:
         return None, True
     if cls in INCOMPLETE:

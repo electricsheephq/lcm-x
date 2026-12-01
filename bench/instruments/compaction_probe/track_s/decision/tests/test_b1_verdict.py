@@ -710,6 +710,48 @@ def test_preset_fields_come_only_from_the_compared_reader_arms(cli_runs):
     assert result["presets"] == {"preset-1": "eligible"}
 
 
+@pytest.mark.parametrize("change", ["no-kind", "mixed-run"])
+def test_every_scored_row_comes_from_this_checkpoint_of_run_r1(cli_runs, capsys, change):
+    runs, _ = cli_runs
+    directory = runs[READERS[0], "plain", "D33", 1]
+    rows = result_rows(directory)
+    if change == "no-kind":
+        rows[1].pop("kind")
+        rows[1]["checkpoint_row"] = 900
+    else:
+        rows[1]["run"] = "2"
+    write_rows(directory / "cp-1023/results.jsonl", rows)
+    with pytest.raises(SystemExit) as exc:
+        run_cli(runs.values())
+    assert exc.value.code == 2 and ("checkpoint 900" if change == "no-kind" else "not run r1") in capsys.readouterr().err
+
+
+def test_a_judged_row_for_a_blank_answer_refuses(cli_runs, capsys):
+    runs, _ = cli_runs
+    directory = runs[READERS[0], "plain", "D33", 1]
+    fact = fact_id(1, 0)
+    change_answers(directory, 1, "  ")
+    write_rows(Path("judged.jsonl"), [dict(reader=READERS[0], reader_arm="plain", design="D33", seed=1, fact_id=fact,
+                                           checkpoint=1023, success=True, answer_sha256=scored_answer(directory, fact))])
+    with pytest.raises(SystemExit) as exc:
+        run_cli(runs.values(), "--judged", "judged.jsonl")
+    assert exc.value.code == 2 and "no recorded answer" in capsys.readouterr().err
+
+
+def test_an_omitted_answer_in_a_judge_class_is_a_miss_not_unjudged(cli_runs):
+    runs, _ = cli_runs
+    change_answers(runs[READERS[0], "plain", "D33", 1], 1, None)
+    cell = next(c for c in run_cli(runs.values())["cells"] if c["reader"] == READERS[0] and c["reader_arm"] == "plain")
+    assert (cell["unjudged"], cell["point_count"], cell["complete"]) == (0, -1, True)
+
+
+def test_a_checkpoint_without_its_summary_is_a_missing_cell(cli_runs):
+    runs, _ = cli_runs
+    (runs[READERS[0], "plain", "D33", 1] / "cp-1023/summary.json").unlink()
+    result = run_cli(runs.values())
+    assert result["step5"] == {"verdict": "INCONCLUSIVE", "reason": "missing or incomplete evidence"}
+
+
 def test_duplicate_derived_cell_names_both_directories(cli_runs, capsys):
     runs, create = cli_runs
     first = runs[READERS[0], "plain", "D0", 1]
