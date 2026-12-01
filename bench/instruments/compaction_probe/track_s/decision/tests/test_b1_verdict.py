@@ -27,7 +27,7 @@ def receipts(arms=("plain",), n=20):
     cells, runs = {}, []
     for arm, seed, design in product(arms, (1, 2, 3), ("D0", "D33")):
         run = dict(arm="LCMX-env-file" if arm == "plain" else "LCMX-env-file-open",
-                   seed=seed, run="r1", context_length=272000, ratio=0.33 if design == "D33" else 0,
+                   seed=seed, run=1, context_length=272000, ratio=0.33 if design == "D33" else 0,
                    event0=dict(row_index=8, tokens=136001, digest="a" * 64),
                    last_unmet_cause=None, floor=dict(min=100, max=120, last=110), events=[{"cause": None}])
         runs.append(dict(run, target_active=design == "D33", met_any=design == "D33",
@@ -273,14 +273,16 @@ def cli_receipts(tmp_path, monkeypatch):
     manifest = []
     for i, ((reader, arm, design, seed), (probes, _)) in enumerate(cells.items()):
         probes[f"S{seed}-F01-9"] = {"class": "HALLUCINATE", "answer": "private fixture text"}
+        run_id = f"LCMX-env-file/seed-{seed}/r1/{design}"
         score = write(f"score-{i}.json", dict(schema="score-s-v1", checkpoint_row=1023, probes=probes,
-                                             arm="LCMX-env-file", reader=reader, seed=f"seed-{seed}",
+                                             arm="LCMX-env-file", reader=reader, seed=f"seed-{seed}", run_id=run_id,
                                              metrics={"facts_kept": {"issues": []}}))
         share = Path(f"share-{i}")
         share.mkdir()
+        write(share / "results.jsonl", dict(schema="s2-result-v1", run_id=run_id))
         ratio = "0.33" if design == "D33" else "0"
         write(share / "summary.json", dict(checkpoint=1023, context_length=272000, summary_tokens=50, prompt_tokens=100,
-                                         arm=dict(name="LCMX-env-file", env={}), seed=f"seed-{seed}",
+                                         arm=dict(name="LCMX-env-file", env={}), seed=f"seed-{seed}", run=1,
                                          effective_lcm_env={"LCM_DEPTH_TARGET_RATIO": ratio},
                                          events=[dict(nodes=[dict(depth=i % 4)])]))
         manifest.append(dict(reader=reader, reader_arm=arm, design=design, seed=seed, score_file=score, share_dir=str(share)))
@@ -333,6 +335,40 @@ def test_rejects_wrong_cell_evidence(cli_receipts, edits, error, capsys):
         manifest[1]["score_file"] = None
         write("cells.json", manifest)
         b1.main(args)  # Unscored 1M rows remain valid mechanics-only inputs.
+
+
+def test_rejects_swapped_score_receipts_and_another_runs_feasibility(cli_receipts, capsys):
+    # Distinct receipt files assigned to the opposite designs: only the replay's run_id tells them apart.
+    manifest, args, write, floor = cli_receipts
+    rows = {b1.cell_key(row): row for row in manifest}
+    for (reader, arm, design, seed), row in list(rows.items()):
+        if design == "D0":
+            twin = rows[reader, arm, "D33", seed]
+            row["score_file"], twin["score_file"] = twin["score_file"], row["score_file"]
+    write("cells.json", manifest)
+    with pytest.raises(SystemExit) as exc:
+        b1.main(args)
+    assert exc.value.code == 2
+    assert "not bound to the replay" in capsys.readouterr().err
+    for (reader, arm, design, seed), row in rows.items():
+        if design == "D0":
+            twin = rows[reader, arm, "D33", seed]
+            row["score_file"], twin["score_file"] = twin["score_file"], row["score_file"]
+    write("cells.json", manifest)
+    b1.main(args)
+    result = b1.load(Path("b1-verdict.json"))
+    assert result["reader_identities"] == {reader: reader for reader in READERS}
+    assert b"Recorded reader" in Path("b1-verdict.md").read_bytes()
+    floor["runs"][1]["run"] = 2  # Seed 1's D33 feasibility row from a second run, not the scored run 1.
+    write("floor.json", floor)
+    with pytest.raises(SystemExit):
+        b1.main(args)
+    assert "is not the scored run" in capsys.readouterr().err
+
+
+def test_rules_require_a_judge_class():
+    with pytest.raises(ValueError, match="invalid rules value"):
+        b1.parse_rules(json.dumps(RULES | {"judge_classes": []}))
 
 
 @pytest.mark.parametrize("field", ["score_file", "share_dir"])
@@ -427,5 +463,5 @@ def test_cli_receipts_reports_and_repeatability(cli_receipts):
     write("cells.json", manifest)
     score["metrics"]["facts_kept"]["issues"] = ["UNRUN: run status FAILED"]
     write(key["score_file"], score)
-    loaded, _, _ = b1.read_cells(Path("cells.json"), 1023)
+    loaded, _, _, _ = b1.read_cells(Path("cells.json"), 1023)
     assert loaded[b1.cell_key(key)][0] is None

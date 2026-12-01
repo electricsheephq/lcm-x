@@ -35,6 +35,24 @@ def seed_number(value):
     return int(match.group(1)) if match else None
 
 
+def replay_run_id(directory):
+    """The driver's run_id for the replay whose checkpoint directory this is (results.jsonl rows carry it)."""
+    file = directory / "results.jsonl"
+    ids = {json.loads(line).get("run_id") for line in file.read_text().splitlines() if line.strip()} if file.is_file() else set()
+    return ids.pop() if len(ids) == 1 else None
+
+
+def check_feasibility_runs(replay_runs, report):
+    """The feasibility row for a scored replay must be that replay's own run, not another run of the same seed."""
+    names = {name: label for label, name in ARM_NAMES.items()}
+    for row in report["runs"]:
+        if row["context_length"] != 272000 or row["ratio"] not in (0, 0.33):
+            continue
+        replay = (names.get(row["arm"]), "D33" if row["ratio"] else "D0", seed_number(row["seed"]))
+        if replay in replay_runs and str(row["run"]) != str(replay_runs[replay]):
+            raise ValueError(f"feasibility run {row['run']!r} for {replay} is not the scored run {replay_runs[replay]!r}")
+
+
 def check_replay(key, summary):
     """Bind a share directory's summary to the cell it is listed for (arm, seed and depth-target ratio)."""
     reader, arm, design, seed = key
@@ -67,7 +85,7 @@ def parse_rules(raw):
             or rules["incomplete_items"] not in ("inconclusive", "miss", "drop_paired")
             or type(rules["incomplete_max_share"]) not in (int, float)
             or not 0 <= rules["incomplete_max_share"] <= 1
-            or not isinstance(rules["judge_classes"], list)
+            or not isinstance(rules["judge_classes"], list) or not rules["judge_classes"]
             or not all(isinstance(name, str) for name in rules["judge_classes"])):
         raise ValueError("invalid rules value")
     return rules
@@ -101,16 +119,17 @@ def read_cells(path, checkpoint):
     document = load(path)
     entries = document if isinstance(document, list) else document["cells"]
     presets = {} if isinstance(document, list) else document.get("presets", {})
-    cells, depths, identities, sources = {}, {}, {}, {}
+    cells, depths, identities, sources, replay_runs = {}, {}, {}, {}, {}
     for row in entries:
         key = cell_key(row)
         reader, arm, design, seed = key
         if arm not in ARMS or type(seed) is not int or seed not in SEEDS:
             raise ValueError(f"invalid cell: {key}")
         depths.setdefault(design, None)
-        share, window = None, None
+        share, window, share_dir = None, None, None
         if row["share_dir"] is not None:
-            file = path.parent / row["share_dir"] / "summary.json"
+            share_dir = path.parent / row["share_dir"]
+            file = share_dir / "summary.json"
             if file.is_file():
                 # Both readers read one replay, so a summary may serve one arm, design and seed only.
                 replay = (arm, design, seed)
@@ -125,6 +144,8 @@ def read_cells(path, checkpoint):
                 tokens, prompt = summary.get("summary_tokens"), summary.get("prompt_tokens")
                 cp = summary.get("checkpoint", summary.get("checkpoint_id"))
                 window = summary.get("context_length")
+                if window == 272000 and design in DESIGN_RATIOS:
+                    replay_runs[arm, design, seed] = summary.get("run")
                 if cp == checkpoint and type(tokens) is int and type(prompt) is int and 0 <= tokens <= prompt and prompt:
                     share = Fraction(tokens, prompt)
             else:
@@ -156,6 +177,10 @@ def read_cells(path, checkpoint):
                 if any(issue.startswith(("UNRUN:", "UNTESTED:")) for issue in issues):
                     cells[key] = (None, share)
                     continue
+                # A scored receipt must score the replay its share directory names: each replay has its own run_id.
+                # (An UNRUN or UNTESTED receipt above stays a not-run cell.)
+                if receipt.get("run_id") is None or receipt.get("run_id") != replay_run_id(share_dir):
+                    raise ValueError(f"score receipt for {key} is not bound to the replay in {row['share_dir']}")
                 identity = receipt.get("reader")
                 if not isinstance(identity, str) or not identity.strip():
                     raise ValueError(f"score receipt records no reader for {key}")
@@ -169,7 +194,7 @@ def read_cells(path, checkpoint):
         cells[key] = (score, share)
     if len(set(identities.values())) != len(identities):
         raise ValueError("two reader labels share one recorded reader")
-    return cells, presets, depths
+    return cells, presets, depths, dict(reader_identities=identities, replay_runs=replay_runs)
 
 
 def read_judged(path):
@@ -382,7 +407,9 @@ def markdown(result):
                     ((r["arm"], r["ratio"], r["context_length"], r["seed"], r["run"], r["qualifies"],
                       r["last_unmet_cause"], " / ".join(str(r["floor"][k]) for k in ("min", "max", "last")))
                      for r in result["feasibility"]["runs"])),
-              "## DAG depth\n\n", table(("Design", "Maximum depth"), result["max_dag_depth"].items())]
+              "## DAG depth\n\n", table(("Design", "Maximum depth"), result["max_dag_depth"].items()),
+              "## Readers (as recorded in the score receipts)\n\n",
+              table(("Reader", "Recorded reader"), sorted(result["reader_identities"].items()))]
     return "".join(lines)
 
 
@@ -395,12 +422,13 @@ def main(argv=None):
     try:
         raw = args.rules.read_bytes()
         rules = parse_rules(raw)
-        cells, presets, depths = read_cells(args.cells, rules["checkpoint"])
+        cells, presets, depths, provenance = read_cells(args.cells, rules["checkpoint"])
         feasibility = load(args.feasibility)
+        check_feasibility_runs(provenance["replay_runs"], feasibility)
         result = evaluate(cells, presets, feasibility, read_judged(args.judged), rules)
         result.update(schema="b1-verdict-v1", checkpoint=rules["checkpoint"],
                       rules_sha256=hashlib.sha256(raw).hexdigest(), feasibility=feasibility,
-                      max_dag_depth=depths)
+                      max_dag_depth=depths, reader_identities=provenance["reader_identities"])
         rendered = markdown(result)
     except (KeyError, TypeError, ValueError, OSError) as exc:
         parser.error(str(exc))
