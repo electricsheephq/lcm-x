@@ -313,8 +313,10 @@ def cli_runs(tmp_path, monkeypatch):
         event = dict(event=0, row_index=8, tokens_at_trigger=136001, sweep_this_event=active,
                      depth_target_active=active, depth_target_met=active,
                      nodes=[{"depth": 3 if active else 1}], status="compacted")
-        summary = dict(arm=arm_record, seed=seed_label, run="1", context_length=window,
-                       effective_lcm_env=env, material_sha256=material_sha, status="DONE", events=[event])
+        # As the driver records it: the env file's set plus the storage paths it sets inside the run directory.
+        effective = env | {"LCM_DATABASE_PATH": str(directory / "lcm.db"), "LCM_HERMES_BASE_DIR": str(directory)}
+        summary = dict(arm=arm_record, seed=seed_label, run="1", context_length=window, worktree_head="e" * 40,
+                       effective_lcm_env=effective, material_sha256=material_sha, status="DONE", events=[event])
         write(directory / "summary.json", summary)
         write(directory / "config.json", {"depth_target_ratio": float(ratio)})
         write_rows(directory / "min-fill.jsonl", [dict(event=0, row_index=8, messages_sha256="a" * 64,
@@ -408,7 +410,7 @@ def test_effective_ratio_classifies_d33_path_as_d0(cli_runs):
     disguised = create(READERS[0], "plain", "label-D33", 1, ratio="0", digest="b" * 64)
     for path in (disguised / "summary.json", disguised / "cp-1023/summary.json"):
         arm = b1.load(path)["arm"]
-        patch_json(path, arm=arm | {"env": {"LCM_DEPTH_TARGET_RATIO": "0.33"}})
+        patch_json(path, arm=arm | {"env": arm["env"] | {"LCM_DEPTH_TARGET_RATIO": "0.33"}})
     runs[READERS[0], "plain", "D0", 1] = disguised
     result = run_cli(runs.values())
     assert result["step5"]["verdict"] == "INCONCLUSIVE"
@@ -491,8 +493,9 @@ def test_design_runs_must_share_every_line_but_the_ratio(cli_runs, capsys):
     directory = runs[READERS[0], "open", "D0", 3]
     for path in (directory / "summary.json", directory / "cp-1023/summary.json"):
         summary = b1.load(path)
-        env = summary["effective_lcm_env"] | {"LCM_LEAF_CHUNK_TOKENS": "20000"}
-        patch_json(path, effective_lcm_env=env)
+        extra = {"LCM_SUMMARY_PROMPT_VERSION": "2"}
+        patch_json(path, arm=summary["arm"] | {"env": summary["arm"]["env"] | extra},
+                   effective_lcm_env=summary["effective_lcm_env"] | extra)
     with pytest.raises(SystemExit) as exc:
         run_cli(runs.values())
     assert exc.value.code == 2 and "other than the depth-target ratio" in capsys.readouterr().err
@@ -512,8 +515,8 @@ def test_a_stale_judged_row_refuses(cli_runs, capsys):
 
 
 @pytest.mark.parametrize("field,value,message", [
-    ("target_active", True, "inactive or missing"),
-    ("last_unmet_cause", None, "its runs show"),
+    ("target_active", True, "its runs show False"),
+    ("last_unmet_cause", None, "its runs show 'time_budget_stop'"),
 ], ids=["inactive", "stop-cause"])
 def test_a_preset_row_must_agree_with_its_runs(cli_runs, capsys, field, value, message):
     runs, create = cli_runs
@@ -536,6 +539,7 @@ def test_a_preset_row_must_agree_with_its_runs(cli_runs, capsys, field, value, m
 @pytest.mark.parametrize("case,message", [
     ("arm", "invalid B1 arm"), ("seed", "invalid B1 arm"), ("ratio", "unsupported depth-target ratio"),
     ("window", "272k window"), ("metadata", "differs from its run"), ("head", "different product heads"),
+    ("no-head", "no product head"), ("cp-head", "differs from its run"),
 ])
 def test_derivation_refusals(cli_runs, capsys, case, message):
     runs, _ = cli_runs
@@ -547,8 +551,14 @@ def test_derivation_refusals(cli_runs, capsys, case, message):
         "ratio": dict(effective_lcm_env=summary["effective_lcm_env"] | {"LCM_DEPTH_TARGET_RATIO": "0.5"}),
         "window": dict(context_length=128000),
         "head": dict(worktree_head="f" * 40),
+        "no-head": dict(worktree_head=None),
     }
-    if case == "metadata":
+    if case == "cp-head":
+        patch_json(directory / "cp-1023/summary.json", worktree_head="f" * 40)
+    elif case in ("head", "no-head"):
+        for path in (directory / "summary.json", directory / "cp-1023/summary.json"):
+            patch_json(path, **updates[case])
+    elif case == "metadata":
         patch_json(directory / "cp-1023/summary.json", context_length=128000)
     else:
         patch_json(directory / "summary.json", **updates[case])
@@ -564,6 +574,66 @@ def test_the_1m_row_never_supplies_the_272k_depth(cli_runs):
     event, = summary["events"]
     patch_json(million / "summary.json", events=[event | dict(nodes=[{"depth": 9}])])
     assert run_cli([*runs.values(), million])["max_dag_depth"]["D33"] == 3
+
+
+@pytest.mark.parametrize("field,value", [("target_active", False), ("last_unmet_cause", "time_budget_stop")],
+                         ids=["says-inactive", "says-stopped"])
+def test_a_preset_row_cannot_contradict_clean_runs_either(cli_runs, capsys, field, value):
+    runs, create = cli_runs
+    digest = "c" * 64
+    presets = [create(reader, arm, "preset-x", seed, ratio="0.2", digest=digest)
+               for reader in READERS for arm in ("plain", "open") for seed in b1.SEEDS]
+    write(Path("presets.json"), {"preset-x": {"env_file_sha256": digest, field: value}})
+    with pytest.raises(SystemExit) as exc:
+        run_cli([*runs.values(), *presets], "--presets", "presets.json")
+    assert exc.value.code == 2 and "its runs show" in capsys.readouterr().err
+
+
+def test_a_shared_off_card_setting_refuses(cli_runs, capsys):
+    runs, _ = cli_runs
+    for directory in runs.values():
+        for path in (directory / "summary.json", directory / "cp-1023/summary.json"):
+            summary = b1.load(path)
+            patch_json(path, effective_lcm_env=summary["effective_lcm_env"] | {"LCM_LEAF_CHUNK_TOKENS": "20000"})
+    with pytest.raises(SystemExit) as exc:
+        run_cli(runs.values())
+    assert exc.value.code == 2 and "LCM_LEAF_CHUNK_TOKENS" in capsys.readouterr().err
+
+
+def test_scored_answers_must_come_from_run_r1(cli_runs, capsys):
+    runs, _ = cli_runs
+    directory = runs[READERS[0], "plain", "D33", 1]
+    rows = result_rows(directory)
+    for row in rows:
+        row["run"] = "2"
+    write_rows(directory / "cp-1023/results.jsonl", rows)
+    with pytest.raises(SystemExit) as exc:
+        run_cli(runs.values())
+    assert exc.value.code == 2 and "not run r1" in capsys.readouterr().err
+
+
+def test_a_failed_pin_in_the_result_rows_is_a_missing_cell(cli_runs):
+    runs, _ = cli_runs
+    directory = runs[READERS[1], "plain", "D33", 2]
+    patch_json(directory / "cp-1023/summary.json", reader_readback=None)
+    rows = result_rows(directory)
+    for row in rows:
+        row["reader_readback"] = dict(model=READERS[1], pin_ok=False)
+    write_rows(directory / "cp-1023/results.jsonl", rows)
+    result = run_cli(runs.values())
+    assert result["step5"]["verdict"] == "INCONCLUSIVE"
+    assert 2 in next(c for c in result["cells"] if c["reader"] == READERS[1] and c["reader_arm"] == "plain")[
+        "missing_seeds"]
+
+
+def test_a_judged_row_for_an_answer_not_scored_refuses(cli_runs, capsys):
+    runs, _ = cli_runs
+    write_rows(Path("judged.jsonl"), [dict(reader="someone-else", reader_arm="plain", design="D33", seed=1,
+                                           fact_id=fact_id(1, 0), checkpoint=1023, success=True,
+                                           answer_sha256="0" * 64)])
+    with pytest.raises(SystemExit) as exc:
+        run_cli(runs.values(), "--judged", "judged.jsonl")
+    assert exc.value.code == 2 and "names no scored answer" in capsys.readouterr().err
 
 
 def test_duplicate_derived_cell_names_both_directories(cli_runs, capsys):

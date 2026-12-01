@@ -20,6 +20,12 @@ SEED_LABELS = {f"seed-{seed}": seed for seed in SEEDS}
 # B1 card, Arms: the common env-file lines every D0, D33 and D12 run carries; only the depth-target ratio differs.
 COMMON_ENV = {"LCM_CONTEXT_THRESHOLD": "0.5", "LCM_SUMMARY_REASONING_EFFORT": "low", "LCM_SUMMARY_SPEND_MAX_CALLS": "0",
               "LCM_TEMPORAL_ROLLUPS_ENABLED": "false", "LCM_INCREMENTAL_MAX_DEPTH": "3", "LCM_CONDENSATION_FANIN": "4"}
+# The card leaves fresh tail and leaf chunk at product defaults, so a design run never sets them.
+DEFAULTED_ENV_PREFIXES = ("LCM_FRESH_TAIL_", "LCM_LEAF_CHUNK_")
+# Storage paths the driver sets inside each run directory (s2lib/arms.py HARNESS_KEYS); they are not arm settings.
+HARNESS_KEYS = ("LCM_DATABASE_PATH", "LCM_HERMES_BASE_DIR")
+# Causes that are not a named stop cause (preset rule, B1 card).
+UNNAMED_CAUSES = (None, "untested", "n/a", "floor_not_recorded", "summariser_route_failed")
 DESIGN_BY_RATIO = {0.0: "D0", 0.33: "D33", 0.12: "D12"}
 RULE_KEYS = {"checkpoint", "reader_arms", "resamples", "rng_seed", "qualify_rule",
              "incomplete_items", "incomplete_max_share", "judge_classes"}
@@ -109,6 +115,8 @@ def read_runs(run_dirs, material_root, presets, checkpoint):
             raise ValueError(f"{name}: B1 uses run r1 only (no extension run), got run {summary.get('run')!r}")
         seed = SEED_LABELS[seed_label]
         heads[name] = summary.get("worktree_head")
+        if not isinstance(heads[name], str) or not heads[name]:
+            raise ValueError(f"{name}: run summary records no product head (worktree_head)")
         design = preset_digests.get((arm.get("env_file") or {}).get("sha256"))
         if design is None:
             key = "LCM_DEPTH_TARGET_RATIO"
@@ -118,12 +126,16 @@ def read_runs(run_dirs, material_root, presets, checkpoint):
             except (TypeError, ValueError, KeyError) as exc:
                 raise ValueError(f"{name}: unsupported depth-target ratio {value!r}") from exc
             # A design is its whole env file, not its ratio alone: an unlisted preset with a design's ratio refuses.
-            env = (arm.get("env") or {}) | (summary.get("effective_lcm_env") or {})
+            env = {k: v for k, v in ((arm.get("env") or {}) | (summary.get("effective_lcm_env") or {})).items()
+                   if k not in HARNESS_KEYS}
             wrong = sorted(k for k, v in COMMON_ENV.items() if str(env.get(k)) != v)
+            wrong += sorted(k for k in env if k.startswith(DEFAULTED_ENV_PREFIXES))
             if wrong:
-                raise ValueError(f"{name}: env differs from the card's common lines for {design} ({', '.join(wrong)}); "
+                raise ValueError(f"{name}: env differs from the card's lines for {design} ({', '.join(wrong)}); "
                                  "a preset run needs its env-file sha in --presets")
-            design_envs[name] = tuple(sorted((k, str(v)) for k, v in env.items() if k != key))
+            # The env file's own set (harness keys already removed by the driver) must match across designs.
+            design_envs[name] = tuple(sorted((k, str(v)) for k, v in (arm.get("env") or {}).items()
+                                             if k != key and k not in HARNESS_KEYS))
         run = read_run(directory) | {"design": design, "reader": None}
         runs.append(run)
 
@@ -148,9 +160,12 @@ def read_runs(run_dirs, material_root, presets, checkpoint):
         for record, path in ((summary, directory), (cp, cpdir)):
             if record.get("material_sha256") != digests[seed]:
                 raise ValueError(f"material digest mismatch: {path}/summary.json")
-        if any(cp.get(key) != summary.get(key) for key in ("arm", "seed", "run", "context_length", "effective_lcm_env")):
+        if any(cp.get(key) != summary.get(key) for key in ("arm", "seed", "run", "context_length", "effective_lcm_env",
+                                                    "worktree_head")):
             raise ValueError(f"{cpdir}: checkpoint metadata differs from its run")
         receipt = score(material, cpdir, arm_name)
+        if str(receipt.get("run")) != "1":
+            raise ValueError(f"{cpdir}: scored answers come from run {receipt.get('run')!r}, not run r1")
         if receipt.get("checkpoint_row", receipt.get("checkpoint_id")) != checkpoint:
             raise ValueError(f"{cpdir}: wrong score checkpoint")
         facts = receipt["metrics"]["facts_kept"]
@@ -158,7 +173,8 @@ def read_runs(run_dirs, material_root, presets, checkpoint):
         identity = receipt.get("reader")
         if identity is None:
             identity = (receipt.get("reader_readback") or {}).get("model")
-        pin_failed = (cp.get("reader_readback") or {}).get("pin_ok") is False or identity == "UNREAD"
+        pin_failed = identity == "UNREAD" or any((record.get("reader_readback") or {}).get("pin_ok") is False
+                                                 for record in (cp, receipt))
         if unrun or pin_failed or not isinstance(identity, str) or not identity.strip():
             # No measurement (or no reader to key it by): a missing cell, so pairing sees it and the ordered rule
             # can still use another reader's complete point loss. A failed pin's placeholder never counts as a reader.
@@ -197,22 +213,28 @@ def bind_judged(judged_rows, cells):
     judged = {}
     for key, (success, digest) in judged_rows.items():
         probe = ((cells.get(key[:4]) or (None, None))[0] or {}).get(key[4])
-        if probe is not None and answer_sha256(probe) != digest:
+        if probe is None:
+            raise ValueError(f"judged row {key} names no scored answer in these run directories")
+        if answer_sha256(probe) != digest:
             raise ValueError(f"judged row {key} judged a different answer than the scored one")
         judged[key] = success
     return judged
 
 
 def check_presets(presets, feasibility):
-    """A preset's hand-written deep row must agree with its own runs' feasibility rows."""
+    """A preset's target state and stop cause come from its own runs; a hand-written value that differs refuses."""
+    derived = {}
     for label, deep in presets.items():
         rows = [row for row in feasibility["runs"] if row["design"] == label and row["context_length"] == 272000]
-        if deep.get("target_active") is True and not (rows and all(row["target_active"] for row in rows)):
-            raise ValueError(f"preset {label}: target_active true, but its runs show it inactive or missing")
-        if "last_unmet_cause" in deep and deep["last_unmet_cause"] is None:
-            causes = sorted({str(row["last_unmet_cause"]) for row in rows if row["last_unmet_cause"] is not None})
-            if causes:
-                raise ValueError(f"preset {label}: no stop cause recorded, but its runs show {', '.join(causes)}")
+        active = bool(rows) and all(row["target_active"] for row in rows)
+        causes = {row["last_unmet_cause"] for row in rows} - {None}
+        named = sorted(str(c) for c in causes if c not in UNNAMED_CAUSES)
+        cause = named[0] if named else (sorted(map(str, causes))[0] if causes else None)
+        for field, value in (("target_active", active), ("last_unmet_cause", cause)):
+            if field in deep and deep[field] != value:
+                raise ValueError(f"preset {label}: {field} is {deep[field]!r}, but its runs show {value!r}")
+        derived[label] = deep | {"target_active": active, "last_unmet_cause": cause}
+    return derived
 
 
 def read_judged(path, checkpoint):
@@ -365,8 +387,7 @@ def preset_eligibility(cells, readers, deep):
     measured = wait is not None and default is not None
     matched = deep.get("event0_matched") is True
     # A summariser route failure is a failed measurement, not a named stop cause: "not decided" (B1 card).
-    unnamed = (None, "untested", "n/a", "floor_not_recorded", "summariser_route_failed")
-    if ((matched and any(map(point_miss, cells))) or cause not in unnamed
+    if ((matched and any(map(point_miss, cells))) or cause not in UNNAMED_CAUSES
             or (measured and wait > default)):
         return "not eligible"
     if (matched and active is True and "last_unmet_cause" in deep and cause is None and measured
@@ -448,7 +469,8 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--rules", required=True, type=Path)
     parser.add_argument("--material", required=True, type=Path)
-    parser.add_argument("--judged", type=Path)
+    parser.add_argument("--judged", type=Path, help="JSONL rows: reader, reader_arm, design, seed, fact_id, checkpoint, "
+                        "success, answer_sha256 (sha256 of the JSON encoding of the scored answer, ensure_ascii=False)")
     parser.add_argument("--presets", type=Path)
     parser.add_argument("run_dirs", nargs="+", metavar="RUN_DIR")
     args = parser.parse_args(argv)
@@ -458,7 +480,7 @@ def main(argv=None):
         presets = load(args.presets) if args.presets else {}
         cells, depths, feasibility = read_runs(args.run_dirs, args.material, presets, rules["checkpoint"])
         identities = {reader: reader for reader, _, _, _ in cells}
-        check_presets(presets, feasibility)
+        presets = check_presets(presets, feasibility)
         judged = bind_judged(read_judged(args.judged, rules["checkpoint"]), cells)
         result = evaluate(cells, presets, feasibility, judged, rules)
         result.update(schema="b1-verdict-v1", checkpoint=rules["checkpoint"],
