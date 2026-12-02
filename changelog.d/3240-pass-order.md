@@ -1,0 +1,1 @@
+With background leaf and merge preparation enabled, threshold sweeps publish prepared work before writing foreground leaves and then merge with the remaining budget. A later sweep that starts and stays over the summary prefix cap after prepared work still repairs the prefix before foreground leaves, with time reserved for one leaf.

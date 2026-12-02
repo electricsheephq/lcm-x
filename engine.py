@@ -11317,8 +11317,9 @@ class LCMEngine(
         focus_topic: Optional[str] = None,
         on_stored: Callable[[int, int], None] | None = None,
         on_cached_merge: Callable[[], None] | None = None,
+        cached_only: bool = False,
     ) -> tuple[int, str]:
-        """Condense an oversized summary frontier within the remaining sweep budget."""
+        """Condense an oversized frontier, optionally publishing only prepared merges."""
         passes = 0
         foreground_passes = 0
 
@@ -11334,17 +11335,19 @@ class LCMEngine(
         def admit_uncached() -> str:
             nonlocal used_cached
             used_cached = False
-            return foreground_stop_reason()
+            return "no_prepared_merge" if cached_only else foreground_stop_reason()
 
         def stop_without_group() -> str:
             leaf_prep._LEAF_PREP.matching_merge(
                 self._store.db_path, self._conversation_id, (), self._summary_frontier_nodes(), self._config)
-            return foreground_stop_reason()
+            return "" if cached_only else foreground_stop_reason()
 
         while self._summary_frontier_tokens() > target_tokens:
-            cached = self._config.background_merge_prep_enabled and leaf_prep._LEAF_PREP.has_cached_merge(
-                self._store.db_path, self._conversation_id)
-            stop_at_entry = foreground_stop_reason()
+            cached = cached_only or (
+                self._config.background_merge_prep_enabled and leaf_prep._LEAF_PREP.has_cached_merge(
+                    self._store.db_path, self._conversation_id)
+            )
+            stop_at_entry = "" if cached_only else foreground_stop_reason()
             if not cached and stop_at_entry:
                 return passes, stop_at_entry
             try:
@@ -11416,9 +11419,9 @@ class LCMEngine(
                 raise
             if on_stored is not None:
                 on_stored(before, after)
-                if budget is not None:
+                if budget is not None and not cached_only:
                     deadline = budget.step_deadline
-            if after >= before:
+            if after >= before and not cached_only:
                 return passes, "condensation_no_progress"
         return passes, "summary_prefix_target_reached"
 

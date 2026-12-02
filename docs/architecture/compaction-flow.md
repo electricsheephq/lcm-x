@@ -161,9 +161,16 @@ The checks, in the order the pass makes them:
   is looked up, before any check: they are counted under `frontier_moved` in
   the status counters and no log line is written.
 
-When decision extraction is off and a threshold sweep is active, a ready chain
-is published before the summary block is condensed. Otherwise prepared leaves
-are matched in the ordinary leaf loop, after that condensation. They live in
+With both preparation switches on, a threshold sweep promotes ready leaves,
+publishes matching prepared merges, writes foreground leaves, then uses the
+remaining budget for foreground merges. Once a sweep has run in this process,
+a later sweep that starts over the prefix cap and stays over it after both
+prepared steps runs foreground merges before foreground leaves, reserving time
+for one leaf.
+
+With merge preparation off, an oversized prefix still gets foreground
+condensation before foreground leaves, after any ready chain promoted by the
+sweep. Prepared leaves live in
 memory only, so a restart discards the chain and the next turn above the
 preparation line prepares it again. Preparation does not run for a window
 whose preparation line is at or below 30% of the window.
