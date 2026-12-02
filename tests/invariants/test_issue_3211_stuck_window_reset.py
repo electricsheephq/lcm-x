@@ -8,6 +8,7 @@ import sqlite3
 import pytest
 
 from hermes_lcm.command import handle_lcm_command
+from tests.invariants import test_issue_2819_escape_memo_eviction as field
 from tests.invariants.test_issue_2819_escape_memo_eviction import (
     ESCAPED, SETTINGS, TAIL, _field, _later_budget, _retained,
 )
@@ -72,6 +73,14 @@ def _append(engine, view, prefix, stamp):
 
 def _warnings(lines):
     return [msg for level, msg in lines if level == logging.WARNING and msg.startswith(WARNING)]
+
+
+def _held_pass(engine, view, lines):
+    engine._start_no_progress_hold("no_progress")
+    out, step = _pass(engine, view, lines)
+    assert engine._last_compression_status == "sanitized"
+    assert engine._last_compress_leaves is None or engine._last_compress_leaves[1] == 0
+    return out, step
 
 
 def test_reset_trimmed_store(stalled, tmp_path, lines):
@@ -157,6 +166,67 @@ def test_refusal_scan_does_not_load_history(stalled, monkeypatch):
     repeated_candidate = _metadata(engine, CANDIDATE)
     assert repeated_candidate["streak"] == recorded["streak"] + 1
     assert repeated_candidate["originals"] == recorded["originals"]
+
+
+def test_refusal_scan_queries_only_candidate_leaf_sources(tmp_path, summaries, lines, monkeypatch):
+    from hermes_lcm.dag import SummaryNode
+    from hermes_lcm.stuck_window import ResetPass
+
+    padding = 20_000
+    make_engine = field._engine
+
+    def reserve_history_ids(*args, **kwargs):
+        engine = make_engine(*args, **kwargs)
+        with engine._store.atomic():
+            engine._store.connection.execute("INSERT INTO sqlite_sequence VALUES ('messages', ?)", (padding,))
+        return engine
+
+    monkeypatch.setattr(field, "_engine", reserve_history_ids)
+    engine, view, trace = _stalled(tmp_path, lines)
+    try:
+        assert all(reason == LINEAGE for reason, _ in trace)
+        candidate = _metadata(engine, CANDIDATE)
+        dry_before = _dry(engine)
+        assert "707 matched copies" in dry_before
+        history_ids = list(range(1, padding + 1))
+        with engine._store.atomic():
+            engine._store.connection.executemany(
+                "INSERT INTO messages (store_id, session_id, conversation_id, role, content, timestamp, observed_at) "
+                "VALUES (?, 'S', 'conv', 'user', 'Synthetic history', ?, ?)",
+                [(sid, -sid, -sid) for sid in history_ids],
+            )
+            engine._store.connection.execute("DELETE FROM metadata WHERE key=?", (CANDIDATE,))
+        engine._dag.add_node(SummaryNode(session_id="S", depth=0, summary="Summarized history",
+                                        source_ids=history_ids, source_type="messages"))
+
+        carrier_ids = {sid for node in candidate["carrier_nodes"]
+                       for sid in engine._dag.source_message_ids(node, limit=candidate["frontier"])}
+        history_reads, candidate_reads = [], []
+        get_history = engine._dag.get_leaf_sources_through
+
+        def watch_history(session, frontier):
+            history_reads.append(session)
+            return get_history(session, frontier)
+
+        monkeypatch.setattr(engine._dag, "get_leaf_sources_through", watch_history)
+        if get_candidates := getattr(engine._dag, "covered_leaf_source_ids", None):
+            def watch_candidates(session, store_ids):
+                candidate_reads.append((session, list(store_ids)))
+                return get_candidates(session, store_ids)
+
+            monkeypatch.setattr(engine._dag, "covered_leaf_source_ids", watch_candidates)
+
+        refusal = ResetPass.for_view(engine, view, view, ())
+        refusal.full_map = {id(view[ESCAPED]): candidate["boundary"]}
+        refusal.remember_refusal()
+        assert not history_reads
+        [(session, requested_ids)] = candidate_reads
+        assert session == "S"
+        assert set(requested_ids) == set(candidate["originals"]) | carrier_ids
+        assert len(requested_ids) <= 2 * len(candidate["originals"]) + len(carrier_ids)
+        assert _dry(engine) == dry_before
+    finally:
+        engine.shutdown()
 
 
 @pytest.mark.parametrize("shape", [
@@ -278,9 +348,8 @@ def test_unqualified_runs_are_kept(stalled, lines, monkeypatch, shape, reason):
     elif shape == "d_same_object":
         view.insert(2, row)
     elif shape == "e_not_source":
-        sources = engine._dag.get_leaf_sources_through
-        monkeypatch.setattr(engine._dag, "get_leaf_sources_through",
-                            lambda *args: [hit for hit in sources(*args) if hit[2] != 3])
+        sources = engine._dag.covered_leaf_source_ids
+        monkeypatch.setattr(engine._dag, "covered_leaf_source_ids", lambda *args: sources(*args) - {3})
     elif shape == "l_before_boundary":
         twin = {"role": "user", "content": "[U] shared unmapped twin", "timestamp": 97_000.0}
         view.append(twin)
@@ -417,13 +486,47 @@ def test_j_o_no_leaf_restores_input_and_expires(stalled, lines, monkeypatch):
     frontier = _frontier(engine)
     with monkeypatch.context() as patch:
         patch.setattr(engine, "_select_leaf_candidate", lambda *_: ("break", None))
-        for _ in range(3):
+        for attempts in range(1, 4):
             out, step = _pass(engine, view, lines)
             assert out is view and step["frontier"] == frontier
+            assert _metadata(engine, RESET)["attempts"] == attempts
+    assert _metadata(engine, RESET)["state"] == "expired"
     assert len(_warnings(lines)) == 3
     assert any("reset expired after 3" in text for _, text in lines)
     assert _metadata(engine, CANDIDATE) is None
     assert _pass(engine, view, lines)[1]["reason"] == LINEAGE
+
+
+def test_held_passes_leave_armed_attempts_for_selection(stalled, lines):
+    engine, view = stalled
+    _arm(engine)
+    armed = _metadata(engine, RESET)
+    assert (armed["attempts"], armed["state"]) == (0, "armed")
+    frontier = _frontier(engine)
+    for _ in range(3):
+        out, step = _held_pass(engine, view, lines)
+        assert out == view and step["frontier"] == frontier
+    assert _metadata(engine, RESET) == armed
+    _, step = _pass(engine, view, lines)
+    assert step["frontier"] > frontier
+    record = _metadata(engine, RESET)
+    assert (record["attempts"], record["state"]) == (1, "applied_pending_adoption")
+    assert not any("reset expired" in text for _, text in lines)
+
+
+def test_held_pass_preserves_status_refusal_streak(stalled, lines, monkeypatch):
+    engine, view = stalled
+    with monkeypatch.context() as patch:
+        patch.setattr(engine, "_select_leaf_candidate", lambda *_: ("break", None))
+        _pass(engine, view, lines)
+    assert _metadata(engine, CANDIDATE)["streak"] == 0
+    assert _pass(engine, view, lines)[1]["reason"] == LINEAGE
+    assert _metadata(engine, CANDIDATE)["streak"] == 1
+    _held_pass(engine, view, lines)
+    for _ in range(2):
+        assert _pass(engine, view, lines)[1]["reason"] == LINEAGE
+    assert _metadata(engine, CANDIDATE)["streak"] == 3
+    assert COMMAND in handle_lcm_command("status", engine)
 
 
 @pytest.mark.parametrize("retry", [False, True], ids=["publication", "retry"])
@@ -448,7 +551,9 @@ def test_third_attempt_success_can_be_adopted(stalled, lines, monkeypatch, retry
     assert out != view
     record = _metadata(engine, RESET)
     assert (record["attempts"], record["state"]) == (3, "applied_pending_adoption")
-    _pass(engine, out, lines)
+    _held_pass(engine, view, lines)
+    assert _metadata(engine, RESET) == record
+    _held_pass(engine, out, lines)
     assert _metadata(engine, RESET)["state"] == "done"
     assert not any("reset expired" in text for _, text in lines)
 
@@ -536,7 +641,8 @@ def test_n_memo_error_fails_closed(stalled, lines, monkeypatch, cached_corrupt):
     assert out == view and not _warnings(lines)
 
 
-def test_p_host_rejection_reuses_publication_then_adopts(stalled, lines):
+@pytest.mark.parametrize("held", [False, True], ids=["immediate", "after-hold"])
+def test_p_host_rejection_reuses_publication_then_adopts(stalled, lines, held):
     engine, view = stalled
     _arm(engine)
     engine._config.leaf_chunk_tokens = engine._config.dynamic_leaf_chunk_max = 1
@@ -549,12 +655,18 @@ def test_p_host_rejection_reuses_publication_then_adopts(stalled, lines):
     assert engine._dag.get_node(record["node"]) is not None
     engine.record_rejected_compaction()
     engine.note_turn_complete()
+    if held:
+        held_out, step = _held_pass(engine, view, lines)
+        assert held_out == view and step["frontier"] == published
+        assert _metadata(engine, RESET) == record
     retry, step = _pass(engine, view, lines)
     assert step["frontier"] == published
     assert not any("[R0002]" in m.get("content", "") for m in retry), lines[-12:]
     assert len(_warnings(lines)) == 2
     assert not any("reset adopted" in text for _, text in lines)
+    assert _metadata(engine, RESET) == {**record, "attempts": 2}
     _pass(engine, retry, lines)
+    assert _metadata(engine, RESET)["state"] == "done"
     assert sum("reset adopted" in text for _, text in lines) == 1
 
 

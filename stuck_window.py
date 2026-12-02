@@ -271,21 +271,23 @@ def _prove(engine, view, host, frontier, leading, start, boundary, boundary_id, 
         for sid, row in matches.items():
             for payload in _stored_payloads(engine, row):
                 exact[stamp, payload].append(sid)
-    sources = {store_id for sid in sessions for _, _, store_id in engine._dag.get_leaf_sources_through(sid, frontier)}
-    used = set()
 
     def matches_host(i):
         return (i < len(host)
                 and all(host[i].get(key) == view[i].get(key) for key in ("message_uid", "timestamp"))
                 and _payload(host[i]) == _payload(view[i]))
 
+    if carrier_nodes and not matches_host(leading):
+        return {}, leading, "lossy"
+    carrier_source_ids = {sid for node in carrier_nodes
+                          for sid in engine._dag.source_message_ids(node, limit=frontier) if sid <= frontier}
+    candidate_ids = sorted({sid for matches in by_stamp.values() for sid in matches} | carrier_source_ids)
+    sources = {store_id for sid in sessions for store_id in engine._dag.covered_leaf_source_ids(sid, candidate_ids)}
+    used = set()
     if carrier_nodes:
-        if not matches_host(leading):
-            return {}, leading, "lossy"
-        source_ids = {sid for node in carrier_nodes for sid in engine._dag.source_message_ids(node, limit=frontier)}
         remainder = _payload({**view[leading], "content": carrier})
-        carrier_matches = [sid for sid, row in engine._store.get_batch(sorted(source_ids)).items()
-                           if sid <= frontier and sid in sources and engine._identity_anchor_owned(row, carry)
+        carrier_matches = [sid for sid, row in engine._store.get_batch(sorted(carrier_source_ids)).items()
+                           if sid in sources and engine._identity_anchor_owned(row, carry)
                            and row.get("conversation_id") in ("", conversation) and _payload(row, stored=True) == remainder]
         if len(carrier_matches) != 1:
             return {}, leading, "ambiguous_original" if carrier_matches else "no_stored_original"
@@ -330,6 +332,7 @@ class ResetPass:
     view: list
     host: list
     record: dict
+    selecting: bool = False
     refused: bool = False
     terminal: bool = False
     published: bool = False
@@ -432,13 +435,14 @@ class ResetPass:
                      retry_boundary=self.record["boundary"] if retry else None, candidate=candidate)
 
     def validate(self, *, select=True):
+        self.selecting = select
         if not self.record or not self._active():
             return
         try:
             if not self.record.get("originals") or not self.record.get("digests"):
                 return
             exhausted = self.record["attempts"] >= _ATTEMPTS
-            if not exhausted and not self._save(charge=True):
+            if select and not exhausted and not self._save(charge=True):
                 return
             current = self.engine._store_complete_frontier()
             self.retry = self.record["state"] == "applied_pending_adoption"
@@ -457,7 +461,7 @@ class ResetPass:
                         logger.info("LCM stuck-window reset adopted: the host list no longer holds the %d copies",
                                     len(self.record["originals"]))
                     return
-            # A third-pass publication can still be confirmed by the next ingest.
+            # Adoption and cancellation also run on passes that skip selection.
             if exhausted or not select:
                 return
             proof = self._window(retry=self.retry, candidate=None if self.retry else {})
@@ -550,7 +554,7 @@ class ResetPass:
         if not self._active() or self.terminal:
             return
         try:
-            if (self.record and self.record.get("attempts", 0) >= _ATTEMPTS
+            if (self.selecting and self.record and self.record.get("attempts", 0) >= _ATTEMPTS
                     and not (self.published or (self.masked and self.retry))):
                 if self._save(terminal="expired"):
                     logger.warning("LCM stuck-window reset expired after 3 passes without a leaf or without adoption")
@@ -567,7 +571,7 @@ class ResetPass:
                         if candidate and candidate["frontier"] != self.engine._store_complete_frontier():
                             _delete(conn, key)
                             deleted = True
-                        elif candidate and candidate["streak"]:
+                        elif self.selecting and candidate and candidate["streak"]:
                             _write(conn, key, {**candidate, "streak": 0})
                     if deleted:
                         self.store._stuck_window_keys.pop(key, None)
