@@ -13,6 +13,8 @@ from tests.test_issue_2055_ingest_ledger_writes import engines as _engines
 
 engines = _engines
 
+from tests.behaviour.frontier_observer import pin_window_binding  # noqa: E402
+
 GOLDEN = Path(__file__).parent / "fixtures" / "emission_shadow_base.json"
 SIGNALS = ("in_place", "rotation", "rotation_drift", "refusal", "false_boundary", "rotation_skip")
 
@@ -47,6 +49,7 @@ def snapshot(engine, before, returned, raised, trace):
 
 def observation(engines, monkeypatch, path, mode, name="case"):
     install_clock(monkeypatch)
+    pin_window_binding(monkeypatch)  # #2938: the binding record names the pid, host and engine token
     engine = engines(name=name, mode=mode)
     engine._hermes_home = "fixture-home"
     monkeypatch.setattr(engine, "_host_uid_lineage_key", lambda *a, **kw: ("fixture-lineage", None))
