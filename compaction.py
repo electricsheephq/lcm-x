@@ -2521,7 +2521,7 @@ class CompactionMixin:
         )
         conn = self._store.connection
         provisional_owners = (provisional_publication_owners(conn, self._conversation_id, self._session_id)
-                              if self._compiled_ignore_message_patterns else {})
+                              if self._config.ignore_message_patterns else {})
         for source_session_id, range_start, range_end in scan_ranges:
             provisional_ids = set()
             if (owners := provisional_owners.get(source_session_id)) and range_start < range_end:
