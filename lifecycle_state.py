@@ -123,7 +123,7 @@ class LifecycleState:
 
 
 class LifecycleStateStore:
-    def __init__(self, db_path: str | Path):
+    def __init__(self, db_path: str | Path, *, stuck_window_keys: dict[str, bool] | None = None):
         self.db_path = Path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._conn: Optional[sqlite3.Connection] = None
@@ -132,6 +132,7 @@ class LifecycleStateStore:
         # Serialize read-modify-write flows so concurrent binds/frontier
         # advances cannot interleave and regress the checkpoint.
         self._lock = threading.RLock()
+        self._stuck_window_keys = stuck_window_keys if stuck_window_keys is not None else {}
         self._init_db()
 
     def _init_db(self) -> None:
@@ -921,6 +922,21 @@ class LifecycleStateStore:
             conn.rollback()
             raise
 
+    def _clear_stuck_window_candidate(self, conn, session_id, *, before=None):
+        """Keep the one recorded refusal in step with the durable frontier (#3211)."""
+        key = f"stuck_window_candidate:{session_id}"
+        if key not in self._stuck_window_keys:
+            return False
+        if before is None:
+            conn.execute("DELETE FROM metadata WHERE key=?", (key,))
+            return True
+        else:
+            return bool(conn.execute(
+                "DELETE FROM metadata WHERE key=? AND "
+                "CASE WHEN json_valid(value) THEN json_extract(value, '$.frontier') < ? ELSE 0 END",
+                (key, before),
+            ).rowcount)
+
     def advance_frontier(
         self,
         conversation_id: str | None,
@@ -933,6 +949,7 @@ class LifecycleStateStore:
             state = self.get_by_conversation(conversation_id)
             if state is None or state.current_session_id != session_id:
                 return state
+            frontier = int(frontier_store_id or 0)
             now = time.time()
             conn = self._conn
             assert conn is not None
@@ -947,11 +964,15 @@ class LifecycleStateStore:
                     updated_at = ?
                 WHERE conversation_id = ? AND current_session_id = ?
                 """,
-                (int(frontier_store_id or 0), now, conversation_id, session_id),
+                (frontier, now, conversation_id, session_id),
             )
             if cursor.rowcount == 0:
                 return self.get_by_conversation(conversation_id)
+            cleared = frontier > state.current_frontier_store_id and self._clear_stuck_window_candidate(
+                conn, session_id, before=frontier)
             conn.commit()
+            if cleared:
+                self._stuck_window_keys.pop(f"stuck_window_candidate:{session_id}", None)
             return self.get_by_conversation(conversation_id)
 
     @staticmethod
@@ -1289,6 +1310,7 @@ class LifecycleStateStore:
             session_id,
             covered_end,
         )
+        self._clear_stuck_window_candidate(conn, session_id)
         if reowned_ids:
             # Preserve the provisional frontier for its old nodes without leaving S current
             # twice. A stale engine can still write new provisional rows for a later leaf.

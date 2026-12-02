@@ -15,6 +15,7 @@ HELP = """LCM command help
 - /lcm doctor clean lifecycle apply: backup-first cleanup of empty lifecycle rows only
 - /lcm doctor repair: read-only scan for SQLite/FTS index repair needs
 - /lcm doctor repair apply: backup-first repair/rebuild of message and summary FTS indexes
+- /lcm doctor repair stuck-window [apply]: preview or arm a reset of the current stuck window
 - /lcm doctor repair level3: read-only scan for level 3 truncation fragments and the condensed nodes built on them
 - /lcm doctor repair level3 apply: backup-first re-summary of those nodes in place (ids and links kept)
 - /lcm doctor repair schema-stamp: read-only scan for an interim-build schema_version stamp ahead of the actual v5 shape
@@ -38,7 +39,7 @@ DOCTOR_ERROR = (
     "`/lcm doctor` currently supports `clean`, `clean apply`, `clean lifecycle`, "
     "`clean lifecycle apply`, `repair`, `repair apply`, `repair schema-stamp`, "
     "`repair schema-stamp apply`, `source`, `source apply`, and `retention` as "
-    "extra subcommands, plus `repair level3` and `repair level3 apply`."
+    "extra subcommands, plus `repair level3`, `repair level3 apply`, and `repair stuck-window [apply]`."
 )
 ERRORS = {
     "status": "`/lcm status` does not accept extra arguments.",
@@ -63,6 +64,7 @@ HANDLER_CASES = (
     ("doctor clean lifecycle", "_doctor_clean_lifecycle_text", None),
     ("doctor clean lifecycle apply", "_doctor_clean_lifecycle_apply_text", None),
     ("doctor repair apply", "_doctor_repair_apply_text", None),
+    ("doctor repair stuck-window", "_doctor_repair_stuck_window_text", None),
     ("doctor repair level3", "_doctor_repair_level3_text", None),
     ("doctor repair level3 apply", "_doctor_repair_level3_apply_text", None),
     ("doctor repair schema-stamp", "_doctor_repair_schema_stamp_text", None),
@@ -100,6 +102,7 @@ HELP_CASES = (
     ("embed warmup extra", ERRORS["embed"]),
     ("doctor foo", DOCTOR_ERROR),
     ("doctor clean foo", DOCTOR_ERROR),
+    ("doctor repair stuck-window apply extra", DOCTOR_ERROR),
     ("doctor repair level3 foo", DOCTOR_ERROR),
     ("doctor repair schema-stamp foo", DOCTOR_ERROR),
     ("doctor clean lifecycle foo", DOCTOR_ERROR),

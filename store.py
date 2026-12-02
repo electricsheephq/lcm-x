@@ -1361,6 +1361,30 @@ class MessageStore:
         ).fetchall()
         return [self._row_to_dict(r) for r in rows]
 
+    def find_stuck_window_payload_matches(
+        self, conversation_id, session_ids, frontier, originals, *, limit,
+    ) -> list[dict] | None:
+        """Find exact-content candidates, or return None if the indexed search exceeds its budget."""
+        ids = []
+        for session in session_ids:
+            ids.extend(row[0] for row in select_conversation_range(
+                self._conn, "store_id", session, conversation_id, 0, frontier, limit - len(ids) + 1,
+            ))
+            if len(ids) > limit:
+                return None
+        # A tool result can have raw and externalized forms. Compare all
+        # candidates for its call ID, including NULL, against the exact payload.
+        keys = {(row["role"], (row["tool_call_id"] if row["role"] == "tool" else row["content"]) or "")
+                for row in originals}
+        rows = self._conn.execute(
+            f"""SELECT {_MESSAGE_SELECT_COLUMNS} FROM messages
+                WHERE store_id IN (SELECT value FROM json_each(?))
+                AND (role, COALESCE(CASE WHEN role = 'tool' THEN tool_call_id ELSE content END, ''))
+                    IN (SELECT json_extract(value, '$[0]'), json_extract(value, '$[1]') FROM json_each(?))""",
+            (json.dumps(ids), json.dumps(sorted(keys))),
+        )
+        return [self._row_to_dict(row) for row in rows]
+
     def find_session_tool_rows(self, session_id: str, tool_call_id: str, *, conversation_id: str,
                                tool_name: str) -> List[Dict[str, Any]]:
         """#773: this session's tool rows for ``tool_call_id`` in store order, in a conversation
@@ -1586,6 +1610,26 @@ class MessageStore:
                 out.setdefault(str(uid), []).append((int(store_id), str(kind)))
         return out
 
+    def stuck_window_uid_witnesses(self, lineage_key: str | None, uids) -> dict[str, int]:
+        """Only a single canonical stored_new binding for both the uid and its row qualifies."""
+        if not lineage_key or not uids or not self._host_uid_table_exists():
+            return {}
+        uids, out = sorted(uids), {}
+        for start in range(0, len(uids), 500):
+            chunk = uids[start:start + 500]
+            for uid, store_id in self._conn.execute(
+                f"SELECT b.uid, b.store_id FROM host_uid_bindings b "
+                f"WHERE b.lineage_key = ? AND b.uid IN ({','.join('?' * len(chunk))}) "
+                "AND b.kind = 'canonical' AND b.proof_kind = 'stored_new' "
+                "AND NOT EXISTS (SELECT 1 FROM host_uid_bindings other "
+                "WHERE other.store_id = b.store_id AND other.rowid != b.rowid) "
+                "AND NOT EXISTS (SELECT 1 FROM host_uid_bindings other "
+                "WHERE other.lineage_key = b.lineage_key AND other.uid = b.uid AND other.rowid != b.rowid)",
+                [lineage_key, *chunk],
+            ):
+                out[uid] = int(store_id)
+        return out
+
     def host_uid_uids_of_stores(self, lineage_key: str, store_ids, kinds=("canonical", "version"),
                                 *, require_disagree: bool = False) -> dict[int, set[str]]:
         """``{store_id: {uid, ...}}`` in a lineage; #1124 requests canonical twins, all bindings for copies."""
@@ -1712,7 +1756,7 @@ class MessageStore:
         return [str(row[0]) for row in rows]
 
     def find_rows_by_observed_at(
-        self, conversation_id: str, session_ids: List[str], observed_ats: List[float],
+        self, conversation_id: str, session_ids: List[str], observed_ats: List[float], *, ensure_schema: bool = True,
     ) -> List[Dict[str, Any]]:
         """Rows of ``session_ids`` in ``conversation_id`` whose host ``observed_at`` is one of
         ``observed_ats``, plus rows carrying one of them as a recorded alternate stamp, in store order
@@ -1720,7 +1764,11 @@ class MessageStore:
         values, sessions = sorted(set(observed_ats)), set(session_ids)
         if not values or not sessions:
             return _ObservedAtRows([], {})
-        self._ensure_identity_anchor_schema()
+        if ensure_schema:
+            self._ensure_identity_anchor_schema()
+        read_aliases = ensure_schema or self._conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='message_relations'"
+        ).fetchone()
         found: dict[tuple[int, float], Dict[str, Any]] = {}
         canonical_stamps = {}
         for start in range(0, len(values), 500):
@@ -1734,7 +1782,7 @@ class MessageStore:
                 "SELECT r.store_id, r.observed_at FROM message_relations r JOIN messages m ON m.store_id = r.store_id "
                 f"WHERE r.kind = 'alt_stamp' AND r.observed_at IN ({marks}) AND m.conversation_id = ?",
                 [*chunk, _normalize_conversation_id_value(conversation_id)],
-            ).fetchall()
+            ).fetchall() if read_aliases else ()
             for r in rows:
                 row = self._row_to_dict(r)
                 if str(row.get("session_id") or "") in sessions:
