@@ -557,6 +557,15 @@ def _serialize_leaf_input(
     return "\n\n".join("".join(texts[x] if isinstance(x, int) else x for x in part) for part in parts), clipped
 
 
+def _log_leaf_summary_input(serialized: str, source_tokens: int, message_count: int) -> None:
+    # A pre-fetched leaf only: the ordinary path logs from summarize_leaf_chunk_with_rescue itself,
+    # so a caller-aware log format at width 1 is unchanged.
+    logger.info(  # #611 recorder: the serialized summariser input of this leaf call
+        "LCM leaf summary input: input_tokens=%d source_tokens=%d messages=%d",
+        count_tokens(serialized), source_tokens, message_count,
+    )
+
+
 def summarize_leaf_chunk_with_rescue(
     initial_chunk: List[Dict[str, Any]],
     *,

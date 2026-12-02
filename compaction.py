@@ -50,7 +50,7 @@ from .externalize import (
     payload_lookup_scope,
 )
 from .fresh_tail import tool_group_safe_end
-from .foreground_prefetch import ForegroundPrefetch, effective_width, is_planning
+from .foreground_prefetch import ForegroundPrefetch, is_planning
 from .host_uid import _uid_recognition_pass
 from .ingest_protection import redact_sensitive_value
 from . import ingest_ledger, leaf_prep
@@ -303,6 +303,9 @@ class _LeafState:
     summary_order: Optional[Dict[int, int]] = None  # #2007: id(summary input row) -> store-order rank
     selected_raw_chunk: List[Dict[str, Any]] = field(default_factory=list)
     prepared: Any = None
+    prediction: Any = None
+    refused_state: Optional[_CompressionState] = None
+    refused_uid_scope: Optional[_UidDropState] = None
     pending_escapes: list = field(default_factory=list)
     sources: Dict[int, Dict[str, Any]] = field(default_factory=dict)
     anchor_claims: Dict[int, List[int]] = field(default_factory=dict)
@@ -1039,10 +1042,9 @@ class CompactionMixin:
             # (forced overflow is decided in _compress_impl and still summarises).
             self._compaction_request.hold_fit_only_requested = bool(not force and not bypass_cooldown and self._hold_fit_only_applies(
                 current_tokens if current_tokens is not None else count_messages_tokens(messages)))
-            width = effective_width(self._config, self._hermes_home)
-            prefetch = None
-            if width > 1:
-                prefetch = budget.prefetch = ForegroundPrefetch(width)
+            prefetch = ForegroundPrefetch.for_config(self._config, self._hermes_home)
+            if prefetch is not None:
+                budget.prefetch = prefetch
             try:
                 with self._fresh_tail_pressure_yield_invocation(binding_changed):
                     result = self._compress_impl(
@@ -3364,7 +3366,7 @@ class CompactionMixin:
 
     def _admit_leaf_and_adopt_replay(
         self, state: _CompressionState, leaf: _LeafState,
-        leaf_passes: int, sweep_step_done: Callable[[str, float], float],
+        leaf_passes: int, sweep_step_done: Callable[[str, float], float], *, prefetch_dependents: set[int] | None = None,
     ) -> tuple[Literal["next", "break", "continue", "return"], Optional[List[Dict[str, Any]]]]:
         """Admit one leaf pass and adopt already committed replay."""
         if self._compaction_is_closing() or (state.preparing_promotion and self._compress_binding_changed()):
@@ -3374,10 +3376,24 @@ class CompactionMixin:
             state.sweep_stop_reason = "time_budget_exhausted"
             return "break", None
         prefetch = getattr(state.budget, "prefetch", None)
-        # A paid-for result can still fit even when a new provider call cannot start.
-        if (not state.preparing_promotion and not (prefetch and prefetch.has_candidates(state.budget))
-                and not self._admit_foreground_leaf_call(state, leaf_passes)):
-            return "break", None
+        if not state.preparing_promotion:
+            if prefetch and prefetch.has_candidates(state.budget):
+                prior_stop = state.sweep_stop_reason, state.noop_reason, state.budget.stop_reason
+                if not self._admit_foreground_leaf_call(state, leaf_passes):
+                    # Check the prediction on a read-only selection before allowing any leaf work.
+                    leaf.prediction = prefetch.reserve_leaf(self, state, leaf, prefetch_dependents)
+                    if leaf.prediction is None:
+                        return "break", None
+                    if self._compress_binding_changed() or self._compaction_is_closing():
+                        return "return", state.host_messages
+                    leaf.refused_state = copy.copy(state)
+                    if (scope := _UID_DROP_INPUT.get()) is not None and scope.owner is self:
+                        leaf.refused_uid_scope = copy.copy(scope)
+                        leaf.refused_uid_scope.removed = scope.removed.copy()
+                        leaf.refused_uid_scope.scaffold_ids = scope.scaffold_ids.copy()
+                    state.sweep_stop_reason, state.noop_reason, state.budget.stop_reason = prior_stop
+            elif not self._admit_foreground_leaf_call(state, leaf_passes):
+                return "break", None
         route_stop = self._summary_route_stop_applies(state.force_overflow)
         # #640: the first pass adopts a committed summary (#457) before the route stop; adoption needs no route.
         adopt_before_stop = route_stop and leaf_passes == 0 and not state.resumed_prefix
@@ -4194,10 +4210,11 @@ class CompactionMixin:
     ) -> tuple[Literal["next", "break", "continue", "return"], Optional[List[Dict[str, Any]]]]:
         """Summarize this selected leaf, preserving its call-scoped rescue hook."""
         sources, anchor_claims = leaf.sources, leaf.anchor_claims
-        if (prefetch_dependents is not None and not state.preparing_promotion
-                and (not leaf.summary_input_chunk or leaf.prepared is not None)
-                and not self._admit_foreground_leaf_call(state, state.leaf_passes)):
-            return "break", None
+        cached = None
+        if leaf.prediction is not None:
+            cached = state.budget.prefetch.confirm_leaf(self, state, leaf)
+            if cached is None:
+                return "break", None
         if not leaf.summary_input_chunk:
             leaf.compacted_chunk = leaf.selected_raw_chunk
             leaf.source_tokens = count_messages_tokens(leaf.selected_raw_chunk)
@@ -4246,7 +4263,7 @@ class CompactionMixin:
 
             if not promoting:
                 self._end_pre_leaf_phase(state.budget, "first_leaf")
-            if prefetch_dependents is not None and leaf.prepared is None:
+            if cached is None and prefetch_dependents is not None and leaf.prepared is None:
                 state.budget.prefetch.prepare(self, state, leaf, prefetch_dependents)
             step_started = time.monotonic() if state.threshold_full_sweep_active else 0.0
             self._last_leaf_level_3_verbatim = False
@@ -4259,17 +4276,33 @@ class CompactionMixin:
                 summary_kwargs: dict[str, Any] = {"focus_topic": state.focus_topic}
                 if state.threshold_full_sweep_active:
                     summary_kwargs["deadline"] = state.sweep_deadline
-                (
-                    leaf.compacted_chunk,
-                    leaf.source_tokens,
-                    leaf.summary_text,
-                    leaf.level,
-                    leaf.rescue_attempts,
-                ) = (self._summarize_leaf_chunk_with_rescue if leaf.prepared is None
-                     else self._prepared_leaf_summary(leaf.prepared))(
-                    leaf.summary_input_chunk,
-                    **summary_kwargs,
-                )
+                if cached is not None:
+                    from .engine import _log_leaf_summary_input
+
+                    key, _ = leaf.prediction
+                    replayed = state.budget.prefetch.replay_leaf(self, key, cached, state.budget)
+                    if replayed is None:
+                        return "break", None
+                    leaf.refused_state = None
+                    leaf.summary_text, leaf.level, model = replayed
+                    leaf.compacted_chunk = leaf.summary_input_chunk
+                    leaf.source_tokens = count_messages_tokens(leaf.compacted_chunk)
+                    leaf.rescue_attempts = 1
+                    _log_leaf_summary_input(key[0], leaf.source_tokens, len(leaf.compacted_chunk))
+                    if not self._compress_binding_changed():
+                        self._last_leaf_summary_model = model
+                else:
+                    (
+                        leaf.compacted_chunk,
+                        leaf.source_tokens,
+                        leaf.summary_text,
+                        leaf.level,
+                        leaf.rescue_attempts,
+                    ) = (self._summarize_leaf_chunk_with_rescue if leaf.prepared is None
+                         else self._prepared_leaf_summary(leaf.prepared))(
+                        leaf.summary_input_chunk,
+                        **summary_kwargs,
+                    )
             except Exception as exc:
                 if self._compress_binding_changed():
                     return "return", state.host_messages
@@ -4943,8 +4976,15 @@ class CompactionMixin:
                 state.preparing_promotion = promotion_frontier is not None
                 if state.preparing_promotion:
                     prior_no_call_only = no_call_only
+                prefetch = getattr(budget, "prefetch", None)
+                if prefetch:
+                    state.explicit_focus_topic = explicit_focus_topic
+                    state.focus_topic = focus_topic
+                    state.prep_enabled = prep_enabled
+                    state.prep_low_water = prep_low_water
                 action, result = self._admit_leaf_and_adopt_replay(
                     state, leaf, leaf_passes, sweep_step_done,
+                    **({"prefetch_dependents": dependent_reply_message_ids} if prefetch else {}),
                 )
                 working_messages = state.working_messages
                 pressure_messages = state.pressure_messages
@@ -4965,6 +5005,10 @@ class CompactionMixin:
                     return result
                 leading_anchor_count = leaf.leading_anchor_count
 
+                if leaf.refused_state is not None:
+                    prior_dependents = dependent_reply_message_ids.copy()
+                    prior_ignored = self._compress_dropped_ignored_rows
+                    prior_selected = budget.selected
                 action, result = self._filter_leaf_backlog(
                     state, leaf, dependent_reply_message_ids, sweep_step_done,
                 )
@@ -5046,6 +5090,23 @@ class CompactionMixin:
                     state, leaf, sweep_step_done,
                     **({"prefetch_dependents": dependent_reply_message_ids} if getattr(budget, "prefetch", None) else {}),
                 )
+                if action == "break" and leaf.refused_state is not None:
+                    # The directly refused iteration never gets to trim or select rows.
+                    state = leaf.refused_state
+                    working_messages, pressure_messages = state.working_messages, state.pressure_messages
+                    dropped_replayed_scaffold_messages = state.dropped_replayed_scaffold_messages
+                    estimated_active_tokens = state.estimated_active_tokens
+                    resumed_prefix, resumed_ahead = state.resumed_prefix, state.resumed_ahead
+                    focus_topic, prep_low_water = state.focus_topic, state.prep_low_water
+                    no_call_only, refused_input = state.no_call_only, state.refused_input
+                    sweep_raw_drained = state.sweep_raw_drained
+                    budget.stop_reason = state.sweep_stop_reason
+                    self._compress_dropped_ignored_rows = prior_ignored
+                    budget.selected = prior_selected
+                    dependent_reply_message_ids.clear()
+                    dependent_reply_message_ids.update(prior_dependents)
+                    if leaf.refused_uid_scope is not None:
+                        _UID_DROP_INPUT.set(leaf.refused_uid_scope)
                 sweep_stop_reason = state.sweep_stop_reason
                 noop_reason = state.noop_reason
                 unattributed_leaf_refused = state.unattributed_leaf_refused

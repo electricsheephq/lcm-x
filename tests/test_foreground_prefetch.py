@@ -665,3 +665,572 @@ def test_f5_dry_run_does_not_consume_payload_path_warning(tmp_path, monkeypatch,
         engine._serialize_ordered_leaf_input([tool], None)
         assert externalize._WARNED_EXTERNALIZATION_PATHS == {str(outside.resolve())}
         assert sum("outside the hermes_home base" in row.message for row in caplog.records) == 1
+
+
+def test_p1_prediction_miss_does_not_schedule_a_refused_leaf(tmp_path, monkeypatch, caplog):
+    from hermes_lcm import foreground_prefetch
+
+    def observe(width):
+        clock = Clock()
+        events, stops = [], []
+
+        class Miss(Future):
+            def result(self, timeout=None):
+                events.append("prediction miss")
+                return None
+
+        def start(prefetch, *_args, **_kwargs):
+            for request in prefetch.pending:
+                prefetch.jobs[foreground_prefetch._key(request)] = Miss()
+            prefetch.pending.clear()
+
+        def instrument(engine, patch):
+            assert not engine._config.extraction_enabled and not engine._config.assertion_extraction_enabled
+            select = type(engine)._select_leaf_candidate
+            finish = engine._settle_leaf_stop
+
+            def record_live_selection(owner, state, leaf, dependents):
+                if owner is engine:
+                    events.append("live selection")
+                return select(owner, state, leaf, dependents)
+
+            def record_stop(state, warn):
+                finish(state, warn)
+                stops.append(state.sweep_stop_reason)
+
+            patch.setattr(type(engine), "_select_leaf_candidate", record_live_selection)
+            patch.setattr(engine, "_settle_leaf_stop", record_stop)
+            patch.setattr(foreground_prefetch.ForegroundPrefetch, "_start", start)
+
+        leaves, returned, _, provider = run(tmp_path / str(width), monkeypatch, caplog, width, soft=35,
+                                           clock=clock, instrument=instrument)
+        assert len(leaves) == len(provider.calls) == 1
+        assert stops == ["soft_target_reached"]
+        assert events == (["live selection", "prediction miss"] if width > 1 else ["live selection"])
+        return leaves, returned
+
+    assert observe(2) == observe(1)
+
+
+def test_p2_admitted_filter_only_leaf_survives_selection_crossing_cutoff(tmp_path, monkeypatch, caplog):
+    def observe(width):
+        clock = Clock()
+
+        def instrument(engine, patch):
+            from hermes_lcm import foreground_prefetch
+
+            patch.setattr(foreground_prefetch, "plan_successors", lambda *_args: [])
+            prepare = engine._prepare_leaf_input
+
+            def filter_second(state, leaf, dependents, step_done):
+                action, result = prepare(state, leaf, dependents, step_done)
+                if state.leaf_passes == 1:
+                    assert action == "next" and leaf.summary_input_chunk
+                    assert clock.now == 20
+                    leaf.summary_input_chunk = []
+                    clock.now = 30  # The second leaf was admitted at 20, before the cutoff of 25.
+                return action, result
+
+            patch.setattr(engine, "_prepare_leaf_input", filter_second)
+
+        leaves, returned, _, provider = run(tmp_path / str(width), monkeypatch, caplog, width, soft=45,
+                                           clock=clock, instrument=instrument)
+        assert len(provider.calls) == 1
+        return leaves, returned
+
+    serial = observe(1)
+    assert len(serial[0]) == 2 and serial[0][1][1].startswith("Filtered replies")
+    assert observe(2) == serial
+    assert observe(3) == serial
+
+
+def test_p3_expired_worker_reserves_host_capacity_against_background_prep(tmp_path, monkeypatch):
+    from hermes_lcm import escalation, foreground_prefetch, leaf_prep
+    from tests.test_787_slice1_background_leaf_prep import _crossing_view, _engine, _turn_end
+
+    scheduler = leaf_prep._LeafPrep()
+    monkeypatch.setattr(leaf_prep, "_LEAF_PREP", scheduler)
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.delenv("LCM_DATABASE_PATH", raising=False)
+    host_width = 2
+    monkeypatch.setattr(leaf_prep, "hermes_auxiliary_compression_max_concurrency", lambda _home: host_width)
+    monkeypatch.setattr(foreground_prefetch, "hermes_auxiliary_compression_max_concurrency", lambda _home: host_width)
+    clock = Clock()
+    budget = _budget(clock, monkeypatch, soft=35)
+    entered, release = threading.Event(), threading.Event()
+    prep_entered, release_prep = threading.Event(), threading.Event()
+    prep_calls, timers = [], []
+
+    class ManualTimer:
+        def __init__(self, _interval, callback):
+            timers.append(callback)
+
+        def start(self):
+            pass
+
+        def cancel(self):
+            pass
+
+    def provider(*_args, **_kwargs):
+        if threading.current_thread().name.startswith("lcm-foreground-prefetch"):
+            entered.set()
+            assert release.wait(5)
+        else:
+            prep_calls.append(threading.current_thread().name)
+            prep_entered.set()
+            if host_width == 3:
+                assert release_prep.wait(5)
+        return "Earlier turns.\nExpand for details about: synthetic turns"
+
+    monkeypatch.setattr(foreground_prefetch, "Timer", ManualTimer)
+    monkeypatch.setattr(escalation, "_invoke_summary_llm", provider)
+    prefetch = foreground_prefetch.ForegroundPrefetch(2)
+    prefetch.pending = [_request()]
+    prefetch._start(budget, None, None)
+    future, = prefetch.jobs.values()
+    engine = _engine(tmp_path, embeddings_enabled=False, foreground_prefetch_width=3)
+    following = None
+    try:
+        assert entered.wait(2)
+        prefetch.close()
+        clock.now = 36
+        release_exclusion, = timers
+        release_exclusion()
+        assert not scheduler._foreground_active() and not future.done()
+        view = _crossing_view(engine)
+        _turn_end(engine, view)
+        assert prep_calls == [], "preparation took the slot reserved for the next direct call"
+
+        host_width = 3  # With another slot, preparation may start beside the expired worker.
+        engine._prepare_leaves_after_turn(view)
+        assert prep_entered.wait(2)
+        following = foreground_prefetch.ForegroundPrefetch.for_config(engine._config, engine._hermes_home)
+        following.pending = [_request()]  # A job can have been planned before preparation started.
+        following._start(_budget(clock, monkeypatch), None, None)
+        following_future, = following.jobs.values()
+        assert following_future.result(timeout=2) is None
+        assert following.planned == 0
+
+        release.set()
+        future.result(timeout=2)
+        release_prep.set()
+        assert scheduler.wait_idle(2)
+        assert prep_calls and set(prep_calls) == {"lcm-leaf-prep"}
+    finally:
+        prefetch.discard()
+        if following is not None:
+            following.discard()
+        release_prep.set()
+        release.set()
+        future.result(timeout=2)
+        engine.shutdown()
+
+
+def test_p4_pending_prediction_wait_ends_at_active_host_stream_deadline(monkeypatch):
+    from contextlib import nullcontext
+
+    from hermes_lcm import escalation, foreground_prefetch
+
+    clock = Clock()
+    budget = _budget(clock, monkeypatch, soft=35)
+    budget.estimates.record_call("synthetic", 20)
+    clock.now = 20
+    host = ModuleType("agent.auxiliary_client")
+    host.aux_stream_deadline = nullcontext
+    host._current_aux_stream_deadline = lambda: 25.0
+    monkeypatch.setitem(sys.modules, "agent.auxiliary_client", host)
+    assert escalation._host_stream_deadline_seam()
+
+    request = _request()
+    prefetch = foreground_prefetch.ForegroundPrefetch(2)
+
+    class StalledFuture(Future):
+        def result(self, timeout=None):
+            clock.now += timeout
+            raise TimeoutError
+
+    prefetch.jobs[foreground_prefetch._key(request)] = StalledFuture()
+
+    def direct(**_kwargs):
+        pytest.fail("direct admission has already closed")
+
+    with pytest.raises(escalation.SweepBudgetExhausted) as exc:
+        prefetch.summarize(direct, budget=budget, circuit_breaker=None, spend_guard=None,
+                           provenance={}, primary_route="synthetic", **request)
+    assert exc.value.reason == "soft_target_reached"
+    assert clock.now == 25
+
+
+@pytest.mark.parametrize("prior_leaves", [0, 1])
+def test_r2_f1_failed_confirmation_restores_refused_leaf_input(tmp_path, monkeypatch, caplog, prior_leaves):
+    from hermes_lcm import foreground_prefetch
+
+    def observe(width):
+        clock = Clock()
+        stops, confirmed = [], []
+        dependents = []
+
+        def instrument(engine, patch):
+            engine_type = type(engine)
+            filter_backlog = engine_type._filter_leaf_backlog
+            prepare = engine_type._prepare_leaf_input
+            confirm = foreground_prefetch.ForegroundPrefetch.confirm_leaf
+            settle = engine._settle_leaf_stop
+
+            def filter_live(live, state, leaf, ids, step_done):
+                result = filter_backlog(live, state, leaf, ids, step_done)
+                if live is engine:
+                    dependents.append(ids)
+                    if leaf.prediction is not None:
+                        # Model a filter trim far outside the next summary input.
+                        trimmed = leaf.fresh_tail_start - 1
+                        state.working_messages = state.working_messages[:trimmed] + state.working_messages[trimmed + 1:]
+                        state.pressure_messages = state.pressure_messages[:trimmed] + state.pressure_messages[trimmed + 1:]
+                        leaf.fresh_tail_start -= 1
+                        state.dropped_replayed_scaffold_messages = engine._compress_dropped_ignored_rows = True
+                        ids.add(id(state.working_messages[-1]))
+                return result
+
+            def prepare_live(live, state, leaf, ids, step_done):
+                result = prepare(live, state, leaf, ids, step_done)
+                if live is engine and leaf.prediction is not None:
+                    assert result[0] == "next"
+                    assert confirm(state.budget.prefetch, live, state, leaf) is not None
+                    clock.now = state.budget.summary_deadline() + 1
+                return result
+
+            def record_confirmation(prefetch, live, state, leaf):
+                result = confirm(prefetch, live, state, leaf)
+                assert clock.now > state.budget.summary_deadline()
+                confirmed.append(result)
+                return result
+
+            def record_stop(state, warn):
+                settle(state, warn)
+                stops.append((state.sweep_stop_reason, state.noop_reason, engine._compress_dropped_ignored_rows))
+
+            patch.setattr(engine_type, "_filter_leaf_backlog", filter_live)
+            patch.setattr(engine_type, "_prepare_leaf_input", prepare_live)
+            patch.setattr(engine, "_settle_leaf_stop", record_stop)
+            patch.setattr(foreground_prefetch.ForegroundPrefetch, "confirm_leaf", record_confirmation)
+            if prior_leaves == 0:
+                # Simulate the budget after a pre-leaf call and supply an already paid prediction.
+                admit = engine._admit_leaf_and_adopt_replay
+                prediction_request = foreground_prefetch._prediction_request
+
+                def after_prior_call(state, *args, **kwargs):
+                    state.budget.progress = "condensation"
+                    state.budget.estimates.record_call("synthetic", 20)
+                    clock.now = 20
+                    if width > 1:
+                        prefetch = state.budget.prefetch
+                        prefetch.jobs["pending-preview"] = Future()
+
+                        def seed_prediction(shadow, preview_state, leaf):
+                            request = prediction_request(shadow, preview_state, leaf)
+                            if foreground_prefetch.is_planning(shadow) and "pending-preview" in prefetch.jobs:
+                                future = prefetch.jobs.pop("pending-preview")
+                                future.set_result((("unused synthetic summary", 1), SimpleNamespace(model="synthetic")))
+                                prefetch.jobs[foreground_prefetch._key(request)] = future
+                                prefetch.planned += 1
+                            return request
+
+                        patch.setattr(foreground_prefetch, "_prediction_request", seed_prediction)
+                    return admit(state, *args, **kwargs)
+
+                patch.setattr(engine, "_admit_leaf_and_adopt_replay", after_prior_call)
+
+        leaves, returned, _, _ = run(tmp_path / str(width), monkeypatch, caplog, width, soft=35,
+                                     clock=clock, instrument=instrument, rendezvous=width)
+        assert len(leaves) == prior_leaves
+        assert confirmed == ([None] if width > 1 else [])
+        return leaves, returned, stops, len(dependents[-1]) if dependents else 0
+
+    serial = observe(1)
+    assert serial[2][0][0] == "soft_target_reached"
+    if prior_leaves == 0:
+        assert serial[2][0][1] == "foreground budget stop before a leaf (soft_target_reached)"
+    assert observe(2) == serial
+
+
+@pytest.mark.parametrize("invalidate", ["deadline", "stop"])
+def test_r2_f2_hit_invalidated_after_confirmation_is_not_replayed(tmp_path, monkeypatch, caplog, invalidate):
+    from hermes_lcm import foreground_prefetch
+
+    def observe(width):
+        clock = Clock()
+        stops, confirmed = [], []
+
+        def instrument(engine, patch):
+            assert not engine._config.extraction_enabled and not engine._config.assertion_extraction_enabled
+            confirm = foreground_prefetch.ForegroundPrefetch.confirm_leaf
+            settle = engine._settle_leaf_stop
+
+            def record_confirmation(prefetch, live, state, leaf):
+                result = confirm(prefetch, live, state, leaf)
+                assert result is not None
+                confirmed.append(result)
+                if invalidate == "deadline":
+                    clock.now = state.budget.summary_deadline() + 1
+                else:
+                    prefetch.stop()
+                return result
+
+            def record_stop(state, warn):
+                settle(state, warn)
+                stops.append((state.sweep_stop_reason, state.noop_reason))
+
+            patch.setattr(foreground_prefetch.ForegroundPrefetch, "confirm_leaf", record_confirmation)
+            patch.setattr(engine, "_settle_leaf_stop", record_stop)
+
+        leaves, returned, counts, _ = run(tmp_path / str(width), monkeypatch, caplog, width, soft=35,
+                                             clock=clock, instrument=instrument, rendezvous=width)
+        assert bool(confirmed) == (width > 1)
+        if counts:
+            assert counts[2:] == (0, 1)
+        return leaves, returned, stops
+
+    assert observe(2) == observe(1)
+
+
+@pytest.mark.parametrize("width", [2, 3])
+def test_r2_f2_reserved_leaf_logs_summary_input(tmp_path, monkeypatch, caplog, width):
+    from hermes_lcm import foreground_prefetch
+
+    cached_leaves = []
+
+    def instrument(_engine, patch):
+        replay = foreground_prefetch.ForegroundPrefetch.replay_leaf
+
+        def record_replay(*args):
+            result = replay(*args)
+            cached_leaves.append(result)
+            return result
+
+        patch.setattr(foreground_prefetch.ForegroundPrefetch, "replay_leaf", record_replay)
+
+    leaves, _, counts, _ = run(tmp_path, monkeypatch, caplog, width, soft=35, clock=Clock(),
+                               instrument=instrument, rendezvous=width)
+    assert cached_leaves and counts[2] == len(cached_leaves)
+    logs = [row.message for row in caplog.records if row.message.startswith("LCM leaf summary input:")]
+    assert logs == [logs[0]] * len(leaves)
+
+
+def test_r2_width_four_full_pass_publication_parity(tmp_path, monkeypatch, caplog):
+    base = run(tmp_path / "serial", monkeypatch, caplog, 1)
+    wide = run(tmp_path / "wide", monkeypatch, caplog, 4, rendezvous=4)
+    assert wide[:2] == base[:2]
+    assert wide[2][2] > 0
+
+
+def test_r2_f3_paid_host_deadline_discard_does_not_seed_another_window(monkeypatch, caplog):
+    from contextlib import nullcontext
+
+    from hermes_lcm import escalation, foreground_prefetch
+
+    clock = Clock()
+    budget = _budget(clock, monkeypatch, soft=160)
+    budget.estimates.record_call("synthetic", 15)
+    host = ModuleType("agent.auxiliary_client")
+    host.aux_stream_deadline = nullcontext
+    host._current_aux_stream_deadline = lambda: clock.now + 1
+    monkeypatch.setitem(sys.modules, "agent.auxiliary_client", host)
+
+    paid_calls, windows = [], []
+
+    class PendingCall(Future):
+        def result(self, timeout=None):
+            assert timeout == 1
+            self.set_result(self.run(*self.args))
+            return super().result()
+
+    class InlinePool:
+        def submit(self, run_call, *args):
+            windows.append(args[0]["text"])
+            future = PendingCall()
+            future.run, future.args = run_call, args
+            return future
+
+        def shutdown(self, **_kwargs):
+            pass
+
+    class ManualTimer:
+        def __init__(self, _interval, _callback):
+            pass
+
+        def start(self):
+            pass
+
+        def cancel(self):
+            pass
+
+    def provider(*_args, **_kwargs):
+        paid_calls.append(clock.now)
+        clock.now += 2
+        return "short answer"
+
+    def direct(*, on_admitted=None, **_kwargs):
+        if on_admitted is not None:
+            on_admitted()
+        return "direct answer", 1
+
+    monkeypatch.setattr(escalation, "_invoke_summary_llm", provider)
+    monkeypatch.setattr(foreground_prefetch, "Timer", ManualTimer)
+    prefetch = foreground_prefetch.ForegroundPrefetch(2)
+    prefetch.pool = InlinePool()
+    source = _request()
+    requests = [dict(source, text=f"{index}: {source['text']}") for index in range(5)]
+    try:
+        for index, request in enumerate(requests):
+            prefetch.pending = requests[index + 1:index + 2]
+            assert prefetch.summarize(direct, budget=budget, circuit_breaker=None, spend_guard=None,
+                                      provenance={}, primary_route="synthetic", **request) == ("direct answer", 1)
+    finally:
+        with caplog.at_level(logging.INFO, logger="hermes_lcm"):
+            prefetch.close()
+
+    counts, = (COUNTS.fullmatch(row.message) for row in caplog.records
+               if row.message.startswith("LCM foreground prefetch:"))
+    width, planned, hits, wasted = map(int, counts.groups())
+    assert hits == 0
+    assert 0 < wasted == planned == len(paid_calls) <= width
+    assert windows == [requests[1]["text"]]
+
+
+@pytest.mark.parametrize("host_limit", [None, 2, 3])
+def test_r2_f4_width_one_starts_background_preparation(tmp_path, monkeypatch, host_limit):
+    from hermes_lcm import escalation, leaf_prep
+    from tests.test_787_slice1_background_leaf_prep import _crossing_view, _engine, _turn_end
+
+    scheduler = leaf_prep._LeafPrep()
+    monkeypatch.setattr(leaf_prep, "_LEAF_PREP", scheduler)
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.delenv("LCM_DATABASE_PATH", raising=False)
+    if host_limit is not None:
+        (tmp_path / "config.yaml").write_text(f"auxiliary:\n  compression:\n    max_concurrency: {host_limit}\n")
+    assert leaf_prep.hermes_auxiliary_compression_max_concurrency(str(tmp_path)) == host_limit
+    prep_calls = []
+
+    def provider(*_args, **_kwargs):
+        prep_calls.append(threading.current_thread().name)
+        return "Earlier turns.\nExpand for details about: synthetic turns"
+
+    monkeypatch.setattr(escalation, "_invoke_summary_llm", provider)
+    engine = _engine(tmp_path, embeddings_enabled=False, foreground_prefetch_width=1)
+    try:
+        _turn_end(engine, _crossing_view(engine))
+        assert prep_calls and set(prep_calls) == {"lcm-leaf-prep"}
+    finally:
+        engine.shutdown()
+
+
+@pytest.mark.parametrize("switch", ["extraction_enabled", "assertion_extraction_enabled"])
+@pytest.mark.parametrize("width", [2, 3])
+def test_foreground_prefetch_respects_extraction_switches(tmp_path, monkeypatch, caplog, switch, width):
+    from hermes_lcm import engine as engine_module
+
+    decision_extraction = switch == "extraction_enabled"
+    pin_char_counter(monkeypatch)
+    monkeypatch.setattr(time, "time", lambda: 1_795_000_000.0)
+    stored = [
+        {"role": role, "content": f"{role} synthetic turn {turn}:" + " alpha beta gamma delta" * 28}
+        for turn in range(10) for role in ("user", "assistant")
+    ]
+
+    def observe(configured_width):
+        clock = Clock()
+        provider = Provider(clock=clock)
+        publications, extraction, passes = [], [], []
+        with monkeypatch.context() as patch:
+            patch.setattr(time, "monotonic", clock.monotonic)
+            with engine_context(
+                tmp_path / str(configured_width), window=200_000, conversation_id="conv",
+                fresh_tail_count=2, leaf_chunk_tokens=400, context_threshold=0.001,
+                threshold_full_sweep_enabled=True, temporal_rollups_enabled=False,
+                background_leaf_prep_enabled=False, embeddings_enabled=False,
+                large_output_externalization_enabled=False, l3_truncate_tokens=2,
+                foreground_soft_seconds=35,
+                foreground_hard_seconds=185, summary_timeout_ms=60_000,
+                assertions_enabled=True, extraction_enabled=decision_extraction,
+                assertion_extraction_enabled=not decision_extraction,
+                summary_model="synthetic", foreground_prefetch_width=configured_width,
+            ) as engine:
+                def call_llm(*, route_info, **kwargs):
+                    if threading.current_thread() is threading.main_thread():
+                        prefetch = getattr(engine._foreground_call_budget(), "prefetch", None)
+                        if prefetch is not None:
+                            # Finish the already-submitted synthetic calls before advancing the direct clock.
+                            for future in tuple(prefetch.jobs.values()):
+                                future.result(timeout=2)
+                    return provider(route_info=route_info, **kwargs)
+
+                auxiliary = ModuleType("agent.auxiliary_client")
+                auxiliary.call_llm = call_llm
+                patch.setitem(sys.modules, auxiliary.__name__, auxiliary)
+                patch.setattr(engine_module, "extract_before_compaction",
+                              lambda **kwargs: extraction.append(kwargs["serialized_messages"]))
+                schedule_assertions = engine._schedule_pre_compaction_assertions
+
+                def record_assertion_batch(_path, snapshots, _model, _timeout):
+                    extraction.append(tuple(snapshot.store_id for snapshot in snapshots))
+                    engine_module._ASSERTION_EXTRACTION_PROCESS_SLOT.release()
+                    engine._assertion_extraction_idle.set()
+
+                def schedule_and_wait(rows):
+                    scheduled = schedule_assertions(rows)
+                    assert not scheduled or engine._assertion_extraction_idle.wait(2)
+                    return scheduled
+
+                patch.setattr(engine, "_run_assertion_extraction_batch", record_assertion_batch)
+                patch.setattr(engine, "_schedule_pre_compaction_assertions", schedule_and_wait)
+                publish = engine._publish_leaf_node
+
+                def record(node, *args, **kwargs):
+                    result = publish(node, *args, **kwargs)
+                    publications.append(asdict(node))
+                    return result
+
+                patch.setattr(engine, "_publish_leaf_node", record)
+                view = deepcopy(stored)
+                engine.ingest(view)
+                caplog.clear()
+                with caplog.at_level(logging.INFO, logger="hermes_lcm.foreground_prefetch"):
+                    for _ in range(2):
+                        view = engine.compress(view, current_tokens=10_000)
+                        passes.append((list(publications), view, list(extraction)))
+                        publications.clear()
+                        extraction.clear()
+        messages = [(row.levelno, row.getMessage()) for row in caplog.records
+                    if row.name == "hermes_lcm.foreground_prefetch"]
+        return passes, [call for call in provider.calls if call[0]], messages
+
+    serial, workers, messages = observe(1)
+    assert all(publications and extraction for publications, _, extraction in serial)
+    assert not workers
+    assert not messages
+
+    wide, workers, messages = observe(width)
+    assert not workers, f"{switch} started speculative provider calls"
+    assert wide == serial
+    (level, message), = messages
+    assert level == logging.INFO
+    assert message.startswith("LCM foreground prefetch: off while ")
+    assert message.endswith(f"(width forced to 1; configured width={width})")
+
+
+def test_width_one_does_not_read_extraction_or_host_settings(monkeypatch, caplog):
+    from hermes_lcm import foreground_prefetch
+
+    class SerialConfig:
+        foreground_prefetch_width = 1
+
+        def __getattr__(self, name):
+            pytest.fail(f"width 1 read an unexpected setting: {name}")
+
+    def read_host_width(_home):
+        pytest.fail("width 1 read the host configuration")
+
+    monkeypatch.setattr(foreground_prefetch, "hermes_auxiliary_compression_max_concurrency", read_host_width)
+    with caplog.at_level(logging.INFO, logger="hermes_lcm.foreground_prefetch"):
+        assert foreground_prefetch.ForegroundPrefetch.for_config(SerialConfig(), None) is None
+    assert not caplog.records
