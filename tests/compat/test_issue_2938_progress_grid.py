@@ -194,6 +194,8 @@ def child_window(plugin):
     script = d / "child.py"
     script.write_text(CHILD)
     env = {k: v for k, v in __import__("os").environ.items() if not k.startswith(("LCM_", "HERMES_"))}
+    # The host stub is on this process's sys.path (CI adds it there, not to PYTHONPATH); the child needs it too.
+    env["PYTHONPATH"] = __import__("os").pathsep.join(p for p in _sys.path if p)
     proc = subprocess.Popen([_sys.executable, "-B", str(script), plugin, db, str(d)], cwd=str(d), env=env,
                             stderr=subprocess.PIPE, text=True)
     state = {"p": 0}
