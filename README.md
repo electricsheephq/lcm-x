@@ -141,11 +141,11 @@ copy-paste setups per agent type. Externalization and temporal rollups are on by
 ## Project status
 
 This tree is
-[`v0.31.0`](https://github.com/electricsheephq/lcm-x/releases/tag/v0.31.0)
-(plugin `hermes-lcm-x`, engine `lcm-x`), a minor release on v0.30.4 that also carries the v0.30.5 compaction fixes,
-first tagged as the `v0.31.0-rc1` release candidate. The [releases page](https://github.com/electricsheephq/lcm-x/releases) marks the latest stable release.
-Compaction can now work down to a depth target instead of stopping just under its trigger, and background leaf
-preparation yields to turns and pauses on quota or billing refusals; both are off by default.
+[`v0.31.1`](https://github.com/electricsheephq/lcm-x/releases/tag/v0.31.1)
+(plugin `hermes-lcm-x`, engine `lcm-x`), a patch release on [`v0.31.0`](https://github.com/electricsheephq/lcm-x/releases/tag/v0.31.0),
+first tagged as the `v0.31.1-rc1` release candidate. The [releases page](https://github.com/electricsheephq/lcm-x/releases) marks the latest stable release.
+Compaction no longer stalls after a pass escapes more retained rows than its memo keeps (#2819), and with background
+leaf preparation on (off by default), prepared leaves match more often, and the rare row orders of #3191 no longer leave a user's message out of both the summary and the view.
 See [project status](docs/project-status.md) for the release summary,
 the disclosed qualification decisions and current work.
 It requires Hermes 0.21.3 or newer (#1080). It carries
@@ -343,11 +343,11 @@ Expected signals:
 - the normal available-skills index includes `hermes-lcm`; current hosts can
   also resolve the explicit plugin-qualified skill `hermes-lcm-x:hermes-lcm`
 
-Example output for v0.31.0 from a host that registers all 16 tools and lists only LCM-X, with all three opt-in flags enabled:
+Example output for v0.31.1 from a host that registers all 16 tools and lists only LCM-X, with all three opt-in flags enabled:
 
 ```text
 Plugins (1):
-  ✓ hermes-lcm-x v0.31.0 (16 tools)
+  ✓ hermes-lcm-x v0.31.1 (16 tools)
 
 Provider Plugins:
   Context Engine: lcm-x
