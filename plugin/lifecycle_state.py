@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 from .aux_session import _DELEGATE_SOURCE
+from .config import identity_anchor_enabled
 from .db_bootstrap import (
     configure_connection,
     owned_conversation_clause,
@@ -44,6 +45,65 @@ def reowned_session_rows_key(session_id: str) -> str:
 
 def reowned_emission_prefix(prefix: str) -> str:
     return f"reowned_{prefix}"
+
+
+def provisional_publication_owners(
+    conn: sqlite3.Connection,
+    conversation_id: str | None,
+    session_id: str | None,
+    predecessors: list[str] | None = None,
+    *,
+    store_complete: bool = True,
+) -> dict[str, list[str]]:
+    """Session-id owners whose skipped rows a store-complete leaf can cover."""
+    if not store_complete or not identity_anchor_enabled():
+        return {}
+    if not conversation_id or not session_id or conversation_id == session_id:
+        return {}
+    if predecessors is None:
+        predecessors = rotation_predecessor_session_ids(conn, session_id)
+    chain = [session_id, *predecessors]
+    if conversation_id in chain:
+        return {}
+    binding = conn.execute(
+        "SELECT current_session_id FROM lcm_lifecycle_state WHERE conversation_id = ?",
+        (conversation_id,),
+    ).fetchone()
+    if binding is None or binding[0] != session_id:
+        return {}
+    return {source: chain[index:] for index, source in enumerate(chain)}
+
+
+def select_unpublished_provisional_rows(
+    conn: sqlite3.Connection,
+    columns: str,
+    source: str,
+    owners: list[str],
+    start: int,
+    end: int | None,
+    limit: int = -1,
+    *,
+    publishing_node_id: int = 0,
+) -> list:
+    """Read eligible provisional rows; a prior leaf is proof for leaving its sources in place."""
+    return conn.execute(
+        f"""
+        WITH candidates AS MATERIALIZED (
+            SELECT store_id FROM messages
+            WHERE session_id = ? AND conversation_id IN (SELECT value FROM json_each(?))
+              AND store_id > ? AND store_id <= ? AND COALESCE(source, '') != ?
+        )
+        SELECT {columns} FROM candidates AS c CROSS JOIN messages USING (store_id)
+        WHERE c.store_id NOT IN (
+            SELECT source.value FROM summary_nodes AS node, json_each(node.source_ids) AS source
+            WHERE node.source_type = 'messages' AND node.node_id != ?
+              AND source.value IN (SELECT store_id FROM candidates)
+        )
+        ORDER BY c.store_id LIMIT ?
+        """,
+        (source, json.dumps(owners), start, end if end is not None else (1 << 63) - 1,
+         _DELEGATE_SOURCE, publishing_node_id, limit),
+    ).fetchall()
 
 
 class LifecycleBindingChangedError(RuntimeError):
@@ -123,7 +183,7 @@ class LifecycleState:
 
 
 class LifecycleStateStore:
-    def __init__(self, db_path: str | Path):
+    def __init__(self, db_path: str | Path, *, stuck_window_keys: dict[str, bool] | None = None):
         self.db_path = Path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._conn: Optional[sqlite3.Connection] = None
@@ -132,6 +192,7 @@ class LifecycleStateStore:
         # Serialize read-modify-write flows so concurrent binds/frontier
         # advances cannot interleave and regress the checkpoint.
         self._lock = threading.RLock()
+        self._stuck_window_keys = stuck_window_keys if stuck_window_keys is not None else {}
         self._init_db()
 
     def _init_db(self) -> None:
@@ -921,6 +982,21 @@ class LifecycleStateStore:
             conn.rollback()
             raise
 
+    def _clear_stuck_window_candidate(self, conn, session_id, *, before=None):
+        """Keep the one recorded refusal in step with the durable frontier (#3211)."""
+        key = f"stuck_window_candidate:{session_id}"
+        if key not in self._stuck_window_keys:
+            return False
+        if before is None:
+            conn.execute("DELETE FROM metadata WHERE key=?", (key,))
+            return True
+        else:
+            return bool(conn.execute(
+                "DELETE FROM metadata WHERE key=? AND "
+                "CASE WHEN json_valid(value) THEN json_extract(value, '$.frontier') < ? ELSE 0 END",
+                (key, before),
+            ).rowcount)
+
     def advance_frontier(
         self,
         conversation_id: str | None,
@@ -933,6 +1009,7 @@ class LifecycleStateStore:
             state = self.get_by_conversation(conversation_id)
             if state is None or state.current_session_id != session_id:
                 return state
+            frontier = int(frontier_store_id or 0)
             now = time.time()
             conn = self._conn
             assert conn is not None
@@ -947,11 +1024,15 @@ class LifecycleStateStore:
                     updated_at = ?
                 WHERE conversation_id = ? AND current_session_id = ?
                 """,
-                (int(frontier_store_id or 0), now, conversation_id, session_id),
+                (frontier, now, conversation_id, session_id),
             )
             if cursor.rowcount == 0:
                 return self.get_by_conversation(conversation_id)
+            cleared = frontier > state.current_frontier_store_id and self._clear_stuck_window_candidate(
+                conn, session_id, before=frontier)
             conn.commit()
+            if cleared:
+                self._stuck_window_keys.pop(f"stuck_window_candidate:{session_id}", None)
             return self.get_by_conversation(conversation_id)
 
     @staticmethod
@@ -1013,6 +1094,8 @@ class LifecycleStateStore:
         copy_matches=None,
         reowned_store_ids: list[int] | None = None,
         publisher_is_delegate=None,
+        *,
+        store_complete: bool = True,
     ) -> int:
         """Validate and stage one contiguous compaction-frontier advance.
 
@@ -1235,6 +1318,17 @@ class LifecycleStateStore:
                 [*ownership_args, *owned_args],
             ).fetchall():
                 rows_by_store_id[int(row[0])] = row
+        # A store-complete leaf may read skipped provisional rows. Recheck the
+        # interval here too: a row discovered only now must roll back this leaf.
+        provisional_owners = provisional_publication_owners(
+            conn, conversation_id, session_id, predecessors, store_complete=store_complete,
+        )
+        for source, start, end in owned_ranges:
+            if owners := provisional_owners.get(source):
+                for row in select_unpublished_provisional_rows(
+                    conn, "store_id, session_id", source, owners, start, end, publishing_node_id=publication_node_id,
+                ):
+                    rows_by_store_id[int(row[0])] = row
         rows = [rows_by_store_id[store_id] for store_id in sorted(rows_by_store_id)]
         authoritative_ids = [int(row[0]) for row in rows]
         proven_ids = sorted(covered_ids + excluded_ids)
@@ -1289,6 +1383,7 @@ class LifecycleStateStore:
             session_id,
             covered_end,
         )
+        self._clear_stuck_window_candidate(conn, session_id)
         if reowned_ids:
             # Preserve the provisional frontier for its old nodes without leaving S current
             # twice. A stale engine can still write new provisional rows for a later leaf.

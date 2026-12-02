@@ -1,12 +1,12 @@
 {
-  "source_sha": "83574a82428ccda13c18b2d239cea7e4c7e29b32",
-  "tooling_sha": "83574a82428ccda13c18b2d239cea7e4c7e29b32",
+  "source_sha": "e01f27571aafe6267d7377a2c88f8a4af3d5e468",
+  "tooling_sha": "e01f27571aafe6267d7377a2c88f8a4af3d5e468",
   "allowlist_sha256": "83b8bf2418d229639abd5bd72bae468b6263549fa601bb763943864add830f07",
   "builder_version": 2,
   "tooling_dirty": false,
   "readme_omitted_links": [],
-  "file_count": 127,
-  "total_bytes": 5272557,
+  "file_count": 128,
+  "total_bytes": 5322293,
   "files": [
     {
       "path": "LICENSE",
@@ -16,7 +16,7 @@
     {
       "path": "README.md",
       "bytes": 1094,
-      "sha256": "48f8cc0d96076a85594bd6fc6e702e19a599d2c8ac5f0a1b0f0742d696cf57de"
+      "sha256": "3618c5d3b4a0ad0c967863c013f892fea4d074e5a31fe0c5d46e498496390f5f"
     },
     {
       "path": "__init__.py",
@@ -80,33 +80,33 @@
     },
     {
       "path": "command.py",
-      "bytes": 273566,
-      "sha256": "9892d31e68c01462892559ca78f27d443a67711fe4d1a1cb39c35e956f6396ba"
+      "bytes": 275021,
+      "sha256": "221c4d6d5b5c116e22a23be68c0298656f5102cb8483d9224923bfcf0a3bb8a2"
     },
     {
       "path": "command_auth.py",
-      "bytes": 4362,
-      "sha256": "6ae060f438fdc4e88408745f4c0d3793939d58f1da32faa212ff60b9e38526c3"
+      "bytes": 4500,
+      "sha256": "54a72d932c9948a4d56e6dfa3080972f6db79d3a4e4d10c71752def8948edbf9"
     },
     {
       "path": "command_doctor.py",
-      "bytes": 47589,
-      "sha256": "52f0bc30238dd22115705e254d37daedd21707bc2ebd45eec32ce0fc12e8aaf7"
+      "bytes": 47705,
+      "sha256": "1c4a73b0608dc927b8d9e62009ea8f345ee8a9cabeb4f21c9b0b5bdf7c0e9b82"
     },
     {
       "path": "command_router.py",
-      "bytes": 3506,
-      "sha256": "9df62566364402d91c0c3a346e65d734454776461978faf5ba0b2d3638d39f4e"
+      "bytes": 3723,
+      "sha256": "2b462ec6ece8af11dbda089c5851bc7aff62c0f81f4c759277e6751a46015d3e"
     },
     {
       "path": "command_status.py",
-      "bytes": 14896,
-      "sha256": "ce9423e9c1a16a3851cfc67546f846e66b9a71a85ddcdf90b9e14560195f4f5c"
+      "bytes": 15067,
+      "sha256": "9d3a12b61e4152b5fe5d924e41ecfad29d5389cc1c7129117761090c85d5411c"
     },
     {
       "path": "compaction.py",
-      "bytes": 314972,
-      "sha256": "d49f1ada95a12412513b628d4a395ffc982a120d50aabab09c6292799e32ffa8"
+      "bytes": 322503,
+      "sha256": "400d650cb80f9e51b5fe487d69134a35745805cae2fc8f3d76c3cf7ca017ba97"
     },
     {
       "path": "compaction_policy.py",
@@ -135,8 +135,8 @@
     },
     {
       "path": "dag.py",
-      "bytes": 43117,
-      "sha256": "e07ea988ff6f4776b480fe9ff969ac22c7631e2d1623c9bf38ae88e5e8094d11"
+      "bytes": 43808,
+      "sha256": "f180b3973386b7248e57a7f6cad5bcb7e7abf89eeb7963a2a70fdcabdc21e816"
     },
     {
       "path": "db_bootstrap.py",
@@ -165,8 +165,8 @@
     },
     {
       "path": "engine.py",
-      "bytes": 739284,
-      "sha256": "4dc38b30182d9630dd5183f65647bba9b60744f06c67b9a0675fc15105e4cf19"
+      "bytes": 739754,
+      "sha256": "f1d9e86232166e80114295b6ef137281091d88dd8aca85b1e444de3359b02377"
     },
     {
       "path": "engine_registry.py",
@@ -265,8 +265,8 @@
     },
     {
       "path": "identity_anchor.py",
-      "bytes": 145895,
-      "sha256": "a141113e3c7e24143f4a09dc5760df0db60ad877491bed143f085358439660fe"
+      "bytes": 146925,
+      "sha256": "72ec104ebc82a791c3d95159d22887e43d7c277c825b167911af4f03dc1dbc0b"
     },
     {
       "path": "inactive_record.py",
@@ -330,8 +330,8 @@
     },
     {
       "path": "lifecycle_state.py",
-      "bytes": 57421,
-      "sha256": "a7eb103f9c87f95d1fb6a42258eae3a051f59d1bc80e736c3903e4ce522e90b6"
+      "bytes": 61583,
+      "sha256": "34ebffa723f67dea7ede24079e3ed8620014e79189711149a522015cdc81d8bc"
     },
     {
       "path": "maintenance.py",
@@ -535,13 +535,13 @@
     },
     {
       "path": "skills/hermes-lcm/references/configuration.md",
-      "bytes": 53677,
-      "sha256": "6fe984ecf87a73167334b3db13d73eca1f1553c7fa4acb6ab3aeb72e88edc1db"
+      "bytes": 53692,
+      "sha256": "dbb94e4194777e972513c8f8b8f95563847279e15d72c56ceb1aea23aeac6172"
     },
     {
       "path": "skills/hermes-lcm/references/diagnostics.md",
-      "bytes": 11946,
-      "sha256": "a2960e90bb31137b02958efd000a1782291598561ca79fef7f565da093b38e13"
+      "bytes": 13536,
+      "sha256": "af8c80f1c30d439cdaa603453f280a2cf65728639c9131b72559e0af078be390"
     },
     {
       "path": "skills/hermes-lcm/references/recall-policy.md",
@@ -570,13 +570,18 @@
     },
     {
       "path": "store.py",
-      "bytes": 149992,
-      "sha256": "92e61eb3e26a0ff14e135b030dd8201cac4869dc079946e468516a78aa26a9f1"
+      "bytes": 152744,
+      "sha256": "bb76fcda834dca22ecff9c55b050b6bd94d93f88ae3322e19af56796a3de1eb0"
     },
     {
       "path": "store_complete.py",
-      "bytes": 61429,
-      "sha256": "e5ccb8f4ff83e4b799af39deef357eb0cfe3db8139d406d60cb7a58235c075f1"
+      "bytes": 62100,
+      "sha256": "35bed878ab5b07a24fb9cf1e1246731ca80187378337c1f252cedb6de556d945"
+    },
+    {
+      "path": "stuck_window.py",
+      "bytes": 28727,
+      "sha256": "af660541ae4ad09e6ecedd4579441ae5ffaf25456edf0529da7e8b8665429b02"
     },
     {
       "path": "summary_attempt.py",
