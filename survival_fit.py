@@ -357,7 +357,7 @@ class SurvivalFitMixin:
 
     def _survival_fit(self, messages, result, observed_tokens, reason: str, *, after_exception: bool = False,
                       window_cap: Optional[int] = None, request_cap: Optional[int] = None,
-                      summary_failure: str = "", fit_cause: str = ""):
+                      summary_failure: str = "", fit_cause: str = "", refit_without_omission=None):
         """``result``, or the fitted list when ``result`` is over the survival budget."""
         if not self._session_id or self._bypasses_lcm_context_management():
             return result
@@ -380,7 +380,8 @@ class SurvivalFitMixin:
                 after_exception=after_exception, window_cap=window_cap, request_cap=request_cap, log_skip=False)
             if plan is None:
                 return self._survival_fit(messages, result, observed_tokens, reason,
-                                          after_exception=after_exception, summary_failure=summary_failure, fit_cause=fit_cause)
+                                          after_exception=after_exception, summary_failure=summary_failure, fit_cause=fit_cause,
+                                          **({"refit_without_omission": refit_without_omission} if refit_without_omission else {}))
             exit_fit = False
         else:
             plan, persisted = self._plan_survival_fit(
@@ -388,6 +389,8 @@ class SurvivalFitMixin:
                 after_exception=after_exception, window_cap=window_cap, request_cap=request_cap)
         if plan is None:
             return result
+        if refit_without_omission is not None and (restored := refit_without_omission(plan.fitted)) is not None:
+            return restored
         fitted = self._apply_survival_fit(result, plan, before, budget, reason,
                                           after_exception=after_exception, persisted=persisted, exit_fit=exit_fit,
                                           summary_failure=summary_failure, fit_cause=fit_cause)

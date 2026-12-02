@@ -1149,13 +1149,34 @@ class CompactionMixin:
             ):
                 result = messages
             reason = self._survival_fit_reason or str(self._last_compression_status or "unknown")
+            def restore_escape_leaves(rows):
+                if not binding_changed() and (omission := getattr(budget, "escape_omission", None)):
+                    witnesses, render_escape_leaves = omission
+                    # Check the host restoration in LCMEngine.compress as well as this fit.
+                    if not self._escape_witnesses_remain(witnesses, self._keep_host_compress_rows(messages, rows)):
+                        restored = render_escape_leaves()
+                        if budget.leaves and (guarded := self._guard_uid_covered_drop(restored)) is not restored:
+                            restored = self._sanitize_active_context_messages(scope.before) if scope.uid_trimmed else guarded
+                        self._ingest_cursor = len(restored)
+                        self._survival_fit_emission = None
+                        return restored
+                return None
+
+            def fit(candidate, **kwargs):
+                return self._survival_fit(messages, candidate, current_tokens,
+                    summary_failure=budget.summary_failure if not self._survival_fit_reason else "",
+                    fit_cause=self._last_compression_noop_reason if not self._survival_fit_reason else "",
+                    **self._survival_fit_args(messages, current_tokens, reason, bypass_cooldown,
+                                             automatic=not force and not self._compress_forced_overflow
+                                             and self._last_compression_status != "error"), **kwargs)
+
+            def refit_without_omission(rows):
+                restored = restore_escape_leaves(rows)
+                return fit(restored) if restored is not None else None
+
             before_survival_fit = result
-            result = self._survival_fit(messages, result, current_tokens,
-                                        summary_failure=budget.summary_failure if not self._survival_fit_reason else "",
-                                        fit_cause=self._last_compression_noop_reason if not self._survival_fit_reason else "",
-                                        **self._survival_fit_args(messages, current_tokens, reason, bypass_cooldown,
-                                                                  automatic=not force and not self._compress_forced_overflow
-                                                                  and self._last_compression_status != "error"))
+            result = fit(result, **({"refit_without_omission": refit_without_omission}
+                                   if getattr(budget, "escape_omission", None) else {}))
             if binding_changed():
                 return messages
             comparison = guarded_restore if guarded_restore is not None and result is stubbed_guard_restore else result
@@ -1180,6 +1201,8 @@ class CompactionMixin:
             result = self._keep_host_compress_rows(messages, result, no_progress=restore_no_progress_host_rows)
             if restore_no_progress_host_rows:
                 self._ingest_cursor = len(result)
+            if not hidden_only and (restored := restore_escape_leaves(result)) is not None:
+                result = self._keep_host_compress_rows(messages, fit(restored))
             # #2924 (T1-674): a deadline yield arms no hold; the host's next attempt resumes from committed ingest.
             pending_no_progress = (self._no_progress_candidate and not bypass_cooldown
                     and not getattr(budget, "deadline_yield", False)
