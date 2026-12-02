@@ -183,7 +183,9 @@ from .db_bootstrap import (
 from .reset_state import ResetStateMixin
 from .bypass import BypassMixin
 from .prefix_matching import PrefixMatchingMixin
-from .lifecycle_state import HOST_OCCURRENCE_SNAPSHOT_PREFIX, LifecycleStateStore, reowned_emission_prefix
+from .lifecycle_state import (
+    HOST_OCCURRENCE_SNAPSHOT_PREFIX, DeferredWindowBindingWrite, LifecycleStateStore, reowned_emission_prefix,
+)
 from .message_content import (
     canonical_text,
     canonical_value,
@@ -998,6 +1000,7 @@ class LCMEngine(
         self._window_token = uuid.uuid4().hex
         self._frontier_adoption_pending = False
         self._last_frontier_adoption: Optional[Dict[str, Any]] = None
+        self._window_binding_write: Optional[DeferredWindowBindingWrite] = None  # T1-750 add8: at most one
         self._survival_overhead_observation = None  # #1012 F4: (bound conversation key, largest overhead)
         self._survival_pass_observed = False  # #1107: this compress() recorded the host's figure for its own list
         self._last_survival_fit: Optional[Dict[str, Any]] = None
@@ -1464,6 +1467,8 @@ class LCMEngine(
         # R6-4: survival-fit warnings belong to the store they were raised on.
         self._survival_fit_pending_warning, self._survival_fit_warned = None, set()
         self._survival_overhead_observation = None  # #1012 F4: an overhead peak never crosses profile homes
+        self._drop_window_binding_write()  # #2938 add8: a pending record write never crosses profile homes
+        self._last_frontier_adoption = None  # #2938 review F4: nor does another profile's adoption status
         self.__dict__.pop("_retained_stop_backoffs", None)  # #2815: retained-stop holds never cross homes
         self.emit_automatic_compaction_status = False
         adaptive = self.__dict__.get("_adaptive_retrieval")
@@ -3673,12 +3678,42 @@ class LCMEngine(
         )
 
     def _note_window_binding(self, conversation_id: str | None, session_id: str | None) -> None:
-        """#2938: record which process and engine bound this window; check frontier adoption on the next pass."""
+        """#2938: record which process and engine bound this window; check frontier adoption on the next pass.
+
+        The record carries this bind's own time, also when the bind was a no-op rebind (T1-750 add8). A write that
+        another connection's lock skips is finished by one deferred writer per engine.
+        """
         self._frontier_adoption_pending = True
+        if not conversation_id or not session_id:
+            return
+        bound_at = time.time()
         try:
-            self._lifecycle.record_window_binding(conversation_id, session_id, self._window_token)
+            self._lifecycle.record_window_binding(conversation_id, session_id, self._window_token, bound_at=bound_at)
         except sqlite3.Error:
-            logger.debug("LCM could not record the window binding", exc_info=True)
+            logger.debug("LCM deferred the window-binding record write", exc_info=True)
+            self._defer_window_binding_write(conversation_id, session_id, bound_at)
+
+    def _defer_window_binding_write(self, conversation_id: str, session_id: str, bound_at: float) -> None:
+        pending = self._window_binding_write
+        if pending is not None and pending.store is self._lifecycle and pending.replace(
+                conversation_id, session_id, self._window_token, bound_at):
+            return
+        if pending is not None:
+            pending.drop()
+        self._window_binding_write = DeferredWindowBindingWrite(
+            self._lifecycle, conversation_id, session_id, self._window_token, bound_at).start()
+
+    def _drop_window_binding_write(self, join_s: float = 0.0) -> None:
+        pending, self._window_binding_write = self._window_binding_write, None
+        if pending is not None:
+            pending.drop()
+            if join_s:
+                pending.join(join_s)
+
+    def _drain_window_binding_write(self, timeout: float) -> bool:
+        """Wait for a deferred binding-record write to finish (tests that start one drain it)."""
+        pending = self._window_binding_write
+        return pending is None or pending.join(timeout)
 
     def _register_active_engine_binding(self) -> None:
         session_id = str(self._session_id or "")
@@ -13653,6 +13688,7 @@ class LCMEngine(
     def shutdown(self):
         # #2482: a live delegated child's in-flight or queued store needs this engine open; it is bounded.
         drain_live_child_stores(_aux_session._LIVE_CHILD_SHUTDOWN_DRAIN_S)
+        self._drop_window_binding_write(join_s=1.0)  # #2938 add8: a closing engine writes no deferred record
         with self._compaction_gate:
             self._compaction_closing = True
         sender_capture.retire(self)

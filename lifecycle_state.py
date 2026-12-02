@@ -25,6 +25,7 @@ from typing import Any, Optional
 from .aux_session import _DELEGATE_SOURCE
 from .config import identity_anchor_enabled
 from .db_bootstrap import (
+    SQLITE_BUSY_TIMEOUT_MS,
     configure_connection,
     owned_conversation_clause,
     refuse_schema_version_too_new,
@@ -113,6 +114,65 @@ def select_unpublished_provisional_rows(
 FRONTIER_ADOPTION_GRACE_S = 600.0
 # #2938: the window-binding record is written without waiting on another connection's write lock.
 WINDOW_BINDING_BUSY_TIMEOUT_MS = 50
+WINDOW_BINDING_RETRY_S = 0.1
+
+
+class DeferredWindowBindingWrite:
+    """#2938 (T1-750 add8): finish a window-binding record write that the no-wait attempt skipped.
+
+    One daemon thread, bound to the lifecycle store it was spawned for. It repeats the guarded write in short attempts
+    until the store's normal busy budget (`SQLITE_BUSY_TIMEOUT_MS`) runs out, so the engine can drop it between
+    attempts (profile reset, shutdown). `replace()` hands it the engine's latest bind; the write never puts an older
+    bind over a newer record.
+    """
+
+    def __init__(self, store: "LifecycleStateStore", conversation_id: str, session_id: str, engine_token: str,
+                 bound_at: float) -> None:
+        self.store = store
+        self._lock = threading.Lock()
+        self._args = (conversation_id, session_id, engine_token, bound_at)
+        self._done = False
+        self._dropped = threading.Event()
+        self.thread = threading.Thread(target=self._run, name="lcm-window-binding-write", daemon=True)
+
+    def start(self) -> "DeferredWindowBindingWrite":
+        self.thread.start()
+        return self
+
+    def replace(self, conversation_id: str, session_id: str, engine_token: str, bound_at: float) -> bool:
+        """Write this bind instead of the pending one; False when the writer has finished or was dropped."""
+        with self._lock:
+            if self._done or self._dropped.is_set():
+                return False
+            self._args = (conversation_id, session_id, engine_token, bound_at)
+            return True
+
+    def drop(self) -> None:
+        self._dropped.set()
+
+    def join(self, timeout: float) -> bool:
+        self.thread.join(timeout)
+        return not self.thread.is_alive()
+
+    def _run(self) -> None:
+        deadline = time.monotonic() + SQLITE_BUSY_TIMEOUT_MS / 1000.0
+        try:
+            while not self._dropped.is_set():
+                with self._lock:
+                    args = self._args
+                try:
+                    self.store.record_window_binding(*args[:3], bound_at=args[3])
+                except sqlite3.Error:
+                    if time.monotonic() >= deadline:
+                        return  # the previous record stays; adoption reads it as no proof (the freshness check)
+                    self._dropped.wait(WINDOW_BINDING_RETRY_S)
+                    continue
+                with self._lock:
+                    if self._args is args:
+                        return
+        finally:
+            with self._lock:
+                self._done = True
 
 
 def window_binding_key(conversation_id: str) -> str:
@@ -1072,24 +1132,31 @@ class LifecycleStateStore:
             return self.get_by_conversation(conversation_id)
 
     @_synchronized
-    def record_window_binding(self, conversation_id: str | None, session_id: str | None, engine_token: str) -> None:
+    def record_window_binding(
+        self, conversation_id: str | None, session_id: str | None, engine_token: str, *, bound_at: float | None = None,
+    ) -> None:
         """#2938: name the process and engine that bound this conversation for this session (no DDL).
 
         The write never waits on another connection's write lock: a session start must not stall for the busy
         timeout. Under a held lock it raises at once and the previous record stays; adoption treats a record older
-        than the window's latest bind as no evidence of a gone or left window (`_window_adoption_reason`).
+        than the window's latest bind as no evidence of a gone or left window (`_window_adoption_reason`), and the
+        engine finishes the write later (`DeferredWindowBindingWrite`). `bound_at` is the binding process's own bind
+        time; a write never replaces a record with a later `bound_at` (T1-750 add8).
         """
         if not conversation_id or not session_id:
             return
         record = {"v": 1, "session_id": session_id, "pid": os.getpid(), "host": _process_host(),
-                  "engine": engine_token, "bound_at": time.time()}
+                  "engine": engine_token, "bound_at": time.time() if bound_at is None else bound_at}
         conn = sqlite3.connect(str(self.db_path), timeout=WINDOW_BINDING_BUSY_TIMEOUT_MS / 1000.0,
                                isolation_level=None)
         try:
             conn.execute(f"PRAGMA busy_timeout={WINDOW_BINDING_BUSY_TIMEOUT_MS}")
             conn.execute(
                 "INSERT INTO metadata (key, value) VALUES (?, ?) "
-                "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                "ON CONFLICT(key) DO UPDATE SET value = excluded.value "
+                "WHERE CASE WHEN json_valid(metadata.value) "
+                "THEN json_extract(excluded.value, '$.bound_at') "
+                "> COALESCE(json_extract(metadata.value, '$.bound_at'), -1) ELSE 1 END",
                 (window_binding_key(conversation_id), json.dumps(record, sort_keys=True)),
             )
         finally:
@@ -1113,7 +1180,7 @@ class LifecycleStateStore:
             try:
                 bound_at = float(record.get("bound_at"))
                 pid = int(record.get("pid"))
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, OverflowError):
                 record = None
         if record is not None and record.get("host") == _process_host():
             if (pid == os.getpid() and record.get("engine") == engine_token
