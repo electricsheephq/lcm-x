@@ -13,15 +13,14 @@ leaf preparation, which stays off by default (`LCM_BACKGROUND_LEAF_PREP_ENABLED`
 
 - Fix: compaction no longer stops after a pass escapes more retained rows than its memo keeps (256). Past the cap, the memo
   keeps every escaped row whose host copy is still in view, so later passes can map those rows again. This stops new
-  stalls; a window that an older build already left stuck needs the reset below (#2819, #3209).
+  stalls; a window that an older build already left stuck stays stuck; a reset for it comes in a later
+  v0.31.1 release candidate (#3211) (#2819, #3209).
 - Fix: with background leaf preparation enabled, LCM-X summarises a range in the foreground whenever its prepared leaf would
   remove a message the prepared summary did not read (Refs #3191, #3194).
 - Changed: prepared-leaf host-unit split logs now identify the candidate boundary and explain the refusal using store IDs,
   roles, and counts (#3199).
 - Fix: prepared leaves can promote across hidden rows or oversized stored units while respecting the host prefix, fresh
   tail, and coverage checks (#3201).
-- Fix: a user can preview and reset a compaction window stuck on missing raw store lineage. The reset keeps the fresh tail and
-  leaves the stored originals searchable (#3211, #3213).
 <!-- 3212 entry, only if it joins: - Fix: the check that keeps a prepared leaf's tool calls and results together is exact; a prepared summary is no longer refused because a tool result is repeated later or a later call reuses an earlier call id. One refusal remains, for an orphaned result whose id two later calls reuse before either is answered (#3212). -->
 
 ## v0.31.0 (deeper compaction toward a target, and background leaf preparation that keeps out of the way)
