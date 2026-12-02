@@ -444,6 +444,7 @@ OBSERVED_ATTRIBUTES = (
     "_foreground_budget",
     "_fresh_tail_start",
     "_frontier",
+    REFUSED_INPUT,
     "_frontier_adoption_pending",
     "_generated_context_carrier_remainder",
     "_generated_placeholder_digest_budget_for_active_replay",
