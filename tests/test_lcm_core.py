@@ -121,33 +121,58 @@ class TestModelRouting:
         assert route.provider == "my-provider"
         assert route.model == "model-a"
 
-    def test_canonical_provider_name_stays_model_only_even_if_custom_config_exists(self, monkeypatch):
+    @pytest.mark.parametrize("provider", ["openai", "anthropic", "google", "x-ai"])
+    def test_canonical_provider_name_stays_model_only_even_if_custom_config_exists(self, monkeypatch, provider):
         from hermes_lcm.model_routing import parse_lcm_model_override
 
         self._install_fake_provider_modules(
             monkeypatch,
-            named_custom={"openai-codex": {"base_url": "https://example.invalid/v1"}},
-            registry={"openai-codex": object()},
+            named_custom={provider: {"base_url": "https://example.invalid/v1"}},
+            registry={provider: object()},
         )
+
+        route = parse_lcm_model_override(f"{provider}/model-a")
+
+        assert route.provider is None
+        assert route.model == f"{provider}/model-a"
+
+    @pytest.mark.parametrize("provider", ["openai", "anthropic", "google", "x-ai"])
+    def test_custom_prefixed_canonical_provider_stays_model_only(self, monkeypatch, provider):
+        from hermes_lcm.model_routing import parse_lcm_model_override
+
+        self._install_fake_provider_modules(
+            monkeypatch,
+            named_custom={f"custom:{provider}": {"base_url": "https://example.invalid/v1"}},
+            registry={provider: object()},
+        )
+
+        route = parse_lcm_model_override(f"custom:{provider}/model-a")
+
+        assert route.provider is None
+        assert route.model == f"custom:{provider}/model-a"
+
+    @pytest.mark.parametrize("prefix", ["openai-codex", "custom:openai-codex"])
+    def test_registered_codex_provider_is_split(self, monkeypatch, prefix):
+        from hermes_lcm.model_routing import parse_lcm_model_override
+
+        self._install_fake_provider_modules(
+            monkeypatch, registry={"openai-codex": object()}
+        )
+
+        route = parse_lcm_model_override(f"{prefix}/gpt-5.4-mini")
+
+        assert route.provider == "openai-codex"
+        assert route.model == "gpt-5.4-mini"
+
+    def test_unregistered_codex_provider_stays_model_only(self, monkeypatch):
+        from hermes_lcm.model_routing import parse_lcm_model_override
+
+        self._install_fake_provider_modules(monkeypatch)
 
         route = parse_lcm_model_override("openai-codex/gpt-5.4-mini")
 
         assert route.provider is None
         assert route.model == "openai-codex/gpt-5.4-mini"
-
-    def test_custom_prefixed_canonical_provider_stays_model_only(self, monkeypatch):
-        from hermes_lcm.model_routing import parse_lcm_model_override
-
-        self._install_fake_provider_modules(
-            monkeypatch,
-            named_custom={"custom:openai-codex": {"base_url": "https://example.invalid/v1"}},
-            registry={"openai-codex": object()},
-        )
-
-        route = parse_lcm_model_override("custom:openai-codex/gpt-5.4-mini")
-
-        assert route.provider is None
-        assert route.model == "custom:openai-codex/gpt-5.4-mini"
 
     def test_config_backed_non_canonical_custom_provider_is_split(self, monkeypatch):
         from hermes_lcm.model_routing import parse_lcm_model_override
@@ -524,6 +549,49 @@ class TestProviderPrefixedAuxiliaryCalls:
         assert all([message["role"] for message in messages] == ["system", "user"] for messages in calls)
         assert summary.strip() != "PROPER_T1_OK"
         assert blocker in summary
+
+    def test_summary_fallback_routes_codex_after_rejected_primary(self, monkeypatch):
+        from hermes_lcm import escalation
+
+        calls = []
+        body = (
+            "- Decision: preserve the approval gate.\n"
+            "Expand for details about: approval gate"
+        )
+
+        def fake_call_llm(**kwargs):
+            calls.append(kwargs)
+            if kwargs.get("provider") != "openai-codex":
+                return self._fake_response("malformed primary response")
+            match = re.search(
+                r'<lcm-summary nonce="([0-9a-f]{32})">',
+                kwargs["messages"][0]["content"],
+            )
+            assert match is not None
+            return self._fake_response(
+                f'<lcm-summary nonce="{match.group(1)}">\n{body}\n</lcm-summary>'
+            )
+
+        self._install_fake_auxiliary_client(monkeypatch, fake_call_llm)
+        TestModelRouting()._install_fake_provider_modules(
+            monkeypatch, registry={"openai-codex": object()}
+        )
+
+        summary, level = escalation.summarize_with_escalation(
+            "Historical decision: preserve the approval gate. " * 80,
+            source_tokens=800,
+            token_budget=100,
+            model="local-model",
+            fallback_models=["openai-codex/gpt-5.4-mini"],
+        )
+
+        assert (summary, level) == (body, 1)
+        assert len(calls) == 2
+        assert "provider" not in calls[0]
+        assert calls[0]["model"] == "local-model"
+        assert calls[1]["provider"] == "openai-codex"
+        assert calls[1]["model"] == "gpt-5.4-mini"
+        assert "base_url" not in calls[1]
 
     def test_summary_fallback_chain_uses_next_model_after_primary_failure(self, monkeypatch):
         from hermes_lcm import escalation

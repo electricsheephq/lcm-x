@@ -1,0 +1,1 @@
+- Fix: explicit `openai-codex/<model>` auxiliary overrides select the registered Hermes Codex provider instead of inheriting the task's default endpoint. `custom:openai-codex/<model>` normalizes to the same built-in provider; other canonical model namespaces remain unchanged.
