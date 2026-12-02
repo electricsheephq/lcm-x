@@ -8,7 +8,7 @@ import pytest
 
 from hermes_lcm import escalation
 from hermes_lcm.engine import LCMEngine
-from hermes_lcm.foreground_prefetch import ForegroundPrefetch, effective_width
+from hermes_lcm.foreground_prefetch import ForegroundPrefetch
 from tests.behaviour import compress_trace_harness as harness
 from tests.test_foreground_prefetch import COUNTS
 
@@ -68,12 +68,14 @@ def test_t2_trace_publication_parity(case, tmp_path, monkeypatch):
         return result
 
     def compress(engine, *args, **kwargs):
-        width = effective_width(engine._config, engine._hermes_home)
         budget = engine._foreground_budget
         # Some trace scenarios drive the private entry with a supplied budget.
-        if width == 1 or budget is None or getattr(budget, "prefetch", None) is not None:
+        if budget is None or getattr(budget, "prefetch", None) is not None:
             return original_compress(engine, *args, **kwargs)
-        prefetch = budget.prefetch = ForegroundPrefetch(width)
+        prefetch = ForegroundPrefetch.for_config(engine._config, engine._hermes_home)
+        if prefetch is None:
+            return original_compress(engine, *args, **kwargs)
+        budget.prefetch = prefetch
         try:
             return original_compress(engine, *args, **kwargs)
         finally:
@@ -117,6 +119,8 @@ def test_t2_trace_publication_parity(case, tmp_path, monkeypatch):
         return list(publications), returned, counts
 
     def compare(scenario, *, require_hit):
+        overrides = dict(scenario.overrides)
+        extraction_on = overrides.get("extraction_enabled") or overrides.get("assertion_extraction_enabled")
         baseline, returned, counts = observe(scenario, 1)
         assert len(baseline) >= 2
         assert not counts
@@ -124,6 +128,9 @@ def test_t2_trace_publication_parity(case, tmp_path, monkeypatch):
             wide, wide_returned, counts = observe(scenario, width)
             assert wide == baseline
             assert wide_returned == returned
+            if extraction_on:
+                assert not counts
+                continue
             assert counts
             if require_hit:
                 assert any(hits > 0 for _, _, hits, _ in counts)

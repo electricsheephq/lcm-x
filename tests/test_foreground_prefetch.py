@@ -672,11 +672,11 @@ def test_p1_prediction_miss_does_not_schedule_a_refused_leaf(tmp_path, monkeypat
 
     def observe(width):
         clock = Clock()
-        scheduled, stops, waits = [], [], []
+        events, stops = [], []
 
         class Miss(Future):
             def result(self, timeout=None):
-                waits.append(timeout)
+                events.append("prediction miss")
                 return None
 
         def start(prefetch, *_args, **_kwargs):
@@ -685,14 +685,20 @@ def test_p1_prediction_miss_does_not_schedule_a_refused_leaf(tmp_path, monkeypat
             prefetch.pending.clear()
 
         def instrument(engine, patch):
-            engine._config.assertion_extraction_enabled = True
-            patch.setattr(engine, "_schedule_pre_compaction_assertions", lambda rows: scheduled.append(list(rows)))
+            assert not engine._config.extraction_enabled and not engine._config.assertion_extraction_enabled
+            select = type(engine)._select_leaf_candidate
             finish = engine._settle_leaf_stop
+
+            def record_live_selection(owner, state, leaf, dependents):
+                if owner is engine:
+                    events.append("live selection")
+                return select(owner, state, leaf, dependents)
 
             def record_stop(state, warn):
                 finish(state, warn)
                 stops.append(state.sweep_stop_reason)
 
+            patch.setattr(type(engine), "_select_leaf_candidate", record_live_selection)
             patch.setattr(engine, "_settle_leaf_stop", record_stop)
             patch.setattr(foreground_prefetch.ForegroundPrefetch, "_start", start)
 
@@ -700,12 +706,10 @@ def test_p1_prediction_miss_does_not_schedule_a_refused_leaf(tmp_path, monkeypat
                                            clock=clock, instrument=instrument)
         assert len(leaves) == len(provider.calls) == 1
         assert stops == ["soft_target_reached"]
-        assert bool(waits) == (width > 1)
-        return leaves, returned, scheduled
+        assert events == (["live selection", "prediction miss"] if width > 1 else ["live selection"])
+        return leaves, returned
 
-    serial = observe(1)
-    assert len(serial[2]) == 1
-    assert observe(2) == serial
+    assert observe(2) == observe(1)
 
 
 def test_p2_admitted_filter_only_leaf_survives_selection_crossing_cutoff(tmp_path, monkeypatch, caplog):
@@ -950,7 +954,7 @@ def test_r2_f1_failed_confirmation_restores_refused_leaf_input(tmp_path, monkeyp
 
 
 @pytest.mark.parametrize("invalidate", ["deadline", "stop"])
-def test_r2_f2_hit_invalidated_during_assertion_reads_is_not_replayed(tmp_path, monkeypatch, caplog, invalidate):
+def test_r2_f2_hit_invalidated_after_confirmation_is_not_replayed(tmp_path, monkeypatch, caplog, invalidate):
     from hermes_lcm import foreground_prefetch
 
     def observe(width):
@@ -958,30 +962,25 @@ def test_r2_f2_hit_invalidated_during_assertion_reads_is_not_replayed(tmp_path, 
         stops, confirmed = [], []
 
         def instrument(engine, patch):
-            engine._config.assertion_extraction_enabled = True
+            assert not engine._config.extraction_enabled and not engine._config.assertion_extraction_enabled
             confirm = foreground_prefetch.ForegroundPrefetch.confirm_leaf
             settle = engine._settle_leaf_stop
 
             def record_confirmation(prefetch, live, state, leaf):
                 result = confirm(prefetch, live, state, leaf)
                 assert result is not None
-                confirmed.append(prefetch)
+                confirmed.append(result)
+                if invalidate == "deadline":
+                    clock.now = state.budget.summary_deadline() + 1
+                else:
+                    prefetch.stop()
                 return result
-
-            def assertion_reads(_rows):
-                if confirmed:
-                    if invalidate == "deadline":
-                        budget = engine._foreground_call_budget()
-                        clock.now = budget.summary_deadline() + 1
-                    else:
-                        confirmed[-1].stop()
 
             def record_stop(state, warn):
                 settle(state, warn)
                 stops.append((state.sweep_stop_reason, state.noop_reason))
 
             patch.setattr(foreground_prefetch.ForegroundPrefetch, "confirm_leaf", record_confirmation)
-            patch.setattr(engine, "_schedule_pre_compaction_assertions", assertion_reads)
             patch.setattr(engine, "_settle_leaf_stop", record_stop)
 
         leaves, returned, counts, _ = run(tmp_path / str(width), monkeypatch, caplog, width, soft=35,
@@ -1140,8 +1139,7 @@ def test_foreground_prefetch_respects_extraction_switches(tmp_path, monkeypatch,
 
     def observe(configured_width):
         clock = Clock()
-        # Compare assertion batches over the same leaves, independent of the time savings from prefetch.
-        provider = Provider(clock=clock if decision_extraction else None)
+        provider = Provider(clock=clock)
         publications, extraction, passes = [], [], []
         with monkeypatch.context() as patch:
             patch.setattr(time, "monotonic", clock.monotonic)
@@ -1151,10 +1149,11 @@ def test_foreground_prefetch_respects_extraction_switches(tmp_path, monkeypatch,
                 threshold_full_sweep_enabled=True, temporal_rollups_enabled=False,
                 background_leaf_prep_enabled=False, embeddings_enabled=False,
                 large_output_externalization_enabled=False, l3_truncate_tokens=2,
-                foreground_soft_seconds=35 if decision_extraction else 0,
+                foreground_soft_seconds=35,
                 foreground_hard_seconds=185, summary_timeout_ms=60_000,
-                assertions_enabled=True,
-                summary_model="synthetic", foreground_prefetch_width=configured_width, **{switch: True},
+                assertions_enabled=True, extraction_enabled=decision_extraction,
+                assertion_extraction_enabled=not decision_extraction,
+                summary_model="synthetic", foreground_prefetch_width=configured_width,
             ) as engine:
                 def call_llm(*, route_info, **kwargs):
                     if threading.current_thread() is threading.main_thread():
@@ -1196,7 +1195,7 @@ def test_foreground_prefetch_respects_extraction_switches(tmp_path, monkeypatch,
                 engine.ingest(view)
                 caplog.clear()
                 with caplog.at_level(logging.INFO, logger="hermes_lcm.foreground_prefetch"):
-                    for _ in range(2 if decision_extraction else 1):
+                    for _ in range(2):
                         view = engine.compress(view, current_tokens=10_000)
                         passes.append((list(publications), view, list(extraction)))
                         publications.clear()
@@ -1211,17 +1210,12 @@ def test_foreground_prefetch_respects_extraction_switches(tmp_path, monkeypatch,
     assert not messages
 
     wide, workers, messages = observe(width)
+    assert not workers, f"{switch} started speculative provider calls"
     assert wide == serial
-    if decision_extraction:
-        assert not workers, "decision extraction started speculative provider calls"
-        assert messages == [
-            (logging.INFO, "LCM foreground prefetch: off while decision extraction is on "
-             f"(width forced to 1; configured width={width})")
-        ]
-    else:
-        assert workers, "assertion extraction prevented speculative provider calls"
-        counts = [COUNTS.fullmatch(message) for _, message in messages]
-        assert any(match and int(match[3]) > 0 for match in counts), "no prefetched leaf was used"
+    (level, message), = messages
+    assert level == logging.INFO
+    assert message.startswith("LCM foreground prefetch: off while ")
+    assert message.endswith(f"(width forced to 1; configured width={width})")
 
 
 def test_width_one_does_not_read_extraction_or_host_settings(monkeypatch, caplog):
