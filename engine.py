@@ -2772,7 +2772,11 @@ class LCMEngine(
             leaf_prep.discard(store.db_path)
 
     def _prepare_leaves_after_turn(self, history) -> None:
-        """#787 (default off): after a completed turn's ingest, enqueue one background leaf preparation (O(1))."""
+        """Enqueue background preparation after ingest (#787, default off).
+
+        With merge planning enabled, read the frontier once per enqueue and select only
+        when the frontier, cached leaves or sweep target changed.
+        """
         if not getattr(self._config, "background_leaf_prep_enabled", False):
             return
         try:

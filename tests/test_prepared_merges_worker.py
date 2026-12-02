@@ -5,7 +5,7 @@ import re
 import sqlite3
 import threading
 import time
-from dataclasses import FrozenInstanceError
+from dataclasses import FrozenInstanceError, replace
 
 import pytest
 
@@ -245,7 +245,9 @@ def test_a1_foreground_node_receipt(make_engine, model, monkeypatch):
     assert _sweep(engine) == (2, "summary_prefix_target_reached")
     nodes = engine._summary_frontier_nodes()
     receipt = [(vars(node), engine._dag.get_node_provenance(node.node_id)) for node in nodes]
-    print(f"foreground node SHA256={hashlib.sha256(repr(receipt).encode()).hexdigest()}")
+    assert hashlib.sha256(repr(receipt).encode()).hexdigest() == (
+        "6afd36164cfbf939fea3245c82dbdb8969fb6404be409dd1d7c5bc889b06986f"
+    )
 
 
 def _prepare_two_leaves(engine, worker, prep, history):
@@ -351,7 +353,7 @@ def _change_binding(job, column, value):
     "call-slot", "generation", "binding", "frontier",
 ])
 def test_merge_gates_after_leaf_step(make_engine, prep, worker, model, monkeypatch, gate):
-    engine = make_engine(background_leaf_prep_max_calls=1)
+    engine = make_engine()
     _add_nodes(engine)
     prepare_on = prep._prepare_on
 
@@ -375,7 +377,9 @@ def test_merge_gates_after_leaf_step(make_engine, prep, worker, model, monkeypat
         elif gate == "foreground-guard":
             monkeypatch.setattr(job.foreground_guard, "remaining", lambda: leaf_prep._MIN_FOREGROUND_SLOTS - 1)
         elif gate == "background-guard":
-            assert prep._guard(job).try_record_call()
+            guard = prep._guard(job)
+            assert guard.remaining() > guard.max_calls // 2
+            monkeypatch.setattr(guard, "allows", lambda: False)
         elif gate == "call-slot":
             assert prep._call_slot.acquire(blocking=False)
         elif gate == "generation":
@@ -423,7 +427,8 @@ def test_leaves_first_and_shared_limit(make_engine, worker, prep, model, caplog,
         job = worker(engine, view, current_tokens=38_500)
         plans.append(job.merge_plan)
         chains.append(prep.peek_leaf_chain(job))
-        kinds = ["leaf", "leaf"] + (["merge"] * min(2, limit - 2) if enabled else [])
+        merge_count = 2 if limit == 8 else 0
+        kinds = ["leaf", "leaf"] + (["merge"] * merge_count if enabled else [])
         assert [call[0] for call in model] == kinds
         info = [rec.message for rec in caplog.records if rec.levelname == "INFO"]
         log_kinds = [line.split()[2] for line in info if "preparation call:" in line]
@@ -436,17 +441,76 @@ def test_leaves_first_and_shared_limit(make_engine, worker, prep, model, caplog,
             )
     assert not plans[0] and len(plans[1]) == 2
     assert chains[0] == chains[1] and len(chains[1]) == 2
-    assert prep.status()["prepared_merges"] == min(2, limit - 2)
+    assert prep.status()["prepared_merges"] == merge_count
 
 
-def test_level_three_ends_step(make_engine, worker, prep, monkeypatch):
+@pytest.mark.parametrize(("turns", "leaves", "merges"), [(0, 0, 4), (40, 3, 1)])
+def test_merge_keeps_half_of_eight_call_window(make_engine, worker, prep, model, turns, leaves, merges):
+    engine = make_engine(summary_prefix_target_tokens=1)
+    _add_nodes(engine, 10)
+    history = _view(turns) if turns else []
+    if history:
+        engine.ingest(history)
+    job = worker(engine, history, start=False, current_tokens=39_500)
+    assert len(job.merge_plan) == 4
+    if not turns:
+        # A fifth fresh group would still have sources, but the worker must stop at the reserve.
+        fifth = tuple(leaf_prep._MergeSource(node.node_id, node.depth, node.summary, node.token_count)
+                      for node in engine._summary_frontier_nodes()[-2:])
+        assert not set(_ids(fifth)).intersection(node.node_id for group in job.merge_plan for node in group)
+        job = replace(job, merge_plan=(*job.merge_plan, fifth))
+    prep._prepare(job)
+    assert [call[0] for call in model] == ["leaf"] * leaves + ["merge"] * merges
+    assert prep._guard(job).remaining() == 4
+
+
+@pytest.mark.parametrize("limit", [1, 2])
+def test_merge_reserve_stops_escalated_attempts(make_engine, worker, prep, monkeypatch, limit):
+    engine = make_engine(background_leaf_prep_max_calls=limit, summary_fallback_models=["fixture-fallback"])
+    _add_nodes(engine)
+    attempts = []
+
+    def no_summary(prompt, max_tokens, *, model, **kwargs):
+        attempts.append(model)
+        return ""
+
+    monkeypatch.setattr(escalation, "_invoke_summary_llm", no_summary)
+    job = worker(engine)
+    assert attempts == [MODEL] * (limit - 1)
+    assert prep._guard(job).remaining() == 1
+    assert prep.status()["failed"] == prep.status()["cached_merges"] == 0
+
+
+def test_level_three_is_remembered_and_later_groups_continue(make_engine, worker, prep, monkeypatch):
     engine = make_engine()
     _add_nodes(engine)
     calls = []
-    monkeypatch.setattr(escalation, "summarize_with_escalation", lambda **kw: (calls.append(kw) or "", 3))
-    assert len(worker(engine).merge_plan) == 2
-    assert len(calls) == 1
-    assert prep.status()["cached_merges"] == prep.status()["prepared_merges"] == 0
+
+    def summarize(*, text, **kwargs):
+        calls.append(text)
+        if "Frontier source 0" in text:
+            return text, 3
+        if len(calls) == 2:
+            raise lcm_engine.LeafPrepUnavailable("synthetic pause on the second group")
+        return MERGE_SUMMARY, 1
+
+    monkeypatch.setattr(escalation, "summarize_with_escalation", summarize)
+    first = worker(engine)
+    assert len(first.merge_plan) == len(calls) == 2
+    assert "Frontier source 0" in calls[0] and "Frontier source 2" in calls[1]
+    assert prep.status()["cached_merges"] == 0
+    second = worker(engine)
+    assert second.merge_plan == first.merge_plan
+    assert calls[2:] == [calls[1]]
+    assert list(prep._merges[first.key]) == [_ids(first.merge_plan[1])]
+
+    head, *rest = engine._summary_frontier_nodes()
+    changed = replace(head, summary=head.summary + " changed source", token_count=head.token_count + 4)
+    monkeypatch.setattr(engine, "_summary_frontier_nodes", lambda: [changed, *rest])
+    third = worker(engine)
+    assert _ids(third.merge_plan[0]) == _ids(first.merge_plan[0])
+    assert len(calls) == 4 and "changed source" in calls[-1]
+    assert prep.status()["cached_merges"] == 1
 
 
 def test_cached_groups_are_skipped(make_engine, worker, prep, model):
@@ -457,6 +521,23 @@ def test_cached_groups_are_skipped(make_engine, worker, prep, model):
     second = worker(engine)
     assert first.merge_plan == second.merge_plan
     assert len(model) == 2 and prep.status()["prepared_merges"] == 2
+
+
+def test_cached_group_is_kept_when_later_siblings_fill_cache(make_engine, worker, prep, model):
+    engine = make_engine(summary_prefix_target_tokens=1)
+    _add_nodes(engine, 8)
+    job = worker(engine, start=False)
+    assert len(job.merge_plan) == 4
+    prep._prepare(replace(job, merge_plan=job.merge_plan[:1]))
+    first_ids = _ids(job.merge_plan[0])
+    cached = prep._merges[job.key][first_ids]
+    for stale_ids in [(101, 102), (103, 104), (105, 106)]:
+        assert prep.cache_merge(job.db_path, job.conversation_id, job.generation,
+                                replace(cached, source_ids=stale_ids))
+    assert next(iter(prep._merges[job.key])) == first_ids
+    prep._prepare(job)
+    assert len(model) == 4
+    assert list(prep._merges[job.key]) == list(map(_ids, job.merge_plan))
 
 
 @pytest.mark.parametrize("movement", ["frontier", "generation"])
@@ -480,6 +561,28 @@ def test_moved_during_call_is_not_cached(make_engine, worker, prep, model, monke
     assert prep.status()["cached_merges"] == prep.status()["prepared_merges"] == 0
 
 
+@pytest.mark.parametrize("turn_started", [True, False])
+def test_merge_step_ends_on_turn_race_or_unexpected_error(make_engine, worker, prep, model, monkeypatch, turn_started):
+    engine = make_engine()
+    _add_nodes(engine)
+    summarize = escalation.summarize_with_escalation
+    starts = []
+
+    def enter_summary(**kwargs):
+        starts.append(kwargs["text"])
+        if not turn_started:
+            raise RuntimeError("synthetic merge summary error")
+        prep.mark_turn("other-session", "turn", active=True)
+        return summarize(**kwargs)
+
+    monkeypatch.setattr(escalation, "summarize_with_escalation", enter_summary)
+    job = worker(engine)
+    assert len(job.merge_plan) == 2 and len(starts) == 1
+    assert not model
+    assert prep.status()["failed"] == int(not turn_started)
+    assert prep.status()["cached_merges"] == 0
+
+
 def test_merge_quota_stop_is_shared_with_next_leaf_job(make_engine, worker, prep, caplog, monkeypatch):
     engine = make_engine(summary_fallback_models=["fixture-fallback"])
     _add_nodes(engine)
@@ -495,7 +598,7 @@ def test_merge_quota_stop_is_shared_with_next_leaf_job(make_engine, worker, prep
     monkeypatch.setattr(escalation, "_invoke_summary_llm", quota)
     job = worker(engine)
     assert prep._quota_until[job.hermes_home, job.db_path] > time.monotonic()
-    assert prep.status()["failed"] == 1 and prep.status()["cached_merges"] == 0
+    assert prep.status()["failed"] == prep.status()["cached_merges"] == 0
     view = _view(25)
     engine.ingest(view)
     worker(engine, view)
@@ -521,22 +624,65 @@ def test_off_scripted_call_log(make_engine, worker, model, caplog):
     assert [call[0] for call in model] == ["leaf", "leaf"]
     assert len(lines) == len(model)
     signature = hashlib.sha256(repr((model, lines)).encode()).hexdigest()
-    print(f"off-script provider and INFO log SHA256={signature}")
+    assert signature == "376a61909e1856c89d2fc87027b967477c16a6ebf9d76e100369eb84da486162"
 
 
-def test_enqueue_plan_cost_2000_nodes(make_engine, worker, monkeypatch):
-    engine = make_engine()
+def test_unchanged_enqueue_uses_no_selections_with_2000_nodes(make_engine, worker, monkeypatch):
+    engine = make_engine(survival_fit=LCMConfig.survival_fit)
     _add_nodes(engine, 2000)
-    elapsed = []
-    plan = leaf_prep._plan_merges
+    select = engine._select_sweep_condensation_group
+    read = engine._summary_frontier_nodes
+    selections = reads = 0
 
-    def timed(engine, job):
-        start = time.perf_counter()
-        try:
-            return plan(engine, job)
-        finally:
-            elapsed.append((time.perf_counter() - start) * 1000)
+    def count_selection(nodes):
+        nonlocal selections
+        selections += 1
+        return select(nodes)
 
-    monkeypatch.setattr(leaf_prep, "_plan_merges", timed)
-    worker(engine, start=False)
-    print(f"2000-node enqueue plan: {elapsed[0]:.3f} ms")
+    def count_read():
+        nonlocal reads
+        reads += 1
+        return read()
+
+    monkeypatch.setattr(engine, "_select_sweep_condensation_group", count_selection)
+    monkeypatch.setattr(engine, "_summary_frontier_nodes", count_read)
+    first = worker(engine, start=False)
+    assert reads == 1 and selections > 0 and first.merge_plan
+    selections = 0
+    assert worker(engine, start=False).merge_plan is first.merge_plan
+    assert reads == 2 and selections == 0
+
+
+def test_plan_rechecks_changed_inputs_and_generation(make_engine, worker, prep, model, monkeypatch):
+    engine = make_engine()
+    _add_nodes(engine)
+    select = engine._select_sweep_condensation_group
+    selections = []
+
+    def count_selection(nodes):
+        selections.append(_ids(nodes))
+        return select(nodes)
+
+    monkeypatch.setattr(engine, "_select_sweep_condensation_group", count_selection)
+    first = worker(engine, start=False)
+    prep.discard(first.db_path)
+    selections.clear()
+    assert worker(engine, start=False).merge_plan == first.merge_plan
+    assert selections  # same inputs, new generation
+
+    history = _view(25)
+    engine._config.background_merge_prep_enabled = False
+    _prepare_two_leaves(engine, worker, prep, history)
+    selections.clear()
+    worker(engine, history, start=False)
+    assert selections and selections[0][-2:] == (0, 0)
+
+    _add_nodes(engine, 2)
+    selections.clear()
+    worker(engine, history, start=False)
+    assert selections
+
+    engine._config.summary_prefix_target_tokens -= 1
+    selections.clear()
+    worker(engine, history, start=False)
+    assert selections
