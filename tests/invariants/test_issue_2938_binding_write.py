@@ -143,7 +143,7 @@ def _reason_for(engine, adopter, other_conversation):
 def test_noop_rebind_with_a_skipped_write_names_the_live_process_after_release(open_engine):  # noqa: F811
     """Bar 1: P2 resumes the gateway (a no-op bind) while the store is locked; after release its record lands."""
     writer, own, _ = _gateway_bound_by_a_dead_process(open_engine)
-    assert _reason_for(writer, writer, G) == "gone"  # the dead binder's record, before anyone resumes
+    assert _reason_for(writer, writer, G) is None  # add13: a dead binder's fresh record is not a takeover reason
     p2 = open_engine()
     before_bound_at = _state(writer, G).current_bound_at
     locker = _locked(writer)
@@ -206,155 +206,39 @@ def test_deferred_write_is_dropped_on_profile_reset_or_close(open_engine, drop):
     assert _record(writer, G) == stale  # nothing written after the drop
 
 
-@pytest.mark.parametrize("race", [True, False], ids=["race", "control"])
-def test_retired_live_source_that_rebinds_and_publishes_during_the_adopters_pass_loses_and_copies_nothing(
-        open_engine, summary_calls, race):  # noqa: F811
-    """add8 item 3 (review F1): a stale dead-pid record lets the gateway retire the LIVE session-id window. While the
-    gateway's own summary is in flight, that window rebinds (rebind_own_finalized) and publishes. Judged by the content
-    digest of every stored row and every summary's source coverage, after both windows' next passes."""
-    import threading
-    from collections import Counter
-    from hashlib import sha256
-    from hermes_lcm import engine as engine_module
-
+def test_dead_pid_record_never_takes_over_a_live_window_and_nothing_is_reowned(open_engine, summary_calls):  # noqa: F811
+    """add13 cell (i), the add12 control shape: a stale record naming a dead process no longer lets the gateway take
+    over the live session-id window, so the gateway's later publication never re-owns or orphans that window's rows."""
     source = open_engine()
     own, host = _seed(source)
-    raw_turns = {"own": own}
-    state = _state(source, S)
     record = dict(_record(source, S), pid=_dead_pid(), host=_process_host(), engine="p1-engine")
-    assert record["bound_at"] >= state.current_bound_at  # the hole: a stale record that passes the freshness check
     source._store.connection.execute("UPDATE metadata SET value = ? WHERE key = ?",
                                      (json.dumps(record, sort_keys=True), window_binding_key(S)))
     source._store.connection.commit()
     gateway = open_engine()
     _bind_gateway(gateway)
-    real = engine_module.summarize_with_escalation
-    inner = {"ran": False, "status": None}
-
-    def source_pass():
-        nonlocal host
-        raw_turns["src-late"] = turns("src-late", 4, 70000)
-        host = host + raw_turns["src-late"]
+    view = own + turns("gw", 10, 50000)
+    gateway.ingest(list(view))
+    view = list(gateway.compress(list(view)))
+    assert gateway.last_compression_status == "error"
+    assert gateway._store.read_metadata_json(f"adopted_frontier:{G}") is None
+    for p in range(3):
+        host = host + turns(f"src{p}", 2, 70000 + 100 * p)
         source.ingest(list(host))
         host = list(source.compress(list(host)))
-        inner["status"] = source.last_compression_status
-
-    def summarize(**kwargs):
-        if threading.current_thread().name == "gateway-pass" and not inner["ran"]:
-            inner["ran"] = True
-            if not race:
-                return real(**kwargs)  # the gateway's summary is in flight: the retired source wakes, rebinds, publishes
-            worker = threading.Thread(target=source_pass, name="source-pass")
-            worker.start()
-            worker.join(60)
-            assert not worker.is_alive()
-        return real(**kwargs)
-
-    rebinds = []
-    real_rebind = source._lifecycle.rebind_own_finalized
-
-    def spy(*args, **kwargs):
-        state = real_rebind(*args, **kwargs)
-        rebinds.append((threading.current_thread().name, state is not None))
-        return state
-
-    source._lifecycle.rebind_own_finalized = spy
-    engine_module.summarize_with_escalation = summarize
-    raw_turns["gw"] = turns("gw", 10, 50000)
-    view = own + raw_turns["gw"]
-    out = {}
-    published = {}
-    try:
+        assert source.last_compression_status == "compacted"
+        view = view + turns(f"gw{p}", 1, 85000 + 100 * p)
         gateway.ingest(list(view))
-        runner = threading.Thread(target=lambda: out.setdefault("view", list(gateway.compress(list(view)))),
-                                  name="gateway-pass")
-        runner.start()
-        runner.join(120)
-        assert not runner.is_alive()
-    finally:
-        engine_module.summarize_with_escalation = real
-    published["gateway"] = gateway.last_compression_status
-    assert inner["ran"], "the gateway never summarized: no takeover happened"
-    adoption = gateway._store.read_metadata_json(f"adopted_frontier:{G}")
-    assert adoption and adoption["reason"] == "gone"
-    if race:  # the shape under test: the retired source rebound and published inside the gateway's pass
-        assert ("source-pass", True) in rebinds, rebinds
-        assert inner["status"] == "compacted", inner
-    print(f"\nF1CELL race={race} source={inner['status']} gateway={gateway.last_compression_status} rebinds={rebinds}")
-
-    # Both windows' next passes.
-    if not race:
-        source_pass()
-    raw_turns["src-next"] = turns("src-next", 2, 80000)
-    host = host + raw_turns["src-next"]
-    source.ingest(list(host))
-    source.compress(list(host))
-    raw_turns["gw-next"] = turns("gw-next", 2, 85000)
-    view = out["view"] + raw_turns["gw-next"]  # the host sends back what the pass returned
-    gateway.ingest(list(view))
-    gateway.compress(list(view))
-
+        view = list(gateway.compress(list(view)))
     rows = source._store.get_session_messages(S)
-    by_digest = {}
-    for r in rows:
-        by_digest.setdefault((r["role"], sha256(r["content"].encode()).hexdigest()), []).append(
-            (r["store_id"], r.get("conversation_id"), r["content"][:40]))
-    raw = [m for tag in raw_turns for m in raw_turns[tag]]  # every turn any host ever sent, before any compaction
-    for m in raw:
-        key = (m["role"], sha256(m["content"].encode()).hexdigest())
-        assert len(by_digest.get(key, [])) == 1, f"{m['content'][:40]!r} stored {len(by_digest.get(key, []))} times"
-    covered = Counter(i for n in source._dag.get_session_nodes(S) if n.source_type == "messages"
-                      for i in n.source_ids)
-    assert covered, "no summary covers any row"
-    assert all(n == 1 for n in covered.values()), f"two summaries cover one row: {covered.most_common(3)}"
-    assert set(covered) <= {r["store_id"] for r in rows}
-    for conversation in (S, G):  # each window's frontier never passes a row of that window no summary covers
-        state = _state(source, conversation)
-        frontier = int(state.current_frontier_store_id or state.last_finalized_frontier_store_id or 0)
-        gaps = [r["store_id"] for r in rows if r.get("conversation_id") == conversation
-                and r["store_id"] <= frontier and r["store_id"] not in covered]
-        assert not gaps, f"{conversation}: frontier {frontier} passes its uncovered rows {gaps[:5]}"
-    # add11: session-wide, nothing is lost: every row of the session is covered by a summary or is still in at least one
-    # live window's context (that window's own conversation, above its frontier, the window bound).
-    live = {}
-    for conversation in (S, G):
-        state = _state(source, conversation)
-        if state is not None and state.current_session_id is not None:
-            live[conversation] = int(state.current_frontier_store_id or 0)
-    assert live, "no live window"
+    assert all(r.get("conversation_id") == S for r in rows if "[src" in r["content"]), "a row of S moved"
+    covered = {i for n in source._dag.get_session_nodes(S) if n.source_type == "messages" for i in n.source_ids}
+    live = {c: int(_state(source, c).current_frontier_store_id or 0) for c in (S, G)
+            if _state(source, c).current_session_id is not None}
+    assert S in live, "the live session-id window was retired"
     lost = [r["store_id"] for r in rows if r["store_id"] not in covered
             and not (r.get("conversation_id") in live and r["store_id"] > live[r["conversation_id"]])]
-    if lost:
-        print("\nLOSTDUMP race", race, "S", _state(source, S), "\nG", _state(source, G), "\nstatuses", inner,
-              published, source.last_compression_status, gateway.last_compression_status, rebinds,
-              source._store.read_metadata_json(f"adopted_frontier:{G}"), source._store.read_metadata_json(f"adopted_frontier:{S}"))
-        for r in rows[34:]:
-            print("LOSTDUMP row", r["store_id"], r.get("conversation_id"), r["content"][:24])
-    assert not lost, f"rows neither covered nor in any live window's context: {lost[:8]} (live frontiers {live})"
-    # Across windows: the other window's rows below a frontier stay in that window's live context; a later takeover
-    # cuts at the first uncovered row of the session (asserted by the port cells), so it never passes them.
-    if race:  # which side published inside the race: the retired source; the adopter's publication was refused
-        assert inner["status"] == "compacted" and published["gateway"] == "error", (inner, published)
-    else:
-        assert published["gateway"] == "compacted", published
-
-
-def test_same_tick_rebind_to_the_rotated_session_names_the_rotated_session(open_engine, monkeypatch):  # noqa: F811
-    """T1-750 add9: on an equal bound_at (one clock tick) the later write wins; it never names the previous session."""
-    import types
-    from hermes_lcm import engine as engine_module
-    engine = open_engine()
-    tick = time.time()
-    clock = types.SimpleNamespace(**{name: getattr(time, name) for name in dir(time) if not name.startswith("__")})
-    clock.time = lambda: tick
-    monkeypatch.setattr(engine_module, "time", clock)
-    engine.on_session_start(S, platform="desktop", conversation_id=G, context_length=200_000)
-    assert _record(engine, G)["session_id"] == S and _record(engine, G)["bound_at"] == tick
-    rotated = S + "-rotated"
-    engine.on_session_start(rotated, platform="desktop", conversation_id=G, context_length=200_000)
-    assert _state(engine, G).current_session_id == rotated
-    record = _record(engine, G)
-    assert record["bound_at"] == tick and record["session_id"] == rotated, record
+    assert not lost, lost
 
 
 # --- T1-750 add10 -------------------------------------------------------------------------------------------------

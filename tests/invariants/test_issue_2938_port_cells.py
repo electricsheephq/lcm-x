@@ -208,6 +208,15 @@ def test_f_process_killed_inside_the_takeover_then_restart_takes_over(open_engin
     nodes = _leaves(engine)
     engine.on_session_start(S, platform="desktop", conversation_id=G, context_length=200_000)
     view = own + turns("gw", 10, 50000)
+    # T1-750 add13: a dead process's record proves nothing; its window is taken over by the idle rule only.
+    first = _pass(engine, view, summary_calls)
+    assert first[0] == "error", first
+    conn = engine._store.connection
+    conn.execute("UPDATE messages SET ingested_at = ingested_at - 601 WHERE session_id = ? AND conversation_id = ?", (S, S))
+    conn.execute("UPDATE lcm_lifecycle_state SET current_bound_at = current_bound_at - 601 WHERE conversation_id = ?", (S,))
+    conn.execute("UPDATE metadata SET value = json_set(value, '$.bound_at', json_extract(value, '$.bound_at') - 601) "
+                 "WHERE key = ?", (f"window_binding:{S}",))
+    conn.commit()
     outcomes = []
     for p in range(3):
         outcomes.append(_pass(engine, view, summary_calls))
