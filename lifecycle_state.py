@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import functools
 import json
+import math
 import os
 import socket
 import sqlite3
@@ -155,24 +156,37 @@ class DeferredWindowBindingWrite:
         return not self.thread.is_alive()
 
     def _run(self) -> None:
-        deadline = time.monotonic() + SQLITE_BUSY_TIMEOUT_MS / 1000.0
+        budget = SQLITE_BUSY_TIMEOUT_MS / 1000.0
+        with self._lock:
+            args, deadline = self._args, time.monotonic() + budget
         try:
             while not self._dropped.is_set():
-                with self._lock:
-                    args = self._args
                 try:
                     self.store.record_window_binding(*args[:3], bound_at=args[3])
-                except sqlite3.Error:
-                    if time.monotonic() >= deadline:
-                        return  # the previous record stays; adoption reads it as no proof (the freshness check)
+                except sqlite3.Error as exc:
+                    with self._lock:  # add10 (R2): finishing and replace() are decided under one lock
+                        if self._args is not args:
+                            args, deadline = self._args, time.monotonic() + budget  # a newer bind: its own budget
+                            continue
+                        if not is_busy_error(exc) or time.monotonic() >= deadline:
+                            self._done = True
+                            return  # the previous record stays; adoption reads it as no proof (the freshness check)
                     self._dropped.wait(WINDOW_BINDING_RETRY_S)
                     continue
                 with self._lock:
                     if self._args is args:
+                        self._done = True
                         return
+                    args, deadline = self._args, time.monotonic() + budget
         finally:
             with self._lock:
                 self._done = True
+
+
+def is_busy_error(exc: BaseException) -> bool:
+    """add10 (N3): only a lock held by another connection is worth a deferred retry."""
+    text = str(exc).lower()
+    return isinstance(exc, sqlite3.OperationalError) and ("locked" in text or "busy" in text)
 
 
 def window_binding_key(conversation_id: str) -> str:
@@ -1156,8 +1170,10 @@ class LifecycleStateStore:
                 "INSERT INTO metadata (key, value) VALUES (?, ?) "
                 "ON CONFLICT(key) DO UPDATE SET value = excluded.value "
                 "WHERE CASE WHEN json_valid(metadata.value) "
-                "THEN json_extract(excluded.value, '$.bound_at') "
-                ">= COALESCE(json_extract(metadata.value, '$.bound_at'), -1) ELSE 1 END",
+                "THEN COALESCE(CAST(json_extract(metadata.value, '$.bound_at') AS REAL) "
+                "BETWEEN -1e300 AND 1e300, 0) = 0 "
+                "OR CAST(json_extract(excluded.value, '$.bound_at') AS REAL) "
+                ">= CAST(json_extract(metadata.value, '$.bound_at') AS REAL) ELSE 1 END",
                 (window_binding_key(conversation_id), json.dumps(record, sort_keys=True)),
             )
         finally:
@@ -1181,8 +1197,10 @@ class LifecycleStateStore:
             try:
                 bound_at = float(record.get("bound_at"))
                 pid = int(record.get("pid"))
+                if not math.isfinite(bound_at):
+                    raise ValueError(bound_at)
             except (TypeError, ValueError, OverflowError):
-                record = None
+                record, bound_at = None, None  # add10 (R7, N4): no record, and no activity from it
         if record is not None and record.get("host") == _process_host():
             if (pid == os.getpid() and record.get("engine") == engine_token
                     and (other.current_bound_at or 0) <= bound_at

@@ -184,7 +184,8 @@ from .reset_state import ResetStateMixin
 from .bypass import BypassMixin
 from .prefix_matching import PrefixMatchingMixin
 from .lifecycle_state import (
-    HOST_OCCURRENCE_SNAPSHOT_PREFIX, DeferredWindowBindingWrite, LifecycleStateStore, reowned_emission_prefix,
+    HOST_OCCURRENCE_SNAPSHOT_PREFIX, DeferredWindowBindingWrite, LifecycleStateStore, is_busy_error,
+    reowned_emission_prefix,
 )
 from .message_content import (
     canonical_text,
@@ -3689,11 +3690,16 @@ class LCMEngine(
         bound_at = time.time()
         try:
             self._lifecycle.record_window_binding(conversation_id, session_id, self._window_token, bound_at=bound_at)
-        except sqlite3.Error:
+        except sqlite3.Error as exc:
+            if not is_busy_error(exc):
+                logger.debug("LCM could not record the window binding", exc_info=True)
+                return
             logger.debug("LCM deferred the window-binding record write", exc_info=True)
             self._defer_window_binding_write(conversation_id, session_id, bound_at)
 
     def _defer_window_binding_write(self, conversation_id: str, session_id: str, bound_at: float) -> None:
+        if self.__dict__.get("_window_binding_closed"):
+            return  # add10 (R4): a closing engine starts no deferred write
         pending = self._window_binding_write
         if pending is not None and pending.store is self._lifecycle and pending.replace(
                 conversation_id, session_id, self._window_token, bound_at):
@@ -13688,6 +13694,7 @@ class LCMEngine(
     def shutdown(self):
         # #2482: a live delegated child's in-flight or queued store needs this engine open; it is bounded.
         drain_live_child_stores(_aux_session._LIVE_CHILD_SHUTDOWN_DRAIN_S)
+        self._window_binding_closed = True  # #2938 add10 (R4): no deferred write starts from here on
         self._drop_window_binding_write(join_s=1.0)  # #2938 add8: a closing engine writes no deferred record
         with self._compaction_gate:
             self._compaction_closing = True
@@ -13711,6 +13718,7 @@ class LCMEngine(
                 self._stable_use_closed = True
 
     def _shutdown_unlocked(self, *, deadline: float):
+        self._drop_window_binding_write(join_s=1.0)  # add10 (R4): one a session start in flight installed
         self._pending_refused_emissions = set()
         snapshot = getattr(self, "_compress_refusal", None)
         if snapshot and snapshot.get("refused") and (store := self._bound_store_unopened()) is not None:
