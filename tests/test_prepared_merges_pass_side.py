@@ -85,9 +85,10 @@ def _seed(engine, nodes, **changes):
     assert prep.cache_merge(path, engine._conversation_id, prep.generation(path), _entry(engine, nodes, **changes))
 
 
-def _run(engine, *, pass_budget=5, deadline=float("inf"), target_tokens=TARGET):
+def _run(engine, *, pass_budget=5, deadline=float("inf"), target_tokens=TARGET, on_cached_merge=None):
     return engine._run_threshold_sweep_condensation(
         target_tokens=target_tokens, pass_budget=pass_budget, deadline=deadline, focus_topic="pass focus",
+        on_cached_merge=on_cached_merge,
     )
 
 
@@ -95,9 +96,10 @@ def _run(engine, *, pass_budget=5, deadline=float("inf"), target_tokens=TARGET):
 def test_published_node_matches_foreground(make_engine, calls, monkeypatch, seeded):
     foreground = make_engine(enabled=False)
     candidate = make_engine()
+    on_cached_merge = Mock()
     monkeypatch.setattr(lcm_engine.time, "time", lambda: 10_000.0)
-    assert _run(foreground) == (1, "summary_prefix_target_reached")
-    assert foreground._sweep_cached_condensation_passes == 0
+    assert _run(foreground, on_cached_merge=on_cached_merge) == (1, "summary_prefix_target_reached")
+    on_cached_merge.assert_not_called()
     assert len(calls) == 1 and calls[0]["focus_topic"] == "pass focus"
     calls.clear()
     if seeded:
@@ -105,8 +107,8 @@ def test_published_node_matches_foreground(make_engine, calls, monkeypatch, seed
         assert leaf_prep.status()["cached_merges"] == 1
         budget = SimpleNamespace(admit=Mock(side_effect=AssertionError("budget admitted")), progress="")
         monkeypatch.setattr(candidate, "_foreground_call_budget", lambda: budget)
-    assert _run(candidate) == (1, "summary_prefix_target_reached")
-    assert candidate._sweep_cached_condensation_passes == int(seeded)
+    assert _run(candidate, on_cached_merge=on_cached_merge) == (1, "summary_prefix_target_reached")
+    assert on_cached_merge.call_count == int(seeded)
     assert len(calls) == (0 if seeded else 1)
     expected, = foreground._summary_frontier_nodes()
     node, = candidate._summary_frontier_nodes()
@@ -281,15 +283,26 @@ def test_cached_merge_retry_after_publication_error(make_engine, calls, monkeypa
 def test_cached_merge_does_not_spend_a_pass(make_engine, calls):
     engine = make_engine(leaves=4)
     nodes = engine._summary_frontier_nodes()
+    on_cached_merge = Mock()
     _seed(engine, nodes[:2])
-    assert _run(engine, pass_budget=1) == (2, "summary_prefix_target_reached")
+    assert _run(engine, pass_budget=1, on_cached_merge=on_cached_merge) == (2, "summary_prefix_target_reached")
     assert [call["text"] for call in calls] == ["Source 2\n\n---\n\nSource 3"]
     assert [node.source_ids for node in engine._summary_frontier_nodes()] == [
         [node.node_id for node in nodes[:2]], [node.node_id for node in nodes[2:]],
     ]
-    assert engine._sweep_cached_condensation_passes == 1
-    assert _run(engine) == (0, "summary_prefix_target_reached")
-    assert engine._sweep_cached_condensation_passes == 0
+    on_cached_merge.assert_called_once_with()
+    on_cached_merge.reset_mock()
+    assert _run(engine, on_cached_merge=on_cached_merge) == (0, "summary_prefix_target_reached")
+    on_cached_merge.assert_not_called()
+
+
+def test_switch_off_does_not_notify_cached_merge(make_engine, calls):
+    engine = make_engine(enabled=False)
+    _seed(engine, engine._summary_frontier_nodes())
+    on_cached_merge = Mock()
+    assert _run(engine, on_cached_merge=on_cached_merge) == (1, "summary_prefix_target_reached")
+    assert len(calls) == 1
+    on_cached_merge.assert_not_called()
 
 
 def test_pre_leaf_cached_merge_preserves_the_reserved_leaf(make_engine, calls, monkeypatch):
@@ -336,7 +349,7 @@ def test_post_drain_has_a_foreground_slot_after_cached_merges(make_engine, calls
     _seed(engine, nodes[:2])
     state = _sweep_state(engine, target=4500)
     assert engine._condense_before_leaves(state) == ("next", None)
-    assert state.pre_leaf_condensation_passes == engine._sweep_cached_condensation_passes == 1
+    assert state.pre_leaf_condensation_passes == leaf_prep.status()["published_merges"] == 1
     assert calls == []
 
     _seed(engine, nodes[2:4])
@@ -345,7 +358,7 @@ def test_post_drain_has_a_foreground_slot_after_cached_merges(make_engine, calls
     state.sweep_target_tokens = TARGET
     assert engine._condense_after_leaves(state, None, Mock()) == ("next", None)
     assert state.condensation_passes == 2
-    assert engine._sweep_cached_condensation_passes == 1
+    assert leaf_prep.status()["published_merges"] == 2  # One cached publication in each phase.
     assert [call["text"] for call in calls] == ["Source 4\n\n---\n\nSource 5"]
 
 
@@ -365,7 +378,7 @@ def test_pre_leaf_lock_charges_only_completed_foreground_merges(make_engine, cal
     monkeypatch.setattr(engine._dag, "add_node", publish)
     assert engine._condense_before_leaves(state) == ("return", state.working_messages)
     assert locked.lcm_completed_condensation_passes == state.pre_leaf_condensation_passes == 2
-    assert engine._sweep_cached_condensation_passes == 1
+    assert leaf_prep.status()["published_merges"] == 1
     assert state.max_leaf_passes == _THRESHOLD_FULL_SWEEP_MAX_PASSES - 1
     assert [call["text"] for call in calls] == ["Source 2\n\n---\n\nSource 3", "Source 4\n\n---\n\nSource 5"]
 

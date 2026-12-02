@@ -809,7 +809,6 @@ class LCMEngine(
         # #667: node ids a condensation has selected, until it publishes or fails; the level 3 repair skips them.
         self._condensation_inflight_ids: Counter[int] = Counter()
         self._condensation_inflight_lock = threading.Lock()
-        self._sweep_cached_condensation_passes = 0
         self._stable_use_owner_thread: int | None = None
         self._stable_use_closed = False
         self._pending_session_tails: list[dict] = []
@@ -11287,13 +11286,14 @@ class LCMEngine(
         deadline: float,
         focus_topic: Optional[str] = None,
         on_stored: Callable[[int, int], None] | None = None,
+        on_cached_merge: Callable[[], None] | None = None,
     ) -> tuple[int, str]:
         """Condense an oversized summary frontier within the remaining sweep budget."""
-        self._sweep_cached_condensation_passes = 0
         passes = 0
+        foreground_passes = 0
 
         def foreground_stop_reason() -> str:
-            if passes - self._sweep_cached_condensation_passes >= pass_budget:
+            if foreground_passes >= pass_budget:
                 return "pass_budget_exhausted"
             if time.monotonic() >= deadline:
                 return "time_budget_exhausted"
@@ -11364,7 +11364,11 @@ class LCMEngine(
                 )
                 return passes, "condensation_error"
             passes += 1
-            self._sweep_cached_condensation_passes += used_cached
+            if used_cached:
+                if on_cached_merge is not None:
+                    on_cached_merge()
+            else:
+                foreground_passes += 1
             self._no_progress_candidate = False  # #909/#651: a stored condensation is progress
             self._clear_persisted_no_progress_hold()
             hold = self._no_progress_hold

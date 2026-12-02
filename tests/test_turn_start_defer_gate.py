@@ -462,8 +462,8 @@ def test_ceiling_field_is_appended_last_for_positional_construction():
 
 
 def test_idle_limit_field_keeps_earlier_positions():
-    # #2924: hermes_context_timeout_seconds is appended last, so a positional argument for any earlier field
-    # (database_path here) still lands on that field.
+    # #2924 and #3239: hermes_context_timeout_seconds precedes the final field, background_merge_prep_enabled.
+    # A positional argument for an earlier field (database_path here) still lands on that field.
     import dataclasses
 
     names = [f.name for f in dataclasses.fields(LCMConfig)]
