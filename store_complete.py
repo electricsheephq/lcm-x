@@ -86,6 +86,7 @@ class HiddenBacklog(NamedTuple):
 class StoreCompleteMixin:
     """Mixed into LCMEngine; reads ``self._store``, ``self._lifecycle`` and the identity helpers."""
 
+    _stuck_window_reset_enabled = True  # #3211: engine-only switch
     _retained_escape_enabled = True  # #1162: engine-only kill switch, never a config key
 
     def _store_complete_frontier(self) -> int:
@@ -422,13 +423,14 @@ class StoreCompleteMixin:
         label = self._hidden_backlog_label()
         return {"hidden_rows": label} if label is not None else {}
 
-    def _store_complete_backlog(self, working, leading: int, copy_lookup_out=None) -> HiddenBacklog:
+    def _store_complete_backlog(self, working, leading: int, copy_lookup_out=None, *, full_map=None) -> HiddenBacklog:
         """#581: no host raw chunk, but owned rows the view does not show wait above the frontier and
         below the first retained row: a hidden-only leaf is scheduled instead of a no-op."""
         self._last_hidden_backlog = HiddenBacklog(0, False)
         if not identity_anchor_enabled() or not self._session_id or not self._conversation_id:
             return self._last_hidden_backlog
-        full_map = self._get_store_id_map_for_messages(working[leading:])
+        if full_map is None:
+            full_map = self._get_store_id_map_for_messages(working[leading:])
         frontier = self._store_complete_frontier()
         mapped = set(full_map.values()) | set(self._get_store_ids_for_messages(working[:leading]) if leading else ())
         end = min((store_id - 1 for store_id in mapped if store_id > frontier), default=None)

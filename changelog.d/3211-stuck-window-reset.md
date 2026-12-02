@@ -1,0 +1,1 @@
+- Fix: A user can preview and reset a compaction window stuck on missing raw store lineage. The reset keeps the fresh tail and leaves the stored originals searchable.

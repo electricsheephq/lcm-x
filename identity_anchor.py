@@ -1875,6 +1875,27 @@ class IdentityAnchorMixin:
                 merged.setdefault(digest, sid)
         return merged
 
+    def _retained_escape_memo_strict(self) -> tuple[bool, dict]:
+        """Read the durable memo even when the ordinary cache contains an empty parse fallback."""
+        merged = {}
+        try:
+            for session_id in [self._session_id, *self._identity_anchor_chain()]:
+                key = self._replay_snapshot_metadata_key("retained_escape", session_id)
+                payload = self._store.read_metadata_json(key)
+                if payload is None:
+                    continue
+                if not isinstance(payload, list):
+                    return False, {}
+                for item in payload:
+                    digest, sid = item["identity_sha256"], int(item["store_id"])
+                    if not isinstance(digest, str) or sid <= 0:
+                        return False, {}
+                    merged.setdefault(digest, sid)
+        except Exception:
+            logger.debug("LCM strict retained escape metadata load failed", exc_info=True)
+            return False, {}
+        return True, merged
+
     @staticmethod
     def _retained_escape_digest(identity) -> str:
         return hashlib.sha256(json.dumps(list(identity), ensure_ascii=False, separators=(",", ":")).encode("utf-8")).hexdigest()
