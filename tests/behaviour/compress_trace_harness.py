@@ -541,6 +541,7 @@ OBSERVED_ATTRIBUTES = (
     "_stored_publication_filter_exclusions",
     "_stub_first_exit",
     "_stub_first_exit_now",
+    "_stuck_window_reset_enabled",
     "_summarize_leaf_chunk_with_rescue",
     "_summary_frontier_tokens",
     "_summary_route_available",
@@ -882,6 +883,8 @@ def state(engine: Any, canonical: Canonical) -> dict[str, Any]:
         if name == "_store_complete_substitutes" and not config.host_uid_recognition_enabled():
             continue  # Only UID-recognition passes can populate this scratch map.
         value = observed_attribute(engine, name)
+        if name == "_stuck_window_reset_enabled" and value is True:
+            continue  # The trace records changes from the default switch position.
         if name in {"_session_owner_backoff", "_session_owner_warning_keys"} and not value:
             continue  # No competing-window state before an ownership refusal.
         if name == REFUSED_INPUT and value is None:
@@ -984,8 +987,9 @@ def leaf_selection_probe(engine: Any, case: Scenario, provider: Any, events: Tra
     if case.setup == "prepared-split":
         assert "host_unit_split" in rejections
     if case.setup == "prepared-input-price-change":
-        assert counts["split_input"] == counts["rerun"] == 1
-        assert not pending_rerun and rejections == ["host_unit_split"]
+        assert counts["matched"] == counts["matched_input"] > 0
+        assert counts["split_input"] == counts["rerun"] == 0
+        assert not pending_rerun and not rejections
     events.append("selection probes " + encoded(counts) + " rejections=" + encoded(rejections))
 
 
@@ -1035,8 +1039,8 @@ def observe(case: Scenario, root: Path) -> Trace:
                     while frame is not None:
                         names.add(frame.f_code.co_name)
                         frame = frame.f_back
-                    # The host reprices one image after matching. Real input
-                    # budgeting then cuts the prepared unit and reruns the pass.
+                    # The host reprices one image after matching. The prepared
+                    # recheck still accepts the same covered rows.
                     if (not changed and "_store_complete_input" in names and "_compress_impl" in names
                             and "_match_prepared_leaf" not in names):
                         changed = True

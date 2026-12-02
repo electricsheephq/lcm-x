@@ -30,9 +30,8 @@ except ImportError:  # Standalone reliability scorer / older bench imports.
     from message_content import canonical_text
 
 DEFAULT_LARGE_OUTPUT_DIRNAME = "lcm-large-outputs"
-_EXTERNALIZED_REF_RE = re.compile(
-    r"\[(?:Externalized|GC'd externalized) (?:tool output|payload):.*?;\s*ref=([^;\]\s]+)\]"
-)
+_EXTERNALIZED_OPENER_RE = re.compile(r"\[(?:Externalized|GC'd externalized) (?:tool output|payload):")
+_EXTERNALIZED_REF_RE = re.compile(_EXTERNALIZED_OPENER_RE.pattern + r".*?;\s*ref=([^;\]\s]+)\]")
 _EXTERNALIZED_SEARCH_HEADER_BYTES = 64 * 1024
 _EXTERNALIZED_SEARCH_TAIL_BYTES = 64 * 1024
 
@@ -923,6 +922,19 @@ def is_externalized_placeholder(text: str) -> bool:
     if not stripped or len(stripped) > 512:
         return False
     return bool(_EXTERNALIZED_REF_RE.fullmatch(stripped))
+
+
+def has_embedded_externalized_placeholder(text: str) -> bool:
+    """Return true when replay can extract a marker from a larger text."""
+    return bool(extract_externalized_refs(text)) and not _is_standalone_externalized_placeholder(text)
+
+
+def _is_standalone_externalized_placeholder(text: str) -> bool:
+    stripped = text.strip()
+    # The first match must end at the last character and contain no second opener.
+    match = _EXTERNALIZED_REF_RE.match(stripped)
+    return (match is not None and match.end() == len(stripped)
+            and _EXTERNALIZED_OPENER_RE.search(stripped, 1) is None)
 
 
 def load_externalized_payload(ref: str, *, config, hermes_home: str = "") -> Dict[str, Any] | None:
