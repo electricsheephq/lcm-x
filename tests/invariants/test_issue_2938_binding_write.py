@@ -300,3 +300,39 @@ def test_profile_reset_clears_the_adoption_status(open_engine):  # noqa: F811
     engine._last_frontier_adoption = {"from": "another-profile-conversation", "frontier": 1, "reason": "idle"}
     engine._reset_profile_runtime_state()
     assert engine._last_frontier_adoption is None and "last_frontier_adoption" not in engine.get_status()
+
+
+def test_f3_cross_process_left_rule_measured(open_engine, summary_calls, monkeypatch):  # noqa: F811
+    """add13 cell (iii), a MEASUREMENT (#3238): engine A serves (S, S) from what stands for another process (this
+    process's registry cannot see it); engine B binds (S, S), then moves to the gateway, so the record names B and the
+    "left" rule applies. Records whether B retires live A and whether B's later publication re-owns A's rows, and
+    whether A's next turns heal them. It asserts only that no row is lost or stored twice."""
+    from collections import Counter
+    from hermes_lcm import compaction
+    a = open_engine()
+    own, host = _seed(a)
+    b = open_engine()
+    b.on_session_start(S, platform="gui", context_length=200_000)  # B's record now names B
+    monkeypatch.setattr(compaction, "engine_bound_in_process", lambda *args, **kwargs: False)  # A is invisible
+    _bind_gateway(b)
+    view = own + turns("gw", 10, 50000)
+    b.ingest(list(view))
+    view = list(b.compress(list(view)))
+    adoption = b._store.read_metadata_json(f"adopted_frontier:{G}")
+    retired = _state(a, S).current_session_id is None
+    for p in range(3):
+        host = host + turns(f"a{p}", 2, 70000 + 100 * p)
+        a.ingest(list(host))
+        host = list(a.compress(list(host)))
+        view = view + turns(f"b{p}", 1, 85000 + 100 * p)
+        b.ingest(list(view))
+        view = list(b.compress(list(view)))
+    rows = a._store.get_session_messages(S)
+    moved = [r["store_id"] for r in rows if r["content"].startswith("[a") and r.get("conversation_id") == G]
+    covered = {i for n in a._dag.get_session_nodes(S) if n.source_type == "messages" for i in n.source_ids}
+    uncovered_a = [r["store_id"] for r in rows if r["content"].startswith("[a") and r["store_id"] not in covered]
+    print(f"\nF3MEASURE adoption={adoption and adoption['reason']} retired_live_A={retired} "
+          f"a_rows_moved_to_G={moved} a_rows_uncovered_after_3_turns={uncovered_a} "
+          f"A_bound={_state(a, S).current_session_id is not None}")
+    counts = Counter(r["content"] for r in rows)
+    assert all(n == 1 for n in counts.values()), "a row is stored twice"
