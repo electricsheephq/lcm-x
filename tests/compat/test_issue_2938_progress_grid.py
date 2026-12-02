@@ -145,7 +145,7 @@ def bind_session_window(engine):
 
 
 CHILD = r"""
-import importlib.util, json, sys, time
+import importlib.util, json, os, sys, time
 from pathlib import Path
 plugin, db, d = Path(sys.argv[1]), sys.argv[2], Path(sys.argv[3])
 spec = importlib.util.spec_from_file_location("hermes_lcm", str(plugin / "__init__.py"),
@@ -178,7 +178,9 @@ while not (d / "exit").exists():
         host = host + turns("child%d" % p, 2, 70000 + 100 * p)
         e.ingest(host)
         host = list(e.compress(host))
-        (d / ("done%d" % p)).write_text(json.dumps(dict(status=e.last_compression_status)))
+        # Atomic: the parent polls for this file and must never read it half written.
+        (d / ("done%d.tmp" % p)).write_text(json.dumps(dict(status=e.last_compression_status)))
+        os.replace(d / ("done%d.tmp" % p), d / ("done%d" % p))
         p += 1
     time.sleep(0.02)
 e.shutdown()
