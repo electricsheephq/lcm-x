@@ -75,37 +75,63 @@ would have built the same leaf itself. Otherwise the whole prepared chain is
 dropped and the pass summarises that range in the foreground, as it does with
 preparation off.
 
+### Between turns
+
 ```mermaid
 flowchart TD
-  subgraph BG["Between turns: background preparation"]
-    T["Turn end: ingest stores the new rows"] --> P{"Preparation on, no turn in flight, no ignore patterns, and the host prompt figure at or above the preparation line (trigger minus 15% of the window)?"}
-    P -->|no| IDLE["Nothing is prepared"]
-    P -->|yes| SL["Take the oldest whole chunk of stored rows above the frontier. It ends at a unit boundary and never reaches into the fresh tail"]
-    SL --> G{"Preparation's own call limit: a call left in this window, and at least two foreground calls left?"}
-    G -->|no| WAIT["Stop until the window or the backoff allows a call"]
-    G -->|yes| SUM["One summary call. Keep the prepared leaf in memory with the store ids it covers and a digest of those rows"]
-    SUM -->|"until the low-water mark plus one chunk is covered, at most 16 leaves"| SL
-  end
-  subgraph PASS["At a compaction pass, decision extraction off"]
-    C["A prepared chain starts at the frontier"] --> F{"Same session and same summary route as at preparation?"}
-    F -->|no| REF
-    F -->|yes| M["Probe the leaf against the host list: walk to the slice's last stored row. The walk is not cut by the foreground token budget and never enters the fresh tail"]
-    M --> Q1{"Would a leaf here consume exactly the slice's rows?"}
-    Q1 -->|no| REF
-    Q1 -->|yes| Q2{"Does every tool call keep its result on the same side of the cut?"}
-    Q2 -->|no| REF
-    Q2 -->|yes| Q3{"Is every host row that would be removed represented in the prepared summary's sources?"}
-    Q3 -->|no| REF
-    Q3 -->|yes| RC["Build the real leaf input and run the same three checks on it"]
-    RC -->|fails| REF
-    RC -->|passes| DG{"Do the stored rows still match the digest taken at preparation?"}
-    DG -->|no| REF
-    DG -->|yes| PUB["Publish the prepared leaf: no model call, the frontier moves"]
-    PUB -->|"next prepared leaf"| F
-    REF["Refuse: drop this leaf and the rest of the chain, log the reason and one detail line"] --> FG["The pass summarises that range in the foreground"]
-  end
-  SUM -.->|"ready chain"| C
+  T["Turn ends, new rows stored"] --> P{"Preparation due?"}
+  P -->|no| IDLE["Nothing is prepared"]
+  P -->|yes| SL["Take the oldest whole chunk above the frontier"]
+  SL --> G{"Call allowed?"}
+  G -->|no| WAIT["Wait for the window or the backoff"]
+  G -->|yes| SUM["One summary call, result kept in memory"]
+  SUM -->|"more to cover"| SL
+  SUM -->|"covered, or 16 leaves"| RDY["Prepared chain ready for the next pass"]
 ```
+
+- **Preparation due:** preparation is on, no turn is in flight, no ignore
+  patterns are set, and the host prompt figure is at or above the preparation
+  line (the trigger minus 15% of the window).
+- **The oldest whole chunk:** stored rows above the frontier, ending at a unit
+  boundary, never reaching into the fresh tail. A partial chunk waits for more
+  rows.
+- **Call allowed:** preparation has its own limit
+  (`background_leaf_prep_max_calls` per `background_leaf_prep_window_s`), needs
+  at least two foreground calls left, and needs the summary route available.
+- **Covered:** down to the low-water mark, or the depth target when that is
+  lower, plus one chunk.
+
+### At a compaction pass
+
+```mermaid
+flowchart TD
+  C["Pass starts with a prepared chain at the frontier"] --> F{"Same session and summary route?"}
+  F -->|no| REF
+  F -->|yes| M["Probe: walk the host list to the slice's last stored row"]
+  M --> Q1{"Exactly the slice's rows?"}
+  Q1 -->|no| REF
+  Q1 -->|yes| Q2{"Tool calls keep their results?"}
+  Q2 -->|no| REF
+  Q2 -->|yes| Q3{"Every removed row covered?"}
+  Q3 -->|no| REF
+  Q3 -->|yes| RC{"Same checks on the real leaf input?"}
+  RC -->|fail| REF
+  RC -->|pass| DG{"Stored rows unchanged?"}
+  DG -->|no| REF
+  DG -->|yes| PUB["Publish the prepared leaf, no model call"]
+  PUB -->|"next prepared leaf"| F
+  REF["Refuse: drop the rest of the chain, log the reason and one detail line"] --> FG["The foreground summarises that range"]
+```
+
+- Prepared leaves are used only while decision extraction is off.
+- The probe is not cut by the foreground token budget and never enters the
+  fresh tail.
+- **Exactly the slice's rows:** a leaf built here would consume the same stored
+  rows the prepared summary read, no more and no fewer.
+- **Every removed row covered:** each host row the publication removes is
+  represented in the prepared summary's sources.
+- **Stored rows unchanged:** the rows still match the digest taken at
+  preparation.
 
 Prepared leaves are published before the summary block is condensed. They live
 in memory only, so a restart discards the chain and the next turn above the
