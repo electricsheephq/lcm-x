@@ -1,0 +1,388 @@
+"""#3211 (I1, I2, I11): an operator can reset precisely one recorded stuck window."""
+
+from copy import deepcopy
+import json
+import logging
+import sqlite3
+
+import pytest
+
+from hermes_lcm.command import handle_lcm_command
+from tests.invariants.test_issue_2819_escape_memo_eviction import (
+    ESCAPED, SETTINGS, _retained,
+)
+from tests.invariants.test_issue_2819_trimmed_store import (
+    LINEAGE, _new_turns, _pass, _stalled,
+)
+from tests.test_host_uid_shadow import _state_db
+from tests.test_issue_1162_escape_v0291 import _audit
+from tests.test_issue_1162_retained_escape import _engine, _frontier, _rows
+from tests.test_issue_1162_retained_escape import lines as _shared_lines, summaries as _shared_summaries
+
+lines = _shared_lines
+summaries = _shared_summaries
+
+COMMAND = "doctor repair stuck-window"
+CANDIDATE = "stuck_window_candidate:S"
+RESET = "stuck_window_reset:S"
+WARNING = "LCM stuck-window reset: "
+
+
+@pytest.fixture(autouse=True)
+def enable_escape(monkeypatch):
+    from hermes_lcm.engine import LCMEngine
+
+    monkeypatch.setattr(LCMEngine, "_retained_escape_enabled", True)
+
+
+@pytest.fixture
+def stalled(tmp_path, summaries, lines):
+    engine, view, trace = _stalled(tmp_path, lines)
+    assert all(reason == LINEAGE for reason, _f in trace)
+    try:
+        yield engine, view
+    finally:
+        engine.shutdown()
+
+
+def _metadata(engine, key):
+    return engine._store.read_metadata_json(key)
+
+
+def _snapshot(engine):
+    return _rows(engine), engine._store.connection.execute(
+        "SELECT key,value FROM metadata ORDER BY key"
+    ).fetchall()
+
+
+def _dry(engine):
+    return handle_lcm_command(COMMAND, engine)
+
+
+def _arm(engine):
+    assert "armed" in handle_lcm_command(COMMAND + " apply", engine).lower()
+
+
+def _append(engine, view, prefix, stamp):
+    view = [*view, *_new_turns(prefix, 1, stamp)]
+    engine.ingest(view)
+    engine._ingest_cursor = len(view)
+    return view
+
+
+def _warnings(lines):
+    return [msg for level, msg in lines if level == logging.WARNING and msg.startswith(WARNING)]
+
+
+def test_reset_trimmed_store(stalled, tmp_path, lines):
+    engine, view = stalled
+    rows, metadata = _snapshot(engine)
+    r_ids = [r["store_id"] for r in rows[:ESCAPED]]
+    frontier = _frontier(engine)
+    boundary = next(r["store_id"] for r in rows if r["store_id"] > frontier)
+    assert engine._store.connection.execute(
+        "SELECT store_id,kind,proof_kind FROM host_uid_bindings "
+        "WHERE store_id <= ? ORDER BY store_id", (r_ids[-1],)
+    ).fetchall() == [(sid, "canonical", "stored_new") for sid in r_ids]
+    dry = _dry(engine)
+    assert "707" in dry and "endpoints" in dry
+    assert f"{r_ids[1]}..{r_ids[-1]}" in dry and f"boundary={boundary}" in dry
+    assert _snapshot(engine) == (rows, metadata)
+    assert COMMAND in handle_lcm_command("status", engine)
+    _arm(engine)
+    view, step = _pass(engine, view, lines)
+    assert step["frontier"] > frontier
+    assert engine._last_compress_leaves[1] >= 1
+    assert view[0]["content"].count("[R0001]") == 1
+    assert not any("[R0002]" in m.get("content", "") for m in view)
+    assert _rows(engine) == rows
+    assert len(_warnings(lines)) == 1
+
+    budget = engine._config.leaf_chunk_tokens
+    engine.shutdown()
+    fresh = _engine(tmp_path, False, **SETTINGS)
+    try:
+        fresh._config.leaf_chunk_tokens = fresh._config.dynamic_leaf_chunk_max = budget
+        later = []
+        for i in range(5):
+            view = _append(fresh, view, f"A{i}-", 90_000.0 + i * 10)
+            view, step = _pass(fresh, view, lines)
+            later.append(step["reason"])
+        assert LINEAGE not in later
+        assert _frontier(fresh) > frontier
+        assert len(_rows(fresh)) == len(rows) + 10
+        _audit(fresh)
+        for i, sid in enumerate(r_ids, 1):
+            assert any(r["store_id"] == sid for r in fresh._store.search(f"R{i:04d}"))
+        assert len(_warnings(lines)) == 1
+    finally:
+        fresh.shutdown()
+
+
+def test_a_no_stall(tmp_path, summaries):
+    engine = _engine(tmp_path, False, **SETTINGS)
+    try:
+        before = _snapshot(engine)
+        assert "nothing to reset" in _dry(engine).lower()
+        assert "nothing to reset" in handle_lcm_command(COMMAND + " apply", engine).lower()
+        assert _snapshot(engine) == before
+    finally:
+        engine.shutdown()
+
+
+@pytest.mark.parametrize(("shape", "reason"), [
+    ("b_missing", "no_stored_original"),
+    ("c_two_copies", "ambiguous_occurrence"),
+    ("d_same_object", "repeated_object"),
+    ("e_not_source", "not_a_leaf_source"),
+    ("l_before_boundary", "no_stored_original"),
+    ("q_model_switch", "lossy"),
+    ("q_api_content", "lossy"),
+    ("r_redacted_args", "lossy"),
+    ("s_anchor_replay", "ambiguous_occurrence"),
+    ("s_no_uid", "ambiguous_occurrence"),
+])
+def test_unqualified_runs_are_kept(stalled, lines, monkeypatch, shape, reason):
+    engine, view = stalled
+    _arm(engine)
+    view = list(view)
+    row = view[2]
+    # Modify only the replay input or the stored witness for the selected occurrence.
+    if shape == "c_two_copies":
+        view.insert(2, dict(row))
+    elif shape == "d_same_object":
+        view.insert(2, row)
+    elif shape == "e_not_source":
+        sources = engine._dag.get_leaf_sources_through
+        monkeypatch.setattr(engine._dag, "get_leaf_sources_through",
+                            lambda *args: [hit for hit in sources(*args) if hit[2] != 3])
+    elif shape == "l_before_boundary":
+        twin = {"role": "user", "content": "[U] shared unmapped twin", "timestamp": 97_000.0}
+        view.append(twin)
+        engine.ingest(view)
+        view.insert(ESCAPED, {**twin, "timestamp": 19.25, "message_uid": "unmapped-U"})
+    elif shape == "q_model_switch":
+        note = "[Note: model was just switched from qwen3.8 to kimi-k3 via router.]\n\n"
+        view[2] = {**row, "content": note + row["content"]}
+        assert engine._message_replay_identity(row) == engine._message_replay_identity(view[2])
+    elif shape == "q_api_content":
+        view[2] = {**row, "api_content": [{"type": "text", "text": "additional host bytes"}]}
+    elif shape == "r_redacted_args":
+        from hermes_lcm.ingest_protection import redact_sensitive_value
+
+        row_id = 500
+        calls = [{"id": "call-R500", "type": "function",
+                  "function": {"name": "example", "arguments": '{"password":"sample-007"}'}}]
+        engine._config.sensitive_patterns_enabled = True
+        engine._config.sensitive_patterns = ["password_assignment"]
+        redacted = redact_sensitive_value(calls, engine._config, parse_json_strings=True)
+        changed = deepcopy(calls)
+        changed[0]["function"]["arguments"] = '{"password":"sample-008"}'
+        assert redacted != calls and redacted == redact_sensitive_value(
+            changed, engine._config, parse_json_strings=True)
+        engine._store.connection.execute(
+            "UPDATE messages SET role='assistant', tool_calls=? WHERE store_id=?", (json.dumps(redacted), row_id)
+        )
+        engine._store.connection.commit()
+        key = engine._replay_snapshot_metadata_key("retained_escape")
+        memo = _metadata(engine, key)
+        digest = engine._retained_escape_digest(engine._message_replay_identity(
+            engine._store.get(row_id), stored_row=True))
+        memo.append({"store_id": row_id, "identity_sha256": digest})
+        engine._store.write_metadata_json([key], json.dumps(memo))
+        engine._retained_escape_memos = {}
+        view[row_id - 1] = {**view[row_id - 1], "role": "assistant", "tool_calls": changed}
+    elif shape == "s_anchor_replay":
+        engine._store.connection.execute(
+            "UPDATE host_uid_bindings SET proof_kind='anchor_replay' WHERE store_id=3"
+        )
+        engine._store.connection.commit()
+    elif shape == "s_no_uid":
+        view[2] = {k: v for k, v in row.items() if k != "message_uid"}
+    else:
+        view.insert(2, {"role": "user", "content": "unmapped and unseen", "timestamp": 1.25})
+    engine._ingest_cursor = len(view)
+    before = len(_warnings(lines))
+    out, step = _pass(engine, view, lines)
+    assert LINEAGE == step["reason"]
+    assert row["content"] in out[2]["content"] or row["content"] in out[3]["content"]
+    assert len(_warnings(lines)) == before
+    assert reason in _dry(engine)
+    if shape == "l_before_boundary":
+        sid = next(r["store_id"] for r in _rows(engine) if r["content"] == twin["content"])
+        assert sid not in {hit[2] for hit in engine._dag.get_leaf_sources_through("S", sid)}
+
+
+def test_f_g_fresh_tail_and_new_identical_occurrence(stalled, lines):
+    engine, view = stalled
+    _arm(engine)
+    twin = {**_retained(2), "message_uid": "new-uid", "timestamp": 95_000.0}
+    view = [*view, twin]
+    engine.ingest(view)
+    engine._ingest_cursor = len(view)
+    before = _rows(engine)
+    fresh = view[engine._fresh_tail_start(view):]
+    out, step = _pass(engine, view, lines)
+    assert step["reason"] != LINEAGE and len(_warnings(lines)) == 1
+    assert out[-len(fresh):] == fresh
+    assert _rows(engine) == before
+    assert sum(r["content"] == twin["content"] for r in before) == 2
+    _pass(engine, out, lines)
+    assert _metadata(engine, RESET)["state"] == "done"
+
+
+def test_h_second_apply_is_a_noop(stalled):
+    engine, _ = stalled
+    _arm(engine)
+    before = _snapshot(engine)
+    assert "already pending" in handle_lcm_command(COMMAND + " apply", engine)
+    assert _snapshot(engine) == before
+
+
+def test_i_no_entry_and_switch_off(stalled, lines):
+    engine, view = stalled
+    out, step = _pass(engine, view, lines)
+    assert step["reason"] == LINEAGE and out == view
+    _arm(engine)
+    before = _metadata(engine, RESET)
+    engine._stuck_window_reset_enabled = False
+    assert "nothing to reset" in _dry(engine).lower()
+    out, step = _pass(engine, view, lines)
+    assert step["reason"] == LINEAGE and out == view and not _warnings(lines)
+    assert _metadata(engine, RESET) == before
+
+    # A product frontier advance spends the recorded refusal without another pass.
+    engine._stuck_window_reset_enabled = True
+    engine._lifecycle.advance_frontier("conv", "S", _frontier(engine) + 1)
+    assert _metadata(engine, CANDIDATE) is None
+
+
+def test_j_o_no_leaf_restores_input_and_expires(stalled, lines, monkeypatch):
+    engine, view = stalled
+    _arm(engine)
+    frontier = _frontier(engine)
+    with monkeypatch.context() as patch:
+        patch.setattr(engine, "_select_leaf_candidate", lambda *_: ("break", None))
+        for _ in range(3):
+            out, step = _pass(engine, view, lines)
+            assert out is view and step["frontier"] == frontier
+    assert len(_warnings(lines)) == 3
+    assert any("reset expired after 3" in text for _, text in lines)
+    assert _metadata(engine, CANDIDATE) is None
+    assert _pass(engine, view, lines)[1]["reason"] == LINEAGE
+
+
+def test_k_session_isolation(stalled, lines, tmp_path):
+    engine, view = stalled
+    _arm(engine)
+    pending = _metadata(engine, RESET)
+    assert "could not prove ownership" in handle_lcm_command(
+        COMMAND + " apply", engine, session_context_present=True,
+        session_profile="profile", engine_profile="profile", context_session_id="S2",
+        context_conversation_id="conv",
+    )
+    _state_db(tmp_path, [("S", None, None), ("S2", None, None)])
+    engine.on_session_start("S2", platform="cli", context_length=200_000, conversation_id="conv")
+    assert "nothing to reset" in _dry(engine).lower()
+    _pass(engine, view, lines)
+    assert _metadata(engine, RESET) == pending and not _warnings(lines)
+
+
+def test_l2_unmapped_row_cannot_borrow_tail_id(stalled, lines, monkeypatch, summaries):
+    engine, view = stalled
+    _arm(engine)
+    engine._config.background_leaf_prep_enabled = True
+
+    def unexpected_promotion(*_args, **_kwargs):
+        pytest.fail("the reset must summarize fresh instead of matching a prepared leaf")
+
+    monkeypatch.setattr(engine, "_match_prepared_leaf", unexpected_promotion)
+    before_summaries = len(summaries)
+    twin = {"role": "user", "content": "[T] raw twin without timestamp"}
+    view = [*view, twin]
+    engine.ingest(view)
+    engine._ingest_cursor = len(view)
+    view.insert(ESCAPED + 1, dict(twin))
+    engine._ingest_cursor = len(view)
+    twin_id = _rows(engine)[-1]["store_id"]
+    out, step = _pass(engine, view, lines)
+    assert step["reason"] != LINEAGE
+    assert len(_warnings(lines)) == 1
+    assert len(summaries) == before_summaries + 1
+    assert sum(row == twin for row in out) == 2, "both U and T need their own durability evidence before removal"
+    assert twin_id not in {hit[2] for hit in engine._dag.get_leaf_sources_through("S", twin_id)}
+
+
+@pytest.mark.parametrize("same_digest", [False, True])
+def test_m_changed_window_cancels(stalled, lines, same_digest):
+    engine, view = stalled
+    _arm(engine)
+    if same_digest:
+        # Model a previously recorded interior swap invisible to replay digests.
+        # Keep every other field identical so the real scan must reject on ordered originals.
+        recorded = _metadata(engine, RESET)
+        recorded["originals"][1:3] = reversed(recorded["originals"][1:3])
+        engine._store.write_metadata_json([RESET], json.dumps(recorded))
+        changed = view
+    else:
+        changed = [*view[:2], view[3], view[2], *view[4:]]
+    _pass(engine, changed, lines)
+    assert not _warnings(lines)
+    field = "originals" if same_digest else "digests"
+    assert any(f"recorded refusal ({field})" in text for _, text in lines)
+    assert _metadata(engine, CANDIDATE) is None
+
+
+@pytest.mark.parametrize("cached_corrupt", [False, True])
+def test_n_memo_error_fails_closed(stalled, lines, monkeypatch, cached_corrupt):
+    engine, view = stalled
+    _arm(engine)
+    key = engine._replay_snapshot_metadata_key("retained_escape")
+    engine._retained_escape_memos = {}
+    if cached_corrupt:
+        engine._store.write_metadata_json([key], "{")
+        assert engine._retained_escape_memo() == {}
+    else:
+        read = engine._store.read_metadata_json
+
+        def failing(name):
+            if name == key:
+                raise sqlite3.OperationalError("synthetic memo read failure")
+            return read(name)
+
+        monkeypatch.setattr(engine._store, "read_metadata_json", failing)
+    out, _step = _pass(engine, view, lines)
+    assert out == view and not _warnings(lines)
+
+
+def test_p_host_rejection_reuses_publication_then_adopts(stalled, lines):
+    engine, view = stalled
+    _arm(engine)
+    engine._config.leaf_chunk_tokens = engine._config.dynamic_leaf_chunk_max = 1
+    frontier = _frontier(engine)
+    out, step = _pass(engine, view, lines)
+    assert step["frontier"] > frontier and out != view
+    published = step["frontier"]
+    record = _metadata(engine, RESET)
+    assert record["state"] == "applied_pending_adoption" and record["publication_frontier"] == published
+    assert engine._dag.get_node(record["node"]) is not None
+    engine.record_rejected_compaction()
+    engine.note_turn_complete()
+    retry, step = _pass(engine, view, lines)
+    assert step["frontier"] == published
+    assert not any("[R0002]" in m.get("content", "") for m in retry), lines[-12:]
+    assert len(_warnings(lines)) == 2
+    assert not any("reset adopted" in text for _, text in lines)
+    _pass(engine, retry, lines)
+    assert sum("reset adopted" in text for _, text in lines) == 1
+
+
+def test_t_spent_candidate_is_not_offered(stalled, lines):
+    engine, view = stalled
+    _arm(engine)
+    view, _ = _pass(engine, view, lines)
+    _pass(engine, view, lines)
+    before = _snapshot(engine)
+    assert "nothing to reset" in _dry(engine).lower()
+    assert "nothing to reset" in handle_lcm_command(COMMAND + " apply", engine).lower()
+    assert _snapshot(engine) == before
