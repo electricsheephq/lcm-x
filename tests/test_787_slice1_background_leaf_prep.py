@@ -461,22 +461,25 @@ def _stored_count(engine) -> int:
     ]
 
 
-def test_a_merged_assistant_emission_inside_a_prepared_leaf_is_promoted(
+def test_a_merged_assistant_emission_rejects_preparation_and_foreground_covers_it(
     engine, provider, _isolated
 ):
     view = _emission_crossing(engine)
     _turn_end(engine, view)
     chain = leaf_prep.ready_chain(engine._store.db_path, "conv", 0)
-    stored = _stored_count(engine)
+    assert chain
+    stored = engine._store.get_session_messages("S")
 
-    engine.compress(
+    result = engine.compress(
         _merged(engine, view), current_tokens=tokens.count_messages_tokens(view)
     )
 
-    assert _stored_count(engine) == stored  # the merged message is no new row
-    assert _isolated.counters["promoted"] >= 1
+    assert _isolated.counters["promoted"] == 0
+    assert _isolated.counters["rejected_host_unit_split"] == len(chain)
+    assert provider.on("MainThread") >= 1
+    assert engine._store.get_session_messages("S") == stored
     leaves = _leaf_sources(engine)
-    assert leaves[0] == list(chain[0].covered_store_ids)
+    assert set(chain[0].covered_store_ids) <= set(leaves[0])
     roles = dict(
         engine._store.connection.execute(
             "SELECT store_id, role FROM messages WHERE session_id = 'S'"
@@ -487,6 +490,13 @@ def test_a_merged_assistant_emission_inside_a_prepared_leaf_is_promoted(
     )  # the emission's text row and its tool-call row, both covered
     flat = [store_id for ids in leaves for store_id in ids]
     assert len(flat) == len(set(flat))
+    covered = set(flat)
+    assert {sid for leaf in chain for sid in leaf.covered_store_ids} <= covered
+    returned = [row["content"] for row in result]
+    assert all(
+        row["store_id"] in covered or any(row["content"] in text for text in returned)
+        for row in stored
+    )
 
 
 def test_a_prepared_chunk_ending_inside_an_emission_is_rejected_never_published(

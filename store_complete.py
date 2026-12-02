@@ -472,7 +472,8 @@ class StoreCompleteMixin:
                               accounted_ids=(), scale: int = 1, scanned=None, copy_lookup=None,
                               escape_retained: bool = False, allow_retained_escape: bool = False,
                               lift_allowed: bool = True, prefix_retry: bool = True,
-                              retry_allowed: Optional[bool] = None, retry_budget: Optional[int] = None) -> Optional[list]:
+                              retry_allowed: Optional[bool] = None, retry_budget: Optional[int] = None, *,
+                              prepared_end: Optional[int] = None, fresh_tail_start: Optional[int] = None) -> Optional[list]:
         """``[(input_row, [store_id, ...]), ...]`` in walk order (when the host reordered the leaf,
         ``_store_complete_order`` holds each input row's store-order rank); ``[]`` when the leaf cannot start
         (a retained occurrence, no source rows, or a contiguity cut); None: today's input."""
@@ -500,6 +501,13 @@ class StoreCompleteMixin:
         end = top - 1 if top > frontier else min(  # no host row: hidden backlog below the first retained row
             (store_id - 1 for store_id in set(full_map.values()) - passive
              if store_id > frontier and not escape_retained), default=None)
+        stop = prepared_end
+        if prepared_end is not None:
+            if fresh_tail_start is not None:
+                stop = min((full_map[id(m)] - 1 for m in view[fresh_tail_start:]
+                            if frontier < full_map.get(id(m), 0) <= prepared_end), default=prepared_end)
+            # A prepared slice may narrow the host prefix's scan, never extend it.
+            end = stop if end is None else min(end, stop)
         rows, truncated = scanned if scanned is not None else (
             self._store_complete_owned_rows(frontier, end, carry, scale, passive)
             if end is None or end > frontier else ([], False))
@@ -528,7 +536,9 @@ class StoreCompleteMixin:
             if id(view[idx]) in in_chunk:  # the chunk row's own text is this stored occurrence
                 claims.setdefault(id(view[idx]), []).append(store_id)
                 taken.add(store_id)
-            elif escape_retained:
+            elif escape_retained and not (
+                prepared_end is not None and fresh_tail_start is not None and idx >= fresh_tail_start
+            ):
                 escaped[store_id] = "shown"
             else:  # a retained occurrence: never hidden, the leaf ends before it
                 blocked.add(store_id)
@@ -590,11 +600,12 @@ class StoreCompleteMixin:
                 str(message.get("tool_call_id") or "").strip() in group[0]
             if message.get("role") != "tool":
                 group = []
-                if used + tokens > budget and any(ids_of(m, i) for m, i in out):
+                if prepared_end is None and used + tokens > budget and any(ids_of(m, i) for m, i in out):
                     return False
                 if message.get("tool_calls"):
                     group = [{_tool_call_id(call) for call in message["tool_calls"]}, len(out), used, set()]
-            elif answers and used + tokens > budget and any(ids_of(m, i) for m, i in out[:group[1]]):
+            elif (prepared_end is None and answers and used + tokens > budget
+                  and any(ids_of(m, i) for m, i in out[:group[1]])):
                 # R6-5: a group is admitted whole or not at all, as _select_oldest_leaf_chunk and
                 # tool_group_safe_end admit it: its results cross the budget and the leaf already
                 # covers a stored row, so the leaf ends before the call (a first group is admitted whole).
@@ -612,6 +623,7 @@ class StoreCompleteMixin:
         def emit_chunk(limit) -> bool:
             nonlocal index, dependent
             while index < len(chunk) and (limit is None or position(chunk[index]) < limit):
+                # The prepared scan cap limits rehydration, not host attribution.
                 if group_cut is not None and position(chunk[index]) >= group_cut:
                     return False  # I9: no host half of an escaped tool group is consumed
                 if not take(chunk[index], claims.get(id(chunk[index]), [])):
@@ -690,7 +702,8 @@ class StoreCompleteMixin:
                                                   copy_lookup=copy_lookup, escape_retained=escape_retained,
                                                   allow_retained_escape=allow_retained_escape,
                                                   lift_allowed=lift_allowed, prefix_retry=prefix_retry,
-                                                  retry_allowed=retry_allowed, retry_budget=retry_budget)
+                                                  retry_allowed=retry_allowed, retry_budget=retry_budget,
+                                                  prepared_end=prepared_end, fresh_tail_start=fresh_tail_start)
             else:  # the documented oversized-group exception: admitted as read
                 logger.warning("LCM store-complete leaf: a first tool group is still open after a %d-row scan; "
                                "admitted as read (frontier=%d)", _SCAN_LIMIT * scale, frontier)
@@ -801,7 +814,8 @@ class StoreCompleteMixin:
                                               budget, accounted_ids, scale=scale, scanned=(rows, truncated), copy_lookup=({}, set()),
                                               escape_retained=escape_retained, allow_retained_escape=allow_retained_escape,
                                               lift_allowed=lift_allowed, prefix_retry=prefix_retry,
-                                              retry_allowed=retry_allowed, retry_budget=retry_budget)
+                                              retry_allowed=retry_allowed, retry_budget=retry_budget,
+                                              prepared_end=prepared_end, fresh_tail_start=fresh_tail_start)
         if not out and allow_retained_escape and self._retained_escape_enabled:
             blocked_row = self._store_complete_blocked
             lifted = self._context_aware_leaf_cap() or max(budget, 1) * _SCAN_EXTEND
@@ -813,7 +827,8 @@ class StoreCompleteMixin:
                     budget if blocked_row else lifted, accounted_ids, scale=scale, scanned=(rows, truncated),
                     copy_lookup=copy_lookup, escape_retained=bool(blocked_row) or escape_retained,
                     allow_retained_escape=not escape_retained, lift_allowed=lift_allowed and bool(blocked_row),
-                    prefix_retry=prefix_retry, retry_allowed=retry_allowed, retry_budget=retry_budget)
+                    prefix_retry=prefix_retry, retry_allowed=retry_allowed, retry_budget=retry_budget,
+                    prepared_end=prepared_end, fresh_tail_start=fresh_tail_start)
                 if blocked_row is not None:
                     self._store_complete_blocked = blocked_row
                 return result
@@ -845,7 +860,7 @@ class StoreCompleteMixin:
                     prefix, {id(m): given_claims[id(m)] for m in prefix if id(m) in given_claims}, full_map, view,
                     raw_chunk[:raw_end] if prefix else [], frontier, carry, min(budget, retry_budget),
                     accounted_ids, allow_retained_escape=True, lift_allowed=False, prefix_retry=False,
-                    retry_allowed=False)
+                    retry_allowed=False, prepared_end=prepared_end, fresh_tail_start=fresh_tail_start)
                 if result is None:  # the prefix is today's input; the caller would read None as the whole chunk
                     result = [(message, []) for message in prefix]
                 # A claim of a cut row (a composite or carrier the retry cannot re-identify) may reach this leaf
