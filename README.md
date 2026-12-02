@@ -146,6 +146,8 @@ This tree is
 first tagged as the `v0.31.1-rc1` release candidate. The [releases page](https://github.com/electricsheephq/lcm-x/releases) marks the latest stable release.
 Compaction no longer stalls after a pass escapes more retained rows than its memo keeps (#2819), and with background
 leaf preparation on (off by default), prepared leaves match more often, and the rare row orders of #3191 no longer leave a user's message out of both the summary and the view.
+From `v0.31.1-rc2`, rows a summary skipped are covered before the gateway frontier passes them (#1250), and a user can
+reset a window an earlier build left stuck with `/lcm doctor repair stuck-window` (#3211).
 See [project status](docs/project-status.md) for the release summary,
 the disclosed qualification decisions and current work.
 It requires Hermes 0.21.3 or newer (#1080). It carries
