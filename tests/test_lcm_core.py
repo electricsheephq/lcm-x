@@ -152,11 +152,18 @@ class TestModelRouting:
         assert route.model == f"custom:{provider}/model-a"
 
     @pytest.mark.parametrize("prefix", ["openai-codex", "custom:openai-codex"])
-    def test_registered_codex_provider_is_split(self, monkeypatch, prefix):
+    @pytest.mark.parametrize("custom_collision", [False, True])
+    def test_registered_codex_provider_is_split(self, monkeypatch, prefix, custom_collision):
         from hermes_lcm.model_routing import parse_lcm_model_override
 
+        # A canonical registry ID wins even when custom configuration uses the
+        # same name. Pin this compatibility change rather than hiding it.
+        named_custom = {
+            name: {"base_url": "https://example.invalid/v1"}
+            for name in ("openai-codex", "custom:openai-codex")
+        } if custom_collision else {}
         self._install_fake_provider_modules(
-            monkeypatch, registry={"openai-codex": object()}
+            monkeypatch, named_custom=named_custom, registry={"openai-codex": object()}
         )
 
         route = parse_lcm_model_override(f"{prefix}/gpt-5.4-mini")
