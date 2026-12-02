@@ -9,10 +9,10 @@ import pytest
 
 from hermes_lcm.command import handle_lcm_command
 from tests.invariants.test_issue_2819_escape_memo_eviction import (
-    ESCAPED, SETTINGS, _retained,
+    ESCAPED, SETTINGS, TAIL, _field, _later_budget, _retained,
 )
 from tests.invariants.test_issue_2819_trimmed_store import (
-    LINEAGE, _new_turns, _pass, _stalled,
+    LINEAGE, _new_turns, _pass, _stalled, _trim_like_older_build,
 )
 from tests.test_host_uid_shadow import _state_db
 from tests.test_issue_1162_escape_v0291 import _audit
@@ -119,6 +119,91 @@ def test_reset_trimmed_store(stalled, tmp_path, lines):
         fresh.shutdown()
 
 
+@pytest.mark.parametrize("shape", [
+    "tool_pair", "empty_calls", "list_content", "externalized", "externalized_changed",
+    "stored_name", "host_only_name",
+])
+def test_reset_real_window_shapes(tmp_path, summaries, lines, shape):
+    from hermes_lcm.externalize import extract_externalized_ref, load_externalized_payload
+
+    fields = {8: {}}
+    if shape == "empty_calls":
+        fields[8] = {"role": "assistant", "tool_calls": []}
+    elif shape == "list_content":
+        fields[8] = {"content": [{"text": "[R0008] résumé", "type": "text"}]}
+    else:
+        fields[8] = {"role": "assistant", "tool_calls": [{
+            "id": "call-R8", "type": "function", "function": {"name": "lookup", "arguments": "{}"},
+        }]}
+        fields[9] = {"role": "tool", "tool_call_id": "call-R8"}
+        if shape.startswith("externalized"):
+            fields[9]["content"] = "[R0009] " + "synthetic output " * 800
+        if shape == "stored_name":
+            fields[9].update(name="lookup", tool_name="lookup")
+
+    engine, view = _field(tmp_path, retained_overrides=fields)
+    try:
+        rows = _rows(engine)
+        originals = {i: rows[i - 1] for i in fields}
+        if shape == "empty_calls":
+            assert originals[8]["tool_calls"] is None
+        elif shape == "list_content":
+            assert originals[8]["content"] == json.dumps(fields[8]["content"], ensure_ascii=False, sort_keys=True)
+        else:
+            assert originals[8]["tool_calls"] == fields[8]["tool_calls"]
+            assert originals[9]["tool_call_id"] == fields[9]["tool_call_id"]
+            assert originals[9]["tool_name"] == fields[9].get("tool_name")
+        if shape.startswith("externalized"):
+            assert len(fields[9]["content"]) > engine._config.large_output_externalization_threshold_chars
+            ref = extract_externalized_ref(originals[9]["content"])
+            assert ref
+            payload = load_externalized_payload(ref, config=engine._config, hermes_home=str(tmp_path))
+            assert payload["content"] == fields[9]["content"]
+
+        view, first = _pass(engine, view, lines)
+        assert first["escaped"] == ESCAPED
+        assert {row["store_id"] for row in originals.values()} <= {
+            sid for _, _, sid in engine._dag.get_leaf_sources_through("S", _frontier(engine))
+        }
+        _later_budget(engine, view)
+        _trim_like_older_build(engine)
+        view = [*view, *_new_turns("N", TAIL // 2, 10_000.0)]
+        engine.ingest(view)
+        engine._ingest_cursor = len(view)
+        if shape == "stored_name":
+            # A host copy can spell the persisted tool_name as name.
+            view[8] = {key: value for key, value in view[8].items() if key != "tool_name"}
+        elif shape == "host_only_name":
+            view[8] = {**view[8], "name": "lookup"}
+        elif shape == "externalized_changed":
+            view[8] = {**view[8], "content": fields[9]["content"][:-1] + "!"}
+        copies = [view[i - 1] for i in fields]
+        assert [row["message_uid"] for row in copies] == [f"retained-{i:04d}" for i in fields]
+        if shape.startswith("externalized"):
+            assert copies[1]["content"].startswith("[R0009]")
+        view, step = _pass(engine, view, lines)
+        assert step["reason"] == LINEAGE
+        before = _snapshot(engine)
+        dry = _dry(engine)
+        assert _snapshot(engine) == before
+        if shape in {"externalized_changed", "host_only_name"}:
+            assert "lossy" in dry
+            assert "nothing to reset" in handle_lcm_command(COMMAND + " apply", engine).lower()
+            assert _snapshot(engine) == before
+            assert all(copy in view for copy in copies)
+            assert not _warnings(lines)
+            return
+        assert "707 matched copies" in dry
+        _arm(engine)
+        out, applied = _pass(engine, view, lines)
+        assert applied["frontier"] > step["frontier"]
+        assert len(_warnings(lines)) == 1
+        assert all(copy not in out for copy in copies)
+        assert _rows(engine) == before[0]
+    finally:
+        engine.shutdown()
+
+
 def test_a_no_stall(tmp_path, summaries):
     engine = _engine(tmp_path, False, **SETTINGS)
     try:
@@ -160,7 +245,8 @@ def test_unqualified_runs_are_kept(stalled, lines, monkeypatch, shape, reason):
         twin = {"role": "user", "content": "[U] shared unmapped twin", "timestamp": 97_000.0}
         view.append(twin)
         engine.ingest(view)
-        view.insert(ESCAPED, {**twin, "timestamp": 19.25, "message_uid": "unmapped-U"})
+        unmapped = {**twin, "timestamp": 19.25, "message_uid": "unmapped-U"}
+        view.insert(ESCAPED, unmapped)
     elif shape == "q_model_switch":
         note = "[Note: model was just switched from qwen3.8 to kimi-k3 via router.]\n\n"
         view[2] = {**row, "content": note + row["content"]}
@@ -209,8 +295,8 @@ def test_unqualified_runs_are_kept(stalled, lines, monkeypatch, shape, reason):
     assert len(_warnings(lines)) == before
     assert reason in _dry(engine)
     if shape == "l_before_boundary":
-        sid = next(r["store_id"] for r in _rows(engine) if r["content"] == twin["content"])
-        assert sid not in {hit[2] for hit in engine._dag.get_leaf_sources_through("S", sid)}
+        assert _metadata(engine, CANDIDATE)["stop_position"] == ESCAPED
+        assert out[ESCAPED] == unmapped and out[-1] == twin
 
 
 def test_f_g_fresh_tail_and_new_identical_occurrence(stalled, lines):
@@ -237,6 +323,17 @@ def test_h_second_apply_is_a_noop(stalled):
     before = _snapshot(engine)
     assert "already pending" in handle_lcm_command(COMMAND + " apply", engine)
     assert _snapshot(engine) == before
+
+
+def test_apply_ignores_orphan_pending_record(stalled):
+    engine, _ = stalled
+    _arm(engine)
+    orphan = {**_metadata(engine, RESET), "conversation": "other-conversation"}
+    engine._store.write_metadata_json([RESET], json.dumps(orphan))
+    _arm(engine)
+    record = _metadata(engine, RESET)
+    assert (record["session"], record["conversation"], record["state"]) == ("S", "conv", "armed")
+    assert record["history"] == []
 
 
 def test_i_no_entry_and_switch_off(stalled, lines):
@@ -270,6 +367,33 @@ def test_j_o_no_leaf_restores_input_and_expires(stalled, lines, monkeypatch):
     assert any("reset expired after 3" in text for _, text in lines)
     assert _metadata(engine, CANDIDATE) is None
     assert _pass(engine, view, lines)[1]["reason"] == LINEAGE
+
+
+@pytest.mark.parametrize("retry", [False, True], ids=["publication", "retry"])
+def test_third_attempt_success_can_be_adopted(stalled, lines, monkeypatch, retry):
+    engine, view = stalled
+    _arm(engine)
+    frontier = _frontier(engine)
+    with monkeypatch.context() as patch:
+        patch.setattr(engine, "_select_leaf_candidate", lambda *_: ("break", None))
+        for _ in range(1 if retry else 2):
+            assert _pass(engine, view, lines)[0] is view
+    if retry:
+        engine._config.leaf_chunk_tokens = engine._config.dynamic_leaf_chunk_max = 1
+        _, published = _pass(engine, view, lines)
+        assert published["frontier"] > frontier
+        engine.record_rejected_compaction()
+        engine.note_turn_complete()
+    out, step = _pass(engine, view, lines)
+    assert step["frontier"] > frontier
+    if retry:
+        assert step["frontier"] == published["frontier"]
+    assert out != view
+    record = _metadata(engine, RESET)
+    assert (record["attempts"], record["state"]) == (3, "applied_pending_adoption")
+    _pass(engine, out, lines)
+    assert _metadata(engine, RESET)["state"] == "done"
+    assert not any("reset expired" in text for _, text in lines)
 
 
 def test_k_session_isolation(stalled, lines, tmp_path):

@@ -7,7 +7,15 @@ import logging
 import sqlite3
 import time
 
+from .externalize import (
+    _content_digest_prefix,
+    extract_externalized_ref,
+    is_externalized_placeholder,
+    is_generated_payload_ref_name,
+    load_externalized_payload,
+)
 from .lifecycle_state import LifecyclePublicationConflictError
+from .message_content import canonical_value, normalize_content_value
 from .store import _normalize_observed_at
 
 logger = logging.getLogger(__name__)
@@ -77,6 +85,8 @@ def command(engine, *, apply=False):
             if _binding(engine) != (session, conversation) or store is not engine._bound_store_unopened():
                 return _candidate_text(None)
             reset = _read(store, reset_key) or {}
+            if not _belongs(reset, session, conversation):
+                reset = {}
             if reset.get("state") in _PENDING:
                 return "A reset is already pending for this window."
             candidate = _read(store, candidate_key)
@@ -118,9 +128,37 @@ def status_lines(engine):
 
 
 def _payload(row, *, stored=False):
-    """Compare the durable payload and the host payload, without replay normalization."""
-    fields = ("role", "content", "tool_calls", "tool_call_id", "tool_name" if stored else "name", "api_content")
-    return json.dumps([row.get(key) for key in fields], sort_keys=True, ensure_ascii=False)
+    """Compare storage forms without applying lossy ingest or replay transformations."""
+    content = row.get("content")
+    if not stored and isinstance(content, (list, dict)) and canonical_value(content) is content:
+        content = normalize_content_value(content)
+    calls = row.get("tool_calls")
+    if not stored and calls == []:
+        calls = None
+    name = row.get("tool_name")
+    if not stored and row.get("name") is not None:
+        host_name = row["name"]
+        name = host_name if name is None or name == host_name else (host_name, name)
+    return json.dumps([row.get("role"), content, calls, row.get("tool_call_id"), name,
+                       row.get("api_content")], ensure_ascii=False)
+
+
+def _stored_payloads(engine, row):
+    yield _payload(row, stored=True)
+    # A large result can still be raw in the host window. Only the file named
+    # by this stored row can prove its bytes, and its content must match the ref digest.
+    content = row.get("content")
+    if row.get("role") != "tool" or not is_externalized_placeholder(content):
+        return
+    ref = extract_externalized_ref(content)
+    if not is_generated_payload_ref_name(ref):
+        return
+    payload = load_externalized_payload(ref, config=engine._config, hermes_home=engine._hermes_home)
+    if (payload and payload["kind"] == "tool_result" and payload["role"] == "tool"
+            and payload["session_id"] == row["session_id"] and payload["tool_call_id"] == row.get("tool_call_id")
+            and isinstance(raw := payload["content"], str) and canonical_value(raw) is raw
+            and ref.rsplit("_", 2)[-2] == _content_digest_prefix(raw)):
+        yield _payload({**row, "content": raw}, stored=True)
 
 
 def _digest(engine, row):
@@ -181,7 +219,8 @@ def _scan(engine, view, host, full_map, frontier, leading, tail, *, retry_bounda
     exact = defaultdict(list)
     for stamp, matches in by_stamp.items():
         for sid, row in matches.items():
-            exact[stamp, _payload(row, stored=True)].append(sid)
+            for payload in _stored_payloads(engine, row):
+                exact[stamp, payload].append(sid)
     sources = {store_id for sid in sessions for _, _, store_id in engine._dag.get_leaf_sources_through(sid, frontier)}
     uids = {r["message_uid"] for r in rows if isinstance(r.get("message_uid"), str) and r["message_uid"]}
     lineage, error = engine._host_uid_lineage_key()
@@ -309,12 +348,13 @@ class ResetPass:
             if not row:
                 return {}, leading, "read_failed"
             self.full_map = dict(self.full_map)
+            payloads = set(_stored_payloads(self.engine, row))
             positions = [i for i in range(leading, self.tail)
-                         if _payload(self.view[i]) == _payload(row, stored=True)
+                         if _payload(self.view[i]) in payloads
                          and _normalize_observed_at(self.view[i].get("timestamp")) == row.get("observed_at")]
             if len(positions) != 1:
                 return {}, leading, "no_boundary"
-            if _payload(self.host[positions[0]]) != _payload(row, stored=True):
+            if _payload(self.host[positions[0]]) not in payloads:
                 return {}, leading, "lossy"
             self.full_map[id(self.view[positions[0]])] = boundary
         return _scan(self.engine, self.view, self.host, self.full_map, self.record["frontier"] if retry
@@ -327,7 +367,8 @@ class ResetPass:
         try:
             if not self.record.get("originals") or not self.record.get("digests"):
                 return
-            if self.record["attempts"] >= _ATTEMPTS or not self._save(charge=True):
+            exhausted = self.record["attempts"] >= _ATTEMPTS
+            if not exhausted and not self._save(charge=True):
                 return
             current = self.engine._store_complete_frontier()
             self.retry = self.record["state"] == "applied_pending_adoption"
@@ -346,7 +387,8 @@ class ResetPass:
                         logger.info("LCM stuck-window reset adopted: the host list no longer holds the %d copies",
                                     len(self.record["originals"]))
                     return
-            if not select:
+            # A third-pass publication can still be confirmed by the next ingest.
+            if exhausted or not select:
                 return
             window, start, reason = self._window(retry=self.retry)
             if reason:
@@ -431,7 +473,8 @@ class ResetPass:
         if not self._active() or self.terminal:
             return
         try:
-            if self.record and self.record.get("attempts", 0) >= _ATTEMPTS:
+            if (self.record and self.record.get("attempts", 0) >= _ATTEMPTS
+                    and not (self.published or (self.masked and self.retry))):
                 if self._save(terminal="expired"):
                     logger.warning("LCM stuck-window reset expired after 3 passes without a leaf or without adoption")
             elif not self.refused and not self.published:
