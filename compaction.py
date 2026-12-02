@@ -3543,6 +3543,8 @@ class CompactionMixin:
                 if not _is_sqlite_locked_error(exc):
                     raise
                 passes = state.pre_leaf_condensation_passes = int(getattr(exc, "lcm_completed_condensation_passes", 0))
+                if passes and self._sweep_cached_condensation_passes:
+                    state.max_leaf_passes -= passes - self._sweep_cached_condensation_passes
                 fallback = state.working_messages if pre_promotion_messages is None else pre_promotion_messages
                 if not state.leaf_passes and pre_promotion_messages is not None:
                     state.budget.selected = False
@@ -3580,7 +3582,8 @@ class CompactionMixin:
             finally:
                 state.budget.leaf_reserve = 0.0
                 self._pre_leaf_span("condensation", span_started)
-            state.max_leaf_passes -= state.pre_leaf_condensation_passes
+            if state.pre_leaf_condensation_passes:
+                state.max_leaf_passes -= state.pre_leaf_condensation_passes - self._sweep_cached_condensation_passes
             if state.depth_target_tokens and state.pre_leaf_condensation_passes:
                 self._credit_condensation_saving(state, frontier_before, frontier_after)
         if self._compress_binding_changed() or self._compaction_is_closing():
@@ -4275,9 +4278,12 @@ class CompactionMixin:
                     state.post_drain_condensation_skipped = "pre_leaf_rejected"
                     state.sweep_stop_reason = "summary_result_rejected"
                 elif post_leaf_condensation:
+                    foreground_pre_leaf_passes = state.pre_leaf_condensation_passes
+                    if foreground_pre_leaf_passes:
+                        foreground_pre_leaf_passes -= self._sweep_cached_condensation_passes
                     remaining_passes = max(
                         0,
-                        _THRESHOLD_FULL_SWEEP_MAX_PASSES - state.leaf_passes - state.pre_leaf_condensation_passes,
+                        _THRESHOLD_FULL_SWEEP_MAX_PASSES - state.leaf_passes - foreground_pre_leaf_passes,
                     )
                     self._update_depth_catchup(state)
 

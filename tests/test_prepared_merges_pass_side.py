@@ -1,14 +1,17 @@
 """Pass-side prepared merges use real DAG publication and a seeded memory cache."""
 
 from dataclasses import replace
+import sqlite3
 from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
 
 from hermes_lcm import engine as lcm_engine, leaf_prep
+from hermes_lcm.compaction import _CompressionState, _THRESHOLD_FULL_SWEEP_MAX_PASSES
 from hermes_lcm.config import LCMConfig
 from hermes_lcm.dag import SummaryNode
+from tests.test_issue_909_condensation_starves_leaf import _view
 
 
 SUMMARY = "Stored summary.\nExpand for details about: prepared focus"
@@ -27,15 +30,16 @@ def prep(monkeypatch):
 def make_engine(tmp_path, prep):
     engines = []
 
-    def make(*, enabled=True, leaves=2):
-        config = LCMConfig(
+    def make(*, enabled=True, leaves=2, **overrides):
+        settings = dict(
             database_path=str(tmp_path / f"store-{len(engines)}.db"),
             background_merge_prep_enabled=enabled,
             condensation_fanin=2,
             embeddings_enabled=False,
             temporal_rollups_enabled=False,
         )
-        engine = lcm_engine.LCMEngine(config=config)
+        settings.update(overrides)
+        engine = lcm_engine.LCMEngine(config=LCMConfig(**settings))
         engines.append(engine)
         engine.on_session_start("S", platform="telegram", context_length=200_000, conversation_id="conv")
         for index in range(leaves):
@@ -81,9 +85,9 @@ def _seed(engine, nodes, **changes):
     assert prep.cache_merge(path, engine._conversation_id, prep.generation(path), _entry(engine, nodes, **changes))
 
 
-def _run(engine, *, pass_budget=5, deadline=float("inf")):
+def _run(engine, *, pass_budget=5, deadline=float("inf"), target_tokens=TARGET):
     return engine._run_threshold_sweep_condensation(
-        target_tokens=TARGET, pass_budget=pass_budget, deadline=deadline, focus_topic="pass focus",
+        target_tokens=target_tokens, pass_budget=pass_budget, deadline=deadline, focus_topic="pass focus",
     )
 
 
@@ -93,6 +97,7 @@ def test_published_node_matches_foreground(make_engine, calls, monkeypatch, seed
     candidate = make_engine()
     monkeypatch.setattr(lcm_engine.time, "time", lambda: 10_000.0)
     assert _run(foreground) == (1, "summary_prefix_target_reached")
+    assert foreground._sweep_cached_condensation_passes == 0
     assert len(calls) == 1 and calls[0]["focus_topic"] == "pass focus"
     calls.clear()
     if seeded:
@@ -101,6 +106,7 @@ def test_published_node_matches_foreground(make_engine, calls, monkeypatch, seed
         budget = SimpleNamespace(admit=Mock(side_effect=AssertionError("budget admitted")), progress="")
         monkeypatch.setattr(candidate, "_foreground_call_budget", lambda: budget)
     assert _run(candidate) == (1, "summary_prefix_target_reached")
+    assert candidate._sweep_cached_condensation_passes == int(seeded)
     assert len(calls) == (0 if seeded else 1)
     expected, = foreground._summary_frontier_nodes()
     node, = candidate._summary_frontier_nodes()
@@ -137,14 +143,20 @@ def test_cached_merge_bypasses_early_exits(
 def test_no_group_follows_the_early_exits(make_engine, calls, monkeypatch):
     engine = make_engine(leaves=1)
     node, = engine._summary_frontier_nodes()
-    _seed(engine, [node], source_ids=(node.node_id, node.node_id + 1))
-    monkeypatch.setattr(engine, "_summary_route_stop_applies", lambda *_: True)
-    assert _run(engine, pass_budget=0, deadline=float("-inf")) == (0, "pass_budget_exhausted")
-    assert leaf_prep.status()["dropped_merges"] == 1
-    assert _run(engine, deadline=float("-inf")) == (0, "time_budget_exhausted")
-    assert _run(engine) == (0, "summary_route_unavailable")
-    monkeypatch.setattr(engine, "_summary_route_stop_applies", lambda *_: False)
-    assert _run(engine) == (0, "no_same_depth_condensation_group")
+    cases = [
+        (0, float("-inf"), True, "pass_budget_exhausted"),
+        (5, float("-inf"), True, "time_budget_exhausted"),
+        (5, float("inf"), True, "summary_route_unavailable"),
+        (5, float("inf"), False, "no_same_depth_condensation_group"),
+    ]
+    route = Mock()
+    monkeypatch.setattr(engine, "_summary_route_stop_applies", route)
+    for drops, (budget, deadline, route_stop, reason) in enumerate(cases, 1):
+        route.return_value = route_stop
+        _seed(engine, [node], source_ids=(node.node_id, node.node_id + 1))
+        assert leaf_prep.status()["cached_merges"] == 1
+        assert _run(engine, pass_budget=budget, deadline=deadline) == (0, reason)
+        assert leaf_prep.status()["dropped_merges"] == drops
     assert calls == []
 
 
@@ -165,6 +177,102 @@ def test_source_moves_between_selection_and_registration(make_engine, calls, mon
     assert calls == []
 
 
+@pytest.mark.parametrize("lookup", ["selection", "registration", "frontier", "no_group_match"])
+@pytest.mark.parametrize(("budget", "deadline", "route_stop", "reason"), [
+    (0, float("-inf"), True, "pass_budget_exhausted"),
+    (5, float("-inf"), True, "time_budget_exhausted"),
+    (5, float("inf"), True, "summary_route_unavailable"),
+    (5, float("inf"), False, ""),
+])
+def test_locked_cache_lookup_preserves_the_entry_stop(
+    make_engine, calls, monkeypatch, lookup, budget, deadline, route_stop, reason,
+):
+    engine = make_engine(leaves=1 if lookup == "no_group_match" else 2)
+    nodes = engine._summary_frontier_nodes()
+    _seed(engine, nodes, source_ids=(nodes[0].node_id, nodes[-1].node_id + 1))
+    monkeypatch.setattr(engine, "_summary_route_stop_applies", lambda *_: route_stop)
+    locked = sqlite3.OperationalError("database is locked")
+    if lookup == "selection":
+        read = Mock(side_effect=locked)
+        monkeypatch.setattr(engine, "_select_threshold_sweep_condensation_group", read)
+    elif lookup == "registration":
+        read = Mock(side_effect=locked)
+        monkeypatch.setattr(engine._dag, "get_node", read)
+    elif lookup == "frontier":
+        read = Mock(side_effect=[engine._summary_frontier_tokens(), locked])
+        monkeypatch.setattr(engine, "_summary_frontier_tokens", read)
+    else:
+        read = Mock(side_effect=locked)
+        monkeypatch.setattr(leaf_prep._LEAF_PREP, "matching_merge", read)
+
+    if reason:
+        assert _run(engine, pass_budget=budget, deadline=deadline) == (0, reason)
+    else:
+        with pytest.raises(sqlite3.OperationalError) as error:
+            _run(engine, pass_budget=budget, deadline=deadline)
+        assert error.value is locked
+        assert locked.lcm_completed_condensation_passes == 0
+    assert read.call_count == (2 if lookup == "frontier" else 1)
+    assert calls == []
+
+
+def test_locked_cached_publication_still_raises_when_stopped(make_engine, calls, monkeypatch):
+    engine = make_engine()
+    _seed(engine, engine._summary_frontier_nodes())
+    publish = Mock(side_effect=sqlite3.OperationalError("database is locked"))
+    monkeypatch.setattr(engine._dag, "add_node", publish)
+    with pytest.raises(sqlite3.OperationalError, match="database is locked") as error:
+        _run(engine, deadline=float("-inf"))
+    assert error.value.lcm_completed_condensation_passes == 0
+    publish.assert_called_once()
+    assert calls == []
+    assert leaf_prep.status()["cached_merges"] == 1
+
+
+def test_ordinary_condensation_publishes_cached_merge(make_engine, calls):
+    engine = make_engine()
+    nodes = engine._summary_frontier_nodes()
+    _seed(engine, nodes)
+    assert engine._maybe_condense() == 1
+    node, = engine._summary_frontier_nodes()
+    assert node.source_ids == [source.node_id for source in nodes]
+    assert node.summary == SUMMARY
+    assert leaf_prep.status()["published_merges"] == 1
+    assert calls == []
+
+
+@pytest.mark.parametrize("operation", ["add_node", "invalidate_rollups"])
+def test_cached_merge_retry_after_publication_error(make_engine, calls, monkeypatch, operation):
+    engine = make_engine()
+    nodes = engine._summary_frontier_nodes()
+    _seed(engine, nodes)
+    fail = Mock(side_effect=RuntimeError("write failed"))
+    with monkeypatch.context() as patch:
+        if operation == "add_node":
+            patch.setattr(engine._dag, "add_node", fail)
+        else:
+            patch.setattr(engine, "_invalidate_rollups_for_published_node", fail)
+        assert _run(engine) == (0, "condensation_error")
+    fail.assert_called_once()
+    assert leaf_prep.status()["cached_merges"] == 1
+    assert leaf_prep.status()["published_merges"] == 0
+
+    if operation == "add_node":
+        assert engine._summary_frontier_nodes() == nodes
+        assert _run(engine) == (1, "summary_prefix_target_reached")
+        assert leaf_prep.status()["published_merges"] == 1
+    else:
+        published, = engine._summary_frontier_nodes()
+        assert published.source_ids == [node.node_id for node in nodes]
+        assert _run(engine, target_tokens=0) == (0, "no_same_depth_condensation_group")
+        assert engine._summary_frontier_nodes() == [published]
+        assert leaf_prep.status()["dropped_merges"] == 1
+        assert leaf_prep.status()["published_merges"] == 0
+    assert len(engine._dag.get_session_nodes(engine._session_id)) == len(nodes) + 1
+    assert leaf_prep.status()["cached_merges"] == 0
+    assert calls == []
+
+
 def test_cached_merge_does_not_spend_a_pass(make_engine, calls):
     engine = make_engine(leaves=4)
     nodes = engine._summary_frontier_nodes()
@@ -174,6 +282,107 @@ def test_cached_merge_does_not_spend_a_pass(make_engine, calls):
     assert [node.source_ids for node in engine._summary_frontier_nodes()] == [
         [node.node_id for node in nodes[:2]], [node.node_id for node in nodes[2:]],
     ]
+    assert engine._sweep_cached_condensation_passes == 1
+    assert _run(engine) == (0, "summary_prefix_target_reached")
+    assert engine._sweep_cached_condensation_passes == 0
+
+
+def test_pre_leaf_cached_merge_preserves_the_reserved_leaf(make_engine, calls, monkeypatch):
+    limit = _THRESHOLD_FULL_SWEEP_MAX_PASSES
+    for enabled in (False, True):
+        engine = make_engine(
+            enabled=enabled, leaves=2 * limit, summary_prefix_target_tokens=TARGET,
+            fresh_tail_count=2, leaf_chunk_tokens=400, context_threshold=0.001,
+            l3_truncate_tokens=2, foreground_soft_seconds=0,
+        )
+        if enabled:
+            _seed(engine, engine._summary_frontier_nodes()[:2])
+        pre_leaf = []
+        condense = engine._condense_before_leaves
+
+        def capture(state, *args, **kwargs):
+            result = condense(state, *args, **kwargs)
+            pre_leaf.append((state.max_leaf_passes, len(calls)))
+            return result
+
+        monkeypatch.setattr(engine, "_condense_before_leaves", capture)
+        calls.clear()
+        view = _view()
+        engine.ingest(view)
+        engine.compress(view, current_tokens=engine.threshold_tokens + 1)
+        sweep = engine.get_status()["threshold_full_sweep"]
+        assert pre_leaf == [(1, limit - 1)]
+        assert [call["depth"] for call in calls] == [1] * (limit - 1) + [0]
+        assert sweep["leaf_passes"] == 1
+        assert sweep["pre_leaf_condensation_passes"] == limit - 1 + enabled
+
+
+def _sweep_state(engine, target=TARGET):
+    return _CompressionState(
+        threshold_full_sweep_active=True, max_leaf_passes=_THRESHOLD_FULL_SWEEP_MAX_PASSES,
+        sweep_summary_prefix_before=engine._summary_frontier_tokens(), sweep_target_tokens=target,
+        sweep_deadline=float("inf"), budget=SimpleNamespace(estimate=lambda _route: 0.0, step_deadline=float("inf")),
+    )
+
+
+def test_post_drain_has_a_foreground_slot_after_cached_merges(make_engine, calls):
+    engine = make_engine(leaves=6)
+    nodes = engine._summary_frontier_nodes()
+    _seed(engine, nodes[:2])
+    state = _sweep_state(engine, target=4500)
+    assert engine._condense_before_leaves(state) == ("next", None)
+    assert state.pre_leaf_condensation_passes == engine._sweep_cached_condensation_passes == 1
+    assert calls == []
+
+    _seed(engine, nodes[2:4])
+    state.leaf_passes = _THRESHOLD_FULL_SWEEP_MAX_PASSES - 1
+    state.sweep_raw_drained = True
+    state.sweep_target_tokens = TARGET
+    assert engine._condense_after_leaves(state, None, Mock()) == ("next", None)
+    assert state.condensation_passes == 2
+    assert engine._sweep_cached_condensation_passes == 1
+    assert [call["text"] for call in calls] == ["Source 4\n\n---\n\nSource 5"]
+
+
+def test_pre_leaf_lock_charges_only_completed_foreground_merges(make_engine, calls, monkeypatch):
+    engine = make_engine(leaves=6)
+    nodes = engine._summary_frontier_nodes()
+    _seed(engine, nodes[:2])
+    state = _sweep_state(engine)
+    add_node = engine._dag.add_node
+    locked = sqlite3.OperationalError("database is locked")
+
+    def publish(node, **kwargs):
+        if node.source_ids == [source.node_id for source in nodes[4:]]:
+            raise locked
+        return add_node(node, **kwargs)
+
+    monkeypatch.setattr(engine._dag, "add_node", publish)
+    assert engine._condense_before_leaves(state) == ("return", state.working_messages)
+    assert locked.lcm_completed_condensation_passes == state.pre_leaf_condensation_passes == 2
+    assert engine._sweep_cached_condensation_passes == 1
+    assert state.max_leaf_passes == _THRESHOLD_FULL_SWEEP_MAX_PASSES - 1
+    assert [call["text"] for call in calls] == ["Source 2\n\n---\n\nSource 3", "Source 4\n\n---\n\nSource 5"]
+
+
+def test_pre_leaf_counts_every_merge_in_reporting(make_engine, calls, monkeypatch, caplog):
+    engine = make_engine(leaves=6)
+    nodes = engine._summary_frontier_nodes()
+    _seed(engine, nodes[:2])
+    state = _sweep_state(engine)
+    add_node = engine._dag.add_node
+
+    def publish(node, **kwargs):
+        if node.source_ids == [source.node_id for source in nodes[4:]]:
+            raise RuntimeError("write failed")
+        return add_node(node, **kwargs)
+
+    monkeypatch.setattr(engine._dag, "add_node", publish)
+    assert engine._condense_before_leaves(state) == ("next", None)
+    sweep = engine.get_status()["threshold_full_sweep"]
+    assert sweep["condensation_passes"] == sweep["total_passes"] == sweep["pre_leaf_condensation_passes"] == 2
+    assert "condensation stopped after 2 pass(es)" in caplog.text
+    assert len(calls) == 2
 
 
 @pytest.mark.parametrize("case", ["order", "digest", "route", "level", "merged_away", "off"])
