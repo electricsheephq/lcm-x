@@ -105,6 +105,7 @@ from .embedding_provider import (
     FastembedProvider,
     ProviderPreDispatchError,
     VoyageError,
+    _VOYAGE_BATCH_TOKEN_BUDGET,
     _VOYAGE_CONTEXT_DOCUMENT_TOKEN_BUDGET,
     _VOYAGE_CONTEXT_MAX_CHUNK_TOKENS,
     _VOYAGE_CONTEXT_MAX_REQUEST_CHUNKS,
@@ -4528,6 +4529,7 @@ def _chunk_pending_rows(
     limit: int,
     *,
     incremental: bool = False,
+    whole_messages: bool = False,
     record_progress: bool = False,
     include_boundaries: bool = True, include_partials: bool = True, chunk_cache=None,
     partial_window=None, partial_turn=0, gap_scan_state=None,
@@ -4539,6 +4541,7 @@ def _chunk_pending_rows(
     active policy, and excludes chunk ids already embedded under the identity or
     held in-flight. Returns the total pending count, up to ``limit`` documents
     as ``(chunk_id, text, tokens)``, and a metadata map for the selected chunks.
+    ``whole_messages`` lets manual selection finish the last selected message.
 
     ``incremental`` (the #1014 automatic pass) reads the frontier of
     ``_chunk_frontier_rows``: new messages first, then revision gaps and history
@@ -4608,7 +4611,7 @@ def _chunk_pending_rows(
                     break
                 partial_selected += 1
             total += 1
-            if len(documents) < limit or incremental:
+            if len(documents) < limit or incremental or (whole_messages and selected_before < limit):
                 documents.append((chunk_id, chunk.text, chunk.token_estimate))
                 meta[chunk_id] = (
                     chunk.store_id,
@@ -5406,6 +5409,51 @@ def _chunk_backfill_estimates(
     return est_tokens, est_cost_tokens, est_batches
 
 
+def _chunk_request_fill_batches(documents, chunk_meta, *, fill, contextualized, max_items):
+    """Pack consecutive messages against the runner's Voyage request targets."""
+    token_budget = (
+        _VOYAGE_CONTEXT_REQUEST_TOKEN_BUDGET if contextualized else _VOYAGE_BATCH_TOKEN_BUDGET
+    )
+    token_target = fill * token_budget
+    item_target = fill * max_items
+    chunk_cap = 1000  # Hard outer-batch cap, independent of the endpoint's input limit.
+    groups = group_by_store_id(chunk_meta[item[0]][0] for item in documents)
+    batch = []
+    batch_tokens = batch_items = 0
+    for group in groups:
+        message_end = group[-1] + 1
+        # A message can exceed even the hard outer chunk ceiling. Keep its
+        # chunks contiguous and let the provider apply its document cap to each piece.
+        for offset in range(group[0], message_end, chunk_cap):
+            message = documents[offset:min(offset + chunk_cap, message_end)]
+            counts = [count_tokens(item[1]) for item in message]
+            tokens = sum(counts)
+            if contextualized and tokens > _VOYAGE_CONTEXT_DOCUMENT_TOKEN_BUDGET:
+                plan = _plan_contextualized_requests(
+                    [counts],
+                    doc_token_budget=_VOYAGE_CONTEXT_DOCUMENT_TOKEN_BUDGET,
+                    request_token_budget=token_budget,
+                    request_chunk_budget=_VOYAGE_CONTEXT_MAX_REQUEST_CHUNKS,
+                    max_inputs=max_items,
+                )
+                items = sum(map(len, plan))
+            else:
+                items = 1 if contextualized else len(message)
+            if batch and (
+                batch_tokens + tokens > token_target
+                or batch_items + items > item_target
+                or len(batch) + len(message) > chunk_cap
+            ):
+                yield batch
+                batch = []
+                batch_tokens = batch_items = 0
+            batch.extend(message)
+            batch_tokens += tokens
+            batch_items += items
+    if batch:
+        yield batch
+
+
 def _chunk_backfill_run(
     config, db_path, *, apply: bool, limit: int, retry_uncertain: bool, policy: str,
     confirm_raw_text: bool = False, include_next_hint: bool = True,
@@ -5551,6 +5599,10 @@ def _chunk_backfill_run(
             "`--corpus chunks --apply`"
         )
 
+    request_fill = 0.0
+    if not (retry_uncertain or incremental or maintenance_slice) and embedding_provider_id(provider_name) == "voyage":
+        request_fill = getattr(config, "embedding_request_fill", 0.0)
+
     # Consent gate: unlike the summary corpus (which sends only generated
     # summaries), the chunk corpus sends RAW, VERBATIM message text — including
     # tool-result and error/traceback content, exactly the content most likely to
@@ -5659,6 +5711,7 @@ def _chunk_backfill_run(
             gap_scan_state = {"stop": discovery_stopped}
             pending, rows, chunk_meta = _chunk_pending_rows(
                 conn, identity, policy, limit, incremental=incremental,
+                whole_messages=request_fill > 0,
                 record_progress=incremental, chunk_cache=chunk_cache,
                 partial_window=partial_window, partial_turn=partial_turn,
                 gap_scan_state=gap_scan_state,
@@ -5721,20 +5774,27 @@ def _chunk_backfill_run(
         ):
             error = "configured provider does not match the chunk profile; run `/lcm embed warmup`"
         else:
-            batch_size = _embedding_backfill_batch_size(
-                getattr(config, "embedding_max_batch_items", None)
-            )
-            batches = []
-            offset = 0
-            while offset < len(documents):
-                end = min(offset + batch_size, len(documents))
-                if maintenance_slice:
-                    while offset < end < len(documents) and chunk_meta[documents[end - 1][0]][0] == chunk_meta[documents[end][0]][0]:
-                        end -= 1
-                    if end == offset:  # A single message needs several bounded batches.
-                        end = min(offset + batch_size, len(documents))
-                batches.append(documents[offset:end])
-                offset = end
+            if request_fill > 0:
+                batches = _chunk_request_fill_batches(
+                    documents, chunk_meta, fill=request_fill,
+                    contextualized=_is_voyage_context_model(model),
+                    max_items=provider.max_batch_items,
+                )
+            else:
+                batch_size = _embedding_backfill_batch_size(
+                    getattr(config, "embedding_max_batch_items", None)
+                )
+                batches = []
+                offset = 0
+                while offset < len(documents):
+                    end = min(offset + batch_size, len(documents))
+                    if maintenance_slice:
+                        while offset < end < len(documents) and chunk_meta[documents[end - 1][0]][0] == chunk_meta[documents[end][0]][0]:
+                            end -= 1
+                        if end == offset:  # A single message needs several bounded batches.
+                            end = min(offset + batch_size, len(documents))
+                    batches.append(documents[offset:end])
+                    offset = end
             previous_message = None
             for batch in batches:
                 if stop_event is not None and stop_event.is_set():
