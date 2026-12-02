@@ -21,7 +21,9 @@ leaf preparation, which stays off by default (`LCM_BACKGROUND_LEAF_PREP_ENABLED`
   roles, and counts (#3199).
 - Fix: prepared leaves can promote across hidden rows or oversized stored units while respecting the host prefix, fresh
   tail, and coverage checks (#3201).
-<!-- 3212 entry, only if it joins: - Fix: the check that keeps a prepared leaf's tool calls and results together is exact; a prepared summary is no longer refused because a tool result is repeated later or a later call reuses an earlier call id. One refusal remains, for an orphaned result whose id two later calls reuse before either is answered (#3212). -->
+- Fix: the check that keeps a prepared leaf's tool calls and results together is exact; a prepared summary is no longer
+  refused because a tool result is repeated later or a later call reuses an earlier call id. One refusal remains, for an
+  orphaned result whose id two later calls reuse before either is answered (#3212).
 
 ## v0.31.0 (deeper compaction toward a target, and background leaf preparation that keeps out of the way)
 
