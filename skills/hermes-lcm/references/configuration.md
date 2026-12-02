@@ -56,6 +56,8 @@ refused before links or host calls. Native Hermes CLI aliases remain available.
 
 ## High-impact controls
 
+`LCM_FOREGROUND_PREFETCH_WIDTH` is forced to `1` when decision extraction (`LCM_EXTRACTION_ENABLED`) is on.
+
 Under `lcm:` in `config.yaml`, `large_output_active_replay_stub_threshold_tokens`
 (first sight; default 10,000) and `large_output_active_replay_stub_aged_threshold_tokens`
 (at compaction; default 2,000) accept integer token thresholds of at least 500.

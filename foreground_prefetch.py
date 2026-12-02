@@ -32,8 +32,8 @@ _ACTIVE_WORKERS = 0
 _ACTIVE_PREPARATIONS = 0
 
 
-def _widths(config, hermes_home):
-    width = max(1, min(4, getattr(config, "foreground_prefetch_width", 1)))
+def _widths(configured_width, hermes_home):
+    width = max(1, min(4, configured_width))
     if width == 1:
         return 1, None
     host_width = hermes_auxiliary_compression_max_concurrency(hermes_home)
@@ -41,7 +41,7 @@ def _widths(config, hermes_home):
 
 
 def effective_width(config, hermes_home):
-    return _widths(config, hermes_home)[0]
+    return _widths(getattr(config, "foreground_prefetch_width", 1), hermes_home)[0]
 
 
 def reserve_preparation_slot(host_width):
@@ -380,7 +380,22 @@ class ForegroundPrefetch:
 
     @classmethod
     def for_config(cls, config, hermes_home):
-        width, host_width = _widths(config, hermes_home)
+        configured_width = getattr(config, "foreground_prefetch_width", 1)
+        if configured_width <= 1:
+            return None
+        if getattr(config, "extraction_enabled", False):
+            # The active pass binds the engine even when config is shared by several engines.
+            from .compaction import _compaction_binding_check
+
+            engine, _ = _compaction_binding_check.get()
+            if engine is not None and not getattr(engine, "_foreground_prefetch_extraction_logged", False):
+                engine._foreground_prefetch_extraction_logged = True
+                logger.info(
+                    "LCM foreground prefetch: off while decision extraction is on "
+                    "(width forced to 1; configured width=%d)", configured_width,
+                )
+            return None
+        width, host_width = _widths(configured_width, hermes_home)
         return cls(width, host_width) if width > 1 else None
 
     def _worker_capacity(self):
