@@ -109,27 +109,30 @@ flowchart TD
 ### At a compaction pass
 
 ```mermaid
-flowchart TD
-  C["Pass starts with a prepared chain at the frontier"] --> F{"Same session and summary route?"}
-  F -->|yes| M{"Probe passes the three checks?"}
-  M -->|yes| RC{"Real leaf input passes them too?"}
-  RC -->|yes| DG{"Stored rows unchanged?"}
-  DG -->|yes| PUB{"Publish, no model call: stored?"}
-  PUB -->|"yes: next prepared leaf"| F
+flowchart LR
+  C["Prepared chain at the frontier"] --> K{"All checks pass?"}
+  K -->|yes| PUB{"Publish, no model call: stored?"}
+  PUB -->|"yes: next prepared leaf"| K
   PUB -->|"conflict at the store"| EX["Drop the chain; the pass ends through its publication-failure exit"]
-  F -->|no| REF
-  M -->|no| REF
-  RC -->|no| REF
-  DG -->|no| REF
-  REF["Refuse: drop the rest of the chain and log the reason"] --> FG["The foreground summarises that range"]
+  K -->|no| REF["Refuse: drop the rest of the chain and log the reason"]
+  REF --> FG["The foreground summarises that range"]
 ```
+
+The checks, in the order the pass makes them:
+
+1. The prepared leaf belongs to this session and was made with the current
+   summary route.
+2. The probe passes the three checks below.
+3. The real leaf input, built next, passes the same three checks.
+4. The stored rows still match the digest taken at preparation.
 
 - A pass matches prepared leaves in its ordinary leaf loop whenever
   preparation is on. It skips the match on a forced overflow pass, for a leaf
   made only of hidden backlog, and in a pass limited to no-call work.
 - **The probe** walks the host list to the slice's last stored row. It is not
   cut by the foreground token budget and never enters the fresh tail.
-- **The three checks** are the next three bullets, in this order.
+- **The three checks** of steps 2 and 3 are the next three bullets, in this
+  order.
 - **Exactly the slice's rows:** a leaf built here would consume the same stored
   rows the prepared summary read, no more and no fewer.
 - **Tool calls keep their results:** no call is separated from its result by
