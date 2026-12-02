@@ -206,15 +206,6 @@ def _process_host() -> str:
     return f"{socket.gethostname()}|{namespace}"
 
 
-def _pid_running(pid: int) -> bool:
-    try:
-        os.kill(int(pid), 0)
-    except ProcessLookupError:
-        return False
-    except (OSError, ValueError, OverflowError):
-        return True  # PermissionError and anything unexpected: treat as running (refuse, never adopt)
-    return True
-
 
 class LifecycleBindingChangedError(RuntimeError):
     """Raised when publication loses its active session binding."""
@@ -1207,8 +1198,9 @@ class LifecycleStateStore:
                     and not (bound_elsewhere and bound_elsewhere(session_id, other.conversation_id))):
                 return "left"  # this engine made the latest bind of that window, has rebound since, and no other
                 # live engine of this process is bound to it
-            if pid != os.getpid() and not _pid_running(pid) and (other.current_bound_at or 0) <= bound_at:
-                return "gone"  # a record older than the window's latest bind (its write was skipped) proves nothing
+            # T1-750 add13: no "gone" rule. A record naming a dead process cannot prove that no other process serves the
+            # window now (a skipped or pre-#2938 record write); a takeover there let the adopter's later publication
+            # re-own and retire a live window (#3238). Such a window waits for the idle rule, as on the base.
         stored = conn.execute(
             "SELECT MAX(ingested_at) FROM messages WHERE session_id = ? AND conversation_id = ?",
             (session_id, other.conversation_id),
