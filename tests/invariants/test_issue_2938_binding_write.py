@@ -314,6 +314,23 @@ def test_retired_live_source_that_rebinds_and_publishes_during_the_adopters_pass
         gaps = [r["store_id"] for r in rows if r.get("conversation_id") == conversation
                 and r["store_id"] <= frontier and r["store_id"] not in covered]
         assert not gaps, f"{conversation}: frontier {frontier} passes its uncovered rows {gaps[:5]}"
+    # add11: session-wide, nothing is lost: every row of the session is covered by a summary or is still in at least one
+    # live window's context (that window's own conversation, above its frontier, the window bound).
+    live = {}
+    for conversation in (S, G):
+        state = _state(source, conversation)
+        if state is not None and state.current_session_id is not None:
+            live[conversation] = int(state.current_frontier_store_id or 0)
+    assert live, "no live window"
+    lost = [r["store_id"] for r in rows if r["store_id"] not in covered
+            and not (r.get("conversation_id") in live and r["store_id"] > live[r["conversation_id"]])]
+    if lost:
+        print("\nLOSTDUMP race", race, "S", _state(source, S), "\nG", _state(source, G), "\nstatuses", inner,
+              published, source.last_compression_status, gateway.last_compression_status, rebinds,
+              source._store.read_metadata_json(f"adopted_frontier:{G}"), source._store.read_metadata_json(f"adopted_frontier:{S}"))
+        for r in rows[34:]:
+            print("LOSTDUMP row", r["store_id"], r.get("conversation_id"), r["content"][:24])
+    assert not lost, f"rows neither covered nor in any live window's context: {lost[:8]} (live frontiers {live})"
     # Across windows: the other window's rows below a frontier stay in that window's live context; a later takeover
     # cuts at the first uncovered row of the session (asserted by the port cells), so it never passes them.
     if race:  # which side published inside the race: the retired source; the adopter's publication was refused
