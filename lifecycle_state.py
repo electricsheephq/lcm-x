@@ -12,6 +12,8 @@ from __future__ import annotations
 
 import functools
 import json
+import os
+import socket
 import sqlite3
 import threading
 import time
@@ -44,6 +46,40 @@ def reowned_session_rows_key(session_id: str) -> str:
 
 def reowned_emission_prefix(prefix: str) -> str:
     return f"reowned_{prefix}"
+
+
+# #2938: a window of a session may adopt the published frontier of another window of the same session only when
+# that window served no turn for this long, its process is gone, or it is this engine's own earlier binding.
+FRONTIER_ADOPTION_GRACE_S = 600.0
+# #2938: the window-binding record is written without waiting on another connection's write lock.
+WINDOW_BINDING_BUSY_TIMEOUT_MS = 50
+
+
+def window_binding_key(conversation_id: str) -> str:
+    return f"window_binding:{conversation_id}"
+
+
+def adopted_frontier_key(conversation_id: str) -> str:
+    return f"adopted_frontier:{conversation_id}"
+
+
+def _process_host() -> str:
+    """Host name plus the pid namespace, so a pid is only compared inside the namespace that issued it."""
+    try:
+        namespace = os.readlink("/proc/self/ns/pid")
+    except OSError:
+        namespace = ""
+    return f"{socket.gethostname()}|{namespace}"
+
+
+def _pid_running(pid: int) -> bool:
+    try:
+        os.kill(int(pid), 0)
+    except ProcessLookupError:
+        return False
+    except (OSError, ValueError, OverflowError):
+        return True  # PermissionError and anything unexpected: treat as running (refuse, never adopt)
+    return True
 
 
 class LifecycleBindingChangedError(RuntimeError):
@@ -953,6 +989,178 @@ class LifecycleStateStore:
                 return self.get_by_conversation(conversation_id)
             conn.commit()
             return self.get_by_conversation(conversation_id)
+
+    @_synchronized
+    def record_window_binding(self, conversation_id: str | None, session_id: str | None, engine_token: str) -> None:
+        """#2938: name the process and engine that bound this conversation for this session (no DDL).
+
+        The write never waits on another connection's write lock: a session start must not stall for the busy
+        timeout. Under a held lock it raises at once and the previous record stays; adoption treats a record older
+        than the window's latest bind as no evidence of a gone or left window (`_window_adoption_reason`).
+        """
+        if not conversation_id or not session_id:
+            return
+        record = {"v": 1, "session_id": session_id, "pid": os.getpid(), "host": _process_host(),
+                  "engine": engine_token, "bound_at": time.time()}
+        conn = sqlite3.connect(str(self.db_path), timeout=WINDOW_BINDING_BUSY_TIMEOUT_MS / 1000.0,
+                               isolation_level=None)
+        try:
+            conn.execute(f"PRAGMA busy_timeout={WINDOW_BINDING_BUSY_TIMEOUT_MS}")
+            conn.execute(
+                "INSERT INTO metadata (key, value) VALUES (?, ?) "
+                "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                (window_binding_key(conversation_id), json.dumps(record, sort_keys=True)),
+            )
+        finally:
+            conn.close()
+
+    def _window_adoption_reason(
+        self, conn: sqlite3.Connection, other: LifecycleState, session_id: str, engine_token: str, now: float,
+        bound_elsewhere=None,
+    ) -> str | None:
+        """Why another binding of this session is not live, or None when it is (never adopt from it)."""
+        row = conn.execute("SELECT value FROM metadata WHERE key = ?",
+                           (window_binding_key(other.conversation_id),)).fetchone()
+        try:
+            record = json.loads(row[0]) if row and row[0] else None
+        except ValueError:
+            record = None
+        if not (isinstance(record, dict) and record.get("v") == 1 and record.get("session_id") == session_id):
+            record = None
+        bound_at = None
+        if record is not None:
+            try:
+                bound_at = float(record.get("bound_at"))
+                pid = int(record.get("pid"))
+            except (TypeError, ValueError):
+                record = None
+        if record is not None and record.get("host") == _process_host():
+            if (pid == os.getpid() and record.get("engine") == engine_token
+                    and (other.current_bound_at or 0) <= bound_at
+                    and not (bound_elsewhere and bound_elsewhere(session_id, other.conversation_id))):
+                return "left"  # this engine made the latest bind of that window, has rebound since, and no other
+                # live engine of this process is bound to it
+            if pid != os.getpid() and not _pid_running(pid) and (other.current_bound_at or 0) <= bound_at:
+                return "gone"  # a record older than the window's latest bind (its write was skipped) proves nothing
+        stored = conn.execute(
+            "SELECT MAX(ingested_at) FROM messages WHERE session_id = ? AND conversation_id = ?",
+            (session_id, other.conversation_id),
+        ).fetchone()[0]
+        activity = max(float(stored or 0), float(other.current_bound_at or 0), float(bound_at or 0),
+                       float(other.last_finalized_at or 0) if other.current_session_id is None else 0.0)
+        if now - activity > FRONTIER_ADOPTION_GRACE_S:
+            return "idle"
+        return None
+
+    @_synchronized
+    def adopt_idle_window_frontier(
+        self, conversation_id: str | None, session_id: str | None, engine_token: str, *, now: float | None = None,
+        bound_elsewhere=None,
+    ) -> dict[str, Any] | None:
+        """#2938: take over the published frontier of a non-live window of the same session.
+
+        One write transaction: the adopting window's frontier moves to the other window's published
+        frontier (cut at the first row no summary node of the session covers), and a still-current other
+        binding is retired as F3's re-own retires it. No messages row changes. Returns what was adopted.
+        """
+        if not conversation_id or not session_id:
+            return None
+        conn = self._conn
+        now = time.time() if now is None else now
+        mine = self.get_by_conversation(conversation_id)
+        if mine is None or mine.current_session_id != session_id or not conn.execute(
+            "SELECT 1 FROM lcm_lifecycle_state WHERE conversation_id != ? AND (current_session_id = ? "
+            "OR (current_session_id IS NULL AND last_finalized_session_id = ?)) AND MAX("
+            "COALESCE(current_frontier_store_id, 0), COALESCE(last_finalized_frontier_store_id, 0)) > ? LIMIT 1",
+            (conversation_id, session_id, session_id, int(mine.current_frontier_store_id or 0)),
+        ).fetchone():
+            return None  # read-only pre-check: no write lock unless a window of this session is ahead
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            mine = self.get_by_conversation(conversation_id)
+            if mine is None or mine.current_session_id != session_id:
+                conn.rollback()
+                return None
+            start = int(mine.current_frontier_store_id or 0)
+            candidates = []
+            for row in conn.execute(
+                "SELECT * FROM lcm_lifecycle_state WHERE conversation_id != ? "
+                "AND (current_session_id = ? OR (current_session_id IS NULL AND last_finalized_session_id = ?))",
+                (conversation_id, session_id, session_id),
+            ).fetchall():
+                other = self._row_to_state(row)
+                if other.current_session_id == session_id:
+                    frontier = int(other.current_frontier_store_id or 0)
+                elif other.last_reset_at is None or (other.last_finalized_at or 0) >= other.last_reset_at:
+                    frontier = int(other.last_finalized_frontier_store_id or 0)
+                else:
+                    continue
+                if frontier > start:
+                    candidates.append((frontier, other))
+            if not candidates:
+                conn.rollback()
+                return None
+            frontier, other = max(candidates, key=lambda item: (item[0], item[1].conversation_id))
+            reason = self._window_adoption_reason(conn, other, session_id, engine_token, now, bound_elsewhere)
+            if reason is None:
+                conn.rollback()
+                return None
+            # Rule 44: adopt only the prefix every row of which a summary node of this session covers.
+            covered = """
+                SELECT source.value FROM summary_nodes AS node, json_each(node.source_ids) AS source
+                WHERE node.session_id = ? AND node.source_type = 'messages'
+            """  # evaluated once (uncorrelated), as the re-own selection does
+            gap = conn.execute(
+                "SELECT MIN(store_id) FROM messages WHERE session_id = ? AND store_id > ? AND store_id <= ? "
+                f"AND store_id NOT IN ({covered})",
+                (session_id, start, frontier, session_id),
+            ).fetchone()[0]
+            if gap is not None:
+                # Cut on the session's last covered row before the gap (store ids are global across sessions).
+                last = conn.execute(
+                    "SELECT MAX(store_id) FROM messages WHERE session_id = ? AND store_id > ? AND store_id < ?",
+                    (session_id, start, int(gap)),
+                ).fetchone()[0]
+                frontier = int(last) if last is not None else start
+            if frontier <= start:
+                conn.rollback()
+                return None
+            updated = conn.execute(
+                "UPDATE lcm_lifecycle_state SET current_frontier_store_id = ?, updated_at = ? "
+                "WHERE conversation_id = ? AND current_session_id = ? AND current_frontier_store_id = ?",
+                (frontier, now, conversation_id, session_id, start),
+            ).rowcount
+            if updated != 1:
+                conn.rollback()
+                return None
+            if other.current_session_id == session_id:
+                published = int(other.current_frontier_store_id or 0)
+                conn.execute(
+                    """
+                    UPDATE lcm_lifecycle_state
+                    SET current_session_id = NULL, current_frontier_store_id = 0,
+                        last_finalized_session_id = :sid, last_finalized_at = :now, updated_at = :now,
+                        last_finalized_frontier_store_id = CASE
+                            WHEN last_finalized_session_id = :sid
+                             AND (last_reset_at IS NULL OR COALESCE(last_finalized_at, 0) >= last_reset_at)
+                            THEN MAX(:published, last_finalized_frontier_store_id)
+                            ELSE :published END
+                    WHERE conversation_id = :other AND current_session_id = :sid
+                    """,
+                    {"sid": session_id, "now": now, "published": published, "other": other.conversation_id},
+                )
+            adoption = {"from": other.conversation_id, "frontier": frontier, "prior": start, "reason": reason,
+                        "at": now}
+            conn.execute(
+                "INSERT INTO metadata (key, value) VALUES (?, ?) "
+                "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                (adopted_frontier_key(conversation_id), json.dumps(adoption, sort_keys=True)),
+            )
+            conn.commit()
+            return adoption
+        except BaseException:
+            conn.rollback()
+            raise
 
     @staticmethod
     def stage_frontier_advance(

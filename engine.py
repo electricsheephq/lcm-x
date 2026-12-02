@@ -48,6 +48,7 @@ from .engine_registry import (
     _ACTIVE_ENGINE_REGISTRY_LOCK,
     _ACTIVE_ENGINES_BY_CONVERSATION_ID,
     _ACTIVE_ENGINES_BY_SESSION_ID,
+    _BOUND_ENGINES,
     _remove_registry_entries_for_engine,
     ActiveEngineUseResult,
     ActiveEngineUseStatus,
@@ -992,6 +993,10 @@ class LCMEngine(
         self._survival_fit_reason: Optional[str] = None
         self._session_owner_backoff: tuple[str, str, str, frozenset[int]] | None = None
         self._session_owner_warning_keys: set[tuple[str, str]] = set()
+        # #2938: this engine's identity in its window-binding record, and the frontier-adoption state.
+        self._window_token = uuid.uuid4().hex
+        self._frontier_adoption_pending = False
+        self._last_frontier_adoption: Optional[Dict[str, Any]] = None
         self._survival_overhead_observation = None  # #1012 F4: (bound conversation key, largest overhead)
         self._survival_pass_observed = False  # #1107: this compress() recorded the host's figure for its own list
         self._last_survival_fit: Optional[Dict[str, Any]] = None
@@ -3570,6 +3575,7 @@ class LCMEngine(
     ) -> None:
         state = self._lifecycle.bind_session(session_id, conversation_id=conversation_id)
         self._session_owner_backoff = None
+        self._note_window_binding(state.conversation_id, session_id)
         self._warn_turn_start_defer_ceiling()
         self._rearm_embedding_maintenance()
         if getattr(self, "_survival_overhead_observation", None) is not None and \
@@ -3656,6 +3662,14 @@ class LCMEngine(
             earliest_at=node.earliest_at,
         )
 
+    def _note_window_binding(self, conversation_id: str | None, session_id: str | None) -> None:
+        """#2938: record which process and engine bound this window; check frontier adoption on the next pass."""
+        self._frontier_adoption_pending = True
+        try:
+            self._lifecycle.record_window_binding(conversation_id, session_id, self._window_token)
+        except sqlite3.Error:
+            logger.debug("LCM could not record the window binding", exc_info=True)
+
     def _register_active_engine_binding(self) -> None:
         session_id = str(self._session_id or "")
         conversation_id = str(self._conversation_id or "")
@@ -3669,6 +3683,7 @@ class LCMEngine(
                     keep_conversation_id=conversation_id,
                 )
                 _ACTIVE_ENGINES_BY_SESSION_ID[session_id] = self
+                _BOUND_ENGINES.add(self)
                 if conversation_id:
                     _ACTIVE_ENGINES_BY_CONVERSATION_ID[conversation_id] = self
 
@@ -4591,6 +4606,7 @@ class LCMEngine(
         if state is None:
             return  # another session holds the row now: nothing written, the frontier unchanged
         self._session_owner_backoff = None
+        self._note_window_binding(state.conversation_id, self._session_id)
         self._ledger_count("ledger.emission_boundary_unadopted")
         frontier = int(state.current_frontier_store_id or 0)
         if int(self._last_compacted_store_id or 0) != frontier:
@@ -4632,6 +4648,7 @@ class LCMEngine(
                 self._ledger_count("ledger.emission_boundary_unadopted")
                 return False
             state = self._lifecycle.bind_session(session_id, conversation_id=state.conversation_id)
+            self._note_window_binding(state.conversation_id, session_id)
         self._session_owner_backoff = None
         resumable_finalized = (
             state.last_finalized_frontier_store_id
@@ -6450,6 +6467,8 @@ class LCMEngine(
             "last_compression_status": self.last_compression_status,
             "last_compression_noop_reason": self.last_compression_noop_reason,
             "last_compression_failure_reason": self._last_compression_failure_reason,
+            **({"last_frontier_adoption": dict(self._last_frontier_adoption)}  # #2938; absent until one happens
+               if self._last_frontier_adoption else {}),
             "last_survival_fit": dict(self._last_survival_fit) if self._last_survival_fit else None,
             "threshold_full_sweep": dict(self._last_threshold_full_sweep),
             "last_stub_first_exit": dict(self._last_stub_first_exit) if self._last_stub_first_exit else None,

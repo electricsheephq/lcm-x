@@ -3622,7 +3622,7 @@ class ReconcileMixin:
             # emitted positions must fit. A gateway append is outside this binding.
             continuation = [
                 row for row in tail_rows if row["store_id"] > last_emitted
-                and row["conversation_id"] == self._conversation_id
+                and (row["conversation_id"] == self._conversation_id or row["store_id"] in receipt)
             ]
             if len(continuation) > len(messages) - cursor:
                 return cursor
