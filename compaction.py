@@ -2147,6 +2147,7 @@ class CompactionMixin:
         if not removed:
             return True
         rows = removed
+        host_positions = None
         if anchored_input:
             # The anchor walk keeps the host rows in order and inserts stored rows.
             # Merge in unread removals at their positions among the host rows.
@@ -2162,7 +2163,7 @@ class CompactionMixin:
         open_calls, closed_calls, orphan_results = set(), set(), set()
         for row in rows:
             role = row.get("role")
-            if role in ("user", "system"):
+            if role in ("user", "system") and (host_positions is None or id(row) in host_positions):
                 open_calls.clear()
                 closed_calls.clear()
                 orphan_results.clear()
@@ -2170,6 +2171,7 @@ class CompactionMixin:
                 opens = {_tool_call_id(call) for call in row.get("tool_calls") or ()} - {""}
                 open_calls.update(opens)
                 closed_calls.difference_update(opens)
+                orphan_results.difference_update(opens)
             elif role == "tool":
                 result = str(row.get("tool_call_id") or "").strip()
                 if result in open_calls:
@@ -2180,7 +2182,7 @@ class CompactionMixin:
         if not open_calls and not orphan_results:
             return True
         end = next(i + 1 for i, row in enumerate(working_messages) if row is removed[-1])
-        retained_calls_needing_result = set()
+        retained_calls_needing_result = Counter()
         for row in working_messages[end:]:
             role = row.get("role")
             if role in ("user", "system"):
@@ -2193,8 +2195,9 @@ class CompactionMixin:
                 result = str(row.get("tool_call_id") or "").strip()
                 if result in open_calls:
                     return False
-                retained_calls_needing_result.discard(result)
-        return not retained_calls_needing_result
+                if retained_calls_needing_result[result]:
+                    retained_calls_needing_result[result] -= 1
+        return not any(retained_calls_needing_result.values())
 
     def _prepared_rows_represented(self, removed, anchored, dependents, coverage, witnesses):
         """Check each removed host row against the prepared leaf's sources."""

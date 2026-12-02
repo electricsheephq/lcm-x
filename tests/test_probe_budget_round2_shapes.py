@@ -288,6 +288,57 @@ def test_n6_removed_orphan_before_retained_pair(engine, _isolated, monkeypatch, 
     assert observed[0] == "promoted"
 
 
+def test_precise_hidden_user_preserves_open_call_fix_only(engine, _isolated, monkeypatch, caplog):
+    caller = _caller("caller", 120, "x", "y")
+    hidden_user = _row("hidden-user", "user")
+    result_y = _result("result-y", 130, call_id="y")
+    rows = [caller, hidden_user, result_y]
+    separator = _row("separator", "assistant", 1800)
+    result_x = _result("result-x", call_id="x")
+    history, leaf = _prepare_slice(engine, rows, [separator, result_x])
+    probe_rows = [caller, result_y]
+    host = [*probe_rows, *history[len(rows):]]
+    _assert_budget(engine, rows, probe_rows)
+    observed = _observe(engine, _isolated, monkeypatch, caplog, host, leaf, probe_rows)
+    _pin(observed, "refused", reason="host_unit_split", site="match", tried="2:none:removed_tool_group")
+
+
+def test_precise_each_retained_caller_needs_an_answer_fix_only(engine, _isolated, monkeypatch, caplog):
+    rows = [_result("result-a", 130)]
+    caller_a = _caller("caller-a", 1800)
+    caller_b = _caller("caller-b", 120)
+    result_b = _result("result-b")
+    history, leaf = _prepare_slice(engine, rows, [caller_a, caller_b, result_b])
+    _assert_budget(engine, rows, rows)
+    observed = _observe(engine, _isolated, monkeypatch, caplog, history, leaf, rows)
+    _pin(observed, "refused", reason="host_unit_split", site="match", tried="1:none:removed_tool_group")
+
+
+def test_precise_hidden_user_preserves_complete_pair_fix_only(engine, _isolated, monkeypatch, caplog):
+    caller_a = _caller("caller-a", 120)
+    hidden_user = _row("hidden-user", "user")
+    result_a = _result("result-a", 130)
+    rows = [caller_a, hidden_user, result_a]
+    caller_b = _caller("caller-b", 1800)
+    next_user = _row("next-turn", "user")
+    history, leaf = _prepare_slice(engine, rows, [caller_b, next_user])
+    probe_rows = [caller_a, result_a]
+    host = [*probe_rows, *history[len(rows):]]
+    _assert_budget(engine, rows, probe_rows)
+    observed = _observe(engine, _isolated, monkeypatch, caplog, host, leaf, probe_rows)
+    assert observed[0] == "promoted"
+
+
+def test_precise_reopened_orphan_is_cleared_fix_only(engine, _isolated, monkeypatch, caplog):
+    rows = [_result("orphan", 130), _caller("caller-a", 120), _result("result-a", 130)]
+    caller_b = _caller("caller-b", 1800)
+    next_user = _row("next-turn", "user")
+    history, leaf = _prepare_slice(engine, rows, [caller_b, next_user])
+    _assert_budget(engine, rows, rows)
+    observed = _observe(engine, _isolated, monkeypatch, caplog, history, leaf, rows)
+    assert observed[0] == "promoted"
+
+
 @pytest.mark.parametrize("control", [False, True], ids=["two-composites", "one-composite-control"])
 def test_s3_two_unmapped_composites(engine, _isolated, monkeypatch, caplog, control):
     rows = [
