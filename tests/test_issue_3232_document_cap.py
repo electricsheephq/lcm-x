@@ -15,7 +15,15 @@ import pytest
 
 from hermes_lcm import chunking, command, embedding_provider
 from hermes_lcm.config import LCMConfig
-from hermes_lcm.embedding_provider import HttpResponse, VoyageError, VoyageProvider
+from hermes_lcm.embedding_provider import (
+    ChunkDispatchCallbacks,
+    HttpResponse,
+    ProviderCircuitOpen,
+    ProviderPreDispatchError,
+    VoyageChunkRejectionBudgetExhausted,
+    VoyageError,
+    VoyageProvider,
+)
 from hermes_lcm.vector_store import VectorStore
 from tests.test_chunk_backfill import _seed_messages
 
@@ -122,6 +130,7 @@ def test_provider_splits_400_and_surfaces_the_terminal_rejection():
     texts = [text for doc in documents for text in doc]
     transport = _VoyageTransport(texts, reject=_contains_poison)
     provider = VoyageProvider(_MODEL, transport=transport)
+    provider.breaker.record_failure()
     dispatched = []
     accepted = []
 
@@ -140,6 +149,36 @@ def test_provider_splits_400_and_surfaces_the_terminal_rejection():
     assert accepted == [
         (i, transport.vectors[text]) for i, text in enumerate(texts) if text != "poison"
     ]
+    assert len(transport.calls) == 7
+    assert len(transport.rejections) == 4
+    assert provider.breaker._failures == 0
+
+
+def test_split_rejection_preserves_existing_breaker_failure():
+    statuses = iter((500, 400))
+    dispatched = []
+
+    def reject(**_kwargs):
+        return HttpResponse(next(statuses), {}, b'{"detail":"provider error"}')
+
+    provider = VoyageProvider(_MODEL, transport=reject)
+    documents = _indexed([["a", "b"]])
+    with pytest.raises(VoyageError) as error:
+        list(provider.embed_chunk_group_batches(documents, before_dispatch=dispatched.append))
+    assert (error.value.kind, error.value.status_code) == ("server_error", 500)
+    assert provider.breaker._failures == 1
+
+    def stop_after_rejection(exc, will_retry):
+        assert (exc.kind, exc.status_code) == ("bad_request", 400)
+        assert will_retry
+        assert provider.breaker._failures == 1
+        raise InterruptedError("stop before dispatching either half")
+
+    hooks = ChunkDispatchCallbacks(dispatched.append, stop_after_rejection)
+    with pytest.raises(InterruptedError, match="stop before dispatching either half"):
+        list(provider.embed_chunk_group_batches(documents, before_dispatch=hooks))
+    assert dispatched == [(0, 1), (0, 1)]
+    assert provider.breaker._failures == 1
 
 
 @pytest.mark.parametrize(
@@ -210,7 +249,175 @@ def test_provider_caps_persistent_400s_and_records_one_breaker_failure(monkeypat
     assert provider.breaker._failures == 1
 
 
-def _runner(tmp_path, monkeypatch, messages, *, reject=lambda _inputs: False):
+@pytest.mark.parametrize("with_callbacks", [False, True], ids=["no-hook", "hook"])
+@pytest.mark.parametrize("grouped", [False, True], ids=["many-documents", "one-document"])
+@pytest.mark.parametrize("chunk_count", range(1, 41))
+def test_provider_counts_each_fully_rejected_request_once(
+    monkeypatch, chunk_count, grouped, with_callbacks,
+):
+    texts = [f"chunk {index}" for index in range(chunk_count)]
+    documents = _indexed([texts] if grouped else [[text] for text in texts])
+    transport = _VoyageTransport(texts, reject=lambda _inputs: True)
+    provider = VoyageProvider(_MODEL, transport=transport)
+    record_failure = Mock(wraps=provider.breaker.record_failure)
+    monkeypatch.setattr(provider.breaker, "record_failure", record_failure)
+    callbacks = ChunkDispatchCallbacks(Mock(), Mock()) if with_callbacks else None
+    budget = 4 * (math.ceil(math.log2(chunk_count)) + 1)
+    requests = min(2 * chunk_count - 1, budget)
+    budget_spent = requests == budget
+
+    for failure_count in (1, 2):
+        batches = provider.embed_chunk_group_batches(documents, before_dispatch=callbacks)
+        if with_callbacks and chunk_count > 1 and not budget_spent:
+            assert list(batches) == []
+        else:
+            with pytest.raises(VoyageError) as error:
+                list(batches)
+            assert type(error.value) is (
+                VoyageChunkRejectionBudgetExhausted if budget_spent else VoyageError
+            )
+            assert (error.value.kind, error.value.status_code) == ("bad_request", 400)
+        assert len(transport.calls) == len(transport.rejections) == failure_count * requests
+        assert provider.breaker._failures == record_failure.call_count == failure_count
+        assert provider.breaker.is_open() is (failure_count == 2)
+
+    with pytest.raises(ProviderCircuitOpen):
+        list(provider.embed_chunk_group_batches(documents, before_dispatch=callbacks))
+    assert len(transport.calls) == 2 * requests
+    assert provider.breaker._failures == record_failure.call_count == 2
+
+
+@pytest.mark.parametrize("position", ["first", "middle", "last"])
+@pytest.mark.parametrize("chunk_count", range(2, 11))
+def test_one_bad_chunk_does_not_count_as_a_breaker_failure(monkeypatch, chunk_count, position):
+    texts = [f"chunk {index}" for index in range(chunk_count)]
+    bad_index = {"first": 0, "middle": chunk_count // 2, "last": chunk_count - 1}[position]
+    texts[bad_index] = "poison"
+    transport = _VoyageTransport(texts, reject=_contains_poison)
+    provider = VoyageProvider(_MODEL, transport=transport)
+    provider.breaker.record_failure()
+    record_failure = Mock(wraps=provider.breaker.record_failure)
+    monkeypatch.setattr(provider.breaker, "record_failure", record_failure)
+
+    accepted = []
+    with pytest.raises(VoyageError) as error:
+        for batch in provider.embed_chunk_group_batches(_indexed([texts])):
+            accepted.extend(batch.indexes)
+    assert (error.value.kind, error.value.status_code) == ("bad_request", 400)
+    assert accepted == [index for index in range(chunk_count) if index != bad_index]
+    assert provider.breaker._failures == 0
+    record_failure.assert_not_called()
+
+
+def test_spending_budget_after_acceptance_does_not_count_as_a_breaker_failure(monkeypatch):
+    texts = [f"chunk {index}" for index in range(32)]
+    rejected = set(texts[16:])
+    transport = _VoyageTransport(
+        texts, reject=lambda inputs: any(not rejected.isdisjoint(group) for group in inputs),
+    )
+    provider = VoyageProvider(_MODEL, transport=transport)
+    provider.breaker.record_failure()
+    record_failure = Mock(wraps=provider.breaker.record_failure)
+    monkeypatch.setattr(provider.breaker, "record_failure", record_failure)
+
+    batches = provider.embed_chunk_group_batches(_indexed([texts]))
+    assert next(batches).indexes == tuple(range(16))
+    with pytest.raises(VoyageChunkRejectionBudgetExhausted):
+        next(batches)
+    assert len(transport.calls) == 25
+    assert len(transport.rejections) == 24
+    assert provider.breaker._failures == 0
+    record_failure.assert_not_called()
+
+
+@pytest.mark.parametrize("early_exit", ["hook", "deadline"])
+def test_interrupted_rejection_tree_does_not_count_as_a_breaker_failure(monkeypatch, early_exit):
+    now = 0.0
+    monkeypatch.setattr(embedding_provider, "time", SimpleNamespace(monotonic=lambda: now))
+    texts = ["a", "b"]
+    transport = _VoyageTransport(texts, reject=lambda inputs: sum(map(len, inputs)) == 2)
+    provider = VoyageProvider(_MODEL, transport=transport)
+    provider.breaker.record_failure()
+    record_failure = Mock(wraps=provider.breaker.record_failure)
+    monkeypatch.setattr(provider.breaker, "record_failure", record_failure)
+
+    def before_dispatch(indexes):
+        pass
+
+    def after_rejection(exc, will_retry):
+        nonlocal now
+        assert (exc.kind, exc.status_code) == ("bad_request", 400)
+        assert will_retry
+        if early_exit == "hook":
+            raise InterruptedError("rejection hook stopped")
+        if early_exit == "deadline":
+            now = provider.timeout
+
+    callbacks = ChunkDispatchCallbacks(before_dispatch, after_rejection)
+    expected_error = {
+        "hook": InterruptedError,
+        "deadline": VoyageError,
+    }[early_exit]
+    expected_message = "rejection hook stopped" if early_exit == "hook" else "deadline exceeded"
+    with pytest.raises(expected_error, match=expected_message):
+        list(provider.embed_chunk_group_batches(_indexed([texts]), before_dispatch=callbacks))
+    assert len(transport.calls) == 1
+    assert len(transport.rejections) == 1
+    assert provider.breaker._failures == 1
+    record_failure.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("phase", "expected_error", "transport_calls"),
+    [
+        ("pre-dispatch-deadline", ProviderPreDispatchError, 1),
+        ("response-deadline", VoyageError, 2),
+    ],
+)
+def test_deadline_inside_send_counts_as_a_breaker_failure_as_on_base(
+    monkeypatch, phase, expected_error, transport_calls,
+):
+    now = 0.0
+    monkeypatch.setattr(embedding_provider, "time", SimpleNamespace(monotonic=lambda: now))
+    texts = ["a", "b"]
+    transport = _VoyageTransport(texts, reject=lambda inputs: sum(map(len, inputs)) == 2)
+
+    def send(**kwargs):
+        nonlocal now
+        response = transport(**kwargs)
+        if phase == "response-deadline" and response.status == 200:
+            now = provider.timeout
+        return response
+
+    provider = VoyageProvider(_MODEL, transport=send)
+    provider.breaker.record_failure()
+    record_failure = Mock(wraps=provider.breaker.record_failure)
+    monkeypatch.setattr(provider.breaker, "record_failure", record_failure)
+
+    def before_dispatch(indexes):
+        nonlocal now
+        if phase == "pre-dispatch-deadline" and len(indexes) == 1:
+            now = provider.timeout
+
+    def after_rejection(exc, will_retry):
+        assert (exc.kind, exc.status_code) == ("bad_request", 400)
+        assert will_retry
+
+    callbacks = ChunkDispatchCallbacks(before_dispatch, after_rejection)
+    with pytest.raises(expected_error, match="deadline exceeded") as error:
+        list(provider.embed_chunk_group_batches(_indexed([texts]), before_dispatch=callbacks))
+    if isinstance(error.value, VoyageError):
+        assert error.value.kind == "timeout"
+    assert len(transport.calls) == transport_calls
+    assert len(transport.rejections) == 1
+    assert provider.breaker._failures == 2
+    record_failure.assert_called_once_with()
+    assert provider.breaker.is_open()
+
+
+def _runner(
+    tmp_path, monkeypatch, messages, *, reject=lambda _inputs: False, use_real_resolver=False,
+):
     db_path = tmp_path / "backfill.db"
     config = LCMConfig(
         database_path=str(db_path), embeddings_enabled=True,
@@ -231,8 +438,11 @@ def _runner(tmp_path, monkeypatch, messages, *, reject=lambda _inputs: False):
         for chunk in chunking.chunk_message(i, "user", text)
     }
     transport = _VoyageTransport(chunks.values(), reject=reject)
-    provider = VoyageProvider(_MODEL, transport=transport, timeout=15.0)
-    monkeypatch.setattr(command, "resolve_provider", lambda *_args, **_kwargs: provider)
+    if use_real_resolver:
+        monkeypatch.setattr(embedding_provider, "_default_http_transport", transport)
+    else:
+        provider = VoyageProvider(_MODEL, transport=transport, timeout=15.0)
+        monkeypatch.setattr(command, "resolve_provider", lambda *_args, **_kwargs: provider)
     return engine, chunks, transport
 
 
@@ -392,6 +602,137 @@ def test_runner_releases_unsent_claims_when_400_budget_is_spent(
     _assert_stored_vectors(engine, chunks, transport)
 
 
+def test_runner_opens_circuit_after_two_rejected_trees(tmp_path, monkeypatch):
+    monkeypatch.setenv("LCM_EMBEDDING_BACKFILL_BATCH_SIZE", "32")
+    engine, chunks, transport = _runner(
+        tmp_path, monkeypatch, [f"Message {i}" for i in range(96)],
+        reject=lambda _inputs: True, use_real_resolver=True,
+    )
+    embed_batches = VoyageProvider.embed_chunk_group_batches
+    outcomes = []
+
+    def observe_batch(provider, groups, *, before_dispatch=None):
+        assert provider.spend_guard.max_calls == 0
+        assert sum(map(len, groups)) == 32
+        calls_before = len(transport.calls)
+        try:
+            yield from embed_batches(provider, groups, before_dispatch=before_dispatch)
+        except (VoyageError, ProviderCircuitOpen) as exc:
+            outcomes.append((
+                type(exc), str(exc), len(transport.calls) - calls_before,
+                provider.breaker._failures, provider.breaker.is_open(),
+            ))
+            raise
+
+    monkeypatch.setattr(VoyageProvider, "embed_chunk_group_batches", observe_batch)
+    report, fields = _run_backfill(engine)
+
+    rejection = "Voyage embedding request failed (400)"
+    assert outcomes == [
+        (VoyageChunkRejectionBudgetExhausted, rejection, 24, 1, False),
+        (VoyageChunkRejectionBudgetExhausted, rejection, 24, 2, True),
+        (ProviderCircuitOpen, "voyage embedding circuit is cooling down", 0, 2, True),
+    ]
+    assert len(transport.calls) == len(transport.rejections) == 48
+    assert fields["status"] == "failed"
+    assert fields["embedded"] == fields["in_flight"] == fields["uncertain_remote_acceptance"] == "0"
+    assert fields["remaining"] == str(len(chunks)) == "96"
+    assert fields["failed"] == "64"
+    # The circuit-open batch never dispatched, so it only contributes to remaining.
+    assert "error" not in fields
+    assert "circuit is cooling down" not in report
+    assert report.count(f"reason=provider_bad_request:{rejection}") == 64
+    with closing(sqlite3.connect(engine._store.db_path)) as conn:
+        assert _inflight(conn) == {}
+
+
+def test_runner_opens_circuit_after_two_fully_rejected_small_batches(tmp_path, monkeypatch):
+    monkeypatch.setenv("LCM_EMBEDDING_BACKFILL_BATCH_SIZE", "8")
+    engine, chunks, transport = _runner(
+        tmp_path, monkeypatch, [f"Message {i}" for i in range(24)],
+        reject=lambda _inputs: True, use_real_resolver=True,
+    )
+    embed_batches = VoyageProvider.embed_chunk_group_batches
+    outcomes = []
+
+    def observe_batch(provider, groups, *, before_dispatch=None):
+        assert provider.spend_guard.max_calls == 0
+        assert sum(map(len, groups)) == 8
+        calls_before = len(transport.calls)
+        try:
+            yield from embed_batches(provider, groups, before_dispatch=before_dispatch)
+        finally:
+            outcomes.append((
+                len(transport.calls) - calls_before,
+                provider.breaker._failures,
+                provider.breaker.is_open(),
+            ))
+
+    monkeypatch.setattr(VoyageProvider, "embed_chunk_group_batches", observe_batch)
+    report, fields = _run_backfill(engine)
+
+    assert outcomes == [(15, 1, False), (15, 2, True), (0, 2, True)]
+    assert len(transport.calls) == len(transport.rejections) == 30
+    assert fields["status"] == "failed"
+    assert fields["embedded"] == fields["in_flight"] == fields["uncertain_remote_acceptance"] == "0"
+    assert fields["remaining"] == str(len(chunks)) == "24"
+    assert fields["failed"] == "16"
+    assert report.count("reason=provider_bad_request:Voyage embedding request failed (400)") == 16
+    with closing(sqlite3.connect(engine._store.db_path)) as conn:
+        assert _inflight(conn) == {}
+
+
+@pytest.mark.parametrize("lease_lost", [True, False], ids=["lease-lost", "local-error"])
+def test_runner_releases_rows_when_rereservation_fails(tmp_path, monkeypatch, lease_lost):
+    engine, chunks, transport = _runner(
+        tmp_path, monkeypatch, ["poison", "a", "b"], reject=_contains_poison,
+    )
+    provider = command.resolve_provider(engine._config, for_backfill=True)
+    mark_inflight = command._mark_inflight
+    reservations = []
+
+    def fail_rereservation(conn, identity, lease, ids, **kwargs):
+        reservations.append(tuple(ids))
+        if len(reservations) == 2:
+            assert _inflight(conn) == {}
+            if not lease_lost:
+                raise sqlite3.OperationalError("database is locked")
+            with conn:
+                assert conn.execute(
+                    "UPDATE metadata SET value=json_set(value, '$.owner', 'other') WHERE key=?",
+                    (command._EMBEDDING_BACKFILL_CLAIM_KEY,),
+                ).rowcount == 1
+        return mark_inflight(conn, identity, lease, ids, **kwargs)
+
+    with monkeypatch.context() as fault:
+        fault.setattr(command, "_mark_inflight", fail_rereservation)
+        report, fields = _run_backfill(engine)
+
+    first, retried = reservations
+    assert first == retried
+    assert Counter(retried) == Counter(chunks.keys())
+    assert len(transport.calls) == len(transport.rejections) == 1
+    assert provider.breaker._failures == 0
+    assert fields["status"] == "partial"
+    assert fields["embedded"] == fields["failed"] == fields["in_flight"] == "0"
+    assert fields["remaining"] == "3"
+    with closing(sqlite3.connect(engine._store.db_path)) as conn:
+        assert _inflight(conn) == {}
+
+    if lease_lost:
+        assert fields["stop_reason"] == "lease_lost"
+    else:
+        assert "error" not in fields
+        assert "database is locked" not in report
+        transport.reject = lambda _inputs: False
+        _, fields = _run_backfill(engine)
+        assert fields["status"] == "complete"
+        assert fields["embedded"] == "3" and fields["remaining"] == "0"
+        assert transport.calls == [transport.rejections[0]] * 2
+        assert provider.breaker._failures == 0
+        _assert_stored_vectors(engine, chunks, transport)
+
+
 @pytest.mark.parametrize("status, kind", [(429, "rate_limit"), (500, "server_error"), (401, "auth")])
 def test_other_failures_do_not_split(status, kind):
     calls = []
@@ -409,6 +750,7 @@ def test_other_failures_do_not_split(status, kind):
     assert (error.value.kind, error.value.status_code) == (kind, status)
     assert calls == [documents]
     assert dispatched == [(0, 1, 2)]
+    assert provider.breaker._failures == (0 if kind == "auth" else 1)
 
 
 def test_crash_after_reserving_rejected_rows_recovers_abandoned_claims(tmp_path, monkeypatch):

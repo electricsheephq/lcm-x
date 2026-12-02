@@ -529,7 +529,11 @@ class _ResilientProvider:
             if not (isinstance(exc, VoyageError) and exc.kind == "auth"):
                 self.breaker.record_failure()
             raise
-        self.breaker.record_success()
+        # A caller handling a definitive rejection can return the error as
+        # data. Preserve the breaker state until a request actually succeeds
+        # or raises a failure.
+        if not isinstance(result, EmbeddingProviderError):
+            self.breaker.record_success()
         return result
 
 
@@ -1144,6 +1148,7 @@ class VoyageProvider(_ResilientProvider):
         rejections_left = 4 * ((chunk_count - 1).bit_length() + 1)
         pending = [request]
         split_request = False
+        accepted_piece = False
         first_rejection: VoyageError | None = None
         while pending:
             if time.monotonic() >= deadline:
@@ -1172,7 +1177,7 @@ class VoyageProvider(_ResilientProvider):
                         raise
                     rejections_left -= 1
                     if rejections_left == 0:
-                        raise VoyageChunkRejectionBudgetExhausted(
+                        exhausted = VoyageChunkRejectionBudgetExhausted(
                             exc,
                             tuple(
                                 index
@@ -1180,15 +1185,22 @@ class VoyageProvider(_ResilientProvider):
                                 for group in pending_piece
                                 for index, _ in group
                             ),
-                        ) from exc
+                        )
+                        if accepted_piece:
+                            # Preserve the breaker reset from the accepted piece.
+                            exhausted.__cause__ = exc
+                            return exhausted
+                        raise exhausted from exc
                     if not (can_split or split_request):
                         raise
-                    # The endpoint responded definitively. Let the siblings
-                    # run without opening the outage breaker on rejected sizes.
+                    # The endpoint rejected this piece definitively. Let the
+                    # siblings run without changing the breaker count.
                     return exc
 
             outcome = self._guarded(send)
             if isinstance(outcome, VoyageError):
+                if isinstance(outcome, VoyageChunkRejectionBudgetExhausted):
+                    raise outcome
                 if isinstance(before_dispatch, ChunkDispatchCallbacks):
                     before_dispatch.after_rejection(outcome, can_split)
                 elif not can_split and first_rejection is None:
@@ -1207,10 +1219,15 @@ class VoyageProvider(_ResilientProvider):
 
             vectors = [vector for sub_vectors in outcome for vector in sub_vectors]
             self._remember_dim(vectors)
+            accepted_piece = True
             yield EmbeddedDocumentBatch(
                 flat_indexes,
                 tuple(tuple(vector) for vector in vectors),
             )
+        # A lone rejection or budget exhaustion raises before this point.
+        # Only a completed split tree can reach here without an acceptance.
+        if split_request and not accepted_piece:
+            self.breaker.record_failure()
         if first_rejection is not None:
             raise first_rejection
 
