@@ -207,6 +207,7 @@ class _CompressionState:
     ingest_cleanup_changed_active_context: bool = False
     fit_would_strand: bool = False
     anchor_source_messages: List[Dict[str, Any]] = field(default_factory=list)
+    replay_messages: List[Dict[str, Any]] = field(default_factory=list)  # #2819: the full post-ingest view
     pressure_messages: List[Dict[str, Any]] = field(default_factory=list)
     estimated_active_tokens: int = 0
     threshold_full_sweep_active: bool = False
@@ -3280,6 +3281,7 @@ class CompactionMixin:
         prior_carry = self._load_compression_carry_ranges() if self._compression_boundary_ingest_pending else ()
         try:
             state.working_messages = self._ingest_messages(messages, **({"host_pairs": host_pairs} if host_pairs else {}))
+            state.replay_messages = state.working_messages
             self._record_ingest_success()
         finally:  # #1127: ingest and reconcile, untimed by the sweep steps; a raised lock wait is theirs too
             self._pre_leaf_span("ingest", span_started)
@@ -4811,7 +4813,9 @@ class CompactionMixin:
         self._last_compacted_store_id = leaf.published_frontier
         published_ids = set(leaf.source_store_ids)
         escaped = [row for row in leaf.pending_escapes if row[0] in published_ids]
-        self._record_retained_escape(escaped)
+        # #2819: copies in view keep coverage. Selection reads the replay view, which ingest may rewrite
+        # (redaction, placeholders); the host list covers forms it does not.
+        self._record_retained_escape(escaped, [*state.host_messages, *state.replay_messages])
         if escaped and not self._compress_escaped:
             sid, role, kind = escaped[0]
             more = ", +%d more: %s" % (len(escaped) - 1, ",".join(str(s[0]) for s in escaped[1:])) if len(escaped) > 1 else ""
