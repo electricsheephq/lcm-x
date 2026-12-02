@@ -313,11 +313,11 @@ Expected signals:
 - ordinary skill discovery includes `hermes-lcm`; plugin-qualified explicit
   loading is `hermes-lcm-x:hermes-lcm` on hosts that support plugin skills
 
-Example output for v0.31.0 from a host that registers all 16 tools and lists only LCM-X, with all three opt-in flags enabled:
+Example output for v0.31.1 from a host that registers all 16 tools and lists only LCM-X, with all three opt-in flags enabled:
 
 ```text
 Plugins (1):
-  ✓ hermes-lcm-x v0.31.0 (16 tools)
+  ✓ hermes-lcm-x v0.31.1 (16 tools)
 
 Provider Plugins:
   Context Engine: lcm-x
@@ -325,7 +325,10 @@ Provider Plugins:
 
 Older `v0.23.x` stable tags report `hermes-lcm v0.23.x (15 tools)` and
 engine `lcm`. Version text alone is not release proof; verify the loaded commit
-and tag. `0.31.0` is a minor release on
+and tag. `0.31.1` is a patch release on
+[v0.31.0](https://github.com/electricsheephq/lcm-x/releases/tag/v0.31.0); it was first tagged as `v0.31.1-rc1`. Its rollback
+target is `v0.31.0` (see its release notes), and it adds no schema change.
+`0.31.0` is a minor release on
 [v0.30.4](https://github.com/electricsheephq/lcm-x/releases/tag/v0.30.4) that also carries the v0.30.5 compaction
 fixes; it was first tagged as `v0.31.0-rc1`. Its rollback target is `v0.30.4` (see its release notes), and it adds no
 schema change. Its new depth target (`LCM_DEPTH_TARGET_RATIO`) and background leaf preparation
