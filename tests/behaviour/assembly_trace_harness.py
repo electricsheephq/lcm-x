@@ -50,6 +50,7 @@ from tests.behaviour.frontier_observer import HOLDER_NAME, frontier_fields, obse
 from tests.behaviour.trace_config import LCMConfig, trace_config
 from tests.phase0_hygiene import product_env_keys
 from tests.harness import engine_context, pin_char_counter
+from tests.behaviour.frontier_observer import pin_window_binding  # noqa: E402
 
 engine_module: Any = importlib.import_module("hermes_lcm.engine")
 dag_module: Any = importlib.import_module("hermes_lcm.dag")
@@ -475,6 +476,7 @@ def observe(case: Scenario, root: Path) -> Trace:
         pin: Any = pin_char_counter
         context: Any = engine_context
         pin(patch)
+        pin_window_binding(patch)  # #2938: the binding record names the pid and host
         install_clock(patch)
         patch.setenv('HERMES_HOME', str(root / 'home'))
         patch.setenv('LCM_HOST_MESSAGE_UID', 'shadow' if case.identity else 'off')

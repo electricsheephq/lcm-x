@@ -40,6 +40,7 @@ from tests.behaviour.frontier_observer import REFUSED_INPUT, observed_attribute
 from tests.behaviour.trace_config import LCMConfig, trace_config
 from tests.phase0_hygiene import product_env_keys
 from tests.harness import engine_context, pin_char_counter
+from tests.behaviour.frontier_observer import pin_window_binding  # noqa: E402
 
 compaction: Any = importlib.import_module("hermes_lcm.compaction")
 escalation: Any = importlib.import_module("hermes_lcm.escalation")
@@ -1009,6 +1010,7 @@ def observe(case: Scenario, root: Path) -> Trace:
         patch.setattr(host_uid_emit, "_host_uid_capability", False)
         # #2938: the window token in each binding record is random; pin it as the ingest harness does.
         patch.setattr(importlib.import_module("hermes_lcm.engine").uuid, "uuid4", lambda: uuid.UUID(int=1))
+        pin_window_binding(patch)  # #2938: the binding record names the pid and host
         patch.setenv("HERMES_HOME", str(root / "home"))
         if case.setup == "no-identity":
             patch.setenv("LCM_IDENTITY_ANCHOR", "false")
