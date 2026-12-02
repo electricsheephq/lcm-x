@@ -11,7 +11,7 @@ from pathlib import Path
 
 import pytest
 
-from hermes_lcm import engine as engine_module, leaf_prep, plugin_identity
+from hermes_lcm import engine as engine_module, leaf_prep, message_patterns, plugin_identity
 from hermes_lcm.aux_session import _DELEGATE_SOURCE
 from hermes_lcm.command_doctor import _doctor_text
 from hermes_lcm.command_status import _status_text
@@ -24,6 +24,7 @@ from hermes_lcm.engine_registry import (
 from hermes_lcm.lifecycle_state import LifecyclePublicationConflictError, reowned_session_rows_key
 from hermes_lcm.tokens import count_messages_tokens
 from hermes_lcm.tools import lcm_grep
+from tests.engine_helpers import _FakeTimeoutRegexEngine
 from tests.test_issue_671_stub_first_exit import payload_of, tool_content, tool_pair
 
 SESSION = "S-1250"
@@ -173,41 +174,90 @@ def test_mixed_session_publishes_first_and_later_passes(open_engine, cold_hook, 
     ]
 
 
-@pytest.mark.parametrize("unmatched", [False, True], ids=["absent", "unmatched"])
-def test_finding5_does_not_move_rows_the_leaf_skips(open_engine, unmatched):
-    engine = open_engine()
-    _seed_mixed(engine)
+@pytest.mark.parametrize("shape", ["absent", "unmatched", "matched", "twins"])
+def test_gateway_leaf_covers_provisional_rows_before_passing_them(open_engine, shape, record_property):
+    engine = open_engine(leaf_chunk_tokens=1000)
+    early = [
+        {"role": "user" if index % 2 == 0 else "assistant",
+         "content": f"GUI message {index + 1} records a distinct project decision."}
+        for index in range(18)
+    ]
+    # Keep the host backlog above the leaf admission threshold even when it starts at row 18.
+    later = [dict(row, content=(row["content"] + " ") * 45) for row in LATER]
+    engine.on_session_start(SESSION, platform="gui", context_length=200_000)
+    engine.ingest(early)
+    _bind_gateway(engine)
+    engine.ingest(early + later)
+    if shape == "twins":
+        for message in early:
+            engine._store.append(SESSION, message, conversation_id=GATEWAY)
+
     before = _rows(engine)
-    early_ids = {key for key, owner in _owners(engine).items() if owner == SESSION}
-    host = [dict(row, content="[gui] " + row["content"]) for row in EARLY] + LATER if unmatched else LATER
+    skipped_ids = {row["store_id"] for row in before[:17]}
+    assert [row["conversation_id"] for row in before] == (
+        [SESSION] * 18 + [GATEWAY] * (len(before) - 18)
+    )
+    host = early + later
+    if shape == "absent":
+        host = host[17:]
+    elif shape == "unmatched":
+        host = [dict(row, content="[gui] " + row["content"]) for row in early[:17]] + host[17:]
+
     _publish(engine, host)
-    assert _frontier(engine) > max(early_ids)
-    engine.compress(EARLY + LATER)
-    assert engine.last_compression_status in {"compacted", "noop", "idle"}
-    assert not (early_ids & _coverage(engine))
-    assert _rows(engine) == before
+    leaves = [node for node in engine._dag.get_session_nodes(SESSION) if node.source_type == "messages"]
+    record_property("published_leaves", len(leaves))
+    assert len(leaves) >= 1  # 6399091a publishes one leaf in each cell.
+    assert _frontier(engine) > max(skipped_ids)
+    assert skipped_ids <= _coverage(engine)
+    assert _owners(engine) == {row["store_id"]: GATEWAY for row in before}
 
 
-def test_hidden_provisional_row_between_consumed_rows_stays_recallable(open_engine):
-    engine = open_engine()
+def test_hidden_provisional_row_between_consumed_rows_is_covered_and_scoped(open_engine):
+    engine = open_engine(leaf_chunk_tokens=100)
     _bind_gateway(engine)
     hidden = {"role": "user", "content": "Cobalthiddenmarker remains searchable."}
     engine.ingest(EARLY[:1])
     left = _rows(engine)[0]["store_id"]
     hidden_id = engine._store.append(SESSION, hidden, conversation_id=SESSION)
-    engine.ingest(EARLY[:3])
-    before = _rows(engine)
-    right = before[2]["store_id"]
-    _publish(engine, EARLY[:3])
-    assert {left, right} <= _coverage(engine)
-    assert hidden_id < _frontier(engine) and hidden_id not in _coverage(engine)
-    assert _rows(engine) == before
+    foreign_id = engine._store.append(
+        SESSION, {"role": "assistant", "content": "Another conversation's reply."}, conversation_id="foreign",
+    )
+    host = EARLY[:3] + [dict(row, content=(row["content"] + " ") * 15) for row in LATER]
+    engine.ingest(host)
+    right = _rows(engine)[3]["store_id"]
+    _publish(engine, host)
+    assert {left, hidden_id, right} <= _coverage(engine)
+    assert hidden_id < _frontier(engine)
+    assert _owners(engine)[hidden_id] == GATEWAY
+    assert _owners(engine)[foreign_id] == "foreign" and foreign_id not in _coverage(engine)
     assert _digests(_rows(engine))[next(iter(_digests([hidden])))] == 1
     query = {"query": "cobalthiddenmarker"}
     default = json.loads(lcm_grep(query, engine=engine))
     assert [hit["store_id"] for hit in default["results"]] == [hidden_id]
     scoped = json.loads(lcm_grep({**query, "conversation_id": GATEWAY}, engine=engine))
-    assert scoped["results"] == []
+    assert [hit["store_id"] for hit in scoped["results"]] == [hidden_id]
+
+
+def test_hidden_ignored_provisional_row_is_excluded_with_stored_proof(open_engine, monkeypatch):
+    if message_patterns._regex_engine is None:
+        monkeypatch.setattr(message_patterns, "_regex_engine", _FakeTimeoutRegexEngine)
+    engine = open_engine(ignore_message_patterns=["^Skipped by filter\\.$"])
+    engine.on_session_start(SESSION, platform="gui", context_length=200_000)
+    hidden = {"role": "assistant", "content": "Skipped by filter."}
+    hidden_id = engine._store.append(SESSION, hidden, conversation_id=SESSION)
+    _bind_gateway(engine)
+    engine.ingest(LATER)
+    stage = engine._lifecycle.stage_compaction_publication
+
+    def check_proof(conn, conversation, session, node, frontier, covered, excluded, proofs, carry, **kwargs):
+        assert hidden_id in excluded
+        assert proofs[hidden_id] == hidden["content"]
+        return stage(conn, conversation, session, node, frontier, covered, excluded, proofs, carry, **kwargs)
+
+    monkeypatch.setattr(engine._lifecycle, "stage_compaction_publication", check_proof)
+    _publish(engine, LATER)
+    assert hidden_id < _frontier(engine) and hidden_id not in _coverage(engine)
+    assert _owners(engine)[hidden_id] == GATEWAY
 
 
 @pytest.fixture
@@ -686,6 +736,17 @@ def _stage_leaf(engine, covered):
             conn, GATEWAY, SESSION, node_id, _frontier(engine), covered,
         ),
     )
+
+
+def test_publication_rejects_an_unaccounted_provisional_row(open_engine):
+    engine = open_engine()
+    _seed_mixed(engine)
+    before = _rows(engine)
+    covered = [row["store_id"] for row in before if row["conversation_id"] == GATEWAY]
+    with pytest.raises(LifecyclePublicationConflictError, match="source coverage is not contiguous"):
+        _stage_leaf(engine, covered)
+    assert _rows(engine) == before
+    assert _frontier(engine) == 0 and not _coverage(engine)
 
 
 def test_other_conversation_in_mixed_snapshot_still_refuses(open_engine):

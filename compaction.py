@@ -51,6 +51,8 @@ from .lifecycle_state import (
     LifecycleBindingChangedError,
     LifecycleOtherWindowConflictError,
     LifecyclePublicationConflictError,
+    provisional_publication_owners,
+    select_unpublished_provisional_rows,
 )
 from .message_analysis import _is_codex_interim, _tool_call_id
 from .message_content import text_content_for_pattern_matching
@@ -2517,7 +2519,15 @@ class CompactionMixin:
             (source, max(expected_frontier, start), min(covered_end, end))
             for source, start, end in (carried_ranges or [])
         )
+        conn = self._store.connection
+        provisional_owners = (provisional_publication_owners(conn, self._conversation_id, self._session_id)
+                              if self._compiled_ignore_message_patterns else {})
         for source_session_id, range_start, range_end in scan_ranges:
+            provisional_ids = set()
+            if (owners := provisional_owners.get(source_session_id)) and range_start < range_end:
+                provisional_ids = {row[0] for row in select_unpublished_provisional_rows(
+                    conn, "store_id", source_session_id, owners, range_start, range_end,
+                )}
             after_store_id = range_start
             while after_store_id < range_end:
                 rows = self._store.get_session_messages_after(
@@ -2533,7 +2543,8 @@ class CompactionMixin:
                     if (
                         store_id not in proven
                         and store_id not in proofs
-                        and str(row.get("conversation_id") or "").strip() in ("", str(self._conversation_id or ""))
+                        and (store_id in provisional_ids
+                             or str(row.get("conversation_id") or "").strip() in ("", str(self._conversation_id or "")))
                         and self._matches_ignore_message_patterns(row, stored_row=True)
                     ):
                         proofs[store_id] = row.get("content")
