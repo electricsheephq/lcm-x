@@ -34,6 +34,11 @@ from active context after a leaf publishes. The originals stay stored,
 summarized and searchable. If the preview reports `ambiguous_occurrence`, the
 user can start a new session.
 
+After `apply`, restart any other process that compresses this session, for
+example a second gateway on the same store. Until it restarts, that process does
+not see the armed reset, and its passes keep refusing as before. Nothing is
+lost.
+
 LCM treats a host message UID as the message's identity. A host that reuses a UID
 with the same timestamp and byte-identical payload, including API content, will
 see the copy treated as the same occurrence. Its stored original remains

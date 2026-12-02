@@ -1480,6 +1480,11 @@ originals stay stored, summarized and searchable. If the preview says
 `ambiguous_occurrence`, the store lacks the host identity evidence needed for
 this reset. The workaround is to start a new session.
 
+After `apply`, restart any other process that compresses this session, for
+example a second gateway on the same store. Until it restarts, that process does
+not see the armed reset, and its passes keep refusing as before. Nothing is
+lost.
+
 LCM treats a host message UID as the message's identity. If the host reuses a
 UID with exactly the same timestamp and payload, including API content, LCM
 treats it as the same occurrence. The reset can remove that copy from the live
