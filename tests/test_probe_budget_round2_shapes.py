@@ -5,7 +5,7 @@ import logging
 import pytest
 
 from hermes_lcm import host_uid_emit, leaf_prep, tokens
-from hermes_lcm.compaction import CompactionMixin
+from hermes_lcm.compaction import CompactionMixin, _CompressionState, _LeafState
 from hermes_lcm.identity_anchor import _composite_relation
 from tests.test_787_slice1_background_leaf_prep import (
     SUMMARY,
@@ -275,6 +275,64 @@ def test_retained_caller_after_removed_orphan_fix_only(boundary):
 def test_retained_result_after_removed_caller_fix_only():
     caller = _caller("caller", 0)
     assert not CompactionMixin._prepared_host_group_intact([caller], [caller, _result("answer")])
+
+
+def test_repeat_cannot_answer_a_superseded_retained_call_fix_only():
+    orphan = _result("orphan")
+    answer = _result("answer-b")
+    repeat = {**answer, "message_uid": "round2-repeat-answer-b"}
+    working = [orphan, _caller("caller-a", 0), _caller("caller-b", 0), answer, repeat]
+    assert not CompactionMixin._prepared_host_group_intact([orphan], working)
+
+
+def test_answered_retained_call_consumes_orphan_once_fix_only():
+    orphan = _result("orphan")
+    working = [orphan, _caller("caller-a", 0), _result("answer-a"), _caller("caller-b", 0)]
+    assert CompactionMixin._prepared_host_group_intact([orphan], working)
+
+
+def test_answer_on_other_id_cannot_clear_pending_orphan_fix_only():
+    orphan = _result("orphan", call_id="x")
+    working = [orphan, _caller("caller-xy", 0, "x", "y"), _result("answer-y", call_id="y")]
+    assert not CompactionMixin._prepared_host_group_intact([orphan], working)
+
+
+def test_unread_dependent_is_merged_before_next_host_boundary_fix_only(engine, _isolated, monkeypatch):
+    first = _row("first", "assistant")
+    hidden = _result("hidden-result")
+    boundary = _row("next-turn", "user")
+    _, prepared = _prepare_slice(engine, [first, hidden, boundary], [_row("stored-tail", "user", 1800)])
+    ignored = _row("ignored-host-row", "user")
+    unread = _caller("unread-dependent", 0)
+    retained = _result("retained-result")
+    host = [first, ignored, unread, boundary, retained]
+    state = _CompressionState(working_messages=host, pressure_messages=host)
+    leaf = _LeafState(fresh_tail_start=4)
+    dependents = set()
+    monkeypatch.setattr(engine, "_matches_ignore_message_patterns", lambda row, **kwargs: row is ignored)
+    assert engine._filter_leaf_backlog(state, leaf, dependents, lambda *_: 0) == ("next", None)
+    assert dependents == {id(unread)}
+    assert id(unread) not in engine._compress_run.store_ids_by_message_id
+
+    chunk = [first, unread, boundary]
+    guard = engine._prepared_host_group_intact
+    observed = []
+
+    def observe_guard(removed, working, anchored):
+        assert [id(row) for row in removed] == [id(row) for row in chunk]
+        assert [row["content"] for row, _ in anchored] == [row["content"] for row in (first, hidden, boundary)]
+        observed.append(guard(removed, working, anchored))
+        return observed[-1]
+
+    monkeypatch.setattr(engine, "_prepared_host_group_intact", observe_guard)
+    match = engine._match_prepared_leaf(
+        chunk, state.working_messages, leaf.publication_excluded_store_ids, dependents,
+        engine.threshold_tokens + 1, tokens.count_messages_tokens(chunk),
+    )
+    # The unread caller belongs before the host user boundary. A result after
+    # that boundary cannot be its answer, even though the call ID is the same.
+    assert observed == [True]
+    assert match is not None and match[0] == prepared and match[1] == chunk
 
 
 @pytest.mark.parametrize("control", [False, True], ids=["reused-id", "different-id-control"])

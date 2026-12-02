@@ -2182,22 +2182,25 @@ class CompactionMixin:
         if not open_calls and not orphan_results:
             return True
         end = next(i + 1 for i, row in enumerate(working_messages) if row is removed[-1])
-        retained_calls_needing_result = Counter()
+        pending_calls = set()
         for row in working_messages[end:]:
             role = row.get("role")
             if role in ("user", "system"):
                 break
             if role == "assistant":
                 opens = {_tool_call_id(call) for call in row.get("tool_calls") or ()} - {""}
-                retained_calls_needing_result.update(opens & orphan_results)
+                if opens & pending_calls:
+                    return False
+                # The first retained caller takes the orphan's ID until its own result arrives.
+                pending_calls.update(opens & orphan_results)
+                orphan_results.difference_update(opens)
                 open_calls.difference_update(opens)  # a reused ID belongs to the newer caller
             elif role == "tool":
                 result = str(row.get("tool_call_id") or "").strip()
                 if result in open_calls:
                     return False
-                if retained_calls_needing_result[result]:
-                    retained_calls_needing_result[result] -= 1
-        return not any(retained_calls_needing_result.values())
+                pending_calls.discard(result)
+        return not pending_calls
 
     def _prepared_rows_represented(self, removed, anchored, dependents, coverage, witnesses):
         """Check each removed host row against the prepared leaf's sources."""
