@@ -492,6 +492,7 @@ the unpublished documents from the refused batch, followed by the remaining
 selected documents. The report shows `request_fill_backed_off: rate_limit`
 and, for a positive `Retry-After` of at most 86,400 seconds, `retry_after_s`
 rounded up to whole seconds. The next run starts with fill enabled again.
+The same fallback follows an HTTP 400 on a filled request containing multiple documents when the endpoint does not split and retry it.
 The setting is meant to raise request size, so a fill value that produces
 requests smaller than the default batch size makes fallback batches larger
 than the refused request.

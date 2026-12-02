@@ -2886,8 +2886,8 @@ def _prepare_inflight_for_lease(
     conn: sqlite3.Connection,
     identity_hash: str,
     lease: "_BackfillLease",
-) -> None:
-    """Recover predecessor rows atomically under the exact current lease CAS."""
+) -> bool:
+    """Recover one page under the current lease CAS and report if it filled."""
     # ``claimed`` is written before dispatch. If an older lease died in that
     # state, no provider call had begun and retry is safe. ``dispatched`` is the
     # opposite: remote acceptance is unknowable after a crash, so convert it to
@@ -2926,11 +2926,12 @@ def _prepare_inflight_for_lease(
             ("claimed", maintenance_limit),
             ("dispatched", maintenance_limit),
         ]
+        page_full = False
         for state, state_limit in state_limits:
             # idx_lcm_embedding_inflight_maintenance serves the complete
             # identity/state/order prefix, so each predecessor class is both
             # SQL-limited and index-bounded rather than corpus-sorted.
-            conn.execute(
+            staged = conn.execute(
                 "INSERT INTO lcm_embedding_backfill_predecessor_batch("
                 "source_rowid, embedded_id, identity_hash, lease_id, generation, "
                 "state, request_id, sort_updated_at) "
@@ -2948,6 +2949,7 @@ def _prepare_inflight_for_lease(
                     state_limit,
                 ),
             )
+            page_full |= staged.rowcount == state_limit
         conn.execute(
             "DELETE FROM lcm_embedding_backfill_inflight "
             "WHERE rowid IN (SELECT source_rowid "
@@ -2980,6 +2982,7 @@ def _prepare_inflight_for_lease(
             (time.time(),),
         )
         conn.commit()
+        return page_full
     except Exception:
         conn.rollback()
         raise
@@ -5654,6 +5657,7 @@ def _chunk_backfill_run(
     stop_reason: str | None = None
     backoff_lines: list[str] = []
     fallback_failures: dict[str, str] = {}
+    built_batches = 0
     lease_lost = False
     identity_superseded = False
     budget_exhausted = False
@@ -5675,7 +5679,18 @@ def _chunk_backfill_run(
                 "another embedding backfill holds the lease; retry after it exits "
                 "or after the lease TTL expires"
             ), reason="lease_held")
-        _prepare_inflight_for_lease(conn, identity, lease)
+        # A full recovery page can hide more predecessor work from selection.
+        while (
+            _prepare_inflight_for_lease(conn, identity, lease)
+            and not (incremental or maintenance_slice or retry_uncertain)
+            and conn.execute(
+                "SELECT 1 FROM lcm_embedding_backfill_inflight "
+                "WHERE identity_hash = ? AND state IN ('claimed', 'dispatched') "
+                "AND (lease_id IS NOT ? OR generation IS NOT ?) LIMIT 1",
+                (identity, lease.lease_id, lease.generation),
+            ).fetchone() is not None
+        ):
+            pass
         if not incremental and not retry_uncertain:
             _repair_chunk_partial_messages(conn, identity, lease)
         _prune_chunk_partial_messages(conn, identity, lease, chunk_cache, policy=policy)
@@ -5801,6 +5816,8 @@ def _chunk_backfill_run(
             batch_iterator = iter(batches)
             next_offset = 0
             while (batch := next(batch_iterator, None)) is not None:
+                if request_fill > 0:
+                    built_batches += 1
                 next_offset += len(batch)
                 if stop_event is not None and stop_event.is_set():
                     stop_reason = "process_exit"
@@ -6098,18 +6115,31 @@ def _chunk_backfill_run(
                         break
                     if (
                         request_fill > 0 and not backoff_lines
-                        and isinstance(exc, VoyageError) and exc.kind == "rate_limit"
+                        and isinstance(exc, VoyageError)
+                        and (
+                            exc.kind == "rate_limit"
+                            or (
+                                exc.kind == "bad_request" and exc.status_code == 400
+                                and latest_request_id is not None
+                                and len(indexes_by_request[latest_request_id]) > 1
+                                and not getattr(provider, "supports_contextualized_grouping", False)
+                            )
+                        )
                     ):
                         if lease_lost:
                             break
-                        backoff_lines.append("request_fill_backed_off: rate_limit")
-                        retry_after_s = getattr(exc, "retry_after_s", None)
-                        if retry_after_s is not None and 0 < retry_after_s <= 86_400:
-                            backoff_lines.append(f"retry_after_s: {math.ceil(retry_after_s)}")
+                        backoff_lines.append(f"request_fill_backed_off: {exc.kind}")
+                        if exc.kind == "rate_limit":
+                            retry_after_s = getattr(exc, "retry_after_s", None)
+                            if retry_after_s is not None and 0 < retry_after_s <= 86_400:
+                                backoff_lines.append(f"retry_after_s: {math.ceil(retry_after_s)}")
                         batch_size = _embedding_backfill_batch_size(
                             getattr(config, "embedding_max_batch_items", None)
                         )
-                        unpublished = [item for item in batch if item[0] not in published_ids]
+                        unpublished = [
+                            item for index, item in enumerate(batch)
+                            if item[0] not in published_ids and index not in rejected_indexes
+                        ]
                         retry_ids = {item[0] for item in unpublished}
                         # The old reason applies only until a fallback outcome replaces it.
                         fallback_failures = {
@@ -6200,6 +6230,8 @@ def _chunk_backfill_run(
     estimated_tokens, estimated_cost_tokens, estimated_batches = _chunk_backfill_estimates(
         documents=documents, provider_name=provider_name, model=model, config=config,
     )
+    if request_fill > 0:
+        estimated_batches = built_batches
     report = dict(
         mode=mode, status=status, provider=provider_name, model=model,
         pending=pending, selected=len(documents) + privacy_withheld,
