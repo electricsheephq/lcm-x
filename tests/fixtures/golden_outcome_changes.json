@@ -822,6 +822,10 @@
       "outcome_sha": "ac5249e2a79396f83338a2e1aefee0308ddc3cd0eedb22ea5b402022ab8d016b",
       "reason": "#2895: head no longer nests the summary prefix: the re-assembled head carries the summary prefix once, not twice; no other outcome changed"
     },
+    "selection-prepared-input-price-change": {
+      "outcome_sha": "ec9476a1ad9cec99be3ff28e1943bff3fef36c18d2c629e34fc672aa1beaa60d",
+      "reason": "#3191: Image repricing between matching and recheck no longer cuts a prepared slice, so the existing summary publishes without a rerun."
+    },
     "stop-reason-retained-escape": {
       "outcome_sha": "8c120e5031d2786085658d5773f48b5bdbe7b871f0195d3805b81779c1a76dd8",
       "reason": "#2895: head no longer nests the summary prefix: the re-assembled head carries the summary prefix once, not twice; no other outcome changed"
