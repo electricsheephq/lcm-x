@@ -1141,7 +1141,8 @@ class LifecycleStateStore:
         timeout. Under a held lock it raises at once and the previous record stays; adoption treats a record older
         than the window's latest bind as no evidence of a gone or left window (`_window_adoption_reason`), and the
         engine finishes the write later (`DeferredWindowBindingWrite`). `bound_at` is the binding process's own bind
-        time; a write never replaces a record with a later `bound_at` (T1-750 add8).
+        time; a write never replaces a record with a later `bound_at` (T1-750 add8), and on an equal one the later
+        write wins (add9: one clock tick, the natural order within one process).
         """
         if not conversation_id or not session_id:
             return
@@ -1156,7 +1157,7 @@ class LifecycleStateStore:
                 "ON CONFLICT(key) DO UPDATE SET value = excluded.value "
                 "WHERE CASE WHEN json_valid(metadata.value) "
                 "THEN json_extract(excluded.value, '$.bound_at') "
-                "> COALESCE(json_extract(metadata.value, '$.bound_at'), -1) ELSE 1 END",
+                ">= COALESCE(json_extract(metadata.value, '$.bound_at'), -1) ELSE 1 END",
                 (window_binding_key(conversation_id), json.dumps(record, sort_keys=True)),
             )
         finally:
