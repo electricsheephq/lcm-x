@@ -96,6 +96,13 @@ def _report_values(report):
     return dict(line.split(": ", 1) for line in report.splitlines() if ": " in line)
 
 
+def _failure_details(report):
+    return [
+        tuple(line.removeprefix("failed_detail: node_id=").split(" reason=", 1))
+        for line in report.splitlines() if line.startswith("failed_detail: ")
+    ]
+
+
 def _text_hash(text):
     return hashlib.sha256(text.encode()).hexdigest()[:12]
 
@@ -250,14 +257,28 @@ def _first_429(db_path, monkeypatch, fill):
     refused = set(requests[0][0])
     with closing(sqlite3.connect(db_path)) as conn:
         assert _inflight(conn) == {}
-    assert refused.isdisjoint(requests[1][1])
-    assert refused.isdisjoint(_stored(db_path))
-    assert {
-        line.split()[1].removeprefix("node_id=")
-        for line in report.splitlines() if line.startswith("failed_detail: ")
-    } == refused
+        assert conn.execute(
+            "SELECT 1 FROM metadata WHERE key=?", (command._EMBEDDING_BACKFILL_CLAIM_KEY,),
+        ).fetchone() is None
     fields = _report_values(report)
-    assert fields["status"] == "partial" and int(fields["remaining"]) == len(refused)
+    if fill:
+        assert fields["status"] == "complete" and fields["failed"] == fields["remaining"] == "0"
+        assert fields["embedded"] == fields["selected"] == str(len(chunks))
+        assert fields["request_fill_backed_off"] == "rate_limit" and fields["retry_after_s"] == "17"
+        assert _failure_details(report) == []
+        assert _stored(db_path) == Counter(chunks.keys())
+        hashes = tuple(map(_text_hash, chunks.values()))
+        assert [request.text_hashes for request in stub.log] == [
+            hashes[:50], hashes[:32], hashes[32:64], hashes[64:96], hashes[96:],
+        ]
+        for ids, inflight, _ in requests[1:]:
+            for row_id in refused.intersection(ids):
+                assert inflight[row_id][1] != requests[0][1][row_id][1]
+    else:
+        assert refused.isdisjoint(requests[1][1])
+        assert refused.isdisjoint(_stored(db_path))
+        assert {row_id for row_id, _ in _failure_details(report)} == refused
+        assert fields["status"] == "partial" and int(fields["remaining"]) == len(refused)
     return (
         [(request.chunks, request.status) for request in stub.log],
         breaker_during_requests,
@@ -265,11 +286,11 @@ def _first_429(db_path, monkeypatch, fill):
     )
 
 
-def test_first_429_keeps_refused_rows_pending_and_visits_next_batch(tmp_path, monkeypatch):
+def test_first_429_replays_filled_rows_in_order_and_resets_breaker(tmp_path, monkeypatch):
     default = _first_429(tmp_path / "default.db", monkeypatch, 0)
     filled = _first_429(tmp_path / "filled.db", monkeypatch, 0.5)
     assert default == ([(32, 429), (32, 200), (32, 200), (24, 200)], [0, 1, 0, 0], 0)
-    assert filled == ([(50, 429), (32, 200), (32, 200), (6, 200)], [0, 1, 0, 0], 0)
+    assert filled == ([(50, 429), (32, 200), (32, 200), (32, 200), (24, 200)], [0, 1, 0, 0, 0], 0)
 
 
 def test_token_budget_backoff_uses_default_batches_and_starts_filled_again(tmp_path, monkeypatch):
@@ -284,11 +305,9 @@ def test_token_budget_backoff_uses_default_batches_and_starts_filled_again(tmp_p
     assert default_batch_size * 7 < token_budget < 50 * 7
     per_run = []
     with _observe_transport(monkeypatch, engine, chunks, stub):
-        # A refill cannot fit the permanently oversized first 50 rows. Once
-        # they are all that remains, use the command's limit to embed a prefix.
-        for limit in (2000, 2000, 2000, default_batch_size, 2000, 2000):
+        for _ in range(4):
             before = len(stub.log)
-            fields = _report_values(_run_cli(engine, limit=limit))
+            fields = _report_values(_run_cli(engine, limit=2000))
             requests = stub.log[before:]
             per_run.append([(request.chunks, request.status) for request in requests])
             first, *rest = requests
@@ -301,13 +320,12 @@ def test_token_budget_backoff_uses_default_batches_and_starts_filled_again(tmp_p
                 assert "request_fill_backed_off" not in fields
                 assert "retry_after_s" not in fields
     assert per_run == [
-        [(50, 429), (32, 200), (32, 429)],
-        [(50, 429), (32, 200)],
-        [(50, 429)],
-        [(32, 200)],
-        [(18, 429)],
+        [(50, 429), (32, 200), (32, 429), (32, 429)],
+        [(50, 429), (32, 200), (32, 429), (18, 429)],
+        [(50, 429), (32, 200), (18, 429)],
         [(18, 200)],
     ]
+    assert fields["status"] == "complete" and fields["remaining"] == "0"
     assert _stored(db_path) == Counter(chunks.keys())
     assert Counter(h for request in stub.log if request.status == 200 for h in request.text_hashes) == Counter(
         map(_text_hash, chunks.values())
@@ -365,13 +383,57 @@ _ROUND_ONE_RATE_LIMIT = {
 }
 
 
-def test_fallback_matches_round_one_when_default_batches_are_rate_limited(tmp_path, monkeypatch):
-    actual, fields = _rate_budget_snapshot(tmp_path / "filled.db", monkeypatch, fill=0.5, model=_CONTEXT)
-    default, _ = _rate_budget_snapshot(tmp_path / "default.db", monkeypatch, fill=0, model=_CONTEXT)
-    assert actual == default
-    assert _snapshot_digest(actual) == _ROUND_ONE_RATE_LIMIT[_CONTEXT]
+@pytest.mark.parametrize("fallback_status", [429, 500])
+def test_fallback_refusal_keeps_one_latest_failure_per_row(tmp_path, monkeypatch, fallback_status):
+    db_path = tmp_path / "filled.db"
+    engine, chunks = _seed(
+        db_path, monkeypatch, [f"row {i:03d}" for i in range(100)], fill=0.5, max_items=100,
+    )
+    stub = _stub(FailureRule(429, sequence=1), FailureRule(fallback_status, sequence=2))
+    with _observe_transport(monkeypatch, engine, chunks, stub) as requests:
+        report = _run_cli(engine)
+    assert [(request.chunks, request.status) for request in stub.log] == [(50, 429), (32, fallback_status)]
+    assert requests[0][2].breaker._failures == 2
+    fields = _report_values(report)
+    failures = _failure_details(report)
+    assert fields["status"] == ("partial" if fallback_status == 500 else "failed")
+    assert fields["failed"] == str(len(failures)) == "50"
+    assert Counter(row_id for row_id, _ in failures) == Counter(requests[0][0])
+    assert {
+        row_id for row_id, reason in failures if reason.startswith("provider_server_error:")
+    } == (set(requests[1][0]) if fallback_status == 500 else set())
+    with closing(sqlite3.connect(db_path)) as conn:
+        assert {state for state, _ in _inflight(conn).values()} == (
+            {"uncertain"} if fallback_status == 500 else set()
+        )
+    assert not _stored(db_path)
     assert fields["request_fill_backed_off"] == "rate_limit"
-    assert fields["retry_after_s"] == "60"
+    assert fields["retry_after_s"] == "1"
+
+
+def test_fallback_breaker_matches_default_from_settled_429(tmp_path, monkeypatch):
+    messages = [f"row {i:03d}" for i in range(100)]
+    filled, chunks = _seed(tmp_path / "filled.db", monkeypatch, messages, fill=0.5, max_items=100)
+    filled_stub = _stub(FailureRule(429, sequence=1), FailureRule(429, sequence=2))
+    with _observe_transport(monkeypatch, filled, chunks, filled_stub) as filled_calls:
+        _run_cli(filled)
+    assert [(request.chunks, request.status) for request in filled_stub.log] == [(50, 429), (32, 429)]
+
+    default, chunks = _seed(tmp_path / "default.db", monkeypatch, messages, fill=0, max_items=100)
+    default_stub = _stub(FailureRule(429, sequence=1))
+    with _observe_transport(monkeypatch, default, chunks, default_stub) as default_calls, monkeypatch.context() as patch:
+        resolve = command.resolve_provider
+
+        def resolve_after_settled_429(*args, **kwargs):
+            provider = resolve(*args, **kwargs)
+            # The first 429 published nothing and released all its claims.
+            provider.breaker.record_failure()
+            return provider
+
+        patch.setattr(command, "resolve_provider", resolve_after_settled_429)
+        _run_cli(default)
+    assert [replace(filled_stub.log[1], sequence=1)] == default_stub.log
+    assert filled_calls[-1][2].breaker._failures == default_calls[-1][2].breaker._failures == 2
 
 
 def test_filled_success_matches_round_one_requests_without_backoff_lines(tmp_path, monkeypatch):
@@ -397,8 +459,11 @@ def test_fill_off_429_report_matches_round_one(tmp_path, monkeypatch, model):
     assert "request_fill_backed_off" not in fields and "retry_after_s" not in fields
 
 
-@pytest.mark.parametrize("header, expected", [("2.25", "3"), ("0", "0"), (None, None)])
-def test_last_filled_batch_reports_backoff_without_a_followup(tmp_path, monkeypatch, header, expected):
+@pytest.mark.parametrize(("header", "expected"), [
+    (None, None), ("0", None), ("-5", None), ("nan", None), ("1e300", None), ("86401", None),
+    ("Wed, 21 Oct 2015 07:28:00 GMT", None), ("1", "1"), ("2.25", "3"), ("59.2", "60"), ("86400", "86400"),
+])
+def test_last_filled_batch_replays_and_reports_only_sensible_retry_after(tmp_path, monkeypatch, header, expected):
     engine, chunks = _seed(
         tmp_path / "last.db", monkeypatch, [f"row {i:03d}" for i in range(70)], fill=0.5, max_items=100,
     )
@@ -414,10 +479,69 @@ def test_last_filled_batch_reports_backoff_without_a_followup(tmp_path, monkeypa
     monkeypatch.setattr(VoyageStub, "__call__", with_retry_after)
     with _observe_transport(monkeypatch, engine, chunks, stub):
         fields = _report_values(_run_cli(engine))
-    assert [(request.chunks, request.status) for request in stub.log] == [(50, 200), (20, 429)]
+    assert [(request.chunks, request.status) for request in stub.log] == [(50, 200), (20, 429), (20, 200)]
+    assert stub.log[1].text_hashes == stub.log[2].text_hashes
     assert fields["request_fill_backed_off"] == "rate_limit" and fields.get("retry_after_s") == expected
-    assert fields["status"] == "partial" and fields["failed"] == "20"
+    assert fields["status"] == "complete" and fields["failed"] == "0"
     assert "error" not in fields
+
+
+@pytest.mark.parametrize(("planner_tokens", "spans"), [
+    (280, [(0, 40), (40, 50), (40, 70)]),
+    (140, [(0, 20), (20, 40), (20, 40), (40, 52), (52, 70)]),
+])
+def test_fallback_excludes_published_rows_and_includes_unsent_rows(tmp_path, monkeypatch, planner_tokens, spans):
+    db_path = tmp_path / "split.db"
+    engine, chunks = _seed(
+        db_path, monkeypatch, [f"row {i:03d}" for i in range(70)], fill=0.5, max_items=100,
+    )
+    # Keep the runner's 50-row batch, but make the provider plan split it.
+    monkeypatch.setattr(embedding_provider, "_VOYAGE_CONTEXT_REQUEST_TOKEN_BUDGET", planner_tokens)
+    stub = _stub(FailureRule(429, sequence=2))
+    published = Counter()
+    publish = VectorStore.publish_chunk_embedding_batch_under_lease
+
+    def capture_publish(store, rows, **kwargs):
+        published.update(row["chunk_id"] for row in rows)
+        return publish(store, rows, **kwargs)
+
+    monkeypatch.setattr(VectorStore, "publish_chunk_embedding_batch_under_lease", capture_publish)
+    with _observe_transport(monkeypatch, engine, chunks, stub):
+        fields = _report_values(_run_cli(engine))
+    hashes = tuple(map(_text_hash, chunks.values()))
+    assert [request.text_hashes for request in stub.log] == [hashes[start:end] for start, end in spans]
+    assert [request.status for request in stub.log] == [200, 429] + [200] * (len(spans) - 2)
+    assert fields["status"] == "complete" and fields["failed"] == "0"
+    assert published == _stored(db_path) == Counter(chunks.keys())
+
+
+def test_filled_429_with_lease_loss_stops_without_backoff(tmp_path, monkeypatch):
+    db_path = tmp_path / "lease-lost.db"
+    engine, chunks = _seed(
+        db_path, monkeypatch, [f"row {i:03d}" for i in range(70)], fill=0.5, max_items=100,
+    )
+    stub = _stub(FailureRule(429, sequence=1))
+
+    def take_over_after_429(response):
+        assert response.status == 429
+        with closing(sqlite3.connect(db_path, isolation_level=None)) as conn:
+            conn.execute(
+                "UPDATE metadata SET value=json_set(value, '$.heartbeat_at', 1) WHERE key=?",
+                (command._EMBEDDING_BACKFILL_CLAIM_KEY,),
+            )
+            lease = command._acquire_embedding_backfill_lease(conn, ttl_s=1, heartbeat_s=1)
+            assert lease is not None
+            identity, = conn.execute("SELECT DISTINCT identity_hash FROM lcm_embedding_backfill_inflight").fetchone()
+            command._prepare_inflight_for_lease(conn, identity, lease)
+            lease.release()
+
+    with _observe_transport(monkeypatch, engine, chunks, stub, after_response=take_over_after_429):
+        fields = _report_values(_run_cli(engine))
+    assert [(request.chunks, request.status) for request in stub.log] == [(50, 429)]
+    assert fields["status"] == "partial" and fields["stop_reason"] == "lease_lost"
+    assert "request_fill_backed_off" not in fields and "retry_after_s" not in fields
+    with closing(sqlite3.connect(db_path)) as conn:
+        assert {state for state, _ in _inflight(conn).values()} == {"uncertain"}
 
 
 def test_crash_after_settled_429_recovers_without_resending_accepted_rows(tmp_path, monkeypatch):
@@ -436,6 +560,7 @@ def test_crash_after_settled_429_recovers_without_resending_accepted_rows(tmp_pa
         reservations.append(tuple(ids))
         if len(reservations) == 3:
             assert len(ids) == command._embedding_backfill_batch_size(100)
+            assert tuple(ids) == reservations[1][:len(ids)]
             assert _inflight(conn) == {}
             raise ProcessCrash
         return mark_inflight(conn, identity, lease, ids, **kwargs)
@@ -461,6 +586,46 @@ def test_crash_after_settled_429_recovers_without_resending_accepted_rows(tmp_pa
     recovered = [chunk_id for ids, _, _ in requests for chunk_id in ids]
     assert set(accepted).isdisjoint(recovered) and set(refused).issubset(recovered)
     assert Counter(accepted + tuple(recovered)) == _stored(db_path) == Counter(chunks.keys())
+
+
+def test_crash_after_fallback_dispatch_recovers_without_publishing_twice(tmp_path, monkeypatch):
+    class ProcessCrash(BaseException):
+        pass
+
+    db_path = tmp_path / "dispatched-fallback.db"
+    engine, chunks = _seed(
+        db_path, monkeypatch, [f"row {i:03d}" for i in range(82)], fill=0.5, max_items=100,
+    )
+    stub = _stub(FailureRule(429, sequence=2))
+
+    def crash_before_answer(_response):
+        if len(stub.log) == 3:
+            raise ProcessCrash
+
+    with _observe_transport(monkeypatch, engine, chunks, stub, after_response=crash_before_answer) as calls:
+        with monkeypatch.context() as crash:
+            crash.setattr(command._BackfillLease, "release", lambda _lease: None)
+            with pytest.raises(ProcessCrash):
+                _run_cli(engine)
+    assert [(request.chunks, request.status) for request in stub.log] == [(50, 200), (32, 429), (32, 200)]
+    accepted, refused, fallback = [ids for ids, _, _ in calls]
+    assert refused == fallback
+    assert _stored(db_path) == Counter(accepted)
+    with closing(sqlite3.connect(db_path)) as conn, conn:
+        assert _inflight(conn) == {row_id: calls[2][1][row_id] for row_id in fallback}
+        assert conn.execute(
+            "UPDATE metadata SET value=json_set(value, '$.heartbeat_at', 1) WHERE key=?",
+            (command._EMBEDDING_BACKFILL_CLAIM_KEY,),
+        ).rowcount == 1
+
+    # The answer was never observed. The existing explicit retry authorizes replay.
+    with _observe_transport(monkeypatch, engine, chunks, stub) as recovery:
+        report = _run(engine, retry=True)
+    assert len(recovery) == 1 and Counter(recovery[0][0]) == Counter(fallback)
+    assert report["status"] == "complete" and report["embedded"] == len(fallback)
+    assert Counter(accepted + fallback) == _stored(db_path) == Counter(chunks.keys())
+    with closing(sqlite3.connect(db_path)) as conn:
+        assert _inflight(conn) == {}
 
 
 def test_retry_uncertain_and_dry_run_ignore_setting(tmp_path, monkeypatch):

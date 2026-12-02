@@ -5653,6 +5653,7 @@ def _chunk_backfill_run(
     error: str | None = None
     stop_reason: str | None = None
     backoff_lines: list[str] = []
+    fallback_failures: dict[str, str] = {}
     lease_lost = False
     identity_superseded = False
     budget_exhausted = False
@@ -5826,6 +5827,7 @@ def _chunk_backfill_run(
                 indexes_by_request: dict[str, set[int]] = {}
                 transitioned_requests: set[str] = set()
                 latest_request_id: str | None = None
+                published_ids: set[str] = set()
 
                 def before_dispatch(indexes: tuple[int, ...]) -> None:
                     nonlocal latest_request_id
@@ -5994,6 +5996,9 @@ def _chunk_backfill_run(
                                 break
                             embedded += 1
                             consumed_tokens += item[2]
+                            published_ids.add(item[0])
+                            if fallback_failures:
+                                fallback_failures.pop(item[0], None)
                         if lease_lost or identity_superseded:
                             break
                     if lease_lost or identity_superseded:
@@ -6095,18 +6100,26 @@ def _chunk_backfill_run(
                         request_fill > 0 and not backoff_lines
                         and isinstance(exc, VoyageError) and exc.kind == "rate_limit"
                     ):
+                        if lease_lost:
+                            break
                         backoff_lines.append("request_fill_backed_off: rate_limit")
                         retry_after_s = getattr(exc, "retry_after_s", None)
-                        if retry_after_s is not None and math.isfinite(retry_after_s):
+                        if retry_after_s is not None and 0 < retry_after_s <= 86_400:
                             backoff_lines.append(f"retry_after_s: {math.ceil(retry_after_s)}")
                         batch_size = _embedding_backfill_batch_size(
                             getattr(config, "embedding_max_batch_items", None)
                         )
-                        # The whole refused outer batch has been settled. Only
-                        # the unbatched suffix switches to default-sized slices.
+                        unpublished = [item for item in batch if item[0] not in published_ids]
+                        retry_ids = {item[0] for item in unpublished}
+                        # The old reason applies only until a fallback outcome replaces it.
+                        fallback_failures = {
+                            row_id: reason for row_id, reason in failed if row_id in retry_ids
+                        }
+                        failed = [failure for failure in failed if failure[0] not in retry_ids]
+                        fallback_documents = unpublished + documents[next_offset:]
                         batch_iterator = (
-                            documents[start:start + batch_size]
-                            for start in range(next_offset, len(documents), batch_size)
+                            fallback_documents[start:start + batch_size]
+                            for start in range(0, len(fallback_documents), batch_size)
                         )
         if incremental and not retry_uncertain and pending == embedded and not (error or failed or skipped or stop_reason):
             bounds = _chunk_cursor(conn, identity)
@@ -6120,7 +6133,7 @@ def _chunk_backfill_run(
                 _record_chunk_gapfill_walk(conn, identity, state)
         if (
             not incremental and not retry_uncertain and pending == embedded
-            and not error and not failed and not skipped and not stop_reason
+            and not error and not failed and not fallback_failures and not skipped and not stop_reason
             and not _chunk_inflight_ids(conn, identity)
         ):
             _record_chunk_policy_revision(conn, identity, _chunk_cursor(conn, identity) or (0, 0), policy)
@@ -6155,6 +6168,11 @@ def _chunk_backfill_run(
                         if error else f"lease release failed: {exc}"
                     )
             store.close()
+
+    if fallback_failures:
+        for row_id, _ in failed:
+            fallback_failures.pop(row_id, None)
+        failed[:0] = fallback_failures.items()
 
     scan_state = {}
     configured_policy = normalize_content_policy(getattr(config, "embedding_content_policy", "conversational"))
