@@ -350,6 +350,29 @@ def _condensation_source_text(nodes) -> str:
     return "\n\n---\n\n".join(node.summary for node in nodes)
 
 
+def _condensation_source(nodes) -> tuple[str, int]:
+    return _condensation_source_text(nodes), sum(node.token_count for node in nodes)
+
+
+def _condensation_summary_args(nodes, config, focus_topic, *, source=None) -> dict:
+    text, source_tokens = _condensation_source(nodes) if source is None else source
+    return dict(
+        text=text,
+        source_tokens=source_tokens,
+        token_budget=max(1000, int(source_tokens * 0.40)),
+        depth=nodes[0].depth + 1,
+        model=config.summary_model,
+        fallback_models=config.summary_fallback_models,
+        reasoning_effort=config.summary_reasoning_effort,
+        l2_budget_ratio=config.l2_budget_ratio,
+        l3_truncate_tokens=config.l3_truncate_tokens,
+        focus_topic=focus_topic or "",
+        custom_instructions=config.custom_instructions,
+        prompt_version=getattr(config, "summary_prompt_version", 1),
+        verbatim_small_source=True,  # #605 F2
+    )
+
+
 def _visible_reply_text(message: Any) -> str:
     """#1162: the stripped text of a row Hermes' reply anchor treats as the visible reply, else ''."""
     if not isinstance(message, dict) or message.get("role") != "assistant" or message.get("tool_calls"):
@@ -11136,8 +11159,7 @@ class LCMEngine(
         depth = nodes[0].depth
         if any(node.depth != depth for node in nodes):
             raise ValueError("condensation requires same-depth summary nodes")
-        combined_text = _condensation_source_text(nodes)
-        source_tokens = sum(node.token_count for node in nodes)
+        combined_text, source_tokens = _condensation_source(nodes)
         prepared = None
         if self._config.background_merge_prep_enabled:
             merge_key = (self._store.db_path, self._conversation_id)
@@ -11152,7 +11174,6 @@ class LCMEngine(
         else:
             if admit_uncached is not None and (reason := admit_uncached()):
                 raise SweepBudgetExhausted(reason=reason)
-            token_budget = max(1000, int(source_tokens * 0.40))
             timeout_seconds = self._config.summary_timeout_ms / 1000
             budget = self._foreground_call_budget()
             if budget is not None:  # #605: the chain caps each attempt; refuse here before any work
@@ -11163,25 +11184,15 @@ class LCMEngine(
                     raise SweepBudgetExhausted("threshold full sweep time budget exhausted")
                 timeout_seconds = min(timeout_seconds, remaining_seconds)
             summary_text, level = summarize_with_escalation(
-                text=combined_text,
-                source_tokens=source_tokens,
-                token_budget=token_budget,
-                depth=depth + 1,
-                model=self._config.summary_model,
-                fallback_models=self._config.summary_fallback_models,
-                reasoning_effort=self._config.summary_reasoning_effort,
+                **_condensation_summary_args(
+                    nodes, self._config, focus_topic, source=(combined_text, source_tokens),
+                ),
                 circuit_breaker=self._summary_circuit_breaker,
                 spend_guard=self._summary_spend_guard,
                 timeout=timeout_seconds,
-                l2_budget_ratio=self._config.l2_budget_ratio,
-                l3_truncate_tokens=self._config.l3_truncate_tokens,
-                focus_topic=focus_topic or "",
-                custom_instructions=self._config.custom_instructions,
-                prompt_version=getattr(self._config, "summary_prompt_version", 1),
                 provenance=provenance,
                 **({"budget": budget} if budget is not None else
                    {"deadline": deadline} if deadline is not None else {}),  # #666/#605: every attempt
-                verbatim_small_source=True,  # #605 F2
             )
         if self._compress_binding_changed() or self._compaction_is_closing():
             return None
@@ -11236,9 +11247,12 @@ class LCMEngine(
         return count_message_tokens({"role": "user", "content": "\n\n---\n\n".join(parts)}) if parts else 0
 
     def _select_threshold_sweep_condensation_group(self) -> List[SummaryNode]:
+        return self._select_sweep_condensation_group(self._summary_frontier_nodes())
+
+    def _select_sweep_condensation_group(self, frontier: List[SummaryNode]) -> List[SummaryNode]:
         """Prefer the shallowest routine depth (heaviest under prefix pressure), then bounded pressure condensation."""
         by_depth: dict[int, list[SummaryNode]] = {}
-        for node in self._summary_frontier_nodes():
+        for node in frontier:
             by_depth.setdefault(node.depth, []).append(node)
         if not by_depth:
             return []
@@ -11271,6 +11285,18 @@ class LCMEngine(
             if len(nodes) >= 2:
                 return nodes[: min(fanin, len(nodes))]
         return []
+
+    def _summary_sweep_target_tokens(self) -> int:
+        target = int(self._config.summary_prefix_target_tokens)
+        if target <= 0:
+            if self._config.summary_prefix_target_ratio > 0 and self.context_length > 0:
+                target = int(self._config.summary_prefix_target_ratio * self.context_length)
+            else:
+                target = int(self._config.leaf_chunk_tokens)
+                if self.threshold_tokens > 0:
+                    # Keep a small window's summary prefix from filling the threshold (rc3).
+                    target = min(target, int(self.threshold_tokens * compaction._DEFAULT_SWEEP_TARGET_THRESHOLD_SHARE))
+        return max(1, target)
 
     def _run_threshold_sweep_condensation(
         self,

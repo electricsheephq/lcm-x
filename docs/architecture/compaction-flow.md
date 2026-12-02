@@ -75,10 +75,12 @@ would have built the same leaf itself. Otherwise the whole prepared chain is
 dropped and the pass summarises that range in the foreground, as it does with
 preparation off.
 
-With `LCM_BACKGROUND_MERGE_PREP_ENABLED` (off by default), a threshold sweep
-can publish a matching in-memory prepared merge without a model call. Nothing
-fills the merge cache in this release step. A cached merge keeps the focus
-hint it was written with.
+When both `LCM_BACKGROUND_LEAF_PREP_ENABLED` and
+`LCM_BACKGROUND_MERGE_PREP_ENABLED` are on, turn ends that already enqueue a
+preparation job also plan summary merges. The worker prepares leaves first
+and uses the same call limit for both. A threshold sweep can publish matching
+in-memory merges without a model call. A cached merge keeps its original focus
+hint.
 
 ### Between turns
 
@@ -106,10 +108,11 @@ flowchart TD
 - **Covered:** down to the low-water mark plus one chunk. While threshold
   sweeps are on (`threshold_full_sweep_enabled`) and a depth target is set
   below the low-water mark, the depth target takes its place.
-- **Never prepared:** nothing is prepared when the host allows a single
+- **Both steps pause** when the host allows a single
   auxiliary compression call (`auxiliary.compression.max_concurrency: 1`),
-  while a provider quota stop is in force for the profile, when the low-water
-  mark is not positive, or when 2,000 or more rows wait above the frontier.
+  or while a provider quota stop is in force for the profile. Leaves also wait
+  when the low-water mark is not positive or when 2,000 or more rows wait
+  above the frontier.
 
 ### At a compaction pass
 
@@ -166,6 +169,7 @@ whose preparation line is at or below 30% of the window.
 | Log line | Meaning |
 | --- | --- |
 | `LCM background leaf preparation call: ... leaf=N ... outcome=...` | One preparation call finished; `leaf` is its place in the chain; the outcome is `accepted`, `failed` or `quota_stop` |
+| `LCM background merge preparation call: ... group=N sources=N ... outcome=...` | One merge model attempt finished. The line includes its plan position, source count, token counts, elapsed seconds and outcome |
 | `LCM background leaf preparation quota stop: ... leaf=N backoff_seconds=...` | The provider refused the call for quota or billing. Preparation pauses for the whole profile for `summary_spend_backoff_seconds` |
 | `LCM summary spend guard tripped: N calls within ...` | A spend guard reached its limit. The foreground guard and preparation's own guard write the same line. With N equal to `background_leaf_prep_max_calls` (8 by default, against 24 for the foreground's `summary_spend_max_calls`) it is preparation's guard: preparation stops for `summary_spend_backoff_seconds` and foreground summaries are not affected. If the two limits are set to the same number, the line alone does not say which guard it was |
 | `LCM promoted N prepared leaves: tokens_freed=...` | The pass published N prepared leaves |

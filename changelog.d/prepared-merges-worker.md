@@ -1,0 +1,1 @@
+With both background preparation switches enabled, prepare summary merges after leaves on turn ends that already enqueue preparation, sharing the same call limit. Matching merges can publish during compaction without a foreground model call.

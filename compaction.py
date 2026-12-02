@@ -3428,17 +3428,7 @@ class CompactionMixin:
         if force or state.force_overflow:  # #605: the soft target is for automatic compactions; these keep the hard bound
             state.budget.soft = 0.0
         self._update_depth_catchup(state)
-        configured_sweep_target = int(self._config.summary_prefix_target_tokens)
-        if configured_sweep_target > 0:
-            state.sweep_target_tokens = configured_sweep_target
-        elif self._config.summary_prefix_target_ratio > 0 and self.context_length > 0:
-            state.sweep_target_tokens = int(self._config.summary_prefix_target_ratio * self.context_length)
-        else:
-            state.sweep_target_tokens = int(self._config.leaf_chunk_tokens)
-            if self.threshold_tokens > 0:
-                # Default to one leaf budget capped at a quarter of the threshold, so a small window's prefix cannot fill it (rc3 compacted on every 32K call).
-                state.sweep_target_tokens = min(state.sweep_target_tokens, int(self.threshold_tokens * _DEFAULT_SWEEP_TARGET_THRESHOLD_SHARE))
-        state.sweep_target_tokens = max(1, state.sweep_target_tokens)
+        state.sweep_target_tokens = self._summary_sweep_target_tokens()
         state.sweep_summary_prefix_before = (
             self._summary_frontier_tokens() if state.threshold_full_sweep_active else 0
         )
