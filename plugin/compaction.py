@@ -23,11 +23,13 @@ import sys
 import time
 from threading import get_ident
 from collections import Counter
+from contextlib import contextmanager, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from decimal import Decimal
 from functools import lru_cache, partial, wraps
 from inspect import signature
+from itertools import zip_longest
 from types import SimpleNamespace
 from typing import Any, Callable, Dict, List, Literal, Optional
 
@@ -42,7 +44,13 @@ from .escalation import (
     UnattributedRescueRefused,
     _summary_call,
 )
-from .externalize import ingest_payload_writes, is_externalized_placeholder, payload_lookup_scope
+from .externalize import (
+    _is_standalone_externalized_placeholder,
+    extract_externalized_ref,
+    ingest_payload_writes,
+    is_externalized_placeholder,
+    payload_lookup_scope,
+)
 from .fresh_tail import tool_group_safe_end
 from .host_uid import _uid_recognition_pass
 from .ingest_protection import redact_sensitive_value
@@ -53,7 +61,7 @@ from .lifecycle_state import (
     LifecyclePublicationConflictError,
 )
 from .message_analysis import _is_codex_interim, _tool_call_id
-from .message_content import text_content_for_pattern_matching
+from .message_content import _TEXT_PART_TYPES, _part_type, normalize_content_value, text_content_for_pattern_matching
 from .reconcile import (
     _COMPACTION_COMMIT_PROOF_METADATA_PREFIX,
     _COMPACTION_COMMIT_PROOF_VERSION,
@@ -103,6 +111,19 @@ _THRESHOLD_FULL_SWEEP_PARTIAL_STOP_REASONS = frozenset({
 
 # The owner guard's refusal: the caller gets its own list back, never the canonical copy (#2783 on this tree).
 _OWNER_REFUSED = object()
+
+
+def _has_embedded_payload_marker(content):
+    # Replay identity extracts the ref from the whole serialized content.
+    replay_text = content if isinstance(content, str) else normalize_content_value(content)
+    if not extract_externalized_ref(replay_text or ""):
+        return False
+    if isinstance(content, list) and len(content) == 1:
+        content = content[0]
+        if (isinstance(content, dict) and content.keys() <= {"type", "text", "cache_control"}
+                and _part_type(content) in _TEXT_PART_TYPES):
+            content = content.get("text")
+    return not (isinstance(content, str) and _is_standalone_externalized_placeholder(content))
 
 
 def _counted_compaction(operation):
@@ -217,6 +238,7 @@ class _CompressionState:
     ingest_cleanup_changed_active_context: bool = False
     fit_would_strand: bool = False
     anchor_source_messages: List[Dict[str, Any]] = field(default_factory=list)
+    replay_messages: List[Dict[str, Any]] = field(default_factory=list)  # #2819: the full post-ingest view
     pressure_messages: List[Dict[str, Any]] = field(default_factory=list)
     estimated_active_tokens: int = 0
     threshold_full_sweep_active: bool = False
@@ -306,6 +328,43 @@ class _LeafState:
     carried_ranges: List[tuple[str, int, int]] = field(default_factory=list)
 
     to_compact: List[Dict[str, Any]] = field(default_factory=list)
+
+
+@dataclass
+class _PreparedLeafProbe:
+    """Local log evidence from one prepared-leaf input check."""
+
+    consumption: tuple[list[int], list[int]] | None = None
+    none_reason: str = ""
+    walk_empty_reason: str = ""
+    blocked_row: tuple | None = None
+    excluded: int = 0
+    hole: int | Literal["na"] | None = None
+
+
+@dataclass
+class _PreparedLeafRefusal:
+    tried: list[tuple[int, str]] = field(default_factory=list)
+    probe: _PreparedLeafProbe | None = None
+    error: str | None = None
+
+    @contextmanager
+    def guard(self, *, report_failure: bool = False):
+        """Protect capture and emission, reporting only if the chain is refused."""
+        try:
+            yield self.error is None
+        except Exception as exc:
+            self.error = type(exc).__name__
+        if report_failure and self.error is not None:
+            with suppress(Exception):
+                logger.debug("LCM prepared leaf refusal detail unavailable: %s", self.error)
+
+
+def _format_prepared_leaf_tried(tried: list[tuple[int, str]]) -> str:
+    entries = [f"{k}:{reason}" for k, reason in tried[:16]]
+    if len(tried) > 16:
+        entries.append(f"+{len(tried) - 16}more")
+    return ",".join(entries) or "na"
 
 
 def select_oldest_leaf_chunk(
@@ -2019,10 +2078,18 @@ class CompactionMixin:
             summary_input_chunk.append(message)
         return summary_input_chunk, sources, anchor_claims
 
+    @staticmethod
+    def _prepared_leaf_prefix_bounds(mapped, last):
+        # End before the first mapping past the slice, or just after the last mapping inside it.
+        k_high = next((i for i, store_id in enumerate(mapped) if store_id is not None and store_id > last),
+                      len(mapped))
+        k_low = 1 + max((i for i, store_id in enumerate(mapped[:k_high]) if store_id is not None), default=-1)
+        return k_high, k_low
+
     def _match_prepared_leaf(self, candidate_raw, working_messages, accounted_ids, dependent_reply_message_ids,
                              estimated_active_tokens: int, raw_tokens_outside_tail: int, *,
                              depth_target_tokens: int = 0, depth_load_addend: int = 0,
-                             depth_recall_reserve: int = 0):
+                             depth_recall_reserve: int = 0, fresh_tail_start: int | None = None):
         """#787 (amendment M-1): the prepared leaf at the durable frontier and the host range ``candidate_raw[:k]``
         whose consumption, derived exactly as the leaf loop derives it (claims included), equals the leaf's covered
         rows at a tool-group-safe end: (leaf, chunk, L). None when nothing is ready, the conversation is at or
@@ -2050,23 +2117,118 @@ class CompactionMixin:
         else:
             full_map, last = self._compress_run.store_ids_by_message_id or {}, leaf.covered_store_ids[-1]
             mapped = [full_map.get(id(message)) for message in candidate_raw]
-            # The range ends before the first host row mapped past the leaf, or right after the last one inside it.
-            k_high = next((i for i, store_id in enumerate(mapped) if store_id is not None and store_id > last),
-                          len(candidate_raw))
-            k_low = 1 + max((i for i, store_id in enumerate(mapped[:k_high]) if store_id is not None), default=-1)
+            k_high, k_low = self._prepared_leaf_prefix_bounds(mapped, last)
+            detail = _PreparedLeafRefusal()
             for k in dict.fromkeys((k_high, k_low)):
                 if k <= 0 or tool_group_safe_end(candidate_raw, k) != k:
+                    with detail.guard() as capture:
+                        if capture and logger.isEnabledFor(logging.INFO):
+                            detail.tried.append((k, "k<=0" if k <= 0 else "tool_group"))
                     continue
                 chunk = self._identity_anchor_extend_chunk(list(candidate_raw[:k]), candidate_raw)
                 covered = list(leaf.covered_store_ids)  # review r1 F1: the summary's text and the consumption
-                if self._prepared_chunk_consumption(chunk, working_messages, accounted_ids,
-                                                    dependent_reply_message_ids) == (covered, covered):
+                if self._prepared_chunk_consumption(
+                    chunk, working_messages, accounted_ids, dependent_reply_message_ids,
+                    prepared_end=last, fresh_tail_start=fresh_tail_start, detail=detail, k=k,
+                ) == (covered, covered):
                     return leaf, chunk, promotion_target
-            reason = "host_unit_split"
+            self._reject_prepared_chain(leaf, "host_unit_split")
+            with detail.guard(report_failure=True) as emit:
+                if emit and logger.isEnabledFor(logging.INFO):
+                    self._log_prepared_leaf_refusal(
+                        "match", leaf, working_messages, candidate_raw, mapped, fresh_tail_start, (k_high, k_low), detail,
+                    )
+            return None
         self._reject_prepared_chain(leaf, reason)
         return None
 
-    def _prepared_chunk_consumption(self, chunk, working_messages, accounted_ids, dependent_reply_message_ids):
+    @staticmethod
+    def _prepared_host_group_intact(removed, working_messages, anchored_input=None):
+        """Check tool pairs across the prefix the prepared leaf reads or removes."""
+        if not removed:
+            return True
+        rows = removed
+        host_positions = None
+        if anchored_input:
+            # The anchor walk keeps the host rows in order and inserts stored rows.
+            # Merge in unread removals at their positions among the host rows.
+            host_positions = {id(row): i for i, row in enumerate(removed)}
+            rows, host_start = [], 0
+            for row, _ in anchored_input:
+                if (host_position := host_positions.get(id(row))) is not None:
+                    rows.extend(removed[host_start:host_position])
+                    host_start = host_position + 1
+                rows.append(row)
+            rows.extend(removed[host_start:])
+
+        open_calls, closed_calls, orphan_results = set(), set(), set()
+        for row in rows:
+            role = row.get("role")
+            if role in ("user", "system") and (host_positions is None or id(row) in host_positions):
+                open_calls.clear()
+                closed_calls.clear()
+                orphan_results.clear()
+            elif role == "assistant":
+                opens = {_tool_call_id(call) for call in row.get("tool_calls") or ()} - {""}
+                open_calls.update(opens)
+                closed_calls.difference_update(opens)
+                orphan_results.difference_update(opens)
+            elif role == "tool":
+                result = str(row.get("tool_call_id") or "").strip()
+                if result in open_calls:
+                    open_calls.remove(result)
+                    closed_calls.add(result)
+                elif result and result not in closed_calls:
+                    orphan_results.add(result)
+        if not open_calls and not orphan_results:
+            return True
+        end = next(i + 1 for i, row in enumerate(working_messages) if row is removed[-1])
+        pending_calls = set()
+        for row in working_messages[end:]:
+            role = row.get("role")
+            if role in ("user", "system"):
+                break
+            if role == "assistant":
+                opens = {_tool_call_id(call) for call in row.get("tool_calls") or ()} - {""}
+                if opens & pending_calls:
+                    return False
+                # The first retained caller takes the orphan's ID until its own result arrives.
+                pending_calls.update(opens & orphan_results)
+                orphan_results.difference_update(opens)
+                open_calls.difference_update(opens)  # a reused ID belongs to the newer caller
+            elif role == "tool":
+                result = str(row.get("tool_call_id") or "").strip()
+                if result in open_calls:
+                    return False
+                pending_calls.discard(result)
+        return not pending_calls
+
+    def _prepared_rows_represented(self, removed, anchored, dependents, coverage, witnesses):
+        """Check each removed host row against the prepared leaf's sources."""
+        full_map = self._compress_run.store_ids_by_message_id or {}
+        represented = set(coverage)
+        claimed = {id(row): ids for row, ids in anchored or () if ids}
+        for row in removed:
+            row_id = id(row)
+            if row_id in dependents:
+                continue
+            # Replay identity can replace the whole row with the marker's payload.
+            if _has_embedded_payload_marker(row.get("content")):
+                return False
+            witness = witnesses.get(row_id, ())
+            if witness is None or not represented.issuperset(witness):
+                return False
+            if full_map.get(row_id) in represented:
+                continue
+            if (ids := claimed.get(row_id)) and represented.issuperset(ids):
+                continue
+            if not self._retained_escape_covered_view(row):
+                return False
+        return True
+
+    def _prepared_chunk_consumption(self, chunk, working_messages, accounted_ids, dependent_reply_message_ids, *,
+                                    prepared_end: int | None = None, fresh_tail_start: int | None = None,
+                                    detail: _PreparedLeafRefusal | None = None, k: int = 0):
         """(summary lineage ids, consumed ids) of a leaf over ``chunk``, built as the leaf loop builds its input and
         claims; None when no leaf can start there. The loop's store-complete state is restored afterwards."""
         saved = getattr(self, "_store_complete_excluded", []), getattr(self, "_store_complete_cut", False)
@@ -2076,21 +2238,38 @@ class CompactionMixin:
         recognize = uid_recognition_enabled(self)
         saved_substitutes = getattr(self, "_store_complete_substitutes", {}) if recognize else None
         selected_input = [message for message in chunk if id(message) not in dependent_reply_message_ids]
-        self._store_complete_excluded, self._store_complete_cut = [], False
+        initial_exclusions = []
+        self._store_complete_excluded, self._store_complete_cut = initial_exclusions, False
         if recognize:
             self._store_complete_substitutes = {}
+        consumption = None
+        none_reason = "empty_input"
         try:
+            witnesses = {}
             anchored_input = self._identity_anchor_summary_input(
                 selected_input, self._compress_run.store_ids_by_message_id, working_messages, chunk,
                 budget=max(1, int(self._config.leaf_chunk_tokens)), accounted_ids=list(accounted_ids),
+                prepared_witnesses=witnesses, prepared_end=prepared_end, fresh_tail_start=fresh_tail_start,
             )
             if anchored_input == []:
                 return None
             summary_input_chunk, sources, anchor_claims = self._leaf_summary_input(anchored_input, selected_input)
             if not summary_input_chunk:
+                none_reason = "empty_summary_input"
                 return None
-            consumption = tuple(self._leaf_consumption(chunk, summary_input_chunk, sources, anchored_input, anchor_claims,
-                                                       dependent_reply_message_ids)[3:])
+            _, _, removed, lineage, consumed = self._leaf_consumption(
+                chunk, summary_input_chunk, sources, anchored_input, anchor_claims, dependent_reply_message_ids,
+            )
+            if prepared_end is not None and not self._prepared_host_group_intact(
+                removed, working_messages, anchored_input,
+            ):
+                none_reason = "removed_tool_group"
+                return None
+            if not self._prepared_rows_represented(
+                removed, anchored_input, dependent_reply_message_ids, lineage, witnesses,
+            ):
+                none_reason = "row_unrepresented"
+                return None
             # #1142 r3/r4: an unmapped start must resolve to durable rows the prepared leaf read.
             full_map = self._compress_run.store_ids_by_message_id or {}
             claiming = {id(m) for m, claims in anchored_input or () if claims}
@@ -2101,15 +2280,108 @@ class CompactionMixin:
                     first_ids = [store_id for message in summary_input_chunk
                                  if self._message_replay_identity(message) == first_identity
                                  for store_id in anchor_claims.get(id(message), ())]
-                if not first_ids or not set(first_ids).issubset(consumption[1]):
+                if not first_ids or not set(first_ids).issubset(consumed):
+                    none_reason = "first_row_unclaimed"
                     return None
+            consumption = lineage, consumed
             return consumption
         finally:
+            if detail is not None:
+                with detail.guard() as capture:
+                    if capture and logger.isEnabledFor(logging.INFO):
+                        # A completed consumption appears in the log only if it failed the match.
+                        detail.tried.append((k, "unequal" if consumption is not None else f"none:{none_reason}"))
+                        if detail.probe is None or (detail.probe.consumption is None and consumption is not None):
+                            probe = _PreparedLeafProbe(consumption, none_reason if consumption is None else "")
+                            # The walk replaces the exclusions list on entry. If it was bypassed, its
+                            # diagnostics can still refer to the preceding probe or leaf.
+                            if self._store_complete_excluded is not initial_exclusions:
+                                self._capture_prepared_leaf_walk(probe)
+                                if probe.hole is not None and probe.hole == saved_diagnostics[-1]:
+                                    # The walk does not say whether it wrote the same hole id again.
+                                    probe.hole = "na"
+                            detail.probe = probe
             self._store_complete_excluded, self._store_complete_cut = saved
             (self._store_complete_blocked, self._store_complete_empty_reason, self._store_complete_escaped,
              self._store_complete_order, self._store_complete_hole) = saved_diagnostics
             if recognize:
                 self._store_complete_substitutes = saved_substitutes
+
+    def _capture_prepared_leaf_walk(self, probe: _PreparedLeafProbe) -> None:
+        probe.blocked_row = getattr(self, "_store_complete_blocked", None)
+        probe.excluded = len(self._store_complete_excluded)
+        probe.walk_empty_reason = getattr(self, "_store_complete_empty_reason", "")
+        probe.hole = getattr(self, "_store_complete_hole", None)
+
+    def _log_prepared_leaf_refusal(self, site, leaf, working_messages, candidate_raw, mapped, fresh_tail_start, bounds,
+                                   detail: _PreparedLeafRefusal) -> None:
+        probe = detail.probe or _PreparedLeafProbe()
+        covered = leaf.covered_store_ids
+        k_high, k_low = bounds
+        high_id = mapped[k_high] if k_high < len(mapped) else None
+        high_has_uid = k_high < len(candidate_raw) and bool(candidate_raw[k_high].get("message_uid"))
+        lineage, consumed = probe.consumption if probe.consumption is not None else ((), None)
+        first_diff, diff_side = None, "none"
+        if consumed is not None:
+            for slice_id, consumed_id in zip_longest(covered, consumed):
+                if slice_id == consumed_id:
+                    continue
+                if slice_id is not None and slice_id not in consumed:
+                    first_diff, diff_side = slice_id, "slice_only"
+                elif consumed_id is not None and consumed_id not in covered:
+                    first_diff, diff_side = consumed_id, "consumed_only"
+                else:
+                    first_diff, diff_side = slice_id, "order"
+                break
+
+        full_map = self._compress_run.store_ids_by_message_id or {}
+        host_store_ids = [full_map.get(id(message)) for message in working_messages]
+        diff_index, diff_has_uid, role = None, False, "na"
+        if first_diff is not None:
+            if first_diff in host_store_ids:
+                diff_index = host_store_ids.index(first_diff)
+                diff_row = working_messages[diff_index]
+                role = diff_row.get("role")
+                diff_has_uid = bool(diff_row.get("message_uid"))
+            elif probe.blocked_row and probe.blocked_row[0] == first_diff:
+                role = probe.blocked_row[1]
+            else:
+                row = self._store.connection.execute(
+                    "SELECT role FROM messages WHERE store_id = ?", (first_diff,),
+                ).fetchone()
+                if row is not None:
+                    role = row[0]
+            if role not in ("user", "assistant", "tool", "system", "developer", "function"):
+                role = "na"
+
+        empty_reason = probe.none_reason or "none"
+        if probe.walk_empty_reason == "leaf input cannot form a contiguous stored prefix":
+            empty_reason = "contiguity"
+        elif probe.walk_empty_reason.startswith("leaf input has no stored source rows"):
+            empty_reason = "no_stored_sources"
+        elif probe.walk_empty_reason:
+            empty_reason = "na"
+
+        def span(ids):
+            return f"{ids[0]}..{ids[-1]}/{len(ids)}" if ids else "none"
+
+        logger.info(
+            "LCM prepared leaf refusal detail: site=%s slice=%s frontier=%d candidate_rows=%d fresh_tail_start=%s "
+            "k_high=%d k_low=%d k_high_mapped_id=%s k_high_has_uid=%d tried=%s consumed=%s lineage_n=%s first_diff=%s "
+            "diff_side=%s diff_role=%s diff_host_index=%s diff_mapped=%d diff_has_uid=%d unmapped_in_prefix=%d "
+            "mapped_above_slice_in_prefix=%d hidden_in_slice=%d blocked=%d excluded=%d empty_reason=%s hole=%s",
+            site, span(covered), leaf.start_frontier, len(mapped),
+            fresh_tail_start if fresh_tail_start is not None else "na",
+            k_high, k_low, high_id if high_id is not None else "none", high_has_uid,
+            _format_prepared_leaf_tried(detail.tried), span(consumed), len(lineage) if consumed is not None else "na",
+            first_diff if first_diff is not None else "none", diff_side, role,
+            diff_index if diff_index is not None else "none", diff_index is not None, diff_has_uid,
+            mapped[:k_high].count(None),
+            # Include the boundary row. Strictly before k_high there are no above-slice mappings.
+            sum(store_id is not None and store_id > covered[-1] for store_id in mapped[:k_high + 1]),
+            len(set(covered).difference(host_store_ids)), bool(probe.blocked_row), probe.excluded, empty_reason,
+            probe.hole if probe.hole is not None else "none",
+        )
 
     def _reject_prepared_chain(self, leaf, reason: str) -> None:
         """#787: the first rejection ends the chain from ``leaf`` on, each leaf counted under ``reason``."""
@@ -2904,6 +3176,7 @@ class CompactionMixin:
         span_started = time.monotonic()
         try:
             state.working_messages = self._ingest_messages(messages, **({"host_pairs": host_pairs} if host_pairs else {}))
+            state.replay_messages = state.working_messages
             self._record_ingest_success()
         finally:  # #1127: ingest and reconcile, untimed by the sweep steps; a raised lock wait is theirs too
             self._pre_leaf_span("ingest", span_started)
@@ -4351,7 +4624,9 @@ class CompactionMixin:
         self._last_compacted_store_id = leaf.published_frontier
         published_ids = set(leaf.source_store_ids)
         escaped = [row for row in leaf.pending_escapes if row[0] in published_ids]
-        self._record_retained_escape(escaped)
+        # #2819: copies in view keep coverage. Selection reads the replay view, which ingest may rewrite
+        # (redaction, placeholders); the host list covers forms it does not.
+        self._record_retained_escape(escaped, [*state.host_messages, *state.replay_messages])
         if escaped and not self._compress_escaped:
             sid, role, kind = escaped[0]
             more = ", +%d more: %s" % (len(escaped) - 1, ",".join(str(s[0]) for s in escaped[1:])) if len(escaped) > 1 else ""
@@ -4583,7 +4858,8 @@ class CompactionMixin:
             match = self._match_prepared_leaf(candidate_raw, state.working_messages, leaf.publication_excluded_store_ids,
                                               dependent_reply_message_ids, state.estimated_active_tokens,
                                               raw_tokens_outside_tail, depth_target_tokens=state.depth_target_tokens,
-                                              depth_load_addend=state.depth_load_addend, depth_recall_reserve=recall_reserve)
+                                              depth_load_addend=state.depth_load_addend, depth_recall_reserve=recall_reserve,
+                                              fresh_tail_start=leaf.fresh_tail_start)
             if match is not None:
                 leaf.prepared, leaf.to_compact, state.prep_low_water = match
         return "next", None
@@ -4605,10 +4881,13 @@ class CompactionMixin:
         if uid_recognition_enabled(self):
             self._store_complete_substitutes = {}
         step_started = time.monotonic() if state.threshold_full_sweep_active else 0.0
+        witnesses = {} if leaf.prepared is not None else None
         leaf.anchored_input = self._identity_anchor_summary_input(
             selected_input, self._compress_run.store_ids_by_message_id, state.working_messages, leaf.selected_raw_chunk,
             budget=max(1, int(self._config.leaf_chunk_tokens)), accounted_ids=leaf.publication_excluded_store_ids,
             copy_lookup=leaf.copy_lookup[0] if leaf.copy_lookup else None,
+            **({"prepared_witnesses": witnesses, "prepared_end": leaf.prepared.covered_store_ids[-1],
+                "fresh_tail_start": leaf.fresh_tail_start or None} if leaf.prepared is not None else {}),
         )
         if state.threshold_full_sweep_active and sweep_step_done("identity_anchor", step_started) >= state.budget.step_deadline:
             state.sweep_stop_reason = "time_budget_exhausted"
@@ -4631,10 +4910,38 @@ class CompactionMixin:
         rank = self._store_complete_order  # #2007: carrier rows are new dicts; rank their source rows
         order = {id(m): rank.get(id(leaf.sources.get(id(m), m))) for m in leaf.summary_input_chunk}
         leaf.summary_order = order if rank and None not in order.values() else None
-        if leaf.prepared is not None and (not leaf.summary_input_chunk or tuple(self._leaf_consumption(
-                leaf.selected_raw_chunk, leaf.summary_input_chunk, leaf.sources, leaf.anchored_input, leaf.anchor_claims,
-                dependent_reply_message_ids)[3:]) != (list(leaf.prepared.covered_store_ids),) * 2):
+        if leaf.prepared is not None:
+            consumption = None
+            reason = "empty_summary_input"
+            if leaf.summary_input_chunk:
+                _, _, removed, lineage, consumed = self._leaf_consumption(
+                    leaf.selected_raw_chunk, leaf.summary_input_chunk, leaf.sources, leaf.anchored_input,
+                    leaf.anchor_claims, dependent_reply_message_ids,
+                )
+                covered = list(leaf.prepared.covered_store_ids)
+                consumption = lineage, consumed
+                reason = ""
+                if lineage == consumed == covered:
+                    if not self._prepared_host_group_intact(removed, state.working_messages, leaf.anchored_input):
+                        reason = "removed_tool_group"
+                    elif self._prepared_rows_represented(
+                        removed, leaf.anchored_input, dependent_reply_message_ids, covered, witnesses,
+                    ):
+                        return "next", None
             self._reject_prepared_chain(leaf.prepared, "host_unit_split")  # the pass reruns on its own chunk
+            detail = _PreparedLeafRefusal()
+            with detail.guard(report_failure=True) as emit:
+                if emit and logger.isEnabledFor(logging.INFO):
+                    probe = _PreparedLeafProbe(consumption, reason)
+                    self._capture_prepared_leaf_walk(probe)
+                    detail.probe = probe
+                    candidate = state.working_messages[leaf.leading_anchor_count:leaf.fresh_tail_start]
+                    mapped = [leaf_map.get(id(message)) for message in candidate]
+                    bounds = self._prepared_leaf_prefix_bounds(mapped, leaf.prepared.covered_store_ids[-1])
+                    self._log_prepared_leaf_refusal(
+                        "input", leaf.prepared, state.working_messages, candidate, mapped, leaf.fresh_tail_start, bounds,
+                        detail,
+                    )
             return "continue", None
         return "next", None
 
