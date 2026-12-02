@@ -451,6 +451,10 @@ FTS-only instantly.
   head and error chunks of tool results; `full` embeds every role.
 - `both` — runs the summary backfill, then the chunk backfill, in one command.
 
+For Voyage contextualized chunk embeddings, each document (one list of chunks) has a limit
+of 32,000 tokens. A long message is sent as several documents in chunk order. Each request
+can contain up to 1,000 documents, 120,000 total tokens, and 16,000 total chunks.
+
 The distinction matters for privacy. The summary corpus starts from model-generated summaries; the
 chunk corpus starts from raw message bytes, including tool-result output and error/traceback content.
 Known cloud providers receive unfiltered chunk text by default under the
