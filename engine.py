@@ -160,6 +160,7 @@ from .reconcile import (
 )
 from . import compaction
 from .compaction import CompactionMixin, _strict_reset_attribution, select_oldest_leaf_chunk
+from .stuck_window import load_keys as load_stuck_window_keys
 from . import leaf_prep
 from .compaction_request import CompactionRequest
 from .compress_run import CompressRun
@@ -1357,12 +1358,13 @@ class LCMEngine(
                 ingest_protection_config=self._config,
                 hermes_home=hermes_home,
             )
+            self._store._stuck_window_keys = load_stuck_window_keys(self._store)
             self._dag = SummaryDAG(db_path)
             if self._config.temporal_rollups_enabled:
                 # Install the transaction-coupled summary mutation triggers before
                 # this engine can publish or delete a DAG node.
                 initialize_rollup_invalidation_outbox(self._dag)
-            self._lifecycle = LifecycleStateStore(db_path)
+            self._lifecycle = LifecycleStateStore(db_path, stuck_window_keys=self._store._stuck_window_keys)
             self._assertions = (
                 AssertionStore(db_path)
                 if bool(getattr(self._config, "assertions_enabled", False))

@@ -123,7 +123,7 @@ class LifecycleState:
 
 
 class LifecycleStateStore:
-    def __init__(self, db_path: str | Path):
+    def __init__(self, db_path: str | Path, *, stuck_window_keys: dict[str, bool] | None = None):
         self.db_path = Path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._conn: Optional[sqlite3.Connection] = None
@@ -132,6 +132,7 @@ class LifecycleStateStore:
         # Serialize read-modify-write flows so concurrent binds/frontier
         # advances cannot interleave and regress the checkpoint.
         self._lock = threading.RLock()
+        self._stuck_window_keys = stuck_window_keys if stuck_window_keys is not None else {}
         self._init_db()
 
     def _init_db(self) -> None:
@@ -921,20 +922,20 @@ class LifecycleStateStore:
             conn.rollback()
             raise
 
-    @staticmethod
-    def _clear_stuck_window_candidate(conn, session_id, *, before=None):
+    def _clear_stuck_window_candidate(self, conn, session_id, *, before=None):
         """Keep the one recorded refusal in step with the durable frontier (#3211)."""
-        if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='metadata'").fetchone():
-            return
         key = f"stuck_window_candidate:{session_id}"
+        if key not in self._stuck_window_keys:
+            return False
         if before is None:
             conn.execute("DELETE FROM metadata WHERE key=?", (key,))
+            return True
         else:
-            conn.execute(
+            return bool(conn.execute(
                 "DELETE FROM metadata WHERE key=? AND "
                 "CASE WHEN json_valid(value) THEN json_extract(value, '$.frontier') < ? ELSE 0 END",
                 (key, before),
-            )
+            ).rowcount)
 
     def advance_frontier(
         self,
@@ -967,9 +968,11 @@ class LifecycleStateStore:
             )
             if cursor.rowcount == 0:
                 return self.get_by_conversation(conversation_id)
-            if frontier > state.current_frontier_store_id:
-                self._clear_stuck_window_candidate(conn, session_id, before=frontier)
+            cleared = frontier > state.current_frontier_store_id and self._clear_stuck_window_candidate(
+                conn, session_id, before=frontier)
             conn.commit()
+            if cleared:
+                self._stuck_window_keys.pop(f"stuck_window_candidate:{session_id}", None)
             return self.get_by_conversation(conversation_id)
 
     @staticmethod

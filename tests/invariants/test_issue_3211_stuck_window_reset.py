@@ -325,6 +325,23 @@ def test_h_second_apply_is_a_noop(stalled):
     assert _snapshot(engine) == before
 
 
+def test_armed_reset_survives_reopen(stalled, tmp_path, lines):
+    engine, view = stalled
+    frontier = _frontier(engine)
+    budget = engine._config.leaf_chunk_tokens
+    _arm(engine)
+    engine.shutdown()
+    fresh = _engine(tmp_path, False, **SETTINGS)
+    try:
+        fresh._config.leaf_chunk_tokens = fresh._config.dynamic_leaf_chunk_max = budget
+        out, step = _pass(fresh, view, lines)
+        assert step["frontier"] > frontier and out != view
+        assert len(_warnings(lines)) == 1
+        assert _metadata(fresh, RESET)["state"] == "applied_pending_adoption"
+    finally:
+        fresh.shutdown()
+
+
 def test_apply_ignores_orphan_pending_record(stalled):
     engine, _ = stalled
     _arm(engine)

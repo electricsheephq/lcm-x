@@ -7,15 +7,17 @@ from enum import Enum
 
 
 # Unknown paths default to WRITE. Plain doctor uses SQLite's FTS integrity-check
-# INSERT. Arguments remain part of the path except for preset show.
+# INSERT. Repair previews require the same ownership as their apply routes.
+# Arguments remain part of the path except for preset show.
 READ_LCM_SUBCOMMANDS = frozenset({
     "status", "help", "doctor clean", "doctor clean lifecycle", "doctor source",
-    "doctor retention", "doctor repair stuck-window", "rotate", "rollups", "preset show", "preset suggest",
+    "doctor retention", "rotate", "rollups", "preset show", "preset suggest",
 })
 WRITE_LCM_SUBCOMMANDS = frozenset({
     "doctor", "doctor clean apply", "doctor clean lifecycle apply",
     "doctor repair", "doctor repair apply", "doctor repair level3",
-    "doctor repair stuck-window apply", "doctor repair level3 apply", "doctor repair schema-stamp",
+    "doctor repair level3 apply", "doctor repair stuck-window",
+    "doctor repair stuck-window apply", "doctor repair schema-stamp",
     "doctor repair schema-stamp apply", "doctor source apply", "backup",
     "rotate apply", "rollups rebuild", "assertions rebuild", "preset apply",
     "embed warmup", "embed backfill",

@@ -34,6 +34,21 @@ def _keys(session):
     return f"stuck_window_candidate:{session}", f"stuck_window_reset:{session}"
 
 
+def load_keys(store):
+    """Prime the session-key hints when opening a store, including pending work after restart."""
+    try:
+        rows = store.connection.execute(
+            "SELECT key, CASE WHEN key GLOB 'stuck_window_candidate:*' THEN 1 "
+            "WHEN json_valid(value) THEN json_extract(value, '$.state') IN ('armed', 'applied_pending_adoption') "
+            "ELSE 0 END FROM metadata "
+            "WHERE key GLOB 'stuck_window_candidate:*' OR key GLOB 'stuck_window_reset:*'"
+        )
+        return {key: bool(active) for key, active in rows}
+    except sqlite3.Error:
+        logger.debug("LCM stuck-window keys could not be loaded", exc_info=True)
+        return {}
+
+
 def _read(store, key):
     record = store.read_metadata_json(key)
     if record is not None and not isinstance(record, dict):
@@ -96,6 +111,7 @@ def command(engine, *, apply=False):
                 return _candidate_text(None)
             history = (reset.get("history", []) + [{k: v for k, v in reset.items() if k != "history"}])[-4:] if reset else []
             _write(conn, reset_key, {**candidate, "state": "armed", "attempts": 0, "history": history})
+        store._stuck_window_keys.update({candidate_key: True, reset_key: True})
         logger.info("LCM stuck-window reset armed: session=%s frontier=%d rows=%d; applies on the next compaction pass",
                     session, candidate["frontier"], len(candidate["originals"]))
         return "Stuck-window reset armed for the next compaction pass."
@@ -113,7 +129,9 @@ def status_lines(engine):
         return ()
     try:
         candidate_key, reset_key = _keys(session)
-        candidate, reset = _read(store, candidate_key), _read(store, reset_key)
+        keys = store._stuck_window_keys
+        candidate = _read(store, candidate_key) if candidate_key in keys else None
+        reset = _read(store, reset_key) if reset_key in keys else None
         lines = []
         if _belongs(reset, session, conversation):
             history = ", ".join(item["state"] for item in reset.get("history", []))
@@ -294,18 +312,34 @@ class ResetPass:
     tail: int = 0
 
     @classmethod
-    def after_ingest(cls, engine, view, host):
+    def after_ingest(cls, engine, view, messages, host_pairs):
         session, conversation = _binding(engine)
-        if not engine._stuck_window_reset_enabled or not session or not conversation:
+        if not session or not conversation:
             return None
-        store = engine._store
+        store = engine._bound_store_unopened()
+        if store is None:
+            return None
+        candidate_key, reset_key = _keys(session)
+        keys = store._stuck_window_keys
+        if not (keys.get(candidate_key) or keys.get(reset_key)):
+            return None
         try:
-            reset = _read(store, _keys(session)[1]) or {}
+            reset = _read(store, reset_key) if keys.get(reset_key) else None
             entry = reset if _belongs(reset, session, conversation) and reset.get("state") in _PENDING else {}
-            return cls(engine, session, conversation, store, view, host, entry)
+            return cls.for_view(engine, view, messages, host_pairs, entry)
         except Exception:
             logger.debug("LCM stuck-window entry could not be read", exc_info=True)
             return None
+
+    @classmethod
+    def for_view(cls, engine, view, messages, host_pairs, entry=None):
+        session, conversation = _binding(engine)
+        store = engine._bound_store_unopened()
+        if store is None or not session or not conversation:
+            return None
+        raw_rows = {id(clean): raw for raw, clean in host_pairs}
+        host = [raw_rows.get(id(row), row) for row in messages] if raw_rows else messages
+        return cls(engine, session, conversation, store, view, host, entry or {})
 
     def _active(self):
         return (not self.engine._compress_binding_changed()
@@ -327,6 +361,9 @@ class ResetPass:
                 record["state"] = terminal
                 _delete(conn, candidate_key)
             _write(conn, reset_key, record)
+        if terminal:
+            self.store._stuck_window_keys.pop(candidate_key, None)
+            self.store._stuck_window_keys[reset_key] = False
         self.record = record
         self.terminal = terminal is not None
         return True
@@ -334,6 +371,9 @@ class ResetPass:
     def direct_map(self, working):
         frontier = int(self.engine._last_compacted_store_id or 0)
         return {id(row): sid for row in working if (sid := self.full_map.get(id(row), 0)) > frontier}
+
+    def fresh_tail_start(self, working):
+        return len(working) - (len(self.view) - self.tail)
 
     def _window(self, *, retry=False):
         if self.full_map is None:
@@ -449,6 +489,7 @@ class ResetPass:
                 _write(conn, key, {**window, "session": self.session, "conversation": self.conversation,
                                    "frontier": current, "time": time.time(), "streak": streak + 1,
                                    "stop_reason": reason, "stop_position": position if reason else None})
+            self.store._stuck_window_keys[key] = True
         except Exception:
             logger.debug("LCM stuck-window candidate could not be recorded", exc_info=True)
 
@@ -467,6 +508,7 @@ class ResetPass:
     def publication_committed(self, node, frontier):
         if self.masked:
             self.record = self.publication_record(node, frontier)
+        self.store._stuck_window_keys.pop(_keys(self.session)[0], None)
         self.published = True
 
     def finish(self):
@@ -479,14 +521,22 @@ class ResetPass:
                     logger.warning("LCM stuck-window reset expired after 3 passes without a leaf or without adoption")
             elif not self.refused and not self.published:
                 key = _keys(self.session)[0]
+                if key not in self.store._stuck_window_keys:
+                    return
                 candidate = _read(self.store, key)
                 if _belongs(candidate, self.session, self.conversation):
+                    deleted = False
                     with self.store.atomic(immediate=True):
                         conn = self.store.connection
                         candidate = _read(self.store, key)
                         if candidate and candidate["frontier"] != self.engine._store_complete_frontier():
                             _delete(conn, key)
+                            deleted = True
                         elif candidate and candidate["streak"]:
                             _write(conn, key, {**candidate, "streak": 0})
+                    if deleted:
+                        self.store._stuck_window_keys.pop(key, None)
+                elif candidate is None:
+                    self.store._stuck_window_keys.pop(key, None)
         except Exception:
             logger.debug("LCM stuck-window finish failed", exc_info=True)
