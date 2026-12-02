@@ -24,6 +24,8 @@ leaf preparation, which stays off by default (`LCM_BACKGROUND_LEAF_PREP_ENABLED`
 - Fix: the check that keeps a prepared leaf's tool calls and results together is exact; a prepared summary is no longer
   refused because a tool result is repeated later or a later call reuses an earlier call id. One refusal remains, for an
   orphaned result whose id two later calls reuse before either is answered (#3212).
+- Changed: the compaction flow page (`docs/architecture/compaction-flow.md`) now shows how background leaf preparation works,
+  how a prepared leaf is checked before it is published, and what each refusal reason and log line means (Refs #1674, #3221).
 
 ## v0.31.0 (deeper compaction toward a target, and background leaf preparation that keeps out of the way)
 
