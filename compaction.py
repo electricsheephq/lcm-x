@@ -18,7 +18,6 @@ from __future__ import annotations
 import copy
 import json
 import logging
-import re
 import sqlite3
 import sys
 import time
@@ -390,6 +389,14 @@ def select_oldest_leaf_chunk(
         selected.append(msg)
         used += msg_tokens
     return list(candidate_raw[: tool_group_safe_end(candidate_raw, len(selected))])
+
+
+# The host kinds a refusal log line may print; any other value prints "other" (the field is host data).
+_REFUSAL_LOG_DISPLAY_KINDS = frozenset({
+    "internal_notification", "process_complete", "async_delegation_complete", "background_result", "steer",
+    "failed_turn", "auto_continue", "model_switch", "personality_switch", "skill_invocation", "plugin_card",
+    "compaction_summary", "content_refused", "hidden", "note", "synthesized",
+})
 
 
 class CompactionMixin:
@@ -2434,8 +2441,8 @@ class CompactionMixin:
             display_kind = row.get("display_kind")
             if display_kind is None:
                 display_kind = "none"
-            elif not isinstance(display_kind, str) or not re.fullmatch(r"[a-z_]{1,40}", display_kind):
-                display_kind = "other"
+            elif not isinstance(display_kind, str) or display_kind not in _REFUSAL_LOG_DISPLAY_KINDS:
+                display_kind = "other"  # only a known host kind is printed: the field is host data
 
             prefixes = []
             equal_count = -1 if limited else 0

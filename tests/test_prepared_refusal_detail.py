@@ -334,6 +334,16 @@ def test_d15_empty_stored_text_is_not_a_prefix(engine, provider, caplog):
     assert (empty["hidden_prefix_n"], empty["hidden_prefix_id"], empty["hidden_equal_n"]) == ("0", "none", "1")
 
 
+def test_d16_unknown_display_kind_is_never_printed(engine, provider, caplog):
+    stored = [{"role": "user", "content": "stored"}]
+    host = [{"role": "user", "content": "x", "display_kind": "private_message_text"},
+            {"role": "user", "content": "y", "display_kind": "steer"}]
+    _log_synthetic_refusal(engine, provider, stored, host, [None, None], caplog)
+    unknown, known = _unmapped_details(caplog)
+    assert (unknown["display_kind"], known["display_kind"]) == ("other", "steer")
+    assert "private_message_text" not in caplog.text
+
+
 @pytest.mark.parametrize("hidden_count", [64, 65])
 def test_d12_hidden_read_bound(engine, provider, caplog, hidden_count):
     stored = [{"role": "user", "content": f"stored {i:02}"} for i in range(hidden_count)]
