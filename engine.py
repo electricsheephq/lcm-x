@@ -161,7 +161,8 @@ from .reconcile import (
     _has_lossy_redacted_identity, _host_row_key, _merge_append_cut, _proof_user_identity,
 )
 from . import compaction
-from .compaction import CompactionMixin, select_oldest_leaf_chunk
+from .compaction import CompactionMixin, _strict_reset_attribution, select_oldest_leaf_chunk
+from .stuck_window import load_keys as load_stuck_window_keys
 from . import leaf_prep
 from .compaction_request import CompactionRequest
 from .compress_run import CompressRun
@@ -1388,12 +1389,13 @@ class LCMEngine(
                 hermes_home=hermes_home,
                 event_time_dates=self._config.event_time_dates,
             )
+            self._store._stuck_window_keys = load_stuck_window_keys(self._store)
             self._dag = SummaryDAG(db_path, event_time_dates=self._config.event_time_dates)
             if self._config.temporal_rollups_enabled:
                 # Install the transaction-coupled summary mutation triggers before
                 # this engine can publish or delete a DAG node.
                 initialize_rollup_invalidation_outbox(self._dag)
-            self._lifecycle = LifecycleStateStore(db_path)
+            self._lifecycle = LifecycleStateStore(db_path, stuck_window_keys=self._store._stuck_window_keys)
             self._assertions = (
                 AssertionStore(db_path)
                 if bool(getattr(self._config, "assertions_enabled", False))
@@ -11021,6 +11023,9 @@ class LCMEngine(
         )
 
     def _get_store_ids_for_messages(self, messages: List[Dict[str, Any]], full_map=None) -> List[int]:
+        if _strict_reset_attribution.get() is self:
+            direct = full_map if full_map is not None else self._compress_run.store_ids_by_message_id or {}
+            return [direct[id(message)] for message in messages if id(message) in direct]
         ids_by_message_id = self._get_store_id_map_for_messages(messages)
         ids = [ids_by_message_id[id(msg)] for msg in messages if id(msg) in ids_by_message_id]
         return ids if full_map is None else self._with_merge_append_bases(ids, set(full_map.values()))

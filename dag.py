@@ -993,6 +993,20 @@ class SummaryDAG:
             ).fetchall()
         return [(int(row[0]), int(row[1] or 0), int(row[2])) for row in rows]
 
+    def covered_leaf_source_ids(self, session_id: str, store_ids: List[int]) -> set[int]:
+        """Return the requested ids covered by this session's messages leaves."""
+        if not store_ids:
+            return set()
+        with self._db_lock:
+            rows = self._conn.execute(
+                """SELECT DISTINCT source.value
+                   FROM summary_nodes AS n, json_each(n.source_ids) AS source
+                   WHERE n.session_id = ? AND n.source_type = 'messages'
+                     AND source.value IN (SELECT value FROM json_each(?))""",
+                (session_id, json.dumps(store_ids)),
+            ).fetchall()
+        return {int(row[0]) for row in rows}
+
     def leaf_source_ids_after(self, session_id: str, after_store_id: int) -> List[int]:
         """Distinct store_ids after ``after_store_id`` held by this session's leaf (``messages``)
         nodes, in store order. A rotation carries its parent's nodes, so these include the

@@ -51,7 +51,7 @@ def _new_turns(tag: str, n: int, ts: float) -> list[dict]:
         {"role": "assistant", "content": f"[{tag}{i:03d}] new answer", "timestamp": ts + 2 * i + 1})]
 
 
-def _field(tmp_path, secret: bool = False):
+def _field(tmp_path, secret: bool = False, *, retained_overrides=None):
     """Store order: R1..R708, then C rows, then the tail. Host order: C rows first, then every R copy, then the
     tail. The first chunk is the C rows outside the fresh tail; the walk from frontier 0 meets each R row the
     tail still shows and escapes it whole. Later turns push the R copies out of the tail, to the head of
@@ -61,6 +61,8 @@ def _field(tmp_path, secret: bool = False):
     _state_db(tmp_path, [("S", None, None)])
     engine = _engine(tmp_path, False, **SETTINGS, **(REDACT if secret else {}))
     retained = [_retained(i, secret) for i in range(1, ESCAPED + 1)]
+    for i, fields in (retained_overrides or {}).items():
+        retained[i - 1].update(fields)
     chunk = [_chunk_row(i) for i in range(20)]
     tail = [{"role": "user", "content": "[tail] latest question", "timestamp": 9_000.0},
             {"role": "assistant", "content": "[tail] latest answer", "timestamp": 9_001.0}]

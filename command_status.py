@@ -41,11 +41,13 @@ class StatusFacts:
     stem_index: str
     embedding_lines: tuple[str, ...]
     token_counter: dict[str, str]
+    stuck_window_lines: tuple[str, ...] = ()
 
 
 def collect_status(engine: Any) -> StatusFacts:
     """Read live facts through command's existing, patchable helper locations."""
     from . import command
+    from .stuck_window import status_lines
     from .tokens import token_counter_status
 
     status = engine.get_status()
@@ -67,7 +69,7 @@ def collect_status(engine: Any) -> StatusFacts:
         protection=protection, stem_index=stem_index,
         embedding_lines=tuple(command._embedding_maintenance_status_lines(engine))
         if bool(getattr(engine._config, "embeddings_enabled", False)) else (),
-        token_counter=token_counter_status(),
+        token_counter=token_counter_status(), stuck_window_lines=tuple(status_lines(engine)),
     )
 
 
@@ -131,6 +133,7 @@ def render_status(facts: StatusFacts) -> str:
         f"compression_count: {facts.compression_count}",
         f"total_compactions: {status.get('total_compactions', 0)}",
         f"total_compactions_scope: {status.get('total_compactions_scope', 'current_conversation')}",
+        *facts.stuck_window_lines,
         f"last_compression_status: {status.get('last_compression_status', 'idle')}",
         f"last_compression_noop_reason: {status.get('last_compression_noop_reason', '') or '(none)'}",
         *([f"last_compression_failure_reason: {status['last_compression_failure_reason']}"]

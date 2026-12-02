@@ -34,6 +34,33 @@ restore both together. Recorder snapshots exclude records. See
 
 If optional slash commands are enabled, `/lcm status` and `/lcm doctor` expose the corresponding operator views.
 
+For repeated `selected leaf chunk lacks raw store lineage` refusals, the status
+hint points to `/lcm doctor repair stuck-window`. That preview shows only the
+match count, the first and last stored IDs, and the boundary ID, or why the
+window cannot be reset. The user can run `/lcm doctor repair stuck-window apply`
+to arm the current session. A matching compaction pass can remove the copies
+from active context after a leaf publishes. The originals stay stored,
+summarized and searchable. If the preview reports `ambiguous_occurrence` or
+`unstamped_unproven`, the user can start a new session. `unstamped_unproven`
+means the bounded search could not establish a unique original for an
+unstamped row.
+
+After `apply`, restart any other process that compresses this session, for
+example a second gateway on the same store. Until it restarts, that process does
+not see the armed reset, and its passes keep refusing as before. Nothing is
+lost.
+
+LCM treats a host message UID as the message's identity. A host that reuses a UID
+with the same timestamp and byte-identical payload, including API content, will
+see the copy treated as the same occurrence. Its stored original remains
+available. Only the user can arm the reset through the slash command.
+
+Look for `LCM stuck-window reset armed` and one `LCM stuck-window reset:`
+warning per applying pass. `reset not applied` reports a failed row check,
+`reset cancelled` reports a changed window, `reset adopted` records that the
+copies left the host list, and `reset expired` ends the attempt after three
+passes without publication or adoption.
+
 Raw-message date filters work with or without the event-time index. Preview the
 number of messages with `/lcm doctor repair event-index`. Build the index with
 `/lcm doctor repair event-index apply`; it can hold the SQLite write lock while
