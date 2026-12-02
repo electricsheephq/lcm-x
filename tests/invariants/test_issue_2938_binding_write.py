@@ -303,3 +303,21 @@ def test_retired_live_source_that_rebinds_and_publishes_during_the_adopters_pass
                       for i in n.source_ids)
     assert all(n == 1 for n in covered.values()), f"two summaries cover one row: {covered.most_common(3)}"
     assert set(covered) <= {r["store_id"] for r in rows}
+
+
+def test_same_tick_rebind_to_the_rotated_session_names_the_rotated_session(open_engine, monkeypatch):  # noqa: F811
+    """T1-750 add9: on an equal bound_at (one clock tick) the later write wins; it never names the previous session."""
+    import types
+    from hermes_lcm import engine as engine_module
+    engine = open_engine()
+    tick = time.time()
+    clock = types.SimpleNamespace(**{name: getattr(time, name) for name in dir(time) if not name.startswith("__")})
+    clock.time = lambda: tick
+    monkeypatch.setattr(engine_module, "time", clock)
+    engine.on_session_start(S, platform="desktop", conversation_id=G, context_length=200_000)
+    assert _record(engine, G)["session_id"] == S and _record(engine, G)["bound_at"] == tick
+    rotated = S + "-rotated"
+    engine.on_session_start(rotated, platform="desktop", conversation_id=G, context_length=200_000)
+    assert _state(engine, G).current_session_id == rotated
+    record = _record(engine, G)
+    assert record["bound_at"] == tick and record["session_id"] == rotated, record
