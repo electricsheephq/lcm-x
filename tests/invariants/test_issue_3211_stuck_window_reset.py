@@ -8,6 +8,7 @@ import sqlite3
 import pytest
 
 from hermes_lcm.command import handle_lcm_command
+from hermes_lcm.host_uid_emit import identity_emit_enabled
 from tests.invariants import test_issue_2819_escape_memo_eviction as field
 from tests.invariants.test_issue_2819_escape_memo_eviction import (
     ESCAPED, SETTINGS, TAIL, _field, _later_budget, _retained,
@@ -56,6 +57,20 @@ def _snapshot(engine):
     ).fetchall()
 
 
+def _bindings(engine, last):
+    """``host_uid_bindings`` up to ``last``, split into the canonical rows and the engine's own minted uids. A
+    UID-capable host records those at store_id 0 with kind 'engine' (``_host_uid_record_engine``); others none."""
+    found = engine._store.connection.execute(
+        "SELECT store_id,kind,proof_kind,uid FROM host_uid_bindings WHERE store_id <= ? ORDER BY store_id,uid",
+        (last,),
+    ).fetchall()
+    minted = [b for b in found if b[0] == 0]
+    assert all(b[1] == "engine" for b in minted)
+    if not identity_emit_enabled():
+        assert minted == []
+    return [b for b in found if b[0] > 0], minted
+
+
 def _dry(engine):
     return handle_lcm_command(COMMAND, engine)
 
@@ -89,10 +104,8 @@ def test_reset_trimmed_store(stalled, tmp_path, lines):
     r_ids = [r["store_id"] for r in rows[:ESCAPED]]
     frontier = _frontier(engine)
     boundary = next(r["store_id"] for r in rows if r["store_id"] > frontier)
-    assert engine._store.connection.execute(
-        "SELECT store_id,kind,proof_kind FROM host_uid_bindings "
-        "WHERE store_id <= ? ORDER BY store_id", (r_ids[-1],)
-    ).fetchall() == [(sid, "canonical", "stored_new") for sid in r_ids]
+    canonical, minted = _bindings(engine, r_ids[-1])
+    assert [b[:3] for b in canonical] == [(sid, "canonical", "stored_new") for sid in r_ids]
     dry = _dry(engine)
     assert "707" in dry and "endpoints" in dry
     assert f"{r_ids[1]}..{r_ids[-1]}" in dry and f"boundary={boundary}" in dry
@@ -106,6 +119,8 @@ def test_reset_trimmed_store(stalled, tmp_path, lines):
     assert not any("[R0002]" in m.get("content", "") for m in view)
     assert _rows(engine) == rows
     assert len(_warnings(lines)) == 1
+    after, minted_after = _bindings(engine, r_ids[-1])
+    assert after == canonical and set(minted) <= set(minted_after)
 
     budget = engine._config.leaf_chunk_tokens
     engine.shutdown()
@@ -121,6 +136,7 @@ def test_reset_trimmed_store(stalled, tmp_path, lines):
         assert _frontier(fresh) > frontier
         assert len(_rows(fresh)) == len(rows) + 10
         _audit(fresh)
+        assert _bindings(fresh, r_ids[-1])[0] == canonical
         for i, sid in enumerate(r_ids, 1):
             assert any(r["store_id"] == sid for r in fresh._store.search(f"R{i:04d}"))
         assert len(_warnings(lines)) == 1

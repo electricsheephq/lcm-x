@@ -6,7 +6,7 @@ including the `v1.0.0-beta.*` prereleases, have none. GitHub Releases are publis
 
 ## Unreleased
 
-## v0.31.1 (compaction no longer stalls after a large escape, and prepared leaves match more often)
+## v0.31.1 (no stall after a large escape, skipped rows covered before compaction moves on, a reset for a stuck window, and prepared leaves that match more often)
 
 A patch release on v0.31.0. The #2819 fix, the #1250 skipped-rows fix and the refusal record behind the stuck-window
 reset are on the default compaction path; the reset itself runs only when a user asks for it. The other changes affect
