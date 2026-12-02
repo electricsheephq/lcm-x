@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import re
 import sqlite3
 import time
 from contextlib import nullcontext
@@ -12,7 +13,7 @@ from unittest.mock import Mock
 import pytest
 
 from hermes_lcm import compaction, engine as engine_module, leaf_prep, tokens
-from hermes_lcm.escalation import ForegroundBudget
+from hermes_lcm.escalation import ForegroundBudget, ForegroundEstimates, SweepBudgetExhausted
 from hermes_lcm.tokens import count_messages_tokens, count_tokens
 from tests.test_787_slice1_background_leaf_prep import _engine, _view
 from tests.test_787_slice1_background_leaf_prep import _isolated as _isolated
@@ -27,6 +28,7 @@ from tests.test_prepared_merges_pass_side import prep as prep
 CAP = 136
 LEAF = "Leaf summary." + " alpha beta gamma delta epsilon" * 15
 MERGE = "Merged summary. Expand for details about: earlier turns"
+SOFT_PUSH = dict(turns=(4,), prep=2, cached_merge=True, initial_nodes=2, node_tokens=40, soft=60, estimate=70)
 
 # Recorded with the same scripted fixture on a git archive of a651945e.
 BASE_OVERLOAD = [
@@ -70,7 +72,7 @@ def scripted(tmp_path, monkeypatch, clock, caplog):
     monkeypatch.setattr(clock, "_real", lambda: 1000.0)
     monkeypatch.setattr(time, "time", clock)
     monkeypatch.setattr(time, "perf_counter", clock)
-    monkeypatch.setattr(ForegroundBudget, "estimate", lambda *_: 30.0)
+    monkeypatch.setattr(ForegroundBudget, "estimate", lambda *_: estimate_seconds)
     # Pin the archive comparison to the character counter without starting an encoder download.
     monkeypatch.setattr(tokens, "_encoder", None)
     monkeypatch.setattr(tokens, "_encoder_ready", True)
@@ -107,12 +109,13 @@ def scripted(tmp_path, monkeypatch, clock, caplog):
     def run(
         *, turns=(2, 1, 1), prep=0, fresh_engine_each_pass=False, cached_merge=False, her=False,
         locked=False, switches=(True, True), initial_nodes=3, promotion_deadline=False,
-        preserve_off_clock=False,
+        preserve_off_clock=False, node_tokens=1000, soft=0, hard=100, estimate=30, depth_target=False,
     ):
-        nonlocal expire_during_promotion, legacy_merge_cost
+        nonlocal expire_during_promotion, legacy_merge_cost, estimate_seconds
         clock.offset = 0
         expire_during_promotion = promotion_deadline
         legacy_merge_cost = preserve_off_clock
+        estimate_seconds = estimate
         directory = tmp_path / str(len(engines))
         directory.mkdir()
 
@@ -121,8 +124,8 @@ def scripted(tmp_path, monkeypatch, clock, caplog):
                 directory, background_leaf_prep_enabled=switches[0],
                 background_merge_prep_enabled=switches[1], condensation_fanin=2,
                 survival_fit=False, embeddings_enabled=False, summary_prefix_target_tokens=CAP,
-                foreground_soft_seconds=0, foreground_hard_seconds=100, leaf_chunk_tokens=1200,
-                depth_target_ratio=0.70 if her else 0, proactive_recall_enabled=False,
+                foreground_soft_seconds=soft, foreground_hard_seconds=hard, leaf_chunk_tokens=1200,
+                depth_target_ratio=0.70 if her or depth_target else 0, proactive_recall_enabled=False,
             )
             engines.append(engine)
             return engine
@@ -132,6 +135,12 @@ def scripted(tmp_path, monkeypatch, clock, caplog):
             engine._dag.add_node(engine_module.SummaryNode(
                 session_id="S", summary="Prior conversation", token_count=80, source_token_count=200, created_at=1,
             ))
+        elif node_tokens != 1000:
+            for index in range(initial_nodes):
+                engine._dag.add_node(engine_module.SummaryNode(
+                    session_id="S", depth=0, summary=f"small {index}", token_count=node_tokens,
+                    source_token_count=200, source_ids=[], source_type="messages", created_at=float(index + 1),
+                ))
         else:
             _depth_0_nodes(engine, initial_nodes)
         if locked:
@@ -188,6 +197,7 @@ def scripted(tmp_path, monkeypatch, clock, caplog):
         return history
 
     expire_during_promotion = legacy_merge_cost = False
+    estimate_seconds = 30
     yield run
     for engine in reversed(engines):
         if not engine._compaction_is_closing():
@@ -221,6 +231,15 @@ def _published_and_returned(history):
     return hashlib.sha256(json.dumps(
         [(row["nodes"], row["output"]) for row in history], sort_keys=True,
     ).encode()).hexdigest()
+
+
+def _returned_digest(row, *, normalize_node_ids=False):
+    output = row["output"]
+    if normalize_node_ids:
+        # Moving the cached merge before the leaf changes their allocation order in the DAG.
+        header = re.compile(r"^(\[[^\n\]]+ Summary \(d\d+, node )\d+(\)\])$", re.M)
+        output = [dict(message, content=header.sub(r"\g<1>ID\2", message["content"])) for message in output]
+    return hashlib.sha256(json.dumps(output, sort_keys=True).encode()).hexdigest()
 
 
 def _overload(scripted, fresh):
@@ -261,7 +280,9 @@ def test_stopped_worker_matches_base_on_every_sweep(scripted, fresh):
     assert _published_and_returned(history) == BASE_OVERLOAD_SNAPSHOTS[fresh]
 
 
-@pytest.mark.parametrize("initial_nodes, first_calls", [(2, "CL"), (4, "CM")], ids=["under-cap", "still-over"])
+@pytest.mark.parametrize(
+    "initial_nodes, first_calls", [(2, "CL"), (4, "CM")], ids=["under-cap-after-merge", "still-over"],
+)
 def test_prepared_merge_decides_foreground_order(scripted, monkeypatch, initial_nodes, first_calls):
     original = engine_module.LCMEngine._run_threshold_sweep_condensation
     prepared_steps = []
@@ -297,6 +318,103 @@ def test_her_under_cap_before_promotion(scripted, monkeypatch):
     assert row["depth_target"] and row["before"] < CAP < before_cached_merges[0]
     assert row["order"] == BASE_HER_ORDER
     assert row["order"].startswith("PL") and "M" in row["order"]
+
+
+@pytest.fixture
+def admissions(scripted, monkeypatch):
+    attempts = []
+    admit_attempt = ForegroundBudget.admit_attempt
+    summarize_leaf = engine_module.LCMEngine._summarize_leaf_chunk_with_rescue
+
+    def observe(budget, route):
+        try:
+            result = admit_attempt(budget, route)
+        except SweepBudgetExhausted as exc:
+            attempts.append((budget.progress, budget.leaf_reserve, exc.reason))
+            raise
+        attempts.append((budget.progress, budget.leaf_reserve, ""))
+        return result
+
+    def summarize(engine, chunk, **kwargs):
+        engine._foreground_call_budget().admit_attempt(engine._primary_summary_route())
+        return summarize_leaf(engine, chunk, **kwargs)
+
+    monkeypatch.setattr(ForegroundBudget, "admit_attempt", observe)
+    monkeypatch.setattr(engine_module.LCMEngine, "_summarize_leaf_chunk_with_rescue", summarize)
+    return attempts
+
+
+def test_under_cap_prepared_merge_preserves_first_leaf(scripted, admissions):
+    row, = scripted(**SOFT_PUSH)
+    assert row["before"] < CAP < row["after"]
+    assert (row["leaves"], count_messages_tokens(row["output"])) == (3, 1576)
+    assert row["order"] in {"PPLC", "PPCL"}
+    assert admissions[0] == ("", 0, "")
+    stop, = [line for line in row["logs"] if line.startswith("LCM compaction stop:")]
+    assert "progress=leaf " in stop
+
+
+# Returned-list digests from the same probe on a651945e.
+@pytest.mark.parametrize("overrides, tokens_returned, returned_digest", [
+    pytest.param(dict(estimate=40), 1340, "78240bbec5f353189a122d9aee46743d7d4cbed9c83466ab3d4275463b4f98cb",
+                 id="estimate-fits"),
+    pytest.param(dict(soft=0), 1340, "78240bbec5f353189a122d9aee46743d7d4cbed9c83466ab3d4275463b4f98cb",
+                 id="soft-off"),
+    pytest.param(dict(cached_merge=False), 1576, "a92965ca2725a4a6d311c26f11e185543481d75a405b91ff198ebb87a10f930c",
+                 id="cache-empty"),
+])
+def test_under_cap_prepared_merge_controls(scripted, admissions, overrides, tokens_returned, returned_digest):
+    row, = scripted(**(SOFT_PUSH | overrides))
+    assert (row["leaves"], count_messages_tokens(row["output"])) == (3, tokens_returned)
+    assert _returned_digest(row, normalize_node_ids=True) == returned_digest
+
+
+def test_under_cap_prepared_merge_with_default_budgets_and_depth_target(scripted, admissions):
+    row, = scripted(**(SOFT_PUSH | dict(hard=0, depth_target=True)))
+    assert row["depth_target"]
+    assert (row["leaves"], count_messages_tokens(row["output"])) == (3, 1306)
+    assert _returned_digest(row, normalize_node_ids=True) == (
+        "115448baf4360d1bddabcabdd65ff7c8980c0793ae7d4d48334ec577b002d17f"
+    )
+
+
+def test_over_cap_prepared_merge_keeps_repair_reserve_and_leaf_admission(scripted, admissions):
+    row, = scripted(turns=(4,), cached_merge=True, initial_nodes=4, soft=75, estimate=70)
+    assert row["before"] > CAP and row["after"] > CAP
+    assert admissions == [
+        ("condensation", 70, "time_budget_exhausted"),  # Repair merge with the leaf reserve held.
+        ("condensation", 0, ""),  # Leaf pre-check and first attempt.
+        ("condensation", 0, ""),
+        ("condensation", 0, "soft_target_reached"),  # Next leaf, after the first has spent 20 s.
+    ]
+    assert (row["order"], row["leaves"], count_messages_tokens(row["output"])) == ("CL", 1, 3354)
+    assert _returned_digest(row) == "dae676f1bff3ec45da79ba04c5c178e13ccb29b85c516925a6b94636b63a1677"
+
+
+def test_under_cap_prepared_merge_restores_progress_before_after_leaf_merges(scripted, admissions):
+    row, = scripted(**(SOFT_PUSH | dict(turns=(3,))))
+    assert row["before"] < CAP < row["after"]
+    assert row["order"] == "PPC" and row["leaves"] == 2
+    assert row["reason"] == "soft_target_reached"
+    assert admissions == [("condensation", 0, "soft_target_reached")]
+    assert count_messages_tokens(row["output"]) == 1441
+    assert _returned_digest(row) == "493224fc05c5f6c0ae1f886b8f3c0bcf8e853e04784ea11c9cfb82ad57d12e04"
+
+
+@pytest.mark.parametrize("mode, progress", [
+    pytest.param(dict(cached_only=True, count_as_progress=False), "", id="cached-only-suppressed"),
+    pytest.param(dict(cached_only=True), "condensation", id="cached-only-default"),
+    pytest.param({}, "condensation", id="normal"),
+])
+def test_seeded_merge_progress_in_sweep_loop(make_engine, calls, monkeypatch, mode, progress):
+    engine = make_engine()
+    _seed(engine, engine._summary_frontier_nodes())
+    budget = ForegroundBudget(soft=60, hard=120, configured_timeout=120, estimates=ForegroundEstimates())
+    monkeypatch.setattr(engine, "_foreground_call_budget", lambda: budget)
+    assert engine._run_threshold_sweep_condensation(
+        target_tokens=CAP, pass_budget=1, deadline=budget.step_deadline, **mode,
+    ) == (1, "summary_prefix_target_reached")
+    assert budget.progress == progress and not calls
 
 
 @pytest.mark.parametrize("prep", [4, 3, 1, 0, -1], ids=["all", "most", "few", "none", "refused"])

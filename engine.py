@@ -11318,6 +11318,7 @@ class LCMEngine(
         on_stored: Callable[[int, int], None] | None = None,
         on_cached_merge: Callable[[], None] | None = None,
         cached_only: bool = False,
+        count_as_progress: bool = True,
     ) -> tuple[int, str]:
         """Condense an oversized frontier, optionally publishing only prepared merges."""
         passes = 0
@@ -11411,7 +11412,7 @@ class LCMEngine(
                 self._no_progress_hold = None
                 self._no_progress_local_hold = None
                 self._no_progress_local_hold_conversation = None
-            if (budget := self._foreground_call_budget()) is not None:
+            if (budget := self._foreground_call_budget()) is not None and count_as_progress:
                 budget.progress = budget.progress or "condensation"
             try:
                 after = self._summary_frontier_tokens()

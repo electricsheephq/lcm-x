@@ -3550,6 +3550,7 @@ class CompactionMixin:
                         focus_topic=focus_topic,
                         on_cached_merge=record_cached_merge,
                         cached_only=True,
+                        count_as_progress=state.started_oversized,
                     )
                     if self._compress_binding_changed() or self._compaction_is_closing():
                         return "return", state.host_messages
@@ -4326,6 +4327,9 @@ class CompactionMixin:
                         0,
                         _THRESHOLD_FULL_SWEEP_MAX_PASSES - state.leaf_passes - foreground_pre_leaf_passes,
                     )
+                    if (self._config.background_leaf_prep_enabled and self._config.background_merge_prep_enabled
+                            and not state.started_oversized and cached_passes and not state.budget.progress):
+                        state.budget.progress = "condensation"
                     self._update_depth_catchup(state)
 
                     def credit_group(before: int, after: int) -> None:

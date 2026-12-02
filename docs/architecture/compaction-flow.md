@@ -166,6 +166,8 @@ publishes matching prepared merges first. It then runs foreground merges before
 foreground leaves, reserving time for one leaf, if the prefix started over the
 cap and remains over it. Otherwise it writes foreground leaves first and uses
 the remaining budget for foreground merges.
+In a pass that starts under the cap, prepared merges published before the leaves
+do not use up the first summary call, which starts without the time estimate check.
 
 With merge preparation off, an oversized prefix still gets foreground
 condensation before foreground leaves, after any ready chain promoted by the
