@@ -787,6 +787,20 @@ def scrub(value, parent=None):
     return value
 
 
+
+def stable_window_binding(row):
+    """#2938: a window-binding record names the process (pid, host, engine token); keep the key and the rest."""
+    if len(row) >= 2 and isinstance(row[0], str) and row[0].startswith("window_binding:") and isinstance(row[1], str):
+        import json as _json
+        try:
+            value = _json.loads(row[1])
+        except ValueError:
+            return row
+        for key in ("pid", "host", "engine", "bound_at"):
+            value.pop(key, None)
+        return (row[0], _json.dumps(value, sort_keys=True), *row[2:])
+    return row
+
 def store_rows(db, *, excluded_columns=(), excluded_sessions=(), excluded_prefixes=EXCLUDED_TABLE_PREFIXES):
     """Every in-scope table's rows, sorted, without the excluded columns and the excluded sessions' rows."""
     out = {}
@@ -801,6 +815,8 @@ def store_rows(db, *, excluded_columns=(), excluded_sessions=(), excluded_prefix
             session_cols = [i for i, c in enumerate(keep) if c in ("session_id", "conversation_id")]
             rows = conn.execute(f'SELECT {", ".join(chr(34) + c + chr(34) for c in keep)} FROM "{table}"').fetchall()
             rows = [r for r in rows if not any(r[i] in excluded_sessions for i in session_cols)]
+            if table == "metadata":
+                rows = [stable_window_binding(tuple(r)) for r in rows]
             out[table] = sorted((tuple(scrub(c) for c in r) for r in rows), key=repr)
     finally:
         conn.close()
