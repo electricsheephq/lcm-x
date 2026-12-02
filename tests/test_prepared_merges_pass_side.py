@@ -177,7 +177,9 @@ def test_source_moves_between_selection_and_registration(make_engine, calls, mon
     assert calls == []
 
 
-@pytest.mark.parametrize("lookup", ["selection", "registration", "frontier", "no_group_match"])
+@pytest.mark.parametrize("lookup", [
+    "selection", "registration", "frontier", "no_group_match", "inner_frontier", "inner_match",
+])
 @pytest.mark.parametrize(("budget", "deadline", "route_stop", "reason"), [
     (0, float("-inf"), True, "pass_budget_exhausted"),
     (5, float("-inf"), True, "time_budget_exhausted"),
@@ -201,6 +203,9 @@ def test_locked_cache_lookup_preserves_the_entry_stop(
     elif lookup == "frontier":
         read = Mock(side_effect=[engine._summary_frontier_tokens(), locked])
         monkeypatch.setattr(engine, "_summary_frontier_tokens", read)
+    elif lookup == "inner_frontier":
+        read = Mock(side_effect=[nodes, nodes, nodes, locked])
+        monkeypatch.setattr(engine, "_summary_frontier_nodes", read)
     else:
         read = Mock(side_effect=locked)
         monkeypatch.setattr(leaf_prep._LEAF_PREP, "matching_merge", read)
@@ -212,7 +217,7 @@ def test_locked_cache_lookup_preserves_the_entry_stop(
             _run(engine, pass_budget=budget, deadline=deadline)
         assert error.value is locked
         assert locked.lcm_completed_condensation_passes == 0
-    assert read.call_count == (2 if lookup == "frontier" else 1)
+    assert read.call_count == {"frontier": 2, "inner_frontier": 4}.get(lookup, 1)
     assert calls == []
 
 

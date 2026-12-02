@@ -11130,6 +11130,7 @@ class LCMEngine(
         deadline: Optional[float] = None,
         force_overflow: bool = False,
         admit_uncached: Callable[[], str] | None = None,
+        lookup_stop_reason: str = "",
     ) -> tuple[int, int, int] | None:
         """Persist one same-depth condensation and return source/output tokens and level."""
         if not nodes:
@@ -11143,9 +11144,14 @@ class LCMEngine(
         if self._config.background_merge_prep_enabled:
             merge_key = (self._store.db_path, self._conversation_id)
             if leaf_prep._LEAF_PREP.has_cached_merge(*merge_key):
-                prepared = leaf_prep._LEAF_PREP.matching_merge(
-                    *merge_key, nodes, self._summary_frontier_nodes(), self._config,
-                )
+                try:
+                    prepared = leaf_prep._LEAF_PREP.matching_merge(
+                        *merge_key, nodes, self._summary_frontier_nodes(), self._config,
+                    )
+                except Exception as exc:
+                    if lookup_stop_reason and _is_sqlite_locked_error(exc):
+                        raise SweepBudgetExhausted(reason=lookup_stop_reason) from exc
+                    raise
         provenance: dict[str, str] = {}
         if prepared is not None:
             summary_text, level = prepared.summary, prepared.level
@@ -11336,7 +11342,8 @@ class LCMEngine(
                         fresh,
                         focus_topic=focus_topic,
                         deadline=deadline,
-                        **({"admit_uncached": admit_uncached} if cached else {}),
+                        **({"admit_uncached": admit_uncached, "lookup_stop_reason": stop_at_entry}
+                           if cached else {}),
                     )
                     if condensed is None:
                         return passes, "shutdown"
