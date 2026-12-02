@@ -10,7 +10,7 @@ import json
 import time
 
 from tests.invariants.test_issue_2819_escape_memo_eviction import (
-    ESCAPED, LINEAGE, TAIL, _escape_once, _new_turns, _pass,
+    LINEAGE, TAIL, _escape_once, _new_turns, _pass,
 )
 from tests.test_issue_1162_retained_escape import _frontier, _rows
 from tests.test_issue_1162_retained_escape import lines as _shared_lines, summaries as _shared_summaries
