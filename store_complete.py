@@ -8,7 +8,7 @@ so publication conflicted forever. Here rows the view shows keep their view cont
 not show ("hidden") are read from the store. The publication proof also rechecks copy exclusions.
 
 Owned = the bound conversation's (and blank-conversation) rows of the bound session plus the carry
-set publication uses; another conversation's rows under the same session are not this leaf's. Every summarized row counts against the leaf
+set publication uses, including eligible provisional rows a gateway leaf can re-own. Every summarized row counts against the leaf
 budget; a leaf may be hidden rows only (it consumes no host row). The leaf ends before the first row
 it cannot account for: a row a retained view row maps or shows (fresh tail, later host rows), or a
 chunk row the budget cut. Ignore-matched rows keep their stored filter-exclusion proof; a row an
@@ -34,6 +34,7 @@ from typing import NamedTuple, Optional
 from .config import host_message_uid_mode, identity_anchor_enabled, uid_recognition_enabled
 from .fresh_tail import tool_group_safe_end
 from .ingest_protection import quarantine_suspicious_assistant_messages
+from .lifecycle_state import provisional_publication_owners, select_unpublished_provisional_rows
 from .message_analysis import _tool_call_id
 from .reconcile import _HERMES_PRUNED_TOOL_PLACEHOLDER, _emission_identity, _has_lossy_redacted_identity
 from .head_copy import is_known_head_copy
@@ -104,12 +105,21 @@ class StoreCompleteMixin:
             (source, max(start, frontier), stop if end is None else min(stop, end))
             for source, start, stop in carry if stop > frontier and (end is None or start < end)
         ]
+        conn = self._store.connection
+        provisional_owners = provisional_publication_owners(conn, self._conversation_id, self._session_id)
         rows, reached = {}, None
         for source, start, stop in sources:
             page = []
             for _ in range(_SCAN_EXTEND if scale == 1 else 1):
                 batch = self._store.get_range(source, start_id=start + 1, end_id=stop, limit=limit,
                                               conversation_id=self._conversation_id, include_blank_conversation=True)
+                if owners := provisional_owners.get(source):
+                    provisional = select_unpublished_provisional_rows(
+                        conn, _MESSAGE_SELECT_COLUMNS, source, owners, start, stop, limit,
+                    )
+                    if provisional:
+                        batch = sorted(batch + [self._store._row_to_dict(row) for row in provisional],
+                                       key=lambda row: row["store_id"])[:limit]
                 visible = [row for row in batch if not is_known_head_copy(self._store.connection, row)]
                 page.extend(visible)
                 covered = self._store_complete_node_covered([int(row["store_id"]) for row in batch])
@@ -428,9 +438,7 @@ class StoreCompleteMixin:
             return self._last_hidden_backlog
         carry = self._load_compression_carry_ranges()
         rows, truncated = self._store_complete_owned_rows(frontier, end, carry)
-        conversation = {"", str(self._conversation_id or "")}
         loose = [int(row["store_id"]) for row in rows if int(row["store_id"]) not in mapped and row.get("role") != "system"
-                 and str(row.get("conversation_id") or "").strip() in conversation
                  and not self._matches_ignore_message_patterns(row, stored_row=True)]
         placeholder_twins = self._store_complete_placeholder_twins(self._store.connection, rows)
         twins, twin_covered = {}, set()
