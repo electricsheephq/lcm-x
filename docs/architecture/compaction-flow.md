@@ -141,10 +141,13 @@ The checks, in the order the pass makes them:
   represented in the prepared summary's sources.
 - **Stored rows unchanged:** the rows still match the digest taken at
   preparation.
-- **What a refusal logs:** every refusal writes the rejection line with its
-  reason. The detail line follows only for `host_unit_split`, the reason of a
-  failed check. A session, route or digest mismatch writes the rejection line
-  alone.
+- **What a refusal logs:** a refusal at one of the checks, or a conflict at
+  publication, writes the rejection line with its reason. The detail line
+  follows only for `host_unit_split`, the reason of a failed check. A session,
+  route or digest mismatch writes the rejection line alone. Prepared leaves
+  that can no longer be reached from the frontier are dropped when the chain
+  is looked up, before any check: they are counted under `frontier_moved` in
+  the status counters and no log line is written.
 
 When decision extraction is off and a threshold sweep is active, a ready chain
 is published before the summary block is condensed. Otherwise prepared leaves
@@ -160,12 +163,12 @@ whose preparation line is at or below 30% of the window.
 | `LCM summary spend guard tripped: N calls within ...` | A spend guard reached its limit. The foreground guard and preparation's own guard write the same line. With N equal to `background_leaf_prep_max_calls` (8 by default, against 24 for the foreground's `summary_spend_max_calls`) it is preparation's guard: preparation stops for `summary_spend_backoff_seconds` and foreground summaries are not affected. If the two limits are set to the same number, the line alone does not say which guard it was |
 | `LCM promoted N prepared leaves: tokens_freed=...` | The pass published N prepared leaves |
 | `LCM prepared leaf promotion rejected: reason=... leaves=N` | A chain of N prepared leaves was dropped |
-| `LCM prepared leaf refusal detail: site=... slice=... tried=... first_diff=...` | Which row refused the chain and which check it failed (`site=match` for the probe, `site=input` for the real leaf input). For `site=match` the check is in `tried`; for `site=input`, `tried` is `na` and the check is in `empty_reason` |
+| `LCM prepared leaf refusal detail: site=... slice=... tried=... first_diff=...` | The row at which the chain was refused and, where the line can tell, the check that failed (`site=match` for the probe, `site=input` for the real leaf input). For `site=match`, `tried` names the check. For `site=input`, `tried` is `na` and `empty_reason` names only the tool-group check (`removed_tool_group`) or an empty summary input (`empty_summary_input`); for the other two checks it is `none`, and `first_diff` gives the first row that differs, if one does |
 
 | Refusal reason | What it means |
 | --- | --- |
-| `host_unit_split` | The probe or the real leaf input failed one of the three checks in the diagram. The detail line names the check, in `tried` for the probe and in `empty_reason` for the real leaf input: `unequal` (the rows a leaf would consume are not exactly the slice), `tool_group` or `removed_tool_group` (a tool call would be separated from its result), `row_unrepresented` (a removed host row is not in the prepared summary's sources) |
-| `frontier_moved` | The prepared leaves no longer form a chain from the current frontier, or the frontier changed while the leaf was being published |
+| `host_unit_split` | The probe or the real leaf input failed one of the three checks above. For the probe, `tried` in the detail line names the check: `unequal` (the rows a leaf would consume are not exactly the slice), `tool_group` or `removed_tool_group` (a tool call would be separated from its result), `row_unrepresented` (a removed host row is not in the prepared summary's sources). For the real leaf input, `empty_reason` is `removed_tool_group` for the tool-group check and `none` for the other two |
+| `frontier_moved` | The frontier changed while the leaf was being published, or prepared leaves could no longer be reached from the frontier when the chain was looked up. The second form shows in the status counters only; no log line is written |
 | `binding_changed` | The prepared leaf belongs to a different session than the one being compacted, or the session binding changed while the leaf was being published |
 | `route_fingerprint_mismatch` | The summary route or its settings changed after the leaf was prepared |
 | `coverage_digest_mismatch` | The stored rows the leaf covers changed after it was prepared |
