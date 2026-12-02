@@ -1,6 +1,6 @@
 # LCM-X project state
 
-This page separates released product identity, current development source, evaluation evidence, and later roadmap work. GitHub issues, pull requests, tags, releases, and exact commit heads are the live source of truth. This snapshot was reconciled on 2026-09-05 and is updated at every release; the latest update is 2026-11-19, for LCM-X for Claude Code 1.0.0 GA.
+This page separates released product identity, current development source, evaluation evidence, and later roadmap work. GitHub issues, pull requests, tags, releases, and exact commit heads are the live source of truth. This snapshot was reconciled on 2026-09-05 and is updated at every release; the latest update is 2026-12-02, for v0.31.0 GA.
 
 ## Naming and compatibility
 
@@ -12,13 +12,13 @@ The project is **LCM-X — Lossless Context Memory eXtension**. From v0.24.0 (#4
 | Plugin manifest and install directory | `hermes-lcm-x` (legacy, v0.23.x and earlier: `hermes-lcm`) |
 | Runtime context engine | `lcm-x` (legacy alias `lcm` accepted with a deprecation warning) |
 | Bundled skill | `hermes-lcm` (unchanged) |
-| Latest stable | `v0.30.0@6260c31fbce11e4cd542878f1f6a37410d678ae8` (ships `hermes-lcm-x` / `lcm-x`; GA date 2026-11-12) |
+| Latest stable | `v0.31.0@1e995694c2940896fefeaa57e47efe448de90c9a` (ships `hermes-lcm-x` / `lcm-x`; GA date 2026-12-02) |
 
 The rename is a breaking change with a documented migration path; see the operator guide's migration section. Historical notes and upstream evidence retain the names and identities used when they were created.
 
 ## Released product and development source
 
-The latest stable release is [v0.30.0](https://github.com/electricsheephq/lcm-x/releases/tag/v0.30.0), released 2026-11-12 at `6260c31fbce11e4cd542878f1f6a37410d678ae8`. The previous stable release is `v0.29.2` at `261d41ea928eec3dc5b8db13c70f044392adf124`.
+The latest stable release is [v0.31.0](https://github.com/electricsheephq/lcm-x/releases/tag/v0.31.0), tagged 2026-12-02 at `1e995694c2940896fefeaa57e47efe448de90c9a` (the rc2 tree plus the notes). Its [GA notes](https://github.com/electricsheephq/lcm-x/releases/tag/v0.31.0) describe deeper compaction toward a target and background leaf preparation, both off by default; there is no schema change, and the rollback target is v0.30.4 (`0ab1160716f1c5167d17885a92aaa1ed10b0919f`). v0.31.1 is the next release, in progress. The v0.30.1 to v0.30.4 patches are described in their own release notes. The rest of this section is v0.30.0's summary, kept from its GA: v0.30.0 was released 2026-11-12 at `6260c31fbce11e4cd542878f1f6a37410d678ae8`. The previous stable release is `v0.29.2` at `261d41ea928eec3dc5b8db13c70f044392adf124`.
 
 The [published GA notes](https://github.com/electricsheephq/lcm-x/releases/tag/v0.30.0) describe a minor release that works toward "nothing lost": storing each message once across retries, replays and restarts. The schema version stays 5, with no new columns in `messages`; the ingest ledger adds its own tables. Rolling back to v0.29.2 loses no rows; one case stores a copy (#2552). No answer-quality gain is claimed. Local semantic recall stays the shipped default, as from v0.29.0:
 

@@ -270,6 +270,10 @@ gh api graphql -f query='mutation($id:ID!,$h:GitObjectID!){enqueuePullRequest(in
   (#2552), as the spec records where it adopts that row. From v0.29.2
   the reference-agent canary is judged only by the spec's canary rule and never triggers this
   respin.
+- A release's "only" row in the readiness spec's decision table, recorded before the GA tag
+  under a named release decision, may take a row off the GA path. The row keeps its raw verdict
+  and grants no PASS, and the release notes list every row taken off the GA path that way, with
+  its raw verdict.
 - Agents preparing a release produce the rc tag and receipts; the GA cut itself follows the
   maintainers-own-releases rule above, which the release-manager delegation meets.
 - LCM-X for Claude Code is its own release unit: annotated `claude-code-v<version>` tags on a
