@@ -13,8 +13,8 @@ from tests.compat.helpers import run_old
 from tests.invariants.test_issue_2938_port_cells import G, S, SETTINGS, _seed, turns
 
 pytestmark = pytest.mark.issue(2938)
-# The v0.31.1 base: PR 3216's head on release/v0.31.0 until the v0.31.1 tag exists (T1-750 addendum 1 item 4).
-BASE = {"v0.31.1-base": "17bfec022dd6fb0877e867849f531eaf694a5ff7"}
+# The v0.31.1 base: the v0.31.1-rc1 tag (T1-750 addendum 1 item 4); it moves to the v0.31.1 GA tag once that exists.
+BASE = {"v0.31.1-base": "83574a82428ccda13c18b2d239cea7e4c7e29b32"}
 
 OLD_RESUME = """
 inputs = json.loads(data)

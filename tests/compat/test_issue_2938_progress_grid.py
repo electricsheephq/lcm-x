@@ -1,7 +1,7 @@
 """#2938 (T1-651, T1-652, T1-750): never less progress than the v0.31.1 base in any frontier-adoption cell (rule 23; I1, I2, I14).
 
-Each scenario runs the same source on two trees in a subprocess: the base commit (BASE below; an ancestor of this
-branch, so CI's full checkout has it; it moves to the v0.31.1 tag once that exists) and this tree. Each arm reports the summary nodes of the session (the
+Each scenario runs the same source on two trees in a subprocess: the base commit (BASE below: the v0.31.1-rc1 tag,
+an ancestor of this branch, so CI's full checkout has it) and this tree. Each arm reports the summary nodes of the session (the
 published leaves), the summary calls, the per-step status and content digests of the session's rows. The candidate
 must publish at least the base's leaves in every scenario, and neither arm may lose a row; the candidate may store no
 duplicate that the base does not. The arm and input keys keep the name "rc1" for the base arm.
@@ -16,8 +16,8 @@ import pytest
 from tests.compat.helpers import run_old
 
 pytestmark = pytest.mark.issue(2938)
-# The v0.31.1 base: PR 3216's head on release/v0.31.0 until the v0.31.1 tag exists (T1-750 addendum 1 item 4).
-BASE = {"v0.31.1-base": "17bfec022dd6fb0877e867849f531eaf694a5ff7"}
+# The v0.31.1 base: the v0.31.1-rc1 tag (T1-750 addendum 1 item 4); it moves to the v0.31.1 GA tag once that exists.
+BASE = {"v0.31.1-base": "83574a82428ccda13c18b2d239cea7e4c7e29b32"}
 
 PRELUDE = r'''
 import hashlib, sqlite3, time
@@ -443,8 +443,9 @@ def test_candidate_progress_at_least_base(old_tree, host_root, tmp_path, name):
         # A live window keeps the session: the gateway never adopts from it and publishes nothing.
         assert all(s["status"] == "error" and s["reason"] == "session_owned_by_other_window" for s in gateway), cand
         assert not any(s["leaves"] for s in gateway), cand
-    # No step of either arm leaves a frontier past a row no summary of the session covers (I14).
-    assert not any(base.get("checks", [])) and not any(cand.get("checks", [])), (base, cand)
+    # No candidate step leaves a frontier past a row no summary of the session covers (I14). The base arm is recorded,
+    # not held to it: v0.31.1-rc1 lacks #3216, so its gateway frontier can pass skipped rows (#1250).
+    assert not any(cand.get("checks", [])), cand
     if name.startswith("g_3216"):
         assert all(s["status"] == "compacted" for s in cand["steps"]), cand
     if name == "b_live_same_process":
