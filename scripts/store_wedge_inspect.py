@@ -35,7 +35,7 @@ from hermes_lcm.message_patterns import compile_message_patterns, matches_messag
 from hermes_lcm.recognition_matching import _match_occurrences  # noqa: E402
 from hermes_lcm.reconcile import ReconcileMixin, _HERMES_PRUNED_TOOL_PLACEHOLDER  # noqa: E402
 from hermes_lcm.store_complete import StoreCompleteMixin  # noqa: E402
-from hermes_lcm.store import _normalize_observed_at  # noqa: E402
+from hermes_lcm.store import MessageStore, _normalize_observed_at  # noqa: E402
 
 
 class InspectionRefused(ValueError):
@@ -191,6 +191,10 @@ class _ReadStore:
         return [r for r in self.rows if r["session_id"] == session_id and r["store_id"] >= start_id
                 and (end_id is None or r["store_id"] <= end_id)
                 and (conversation_id is None or str(r.get("conversation_id") or "").strip() in owners)][:limit]
+
+    @staticmethod
+    def _row_to_dict(row):
+        return MessageStore._row_to_dict(None, row)  # stateless decoder, as leaf_prep._decode_row
 
     @staticmethod
     def to_openai_msg(row):

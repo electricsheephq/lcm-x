@@ -60,6 +60,8 @@ from .lifecycle_state import (
     LifecycleBindingChangedError,
     LifecycleOtherWindowConflictError,
     LifecyclePublicationConflictError,
+    provisional_publication_owners,
+    select_unpublished_provisional_rows,
 )
 from .message_analysis import _is_codex_interim, _tool_call_id
 from .message_content import _TEXT_PART_TYPES, _part_type, normalize_content_value, text_content_for_pattern_matching
@@ -2040,6 +2042,7 @@ class CompactionMixin:
         publication_excluded_store_ids: List[int],
         filter_exclusion_proofs: Dict[int, Any],
         carried_ranges: List[tuple[str, int, int]],
+        store_complete: bool,
         before_publication=None,
         window_reset=None,
     ) -> None:
@@ -2067,6 +2070,7 @@ class CompactionMixin:
                     copy_exclusion_proofs=self._store_complete_copy_exclusion_proofs,
                     reowned_store_ids=reowned_store_ids,
                     publisher_is_delegate=self._current_binding_is_delegate,
+                    store_complete=store_complete,
                     **({"copy_matches": self._store_complete_uid_copy_publication_match}
                        if uid_recognition_enabled(self) else {}),
                 )
@@ -2905,6 +2909,8 @@ class CompactionMixin:
         already_proven_store_ids: List[int],
         initial_proofs: Dict[int, Any],
         carried_ranges: List[tuple[str, int, int]] | None = None,
+        *,
+        store_complete: bool = True,
     ) -> Dict[int, Any]:
         proven = {int(store_id) for store_id in already_proven_store_ids}
         proofs = dict(initial_proofs)
@@ -2913,7 +2919,16 @@ class CompactionMixin:
             (source, max(expected_frontier, start), min(covered_end, end))
             for source, start, end in (carried_ranges or [])
         )
+        conn = self._store.connection
+        provisional_owners = (provisional_publication_owners(
+            conn, self._conversation_id, self._session_id, store_complete=store_complete,
+        ) if self._config.ignore_message_patterns else {})
         for source_session_id, range_start, range_end in scan_ranges:
+            provisional_ids = set()
+            if (owners := provisional_owners.get(source_session_id)) and range_start < range_end:
+                provisional_ids = {row[0] for row in select_unpublished_provisional_rows(
+                    conn, "store_id", source_session_id, owners, range_start, range_end,
+                )}
             after_store_id = range_start
             while after_store_id < range_end:
                 rows = self._store.get_session_messages_after(
@@ -2929,7 +2944,8 @@ class CompactionMixin:
                     if (
                         store_id not in proven
                         and store_id not in proofs
-                        and str(row.get("conversation_id") or "").strip() in ("", str(self._conversation_id or ""))
+                        and (store_id in provisional_ids
+                             or str(row.get("conversation_id") or "").strip() in ("", str(self._conversation_id or "")))
                         and self._matches_ignore_message_patterns(row, stored_row=True)
                     ):
                         proofs[store_id] = row.get("content")
@@ -4785,12 +4801,14 @@ class CompactionMixin:
             getattr(publication_state, "current_frontier_store_id", 0)
         )
         leaf.carried_ranges = self._load_compression_carry_ranges()
+        # An ignored-reply placeholder has no summary input and never scans hidden rows.
         leaf.filter_exclusion_proofs = self._stored_publication_filter_exclusions(
             leaf.expected_frontier,
             leaf.published_frontier,
             leaf.consumed_store_ids,
             leaf.filter_exclusion_proofs,
             leaf.carried_ranges,
+            store_complete=bool(leaf.summary_input_chunk),
         )
         leaf.publication_excluded_store_ids.extend(leaf.filter_exclusion_proofs)
         return "next", None
@@ -4811,6 +4829,7 @@ class CompactionMixin:
                 publication_excluded_store_ids=leaf.publication_excluded_store_ids,
                 filter_exclusion_proofs=leaf.filter_exclusion_proofs,
                 carried_ranges=leaf.carried_ranges,
+                store_complete=bool(leaf.summary_input_chunk),
                 before_publication=None if leaf.prepared is None else self._prepared_leaf_revalidation(leaf.prepared),
                 **({"window_reset": state.window_reset} if state.window_reset is not None else {}),
             )
