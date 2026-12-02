@@ -3,6 +3,9 @@
 import hashlib
 import json
 import logging
+from types import SimpleNamespace
+
+import pytest
 
 from hermes_lcm import compaction, leaf_prep, tokens
 from tests.test_787_slice1_background_leaf_prep import (
@@ -21,9 +24,19 @@ __all__ = ["_isolated", "engine", "provider"]  # pytest fixtures reused from #78
 _REJECTION = "LCM prepared leaf promotion rejected: reason=host_unit_split "
 _DETAIL = "LCM prepared leaf refusal detail: "
 _DEBUG = "LCM prepared leaf refusal detail unavailable: "
+_UNMAPPED = "LCM prepared leaf refusal unmapped row: "
+_OMITTED = "LCM prepared leaf refusal unmapped rows omitted: "
 # SHA-256 of sorted-key JSON from e2d15e4e with this fixture and the fake provider.
 _BASE_LEAVES = "5ed1e00898144533644943f18948bc61276e1a44ac5f5dcf47a4e68f7909086c"
 _BASE_RETURN = "e56200f8ef9ba5c28297d06011235c88b44c6fbfb9cce35d8df2942d49d12746"
+# Captured with _four_unmapped_users(suffix=True) on the deed2557 archive.
+_BASE_FOUR_UNMAPPED_DETAIL = (
+    "LCM prepared leaf refusal detail: site=match slice=7..100/94 frontier=6 candidate_rows=117 "
+    "fresh_tail_start=118 k_high=94 k_low=94 k_high_mapped_id=101 k_high_has_uid=1 tried=94:none:row_unrepresented "
+    "consumed=none lineage_n=na first_diff=none diff_side=none diff_role=na diff_host_index=none diff_mapped=0 "
+    "diff_has_uid=0 unmapped_in_prefix=4 mapped_above_slice_in_prefix=1 hidden_in_slice=4 blocked=0 excluded=0 "
+    "empty_reason=row_unrepresented hole=none"
+)
 
 
 def _prepared_view(engine, isolated):
@@ -181,3 +194,174 @@ def test_d7_tried_is_capped():
     expected = ",".join(f"{k}:unequal" for k in range(16))
     assert compaction._format_prepared_leaf_tried(entries[:16]) == expected
     assert compaction._format_prepared_leaf_tried(entries) == expected + ",+3more"
+
+
+def _four_unmapped_users(engine, prep, caplog, monkeypatch, *, suffix):
+    # Import locally because the reproduction module also uses _detail and _match.
+    from tests.test_repro_her_refusals import _d_rows, _prepare
+
+    before, stored, after = _d_rows()
+    monkeypatch.setattr(engine._config, "dynamic_leaf_chunk_enabled", False)
+    monkeypatch.setattr(engine._config, "leaf_chunk_tokens", tokens.count_messages_tokens(stored))
+    view, mapped, chain = _prepare(engine, [*stored, *after], prior=before)
+    positions = [i for i, row in enumerate(stored, start=1) if row["role"] == "user"][2:6]
+    host = list(view)
+    for position in positions:
+        content = view[position]["content"] + " élan" if suffix else f"host payload {position - 1}"
+        host[position] = dict(view[position], content=content)
+    host_map = engine._get_store_id_map_for_messages(host)
+    assert [host_map.get(id(host[i])) for i in range(1, 95)] == [
+        None if i in positions else mapped[id(view[i])] for i in range(1, 95)
+    ]
+
+    caplog.clear()
+    with caplog.at_level(logging.INFO):
+        engine.compress(host, current_tokens=engine.threshold_tokens + 1)
+    assert prep.counters["rejected_host_unit_split"] == len(chain)
+    assert prep.counters["promoted"] == 0
+    detail = _detail(caplog, chain)
+    assert detail["unmapped_in_prefix"] == detail["hidden_in_slice"] == "4"
+    expected = [(i - 1, len(host[i]["content"]), mapped[id(view[i])]) for i in positions]
+    return expected
+
+
+@pytest.mark.parametrize("suffix", [True, False], ids=["strict-prefix", "unrelated"])
+def test_d8_four_unmapped_users(engine, _isolated, caplog, monkeypatch, suffix):
+    expected = _four_unmapped_users(engine, _isolated, caplog, monkeypatch, suffix=suffix)
+    messages = [record.getMessage() for record in caplog.records]
+    detail = next(message for message in messages if message.startswith(_DETAIL))
+    if suffix:
+        assert detail == _BASE_FOUR_UNMAPPED_DETAIL
+    rows = [message for message in messages if message.startswith(_UNMAPPED)]
+    start = messages.index(detail) + 1
+    assert rows == messages[start:start + 4]
+    span = detail.split(" slice=", 1)[1].split()[0]
+    assert rows == [
+        f"{_UNMAPPED}site=match slice={span} host_index={index} role=user content_kind=str "
+        f"content_len={length} has_uid=0 has_api_content=0 api_len=-1 display_kind=none "
+        f"hidden_prefix_n={int(suffix)} hidden_prefix_id={store_id if suffix else 'none'} hidden_equal_n=0"
+        for index, length, store_id in expected
+    ]
+    assert not any(message.startswith(_OMITTED) for message in messages)
+
+
+def _log_synthetic_refusal(engine, provider, stored, host, mapped, caplog, *, k_high=None):
+    with caplog.at_level(logging.DEBUG):
+        engine.ingest(stored)
+        conn = engine._store.connection
+        ids = tuple(row[0] for row in conn.execute("SELECT store_id FROM messages ORDER BY store_id"))
+        assert len(ids) == len(stored)
+        leaf = SimpleNamespace(covered_store_ids=ids, start_frontier=0)
+        engine._current_compress_store_ids_by_message_id = {
+            id(row): store_id for row, store_id in zip(host, mapped, strict=True) if store_id is not None
+        }
+        statements = []
+        call_count = len(provider.calls)
+        changes = conn.total_changes
+        conn.set_trace_callback(statements.append)
+        try:
+            engine._log_prepared_leaf_refusal(
+                "match", leaf, host, host, mapped, None, (len(host) if k_high is None else k_high, 0),
+                compaction._PreparedLeafRefusal(),
+            )
+        finally:
+            conn.set_trace_callback(None)
+        assert conn.total_changes == changes
+        assert len(provider.calls) == call_count
+    return statements
+
+
+def _unmapped_details(caplog):
+    return [
+        dict(field.split("=", 1) for field in message[len(_UNMAPPED):].split())
+        for record in caplog.records if (message := record.getMessage()).startswith(_UNMAPPED)
+    ]
+
+
+def test_d9_unmapped_metadata_never_logs_text(engine, provider, caplog):
+    sentinel = "PRIVATE_PAYLOAD_SENTINEL"
+    stored = [{"role": "user", "content": sentinel}]
+    host = [
+        {"role": "user", "content": sentinel + " é", "api_content": sentinel, "display_kind": "internal_notification"},
+        {"role": "user", "content": [{"type": "text", "text": sentinel}], "display_kind": f"{sentinel} value"},
+        {"role": sentinel, "content": {"value": sentinel}, "api_content": [sentinel], "message_uid": sentinel},
+    ]
+    _log_synthetic_refusal(engine, provider, stored, host, [None] * len(host), caplog)
+    assert all(sentinel not in record.getMessage() for record in caplog.records)
+    string, sequence, other = _unmapped_details(caplog)
+    assert (string["has_api_content"], string["api_len"], string["display_kind"]) == (
+        "1", str(len(sentinel)), "internal_notification",
+    )
+    assert (sequence["content_kind"], sequence["content_len"], sequence["display_kind"]) == ("list", "-1", "other")
+    assert (other["role"], other["content_kind"], other["content_len"], other["has_uid"]) == ("na", "other", "-1", "1")
+    assert (other["has_api_content"], other["api_len"]) == ("1", "-1")
+
+
+def test_d10_unmapped_rows_are_capped_inside_the_attempted_prefix(engine, provider, caplog):
+    stored = [{"role": "user", "content": "stored"}]
+    host = [{"role": "user", "content": f"host {i}"} for i in range(12)]
+    mapped = [None, 1, *([None] * 10)]
+    statements = _log_synthetic_refusal(engine, provider, stored, host, mapped, caplog, k_high=11)
+    assert not statements  # The only covered row is shown by the host.
+    assert [row["host_index"] for row in _unmapped_details(caplog)] == ["0", *map(str, range(2, 9))]
+    messages = [record.getMessage() for record in caplog.records]
+    detail_index = next(i for i, message in enumerate(messages) if message.startswith(_DETAIL))
+    omitted = f"{_OMITTED}site=match slice=1..1/1 omitted=2"
+    assert [message for message in messages if message.startswith(_OMITTED)] == [omitted]
+    assert messages[detail_index + 9] == omitted
+
+
+def test_d11_hidden_matches_count_all_same_role_rows(engine, provider, caplog):
+    stored = [{"role": "user", "content": text} for text in ("a", "ab", "abc", "abce")]
+    stored.append({"role": "assistant", "content": "abc"})
+    host = [{"role": "user", "content": "abc"}, {"role": "user", "content": "abcd"},
+            {"role": "user", "content": "abce"}]
+    statements = _log_synthetic_refusal(engine, provider, stored, host, [None, None, 4], caplog)
+    assert len(statements) == 1
+    assert statements[0].startswith("SELECT store_id, role, content FROM messages")
+    assert "'[1, 2, 3, 5]'" in statements[0]
+    equal, longer = _unmapped_details(caplog)
+    assert (equal["hidden_prefix_n"], equal["hidden_prefix_id"], equal["hidden_equal_n"]) == ("2", "none", "1")
+    assert (longer["hidden_prefix_n"], longer["hidden_prefix_id"], longer["hidden_equal_n"]) == ("3", "none", "0")
+
+
+@pytest.mark.parametrize("hidden_count", [64, 65])
+def test_d12_hidden_read_bound(engine, provider, caplog, hidden_count):
+    stored = [{"role": "user", "content": f"stored {i:02}"} for i in range(hidden_count)]
+    host = [{"role": "user", "content": "stored 00 suffix"}, {"role": "user", "content": []}]
+    statements = _log_synthetic_refusal(engine, provider, stored, host, [None, None], caplog)
+    string, sequence = _unmapped_details(caplog)
+    if hidden_count == 64:
+        assert len(statements) == 1
+        assert (string["hidden_prefix_n"], string["hidden_prefix_id"], string["hidden_equal_n"]) == ("1", "1", "0")
+        assert (sequence["hidden_prefix_n"], sequence["hidden_equal_n"]) == ("0", "0")
+    else:
+        assert not statements
+        for row in (string, sequence):
+            assert (row["hidden_prefix_n"], row["hidden_prefix_id"], row["hidden_equal_n"]) == ("-1", "none", "-1")
+
+
+def test_d13_unmapped_failure_leaves_pass_unchanged(engine, _isolated, provider, monkeypatch, caplog):
+    def fail(*args):
+        raise ValueError("must not be logged")
+
+    monkeypatch.setattr(engine, "_log_prepared_leaf_unmapped_rows", fail)
+    with caplog.at_level(logging.DEBUG, logger="hermes_lcm.compaction"):
+        chain, leaves, result = _refused_pass(engine, _isolated, provider, monkeypatch)
+
+    _assert_base_output(leaves, result)
+    _detail(caplog, chain)
+    messages = [record.getMessage() for record in caplog.records]
+    assert [message for message in messages if message.startswith(_DEBUG)] == [_DEBUG + "ValueError"]
+    assert not any(message.startswith((_UNMAPPED, _OMITTED)) for message in messages)
+    assert "must not be logged" not in caplog.text
+
+
+def test_d14_promoted_leaf_has_no_unmapped_diagnostics(engine, _isolated, caplog):
+    view = _crossing_view(engine)
+    _prepared(engine, _isolated, view)
+    with caplog.at_level(logging.INFO, logger="hermes_lcm.compaction"):
+        engine.compress(view, current_tokens=tokens.count_messages_tokens(view))
+
+    assert _isolated.counters["promoted"] >= 1
+    assert not any(record.getMessage().startswith((_UNMAPPED, _OMITTED)) for record in caplog.records)
