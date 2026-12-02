@@ -8,13 +8,21 @@ including the `v1.0.0-beta.*` prereleases, have none. GitHub Releases are publis
 
 ## v0.31.1 (compaction no longer stalls after a large escape, and prepared leaves match more often)
 
-A patch release on v0.31.0. The #2819 fix is on the default compaction path; the other changes affect only background
-leaf preparation, which stays off by default (`LCM_BACKGROUND_LEAF_PREP_ENABLED`).
+A patch release on v0.31.0. The #2819 fix, the #1250 skipped-rows fix and the refusal record behind the stuck-window
+reset are on the default compaction path; the reset itself runs only when a user asks for it. The other changes affect
+only background leaf preparation, which stays off by default (`LCM_BACKGROUND_LEAF_PREP_ENABLED`).
 
 - Fix: compaction no longer stops after a pass escapes more retained rows than its memo keeps (256). Past the cap, the memo
   keeps every escaped row whose host copy is still in view, so later passes can map those rows again. This stops new
-  stalls; a window that an older build already left stuck stays stuck; a reset for it comes in a later
-  v0.31.1 release candidate (#3211) (#2819, #3209).
+  stalls; a window that an older build already left stuck stays stuck until the user resets it (see the stuck-window
+  reset below) (#2819, #3209).
+- New: a user can preview and reset a compaction window stuck on missing raw store lineage
+  (`/lcm doctor repair stuck-window`, then `/lcm doctor repair stuck-window apply`). The reset keeps the fresh tail and
+  leaves the stored originals searchable. It fails closed when it cannot prove a copy matches its original; another
+  process on the same store sees an armed reset only after it reopens the store (Refs #3211, #3217, #3220; #3213).
+- Fix: a gateway compaction pass covers a session's skipped provisional rows with a summary, or proves they are excluded,
+  before its frontier passes them. With `ignore_message_patterns` set, or with `LCM_IDENTITY_ANCHOR=0`, the earlier
+  behaviour stays (Refs #1250, #3219; #3216).
 - Fix: with background leaf preparation enabled, LCM-X summarises a range in the foreground whenever its prepared leaf would
   remove a message the prepared summary did not read (Refs #3191, #3194).
 - Changed: prepared-leaf host-unit split logs now identify the candidate boundary and explain the refusal using store IDs,
@@ -26,6 +34,9 @@ leaf preparation, which stays off by default (`LCM_BACKGROUND_LEAF_PREP_ENABLED`
   orphaned result whose id two later calls reuse before either is answered (#3212).
 - Changed: the compaction flow page (`docs/architecture/compaction-flow.md`) now shows how background leaf preparation works,
   how a prepared leaf is checked before it is published, and what each refusal reason and log line means (Refs #1674, #3221).
+- Changed: the compaction flow page gives the order of the preparation probe's checks, and the skill's configuration
+  reference no longer says cloud privacy filtering is on by default; cloud providers receive unfiltered copies by default
+  (`privacy:off`) (Refs #3221, #1674; #3228).
 
 ## v0.31.0 (deeper compaction toward a target, and background leaf preparation that keeps out of the way)
 
