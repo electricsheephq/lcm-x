@@ -1446,6 +1446,8 @@ Available commands:
 - `/lcm doctor clean lifecycle apply` - backup-first cleanup of empty lifecycle rows; requires `LCM_DOCTOR_CLEAN_APPLY_ENABLED=true`
 - `/lcm doctor repair` - read-only SQLite/FTS repair diagnostics
 - `/lcm doctor repair apply` - backup-first SQLite/FTS repair
+- `/lcm doctor repair stuck-window` - preview the current session's recorded lineage refusal, including the number of matched copies, their first and last stored IDs, and the boundary ID. The preview writes nothing.
+- `/lcm doctor repair stuck-window apply` - arm the recorded reset for the next compaction pass in this session. A pending reset cannot be armed again.
 - `/lcm doctor repair level3` - read-only scan for level 3 truncation fragments and the condensed nodes built on them (also `lcm_doctor` with `action: repair_level3`)
 - `/lcm doctor repair level3 apply` - backup-first repair of those nodes in place: each connected group (fragments plus the nodes built on them) is re-summarised bottom-up by the configured summary route and committed in one transaction; ids, links and raw rows are kept. Refused before the backup while no summary route is available; a group with missing raw rows, a level 3 result or a concurrent change is left untouched and reported. Slash command only; the `lcm_doctor` tool refuses `apply`. Run it while the agent is idle: a group a condensation in this process has selected is rolled back, but a condensation in another process that finishes during the apply can still build a parent on the old fragment text (no data is lost; that parent is as it would have been without the repair). Without the `summary_node_provenance` table the scan's detection is a heuristic (the truncation marker within the truncation bound): a short model summary that quotes the marker is flagged, and a fragment written under a larger bound is missed.
 - `/lcm doctor source` - read-only scan for legacy blank-source rows
@@ -1464,8 +1466,32 @@ policy and applies only to the chunk corpus; `--confirm-raw-text` acknowledges t
 sends raw verbatim text to a cloud provider (required for `--corpus chunks|both --apply` on a cloud
 provider — see *Embedding backfill* below).
 
-Apply paths are intentionally narrow and backup-first. Start with diagnostics
-before cleanup or repair.
+Start with diagnostics before cleanup or repair. The stuck-window reset records a
+selection change and keeps all stored originals.
+
+### Reset a stuck compaction window
+
+After three consecutive `selected leaf chunk lacks raw store lineage` refusals
+at the same frontier, `/lcm status` points to the preview. If the preview finds
+matches, the user can run `apply`. The next compaction pass rechecks the
+recorded window. It keeps the fresh tail and excludes the matched head copies
+from leaf selection. The host sees the removal after a leaf publishes. The
+originals stay stored, summarized and searchable. If the preview says
+`ambiguous_occurrence`, the store lacks the host identity evidence needed for
+this reset. The workaround is to start a new session.
+
+LCM treats a host message UID as the message's identity. If the host reuses a
+UID with exactly the same timestamp and payload, including API content, LCM
+treats it as the same occurrence. The reset can remove that copy from the live
+window. Its byte-identical stored original remains available.
+
+The log records `LCM stuck-window reset armed` and emits one
+`LCM stuck-window reset:` warning per applying pass. The warning lists the
+excluded count, endpoint IDs, boundary and frontier. `reset not applied` gives
+the failing position and reason. `reset cancelled` means the recorded window
+changed. `reset adopted` means a later ingest found the copies absent.
+`reset expired` means three passes elapsed without a leaf or host adoption.
+Status shows recent reset states.
 
 ### Rotate: read-only preview
 

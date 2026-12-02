@@ -24,6 +24,26 @@ Use read-only product tools before changing configuration or running an apply pa
 6. `lcm_doctor` with `action: repair_level3`: read-only scan for level 3 truncation fragments and their condensed ancestors in the foreground session. Each page returns at most 50 `flagged` nodes and 50 `ancestors`, with `total_flagged`, `total_ancestors` and `next_cursor` when more remain; pass that integer as `cursor` for the next page. It writes nothing and refuses `apply`. The operator's slash command `/lcm doctor repair level3` keeps the store-wide view; `/lcm doctor repair level3 apply` backs up first, then re-summarises each group in place and schedules enabled rollup maintenance. Suggest it to the user, never run it yourself.
 
 If optional slash commands are enabled, `/lcm status` and `/lcm doctor` expose the corresponding operator views.
+
+For repeated `selected leaf chunk lacks raw store lineage` refusals, the status
+hint points to `/lcm doctor repair stuck-window`. That preview shows only the
+match count, the first and last stored IDs, and the boundary ID, or why the
+window cannot be reset. The user can run `/lcm doctor repair stuck-window apply`
+to arm the current session. A matching compaction pass can remove the copies
+from active context after a leaf publishes. The originals stay stored,
+summarized and searchable. If the preview reports `ambiguous_occurrence`, the
+user can start a new session.
+
+LCM treats a host message UID as the message's identity. A host that reuses a UID
+with the same timestamp and byte-identical payload, including API content, will
+see the copy treated as the same occurrence. Its stored original remains
+available. Only the user can arm the reset through the slash command.
+
+Look for `LCM stuck-window reset armed` and one `LCM stuck-window reset:`
+warning per applying pass. `reset not applied` reports a failed row check,
+`reset cancelled` reports a changed window, `reset adopted` records that the
+copies left the host list, and `reset expired` ends the attempt after three
+passes without publication or adoption.
 All three views warn under `sqlite_wal_reset` when Python links a SQLite version affected by the WAL-reset bug (#1085). In WAL mode with several connections, whole recently committed transactions can vanish. Upgrade to a Python with SQLite 3.51.3 or newer, 3.50.7+ on the 3.50 branch, or 3.44.6+ on the 3.44 branch.
 
 When `/lcm` runs with session context, it compares the task-local session profile with the serving engine's captured home through the host profile helper. Different known profiles refuse every command, reads included: run it from a process launched for that profile. Equal known profiles keep normal output, including cold starts with no resident engine. If either profile is unknown, read commands (`status`, `help`, `doctor clean`, `doctor clean lifecycle`, `doctor source`, `doctor retention`, `rotate`, `rollups`, `preset show`, `preset suggest`) run, and when no session engine resolved they append `store: …` naming the opened store; inspect it before relying on the result. Write commands, including plain `doctor`, fail closed unless a resolved session engine is bound to the invoking session. Without session context (a local CLI), commands run against the process engine and append the store line.

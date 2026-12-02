@@ -921,6 +921,21 @@ class LifecycleStateStore:
             conn.rollback()
             raise
 
+    @staticmethod
+    def _clear_stuck_window_candidate(conn, session_id, *, before=None):
+        """Keep the one recorded refusal in step with the durable frontier (#3211)."""
+        if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='metadata'").fetchone():
+            return
+        key = f"stuck_window_candidate:{session_id}"
+        if before is None:
+            conn.execute("DELETE FROM metadata WHERE key=?", (key,))
+        else:
+            conn.execute(
+                "DELETE FROM metadata WHERE key=? AND "
+                "CASE WHEN json_valid(value) THEN json_extract(value, '$.frontier') < ? ELSE 0 END",
+                (key, before),
+            )
+
     def advance_frontier(
         self,
         conversation_id: str | None,
@@ -933,6 +948,7 @@ class LifecycleStateStore:
             state = self.get_by_conversation(conversation_id)
             if state is None or state.current_session_id != session_id:
                 return state
+            frontier = int(frontier_store_id or 0)
             now = time.time()
             conn = self._conn
             assert conn is not None
@@ -947,10 +963,12 @@ class LifecycleStateStore:
                     updated_at = ?
                 WHERE conversation_id = ? AND current_session_id = ?
                 """,
-                (int(frontier_store_id or 0), now, conversation_id, session_id),
+                (frontier, now, conversation_id, session_id),
             )
             if cursor.rowcount == 0:
                 return self.get_by_conversation(conversation_id)
+            if frontier > state.current_frontier_store_id:
+                self._clear_stuck_window_candidate(conn, session_id, before=frontier)
             conn.commit()
             return self.get_by_conversation(conversation_id)
 
@@ -1289,6 +1307,7 @@ class LifecycleStateStore:
             session_id,
             covered_end,
         )
+        self._clear_stuck_window_candidate(conn, session_id)
         if reowned_ids:
             # Preserve the provisional frontier for its old nodes without leaving S current
             # twice. A stale engine can still write new provisional rows for a later leaf.

@@ -1,0 +1,449 @@
+"""One operator-armed exception to live-window selection (#3211)."""
+
+from collections import defaultdict
+from dataclasses import dataclass
+import json
+import logging
+import sqlite3
+import time
+
+from .lifecycle_state import LifecyclePublicationConflictError
+from .store import _normalize_observed_at
+
+logger = logging.getLogger(__name__)
+
+_COMMAND = "/lcm doctor repair stuck-window"
+_PENDING = {"armed", "applied_pending_adoption"}
+_ATTEMPTS = 3
+_MATCH_FIELDS = ("session", "conversation", "frontier", "digests", "originals", "boundary", "carrier_nodes")
+
+
+def _binding(engine):
+    return getattr(engine, "_session_id", None), getattr(engine, "_conversation_id", None)
+
+
+def _keys(session):
+    return f"stuck_window_candidate:{session}", f"stuck_window_reset:{session}"
+
+
+def _read(store, key):
+    record = store.read_metadata_json(key)
+    if record is not None and not isinstance(record, dict):
+        raise ValueError("invalid stuck-window record")
+    return record
+
+
+def _delete(conn, key):
+    conn.execute("DELETE FROM metadata WHERE key=?", (key,))
+
+
+def _write(conn, key, record):
+    conn.execute("INSERT OR REPLACE INTO metadata(key, value) VALUES (?, ?)",
+                 (key, json.dumps(record, separators=(",", ":"))))
+
+
+def _belongs(record, session, conversation):
+    return record and (record.get("session"), record.get("conversation")) == (session, conversation)
+
+
+def _candidate_text(candidate):
+    if not candidate or not candidate.get("originals"):
+        reason = candidate.get("stop_reason") if candidate else None
+        return "Nothing to reset." + (f" Recorded refusal: {reason}." if reason else "")
+    count = len(candidate["originals"])
+    return (f"{count} matched copies, stored originals {candidate['first']}..{candidate['last']} (endpoints), "
+            f"boundary={candidate['boundary']}. To arm this window, run {_COMMAND} apply.")
+
+
+def command(engine, *, apply=False):
+    """Dry run reads just the refusal record. Apply also fences the current binding."""
+    session, conversation = _binding(engine)
+    if not getattr(engine, "_stuck_window_reset_enabled", False) or not session or not conversation:
+        return _candidate_text(None)
+    store = engine._bound_store_unopened()
+    if store is None:
+        return _candidate_text(None)
+    candidate_key, reset_key = _keys(session)
+    try:
+        if store.connection is None or store.connection.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='metadata'"
+        ).fetchone() is None:
+            return _candidate_text(None)
+        if not apply:
+            candidate = _read(store, candidate_key)
+            return _candidate_text(candidate if _belongs(candidate, session, conversation) else None)
+        with store.atomic(immediate=True):
+            conn = store.connection
+            if _binding(engine) != (session, conversation) or store is not engine._bound_store_unopened():
+                return _candidate_text(None)
+            reset = _read(store, reset_key) or {}
+            if reset.get("state") in _PENDING:
+                return "A reset is already pending for this window."
+            candidate = _read(store, candidate_key)
+            if not _belongs(candidate, session, conversation) or not candidate.get("originals"):
+                return _candidate_text(candidate if _belongs(candidate, session, conversation) else None)
+            if candidate["frontier"] != engine._store_complete_frontier():
+                return _candidate_text(None)
+            history = (reset.get("history", []) + [{k: v for k, v in reset.items() if k != "history"}])[-4:] if reset else []
+            _write(conn, reset_key, {**candidate, "state": "armed", "attempts": 0, "history": history})
+        logger.info("LCM stuck-window reset armed: session=%s frontier=%d rows=%d; applies on the next compaction pass",
+                    session, candidate["frontier"], len(candidate["originals"]))
+        return "Stuck-window reset armed for the next compaction pass."
+    except (ValueError, KeyError, TypeError, sqlite3.Error):
+        logger.debug("LCM stuck-window command failed", exc_info=True)
+    return _candidate_text(None)
+
+
+def status_lines(engine):
+    session, conversation = _binding(engine)
+    if not session or not getattr(engine, "_stuck_window_reset_enabled", False):
+        return ()
+    store = engine._bound_store_unopened()
+    if store is None:
+        return ()
+    try:
+        candidate_key, reset_key = _keys(session)
+        candidate, reset = _read(store, candidate_key), _read(store, reset_key)
+        lines = []
+        if _belongs(reset, session, conversation):
+            history = ", ".join(item["state"] for item in reset.get("history", []))
+            lines.append(f"stuck-window reset: {reset['state']}" + (f"; previous: {history}" if history else ""))
+        if (_belongs(candidate, session, conversation) and candidate["streak"] >= 3
+                and candidate["frontier"] == engine._store_complete_frontier()):
+            lines.append(f"stuck-window repair: run {_COMMAND} to inspect this window")
+        return lines
+    except Exception:
+        logger.debug("LCM stuck-window status read failed", exc_info=True)
+        return ()
+
+
+def _payload(row, *, stored=False):
+    """Compare the durable payload and the host payload, without replay normalization."""
+    fields = ("role", "content", "tool_calls", "tool_call_id", "tool_name" if stored else "name", "api_content")
+    return json.dumps([row.get(key) for key in fields], sort_keys=True, ensure_ascii=False)
+
+
+def _digest(engine, row):
+    return engine._retained_escape_digest(engine._message_replay_identity(row, strip_carrier=False))
+
+
+def _scan(engine, view, host, full_map, frontier, leading, tail, *, retry_boundary=None):
+    """Return one complete proof or the first failed position and reason."""
+    if not engine._retained_escape_memo_strict()[0]:
+        return {}, leading, "read_failed"
+    for rows in (view, host):
+        seen = set()
+        for i, row in enumerate(rows):
+            if id(row) in seen:
+                return {}, i, "repeated_object"
+            seen.add(id(row))
+    carry = engine._load_compression_carry_ranges()
+    session, conversation = _binding(engine)
+    sessions = list(dict.fromkeys([session, *engine._identity_anchor_chain(), *(s for s, _, _ in carry)]))
+    carrier_nodes, carrier = [], None
+    if leading < len(view):
+        head = view[leading]
+        if head.get("role") == "user" and isinstance(head.get("content"), str):
+            carrier = engine._generated_context_carrier_remainder(head)
+            if carrier is not None:
+                _, carrier_nodes = engine._verified_lcm_summary_prefix(head["content"])
+            elif head["content"].startswith(
+                ("[Recent Summary", "[Session Arc Summary", "[Durable Summary", "[Depth-")
+            ):
+                return {}, leading, "no_stored_original"
+    start = leading + bool(carrier_nodes)
+    boundary = next((i for i in range(start, tail)
+                     if (sid := full_map.get(id(view[i]))) and (
+                         sid == retry_boundary if retry_boundary is not None else sid > frontier)), tail)
+    # Check every position before the boundary even when there is no mapped end.
+    rows = view[start:boundary]
+    stamps = [_normalize_observed_at(row.get("timestamp")) for row in rows]
+    stamped = {stamp for stamp in stamps if stamp is not None}
+    originals = engine._store.find_rows_by_observed_at(
+        conversation, sessions, list(stamped), ensure_schema=False
+    ) if stamped else ()
+    canonical_stamps = getattr(originals, "canonical_stamps", {})
+    by_stamp = defaultdict(dict)
+    for row in originals:
+        sid = row["store_id"]
+        stamp = row["observed_at"]
+        if canonical_stamps.get(sid, stamp) != stamp:
+            continue
+        if sid <= frontier and engine._identity_anchor_owned(row, carry):
+            by_stamp[stamp][sid] = row
+    if None in stamps:
+        # The unstamped prefix needs a whole-prefix uniqueness check, even with a UID.
+        for sid in sessions:
+            for row in engine._store.get_range(sid, start_id=1, end_id=frontier, limit=max(1, frontier),
+                                               conversation_id=conversation, include_blank_conversation=True):
+                if row.get("observed_at") is None and engine._identity_anchor_owned(row, carry):
+                    by_stamp[None][row["store_id"]] = row
+    exact = defaultdict(list)
+    for stamp, matches in by_stamp.items():
+        for sid, row in matches.items():
+            exact[stamp, _payload(row, stored=True)].append(sid)
+    sources = {store_id for sid in sessions for _, _, store_id in engine._dag.get_leaf_sources_through(sid, frontier)}
+    uids = {r["message_uid"] for r in rows if isinstance(r.get("message_uid"), str) and r["message_uid"]}
+    lineage, error = engine._host_uid_lineage_key()
+    if error == "read_error":
+        return {}, leading, "read_failed"
+    bindings = engine._store.stuck_window_uid_witnesses(lineage, uids)
+    used = set()
+
+    def matches_host(i):
+        return (i < len(host)
+                and all(host[i].get(key) == view[i].get(key) for key in ("message_uid", "timestamp"))
+                and _payload(host[i]) == _payload(view[i]))
+
+    if carrier_nodes:
+        if not matches_host(leading):
+            return {}, leading, "lossy"
+        source_ids = {sid for node in carrier_nodes for sid in engine._dag.source_message_ids(node, limit=frontier)}
+        remainder = _payload({**view[leading], "content": carrier})
+        carrier_matches = [sid for sid, row in engine._store.get_batch(sorted(source_ids)).items()
+                           if sid <= frontier and sid in sources and engine._identity_anchor_owned(row, carry)
+                           and row.get("conversation_id") in ("", conversation) and _payload(row, stored=True) == remainder]
+        if len(carrier_matches) != 1:
+            return {}, leading, "ambiguous_original" if carrier_matches else "no_stored_original"
+        used.update(carrier_matches)
+
+    ids, digests = [], []
+    for i, (row, stamp) in enumerate(zip(rows, stamps), start):
+        if not matches_host(i):
+            return {}, i, "lossy"
+        payload = _payload(row)
+        hits = exact.get((stamp, payload), ())
+        uid = row.get("message_uid")
+        witness = bindings.get(uid) if isinstance(uid, str) else None
+        if not hits:
+            return {}, i, "lossy" if witness in by_stamp[stamp] else "no_stored_original"
+        if len(hits) != 1:
+            return {}, i, "ambiguous_original"
+        sid = hits[0]
+        if sid not in sources:
+            return {}, i, "not_a_leaf_source"
+        if witness != sid or sid in used:
+            return {}, i, "ambiguous_occurrence"
+        used.add(sid)
+        ids.append(sid)
+        digests.append(_digest(engine, row))
+    if boundary == tail or not ids:
+        return {}, boundary, "no_boundary"
+    return dict(session=session, conversation=conversation, frontier=frontier, digests=digests, originals=ids,
+                first=ids[0], last=ids[-1], boundary=full_map[id(view[boundary])], carrier_nodes=carrier_nodes), start, None
+
+
+@dataclass
+class ResetPass:
+    """Facts pinned to the ingested window, independent of later leaf-list edits."""
+
+    engine: object
+    session: str
+    conversation: str
+    store: object
+    view: list
+    host: list
+    record: dict
+    refused: bool = False
+    terminal: bool = False
+    published: bool = False
+    masked: bool = False
+    retry: bool = False
+    full_map: dict | None = None
+    start: int = 0
+    boundary: int = 0
+    tail: int = 0
+
+    @classmethod
+    def after_ingest(cls, engine, view, host):
+        session, conversation = _binding(engine)
+        if not engine._stuck_window_reset_enabled or not session or not conversation:
+            return None
+        store = engine._store
+        try:
+            reset = _read(store, _keys(session)[1]) or {}
+            entry = reset if _belongs(reset, session, conversation) and reset.get("state") in _PENDING else {}
+            return cls(engine, session, conversation, store, view, host, entry)
+        except Exception:
+            logger.debug("LCM stuck-window entry could not be read", exc_info=True)
+            return None
+
+    def _active(self):
+        return (not self.engine._compress_binding_changed()
+                and _binding(self.engine) == (self.session, self.conversation)
+                and self.store is self.engine._bound_store_unopened())
+
+    def _save(self, *, charge=False, terminal=None):
+        candidate_key, reset_key = _keys(self.session)
+        if not self._active():
+            return False
+        with self.store.atomic(immediate=True):
+            conn = self.store.connection
+            if not self._active() or _read(self.store, reset_key) != self.record:
+                return False
+            record = {**self.record}
+            if charge:
+                record["attempts"] += 1
+            if terminal:
+                record["state"] = terminal
+                _delete(conn, candidate_key)
+            _write(conn, reset_key, record)
+        self.record = record
+        self.terminal = terminal is not None
+        return True
+
+    def direct_map(self, working):
+        frontier = int(self.engine._last_compacted_store_id or 0)
+        return {id(row): sid for row in working if (sid := self.full_map.get(id(row), 0)) > frontier}
+
+    def _window(self, *, retry=False):
+        if self.full_map is None:
+            self.full_map = self.engine._get_store_id_map_for_messages(self.view)
+        leading = self.engine._leading_anchor_count(self.view)
+        self.tail = self.engine._fresh_tail_start(self.view)
+        if retry:
+            # B is already covered. Locate its exact stored payload; the witness for the preceding run
+            # and the committed leaf fence below make the retry independent of above-frontier mapping.
+            boundary = self.record["boundary"]
+            row = self.store.get(boundary)
+            if not row:
+                return {}, leading, "read_failed"
+            self.full_map = dict(self.full_map)
+            positions = [i for i in range(leading, self.tail)
+                         if _payload(self.view[i]) == _payload(row, stored=True)
+                         and _normalize_observed_at(self.view[i].get("timestamp")) == row.get("observed_at")]
+            if len(positions) != 1:
+                return {}, leading, "no_boundary"
+            if _payload(self.host[positions[0]]) != _payload(row, stored=True):
+                return {}, leading, "lossy"
+            self.full_map[id(self.view[positions[0]])] = boundary
+        return _scan(self.engine, self.view, self.host, self.full_map, self.record["frontier"] if retry
+                     else self.engine._store_complete_frontier(), leading, self.tail,
+                     retry_boundary=self.record["boundary"] if retry else None)
+
+    def validate(self, *, select=True):
+        if not self.record or not self._active():
+            return
+        try:
+            if not self.record.get("originals") or not self.record.get("digests"):
+                return
+            if self.record["attempts"] >= _ATTEMPTS or not self._save(charge=True):
+                return
+            current = self.engine._store_complete_frontier()
+            self.retry = self.record["state"] == "applied_pending_adoption"
+            expected = self.record["publication_frontier"] if self.retry else self.record["frontier"]
+            if current != expected:
+                self._cancel("frontier")
+                return
+            if self.retry:
+                leaf = self.engine._dag.get_node(self.record["node"])
+                if (leaf is None or leaf.session_id != self.session or leaf.source_type != "messages"
+                        or self.record["boundary"] > current):
+                    self._cancel("publication")
+                    return
+                if self._copies_absent():
+                    if self._save(terminal="done"):
+                        logger.info("LCM stuck-window reset adopted: the host list no longer holds the %d copies",
+                                    len(self.record["originals"]))
+                    return
+            if not select:
+                return
+            window, start, reason = self._window(retry=self.retry)
+            if reason:
+                logger.info("LCM stuck-window reset not applied: row at position %d failed (%s)", start, reason)
+                return
+            for key in _MATCH_FIELDS:
+                if window[key] != self.record[key]:
+                    self._cancel(key)
+                    return
+            self.start, self.boundary = start, start + len(window["originals"])
+            # Persist the charged attempt before exposing any changed view.
+            self.masked = True
+            logger.warning(
+                "LCM stuck-window reset: session=%s excluded=%d from this pass, stored originals %d..%d "
+                "(endpoints), boundary=%d frontier=%d; the stored rows stay stored, summarised and searchable (#3211)",
+                self.session, len(window["originals"]), window["first"], window["last"], window["boundary"], current,
+            )
+        except Exception:
+            self.masked = False
+            logger.info("LCM stuck-window reset not applied: row at position %d failed (read_failed)", self.start)
+            logger.debug("LCM stuck-window validation failed", exc_info=True)
+
+    def _copies_absent(self):
+        digests, originals = set(self.record["digests"]), set(self.record["originals"])
+        same_digest = [row for row in self.host if _digest(self.engine, row) in digests]
+        uids = {row["message_uid"] for row in self.host
+                if isinstance(row.get("message_uid"), str) and row["message_uid"]}
+        lineage, error = self.engine._host_uid_lineage_key()
+        if error == "read_error":
+            raise ValueError("could not read stuck-window UID lineage")
+        witnesses = self.store.stuck_window_uid_witnesses(lineage, uids)
+        return (originals.isdisjoint(witnesses.values()) and all(
+            isinstance(uid := row.get("message_uid"), str) and uid in witnesses for row in same_digest
+        ))
+
+    def _cancel(self, field):
+        if self._save(terminal="cancelled"):
+            logger.info("LCM stuck-window reset cancelled: the window no longer matches the recorded refusal (%s)", field)
+
+    def remember_refusal(self):
+        if self.refused or self.terminal or self.published or self.masked or not self._active():
+            return
+        self.refused = True
+        try:
+            current = self.engine._store_complete_frontier()
+            key = _keys(self.session)[0]
+            try:
+                window, position, reason = self._window()
+            except Exception:
+                logger.debug("LCM stuck-window refusal scan failed", exc_info=True)
+                window, position, reason = {}, 0, "read_failed"
+            with self.store.atomic(immediate=True):
+                conn = self.store.connection
+                if not self._active() or self.engine._store_complete_frontier() != current:
+                    return
+                old = _read(self.store, key) or {}
+                streak = old.get("streak", 0) if _belongs(old, self.session, self.conversation) and old.get("frontier") == current else 0
+                _write(conn, key, {**window, "session": self.session, "conversation": self.conversation,
+                                   "frontier": current, "time": time.time(), "streak": streak + 1,
+                                   "stop_reason": reason, "stop_position": position if reason else None})
+        except Exception:
+            logger.debug("LCM stuck-window candidate could not be recorded", exc_info=True)
+
+    def publication_record(self, node, frontier):
+        return {**self.record, "state": "applied_pending_adoption",
+                "node": self.record["node"] if self.published else node, "publication_frontier": frontier}
+
+    def stage_publication(self, conn, node, frontier):
+        if self.masked:
+            reset_key = _keys(self.session)[1]
+            row = conn.execute("SELECT value FROM metadata WHERE key=?", (reset_key,)).fetchone()
+            if row is None or json.loads(row[0]) != self.record:
+                raise LifecyclePublicationConflictError("stuck-window reset evidence changed before leaf publication")
+            _write(conn, reset_key, self.publication_record(node, frontier))
+
+    def publication_committed(self, node, frontier):
+        if self.masked:
+            self.record = self.publication_record(node, frontier)
+        self.published = True
+
+    def finish(self):
+        if not self._active() or self.terminal:
+            return
+        try:
+            if self.record and self.record.get("attempts", 0) >= _ATTEMPTS:
+                if self._save(terminal="expired"):
+                    logger.warning("LCM stuck-window reset expired after 3 passes without a leaf or without adoption")
+            elif not self.refused and not self.published:
+                key = _keys(self.session)[0]
+                candidate = _read(self.store, key)
+                if _belongs(candidate, self.session, self.conversation):
+                    with self.store.atomic(immediate=True):
+                        conn = self.store.connection
+                        candidate = _read(self.store, key)
+                        if candidate and candidate["frontier"] != self.engine._store_complete_frontier():
+                            _delete(conn, key)
+                        elif candidate and candidate["streak"]:
+                            _write(conn, key, {**candidate, "streak": 0})
+        except Exception:
+            logger.debug("LCM stuck-window finish failed", exc_info=True)
