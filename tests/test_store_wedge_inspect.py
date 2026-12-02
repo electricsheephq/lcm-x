@@ -425,6 +425,19 @@ def test_reachability_checks_below_and_above_frontier_and_dag(tmp_path):
     assert result["covered_rows"] == 1 and result["unreachable_source_ids"] == [1, 3]
 
 
+def test_gateway_bound_provisional_row_above_frontier_is_read_not_refused(tmp_path):
+    # An uncovered provisional row (conversation_id is the session id) above the
+    # frontier: the store-complete scan decodes it through the read store.
+    messages = _messages(5)
+    path = _copy(tmp_path, messages)
+    with sqlite3.connect(path) as connection:
+        connection.execute("UPDATE messages SET conversation_id='S' WHERE store_id=1")
+    result = _inspect(path, **_inputs(path, messages[1:], leaf_chunk_tokens=1))
+    assert result.get("evidence_code") is None
+    assert result["view_state"] == "complete" and result["healthy"]
+    assert result["source_rows"] == 4 and result["unreachable_source_ids"] == []
+
+
 def test_no_source_branch(tmp_path):
     path = _copy(tmp_path, _messages(1), frontier=1)
     result = _inspect(path, **_inputs(path, [{"role": "user", "content": "unpersisted"}],
