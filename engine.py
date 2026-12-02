@@ -112,6 +112,7 @@ from .ingest_protection import (
 from .plugin_identity import ENGINE_NAME, LEGACY_ENGINE_NAME, PLUGIN_NAME
 from .sidecar_ingest import SIDECAR_SESSION_PREFIX, persist_sidecar_messages
 from .tool_pairs import repair_tool_pairs
+from .recognition_matching import _match_occurrences
 from .runtime_identity import (
     _PLUGIN_ROOT,
     _git_runtime_identity,
@@ -11729,6 +11730,52 @@ class LCMEngine(
             kept.append(row)
         return messages if len(kept) == len(messages) else kept
 
+    def _visible_escape_leaves(self, nodes, retained):
+        """Find leaves whose escaped sources still have distinct prompt occurrences."""
+        if not nodes or not retained or not self._retained_escape_enabled:
+            return set()
+        memo = self._retained_escape_memo()
+        if not memo:
+            return set()
+        escaped_ids = set(memo.values())
+        leaves = [node for node in nodes if node.source_type == "messages"
+                  and escaped_ids.intersection(node.source_ids)]
+        if not leaves:
+            return set()
+
+        # A dropped orphan or a synthetic replacement cannot witness a source.
+        retained = repair_tool_pairs(
+            retained, stub=self._missing_tool_result_stub, insert_missing_tool_stubs=False,
+            is_api_only=self._is_api_only_assistant_message,
+        ).rows
+        # Without a leading row, provider cleanup can remove a leading assistant/tool group.
+        start = next((i for i, row in enumerate(retained) if row.get("role") not in {"assistant", "tool"}),
+                     len(retained))
+        occurrences = []
+        for index, row in enumerate(retained[start:]):
+            key = self._identity_anchor_view_key(row)
+            if key is not None:
+                stamp, form = key
+                digest = self._retained_escape_digest(form)
+                if digest in memo:
+                    occurrences.append((index, (stamp, digest)))
+        if not occurrences:
+            return set()
+
+        ids = sorted({sid for node in leaves for sid in node.source_ids})
+        rows = [row for start in range(0, len(ids), 500)
+                for row in self._store.get_batch(ids[start:start + 500]).values()]
+        rows.sort(key=lambda row: row["store_id"])
+
+        def keys_of(row):
+            stamp = row["observed_at"]
+            return {(stamp, digest) for form in self._stored_row_forms(row)
+                    if (digest := self._retained_escape_digest(form)) in memo
+                    and (stamp is not None or memo[digest] == row["store_id"])}
+
+        visible_ids = _match_occurrences(rows, keys_of, occurrences).keys()
+        return {node.node_id for node in leaves if visible_ids >= set(node.source_ids)}
+
     @payload_lookup_scope()
     def _assemble_context(
         self,
@@ -11886,7 +11933,10 @@ class LCMEngine(
             # that haven't been condensed into even higher levels
             for group, d in enumerate(depths):
                 uncondensed = self._dag.get_uncondensed_at_depth(self._session_id, d, newest=True)
+                omitted = self._visible_escape_leaves(uncondensed, [*result, *tail_selected]) if d == 0 else ()
                 for node in uncondensed:
+                    if node.node_id in omitted:
+                        continue
                     part_keys.append((group, node.node_id))
                     summary_parts.append(_summary_part_text(node))
 
