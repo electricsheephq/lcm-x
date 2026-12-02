@@ -131,8 +131,10 @@ The checks, in the order the pass makes them:
   made only of hidden backlog, and in a pass limited to no-call work.
 - **The probe** walks the host list to the slice's last stored row. It is not
   cut by the foreground token budget and never enters the fresh tail.
-- **The three checks** of steps 2 and 3 are the next three bullets, in this
-  order.
+- **The three checks** of steps 2 and 3 are the next three bullets. The real
+  leaf input makes them in this order. The probe makes the tool-call check and
+  the coverage check first and compares the rows last, so a probe that would
+  fail both reports the tool-call refusal.
 - **Exactly the slice's rows:** a leaf built here would consume the same stored
   rows the prepared summary read, no more and no fewer.
 - **Tool calls keep their results:** no call is separated from its result by
