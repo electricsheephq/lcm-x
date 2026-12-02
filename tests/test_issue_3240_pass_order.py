@@ -4,6 +4,7 @@ import hashlib
 import json
 import sqlite3
 import time
+from contextlib import nullcontext
 from dataclasses import asdict, replace
 from itertools import product
 from unittest.mock import Mock
@@ -27,17 +28,36 @@ CAP = 136
 LEAF = "Leaf summary." + " alpha beta gamma delta epsilon" * 15
 MERGE = "Merged summary. Expand for details about: earlier turns"
 
+# Recorded with the same scripted fixture on a git archive of a651945e.
+BASE_OVERLOAD = [
+    ("ML", 1, 1134), ("ML", 1, 148), ("ML", 1, 254), ("ML", 1, 148),
+    ("LLLL", 4, 628), ("ML", 1, 522), ("ML", 1, 416), ("ML", 1, 310),
+]
+BASE_OVERLOAD_SNAPSHOTS = {
+    True: "91b8e676f4e47365e843ad642c4ff457f7f8602e91b5b0f6260e335eaa752070",
+    False: "37311ab0a4c9d540020ee130fa9ca35922fe5510bda453abfa45dd8524a6a6be",
+}
+BASE_GRID = {
+    4: [(4, 388), (4, 416), (4, 444)],
+    3: [(4, 1494), (4, 868), (4, 1122)],
+    1: [(2, 1254), (2, 388), (2, 402)],
+    0: [(1, 1134), (1, 148), (1, 254)],
+    -1: [(1, 1134), (1, 148), (1, 254)],
+}
+BASE_HER_ORDER = "PLLM"
+BASE_INTERRUPTED_SNAPSHOT = "05e2e45464634f633070c66f37a8f065a71d5b67b020add0588fe9a3ac02d340"
+
 
 @pytest.mark.parametrize(
-    "leaf,merge,active,prior,started,still", list(product((False, True), repeat=6)),
+    "leaf,merge,active,started,still", list(product((False, True), repeat=5)),
 )
-def test_foreground_repair_truth_table(leaf, merge, active, prior, started, still):
+def test_foreground_repair_truth_table(leaf, merge, active, started, still):
     expected = active and still
     if leaf and merge:
-        expected = expected and prior and started
+        expected = expected and started
     assert compaction._should_condense_before_foreground(
         leaf_prep_enabled=leaf, merge_prep_enabled=merge, sweep_active=active,
-        prior_sweep_ran=prior, started_oversized=started, still_oversized=still,
+        started_oversized=started, still_oversized=still,
     ) == expected
 
 
@@ -58,12 +78,12 @@ def scripted(tmp_path, monkeypatch, clock, caplog):
 
     def summarize_leaf(self, chunk, **kwargs):
         events.append("L")
-        clock.offset += leaf_seconds
-        return chunk, count_messages_tokens(chunk), leaf_text, 1, 0
+        clock.offset += 20
+        return chunk, count_messages_tokens(chunk), LEAF, 1, 0
 
     def summarize_merge(**kwargs):
         events.append("M")
-        clock.offset += merge_seconds if "group " in kwargs["text"] else min(merge_seconds, 20)
+        clock.offset += 20 if legacy_merge_cost and "group " not in kwargs["text"] else 50
         return MERGE, 1
 
     original_promote = leaf_prep.promoted
@@ -72,6 +92,8 @@ def scripted(tmp_path, monkeypatch, clock, caplog):
     def promoted(*args):
         events.append("P")
         original_promote(*args)
+        if expire_during_promotion:
+            clock.offset += 101
 
     def merged(*args):
         events.append("C")
@@ -83,13 +105,14 @@ def scripted(tmp_path, monkeypatch, clock, caplog):
     monkeypatch.setattr(leaf_prep._LeafPrep, "merge_published", merged)
 
     def run(
-        *, turns=(2, 1, 1), prep=0, restart=False, cached_merge=False, her=False, locked=False,
-        switches=(True, True), slow=True, target=CAP,
+        *, turns=(2, 1, 1), prep=0, fresh_engine_each_pass=False, cached_merge=False, her=False,
+        locked=False, switches=(True, True), initial_nodes=3, promotion_deadline=False,
+        preserve_off_clock=False,
     ):
-        nonlocal leaf_text, leaf_seconds, merge_seconds
-        leaf_text = LEAF if slow or her else "Leaf summary."
-        leaf_seconds = 20 if slow else 0
-        merge_seconds = 50 if slow else 0
+        nonlocal expire_during_promotion, legacy_merge_cost
+        clock.offset = 0
+        expire_during_promotion = promotion_deadline
+        legacy_merge_cost = preserve_off_clock
         directory = tmp_path / str(len(engines))
         directory.mkdir()
 
@@ -97,7 +120,7 @@ def scripted(tmp_path, monkeypatch, clock, caplog):
             engine = _engine(
                 directory, background_leaf_prep_enabled=switches[0],
                 background_merge_prep_enabled=switches[1], condensation_fanin=2,
-                survival_fit=False, embeddings_enabled=False, summary_prefix_target_tokens=target,
+                survival_fit=False, embeddings_enabled=False, summary_prefix_target_tokens=CAP,
                 foreground_soft_seconds=0, foreground_hard_seconds=100, leaf_chunk_tokens=1200,
                 depth_target_ratio=0.70 if her else 0, proactive_recall_enabled=False,
             )
@@ -110,7 +133,7 @@ def scripted(tmp_path, monkeypatch, clock, caplog):
                 session_id="S", summary="Prior conversation", token_count=80, source_token_count=200, created_at=1,
             ))
         else:
-            _depth_0_nodes(engine, 3)
+            _depth_0_nodes(engine, initial_nodes)
         if locked:
             # Keep the first cached publication, then fail the second publication.
             _depth_0_nodes(engine, 2)
@@ -130,11 +153,10 @@ def scripted(tmp_path, monkeypatch, clock, caplog):
         end = 0
         history = []
         for index, added in enumerate(turns):
-            if restart and index == 1:
+            if fresh_engine_each_pass and index:
                 engine.shutdown()
                 engine = open_engine()
-                assert engine.get_status()["threshold_full_sweep"]["status"] == "never_run"
-            if cached_merge and index == 1:
+            if cached_merge and index == 0:
                 _seed(engine, engine._select_threshold_sweep_condensation_group(), summary=MERGE)
             view = output + _view(end + added)[1 + 2 * end:]
             end += added
@@ -158,14 +180,14 @@ def scripted(tmp_path, monkeypatch, clock, caplog):
                 "leaves": engine._dag.count_at_depth("S", 0) - previous_leaves,
                 "merges": status["condensation_passes"], "pre": status.get("pre_leaf_condensation_passes", 0),
                 "total": status["total_passes"], "order": "".join(events),
-                "tokens": count_messages_tokens(output), "reason": status["stop_reason"],
+                "output": output, "reason": status["stop_reason"],
                 "depth_target": status.get("depth_target_tokens"),
                 "logs": logs, "nodes": [asdict(node) for node in engine._dag.get_session_nodes("S")],
                 "return_is_input": output == view,
             })
         return history
 
-    leaf_text, leaf_seconds, merge_seconds = "", 0, 0
+    expire_during_promotion = legacy_merge_cost = False
     yield run
     for engine in reversed(engines):
         if not engine._compaction_is_closing():
@@ -192,11 +214,37 @@ def _seed_leaves(engine, view, limit, *, refuse):
 
 
 def _summary(history):
-    return [(row["after"], row["leaves"], row["merges"], row["order"]) for row in history]
+    return [(row["order"], row["leaves"], row["after"]) for row in history]
 
 
-def _progress(history):
-    return [(row["leaves"], row["tokens"]) for row in history]
+def _published_and_returned(history):
+    return hashlib.sha256(json.dumps(
+        [(row["nodes"], row["output"]) for row in history], sort_keys=True,
+    ).encode()).hexdigest()
+
+
+def _overload(scripted, fresh):
+    return scripted(turns=(6,) * 8, fresh_engine_each_pass=fresh)
+
+
+def _grid(scripted, prepared):
+    return scripted(turns=(5, 4, 4), prep=prepared)
+
+
+def _promotion_interrupted(scripted, monkeypatch):
+    original = engine_module.LCMEngine._condense_before_leaves
+    prepared_leaf_waiting = []
+
+    def condense(engine, *args, **kwargs):
+        prepared_leaf_waiting.append(leaf_prep.has_cached_leaf(
+            engine._store.db_path, engine._conversation_id, engine._store_complete_frontier(),
+        ))
+        return original(engine, *args, **kwargs)
+
+    monkeypatch.setattr(engine_module.LCMEngine, "_condense_before_leaves", condense)
+    row, = scripted(turns=(5,), prep=2, cached_merge=True, promotion_deadline=True)
+    assert prepared_leaf_waiting == [True]
+    return row
 
 
 def _off_snapshot(history):
@@ -205,27 +253,34 @@ def _off_snapshot(history):
     ).encode()).hexdigest()
 
 
-def test_stopped_worker_repairs_on_later_sweeps(scripted):
-    first, second, third = scripted()
-    assert first["before"] > CAP and first["order"].startswith("LM") and first["merges"]
-    assert second["order"].startswith("ML")
-    assert "L" in third["order"]
-    assert any(row["after"] <= CAP for row in (first, second, third)), _summary((first, second, third))
+@pytest.mark.parametrize("fresh", [True, False], ids=["fresh-engine", "same-engine"])
+def test_stopped_worker_matches_base_on_every_sweep(scripted, fresh):
+    history = _overload(scripted, fresh)
+    assert history[0]["before"] > CAP
+    assert _summary(history) == BASE_OVERLOAD
+    assert _published_and_returned(history) == BASE_OVERLOAD_SNAPSHOTS[fresh]
 
 
-def test_restart_defers_repair_for_one_sweep(scripted):
-    history = scripted(restart=True)
-    assert [row["order"][:2] for row in history] == ["LM", "LM", "ML"], _summary(history)
-    assert sum(row["after"] > CAP for row in history) <= 2
+@pytest.mark.parametrize("initial_nodes, first_calls", [(2, "CL"), (4, "CM")], ids=["under-cap", "still-over"])
+def test_prepared_merge_decides_foreground_order(scripted, monkeypatch, initial_nodes, first_calls):
+    original = engine_module.LCMEngine._run_threshold_sweep_condensation
+    prepared_steps = []
 
+    def condense(engine, **kwargs):
+        result = original(engine, **kwargs)
+        if kwargs.get("cached_only"):
+            prepared_steps.append((result, engine._summary_frontier_tokens()))
+        return result
 
-def test_prepared_merge_satisfies_repair_before_the_leaf(scripted):
-    first, second = scripted(turns=(2, 1), cached_merge=True)
-    assert first["after"] > CAP
-    assert second["order"].startswith("CL")
-    assert second["after"] <= CAP
-    assert second["pre"] == 1
-    assert second["total"] == second["leaves"] + second["merges"]
+    monkeypatch.setattr(engine_module.LCMEngine, "_run_threshold_sweep_condensation", condense)
+    row, = scripted(turns=(4,), cached_merge=True, initial_nodes=initial_nodes)
+    ((published, reason), remaining), = prepared_steps
+    covered = initial_nodes == 2
+    assert published == 1 and (remaining <= CAP) == covered
+    assert reason == ("summary_prefix_target_reached" if covered else "no_prepared_merge")
+    assert row["before"] > CAP and row["order"].startswith(first_calls)
+    assert row["pre"] == (1 if covered else 2)
+    assert row["total"] == row["leaves"] + row["merges"]
 
 
 def test_her_under_cap_before_promotion(scripted, monkeypatch):
@@ -238,27 +293,27 @@ def test_her_under_cap_before_promotion(scripted, monkeypatch):
         return original(self, **kwargs)
 
     monkeypatch.setattr(engine_module.LCMEngine, "_run_threshold_sweep_condensation", run)
-    row, = scripted(turns=(4,), prep=1, her=True, slow=False)
+    row, = scripted(turns=(4,), prep=1, her=True)
     assert row["depth_target"] and row["before"] < CAP < before_cached_merges[0]
-    assert row["order"] == "PLLMM"  # Archived HEAD also skips pre-leaf condensation when it starts under the cap.
+    assert row["order"] == BASE_HER_ORDER
+    assert row["order"].startswith("PL") and "M" in row["order"]
 
 
-# Per-pass (new leaves, returned tokens) from git archive a651945e, using this same script.
-@pytest.mark.parametrize(("prep", "base"), [
-    pytest.param(4, [(4, 1339), (4, 1340), (4, 1373)], id="all"),
-    pytest.param(3, [(4, 1257), (4, 1324), (4, 1392)], id="most"),
-    pytest.param(1, [(4, 1260), (4, 1447), (4, 1396)], id="few"),
-    pytest.param(0, [(4, 1260), (4, 1334), (4, 1409)], id="none"),
-    pytest.param(-1, [(4, 1260), (4, 1334), (4, 1409)], id="refused"),
-])
-def test_three_sweeps_match_or_exceed_base_progress(scripted, prep, base):
-    history = scripted(turns=(5, 4, 4), prep=prep, slow=False)
-    for (leaves, returned_tokens), (base_leaves, base_tokens) in zip(_progress(history), base, strict=True):
-        assert leaves >= base_leaves and returned_tokens <= base_tokens
+@pytest.mark.parametrize("prep", [4, 3, 1, 0, -1], ids=["all", "most", "few", "none", "refused"])
+def test_three_sweeps_match_base_with_no_prepared_merge(scripted, prep):
+    history = _grid(scripted, prep)
+    assert [(row["leaves"], row["after"]) for row in history] == BASE_GRID[prep]
     for row in history:
         assert row["order"].count("P") == max(0, prep)
         refused = "LCM prepared leaf promotion rejected: reason=coverage_digest_mismatch leaves=1"
         assert (refused in row["logs"]) == (prep < 0)
+
+
+def test_deadline_with_ready_leaf_still_runs_post_loop_step(scripted, monkeypatch):
+    row = _promotion_interrupted(scripted, monkeypatch)
+    assert row["before"] > CAP and row["reason"] == "time_budget_exhausted"
+    assert row["order"] == "PC" and row["pre"] == 1
+    assert _published_and_returned([row]) == BASE_INTERRUPTED_SNAPSHOT
 
 
 def test_cache_miss_is_not_the_pass_stop(scripted, monkeypatch):
@@ -302,6 +357,22 @@ def test_cached_only_checks_group_without_foreground_gates(make_engine, calls, m
     route_stop.assert_not_called()
 
 
+def test_cached_only_stops_when_selected_group_vanishes(make_engine, calls, monkeypatch):
+    engine = make_engine()
+    group = engine._summary_frontier_nodes()
+    _seed(engine, group)
+    select = Mock(side_effect=[group])
+    monkeypatch.setattr(engine, "_select_threshold_sweep_condensation_group", select)
+    monkeypatch.setattr(engine, "_condensation_in_flight", lambda group: nullcontext())
+    published = Mock()
+    assert engine._run_threshold_sweep_condensation(
+        target_tokens=CAP, pass_budget=0, deadline=-1, cached_only=True, on_cached_merge=published,
+    ) == (0, "no_prepared_merge")
+    select.assert_called_once_with()
+    published.assert_not_called()
+    assert not calls
+
+
 def test_cached_publication_lock_returns_replay_safe_input(scripted, monkeypatch):
     original = engine_module.LCMEngine._condense_before_leaves
     remaining = []
@@ -333,7 +404,7 @@ def test_first_promotion_is_restored_before_cached_merges(scripted, monkeypatch)
     row, = scripted(turns=(2,), prep=-1)
     assert "LCM prepared leaf promotion rejected: reason=coverage_digest_mismatch leaves=1" in row["logs"]
     assert before_cached_merges == [(0, False)]
-    assert row["order"] == "LM" and row["leaves"] == 1
+    assert row["order"] == "ML" and row["leaves"] == 1
 
 
 # Archived HEAD digests include every published node and every captured log line, with a fresh clock per case.
@@ -342,5 +413,5 @@ def test_first_promotion_is_restored_before_cached_merges(scripted, monkeypatch)
     pytest.param((True, False), "5a3f268681341f1068de65cf342c6987d7feece66cfdde2044a6f3948ea4462b", id="merge-off"),
 ])
 def test_either_switch_off_matches_base(scripted, switches, expected):
-    history = scripted(prep=1, switches=switches)
+    history = scripted(prep=1, switches=switches, preserve_off_clock=True)
     assert _off_snapshot(history) == expected

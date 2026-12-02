@@ -254,7 +254,6 @@ class _CompressionState:
     walk_before: tuple = (0.0, 0)  # #2924: restart-walk seconds and reruns before this pass's ingest
     sweep_target_tokens: int = 0
     sweep_summary_prefix_before: int = 0
-    prior_sweep_ran: bool = False
     started_oversized: bool = False
     depth_target_tokens: int = 0
     depth_load_addend: int = 0
@@ -299,11 +298,11 @@ class _CompressionState:
 
 def _should_condense_before_foreground(
     *, leaf_prep_enabled: bool, merge_prep_enabled: bool, sweep_active: bool,
-    prior_sweep_ran: bool, started_oversized: bool, still_oversized: bool,
+    started_oversized: bool, still_oversized: bool,
 ) -> bool:
     """Reserve time for foreground prefix repair when the pass needs it."""
     return sweep_active and still_oversized and (
-        not (leaf_prep_enabled and merge_prep_enabled) or (prior_sweep_ran and started_oversized)
+        not (leaf_prep_enabled and merge_prep_enabled) or started_oversized
     )
 
 
@@ -3447,7 +3446,6 @@ class CompactionMixin:
         )
         state.started_oversized = state.sweep_summary_prefix_before > state.sweep_target_tokens
         if state.threshold_full_sweep_active:
-            state.prior_sweep_ran = self._last_threshold_full_sweep["status"] != "never_run"
             self._last_threshold_full_sweep = {
                 "status": "running",
                 "leaf_passes": 0,
@@ -3558,7 +3556,7 @@ class CompactionMixin:
                     frontier_after = self._summary_frontier_tokens()
                 if _should_condense_before_foreground(
                     leaf_prep_enabled=leaf_prep_enabled, merge_prep_enabled=merge_prep_enabled,
-                    sweep_active=state.threshold_full_sweep_active, prior_sweep_ran=state.prior_sweep_ran,
+                    sweep_active=state.threshold_full_sweep_active,
                     started_oversized=state.started_oversized, still_oversized=frontier_after > state.sweep_target_tokens,
                 ) and (legacy_admitted or self._summary_route_available()):
                     if prepared_first:
@@ -5552,7 +5550,7 @@ class CompactionMixin:
                 return result
 
         if condensation_pending and (
-            not prepared_first or promotion_frontier is None
+            state.started_oversized or promotion_frontier is None
             or not leaf_prep.has_cached_leaf(*prepared_key, promotion_frontier)
         ):
             action, result = condense_before_foreground()

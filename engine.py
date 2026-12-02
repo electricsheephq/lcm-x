@@ -11366,6 +11366,8 @@ class LCMEngine(
             try:
                 with self._condensation_in_flight(group) as fresh:
                     if fresh is None:
+                        if cached_only:
+                            return passes, "no_prepared_merge"
                         if cached and (reason := stop_without_group()):
                             return passes, reason
                         continue  # a selected node went away before registration (#667): select again
