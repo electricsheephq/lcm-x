@@ -1,1 +1,1 @@
-Manual Voyage chunk backfill can use `LCM_EMBEDDING_REQUEST_FILL` to group whole messages against a share of the request limits. The setting defaults to off.
+Manual Voyage chunk backfill can use `LCM_EMBEDDING_REQUEST_FILL` to group whole messages against a share of the request limits. The setting defaults to off. A rate-limited filled request switches the rest of that run to default-sized batches and reports the backoff and any `Retry-After` delay.

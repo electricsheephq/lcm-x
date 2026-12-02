@@ -5460,7 +5460,7 @@ def _chunk_backfill_run(
     expected_dtype: str | None = None, incremental: bool = False, stop_event=None,
     maintenance_slice: float = 0.0,
 ) -> str | dict[str, Any]:
-    """Chunk backfill core: refusal text, or the report fields (#1014).
+    """Chunk backfill core: report fields (#1014), or rendered refusal/backoff text.
 
     ``incremental`` selects bounded cursor discovery for the automatic pass.
     """
@@ -5652,6 +5652,7 @@ def _chunk_backfill_run(
     consumed_tokens = 0
     error: str | None = None
     stop_reason: str | None = None
+    backoff_lines: list[str] = []
     lease_lost = False
     identity_superseded = False
     budget_exhausted = False
@@ -5796,7 +5797,10 @@ def _chunk_backfill_run(
                     batches.append(documents[offset:end])
                     offset = end
             previous_message = None
-            for batch in batches:
+            batch_iterator = iter(batches)
+            next_offset = 0
+            while (batch := next(batch_iterator, None)) is not None:
+                next_offset += len(batch)
                 if stop_event is not None and stop_event.is_set():
                     stop_reason = "process_exit"
                     break
@@ -6087,6 +6091,23 @@ def _chunk_backfill_run(
                         error = str(exc)
                         stop_reason = "privacy_refused"
                         break
+                    if (
+                        request_fill > 0 and not backoff_lines
+                        and isinstance(exc, VoyageError) and exc.kind == "rate_limit"
+                    ):
+                        backoff_lines.append("request_fill_backed_off: rate_limit")
+                        retry_after_s = getattr(exc, "retry_after_s", None)
+                        if retry_after_s is not None and math.isfinite(retry_after_s):
+                            backoff_lines.append(f"retry_after_s: {math.ceil(retry_after_s)}")
+                        batch_size = _embedding_backfill_batch_size(
+                            getattr(config, "embedding_max_batch_items", None)
+                        )
+                        # The whole refused outer batch has been settled. Only
+                        # the unbatched suffix switches to default-sized slices.
+                        batch_iterator = (
+                            documents[start:start + batch_size]
+                            for start in range(next_offset, len(documents), batch_size)
+                        )
         if incremental and not retry_uncertain and pending == embedded and not (error or failed or skipped or stop_reason):
             bounds = _chunk_cursor(conn, identity)
             coverage = _chunk_coverage(conn, identity, bounds[0]) if bounds else None
@@ -6161,7 +6182,7 @@ def _chunk_backfill_run(
     estimated_tokens, estimated_cost_tokens, estimated_batches = _chunk_backfill_estimates(
         documents=documents, provider_name=provider_name, model=model, config=config,
     )
-    return dict(
+    report = dict(
         mode=mode, status=status, provider=provider_name, model=model,
         pending=pending, selected=len(documents) + privacy_withheld,
         estimated_tokens=estimated_tokens, estimated_cost_tokens=estimated_cost_tokens,
@@ -6175,6 +6196,9 @@ def _chunk_backfill_run(
         privacy_blocked=privacy_blocked,
         privacy_withheld=privacy_withheld,
     )
+    if backoff_lines:
+        return "\n".join([_embedding_backfill_report(**report), *backoff_lines])
+    return report
 
 
 def _embedding_backfill_status(

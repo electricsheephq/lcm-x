@@ -487,3 +487,7 @@ with `--apply`, a value such as `0.5` groups whole messages into batches that
 target half of Voyage's request token and input limits. This applies to both
 Voyage embedding endpoints. Other providers ignore the setting. The run can
 exceed `--limit` by the remaining chunks of the last selected message.
+If Voyage rate-limits a filled request, the run uses default-sized batches
+for the selected documents it has yet to batch. The report shows
+`request_fill_backed_off: rate_limit` and, when Voyage sends `Retry-After`,
+`retry_after_s` rounded up to whole seconds. The next run starts with fill enabled again.
