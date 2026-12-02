@@ -1629,7 +1629,7 @@ actually conditions each chunk's embedding on its sibling chunks from the same
 message. Non-context providers and models (fastembed, ollama, plain Voyage
 embedding models) are unaffected and continue to embed chunks independently.
 Grouped requests are bounded by the provider's per-document and per-request
-caps (32K tokens per chunk, 120K tokens per document, 120K tokens and 16,000
+caps (32K tokens per chunk, 32K tokens per document, 120K tokens and 16,000
 chunks per request); a document over the per-document budget is split into
 contiguous sub-documents so no single request is rejected. The retry path for
 uncertain chunks (`/lcm embed backfill`'s retry-uncertain pass) selects rows
