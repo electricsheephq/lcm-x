@@ -1,10 +1,10 @@
-"""#2938 (T1-651, T1-652): never less progress than v0.30.5-rc1 in any frontier-adoption cell (rule 23; I1, I2, I14).
+"""#2938 (T1-651, T1-652, T1-750): never less progress than the v0.31.1 base in any frontier-adoption cell (rule 23; I1, I2, I14).
 
-Each scenario runs the same source on two trees in a subprocess: the v0.30.5-rc1 commit (an ancestor of every
-v0.30.x head, so CI's checkout always has it) and this tree. Each arm reports the summary nodes of the session (the
+Each scenario runs the same source on two trees in a subprocess: the base commit (BASE below; an ancestor of this
+branch, so CI's full checkout has it; it moves to the v0.31.1 tag once that exists) and this tree. Each arm reports the summary nodes of the session (the
 published leaves), the summary calls, the per-step status and content digests of the session's rows. The candidate
-must publish at least rc1's leaves in every scenario, and neither arm may lose a row; the candidate may store no
-duplicate that rc1 does not.
+must publish at least the base's leaves in every scenario, and neither arm may lose a row; the candidate may store no
+duplicate that the base does not. The arm and input keys keep the name "rc1" for the base arm.
 """
 
 import json
@@ -16,7 +16,8 @@ import pytest
 from tests.compat.helpers import run_old
 
 pytestmark = pytest.mark.issue(2938)
-RC1 = {"v0.30.5-rc1": "ddbdaebc000e05f6c150966a2fdd580c8cc5097e"}
+# The v0.31.1 base: PR 3216's head on release/v0.31.0 until the v0.31.1 tag exists (T1-750 addendum 1 item 4).
+BASE = {"v0.31.1-base": "17bfec022dd6fb0877e867849f531eaf694a5ff7"}
 
 PRELUDE = r'''
 import hashlib, sqlite3, time
@@ -36,6 +37,7 @@ G = "agent:main:local:dm:" + S
 SETTINGS = dict(fresh_tail_count=1, leaf_chunk_tokens=1, incremental_max_depth=0)
 engines = []
 steps = []
+checks = []  # per step: rows of the session at or below the step's window frontier that no summary covers (I14)
 history = []
 
 
@@ -105,6 +107,22 @@ def step(name, engine, view, *, compress=True):
                       calls=len(calls) - count, leaves=leaves() - nodes, lost=sum((before - after).values()),
                       extra=sum((added - added_expected).values())))
     return output
+
+
+def uncovered(conversation):
+    conn = connect()
+    try:
+        row = conn.execute("SELECT current_frontier_store_id FROM lcm_lifecycle_state WHERE conversation_id = ?",
+                           (conversation,)).fetchone()
+        frontier = int(row[0] or 0) if row else 0
+        covered = {int(v) for (v,) in conn.execute(
+            "SELECT source.value FROM summary_nodes AS node, json_each(node.source_ids) AS source "
+            "WHERE node.session_id = ? AND node.source_type = 'messages'", (S,))}
+        ids = [r[0] for r in conn.execute("SELECT store_id FROM messages WHERE session_id = ? AND store_id <= ?",
+                                          (S, frontier))]
+    finally:
+        conn.close()
+    return [i for i in ids if i not in covered]
 
 
 def seed_session_window(engine, rows=24, chunk=4):
@@ -213,7 +231,7 @@ def finish():
         except Exception:
             pass
     total = digests()
-    print(json.dumps(dict(steps=steps, leaves=leaves(), calls=len(calls),
+    print(json.dumps(dict(steps=steps, checks=checks, leaves=leaves(), calls=len(calls),
                           rows=sum(total.values()), duplicates=sum(c - 1 for c in total.values() if c > 1))))
 '''
 
@@ -261,7 +279,7 @@ for p in range(3):
     host = step("window turn %d" % p, w, host + turns("wturn%d" % p, 2, 70000 + 100 * p), compress=False)
     view = step("gateway %d" % p, g, view) + turns("gwnew%d" % p, 1, 90000 + 100 * p)
 ''',
-    # (c1) a live pre-upgrade session-id window (rc1 code, no record) in another process, serving turns.
+    # (c1) a live pre-upgrade session-id window (base code, no record) in another process, serving turns.
     "c1_cross_process_pre_upgrade": r'''
 turn, stop = child_window(inputs["rc1_plugin"])
 g = open_engine()
@@ -343,6 +361,36 @@ for p in range(4):
     host = step("window %d" % p, w, host + turns("wturn%d" % p, 2, 70000 + 100 * p))
     view = step("gateway %d" % p, g, view) + turns("gwnew%d" % p, 1, 90000 + 100 * p)
 ''',
+    # (g) with #3216: the session-id window published, then stored rows no summary covers; the gateway binds. The
+    # takeover stops at the covered prefix and #3216 covers the rest before the gateway frontier passes it. In the
+    # second cell the host view omits the stored prefix: both arms store the same copies of the overlap (the two-window
+    # replay copies of the v0.30.5 known issue), so the grid holds the candidate to the base's count, never more.
+    "g_3216_uncovered_tail_full_replay": r'''
+w = open_engine()
+w.on_session_start(S, platform="gui", context_length=200_000)
+own = turns("own", 16, 1000); host = []
+for k in range(0, 8, 4):
+    host = host + own[k:k + 4]; w.ingest(host); host = list(w.compress(host))
+w.ingest(host + own[8:])
+bind_gateway(w)
+view = own + turns("gw", 10, 50000)
+for p in range(3):
+    view = step("gateway %d" % p, w, view) + turns("gwnew%d" % p, 1, 90000 + 100 * p)
+    checks.append(uncovered(G))
+''',
+    "g_3216_uncovered_tail_absent_prefix": r'''
+w = open_engine()
+w.on_session_start(S, platform="gui", context_length=200_000)
+own = turns("own", 16, 1000); host = []
+for k in range(0, 8, 4):
+    host = host + own[k:k + 4]; w.ingest(host); host = list(w.compress(host))
+w.ingest(host + own[8:])
+bind_gateway(w)
+view = own[11:] + turns("gw", 10, 50000)
+for p in range(3):
+    view = step("gateway %d" % p, w, view) + turns("gwnew%d" % p, 1, 90000 + 100 * p)
+    checks.append(uncovered(G))
+''',
     # (e2) the grace edge: a gateway that served 599 s ago keeps the session; at 601 s the window takes it back.
     "e_grace_edges": r'''
 w = open_engine()
@@ -369,8 +417,8 @@ def _run(tree, host_root, tmp_path, name, arm, inputs):
 
 
 @pytest.mark.parametrize("name", sorted(SCENARIOS))
-def test_candidate_progress_at_least_rc1(old_tree, host_root, tmp_path, name):
-    rc1 = old_tree("v0.30.5-rc1", RC1)
+def test_candidate_progress_at_least_base(old_tree, host_root, tmp_path, name):
+    rc1 = old_tree("v0.31.1-base", BASE)
     head = Path(__file__).resolve().parents[2]
     inputs = dict(rc1_plugin=str(rc1), head_plugin=str(head))
     base = _run(rc1, host_root, tmp_path, name, "rc1", inputs)
@@ -384,7 +432,7 @@ def test_candidate_progress_at_least_rc1(old_tree, host_root, tmp_path, name):
     assert not any(s["lost"] for s in base["steps"] + cand["steps"]), (base, cand)
     assert cand["leaves"] >= base["leaves"], (base, cand)
     assert cand["duplicates"] <= base["duplicates"], (base, cand)
-    # Copies a step stores beyond its new turns: never more than rc1's (the two-live-windows copies in b, c and e
+    # Copies a step stores beyond its new turns: never more than the base's (the two-live-windows copies in b, c and e
     # are v0.30.5's disclosed known issue), and none at all where only one window is active.
     assert sum(s["extra"] for s in cand["steps"]) <= sum(s["extra"] for s in base["steps"]), (base, cand)
     if name.startswith(("a_same", "a_ended_window_idle", "d_")):
@@ -395,6 +443,10 @@ def test_candidate_progress_at_least_rc1(old_tree, host_root, tmp_path, name):
         # A live window keeps the session: the gateway never adopts from it and publishes nothing.
         assert all(s["status"] == "error" and s["reason"] == "session_owned_by_other_window" for s in gateway), cand
         assert not any(s["leaves"] for s in gateway), cand
+    # No step of either arm leaves a frontier past a row no summary of the session covers (I14).
+    assert not any(base.get("checks", [])) and not any(cand.get("checks", [])), (base, cand)
+    if name.startswith("g_3216"):
+        assert all(s["status"] == "compacted" for s in cand["steps"]), cand
     if name == "b_live_same_process":
         assert [s["calls"] for s in gateway] == [1, 0, 0], cand
     if name == "e_grace_edges":
