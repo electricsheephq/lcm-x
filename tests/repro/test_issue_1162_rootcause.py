@@ -10,7 +10,7 @@ import pytest
 from hermes_lcm import escalation, tools
 from hermes_lcm.dag import SummaryNode
 from hermes_lcm.engine import LCMEngine
-from hermes_lcm.tokens import count_messages_tokens
+from hermes_lcm.tokens import count_messages_tokens, count_tokens
 from tests.differential.cases import FLEET, call
 from tests.harness import make_engine
 from tests.repro import test_issue_1162_repro as original
@@ -56,13 +56,15 @@ def test_original_leaf_trace(tmp_path, monkeypatch, caplog, capsys):
         return response
 
     def trace_pass(engine, view, *args, **kwargs):
+        stored_before = engine._store.get_session_messages("S", limit=2_000)
         result = compress(engine, view, *args, **kwargs)
+        assert engine._store.get_session_messages("S", limit=2_000) == stored_before
         output = "\n".join(row.get("content") or "" for row in result)
         with capsys.disabled():
             for ids, rows, summary, level, removed, estimate in published:
                 print(f"trace leaf ids={ids} labels={[r['content'][:20] for r in rows]} "
                       f"raw_present={[r['content'] in output for r in rows]} "
-                      f"summary_present={summary in output} level={level} "
+                      f"summary_present={summary in output} output_tokens={count_tokens(summary)} level={level} "
                       f"removed={removed} estimate={estimate}")
             print(f"host progress flag={getattr(engine, '_last_compression_made_progress', 'unsupported by stub')}")
             print(f"trace raw occurrences={_raw_occurrences(view, result)}")

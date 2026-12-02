@@ -67,7 +67,8 @@ OBSERVED_ATTRIBUTES = frozenset({
     '_pending_context_anchor_messages', '_pending_emission_candidates', '_pressure_yield_tail_token_limit',
     '_proactive_recall_injected_count', '_proactive_recall_privacy_error_count',
     '_proactive_recall_privacy_warned', '_proactive_recall_skipped_count',
-    '_proactive_recall_timeout_count', '_session_id', '_store', 'compression_count',
+    '_proactive_recall_timeout_count', '_retained_escape_enabled', '_retained_escape_memos',
+    '_session_id', '_store', 'compression_count',
     'context_length', 'last_prompt_tokens',
     '_host_rewrite_overrides', '_host_rewrite_store', '_host_rewrite_watch',
     '_engine_uids_pending', '_host_uid_lineage_cache',
@@ -433,6 +434,12 @@ def snapshot(engine: Any, canonical: Canonical, result: Any = None) -> dict[str,
     state = {}
     for name in sorted(OBSERVED_ATTRIBUTES):
         value = observed_attribute(engine, name)
+        # Record escape state when it can affect selection. SQL tracing still
+        # observes an attempt to load an empty memo.
+        if name == '_retained_escape_enabled' and value is True:
+            continue
+        if name == '_retained_escape_memos' and (value == {'absent': True} or not any(value.values())):
+            continue
         if name == '_store':
             value = {table: [tuple(row) for row in engine._store._conn.execute(
                          f'SELECT {messages_snapshot_columns(engine._store._conn) if table == "messages" else "*"} FROM {table} ORDER BY 1')]

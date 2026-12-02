@@ -11734,12 +11734,23 @@ class LCMEngine(
         """Find leaves whose escaped sources still have distinct prompt occurrences."""
         if not nodes or not retained or not self._retained_escape_enabled:
             return set()
-        memo = self._retained_escape_memo()
-        if not memo:
-            return set()
-        escaped_ids = set(memo.values())
         leaves = [node for node in nodes if node.source_type == "messages"
-                  and escaped_ids.intersection(node.source_ids)]
+                  and 0 < len(node.source_ids) <= len(retained)]
+        if not leaves:
+            return set()
+
+        # A foreground escape already loaded and updated the memo. Check that
+        # evidence without opening the metadata or host lineage on ordinary assembly.
+        cache = getattr(self, "_retained_escape_memos", {})
+        keys = [self._replay_snapshot_metadata_key("retained_escape", session_id)
+                for session_id in [self._session_id, *self._identity_anchor_chain_cached()]]
+        memo = {digest: sid for key in reversed(keys) for digest, sid in cache.get(key, {}).items()}
+        if any(key not in cache for key in keys) and any(node.source_token_count == 0 for node in leaves):
+            # On cold resume, a leaf that consumed no live rows can be an escape.
+            # Its source ids and the retained occurrences still have to prove it.
+            memo = self._retained_escape_memo()
+        escaped_ids = set(memo.values())
+        leaves = [node for node in leaves if escaped_ids.intersection(node.source_ids)]
         if not leaves:
             return set()
 
@@ -11751,15 +11762,19 @@ class LCMEngine(
         # Without a leading row, provider cleanup can remove a leading assistant/tool group.
         start = next((i for i, row in enumerate(retained) if row.get("role") not in {"assistant", "tool"}),
                      len(retained))
-        occurrences = []
+        # A replay digest is cheaper than an anchor key, which can read folded
+        # lineage. Prove enough candidates exist before asking for those keys.
+        candidates = []
         for index, row in enumerate(retained[start:]):
-            key = self._identity_anchor_view_key(row)
-            if key is not None:
-                stamp, form = key
-                digest = self._retained_escape_digest(form)
-                if digest in memo:
-                    occurrences.append((index, (stamp, digest)))
-        if not occurrences:
+            form = self._message_replay_identity(row, strip_carrier=False)
+            if form is not None and (digest := self._retained_escape_digest(form)) in memo:
+                candidates.append((index, row, digest))
+        minimum_sources = min(len(node.source_ids) for node in leaves)
+        if len(candidates) < minimum_sources:
+            return set()
+        occurrences = [(index, (key[0], digest)) for index, row, digest in candidates
+                       if (key := self._identity_anchor_view_key(row)) is not None]
+        if len(occurrences) < minimum_sources:
             return set()
 
         ids = sorted({sid for node in leaves for sid in node.source_ids})
