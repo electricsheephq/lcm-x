@@ -245,7 +245,7 @@ def test_d8_four_unmapped_users(engine, _isolated, caplog, monkeypatch, suffix):
     assert not any(message.startswith(_OMITTED) for message in messages)
 
 
-def _log_synthetic_refusal(engine, provider, stored, host, mapped, caplog, *, k_high=None):
+def _log_synthetic_refusal(engine, provider, stored, host, mapped, caplog, *, k_high=None, site="match"):
     with caplog.at_level(logging.DEBUG):
         engine.ingest(stored)
         conn = engine._store.connection
@@ -261,7 +261,7 @@ def _log_synthetic_refusal(engine, provider, stored, host, mapped, caplog, *, k_
         conn.set_trace_callback(statements.append)
         try:
             engine._log_prepared_leaf_refusal(
-                "match", leaf, host, host, mapped, None, (len(host) if k_high is None else k_high, 0),
+                site, leaf, host, host, mapped, None, (len(host) if k_high is None else k_high, 0),
                 compaction._PreparedLeafRefusal(),
             )
         finally:
@@ -384,3 +384,38 @@ def test_d14_promoted_leaf_has_no_unmapped_diagnostics(engine, _isolated, caplog
 
     assert _isolated.counters["promoted"] >= 1
     assert not any(record.getMessage().startswith((_UNMAPPED, _OMITTED)) for record in caplog.records)
+
+
+def test_d17_input_refusal_logs_unmapped_rows_in_prefix_order(engine, provider, caplog):
+    sentinel = "PRIVATE_PAYLOAD_SENTINEL"
+    hidden = f"{sentinel} hidden"
+    shown = {"role": "assistant", "content": f"{sentinel} shown"}
+    stored = [{"role": "user", "content": hidden}, shown]
+    longer, unrelated = f"{hidden} é", f"unrelated {sentinel}"
+    host = [
+        {"role": "user", "content": longer, "message_uid": "synthetic-uid",
+         "api_content": sentinel, "display_kind": "steer"},
+        shown,
+        {"role": "user", "content": unrelated},
+    ]
+
+    # Exercise the input logger directly. The natural match already checks that
+    # the prepared leaf accounts for every host row it would remove.
+    _log_synthetic_refusal(engine, provider, stored, host, [None, 2, None], caplog, site="input")
+
+    messages = [record.getMessage() for record in caplog.records]
+    detail, = [message for message in messages if message.startswith(_DETAIL)]
+    assert detail.startswith(f"{_DETAIL}site=input slice=1..2/2 ")
+    assert " unmapped_in_prefix=2 " in detail
+    expected = [
+        f"{_UNMAPPED}site=input slice=1..2/2 prefix_index=0 role=user content_kind=str "
+        f"content_len={len(longer)} has_uid=1 has_api_content=1 api_len={len(sentinel)} display_kind=steer "
+        "hidden_prefix_n=1 hidden_prefix_id=1 hidden_equal_n=0",
+        f"{_UNMAPPED}site=input slice=1..2/2 prefix_index=2 role=user content_kind=str "
+        f"content_len={len(unrelated)} has_uid=0 has_api_content=0 api_len=-1 display_kind=none "
+        "hidden_prefix_n=0 hidden_prefix_id=none hidden_equal_n=0",
+    ]
+    start = messages.index(detail) + 1
+    assert messages[start:start + len(expected)] == expected
+    assert [message for message in messages if message.startswith((_UNMAPPED, _OMITTED))] == expected
+    assert all(sentinel not in message for message in messages)
