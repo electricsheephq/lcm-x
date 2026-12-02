@@ -183,19 +183,14 @@ def _digest(engine, row):
     return engine._retained_escape_digest(engine._message_replay_identity(row, strip_carrier=False))
 
 
-def _scan(engine, view, host, full_map, frontier, leading, tail, *, retry_boundary=None):
+def _scan(engine, view, host, full_map, frontier, leading, tail, *, retry_boundary=None, candidate=None):
     """Return one complete proof or the first failed position and reason."""
-    if not engine._retained_escape_memo_strict()[0]:
-        return {}, leading, "read_failed"
     for rows in (view, host):
         seen = set()
         for i, row in enumerate(rows):
             if id(row) in seen:
                 return {}, i, "repeated_object"
             seen.add(id(row))
-    carry = engine._load_compression_carry_ranges()
-    session, conversation = _binding(engine)
-    sessions = list(dict.fromkeys([session, *engine._identity_anchor_chain(), *(s for s, _, _ in carry)]))
     carrier_nodes, carrier = [], None
     if leading < len(view):
         head = view[leading]
@@ -211,6 +206,31 @@ def _scan(engine, view, host, full_map, frontier, leading, tail, *, retry_bounda
     boundary = next((i for i in range(start, tail)
                      if (sid := full_map.get(id(view[i]))) and (
                          sid == retry_boundary if retry_boundary is not None else sid > frontier)), tail)
+    boundary_id = full_map[id(view[boundary])] if boundary < tail else None
+    stamp = None
+    if candidate is not None:
+        # Replay digests omit some exact bytes. Fingerprint those bytes and
+        # the occurrence witnesses too, so changed rows get a fresh proof.
+        stamp = engine._retained_escape_digest((
+            leading, boundary_id, carrier_nodes,
+            [[(row.get("message_uid"), repr(row.get("timestamp")), _payload(row))
+              for row in rows[leading:boundary + (boundary_id is not None)]] for rows in (view, host)],
+        ))
+        if stamp == candidate.get("refusal_digest"):
+            return candidate, candidate.get("stop_position"), candidate.get("stop_reason")
+    window, position, reason = _prove(engine, view, host, frontier, leading, start, boundary,
+                                      boundary_id, carrier_nodes, carrier)
+    if stamp is not None and reason != "read_failed":
+        window["refusal_digest"] = stamp
+    return window, position, reason
+
+
+def _prove(engine, view, host, frontier, leading, start, boundary, boundary_id, carrier_nodes, carrier):
+    if not engine._retained_escape_memo_strict()[0]:
+        return {}, leading, "read_failed"
+    carry = engine._load_compression_carry_ranges()
+    session, conversation = _binding(engine)
+    sessions = list(dict.fromkeys([session, *engine._identity_anchor_chain(), *(s for s, _, _ in carry)]))
     # Check every position before the boundary even when there is no mapped end.
     rows = view[start:boundary]
     stamps = [_normalize_observed_at(row.get("timestamp")) for row in rows]
@@ -227,24 +247,31 @@ def _scan(engine, view, host, full_map, frontier, leading, tail, *, retry_bounda
             continue
         if sid <= frontier and engine._identity_anchor_owned(row, carry):
             by_stamp[stamp][sid] = row
+    uids = {r["message_uid"] for r in rows if isinstance(r.get("message_uid"), str) and r["message_uid"]}
+    lineage, error = engine._host_uid_lineage_key()
+    if error == "read_error":
+        return {}, leading, "read_failed"
+    bindings = engine._store.stuck_window_uid_witnesses(lineage, uids)
+    unstamped = {}
+    unstamped_matches = None
     if None in stamps:
-        # The unstamped prefix needs a whole-prefix uniqueness check, even with a UID.
-        for sid in sessions:
-            for row in engine._store.get_range(sid, start_id=1, end_id=frontier, limit=max(1, frontier),
-                                               conversation_id=conversation, include_blank_conversation=True):
-                if row.get("observed_at") is None and engine._identity_anchor_owned(row, carry):
-                    by_stamp[None][row["store_id"]] = row
+        ids = {bindings[uid] for row, stamp in zip(rows, stamps)
+               if stamp is None and isinstance(uid := row.get("message_uid"), str) and uid in bindings}
+        unstamped = {sid: row for sid, row in engine._store.get_batch(sorted(ids)).items()
+                     if sid <= frontier and row["observed_at"] is None
+                     and row["conversation_id"] in ("", conversation) and engine._identity_anchor_owned(row, carry)}
+        if unstamped:
+            unstamped_matches = engine._store.find_stuck_window_payload_matches(
+                conversation, sessions, frontier, unstamped.values(), limit=2 * len(rows),
+            )
+            by_stamp[None].update((row["store_id"], row) for row in unstamped_matches or ()
+                                  if engine._identity_anchor_owned(row, carry))
     exact = defaultdict(list)
     for stamp, matches in by_stamp.items():
         for sid, row in matches.items():
             for payload in _stored_payloads(engine, row):
                 exact[stamp, payload].append(sid)
     sources = {store_id for sid in sessions for _, _, store_id in engine._dag.get_leaf_sources_through(sid, frontier)}
-    uids = {r["message_uid"] for r in rows if isinstance(r.get("message_uid"), str) and r["message_uid"]}
-    lineage, error = engine._host_uid_lineage_key()
-    if error == "read_error":
-        return {}, leading, "read_failed"
-    bindings = engine._store.stuck_window_uid_witnesses(lineage, uids)
     used = set()
 
     def matches_host(i):
@@ -272,6 +299,8 @@ def _scan(engine, view, host, full_map, frontier, leading, tail, *, retry_bounda
         hits = exact.get((stamp, payload), ())
         uid = row.get("message_uid")
         witness = bindings.get(uid) if isinstance(uid, str) else None
+        if stamp is None and (unstamped_matches is None or witness not in unstamped):
+            return {}, i, "unstamped_unproven"
         if not hits:
             return {}, i, "lossy" if witness in by_stamp[stamp] else "no_stored_original"
         if len(hits) != 1:
@@ -284,10 +313,10 @@ def _scan(engine, view, host, full_map, frontier, leading, tail, *, retry_bounda
         used.add(sid)
         ids.append(sid)
         digests.append(_digest(engine, row))
-    if boundary == tail or not ids:
+    if boundary_id is None or not ids:
         return {}, boundary, "no_boundary"
     return dict(session=session, conversation=conversation, frontier=frontier, digests=digests, originals=ids,
-                first=ids[0], last=ids[-1], boundary=full_map[id(view[boundary])], carrier_nodes=carrier_nodes), start, None
+                first=ids[0], last=ids[-1], boundary=boundary_id, carrier_nodes=carrier_nodes), start, None
 
 
 @dataclass
@@ -310,6 +339,7 @@ class ResetPass:
     start: int = 0
     boundary: int = 0
     tail: int = 0
+    refusal_proof: tuple | None = None
 
     @classmethod
     def after_ingest(cls, engine, view, messages, host_pairs):
@@ -375,7 +405,7 @@ class ResetPass:
     def fresh_tail_start(self, working):
         return len(working) - (len(self.view) - self.tail)
 
-    def _window(self, *, retry=False):
+    def _window(self, *, retry=False, candidate=None):
         if self.full_map is None:
             self.full_map = self.engine._get_store_id_map_for_messages(self.view)
         leading = self.engine._leading_anchor_count(self.view)
@@ -399,7 +429,7 @@ class ResetPass:
             self.full_map[id(self.view[positions[0]])] = boundary
         return _scan(self.engine, self.view, self.host, self.full_map, self.record["frontier"] if retry
                      else self.engine._store_complete_frontier(), leading, self.tail,
-                     retry_boundary=self.record["boundary"] if retry else None)
+                     retry_boundary=self.record["boundary"] if retry else None, candidate=candidate)
 
     def validate(self, *, select=True):
         if not self.record or not self._active():
@@ -430,7 +460,10 @@ class ResetPass:
             # A third-pass publication can still be confirmed by the next ingest.
             if exhausted or not select:
                 return
-            window, start, reason = self._window(retry=self.retry)
+            proof = self._window(retry=self.retry, candidate=None if self.retry else {})
+            if not self.retry:
+                self.refusal_proof = proof
+            window, start, reason = proof
             if reason:
                 logger.info("LCM stuck-window reset not applied: row at position %d failed (%s)", start, reason)
                 return
@@ -476,7 +509,9 @@ class ResetPass:
             current = self.engine._store_complete_frontier()
             key = _keys(self.session)[0]
             try:
-                window, position, reason = self._window()
+                old = _read(self.store, key) or {}
+                same_frontier = _belongs(old, self.session, self.conversation) and old.get("frontier") == current
+                window, position, reason = self.refusal_proof or self._window(candidate=old if same_frontier else {})
             except Exception:
                 logger.debug("LCM stuck-window refusal scan failed", exc_info=True)
                 window, position, reason = {}, 0, "read_failed"

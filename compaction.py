@@ -4762,6 +4762,11 @@ class CompactionMixin:
                 state.working_messages = working_messages = working_messages[:reset.start] + working_messages[reset.boundary:]
                 state.pressure_messages = state.pressure_messages[:reset.start] + state.pressure_messages[reset.boundary:]
                 if reset.retry:
+                    # The verified carrier stays before the replayed run at B.
+                    replay, _, _, _ = self._committed_replay_drops(working_messages, reset.start)
+                    tail = reset.fresh_tail_start(working_messages)
+                    drops = {index for index in replay if index < tail}
+                    working_messages = [row for index, row in enumerate(working_messages) if index not in drops]
                     result = self._assemble_committed_compaction_context(
                         working_messages, state.anchor_source_messages, recovery_assembly_cap,
                     )

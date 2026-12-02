@@ -31,8 +31,10 @@ match count, the first and last stored IDs, and the boundary ID, or why the
 window cannot be reset. The user can run `/lcm doctor repair stuck-window apply`
 to arm the current session. A matching compaction pass can remove the copies
 from active context after a leaf publishes. The originals stay stored,
-summarized and searchable. If the preview reports `ambiguous_occurrence`, the
-user can start a new session.
+summarized and searchable. If the preview reports `ambiguous_occurrence` or
+`unstamped_unproven`, the user can start a new session. `unstamped_unproven`
+means the bounded search could not establish a unique original for an
+unstamped row.
 
 After `apply`, restart any other process that compresses this session, for
 example a second gateway on the same store. Until it restarts, that process does

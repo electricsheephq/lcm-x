@@ -1361,6 +1361,30 @@ class MessageStore:
         ).fetchall()
         return [self._row_to_dict(r) for r in rows]
 
+    def find_stuck_window_payload_matches(
+        self, conversation_id, session_ids, frontier, originals, *, limit,
+    ) -> list[dict] | None:
+        """Find exact-content candidates, or return None if the indexed search exceeds its budget."""
+        ids = []
+        for session in session_ids:
+            ids.extend(row[0] for row in select_conversation_range(
+                self._conn, "store_id", session, conversation_id, 0, frontier, limit - len(ids) + 1,
+            ))
+            if len(ids) > limit:
+                return None
+        # A tool result can have raw and externalized forms. Compare all
+        # candidates for its call ID, including NULL, against the exact payload.
+        keys = {(row["role"], (row["tool_call_id"] if row["role"] == "tool" else row["content"]) or "")
+                for row in originals}
+        rows = self._conn.execute(
+            f"""SELECT {_MESSAGE_SELECT_COLUMNS} FROM messages
+                WHERE store_id IN (SELECT value FROM json_each(?))
+                AND (role, COALESCE(CASE WHEN role = 'tool' THEN tool_call_id ELSE content END, ''))
+                    IN (SELECT json_extract(value, '$[0]'), json_extract(value, '$[1]') FROM json_each(?))""",
+            (json.dumps(ids), json.dumps(sorted(keys))),
+        )
+        return [self._row_to_dict(row) for row in rows]
+
     def find_session_tool_rows(self, session_id: str, tool_call_id: str, *, conversation_id: str,
                                tool_name: str) -> List[Dict[str, Any]]:
         """#773: this session's tool rows for ``tool_call_id`` in store order, in a conversation

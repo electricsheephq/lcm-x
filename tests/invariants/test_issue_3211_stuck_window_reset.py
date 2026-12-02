@@ -119,6 +119,46 @@ def test_reset_trimmed_store(stalled, tmp_path, lines):
         fresh.shutdown()
 
 
+def test_refusal_scan_does_not_load_history(stalled, monkeypatch):
+    from hermes_lcm import stuck_window
+
+    engine, view = stalled
+    candidate = _metadata(engine, CANDIDATE)
+    original = candidate["originals"][0]
+    with engine._store.atomic():
+        conn = engine._store.connection
+        conn.execute("UPDATE messages SET observed_at=NULL WHERE store_id=?", (original,))
+        conn.execute("DELETE FROM metadata WHERE key=?", (CANDIDATE,))
+    view = [view[0], {k: v for k, v in view[1].items() if k != "timestamp"}, *view[2:]]
+    limits = []
+    get_range = engine._store.get_range
+    boundary_map = {id(view[ESCAPED]): candidate["boundary"]}
+
+    def count_range(session_id, start_id=0, end_id=None, limit=1000, **kwargs):
+        limits.append(limit)
+        return get_range(session_id, start_id, end_id, limit, **kwargs)
+
+    monkeypatch.setattr(engine._store, "get_range", count_range)
+    refusal = stuck_window.ResetPass.for_view(engine, view, view, ())
+    refusal.full_map = boundary_map
+    refusal.remember_refusal()
+    assert all(limit <= len(candidate["originals"]) + 4 for limit in limits), limits
+    recorded = _metadata(engine, CANDIDATE)
+    assert recorded.get("originals") == candidate["originals"], (recorded, limits)
+
+    def unexpected_proof(*args, **kwargs):
+        pytest.fail("the same refused window should reuse its candidate")
+
+    with monkeypatch.context() as spy:
+        spy.setattr(stuck_window, "_prove", unexpected_proof)
+        repeated = stuck_window.ResetPass.for_view(engine, view, view, ())
+        repeated.full_map = boundary_map
+        repeated.remember_refusal()
+    repeated_candidate = _metadata(engine, CANDIDATE)
+    assert repeated_candidate["streak"] == recorded["streak"] + 1
+    assert repeated_candidate["originals"] == recorded["originals"]
+
+
 @pytest.mark.parametrize("shape", [
     "tool_pair", "empty_calls", "list_content", "externalized", "externalized_changed",
     "stored_name", "host_only_name",
@@ -516,6 +556,30 @@ def test_p_host_rejection_reuses_publication_then_adopts(stalled, lines):
     assert not any("reset adopted" in text for _, text in lines)
     _pass(engine, retry, lines)
     assert sum("reset adopted" in text for _, text in lines) == 1
+
+
+def test_rejected_reset_retry_drops_committed_sources(stalled, lines):
+    engine, view = stalled
+    _arm(engine)
+    before = _rows(engine)
+    tail = view[engine._fresh_tail_start(view):]
+    out, first = _pass(engine, view, lines)
+    record = _metadata(engine, RESET)
+    sources = set(engine._dag.get_node(record["node"]).source_ids)
+    assert record["boundary"] in sources and len(sources) >= 6
+    covered = {row["content"] for row in before if row["store_id"] in sources}
+    assert covered.isdisjoint(row["content"] for row in tail)
+    assert covered.isdisjoint(row["content"] for row in out)
+
+    engine.record_rejected_compaction()
+    engine.note_turn_complete()
+    retry, step = _pass(engine, view, lines)
+    assert step["frontier"] == first["frontier"]
+    assert covered.isdisjoint(row["content"] for row in retry)
+    summary = f"(d0, node {record['node']})]"
+    assert sum(row["content"].count(summary) for row in retry) == 1
+    assert retry[-len(tail):] == out[-len(tail):] == tail
+    assert _rows(engine) == before
 
 
 def test_t_spent_candidate_is_not_offered(stalled, lines):

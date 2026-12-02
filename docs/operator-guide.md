@@ -1478,7 +1478,9 @@ recorded window. It keeps the fresh tail and excludes the matched head copies
 from leaf selection. The host sees the removal after a leaf publishes. The
 originals stay stored, summarized and searchable. If the preview says
 `ambiguous_occurrence`, the store lacks the host identity evidence needed for
-this reset. The workaround is to start a new session.
+this reset. `unstamped_unproven` means the reset could not prove that a row
+without a timestamp has exactly one stored original within its search limit.
+In either case, the workaround is to start a new session.
 
 After `apply`, restart any other process that compresses this session, for
 example a second gateway on the same store. Until it restarts, that process does
