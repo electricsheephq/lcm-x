@@ -11152,6 +11152,7 @@ class LCMEngine(
         deadline: Optional[float] = None,
         force_overflow: bool = False,
         admit_uncached: Callable[[], str] | None = None,
+        lookup_stop_reason: str = "",
     ) -> tuple[int, int, int] | None:
         """Persist one same-depth condensation and return source/output tokens and level."""
         if not nodes:
@@ -11164,9 +11165,14 @@ class LCMEngine(
         if self._config.background_merge_prep_enabled:
             merge_key = (self._store.db_path, self._conversation_id)
             if leaf_prep._LEAF_PREP.has_cached_merge(*merge_key):
-                prepared = leaf_prep._LEAF_PREP.matching_merge(
-                    *merge_key, nodes, self._summary_frontier_nodes(), self._config,
-                )
+                try:
+                    prepared = leaf_prep._LEAF_PREP.matching_merge(
+                        *merge_key, nodes, self._summary_frontier_nodes(), self._config,
+                    )
+                except Exception as exc:
+                    if lookup_stop_reason and _is_sqlite_locked_error(exc):
+                        raise SweepBudgetExhausted(reason=lookup_stop_reason) from exc
+                    raise
         provenance: dict[str, str] = {}
         if prepared is not None:
             summary_text, level = prepared.summary, prepared.level
@@ -11306,6 +11312,7 @@ class LCMEngine(
         deadline: float,
         focus_topic: Optional[str] = None,
         on_stored: Callable[[int, int], None] | None = None,
+        on_cached_merge: Callable[[], None] | None = None,
     ) -> tuple[int, str]:
         """Condense an oversized summary frontier within the remaining sweep budget."""
         passes = 0
@@ -11333,14 +11340,22 @@ class LCMEngine(
         while self._summary_frontier_tokens() > target_tokens:
             cached = self._config.background_merge_prep_enabled and leaf_prep._LEAF_PREP.has_cached_merge(
                 self._store.db_path, self._conversation_id)
-            if not cached and (reason := foreground_stop_reason()):
-                return passes, reason
-            group = self._select_threshold_sweep_condensation_group()
-            if not group:
-                if cached and (reason := stop_without_group()):
-                    return passes, reason
-                return passes, "no_same_depth_condensation_group"
+            stop_at_entry = foreground_stop_reason()
+            if not cached and stop_at_entry:
+                return passes, stop_at_entry
+            try:
+                group = self._select_threshold_sweep_condensation_group()
+                if not group:
+                    reason = stop_without_group() if cached else ""
+                    return passes, reason or "no_same_depth_condensation_group"
+            except Exception as exc:
+                if cached and _is_sqlite_locked_error(exc):
+                    if stop_at_entry:
+                        return passes, stop_at_entry
+                    setattr(exc, "lcm_completed_condensation_passes", passes)
+                raise
             used_cached = cached
+            looking_up = cached
             try:
                 with self._condensation_in_flight(group) as fresh:
                     if fresh is None:
@@ -11348,11 +11363,13 @@ class LCMEngine(
                             return passes, reason
                         continue  # a selected node went away before registration (#667): select again
                     before = self._summary_frontier_tokens()
+                    looking_up = False
                     condensed = self._condense_summary_nodes(
                         fresh,
                         focus_topic=focus_topic,
                         deadline=deadline,
-                        **({"admit_uncached": admit_uncached} if cached else {}),
+                        **({"admit_uncached": admit_uncached, "lookup_stop_reason": stop_at_entry}
+                           if cached else {}),
                     )
                     if condensed is None:
                         return passes, "shutdown"
@@ -11362,6 +11379,8 @@ class LCMEngine(
                 return passes, "summary_result_rejected"  # #652: no level 3 node; the group stays on the frontier
             except Exception as exc:
                 if _is_sqlite_locked_error(exc):
+                    if looking_up and stop_at_entry:
+                        return passes, stop_at_entry
                     setattr(exc, "lcm_completed_condensation_passes", passes)
                     raise
                 logger.warning(
@@ -11371,7 +11390,11 @@ class LCMEngine(
                 )
                 return passes, "condensation_error"
             passes += 1
-            foreground_passes += not used_cached
+            if used_cached:
+                if on_cached_merge is not None:
+                    on_cached_merge()
+            else:
+                foreground_passes += 1
             self._no_progress_candidate = False  # #909/#651: a stored condensation is progress
             self._clear_persisted_no_progress_hold()
             hold = self._no_progress_hold
