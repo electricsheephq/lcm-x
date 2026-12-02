@@ -83,7 +83,7 @@ flowchart TD
   P -->|no| IDLE["Nothing is prepared"]
   P -->|yes| SL["Take the oldest whole chunk above the frontier"]
   SL --> G{"Call allowed?"}
-  G -->|no| WAIT["Wait for the window or the backoff"]
+  G -->|no| WAIT["Stop; the next turn tries again"]
   G -->|yes| SUM["One summary call, result kept in memory"]
   SUM -->|"more to cover"| SL
   SUM -->|"covered, or 16 leaves"| RDY["Prepared chain ready for the next pass"]
@@ -98,8 +98,13 @@ flowchart TD
 - **Call allowed:** preparation has its own limit
   (`background_leaf_prep_max_calls` per `background_leaf_prep_window_s`), needs
   at least two foreground calls left, and needs the summary route available.
-- **Covered:** down to the low-water mark, or the depth target when that is
-  lower, plus one chunk.
+- **Covered:** down to the low-water mark plus one chunk. While threshold
+  sweeps are on (`threshold_full_sweep_enabled`) and a depth target is set
+  below the low-water mark, the depth target takes its place.
+- **Never prepared:** nothing is prepared when the host allows a single
+  auxiliary compression call (`auxiliary.compression.max_concurrency: 1`),
+  while a provider quota stop is in force for the profile, when the low-water
+  mark is not positive, or when 2,000 or more rows wait above the frontier.
 
 ### At a compaction pass
 
@@ -116,7 +121,7 @@ flowchart TD
   M -->|no| REF
   RC -->|no| REF
   DG -->|no| REF
-  REF["Refuse: drop the rest of the chain, log the reason and one detail line"] --> FG["The foreground summarises that range"]
+  REF["Refuse: drop the rest of the chain and log the reason"] --> FG["The foreground summarises that range"]
 ```
 
 - A pass matches prepared leaves in its ordinary leaf loop whenever
@@ -133,6 +138,10 @@ flowchart TD
   represented in the prepared summary's sources.
 - **Stored rows unchanged:** the rows still match the digest taken at
   preparation.
+- **What a refusal logs:** every refusal writes the rejection line with its
+  reason. The detail line follows only for `host_unit_split`, the reason of a
+  failed check. A session, route or digest mismatch writes the rejection line
+  alone.
 
 When decision extraction is off and a threshold sweep is active, a ready chain
 is published before the summary block is condensed. Otherwise prepared leaves
@@ -143,8 +152,9 @@ whose preparation line is at or below 30% of the window.
 
 | Log line | Meaning |
 | --- | --- |
-| `LCM background leaf preparation call: ... leaf=N ... outcome=accepted` | One preparation call finished; `leaf` is its place in the chain |
-| `LCM summary spend guard tripped: N calls within ...` with N equal to `background_leaf_prep_max_calls` | Preparation's own limit was reached. Preparation stops for `summary_spend_backoff_seconds`; foreground summaries are not affected, although the line names the summarizer |
+| `LCM background leaf preparation call: ... leaf=N ... outcome=...` | One preparation call finished; `leaf` is its place in the chain; the outcome is `accepted`, `failed` or `quota_stop` |
+| `LCM background leaf preparation quota stop: ... leaf=N backoff_seconds=...` | The provider refused the call for quota or billing. Preparation pauses for the whole profile for `summary_spend_backoff_seconds` |
+| `LCM summary spend guard tripped: N calls within ...` | A spend guard reached its limit. The foreground guard and preparation's own guard write the same line. With N equal to `background_leaf_prep_max_calls` (8 by default, against 24 for the foreground's `summary_spend_max_calls`) it is preparation's guard: preparation stops for `summary_spend_backoff_seconds` and foreground summaries are not affected. If the two limits are set to the same number, the line alone does not say which guard it was |
 | `LCM promoted N prepared leaves: tokens_freed=...` | The pass published N prepared leaves |
 | `LCM prepared leaf promotion rejected: reason=... leaves=N` | A chain of N prepared leaves was dropped |
 | `LCM prepared leaf refusal detail: site=... slice=... tried=... first_diff=...` | Which row refused the chain and which check it failed (`site=match` for the probe, `site=input` for the real leaf input). For `site=match` the check is in `tried`; for `site=input`, `tried` is `na` and the check is in `empty_reason` |
@@ -157,6 +167,7 @@ whose preparation line is at or below 30% of the window.
 | `route_fingerprint_mismatch` | The summary route or its settings changed after the leaf was prepared |
 | `coverage_digest_mismatch` | The stored rows the leaf covers changed after it was prepared |
 | `fence_conflict` | Another publication took that position first, found while the leaf was being published |
+| `stale_evicted` | The process-wide cache of prepared leaves passed 64 and this conversation's chain was dropped to make room. It shows in the status counters only; no log line is written |
 
 The tool-group check treats a call and its result as one unit. It follows the
 rows the leaf reads, including stored rows the host list no longer shows, and
