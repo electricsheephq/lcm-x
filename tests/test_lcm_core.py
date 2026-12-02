@@ -839,6 +839,361 @@ class TestProviderPrefixedAuxiliaryCalls:
         assert seen["model"] == "gpt-oss-120b"
 
 
+class TestCodexModelRouteConsumers:
+    """Codex overrides must reach every ``apply_lcm_model_route`` consumer.
+
+    Every production auxiliary seam builds its own ``call_kwargs`` and routes
+    the configured model through ``apply_lcm_model_route``. A regression that
+    drops the routing call in one consumer silently pins that lane to the task
+    default provider even though the operator configured Codex, so each
+    consumer is exercised end-to-end with kwargs captured at the host seam:
+    the override must arrive as a split ``provider`` plus stripped ``model``,
+    never as an unsplit slug, and the plugin must never invent ``base_url``
+    alongside it. The no-override variants pin the other direction: with no
+    configured model the host kwargs carry no provider/model keys at all, so
+    Hermes task-default routing stays intact.
+    """
+
+    _CODEX_ROUTE_CASES = [
+        # Bare transport ID and ``custom:``-normalized form must route alike.
+        ("openai-codex/gpt-5.4-mini", "openai-codex", "gpt-5.4-mini"),
+        ("custom:openai-codex/gpt-5.4-mini", "openai-codex", "gpt-5.4-mini"),
+    ]
+
+    def _install_fake_auxiliary_client(self, monkeypatch, fake_call_llm):
+        auxiliary_client = ModuleType("agent.auxiliary_client")
+        auxiliary_client.call_llm = fake_call_llm
+        monkeypatch.setitem(sys.modules, "agent.auxiliary_client", auxiliary_client)
+
+    def _install_codex_registry(self, monkeypatch):
+        # Only the registry allowlist matters here; no named custom provider.
+        TestModelRouting()._install_fake_provider_modules(
+            monkeypatch, registry={"openai-codex": object()}
+        )
+
+    def _fake_response(self, content="ok", usage=None):
+        return SimpleNamespace(
+            choices=[SimpleNamespace(message=SimpleNamespace(content=content))],
+            usage=usage,
+        )
+
+    # -- summary escalation (escalation.summarize_with_escalation) ----------
+
+    @pytest.mark.parametrize(
+        "override, expected_provider, expected_model", _CODEX_ROUTE_CASES
+    )
+    def test_summary_escalation_routes_codex_provider_and_stripped_model(
+        self, monkeypatch, override, expected_provider, expected_model
+    ):
+        from hermes_lcm import escalation
+
+        calls = []
+        body = (
+            "- Decision: route auxiliary summaries through the Codex transport.\n"
+            "Expand for details about: Codex auxiliary routing"
+        )
+
+        def fake_call_llm(**kwargs):
+            calls.append(kwargs)
+            match = re.search(
+                r'<lcm-summary nonce="([0-9a-f]{32})">',
+                kwargs["messages"][0]["content"],
+            )
+            assert match is not None
+            return self._fake_response(
+                f'<lcm-summary nonce="{match.group(1)}">\n{body}\n</lcm-summary>'
+            )
+
+        self._install_fake_auxiliary_client(monkeypatch, fake_call_llm)
+        self._install_codex_registry(monkeypatch)
+
+        summary, level = escalation.summarize_with_escalation(
+            "Historical decision: route auxiliary summaries through Codex. " * 80,
+            source_tokens=800,
+            token_budget=100,
+            model=override,
+        )
+
+        assert (summary, level) == (body, 1)
+        assert len(calls) == 1
+        assert calls[0]["provider"] == expected_provider
+        assert calls[0]["model"] == expected_model
+        assert "base_url" not in calls[0]
+
+    def test_summary_escalation_without_override_keeps_task_default_route(
+        self, monkeypatch
+    ):
+        from hermes_lcm import escalation
+
+        calls = []
+        body = (
+            "- Decision: keep the task default auxiliary route when unset.\n"
+            "Expand for details about: task default routing"
+        )
+
+        def fake_call_llm(**kwargs):
+            calls.append(kwargs)
+            match = re.search(
+                r'<lcm-summary nonce="([0-9a-f]{32})">',
+                kwargs["messages"][0]["content"],
+            )
+            assert match is not None
+            return self._fake_response(
+                f'<lcm-summary nonce="{match.group(1)}">\n{body}\n</lcm-summary>'
+            )
+
+        self._install_fake_auxiliary_client(monkeypatch, fake_call_llm)
+        self._install_codex_registry(monkeypatch)
+
+        summary, level = escalation.summarize_with_escalation(
+            "Historical decision: keep task default routing. " * 80,
+            source_tokens=800,
+            token_budget=100,
+        )
+
+        assert (summary, level) == (body, 1)
+        assert len(calls) == 1
+        assert "provider" not in calls[0]
+        assert "model" not in calls[0]
+        assert "base_url" not in calls[0]
+
+    # -- expansion synthesis (expand_query_tools) ----------------------------
+
+    @pytest.mark.parametrize(
+        "override, expected_provider, expected_model", _CODEX_ROUTE_CASES
+    )
+    def test_expansion_synthesis_routes_codex_provider_and_stripped_model(
+        self, monkeypatch, override, expected_provider, expected_model
+    ):
+        from hermes_lcm.expand_query_tools import _synthesize_expansion_answer
+
+        seen = {}
+
+        def fake_call_llm(**kwargs):
+            seen.update(kwargs)
+            return self._fake_response("grounded expansion answer")
+
+        self._install_fake_auxiliary_client(monkeypatch, fake_call_llm)
+        self._install_codex_registry(monkeypatch)
+
+        result = _synthesize_expansion_answer(
+            prompt="How are auxiliary summaries routed?",
+            context_blocks=[{"content": "summaries route through the auxiliary lane"}],
+            model=override,
+            max_tokens=300,
+            timeout=12,
+        )
+
+        assert result == "grounded expansion answer"
+        assert seen["task"] == "compression"
+        assert seen["provider"] == expected_provider
+        assert seen["model"] == expected_model
+        assert "base_url" not in seen
+
+    def test_expansion_synthesis_without_override_keeps_task_default_route(
+        self, monkeypatch
+    ):
+        from hermes_lcm.expand_query_tools import _synthesize_expansion_answer
+
+        seen = {}
+
+        def fake_call_llm(**kwargs):
+            seen.update(kwargs)
+            return self._fake_response("grounded expansion answer")
+
+        self._install_fake_auxiliary_client(monkeypatch, fake_call_llm)
+        self._install_codex_registry(monkeypatch)
+
+        result = _synthesize_expansion_answer(
+            prompt="How are auxiliary summaries routed?",
+            context_blocks=[{"content": "summaries route through the auxiliary lane"}],
+            model="",
+            max_tokens=300,
+            timeout=12,
+        )
+
+        assert result == "grounded expansion answer"
+        assert "provider" not in seen
+        assert "model" not in seen
+        assert "base_url" not in seen
+
+    # -- memory extraction (extraction) ---------------------------------------
+
+    @pytest.mark.parametrize(
+        "override, expected_provider, expected_model", _CODEX_ROUTE_CASES
+    )
+    def test_extraction_call_routes_codex_provider_and_stripped_model(
+        self, monkeypatch, override, expected_provider, expected_model
+    ):
+        from hermes_lcm.extraction import _call_extraction_llm
+
+        seen = {}
+
+        def fake_call_llm(**kwargs):
+            seen.update(kwargs)
+            return self._fake_response("- Decision: route extraction through Codex.")
+
+        self._install_fake_auxiliary_client(monkeypatch, fake_call_llm)
+        self._install_codex_registry(monkeypatch)
+
+        # A swallowed exception here returns None, so a broken route fails.
+        result = _call_extraction_llm("historical segment", model=override, timeout=9.5)
+
+        assert result == "- Decision: route extraction through Codex."
+        assert seen["task"] == "extraction"
+        assert seen["timeout"] == 9.5
+        assert seen["provider"] == expected_provider
+        assert seen["model"] == expected_model
+        assert "base_url" not in seen
+
+    def test_extraction_call_without_override_keeps_task_default_route(
+        self, monkeypatch
+    ):
+        from hermes_lcm.extraction import _call_extraction_llm
+
+        seen = {}
+
+        def fake_call_llm(**kwargs):
+            seen.update(kwargs)
+            return self._fake_response("- Decision: keep the task default lane.")
+
+        self._install_fake_auxiliary_client(monkeypatch, fake_call_llm)
+        self._install_codex_registry(monkeypatch)
+
+        result = _call_extraction_llm("historical segment")
+
+        assert result == "- Decision: keep the task default lane."
+        assert "provider" not in seen
+        assert "model" not in seen
+        assert "base_url" not in seen
+
+    # -- structured assertion extraction (assertion_extraction) ---------------
+
+    @pytest.mark.parametrize(
+        "override, expected_provider, expected_model", _CODEX_ROUTE_CASES
+    )
+    def test_structured_assertion_call_routes_codex_provider_and_stripped_model(
+        self, monkeypatch, override, expected_provider, expected_model
+    ):
+        from hermes_lcm.assertion_extraction import _call_structured_assertion_llm
+
+        seen = {}
+        payload = '{"assertions": [], "relations": []}'
+
+        def fake_call_llm(**kwargs):
+            seen.update(kwargs)
+            return self._fake_response(
+                payload, usage=SimpleNamespace(input_tokens=110, output_tokens=24)
+            )
+
+        self._install_fake_auxiliary_client(monkeypatch, fake_call_llm)
+        self._install_codex_registry(monkeypatch)
+
+        content, input_tokens, output_tokens = _call_structured_assertion_llm(
+            "extract exact assertions from this snapshot", override, 4.0
+        )
+
+        assert content == payload
+        assert (input_tokens, output_tokens) == (110, 24)
+        assert seen["task"] == "assertion_extraction"
+        assert seen["timeout"] == 4.0
+        assert seen["provider"] == expected_provider
+        assert seen["model"] == expected_model
+        assert "base_url" not in seen
+
+    def test_structured_assertion_call_without_override_keeps_task_default_route(
+        self, monkeypatch
+    ):
+        from hermes_lcm.assertion_extraction import _call_structured_assertion_llm
+
+        seen = {}
+        payload = '{"assertions": [], "relations": []}'
+
+        def fake_call_llm(**kwargs):
+            seen.update(kwargs)
+            return self._fake_response(payload)
+
+        self._install_fake_auxiliary_client(monkeypatch, fake_call_llm)
+        self._install_codex_registry(monkeypatch)
+
+        content, input_tokens, output_tokens = _call_structured_assertion_llm(
+            "extract exact assertions from this snapshot", "", 4.0
+        )
+
+        assert content == payload
+        assert (input_tokens, output_tokens) == (0, 0)
+        assert "provider" not in seen
+        assert "model" not in seen
+        assert "base_url" not in seen
+
+    # -- selective evidence selector (selective_compiler) ----------------------
+
+    @pytest.mark.parametrize(
+        "override, expected_provider, expected_model", _CODEX_ROUTE_CASES
+    )
+    def test_selective_selector_routes_codex_provider_and_stripped_model(
+        self, monkeypatch, override, expected_provider, expected_model
+    ):
+        from hermes_lcm.selective_compiler import call_selective_auxiliary_selector
+
+        seen = {}
+        proposal_payload = json.dumps({"version": "selective-evidence-selector-v1", "selections": []})
+
+        def fake_call_llm(**kwargs):
+            seen.update(kwargs)
+            # No provider/model on the response: provenance must fall back to
+            # the routed kwargs, proving the route reached the seam.
+            return self._fake_response(
+                proposal_payload, usage=SimpleNamespace(prompt_tokens=90, completion_tokens=15)
+            )
+
+        self._install_fake_auxiliary_client(monkeypatch, fake_call_llm)
+        self._install_codex_registry(monkeypatch)
+
+        proposal, provenance = call_selective_auxiliary_selector(
+            {"status": "selector_required", "prompt": "Select the evidence handles."},
+            model=override,
+            timeout_seconds=3.0,
+        )
+
+        assert proposal == {"version": "selective-evidence-selector-v1", "selections": []}
+        assert seen["task"] == "selective_evidence_selector"
+        assert seen["timeout"] == 3.0
+        assert seen["provider"] == expected_provider
+        assert seen["model"] == expected_model
+        assert "base_url" not in seen
+        assert provenance["provider"] == expected_provider
+        assert provenance["model"] == expected_model
+        assert (provenance["input_tokens"], provenance["output_tokens"]) == (90, 15)
+
+    def test_selective_selector_without_override_keeps_task_default_route(
+        self, monkeypatch
+    ):
+        from hermes_lcm.selective_compiler import call_selective_auxiliary_selector
+
+        seen = {}
+        proposal_payload = json.dumps({"version": "selective-evidence-selector-v1", "selections": []})
+
+        def fake_call_llm(**kwargs):
+            seen.update(kwargs)
+            return self._fake_response(proposal_payload)
+
+        self._install_fake_auxiliary_client(monkeypatch, fake_call_llm)
+        self._install_codex_registry(monkeypatch)
+
+        proposal, provenance = call_selective_auxiliary_selector(
+            {"status": "selector_required", "prompt": "Select the evidence handles."},
+        )
+
+        assert proposal == {"version": "selective-evidence-selector-v1", "selections": []}
+        assert "provider" not in seen
+        assert "model" not in seen
+        assert "base_url" not in seen
+        # The seam's documented provenance fallbacks, not a routed provider.
+        assert provenance["provider"] == "hermes_auxiliary"
+        assert provenance["model"] == "task_default"
+
+
 class TestConfig:
     def test_defaults(self):
         c = LCMConfig()
