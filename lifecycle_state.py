@@ -51,6 +51,8 @@ def reowned_emission_prefix(prefix: str) -> str:
 # #2938: a window of a session may adopt the published frontier of another window of the same session only when
 # that window served no turn for this long, its process is gone, or it is this engine's own earlier binding.
 FRONTIER_ADOPTION_GRACE_S = 600.0
+# #2938: the window-binding record is written without waiting on another connection's write lock.
+WINDOW_BINDING_BUSY_TIMEOUT_MS = 50
 
 
 def window_binding_key(conversation_id: str) -> str:
@@ -990,21 +992,27 @@ class LifecycleStateStore:
 
     @_synchronized
     def record_window_binding(self, conversation_id: str | None, session_id: str | None, engine_token: str) -> None:
-        """#2938: name the process and engine that bound this conversation for this session (no DDL)."""
+        """#2938: name the process and engine that bound this conversation for this session (no DDL).
+
+        The write never waits on another connection's write lock: a session start must not stall for the busy
+        timeout. Under a held lock it raises at once and the previous record stays; adoption treats a record older
+        than the window's latest bind as no evidence of a gone or left window (`_window_adoption_reason`).
+        """
         if not conversation_id or not session_id:
             return
         record = {"v": 1, "session_id": session_id, "pid": os.getpid(), "host": _process_host(),
                   "engine": engine_token, "bound_at": time.time()}
+        conn = sqlite3.connect(str(self.db_path), timeout=WINDOW_BINDING_BUSY_TIMEOUT_MS / 1000.0,
+                               isolation_level=None)
         try:
-            self._conn.execute(
+            conn.execute(f"PRAGMA busy_timeout={WINDOW_BINDING_BUSY_TIMEOUT_MS}")
+            conn.execute(
                 "INSERT INTO metadata (key, value) VALUES (?, ?) "
                 "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
                 (window_binding_key(conversation_id), json.dumps(record, sort_keys=True)),
             )
-            self._conn.commit()
-        except sqlite3.Error:
-            self._conn.rollback()
-            raise
+        finally:
+            conn.close()
 
     def _window_adoption_reason(
         self, conn: sqlite3.Connection, other: LifecycleState, session_id: str, engine_token: str, now: float,
@@ -1032,8 +1040,8 @@ class LifecycleStateStore:
                     and not (bound_elsewhere and bound_elsewhere(session_id, other.conversation_id))):
                 return "left"  # this engine made the latest bind of that window, has rebound since, and no other
                 # live engine of this process is bound to it
-            if pid != os.getpid() and not _pid_running(pid):
-                return "gone"
+            if pid != os.getpid() and not _pid_running(pid) and (other.current_bound_at or 0) <= bound_at:
+                return "gone"  # a record older than the window's latest bind (its write was skipped) proves nothing
         stored = conn.execute(
             "SELECT MAX(ingested_at) FROM messages WHERE session_id = ? AND conversation_id = ?",
             (session_id, other.conversation_id),
