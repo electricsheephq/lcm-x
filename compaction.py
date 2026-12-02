@@ -2127,7 +2127,8 @@ class CompactionMixin:
                 chunk = self._identity_anchor_extend_chunk(list(candidate_raw[:k]), candidate_raw)
                 covered = list(leaf.covered_store_ids)  # review r1 F1: the summary's text and the consumption
                 if self._prepared_chunk_consumption(
-                    chunk, working_messages, accounted_ids, dependent_reply_message_ids, detail=detail, k=k,
+                    chunk, working_messages, accounted_ids, dependent_reply_message_ids,
+                    prepared_end=last, fresh_tail_start=fresh_tail_start, detail=detail, k=k,
                 ) == (covered, covered):
                     return leaf, chunk, promotion_target
             self._reject_prepared_chain(leaf, "host_unit_split")
@@ -2139,6 +2140,41 @@ class CompactionMixin:
             return None
         self._reject_prepared_chain(leaf, reason)
         return None
+
+    @staticmethod
+    def _prepared_host_group_intact(removed, working_messages):
+        """Check tool pairs across the prefix the prepared leaf would actually remove."""
+        if not removed:
+            return True
+        callers, unmatched_results = set(), set()
+        for row in removed:
+            role = row.get("role")
+            if role in ("user", "system"):
+                callers.clear()
+                unmatched_results.clear()
+            elif role == "assistant":
+                opens = {_tool_call_id(call) for call in row.get("tool_calls") or ()} - {""}
+                callers.update(opens)
+                unmatched_results.difference_update(opens)
+            elif role == "tool":
+                result = str(row.get("tool_call_id") or "").strip()
+                if result and result not in callers:
+                    unmatched_results.add(result)
+        if not callers and not unmatched_results:
+            return True
+        end = next(i + 1 for i, row in enumerate(working_messages) if row is removed[-1])
+        for row in working_messages[end:]:
+            role = row.get("role")
+            if role in ("user", "system"):
+                break
+            if role == "assistant":
+                opens = {_tool_call_id(call) for call in row.get("tool_calls") or ()} - {""}
+                if opens & unmatched_results:
+                    return False
+                callers.difference_update(opens)  # a reused ID belongs to the newer caller
+            elif role == "tool" and str(row.get("tool_call_id") or "").strip() in callers:
+                return False
+        return True
 
     def _prepared_rows_represented(self, removed, anchored, dependents, coverage, witnesses):
         """Check each removed host row against the prepared leaf's sources."""
@@ -2164,6 +2200,7 @@ class CompactionMixin:
         return True
 
     def _prepared_chunk_consumption(self, chunk, working_messages, accounted_ids, dependent_reply_message_ids, *,
+                                    prepared_end: int | None = None, fresh_tail_start: int | None = None,
                                     detail: _PreparedLeafRefusal | None = None, k: int = 0):
         """(summary lineage ids, consumed ids) of a leaf over ``chunk``, built as the leaf loop builds its input and
         claims; None when no leaf can start there. The loop's store-complete state is restored afterwards."""
@@ -2185,7 +2222,7 @@ class CompactionMixin:
             anchored_input = self._identity_anchor_summary_input(
                 selected_input, self._compress_run.store_ids_by_message_id, working_messages, chunk,
                 budget=max(1, int(self._config.leaf_chunk_tokens)), accounted_ids=list(accounted_ids),
-                prepared_witnesses=witnesses,
+                prepared_witnesses=witnesses, prepared_end=prepared_end, fresh_tail_start=fresh_tail_start,
             )
             if anchored_input == []:
                 return None
@@ -2196,6 +2233,9 @@ class CompactionMixin:
             _, _, removed, lineage, consumed = self._leaf_consumption(
                 chunk, summary_input_chunk, sources, anchored_input, anchor_claims, dependent_reply_message_ids,
             )
+            if prepared_end is not None and not self._prepared_host_group_intact(removed, working_messages):
+                none_reason = "removed_tool_group"
+                return None
             if not self._prepared_rows_represented(
                 removed, anchored_input, dependent_reply_message_ids, lineage, witnesses,
             ):
@@ -4814,7 +4854,8 @@ class CompactionMixin:
             selected_input, self._compress_run.store_ids_by_message_id, state.working_messages, leaf.selected_raw_chunk,
             budget=max(1, int(self._config.leaf_chunk_tokens)), accounted_ids=leaf.publication_excluded_store_ids,
             copy_lookup=leaf.copy_lookup[0] if leaf.copy_lookup else None,
-            **({"prepared_witnesses": witnesses} if witnesses is not None else {}),
+            **({"prepared_witnesses": witnesses, "prepared_end": leaf.prepared.covered_store_ids[-1],
+                "fresh_tail_start": leaf.fresh_tail_start or None} if leaf.prepared is not None else {}),
         )
         if state.threshold_full_sweep_active and sweep_step_done("identity_anchor", step_started) >= state.budget.step_deadline:
             state.sweep_stop_reason = "time_budget_exhausted"
@@ -4839,22 +4880,27 @@ class CompactionMixin:
         leaf.summary_order = order if rank and None not in order.values() else None
         if leaf.prepared is not None:
             consumption = None
+            reason = "empty_summary_input"
             if leaf.summary_input_chunk:
                 _, _, removed, lineage, consumed = self._leaf_consumption(
                     leaf.selected_raw_chunk, leaf.summary_input_chunk, leaf.sources, leaf.anchored_input,
                     leaf.anchor_claims, dependent_reply_message_ids,
                 )
                 covered = list(leaf.prepared.covered_store_ids)
-                if lineage == consumed == covered and self._prepared_rows_represented(
-                    removed, leaf.anchored_input, dependent_reply_message_ids, covered, witnesses,
-                ):
-                    return "next", None
                 consumption = lineage, consumed
+                reason = ""
+                if lineage == consumed == covered:
+                    if not self._prepared_host_group_intact(removed, state.working_messages):
+                        reason = "removed_tool_group"
+                    elif self._prepared_rows_represented(
+                        removed, leaf.anchored_input, dependent_reply_message_ids, covered, witnesses,
+                    ):
+                        return "next", None
             self._reject_prepared_chain(leaf.prepared, "host_unit_split")  # the pass reruns on its own chunk
             detail = _PreparedLeafRefusal()
             with detail.guard(report_failure=True) as emit:
                 if emit and logger.isEnabledFor(logging.INFO):
-                    probe = _PreparedLeafProbe(consumption, "empty_summary_input" if consumption is None else "")
+                    probe = _PreparedLeafProbe(consumption, reason)
                     self._capture_prepared_leaf_walk(probe)
                     detail.probe = probe
                     candidate = state.working_messages[leaf.leading_anchor_count:leaf.fresh_tail_start]

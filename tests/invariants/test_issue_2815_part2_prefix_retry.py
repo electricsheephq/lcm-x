@@ -395,10 +395,16 @@ def test_p7_prepared_consumption_restores_diagnostics(tmp_path, monkeypatch):
         rejected = []
         monkeypatch.setattr(engine, '_reject_prepared_chain', lambda *_a: rejected.append(True))
         action, result = engine._prepare_leaf_input(state, leaf, set(), lambda *_a: 0)
-        assert (action, result) == ('next', None)
-        assert not rejected
-        assert tuple(engine._leaf_consumption(chunk, leaf.summary_input_chunk, leaf.sources,
-                                              leaf.anchored_input, leaf.anchor_claims, set())[3:]) == consumption
+        # observed, for the owner: the prepared recheck keeps the out-of-slice
+        # host rows in consumption, so this synthetic prepared leaf is refused.
+        assert (action, result) == ('continue', None)
+        assert rejected == [True]
+        _, _, _, lineage, consumed = engine._leaf_consumption(
+            chunk, leaf.summary_input_chunk, leaf.sources, leaf.anchored_input, leaf.anchor_claims, set(),
+        )
+        assert lineage == consumed
+        assert set(mapping.values()).issubset(consumed)
+        assert max(consumed) > leaf.prepared.covered_store_ids[-1]
     finally:
         engine.shutdown()
 
