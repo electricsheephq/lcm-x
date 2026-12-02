@@ -1148,6 +1148,7 @@ ENV_FIELD_SPECS: tuple[_EnvFieldSpec, ...] = (
     _EnvFieldSpec("background_leaf_prep_enabled", "LCM_BACKGROUND_LEAF_PREP_ENABLED", bool),
     _EnvFieldSpec("background_leaf_prep_max_calls", "LCM_BACKGROUND_LEAF_PREP_MAX_CALLS", int),
     _EnvFieldSpec("background_leaf_prep_window_s", "LCM_BACKGROUND_LEAF_PREP_WINDOW_S", float),
+    _EnvFieldSpec("background_merge_prep_enabled", "LCM_BACKGROUND_MERGE_PREP_ENABLED", bool),
 )
 
 _PARSER_BY_TYPE = {
@@ -1644,6 +1645,7 @@ class LCMConfig:
     turn_start_defer_ceiling: float = 0.0
     # #2924: the effective host idle limit, if enabled; appended last for the same reason.
     hermes_context_timeout_seconds: float = 0.0
+    background_merge_prep_enabled: bool = False
 
     def __post_init__(self):
         self.turn_start_defer_ceiling = _parse_turn_start_defer_ceiling(

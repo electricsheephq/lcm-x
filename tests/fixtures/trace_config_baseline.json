@@ -9,6 +9,7 @@
     "assertion_extraction_timeout_seconds": 30.0,
     "assertions_enabled": false,
     "background_leaf_prep_enabled": false,
+    "background_merge_prep_enabled": false,
     "background_leaf_prep_max_calls": 8,
     "background_leaf_prep_window_s": 600.0,
     "cache_friendly_condensation_enabled": false,
