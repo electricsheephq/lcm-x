@@ -145,7 +145,7 @@ This tree is
 (plugin `hermes-lcm-x`, engine `lcm-x`), a patch release on [`v0.31.0`](https://github.com/electricsheephq/lcm-x/releases/tag/v0.31.0),
 first tagged as the `v0.31.1-rc1` release candidate. The [releases page](https://github.com/electricsheephq/lcm-x/releases) marks the latest stable release.
 Compaction no longer stalls after a pass escapes more retained rows than its memo keeps (#2819), and with background
-leaf preparation on (off by default), prepared leaves match more often, and a prepared leaf no longer leaves a message out of view in the rare row orders of #3191.
+leaf preparation on (off by default), prepared leaves match more often, and the rare row orders of #3191 no longer leave a user's message out of both the summary and the view.
 See [project status](docs/project-status.md) for the release summary,
 the disclosed qualification decisions and current work.
 It requires Hermes 0.21.3 or newer (#1080). It carries
