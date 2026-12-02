@@ -336,3 +336,36 @@ def test_f3_cross_process_left_rule_measured(open_engine, summary_calls, monkeyp
           f"A_bound={_state(a, S).current_session_id is not None}")
     counts = Counter(r["content"] for r in rows)
     assert all(n == 1 for n in counts.values()), "a row is stored twice"
+
+
+def test_idle_rule_takeover_of_a_live_idle_window_then_its_next_turns(open_engine, summary_calls):  # noqa: F811
+    """add14 item 3(b), a MEASUREMENT: the gateway takes over the live but idle session-id window through the idle rule;
+    the idle window then serves more turns. Records whether every row ends covered or in a live window's context, whether
+    the idle window heals (bound again and covering its new rows), and whether any of its rows moves to the gateway."""
+    from collections import Counter
+    source = open_engine()
+    own, host = _seed(source)
+    gateway = open_engine()
+    _bind_gateway(gateway)
+    _age(gateway, S, FRONTIER_ADOPTION_GRACE_S + 1)
+    view = own + turns("gw", 10, 50000)
+    gateway.ingest(list(view))
+    view = list(gateway.compress(list(view)))
+    adoption = gateway._store.read_metadata_json(f"adopted_frontier:{G}")
+    for p in range(4):
+        host = host + turns(f"s{p}", 2, 70000 + 100 * p)
+        source.ingest(list(host))
+        host = list(source.compress(list(host)))
+        view = view + turns(f"g{p}", 1, 85000 + 100 * p)
+        gateway.ingest(list(view))
+        view = list(gateway.compress(list(view)))
+    rows = source._store.get_session_messages(S)
+    covered = {i for n in source._dag.get_session_nodes(S) if n.source_type == "messages" for i in n.source_ids}
+    live = {c: int(_state(source, c).current_frontier_store_id or 0) for c in (S, G)
+            if _state(source, c).current_session_id is not None}
+    lost = [r["store_id"] for r in rows if r["store_id"] not in covered
+            and not (r.get("conversation_id") in live and r["store_id"] > live[r["conversation_id"]])]
+    moved = [r["store_id"] for r in rows if r["content"].startswith("[s") and r.get("conversation_id") == G]
+    print(f"\nIDLEMEASURE adoption={adoption and adoption['reason']} S_live={S in live} lost={lost} moved={moved} "
+          f"source_status={source.last_compression_status} live={live}")
+    assert all(n == 1 for n in Counter(r["content"] for r in rows).values()), "a row is stored twice"
