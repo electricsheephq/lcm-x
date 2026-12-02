@@ -957,6 +957,7 @@ def test_rollback_restores_ownership_nodes_and_both_frontiers(open_engine, monke
     assert _frontier(engine) == adoption["frontier"] <= old.current_frontier_store_id
     # I14, directly: no row of the session at or below the gateway's frontier is left without a covering summary. (The
     # in-callback "session-id window unbound" check above held before staging here: the takeover had retired it.)
-    covered = {sid for node in engine._dag.get_session_nodes(SESSION) for sid in node.source_ids}
+    covered = {sid for node in engine._dag.get_session_nodes(SESSION) if node.source_type == "messages"
+               for sid in node.source_ids}
     assert not [r["store_id"] for r in engine._store.get_session_messages(SESSION)
                 if r["store_id"] <= _frontier(engine) and r["store_id"] not in covered]

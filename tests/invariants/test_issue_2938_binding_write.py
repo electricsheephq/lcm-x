@@ -219,6 +219,7 @@ def test_retired_live_source_that_rebinds_and_publishes_during_the_adopters_pass
 
     source = open_engine()
     own, host = _seed(source)
+    raw_turns = {"own": own}
     state = _state(source, S)
     record = dict(_record(source, S), pid=_dead_pid(), host=_process_host(), engine="p1-engine")
     assert record["bound_at"] >= state.current_bound_at  # the hole: a stale record that passes the freshness check
@@ -232,7 +233,8 @@ def test_retired_live_source_that_rebinds_and_publishes_during_the_adopters_pass
 
     def source_pass():
         nonlocal host
-        host = host + turns("src-late", 4, 70000)
+        raw_turns["src-late"] = turns("src-late", 4, 70000)
+        host = host + raw_turns["src-late"]
         source.ingest(list(host))
         host = list(source.compress(list(host)))
         inner["status"] = source.last_compression_status
@@ -258,8 +260,10 @@ def test_retired_live_source_that_rebinds_and_publishes_during_the_adopters_pass
 
     source._lifecycle.rebind_own_finalized = spy
     engine_module.summarize_with_escalation = summarize
-    view = own + turns("gw", 10, 50000)
+    raw_turns["gw"] = turns("gw", 10, 50000)
+    view = own + raw_turns["gw"]
     out = {}
+    published = {}
     try:
         gateway.ingest(list(view))
         runner = threading.Thread(target=lambda: out.setdefault("view", list(gateway.compress(list(view)))),
@@ -269,6 +273,7 @@ def test_retired_live_source_that_rebinds_and_publishes_during_the_adopters_pass
         assert not runner.is_alive()
     finally:
         engine_module.summarize_with_escalation = real
+    published["gateway"] = gateway.last_compression_status
     assert inner["ran"], "the gateway never summarized: no takeover happened"
     adoption = gateway._store.read_metadata_json(f"adopted_frontier:{G}")
     assert adoption and adoption["reason"] == "gone"
@@ -280,29 +285,41 @@ def test_retired_live_source_that_rebinds_and_publishes_during_the_adopters_pass
     # Both windows' next passes.
     if not race:
         source_pass()
-    host = host + turns("src-next", 2, 80000)
+    raw_turns["src-next"] = turns("src-next", 2, 80000)
+    host = host + raw_turns["src-next"]
     source.ingest(list(host))
     source.compress(list(host))
-    sent_view = list(view)
-    view = out["view"] + turns("gw-next", 2, 85000)  # the host sends back what the pass returned
+    raw_turns["gw-next"] = turns("gw-next", 2, 85000)
+    view = out["view"] + raw_turns["gw-next"]  # the host sends back what the pass returned
     gateway.ingest(list(view))
     gateway.compress(list(view))
 
     rows = source._store.get_session_messages(S)
-    digests = Counter((r["role"], sha256(r["content"].encode()).hexdigest()) for r in rows)
-    sent = {(m["role"], sha256(m["content"].encode()).hexdigest()) for m in host + sent_view + view
-            if isinstance(m.get("content"), str) and "[" in m["content"] and "summary" not in m["content"].lower()}
     by_digest = {}
     for r in rows:
         by_digest.setdefault((r["role"], sha256(r["content"].encode()).hexdigest()), []).append(
             (r["store_id"], r.get("conversation_id"), r["content"][:40]))
-    dupes = {k: v for k, v in by_digest.items() if len(v) > 1}
-    assert not dupes, "a row is stored twice: " + repr(list(dupes.values())[:4])
-    assert not sent - set(digests), "a row is lost"
+    raw = [m for tag in raw_turns for m in raw_turns[tag]]  # every turn any host ever sent, before any compaction
+    for m in raw:
+        key = (m["role"], sha256(m["content"].encode()).hexdigest())
+        assert len(by_digest.get(key, [])) == 1, f"{m['content'][:40]!r} stored {len(by_digest.get(key, []))} times"
     covered = Counter(i for n in source._dag.get_session_nodes(S) if n.source_type == "messages"
                       for i in n.source_ids)
+    assert covered, "no summary covers any row"
     assert all(n == 1 for n in covered.values()), f"two summaries cover one row: {covered.most_common(3)}"
     assert set(covered) <= {r["store_id"] for r in rows}
+    for conversation in (S, G):  # each window's frontier never passes a row of that window no summary covers
+        state = _state(source, conversation)
+        frontier = int(state.current_frontier_store_id or state.last_finalized_frontier_store_id or 0)
+        gaps = [r["store_id"] for r in rows if r.get("conversation_id") == conversation
+                and r["store_id"] <= frontier and r["store_id"] not in covered]
+        assert not gaps, f"{conversation}: frontier {frontier} passes its uncovered rows {gaps[:5]}"
+    # Across windows: the other window's rows below a frontier stay in that window's live context; a later takeover
+    # cuts at the first uncovered row of the session (asserted by the port cells), so it never passes them.
+    if race:  # which side published inside the race: the retired source; the adopter's publication was refused
+        assert inner["status"] == "compacted" and published["gateway"] == "error", (inner, published)
+    else:
+        assert published["gateway"] == "compacted", published
 
 
 def test_same_tick_rebind_to_the_rotated_session_names_the_rotated_session(open_engine, monkeypatch):  # noqa: F811
@@ -321,3 +338,64 @@ def test_same_tick_rebind_to_the_rotated_session_names_the_rotated_session(open_
     assert _state(engine, G).current_session_id == rotated
     record = _record(engine, G)
     assert record["bound_at"] == tick and record["session_id"] == rotated, record
+
+
+# --- T1-750 add10 -------------------------------------------------------------------------------------------------
+
+@pytest.mark.parametrize("stored", ['"123"', "[1]", "1e999", '"abc"', "null"], ids=["text", "array", "huge", "word", "null"])
+def test_guard_replaces_a_record_with_a_corrupt_bound_at(open_engine, stored):  # noqa: F811
+    engine = open_engine()
+    _seed(engine, rows=4)
+    key = window_binding_key(S)
+    raw = _record(engine, S)
+    raw_text = json.dumps(raw, sort_keys=True).replace(json.dumps(raw["bound_at"]), stored, 1)
+    engine._store.connection.execute("UPDATE metadata SET value = ? WHERE key = ?", (raw_text, key))
+    engine._store.connection.commit()
+    engine.on_session_start(S, platform="gui", context_length=200_000)
+    assert isinstance(_record(engine, S)["bound_at"], float) and _record(engine, S)["engine"] == engine._window_token
+
+
+@pytest.mark.parametrize("field", ["bound_at", "pid"])
+def test_a_non_finite_field_is_no_record(open_engine, field):  # noqa: F811
+    """add10 (R7, N4): a record whose bound_at or pid is not finite gives no reason and no activity."""
+    writer = open_engine()
+    _seed(writer)
+    key = window_binding_key(S)
+    text = writer._store.connection.execute("SELECT value FROM metadata WHERE key = ?", (key,)).fetchone()[0]
+    record = json.loads(text)
+    text = text.replace(f'"{field}": {json.dumps(record[field])}', f'"{field}": 1e999', 1)
+    writer._store.connection.execute("UPDATE metadata SET value = ? WHERE key = ?", (text, key))
+    writer._store.connection.commit()
+    gateway = open_engine()
+    _bind_gateway(gateway)
+    _age(gateway, S, FRONTIER_ADOPTION_GRACE_S + 1)  # rows and bind old; the corrupt record must not count as activity
+    gateway.ingest(list(turns("gw", 4, 50000)))
+    gateway.compress(list(turns("gw", 4, 50000)))
+    assert gateway._store.read_metadata_json(f"adopted_frontier:{G}")["reason"] == "idle"
+
+
+def test_only_a_busy_or_locked_error_is_deferred(open_engine, monkeypatch):  # noqa: F811
+    engine = open_engine()
+    _seed(engine, rows=4)
+
+    def broken(*args, **kwargs):
+        raise sqlite3.OperationalError("no such table: metadata")
+
+    monkeypatch.setattr(engine._lifecycle, "record_window_binding", broken)
+    engine.on_session_start(S, platform="gui", context_length=200_000)
+    assert engine._window_binding_write is None
+
+
+def test_no_deferred_write_after_shutdown_starts(open_engine):  # noqa: F811
+    engine = open_engine()
+    _seed(engine, rows=4)
+    engine.shutdown()
+    engine._defer_window_binding_write(S, S, time.time())
+    assert engine._window_binding_write is None and not _writer_threads()
+
+
+def test_profile_reset_clears_the_adoption_status(open_engine):  # noqa: F811
+    engine = open_engine()
+    engine._last_frontier_adoption = {"from": "another-profile-conversation", "frontier": 1, "reason": "idle"}
+    engine._reset_profile_runtime_state()
+    assert engine._last_frontier_adoption is None and "last_frontier_adoption" not in engine.get_status()
