@@ -1,811 +1,811 @@
 {
   "ingest": {
     "admission-aliases": {
-      "outcome_sha": "518846871c9cea8339103a91fe32ba4485a35f5fb80c40ba4da7949fa668584d",
+      "outcome_sha": "4622c8c1d36d151ab196bd5d471f52d18de2eedb6f77b951d92aa9061be91ef3",
       "reason": "#2938 (port of #3138): each bind writes a window_binding:<conversation> record into the metadata table, so the state snapshots grow by that record (221 bytes; 225 where the rotated session id is longer); no other outcome changed"
     },
     "admission-empty": {
-      "outcome_sha": "aa815e89df2108f08357a3cd04e6de1e2a4ab1dabf0c640d6bea17f9a53375c1",
+      "outcome_sha": "61732a49c0c7dd3ec7bd85c2ea51777bde9e6e409cc7d329e98199d7451ce00e",
       "reason": "#2938 (port of #3138): each bind writes a window_binding:<conversation> record into the metadata table, so the state snapshots grow by that record (221 bytes; 225 where the rotated session id is longer); no other outcome changed"
     },
     "admission-full": {
-      "outcome_sha": "9f5916dc24a12987efa389a6c64de9c74cf250840e3b5210af42cee04afa5f1d",
+      "outcome_sha": "b8ee2a36bc109857ee09b01863b0e4d95c850db048aed2f55773767010dff234",
       "reason": "#2938 (port of #3138): each bind writes a window_binding:<conversation> record into the metadata table, so the state snapshots grow by that record (221 bytes; 225 where the rotated session id is longer); no other outcome changed"
     },
     "admission-ignored": {
-      "outcome_sha": "b5ec1ee082a7c74c87337944e2354cc6b03c10fe8c46768ccdc1a21447636bdb",
+      "outcome_sha": "f306a521e7229fc9488e19b180a26032116a6807b1435efbd6b6d64a4684b276",
       "reason": "#2938 (port of #3138): each bind writes a window_binding:<conversation> record into the metadata table, so the state snapshots grow by that record (221 bytes; 225 where the rotated session id is longer); no other outcome changed"
     },
     "admission-no-session": {
-      "outcome_sha": "f6018be65414e0da12108c6e223f43731ef9a34cb6092a2420e1df49f03db0c0",
+      "outcome_sha": "775b2fb4bbfd0313031d75e29f613262bff577d2bee29b83eb14f8f964db889b",
       "reason": "#2938 (port of #3138): each bind writes a window_binding:<conversation> record into the metadata table, so the state snapshots grow by that record (221 bytes; 225 where the rotated session id is longer); no other outcome changed"
     },
     "admission-stateless": {
-      "outcome_sha": "363ce6b75d0897f613dac7803443075b450f96ca3f6e1d7f7b7ed18fcc9a3f0f",
+      "outcome_sha": "01287a3b520c150205722d979b32db429c7756d2220bd1632e4eaa9e66736505",
       "reason": "#2938 (port of #3138): each bind writes a window_binding:<conversation> record into the metadata table, so the state snapshots grow by that record (221 bytes; 225 where the rotated session id is longer); no other outcome changed"
     },
     "anchor-disabled": {
-      "outcome_sha": "6f2adcf8456a517036c0250e5a283bf6c43c0bd7652553b6d46615ce3fde411b",
+      "outcome_sha": "9fc1ee8a232640a87590c95b6604aa41c65eba1e1b05803322c053a8388af0bc",
       "reason": "#2938 (port of #3138): each bind writes a window_binding:<conversation> record into the metadata table, so the state snapshots grow by that record (221 bytes; 225 where the rotated session id is longer); no other outcome changed"
     },
     "anchor-remainder": {
-      "outcome_sha": "a3696d44fc9666efabd22ae4a3065a00f06166afeb6aabdbeeabbe0c6a2cc9ed",
+      "outcome_sha": "33cd6e65f62bd6a96e855774b82d1bfda8f3524edf1869eb5a7fad4269a2400b",
       "reason": "#2938 (port of #3138): each bind writes a window_binding:<conversation> record into the metadata table, so the state snapshots grow by that record (221 bytes; 225 where the rotated session id is longer); no other outcome changed"
     },
     "anchor-stamp-new-uid": {
-      "outcome_sha": "425aa857599dadb1b0b617a918ee66d7c5c456ced7b25e4dda5166ca77f0f54a",
+      "outcome_sha": "633256ebd1f6f63e7504d1f7ee6fc56ea45ff36ed865768ef603eb0e2847e4ba",
       "reason": "#2938 (port of #3138): each bind writes a window_binding:<conversation> record into the metadata table, so the state snapshots grow by that record (221 bytes; 225 where the rotated session id is longer); no other outcome changed"
     },
     "anchor-stamp-replay": {
-      "outcome_sha": "02615a5d418eaf8f28efb4c430af075eebea64e5c1a2b03acb13b40512936c99",
+      "outcome_sha": "143a16d132dcb1040483309c6ee905c452349d9deb490fa171e94181e205220f",
       "reason": "#2938 (port of #3138): each bind writes a window_binding:<conversation> record into the metadata table, so the state snapshots grow by that record (221 bytes; 225 where the rotated session id is longer); no other outcome changed"
     },
     "anchor-version": {
-      "outcome_sha": "110f9cd049a7a0931b0cac1533e562653010a058940c64f0dd363fed065abbda",
+      "outcome_sha": "a42f8cebcc90886bda0d418854cfa1c3a78e224d41733b7d0b0fb11bf2be6704",
       "reason": "#2938 (port of #3138): each bind writes a window_binding:<conversation> record into the metadata table, so the state snapshots grow by that record (221 bytes; 225 where the rotated session id is longer); no other outcome changed"
     },
     "anchor-version-ignore": {
-      "outcome_sha": "e488721eea523510e2e1dae05cb079cd1dde0637dfd49f41ea43b886f75b5760",
+      "outcome_sha": "a6a6cfa4fa87e8a39c69a7b91661ac04c124a96087b243080dc5dd84f9ad52b7",
       "reason": "#2938 (port of #3138): each bind writes a window_binding:<conversation> record into the metadata table, so the state snapshots grow by that record (221 bytes; 225 where the rotated session id is longer); no other outcome changed"
     },
     "boundary-exhausted-other-digest": {
-      "outcome_sha": "3a7a7aa1b9b10757a0a811547ed1d95788b05e90741657f084b9a5c8a8d7f7bd",
+      "outcome_sha": "7ec0950d029cc87ad3791b0b88d4619f15dc39d8cd065d0baed77909ba7e9fd4",
       "reason": "#2938 (port of #3138): each bind writes a window_binding:<conversation> record into the metadata table, so the state snapshots grow by that record (221 bytes; 225 where the rotated session id is longer); no other outcome changed"
     },
     "boundary-stored-counts-mixed": {
-      "outcome_sha": "491efe3cf1fa575e4ccd41111342322927b27e264f2814b8314544934fb2e6ab",
+      "outcome_sha": "ae925120d284282608e5e4433f92a466eac52cdb95fb8d21d319b900d0b967a5",
       "reason": "#2938 (port of #3138): each bind writes a window_binding:<conversation> record into the metadata table, so the state snapshots grow by that record (221 bytes; 225 where the rotated session id is longer); no other outcome changed"
     },
     "boundary-two-digests": {
-      "outcome_sha": "3e81ee934b4839eb87ca2382aee7dd9391f286403a1dcc8ad2b24fc9db0ffb03",
+      "outcome_sha": "288f4a5584ee785587d8ff4feb8a20b321989aba25c87cfd9771605b2831bc8a",
       "reason": "#2938 (port of #3138): each bind writes a window_binding:<conversation> record into the metadata table, so the state snapshots grow by that record (221 bytes; 225 where the rotated session id is longer); no other outcome changed"
     },
     "cache-absent": {
-      "outcome_sha": "02615a5d418eaf8f28efb4c430af075eebea64e5c1a2b03acb13b40512936c99",
+      "outcome_sha": "143a16d132dcb1040483309c6ee905c452349d9deb490fa171e94181e205220f",
       "reason": "#2938 (port of #3138): each bind writes a window_binding:<conversation> record into the metadata table, so the state snapshots grow by that record (221 bytes; 225 where the rotated session id is longer); no other outcome changed"
     },
     "cache-divergent-cache": {
-      "outcome_sha": "611813f15307be48463b3aca9ce8ce85d274c287c3d358b5775cea921fa9d4ff",
+      "outcome_sha": "d7fdd1ea0d44c4cd06198595369eb2d2fcf5b164873d87f1ff0572efa96e6447",
       "reason": "#2938 (port of #3138): each bind writes a window_binding:<conversation> record into the metadata table, so the state snapshots grow by that record (221 bytes; 225 where the rotated session id is longer); no other outcome changed"
     },
     "cache-empty-delta": {
-      "outcome_sha": "02615a5d418eaf8f28efb4c430af075eebea64e5c1a2b03acb13b40512936c99",
+      "outcome_sha": "143a16d132dcb1040483309c6ee905c452349d9deb490fa171e94181e205220f",
       "reason": "#2938 (port of #3138): each bind writes a window_binding:<conversation> record into the metadata table, so the state snapshots grow by that record (221 bytes; 225 where the rotated session id is longer); no other outcome changed"
     },
     "cache-new-stamp": {
-      "outcome_sha": "bbb4858e6a98ecd3087f159c237273b08610a2568bd67f9544c7b730367770fa",
+      "outcome_sha": "5f4ed44815f974bddf7a3ab595e25340ceaaeb56ee93b29da437fb79daa56f4b",
       "reason": "#2938 (port of #3138): each bind writes a window_binding:<conversation> record into the metadata table, so the state snapshots grow by that record (221 bytes; 225 where the rotated session id is longer); no other outcome changed"
     },
     "cache-new-uid": {
-      "outcome_sha": "425aa857599dadb1b0b617a918ee66d7c5c456ced7b25e4dda5166ca77f0f54a",
+      "outcome_sha": "633256ebd1f6f63e7504d1f7ee6fc56ea45ff36ed865768ef603eb0e2847e4ba",
       "reason": "#2938 (port of #3138): each bind writes a window_binding:<conversation> record into the metadata table, so the state snapshots grow by that record (221 bytes; 225 where the rotated session id is longer); no other outcome changed"
     },
     "cache-rewrite": {
-      "outcome_sha": "3e2bb0f719671c41ed243675bd53d6b03653ac851e30a9d1fd541833e0512bad",
+      "outcome_sha": "b01a926a2ea718a2b8ef0f8970b28375cc802fa31fd0ff2ad22bdef9025fd2e0",
       "reason": "#2938 (port of #3138): each bind writes a window_binding:<conversation> record into the metadata table, so the state snapshots grow by that record (221 bytes; 225 where the rotated session id is longer); no other outcome changed"
     },
     "cache-short-cache": {
-      "outcome_sha": "02615a5d418eaf8f28efb4c430af075eebea64e5c1a2b03acb13b40512936c99",
+      "outcome_sha": "143a16d132dcb1040483309c6ee905c452349d9deb490fa171e94181e205220f",
       "reason": "#2938 (port of #3138): each bind writes a window_binding:<conversation> record into the metadata table, so the state snapshots grow by that record (221 bytes; 225 where the rotated session id is longer); no other outcome changed"
     },
     "durable-end-allow-end": {
-      "outcome_sha": "dcbab40ff8a004cf84b4501ad6984d77447fd2f57c8814b3c567f3b64c62b691",
+      "outcome_sha": "8a55823f4a1f2d2da0545e33f19aefa3f7f2633b06a5a49fef2f3f8d041a8e01",
       "reason": "#2938 (port of #3138): each bind writes a window_binding:<conversation> record into the metadata table, so the state snapshots grow by that record (221 bytes; 225 where the rotated session id is longer); no other outcome changed"
     },
     "durable-end-delta": {
-      "outcome_sha": "6d4507d9d32e182bedeeab33ca6bbd7f162a9bf1bcedc66a9c603a606119d089",
+      "outcome_sha": "b973fdd734eafcb20f5c226de9e8ca16078dc1ebc93cece0b63e65f474250bb0",
       "reason": "#2938 (port of #3138): each bind writes a window_binding:<conversation> record into the metadata table, so the state snapshots grow by that record (221 bytes; 225 where the rotated session id is longer); no other outcome changed"
     },
     "durable-end-full": {
-      "outcome_sha": "dcbab40ff8a004cf84b4501ad6984d77447fd2f57c8814b3c567f3b64c62b691",
+      "outcome_sha": "8a55823f4a1f2d2da0545e33f19aefa3f7f2633b06a5a49fef2f3f8d041a8e01",
       "reason": "#2938 (port of #3138): each bind writes a window_binding:<conversation> record into the metadata table, so the state snapshots grow by that record (221 bytes; 225 where the rotated session id is longer); no other outcome changed"
     },
     "durable-end-new-uid": {
-      "outcome_sha": "33a447b09d52a3b61a48c5dfaaba99af503afb3375344cbef336079d493a9b04",
+      "outcome_sha": "40544d6b3e4b0bafb7420b6abca5d1b0bf194636fcb0cb9de9855af18c84a70f",
       "reason": "#2938 (port of #3138): each bind writes a window_binding:<conversation> record into the metadata table, so the state snapshots grow by that record (221 bytes; 225 where the rotated session id is longer); no other outcome changed"
     },
     "durable-metadata-conflict": {
-      "outcome_sha": "ef27f88b35e060806b024a85e8030ab10b3dd9e7ccaef1ab7cac0021c707d8c8",
+      "outcome_sha": "8c005cc30defa3faa705098663b392f8c0dcce45957dbf8103fd1fbb8e3db54b",
       "reason": "#2938 (port of #3138): each bind writes a window_binding:<conversation> record into the metadata table, so the state snapshots grow by that record (221 bytes; 225 where the rotated session id is longer); no other outcome changed"
     },
     "durable-v2-allow-end": {
-      "outcome_sha": "ce3f305e24fcaa485ebb3de1aa8255e34884311d765eec6ee721de802b78a5a0",
+      "outcome_sha": "70f4063a55194e8dfd1f04eb62173f421445b2b50f3ab2085b203f0a8affd7a9",
       "reason": "#2938 (port of #3138): each bind writes a window_binding:<conversation> record into the metadata table, so the state snapshots grow by that record (221 bytes; 225 where the rotated session id is longer); no other outcome changed"
     },
     "durable-v2-delta": {
-      "outcome_sha": "ade26185393f332445a76cd2da193897ddbf7c8a1fda93f01139145a29754269",
+      "outcome_sha": "da87fd99ea3ef48b76f18305a5f4467a22cd52b048d947f6e71fcb6c103ebdab",
       "reason": "#2938 (port of #3138): each bind writes a window_binding:<conversation> record into the metadata table, so the state snapshots grow by that record (221 bytes; 225 where the rotated session id is longer); no other outcome changed"
     },
     "durable-v2-full": {
-      "outcome_sha": "ce3f305e24fcaa485ebb3de1aa8255e34884311d765eec6ee721de802b78a5a0",
+      "outcome_sha": "70f4063a55194e8dfd1f04eb62173f421445b2b50f3ab2085b203f0a8affd7a9",
       "reason": "#2938 (port of #3138): each bind writes a window_binding:<conversation> record into the metadata table, so the state snapshots grow by that record (221 bytes; 225 where the rotated session id is longer); no other outcome changed"
     },
     "durable-v2-new-uid": {
-      "outcome_sha": "bb86ee28b36e2c2c375f9143c5f0d7411f9d21e52e5474656f73058363d72540",
+      "outcome_sha": "d7d3dfdfacf334e867eb8d36ae20dd77b10533e645b25e12677027a59a597f53",
       "reason": "#2938 (port of #3138): each bind writes a window_binding:<conversation> record into the metadata table, so the state snapshots grow by that record (221 bytes; 225 where the rotated session id is longer); no other outcome changed"
     },
     "durable-v3-allow-end": {
-      "outcome_sha": "01b0a3a141504aa158920da2da6f8eb14f98991aa44b12332111a5ce6e27f563",
+      "outcome_sha": "6fbfdd483d83b43b4d9b83236f557d85701fbd6cdefbf567bca0aad42f4ae0cf",
       "reason": "#2938 (port of #3138): each bind writes a window_binding:<conversation> record into the metadata table, so the state snapshots grow by that record (221 bytes; 225 where the rotated session id is longer); no other outcome changed"
     },
     "durable-v3-delta": {
-      "outcome_sha": "bf2a80bd2cea637a99ae558d7dd9d3412c737f6a31887db2ba5b1775b553bab1",
+      "outcome_sha": "544908dd95ab982807be1af88d5f7f17509c8fa9fd3dcc70644a00790744df1a",
       "reason": "#2938 (port of #3138): each bind writes a window_binding:<conversation> record into the metadata table, so the state snapshots grow by that record (221 bytes; 225 where the rotated session id is longer); no other outcome changed"
     },
     "durable-v3-full": {
-      "outcome_sha": "01b0a3a141504aa158920da2da6f8eb14f98991aa44b12332111a5ce6e27f563",
+      "outcome_sha": "6fbfdd483d83b43b4d9b83236f557d85701fbd6cdefbf567bca0aad42f4ae0cf",
       "reason": "#2938 (port of #3138): each bind writes a window_binding:<conversation> record into the metadata table, so the state snapshots grow by that record (221 bytes; 225 where the rotated session id is longer); no other outcome changed"
     },
     "durable-v3-new-uid": {
-      "outcome_sha": "2f3c7a2301dd57251c2a733337ced0319af500a04cc8d34b0f4c420dc087f051",
+      "outcome_sha": "f524533a98b0203704f256ea86fdd8308caf5f7f473cd430126fa54adc9f169c",
       "reason": "#2938 (port of #3138): each bind writes a window_binding:<conversation> record into the metadata table, so the state snapshots grow by that record (221 bytes; 225 where the rotated session id is longer); no other outcome changed"
     },
     "durable-v4-allow-end": {
-      "outcome_sha": "b90f30811de177fa91858f6888169d54da24b241cf7158b163ae2a815588deb4",
+      "outcome_sha": "49f8e48e522ae075c97c7d80403ff3650cc3355674b66a973f625094628dfe4e",
       "reason": "#2938 (port of #3138): each bind writes a window_binding:<conversation> record into the metadata table, so the state snapshots grow by that record (221 bytes; 225 where the rotated session id is longer); no other outcome changed"
     },
     "durable-v4-delta": {
-      "outcome_sha": "c38c13818cfd0a9059f6cf3906bd72586d41cc1827884ad4f94914e335c7ea23",
+      "outcome_sha": "9ff2abb90ff87a0f52c102df8bc5afb994c90c874f1bc3af17a9f744f125ecfa",
       "reason": "#2938 (port of #3138): each bind writes a window_binding:<conversation> record into the metadata table, so the state snapshots grow by that record (221 bytes; 225 where the rotated session id is longer); no other outcome changed"
     },
     "durable-v4-full": {
-      "outcome_sha": "b90f30811de177fa91858f6888169d54da24b241cf7158b163ae2a815588deb4",
+      "outcome_sha": "49f8e48e522ae075c97c7d80403ff3650cc3355674b66a973f625094628dfe4e",
       "reason": "#2938 (port of #3138): each bind writes a window_binding:<conversation> record into the metadata table, so the state snapshots grow by that record (221 bytes; 225 where the rotated session id is longer); no other outcome changed"
     },
     "durable-v4-new-uid": {
-      "outcome_sha": "ff2575b8983d2b4599e4cd74449c501c953a761bbf06483384ccf04e173da783",
+      "outcome_sha": "ee9f66af9935e9cc0d7a2836cd82eb2f86da1409fccb41a2c7708e13f8a46844",
       "reason": "#2938 (port of #3138): each bind writes a window_binding:<conversation> record into the metadata table, so the state snapshots grow by that record (221 bytes; 225 where the rotated session id is longer); no other outcome changed"
     },
     "empty-all-ordinals": {
-      "outcome_sha": "ca5e964698d9ab87b4dccf7ce2e9ddcfc4be4d13ec7b99dfaf2bcd14f113422c",
+      "outcome_sha": "7840a095f68d4a5fb9fe3440cfbfcb9c30f1f18d63fcf243a8170e12a47d8407",
       "reason": "#2938 (port of #3138): each bind writes a window_binding:<conversation> record into the metadata table, so the state snapshots grow by that record (221 bytes; 225 where the rotated session id is longer); no other outcome changed"
     },
     "empty-child-placeholder-prefix": {
-      "outcome_sha": "abd2a264200597e64a89ec3a9801fd68e06cb7b914520600e6609a4fc0dc757d",
+      "outcome_sha": "524e056c6a8707f2c5cec90a87ab93d0da2fa19853f5df322bbda3452f178dd6",
       "reason": "#2938 (port of #3138): each bind writes a window_binding:<conversation> record into the metadata table, so the state snapshots grow by that record (221 bytes; 225 where the rotated session id is longer); no other outcome changed"
     },
     "ignored-changed": {
-      "outcome_sha": "16cf1a329f30216425a661ff6166cb48f526cd87c222076e5e3b00680cd4022b",
+      "outcome_sha": "8e1ca1c3792a87266180f64baeb53bec38a845e51f495067e46e004a439983f1",
       "reason": "#2938 (port of #3138): each bind writes a window_binding:<conversation> record into the metadata table, so the state snapshots grow by that record (221 bytes; 225 where the rotated session id is longer); no other outcome changed"
     },
     "ignored-delta": {
-      "outcome_sha": "41101e955867d76c567a6c1cbb849fb18e25c5022ccde7f3f8f3b5df036cb0e9",
+      "outcome_sha": "1aaab88b8feac6d9277f73330950a3d5c9dc91caa424ad8ea3ed0c32eb3941d0",
       "reason": "#2938 (port of #3138): each bind writes a window_binding:<conversation> record into the metadata table, so the state snapshots grow by that record (221 bytes; 225 where the rotated session id is longer); no other outcome changed"
     },
     "ignored-full": {
-      "outcome_sha": "fbcff1434cf9c4d1e8420baa4d14039775515391da9ecfccb930612536694846",
+      "outcome_sha": "4c45bcae26c7e1f6bd7cf842c2dd1e0807d899c28b3f6e2355c4314329999592",
       "reason": "#2938 (port of #3138): each bind writes a window_binding:<conversation> record into the metadata table, so the state snapshots grow by that record (221 bytes; 225 where the rotated session id is longer); no other outcome changed"
     },
     "ignored-new": {
-      "outcome_sha": "05393b8ff89c35e597120823c630466c5c805016aab419975e5467cfe348a18f",
+      "outcome_sha": "62b4f6803b84dc525cf122fa3c244cd39aa542421bf3bd8a2e134afde61a8526",
       "reason": "#2938 (port of #3138): each bind writes a window_binding:<conversation> record into the metadata table, so the state snapshots grow by that record (221 bytes; 225 where the rotated session id is longer); no other outcome changed"
     },
     "ignored-prefix": {
-      "outcome_sha": "0309855ab27bc94774afb93db2d8efdd301a76e7429d9e9f496db1779315734d",
+      "outcome_sha": "ae1f29d8e14acbca6e44b760ce214db9fbac521e5bc0ec43382b423b70ca07b9",
       "reason": "#2938 (port of #3138): each bind writes a window_binding:<conversation> record into the metadata table, so the state snapshots grow by that record (221 bytes; 225 where the rotated session id is longer); no other outcome changed"
     },
     "ignored-rewrite": {
-      "outcome_sha": "1293f0759c27f12407d34d69c881c0abb00b49270aea4a94915b2a6d8c7f7eb2",
+      "outcome_sha": "c718f3f23d068a814523916e6c34eb3d4e66148986ad5de8c6ef38f17d72308b",
       "reason": "#2938 (port of #3138): each bind writes a window_binding:<conversation> record into the metadata table, so the state snapshots grow by that record (221 bytes; 225 where the rotated session id is longer); no other outcome changed"
     },
     "ignored-suffix": {
-      "outcome_sha": "d1835a68bb9f1abd878b0944167948295bc5f0a54e2f637e1409f0089807c1c3",
+      "outcome_sha": "9d972d2a0bf6caa2d80ecd13e20472773fa04f7bbc93f230727a52d9457de227",
       "reason": "#2938 (port of #3138): each bind writes a window_binding:<conversation> record into the metadata table, so the state snapshots grow by that record (221 bytes; 225 where the rotated session id is longer); no other outcome changed"
     },
     "ignored-warm": {
-      "outcome_sha": "87bea6ecdf132ca57e7d87a449517ba9877a11b5a58f005c6b7d7284ac3a31a1",
+      "outcome_sha": "c49a1b3b38befa1f9de6d95de01cda2738562bcc8290c1027d9821d7a5a2c8bd",
       "reason": "#2938 (port of #3138): each bind writes a window_binding:<conversation> record into the metadata table, so the state snapshots grow by that record (221 bytes; 225 where the rotated session id is longer); no other outcome changed"
     },
     "marker-changed": {
-      "outcome_sha": "f31171a07afe3dd7cb901721c07de6f3e640a8d9a015789cd129aaf6af6d7082",
+      "outcome_sha": "2d2f659d59d28a99dcbc1e8b62503aa1bb02d5a544fece836994dcb31439bbee",
       "reason": "#2938 (port of #3138): each bind writes a window_binding:<conversation> record into the metadata table, so the state snapshots grow by that record (221 bytes; 225 where the rotated session id is longer); no other outcome changed"
     },
     "marker-delta": {
-      "outcome_sha": "87f199d9f5e8a29d43134db312425eda7dc4e0fb7cf1edf5fff889b5ff417c86",
+      "outcome_sha": "b42c5d03ab33c31f36d4e4bd6455c2c72d36ff047824d92c1e964f1ef14d6bbc",
       "reason": "#2938 (port of #3138): each bind writes a window_binding:<conversation> record into the metadata table, so the state snapshots grow by that record (221 bytes; 225 where the rotated session id is longer); no other outcome changed"
     },
     "marker-full": {
-      "outcome_sha": "120cf201de22423ad3c095743b0b5204768c36b2c209e35a9c6ea0bb882f59fe",
+      "outcome_sha": "a1f0767536f292cbce54039ebfbe697141427e6389879ab7fea561372579ea53",
       "reason": "#2938 (port of #3138): each bind writes a window_binding:<conversation> record into the metadata table, so the state snapshots grow by that record (221 bytes; 225 where the rotated session id is longer); no other outcome changed"
     },
     "marker-new": {
-      "outcome_sha": "aa611ff3324f640619b8d2e4e772834f47c03e61726c9f468ed061ce25fbd335",
+      "outcome_sha": "0b38a625e39fa25bd2ea5c74c41a91fb87dadd7abbebc9c28444ef0465e45521",
       "reason": "#2938 (port of #3138): each bind writes a window_binding:<conversation> record into the metadata table, so the state snapshots grow by that record (221 bytes; 225 where the rotated session id is longer); no other outcome changed"
     },
     "marker-prefix": {
-      "outcome_sha": "221c43e12f9c529c9bbcf92d4853f0ccda3bb97790b29ed4329b092e9e0b644a",
+      "outcome_sha": "c5779035dda79540e11e1d1d34ebb629e989051fe685d8ad923e7ce1441d9d1d",
       "reason": "#2938 (port of #3138): each bind writes a window_binding:<conversation> record into the metadata table, so the state snapshots grow by that record (221 bytes; 225 where the rotated session id is longer); no other outcome changed"
     },
     "marker-rewrite": {
-      "outcome_sha": "30d6817ac2c59b699c99520cfff91f4fe097ce8bf82ad1bf923636394f040345",
+      "outcome_sha": "7a7368b63a2fe0d64186ddfdb997c5da99ccc0028e531f6d18b8eacd06801a79",
       "reason": "#2938 (port of #3138): each bind writes a window_binding:<conversation> record into the metadata table, so the state snapshots grow by that record (221 bytes; 225 where the rotated session id is longer); no other outcome changed"
     },
     "marker-suffix": {
-      "outcome_sha": "e0b88c4a3cb71ba0c3415640e8a9428e8263f39b38db74d788ef8ee4a8f73c63",
+      "outcome_sha": "c09375b33f58e179fb94af0beeb282db72408a6ddb180f5a8a00907099c3680d",
       "reason": "#2938 (port of #3138): each bind writes a window_binding:<conversation> record into the metadata table, so the state snapshots grow by that record (221 bytes; 225 where the rotated session id is longer); no other outcome changed"
     },
     "marker-warm": {
-      "outcome_sha": "6bd3b39c56450b673360299dbd526cdd9ce63635b7dc34be3af6de939ade91bb",
+      "outcome_sha": "a76b5931fc0b992135587b5c4a68962f23441d3d07c339354606e0b81ad8a63d",
       "reason": "#2938 (port of #3138): each bind writes a window_binding:<conversation> record into the metadata table, so the state snapshots grow by that record (221 bytes; 225 where the rotated session id is longer); no other outcome changed"
     },
     "opaque-raw-stub-assistant-1": {
-      "outcome_sha": "377419245533112f6871cb6f2b7f5b16c6c656ec3705fac6f531cbb06b471e37",
+      "outcome_sha": "484abb788ebc4b66723ab8a43b92f804dbe4a7ca4c94ff193334c39aea3559b2",
       "reason": "#2938 (port of #3138): each bind writes a window_binding:<conversation> record into the metadata table, so the state snapshots grow by that record (221 bytes; 225 where the rotated session id is longer); no other outcome changed"
     },
     "opaque-raw-stub-assistant-2": {
-      "outcome_sha": "be5f1c2d5c3cb1217ce4fe73c7f095e00a3d80ff3be76c1d58625bb06de02e5c",
+      "outcome_sha": "7471763549b083544ca2a351929a10fa98cd285fb7fd99e100b16936f966c40b",
       "reason": "#2938 (port of #3138): each bind writes a window_binding:<conversation> record into the metadata table, so the state snapshots grow by that record (221 bytes; 225 where the rotated session id is longer); no other outcome changed"
     },
     "opaque-raw-stub-tool-1": {
-      "outcome_sha": "42efa3f6ced97659923cf05d18a2faf4ae3c1cd443bc64ab56a7b7dfddb3cd6e",
+      "outcome_sha": "0222525a18c47e7d244d3da0dcf18e2d6ce0e7980ca0663076d4d1b08de26fe0",
       "reason": "#2938 (port of #3138): each bind writes a window_binding:<conversation> record into the metadata table, so the state snapshots grow by that record (221 bytes; 225 where the rotated session id is longer); no other outcome changed"
     },
     "opaque-raw-stub-tool-2": {
-      "outcome_sha": "44cffe89c8fff0e2d43db8aee91c1db797e86b6c667040bd135aa29cc473baf4",
+      "outcome_sha": "645ff258122eec412871fb395546a80d2d2524b7361fd5334c951b95bbf8cba3",
       "reason": "#2938 (port of #3138): each bind writes a window_binding:<conversation> record into the metadata table, so the state snapshots grow by that record (221 bytes; 225 where the rotated session id is longer); no other outcome changed"
     },
     "opaque-raw-stub-user-1": {
-      "outcome_sha": "207c64070d72eb1f8c626cdc34a8a59d0a19d33c1ba469dde9ee658d0019f35e",
+      "outcome_sha": "41a7544fef84323755da274e1ff1486118d0733adf3f2b86fa6776241a225463",
       "reason": "#2938 (port of #3138): each bind writes a window_binding:<conversation> record into the metadata table, so the state snapshots grow by that record (221 bytes; 225 where the rotated session id is longer); no other outcome changed"
     },
     "opaque-raw-stub-user-2": {
-      "outcome_sha": "e878fef974bb1891269b5c1486634b8994fd500889dba35548e4a6d9c4ad13fc",
+      "outcome_sha": "a299f7a208fcd7f70231b80af424bf41d6bf513831cccedf7eda4a1ccd6e67b6",
       "reason": "#2938 (port of #3138): each bind writes a window_binding:<conversation> record into the metadata table, so the state snapshots grow by that record (221 bytes; 225 where the rotated session id is longer); no other outcome changed"
     },
     "placeholder-0-1-all": {
-      "outcome_sha": "53ed8d3d075714739064b0c3cb4927987e838b1026ccb00c9e56ddb34f78aa80",
+      "outcome_sha": "447efc033d07a465fb4f2e486856f10b5abbab36a9ba3df8112b1a615ffcd693",
       "reason": "#2938 (port of #3138): each bind writes a window_binding:<conversation> record into the metadata table, so the state snapshots grow by that record (221 bytes; 225 where the rotated session id is longer); no other outcome changed"
     },
     "placeholder-0-1-generated": {
-      "outcome_sha": "440654fde65a49f92451469851b5ea1cf9fbf451b1b9aa2215703a5a5d1e2477",
+      "outcome_sha": "6726383c1b9f9e7075ffa7f5b123932537222befdfe47f370fe2104e7ab6854b",
       "reason": "#2938 (port of #3138): each bind writes a window_binding:<conversation> record into the metadata table, so the state snapshots grow by that record (221 bytes; 225 where the rotated session id is longer); no other outcome changed"
     },
     "placeholder-0-1-mixed": {
-      "outcome_sha": "491efe3cf1fa575e4ccd41111342322927b27e264f2814b8314544934fb2e6ab",
+      "outcome_sha": "ae925120d284282608e5e4433f92a466eac52cdb95fb8d21d319b900d0b967a5",
       "reason": "#2938 (port of #3138): each bind writes a window_binding:<conversation> record into the metadata table, so the state snapshots grow by that record (221 bytes; 225 where the rotated session id is longer); no other outcome changed"
     },
     "placeholder-0-1-single": {
-      "outcome_sha": "db6a0a154e832b63cac5e82992f01b59c13d68e190bfdc9d0f9100fd1d13d43f",
+      "outcome_sha": "ab15d162323d9ad44b2457482c6e7d32480ffdddb59e82fdd204d1a3b226fced",
       "reason": "#2938 (port of #3138): each bind writes a window_binding:<conversation> record into the metadata table, so the state snapshots grow by that record (221 bytes; 225 where the rotated session id is longer); no other outcome changed"
     },
     "placeholder-0-1-stored-counts": {
-      "outcome_sha": "53ed8d3d075714739064b0c3cb4927987e838b1026ccb00c9e56ddb34f78aa80",
+      "outcome_sha": "447efc033d07a465fb4f2e486856f10b5abbab36a9ba3df8112b1a615ffcd693",
       "reason": "#2938 (port of #3138): each bind writes a window_binding:<conversation> record into the metadata table, so the state snapshots grow by that record (221 bytes; 225 where the rotated session id is longer); no other outcome changed"
     },
     "placeholder-0-1-summary": {
-      "outcome_sha": "66041f4caad142af2ebeb04df8c0827b9e5cfd0355b5e18cf057bb35da62b861",
+      "outcome_sha": "d5f0419a00982c55e724797cb7685709e01b3a4f92d866c9ef7c45b745e2f8ba",
       "reason": "#2938 (port of #3138): each bind writes a window_binding:<conversation> record into the metadata table, so the state snapshots grow by that record (221 bytes; 225 where the rotated session id is longer); no other outcome changed"
     },
     "placeholder-0-2-all": {
-      "outcome_sha": "53ed8d3d075714739064b0c3cb4927987e838b1026ccb00c9e56ddb34f78aa80",
+      "outcome_sha": "447efc033d07a465fb4f2e486856f10b5abbab36a9ba3df8112b1a615ffcd693",
       "reason": "#2938 (port of #3138): each bind writes a window_binding:<conversation> record into the metadata table, so the state snapshots grow by that record (221 bytes; 225 where the rotated session id is longer); no other outcome changed"
     },
     "placeholder-0-2-generated": {
-      "outcome_sha": "440654fde65a49f92451469851b5ea1cf9fbf451b1b9aa2215703a5a5d1e2477",
+      "outcome_sha": "6726383c1b9f9e7075ffa7f5b123932537222befdfe47f370fe2104e7ab6854b",
       "reason": "#2938 (port of #3138): each bind writes a window_binding:<conversation> record into the metadata table, so the state snapshots grow by that record (221 bytes; 225 where the rotated session id is longer); no other outcome changed"
     },
     "placeholder-0-2-mixed": {
-      "outcome_sha": "a41f9858ceb8853aaf18927c46cb1a2a723e2cfb91ed3f502d48ebe0fb09ea82",
+      "outcome_sha": "6c761510b4cb4659d7ecca5eb2766ec820528023812e51e69f2c1b694fd361fe",
       "reason": "#2938 (port of #3138): each bind writes a window_binding:<conversation> record into the metadata table, so the state snapshots grow by that record (221 bytes; 225 where the rotated session id is longer); no other outcome changed"
     },
     "placeholder-0-2-single": {
-      "outcome_sha": "db6a0a154e832b63cac5e82992f01b59c13d68e190bfdc9d0f9100fd1d13d43f",
+      "outcome_sha": "ab15d162323d9ad44b2457482c6e7d32480ffdddb59e82fdd204d1a3b226fced",
       "reason": "#2938 (port of #3138): each bind writes a window_binding:<conversation> record into the metadata table, so the state snapshots grow by that record (221 bytes; 225 where the rotated session id is longer); no other outcome changed"
     },
     "placeholder-0-2-stored-counts": {
-      "outcome_sha": "53ed8d3d075714739064b0c3cb4927987e838b1026ccb00c9e56ddb34f78aa80",
+      "outcome_sha": "447efc033d07a465fb4f2e486856f10b5abbab36a9ba3df8112b1a615ffcd693",
       "reason": "#2938 (port of #3138): each bind writes a window_binding:<conversation> record into the metadata table, so the state snapshots grow by that record (221 bytes; 225 where the rotated session id is longer); no other outcome changed"
     },
     "placeholder-0-2-summary": {
-      "outcome_sha": "66041f4caad142af2ebeb04df8c0827b9e5cfd0355b5e18cf057bb35da62b861",
+      "outcome_sha": "d5f0419a00982c55e724797cb7685709e01b3a4f92d866c9ef7c45b745e2f8ba",
       "reason": "#2938 (port of #3138): each bind writes a window_binding:<conversation> record into the metadata table, so the state snapshots grow by that record (221 bytes; 225 where the rotated session id is longer); no other outcome changed"
     },
     "placeholder-1-1-all": {
-      "outcome_sha": "53ed8d3d075714739064b0c3cb4927987e838b1026ccb00c9e56ddb34f78aa80",
+      "outcome_sha": "447efc033d07a465fb4f2e486856f10b5abbab36a9ba3df8112b1a615ffcd693",
       "reason": "#2938 (port of #3138): each bind writes a window_binding:<conversation> record into the metadata table, so the state snapshots grow by that record (221 bytes; 225 where the rotated session id is longer); no other outcome changed"
     },
     "placeholder-1-1-generated": {
-      "outcome_sha": "9c324913b3c74b9d1749e7665ba4e2a32619f49aee0b7d775d2dd9ce6115c26d",
+      "outcome_sha": "cb01e710a33624a2222b89ec78e8395208643d43abbb68821cb97ca7d277f34e",
       "reason": "#2938 (port of #3138): each bind writes a window_binding:<conversation> record into the metadata table, so the state snapshots grow by that record (221 bytes; 225 where the rotated session id is longer); no other outcome changed"
     },
     "placeholder-1-1-mixed": {
-      "outcome_sha": "491efe3cf1fa575e4ccd41111342322927b27e264f2814b8314544934fb2e6ab",
+      "outcome_sha": "ae925120d284282608e5e4433f92a466eac52cdb95fb8d21d319b900d0b967a5",
       "reason": "#2938 (port of #3138): each bind writes a window_binding:<conversation> record into the metadata table, so the state snapshots grow by that record (221 bytes; 225 where the rotated session id is longer); no other outcome changed"
     },
     "placeholder-1-1-single": {
-      "outcome_sha": "db6a0a154e832b63cac5e82992f01b59c13d68e190bfdc9d0f9100fd1d13d43f",
+      "outcome_sha": "ab15d162323d9ad44b2457482c6e7d32480ffdddb59e82fdd204d1a3b226fced",
       "reason": "#2938 (port of #3138): each bind writes a window_binding:<conversation> record into the metadata table, so the state snapshots grow by that record (221 bytes; 225 where the rotated session id is longer); no other outcome changed"
     },
     "placeholder-1-1-stored-counts": {
-      "outcome_sha": "53ed8d3d075714739064b0c3cb4927987e838b1026ccb00c9e56ddb34f78aa80",
+      "outcome_sha": "447efc033d07a465fb4f2e486856f10b5abbab36a9ba3df8112b1a615ffcd693",
       "reason": "#2938 (port of #3138): each bind writes a window_binding:<conversation> record into the metadata table, so the state snapshots grow by that record (221 bytes; 225 where the rotated session id is longer); no other outcome changed"
     },
     "placeholder-1-1-summary": {
-      "outcome_sha": "119d6de2d1cd20a287c938a0dc0ad185f5d8a7d0750c4d0266e55660b959b35c",
+      "outcome_sha": "152f279afcf36419aa96cadc6aee7845404349c93184942af77e575b7ca21b29",
       "reason": "#2938 (port of #3138): each bind writes a window_binding:<conversation> record into the metadata table, so the state snapshots grow by that record (221 bytes; 225 where the rotated session id is longer); no other outcome changed"
     },
     "placeholder-1-2-all": {
-      "outcome_sha": "53ed8d3d075714739064b0c3cb4927987e838b1026ccb00c9e56ddb34f78aa80",
+      "outcome_sha": "447efc033d07a465fb4f2e486856f10b5abbab36a9ba3df8112b1a615ffcd693",
       "reason": "#2938 (port of #3138): each bind writes a window_binding:<conversation> record into the metadata table, so the state snapshots grow by that record (221 bytes; 225 where the rotated session id is longer); no other outcome changed"
     },
     "placeholder-1-2-generated": {
-      "outcome_sha": "9c324913b3c74b9d1749e7665ba4e2a32619f49aee0b7d775d2dd9ce6115c26d",
+      "outcome_sha": "cb01e710a33624a2222b89ec78e8395208643d43abbb68821cb97ca7d277f34e",
       "reason": "#2938 (port of #3138): each bind writes a window_binding:<conversation> record into the metadata table, so the state snapshots grow by that record (221 bytes; 225 where the rotated session id is longer); no other outcome changed"
     },
     "placeholder-1-2-mixed": {
-      "outcome_sha": "a41f9858ceb8853aaf18927c46cb1a2a723e2cfb91ed3f502d48ebe0fb09ea82",
+      "outcome_sha": "6c761510b4cb4659d7ecca5eb2766ec820528023812e51e69f2c1b694fd361fe",
       "reason": "#2938 (port of #3138): each bind writes a window_binding:<conversation> record into the metadata table, so the state snapshots grow by that record (221 bytes; 225 where the rotated session id is longer); no other outcome changed"
     },
     "placeholder-1-2-single": {
-      "outcome_sha": "db6a0a154e832b63cac5e82992f01b59c13d68e190bfdc9d0f9100fd1d13d43f",
+      "outcome_sha": "ab15d162323d9ad44b2457482c6e7d32480ffdddb59e82fdd204d1a3b226fced",
       "reason": "#2938 (port of #3138): each bind writes a window_binding:<conversation> record into the metadata table, so the state snapshots grow by that record (221 bytes; 225 where the rotated session id is longer); no other outcome changed"
     },
     "placeholder-1-2-stored-counts": {
-      "outcome_sha": "53ed8d3d075714739064b0c3cb4927987e838b1026ccb00c9e56ddb34f78aa80",
+      "outcome_sha": "447efc033d07a465fb4f2e486856f10b5abbab36a9ba3df8112b1a615ffcd693",
       "reason": "#2938 (port of #3138): each bind writes a window_binding:<conversation> record into the metadata table, so the state snapshots grow by that record (221 bytes; 225 where the rotated session id is longer); no other outcome changed"
     },
     "placeholder-1-2-summary": {
-      "outcome_sha": "66041f4caad142af2ebeb04df8c0827b9e5cfd0355b5e18cf057bb35da62b861",
+      "outcome_sha": "d5f0419a00982c55e724797cb7685709e01b3a4f92d866c9ef7c45b745e2f8ba",
       "reason": "#2938 (port of #3138): each bind writes a window_binding:<conversation> record into the metadata table, so the state snapshots grow by that record (221 bytes; 225 where the rotated session id is longer); no other outcome changed"
     },
     "placeholder-2-1-all": {
-      "outcome_sha": "53ed8d3d075714739064b0c3cb4927987e838b1026ccb00c9e56ddb34f78aa80",
+      "outcome_sha": "447efc033d07a465fb4f2e486856f10b5abbab36a9ba3df8112b1a615ffcd693",
       "reason": "#2938 (port of #3138): each bind writes a window_binding:<conversation> record into the metadata table, so the state snapshots grow by that record (221 bytes; 225 where the rotated session id is longer); no other outcome changed"
     },
     "placeholder-2-1-generated": {
-      "outcome_sha": "9c324913b3c74b9d1749e7665ba4e2a32619f49aee0b7d775d2dd9ce6115c26d",
+      "outcome_sha": "cb01e710a33624a2222b89ec78e8395208643d43abbb68821cb97ca7d277f34e",
       "reason": "#2938 (port of #3138): each bind writes a window_binding:<conversation> record into the metadata table, so the state snapshots grow by that record (221 bytes; 225 where the rotated session id is longer); no other outcome changed"
     },
     "placeholder-2-1-mixed": {
-      "outcome_sha": "491efe3cf1fa575e4ccd41111342322927b27e264f2814b8314544934fb2e6ab",
+      "outcome_sha": "ae925120d284282608e5e4433f92a466eac52cdb95fb8d21d319b900d0b967a5",
       "reason": "#2938 (port of #3138): each bind writes a window_binding:<conversation> record into the metadata table, so the state snapshots grow by that record (221 bytes; 225 where the rotated session id is longer); no other outcome changed"
     },
     "placeholder-2-1-single": {
-      "outcome_sha": "db6a0a154e832b63cac5e82992f01b59c13d68e190bfdc9d0f9100fd1d13d43f",
+      "outcome_sha": "ab15d162323d9ad44b2457482c6e7d32480ffdddb59e82fdd204d1a3b226fced",
       "reason": "#2938 (port of #3138): each bind writes a window_binding:<conversation> record into the metadata table, so the state snapshots grow by that record (221 bytes; 225 where the rotated session id is longer); no other outcome changed"
     },
     "placeholder-2-1-stored-counts": {
-      "outcome_sha": "53ed8d3d075714739064b0c3cb4927987e838b1026ccb00c9e56ddb34f78aa80",
+      "outcome_sha": "447efc033d07a465fb4f2e486856f10b5abbab36a9ba3df8112b1a615ffcd693",
       "reason": "#2938 (port of #3138): each bind writes a window_binding:<conversation> record into the metadata table, so the state snapshots grow by that record (221 bytes; 225 where the rotated session id is longer); no other outcome changed"
     },
     "placeholder-2-1-summary": {
-      "outcome_sha": "119d6de2d1cd20a287c938a0dc0ad185f5d8a7d0750c4d0266e55660b959b35c",
+      "outcome_sha": "152f279afcf36419aa96cadc6aee7845404349c93184942af77e575b7ca21b29",
       "reason": "#2938 (port of #3138): each bind writes a window_binding:<conversation> record into the metadata table, so the state snapshots grow by that record (221 bytes; 225 where the rotated session id is longer); no other outcome changed"
     },
     "placeholder-2-2-all": {
-      "outcome_sha": "53ed8d3d075714739064b0c3cb4927987e838b1026ccb00c9e56ddb34f78aa80",
+      "outcome_sha": "447efc033d07a465fb4f2e486856f10b5abbab36a9ba3df8112b1a615ffcd693",
       "reason": "#2938 (port of #3138): each bind writes a window_binding:<conversation> record into the metadata table, so the state snapshots grow by that record (221 bytes; 225 where the rotated session id is longer); no other outcome changed"
     },
     "placeholder-2-2-generated": {
-      "outcome_sha": "9c324913b3c74b9d1749e7665ba4e2a32619f49aee0b7d775d2dd9ce6115c26d",
+      "outcome_sha": "cb01e710a33624a2222b89ec78e8395208643d43abbb68821cb97ca7d277f34e",
       "reason": "#2938 (port of #3138): each bind writes a window_binding:<conversation> record into the metadata table, so the state snapshots grow by that record (221 bytes; 225 where the rotated session id is longer); no other outcome changed"
     },
     "placeholder-2-2-mixed": {
-      "outcome_sha": "a41f9858ceb8853aaf18927c46cb1a2a723e2cfb91ed3f502d48ebe0fb09ea82",
+      "outcome_sha": "6c761510b4cb4659d7ecca5eb2766ec820528023812e51e69f2c1b694fd361fe",
       "reason": "#2938 (port of #3138): each bind writes a window_binding:<conversation> record into the metadata table, so the state snapshots grow by that record (221 bytes; 225 where the rotated session id is longer); no other outcome changed"
     },
     "placeholder-2-2-single": {
-      "outcome_sha": "db6a0a154e832b63cac5e82992f01b59c13d68e190bfdc9d0f9100fd1d13d43f",
+      "outcome_sha": "ab15d162323d9ad44b2457482c6e7d32480ffdddb59e82fdd204d1a3b226fced",
       "reason": "#2938 (port of #3138): each bind writes a window_binding:<conversation> record into the metadata table, so the state snapshots grow by that record (221 bytes; 225 where the rotated session id is longer); no other outcome changed"
     },
     "placeholder-2-2-stored-counts": {
-      "outcome_sha": "53ed8d3d075714739064b0c3cb4927987e838b1026ccb00c9e56ddb34f78aa80",
+      "outcome_sha": "447efc033d07a465fb4f2e486856f10b5abbab36a9ba3df8112b1a615ffcd693",
       "reason": "#2938 (port of #3138): each bind writes a window_binding:<conversation> record into the metadata table, so the state snapshots grow by that record (221 bytes; 225 where the rotated session id is longer); no other outcome changed"
     },
     "placeholder-2-2-summary": {
-      "outcome_sha": "66041f4caad142af2ebeb04df8c0827b9e5cfd0355b5e18cf057bb35da62b861",
+      "outcome_sha": "d5f0419a00982c55e724797cb7685709e01b3a4f92d866c9ef7c45b745e2f8ba",
       "reason": "#2938 (port of #3138): each bind writes a window_binding:<conversation> record into the metadata table, so the state snapshots grow by that record (221 bytes; 225 where the rotated session id is longer); no other outcome changed"
     },
     "proof-consumed-consulted": {
-      "outcome_sha": "6751a3176fa537f6410fb6b60e8e9fafe6f1cbd124d9b8e31ab7257121ad35f8",
+      "outcome_sha": "f38668788fc1d9a5583e949d1eafcc868ae97f8a0dfaef2c55315709797d616b",
       "reason": "#2938 (port of #3138): each bind writes a window_binding:<conversation> record into the metadata table, so the state snapshots grow by that record (221 bytes; 225 where the rotated session id is longer); no other outcome changed"
     },
     "proof-consumed-divergent": {
-      "outcome_sha": "29d621db4e189b42877eda0bc0cb7c2079d94116a7e3d863170c0788dd682014",
+      "outcome_sha": "c922a04cd247aeeb3a244df65d5ca0d0f3b1b642027a8b086ca789651ac6a197",
       "reason": "#2938 (port of #3138): each bind writes a window_binding:<conversation> record into the metadata table, so the state snapshots grow by that record (221 bytes; 225 where the rotated session id is longer); no other outcome changed"
     },
     "proof-consumed-foreign-conversation": {
-      "outcome_sha": "06fc3a9216cda6c1ceb8913074974bf15a3d0ffab73d1547b7cc247afd8dd144",
+      "outcome_sha": "1277f0a012e83c7c3f2297b12e147b5a33906f854df32f3a1a1b1ff416626869",
       "reason": "#2938 (port of #3138): each bind writes a window_binding:<conversation> record into the metadata table, so the state snapshots grow by that record (221 bytes; 225 where the rotated session id is longer); no other outcome changed"
     },
     "proof-consumed-foreign-session": {
-      "outcome_sha": "828ad635a6dcfa64673bc5c4280ed251b86e6cbb59885553d1321005251e0226",
+      "outcome_sha": "d82e234b3856939b5f2cb11b599e844ed3ff2f79dd6075b05e0e064cb018be22",
       "reason": "#2938 (port of #3138): each bind writes a window_binding:<conversation> record into the metadata table, so the state snapshots grow by that record (221 bytes; 225 where the rotated session id is longer); no other outcome changed"
     },
     "proof-consumed-full": {
-      "outcome_sha": "57e2d547fdcbd6fa29df932b4b64c62e47701ba0235ddb3c03813557d28e95f0",
+      "outcome_sha": "8af916874d238695babb825d25a324b156e0f205054541a05269fe9cc9b1e373",
       "reason": "#2938 (port of #3138): each bind writes a window_binding:<conversation> record into the metadata table, so the state snapshots grow by that record (221 bytes; 225 where the rotated session id is longer); no other outcome changed"
     },
     "proof-consumed-input": {
-      "outcome_sha": "57e2d547fdcbd6fa29df932b4b64c62e47701ba0235ddb3c03813557d28e95f0",
+      "outcome_sha": "8af916874d238695babb825d25a324b156e0f205054541a05269fe9cc9b1e373",
       "reason": "#2938 (port of #3138): each bind writes a window_binding:<conversation> record into the metadata table, so the state snapshots grow by that record (221 bytes; 225 where the rotated session id is longer); no other outcome changed"
     },
     "proof-consumed-merge": {
-      "outcome_sha": "004e3720ae346d88834f3ee9b4d1071c6b24a96ef150664db9a9ed67825e41fb",
+      "outcome_sha": "b6423df21053ceffd7123c51cf5096466344bf7b708709c6939f60449748a31f",
       "reason": "#2938 (port of #3138): each bind writes a window_binding:<conversation> record into the metadata table, so the state snapshots grow by that record (221 bytes; 225 where the rotated session id is longer); no other outcome changed"
     },
     "proof-consumed-missing-metadata": {
-      "outcome_sha": "5b98fc93d264dcea5eeef7b742bda03c54038a6b2d57f84dd883046b560a00c9",
+      "outcome_sha": "a21d1d2c5e4e31c6ee5d720caf5a29f5e1bd0f79e99a72fc68a45ee2b85edf0d",
       "reason": "#2938 (port of #3138): each bind writes a window_binding:<conversation> record into the metadata table, so the state snapshots grow by that record (221 bytes; 225 where the rotated session id is longer); no other outcome changed"
     },
     "proof-consumed-new-stamp": {
-      "outcome_sha": "4f47b81ed45068b1498bee4df7224cae56b2af772c6ecd7c49a74e9d1aaa588b",
+      "outcome_sha": "dda53cd3a33a8a1b2a495f3d28210f0c847d72233dd62b103f59b9d18c0bdd79",
       "reason": "#2938 (port of #3138): each bind writes a window_binding:<conversation> record into the metadata table, so the state snapshots grow by that record (221 bytes; 225 where the rotated session id is longer); no other outcome changed"
     },
     "proof-consumed-new-uid": {
-      "outcome_sha": "425aa857599dadb1b0b617a918ee66d7c5c456ced7b25e4dda5166ca77f0f54a",
+      "outcome_sha": "633256ebd1f6f63e7504d1f7ee6fc56ea45ff36ed865768ef603eb0e2847e4ba",
       "reason": "#2938 (port of #3138): each bind writes a window_binding:<conversation> record into the metadata table, so the state snapshots grow by that record (221 bytes; 225 where the rotated session id is longer); no other outcome changed"
     },
     "proof-consumed-repair": {
-      "outcome_sha": "a0f2c0fe887c8edb9de1d80a5ac4117eb915215cf0b5d9e8b385204ebc5e098c",
+      "outcome_sha": "639f2505833da4aeb15cd4e671f76c47d1a9a6986cc9f0a14046992d1a04f37e",
       "reason": "#2938 (port of #3138): each bind writes a window_binding:<conversation> record into the metadata table, so the state snapshots grow by that record (221 bytes; 225 where the rotated session id is longer); no other outcome changed"
     },
     "proof-consumed-short": {
-      "outcome_sha": "9547beba75484d03756467ea4ff89f820b4fd48d886ed1abd1925e459408d4cd",
+      "outcome_sha": "53c038e3b73a70f14c7b48b1a601544b76b5783c3a981d842bd1ec46a395bcfa",
       "reason": "#2938 (port of #3138): each bind writes a window_binding:<conversation> record into the metadata table, so the state snapshots grow by that record (221 bytes; 225 where the rotated session id is longer); no other outcome changed"
     },
     "proof-consumed-zero": {
-      "outcome_sha": "8cd4ddb61ce40ee4087feb9a7e06245c910371e830c9fc0c21f767f4108d4127",
+      "outcome_sha": "9a6dda0551cb6d3729648558b65004a77da98d51378481392352a376d1c3df76",
       "reason": "#2938 (port of #3138): each bind writes a window_binding:<conversation> record into the metadata table, so the state snapshots grow by that record (221 bytes; 225 where the rotated session id is longer); no other outcome changed"
     },
     "proof-native-consulted": {
-      "outcome_sha": "3ea196cf522d39c91d5541138ab04002b7fff47106f05de723a24d9ef6074bee",
+      "outcome_sha": "582362e3f7327dc50f35cbbda170115540f0625363c9e94825ad9ab59cb061f1",
       "reason": "#2938 (port of #3138): each bind writes a window_binding:<conversation> record into the metadata table, so the state snapshots grow by that record (221 bytes; 225 where the rotated session id is longer); no other outcome changed"
     },
     "proof-native-divergent": {
-      "outcome_sha": "e4cc56a4792eb148c90161f411aff29eceb413b44fa606b1c815be60e0c3655b",
+      "outcome_sha": "6d9d0a66c25dbfd7d66c61ba4aa5db4bf1d891a2ec611fa813935f9ea3318e74",
       "reason": "#2938 (port of #3138): each bind writes a window_binding:<conversation> record into the metadata table, so the state snapshots grow by that record (221 bytes; 225 where the rotated session id is longer); no other outcome changed"
     },
     "proof-native-foreign-conversation": {
-      "outcome_sha": "86195825fd5c1bd664715eb02ba178dc958076e2600de2ecf9299ed527fc5a18",
+      "outcome_sha": "9024eacba53ea867d6def551293ae58a5b7bd9bb00bf8d302f67429003a7eaad",
       "reason": "#2938 (port of #3138): each bind writes a window_binding:<conversation> record into the metadata table, so the state snapshots grow by that record (221 bytes; 225 where the rotated session id is longer); no other outcome changed"
     },
     "proof-native-foreign-session": {
-      "outcome_sha": "68788212dad29074b5a9da5b3413effcf068c2788f20bfaf7368e8552b44f113",
+      "outcome_sha": "22a57a1cd6f06b36d08f39d48157e630b0f15740fc899556e05fe7fa3deaaa62",
       "reason": "#2938 (port of #3138): each bind writes a window_binding:<conversation> record into the metadata table, so the state snapshots grow by that record (221 bytes; 225 where the rotated session id is longer); no other outcome changed"
     },
     "proof-native-full": {
-      "outcome_sha": "57e2d547fdcbd6fa29df932b4b64c62e47701ba0235ddb3c03813557d28e95f0",
+      "outcome_sha": "8af916874d238695babb825d25a324b156e0f205054541a05269fe9cc9b1e373",
       "reason": "#2938 (port of #3138): each bind writes a window_binding:<conversation> record into the metadata table, so the state snapshots grow by that record (221 bytes; 225 where the rotated session id is longer); no other outcome changed"
     },
     "proof-native-input": {
-      "outcome_sha": "57e2d547fdcbd6fa29df932b4b64c62e47701ba0235ddb3c03813557d28e95f0",
+      "outcome_sha": "8af916874d238695babb825d25a324b156e0f205054541a05269fe9cc9b1e373",
       "reason": "#2938 (port of #3138): each bind writes a window_binding:<conversation> record into the metadata table, so the state snapshots grow by that record (221 bytes; 225 where the rotated session id is longer); no other outcome changed"
     },
     "proof-native-lossy": {
-      "outcome_sha": "8d388c6e5892e5d4236f663d77e0f5b6c11bf7195ac5e354e95f920e768b0a2a",
+      "outcome_sha": "e668fb856b30ca132a16919f809c29c60beb0f02ef10e929aaed54a552e94830",
       "reason": "#2938 (port of #3138): each bind writes a window_binding:<conversation> record into the metadata table, so the state snapshots grow by that record (221 bytes; 225 where the rotated session id is longer); no other outcome changed"
     },
     "proof-native-merge": {
-      "outcome_sha": "8d7dbab62d6544bcc34ef9a1bc454cf130980ad01fdc7198ef54899a722cdc4b",
+      "outcome_sha": "84285f5affea3ec73db139a82d87b200737326c0bbfaf96de7ad74194276527d",
       "reason": "#2938 (port of #3138): each bind writes a window_binding:<conversation> record into the metadata table, so the state snapshots grow by that record (221 bytes; 225 where the rotated session id is longer); no other outcome changed"
     },
     "proof-native-missing-metadata": {
-      "outcome_sha": "5b98fc93d264dcea5eeef7b742bda03c54038a6b2d57f84dd883046b560a00c9",
+      "outcome_sha": "a21d1d2c5e4e31c6ee5d720caf5a29f5e1bd0f79e99a72fc68a45ee2b85edf0d",
       "reason": "#2938 (port of #3138): each bind writes a window_binding:<conversation> record into the metadata table, so the state snapshots grow by that record (221 bytes; 225 where the rotated session id is longer); no other outcome changed"
     },
     "proof-native-new-stamp": {
-      "outcome_sha": "4f47b81ed45068b1498bee4df7224cae56b2af772c6ecd7c49a74e9d1aaa588b",
+      "outcome_sha": "dda53cd3a33a8a1b2a495f3d28210f0c847d72233dd62b103f59b9d18c0bdd79",
       "reason": "#2938 (port of #3138): each bind writes a window_binding:<conversation> record into the metadata table, so the state snapshots grow by that record (221 bytes; 225 where the rotated session id is longer); no other outcome changed"
     },
     "proof-native-new-uid": {
-      "outcome_sha": "425aa857599dadb1b0b617a918ee66d7c5c456ced7b25e4dda5166ca77f0f54a",
+      "outcome_sha": "633256ebd1f6f63e7504d1f7ee6fc56ea45ff36ed865768ef603eb0e2847e4ba",
       "reason": "#2938 (port of #3138): each bind writes a window_binding:<conversation> record into the metadata table, so the state snapshots grow by that record (221 bytes; 225 where the rotated session id is longer); no other outcome changed"
     },
     "proof-native-remap": {
-      "outcome_sha": "df91deb2ede8f4af874de8c6697a0b8e25a7927255f602c444c6f982aee20324",
+      "outcome_sha": "fe40c909d36010fad91e135504eaf2eaa3ea641a55f4313046776e333e9d857b",
       "reason": "#2938 (port of #3138): each bind writes a window_binding:<conversation> record into the metadata table, so the state snapshots grow by that record (221 bytes; 225 where the rotated session id is longer); no other outcome changed"
     },
     "proof-native-remap-new-stamp": {
-      "outcome_sha": "ccd5ef10f262f4a6063b5eff06a8ed64d49a0ce971ab39ec47ef3f76cf994470",
+      "outcome_sha": "14f7bd3326a716281c4204bdd46fc7a4a5d5542fd3e1b2f2675ed9ad540ec535",
       "reason": "#2938 (port of #3138): each bind writes a window_binding:<conversation> record into the metadata table, so the state snapshots grow by that record (221 bytes; 225 where the rotated session id is longer); no other outcome changed"
     },
     "proof-native-repair": {
-      "outcome_sha": "7e49ea8cd27ac8a8ae30699da2a63d8d50f00113bf562b17fee9ce9958634a2e",
+      "outcome_sha": "a9e44f86ad0d0b44b3ff3fd8282e8290395a2b9ea8f39406de1d48ad8e028b83",
       "reason": "#2938 (port of #3138): each bind writes a window_binding:<conversation> record into the metadata table, so the state snapshots grow by that record (221 bytes; 225 where the rotated session id is longer); no other outcome changed"
     },
     "proof-native-short": {
-      "outcome_sha": "e31e22b6ccae4a36c97829e007749c72ee2118d80c9f025f6429040bcfdcbe52",
+      "outcome_sha": "f8591bf2411bf91aac3eb70770422d57ac0fdb652a843ee0f0d6bee8cfbfa001",
       "reason": "#2938 (port of #3138): each bind writes a window_binding:<conversation> record into the metadata table, so the state snapshots grow by that record (221 bytes; 225 where the rotated session id is longer); no other outcome changed"
     },
     "proof-native-zero": {
-      "outcome_sha": "d01194ffdb816620398986f27754001bc037ccbbb00e70fb5a0636139c2cbe92",
+      "outcome_sha": "6920f32f73675bd68d195a03efc59f91773c9abd12a35e2cfaa2751012479658",
       "reason": "#2938 (port of #3138): each bind writes a window_binding:<conversation> record into the metadata table, so the state snapshots grow by that record (221 bytes; 225 where the rotated session id is longer); no other outcome changed"
     },
     "proof-output-consulted": {
-      "outcome_sha": "98e0199460059d65f0312eb452df2525a8ef1b4e6d826812c0d5f81af8d6cac5",
+      "outcome_sha": "26dec6088d0ceae5d7c2ace44a7f953c607b371261ffd1fee5b508990ed7d0ae",
       "reason": "#2938 (port of #3138): each bind writes a window_binding:<conversation> record into the metadata table, so the state snapshots grow by that record (221 bytes; 225 where the rotated session id is longer); no other outcome changed"
     },
     "proof-output-divergent": {
-      "outcome_sha": "b49f0f4eb994d2ed5e11a8b0f0bf75cfcc9e2753b62426c59bc0a270b074e413",
+      "outcome_sha": "fc3f7315560d70ca881fbe2959de19689a768c8d6852fb4e7adf56d58eec66a5",
       "reason": "#2938 (port of #3138): each bind writes a window_binding:<conversation> record into the metadata table, so the state snapshots grow by that record (221 bytes; 225 where the rotated session id is longer); no other outcome changed"
     },
     "proof-output-foreign-conversation": {
-      "outcome_sha": "02492fd5c245d4b2916b93707bc64346dd6bd2bf8ad1a3a22891ecb14db1d0c5",
+      "outcome_sha": "3da48556710a22657a6abd28206c740cb21662918b411c59c0bc8e731d5f52d8",
       "reason": "#2938 (port of #3138): each bind writes a window_binding:<conversation> record into the metadata table, so the state snapshots grow by that record (221 bytes; 225 where the rotated session id is longer); no other outcome changed"
     },
     "proof-output-foreign-session": {
-      "outcome_sha": "abab30beb27dc63ebd51cf1eb06a6ceb5a990390831c00ddd2495a3b47acf72b",
+      "outcome_sha": "6dfce2f7d7d40e27ee1cdb8f92273b0d33cfc9a5f4f82a84c4edfebdd776164e",
       "reason": "#2938 (port of #3138): each bind writes a window_binding:<conversation> record into the metadata table, so the state snapshots grow by that record (221 bytes; 225 where the rotated session id is longer); no other outcome changed"
     },
     "proof-output-full": {
-      "outcome_sha": "57e2d547fdcbd6fa29df932b4b64c62e47701ba0235ddb3c03813557d28e95f0",
+      "outcome_sha": "8af916874d238695babb825d25a324b156e0f205054541a05269fe9cc9b1e373",
       "reason": "#2938 (port of #3138): each bind writes a window_binding:<conversation> record into the metadata table, so the state snapshots grow by that record (221 bytes; 225 where the rotated session id is longer); no other outcome changed"
     },
     "proof-output-input": {
-      "outcome_sha": "57e2d547fdcbd6fa29df932b4b64c62e47701ba0235ddb3c03813557d28e95f0",
+      "outcome_sha": "8af916874d238695babb825d25a324b156e0f205054541a05269fe9cc9b1e373",
       "reason": "#2938 (port of #3138): each bind writes a window_binding:<conversation> record into the metadata table, so the state snapshots grow by that record (221 bytes; 225 where the rotated session id is longer); no other outcome changed"
     },
     "proof-output-merge": {
-      "outcome_sha": "f4d2da7c6beb6f2195baf21bd0bf08b6584638739d203e71338c237735ce4322",
+      "outcome_sha": "4b3b174e1d6576e2ab8eb0ffe3762e812d072407196da5df41bc0f18f1d9e0a7",
       "reason": "#2938 (port of #3138): each bind writes a window_binding:<conversation> record into the metadata table, so the state snapshots grow by that record (221 bytes; 225 where the rotated session id is longer); no other outcome changed"
     },
     "proof-output-missing-metadata": {
-      "outcome_sha": "5b98fc93d264dcea5eeef7b742bda03c54038a6b2d57f84dd883046b560a00c9",
+      "outcome_sha": "a21d1d2c5e4e31c6ee5d720caf5a29f5e1bd0f79e99a72fc68a45ee2b85edf0d",
       "reason": "#2938 (port of #3138): each bind writes a window_binding:<conversation> record into the metadata table, so the state snapshots grow by that record (221 bytes; 225 where the rotated session id is longer); no other outcome changed"
     },
     "proof-output-new-stamp": {
-      "outcome_sha": "4f47b81ed45068b1498bee4df7224cae56b2af772c6ecd7c49a74e9d1aaa588b",
+      "outcome_sha": "dda53cd3a33a8a1b2a495f3d28210f0c847d72233dd62b103f59b9d18c0bdd79",
       "reason": "#2938 (port of #3138): each bind writes a window_binding:<conversation> record into the metadata table, so the state snapshots grow by that record (221 bytes; 225 where the rotated session id is longer); no other outcome changed"
     },
     "proof-output-new-uid": {
-      "outcome_sha": "425aa857599dadb1b0b617a918ee66d7c5c456ced7b25e4dda5166ca77f0f54a",
+      "outcome_sha": "633256ebd1f6f63e7504d1f7ee6fc56ea45ff36ed865768ef603eb0e2847e4ba",
       "reason": "#2938 (port of #3138): each bind writes a window_binding:<conversation> record into the metadata table, so the state snapshots grow by that record (221 bytes; 225 where the rotated session id is longer); no other outcome changed"
     },
     "proof-output-repair": {
-      "outcome_sha": "e10e0dd19630517b2772e359d42ff88273c31e2c2d8a0bbc56ec533e1d560b1b",
+      "outcome_sha": "2b00003ac7caea9ab9c26a84b76deb053237e805eda1f0e2203145330dbc2185",
       "reason": "#2938 (port of #3138): each bind writes a window_binding:<conversation> record into the metadata table, so the state snapshots grow by that record (221 bytes; 225 where the rotated session id is longer); no other outcome changed"
     },
     "proof-output-short": {
-      "outcome_sha": "8467acce235d9d02d21b800741bd3579fad0db641116ea149d6c2c355cb5b11e",
+      "outcome_sha": "01b51148bfd2cadc4c72b005866907f7efaef57ecafdf43799c062c6f649aef8",
       "reason": "#2938 (port of #3138): each bind writes a window_binding:<conversation> record into the metadata table, so the state snapshots grow by that record (221 bytes; 225 where the rotated session id is longer); no other outcome changed"
     },
     "proof-output-zero": {
-      "outcome_sha": "a4828a4bb34479ac1c07c532957147247432a6c761067e62db6b1497e54b62b5",
+      "outcome_sha": "b3cc9df3ca0204d59fa93701281b1321f784b7a607024d5c537e2aa02fcb9d34",
       "reason": "#2938 (port of #3138): each bind writes a window_binding:<conversation> record into the metadata table, so the state snapshots grow by that record (221 bytes; 225 where the rotated session id is longer); no other outcome changed"
     },
     "protect-after-filter-copy": {
-      "outcome_sha": "8d9ed0f059af63fe58bb3e6eb1c44a6102a16c689db20356051fe4b5f4122661",
+      "outcome_sha": "e5dcbe71794b965535a1781d8b21652eb7a18341d20aa3cb8fecb8442897f85a",
       "reason": "#2938 (port of #3138): each bind writes a window_binding:<conversation> record into the metadata table, so the state snapshots grow by that record (221 bytes; 225 where the rotated session id is longer); no other outcome changed"
     },
     "protect-large-assistant": {
-      "outcome_sha": "63916bb2ce407e7a06ab030c697249697c372b6b03bf0ce9e72eac8d9d56a8c8",
+      "outcome_sha": "5d949da3adb3ad7ac8648e4ef000dd2114b33942facc5ad9a1710df5b0e40d64",
       "reason": "#2938 (port of #3138): each bind writes a window_binding:<conversation> record into the metadata table, so the state snapshots grow by that record (221 bytes; 225 where the rotated session id is longer); no other outcome changed"
     },
     "protect-large-user": {
-      "outcome_sha": "ff1811fa67f993d727c19d3bc6a85456d0aa8d03e13469d52b958e41c658bd1f",
+      "outcome_sha": "cb0da974e304d87d8f95f91cf212dea5516593367ee85a5ecef0e2af91d9f144",
       "reason": "#2938 (port of #3138): each bind writes a window_binding:<conversation> record into the metadata table, so the state snapshots grow by that record (221 bytes; 225 where the rotated session id is longer); no other outcome changed"
     },
     "protect-path-error": {
-      "outcome_sha": "077f70857813a10c5bc2cab97fd4e434ae3fc94aa478b1cce92c8bfae596ca22",
+      "outcome_sha": "1a4949d15f970f2d168398a505c824f7e1a1fc56e67c72d6ef3dca6d5cfa5ef3",
       "reason": "#2938 (port of #3138): each bind writes a window_binding:<conversation> record into the metadata table, so the state snapshots grow by that record (221 bytes; 225 where the rotated session id is longer); no other outcome changed"
     },
     "reconcile-tool-after-new": {
-      "outcome_sha": "b19b0cca214e18653ffdffa96d5bf24ef91a1a98d5e785c83f82de1b6c6d1a39",
+      "outcome_sha": "23ae6ff234b3d7b32c7310207e89a14cec43636ba62e44173c035db3c3ee1d32",
       "reason": "#2938 (port of #3138): each bind writes a window_binding:<conversation> record into the metadata table, so the state snapshots grow by that record (221 bytes; 225 where the rotated session id is longer); no other outcome changed"
     },
     "repeated-equal-occurrences": {
-      "outcome_sha": "7f6e165a54a9db05d9d950537930d8cc475b45cfea6aa5b03d59e9998cbe6f60",
+      "outcome_sha": "4356d707e34b2af9d3e72ca41ca3af4b070b82047c40a960d1eacacde11c00d8",
       "reason": "#2938 (port of #3138): each bind writes a window_binding:<conversation> record into the metadata table, so the state snapshots grow by that record (221 bytes; 225 where the rotated session id is longer); no other outcome changed"
     },
     "repeated-tool-id": {
-      "outcome_sha": "31527b47d264ab2d9ad55f679c4c8e5a19239fcca1301536426afa52274fe941",
+      "outcome_sha": "b10371735cfd8e084a7452993684ad441b7229197b6018d66b4bea16abe1db43",
       "reason": "#2938 (port of #3138): each bind writes a window_binding:<conversation> record into the metadata table, so the state snapshots grow by that record (221 bytes; 225 where the rotated session id is longer); no other outcome changed"
     },
     "replay-build-mapped-ignore": {
-      "outcome_sha": "9e247a588c52c504528af65cb4074bd4eb9db29558fea4ddf388892a81b02e4e",
+      "outcome_sha": "479e77f1c3d56ba2232e863657e3996d1b64c4c6226ce49a3cba40c9e9744c28",
       "reason": "#2938 (port of #3138): each bind writes a window_binding:<conversation> record into the metadata table, so the state snapshots grow by that record (221 bytes; 225 where the rotated session id is longer); no other outcome changed"
     },
     "replay-build-quarantine-prefix": {
-      "outcome_sha": "bdd4c17b9c5b664506d786dd2be29a81d519ba9f5a1fea8a2c771ebf5e3df077",
+      "outcome_sha": "8b2cd920f1723fa510cabea7b7aecf96b212ab48950a187805acc64c22d7a49f",
       "reason": "#2938 (port of #3138): each bind writes a window_binding:<conversation> record into the metadata table, so the state snapshots grow by that record (221 bytes; 225 where the rotated session id is longer); no other outcome changed"
     },
     "row-filter-generated-append-error": {
-      "outcome_sha": "6bb8442fb756d3588fe7e19eb2184c77dd573c07906c61c8525082371a5489e7",
+      "outcome_sha": "3a2894c10ea6a098552b9e4de52e32de9c83fb4efc8a02608dfea232949961c5",
       "reason": "#2938 (port of #3138): each bind writes a window_binding:<conversation> record into the metadata table, so the state snapshots grow by that record (221 bytes; 225 where the rotated session id is longer); no other outcome changed"
     },
     "row-filter-ignore-ledger-lock": {
-      "outcome_sha": "46a85d6ef64dc37af41349913d969a5063c974d7337c5321ba8d728d5a1d3720",
+      "outcome_sha": "53af72a230194feb0cfb0eb87d46d6e0d25d4916711f0bf238f9cc8af63665d0",
       "reason": "#2938 (port of #3138): each bind writes a window_binding:<conversation> record into the metadata table, so the state snapshots grow by that record (221 bytes; 225 where the rotated session id is longer); no other outcome changed"
     },
     "row-filter-ignored-append-error": {
-      "outcome_sha": "35f68aeaee624ff745737a7e07ba911b6cfeb1847c01a85a9c195e2788040de8",
+      "outcome_sha": "8e72ab10a1286bf99b268f5e763a68807bc3106c468d9f44ed0f62aed30c3187",
       "reason": "#2938 (port of #3138): each bind writes a window_binding:<conversation> record into the metadata table, so the state snapshots grow by that record (221 bytes; 225 where the rotated session id is longer); no other outcome changed"
     },
     "scaffold-metadata": {
-      "outcome_sha": "8c532155d73f5f200818eca02542aff9ed969ac2e7d3ccf4b609ce52da9c56cc",
+      "outcome_sha": "c474fbcf32a550caa6385e685d85b8aac52cce693ae710600f1dc017af1dec40",
       "reason": "#2938 (port of #3138): each bind writes a window_binding:<conversation> record into the metadata table, so the state snapshots grow by that record (221 bytes; 225 where the rotated session id is longer); no other outcome changed"
     },
     "sqlite-append": {
-      "outcome_sha": "4632191d77b3709e05fd02d4e97620d5e714f5e61b0f296da3cd2d3ced0c5ee0",
+      "outcome_sha": "1492748f815ce777807b30c1bbdb3212705cc7a69b7aa9535411d3975f6da845",
       "reason": "#2938 (port of #3138): each bind writes a window_binding:<conversation> record into the metadata table, so the state snapshots grow by that record (221 bytes; 225 where the rotated session id is longer); no other outcome changed"
     },
     "sqlite-duplicate-existing-tail": {
-      "outcome_sha": "9e6e5a9689d66e427be8bb7f2ea88f19eba7329dd0c799a414a730d32ef86171",
+      "outcome_sha": "11860fa6fc2d9169f9b382de5be0c97784ef00d4a4cc6de74a68c0c9d66c8400",
       "reason": "#2938 (port of #3138): each bind writes a window_binding:<conversation> record into the metadata table, so the state snapshots grow by that record (221 bytes; 225 where the rotated session id is longer); no other outcome changed"
     },
     "sqlite-duplicate-tail": {
-      "outcome_sha": "e99b1e4f9de10c4643d0a8c9b4b7ab78d19aae122557645849793d3e100d0fb4",
+      "outcome_sha": "96e182667b8b59f2c7c045b99d2b28cba916b76474414d30b3ba2be03f3d22ac",
       "reason": "#2938 (port of #3138): each bind writes a window_binding:<conversation> record into the metadata table, so the state snapshots grow by that record (221 bytes; 225 where the rotated session id is longer); no other outcome changed"
     },
     "sqlite-durable": {
-      "outcome_sha": "eb665852dcd714bb4d840ecc4f916e3ac5e3b88881046dec17620f3f69c4e9d6",
+      "outcome_sha": "ba6b196dc346fc07042d200f05297e3c21c97d304e30d8034a17c0088a4e1ee6",
       "reason": "#2938 (port of #3138): each bind writes a window_binding:<conversation> record into the metadata table, so the state snapshots grow by that record (221 bytes; 225 where the rotated session id is longer); no other outcome changed"
     },
     "sqlite-locked": {
-      "outcome_sha": "743e08351cfdb7eaf24ea3a69336d7fa93ca9e1fda4833d2331dc56f03c89ecd",
+      "outcome_sha": "89f6d5af0ee2b50f31cdbcfe4f1f2942273112e4fb76acbc5373842b1e6c0dc9",
       "reason": "#2938 (port of #3138): each bind writes a window_binding:<conversation> record into the metadata table, so the state snapshots grow by that record (221 bytes; 225 where the rotated session id is longer); no other outcome changed"
     },
     "sqlite-locked-existing-tail": {
-      "outcome_sha": "5c52e02a8b97831e5f415e2185df03574c401a7fef637b9fc6d8539273bd0c7b",
+      "outcome_sha": "7a4d8bb5c9002eddf7cc9885ae024fc56578302ac9506888fdbddbe3750c75e7",
       "reason": "#2938 (port of #3138): each bind writes a window_binding:<conversation> record into the metadata table, so the state snapshots grow by that record (221 bytes; 225 where the rotated session id is longer); no other outcome changed"
     },
     "sqlite-metadata": {
-      "outcome_sha": "09aec9c4408852db3363192bef03aa735a15bf423b845e32a686b87f97d460df",
+      "outcome_sha": "ecbed9a507bc0060f0de38f729814ad4ab8ff3472fa6de2e89cec5ecf9be19d9",
       "reason": "#2938 (port of #3138): each bind writes a window_binding:<conversation> record into the metadata table, so the state snapshots grow by that record (221 bytes; 225 where the rotated session id is longer); no other outcome changed"
     },
     "sqlite-prematch": {
-      "outcome_sha": "aaa9ec457dcc82c90e12ad9e2f2d04ceff502f183bfa0d56b1b4f650672d62db",
+      "outcome_sha": "dbf62aa2c7d681cdf62504f4ec4b1ef13b09185de57d6544c91710bc838ed981",
       "reason": "#2938 (port of #3138): each bind writes a window_binding:<conversation> record into the metadata table, so the state snapshots grow by that record (221 bytes; 225 where the rotated session id is longer); no other outcome changed"
     },
     "sqlite-probe": {
-      "outcome_sha": "9f5916dc24a12987efa389a6c64de9c74cf250840e3b5210af42cee04afa5f1d",
+      "outcome_sha": "b8ee2a36bc109857ee09b01863b0e4d95c850db048aed2f55773767010dff234",
       "reason": "#2938 (port of #3138): each bind writes a window_binding:<conversation> record into the metadata table, so the state snapshots grow by that record (221 bytes; 225 where the rotated session id is longer); no other outcome changed"
     },
     "sqlite-relation": {
-      "outcome_sha": "98305c64d8f9dc8fe1f9babb9a8362117bfde12a98d45526777e517fe5028f76",
+      "outcome_sha": "055c32d4290ae27e97dcbbeeb093a403433a5e1402be2e084b035c0fcf1277ac",
       "reason": "#2938 (port of #3138): each bind writes a window_binding:<conversation> record into the metadata table, so the state snapshots grow by that record (221 bytes; 225 where the rotated session id is longer); no other outcome changed"
     },
     "sqlite-snapshot": {
-      "outcome_sha": "ffd13411b4a7c9af4c7cb001a6e7cd2c57bf25344fcba3056a6e39cdedea6a18",
+      "outcome_sha": "a1bf8f27f566e2cfb205d2474708260ed2a78684ae5c98b0bc7c99e3bfc2f3f4",
       "reason": "#2938 (port of #3138): each bind writes a window_binding:<conversation> record into the metadata table, so the state snapshots grow by that record (221 bytes; 225 where the rotated session id is longer); no other outcome changed"
     },
     "tool-segments-after-new": {
-      "outcome_sha": "ee289ad7c2f67919aaf9728457728e72f1cc03d08f87dfbb0c5ccb79efda7686",
+      "outcome_sha": "a3c094486e6f5a04c6a3310c447a92ba68fb25800a1a01f0dcef246f5b779b75",
       "reason": "#2938 (port of #3138): each bind writes a window_binding:<conversation> record into the metadata table, so the state snapshots grow by that record (221 bytes; 225 where the rotated session id is longer); no other outcome changed"
     },
     "tool-stub-host-held": {
-      "outcome_sha": "2452ae20a10bb0de2322d2fed9f8bc44d76ced4d2099b3b0cbe5f70560c5a5ec",
+      "outcome_sha": "226511edafe2e3fc37707ee8a9fe485d517f5317bba4f779d66a11e67b80af75",
       "reason": "#2938 (port of #3138): each bind writes a window_binding:<conversation> record into the metadata table, so the state snapshots grow by that record (221 bytes; 225 where the rotated session id is longer); no other outcome changed"
     },
     "tool-stub-pair": {
-      "outcome_sha": "2d01e0a57f5abe043f0308f812290da37741541cb12f2a662d235f4fb602e6b1",
+      "outcome_sha": "588fa506eac1e9fde5e4bb8b0d66a034f850fa4c9a432073805006c3b0bdcd40",
       "reason": "#2938 (port of #3138): each bind writes a window_binding:<conversation> record into the metadata table, so the state snapshots grow by that record (221 bytes; 225 where the rotated session id is longer); no other outcome changed"
     },
     "tool-stub-recovery": {
-      "outcome_sha": "d40d1b110b1ace63d4340f2c908bf1d62460482e990f1aaeff26e9a6eed5d50c",
+      "outcome_sha": "5af6810e6a801f30e653a38020183028b0bc6adb0760243524adc75d163dd484",
       "reason": "#2938 (port of #3138): each bind writes a window_binding:<conversation> record into the metadata table, so the state snapshots grow by that record (221 bytes; 225 where the rotated session id is longer); no other outcome changed"
     },
     "tool-stub-single": {
-      "outcome_sha": "69e6a72506338b446568908538bece07d558fc140bce8416c32200309f107d87",
+      "outcome_sha": "ef6acf8a45998a28a7420449ec13a7c8ba723adb33b89c8cc67bcb4cf43c57a8",
       "reason": "#2938 (port of #3138): each bind writes a window_binding:<conversation> record into the metadata table, so the state snapshots grow by that record (221 bytes; 225 where the rotated session id is longer); no other outcome changed"
     },
     "tool-stub-warm": {
-      "outcome_sha": "4619d8e27b6474ca849802a2d96d6061eb97d260f56c1914d5e0a18c95375ce0",
+      "outcome_sha": "ee2126c9152e98bc8773dee38417f54c4b545b1d2a19fe002236383ea5a49f5f",
       "reason": "#2938 (port of #3138): each bind writes a window_binding:<conversation> record into the metadata table, so the state snapshots grow by that record (221 bytes; 225 where the rotated session id is longer); no other outcome changed"
     },
     "tools-changed": {
-      "outcome_sha": "de9a4ca13ef8ae95094a7a3f33349a3a6701a1c3827b9137b5e205ace6c7af8e",
+      "outcome_sha": "2c52760c4f83d71448f6536b819229ba27fe37ef02ddfcd0224966e4b7abe30c",
       "reason": "#2938 (port of #3138): each bind writes a window_binding:<conversation> record into the metadata table, so the state snapshots grow by that record (221 bytes; 225 where the rotated session id is longer); no other outcome changed"
     },
     "tools-delta": {
-      "outcome_sha": "d56cf1a934f4631c4e9174ab8b640237f617888710efe7ccf8482e9a9475d775",
+      "outcome_sha": "030120d60c3412b00bec2210e20d22cf1f623c1e119a831b70f9feb8dd06328b",
       "reason": "#2938 (port of #3138): each bind writes a window_binding:<conversation> record into the metadata table, so the state snapshots grow by that record (221 bytes; 225 where the rotated session id is longer); no other outcome changed"
     },
     "tools-full": {
-      "outcome_sha": "e669e77ce4e28bf441a6d045ee4e826c48b39989c3d6108aa881c91f4f377530",
+      "outcome_sha": "c45fe6660546964c21cf7dffc01fbf5686f715c482be9742827949a022f9f898",
       "reason": "#2938 (port of #3138): each bind writes a window_binding:<conversation> record into the metadata table, so the state snapshots grow by that record (221 bytes; 225 where the rotated session id is longer); no other outcome changed"
     },
     "tools-new": {
-      "outcome_sha": "ae6dab94babe4852004dcd952bbb08ce2b5883144678c5ca63ac753e53504844",
+      "outcome_sha": "a1f175db83477b68bff512e2d1b90b3d05fb90255daf15bb154386ee5a539456",
       "reason": "#2938 (port of #3138): each bind writes a window_binding:<conversation> record into the metadata table, so the state snapshots grow by that record (221 bytes; 225 where the rotated session id is longer); no other outcome changed"
     },
     "tools-prefix": {
-      "outcome_sha": "b87fac41960003ab07338333069bda95062a3e7c58fbc5ccf4d04f8f8809515b",
+      "outcome_sha": "c0cf87dca2ee7f6267e23b33686ed8dfe3113250c528a8b3462d1e8b023ac22e",
       "reason": "#2938 (port of #3138): each bind writes a window_binding:<conversation> record into the metadata table, so the state snapshots grow by that record (221 bytes; 225 where the rotated session id is longer); no other outcome changed"
     },
     "tools-rewrite": {
-      "outcome_sha": "e7ecbcc9df78e9fc67c5bb81fdb3f31ac1d1273abec13e83f83ec1ee9471a196",
+      "outcome_sha": "536320472466281fd6fcb3b289d3a282ae33ad7404cd144ff7b3f31db8b4a97a",
       "reason": "#2938 (port of #3138): each bind writes a window_binding:<conversation> record into the metadata table, so the state snapshots grow by that record (221 bytes; 225 where the rotated session id is longer); no other outcome changed"
     },
     "tools-suffix": {
-      "outcome_sha": "8fda249e9a226730f3881ce3a1644fa1d04bddfd64462cd55f6b5dfa4979394b",
+      "outcome_sha": "1e8308ddf592562ca777d4a9e77d07aa6a37b409f50742bfd465580958151563",
       "reason": "#2938 (port of #3138): each bind writes a window_binding:<conversation> record into the metadata table, so the state snapshots grow by that record (221 bytes; 225 where the rotated session id is longer); no other outcome changed"
     },
     "tools-warm": {
-      "outcome_sha": "1aa2a1145a5faee6c3d3dc5993c256489283656083fbf39efb252f04e432260f",
+      "outcome_sha": "e60eb90e61cffbf0b5fb91edbf15d44e8b05ac7d26127ece25eecbb56a6eab0d",
       "reason": "#2938 (port of #3138): each bind writes a window_binding:<conversation> record into the metadata table, so the state snapshots grow by that record (221 bytes; 225 where the rotated session id is longer); no other outcome changed"
     },
     "turns-changed": {
-      "outcome_sha": "2fc753ce1e8a107c7798b6437b3fff612f640467a0a15481a43f06e934c505d2",
+      "outcome_sha": "3905daaab4d7918b058ebceb18d8101f89c9998f44a297f9c1b67b3401166dbc",
       "reason": "#2938 (port of #3138): each bind writes a window_binding:<conversation> record into the metadata table, so the state snapshots grow by that record (221 bytes; 225 where the rotated session id is longer); no other outcome changed"
     },
     "turns-delta": {
-      "outcome_sha": "6d4507d9d32e182bedeeab33ca6bbd7f162a9bf1bcedc66a9c603a606119d089",
+      "outcome_sha": "b973fdd734eafcb20f5c226de9e8ca16078dc1ebc93cece0b63e65f474250bb0",
       "reason": "#2938 (port of #3138): each bind writes a window_binding:<conversation> record into the metadata table, so the state snapshots grow by that record (221 bytes; 225 where the rotated session id is longer); no other outcome changed"
     },
     "turns-full": {
-      "outcome_sha": "dcbab40ff8a004cf84b4501ad6984d77447fd2f57c8814b3c567f3b64c62b691",
+      "outcome_sha": "8a55823f4a1f2d2da0545e33f19aefa3f7f2633b06a5a49fef2f3f8d041a8e01",
       "reason": "#2938 (port of #3138): each bind writes a window_binding:<conversation> record into the metadata table, so the state snapshots grow by that record (221 bytes; 225 where the rotated session id is longer); no other outcome changed"
     },
     "turns-new": {
-      "outcome_sha": "ac264bf59dbc5069bd3293870383314bd683362cf8f6a8c628031b77ed23cb1c",
+      "outcome_sha": "38d9fb311f0ef68033e6fd9e789f2560717eaa229c81dba0367ed1ec1dfbf293",
       "reason": "#2938 (port of #3138): each bind writes a window_binding:<conversation> record into the metadata table, so the state snapshots grow by that record (221 bytes; 225 where the rotated session id is longer); no other outcome changed"
     },
     "turns-prefix": {
-      "outcome_sha": "5d55f393daa7358bb793df1960c05358099ebd644324df68c9ba601e12e51fbf",
+      "outcome_sha": "9cc014de055d51cd97e686c2fbe64bbfb6fa069d7c0a079f7efcad5eea921f5d",
       "reason": "#2938 (port of #3138): each bind writes a window_binding:<conversation> record into the metadata table, so the state snapshots grow by that record (221 bytes; 225 where the rotated session id is longer); no other outcome changed"
     },
     "turns-rewrite": {
-      "outcome_sha": "703282be8d5175bdba61e2d8ec603d1e5cb860693907fa730cfa25c07a07402f",
+      "outcome_sha": "98a269d7c5cac3669e9b2bf8f9a97da5d2d661b32683eaeb65b57c5f90c53ce7",
       "reason": "#2938 (port of #3138): each bind writes a window_binding:<conversation> record into the metadata table, so the state snapshots grow by that record (221 bytes; 225 where the rotated session id is longer); no other outcome changed"
     },
     "turns-suffix": {
-      "outcome_sha": "d29e261e0bc2e30d11c9d61a4829bd846bafa2a6850117b2770bdd3f00945de9",
+      "outcome_sha": "d31c0097d2aede4e234204bace480741e0ad193fb2f3bf7154fc3c1945ad9364",
       "reason": "#2938 (port of #3138): each bind writes a window_binding:<conversation> record into the metadata table, so the state snapshots grow by that record (221 bytes; 225 where the rotated session id is longer); no other outcome changed"
     },
     "turns-warm": {
-      "outcome_sha": "02615a5d418eaf8f28efb4c430af075eebea64e5c1a2b03acb13b40512936c99",
+      "outcome_sha": "143a16d132dcb1040483309c6ee905c452349d9deb490fa171e94181e205220f",
       "reason": "#2938 (port of #3138): each bind writes a window_binding:<conversation> record into the metadata table, so the state snapshots grow by that record (221 bytes; 225 where the rotated session id is longer); no other outcome changed"
     },
     "uid-bindings-new": {
-      "outcome_sha": "70286137538144b07917eae5117c820a3e725f2328bdfb66445e9f4b46d42120",
+      "outcome_sha": "e71ce444fc8167afbf8c2e8e925ab2aa2d2dba8bcb464ef6a6ebdc2ebd1ea328",
       "reason": "#2938 (port of #3138): each bind writes a window_binding:<conversation> record into the metadata table, so the state snapshots grow by that record (221 bytes; 225 where the rotated session id is longer); no other outcome changed"
     },
     "uid-bindings-new-occurrence": {
-      "outcome_sha": "ce38860810bdb59dc90a8626b0f76916342b484c5943f8ef68cdf995d9ea4350",
+      "outcome_sha": "54e35fb78be209073725cb744473cd89cbc72d480ebc5123d557d1bb492dc70e",
       "reason": "#2938 (port of #3138): each bind writes a window_binding:<conversation> record into the metadata table, so the state snapshots grow by that record (221 bytes; 225 where the rotated session id is longer); no other outcome changed"
     },
     "uid-bindings-replay": {
-      "outcome_sha": "be9cfc573cb4ddd718b08cadfb9b2564d495982b80e7b0088ef0a3e12ba8dd49",
+      "outcome_sha": "1197bf0d53556a14386840043f5a5867d2263313d4771fcefe9eee321e60119a",
       "reason": "#2938 (port of #3138): each bind writes a window_binding:<conversation> record into the metadata table, so the state snapshots grow by that record (221 bytes; 225 where the rotated session id is longer); no other outcome changed"
     },
     "whitespace-changed": {
-      "outcome_sha": "59259211e9db1e35cdde6f7a648054670eae46e06c65220b779c0982d185b2df",
+      "outcome_sha": "a59723a99afecda2e2dc7400412cf07ed399fb94169a42421d16fbf1b11084f1",
       "reason": "#2938 (port of #3138): each bind writes a window_binding:<conversation> record into the metadata table, so the state snapshots grow by that record (221 bytes; 225 where the rotated session id is longer); no other outcome changed"
     },
     "whitespace-delta": {
-      "outcome_sha": "964fcefbbe7c7af91f4cbc38babdf25160b0882608eed912bc34284049540530",
+      "outcome_sha": "e8e26b2c02d690868e5ed32ae0882c3ff774c73b83003bcd4ae75f4a190ed05b",
       "reason": "#2938 (port of #3138): each bind writes a window_binding:<conversation> record into the metadata table, so the state snapshots grow by that record (221 bytes; 225 where the rotated session id is longer); no other outcome changed"
     },
     "whitespace-full": {
-      "outcome_sha": "da556066d427ca2f136c8fc3b8686e10673b5e9ad03fb719da3d7a5582e05ae9",
+      "outcome_sha": "6424e8ff11436aa64bda2a9ed6349c57e4736fee4639aaa413fc2d52244d4c3d",
       "reason": "#2938 (port of #3138): each bind writes a window_binding:<conversation> record into the metadata table, so the state snapshots grow by that record (221 bytes; 225 where the rotated session id is longer); no other outcome changed"
     },
     "whitespace-new": {
-      "outcome_sha": "c5ec2ca19b6ff328b49e4243be6824f50e74f4bc3b9f59b6784a75a179bde446",
+      "outcome_sha": "335ea3c938c59483df446914b10b9208d0dbf7c88d0900ea7e20ff74be8ddcea",
       "reason": "#2938 (port of #3138): each bind writes a window_binding:<conversation> record into the metadata table, so the state snapshots grow by that record (221 bytes; 225 where the rotated session id is longer); no other outcome changed"
     },
     "whitespace-prefix": {
-      "outcome_sha": "c445f192d815f66fb213d24aadd1a88cf324cefe720b5ceb7c71121552a20755",
+      "outcome_sha": "c31099a68e33b485a5bf0f221bb1e406c5bc9419cf092928bee4631b2d2bac4f",
       "reason": "#2938 (port of #3138): each bind writes a window_binding:<conversation> record into the metadata table, so the state snapshots grow by that record (221 bytes; 225 where the rotated session id is longer); no other outcome changed"
     },
     "whitespace-rewrite": {
-      "outcome_sha": "b46f03498a867e8fac82dee315c2a936772f0a190ce6a5a67acbe7e762cc3f13",
+      "outcome_sha": "7fcaa9041cd57d59d50ea25cc7d2ce014ab9a22918a39baa2e4ebbc6d242d9d2",
       "reason": "#2938 (port of #3138): each bind writes a window_binding:<conversation> record into the metadata table, so the state snapshots grow by that record (221 bytes; 225 where the rotated session id is longer); no other outcome changed"
     },
     "whitespace-suffix": {
-      "outcome_sha": "c47468aa3499af4a60165078f091984c64777040c117fd2844a04e499e98a875",
+      "outcome_sha": "03f56c307e64dd97fffdbe7259a70d00453cf3831e46654b7fda6fede68e318a",
       "reason": "#2938 (port of #3138): each bind writes a window_binding:<conversation> record into the metadata table, so the state snapshots grow by that record (221 bytes; 225 where the rotated session id is longer); no other outcome changed"
     },
     "whitespace-warm": {
-      "outcome_sha": "e96c2f3aec59fd657764808249b727c75402ac83f0a4b299a073dcb035825429",
+      "outcome_sha": "364d5839fd97ff9325e28480313f18d79a41d152bfe1ceec4013873e81d1cefc",
       "reason": "#2938 (port of #3138): each bind writes a window_binding:<conversation> record into the metadata table, so the state snapshots grow by that record (221 bytes; 225 where the rotated session id is longer); no other outcome changed"
     },
     "sequence-compaction": {
-      "outcome_sha": "678158d9b730521ce645bba962c660ec5ab0717b153892978f1cdc139ee2ae84",
+      "outcome_sha": "2a0ddae224abfc765548d9f7ca07a9f73a4b8fdbc11731aad001d9b016e3b035",
       "reason": "#2938 (port of #3138): each bind writes a window_binding:<conversation> record into the metadata table, so the state snapshots grow by that record (221 bytes; 225 where the rotated session id is longer); no other outcome changed"
     },
     "sequence-host-merge": {
-      "outcome_sha": "5db2b10e79849422a6129bd0982d9a3d9ce275003c164fbd0b8861bac4ed4ce9",
+      "outcome_sha": "e42b181760c81d69c59a645cbbc4506102bb2f865eccc26097406d741655c40a",
       "reason": "#2938 (port of #3138): each bind writes a window_binding:<conversation> record into the metadata table, so the state snapshots grow by that record (221 bytes; 225 where the rotated session id is longer); no other outcome changed"
     },
     "sequence-rewrite": {
-      "outcome_sha": "7bb7dc841df0a3b28d5aed6806d0a45f11f93ba7f56985a0f88b191b295a77e4",
+      "outcome_sha": "04efd8802056e41863b0118cd49225e50727c8a9bce47cf72f9011705b9068df",
       "reason": "#2938 (port of #3138): each bind writes a window_binding:<conversation> record into the metadata table, so the state snapshots grow by that record (221 bytes; 225 where the rotated session id is longer); no other outcome changed"
     },
     "sequence-rotation": {
-      "outcome_sha": "baae3967dfdb3ad4e8b25397537fa8939cce79f93681b4104f59a5d7bf29203d",
+      "outcome_sha": "9f05192bdc617320777f26eb776d1e7a5ae879b2c1cea740ef563e2bf592202b",
       "reason": "#2938 (port of #3138): each bind writes a window_binding:<conversation> record into the metadata table, so the state snapshots grow by that record (221 bytes; 225 where the rotated session id is longer); no other outcome changed"
     }
   },
@@ -861,12 +861,954 @@
   },
   "reconcile": {
     "tools-delta": {
-      "outcome_sha": "bb7e4b6b939af4d241f02c7fb20e94b5e3bd0c5689fc039f79227f8314bf863a",
-      "reason": "#2886: binds the durable tail; main stored it again (returns cursor 4, reason 'replayed durable tail', where main returned cursor 0)"
+      "outcome_sha": "71a6c70eb85829a1c2db14a14877c1259ebaea3785f566d125c856d6a8da2dad",
+      "reason": "#2938 (port of #3138): the window_binding:<conversation> record a bind writes grows the state and attribute snapshots by 221 bytes; no other outcome changed"
     },
     "tools-full": {
-      "outcome_sha": "cd50fafa647f27c8f5dd6f867d5e7aea1db330980ffed21fb052dbb9d5533007",
-      "reason": "#2886: binds the durable tail; main stored it again (returns cursor 4, reason 'replayed durable tail', where main returned cursor 0)"
+      "outcome_sha": "b5c76d9b24b352dd7800dad5e6e40c4c70ef9e13cada1d73d48061fa75193916",
+      "reason": "#2938 (port of #3138): the window_binding:<conversation> record a bind writes grows the state and attribute snapshots by 221 bytes; no other outcome changed"
+    },
+    "bounded-tail-63": {
+      "outcome_sha": "8daea272c0dcf64242627f95e126fac0af2e6c57413100f804e60e900f09c66c",
+      "reason": "#2938 (port of #3138): the window_binding:<conversation> record a bind writes grows the state and attribute snapshots by 221 bytes; no other outcome changed"
+    },
+    "bounded-tail-64": {
+      "outcome_sha": "e8cef16070b0081acd766726070aeec229f365b3829f5b1e72f9b81747d9e244",
+      "reason": "#2938 (port of #3138): the window_binding:<conversation> record a bind writes grows the state and attribute snapshots by 221 bytes; no other outcome changed"
+    },
+    "bounded-tail-65": {
+      "outcome_sha": "9ae31beee1a9768b18369c7d0d2ffd4e10fbf92305c0ff61c40dfc197f220ee9",
+      "reason": "#2938 (port of #3138): the window_binding:<conversation> record a bind writes grows the state and attribute snapshots by 221 bytes; no other outcome changed"
+    },
+    "bounded-tail-80": {
+      "outcome_sha": "883e13ef8d10e619310f1a7c7f14c634921ea44051b9a6d84db4f8badb9b262e",
+      "reason": "#2938 (port of #3138): the window_binding:<conversation> record a bind writes grows the state and attribute snapshots by 221 bytes; no other outcome changed"
+    },
+    "carry-full": {
+      "outcome_sha": "23b034af99f45d4f51508de96502746745bac400b1f242c1d2f3a0d41a30aa38",
+      "reason": "#2938 (port of #3138): the window_binding:<conversation> record a bind writes grows the state and attribute snapshots by 221 bytes; no other outcome changed"
+    },
+    "carry-write-error": {
+      "outcome_sha": "9143a4fcbaf6a710df33883b7d4a81e15ebc42c16d4dfd6382958439a934672f",
+      "reason": "#2938 (port of #3138): the window_binding:<conversation> record a bind writes grows the state and attribute snapshots by 221 bytes; no other outcome changed"
+    },
+    "cold-replay": {
+      "outcome_sha": "ed7590bcaf702c131a32a3c7f22e975333178bc436023bf0ed8e1661b40c5c4f",
+      "reason": "#2938 (port of #3138): the window_binding:<conversation> record a bind writes grows the state and attribute snapshots by 221 bytes; no other outcome changed"
+    },
+    "cold-replay-new-turn": {
+      "outcome_sha": "6e33ea9123f21e37d1537e681b4c1bbb6c6c4102e0eb801f979c612432cd8385",
+      "reason": "#2938 (port of #3138): the window_binding:<conversation> record a bind writes grows the state and attribute snapshots by 221 bytes; no other outcome changed"
+    },
+    "commit-proof-extends-tail": {
+      "outcome_sha": "17cf1992a12561a161a2bbd313d96647a27987202edf980e5af9fdbd8089e0dd",
+      "reason": "#2938 (port of #3138): the window_binding:<conversation> record a bind writes grows the state and attribute snapshots by 221 bytes; no other outcome changed"
+    },
+    "commit-v2-changed": {
+      "outcome_sha": "627c7ef1dd074859e1a13096a3be6be23cd7740cb9c2734702fe85c2f6d88e6e",
+      "reason": "#2938 (port of #3138): the window_binding:<conversation> record a bind writes grows the state and attribute snapshots by 221 bytes; no other outcome changed"
+    },
+    "commit-v2-delta": {
+      "outcome_sha": "1b1bd12a9da95c50515e48e7be6ed890c2f71ac363db4e27d19079cd40784abb",
+      "reason": "#2938 (port of #3138): the window_binding:<conversation> record a bind writes grows the state and attribute snapshots by 221 bytes; no other outcome changed"
+    },
+    "commit-v2-empty-child": {
+      "outcome_sha": "7ab1cea5c2f83d5eec0ab6d1e4975c73c516202fbc13b4bce0d2e215a6bc0a19",
+      "reason": "#2938 (port of #3138): the window_binding:<conversation> record a bind writes grows the state and attribute snapshots by 221 bytes; no other outcome changed"
+    },
+    "commit-v2-full": {
+      "outcome_sha": "81e6425f7ddb0a1681683e43783cc248b2cf7f16f0e1c209ffc6c9cece93de19",
+      "reason": "#2938 (port of #3138): the window_binding:<conversation> record a bind writes grows the state and attribute snapshots by 221 bytes; no other outcome changed"
+    },
+    "commit-v3-changed": {
+      "outcome_sha": "d0a4c0738061332c173806c9f4ebe167e036d991733597ccf1d3012fe9e3bbd6",
+      "reason": "#2938 (port of #3138): the window_binding:<conversation> record a bind writes grows the state and attribute snapshots by 221 bytes; no other outcome changed"
+    },
+    "commit-v3-delta": {
+      "outcome_sha": "23a8c86528ab47422621fbec4dfd73104745f6490e0609164217d401c4c60fbb",
+      "reason": "#2938 (port of #3138): the window_binding:<conversation> record a bind writes grows the state and attribute snapshots by 221 bytes; no other outcome changed"
+    },
+    "commit-v3-empty-child": {
+      "outcome_sha": "9436626e1db1edcd4782e0834ba21d731e7bb7d95d06c9f4236b3aa5783a0ed0",
+      "reason": "#2938 (port of #3138): the window_binding:<conversation> record a bind writes grows the state and attribute snapshots by 221 bytes; no other outcome changed"
+    },
+    "commit-v3-full": {
+      "outcome_sha": "8b5afd624b4971bad369cdab1656c581a8aed242e8de70dffbc85d3e5c811997",
+      "reason": "#2938 (port of #3138): the window_binding:<conversation> record a bind writes grows the state and attribute snapshots by 221 bytes; no other outcome changed"
+    },
+    "commit-v4-changed": {
+      "outcome_sha": "6dbf433ec77f32b8badba55d1ca93fb4d9bfffedf125046ea2a33ec9a6be99c3",
+      "reason": "#2938 (port of #3138): the window_binding:<conversation> record a bind writes grows the state and attribute snapshots by 221 bytes; no other outcome changed"
+    },
+    "commit-v4-delta": {
+      "outcome_sha": "9ba9be87b6c80429f5b687e8b902769599ee4ad611a33d727baa2837d649f0c5",
+      "reason": "#2938 (port of #3138): the window_binding:<conversation> record a bind writes grows the state and attribute snapshots by 221 bytes; no other outcome changed"
+    },
+    "commit-v4-empty-child": {
+      "outcome_sha": "6d2f431f1c4061e1b78b3d387907bcbf8cbb43fa5fedc156805017f9662c29fd",
+      "reason": "#2938 (port of #3138): the window_binding:<conversation> record a bind writes grows the state and attribute snapshots by 221 bytes; no other outcome changed"
+    },
+    "commit-v4-full": {
+      "outcome_sha": "df4edce450ba5a8f0deac37a206e2f5be5e3964eeafa42d0bab06d827ae845f7",
+      "reason": "#2938 (port of #3138): the window_binding:<conversation> record a bind writes grows the state and attribute snapshots by 221 bytes; no other outcome changed"
+    },
+    "count-error": {
+      "outcome_sha": "17f8ba55bd80b0a93ee6054931078e546b105f8d9fa97b02658edf427f829bc6",
+      "reason": "#2938 (port of #3138): the window_binding:<conversation> record a bind writes grows the state and attribute snapshots by 221 bytes; no other outcome changed"
+    },
+    "empty-native-changed": {
+      "outcome_sha": "2e8d573d098251976a49c5fa9395938d868fce2c842eac30a90946373b3aa7a8",
+      "reason": "#2938 (port of #3138): the window_binding:<conversation> record a bind writes grows the state and attribute snapshots by 221 bytes; no other outcome changed"
+    },
+    "empty-native-delta": {
+      "outcome_sha": "161f0c92b7405a9cab4043b53311041697af08ac38fe7827a86ff54da2638c2f",
+      "reason": "#2938 (port of #3138): the window_binding:<conversation> record a bind writes grows the state and attribute snapshots by 221 bytes; no other outcome changed"
+    },
+    "empty-native-full": {
+      "outcome_sha": "d493f445690100d890c1b2bf8c86ad04d9f4f6558f08e2a939f7bf0935d47693",
+      "reason": "#2938 (port of #3138): the window_binding:<conversation> record a bind writes grows the state and attribute snapshots by 221 bytes; no other outcome changed"
+    },
+    "empty-replaced-carry": {
+      "outcome_sha": "7d97904d5d2e725a422dc52817d6e0675c18b08e4211d28dd001e34c505e27cb",
+      "reason": "#2938 (port of #3138): the window_binding:<conversation> record a bind writes grows the state and attribute snapshots by 221 bytes; no other outcome changed"
+    },
+    "empty-store": {
+      "outcome_sha": "33d4c1498d32e2596ff79c7c38317667f09c621ad85e6d5a2be13161580cb9ee",
+      "reason": "#2938 (port of #3138): the window_binding:<conversation> record a bind writes grows the state and attribute snapshots by 221 bytes; no other outcome changed"
+    },
+    "folded-engine-folded-duplicate": {
+      "outcome_sha": "3a82511aae04e0e74242bb3b6215c1965872b99d66f6f3f7d7555603d4180685",
+      "reason": "#2938 (port of #3138): the window_binding:<conversation> record a bind writes grows the state and attribute snapshots by 221 bytes; no other outcome changed"
+    },
+    "folded-engine-folded-missing": {
+      "outcome_sha": "a456042ef209c8131ab6cf585d1247760e2e2688a3b5080e539e583026c17c46",
+      "reason": "#2938 (port of #3138): the window_binding:<conversation> record a bind writes grows the state and attribute snapshots by 221 bytes; no other outcome changed"
+    },
+    "folded-engine-folded-ordered": {
+      "outcome_sha": "de068abdbb080459fe9df9f59b6d14e8037630889a681d1de18741dc8c475885",
+      "reason": "#2938 (port of #3138): the window_binding:<conversation> record a bind writes grows the state and attribute snapshots by 221 bytes; no other outcome changed"
+    },
+    "folded-engine-folded-reversed": {
+      "outcome_sha": "e6c4bb3b84e5445008794b8905c2097c09b23a74608bd71fcd9256252da94853",
+      "reason": "#2938 (port of #3138): the window_binding:<conversation> record a bind writes grows the state and attribute snapshots by 221 bytes; no other outcome changed"
+    },
+    "head-error": {
+      "outcome_sha": "42397943204dfe455fe9192e5de6cb34668b4c7d9c5fc9f3c26c4f11b8b1d721",
+      "reason": "#2938 (port of #3138): the window_binding:<conversation> record a bind writes grows the state and attribute snapshots by 221 bytes; no other outcome changed"
+    },
+    "host-rewrite-head": {
+      "outcome_sha": "28dad4f8893cc36f6c85156f737eadbcec94be3b1740ee50722c86acfb21b98a",
+      "reason": "#2938 (port of #3138): the window_binding:<conversation> record a bind writes grows the state and attribute snapshots by 221 bytes; no other outcome changed"
+    },
+    "ignore-collapsed": {
+      "outcome_sha": "4c21834b210fd0f41c44dda63d7b897faf6029361df1d788189dd495d093579d",
+      "reason": "#2938 (port of #3138): the window_binding:<conversation> record a bind writes grows the state and attribute snapshots by 221 bytes; no other outcome changed"
+    },
+    "ignore-placeholder": {
+      "outcome_sha": "cfe81172cc545b21d761b82f4b906d5067cb1034bd8f89ef6483ab42140daba7",
+      "reason": "#2938 (port of #3138): the window_binding:<conversation> record a bind writes grows the state and attribute snapshots by 221 bytes; no other outcome changed"
+    },
+    "lossy-arguments-changed": {
+      "outcome_sha": "34e2fe0341d50787f18a285f704c25d5b29b13a2f798c9c82544e8151ef35431",
+      "reason": "#2938 (port of #3138): the window_binding:<conversation> record a bind writes grows the state and attribute snapshots by 221 bytes; no other outcome changed"
+    },
+    "lossy-arguments-delta": {
+      "outcome_sha": "86de95f1de113967021fd760799541e2d360977571d6cbb3fb4168a5c84efd4b",
+      "reason": "#2938 (port of #3138): the window_binding:<conversation> record a bind writes grows the state and attribute snapshots by 221 bytes; no other outcome changed"
+    },
+    "lossy-arguments-full": {
+      "outcome_sha": "90e103d87f038fa243bdc7afe5aca1f54cf9c06e6159aac2d9682ab1fb10f55d",
+      "reason": "#2938 (port of #3138): the window_binding:<conversation> record a bind writes grows the state and attribute snapshots by 221 bytes; no other outcome changed"
+    },
+    "lossy-arguments-new": {
+      "outcome_sha": "be78259d0fc093406c9f0fda328fd81a7648dad3b7544efeee604caab771bce7",
+      "reason": "#2938 (port of #3138): the window_binding:<conversation> record a bind writes grows the state and attribute snapshots by 221 bytes; no other outcome changed"
+    },
+    "lossy-arguments-prefix": {
+      "outcome_sha": "d437be02fbfdbbf1171c18266577ec948864771f46d44217a735d674a952e7e3",
+      "reason": "#2938 (port of #3138): the window_binding:<conversation> record a bind writes grows the state and attribute snapshots by 221 bytes; no other outcome changed"
+    },
+    "lossy-arguments-suffix": {
+      "outcome_sha": "65292071278a0578b8ab6678b1fe71870a9389ff3515cb5b62f43f3b4c9fe139",
+      "reason": "#2938 (port of #3138): the window_binding:<conversation> record a bind writes grows the state and attribute snapshots by 221 bytes; no other outcome changed"
+    },
+    "lossy-changed": {
+      "outcome_sha": "cdb3e5f023b50655c267cd949a92aa1f4488ee12c9b55787927c28863bafca8b",
+      "reason": "#2938 (port of #3138): the window_binding:<conversation> record a bind writes grows the state and attribute snapshots by 221 bytes; no other outcome changed"
+    },
+    "lossy-delta": {
+      "outcome_sha": "ff5dc29d541eff9be13846605674f7c3ee55ce2ab3c670b9cdde4f7c970a2bb4",
+      "reason": "#2938 (port of #3138): the window_binding:<conversation> record a bind writes grows the state and attribute snapshots by 221 bytes; no other outcome changed"
+    },
+    "lossy-full": {
+      "outcome_sha": "79f8d0a798f3573ee4ae81add05043099997c97e6ab202c0d56752047be5b846",
+      "reason": "#2938 (port of #3138): the window_binding:<conversation> record a bind writes grows the state and attribute snapshots by 221 bytes; no other outcome changed"
+    },
+    "lossy-new": {
+      "outcome_sha": "1ac534a019cb4157798a54e479ba2b3268861b6b7a78ff3a0033be8f2613b6c8",
+      "reason": "#2938 (port of #3138): the window_binding:<conversation> record a bind writes grows the state and attribute snapshots by 221 bytes; no other outcome changed"
+    },
+    "lossy-prefix": {
+      "outcome_sha": "6489c751633139a19d3f437654a6aceb5efb5c1e1cc62cb217ae02a279b2ea6d",
+      "reason": "#2938 (port of #3138): the window_binding:<conversation> record a bind writes grows the state and attribute snapshots by 221 bytes; no other outcome changed"
+    },
+    "lossy-suffix": {
+      "outcome_sha": "d76ed6c8a60fc3b34d78db1aed611a8e64b4accfc59dac41d631a87d875ffa99",
+      "reason": "#2938 (port of #3138): the window_binding:<conversation> record a bind writes grows the state and attribute snapshots by 221 bytes; no other outcome changed"
+    },
+    "matcher-alias-False": {
+      "outcome_sha": "1b9e27d8c1a2cf9f1093fe7a7c6bd8298168ee6cba55a5ec7b0ced45e4db7e5c",
+      "reason": "#2938 (port of #3138): the window_binding:<conversation> record a bind writes grows the state and attribute snapshots by 221 bytes; no other outcome changed"
+    },
+    "matcher-alias-True": {
+      "outcome_sha": "69071058233aba54962a1949330d73ad5eed607905410768fa2b1624f3564a85",
+      "reason": "#2938 (port of #3138): the window_binding:<conversation> record a bind writes grows the state and attribute snapshots by 221 bytes; no other outcome changed"
+    },
+    "matcher-boundary-invalid-tail-json": {
+      "outcome_sha": "033bedd4a421870dbbc3a0ccbc68fa8a6eab91dbbdde356ab9e23ade002d7c6e",
+      "reason": "#2938 (port of #3138): the window_binding:<conversation> record a bind writes grows the state and attribute snapshots by 221 bytes; no other outcome changed"
+    },
+    "matcher-boundary-no-tail": {
+      "outcome_sha": "6df52a84aa155a35d0cdbdc5a1914788325ffc7b7ce334674d3d5d81469ed2dc",
+      "reason": "#2938 (port of #3138): the window_binding:<conversation> record a bind writes grows the state and attribute snapshots by 221 bytes; no other outcome changed"
+    },
+    "matcher-boundary-no-tail-rows": {
+      "outcome_sha": "cc8c0ca864d4f963d8d90381a52b8ec5f4817048427d0210de16592ce6e37b2b",
+      "reason": "#2938 (port of #3138): the window_binding:<conversation> record a bind writes grows the state and attribute snapshots by 221 bytes; no other outcome changed"
+    },
+    "matcher-empty-False": {
+      "outcome_sha": "e4c5766af192ca185a7cbada19a6262ac0c9da688aa465399dfe90384019b29c",
+      "reason": "#2938 (port of #3138): the window_binding:<conversation> record a bind writes grows the state and attribute snapshots by 221 bytes; no other outcome changed"
+    },
+    "matcher-empty-True": {
+      "outcome_sha": "455ead59d0963bb25745c1fcba32c7a29033076d85b731945e61249d75086164",
+      "reason": "#2938 (port of #3138): the window_binding:<conversation> record a bind writes grows the state and attribute snapshots by 221 bytes; no other outcome changed"
+    },
+    "matcher-equal-False": {
+      "outcome_sha": "395017d55d880177964b8ce3d9e6944f26633b8761b1d9d3bb1fb1b4fdbbcf30",
+      "reason": "#2938 (port of #3138): the window_binding:<conversation> record a bind writes grows the state and attribute snapshots by 221 bytes; no other outcome changed"
+    },
+    "matcher-equal-True": {
+      "outcome_sha": "21dc556ab62ded2fe6f0c597c64a7f3695155209c0ab112d95544ba3c3b1b34a",
+      "reason": "#2938 (port of #3138): the window_binding:<conversation> record a bind writes grows the state and attribute snapshots by 221 bytes; no other outcome changed"
+    },
+    "matcher-full-False": {
+      "outcome_sha": "e187a736612d8e5dda8dd8eacaec6f4534d03b8b9e0f64e6b4d1227913933d93",
+      "reason": "#2938 (port of #3138): the window_binding:<conversation> record a bind writes grows the state and attribute snapshots by 221 bytes; no other outcome changed"
+    },
+    "matcher-full-True": {
+      "outcome_sha": "8f70c71b45b9215cb057ab7a39fbc7234e10931373350b3ac52da514a0b46b31",
+      "reason": "#2938 (port of #3138): the window_binding:<conversation> record a bind writes grows the state and attribute snapshots by 221 bytes; no other outcome changed"
+    },
+    "matcher-new-False": {
+      "outcome_sha": "c484bb4098b62aec7b307cc9e63f0a61fafe84f4566f3d0d429926b6521e67a9",
+      "reason": "#2938 (port of #3138): the window_binding:<conversation> record a bind writes grows the state and attribute snapshots by 221 bytes; no other outcome changed"
+    },
+    "matcher-new-True": {
+      "outcome_sha": "3216de0b0e1b2933d66382919be9db4aa63ac710653036d0b68d0d2ece8a1d70",
+      "reason": "#2938 (port of #3138): the window_binding:<conversation> record a bind writes grows the state and attribute snapshots by 221 bytes; no other outcome changed"
+    },
+    "matcher-objective-False": {
+      "outcome_sha": "4d7c9acbeaad25e6ada64b27ce75635ffb39ea5f9ad8fe529ff9140a0cd4482f",
+      "reason": "#2938 (port of #3138): the window_binding:<conversation> record a bind writes grows the state and attribute snapshots by 221 bytes; no other outcome changed"
+    },
+    "matcher-objective-True": {
+      "outcome_sha": "3e4421cdea6dfaacac21bee3d284b3024eb904f6751b69a44c7ad903bd3762e6",
+      "reason": "#2938 (port of #3138): the window_binding:<conversation> record a bind writes grows the state and attribute snapshots by 221 bytes; no other outcome changed"
+    },
+    "matcher-scaffold-False": {
+      "outcome_sha": "b7236c5768cc0a26526539ee3d821477d55f626c6eef84a3056ca07f03103f17",
+      "reason": "#2938 (port of #3138): the window_binding:<conversation> record a bind writes grows the state and attribute snapshots by 221 bytes; no other outcome changed"
+    },
+    "matcher-scaffold-True": {
+      "outcome_sha": "b6118daa945c568db64b85c7330028edbf7f359fccf4352aa05c8f8056d2941c",
+      "reason": "#2938 (port of #3138): the window_binding:<conversation> record a bind writes grows the state and attribute snapshots by 221 bytes; no other outcome changed"
+    },
+    "metadata-error": {
+      "outcome_sha": "1ed8e494a8f0f76876459cbaa496abd11f150b47477c55bbc52e13136a86b1dd",
+      "reason": "#2938 (port of #3138): the window_binding:<conversation> record a bind writes grows the state and attribute snapshots by 221 bytes; no other outcome changed"
+    },
+    "no-messages": {
+      "outcome_sha": "54500aa2b780e17468b0201d8b8b1d6ec33ba56f5013b954a9f2f5bce8c8241c",
+      "reason": "#2938 (port of #3138): the window_binding:<conversation> record a bind writes grows the state and attribute snapshots by 221 bytes; no other outcome changed"
+    },
+    "no-session": {
+      "outcome_sha": "b397ad20ba8e76d87009f1300642241c44229de47e2a0aa442fc1a7f514b1250",
+      "reason": "#2938 (port of #3138): the window_binding:<conversation> record a bind writes grows the state and attribute snapshots by 221 bytes; no other outcome changed"
+    },
+    "oob-changed": {
+      "outcome_sha": "40826cd3d5b030e56636f3d696fcee176284c6dc02e6c5cb9660c86514a985f7",
+      "reason": "#2938 (port of #3138): the window_binding:<conversation> record a bind writes grows the state and attribute snapshots by 221 bytes; no other outcome changed"
+    },
+    "oob-delta": {
+      "outcome_sha": "2b508a7f3e9fa9dbf03a7e24af0b0675ca46e05b42f221a84a3c9996ff06da2a",
+      "reason": "#2938 (port of #3138): the window_binding:<conversation> record a bind writes grows the state and attribute snapshots by 221 bytes; no other outcome changed"
+    },
+    "oob-full": {
+      "outcome_sha": "78ee5ee4a1f92227b54d355af5d2562f938514018a7ec341d4edacc0a2c7ca72",
+      "reason": "#2938 (port of #3138): the window_binding:<conversation> record a bind writes grows the state and attribute snapshots by 221 bytes; no other outcome changed"
+    },
+    "oob-new": {
+      "outcome_sha": "200c7aefb68b5821dfe7658b310be8cf43367ff0cf22d5491696a9ce1594ce98",
+      "reason": "#2938 (port of #3138): the window_binding:<conversation> record a bind writes grows the state and attribute snapshots by 221 bytes; no other outcome changed"
+    },
+    "oob-prefix": {
+      "outcome_sha": "e2e2af0689bb51c1c674a7a8b6bf6c12706731cfb11186b0d4961304ff9ec16a",
+      "reason": "#2938 (port of #3138): the window_binding:<conversation> record a bind writes grows the state and attribute snapshots by 221 bytes; no other outcome changed"
+    },
+    "oob-suffix": {
+      "outcome_sha": "8e5beccd23edb678a2246c9fa2a6c96be6f3b8ae6f650ea8905d62666da69909",
+      "reason": "#2938 (port of #3138): the window_binding:<conversation> record a bind writes grows the state and attribute snapshots by 221 bytes; no other outcome changed"
+    },
+    "persisted-appear": {
+      "outcome_sha": "2771791a36379ef080a3db754cfbd467eb7c863aac4101ac4fe0d47444ed45a2",
+      "reason": "#2938 (port of #3138): the window_binding:<conversation> record a bind writes grows the state and attribute snapshots by 221 bytes; no other outcome changed"
+    },
+    "persisted-full": {
+      "outcome_sha": "7b67813ed430b1fecf30d0d56b0a607b725aeeb8dfdf198bf8f78b28778c2780",
+      "reason": "#2938 (port of #3138): the window_binding:<conversation> record a bind writes grows the state and attribute snapshots by 221 bytes; no other outcome changed"
+    },
+    "persisted-generationless": {
+      "outcome_sha": "da9aea7a0b129bf785e1569fdd6c33b5e5b19f9e14f3ef362a7c4155f072f5d5",
+      "reason": "#2938 (port of #3138): the window_binding:<conversation> record a bind writes grows the state and attribute snapshots by 221 bytes; no other outcome changed"
+    },
+    "persisted-missing": {
+      "outcome_sha": "b6744aacd6bef1e97eab28e631d4adc3503c077338b1fc3843544a8e7b326ba4",
+      "reason": "#2938 (port of #3138): the window_binding:<conversation> record a bind writes grows the state and attribute snapshots by 221 bytes; no other outcome changed"
+    },
+    "persisted-replaced": {
+      "outcome_sha": "eeaee24f9d8af962dde6f5f459e6fa944b0a859c1fb10be1d513cb7af2da6724",
+      "reason": "#2938 (port of #3138): the window_binding:<conversation> record a bind writes grows the state and attribute snapshots by 221 bytes; no other outcome changed"
+    },
+    "persisted-vanish": {
+      "outcome_sha": "f2ed0f10fa8f5cf4123e4ab4efb93ffd82d840d9cce0b1ee767638dea3986b58",
+      "reason": "#2938 (port of #3138): the window_binding:<conversation> record a bind writes grows the state and attribute snapshots by 221 bytes; no other outcome changed"
+    },
+    "placeholder-duplicate": {
+      "outcome_sha": "38c89178f0c9db82e4be1e426251ec2726c0e147e483a2696089930c89e49afe",
+      "reason": "#2938 (port of #3138): the window_binding:<conversation> record a bind writes grows the state and attribute snapshots by 221 bytes; no other outcome changed"
+    },
+    "placeholder-exhausted": {
+      "outcome_sha": "32cb6845e4a5e947070a3d84eaf76989e8381f49241970c7dfddbe8d3b30a321",
+      "reason": "#2938 (port of #3138): the window_binding:<conversation> record a bind writes grows the state and attribute snapshots by 221 bytes; no other outcome changed"
+    },
+    "placeholder-full": {
+      "outcome_sha": "36b22df1e2ecaa3963b36c1033f341477fc44142ba776a77f1e9f53fc17ae7a2",
+      "reason": "#2938 (port of #3138): the window_binding:<conversation> record a bind writes grows the state and attribute snapshots by 221 bytes; no other outcome changed"
+    },
+    "placeholder-gap": {
+      "outcome_sha": "e31ee78978844d492cbdd04ae5d2556f6697ee2040b10cb4d498ec9bbafc1616",
+      "reason": "#2938 (port of #3138): the window_binding:<conversation> record a bind writes grows the state and attribute snapshots by 221 bytes; no other outcome changed"
+    },
+    "placeholder-new": {
+      "outcome_sha": "21e00051b901fb354b6e68ba9c959e9a0ab4710a94435838296e3c26d73a71c2",
+      "reason": "#2938 (port of #3138): the window_binding:<conversation> record a bind writes grows the state and attribute snapshots by 221 bytes; no other outcome changed"
+    },
+    "proof-end-changed-False": {
+      "outcome_sha": "4cadd10cea85a9df7ecfa483ae9c6c59edb61ae7e64bbdf10ae39867ac21e55f",
+      "reason": "#2938 (port of #3138): the window_binding:<conversation> record a bind writes grows the state and attribute snapshots by 221 bytes; no other outcome changed"
+    },
+    "proof-end-changed-True": {
+      "outcome_sha": "00c6e63e482243416272ae34df804d8e14d313072851679598f2a487ec28b3ef",
+      "reason": "#2938 (port of #3138): the window_binding:<conversation> record a bind writes grows the state and attribute snapshots by 221 bytes; no other outcome changed"
+    },
+    "proof-end-suffix-False": {
+      "outcome_sha": "b58f804d94a1c3ab731e30b53ea45935fdfb8b223605532557a5f35f2982a532",
+      "reason": "#2938 (port of #3138): the window_binding:<conversation> record a bind writes grows the state and attribute snapshots by 221 bytes; no other outcome changed"
+    },
+    "proof-end-suffix-True": {
+      "outcome_sha": "7e2b5842fa1ae9050bd9f0542d658ce852c04b5b06dc4d39a3a639024a88f4f9",
+      "reason": "#2938 (port of #3138): the window_binding:<conversation> record a bind writes grows the state and attribute snapshots by 221 bytes; no other outcome changed"
+    },
+    "proof-engine-changed-False": {
+      "outcome_sha": "1bfa0c49e95744db56459038921cb031ac876a90b87ffc482d06655fd769e8a0",
+      "reason": "#2938 (port of #3138): the window_binding:<conversation> record a bind writes grows the state and attribute snapshots by 221 bytes; no other outcome changed"
+    },
+    "proof-engine-changed-True": {
+      "outcome_sha": "1f72a867180fdba76420c3bcb0401730a67aef687faceac41c8bbe65ae9d7815",
+      "reason": "#2938 (port of #3138): the window_binding:<conversation> record a bind writes grows the state and attribute snapshots by 221 bytes; no other outcome changed"
+    },
+    "proof-engine-suffix-False": {
+      "outcome_sha": "70b986bda008f391457b1e842ab4b85a7cc3ce267db46dad8f5aaa314aaae82f",
+      "reason": "#2938 (port of #3138): the window_binding:<conversation> record a bind writes grows the state and attribute snapshots by 221 bytes; no other outcome changed"
+    },
+    "proof-engine-suffix-True": {
+      "outcome_sha": "cb77135f82e47a705d2a4e6a81a714b905a23fb9ff85521cb81d4b8b220e27ab",
+      "reason": "#2938 (port of #3138): the window_binding:<conversation> record a bind writes grows the state and attribute snapshots by 221 bytes; no other outcome changed"
+    },
+    "proof-native-changed-False": {
+      "outcome_sha": "c272da794a6ff3781a268229c6303689f9557a64683551ff45c4f157c04888d4",
+      "reason": "#2938 (port of #3138): the window_binding:<conversation> record a bind writes grows the state and attribute snapshots by 221 bytes; no other outcome changed"
+    },
+    "proof-native-changed-True": {
+      "outcome_sha": "2133dc490efd56c4f71b1c7e6ac563cecbf2ed3e1966406d4f73d3f8044c511e",
+      "reason": "#2938 (port of #3138): the window_binding:<conversation> record a bind writes grows the state and attribute snapshots by 221 bytes; no other outcome changed"
+    },
+    "proof-native-suffix-False": {
+      "outcome_sha": "b7faf3840899aff18ef0a5ada73353a6aa5ec92344a8907bcbeb80a3af1fc896",
+      "reason": "#2938 (port of #3138): the window_binding:<conversation> record a bind writes grows the state and attribute snapshots by 221 bytes; no other outcome changed"
+    },
+    "proof-native-suffix-True": {
+      "outcome_sha": "bf3290ebc472be8d251dcabe900df8a270c17c53ab4a51cff7844ec0e1fb838b",
+      "reason": "#2938 (port of #3138): the window_binding:<conversation> record a bind writes grows the state and attribute snapshots by 221 bytes; no other outcome changed"
+    },
+    "retirement-retire-error": {
+      "outcome_sha": "d9b4ea9bff0c109f3c6c21c370612a66de156bca93a86d0b34c1fc46289f3835",
+      "reason": "#2938 (port of #3138): the window_binding:<conversation> record a bind writes grows the state and attribute snapshots by 221 bytes; no other outcome changed"
+    },
+    "retirement-retire-new": {
+      "outcome_sha": "029c3829a9286793745a668012fbecfa226ad700a39f870b2810d779919e65ff",
+      "reason": "#2938 (port of #3138): the window_binding:<conversation> record a bind writes grows the state and attribute snapshots by 221 bytes; no other outcome changed"
+    },
+    "retirement-retire-replay": {
+      "outcome_sha": "7f5b3d35d7a05355ea464976c1579f993bc6c71829dce2b6f65174b46006f9c5",
+      "reason": "#2938 (port of #3138): the window_binding:<conversation> record a bind writes grows the state and attribute snapshots by 221 bytes; no other outcome changed"
+    },
+    "retirement-retire-scaffold": {
+      "outcome_sha": "7f3449bd9e8a3026db4f16162650bcb883a0820c59d7a5c50b3092facb425ead",
+      "reason": "#2938 (port of #3138): the window_binding:<conversation> record a bind writes grows the state and attribute snapshots by 221 bytes; no other outcome changed"
+    },
+    "second-proof-publication": {
+      "outcome_sha": "b96eff70688daab50068ae504a68987d6de8e5304cc6add32e1d5b8686cfba2d",
+      "reason": "#2938 (port of #3138): the window_binding:<conversation> record a bind writes grows the state and attribute snapshots by 221 bytes; no other outcome changed"
+    },
+    "singleton-assistant-matcher": {
+      "outcome_sha": "492e001ddb0acdbd3a43408ea9c6ac11d50bdb8a102e65cf4aa587990ce75c34",
+      "reason": "#2938 (port of #3138): the window_binding:<conversation> record a bind writes grows the state and attribute snapshots by 221 bytes; no other outcome changed"
+    },
+    "singleton-assistant-restart": {
+      "outcome_sha": "fbafa9f53dbfab2c6116b38eff822718fd25fdb20898333f1fd5e181ee8cb028",
+      "reason": "#2938 (port of #3138): the window_binding:<conversation> record a bind writes grows the state and attribute snapshots by 221 bytes; no other outcome changed"
+    },
+    "singleton-externalized-matcher": {
+      "outcome_sha": "d98c0e398c7fb25f55c048b080163d49d5805b3d343d332673cd5d8187f89ac4",
+      "reason": "#2938 (port of #3138): the window_binding:<conversation> record a bind writes grows the state and attribute snapshots by 221 bytes; no other outcome changed"
+    },
+    "singleton-externalized-restart": {
+      "outcome_sha": "694c1c227a5a5f41eb44d75a9f019dea7259b7a2a5cb797b37e2a05f113bf0c5",
+      "reason": "#2938 (port of #3138): the window_binding:<conversation> record a bind writes grows the state and attribute snapshots by 221 bytes; no other outcome changed"
+    },
+    "singleton-marker-matcher": {
+      "outcome_sha": "9ffab73324d71c904e9118d14d0b5ac94e0b9ad5349c1ebbd87abaa2075dfde7",
+      "reason": "#2938 (port of #3138): the window_binding:<conversation> record a bind writes grows the state and attribute snapshots by 221 bytes; no other outcome changed"
+    },
+    "singleton-marker-restart": {
+      "outcome_sha": "02ade7c0973c9f7363e43d1d231002b848d98bba291dc5d2f49fd4b7357ba984",
+      "reason": "#2938 (port of #3138): the window_binding:<conversation> record a bind writes grows the state and attribute snapshots by 221 bytes; no other outcome changed"
+    },
+    "singleton-quarantine-matcher": {
+      "outcome_sha": "3bba5aa4aeab044091c0e3f0674f8b9e38ad7522380c4df3c188ee270e8b6f01",
+      "reason": "#2938 (port of #3138): the window_binding:<conversation> record a bind writes grows the state and attribute snapshots by 221 bytes; no other outcome changed"
+    },
+    "singleton-quarantine-restart": {
+      "outcome_sha": "aacbc26c57b7a9a5f21736db3f40be22bc584929afd6c6dd07afbccabf703679",
+      "reason": "#2938 (port of #3138): the window_binding:<conversation> record a bind writes grows the state and attribute snapshots by 221 bytes; no other outcome changed"
+    },
+    "singleton-system-matcher": {
+      "outcome_sha": "a2696b534fe01ac59e1cebde98af540c4550db3bcd6cbc7757e96e90c31c5eac",
+      "reason": "#2938 (port of #3138): the window_binding:<conversation> record a bind writes grows the state and attribute snapshots by 221 bytes; no other outcome changed"
+    },
+    "singleton-system-restart": {
+      "outcome_sha": "9b3b7b4ab741890867949ea8985d519c04fbb563bcae52cb205ad3bd22c571d0",
+      "reason": "#2938 (port of #3138): the window_binding:<conversation> record a bind writes grows the state and attribute snapshots by 221 bytes; no other outcome changed"
+    },
+    "singleton-tool-matcher": {
+      "outcome_sha": "d073fed45d1ec187b4605ae6d99fd1c88c70bab75dd392fef575f57dea21c756",
+      "reason": "#2938 (port of #3138): the window_binding:<conversation> record a bind writes grows the state and attribute snapshots by 221 bytes; no other outcome changed"
+    },
+    "singleton-tool-restart": {
+      "outcome_sha": "0c8c31ac2ebaaefcad0cc97ff3cc96466abb41569a606d18590303bb535376e5",
+      "reason": "#2938 (port of #3138): the window_binding:<conversation> record a bind writes grows the state and attribute snapshots by 221 bytes; no other outcome changed"
+    },
+    "singleton-user-matcher": {
+      "outcome_sha": "1d1073b471033ab4c3ed9d983a45d17eaa79d298680b0a1219f1816b1c1d2be5",
+      "reason": "#2938 (port of #3138): the window_binding:<conversation> record a bind writes grows the state and attribute snapshots by 221 bytes; no other outcome changed"
+    },
+    "singleton-user-restart": {
+      "outcome_sha": "6d4043ce1cc7e7a2ef61740939847ea2d974fc26e90db45f26fd1c4c01232272",
+      "reason": "#2938 (port of #3138): the window_binding:<conversation> record a bind writes grows the state and attribute snapshots by 221 bytes; no other outcome changed"
+    },
+    "stale-no-overlap": {
+      "outcome_sha": "e6a5a0dae33db561a27d479d13bdfb950829d9f4f90a46cb796fe5f6a91346c6",
+      "reason": "#2938 (port of #3138): the window_binding:<conversation> record a bind writes grows the state and attribute snapshots by 221 bytes; no other outcome changed"
+    },
+    "system-changed": {
+      "outcome_sha": "61929c2b3a2c98ba01011dea14985b6e14b3d4b84908b2b3c1fd1165a685e9dd",
+      "reason": "#2938 (port of #3138): the window_binding:<conversation> record a bind writes grows the state and attribute snapshots by 221 bytes; no other outcome changed"
+    },
+    "system-delta": {
+      "outcome_sha": "6517974bda89fe9bd51e63a99543a7e9761980d1fe457f4fd9869b0090daae51",
+      "reason": "#2938 (port of #3138): the window_binding:<conversation> record a bind writes grows the state and attribute snapshots by 221 bytes; no other outcome changed"
+    },
+    "system-full": {
+      "outcome_sha": "e62963d517d0120f1915ce8d116f65aa4f88627ede81307af8253414e543f51c",
+      "reason": "#2938 (port of #3138): the window_binding:<conversation> record a bind writes grows the state and attribute snapshots by 221 bytes; no other outcome changed"
+    },
+    "system-new": {
+      "outcome_sha": "bffa3b926b70a19850c1460d975fb95f41261a0dd3b18115ebaf39a2d98aaa99",
+      "reason": "#2938 (port of #3138): the window_binding:<conversation> record a bind writes grows the state and attribute snapshots by 221 bytes; no other outcome changed"
+    },
+    "system-prefix": {
+      "outcome_sha": "880b7f3153a80d824e6d64c7a337fe4a89bf6e4f4895c8917052a30d23c4c7e3",
+      "reason": "#2938 (port of #3138): the window_binding:<conversation> record a bind writes grows the state and attribute snapshots by 221 bytes; no other outcome changed"
+    },
+    "system-suffix": {
+      "outcome_sha": "d1681c183863718e83ceb9bb98a649726d426572690c1a9ee017a2da297dc633",
+      "reason": "#2938 (port of #3138): the window_binding:<conversation> record a bind writes grows the state and attribute snapshots by 221 bytes; no other outcome changed"
+    },
+    "tail-error": {
+      "outcome_sha": "2fd37b1dc8f39e13efa5b4e266dfdbdc018f49ea7c9e5d9a1c9f71218f5f3ccc",
+      "reason": "#2938 (port of #3138): the window_binding:<conversation> record a bind writes grows the state and attribute snapshots by 221 bytes; no other outcome changed"
+    },
+    "todo-changed": {
+      "outcome_sha": "353c1078023030dad37373245108f1ba073086f07e7827211de555778ab4bb40",
+      "reason": "#2938 (port of #3138): the window_binding:<conversation> record a bind writes grows the state and attribute snapshots by 221 bytes; no other outcome changed"
+    },
+    "todo-delta": {
+      "outcome_sha": "695f531d258c18673e22d091da641c410d9848daf5a4841ca728f821004b15d9",
+      "reason": "#2938 (port of #3138): the window_binding:<conversation> record a bind writes grows the state and attribute snapshots by 221 bytes; no other outcome changed"
+    },
+    "todo-full": {
+      "outcome_sha": "3c92b2998596759cc721b985df2039c32b1305b54c22f01a5fa6cc59fff8678e",
+      "reason": "#2938 (port of #3138): the window_binding:<conversation> record a bind writes grows the state and attribute snapshots by 221 bytes; no other outcome changed"
+    },
+    "todo-new": {
+      "outcome_sha": "b2194f579cfad73283a67505904a9496499f430018acd67476d8ed486792a077",
+      "reason": "#2938 (port of #3138): the window_binding:<conversation> record a bind writes grows the state and attribute snapshots by 221 bytes; no other outcome changed"
+    },
+    "todo-prefix": {
+      "outcome_sha": "38e1c47f852ca9ca21828d9e44b8b6fae86ad61fa5fdde09d169b886d824509a",
+      "reason": "#2938 (port of #3138): the window_binding:<conversation> record a bind writes grows the state and attribute snapshots by 221 bytes; no other outcome changed"
+    },
+    "todo-suffix": {
+      "outcome_sha": "6ac0c223aa398db3b140dcedb8f787a91bc88eaf2490f64786ba5a40c7796df2",
+      "reason": "#2938 (port of #3138): the window_binding:<conversation> record a bind writes grows the state and attribute snapshots by 221 bytes; no other outcome changed"
+    },
+    "tool-duplicate-result": {
+      "outcome_sha": "b31cdcb30af02ff96dd0f8248591231ac50dd4f993de2289322b6a021a20d67d",
+      "reason": "#2938 (port of #3138): the window_binding:<conversation> record a bind writes grows the state and attribute snapshots by 221 bytes; no other outcome changed"
+    },
+    "tool-middle-window": {
+      "outcome_sha": "c97131408debc3c7688a6f0a901c90bd0b2452dbef057fd12500a9f7cf536f19",
+      "reason": "#2938 (port of #3138): the window_binding:<conversation> record a bind writes grows the state and attribute snapshots by 221 bytes; no other outcome changed"
+    },
+    "tool-missing-result": {
+      "outcome_sha": "27b625da60fd478131c61fabc5ce647820ad1bf99e0eaa4caa5022082eb20983",
+      "reason": "#2938 (port of #3138): the window_binding:<conversation> record a bind writes grows the state and attribute snapshots by 221 bytes; no other outcome changed"
+    },
+    "tool-reused-id-new-result": {
+      "outcome_sha": "2a9ab1531a98d3e88bef0ecc6c8392871efc36b948b61e4e9c0b69a1071d1ec4",
+      "reason": "#2938 (port of #3138): the window_binding:<conversation> record a bind writes grows the state and attribute snapshots by 221 bytes; no other outcome changed"
+    },
+    "tool-user-after-anchor": {
+      "outcome_sha": "459d3ca3ee97996e88d68aea8b84ba2a03dd416f4724615b81e00e47e02da6bd",
+      "reason": "#2938 (port of #3138): the window_binding:<conversation> record a bind writes grows the state and attribute snapshots by 221 bytes; no other outcome changed"
+    },
+    "tools-changed": {
+      "outcome_sha": "95d89a684ab075443377c5d8cf969275e307d7a389e32cc90524f044b261a317",
+      "reason": "#2938 (port of #3138): the window_binding:<conversation> record a bind writes grows the state and attribute snapshots by 221 bytes; no other outcome changed"
+    },
+    "tools-new": {
+      "outcome_sha": "6cd2c09cbff31cba6e25a2395fc57b0ccec5436b446afbf525f7c844e611ee46",
+      "reason": "#2938 (port of #3138): the window_binding:<conversation> record a bind writes grows the state and attribute snapshots by 221 bytes; no other outcome changed"
+    },
+    "tools-prefix": {
+      "outcome_sha": "e7b3873f99e26328bb1137ceeb6836adca6d9e549ba4c9ae95e46fa829eeffa6",
+      "reason": "#2938 (port of #3138): the window_binding:<conversation> record a bind writes grows the state and attribute snapshots by 221 bytes; no other outcome changed"
+    },
+    "tools-suffix": {
+      "outcome_sha": "6143c09f79e44eefb6771dcd834135ee0626878cae3b6b464edae02080833a49",
+      "reason": "#2938 (port of #3138): the window_binding:<conversation> record a bind writes grows the state and attribute snapshots by 221 bytes; no other outcome changed"
+    },
+    "turns-changed": {
+      "outcome_sha": "d817af07727cbed7b6539e1eedb68bdf4a7207d7ac1882e91076757b0a46c37c",
+      "reason": "#2938 (port of #3138): the window_binding:<conversation> record a bind writes grows the state and attribute snapshots by 221 bytes; no other outcome changed"
+    },
+    "turns-delta": {
+      "outcome_sha": "436c5e2bc397d14e1edce095c1f238d97cac6cae44e0bf96be3d322ceed444bf",
+      "reason": "#2938 (port of #3138): the window_binding:<conversation> record a bind writes grows the state and attribute snapshots by 221 bytes; no other outcome changed"
+    },
+    "turns-full": {
+      "outcome_sha": "ec6bbf368628622f2fec767a8b85a3dc4a1ce8400ad8ddf84a54300f2a8476e3",
+      "reason": "#2938 (port of #3138): the window_binding:<conversation> record a bind writes grows the state and attribute snapshots by 221 bytes; no other outcome changed"
+    },
+    "turns-new": {
+      "outcome_sha": "22d5947d3c0e2430768b4de48bfe79d7678aa4369b41f00c61b901f2a872ad19",
+      "reason": "#2938 (port of #3138): the window_binding:<conversation> record a bind writes grows the state and attribute snapshots by 221 bytes; no other outcome changed"
+    },
+    "turns-prefix": {
+      "outcome_sha": "f31261c8883d617ddfbb8d7310e7b2fdbb8b0afaa4c9233c8009f3963c73a3a4",
+      "reason": "#2938 (port of #3138): the window_binding:<conversation> record a bind writes grows the state and attribute snapshots by 221 bytes; no other outcome changed"
+    },
+    "turns-suffix": {
+      "outcome_sha": "1d1fc6f1132da8f1a21be83116e4729b04fa1e513ef2206b3342583fd5d9d54a",
+      "reason": "#2938 (port of #3138): the window_binding:<conversation> record a bind writes grows the state and attribute snapshots by 221 bytes; no other outcome changed"
+    },
+    "whitespace-changed": {
+      "outcome_sha": "455d616b2ba721a162ac667718ab1fa5c98a2655b3c8ac870facc861d5bc618d",
+      "reason": "#2938 (port of #3138): the window_binding:<conversation> record a bind writes grows the state and attribute snapshots by 221 bytes; no other outcome changed"
+    },
+    "whitespace-delta": {
+      "outcome_sha": "f46c1b2a1a5057c4f4848eba0574b0ca71c7af40251d3ed1ddd563bde0203c19",
+      "reason": "#2938 (port of #3138): the window_binding:<conversation> record a bind writes grows the state and attribute snapshots by 221 bytes; no other outcome changed"
+    },
+    "whitespace-full": {
+      "outcome_sha": "7c2e63a5a0dc3349cbbb26f9e97e9c157a1729f1c7241173b3a2835a26d09d79",
+      "reason": "#2938 (port of #3138): the window_binding:<conversation> record a bind writes grows the state and attribute snapshots by 221 bytes; no other outcome changed"
+    },
+    "whitespace-new": {
+      "outcome_sha": "ce7df17371e0a4af3b704ed6c949be9620c0510d3b38351c0926db8e4fc6d4ca",
+      "reason": "#2938 (port of #3138): the window_binding:<conversation> record a bind writes grows the state and attribute snapshots by 221 bytes; no other outcome changed"
+    },
+    "whitespace-prefix": {
+      "outcome_sha": "d68e31a2076be4db2d124e11f7ec576bed4774aeaf55b82be0a783ce780b24dc",
+      "reason": "#2938 (port of #3138): the window_binding:<conversation> record a bind writes grows the state and attribute snapshots by 221 bytes; no other outcome changed"
+    },
+    "whitespace-suffix": {
+      "outcome_sha": "41c5d57bff93aab011b93b5d27045c29216c74c05940cd43e6b83666416a3f87",
+      "reason": "#2938 (port of #3138): the window_binding:<conversation> record a bind writes grows the state and attribute snapshots by 221 bytes; no other outcome changed"
+    }
+  },
+  "assembly": {
+    "anchor-choice-100": {
+      "outcome_sha": "b1313d007fe67ec4e3d577dd38a129c64eb0af452223888aa67f20079754def7",
+      "reason": "#2938 (port of #3138): the window_binding record grows the store snapshot by 171 chars, the takeover pre-check adds lifecycle and metadata reads, and the record's engine token shifts nonce numbering; assembled rows unchanged after nonce normalisation"
+    },
+    "anchor-choice-2000": {
+      "outcome_sha": "c2e9f216384752c3a9d2d94140bb8372a811f3eab5d8739fd9e1022876c9dc0c",
+      "reason": "#2938 (port of #3138): the window_binding record grows the store snapshot by 171 chars, the takeover pre-check adds lifecycle and metadata reads, and the record's engine token shifts nonce numbering; assembled rows unchanged after nonce normalisation"
+    },
+    "anchor-choice-30": {
+      "outcome_sha": "f75aaa8452d08f7d4bc19e5fb7b5f51c8040a11d97c77aaa1a8f969eda80139f",
+      "reason": "#2938 (port of #3138): the window_binding record grows the store snapshot by 171 chars, the takeover pre-check adds lifecycle and metadata reads, and the record's engine token shifts nonce numbering; assembled rows unchanged after nonce normalisation"
+    },
+    "anchor-choice-400": {
+      "outcome_sha": "9aee2eaef72c684c4b93b01ffeb8e3c84c33b1f004c847cb4eb44e3d466938b6",
+      "reason": "#2938 (port of #3138): the window_binding record grows the store snapshot by 171 chars, the takeover pre-check adds lifecycle and metadata reads, and the record's engine token shifts nonce numbering; assembled rows unchanged after nonce normalisation"
+    },
+    "carrier": {
+      "outcome_sha": "e2d30e6cd343a09ec5579ce1e5e4659a867d1f4551a129c1327d02e696c326f5",
+      "reason": "#2938 (port of #3138): the window_binding record grows the store snapshot by 171 chars, the takeover pre-check adds lifecycle and metadata reads, and the record's engine token shifts nonce numbering; assembled rows unchanged after nonce normalisation"
+    },
+    "carrier-leading": {
+      "outcome_sha": "509d1b938a0fe96713038701541f3ef45856c0623b55f4f5a18c3ae4f00b93c1",
+      "reason": "#2938 (port of #3138): the window_binding record grows the store snapshot by 171 chars, the takeover pre-check adds lifecycle and metadata reads, and the record's engine token shifts nonce numbering; assembled rows unchanged after nonce normalisation"
+    },
+    "carrier-mismatch": {
+      "outcome_sha": "8cc7f7a68ce330bbb687d1f4e8d06e999c58c1d40a739e13d3d8e245698c179c",
+      "reason": "#2938 (port of #3138): the window_binding record grows the store snapshot by 171 chars, the takeover pre-check adds lifecycle and metadata reads, and the record's engine token shifts nonce numbering; assembled rows unchanged after nonce normalisation"
+    },
+    "carrier-no-later-user": {
+      "outcome_sha": "336e0424a7c018e05d425f1a8298971ca2150b761854a57ff450221f676203dc",
+      "reason": "#2938 (port of #3138): the window_binding record grows the store snapshot by 171 chars, the takeover pre-check adds lifecycle and metadata reads, and the record's engine token shifts nonce numbering; assembled rows unchanged after nonce normalisation"
+    },
+    "committed": {
+      "outcome_sha": "0e8ea223eee82c925a96f7df2d128f78fb5cfc6df18b601c7e1da26ddc3740b7",
+      "reason": "#2938 (port of #3138): the window_binding record grows the store snapshot by 171 chars, the takeover pre-check adds lifecycle and metadata reads, and the record's engine token shifts nonce numbering; assembled rows unchanged after nonce normalisation"
+    },
+    "committed-trial": {
+      "outcome_sha": "18d838ea22a48fba52823cb3dd96ca2dc9030c7ab879bdd4c02df7245ea012f8",
+      "reason": "#2938 (port of #3138): the window_binding record grows the store snapshot by 171 chars, the takeover pre-check adds lifecycle and metadata reads, and the record's engine token shifts nonce numbering; assembled rows unchanged after nonce normalisation"
+    },
+    "compress-scaffold": {
+      "outcome_sha": "3bcccd3081e7f38bfc27d37abd9a606aaf0c3f21f0f3b83396b558d3d158c3c1",
+      "reason": "#2938 (port of #3138): the window_binding record grows the store snapshot by 171 chars, the takeover pre-check adds lifecycle and metadata reads, and the record's engine token shifts nonce numbering; assembled rows unchanged after nonce normalisation"
+    },
+    "default-prefix-0": {
+      "outcome_sha": "6ac7e0cb770bc3980cc7cb0443eeacdc94ceaf44a99f7de52b2332f88005d972",
+      "reason": "#2938 (port of #3138): the window_binding record grows the store snapshot by 171 chars, the takeover pre-check adds lifecycle and metadata reads, and the record's engine token shifts nonce numbering; assembled rows unchanged after nonce normalisation"
+    },
+    "default-prefix-1600": {
+      "outcome_sha": "6ac7e0cb770bc3980cc7cb0443eeacdc94ceaf44a99f7de52b2332f88005d972",
+      "reason": "#2938 (port of #3138): the window_binding record grows the store snapshot by 171 chars, the takeover pre-check adds lifecycle and metadata reads, and the record's engine token shifts nonce numbering; assembled rows unchanged after nonce normalisation"
+    },
+    "default-prefix-200": {
+      "outcome_sha": "3a62e4d063ee7adf0b3441e7e25f20b168605a9112270c5cd1258ac7b483dff5",
+      "reason": "#2938 (port of #3138): the window_binding record grows the store snapshot by 171 chars, the takeover pre-check adds lifecycle and metadata reads, and the record's engine token shifts nonce numbering; assembled rows unchanged after nonce normalisation"
+    },
+    "default-prefix-400": {
+      "outcome_sha": "265877914dbe02c005115ab61541cdfa96abb2682c17f01dbee20ab6dc577ff2",
+      "reason": "#2938 (port of #3138): the window_binding record grows the store snapshot by 171 chars, the takeover pre-check adds lifecycle and metadata reads, and the record's engine token shifts nonce numbering; assembled rows unchanged after nonce normalisation"
+    },
+    "default-prefix-50": {
+      "outcome_sha": "14830beb548bdaef6963ac03b6a8f78749cbf911bfeb5f74a3faae510575eed0",
+      "reason": "#2938 (port of #3138): the window_binding record grows the store snapshot by 171 chars, the takeover pre-check adds lifecycle and metadata reads, and the record's engine token shifts nonce numbering; assembled rows unchanged after nonce normalisation"
+    },
+    "default-prefix-8000": {
+      "outcome_sha": "6ac7e0cb770bc3980cc7cb0443eeacdc94ceaf44a99f7de52b2332f88005d972",
+      "reason": "#2938 (port of #3138): the window_binding record grows the store snapshot by 171 chars, the takeover pre-check adds lifecycle and metadata reads, and the record's engine token shifts nonce numbering; assembled rows unchanged after nonce normalisation"
+    },
+    "default-retained": {
+      "outcome_sha": "50f342e30603e9f4026669f62ec8088397f8a5397ec6c0b40f5e440c09e6caa7",
+      "reason": "#2938 (port of #3138): the window_binding record grows the store snapshot by 171 chars, the takeover pre-check adds lifecycle and metadata reads, and the record's engine token shifts nonce numbering; assembled rows unchanged after nonce normalisation"
+    },
+    "effective-cap": {
+      "outcome_sha": "9885b73161eb2bc58bc584a294b15b655d0bc28bf2989d522c030bc60b68f496",
+      "reason": "#2938 (port of #3138): the window_binding record grows the store snapshot by 171 chars, the takeover pre-check adds lifecycle and metadata reads, and the record's engine token shifts nonce numbering; assembled rows unchanged after nonce normalisation"
+    },
+    "empty": {
+      "outcome_sha": "8959a3eb3377d84936c5d017f7f90f9ee173199b28e6a0b8fb9eb1c9cc848c6b",
+      "reason": "#2938 (port of #3138): the window_binding record grows the store snapshot by 171 chars, the takeover pre-check adds lifecycle and metadata reads, and the record's engine token shifts nonce numbering; assembled rows unchanged after nonce normalisation"
+    },
+    "external-plain-stub": {
+      "outcome_sha": "34925dc7310c82a82fb97639be8d025f11f60fb150af781f2c59b7d224c5e309",
+      "reason": "#2938 (port of #3138): the window_binding record grows the store snapshot by 171 chars, the takeover pre-check adds lifecycle and metadata reads, and the record's engine token shifts nonce numbering; assembled rows unchanged after nonce normalisation"
+    },
+    "external-rich-stub": {
+      "outcome_sha": "f7037cc5a0a599aa7b9447fa320467728ceef6a1121e263d93302e199c96df9f",
+      "reason": "#2938 (port of #3138): the window_binding record grows the store snapshot by 171 chars, the takeover pre-check adds lifecycle and metadata reads, and the record's engine token shifts nonce numbering; assembled rows unchanged after nonce normalisation"
+    },
+    "fold-no-lineage": {
+      "outcome_sha": "fd95a36ca57591fd10e543caa51e337760f788c43e464ecb5afeb0bc35aa7de0",
+      "reason": "#2938 (port of #3138): the window_binding record grows the store snapshot by 171 chars, the takeover pre-check adds lifecycle and metadata reads, and the record's engine token shifts nonce numbering; assembled rows unchanged after nonce normalisation"
+    },
+    "fold-standalone": {
+      "outcome_sha": "a11ab980c3b9fa86356919a072e1a2a28df3208a99f692d3af9611ba70d37731",
+      "reason": "#2938 (port of #3138): the window_binding record grows the store snapshot by 171 chars, the takeover pre-check adds lifecycle and metadata reads, and the record's engine token shifts nonce numbering; assembled rows unchanged after nonce normalisation"
+    },
+    "fold-string": {
+      "outcome_sha": "4c03ba8cfda5339b530e94d5c8676ef59689b2dc8076b4b8e5e448b0e68735fa",
+      "reason": "#2938 (port of #3138): the window_binding record grows the store snapshot by 171 chars, the takeover pre-check adds lifecycle and metadata reads, and the record's engine token shifts nonce numbering; assembled rows unchanged after nonce normalisation"
+    },
+    "fold-structured": {
+      "outcome_sha": "f0cd07e8a546e88ceb91b90d7c7d580609f6805ef6fe467d37e52bfde20fb9e7",
+      "reason": "#2938 (port of #3138): the window_binding record grows the store snapshot by 171 chars, the takeover pre-check adds lifecycle and metadata reads, and the record's engine token shifts nonce numbering; assembled rows unchanged after nonce normalisation"
+    },
+    "forced-gap-140": {
+      "outcome_sha": "dda9e99bc677e51ad77738ab6cc3b427753efcd65a3741ce41f3d2ca8a863ce1",
+      "reason": "#2938 (port of #3138): the window_binding record grows the store snapshot by 171 chars, the takeover pre-check adds lifecycle and metadata reads, and the record's engine token shifts nonce numbering; assembled rows unchanged after nonce normalisation"
+    },
+    "forced-gap-30": {
+      "outcome_sha": "565ffd92eabd74f36276ed4f2156915ab736fd076610ccc8be35ffe596cbc3db",
+      "reason": "#2938 (port of #3138): the window_binding record grows the store snapshot by 171 chars, the takeover pre-check adds lifecycle and metadata reads, and the record's engine token shifts nonce numbering; assembled rows unchanged after nonce normalisation"
+    },
+    "forced-gap-500": {
+      "outcome_sha": "dda9e99bc677e51ad77738ab6cc3b427753efcd65a3741ce41f3d2ca8a863ce1",
+      "reason": "#2938 (port of #3138): the window_binding record grows the store snapshot by 171 chars, the takeover pre-check adds lifecycle and metadata reads, and the record's engine token shifts nonce numbering; assembled rows unchanged after nonce normalisation"
+    },
+    "forced-huge-result-140": {
+      "outcome_sha": "223ca7f169ed3ad06a9170842cff263322809208c526e57d933ac9692fd15bce",
+      "reason": "#2938 (port of #3138): the window_binding record grows the store snapshot by 171 chars, the takeover pre-check adds lifecycle and metadata reads, and the record's engine token shifts nonce numbering; assembled rows unchanged after nonce normalisation"
+    },
+    "forced-huge-result-30": {
+      "outcome_sha": "183462726c38a964243f8e25278b8cd4d496d212b459382897cb59365905d71e",
+      "reason": "#2938 (port of #3138): the window_binding record grows the store snapshot by 171 chars, the takeover pre-check adds lifecycle and metadata reads, and the record's engine token shifts nonce numbering; assembled rows unchanged after nonce normalisation"
+    },
+    "forced-huge-result-500": {
+      "outcome_sha": "223ca7f169ed3ad06a9170842cff263322809208c526e57d933ac9692fd15bce",
+      "reason": "#2938 (port of #3138): the window_binding record grows the store snapshot by 171 chars, the takeover pre-check adds lifecycle and metadata reads, and the record's engine token shifts nonce numbering; assembled rows unchanged after nonce normalisation"
+    },
+    "forced-mismatch-140": {
+      "outcome_sha": "3f73f68ac592ae9501729c6c6123a9fdd7f2d24281e9e6627566ff7417e3fe71",
+      "reason": "#2938 (port of #3138): the window_binding record grows the store snapshot by 171 chars, the takeover pre-check adds lifecycle and metadata reads, and the record's engine token shifts nonce numbering; assembled rows unchanged after nonce normalisation"
+    },
+    "forced-mismatch-30": {
+      "outcome_sha": "a11051ce7806eee67204ad203bc49e5a5f5ee18a31c0c9ca87970a7174e5dd81",
+      "reason": "#2938 (port of #3138): the window_binding record grows the store snapshot by 171 chars, the takeover pre-check adds lifecycle and metadata reads, and the record's engine token shifts nonce numbering; assembled rows unchanged after nonce normalisation"
+    },
+    "forced-mismatch-500": {
+      "outcome_sha": "3f73f68ac592ae9501729c6c6123a9fdd7f2d24281e9e6627566ff7417e3fe71",
+      "reason": "#2938 (port of #3138): the window_binding record grows the store snapshot by 171 chars, the takeover pre-check adds lifecycle and metadata reads, and the record's engine token shifts nonce numbering; assembled rows unchanged after nonce normalisation"
+    },
+    "forced-missing-140": {
+      "outcome_sha": "a670ecadbc0b4db7d63643726e349d4c31146bfe0246f1f05f08e6efe224e26a",
+      "reason": "#2938 (port of #3138): the window_binding record grows the store snapshot by 171 chars, the takeover pre-check adds lifecycle and metadata reads, and the record's engine token shifts nonce numbering; assembled rows unchanged after nonce normalisation"
+    },
+    "forced-missing-30": {
+      "outcome_sha": "5ae26206d66090e10db02c9d655b3010f61cf7b9ee9190d9cbb08ff344e4c521",
+      "reason": "#2938 (port of #3138): the window_binding record grows the store snapshot by 171 chars, the takeover pre-check adds lifecycle and metadata reads, and the record's engine token shifts nonce numbering; assembled rows unchanged after nonce normalisation"
+    },
+    "forced-missing-500": {
+      "outcome_sha": "a670ecadbc0b4db7d63643726e349d4c31146bfe0246f1f05f08e6efe224e26a",
+      "reason": "#2938 (port of #3138): the window_binding record grows the store snapshot by 171 chars, the takeover pre-check adds lifecycle and metadata reads, and the record's engine token shifts nonce numbering; assembled rows unchanged after nonce normalisation"
+    },
+    "forced-pair-140": {
+      "outcome_sha": "c0dccedf01ce234587029e678399d1946d3e030269bc3e0544cb2f5490bb7105",
+      "reason": "#2938 (port of #3138): the window_binding record grows the store snapshot by 171 chars, the takeover pre-check adds lifecycle and metadata reads, and the record's engine token shifts nonce numbering; assembled rows unchanged after nonce normalisation"
+    },
+    "forced-pair-30": {
+      "outcome_sha": "e0f1bb654aa18bf0bfd320bda2392d2a0c7f56104b509f647b3f13f957b03b64",
+      "reason": "#2938 (port of #3138): the window_binding record grows the store snapshot by 171 chars, the takeover pre-check adds lifecycle and metadata reads, and the record's engine token shifts nonce numbering; assembled rows unchanged after nonce normalisation"
+    },
+    "forced-pair-500": {
+      "outcome_sha": "c0dccedf01ce234587029e678399d1946d3e030269bc3e0544cb2f5490bb7105",
+      "reason": "#2938 (port of #3138): the window_binding record grows the store snapshot by 171 chars, the takeover pre-check adds lifecycle and metadata reads, and the record's engine token shifts nonce numbering; assembled rows unchanged after nonce normalisation"
+    },
+    "identity-off": {
+      "outcome_sha": "d9a78c4aa2f22e4fcf93a2c9c0a61b592874afb96471fba225436cd5e78b950c",
+      "reason": "#2938 (port of #3138): the window_binding record grows the store snapshot by 171 chars, the takeover pre-check adds lifecycle and metadata reads, and the record's engine token shifts nonce numbering; assembled rows unchanged after nonce normalisation"
+    },
+    "identity-on": {
+      "outcome_sha": "e2d30e6cd343a09ec5579ce1e5e4659a867d1f4551a129c1327d02e696c326f5",
+      "reason": "#2938 (port of #3138): the window_binding record grows the store snapshot by 171 chars, the takeover pre-check adds lifecycle and metadata reads, and the record's engine token shifts nonce numbering; assembled rows unchanged after nonce normalisation"
+    },
+    "leading-assistant": {
+      "outcome_sha": "9077a140a52a40c3415ade476608757c2e8c393c07543fbdd8e2b69f50d6e634",
+      "reason": "#2938 (port of #3138): the window_binding record grows the store snapshot by 171 chars, the takeover pre-check adds lifecycle and metadata reads, and the record's engine token shifts nonce numbering; assembled rows unchanged after nonce normalisation"
+    },
+    "leading-strip": {
+      "outcome_sha": "c241aed6e271706f52f34bd15cfff8fa4caa644524bbe2ec3cb6d25d14e9d6f0",
+      "reason": "#2938 (port of #3138): the window_binding record grows the store snapshot by 171 chars, the takeover pre-check adds lifecycle and metadata reads, and the record's engine token shifts nonce numbering; assembled rows unchanged after nonce normalisation"
+    },
+    "leading-user": {
+      "outcome_sha": "28a88f73bbcbb27f15680a11d3c606cbbfb115169a976250d938f1518dfd3444",
+      "reason": "#2938 (port of #3138): the window_binding record grows the store snapshot by 171 chars, the takeover pre-check adds lifecycle and metadata reads, and the record's engine token shifts nonce numbering; assembled rows unchanged after nonce normalisation"
+    },
+    "lineage-clear": {
+      "outcome_sha": "000fb625a28fb038fa17f81efe6bc02fc29bc4a47670d9d3d4cabfb75b1b5d81",
+      "reason": "#2938 (port of #3138): the window_binding record grows the store snapshot by 171 chars, the takeover pre-check adds lifecycle and metadata reads, and the record's engine token shifts nonce numbering; assembled rows unchanged after nonce normalisation"
+    },
+    "lineage-existing": {
+      "outcome_sha": "419d5dfd3509cefd89f3755bdc8a0c09c0cd0b918d338a61667e18c3fcc51c26",
+      "reason": "#2938 (port of #3138): the window_binding record grows the store snapshot by 171 chars, the takeover pre-check adds lifecycle and metadata reads, and the record's engine token shifts nonce numbering; assembled rows unchanged after nonce normalisation"
+    },
+    "lineage-write-failure": {
+      "outcome_sha": "dbacf85d74c3b808141f7a59b1ea3be5173963aa244c2869c29951a00d73401e",
+      "reason": "#2938 (port of #3138): the window_binding record grows the store snapshot by 171 chars, the takeover pre-check adds lifecycle and metadata reads, and the record's engine token shifts nonce numbering; assembled rows unchanged after nonce normalisation"
+    },
+    "many-depths": {
+      "outcome_sha": "80fe0a5facec47edaf30c21c7a644a7700df9e3894d20b1feec6b34c8ce813e7",
+      "reason": "#2938 (port of #3138): the window_binding record grows the store snapshot by 171 chars, the takeover pre-check adds lifecycle and metadata reads, and the record's engine token shifts nonce numbering; assembled rows unchanged after nonce normalisation"
+    },
+    "metadata-absent": {
+      "outcome_sha": "509d1b938a0fe96713038701541f3ef45856c0623b55f4f5a18c3ae4f00b93c1",
+      "reason": "#2938 (port of #3138): the window_binding record grows the store snapshot by 171 chars, the takeover pre-check adds lifecycle and metadata reads, and the record's engine token shifts nonce numbering; assembled rows unchanged after nonce normalisation"
+    },
+    "metadata-present": {
+      "outcome_sha": "509d1b938a0fe96713038701541f3ef45856c0623b55f4f5a18c3ae4f00b93c1",
+      "reason": "#2938 (port of #3138): the window_binding record grows the store snapshot by 171 chars, the takeover pre-check adds lifecycle and metadata reads, and the record's engine token shifts nonce numbering; assembled rows unchanged after nonce normalisation"
+    },
+    "no-leading": {
+      "outcome_sha": "e2d30e6cd343a09ec5579ce1e5e4659a867d1f4551a129c1327d02e696c326f5",
+      "reason": "#2938 (port of #3138): the window_binding record grows the store snapshot by 171 chars, the takeover pre-check adds lifecycle and metadata reads, and the record's engine token shifts nonce numbering; assembled rows unchanged after nonce normalisation"
+    },
+    "objective": {
+      "outcome_sha": "7b8226363c318e87e617ffa991f83e34cc36f5db79e6dab5c0b18efeb536dcd5",
+      "reason": "#2938 (port of #3138): the window_binding record grows the store snapshot by 171 chars, the takeover pre-check adds lifecycle and metadata reads, and the record's engine token shifts nonce numbering; assembled rows unchanged after nonce normalisation"
+    },
+    "objective-overcap-without-objective": {
+      "outcome_sha": "a9ba1997bd7e1bdcd13a23af63e880ea1126876736dc84f481ccafe5c5278958",
+      "reason": "#2938 (port of #3138): the window_binding record grows the store snapshot by 171 chars, the takeover pre-check adds lifecycle and metadata reads, and the record's engine token shifts nonce numbering; assembled rows unchanged after nonce normalisation"
+    },
+    "objective-trim": {
+      "outcome_sha": "8a0c64f3b0f20c88fe3d8845f71b935726e8f02dddbaeca0c007d781d6708ada",
+      "reason": "#2938 (port of #3138): the window_binding record grows the store snapshot by 171 chars, the takeover pre-check adds lifecycle and metadata reads, and the record's engine token shifts nonce numbering; assembled rows unchanged after nonce normalisation"
+    },
+    "objective-trim-generated": {
+      "outcome_sha": "92000c5b55be17e64a1bde9c95bfd9a8dfab6e38a013752dc0b7ffd61ec0495b",
+      "reason": "#2938 (port of #3138): the window_binding record grows the store snapshot by 171 chars, the takeover pre-check adds lifecycle and metadata reads, and the record's engine token shifts nonce numbering; assembled rows unchanged after nonce normalisation"
+    },
+    "objective-trim-parts": {
+      "outcome_sha": "f5ed0b26d14d330507ecb307098b62ee8e358f9df8a53ee736cad5aaff55f47b",
+      "reason": "#2938 (port of #3138): the window_binding record grows the store snapshot by 171 chars, the takeover pre-check adds lifecycle and metadata reads, and the record's engine token shifts nonce numbering; assembled rows unchanged after nonce normalisation"
+    },
+    "one-depth": {
+      "outcome_sha": "509d1b938a0fe96713038701541f3ef45856c0623b55f4f5a18c3ae4f00b93c1",
+      "reason": "#2938 (port of #3138): the window_binding record grows the store snapshot by 171 chars, the takeover pre-check adds lifecycle and metadata reads, and the record's engine token shifts nonce numbering; assembled rows unchanged after nonce normalisation"
+    },
+    "overflow-normal": {
+      "outcome_sha": "c0dccedf01ce234587029e678399d1946d3e030269bc3e0544cb2f5490bb7105",
+      "reason": "#2938 (port of #3138): the window_binding record grows the store snapshot by 171 chars, the takeover pre-check adds lifecycle and metadata reads, and the record's engine token shifts nonce numbering; assembled rows unchanged after nonce normalisation"
+    },
+    "overflow-scaffold": {
+      "outcome_sha": "395d86ce064fc6ce1b787805df062eed9b931d4a21b3a4e32a1d72281624f99b",
+      "reason": "#2938 (port of #3138): the window_binding record grows the store snapshot by 171 chars, the takeover pre-check adds lifecycle and metadata reads, and the record's engine token shifts nonce numbering; assembled rows unchanged after nonce normalisation"
+    },
+    "override-cap": {
+      "outcome_sha": "9885b73161eb2bc58bc584a294b15b655d0bc28bf2989d522c030bc60b68f496",
+      "reason": "#2938 (port of #3138): the window_binding record grows the store snapshot by 171 chars, the takeover pre-check adds lifecycle and metadata reads, and the record's engine token shifts nonce numbering; assembled rows unchanged after nonce normalisation"
+    },
+    "prefix-10": {
+      "outcome_sha": "9ff9bdb4cbcb892e0b113dfe9385044886d861b3d9e2d662cf2cfa4e9f7d3cf3",
+      "reason": "#2938 (port of #3138): the window_binding record grows the store snapshot by 171 chars, the takeover pre-check adds lifecycle and metadata reads, and the record's engine token shifts nonce numbering; assembled rows unchanged after nonce normalisation"
+    },
+    "prefix-150": {
+      "outcome_sha": "462b59e164bd5af61afaf23fdfb9ad388331c20349aa689b2fcd77fe099566e4",
+      "reason": "#2938 (port of #3138): the window_binding record grows the store snapshot by 171 chars, the takeover pre-check adds lifecycle and metadata reads, and the record's engine token shifts nonce numbering; assembled rows unchanged after nonce normalisation"
+    },
+    "prefix-3000": {
+      "outcome_sha": "169cddafd4eaaa26cb0ad66742b5ae5ffe9b631ffe993f003a1b203dfbf957d3",
+      "reason": "#2938 (port of #3138): the window_binding record grows the store snapshot by 171 chars, the takeover pre-check adds lifecycle and metadata reads, and the record's engine token shifts nonce numbering; assembled rows unchanged after nonce normalisation"
+    },
+    "recall-off": {
+      "outcome_sha": "000fb625a28fb038fa17f81efe6bc02fc29bc4a47670d9d3d4cabfb75b1b5d81",
+      "reason": "#2938 (port of #3138): the window_binding record grows the store snapshot by 171 chars, the takeover pre-check adds lifecycle and metadata reads, and the record's engine token shifts nonce numbering; assembled rows unchanged after nonce normalisation"
+    },
+    "recall-on": {
+      "outcome_sha": "15bf74db29b904183ff4c9a6af58ab268bff2cab965e3b9f29d568f345a72345",
+      "reason": "#2938 (port of #3138): the window_binding record grows the store snapshot by 171 chars, the takeover pre-check adds lifecycle and metadata reads, and the record's engine token shifts nonce numbering; assembled rows unchanged after nonce normalisation"
+    },
+    "recall-retained": {
+      "outcome_sha": "b58bef9f840c9eaed4085d57dcb9423345cb7545abc640d6624dc3818651e2b1",
+      "reason": "#2938 (port of #3138): the window_binding record grows the store snapshot by 171 chars, the takeover pre-check adds lifecycle and metadata reads, and the record's engine token shifts nonce numbering; assembled rows unchanged after nonce normalisation"
+    },
+    "recall-trial": {
+      "outcome_sha": "06dc67b444abd08616c84377d0989cdfe864d66d12cbc7549760a42c755bca93",
+      "reason": "#2938 (port of #3138): the window_binding record grows the store snapshot by 171 chars, the takeover pre-check adds lifecycle and metadata reads, and the record's engine token shifts nonce numbering; assembled rows unchanged after nonce normalisation"
+    },
+    "reply-200": {
+      "outcome_sha": "f35ca207af38ddbd3897b92f58f3004fe29725149c55faf734cc0457831016a8",
+      "reason": "#2938 (port of #3138): the window_binding record grows the store snapshot by 171 chars, the takeover pre-check adds lifecycle and metadata reads, and the record's engine token shifts nonce numbering; assembled rows unchanged after nonce normalisation"
+    },
+    "reply-560": {
+      "outcome_sha": "a208852b9f1c7ca1ad905816a5dec6342e97bd3de6883b413bd620e5017e6092",
+      "reason": "#2938 (port of #3138): the window_binding record grows the store snapshot by 171 chars, the takeover pre-check adds lifecycle and metadata reads, and the record's engine token shifts nonce numbering; assembled rows unchanged after nonce normalisation"
+    },
+    "reply-800": {
+      "outcome_sha": "a208852b9f1c7ca1ad905816a5dec6342e97bd3de6883b413bd620e5017e6092",
+      "reason": "#2938 (port of #3138): the window_binding record grows the store snapshot by 171 chars, the takeover pre-check adds lifecycle and metadata reads, and the record's engine token shifts nonce numbering; assembled rows unchanged after nonce normalisation"
+    },
+    "reply-900": {
+      "outcome_sha": "d05b9307c331ceea7c4cef6462567c0eec2dcb6dff2b2f016887582c3ee1f0b5",
+      "reason": "#2938 (port of #3138): the window_binding record grows the store snapshot by 171 chars, the takeover pre-check adds lifecycle and metadata reads, and the record's engine token shifts nonce numbering; assembled rows unchanged after nonce normalisation"
+    },
+    "reply-fold-rejections": {
+      "outcome_sha": "b840791efae562c4087b62f91e3225d7525baca956d5056cf26ca0535ed46255",
+      "reason": "#2938 (port of #3138): the window_binding record grows the store snapshot by 171 chars, the takeover pre-check adds lifecycle and metadata reads, and the record's engine token shifts nonce numbering; assembled rows unchanged after nonce normalisation"
+    },
+    "stub-first": {
+      "outcome_sha": "8f7d50abd59ae9447eab84f1f71c6fa04e3ea97d701a632e31322654ab8b594e",
+      "reason": "#2938 (port of #3138): the window_binding record grows the store snapshot by 171 chars, the takeover pre-check adds lifecycle and metadata reads, and the record's engine token shifts nonce numbering; assembled rows unchanged after nonce normalisation"
+    },
+    "stub-restore": {
+      "outcome_sha": "b2e6a609a503b60c03ae4252260dafd3a8884396a6008acc20c09dd484e31a94",
+      "reason": "#2938 (port of #3138): the window_binding record grows the store snapshot by 171 chars, the takeover pre-check adds lifecycle and metadata reads, and the record's engine token shifts nonce numbering; assembled rows unchanged after nonce normalisation"
+    },
+    "system-after-compression": {
+      "outcome_sha": "000fb625a28fb038fa17f81efe6bc02fc29bc4a47670d9d3d4cabfb75b1b5d81",
+      "reason": "#2938 (port of #3138): the window_binding record grows the store snapshot by 171 chars, the takeover pre-check adds lifecycle and metadata reads, and the record's engine token shifts nonce numbering; assembled rows unchanged after nonce normalisation"
+    },
+    "system-existing-note": {
+      "outcome_sha": "ad206136454e15fa1ab555f81c345f1361d710bee18953e2fb8184f0ce5983f9",
+      "reason": "#2938 (port of #3138): the window_binding record grows the store snapshot by 171 chars, the takeover pre-check adds lifecycle and metadata reads, and the record's engine token shifts nonce numbering; assembled rows unchanged after nonce normalisation"
+    },
+    "system-no-note": {
+      "outcome_sha": "000fb625a28fb038fa17f81efe6bc02fc29bc4a47670d9d3d4cabfb75b1b5d81",
+      "reason": "#2938 (port of #3138): the window_binding record grows the store snapshot by 171 chars, the takeover pre-check adds lifecycle and metadata reads, and the record's engine token shifts nonce numbering; assembled rows unchanged after nonce normalisation"
+    },
+    "system-note": {
+      "outcome_sha": "e9dcc0f437b5079800c47e404b8d67fe36bce5d70c0fda1f6887171c5d3ab1f5",
+      "reason": "#2938 (port of #3138): the window_binding record grows the store snapshot by 171 chars, the takeover pre-check adds lifecycle and metadata reads, and the record's engine token shifts nonce numbering; assembled rows unchanged after nonce normalisation"
+    },
+    "trial-external": {
+      "outcome_sha": "5078a7ac593e3e99f181aec07f92c3717939f7674cd66c158ae4789fba096f5d",
+      "reason": "#2938 (port of #3138): the window_binding record grows the store snapshot by 171 chars, the takeover pre-check adds lifecycle and metadata reads, and the record's engine token shifts nonce numbering; assembled rows unchanged after nonce normalisation"
+    },
+    "trial-fold": {
+      "outcome_sha": "69bf75204657032a5fa53ba90ffa625c964a6c10a1ed9301dfdbea0cefd8c6cd",
+      "reason": "#2938 (port of #3138): the window_binding record grows the store snapshot by 171 chars, the takeover pre-check adds lifecycle and metadata reads, and the record's engine token shifts nonce numbering; assembled rows unchanged after nonce normalisation"
+    },
+    "trial-standalone": {
+      "outcome_sha": "7f78731dadad7837506f74f4e440c20b006b203e817a4e0ce933a4b03550288b",
+      "reason": "#2938 (port of #3138): the window_binding record grows the store snapshot by 171 chars, the takeover pre-check adds lifecycle and metadata reads, and the record's engine token shifts nonce numbering; assembled rows unchanged after nonce normalisation"
+    },
+    "uncapped": {
+      "outcome_sha": "509d1b938a0fe96713038701541f3ef45856c0623b55f4f5a18c3ae4f00b93c1",
+      "reason": "#2938 (port of #3138): the window_binding record grows the store snapshot by 171 chars, the takeover pre-check adds lifecycle and metadata reads, and the record's engine token shifts nonce numbering; assembled rows unchanged after nonce normalisation"
+    },
+    "zero-depths": {
+      "outcome_sha": "000fb625a28fb038fa17f81efe6bc02fc29bc4a47670d9d3d4cabfb75b1b5d81",
+      "reason": "#2938 (port of #3138): the window_binding record grows the store snapshot by 171 chars, the takeover pre-check adds lifecycle and metadata reads, and the record's engine token shifts nonce numbering; assembled rows unchanged after nonce normalisation"
     }
   }
 }

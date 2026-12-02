@@ -14,6 +14,7 @@ import ast
 import dataclasses
 import hashlib
 import importlib
+import uuid
 import inspect
 import json
 import logging
@@ -442,7 +443,7 @@ OBSERVED_ATTRIBUTES = (
     "_foreground_budget",
     "_fresh_tail_start",
     "_frontier",
-    REFUSED_INPUT,
+    "_frontier_adoption_pending",
     "_generated_context_carrier_remainder",
     "_generated_placeholder_digest_budget_for_active_replay",
     "_generated_placeholder_digest_ordinals_for_active_replay",
@@ -469,6 +470,7 @@ OBSERVED_ATTRIBUTES = (
     "_last_compression_status",
     "_last_condensation_suppressed_reason",
     "_last_deadline_yield",
+    "_last_frontier_adoption",
     "_last_gate_tokens",
     "_last_hidden_backlog",
     "_last_leaf_content_filter_error",
@@ -558,6 +560,7 @@ OBSERVED_ATTRIBUTES = (
     "_unattributed_leaf_warned",
     "_walk_reruns",
     "_walk_seconds",
+    "_window_token",
     "_working_leaf_chunk_tokens",
     "_write_generated_ignored_placeholder_hash_counts",
     "_write_generated_ignored_placeholder_hash_ordinals",
@@ -1004,6 +1007,8 @@ def observe(case: Scenario, root: Path) -> Trace:
         # The goldens are traces of a host without message uids; a uid-capable host (agent.message_metadata)
         # adds _absorbed_message_uids to merged rows (#2027 item 45). Pin the probe so every host replays them.
         patch.setattr(host_uid_emit, "_host_uid_capability", False)
+        # #2938: the window token in each binding record is random; pin it as the ingest harness does.
+        patch.setattr(importlib.import_module("hermes_lcm.engine").uuid, "uuid4", lambda: uuid.UUID(int=1))
         patch.setenv("HERMES_HOME", str(root / "home"))
         if case.setup == "no-identity":
             patch.setenv("LCM_IDENTITY_ANCHOR", "false")
