@@ -224,8 +224,9 @@ def test_rekey_refusal_on_warm_ingest(tmp_path, monkeypatch, caplog, capsys):
 def test_retained_leaf_rendering(shape, window, fleet, initially_visible, tmp_path, capsys):
     """Keep provenance when omitting a leaf, then render it when a source leaves."""
     overrides = dict(FLEET) if fleet else {}
-    if shape == "cold":
-        overrides["temporal_rollups_enabled"] = False
+    # Rollup maintenance runs on its own thread after the session binds; keep it
+    # off so the dump comparisons below see only what assembly itself writes.
+    overrides["temporal_rollups_enabled"] = False
     source = {"role": "user", "content": "The stored objective.", "timestamp": 10.0}
     same = {**source, "timestamp": 11.0}
     tail = {"role": "user", "content": "My latest request.", "timestamp": 20.0}
