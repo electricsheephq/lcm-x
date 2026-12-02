@@ -1,5 +1,6 @@
 [
   ["proc_access", "high", "cpu_capacity.py", 2],
+  ["proc_access", "high", "lifecycle_state.py", 1],
   ["python_subprocess", "medium", "inactive_record.py", 1],
   ["python_subprocess", "medium", "runtime_identity.py", 1]
 ]
