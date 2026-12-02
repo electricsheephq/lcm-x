@@ -2445,10 +2445,10 @@ class CompactionMixin:
                         continue
                     if stored_text == content:
                         equal_count += 1
-                    elif len(stored_text) < len(content) and content.startswith(stored_text):
+                    elif 0 < len(stored_text) < len(content) and content.startswith(stored_text):
                         prefixes.append(store_id)
             logger.info(
-                "LCM prepared leaf refusal unmapped row: site=%s slice=%s host_index=%d role=%s "
+                "LCM prepared leaf refusal unmapped row: site=%s slice=%s prefix_index=%d role=%s "
                 "content_kind=%s content_len=%d has_uid=%d has_api_content=%d api_len=%d display_kind=%s "
                 "hidden_prefix_n=%d hidden_prefix_id=%s hidden_equal_n=%d",
                 site, slice_span, index, role, content_kind, len(content) if is_text else -1,

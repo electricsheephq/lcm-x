@@ -237,7 +237,7 @@ def test_d8_four_unmapped_users(engine, _isolated, caplog, monkeypatch, suffix):
     assert rows == messages[start:start + 4]
     span = detail.split(" slice=", 1)[1].split()[0]
     assert rows == [
-        f"{_UNMAPPED}site=match slice={span} host_index={index} role=user content_kind=str "
+        f"{_UNMAPPED}site=match slice={span} prefix_index={index} role=user content_kind=str "
         f"content_len={length} has_uid=0 has_api_content=0 api_len=-1 display_kind=none "
         f"hidden_prefix_n={int(suffix)} hidden_prefix_id={store_id if suffix else 'none'} hidden_equal_n=0"
         for index, length, store_id in expected
@@ -303,7 +303,7 @@ def test_d10_unmapped_rows_are_capped_inside_the_attempted_prefix(engine, provid
     mapped = [None, 1, *([None] * 10)]
     statements = _log_synthetic_refusal(engine, provider, stored, host, mapped, caplog, k_high=11)
     assert not statements  # The only covered row is shown by the host.
-    assert [row["host_index"] for row in _unmapped_details(caplog)] == ["0", *map(str, range(2, 9))]
+    assert [row["prefix_index"] for row in _unmapped_details(caplog)] == ["0", *map(str, range(2, 9))]
     messages = [record.getMessage() for record in caplog.records]
     detail_index = next(i for i, message in enumerate(messages) if message.startswith(_DETAIL))
     omitted = f"{_OMITTED}site=match slice=1..1/1 omitted=2"
@@ -323,6 +323,15 @@ def test_d11_hidden_matches_count_all_same_role_rows(engine, provider, caplog):
     equal, longer = _unmapped_details(caplog)
     assert (equal["hidden_prefix_n"], equal["hidden_prefix_id"], equal["hidden_equal_n"]) == ("2", "none", "1")
     assert (longer["hidden_prefix_n"], longer["hidden_prefix_id"], longer["hidden_equal_n"]) == ("3", "none", "0")
+
+
+def test_d15_empty_stored_text_is_not_a_prefix(engine, provider, caplog):
+    stored = [{"role": "user", "content": ""}, {"role": "user", "content": "ab"}]
+    host = [{"role": "user", "content": "abc"}, {"role": "user", "content": ""}]
+    _log_synthetic_refusal(engine, provider, stored, host, [None, None], caplog)
+    longer, empty = _unmapped_details(caplog)
+    assert (longer["hidden_prefix_n"], longer["hidden_prefix_id"], longer["hidden_equal_n"]) == ("1", "2", "0")
+    assert (empty["hidden_prefix_n"], empty["hidden_prefix_id"], empty["hidden_equal_n"]) == ("0", "none", "1")
 
 
 @pytest.mark.parametrize("hidden_count", [64, 65])
