@@ -1919,6 +1919,7 @@ class CompactionMixin:
         publication_excluded_store_ids: List[int],
         filter_exclusion_proofs: Dict[int, Any],
         carried_ranges: List[tuple[str, int, int]],
+        store_complete: bool,
         before_publication=None,
     ) -> None:
         """Write one leaf and stage its fenced frontier advance in one transaction (lifecycle_state.py
@@ -1945,6 +1946,7 @@ class CompactionMixin:
                     copy_exclusion_proofs=self._store_complete_copy_exclusion_proofs,
                     reowned_store_ids=reowned_store_ids,
                     publisher_is_delegate=self._current_binding_is_delegate,
+                    store_complete=store_complete,
                     **({"copy_matches": self._store_complete_uid_copy_publication_match}
                        if uid_recognition_enabled(self) else {}),
                 )
@@ -2511,6 +2513,8 @@ class CompactionMixin:
         already_proven_store_ids: List[int],
         initial_proofs: Dict[int, Any],
         carried_ranges: List[tuple[str, int, int]] | None = None,
+        *,
+        store_complete: bool = True,
     ) -> Dict[int, Any]:
         proven = {int(store_id) for store_id in already_proven_store_ids}
         proofs = dict(initial_proofs)
@@ -2520,8 +2524,9 @@ class CompactionMixin:
             for source, start, end in (carried_ranges or [])
         )
         conn = self._store.connection
-        provisional_owners = (provisional_publication_owners(conn, self._conversation_id, self._session_id)
-                              if self._config.ignore_message_patterns else {})
+        provisional_owners = (provisional_publication_owners(
+            conn, self._conversation_id, self._session_id, store_complete=store_complete,
+        ) if self._config.ignore_message_patterns else {})
         for source_session_id, range_start, range_end in scan_ranges:
             provisional_ids = set()
             if (owners := provisional_owners.get(source_session_id)) and range_start < range_end:
@@ -4274,12 +4279,14 @@ class CompactionMixin:
             getattr(publication_state, "current_frontier_store_id", 0)
         )
         leaf.carried_ranges = self._load_compression_carry_ranges()
+        # An ignored-reply placeholder has no summary input and never scans hidden rows.
         leaf.filter_exclusion_proofs = self._stored_publication_filter_exclusions(
             leaf.expected_frontier,
             leaf.published_frontier,
             leaf.consumed_store_ids,
             leaf.filter_exclusion_proofs,
             leaf.carried_ranges,
+            store_complete=bool(leaf.summary_input_chunk),
         )
         leaf.publication_excluded_store_ids.extend(leaf.filter_exclusion_proofs)
         return "next", None
@@ -4300,6 +4307,7 @@ class CompactionMixin:
                 publication_excluded_store_ids=leaf.publication_excluded_store_ids,
                 filter_exclusion_proofs=leaf.filter_exclusion_proofs,
                 carried_ranges=leaf.carried_ranges,
+                store_complete=bool(leaf.summary_input_chunk),
                 before_publication=None if leaf.prepared is None else self._prepared_leaf_revalidation(leaf.prepared),
             )
         except Exception as exc:

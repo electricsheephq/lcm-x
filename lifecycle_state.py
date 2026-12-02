@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 from .aux_session import _DELEGATE_SOURCE
+from .config import identity_anchor_enabled
 from .db_bootstrap import (
     configure_connection,
     owned_conversation_clause,
@@ -51,8 +52,12 @@ def provisional_publication_owners(
     conversation_id: str | None,
     session_id: str | None,
     predecessors: list[str] | None = None,
+    *,
+    store_complete: bool = True,
 ) -> dict[str, list[str]]:
-    """The same session-id owners the gateway publication can re-own, by source session."""
+    """Session-id owners whose skipped rows a store-complete leaf can cover."""
+    if not store_complete or not identity_anchor_enabled():
+        return {}
     if not conversation_id or not session_id or conversation_id == session_id:
         return {}
     if predecessors is None:
@@ -1068,6 +1073,8 @@ class LifecycleStateStore:
         copy_matches=None,
         reowned_store_ids: list[int] | None = None,
         publisher_is_delegate=None,
+        *,
+        store_complete: bool = True,
     ) -> int:
         """Validate and stage one contiguous compaction-frontier advance.
 
@@ -1290,9 +1297,11 @@ class LifecycleStateStore:
                 [*ownership_args, *owned_args],
             ).fetchall():
                 rows_by_store_id[int(row[0])] = row
-        # A foreground leaf may read a skipped provisional row from the store. Recheck
-        # the interval here too: a row discovered only now must roll back this leaf.
-        provisional_owners = provisional_publication_owners(conn, conversation_id, session_id, predecessors)
+        # A store-complete leaf may read skipped provisional rows. Recheck the
+        # interval here too: a row discovered only now must roll back this leaf.
+        provisional_owners = provisional_publication_owners(
+            conn, conversation_id, session_id, predecessors, store_complete=store_complete,
+        )
         for source, start, end in owned_ranges:
             if owners := provisional_owners.get(source):
                 for row in select_unpublished_provisional_rows(

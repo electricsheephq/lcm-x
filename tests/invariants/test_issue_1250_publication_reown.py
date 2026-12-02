@@ -174,9 +174,7 @@ def test_mixed_session_publishes_first_and_later_passes(open_engine, cold_hook, 
     ]
 
 
-@pytest.mark.parametrize("shape", ["absent", "unmatched", "matched", "twins"])
-def test_gateway_leaf_covers_provisional_rows_before_passing_them(open_engine, shape, record_property):
-    engine = open_engine(leaf_chunk_tokens=1000)
+def _seed_gateway_backlog(engine):
     early = [
         {"role": "user" if index % 2 == 0 else "assistant",
          "content": f"GUI message {index + 1} records a distinct project decision."}
@@ -188,6 +186,13 @@ def test_gateway_leaf_covers_provisional_rows_before_passing_them(open_engine, s
     engine.ingest(early)
     _bind_gateway(engine)
     engine.ingest(early + later)
+    return early, later
+
+
+@pytest.mark.parametrize("shape", ["absent", "unmatched", "matched", "twins"])
+def test_gateway_leaf_covers_provisional_rows_before_passing_them(open_engine, shape, record_property):
+    engine = open_engine(leaf_chunk_tokens=1000)
+    early, later = _seed_gateway_backlog(engine)
     if shape == "twins":
         for message in early:
             engine._store.append(SESSION, message, conversation_id=GATEWAY)
@@ -210,6 +215,57 @@ def test_gateway_leaf_covers_provisional_rows_before_passing_them(open_engine, s
     assert _frontier(engine) > max(skipped_ids)
     assert skipped_ids <= _coverage(engine)
     assert _owners(engine) == {row["store_id"]: GATEWAY for row in before}
+
+
+def test_gateway_leaf_preserves_base_coverage_with_identity_anchor_disabled(open_engine, monkeypatch, record_property):
+    monkeypatch.setenv("LCM_IDENTITY_ANCHOR", "0")
+    engine = open_engine(leaf_chunk_tokens=1000)
+    early, later = _seed_gateway_backlog(engine)
+    host = early[17:] + later
+    before = _rows(engine)
+
+    engine.compress(host)
+
+    leaves = engine._dag.get_session_nodes(SESSION)
+    record_property("publication", json.dumps({
+        "status": engine.last_compression_status,
+        "leaves": [(node.source_type, node.source_ids, node.summary) for node in leaves],
+        "frontier": _frontier(engine),
+        "rows": [(row["store_id"], row["session_id"], row["conversation_id"], row["role"],
+                  sha256(row["content"].encode()).hexdigest()) for row in _rows(engine)],
+    }))
+    assert engine.last_compression_status == "compacted"
+    assert [(node.source_type, node.source_ids, node.summary) for node in leaves] == [
+        ("messages", [18, 19, 20, 21, 22], "Cobalt summary."),
+    ]
+    assert _frontier(engine) == 22
+    assert _rows(engine) == before[:17] + [dict(row, conversation_id=GATEWAY) for row in before[17:]]
+
+
+def test_gateway_dependent_only_leaf_keeps_provisional_rows(open_engine, summary_calls, monkeypatch):
+    if message_patterns._regex_engine is None:
+        monkeypatch.setattr(message_patterns, "_regex_engine", _FakeTimeoutRegexEngine)
+    engine = open_engine(ignore_message_patterns=["^Ignored prompt$"])
+    engine.on_session_start(SESSION, platform="gui", context_length=200_000)
+    engine.ingest(EARLY[:1])
+    _bind_gateway(engine)
+    host = [
+        {"role": "user", "content": "Ignored prompt"},
+        {"role": "assistant", "content": "Dependent reply " * 20},
+        {"role": "user", "content": "Fresh user message"},
+    ]
+    engine.ingest(host)
+    before = _rows(engine)
+    hidden, dependent, _fresh = before
+    assert hidden["conversation_id"] == SESSION and dependent["conversation_id"] == GATEWAY
+
+    _publish(engine, host)
+
+    leaves = engine._dag.get_session_nodes(SESSION)
+    assert len(leaves) == 1 and leaves[0].source_ids == []
+    assert _frontier(engine) == dependent["store_id"]
+    assert _rows(engine) == before
+    assert not summary_calls
 
 
 def test_hidden_provisional_row_between_consumed_rows_is_covered_and_scoped(open_engine):
