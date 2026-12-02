@@ -65,3 +65,73 @@ saving before the first leaf check. Each stored post-leaf condensation group
 refreshes the estimate and closes catch-up as soon as it reaches the target.
 Forced, overflow and recovery passes, non-default foreground settings, and
 passes with the ratio unset or zero use the base admission budget.
+
+## Prepared leaves: preparation, match and refusal
+
+Background leaf preparation (`background_leaf_prep_enabled`, off by default)
+summarises chunks of stored rows between turns, so that a later pass can
+publish them without a model call. A prepared leaf is used only when the pass
+would have built the same leaf itself. Otherwise the whole prepared chain is
+dropped and the pass summarises that range in the foreground, as it does with
+preparation off.
+
+```mermaid
+flowchart TD
+  subgraph BG["Between turns: background preparation"]
+    T["Turn end: ingest stores the new rows"] --> P{"Preparation on, no turn in flight, no ignore patterns, and the host prompt figure at or above the preparation line (trigger minus 15% of the window)?"}
+    P -->|no| IDLE["Nothing is prepared"]
+    P -->|yes| SL["Take the oldest whole chunk of stored rows above the frontier. It ends at a unit boundary and never reaches into the fresh tail"]
+    SL --> G{"Preparation's own call limit: a call left in this window, and at least two foreground calls left?"}
+    G -->|no| WAIT["Stop until the window or the backoff allows a call"]
+    G -->|yes| SUM["One summary call. Keep the prepared leaf in memory with the store ids it covers and a digest of those rows"]
+    SUM -->|"until the low-water mark plus one chunk is covered, at most 16 leaves"| SL
+  end
+  subgraph PASS["At a compaction pass, decision extraction off"]
+    C["A prepared chain starts at the frontier"] --> F{"Same session and same summary route as at preparation?"}
+    F -->|no| REF
+    F -->|yes| M["Probe the leaf against the host list: walk to the slice's last stored row. The walk is not cut by the foreground token budget and never enters the fresh tail"]
+    M --> Q1{"Would a leaf here consume exactly the slice's rows?"}
+    Q1 -->|no| REF
+    Q1 -->|yes| Q2{"Does every tool call keep its result on the same side of the cut?"}
+    Q2 -->|no| REF
+    Q2 -->|yes| Q3{"Is every host row that would be removed represented in the prepared summary's sources?"}
+    Q3 -->|no| REF
+    Q3 -->|yes| RC["Build the real leaf input and run the same three checks on it"]
+    RC -->|fails| REF
+    RC -->|passes| DG{"Do the stored rows still match the digest taken at preparation?"}
+    DG -->|no| REF
+    DG -->|yes| PUB["Publish the prepared leaf: no model call, the frontier moves"]
+    PUB -->|"next prepared leaf"| F
+    REF["Refuse: drop this leaf and the rest of the chain, log the reason and one detail line"] --> FG["The pass summarises that range in the foreground"]
+  end
+  SUM -.->|"ready chain"| C
+```
+
+Prepared leaves are published before the summary block is condensed. They live
+in memory only, so a restart discards the chain and the next turn above the
+preparation line prepares it again. Preparation does not run for a window
+whose preparation line is at or below 30% of the window.
+
+| Log line | Meaning |
+| --- | --- |
+| `LCM background leaf preparation call: ... leaf=N ... outcome=accepted` | One preparation call finished; `leaf` is its place in the chain |
+| `LCM summary spend guard tripped: N calls within ...` with N equal to `background_leaf_prep_max_calls` | Preparation's own limit was reached. Preparation stops for `summary_spend_backoff_seconds`; foreground summaries are not affected, although the line names the summarizer |
+| `LCM promoted N prepared leaves: tokens_freed=...` | The pass published N prepared leaves |
+| `LCM prepared leaf promotion rejected: reason=... leaves=N` | A chain of N prepared leaves was dropped |
+| `LCM prepared leaf refusal detail: site=... slice=... tried=... first_diff=...` | Which row refused the chain and which check it failed (`site=match` for the probe, `site=input` for the real leaf input) |
+
+| Refusal reason | What it means |
+| --- | --- |
+| `host_unit_split` | The probe or the real leaf input failed one of the three checks in the diagram. The detail line's `tried` field names the check: `unequal` (the rows a leaf would consume are not exactly the slice), `tool_group` or `removed_tool_group` (a tool call would be separated from its result), `row_unrepresented` (a removed host row is not in the prepared summary's sources) |
+| `frontier_moved` | The prepared leaves no longer form a chain from the current frontier |
+| `binding_changed` | The prepared leaf belongs to a different session than the one being compacted |
+| `route_fingerprint_mismatch` | The summary route or its settings changed after the leaf was prepared |
+| `coverage_digest_mismatch` | The stored rows the leaf covers changed after it was prepared |
+| `fence_conflict` | Another publication took that position first |
+
+The tool-group check treats a call and its result as one unit. It follows the
+rows the leaf reads, including stored rows the host list no longer shows, and
+then the host rows after the cut up to the next user or system row. It refuses
+when a result would stay in the list without its call, or a call without any
+result. A refusal costs the prepared chain for that pass only: nothing is
+removed from the store, and the foreground summarises the same rows.
