@@ -241,9 +241,9 @@ def run_incremental_embedding_pass(
         slice_state.update(vectors_written=0, scan_frontier_advance=False, remaining=False, **{"continue": False})
         slice_state["deadline"] = started + 1.0
     if cloud_state is not None:
-        cloud_state.update(delay=0.0, **{"continue": False})
+        cloud_state.update(cloud_active=False, delay=0.0, **{"continue": False})
     try:
-        outcome, failure = _run_pass(db_path, config, breaker, slice_state, cloud_state)
+        outcome, failure = _run_pass(db_path, config, breaker, slice_state, cloud_state, cloud_state is not None)
     except Exception as exc:
         outcome, failure = "error", str(exc)
     if slice_state is not None:
@@ -261,7 +261,7 @@ def run_incremental_embedding_pass(
         logger.info("LCM embedding maintenance stopped for database=%s scope=embeddings", db_path)
     _record(db_path, outcome, failure, delayed=bool(
         cloud_state and cloud_state.get("continue") and cloud_state.get("rate_limited")
-    ), cloud=_cloud_embedding_catchup_enabled(config))
+    ), cloud=bool(cloud_state and cloud_state["cloud_active"]))
     return dict(slice_state, outcome=outcome) if slice_state is not None else outcome
 
 
@@ -278,7 +278,9 @@ def _corpus_failure(result: dict[str, Any]) -> str | None:
     return None
 
 
-def _run_pass(db_path: str | Path, config: Any, breaker: Any, slice_state=None, cloud_state=None) -> tuple[str, str | None]:
+def _run_pass(
+    db_path: str | Path, config: Any, breaker: Any, slice_state=None, pass_state=None, continue_cloud: bool = False,
+) -> tuple[str, str | None]:
     from . import command  # lazy: command imports most of the plugin
     from .embedding_provider import probe_provider_availability
 
@@ -287,7 +289,7 @@ def _run_pass(db_path: str | Path, config: Any, breaker: Any, slice_state=None, 
     provider = str(getattr(config, "embedding_provider", "") or "").strip().lower()
     local = embedding_provider_id(provider) == "fastembed"
     sliced = local and slice_state is not None
-    cloud = _cloud_embedding_catchup_enabled(config)
+    cloud = pass_state is not None and _cloud_embedding_catchup_enabled(config)
     read_conn = command._embedding_read_connection(db_path)
     try:
         profile = command._embedding_current_profile(read_conn)
@@ -295,9 +297,13 @@ def _run_pass(db_path: str | Path, config: Any, breaker: Any, slice_state=None, 
                 and embedding_provider_id(str(profile["provider"])) != "fastembed"):
             return f"profile_held:{profile['provider']}", None
         chunk_profile = command._chunk_current_profile(read_conn) if profile is not None and (local or cloud) else None
-        no_profile = profile is None or ((local or cloud) and chunk_profile is None)
+        no_profile = profile is None or (local and chunk_profile is None)
     finally:
         read_conn.close()
+    cloud = cloud and chunk_profile is not None
+    if pass_state is not None:
+        pass_state["cloud_active"] = cloud
+    cloud_state = pass_state if cloud and continue_cloud else None
     state = local_model_state(config) if local else None
     if state is not None and state[0] == "preparing":
         return "model_preparing", None
@@ -318,7 +324,8 @@ def _run_pass(db_path: str | Path, config: Any, breaker: Any, slice_state=None, 
             cloud_state["stalled"] += 1
             cloud_state["continue"] = cloud_state["stalled"] < 2
         return "circuit_open", None  # the query path's breaker is cooling down
-    if not _automatic_chunks_allowed(config):
+    chunks_allowed = _automatic_chunks_allowed(config, include_cloud=cloud)
+    if not chunks_allowed:
         try:
             command._validate_cloud_chunk_metadata(config, db_path)
         except Exception as exc:
@@ -346,7 +353,7 @@ def _run_pass(db_path: str | Path, config: Any, breaker: Any, slice_state=None, 
         stop_event=_STOP_EMBEDDING_MAINTENANCE, **({"maintenance_slice": max(0.001, slice_state["deadline"] - time.monotonic())} if sliced else {}),
         **({"cloud_catchup": True} if cloud else {}),
     ))]
-    if _automatic_chunks_allowed(config):
+    if chunks_allowed:
         corpora.append(("chunks", lambda retry: command._chunk_backfill_run(
             config, db_path, apply=True, limit=limit, retry_uncertain=retry, policy="",
             incremental=True,

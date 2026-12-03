@@ -3513,7 +3513,7 @@ class LCMEngine(
             from .embedding_provider import _automatic_chunks_allowed, _cloud_embedding_catchup_enabled
             from .vector_store import VectorStore
 
-            chunks_allowed = _automatic_chunks_allowed(config)
+            chunks_allowed = _cloud_embedding_catchup_enabled(config) or _automatic_chunks_allowed(config)
             schema_key = (database_path, chunks_allowed)
             with _EMBEDDING_SCHEMA_LOCK:
                 if schema_key not in _EMBEDDING_SCHEMA_READY:

@@ -385,7 +385,7 @@ def _cloud_embedding_catchup_enabled(config: Any) -> bool:
                 and getattr(config, "embedding_auto_catchup_enabled", True))
 
 
-def _automatic_chunks_allowed(config: Any, *, include_cloud: bool = True) -> bool:
+def _automatic_chunks_allowed(config: Any, *, include_cloud: bool = False) -> bool:
     provider = str(getattr(config, "embedding_provider", "") or "").strip().lower()
     provider = embedding_provider_id(provider)
     if not _is_local_embedding_provider(provider):

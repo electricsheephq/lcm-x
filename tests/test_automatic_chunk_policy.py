@@ -29,13 +29,19 @@ def test_local_embedding_provider_names(name, local):
     ("ollama", "", True),
     ("ollama", "http://192.0.2.1:11434", False),
     ("ollama", "http://ollama.example:11434", False),
-    ("voyage", None, True),
-    ("openai", None, True),
+    ("voyage", None, False),
+    ("openai", None, False),
 ])
 def test_automatic_chunks_allowed(provider, base_url, allowed):
     options = {} if base_url is None else {"ollama_base_url": base_url}
     config = LCMConfig(embedding_provider=provider, **options)
     assert embedding_provider._automatic_chunks_allowed(config) is allowed
+
+
+@pytest.mark.parametrize("provider", ["voyage", "openai"])
+def test_automatic_chunks_allowed_with_cloud(provider):
+    config = LCMConfig(embedding_provider=provider)
+    assert embedding_provider._automatic_chunks_allowed(config, include_cloud=True)
 
 
 def test_automatic_chunks_allowed_empty_provider():

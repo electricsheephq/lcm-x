@@ -144,8 +144,10 @@ def test_low_walk_without_captured_parent_is_unproven(store):
 
 
 def test_cloud_validation_exception_still_runs_summary_maintenance(store, monkeypatch, caplog):
-    config, vectors, _, _ = store
+    config, vectors, fixture_chunk, _ = store
     config.embedding_provider = "voyage"
+    # The shared store starts with an Ollama chunk profile. This case is summary-only.
+    vectors.connection.execute("DELETE FROM lcm_embedding_profile WHERE identity_hash=?", (fixture_chunk.identity_hash,))
     vectors.register_profile("model-a", "voyage", 2)
     maintenance = importlib.import_module("hermes_lcm.embedding_maintenance")
     providers = importlib.import_module("hermes_lcm.embedding_provider")
@@ -168,3 +170,39 @@ def test_cloud_validation_exception_still_runs_summary_maintenance(store, monkey
     assert outcome != "error"
     assert "synthetic validation fault" in caplog.text
     assert metadata(store, "chunk_policy_revision_through") is None
+
+
+def test_cloud_incremental_chunk_failure_follows_summary_maintenance(store, monkeypatch):
+    config, vectors, _, _ = store
+    config.embedding_provider = "voyage"
+    assert config.embedding_auto_catchup_enabled
+    vectors.register_profile("model-a", "voyage", 2)
+    vectors.register_profile("model-a", "voyage", 2, task="chunk")
+    maintenance = importlib.import_module("hermes_lcm.embedding_maintenance")
+    providers = importlib.import_module("hermes_lcm.embedding_provider")
+    monkeypatch.setattr(providers, "probe_provider_availability", lambda _: {"available": True})
+    calls = []
+
+    def summary(*args, **kwargs):
+        calls.append("summary")
+        return {"status": "complete", "embedded": 1, "selected": 1, "privacy_withheld": 0,
+                "skipped": [], "failed": [], "stop_reason": None, "error": None}
+
+    def broken_chunks(*args, **kwargs):
+        assert kwargs["incremental"] is True
+        calls.append("incremental chunks")
+        raise RuntimeError("synthetic chunk failure")
+
+    def unexpected_walk(*args, **kwargs):
+        calls.append("metadata walk")
+
+    monkeypatch.setattr(command, "_validate_cloud_chunk_metadata", unexpected_walk)
+    monkeypatch.setattr(command, "_embedding_backfill_summary_run", summary)
+    monkeypatch.setattr(command, "_chunk_backfill_run", broken_chunks)
+    assert maintenance.run_incremental_embedding_pass(config.database_path, config) == "summaries=complete:1"
+    assert calls == ["metadata walk", "summary"]
+    calls.clear()
+    assert maintenance.run_incremental_embedding_pass(config.database_path, config, cloud_state={}) == "error"
+    assert calls == ["summary", "incremental chunks"]
+    last_pass, failures = maintenance.incremental_embedding_state(config.database_path)
+    assert failures == 1 and last_pass[1] == "error: synthetic chunk failure"

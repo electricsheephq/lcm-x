@@ -5086,11 +5086,16 @@ def _chunk_frontier_rows(
     covers recent messages before old history; `/lcm embed backfill` reaches the rest in one go. Under the
     conversational policy only non-empty user and assistant rows can chunk, so the bound counts only those: a long
     run of tool rows cannot hold the walk in place."""
+    def query(sql, params):
+        # An abandoned frontier can outlive its connection. Closing this iterator
+        # must not delegate to SQLite's cursor.close() on a closed database.
+        return (row for row in conn.execute(sql, params))
+
     history_limit = _CHUNK_HISTORY_SCAN_MESSAGES if history_limit is None else history_limit
     policy = normalize_content_policy(policy)
     if partial_limit:
         # Uncertain-only rows must not consume slots before selection's quota.
-        yield from conn.execute(
+        yield from query(
             "SELECT store_id, role, content FROM messages WHERE store_id IN "
             "(SELECT value FROM json_each(?)) ORDER BY store_id DESC",
             (json.dumps(sorted(partial_window) if partial_window is not None else
@@ -5105,7 +5110,7 @@ def _chunk_frontier_rows(
     if bounds is None:
         if record_progress and identity_hash and revision >= CHUNK_POLICY_REVISION and policy != "full":
             _record_chunk_policy_revision(conn, identity_hash, (0, 0), policy)
-        yield from conn.execute(
+        yield from query(
             f"SELECT store_id, role, content FROM messages WHERE 1{eligible} ORDER BY store_id DESC LIMIT ?",
             (history_limit,),
         )
@@ -5114,10 +5119,10 @@ def _chunk_frontier_rows(
     # A stop at a provider boundary can leave either frontier message partial.
     # The caller filters its already-published/in-flight chunks by exact id.
     if include_boundaries:
-        yield from conn.execute(
+        yield from query(
             f"SELECT store_id, role, content FROM messages WHERE store_id = ?{eligible}", (high,)
         )
-    yield from conn.execute(
+    yield from query(
         f"SELECT store_id, role, content FROM messages WHERE store_id > ?{eligible} ORDER BY store_id", (high,)
     )
     coverage = _chunk_coverage(conn, identity_hash, low) if policy != "full" else None
@@ -5149,10 +5154,10 @@ def _chunk_frontier_rows(
     if unproven:
         gap_scan_state["unproven"] = True
     if include_boundaries and low != high:
-        yield from conn.execute(
+        yield from query(
             f"SELECT store_id, role, content FROM messages WHERE store_id = ?{eligible}", (low,)
         )
-    yield from conn.execute(
+    yield from query(
         f"SELECT store_id, role, content FROM messages WHERE store_id < ?{eligible} ORDER BY store_id DESC LIMIT ?",
         (low, history_limit),
     )

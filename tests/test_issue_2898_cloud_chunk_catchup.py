@@ -262,8 +262,45 @@ def test_chunkless_gap_scan_advances(cloud_store):
         with closing(sqlite3.connect(engine._store.db_path)) as conn, conn:
             conn.execute("DELETE FROM metadata WHERE key GLOB 'chunk_policy_revision*'")
         _bind_and_drain(engine)
-    assert _chunk_ids(engine) == {"1:0", "2:0", f"{last}:0"}
-    assert [request.chunks for request in stub.log] == [2, 1]
+        with closing(command._embedding_read_connection(engine._store.db_path)) as conn:
+            identity = command._chunk_current_profile(conn)["identity_hash"]
+            expected = {chunk.chunk_id for row in conn.execute("SELECT store_id, role, content FROM messages")
+                        for chunk in command.chunk_message(*row, policy="conversational")}
+            vectors = {row[0] for row in conn.execute(
+                "SELECT chunk_id FROM lcm_chunk_vectors WHERE identity_hash=?", (identity,),
+            )}
+        assert expected == vectors == {"1:0", "2:0", f"{last}:0"}
+        assert [request.chunks for request in stub.log] == [2, 1]
+        assert record(engine, "chunk")["remaining"] is False
+        response = recall(engine, "chunk")
+        assert response["provenance"]["coverage"]["chunk"] == "full"
+        assert "catching up" not in response.get("degraded_reason", "")
+
+
+def test_incremental_cloud_drain_certifies_gap_coverage(cloud_store, monkeypatch):
+    engine, _ = cloud_store
+    _seed_messages(engine, [
+        (1, "seed", "", "user", "cobalt lower bound", 1.0),
+        (3, "seed", "", "user", "cobalt upper bound", 3.0),
+    ], register=False)
+    metadata_walks = []
+    monkeypatch.setattr(command, "_validate_cloud_chunk_metadata", lambda *a: metadata_walks.append(a))
+    with VoyageStub().installed():
+        assert _catchup_pass(engine, 2, incremental=False)["embedded"] == 2
+        _seed_messages(engine, [(2, "seed", "", "user", "cobalt gap", 2.0)], register=False)
+        with closing(command._embedding_read_connection(engine._store.db_path)) as conn:
+            identity = command._chunk_current_profile(conn)["identity_hash"]
+        with closing(sqlite3.connect(engine._store.db_path)) as conn, conn:
+            conn.execute("DELETE FROM metadata WHERE key=?", (f"chunk_policy_revision_through:{identity}",))
+        _bind_and_drain(engine)
+        assert not metadata_walks
+        assert _chunk_ids(engine) == {"1:0", "2:0", "3:0"}
+        with closing(command._embedding_read_connection(engine._store.db_path)) as conn:
+            assert command._chunk_coverage(conn, identity, 1) == (1, 3, "conversational")
+        assert record(engine, "chunk")["remaining"] is False
+        response = recall(engine, "chunk")
+        assert response["provenance"]["coverage"]["chunk"] == "full"
+        assert "catching up" not in response.get("degraded_reason", "")
 
 
 def test_whole_run_error_stops_then_next_trigger_retries(cloud_store, caplog):
@@ -537,19 +574,46 @@ def test_manual_cloud_chunks_still_require_raw_text_confirmation(cloud_store):
     assert not stub.log and not _chunk_ids(engine)
 
 
-def test_missing_chunk_profile_leaves_cloud_store_unregistered(cloud_store):
+@pytest.mark.parametrize("enabled", [True, False], ids=["default-on", "off"])
+def test_missing_chunk_profile_preserves_summary_maintenance(cloud_store, monkeypatch, enabled):
     engine, _ = cloud_store
+    config = engine._config
+    assert config.embedding_auto_catchup_enabled is True
+    if not enabled:
+        config.embedding_auto_catchup_enabled = False
+    config.embedding_max_batch_items = 1
     with closing(sqlite3.connect(engine._store.db_path)) as conn, conn:
         conn.execute("DELETE FROM lcm_embedding_profile WHERE task='chunk'")
     _append(engine, 1)
+    for i in (1, 2):
+        engine._dag.add_node(SummaryNode(session_id="seed", depth=0, summary=f"synthetic leaf {i}",
+                                        created_at=float(i), latest_at=float(i)))
+    calls = []
+
+    def observe(module, name):
+        original = getattr(module, name)
+
+        def observed(*args, **kwargs):
+            calls.append(name)
+            return original(*args, **kwargs)
+
+        monkeypatch.setattr(module, name, observed)
+
+    observe(command, "_validate_cloud_chunk_metadata")
+    observe(embedding_provider, "probe_provider_availability")
+    observe(command, "_embedding_backfill_summary_run")
+    observe(command, "_chunk_backfill_run")
     stub = VoyageStub()
     with stub.installed():
         _bind_and_drain(engine)
-    last, _ = embedding_maintenance.incremental_embedding_state(engine._store.db_path)
-    assert last[1] == "no_profile"
-    assert not stub.log
+    last, failures = embedding_maintenance.incremental_embedding_state(engine._store.db_path)
+    assert last[1] == "summaries=complete:1"
+    assert failures == 0
+    assert calls == ["_validate_cloud_chunk_metadata", "probe_provider_availability", "_embedding_backfill_summary_run"]
+    assert [request.chunks for request in stub.log] == [1]
     with closing(sqlite3.connect(engine._store.db_path)) as conn:
         assert conn.execute("SELECT task FROM lcm_embedding_profile").fetchall() == [("summary",)]
+        assert conn.execute("SELECT COUNT(*) FROM lcm_embedding_vectors").fetchone()[0] == 1
 
 
 def test_remote_ollama_gate_mark_and_single_summary_pass(cloud_store, monkeypatch):

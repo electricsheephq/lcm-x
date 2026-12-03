@@ -6,6 +6,7 @@ import sqlite3
 import threading
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -174,6 +175,7 @@ def test_local_profiles_share_one_model_per_key(make_engine, monkeypatch, tmp_pa
 
 
 def test_uncertainty_retry_is_fastembed_only(make_engine, monkeypatch):
+    """The legacy retry policy still applies with cloud catch-up off."""
     calls = []
     monkeypatch.setattr(command, "_embedding_current_profile", lambda _conn: {"identity_hash": "fixture"})
     monkeypatch.setattr(command, "_chunk_current_profile", lambda _conn: {"identity_hash": "fixture"})
@@ -188,10 +190,45 @@ def test_uncertainty_retry_is_fastembed_only(make_engine, monkeypatch):
     monkeypatch.setattr(command, "_chunk_backfill_run", backfill)
     for provider in ("fastembed", "fast-embed", "voyage", "ollama"):
         engine = make_engine(provider, embeddings_enabled=True, embedding_provider=provider,
-                             embedding_model="fixture-local", ollama_base_url="https://remote.invalid")
+                             embedding_model="fixture-local", ollama_base_url="https://remote.invalid",
+                             embedding_auto_catchup_enabled=False)
         maintenance.run_incremental_embedding_pass(engine._store.db_path, engine._config)
     assert calls == [("fastembed", False), ("fastembed", True)] * 2 + [
         ("fast-embed", False), ("fast-embed", True)] * 2 + [("voyage", False), ("ollama", False)]
+
+
+def test_cloud_uncertainty_retry_cooldown_is_per_database(make_engine, monkeypatch):
+    now = 0.0
+    calls = []
+    monkeypatch.setattr(maintenance, "time", SimpleNamespace(monotonic=lambda: now, time=time.time))
+    monkeypatch.setattr(command, "_embedding_current_profile", lambda _: {"identity_hash": "fixture"})
+    monkeypatch.setattr(command, "_chunk_current_profile", lambda _: {"identity_hash": "fixture"})
+    monkeypatch.setattr(providers, "probe_provider_availability", lambda _: {"available": True})
+
+    def backfill(*args, **kwargs):
+        calls.append(kwargs["retry_uncertain"])
+        return {"status": "complete", "embedded": 1, "selected": 1, "privacy_withheld": 0, "skipped": [],
+                "failed": [], "stop_reason": None}
+
+    monkeypatch.setattr(command, "_embedding_backfill_summary_run", backfill)
+    monkeypatch.setattr(command, "_chunk_backfill_run", backfill)
+    a, b = [make_engine(name, embeddings_enabled=True, embedding_provider="voyage",
+                        embedding_model="fixture-cloud") for name in ("a", "b")]
+
+    def retry(engine):
+        assert engine._config.embedding_auto_catchup_enabled is True
+        return maintenance.run_incremental_embedding_pass(
+            engine._store.db_path, engine._config, cloud_state={"retry_uncertain": True},
+        )
+
+    assert retry(a) == "summaries=complete:1 chunks=complete:1"
+    now = 3599.0
+    assert retry(a) == "uncertain_retry_cooldown"
+    assert retry(b) == "summaries=complete:1 chunks=complete:1"
+    now = 3600.0
+    assert retry(a) == "summaries=complete:1 chunks=complete:1"
+    assert retry(b) == "uncertain_retry_cooldown"
+    assert calls == [True] * 6
 
 
 @pytest.mark.parametrize("worker_delay", [0, 6])
