@@ -3510,10 +3510,11 @@ class LCMEngine(
             config = copy.deepcopy(self._config)
             from . import command
             from .embedding_maintenance import start_local_model_prepare
-            from .embedding_provider import _automatic_chunks_allowed, _cloud_embedding_catchup_enabled
+            from .embedding_provider import _automatic_chunks_allowed, _cloud_embedding_catchup_active
             from .vector_store import VectorStore
 
-            chunks_allowed = _cloud_embedding_catchup_enabled(config) or _automatic_chunks_allowed(config)
+            cloud_active = _cloud_embedding_catchup_active(config, self._store.connection)
+            chunks_allowed = cloud_active or _automatic_chunks_allowed(config)
             schema_key = (database_path, chunks_allowed)
             with _EMBEDDING_SCHEMA_LOCK:
                 if schema_key not in _EMBEDDING_SCHEMA_READY:
@@ -3546,7 +3547,7 @@ class LCMEngine(
             maintenance_key = self._rollup_maintenance_key("embeddings")
             owner = self._embedding_maintenance_owner
             slice_state = {} if config.embedding_provider.strip().lower() in {"fastembed", "fast-embed"} else None
-            cloud_state = {} if _cloud_embedding_catchup_enabled(config) else None
+            cloud_state = {} if cloud_active else None
             pass_state = slice_state if slice_state is not None else cloud_state
             pass_options = ({"slice_state": slice_state} if slice_state is not None else
                             {"cloud_state": cloud_state} if cloud_state is not None else {})

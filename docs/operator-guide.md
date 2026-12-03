@@ -283,8 +283,8 @@ When it is enabled, configure at least one recognized name in
 `LCM_SENSITIVE_PATTERNS`. `LCM_SENSITIVE_PATTERNS_ENABLED` controls irreversible
 durable redaction separately. Run `/lcm embed backfill` without `--apply` first.
 Manual cloud chunk backfill requires `--confirm-raw-text`. After upgrading, an
-install with a configured cloud provider and registered profiles embeds its
-message history on its own provider key. Set
+install with a summary and a chunk profile for the configured cloud provider
+embeds its message history on its own provider key. Set
 `LCM_EMBEDDING_AUTO_CATCHUP_ENABLED=false` to restore manual cloud chunk
 embedding and single-pass summary maintenance.
 
@@ -651,7 +651,7 @@ Useful environment variables:
 | `LCM_RECALL_FTS_ANCHOR` | `true` | With two or more `lcm_recall` arms, keep the full-text arm's best match in the ranked window when fusion pushed it out (at most one session displaced; the hit keeps its own score). Reported under `provenance.fts_anchor` (`fired`, `position`, `delivered`). Embeddings-off output is unchanged; an `fts` weight of `0` turns it off; `false` restores the previous order. Managed (evaOS fleet) profiles can set it only after a provisioning release adds it to the environment allowlist. See [retrieval tools](retrieval-tools.md#fts-anchor-slot-lcm_recall_fts_anchor) |
 | `LCM_EMBEDDING_BACKFILL_BATCH_SIZE` | `32` | Documents claimed per backfill batch (`/lcm embed backfill` and state/chunk backfill). Non-positive or non-integer values fall back to the default. The effective value also clamps to the provider request-item ceiling — the lower of `LCM_EMBEDDING_MAX_BATCH_ITEMS` (normalized like the provider: non-positive means 1) and 1000 — so the dry-run estimate always matches real request splits |
 | `LCM_EMBEDDING_REQUEST_FILL` | `0` | Share of Voyage's request limits (0 to 1) to target with whole messages in a manual chunk backfill. At 0, use default batches. If a filled request is rate-limited, use default batches for its unpublished documents and the remaining selection |
-| `LCM_EMBEDDING_AUTO_CATCHUP_ENABLED` | `true` | Enable automatic cloud chunk indexing and continued catch-up across background passes. Set to `false` for manual cloud chunk indexing and single-pass summary maintenance |
+| `LCM_EMBEDDING_AUTO_CATCHUP_ENABLED` | `true` | Enable continued cloud catch-up across background passes when both profiles are registered for the configured provider. When catch-up is inactive, registered summary profiles use single-pass maintenance and cloud chunks require manual backfill |
 | `LCM_PROACTIVE_RECALL_ENABLED` | `false` | Opt in to proactive memory injection: at assembly, embed the newest user message and inject one budget-capped "relevant memories" block (needs `LCM_EMBEDDINGS_ENABLED`). Dates use the host's event time, or are marked `stored` when only LCM's write time is known. Default-off keeps assembly byte-identical |
 | `LCM_PROACTIVE_RECALL_MIN_SCORE` | `0.01` | Relevance floor for an injected memory on the RRF/composite scale (a top-of-arm hit is ~0.016). Reranking changes candidate order only and does not replace this score with Voyage's incompatible `0..1` relevance score |
 | `LCM_PROACTIVE_RECALL_BUDGET_TOKENS` | `500` | Hard token budget for the single injected block (1-3 items) |

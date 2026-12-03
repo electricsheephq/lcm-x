@@ -852,16 +852,13 @@ def register(ctx):
     # existing _ingest_messages cursor prevents duplicates if compress() runs
     # later the same turn.
     try:
-        from .embedding_provider import _cloud_embedding_catchup_enabled
+        from .embedding_provider import _cloud_embedding_catchup_active
 
         def _cloud_turn_catchup_ready(active_engine):
-            settings = getattr(active_engine, "_config", None)
-            if not getattr(settings, "embeddings_enabled", False) or not _cloud_embedding_catchup_enabled(settings):
+            try:
+                return _cloud_embedding_catchup_active(active_engine._config, active_engine._store.connection)
+            except Exception:
                 return False
-            from .command import _chunk_current_profile, _embedding_current_profile
-            conn = active_engine._store.connection
-            return (conn is not None and _embedding_current_profile(conn) is not None
-                    and _chunk_current_profile(conn) is not None)
 
         def _on_post_llm_call(**kwargs):
             if not active:

@@ -8,7 +8,8 @@ itself (lease, in-flight markers, privacy policy, dtype, budget, provider
 timeout), one batch per corpus, so it can never publish a row twice alongside a
 manual backfill or another process.
 
-FastEmbed, loopback Ollama and configured cloud providers index message chunks.
+FastEmbed, loopback Ollama and cloud providers with both summary and chunk
+profiles registered for the configured provider index message chunks.
 Cloud catch-up also starts after turns and yields to the worker between passes.
 Set LCM_EMBEDDING_AUTO_CATCHUP_ENABLED=false to restore operator-initiated cloud
 chunk indexing. Remote Ollama chunk indexing stays operator-initiated.
@@ -27,7 +28,7 @@ from .config import effective_embedding_model, embedding_provider_id, profile_bo
 from .embedding_provider import (
     FastembedProvider,
     _automatic_chunks_allowed,
-    _cloud_embedding_catchup_enabled,
+    _cloud_embedding_catchup_active,
 )
 
 logger = logging.getLogger(__name__)
@@ -37,6 +38,8 @@ _LAST_PASS: dict[str, tuple[float, str]] = {}
 _FAILURES: dict[str, int] = {}
 _FAILURE_WARNED: dict[str, bool] = {}
 _CLOUD_UNCERTAIN_RETRY_INTERVAL_S = 3600.0
+_CLOUD_NO_PROGRESS_HOLD_S = 600.0
+_CLOUD_NO_PROGRESS_UNTIL: dict[str, float] = {}
 _CLOUD_UNCERTAIN_RETRY_AT: dict[str, float] = {}
 _CLOUD_REJECTED_UNTIL: dict[tuple[str, str], dict[str, float]] = {}
 _STOP_EMBEDDING_MAINTENANCE = threading.Event()
@@ -246,6 +249,8 @@ def run_incremental_embedding_pass(
         outcome, failure = _run_pass(db_path, config, breaker, slice_state, cloud_state, cloud_state is not None)
     except Exception as exc:
         outcome, failure = "error", str(exc)
+    if cloud_state is not None and not cloud_state["continue"]:
+        cloud_state.pop("retry_uncertain", None)
     if slice_state is not None:
         active = time.monotonic() - started
         deferred = outcome in {"lease_held", "circuit_open", "model_preparing", "model_unavailable", "model_prepare_exhausted"}
@@ -289,9 +294,9 @@ def _run_pass(
     provider = str(getattr(config, "embedding_provider", "") or "").strip().lower()
     local = embedding_provider_id(provider) == "fastembed"
     sliced = local and slice_state is not None
-    cloud = pass_state is not None and _cloud_embedding_catchup_enabled(config)
     read_conn = command._embedding_read_connection(db_path)
     try:
+        cloud = pass_state is not None and _cloud_embedding_catchup_active(config, read_conn)
         profile = command._embedding_current_profile(read_conn)
         if (local and not getattr(config, "embeddings_enabled_explicit", True) and profile is not None
                 and embedding_provider_id(str(profile["provider"])) != "fastembed"):
@@ -300,10 +305,12 @@ def _run_pass(
         no_profile = profile is None or (local and chunk_profile is None)
     finally:
         read_conn.close()
-    cloud = cloud and chunk_profile is not None
     if pass_state is not None:
         pass_state["cloud_active"] = cloud
     cloud_state = pass_state if cloud and continue_cloud else None
+    identity = database_identity(db_path) if cloud_state is not None else ""
+    if cloud_state is not None and time.monotonic() < _CLOUD_NO_PROGRESS_UNTIL.get(identity, 0.0):
+        return "cloud_no_progress_cooldown", None
     state = local_model_state(config) if local else None
     if state is not None and state[0] == "preparing":
         return "model_preparing", None
@@ -337,11 +344,10 @@ def _run_pass(
     cloud_retry = bool(cloud_state and cloud_state.get("retry_uncertain"))
     if cloud_retry:
         with _STATE_LOCK:
-            identity = database_identity(db_path)
             now = time.monotonic()
             if now < _CLOUD_UNCERTAIN_RETRY_AT.get(identity, 0.0):
                 return "uncertain_retry_cooldown", None
-            _CLOUD_UNCERTAIN_RETRY_AT[identity] = now + _CLOUD_UNCERTAIN_RETRY_INTERVAL_S
+    retry_before = cloud_state["retry_uncertain"] if cloud_retry else None
 
     limit = command._embedding_backfill_batch_size(
         getattr(config, "embedding_max_batch_items", None)
@@ -351,12 +357,13 @@ def _run_pass(
     corpora = [("summaries", lambda retry: command._embedding_backfill_summary_run(
         config, db_path, apply=True, limit=limit, retry_uncertain=retry,
         stop_event=_STOP_EMBEDDING_MAINTENANCE, **({"maintenance_slice": max(0.001, slice_state["deadline"] - time.monotonic())} if sliced else {}),
-        **({"cloud_catchup": True} if cloud else {}),
+        **({"cloud_catchup": True, "retry_before": retry_before} if cloud else {}),
     ))]
     if chunks_allowed:
         corpora.append(("chunks", lambda retry: command._chunk_backfill_run(
             config, db_path, apply=True, limit=limit, retry_uncertain=retry, policy="",
             incremental=True,
+            **({"cloud_catchup": True, "retry_before": retry_before} if cloud else {}),
             stop_event=_STOP_EMBEDDING_MAINTENANCE, **({"maintenance_slice": max(0.001, slice_state["deadline"] - time.monotonic())} if sliced else {}),
         )))
     if sliced:
@@ -435,11 +442,19 @@ def _run_pass(
         if not slice_state["continue"] and not failures:
             outcomes.append("refused" if progress or any("refused" in s for s in outcomes) else
                             "no_progress" if slice_state["cycle_remaining"] else "complete")
-    if cloud_state is not None and cloud_results and not cloud_retry:
+    if cloud_state is not None and cloud_results:
         last = cloud_results[-1]
+        wrote = any(r["embedded"] for r in cloud_results)
+        if not wrote and last["stop_reason"] != "rate_limit":
+            with _STATE_LOCK:
+                if cloud_retry:
+                    _CLOUD_UNCERTAIN_RETRY_AT[identity] = time.monotonic() + _CLOUD_UNCERTAIN_RETRY_INTERVAL_S
+                if any(r.get("dispatched") for r in cloud_results):
+                    _CLOUD_NO_PROGRESS_UNTIL[identity] = time.monotonic() + _CLOUD_NO_PROGRESS_HOLD_S
+                    return " ".join(outcomes), "; ".join(failures) or None
         if (last["status"] != "error" and last["stop_reason"] not in {"lease_lost", "identity_superseded"}
                 and not any("refused" in s or "lease_held" in s for s in outcomes)):
-            progress = any(r["embedded"] for r in cloud_results) or before != _scan_frontier(db_path, command, cloud=True)
+            progress = wrote or (not cloud_retry and before != _scan_frontier(db_path, command, cloud=True))
             remaining = any(r.get("remaining") or r.get("in_flight") for r in cloud_results)
             if not remaining and last.get("corpus") == "chunks":
                 # The record also sees rows appended between the remaining scan and its write.
@@ -450,6 +465,8 @@ def _run_pass(
                     remaining = bool(row and row[0])
                 finally:
                     conn.close()
+            if last.get("held_only") and not progress:
+                remaining = any(r.get("remaining") or r.get("in_flight") for r in cloud_results[:-1])
             _continue_cloud_catchup(db_path, cloud_state, cloud_results, progress, remaining)
     return " ".join(outcomes), "; ".join(failures) or None
 
@@ -468,12 +485,15 @@ def _continue_cloud_catchup(db_path, state, results, progress, remaining):
         was_delayed = state.pop("rate_limited", False)
         if was_delayed and not progress:
             return
+        if state.get("retry_uncertain") is not None:
+            state["continue"] = progress and any(r.get("uncertain") for r in results)
+            return
         if not remaining or not progress:
             if any(r.get("uncertain", 0) > 0 for r in results):
                 with _STATE_LOCK:
                     retry_at = _CLOUD_UNCERTAIN_RETRY_AT.get(database_identity(db_path), 0.0)
                 if time.monotonic() >= retry_at:
-                    state.update(retry_uncertain=True, **{"continue": True})
+                    state.update(retry_uncertain=time.time(), **{"continue": True})
         if remaining and stalled < 2:
             state["continue"] = True
 
@@ -489,8 +509,10 @@ def _scan_frontier(db_path, command, *, cloud=False):
             "chunk_gapfill_scan", "chunk_policy_revision", "chunk_policy_revision_through")]
         if cloud:
             keys.append(f"chunk_gapfill_scan:{identity}:low")
+        proof = ("CASE WHEN json_valid(value) THEN json_remove(value, '$.epoch', '$.turn', "
+                 "'$.deferred_low', '$.pending', '$.walk.pending') END" if cloud else "value")
         return (command._chunk_cursor(conn, identity), tuple(conn.execute(
-            f"SELECT key, value FROM metadata WHERE key IN ({','.join('?' for _ in keys)}) ORDER BY key",
+            f"SELECT key, {proof} FROM metadata WHERE key IN ({','.join('?' for _ in keys)}) ORDER BY key",
             keys,
         ).fetchall()))
     finally:

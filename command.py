@@ -111,7 +111,6 @@ from .embedding_provider import (
     _VOYAGE_CONTEXT_MAX_REQUEST_CHUNKS,
     _VOYAGE_CONTEXT_REQUEST_TOKEN_BUDGET,
     _VOYAGE_MAX_BATCH_ITEMS,
-    _cloud_embedding_catchup_enabled,
     _is_local_embedding_provider,
     _is_voyage_context_model,
     _plan_contextualized_requests,
@@ -3698,7 +3697,7 @@ def _summary_backfill_privacy_migration(
 def _embedding_backfill_summary_run(
     config, db_path, *, apply: bool, limit: int, retry_uncertain: bool,
     include_next_hint: bool = True, expected_dtype: str | None = None, stop_event=None,
-    maintenance_slice: float = 0.0, cloud_catchup: bool = False,
+    maintenance_slice: float = 0.0, cloud_catchup: bool = False, retry_before=None,
 ) -> str | dict[str, Any]:
     """Summary backfill core: refusal text, or the report fields (#1014).
 
@@ -3837,7 +3836,7 @@ def _embedding_backfill_summary_run(
     consumed_tokens = 0
     error: str | None = None
     stop_reason: str | None = None
-    retry_after_s = None
+    retry_after_s, request_by_index = None, {}
     lease_lost = False
     identity_superseded = False
     budget_exhausted = False
@@ -3887,7 +3886,7 @@ def _embedding_backfill_summary_run(
         deferred = cloud_bad_requests(db_path, identity) if cloud_catchup else frozenset()
         if retry_uncertain:
             pending, rows = _embedding_authorized_uncertain_rows(
-                conn, identity, limit, **({"retry_before": time.time() - 600.0} if maintenance_slice else {}),
+                conn, identity, limit, retry_before=time.time() - 600.0 if maintenance_slice else retry_before,
             )
             rows = [row for row in rows if str(row["node_id"]) not in deferred]
             authorized_uncertain_ids = {
@@ -4173,7 +4172,7 @@ def _embedding_backfill_summary_run(
                     else:
                         reason = f"provider_error:{exc}"
                     status_code = getattr(exc, "status_code", None)
-                    cloud_rejection = cloud_catchup and status_code in (400, 429)
+                    cloud_rejection = cloud_catchup and status_code in (400, 401, 403, 429)
                     definitive_rejection = (
                         isinstance(exc, ProviderPreDispatchError)
                         or cloud_rejection
@@ -4220,7 +4219,7 @@ def _embedding_backfill_summary_run(
                                 lease_lost = True
                                 stop_reason = "lease_lost"
                                 break
-                    if isinstance(exc, VoyageError) and exc.kind == "auth":
+                    if (cloud_rejection and status_code in (401, 403)) or isinstance(exc, VoyageError) and exc.kind == "auth":
                         error = f"provider authentication failed; {exc}"
                         break
                     if cloud_rejection and not lease_lost and status_code == 429:
@@ -4291,7 +4290,7 @@ def _embedding_backfill_summary_run(
         in_flight=in_flight_count,
         uncertain=uncertain_count,
         stop_reason=stop_reason,
-        **({"retry_after_s": retry_after_s} if cloud_catchup else {}),
+        **({"retry_after_s": retry_after_s, "dispatched": bool(request_by_index or failed)} if cloud_catchup else {}),
         privacy_revision=privacy_revision,
         privacy_transformed=privacy_transformed,
         privacy_blocked=privacy_blocked,
@@ -5486,7 +5485,7 @@ def _chunk_backfill_run(
     config, db_path, *, apply: bool, limit: int, retry_uncertain: bool, policy: str,
     confirm_raw_text: bool = False, include_next_hint: bool = True,
     expected_dtype: str | None = None, incremental: bool = False, stop_event=None,
-    maintenance_slice: float = 0.0,
+    maintenance_slice: float = 0.0, cloud_catchup: bool = False, retry_before=None,
 ) -> str | dict[str, Any]:
     """Chunk backfill core: report fields (#1014), or rendered refusal/backoff text.
 
@@ -5628,7 +5627,6 @@ def _chunk_backfill_run(
         )
 
     request_fill = 0.0
-    cloud_catchup = incremental and _cloud_embedding_catchup_enabled(config)
     if not (retry_uncertain or incremental or maintenance_slice) and embedding_provider_id(provider_name) == "voyage":
         request_fill = getattr(config, "embedding_request_fill", 0.0)
 
@@ -5681,7 +5679,7 @@ def _chunk_backfill_run(
     consumed_tokens = 0
     error: str | None = None
     stop_reason: str | None = None
-    retry_after_s = None
+    retry_after_s, request_by_index = None, {}
     backoff_lines: list[str] = []
     fallback_failures: dict[str, str] = {}
     built_batches = 0
@@ -5740,7 +5738,7 @@ def _chunk_backfill_run(
         if retry_uncertain:
             pending, rows, chunk_meta = _chunk_authorized_uncertain_rows(
                 conn, identity, policy, limit, chunk_cache=chunk_cache,
-                **({"retry_before": time.time() - 600.0} if maintenance_slice else {}),
+                retry_before=time.time() - 600.0 if maintenance_slice else retry_before,
             )
             rows = [row for row in rows if row[0] not in deferred]
             authorized_uncertain_ids = {row[0] for row in rows}
@@ -6100,7 +6098,7 @@ def _chunk_backfill_run(
                     else:
                         reason = f"provider_error:{exc}"
                     status_code = getattr(exc, "status_code", None)
-                    cloud_rejection = cloud_catchup and status_code in (400, 429)
+                    cloud_rejection = cloud_catchup and status_code in (400, 401, 403, 429)
                     definitive_rejection = (
                         isinstance(exc, ProviderPreDispatchError)
                         or cloud_rejection
@@ -6139,7 +6137,7 @@ def _chunk_backfill_run(
                                 lease_lost = True
                                 stop_reason = "lease_lost"
                                 break
-                    if isinstance(exc, VoyageError) and exc.kind == "auth":
+                    if (cloud_rejection and status_code in (401, 403)) or isinstance(exc, VoyageError) and exc.kind == "auth":
                         error = f"provider authentication failed; {exc}"
                         break
                     if cloud_rejection and not lease_lost and status_code == 429:
@@ -6286,7 +6284,8 @@ def _chunk_backfill_run(
         privacy_withheld=privacy_withheld,
     )
     if cloud_catchup:
-        report["retry_after_s"] = retry_after_s
+        report.update(retry_after_s=retry_after_s, dispatched=bool(request_by_index or failed))
+        report["held_only"] = bool(not retry_uncertain and pending and not documents and not privacy_withheld)
     if backoff_lines:
         return "\n".join([_embedding_backfill_report(**report), *backoff_lines])
     return report

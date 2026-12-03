@@ -350,15 +350,17 @@ is refused until the pass ends, as with two manual runs.
 - **Summaries** are embedded with any provider. With a cloud provider this means new summaries
   are sent to it automatically, one bounded batch per pass, without a manual backfill.
 - **Message chunks** are embedded automatically with FastEmbed, loopback Ollama
-  (`localhost`, `127.0.0.0/8`, `::1`), and configured cloud providers. After upgrading,
-  an install with a cloud provider and registered profiles embeds its message history on
-  its own provider key. Set `LCM_EMBEDDING_AUTO_CATCHUP_ENABLED=false` to turn this off.
-  Remote Ollama chunk embedding stays operator-initiated. Manual cloud chunk backfill
-  requires `--confirm-raw-text` for each invocation.
+  (`localhost`, `127.0.0.0/8`, `::1`), and cloud providers with both a summary and a
+  chunk profile registered for that provider. Set `LCM_EMBEDDING_AUTO_CATCHUP_ENABLED=false`
+  for one cloud summary pass per trigger and manual chunk indexing. A summary-only
+  cloud install already uses one summary pass per trigger. Remote Ollama chunk embedding
+  stays operator-initiated. Manual cloud chunk backfill requires `--confirm-raw-text`
+  for each invocation.
 - **Cloud catch-up** also starts when a turn stores new messages and continues in bounded passes on the
   embedding worker. Passes prioritize new messages before scanning older history. Catch-up
-  pauses after a whole-run error or repeated lack of progress and schedules a delayed
-  pass after the provider's rate-limit retries run out.
+  stops after a whole-run error or repeated lack of progress. If a pass sends a request
+  and writes no vectors, automatic chunk passes for that database pause for 600 seconds
+  in the current process. Rate limits use their own delayed pass.
 - If the provider is unavailable (for example fastembed is not installed), the pass is skipped and
   counted; the first skip in a process logs a `WARNING`, later ones log at `DEBUG`.
 
@@ -369,10 +371,12 @@ passes skipped inside the embedded range is not counted, and a dry run of
 of the last incremental pass (`embedding_incremental_last_pass`) and the process's skipped-pass
 count (`embedding_incremental_failures`). `/lcm embed backfill --apply` is still the way to embed
 an existing history in one go. When the regular backlog drains or stops making progress,
-cloud catch-up retries uncertain rows in one pass, at most once per hour for the same
-database in a running process. A row definitively rejected with HTTP 400 waits an hour
-before the same process can automatically send it again.
-Rows still uncertain are shown as awaiting operator retry.
+active cloud catch-up retries uncertain rows in successive bounded passes while each
+retry pass writes vectors. A retry pass that writes none delays automatic uncertain retries
+for 3,600 seconds in the same process. A row definitively rejected with HTTP 400 waits
+3,600 seconds before the same process can send it again. When cloud catch-up is inactive
+or the provider is remote Ollama, uncertain rows are resent only by `--retry-uncertain`,
+and only a manual chunk backfill clears the append marker.
 
 ## Performance & footprint
 

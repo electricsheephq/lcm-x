@@ -7,6 +7,7 @@ from contextlib import ExitStack, closing
 from itertools import product
 from pathlib import Path
 from threading import Event
+from types import SimpleNamespace
 
 import pytest
 
@@ -14,7 +15,7 @@ import hermes_lcm
 from hermes_lcm import command, embedding_maintenance, embedding_provider, engine, maintenance_scheduler
 from hermes_lcm.dag import SummaryNode
 from hermes_lcm.vector_store import VectorStore
-from tests.behaviour.voyage_stub import VoyageStub
+from tests.behaviour.voyage_stub import FakeClock, VoyageStub
 from tests.test_embedding_provider import CachedFastembedModel, _openai_compatible_success, _response
 from tests.test_issue_1931_delegate_children import Agent, DELEGATE, PARENT_VIEW, child_view
 from tests.test_issue_622_slow_load import _Ctx, _install_host, _Manager
@@ -29,13 +30,15 @@ INSTALL_SHAPES = (
     ("ollama-loopback", PROFILES, "end-to-end"),
     ("ollama-remote", PROFILES, "end-to-end"),
     ("voyage", (*PROFILES, "stale-chunk"), "end-to-end"),
-    ("openai-compatible", (*PROFILES, "stale-chunk"), "end-to-end"),
+    ("openai-compatible", (*PROFILES, "stale-chunk", "other-provider-chunk"), "end-to-end"),
 )
 EVENTS = ("bind", "turn-write", "turn-empty", "child-conflict")
 CELLS = [
     cell for provider, profiles, _coverage in INSTALL_SHAPES
     for cell in product((provider,), profiles, ("on", "off"), EVENTS)
 ]
+FAILING_CELLS = [("openai-compatible", "both", "on", f"bind-{failure}")
+                 for failure in ("500", "timeout", "401", "403")]
 
 
 def cell_id(cell):
@@ -46,7 +49,7 @@ def _forbid_provider_io(**kwargs):
     pytest.fail(f"unexpected unstubbed embedding request to {kwargs.get('url')}")
 
 
-def _install_provider(patch, stack, provider, note_request, cache_path):
+def _install_provider(patch, stack, provider, note_request, cache_path, failure):
     patch.setattr(embedding_provider, "_default_http_transport", _forbid_provider_io)
     if provider == "voyage":
         class ObservedVoyage(VoyageStub):
@@ -74,10 +77,14 @@ def _install_provider(patch, stack, provider, note_request, cache_path):
         return
 
     def transport(*, payload, url, **kwargs):
-        note_request()
+        note_request(payload["input"])
         count = len(payload["input"])
         if provider == "openai-compatible":
             assert url == "https://provider.test/v1/embeddings"
+            if failure == "timeout":
+                raise TimeoutError("synthetic transport timeout")
+            if failure:
+                return _response(int(failure), {})
             return _openai_compatible_success(count, dim=2)
         assert url == f"{_ollama_url(provider)}/api/embed"
         return _response(200, {"embeddings": [[1.0, 0.0] for _ in range(count)]})
@@ -95,7 +102,7 @@ def _seed_profiles(config, shape):
     chunk_identity = None
     with closing(VectorStore(config.database_path, config=config)) as store:
         for task in ("summary", "chunk"):
-            if shape not in (task, "both", "stale-chunk"):
+            if shape not in (task, "both", "stale-chunk", "other-provider-chunk"):
                 continue
             model = config.embedding_model
             revision = command.embedding_privacy_revision(config) if provider in CLOUD_PROVIDERS else ""
@@ -103,7 +110,8 @@ def _seed_profiles(config, shape):
                 model = embedding_provider.default_chunk_model(provider, model)
                 if shape == "stale-chunk":
                     revision = "synthetic-stale-vector-revision"
-            identity = store.register_profile(model, provider, 1024 if provider == "voyage" else 2,
+            registered_provider = "voyage" if task == "chunk" and shape == "other-provider-chunk" else provider
+            identity = store.register_profile(model, registered_provider, 1024 if provider == "voyage" else 2,
                                               revision=revision, task=task)
             if task == "chunk":
                 chunk_identity = identity
@@ -136,9 +144,24 @@ def _record_vectors(db_path, config, result):
         )
 
 
+def _chunk_schema(db_path):
+    with closing(sqlite3.connect(db_path)) as conn:
+        return {
+            "tables": [row[0] for row in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name GLOB 'lcm_chunk*' ORDER BY name"
+            )],
+            "markers": [row[0] for row in conn.execute(
+                "SELECT key FROM metadata WHERE key GLOB 'chunk_*' OR key GLOB 'embedding_catchup:chunk:*' ORDER BY key"
+            )],
+        }
+
+
 def observe(cell, path, patch):
     """Run one event on one database; the base driver imports this same helper."""
     provider, profiles, setting, event = cell
+    failure = event.removeprefix("bind-") if event.startswith("bind-") else None
+    if failure:
+        event = "bind"
     db_path = str(path / "matrix.db")
     _install_host(patch, path / "home")
     patch.setenv("HERMES_HOME", str(path / "home"))
@@ -165,16 +188,24 @@ def observe(cell, path, patch):
     patch.setattr(maintenance_scheduler, "_EMBEDDING_MAINTENANCE_SCHEDULER", scheduler)
     patch.setattr(maintenance_scheduler, "_EMBEDDING_EXIT_QUIESCE_REGISTERED", True)
     patch.setattr(embedding_maintenance, "_PREPARE", {})
-    for name in ("_LAST_PASS", "_FAILURES", "_FAILURE_WARNED"):
-        patch.setattr(embedding_maintenance, name, {})
+    for name in ("_LAST_PASS", "_FAILURES", "_FAILURE_WARNED", "_CLOUD_NO_PROGRESS_UNTIL",
+                 "_CLOUD_UNCERTAIN_RETRY_AT", "_CLOUD_REJECTED_UNTIL"):
+        if hasattr(embedding_maintenance, name):
+            patch.setattr(embedding_maintenance, name, {})
     patch.setattr(engine, "_EMBEDDING_SCHEMA_READY", set())
     requests = Counter()
     corpus = "probe"
-    result = {"passes": [], "event_enqueues": 0, "continuations": 0, "child_return": None}
+    result = {"passes": [], "event_enqueues": 0, "continuations": 0, "child_return": None, "handoff_requested": False}
     ready = Event()
+    sent = []
+    if failure:
+        clock = FakeClock()
+        patch.setattr(embedding_maintenance, "time", SimpleNamespace(monotonic=clock.now, time=embedding_maintenance.time.time))
 
-    def note_request():
+    def note_request(documents=()):
         requests[corpus] += 1
+        if failure and corpus == "chunk":
+            sent.append(list(documents))
 
     def observe_corpus(name, original):
         def run(*args, **kwargs):
@@ -199,14 +230,26 @@ def observe(cell, path, patch):
         return returned
 
     def observe_schedule(*args, **kwargs):
+        result["handoff_requested"] |= kwargs.get("handoff", False)
         accepted = schedule(*args, **kwargs)
         if accepted:
             key = "continuations" if kwargs.get("delay", 0) > 0 else "event_enqueues"
             result[key] += 1
         return accepted
 
+    def observe_handoff(*args, **kwargs):
+        result["handoff_requested"] = True
+        return handoff(*args, **kwargs)
+
+    def failure_snapshot():
+        with closing(sqlite3.connect(db_path)) as conn:
+            inflight = dict(conn.execute(
+                "SELECT embedded_id, state FROM lcm_embedding_backfill_inflight WHERE identity_hash=?", (chunk_identity,)
+            ))
+        return {"passes": len(result["passes"]), "sent": list(sent), "inflight": inflight}
+
     with ExitStack() as stack:
-        _install_provider(patch, stack, provider, note_request, path / "model-cache")
+        _install_provider(patch, stack, provider, note_request, path / "model-cache", failure)
         ctx = _Ctx(_Manager())
         hermes_lcm.register(ctx)
         offered = ctx.offered
@@ -229,14 +272,15 @@ def observe(cell, path, patch):
         chunk_identity = _seed_profiles(config, profiles)
         if chunk_identity is not None:
             command._record_embedding_catchup(db_path, "chunk", chunk_identity, False)
-        for i in range(3 if event == "bind" else 1):
+        for i in range(10 if failure else 3 if event == "bind" else 1):
             main._store.append("seed", {"role": "user", "content": f"synthetic matrix seed {i}"})
         result["seed_append_backlog"] = _backlog(db_path, chunk_identity)
         if event != "bind" and chunk_identity is not None:
             # Give an event append a clear marker to flip, independent of the seed append.
             command._record_embedding_catchup(db_path, "chunk", chunk_identity, False)
-        main._dag.add_node(SummaryNode(session_id="seed", depth=0, summary="synthetic prior leaf",
-                                       created_at=1.0, latest_at=1.0))
+        if not failure:
+            main._dag.add_node(SummaryNode(session_id="seed", depth=0, summary="synthetic prior leaf",
+                                           created_at=1.0, latest_at=1.0))
 
         if event == "child-conflict":
             store_child = offered._store_delegate_child_turn
@@ -251,8 +295,10 @@ def observe(cell, path, patch):
             patch.setattr(offered, "_store_delegate_child_turn", observe_child)
 
         run_pass, schedule = engine.run_incremental_embedding_pass, scheduler.schedule
+        handoff = scheduler.handoff
         patch.setattr(engine, "run_incremental_embedding_pass", observe_pass)
         patch.setattr(scheduler, "schedule", observe_schedule)
+        patch.setattr(scheduler, "handoff", observe_handoff)
         for name, attr in (("summary", "_embedding_backfill_summary_run"), ("chunk", "_chunk_backfill_run")):
             patch.setattr(command, attr, observe_corpus(name, getattr(command, attr)))
 
@@ -273,13 +319,24 @@ def observe(cell, path, patch):
                                             conversation_history=history, context_compressor=main)
                 assert len(main._store.get_session_messages("parent")) == len(history)
             result["event_backlog"] = _backlog(db_path, chunk_identity)
+            result["event_chunk_schema"] = _chunk_schema(db_path)
         finally:
             ready.set()
-            assert scheduler.drain({main._rollup_maintenance_key("embeddings")}, timeout=10)
-            assert scheduler.quiesce(5)
-            embedding_maintenance._STOP_EMBEDDING_MAINTENANCE.clear()
+            try:
+                assert scheduler.drain({main._rollup_maintenance_key("embeddings")}, timeout=10)
+                if failure:
+                    result["initial_failure"] = failure_snapshot()
+                    for checkpoint, seconds in (("inside_hold", 599), ("after_hold", 1)):
+                        clock.advance(seconds)
+                        main._schedule_embedding_maintenance()
+                        assert main.drain_embedding_maintenance(10)
+                        result[checkpoint] = failure_snapshot()
+            finally:
+                assert scheduler.quiesce(5)
+                embedding_maintenance._STOP_EMBEDDING_MAINTENANCE.clear()
 
         result["drained_backlog"] = _backlog(db_path, chunk_identity)
+        result["drained_chunk_schema"] = _chunk_schema(db_path)
         result["requests"] = {name: requests[name] for name in ("summary", "chunk", "probe")}
         _record_vectors(db_path, config, result)
     return result
@@ -333,3 +390,29 @@ def test_install_shape(cell, tmp_path, monkeypatch, base_records):
     assert all(observed["backlog_remaining"] is True for observed in actual["passes"][:-1])
     assert actual["passes"][-1]["backlog_remaining"] is False
     assert all(not observed["failures"] for observed in actual["passes"])
+
+
+@pytest.mark.parametrize("cell", FAILING_CELLS, ids=cell_id)
+def test_failing_provider_install_shape(cell, tmp_path, monkeypatch):
+    result = observe(cell, tmp_path, monkeypatch)
+    auth = cell[-1] in {"bind-401", "bind-403"}
+    first_batch = ["synthetic matrix seed 9", "synthetic matrix seed 8"]
+    first = {"passes": 1, "sent": [first_batch],
+             "inflight": {} if auth else {"9:0": "uncertain", "10:0": "uncertain"}}
+    assert result["initial_failure"] == first
+    assert result["inside_hold"] == {**first, "passes": 2}
+    assert result["passes"][1]["corpora"] == []
+    assert result["passes"][1]["outcome"] == "cloud_no_progress_cooldown"
+    second_batch = first_batch if auth else ["synthetic matrix seed 7", "synthetic matrix seed 6"]
+    assert result["after_hold"] == {
+        "passes": 3, "sent": [first_batch, second_batch],
+        "inflight": {} if auth else {**first["inflight"], "7:0": "uncertain", "8:0": "uncertain"},
+    }
+    assert result["requests"] == {"summary": 0, "chunk": 2, "probe": 0}
+    assert len(result["expected_chunks"]) == 10
+    assert result["chunk_vectors"] == []
+    assert result["continuations"] == 0
+    if auth:
+        for index in (0, 2):
+            assert "chunks=error" in result["passes"][index]["outcome"]
+            assert "authentication failed" in result["passes"][index]["recorded_outcome"]

@@ -61,11 +61,14 @@ stops falling, and inspect the warnings, errors, and detail output.
 
 With embeddings on and registered profiles, bounded background passes embed new leaf
 summaries after publication and on session bind. They embed message chunks for FastEmbed,
-loopback Ollama and configured cloud providers. For cloud providers, turn completion also
-enqueues work when it stores new messages. Catch-up continues on the worker and retries
-uncertain rows when the regular backlog drains or stalls, at most once per hour per database in
-each process. Set `LCM_EMBEDDING_AUTO_CATCHUP_ENABLED=false` to restore
-manual cloud chunk embedding and a single pass per trigger. The pass shares the backfill
+loopback Ollama and cloud providers with both profiles registered for the configured
+provider. Active cloud catch-up also enqueues on turn completion when it stores new
+messages. A dispatched pass that writes no vectors stops the chain and pauses automatic
+chunk passes for that database for 600 seconds in the process. Rate limits use a separate
+delay. When regular work drains or stalls, retry passes continue while writing vectors
+and stop for 3,600 seconds after a retry pass writes none. Set
+`LCM_EMBEDDING_AUTO_CATCHUP_ENABLED=false` for manual cloud chunk embedding and single-pass
+summary maintenance. The pass shares the backfill
 lease and skips while manual backfill holds it. `/lcm status` reports the backlog per
 corpus and the last pass.
 
@@ -107,7 +110,7 @@ Do not silently treat those stores or scopes as interchangeable.
 
 ## LOCAL catch-up
 
-Local embeddings are on by default with FastEmbed and its effective default model `BAAI/bge-small-en-v1.5`; cloud providers require explicit opt-in and a model. FastEmbed alternates summary/chunk maintenance slices, up to 32 items (keeping the first message whole if it exceeds that limit) and a one-second soft budget, and re-enqueues at the queue tail after at least 0.82 times the slice's active time. An already started message may overrun across bounded batches; its progress reports that overrun. SQLite connections and leases close before the interruptible wait. Remote providers retain one pass per trigger.
+Local embeddings are on by default with FastEmbed and its effective default model `BAAI/bge-small-en-v1.5`; cloud providers require explicit opt-in and a model. FastEmbed alternates summary/chunk maintenance slices, up to 32 items (keeping the first message whole if it exceeds that limit) and a one-second soft budget, and re-enqueues at the queue tail after at least 0.82 times the slice's active time. An already started message may overrun across bounded batches; its progress reports that overrun. SQLite connections and leases close before the interruptible wait. Remote providers without active cloud catch-up retain one pass per trigger.
 Model preparation warms only the shared model; owner-tracked jobs register stores. Preparation retries at ten-minute intervals for the first six attempts per model per process; after that, background maintenance keeps retrying with a backoff that starts at five minutes and doubles to a 30-minute cap. Uncertain rows retain timestamp-based retry backoff. No progress, refusal or error stops catch-up visibly. Lease contention and open circuits defer work; restart resumes from persisted vectors/scan state. The default bge-small model uses one intra-op thread per process, which is not a CPU quota.
 The one-intra-op-thread ORT setting for `BAAI/bge-small-en-v1.5` intentionally applies process-wide to background maintenance, manual backfill, and foreground query embeddings through the shared model cache.
 The ready queue admits 64 databases and retains up to 64 overflow databases for automatic re-admission. Exhausting both bounded banks explicitly refuses admission with a database-scoped reason.

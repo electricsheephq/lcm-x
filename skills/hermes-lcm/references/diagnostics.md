@@ -7,7 +7,8 @@ when the count is known. Bounded chunk passes record whether work remains.
 On cloud stores with an existing chunk record, recall reports
 `chunk semantic index catching up` from append until catch-up embeds the new rows.
 Non-FastEmbed uncertain rows report `<corpus> semantic index has N rows awaiting /lcm embed backfill --apply --retry-uncertain --corpus <summary|chunks>`.
-Remote Ollama uses the same append marker and clears it on manual backfill.
+For inactive cloud catch-up and remote Ollama, only manual chunk backfill
+clears the append marker and only `--retry-uncertain` resends uncertain rows.
 
 Use read-only product tools before changing configuration or running an apply path.
 

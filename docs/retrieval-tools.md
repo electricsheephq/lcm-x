@@ -410,9 +410,11 @@ reason. The summary reason includes `(N rows not yet embedded)` when the count i
 known. The record is per corpus and embedding identity, and completing catch-up
 clears it. Non-FastEmbed uncertain rows instead report
 `<corpus> semantic index has N rows awaiting /lcm embed backfill --apply --retry-uncertain --corpus <summary|chunks>`.
-On cloud stores with an existing chunk record, recall reports
-`chunk semantic index catching up` from append until catch-up embeds the new rows.
-Remote Ollama uses the same append marker and clears it on manual backfill.
+On cloud stores with an existing chunk record, an append sets the
+`chunk semantic index catching up` marker. Active cloud catch-up clears it
+when the backlog is covered. For inactive cloud catch-up and remote Ollama,
+only manual chunk backfill clears the marker and only `--retry-uncertain` resends
+uncertain rows.
 Recall uses a keyed metadata
 lookup, without counting corpus rows; coverage enums still describe the kNN scan.
 

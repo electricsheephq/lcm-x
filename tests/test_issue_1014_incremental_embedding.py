@@ -431,7 +431,6 @@ def test_schema_preparation_retries_and_caches_per_database_and_chunk_policy(
 ):
     from hermes_lcm import maintenance_scheduler
     engine = _make_engine(tmp_path, home, provider="voyage", register=False)
-    engine._config.embedding_auto_catchup_enabled = False
     scheduled = []
     ensured_paths = []
     real_ensure = command_mod._ensure_inflight_table

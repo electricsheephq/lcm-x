@@ -5,6 +5,7 @@ import json
 import sqlite3
 import threading
 import time
+from contextlib import closing
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -201,32 +202,35 @@ def test_cloud_uncertainty_retry_cooldown_is_per_database(make_engine, monkeypat
     now = 0.0
     calls = []
     monkeypatch.setattr(maintenance, "time", SimpleNamespace(monotonic=lambda: now, time=time.time))
-    monkeypatch.setattr(command, "_embedding_current_profile", lambda _: {"identity_hash": "fixture"})
-    monkeypatch.setattr(command, "_chunk_current_profile", lambda _: {"identity_hash": "fixture"})
     monkeypatch.setattr(providers, "probe_provider_availability", lambda _: {"available": True})
 
     def backfill(*args, **kwargs):
         calls.append(kwargs["retry_uncertain"])
-        return {"status": "complete", "embedded": 1, "selected": 1, "privacy_withheld": 0, "skipped": [],
-                "failed": [], "stop_reason": None}
+        return {"status": "partial", "embedded": 0, "selected": 0, "privacy_withheld": 0, "skipped": [],
+                "failed": [], "stop_reason": None, "uncertain": 1}
 
     monkeypatch.setattr(command, "_embedding_backfill_summary_run", backfill)
     monkeypatch.setattr(command, "_chunk_backfill_run", backfill)
     a, b = [make_engine(name, embeddings_enabled=True, embedding_provider="voyage",
                         embedding_model="fixture-cloud") for name in ("a", "b")]
+    for engine in (a, b):
+        config = engine._config
+        with closing(VectorStore(config.database_path, config=config)) as store:
+            for task in ("summary", "chunk"):
+                store.register_profile("fixture-cloud", "voyage", 2, task=task)
 
     def retry(engine):
         assert engine._config.embedding_auto_catchup_enabled is True
         return maintenance.run_incremental_embedding_pass(
-            engine._store.db_path, engine._config, cloud_state={"retry_uncertain": True},
+            engine._store.db_path, engine._config, cloud_state={"retry_uncertain": time.time()},
         )
 
-    assert retry(a) == "summaries=complete:1 chunks=complete:1"
+    assert retry(a) == "summaries=partial:0 chunks=partial:0"
     now = 3599.0
     assert retry(a) == "uncertain_retry_cooldown"
-    assert retry(b) == "summaries=complete:1 chunks=complete:1"
+    assert retry(b) == "summaries=partial:0 chunks=partial:0"
     now = 3600.0
-    assert retry(a) == "summaries=complete:1 chunks=complete:1"
+    assert retry(a) == "summaries=partial:0 chunks=partial:0"
     assert retry(b) == "uncertain_retry_cooldown"
     assert calls == [True] * 6
 
