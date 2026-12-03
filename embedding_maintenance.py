@@ -38,6 +38,7 @@ _FAILURES: dict[str, int] = {}
 _FAILURE_WARNED: dict[str, bool] = {}
 _CLOUD_UNCERTAIN_RETRY_INTERVAL_S = 3600.0
 _CLOUD_UNCERTAIN_RETRY_AT: dict[str, float] = {}
+_CLOUD_REJECTED_UNTIL: dict[tuple[str, str], dict[str, float]] = {}
 _STOP_EMBEDDING_MAINTENANCE = threading.Event()
 _PREPARE: dict[tuple[str, str, int], tuple[str, str]] = {}
 _PREPARE_THREAD: threading.Thread | None = None
@@ -52,6 +53,18 @@ _SUCCESS_OUTCOMES = frozenset({"complete"})
 
 def database_identity(db_path: str | Path) -> str:
     return str(Path(db_path).resolve())
+
+
+def cloud_bad_requests(db_path: str | Path, identity: str, rejected=()) -> frozenset[str]:
+    """Keep automatic HTTP 400 cooldowns local to the database and embedding identity."""
+    key = database_identity(db_path), identity
+    with _STATE_LOCK:
+        now = time.monotonic()
+        active = {row: until for row, until in _CLOUD_REJECTED_UNTIL.pop(key, {}).items() if now < until}
+        active.update(dict.fromkeys(rejected, now + _CLOUD_UNCERTAIN_RETRY_INTERVAL_S))
+        if active:
+            _CLOUD_REJECTED_UNTIL[key] = active
+        return frozenset(active)
 
 
 def incremental_embedding_state(db_path: str | Path) -> tuple[tuple[float, str] | None, int]:
@@ -69,7 +82,7 @@ def clear_incremental_embedding_failures(db_path: str | Path) -> None:
         _FAILURE_WARNED.pop(identity, None)
 
 
-def _record(db_path: str | Path, outcome: str, failure: str | None, *, delayed: bool = False) -> None:
+def _record(db_path: str | Path, outcome: str, failure: str | None, *, delayed: bool = False, cloud: bool = False) -> None:
     with _STATE_LOCK:
         identity = database_identity(db_path)
         _LAST_PASS[identity] = (time.time(), f"{outcome}: {failure}" if failure else outcome)
@@ -88,7 +101,9 @@ def _record(db_path: str | Path, outcome: str, failure: str | None, *, delayed: 
         "LCM incremental embedding pass skipped (%s): %s; %s",
         outcome,
         failure,
-        "catch-up backs off before retrying" if delayed else "it retries after the next summary or session bind",
+        "catch-up backs off before retrying" if delayed else
+        "it retries after the next turn end or session bind" if cloud else
+        "it retries after the next summary or session bind",
     )
 
 
@@ -246,7 +261,7 @@ def run_incremental_embedding_pass(
         logger.info("LCM embedding maintenance stopped for database=%s scope=embeddings", db_path)
     _record(db_path, outcome, failure, delayed=bool(
         cloud_state and cloud_state.get("continue") and cloud_state.get("rate_limited")
-    ))
+    ), cloud=_cloud_embedding_catchup_enabled(config))
     return dict(slice_state, outcome=outcome) if slice_state is not None else outcome
 
 
@@ -439,20 +454,20 @@ def _continue_cloud_catchup(db_path, state, results, progress, remaining):
     if last["stop_reason"] == "rate_limit":
         if not progress and state.get("rate_limited"):
             return
-        retry_after = last.get("retry_after_s")
-        state.update(rate_limited=True, delay=60.0 if retry_after is None else retry_after,
+        retry_after = last.get("retry_after_s") or 0
+        state.update(rate_limited=True, delay=min(3600.0, retry_after) if retry_after > 0 else 60.0,
                      **{"continue": True})
     else:
         was_delayed = state.pop("rate_limited", False)
         if was_delayed and not progress:
             return
-        if not remaining:
+        if not remaining or not progress:
             if any(r.get("uncertain", 0) > 0 for r in results):
                 with _STATE_LOCK:
                     retry_at = _CLOUD_UNCERTAIN_RETRY_AT.get(database_identity(db_path), 0.0)
                 if time.monotonic() >= retry_at:
                     state.update(retry_uncertain=True, **{"continue": True})
-        elif stalled < 2:
+        if remaining and stalled < 2:
             state["continue"] = True
 
 

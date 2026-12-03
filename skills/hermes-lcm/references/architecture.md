@@ -63,7 +63,7 @@ With embeddings on and registered profiles, bounded background passes embed new 
 summaries after publication and on session bind. They embed message chunks for FastEmbed,
 loopback Ollama and configured cloud providers. For cloud providers, turn completion also
 enqueues work when it stores new messages. Catch-up continues on the worker and retries
-uncertain rows after the regular backlog drains, at most once per hour per database in
+uncertain rows when the regular backlog drains or stalls, at most once per hour per database in
 each process. Set `LCM_EMBEDDING_AUTO_CATCHUP_ENABLED=false` to restore
 manual cloud chunk embedding and a single pass per trigger. The pass shares the backfill
 lease and skips while manual backfill holds it. `/lcm status` reports the backlog per

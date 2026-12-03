@@ -104,6 +104,31 @@ def test_conflict_child_store_failure_keeps_skipped_ingest_warning(host, monkeyp
     assert not any("rows stored without binding an engine" in r.message for r in caplog.records)
 
 
+@pytest.mark.parametrize("enabled", [True, False])
+def test_conflict_child_enqueue_failure_preserves_success(host, monkeypatch, caplog, enabled):
+    load, clone = host
+    ctx, _ = load()
+    parent = clone(ctx)
+    parent.on_session_start("parent", platform="cli", context_length=200_000)
+    monkeypatch.setattr(ctx.offered._config, "embedding_provider", "voyage")
+    monkeypatch.setattr(ctx.offered._config, "embedding_auto_catchup_enabled", enabled)
+    calls = []
+
+    def fail_schedule():
+        calls.append(True)
+        raise RuntimeError("synthetic enqueue error")
+
+    monkeypatch.setattr(ctx.offered, "_schedule_embedding_maintenance", fail_schedule)
+    with caplog.at_level(logging.DEBUG):
+        child = Agent("child", **DELEGATE)
+        child.turn(ctx, child_view())
+        child.turn(ctx, child_view())
+    assert len(calls) == int(enabled)
+    assert any("rows stored without binding an engine" in r.message for r in caplog.records)
+    assert not any(r.levelno >= logging.WARNING and "skipped ingest" in r.message for r in caplog.records)
+    assert [r["content"] for r in child_rows(parent)] == [r["content"] for r in child_view()]
+
+
 def test_conflict_child_link_failure_keeps_fallback_and_skipped_ingest_warning(host, monkeypatch, caplog):
     load, clone = host
     ctx, module = load()

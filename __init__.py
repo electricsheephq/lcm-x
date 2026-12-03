@@ -904,9 +904,12 @@ def register(ctx):
                 if session_id and callable(store_child):
                     outcome = {}
                     stored = store_child(session_id, history, platform=platform, outcome=outcome, **flags)
-                if (isinstance(stored, int) and stored > 0
-                        and _cloud_embedding_catchup_enabled(getattr(active_engine, "_config", None))):
-                    active_engine._schedule_embedding_maintenance()
+                    try:
+                        if (isinstance(stored, int) and stored > 0
+                                and _cloud_embedding_catchup_enabled(getattr(active_engine, "_config", None))):
+                            active_engine._schedule_embedding_maintenance()
+                    except Exception:
+                        logger.debug("LCM could not schedule delegated-child embedding maintenance", exc_info=True)
                     return isinstance(stored, int) and bool(outcome.get("linked"))
                 return False
 

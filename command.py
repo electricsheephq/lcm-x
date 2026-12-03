@@ -96,7 +96,7 @@ from .chunking import (
     group_by_store_id,
     normalize_content_policy,
 )
-from .embedding_maintenance import clear_incremental_embedding_failures
+from .embedding_maintenance import clear_incremental_embedding_failures, cloud_bad_requests
 from .embedding_maintenance import incremental_embedding_state as incremental_embedding_state
 from .engine_registry import live_bound_session_ids
 from .embedding_provider import (
@@ -2521,6 +2521,7 @@ def _embedding_pending_rows(
     conn: sqlite3.Connection,
     identity_hash: str,
     limit: int,
+    *, deferred: frozenset[str] = frozenset(),
 ) -> tuple[int, list[sqlite3.Row]]:
     # Discovery excludes both recorded rows and every durable in-flight state.
     # A dispatched/uncertain row may already have been accepted remotely, so it
@@ -2560,6 +2561,9 @@ def _embedding_pending_rows(
         f"SELECT COUNT(*) FROM summary_nodes AS n WHERE {where}",
         args,
     ).fetchone()[0])
+    if deferred:
+        conn.create_function("lcm_summary_deferred", 1, deferred.__contains__, deterministic=True)
+        where += " AND NOT lcm_summary_deferred(CAST(n.node_id AS TEXT))"
     rows = conn.execute(
         f"""
         SELECT n.node_id, n.summary
@@ -3880,15 +3884,17 @@ def _embedding_backfill_summary_run(
         # the bounded uncertain rows selected here. Ordinary pending work is
         # deliberately left for a normal invocation, so a newer ordinary row
         # can never displace an older authorized row under --limit.
+        deferred = cloud_bad_requests(db_path, identity) if cloud_catchup else frozenset()
         if retry_uncertain:
             pending, rows = _embedding_authorized_uncertain_rows(
                 conn, identity, limit, **({"retry_before": time.time() - 600.0} if maintenance_slice else {}),
             )
+            rows = [row for row in rows if str(row["node_id"]) not in deferred]
             authorized_uncertain_ids = {
                 str(row["node_id"]) for row in rows
             }
         else:
-            pending, rows = _embedding_pending_rows(conn, identity, limit)
+            pending, rows = _embedding_pending_rows(conn, identity, limit, **({"deferred": deferred} if deferred else {}))
             authorized_uncertain_ids = set()
         raw_documents = [
             (str(row["node_id"]), str(row["summary"]), count_tokens(row["summary"]))
@@ -4166,8 +4172,11 @@ def _embedding_backfill_summary_run(
                         reason = f"provider_{exc.kind}:{exc}"
                     else:
                         reason = f"provider_error:{exc}"
+                    status_code = getattr(exc, "status_code", None)
+                    cloud_rejection = cloud_catchup and status_code in (400, 429)
                     definitive_rejection = (
                         isinstance(exc, ProviderPreDispatchError)
+                        or cloud_rejection
                         or (
                             isinstance(exc, VoyageError)
                             and exc.kind in {"auth", "bad_request", "rate_limit"}
@@ -4176,6 +4185,8 @@ def _embedding_backfill_summary_run(
                     if latest_request_id is not None:
                         failed_indexes = indexes_by_request[latest_request_id] - accepted_indexes
                         failed.extend((batch[index][0], reason) for index in failed_indexes)
+                        if cloud_rejection and status_code == 400:
+                            cloud_bad_requests(db_path, identity, (batch[index][0] for index in failed_indexes))
                         if (
                             not lease_lost
                             and latest_request_id not in transitioned_requests
@@ -4212,7 +4223,7 @@ def _embedding_backfill_summary_run(
                     if isinstance(exc, VoyageError) and exc.kind == "auth":
                         error = f"provider authentication failed; {exc}"
                         break
-                    if cloud_catchup and not lease_lost and getattr(exc, "status_code", None) == 429:
+                    if cloud_rejection and not lease_lost and status_code == 429:
                         stop_reason, retry_after_s = "rate_limit", getattr(exc, "retry_after_s", None)
                         break
                     if (
@@ -4541,7 +4552,7 @@ def _chunk_pending_rows(
     whole_messages: bool = False,
     record_progress: bool = False,
     include_boundaries: bool = True, include_partials: bool = True, chunk_cache=None,
-    partial_window=None, partial_turn=0, gap_scan_state=None,
+    partial_window=None, partial_turn=0, gap_scan_state=None, deferred=frozenset(),
 ) -> tuple[int, list[tuple[str, str, int]], dict[str, tuple[int, int, int, int]]]:
     """Discover policy-chunked messages whose chunks are not yet embedded.
 
@@ -4614,6 +4625,9 @@ def _chunk_pending_rows(
             # Write-seam guard: a degenerate/zero span is non-embeddable and would
             # persist an empty snippet + bogus lcm_expand offset (F3).
             if chunk.char_end <= chunk.char_start:
+                continue
+            if chunk_id in deferred:
+                total += 1
                 continue
             if incremental and row[0] in partial_ids:
                 if partial_selected >= partial_limit:
@@ -5717,11 +5731,13 @@ def _chunk_backfill_run(
             raise ValueError(
                 "active chunk embedding identity changed before backfill dispatch"
             )
+        deferred = cloud_bad_requests(db_path, identity) if cloud_catchup else frozenset()
         if retry_uncertain:
             pending, rows, chunk_meta = _chunk_authorized_uncertain_rows(
                 conn, identity, policy, limit, chunk_cache=chunk_cache,
                 **({"retry_before": time.time() - 600.0} if maintenance_slice else {}),
             )
+            rows = [row for row in rows if row[0] not in deferred]
             authorized_uncertain_ids = {row[0] for row in rows}
         else:
             def discovery_stopped():
@@ -5739,7 +5755,7 @@ def _chunk_backfill_run(
                 whole_messages=request_fill > 0,
                 record_progress=incremental, chunk_cache=chunk_cache,
                 partial_window=partial_window, partial_turn=partial_turn,
-                gap_scan_state=gap_scan_state,
+                gap_scan_state=gap_scan_state, deferred=deferred,
             )
             if incremental:
                 _record_chunk_gapfill_walk(conn, identity, gap_scan_state)
@@ -5914,6 +5930,8 @@ def _chunk_backfill_run(
                             authorized_uncertain_ids=batch_authorized_ids,
                         )
                     else:
+                        if cloud_catchup:
+                            cloud_bad_requests(db_path, identity, ids)
                         rejected_indexes.update(indexes)
                         failed.extend((embedded_id, reason) for embedded_id in ids)
 
@@ -6076,8 +6094,11 @@ def _chunk_backfill_run(
                         reason = f"provider_{exc.kind}:{exc}"
                     else:
                         reason = f"provider_error:{exc}"
+                    status_code = getattr(exc, "status_code", None)
+                    cloud_rejection = cloud_catchup and status_code in (400, 429)
                     definitive_rejection = (
                         isinstance(exc, ProviderPreDispatchError)
+                        or cloud_rejection
                         or (
                             isinstance(exc, VoyageError)
                             and exc.kind in {"auth", "bad_request", "rate_limit"}
@@ -6086,6 +6107,8 @@ def _chunk_backfill_run(
                     if latest_request_id is not None:
                         failed_indexes = indexes_by_request[latest_request_id] - accepted_indexes
                         failed.extend((batch[index][0], reason) for index in failed_indexes)
+                        if cloud_rejection and status_code == 400:
+                            cloud_bad_requests(db_path, identity, (batch[index][0] for index in failed_indexes))
                         if (
                             not lease_lost
                             and latest_request_id not in transitioned_requests
@@ -6114,7 +6137,7 @@ def _chunk_backfill_run(
                     if isinstance(exc, VoyageError) and exc.kind == "auth":
                         error = f"provider authentication failed; {exc}"
                         break
-                    if cloud_catchup and not lease_lost and getattr(exc, "status_code", None) == 429:
+                    if cloud_rejection and not lease_lost and status_code == 429:
                         stop_reason, retry_after_s = "rate_limit", getattr(exc, "retry_after_s", None)
                         break
                     if (

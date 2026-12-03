@@ -406,12 +406,14 @@ key is absent otherwise.
 
 A backlog recorded by the last embedding backfill pass also sets `degraded: true`
 with a `summary semantic index catching up` or `chunk semantic index catching up`
-reason. The record is per corpus and embedding
-identity; completing catch-up clears it. Non-FastEmbed uncertain rows instead report
+reason. The summary reason includes `(N rows not yet embedded)` when the count is
+known. The record is per corpus and embedding identity, and completing catch-up
+clears it. Non-FastEmbed uncertain rows instead report
 `<corpus> semantic index has N rows awaiting /lcm embed backfill --apply --retry-uncertain --corpus <summary|chunks>`.
-Ingest marks an existing chunk record when automatic chunk passes cannot
-run, and manual backfill clears it. Ordinary automatic ingest lag and no recorded
-pass add no reason. Recall uses a keyed metadata
+On cloud stores with an existing chunk record, recall reports
+`chunk semantic index catching up` from append until catch-up embeds the new rows.
+Remote Ollama uses the same append marker and clears it on manual backfill.
+Recall uses a keyed metadata
 lookup, without counting corpus rows; coverage enums still describe the kNN scan.
 
 ### Privacy-policy errors are not a degrade

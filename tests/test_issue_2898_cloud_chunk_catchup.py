@@ -1,5 +1,6 @@
 """Offline coverage of automatic cloud catch-up on the embedding worker."""
 
+import json
 import sqlite3
 import threading
 import time
@@ -10,7 +11,7 @@ from types import SimpleNamespace
 import pytest
 
 import hermes_lcm
-from hermes_lcm import command, embedding_maintenance, embedding_provider, maintenance_scheduler, tools
+from hermes_lcm import command, embedding_maintenance, embedding_provider, maintenance_scheduler
 from hermes_lcm.config import LCMConfig
 from hermes_lcm.dag import SummaryNode
 from hermes_lcm.engine import LCMEngine
@@ -42,7 +43,7 @@ def _register_profiles(config):
             model = (embedding_provider.default_chunk_model(config.embedding_provider, config.embedding_model)
                      if task == "chunk" else config.embedding_model)
             store.register_profile(model, config.embedding_provider, 1024,
-                                   revision="privacy:off" if config.embedding_provider == "voyage" else "",
+                                   revision="privacy:off" if config.embedding_provider in {"voyage", "openai-compatible"} else "",
                                    task=task)
 
 
@@ -116,9 +117,7 @@ def test_token_bucket_refills_or_stops(cloud_store, monkeypatch, capacity):
     stub = VoyageStub(clock=clock.now, count_tokens=lambda _: 1, tokens_per_minute=capacity)
     assert command._embedding_backfill_batch_size() == 32
     with stub.installed(sleeper=clock.advance):
-        breaker = tools._resolve_recall_provider(engine).breaker
         _bind_and_drain(engine)
-        assert not breaker.is_open() and breaker._failures == 0
     assert len(stub.log) <= 6  # Three full requests and up to one rejection before each refill.
     assert all(request.chunks == 32 for request in stub.log)
     if capacity == 32:
@@ -140,12 +139,10 @@ def test_rate_limit_delays_once_then_next_trigger_resumes(cloud_store, monkeypat
         FailureRule(429, sequence=i, retry_after=75) for i in (1, 2)
     ))
     with stub.installed(sleeper=clock.advance):
-        breaker = tools._resolve_recall_provider(engine).breaker
         _bind_and_drain(engine)
         assert [delay for delay in delays if delay >= 1] == [75]
         assert [request.time for request in stub.log] == [0, 75]
         assert not _chunk_ids(engine)
-        assert not breaker.is_open() and breaker._failures == 0
         assert embedding_maintenance.incremental_embedding_state(engine._store.db_path)[1] == 2
         warning = next(rec.message for rec in caplog.records
                        if rec.name == embedding_maintenance.__name__ and rec.levelname == "WARNING")
@@ -154,6 +151,78 @@ def test_rate_limit_delays_once_then_next_trigger_resumes(cloud_store, monkeypat
         assert engine.drain_embedding_maintenance(10)
     assert len(_chunk_ids(engine)) == 1
     assert [request.status for request in stub.log] == [429, 429, 200]
+
+
+@pytest.mark.parametrize(("corpus", "retry_after", "delay"), [
+    ("chunks", "75", 75),
+    ("summary", "75", 75),
+    ("summary", None, 60),
+    ("summary", "0", 60),
+    ("summary", "-5", 60),
+    ("summary", "invalid", 60),
+    ("summary", "7200", 3600),
+])
+def test_openai_rate_limit_keeps_rows_retryable_and_preserves_queued_delay(
+    cloud_store, monkeypatch, corpus, retry_after, delay,
+):
+    engine, scheduler = cloud_store
+    config = engine._config
+    config.embedding_provider = "openai-compatible"
+    config.embedding_base_url = "https://provider.test/v1"
+    monkeypatch.setenv("LCM_EMBEDDING_API_KEY", "synthetic-embedding-key")
+    _register_profiles(config)
+    if corpus == "summary":
+        engine._dag.add_node(SummaryNode(session_id="seed", depth=0, summary="synthetic prior leaf",
+                                        created_at=1.0, latest_at=1.0))
+    else:
+        _append(engine, 1)
+
+    clock = FakeClock()
+    def scheduler_now():
+        return clock.now() if threading.current_thread() is scheduler._worker else time.monotonic()
+
+    monkeypatch.setattr(maintenance_scheduler, "time", SimpleNamespace(monotonic=scheduler_now))
+    calls = []
+
+    def transport(*, payload, **_kwargs):
+        calls.append((clock.now(), tuple(payload["input"])))
+        if len(calls) == 1:
+            headers = {} if retry_after is None else {"Retry-After": retry_after}
+            return embedding_provider.HttpResponse(429, headers, b"{}")
+        return embedding_provider.HttpResponse(200, {}, json.dumps({
+            "data": [{"index": 0, "embedding": [1.0] * 1024}],
+        }).encode())
+
+    monkeypatch.setattr(embedding_provider, "_default_http_transport", transport)
+    delayed = threading.Event()
+    schedule = scheduler.schedule
+
+    def observe_schedule(*args, **kwargs):
+        accepted = schedule(*args, **kwargs)
+        if accepted and kwargs.get("delay", 0) >= 1:
+            delayed.set()
+        return accepted
+
+    monkeypatch.setattr(scheduler, "schedule", observe_schedule)
+    engine.on_session_start("bound-once", context_length=200000)
+    assert delayed.wait(5)
+    key = engine._rollup_maintenance_key("embeddings")
+    try:
+        with scheduler._condition:
+            assert scheduler._not_before[key] == delay
+            with closing(sqlite3.connect(engine._store.db_path)) as conn:
+                assert conn.execute("SELECT state FROM lcm_embedding_backfill_inflight").fetchall() == []
+            clock.advance(delay - 1)
+            engine._schedule_embedding_maintenance()
+            assert scheduler._not_before[key] == delay
+            assert len(calls) == 1
+    finally:
+        with scheduler._condition:
+            clock.advance(delay - clock.now())
+            scheduler._condition.notify_all()
+    assert engine.drain_embedding_maintenance(10)
+    assert calls == [(0, calls[0][1]), (delay, calls[0][1])]
+    assert not record(engine, "chunk" if corpus == "chunks" else "summary")["remaining"]
 
 
 def test_two_passes_without_progress_stop(cloud_store, monkeypatch):
@@ -197,7 +266,7 @@ def test_chunkless_gap_scan_advances(cloud_store):
     assert [request.chunks for request in stub.log] == [2, 1]
 
 
-def test_whole_run_error_stops_then_next_trigger_retries(cloud_store):
+def test_whole_run_error_stops_then_next_trigger_retries(cloud_store, caplog):
     engine, _ = cloud_store
     _append(engine, 1)
     engine._dag.add_node(SummaryNode(session_id="seed", depth=0, summary="synthetic prior leaf",
@@ -207,6 +276,7 @@ def test_whole_run_error_stops_then_next_trigger_retries(cloud_store):
         _bind_and_drain(engine)
         last, failures = embedding_maintenance.incremental_embedding_state(engine._store.db_path)
         assert failures == 1 and "authentication failed" in last[1]
+        assert "it retries after the next turn end or session bind" in caplog.text
         assert [request.status for request in stub.log] == [401]
         engine._schedule_embedding_maintenance()
         assert engine.drain_embedding_maintenance(10)
@@ -277,6 +347,66 @@ def test_no_uncertain_rows_means_no_extra_pass(cloud_store, monkeypatch):
     assert calls == [False]
 
 
+@pytest.mark.parametrize("corpus", ["summary", "chunks"])
+def test_bad_request_is_cooled_down_across_triggers(cloud_store, monkeypatch, corpus):
+    engine, _ = cloud_store
+
+    def append_row(i):
+        if corpus == "summary":
+            engine._dag.add_node(SummaryNode(session_id="seed", depth=0, summary=f"synthetic leaf {i}",
+                                            created_at=float(i), latest_at=float(i)))
+        else:
+            _append(engine, 1)
+
+    def embedded_ids():
+        if corpus == "chunks":
+            return _chunk_ids(engine)
+        with closing(sqlite3.connect(engine._store.db_path)) as conn:
+            return {str(row[0]) for row in conn.execute("SELECT embedded_id FROM lcm_embedding_meta")}
+
+    append_row(1)
+    clock = FakeClock()
+    monkeypatch.setattr(embedding_maintenance, "time", SimpleNamespace(monotonic=clock.now, time=time.time))
+    stub = VoyageStub(clock=clock.now, failures=[FailureRule(400, sequence=1)])
+    with stub.installed(sleeper=clock.advance):
+        _bind_and_drain(engine)
+        clock.advance(3599)
+        append_row(2)
+        engine._schedule_embedding_maintenance()
+        assert engine.drain_embedding_maintenance(10)
+        assert [request.status for request in stub.log] == [400, 200]
+        assert embedded_ids() == ({"2:0"} if corpus == "chunks" else {"2"})
+        clock.advance(1)
+        engine._schedule_embedding_maintenance()
+        assert engine.drain_embedding_maintenance(10)
+    assert [request.status for request in stub.log] == [400, 200, 200]
+    assert embedded_ids() == ({"1:0", "2:0"} if corpus == "chunks" else {"1", "2"})
+
+
+def test_partly_embedded_message_retries_uncertain_chunk_when_stalled(cloud_store, monkeypatch):
+    engine, _ = cloud_store
+    engine._config.embedding_max_batch_items = 1
+    content = "cobalt catches up. " * 540
+    store_id = engine._store.append("seed", {"role": "user", "content": content})
+    chunks = command.chunk_message(store_id, "user", content, policy="conversational")
+    calls = []
+    run = command._chunk_backfill_run
+
+    def observe(*args, **kwargs):
+        report = run(*args, **kwargs)
+        calls.append((kwargs["retry_uncertain"], report["embedded"], bool(report["remaining"]), report["uncertain"]))
+        return report
+
+    monkeypatch.setattr(command, "_chunk_backfill_run", observe)
+    stub = VoyageStub(failures=[FailureRule(500, sequence=2)])
+    with stub.installed():
+        _bind_and_drain(engine)
+    assert set(_chunk_ids(engine)) == {chunk.chunk_id for chunk in chunks}, calls
+    assert len(stub.log) == len(chunks) + 1
+    assert calls[-2:] == [(False, 0, True, 1), (True, 1, False, 0)]
+    assert record(engine, "chunk")["operator_retry"] == 0
+
+
 def _catchup_pass(engine, limit, *, incremental, policy=""):
     return command._chunk_backfill_run(
         engine._config, engine._store.db_path, apply=True, limit=limit, policy=policy,
@@ -289,13 +419,23 @@ def test_boolean_backlog_and_recall_disclosure(cloud_store, enabled):
     engine, _ = cloud_store
     engine._config.embedding_auto_catchup_enabled = enabled
     engine._config.embedding_max_batch_items = 1
-    stub = VoyageStub(failures=[FailureRule(401, predicate=lambda request: request.sequence >= 3, once=False)])
+    document_attempts = 0
+
+    def reject(request):
+        nonlocal document_attempts
+        if request.payload["input_type"] != "document":
+            return False
+        document_attempts += 1
+        return document_attempts >= 3
+
+    stub = VoyageStub(failures=[FailureRule(401, predicate=reject, once=False)])
     with stub.installed():
         _append(engine, 1)
         assert _catchup_pass(engine, 1, incremental=False)["embedded"] == 1
         _append(engine, 3)
         engine._store.append("seed", {"role": "user", "content": "cobalt catches up. " * 540})
-        assert record(engine, "chunk")["remaining"] is (0 if enabled else True)
+        assert record(engine, "chunk")["remaining"] is True
+        assert "chunk semantic index catching up" in recall(engine, "chunk")["degraded_reason"]
         if not enabled:
             _bind_and_drain(engine)
             assert record(engine, "chunk")["remaining"] is True

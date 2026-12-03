@@ -385,11 +385,11 @@ def _cloud_embedding_catchup_enabled(config: Any) -> bool:
                 and getattr(config, "embedding_auto_catchup_enabled", True))
 
 
-def _automatic_chunks_allowed(config: Any) -> bool:
+def _automatic_chunks_allowed(config: Any, *, include_cloud: bool = True) -> bool:
     provider = str(getattr(config, "embedding_provider", "") or "").strip().lower()
     provider = embedding_provider_id(provider)
     if not _is_local_embedding_provider(provider):
-        return _cloud_embedding_catchup_enabled(config)
+        return include_cloud and _cloud_embedding_catchup_enabled(config)
     if provider != "ollama":
         return True  # FastEmbed runs in this process
     # Read the base URL exactly as resolve_provider/OllamaProvider do.

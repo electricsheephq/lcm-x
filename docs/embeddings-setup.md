@@ -368,8 +368,10 @@ passes skipped inside the embedded range is not counted, and a dry run of
 `/lcm embed backfill --corpus chunks` gives the exact total), the time and outcome
 of the last incremental pass (`embedding_incremental_last_pass`) and the process's skipped-pass
 count (`embedding_incremental_failures`). `/lcm embed backfill --apply` is still the way to embed
-an existing history in one go. After the regular backlog drains, cloud catch-up retries
-uncertain rows in one pass, at most once per hour for the same database in a running process.
+an existing history in one go. When the regular backlog drains or stops making progress,
+cloud catch-up retries uncertain rows in one pass, at most once per hour for the same
+database in a running process. A row definitively rejected with HTTP 400 waits an hour
+before the same process can automatically send it again.
 Rows still uncertain are shown as awaiting operator retry.
 
 ## Performance & footprint
