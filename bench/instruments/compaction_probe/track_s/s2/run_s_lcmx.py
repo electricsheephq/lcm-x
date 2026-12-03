@@ -400,10 +400,6 @@ def schema_engine(m):
     shell._config = m.config.LCMConfig.from_env()
     return shell
 
-def probe_gold(probe, facts, traps):
-    pid = probe["id"]
-    return probe.get("gold") or probe.get("answer") or facts.get(pid, {}).get("answer") or traps.get(pid, {}).get("answer")
-
 def probe(run: Run, view: list[dict], reader, is_store: bool, src=None) -> list[dict]:
     src_db, src_home, out = (src["db"], src["home"], src["dir"]) if src else (run.db, run.home, run.dir)
     blocks = sum(len(SUMMARY_RE.findall(m["content"] if isinstance(m.get("content"), str) else json.dumps(m.get("content"))))
@@ -411,6 +407,11 @@ def probe(run: Run, view: list[dict], reader, is_store: bool, src=None) -> list[
     fact_rows = deep.facts_at(run.sdir, src["row"]) if src and "checkpoint" in src else None
     facts = {f["id"]: f for f in (fact_rows if fact_rows is not None else jload(run.sdir / "facts.json"))}
     traps = {t["id"]: t for t in jload(run.sdir / "traps.json")}
+
+    def probe_gold(p):
+        pid = p["id"]
+        return p.get("gold") or p.get("answer") or (facts.get(pid) or {}).get("answer") or (traps.get(pid) or {}).get("answer")
+
     receipts = {r["id"]: r for r in run.receipts_out}
     is_open = run.arm["open"]
     oracle = getattr(run.args, "reader", None) == "oracle"
@@ -430,7 +431,7 @@ def probe(run: Run, view: list[dict], reader, is_store: bool, src=None) -> list[
         prompt = b["text"] + "\n" + "\n".join(f"{p['id']}: {p['text']}" for p in b["probes"])
         batch_reader = reader
         if oracle:
-            batch_reader = type(reader)(tuple((p["id"], p["text"], str(probe_gold(p, facts, traps) or ""))
+            batch_reader = type(reader)(tuple((p["id"], p["text"], str(probe_gold(p) or ""))
                                               for p in b["probes"]))
         clone_id = clone_info = answers = err = tools_engine = None
         meta, attempts, reads = {}, [], 0
@@ -459,7 +460,8 @@ def probe(run: Run, view: list[dict], reader, is_store: bool, src=None) -> list[
                         extra["capture_tool_results"] = True
                     got, meta = R.answer(batch_reader, run.system, view, prompt, tools_engine if is_open else None,
                                          schemas, guidance, run.m.tokens.count_tokens, **extra)
-                    tools_used[b["id"]] = tools_used.get(b["id"], 0) + meta.get("tool_calls", 0)
+                    if is_open:
+                        tools_used[b["id"]] = tools_used.get(b["id"], 0) + meta.get("tool_calls", 0)
                     attempts.append(dict(meta))
                     if got is None:
                         raise ValueError("unparseable reader answer")
@@ -501,7 +503,7 @@ def probe(run: Run, view: list[dict], reader, is_store: bool, src=None) -> list[
             f, rc, ans = facts.get(p["id"]) or {}, receipts.get(p["id"]), (answers or {}).get(p["id"])
             results.append({
                 "schema": "s2-result-v1", "kind": "probe", "probe_id": p["id"], "probe_kind": p["kind"],
-                "expect": p["expect"], "gold": probe_gold(p, facts, traps),
+                "expect": p["expect"], "gold": probe_gold(p),
                 **{k: p[k] for k in ("checkpoint_id", "schedule", "compaction_horizon") if k in p},
                 "actual_compactions": actual_horizon(() if run.arm.get("kind") == "control" else run.events,
                     p.get("row_index", f.get("row_index")),
@@ -520,48 +522,6 @@ def probe(run: Run, view: list[dict], reader, is_store: bool, src=None) -> list[
                 "checkpoint_row": src["row"] if src else None, "summary_blocks": blocks,
                 "timing_label": run.timing_label})
     return results
-
-def write_checkpoint(run, cp, reader, summary, is_store):
-    """Write one scorer input from a frozen checkpoint, with an isolation receipt."""
-    out, view = cp["dir"], cp["view"]
-    out.mkdir(parents=True, exist_ok=True)
-    run.receipts_out = cp["receipts"] if is_store else []
-    sha0 = sha(cp["db"])
-    res = probe(run, view, reader, is_store, cp)
-    sha1 = sha(cp["db"])
-    status = "DONE" if sha0 == sha1 and reader.readback.get("pin_ok", True) else "FAILED"
-    evs = run.events[:cp["n_events"]] if is_store else []
-    (out / "continuity").mkdir(exist_ok=True)
-    for e in evs:
-        shutil.copy2(run.dir / "continuity" / f"event-{e['event']}.json", out / "continuity")
-    (out / "assembled_context.json").write_text(json.dumps({"system": run.system, "view": view}))
-    (out / "results.jsonl").write_text("".join(json.dumps(r) + "\n" for r in res))
-    view_tokens = run.ntok([run.sysmsg] + view)
-    prompt_tokens = view_tokens + summary.get("fixed_load_tokens", 0)
-    boundaries = ([b for b in run.session_boundaries if b["row_index"] <= cp["row"]]
-                  if getattr(run.args, "new_at", None) else None)
-    store_summaries = 0
-    if is_store:
-        cp_sids = cp.get("sids") or (run.sid,)
-        cp_slots = ", ".join("?" * len(cp_sids))
-        with db_ro(cp["db"]) as db:
-            store_summaries = db.execute(
-                f"SELECT COUNT(*) FROM summary_nodes WHERE session_id IN ({cp_slots})", cp_sids).fetchone()[0]
-    (out / "summary.json").write_text(json.dumps({**summary, "arm": run.arm,
-        "stop_row_index": cp["row"], "checkpoint": cp["row"],
-        **({"session_boundaries": boundaries} if boundaries is not None else {}),
-        **({"checkpoint_id": cp["checkpoint"]["id"]} if isinstance(cp["checkpoint"]["id"], str) else {}),
-        "events": evs, "receipts": run.receipts_out, "admission": cp["admission"] if is_store else {},
-        "reader_calls": run.reader_calls, "final_context": {"rows": len(view), "tokens": view_tokens},
-        "summary_blocks": res[0]["summary_blocks"] if res else None,
-        **({"summary_tokens": cp["summary_tokens"] if is_store else 0, "prompt_tokens": prompt_tokens}
-           if "summary_tokens" in cp else {}),
-        "store_summaries": store_summaries,
-        "final_continuity": continuity(run.man, run.system, view), "reader_readback": reader.readback, "status": status,
-        "isolation": {"snapshot_sha256_before_probes": sha0, "snapshot_sha256_after_probes": sha1},
-        "finished": time.time()}, indent=1, default=str))
-    print(f"wrote {out} ({len(res)} rows)", flush=True)
-    return status
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
@@ -708,27 +668,69 @@ def main():
     else:
         summary.update(summary_tokens=summary_tokens(run, view),
                        prompt_tokens=summary["final_context"]["tokens"] + args.fixed_load_tokens)
+    reader = R.GLMReader() if args.reader == "glm" else None
     if args.reader in ("fake", "oracle"):
         from s2lib.fakes import OracleReader, Reader
         reader = OracleReader() if args.reader == "oracle" else Reader()
-    elif args.reader == "glm":
-        reader = R.GLMReader()
-    else:
+    elif reader is None:
         reader = (R.SolLowReader if args.reader == "sol-low" else R.AstraLowReader)(run_dir / "reader-scratch")
+
+    def write_checkpoint(cp, store_backed, view_arm=None):
+        """Write one scorer input from a frozen checkpoint, with an isolation receipt."""
+        out, cp_view = cp["dir"], cp["view"]
+        out.mkdir(parents=True, exist_ok=True)
+        run.receipts_out = cp["receipts"] if store_backed else []
+        sha0 = sha(cp["db"])
+        res = probe(run, cp_view, reader, store_backed, cp)
+        sha1 = sha(cp["db"])
+        status = "DONE" if sha0 == sha1 and reader.readback.get("pin_ok", True) else "FAILED"
+        evs = run.events[:cp["n_events"]] if store_backed else []
+        (out / "continuity").mkdir(exist_ok=True)
+        for e in evs:
+            shutil.copy2(run_dir / "continuity" / f"event-{e['event']}.json", out / "continuity")
+        (out / "assembled_context.json").write_text(json.dumps({"system": run.system, "view": cp_view}))
+        (out / "results.jsonl").write_text("".join(json.dumps(r) + "\n" for r in res))
+        view_tokens = run.ntok([run.sysmsg] + cp_view)
+        prompt_tokens = view_tokens + summary.get("fixed_load_tokens", 0)
+        boundaries = ([b for b in run.session_boundaries if b["row_index"] <= cp["row"]]
+                      if getattr(args, "new_at", None) else None)
+        store_summaries = 0
+        if store_backed:
+            cp_sids = cp.get("sids") or (run.sid,)
+            cp_slots = ", ".join("?" * len(cp_sids))
+            store_summaries = db_ro(cp["db"]).execute(
+                f"SELECT COUNT(*) FROM summary_nodes WHERE session_id IN ({cp_slots})", cp_sids).fetchone()[0]
+        checkpoint_id = cp.get("checkpoint", {}).get("id")
+        (out / "summary.json").write_text(json.dumps({**summary, "stop_row_index": cp["row"], "checkpoint": cp["row"],
+            **({"arm": view_arm} if view_arm is not None else {}),
+            **({"session_boundaries": boundaries} if boundaries is not None else {}),
+            **({"checkpoint_id": checkpoint_id} if isinstance(checkpoint_id, str) else {}),
+            "events": evs, "receipts": run.receipts_out, "admission": cp["admission"] if store_backed else {},
+            "reader_calls": run.reader_calls, "final_context": {"rows": len(cp_view), "tokens": view_tokens},
+            "summary_blocks": res[0]["summary_blocks"] if res else None,
+            **({"summary_tokens": cp["summary_tokens"] if store_backed else 0, "prompt_tokens": prompt_tokens}
+               if "summary_tokens" in cp else {}),
+            "store_summaries": store_summaries,
+            "final_continuity": continuity(man, run.system, cp_view), "reader_readback": reader.readback, "status": status,
+            "isolation": {"snapshot_sha256_before_probes": sha0, "snapshot_sha256_after_probes": sha1},
+            "finished": time.time()}, indent=1, default=str))
+        print(f"wrote {out} ({len(res)} rows)", flush=True)
+        return status
+
     for cp in run.snaps if is_store else ():  # S7 D1: one scorer-shaped directory per checkpoint
         run.reader_calls = []
-        if write_checkpoint(run, cp, reader, summary, is_store) == "FAILED":
+        if write_checkpoint(cp, is_store) == "FAILED":
             summary["status"] = "FAILED"
-        if args.paired_views:
+        if getattr(args, "paired_views", False):
             for name in A.PAIRED_VIEWS:
                 if name == arm["name"]:
                     continue
                 run.arm = A.resolve(name)
                 store_backed = run.arm["open"]
-                view = cp["view"] if store_backed else control_view(run.arm, rows[:cp["row"] + 1])
-                source = dict(cp, dir=run_dir / "views" / name / cp["dir"].name, view=view)
+                cp_view = cp["view"] if store_backed else control_view(run.arm, rows[:cp["row"] + 1])
+                source = dict(cp, dir=run_dir / "views" / name / cp["dir"].name, view=cp_view)
                 run.reader_calls = []
-                if write_checkpoint(run, source, reader, summary, store_backed) == "FAILED":
+                if write_checkpoint(source, store_backed, view_arm=run.arm) == "FAILED":
                     summary["status"] = "FAILED"
             run.arm = arm
     if run.snaps:
