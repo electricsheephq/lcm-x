@@ -403,6 +403,14 @@ def select_oldest_leaf_chunk(
     return list(candidate_raw[: tool_group_safe_end(candidate_raw, len(selected))])
 
 
+# The host kinds a refusal log line may print; any other value prints "other" (the field is host data).
+_REFUSAL_LOG_DISPLAY_KINDS = frozenset({
+    "internal_notification", "process_complete", "async_delegation_complete", "background_result", "steer",
+    "failed_turn", "auto_continue", "model_switch", "personality_switch", "skill_invocation", "plugin_card",
+    "compaction_summary", "content_refused", "hidden", "note", "synthesized",
+})
+
+
 class CompactionMixin:
     def _warn_unattributed_leaf(self, rows) -> None:
         # #1147 r1: share the warn-once refusal across admission, rescue and publication.
@@ -2424,6 +2432,9 @@ class CompactionMixin:
         def span(ids):
             return f"{ids[0]}..{ids[-1]}/{len(ids)}" if ids else "none"
 
+        hidden_ids = set(covered).difference(host_store_ids)
+        prefix = mapped[:k_high]
+        unmapped_count = prefix.count(None)
         logger.info(
             "LCM prepared leaf refusal detail: site=%s slice=%s frontier=%d candidate_rows=%d fresh_tail_start=%s "
             "k_high=%d k_low=%d k_high_mapped_id=%s k_high_has_uid=%d tried=%s consumed=%s lineage_n=%s first_diff=%s "
@@ -2435,12 +2446,64 @@ class CompactionMixin:
             _format_prepared_leaf_tried(detail.tried), span(consumed), len(lineage) if consumed is not None else "na",
             first_diff if first_diff is not None else "none", diff_side, role,
             diff_index if diff_index is not None else "none", diff_index is not None, diff_has_uid,
-            mapped[:k_high].count(None),
+            unmapped_count,
             # Include the boundary row. Strictly before k_high there are no above-slice mappings.
             sum(store_id is not None and store_id > covered[-1] for store_id in mapped[:k_high + 1]),
-            len(set(covered).difference(host_store_ids)), bool(probe.blocked_row), probe.excluded, empty_reason,
+            len(hidden_ids), bool(probe.blocked_row), probe.excluded, empty_reason,
             probe.hole if probe.hole is not None else "none",
         )
+        if unmapped_count:
+            self._log_prepared_leaf_unmapped_rows(site, span(covered), candidate_raw, prefix, unmapped_count, hidden_ids)
+
+    def _log_prepared_leaf_unmapped_rows(self, site, slice_span, candidate_raw, prefix, unmapped_count, hidden_ids):
+        limited = len(hidden_ids) > 64
+        hidden = []
+        if hidden_ids and not limited:
+            hidden = self._store.connection.execute(
+                "SELECT store_id, role, content FROM messages WHERE store_id IN (SELECT value FROM json_each(?))",
+                (json.dumps(sorted(hidden_ids)),),
+            ).fetchall()
+
+        emitted = 0
+        for index, mapped_id in enumerate(prefix):
+            if mapped_id is not None:
+                continue
+            row = candidate_raw[index]
+            row_role, content, api_content = row.get("role"), row.get("content"), row.get("api_content")
+            role = row_role if row_role in ("user", "assistant", "tool", "system", "developer", "function") else "na"
+            is_text = isinstance(content, str)
+            content_kind = "str" if is_text else "list" if isinstance(content, list) else "other"
+            display_kind = row.get("display_kind")
+            if display_kind is None:
+                display_kind = "none"
+            elif not isinstance(display_kind, str) or display_kind not in _REFUSAL_LOG_DISPLAY_KINDS:
+                display_kind = "other"  # only a known host kind is printed: the field is host data
+
+            prefixes = []
+            equal_count = -1 if limited else 0
+            if is_text:
+                for store_id, stored_role, stored_text in hidden:
+                    if stored_role != row_role or not isinstance(stored_text, str):
+                        continue
+                    if stored_text == content:
+                        equal_count += 1
+                    elif 0 < len(stored_text) < len(content) and content.startswith(stored_text):
+                        prefixes.append(store_id)
+            logger.info(
+                "LCM prepared leaf refusal unmapped row: site=%s slice=%s prefix_index=%d role=%s "
+                "content_kind=%s content_len=%d has_uid=%d has_api_content=%d api_len=%d display_kind=%s "
+                "hidden_prefix_n=%d hidden_prefix_id=%s hidden_equal_n=%d",
+                site, slice_span, index, role, content_kind, len(content) if is_text else -1,
+                bool(row.get("message_uid")), "api_content" in row,
+                len(api_content) if isinstance(api_content, str) else -1, display_kind,
+                -1 if limited else len(prefixes), prefixes[0] if len(prefixes) == 1 else "none", equal_count,
+            )
+            emitted += 1
+            if emitted == 8:
+                break
+        if unmapped_count > emitted:
+            logger.info("LCM prepared leaf refusal unmapped rows omitted: site=%s slice=%s omitted=%d",
+                        site, slice_span, unmapped_count - emitted)
 
     def _reject_prepared_chain(self, leaf, reason: str) -> None:
         """#787: the first rejection ends the chain from ``leaf`` on, each leaf counted under ``reason``."""

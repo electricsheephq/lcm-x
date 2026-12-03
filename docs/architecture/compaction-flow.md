@@ -185,6 +185,8 @@ run for a window whose preparation line is at or below 30% of the window.
 | `LCM prepared leaf promotion rejected: reason=... leaves=N` | A chain of N prepared leaves was dropped |
 | `LCM prepared leaf refusal detail: site=... slice=... tried=... first_diff=...` | The row at which the chain was refused and, where the line can tell, the check that failed (`site=match` for the probe, `site=input` for the real leaf input). For `site=match`, `tried` names the check. For `site=input`, `tried` is `na` and `empty_reason` names only the tool-group check (`removed_tool_group`) or an empty summary input (`empty_summary_input`); for the other two checks it is `none`, and `first_diff` gives the first row that differs, if one does |
 
+The detail line is followed by up to eight unmapped host-row diagnostics with metadata and hidden store-row match counts, plus an omission count when more rows qualify.
+
 | Refusal reason | What it means |
 | --- | --- |
 | `host_unit_split` | The probe or the real leaf input failed one of the three checks above. For the probe, `tried` in the detail line names the check: `unequal` (the rows a leaf would consume are not exactly the slice), `tool_group` or `removed_tool_group` (a tool call would be separated from its result), `row_unrepresented` (a removed host row is not in the prepared summary's sources). For the real leaf input, `empty_reason` is `removed_tool_group` for the tool-group check and `none` for the other two |
