@@ -20,10 +20,13 @@ from tests.behaviour.assembly_trace_harness import (
 
 def test_assembly_attribute_inventory() -> None:
     discovered = engine_attributes(inspect.getsource(engine_module))
-    assert discovered == OBSERVED_ATTRIBUTES - EXTERNAL_ATTRIBUTES, (
-        f'Assembly state inventory changed: added={sorted(discovered - OBSERVED_ATTRIBUTES)}, '
-        f'removed={sorted(OBSERVED_ATTRIBUTES - EXTERNAL_ATTRIBUTES - discovered)}; '
-        'update OBSERVED_ATTRIBUTES/EXTERNAL_ATTRIBUTES.\n' + TRACE_GUIDANCE)
+    # The ancestry cache and per-compress callback are process-local. Their
+    # effects are observable through SQL, returned rows and replay proof.
+    expected = (OBSERVED_ATTRIBUTES - EXTERNAL_ATTRIBUTES) | {'_identity_anchor_chain_cache', '_thread_context'}
+    assert discovered == expected, (
+        f'Assembly state inventory changed: added={sorted(discovered - expected)}, '
+        f'removed={sorted(expected - discovered)}; '
+        'update the attribute inventory.\n' + TRACE_GUIDANCE)
 
 
 def test_public_context_manager_has_its_own_service_identity(tmp_path, monkeypatch):

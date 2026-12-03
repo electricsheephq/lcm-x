@@ -11729,6 +11729,78 @@ class LCMEngine(
             kept.append(row)
         return messages if len(kept) == len(messages) else kept
 
+    def _escape_witness_key(self, row, *, stored=False):
+        content = normalize_content_value(row.get("content")) or ""
+        if (row.get("api_content") is not None or self._lcm_generated_marker(row)
+                or survival_codec.projection_mark_candidates(content, row.get("tool_calls"))
+                or content == _HERMES_PRUNED_TOOL_PLACEHOLDER or extract_externalized_ref(content)
+                or _is_hermes_persisted_output_marker(content)):
+            return None
+        return (row.get("observed_at") if stored else _normalize_observed_at(row.get("timestamp")),
+                self._retained_escape_digest(_emission_identity(row)))
+
+    def _escape_witnesses_remain(self, witnesses, rows):
+        counts = Counter(self._escape_witness_key(row) for row in rows)
+        return all(counts[key] == 1 for key in witnesses)
+
+    def _visible_escape_leaves(self, nodes, retained):
+        """Return omitted leaf ids and their unique, unmodified occurrence keys."""
+        if not nodes or not retained or not self._retained_escape_enabled:
+            return {}
+        leaves = [node for node in nodes if node.source_type == "messages"
+                  and 0 < len(node.source_ids) <= len(retained)]
+        if not leaves:
+            return {}
+
+        cache = getattr(self, "_retained_escape_memos", {})
+        sessions = [self._session_id, *self._identity_anchor_chain_cached()]
+        keys = [self._replay_snapshot_metadata_key("retained_escape", session) for session in sessions]
+        memo = {digest: sid for key in reversed(keys) for digest, sid in cache.get(key, {}).items()}
+        if (any(node.source_token_count == 0 for node in leaves)
+                and (any(key not in cache for key in keys) or not getattr(self, "_identity_anchor_chain_cache", None))):
+            memo = self._retained_escape_memo()
+        escaped_ids = set(memo.values())
+        leaves = [node for node in leaves if escaped_ids.intersection(node.source_ids)]
+        if not leaves:
+            return {}
+
+        candidates = defaultdict(list)
+        for row in retained:
+            if (key := self._escape_witness_key(row)) is None:
+                continue
+            form = self._message_replay_identity(row, strip_carrier=False, allow_pruned_tool_alias=False)
+            if (digest := self._retained_escape_digest(form)) in memo and not _has_lossy_redacted_identity(form):
+                candidates[key].append((row, memo[digest]))
+        if len(candidates) < min(len(node.source_ids) for node in leaves):
+            return {}
+        owners = {key: matches[0][1] for key, matches in candidates.items()
+                  if len(matches) == 1 and not self._identity_is_lcm_scaffold(matches[0][0])}
+        ids = sorted({sid for node in leaves for sid in node.source_ids})
+        rows = [row for start in range(0, len(ids), 500)
+                for row in self._store.get_batch(ids[start:start + 500]).values()]
+        found = {row["store_id"]: key for row in rows
+                 if (key := self._escape_witness_key(row, stored=True)) in owners
+                 and (key[0] is not None or owners[key] == row["store_id"])}
+        if not any(set(node.source_ids) <= found.keys() for node in leaves):
+            return {}
+
+        wanted = set(found.values())
+        sessions = {self._session_id, *self._identity_anchor_chain_cached(), *(row["session_id"] for row in rows)}
+        stamps = [stamp for stamp, _ in wanted if stamp is not None]
+        stamped = self._store.find_rows_by_observed_at(
+            self._conversation_id or "", sessions, stamps, ensure_schema=False)
+        pool = {row["store_id"]: row for row in stamped
+                if row["observed_at"] == stamped.canonical_stamps[row["store_id"]]}
+        if any(stamp is None for stamp, _ in wanted):
+            for session in sorted(sessions):
+                unstamped_pool = self._store.get_session_messages(session, limit=10_001)
+                if len(unstamped_pool) > 10_000:
+                    return {}  # Cannot prove uniqueness across a truncated session.
+                pool.update((row["store_id"], row) for row in unstamped_pool if row["observed_at"] is None)
+        counts = Counter(self._escape_witness_key(row, stored=True) for row in pool.values())
+        return {node.node_id: {found[sid] for sid in node.source_ids}
+                for node in leaves if all(sid in found and counts[found[sid]] == 1 for sid in node.source_ids)}
+
     @payload_lookup_scope()
     def _assemble_context(
         self,
@@ -11742,6 +11814,8 @@ class LCMEngine(
         _reply_rejected: tuple = (),
         _prepared_tail: Optional[List[Dict[str, Any]]] = None,
         _choose_stub_replay: Callable | None = None,
+        _render_escape_leaves: bool = False,
+        _anchor_source: Optional[List[Dict[str, Any]]] = None,
     ) -> List[Dict[str, Any]]:
         """Build the active context from DAG summaries + fresh tail. ``persist=False`` (#671: the stub-first
         trial) writes nothing: no payload file, fold lineage, snapshot digest or emission candidates, no recall.
@@ -11794,7 +11868,8 @@ class LCMEngine(
         assembly_tail_messages = (_prepared_tail if _prepared_tail is not None else
                                   self._stub_large_tool_results_for_active_replay(tail_messages, write=persist))
         tail_for_selection = assembly_tail_messages
-        anchor_source = getattr(self, "_pending_context_anchor_messages", None)
+        anchor_source = (_anchor_source if _anchor_source is not None else
+                         getattr(self, "_pending_context_anchor_messages", None))
         if anchor_source is None:
             anchor_source = tail_messages
         anchor_part: Optional[str] = None
@@ -11880,13 +11955,21 @@ class LCMEngine(
         active_summary_node_ids: set = set()
         # #750: every depth in the session, deepest first; get_session_nodes() stops at 1000 rows.
         depths = self._dag.get_session_depths(self._session_id)[::-1]
+        omitted = {}
         if depths:
             # Group by depth, take the most recent uncondensed at each level
             # For active context, we want the highest-level summaries
             # that haven't been condensed into even higher levels
             for group, d in enumerate(depths):
                 uncondensed = self._dag.get_uncondensed_at_depth(self._session_id, d, newest=True)
+                if d == 0 and not _render_escape_leaves:
+                    try:
+                        omitted = self._visible_escape_leaves(uncondensed, [*result, *tail_selected])
+                    except Exception:
+                        logger.debug("LCM could not prove retained escape witnesses", exc_info=True)
                 for node in uncondensed:
+                    if node.node_id in omitted:
+                        continue
                     part_keys.append((group, node.node_id))
                     summary_parts.append(_summary_part_text(node))
 
@@ -11924,6 +12007,7 @@ class LCMEngine(
             return self._assemble_context(
                 system_msg, tail_messages, assembly_cap_override, include_lcm_note, retained_user_message,
                 stub_over_cap_tool_results, persist, _reply_rejected, _prepared_tail=assembly_tail_messages,
+                _render_escape_leaves=_render_escape_leaves, _anchor_source=anchor_source,
                 **({"_choose_stub_replay": _choose_stub_replay} if _choose_stub_replay is not None else {}))
 
         # Proactive memory injection (SPEC F, default-off). One bounded block is
@@ -11960,6 +12044,18 @@ class LCMEngine(
         )
         self._mint_assembled_engine_uids(result, emission_candidates, summary_message, carried_tail,
                                          proactive_msg, generated_context_row, tail_selected)
+        if omitted:
+            witnesses = set().union(*omitted.values())
+
+            def render_escape_leaves():
+                return self._assemble_context(
+                    leading_msg, tail_messages, assembly_cap_override, False, retained_user_message,
+                    stub_over_cap_tool_results, persist, _reply_rejected, _prepared_tail=_prepared_tail,
+                    _choose_stub_replay=_choose_stub_replay, _render_escape_leaves=True, _anchor_source=anchor_source,
+                )
+
+            if not result and tail_selected and tail_selected[0].get("role") in {"assistant", "tool"}:
+                return render_escape_leaves()
         result.extend(tail_selected)
 
         generated_rows = [row for row in result if any(row is source for source in
@@ -12006,9 +12102,12 @@ class LCMEngine(
             return self._assemble_context(  # #1162 E: the next step, or the base output with the residual log
                 system_msg, tail_messages, assembly_cap_override, include_lcm_note, retained_user_message,
                 stub_over_cap_tool_results, persist, (*kept_reply["rejected"], f"step{kept_reply['step']}={why}"),
-                _prepared_tail=_prepared_tail,
+                _prepared_tail=_prepared_tail, _render_escape_leaves=_render_escape_leaves,
+                _anchor_source=anchor_source,
                 **({"_choose_stub_replay": _choose_stub_replay} if _choose_stub_replay is not None else {}))
 
+        if omitted and not self._escape_witnesses_remain(witnesses, result):
+            return render_escape_leaves()
         if not persist:
             if stub_replay is None:
                 _stamp_generated_model_only(result, generated_rows)
@@ -12018,6 +12117,11 @@ class LCMEngine(
             result, folded_result_index, folded_original_tail, folded_source_store_id, generated_rows,
         )
 
+        if omitted and not self._escape_witnesses_remain(witnesses, result):
+            return render_escape_leaves()
+        if compaction._compaction_binding_check.get()[0] is self:
+            self._thread_context.foreground_budget.escape_omission = (
+                (witnesses, render_escape_leaves) if omitted else None)
         # Decide only after the final cleanup, including fold recovery. Trial
         # assemblies above use the same decision without publishing proof.
         if stub_replay is None or result is not stub_replay:
