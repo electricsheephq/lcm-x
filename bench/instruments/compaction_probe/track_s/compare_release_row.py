@@ -14,7 +14,8 @@ PAYLOAD_NAME = re.compile(r"[0-9]{8}_[0-9]{6}_(.+_[0-9a-f]{12})_[0-9a-f]+\.json"
 SUMMARY_TIMES = (
     "started", "finished", "replay_wall_s", "events.[].t_start", "events.[].t_end",
     "events.[].compress_wall_s", "events.[].levels.[].wall_s", "events.[].summariser_calls.[].t_start",
-    "events.[].summariser_calls.[].timeout_s", "reader_calls.[].calls.[].latency_s",
+    "events.[].summariser_calls.[].timeout_s", "events.[].summariser_calls.[].latency_s",
+    "reader_calls.[].calls.[].latency_s",
 )
 ANSWER_TIMES = ("wall_s", "attempts.[].wall_s", "attempts.[].usage.latency_s",
                 "attempts.[].reader_calls.[].latency_s", "reader_calls.[].latency_s")
@@ -232,8 +233,9 @@ def main(argv=None):
     parser.add_argument("--replay-material", type=Path, help="replay both source trees on synthetic seed-1 material")
     args = parser.parse_args(argv)
     if args.replay_material:
+        receipt = args.out.resolve()
         result = replay_comparison(args.base.resolve(), args.candidate.resolve(), args.replay_material.resolve(),
-                                   args.out.resolve().with_suffix(""))
+                                   receipt.with_name(receipt.name + ".replays"))
     else:
         result = compare_release_rows(args.base, args.candidate)
     with args.out.open("x") as output:

@@ -48,11 +48,13 @@ def load_engine(arm=None, *, allow_bench_edits=False):
                           capture_output=True, text=True, check=True).stdout.strip()
     if head != PINNED:
         raise SystemExit(f"worktree HEAD {head} != pinned {PINNED}")
-    scope = ["--", ".", ":(exclude)bench/**", ":(exclude)tests/**"] if allow_bench_edits else ["--untracked-files=no"]
+    scope = (["--untracked-files=normal", "--", ".", ":(exclude)bench/**", ":(exclude)tests/**"]
+             if allow_bench_edits else ["--untracked-files=no"])
     dirty = subprocess.run(["git", "--no-optional-locks", "-C", str(WORKTREE), "status", "--porcelain", *scope],
                            capture_output=True, text=True, check=True).stdout.strip()
     if dirty:
-        raise SystemExit("product worktree has tracked changes; refusing to import")
+        kind = "changes" if allow_bench_edits else "tracked changes"
+        raise SystemExit(f"product worktree has {kind}; refusing to import")
     if "hermes_lcm" not in sys.modules:
         spec = importlib.util.spec_from_file_location(
             "hermes_lcm", str(WORKTREE / "__init__.py"), submodule_search_locations=[str(WORKTREE)])

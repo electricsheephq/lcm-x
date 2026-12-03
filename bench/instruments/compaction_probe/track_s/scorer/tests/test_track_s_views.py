@@ -484,3 +484,247 @@ def test_release_row_replay_receipt_records_source_pins(tmp_path, monkeypatch):
     assert result["candidate_base_sha"] == candidate_sha
     assert result["candidate_dirty"] is True
     assert {case: item["passed"] for case, item in result["cases"].items()} == {"success": True, "reader-error": True}
+
+
+@pytest.mark.parametrize("filename", ["receipt", "receipt.json", "receipt.part.json"])
+def test_b1_release_receipt_and_replays_have_distinct_paths(tmp_path, monkeypatch, filename):
+    import compare_release_row as comparison
+
+    receipt = tmp_path / filename
+
+    def replay(_base, _candidate, _material, directory):
+        directory.mkdir()
+        return dict(passed=True, json_value_diffs={}, json_key_diffs={})
+
+    monkeypatch.setattr(comparison, "replay_comparison", replay)
+    assert comparison.main(["base", "candidate", "--out", str(receipt), "--replay-material", "material"]) == 0
+    assert views.load(receipt)["passed"]
+    assert (tmp_path / f"{filename}.replays").is_dir()
+
+
+def test_b2_release_comparison_normalises_summariser_latency(tmp_path):
+    base, candidate = tmp_path / "base", tmp_path / "candidate"
+    for path, latency in ((base, 0.1), (candidate, 0.2)):
+        fx.wj(path / "summary.json", {"events": [{"summariser_calls": [{"latency_s": latency, "output": "same"}]}]})
+    receipt = compare_release_rows(base, candidate)
+    assert receipt["passed"]
+    assert "events.[].summariser_calls.[].latency_s" in receipt["normalised_fields"]["summary.json times and durations"]
+    fx.wj(candidate / "summary.json", {"events": [{"summariser_calls": [{"latency_s": 0.2, "output": "changed"}]}]})
+    assert compare_release_rows(base, candidate)["json_value_diffs"] == {
+        "summary.json": [("events", 0, "summariser_calls", 0, "output")]}
+
+
+@pytest.fixture
+def checkpoint_fixture(tmp_path):
+    material = fx.material(tmp_path)
+    out, run = tmp_path / "out", tmp_path / "run"
+    (out / "scores").mkdir(parents=True)
+    snapshot = run / "cp-176" / "store" / "lcm.db"
+    snapshot.parent.mkdir(parents=True)
+    snapshot.write_text("synthetic snapshot")
+    sha, material_sha = views.digest(snapshot), views.digest(material / "material.manifest.json")
+    directories = {}
+    for name in views.PAIRED_VIEWS:
+        directory = (run if name == views.PAIRED_ARM else run / "views" / name) / "cp-176"
+        directories[name] = directory
+        fx.wj(directory / "summary.json", dict(
+            status="DONE", checkpoint=176, material_sha256=material_sha, arm={"name": name},
+            isolation=dict(snapshot_sha256_before_probes=sha, snapshot_sha256_after_probes=sha),
+        ))
+        fx.wl(directory / "results.jsonl", [
+            dict(schema="s2-result-v1", probe_id=pid, probe_kind="canary", checkpoint_row=176,
+                 expect="value", gold=gold, batch_id=fx.batch_of(pid), arm=name, status="OK", error=None, answer=gold)
+            for pid, gold in (fx.GOOD | fx.GOOD_CONT).items()
+        ])
+    facts = views.load(material / "facts.json")
+
+    def report(baseline=None):
+        return views.report_checkpoint(run, material, material_sha, facts, out, 176, baseline)
+
+    return directories, out, report
+
+
+def saved_rows(directory):
+    return [json.loads(line) for line in (directory / "results.jsonl").read_text().splitlines()]
+
+
+def test_b3_truncated_batch_keeps_answered_probes(checkpoint_fixture):
+    directories, out, report = checkpoint_fixture
+    path = directories[views.OPEN] / "results.jsonl"
+    rows = saved_rows(path.parent)
+    error = "READER_TRUNCATED: completion cap 8192 reached"
+    for row in rows:
+        if row["probe_id"] in {"X-F1", "X-T0"}:
+            row.update(status="ERROR", error=error, answer=" ", reader_rereads=1)
+    fx.wl(path, rows)
+
+    result = report()
+    opened = result["views"][views.OPEN]
+    assert opened["status"] == "PARTIAL"
+    assert opened["total"] == {"correct": 5, "scheduled": 6, "scored": 5}
+    assert opened["facts_not_scored"] == 1
+    assert opened["unscored_probes"] == {"X-F1": error, "X-T0": error}
+    assert opened["failed_batches"] == {}
+    assert result["flips"]["comparable"] == 5
+    assert views.load(out / "scores" / f"cp-176-{views.OPEN}.json")["probes"]["X-F0"]["success"]
+    assert result["views"]["C0"]["total"]["scored"] == 6
+
+
+@pytest.mark.parametrize("first_kept", [False, True])
+def test_b4_zero_budget_reread_excludes_only_its_answers(
+        monkeypatch, probe_fixture, checkpoint_fixture, first_kept):
+    runner, run = probe_fixture
+    run.args.paired_views = True
+    directories, _, report = checkpoint_fixture
+    run.dir = directories[views.OPEN]
+    initial = saved_rows(run.dir)
+    probes = [dict(id=r["probe_id"], kind="canary", expect="value", gold=r["gold"], text="What?")
+              for r in initial if r["probe_id"] in {"X-F0", "X-F1"}]
+    monkeypatch.setattr(runner, "batches_for", lambda *_: [dict(id="X-B0", text="", probes=probes)])
+    budgets = []
+
+    def answer(*_, tool_budget):
+        budgets.append(tool_budget)
+        if len(budgets) == 1:
+            meta = dict(tool_calls=20, tool_log=[{"status": "OK"}] * 20,
+                        reader_calls=[{"completion_tokens": 8192}])
+            if first_kept:
+                return {"X-F0": fx.GOOD["X-F0"]}, meta
+            error = RuntimeError("interrupted after 20 tool calls")
+            error.answer_meta = meta
+            raise error
+        return {p["id"]: p["gold"] for p in probes}, dict(tool_calls=0, budget_refusals=1, runaway_guard_hit=True)
+
+    monkeypatch.setattr(runner.R, "answer", answer)
+    results = runner.probe(run, [], SimpleNamespace(readback={}), True)
+    assert budgets == [20, 0]
+    assert all(row["answer"] == row["gold"] for row in results)
+    by_id = {row["probe_id"]: row for row in results}
+    for row in initial:
+        if actual := by_id.get(row["probe_id"]):
+            row["answer"] = actual["answer"]
+            if "unscored_reason" in actual:
+                row["unscored_reason"] = actual["unscored_reason"]
+    fx.wl(run.dir / "results.jsonl", initial)
+
+    result = report()
+    opened = result["views"][views.OPEN]
+    excluded = {"X-F1"} if first_kept else {"X-F0", "X-F1"}
+    assert opened["status"] == "PARTIAL"
+    assert opened["unscored_probes"] == dict.fromkeys(excluded, "tool budget spent")
+    assert opened["total"]["correct"] == result["flips"]["comparable"] == 6 - len(excluded)
+    assert result["open_tools"]["X-B0"] == dict(calls=20, dispatched=20, rejected=0, refused=1, cap_hit=True)
+
+
+def test_b5_failed_open_view_keeps_tool_usage(checkpoint_fixture):
+    directories, out, report = checkpoint_fixture
+    directory = directories[views.OPEN]
+    rows = saved_rows(directory)
+    for row in rows:
+        row.update(status="ERROR", error="planted reader error", answer=None)
+    fx.wl(directory / "results.jsonl", rows)
+    fx.wj(directory / "answers" / "X-B0.json", {"batch": "X-B0", "attempts": [
+        {"tool_log": [{"status": "OK"}, {"status": "REFUSED"}], "budget_refusals": 1}]})
+
+    result = report()
+    assert result["views"][views.OPEN]["status"] == "FAILED"
+    assert result["open_tools"] == {"X-B0": dict(calls=2, dispatched=1, rejected=0, refused=2, cap_hit=True)}
+    assert not (out / "scores" / f"cp-176-{views.OPEN}.json").exists()
+    markdown = views.markdown(dict(seed=1, lane="fake", reader="fake", checkpoints={176: result}))
+    assert "X-B0 used 2 tool slots, dispatched 1, rejected 0, refused 2, cap hit." in markdown
+
+
+def test_b6_rejected_scorecard_is_saved_and_excluded(checkpoint_fixture):
+    directories, out, report = checkpoint_fixture
+    summary = directories[views.OPEN] / "summary.json"
+    fx.wj(summary, dict(views.load(summary), admission={"facts_not_admitted": ["X-F5"]}))
+    baseline = out / "baseline"
+    fx.wj(baseline / "score-176.json", dict(arm=views.PAIRED_ARM, reader="FAKE", checkpoint_row=176, seed=-1))
+
+    result = report(baseline)
+    assert result["views"][views.OPEN]["status"] == result["views"][views.PAIRED_ARM]["status"] == "FAILED"
+    rejected = views.load(out / "scores" / f"cp-176-{views.OPEN}.raw.json")
+    assert rejected["metrics"]["facts_kept"]["lost_before_compaction"]["ids"] == ["X-F5"]
+    assert (out / "scores" / f"cp-176-{views.PAIRED_ARM}.raw.json").exists()
+    assert not (out / "scores" / f"cp-176-{views.OPEN}.json").exists()
+    assert result["views"][views.OPEN]["total"] == dict(correct=None, scheduled=6, scored=0)
+    assert result["flips"] is None and result["plain_baseline"] is None
+
+
+def test_b7_reused_output_preserves_existing_reports(tmp_path, monkeypatch, capsys):
+    monkeypatch.delenv("TRACK_S_MATERIAL", raising=False)
+    out = tmp_path / "out"
+    args = ["--seed", "1", "--out", str(out), "--lane", "fake", "--reader", "fake"]
+    assert views.main(args) == 1
+    assert "TRACK_S_MATERIAL" in views.load(out / "views.json")["error"]
+    paths = [out / "views.json", out / "views.md"]
+    for path in paths:
+        path.write_text(f"previous {path.name}")
+    before = [(path.read_bytes(), path.stat().st_mtime_ns) for path in paths]
+    assert views.main(args) == 1
+    assert "output path already exists" in capsys.readouterr().err
+    assert [(path.read_bytes(), path.stat().st_mtime_ns) for path in paths] == before
+    assert sorted(p.name for p in out.iterdir()) == ["views.json", "views.md"]
+
+
+def test_b8_c0_fit_includes_each_batch_prompt(monkeypatch, probe_fixture, checkpoint_fixture):
+    runner, run = probe_fixture
+    directories, out, report = checkpoint_fixture
+    directory = directories["C0"]
+    rows = saved_rows(directory)
+    run.dir, run.arm, run.args.reader = directory, runner.A.resolve("C0"), "sol-low"
+    run.sysmsg = {"role": "system", "content": "system text"}
+    context = [{"role": "assistant", "content": "transcript text"}]
+    run.ntok = lambda messages: sum(len(m["content"]) for m in messages)
+    batches = [
+        dict(id=row["batch_id"], text="x" * (100 if row["probe_id"] == "X-F1" else 1),
+             probes=[dict(id=row["probe_id"], kind="canary", expect="value", gold=row["gold"], text="What?")])
+        for row in rows if row["probe_id"] in {"X-F1", "X-F3"}
+    ]
+    monkeypatch.setattr(runner, "batches_for", lambda *_: batches)
+    monkeypatch.setitem(runner.R.READER_WINDOW, "sol-low", runner.R.ANSWER_RESERVE + 50)
+    sent = []
+
+    def answer(_reader, _system, _view, prompt, *_args):
+        sent.append(prompt)
+        return {"X-F3": fx.GOOD["X-F3"]}, {}
+
+    monkeypatch.setattr(runner.R, "answer", answer)
+    refused, fits = runner.probe(run, context, SimpleNamespace(readback={}), False)
+    assert sent == ["x\nX-F3: What?"]
+    assert refused["status"] == "UNAVAILABLE" and refused["answer"] is None
+    assert fits["status"] == "OK"
+    for row in rows:
+        if row["batch_id"] == refused["batch_id"]:
+            row.update(status=refused["status"], error=refused["error"], answer=None)
+    fx.wl(directory / "results.jsonl", rows)
+    result = report()
+    full = result["views"]["C0"]
+    assert full["status"] == "PARTIAL"
+    assert full["total"] == dict(correct=3, scheduled=6, scored=3)
+    assert full["unscored_probes"] == dict.fromkeys(fx.BATCHES[0], "does not fit")
+    assert "X-F1: does not fit" in views.markdown(
+        dict(seed=1, lane="codex-sol", reader="sol-low", checkpoints={176: result}))
+    assert (out / "scores" / "cp-176-C0.json").exists()
+
+
+def test_b9_paired_checkout_overrides_untracked_setting(monkeypatch, tmp_path):
+    from s2.s2lib import seam
+
+    pin = "f" * 40
+    monkeypatch.delitem(sys.modules, "hermes_lcm", raising=False)
+    monkeypatch.setattr(seam, "WORKTREE", tmp_path)
+    monkeypatch.setattr(seam, "PINNED", pin)
+    monkeypatch.setenv("GIT_CONFIG_COUNT", "1")
+    monkeypatch.setenv("GIT_CONFIG_KEY_0", "status.showUntrackedFiles")
+    monkeypatch.setenv("GIT_CONFIG_VALUE_0", "no")
+
+    def git(cmd, **_kwargs):
+        if cmd[-2:] == ["rev-parse", "HEAD"]:
+            return SimpleNamespace(stdout=pin)
+        assert cmd[-5:] == ["--untracked-files=normal", "--", ".", ":(exclude)bench/**", ":(exclude)tests/**"]
+        return SimpleNamespace(stdout="?? new_product.py\n")
+
+    monkeypatch.setattr(seam.subprocess, "run", git)
+    with pytest.raises(SystemExit, match="product worktree has changes"):
+        seam.load_engine({"worktree": tmp_path, "sha": pin}, allow_bench_edits=True)

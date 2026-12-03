@@ -412,15 +412,17 @@ def probe(run: Run, view: list[dict], reader, is_store: bool, src=None) -> list[
         pid = p["id"]
         return p.get("gold") or p.get("answer") or (facts.get(pid) or {}).get("answer") or (traps.get(pid) or {}).get("answer")
 
+    def answered(a):  # as score_s reads it: any value except None or a blank string
+        return a is not None and (not isinstance(a, str) or bool(a.strip()))
+
     receipts = {r["id"]: r for r in run.receipts_out}
     is_open = run.arm["open"]
     oracle = getattr(run.args, "reader", None) == "oracle"
     schemas = [s for s in run.m.engine.LCMEngine.get_tool_schemas(run.engine) if s.get("name") in R.PUBLIC_TOOLS] \
         if is_open else None
     guidance = run.m.guidance.get_recall_policy() if is_open else ""
-    ctx_tokens = run.ntok([run.sysmsg] + view)
     window = R.READER_WINDOW.get(run.args.reader) if run.arm["name"] == "C0" else None
-    unavailable = window is not None and ctx_tokens + R.ANSWER_RESERVE > window
+    paired = getattr(run.args, "paired_views", False)
     (out / "answers").mkdir(exist_ok=True)
     results = []
     batches = batches_for(run.sdir, src["checkpoint"]) if src and "checkpoint" in src else batches_for(run.sdir)
@@ -429,12 +431,16 @@ def probe(run: Run, view: list[dict], reader, is_store: bool, src=None) -> list[
     for b in batches:  # failed batches append one fresh re-read at this same checkpoint
         suffix = ".reread" if b.get("reread") else ""
         prompt = b["text"] + "\n" + "\n".join(f"{p['id']}: {p['text']}" for p in b["probes"])
+        unavailable = False
+        if window is not None:
+            ctx_tokens = run.ntok([run.sysmsg, *view, {"role": "user", "content": prompt}])
+            unavailable = ctx_tokens + R.ANSWER_RESERVE > window
         batch_reader = reader
         if oracle:
             batch_reader = type(reader)(tuple((p["id"], p["text"], str(probe_gold(p) or ""))
                                               for p in b["probes"]))
         clone_id = clone_info = answers = err = tools_engine = None
-        meta, attempts, reads = {}, [], 0
+        meta, attempts, reads, starved = {}, [], 0, set()
         if unavailable:
             err = f"UNAVAILABLE: C0 context {ctx_tokens} tokens + reserve > {run.args.reader} window"
         else:
@@ -449,9 +455,6 @@ def probe(run: Run, view: list[dict], reader, is_store: bool, src=None) -> list[
                     st = tools_engine.get_status()
                     clone_info = {"store_messages": st.get("store_messages"), "dag_nodes": st.get("dag_nodes")}
                 answers, cap_hit = {}, False
-
-                def answered(a):  # as score_s reads it: None or a blank string is unanswered; any other value is an answer
-                    return a is not None and (not isinstance(a, str) or bool(a.strip()))
 
                 for attempt in range(1 if b.get("reread") else 2):  # the cap retry shares the one re-read budget
                     reads += 1
@@ -468,6 +471,8 @@ def probe(run: Run, view: list[dict], reader, is_store: bool, src=None) -> list[
                     for pid, a in (got or {}).items():
                         if not answered(answers.get(pid)):
                             answers[pid] = a
+                            if paired and extra.get("tool_budget") == 0 and answered(a):
+                                starved.add(pid)
                     capped = ((meta.get("reader_calls") or [meta.get("usage")])[-1] or {}).get("completion_tokens", 0) >= 8192
                     complete = all(answered(answers.get(p["id"])) for p in b["probes"])
                     cap_hit = cap_hit or capped
@@ -501,6 +506,7 @@ def probe(run: Run, view: list[dict], reader, is_store: bool, src=None) -> list[
             continue
         for p in b["probes"]:
             f, rc, ans = facts.get(p["id"]) or {}, receipts.get(p["id"]), (answers or {}).get(p["id"])
+            row_error = None if paired and answered(ans) else err
             results.append({
                 "schema": "s2-result-v1", "kind": "probe", "probe_id": p["id"], "probe_kind": p["kind"],
                 "expect": p["expect"], "gold": probe_gold(p),
@@ -509,8 +515,10 @@ def probe(run: Run, view: list[dict], reader, is_store: bool, src=None) -> list[
                     p.get("row_index", f.get("row_index")),
                     src["row"] if src else len(run.rows)-1) if p.get("row_index", f.get("row_index")) is not None else None,
                 **{k: f.get(k) for k in ("stale", "placement", "row_role")}, "fact_class": f.get("class"),
-                "answer": ans, "answered": ans is not None, "timed_out": bool(err and "timeout" in err.lower()),
-                "error": err, "status": "UNAVAILABLE" if unavailable else ("ERROR" if err else "OK"), "reader_rereads": int(bool(b.get("reread") or reads > 1)),
+                "answer": ans, "answered": ans is not None, "timed_out": bool(row_error and "timeout" in row_error.lower()),
+                "error": row_error, "status": "UNAVAILABLE" if unavailable else ("ERROR" if row_error else "OK"),
+                **({"unscored_reason": "tool budget spent"} if p["id"] in starved else {}),
+                "reader_rereads": int(bool(b.get("reread") or reads > 1)),
                 "arm": run.arm["name"], "arm_kind": run.arm["kind"], "seed": run.seed, "run": run.args.run,
                 "run_id": run.run_id, "lane": run.args.lane, "reader": run.args.reader,
                 "reader_readback": dict(reader.readback), "batch_id": b["id"], "clone_id": clone_id,
