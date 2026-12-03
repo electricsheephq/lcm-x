@@ -262,13 +262,15 @@ class Events:
 class Gateway(AD.AcpProcess):
     """``python -m tui_gateway.entry``: the same newline JSON-RPC framing and process-group lifecycle as AcpProcess,
     plus ``event`` notifications (``params.type``, ``params.session_id``), of which the turn-ending ones are kept: a
-    turn is over once ``message.complete`` and then a settled ``session.info`` (``running`` false) have arrived."""
+    turn is over once ``message.complete`` and then a settled ``session.info`` (``running`` false) have arrived, in
+    that order. Each kept event carries ``_seq``, its arrival order, so a wait can refuse events read before a point."""
 
     KEEP = frozenset({"gateway.ready", "message.complete", "error", "session.info"})
 
     def __init__(self, *a, **kw):
         super().__init__(*a, **kw)
         self.events: list[dict] = []
+        self.seq = 0
 
     def _pump(self, deadline: float) -> dict | None:
         msg = self._read(deadline)
@@ -278,7 +280,8 @@ class Gateway(AD.AcpProcess):
                              "error": {"code": -32601, "message": "gate-kit driver has no client handler"}})
             elif msg["method"] == "event" and (p := msg.get("params") or {}).get("type") in self.KEEP and not (
                     p["type"] == "session.info" and (p.get("payload") or {}).get("running") is not False):
-                self.events.append(p)
+                self.seq += 1
+                self.events.append({**p, "_seq": self.seq})
             return None
         return msg
 
@@ -294,11 +297,12 @@ class Gateway(AD.AcpProcess):
                 raise AD.JsonRpcError(method, msg["error"])
             return msg.get("result") if isinstance(msg.get("result"), dict) else {}
 
-    def wait(self, kinds: tuple, sid: str | None, timeout: float) -> dict:
+    def wait(self, kinds: tuple, sid: str | None, timeout: float, after: int = 0) -> dict:
+        """The first kept event of these kinds for ``sid`` that arrived after event number ``after``."""
         deadline = time.monotonic() + timeout
         while True:
             for i, e in enumerate(self.events):
-                if e.get("type") in kinds and e.get("session_id") == sid:
+                if e.get("type") in kinds and e.get("session_id") == sid and e.get("_seq", 0) > after:
                     return self.events.pop(i)
             self._pump(deadline)
 
@@ -435,7 +439,11 @@ class Driver:
                 end = self.tui.wait(("message.complete", "error"), rt, self.timeout)
                 stop = (end.get("payload") or {}).get("status") or "complete" if end["type"] == "message.complete" \
                     else "session_error"
-                self.tui.wait(("session.info",), rt, self.timeout)  # settled: the session takes the next request
+                # Settled: the session takes the next request. Hermes sends this turn's settled session.info only
+                # after message.complete, once the turn has fully finished (tui_gateway/prompt_turn.py, the finally
+                # path). A settled session.info read earlier (a resume's, read during the turn) must not count, or
+                # the next prompt.submit lands while the turn still runs and comes back queued or redirected.
+                self.tui.wait(("session.info",), rt, self.timeout, after=end.get("_seq", 0))
         self.ev.write("turn", self.slots[slot]["session"], f"slot={slot} prompt={ix} cat={BANK[ix][0]} stop={stop}")
         if stop not in ("end_turn", "complete", "cancelled"):
             self.ev.write("error", self.slots[slot]["session"], f"turn_{stop} slot={slot} prompt={ix}")
