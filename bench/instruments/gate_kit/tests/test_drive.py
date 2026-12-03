@@ -224,23 +224,30 @@ def scripted_driver(gw, timeout=5.0, settle_after_error=0.2):
     return d
 
 
-@pytest.mark.parametrize(("end", "settled", "returned", "errors"), [
-    ("complete", True, "complete", []),
-    ("complete", False, "settle_timeout", ["turn_settle_timeout"]),          # no settled session.info at all
-    ("error", False, "settle_timeout", ["turn_session_error", "turn_settle_timeout"]),  # an error end, nothing after
-    ("error", True, "session_error", ["turn_session_error"]),
+@pytest.mark.parametrize(("end", "settled", "returned", "errors", "wait"), [
+    ("complete", True, "complete", [], "none"),
+    ("complete", False, "settle_timeout", ["turn_settle_timeout"], "full"),           # no settled session.info at all
+    ("error", False, "settle_timeout", ["turn_session_error", "turn_settle_timeout"], "short"),  # an error event
+    ("error", True, "session_error", ["turn_session_error"], "none"),
+    ("failed", False, "settle_timeout", ["turn_error", "turn_settle_timeout"], "short"),  # message.complete, status error
+    ("failed", True, "error", ["turn_error"], "none"),
 ])
-def test_a_turn_is_written_before_the_settle_wait_and_a_missing_settle_is_a_turn_error(end, settled, returned, errors):
-    stream = [{"jsonrpc": "2.0", "id": 1, "result": {"status": "streaming"}},
-              tui_event("message.complete", status="complete") if end == "complete" else tui_event("error", message="x")]
+def test_a_turn_is_written_before_the_settle_wait_and_a_failed_end_waits_only_briefly(end, settled, returned, errors, wait):
+    """The turn timeout (2.5 s here) and the cap after a failed end (0.2 s) are far apart, so the elapsed time shows
+    which bound applied."""
+    ends = {"complete": tui_event("message.complete", status="complete"), "error": tui_event("error", message="x"),
+            "failed": tui_event("message.complete", status="error")}
+    stream = [{"jsonrpc": "2.0", "id": 1, "result": {"status": "streaming"}}, ends[end]]
     if settled:
         stream.append(tui_event("session.info", running=False))
-    d = scripted_driver(scripted_gateway(stream), timeout=0.3)
+    d = scripted_driver(scripted_gateway(stream), timeout=2.5, settle_after_error=0.2)
     start = time.monotonic()
     assert d.send("T1", 0) == returned
-    assert time.monotonic() - start < 5   # an error end waits settle_after_error, never the full turn timeout
+    elapsed = time.monotonic() - start
+    assert elapsed >= 2.4 if wait == "full" else elapsed < 1.2, (wait, elapsed)
+    stop = {"complete": "complete", "error": "session_error", "failed": "error"}[end]
     lines = d.ev.lines
-    assert lines[0].startswith("turn ") and f"stop={'complete' if end == 'complete' else 'session_error'}" in lines[0]
+    assert lines[0].startswith("turn ") and lines[0].endswith(f"stop={stop}")
     assert [line.split()[1] for line in lines[1:]] == errors and all(line.startswith("error ") for line in lines[1:])
 
 

@@ -234,9 +234,11 @@ def planned_counts(ops: list[dict]) -> dict:
 
 
 # -- events --------------------------------------------------------------------------------------------------------
-# After an ``error`` end some turns send no settled session.info at all (an ownership refusal, no agent attached, a
-# cancel before the agent was ready), so the settle wait after one is short; after ``message.complete`` the settled
-# session.info always follows from the turn's finally path, and the wait keeps the full turn timeout.
+# Some failed turns send no settled session.info at all. They end with an ``error`` event (an ownership refusal, a
+# cancel before the agent was ready) or with a ``message.complete`` whose status is ``error`` (no agent attached,
+# tui_gateway/prompt_turn.py:151-167; tui_gateway/session_auto_continue.py:378-404). So after a failed end the settle
+# wait is short; after any other ``message.complete`` the settled session.info follows from the turn's finally path,
+# and the wait keeps the full turn timeout.
 SETTLE_AFTER_ERROR_S = 30.0
 
 
@@ -447,8 +449,8 @@ class Driver:
                 end = self.tui.wait(("message.complete", "error"), rt, self.timeout)
                 stop = (end.get("payload") or {}).get("status") or "complete" if end["type"] == "message.complete" \
                     else "session_error"
-                settle = (rt, end.get("_seq", 0),
-                          self.timeout if end["type"] == "message.complete" else self.settle_after_error)
+                failed = end["type"] == "error" or (end.get("payload") or {}).get("status") == "error"
+                settle = (rt, end.get("_seq", 0), self.settle_after_error if failed else self.timeout)
         # The turn and any turn_ error are written before the settle wait, so a turn failure is always visible.
         self.ev.write("turn", self.slots[slot]["session"], f"slot={slot} prompt={ix} cat={BANK[ix][0]} stop={stop}")
         if stop not in ("end_turn", "complete", "cancelled"):
