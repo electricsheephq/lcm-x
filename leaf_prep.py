@@ -56,6 +56,7 @@ REJECT_REASONS = (
 ROUTE_KEY_PREFIX = "prep:"
 _PER_CONVERSATION = 16
 _PER_PROCESS = 64
+_MERGES_PER_CONVERSATION = 4
 _SCAN_LIMIT = 2000
 _MIN_FOREGROUND_SLOTS = 2
 _TURN_MARK_MAX_SECONDS = 3600
@@ -92,6 +93,25 @@ class PreparedLeaf:
     @property
     def covered_end(self) -> int:
         return max(self.start_frontier, max(self.covered_store_ids))
+
+
+@dataclass(frozen=True)
+class PreparedMerge:
+    source_ids: tuple[int, ...]
+    source_depth: int
+    source_digest: str
+    route_fingerprint: str
+    summary: str
+    level: int
+    model: str
+
+
+def merge_source_digest(nodes) -> str:
+    """Hash the ordered source IDs and summary text."""
+    pairs = [(node.node_id, node.summary) for node in nodes]
+    return hashlib.sha256(
+        json.dumps(pairs, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
 
 
 @dataclass
@@ -317,6 +337,7 @@ class _LeafPrep:
         self._condition = threading.Condition()
         self._jobs: "OrderedDict[tuple, _Job]" = OrderedDict()
         self._cache: "OrderedDict[tuple, List[PreparedLeaf]]" = OrderedDict()
+        self._merges: dict[tuple, dict[tuple[int, ...], PreparedMerge]] = {}
         self._generations: Dict[str, int] = {}
         self._worker: Optional[threading.Thread] = None
         self._running = False
@@ -384,7 +405,60 @@ class _LeafPrep:
                 del self._jobs[key]
             for key in [key for key in self._cache if key[0] == db_path]:
                 self.counters["wasted"] += len(self._cache.pop(key))
+            for key in [key for key in self._merges if key[0] == db_path]:
+                self.counters["dropped_merges"] += len(self._merges.pop(key))
             self._condition.notify_all()
+
+    def cache_merge(self, db_path, conversation_id: str, generation: int, merge: PreparedMerge) -> bool:
+        db_path = str(db_path)
+        with self._condition:
+            if merge.level == 3 or generation != self._generations.get(db_path, 0):
+                return False
+            merges = self._merges.setdefault((db_path, conversation_id), {})
+            merges.pop(merge.source_ids, None)
+            merges[merge.source_ids] = merge
+            if len(merges) > _MERGES_PER_CONVERSATION:
+                del merges[next(iter(merges))]
+                self.counters["dropped_merges"] += 1
+            return True
+
+    def has_cached_merge(self, db_path, conversation_id: str) -> bool:
+        with self._condition:
+            return bool(self._merges.get((str(db_path), conversation_id)))
+
+    def matching_merge(self, db_path, conversation_id: str, nodes, frontier, config) -> PreparedMerge | None:
+        key = (str(db_path), conversation_id)
+        with self._condition:
+            merges = self._merges.get(key)
+            if not merges:
+                return None
+            current = {node.node_id: node for node in frontier}
+            selected = tuple(node.node_id for node in nodes)
+            fingerprint = route_fingerprint(config)
+            for ids, merge in list(merges.items()):
+                sources = [current.get(node_id) for node_id in ids]
+                if (
+                    merge.route_fingerprint != fingerprint
+                    or any(node is None or node.depth != merge.source_depth for node in sources)
+                    or merge.source_digest != merge_source_digest(sources)
+                    or (selected != ids and set(selected) == set(ids))
+                    or (selected == ids and merge.source_digest != merge_source_digest(nodes))
+                ):
+                    del merges[ids]
+                    self.counters["dropped_merges"] += 1
+            if not merges:
+                del self._merges[key]
+            return merges.get(selected)
+
+    def merge_published(self, db_path, conversation_id: str, merge: PreparedMerge) -> None:
+        key = (str(db_path), conversation_id)
+        with self._condition:
+            merges = self._merges.get(key)
+            if merges is not None and merges.get(merge.source_ids) is merge:
+                del merges[merge.source_ids]
+                if not merges:
+                    del self._merges[key]
+            self.counters["published_merges"] += 1
 
     def has_cached_leaf(self, db_path: str, conversation_id: str, frontier: int | None) -> bool:
         """Probe the cache without refreshing recency or evicting stale leaves."""
@@ -426,6 +500,7 @@ class _LeafPrep:
             return {
                 "queued_jobs": len(self._jobs),
                 "cached_leaves": sum(len(leaves) for leaves in self._cache.values()),
+                "cached_merges": sum(len(merges) for merges in self._merges.values()),
                 **{
                     name: int(self.counters.get(name, 0))
                     for name in (
@@ -436,6 +511,8 @@ class _LeafPrep:
                         "wasted",
                         "failed",
                         "prep_guard_full",
+                        "published_merges",
+                        "dropped_merges",
                     )
                 },
                 "rejected": {

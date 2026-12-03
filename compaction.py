@@ -224,6 +224,7 @@ class _CompressionState:
     deferred_maintenance_active: bool = False
     max_leaf_passes: int = 0
     pre_leaf_condensation_passes: int = 0
+    pre_leaf_cached_condensation_passes: int = 0
     pre_leaf_condensation_reason: str = ""
     dropped_replayed_scaffold_messages: bool = False
     resumed_prefix: bool = False
@@ -3496,6 +3497,7 @@ class CompactionMixin:
         if self._compaction_is_closing():
             return "return", state.host_messages
         state.pre_leaf_condensation_passes, state.pre_leaf_condensation_reason = 0, ""
+        cached_passes = 0
         if (
             state.threshold_full_sweep_active
             and (state.promoted_leaves or state.sweep_summary_prefix_before > state.sweep_target_tokens)
@@ -3507,6 +3509,10 @@ class CompactionMixin:
             def record_frontier(_before: int, after: int) -> None:
                 nonlocal frontier_after
                 frontier_after = after
+
+            def record_cached_merge() -> None:
+                nonlocal cached_passes
+                cached_passes += 1
 
             span_started = time.monotonic()
             try:
@@ -3520,6 +3526,7 @@ class CompactionMixin:
                             pass_budget=_THRESHOLD_FULL_SWEEP_MAX_PASSES - 1,
                             deadline=state.sweep_deadline,
                             focus_topic=focus_topic,
+                            on_cached_merge=record_cached_merge,
                             **({"on_stored": record_frontier} if state.depth_target_tokens else {}),
                         )
                     )
@@ -3529,6 +3536,8 @@ class CompactionMixin:
                 if not _is_sqlite_locked_error(exc):
                     raise
                 passes = state.pre_leaf_condensation_passes = int(getattr(exc, "lcm_completed_condensation_passes", 0))
+                if passes and cached_passes:
+                    state.max_leaf_passes -= passes - cached_passes
                 fallback = state.working_messages if pre_promotion_messages is None else pre_promotion_messages
                 if not state.leaf_passes and pre_promotion_messages is not None:
                     state.budget.selected = False
@@ -3566,9 +3575,11 @@ class CompactionMixin:
             finally:
                 state.budget.leaf_reserve = 0.0
                 self._pre_leaf_span("condensation", span_started)
-            state.max_leaf_passes -= state.pre_leaf_condensation_passes
+            if state.pre_leaf_condensation_passes:
+                state.max_leaf_passes -= state.pre_leaf_condensation_passes - cached_passes
             if state.depth_target_tokens and state.pre_leaf_condensation_passes:
                 self._credit_condensation_saving(state, frontier_before, frontier_after)
+        state.pre_leaf_cached_condensation_passes = cached_passes
         if self._compress_binding_changed() or self._compaction_is_closing():
             return "return", state.host_messages
         if state.threshold_full_sweep_active:
@@ -4246,9 +4257,11 @@ class CompactionMixin:
                     state.post_drain_condensation_skipped = "pre_leaf_rejected"
                     state.sweep_stop_reason = "summary_result_rejected"
                 elif post_leaf_condensation:
+                    cached_passes = state.pre_leaf_cached_condensation_passes
+                    foreground_pre_leaf_passes = state.pre_leaf_condensation_passes - cached_passes
                     remaining_passes = max(
                         0,
-                        _THRESHOLD_FULL_SWEEP_MAX_PASSES - state.leaf_passes - state.pre_leaf_condensation_passes,
+                        _THRESHOLD_FULL_SWEEP_MAX_PASSES - state.leaf_passes - foreground_pre_leaf_passes,
                     )
                     self._update_depth_catchup(state)
 
@@ -4258,12 +4271,17 @@ class CompactionMixin:
                         if self._depth_target_reached(state):
                             self._last_threshold_full_sweep["depth_target_met"] = True
 
+                    def record_cached_merge() -> None:
+                        nonlocal cached_passes
+                        cached_passes += 1
+
                     state.condensation_passes, condensation_reason = (
                         self._run_threshold_sweep_condensation(
                             target_tokens=state.sweep_target_tokens,
                             pass_budget=remaining_passes,
                             deadline=state.budget.step_deadline,
                             focus_topic=focus_topic,
+                            on_cached_merge=record_cached_merge,
                             **({"on_stored": credit_group} if state.depth_target_tokens else {}),
                         )
                     )

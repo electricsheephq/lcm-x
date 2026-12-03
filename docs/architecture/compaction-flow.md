@@ -75,6 +75,11 @@ would have built the same leaf itself. Otherwise the whole prepared chain is
 dropped and the pass summarises that range in the foreground, as it does with
 preparation off.
 
+With `LCM_BACKGROUND_MERGE_PREP_ENABLED` (off by default), a threshold sweep
+can publish a matching in-memory prepared merge without a model call. Nothing
+fills the merge cache in this release step. A cached merge keeps the focus
+hint it was written with.
+
 ### Between turns
 
 ```mermaid
