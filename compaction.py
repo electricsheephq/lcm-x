@@ -254,6 +254,7 @@ class _CompressionState:
     walk_before: tuple = (0.0, 0)  # #2924: restart-walk seconds and reruns before this pass's ingest
     sweep_target_tokens: int = 0
     sweep_summary_prefix_before: int = 0
+    started_oversized: bool = False
     depth_target_tokens: int = 0
     depth_load_addend: int = 0
     depth_token_scale: float = 1.0
@@ -293,6 +294,16 @@ class _CompressionState:
     explicit_focus_topic: bool = False
     prep_enabled: bool = False
     preparing_promotion: bool = False
+
+
+def _should_condense_before_foreground(
+    *, leaf_prep_enabled: bool, merge_prep_enabled: bool, sweep_active: bool,
+    started_oversized: bool, still_oversized: bool,
+) -> bool:
+    """Reserve time for foreground prefix repair when the pass needs it."""
+    return sweep_active and still_oversized and (
+        not (leaf_prep_enabled and merge_prep_enabled) or started_oversized
+    )
 
 
 @dataclass
@@ -3456,6 +3467,7 @@ class CompactionMixin:
         state.sweep_summary_prefix_before = (
             self._summary_frontier_tokens() if state.threshold_full_sweep_active else 0
         )
+        state.started_oversized = state.sweep_summary_prefix_before > state.sweep_target_tokens
         if state.threshold_full_sweep_active:
             self._last_threshold_full_sweep = {
                 "status": "running",
@@ -3520,18 +3532,22 @@ class CompactionMixin:
         self, state: _CompressionState, focus_topic: Optional[str] = None, *,
         pre_promotion_messages: Optional[List[Dict[str, Any]]] = None,
     ) -> tuple[Literal["next", "return"], Optional[List[Dict[str, Any]]]]:
-        """Condense the oversized prefix while preserving the leaf reservation scope."""
+        """Publish prepared merges and decide whether to reserve time for prefix repair."""
         if self._compaction_is_closing():
             return "return", state.host_messages
         state.pre_leaf_condensation_passes, state.pre_leaf_condensation_reason = 0, ""
         cached_passes = 0
-        if (
-            state.threshold_full_sweep_active
+        leaf_prep_enabled = self._config.background_leaf_prep_enabled
+        merge_prep_enabled = self._config.background_merge_prep_enabled
+        prepared_first = leaf_prep_enabled and merge_prep_enabled and state.threshold_full_sweep_active
+        legacy_admitted = (
+            not prepared_first and state.threshold_full_sweep_active
             and (state.promoted_leaves or state.sweep_summary_prefix_before > state.sweep_target_tokens)
             and self._summary_route_available()
-        ):
-            state.budget.leaf_reserve = state.budget.estimate(self._primary_summary_route())
-            frontier_after = state.sweep_summary_prefix_before
+        )
+        if prepared_first or legacy_admitted:
+            if legacy_admitted:
+                state.budget.leaf_reserve = state.budget.estimate(self._primary_summary_route())
 
             def record_frontier(_before: int, after: int) -> None:
                 nonlocal frontier_after
@@ -3544,10 +3560,32 @@ class CompactionMixin:
             span_started = time.monotonic()
             try:
                 frontier_before = (
-                    self._summary_frontier_tokens() if state.promoted_leaves else state.sweep_summary_prefix_before
+                    self._summary_frontier_tokens()
+                    if state.promoted_leaves and (legacy_admitted or state.depth_target_tokens)
+                    else state.sweep_summary_prefix_before
                 )
-                if frontier_before > state.sweep_target_tokens:
-                    state.pre_leaf_condensation_passes, state.pre_leaf_condensation_reason = (
+                frontier_after = frontier_before
+                if prepared_first:
+                    state.pre_leaf_condensation_passes, _ = self._run_threshold_sweep_condensation(
+                        target_tokens=state.sweep_target_tokens,
+                        pass_budget=0,
+                        deadline=state.sweep_deadline,
+                        focus_topic=focus_topic,
+                        on_cached_merge=record_cached_merge,
+                        cached_only=True,
+                        count_as_progress=state.started_oversized,
+                    )
+                    if self._compress_binding_changed() or self._compaction_is_closing():
+                        return "return", state.host_messages
+                    frontier_after = self._summary_frontier_tokens()
+                if _should_condense_before_foreground(
+                    leaf_prep_enabled=leaf_prep_enabled, merge_prep_enabled=merge_prep_enabled,
+                    sweep_active=state.threshold_full_sweep_active,
+                    started_oversized=state.started_oversized, still_oversized=frontier_after > state.sweep_target_tokens,
+                ) and (legacy_admitted or self._summary_route_available()):
+                    if prepared_first:
+                        state.budget.leaf_reserve = state.budget.estimate(self._primary_summary_route())
+                    passes, state.pre_leaf_condensation_reason = (
                         self._run_threshold_sweep_condensation(
                             target_tokens=state.sweep_target_tokens,
                             pass_budget=_THRESHOLD_FULL_SWEEP_MAX_PASSES - 1,
@@ -3557,14 +3595,21 @@ class CompactionMixin:
                             **({"on_stored": record_frontier} if state.depth_target_tokens else {}),
                         )
                     )
+                    state.pre_leaf_condensation_passes += passes
             except Exception as exc:
                 if self._compress_binding_changed():
                     return "return", state.host_messages
                 if not _is_sqlite_locked_error(exc):
                     raise
-                passes = state.pre_leaf_condensation_passes = int(getattr(exc, "lcm_completed_condensation_passes", 0))
+                state.pre_leaf_condensation_passes += int(getattr(exc, "lcm_completed_condensation_passes", 0))
+                if prepared_first:
+                    state.pre_leaf_condensation_passes = max(state.pre_leaf_condensation_passes, cached_passes)
+                    state.pre_leaf_cached_condensation_passes = cached_passes
+                passes = state.pre_leaf_condensation_passes
                 if passes and cached_passes:
                     state.max_leaf_passes -= passes - cached_passes
+                if prepared_first and passes:
+                    self._last_threshold_full_sweep["pre_leaf_condensation_passes"] = passes
                 fallback = state.working_messages if pre_promotion_messages is None else pre_promotion_messages
                 if not state.leaf_passes and pre_promotion_messages is not None:
                     state.budget.selected = False
@@ -4305,6 +4350,9 @@ class CompactionMixin:
                         0,
                         _THRESHOLD_FULL_SWEEP_MAX_PASSES - state.leaf_passes - foreground_pre_leaf_passes,
                     )
+                    if (self._config.background_leaf_prep_enabled and self._config.background_merge_prep_enabled
+                            and not state.started_oversized and cached_passes and not state.budget.progress):
+                        state.budget.progress = "condensation"
                     self._update_depth_catchup(state)
 
                     def credit_group(before: int, after: int) -> None:
@@ -5174,15 +5222,14 @@ class CompactionMixin:
                     leaf_passes,
                 )
 
-        # #653: reserve time for an oversized prefix before starting foreground leaf calls.
-        # Cached leaves can publish first because their summaries are already available.
+        # #3240: with both switches on, finish the prepared leaf chain before trying prepared merges.
         prep_enabled = bool(getattr(self._config, "background_leaf_prep_enabled", False)) and not (
             reset is not None and reset.masked
         )
+        prepared_first = self._config.background_leaf_prep_enabled and self._config.background_merge_prep_enabled
         condensation_topic = focus_topic
         promotion_frontier = None
         prepared_key = None
-        oversized_prefix = sweep_summary_prefix_before > sweep_target_tokens
         if (prep_enabled and not self._config.extraction_enabled
                 and threshold_full_sweep_active and other_window_conflict is None
                 and self._session_id and self._conversation_id):
@@ -5198,7 +5245,7 @@ class CompactionMixin:
                     frontier = int(getattr(binding, "current_frontier_store_id", 0) or 0)
                     if leaf_prep.has_cached_leaf(*prepared_key, frontier):
                         promotion_frontier = frontier
-        condensation_pending = oversized_prefix and promotion_frontier is not None
+        condensation_pending = promotion_frontier is not None and (prepared_first or state.started_oversized)
         if not condensation_pending:
             action, result = self._condense_before_leaves(state, focus_topic)
             if action == "return":
@@ -5268,6 +5315,20 @@ class CompactionMixin:
                 promotion_scope.removed = promotion_scope.removed.copy()
                 promotion_scope.scaffold_ids = promotion_scope.scaffold_ids.copy()
 
+        def restore_first_promotion():
+            nonlocal working_messages, pressure_messages, dropped_replayed_scaffold_messages
+            nonlocal resumed_prefix, resumed_ahead, noop_reason, sweep_stop_reason
+            nonlocal no_call_only, refused_input, sweep_raw_drained, focus_topic
+            working_messages, pressure_messages, dropped_replayed_scaffold_messages = promotion_view
+            budget.selected = selected_before_promotion
+            self._compress_dropped_ignored_rows = ignored_before_promotion
+            dependent_reply_message_ids.clear()
+            _UID_DROP_INPUT.set(promotion_scope)
+            resumed_prefix, resumed_ahead = False, 0
+            noop_reason, sweep_stop_reason = "no eligible raw backlog outside fresh tail", ""
+            no_call_only, refused_input, sweep_raw_drained = False, None, False
+            focus_topic = condensation_topic
+
         # #787 (amendment M-1): a leaf pass whose chunk matches a prepared leaf publishes it without the call
         promoted_leaves = prep_freed = prep_low_water = 0
         no_call_only, refused_input, unattributed_leaf_refused = False, None, False
@@ -5280,19 +5341,13 @@ class CompactionMixin:
             if promotion_frontier is None and condensation_pending:
                 if not leaf_passes:
                     state.estimated_active_tokens = promotion_estimate
+                    if prepared_first:
+                        restore_first_promotion()
                 action, result = condense_before_foreground()
                 if action == "return":
                     return result
-                if not leaf_passes:
-                    working_messages, pressure_messages, dropped_replayed_scaffold_messages = promotion_view
-                    budget.selected = selected_before_promotion
-                    self._compress_dropped_ignored_rows = ignored_before_promotion
-                    dependent_reply_message_ids.clear()
-                    _UID_DROP_INPUT.set(promotion_scope)
-                    resumed_prefix, resumed_ahead = False, 0
-                    noop_reason, sweep_stop_reason = "no eligible raw backlog outside fresh tail", ""
-                    no_call_only, refused_input, sweep_raw_drained = False, None, False
-                    focus_topic = condensation_topic
+                if not leaf_passes and not prepared_first:
+                    restore_first_promotion()
                 if leaf_passes >= max_leaf_passes:
                     break
             try:
@@ -5521,7 +5576,10 @@ class CompactionMixin:
             if action == "return":
                 return result
 
-        if condensation_pending:
+        if condensation_pending and (
+            state.started_oversized or promotion_frontier is None
+            or not leaf_prep.has_cached_leaf(*prepared_key, promotion_frontier)
+        ):
             action, result = condense_before_foreground()
             if action == "return":
                 return result
