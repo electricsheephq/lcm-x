@@ -234,6 +234,12 @@ def planned_counts(ops: list[dict]) -> dict:
 
 
 # -- events --------------------------------------------------------------------------------------------------------
+# After an ``error`` end some turns send no settled session.info at all (an ownership refusal, no agent attached, a
+# cancel before the agent was ready), so the settle wait after one is short; after ``message.complete`` the settled
+# session.info always follows from the turn's finally path, and the wait keeps the full turn timeout.
+SETTLE_AFTER_ERROR_S = 30.0
+
+
 class EventLogError(RuntimeError):
     """The events file cannot be written: the run stops (the operations' own error handling never catches this)."""
 
@@ -326,6 +332,7 @@ class Driver:
                  acp_factory=None, tui_factory=None, age_turns: int = 4):
         self.src, self.home, self.workdir, self.ev = Path(src), Path(home), Path(workdir), events
         self.timeout, self.cancel_after = prompt_timeout, cancel_after
+        self.settle_after_error = SETTLE_AFTER_ERROR_S
         self.age_turns = age_turns
         self.stop_at = time.monotonic() + max_hours * 3600
         # Children of an earlier run in a retained home are outside this run, as the audit's --since excludes them.
@@ -416,6 +423,7 @@ class Driver:
     # one prompt
     def send(self, slot: str, ix: int, cancel: bool = False) -> str:
         text = prompt_text(ix, self.workdir)
+        settle = None
         self.prompts[BANK[ix][0]] += 1
         if slot.startswith("A"):
             sid = self.acp_sid(slot)
@@ -439,15 +447,32 @@ class Driver:
                 end = self.tui.wait(("message.complete", "error"), rt, self.timeout)
                 stop = (end.get("payload") or {}).get("status") or "complete" if end["type"] == "message.complete" \
                     else "session_error"
-                # Settled: the session takes the next request. Hermes sends this turn's settled session.info only
-                # after message.complete, once the turn has fully finished (tui_gateway/prompt_turn.py, the finally
-                # path). A settled session.info read earlier (a resume's, read during the turn) must not count, or
-                # the next prompt.submit lands while the turn still runs and comes back queued or redirected.
-                self.tui.wait(("session.info",), rt, self.timeout, after=end.get("_seq", 0))
+                settle = (rt, end.get("_seq", 0),
+                          self.timeout if end["type"] == "message.complete" else self.settle_after_error)
+        # The turn and any turn_ error are written before the settle wait, so a turn failure is always visible.
         self.ev.write("turn", self.slots[slot]["session"], f"slot={slot} prompt={ix} cat={BANK[ix][0]} stop={stop}")
         if stop not in ("end_turn", "complete", "cancelled"):
             self.ev.write("error", self.slots[slot]["session"], f"turn_{stop} slot={slot} prompt={ix}")
+        if settle is not None and not self.settled(*settle):
+            self.ev.write("error", self.slots[slot]["session"], f"turn_settle_timeout slot={slot} prompt={ix}")
+            return "settle_timeout"
         return stop
+
+    def settled(self, rt: str, after: int, timeout: float) -> bool:
+        """Settled: the session takes the next request. Hermes sends a turn's settled session.info only after its
+        message.complete, once the turn has fully finished (tui_gateway/prompt_turn.py, the finally path). One read
+        earlier (a resume's, read during the turn) must not count, or the next prompt.submit lands while the turn
+        still runs and comes back queued or redirected. False when ``timeout`` passes first."""
+        deadline = time.monotonic() + timeout
+        try:
+            self.tui.wait(("session.info",), rt, timeout, after=after)
+            return True
+        except AD.ProcessGone:
+            raise
+        except AD.DriverError:
+            if time.monotonic() < deadline:
+                raise  # not the wait running out: a broken frame, say
+            return False
 
     def probe_context(self, slot: str) -> None:
         """The context window the host uses for this session (ACP ``/context``); only the numbers are kept."""
