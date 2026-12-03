@@ -8,6 +8,8 @@ from pathlib import Path
 
 READER_TIMEOUT_S, RUNAWAY_GUARD = 600, 20
 PUBLIC_TOOLS = ("lcm_grep", "lcm_expand_query", "lcm_describe", "lcm_recall")
+OPEN_BATCH_SEPARATOR = "\n\nProbe batch:\n"
+TOOL_RESULT_PREFIX = "Tool result for "
 # Windows for the C0 UNAVAILABLE rule only (plugin token counter, minus an answer reserve). glm = ASSUMPTION.
 READER_WINDOW, ANSWER_RESERVE = {"astra-low": 272_000, "sol-low": 272_000, "glm": 200_000}, 16_000
 
@@ -110,11 +112,13 @@ def parse_json_obj(text: str):
 def _answers(obj):
     return {str(k): (v if isinstance(v, str) else json.dumps(v)) for k, v in obj.items()} if isinstance(obj, dict) else None
 
-def answer(reader, system, view, batch_prompt, tools_engine=None, schemas=None, guidance="", count_tokens=len):
+def answer(reader, system, view, batch_prompt, tools_engine=None, schemas=None, guidance="", count_tokens=len,
+           tool_budget=None, capture_tool_results=False):
     """One batch answer -> (answers|None, meta). With `tools_engine` the reader may call the public tools; calls,
     tokens read back and wall are attributed to the BATCH (labelled, not divided)."""
     t0 = time.monotonic()
-    meta = {"tool_calls": 0, "tool_log": [], "tokens_read_back": 0, "runaway_guard_hit": False, "reader_calls": []}
+    meta = {"tool_calls": 0, "tool_log": [], "tokens_read_back": 0,
+            "runaway_guard_hit": False, "reader_calls": []}
     def ask(turns, replies):
         reader.request_prompt = flatten(system, view) + "\n" + json.dumps(_convo(turns, replies), ensure_ascii=False)
         try:
@@ -125,6 +129,8 @@ def answer(reader, system, view, batch_prompt, tools_engine=None, schemas=None, 
         except Exception as exc:
             meta["reader_calls"].append(dict(prompt_tokens=count_tokens(reader.request_prompt), completion_tokens=0, estimated=True))
             exc.reader_calls = list(meta["reader_calls"])
+            if tools_engine is not None:
+                exc.answer_meta = meta
             raise
     if tools_engine is None:
         text, info = ask([batch_prompt], [])
@@ -132,11 +138,15 @@ def answer(reader, system, view, batch_prompt, tools_engine=None, schemas=None, 
             info["usage"].setdefault("latency_s", time.monotonic() - t0)
         meta.update(info, wall_s=round(time.monotonic() - t0, 2), raw_reply=text, reader_calls=[info.get("usage")])
         return _answers(parse_json_obj(text)), meta
+    meta["budget_refusals"] = 0
+    if capture_tool_results:
+        meta["tool_results"] = []
+    budget = RUNAWAY_GUARD if tool_budget is None else tool_budget
     turns, replies = [("You may search the compacted conversation history with these tools before answering:\n"
                        + json.dumps(schemas, ensure_ascii=False) + "\n\nRecall guidance:\n" + guidance
-                       + "\n\nTo call a tool reply with ONLY {\"tool\": \"<name>\", \"args\": {...}}. When done reply "
-                         "with ONLY {\"answer\": {<probe id>: <answer string>}}.\n\n" + batch_prompt)], []
-    meta["reader_calls"] = []  # S7 D7: per-call usage (prompt/completion tokens as the lane reports them)
+                       + "\n\nTo call a tool reply with ONLY {\"tool\": \"<name>\", \"args\": {...}}. "
+                         "When done follow the answer format in the probe batch."
+                       + OPEN_BATCH_SEPARATOR + batch_prompt)], []
     while True:
         text, info = ask(turns, replies)
         meta["reader_calls"].append(info.get("usage"))
@@ -144,23 +154,38 @@ def answer(reader, system, view, batch_prompt, tools_engine=None, schemas=None, 
         if not (isinstance(obj, dict) and obj.get("tool")):
             break
         replies.append(text)
-        if meta["tool_calls"] >= RUNAWAY_GUARD:
+        if meta["tool_calls"] >= budget:
             meta["runaway_guard_hit"] = True
-            turns.append("Tool budget exhausted (20 calls). Reply now with ONLY {\"answer\": {...}}.")
+            meta["budget_refusals"] += 1
+            turns.append("Tool budget exhausted. Reply now using the answer format in the probe batch.")
             text, info = ask(turns, replies)
             meta["reader_calls"].append(info.get("usage"))
             break
         meta["tool_calls"] += 1
         c0 = time.monotonic()
-        try:
-            result = (tools_engine.handle_tool_call(obj["tool"], obj.get("args") or {})
-                      if obj["tool"] in PUBLIC_TOOLS else json.dumps({"error": "not a public tool"}))
-        except Exception as exc:
-            result = json.dumps({"error": f"{type(exc).__name__}: {exc}"[:300]})
+        args = obj.get("args")
+        status = "OK"
+        if obj["tool"] not in PUBLIC_TOOLS or (args is not None and not isinstance(args, dict)):
+            status = "REFUSED"
+            result = json.dumps({"error": "tool must be public and args must be an object"})
+        else:
+            try:
+                result = tools_engine.handle_tool_call(obj["tool"], args or {})
+                payload = parse_json_obj(result)
+                if isinstance(payload, dict) and (payload.get("error") or payload.get("status") in ("error", "refused")):
+                    status = "REJECTED"
+            except Exception as exc:
+                status = "REJECTED"
+                result = json.dumps({"error": f"{type(exc).__name__}: {exc}"[:300]})
         meta["tokens_read_back"] += count_tokens(result)
-        meta["tool_log"].append({"tool": obj["tool"], "args": obj.get("args"), "result_chars": len(result),
+        meta["tool_log"].append({"tool": obj["tool"], "args": args, "result_chars": len(result), "status": status,
                                  "wall_s": round(time.monotonic() - c0, 2)})
-        turns.append(f"Tool result for {obj['tool']}:\n{result}")
+        if capture_tool_results:
+            meta["tool_results"].append(result)
+        turns.append(f"{TOOL_RESULT_PREFIX}{obj['tool']}:\n{result}")
     meta.update(info, wall_s=round(time.monotonic() - t0, 2), raw_reply=text, attribution="batch")
     obj = parse_json_obj(text)
+    if isinstance(obj, dict) and obj.get("tool"):
+        meta["budget_refusals"] += 1  # another request in place of the forced final answer
+        return None, meta
     return _answers(obj.get("answer") if isinstance(obj, dict) and isinstance(obj.get("answer"), dict) else obj), meta

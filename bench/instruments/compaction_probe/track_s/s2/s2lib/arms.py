@@ -62,6 +62,8 @@ BASE_ARMS["LCMX-fleet-rc3"] = ({"LCM_LEAF_CHUNK_TOKENS": None, "LCM_SUMMARY_TIME
 BASE_ARMS["LCMX-fleet-v2"] = ({"LCM_SUMMARY_PROMPT_VERSION": "2"}, "fleet + summariser prompt v2 (#646)")
 CONTROLS = {"C0": "no compaction: the full admitted transcript as context; UNAVAILABLE when it does not fit the reader",
             "C1": "tail only: the last LCM_FRESH_TAIL_COUNT (24) rows of the stream, no summaries, no store"}
+PAIRED_ARM = "LCMX-fleet-rc3"
+PAIRED_VIEWS = ("C0", "C1", PAIRED_ARM, PAIRED_ARM + "-open")
 # Eval-2 arms run the fleet's actual stub threshold (10000, the product default); FLEET keeps 6000 for v3 comparability.
 BASE_ARMS.update({n: ({"LCM_LARGE_OUTPUT_ACTIVE_REPLAY_STUB_THRESHOLD_TOKENS": "10000"},
                       "Eval-2 pinned product arm; ablations live in the pin") for n in ("L0", "L1", "L1-H", "L1-noptr")})

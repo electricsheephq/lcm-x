@@ -37,7 +37,7 @@ def fault_receipt():
     return {k: _FAULT[k] for k in ("mode", "calling_event", "event_index", "start_turn",
                                   "faulted_turns", "faulted_calls", "effective_sleep_s")}
 
-def load_engine(arm=None):
+def load_engine(arm=None, *, allow_bench_edits=False):
     """Register the worktree as `hermes_lcm` (package __init__ not executed, as the harness and tests do)."""
     global WORKTREE, PINNED
     if arm and arm.get("worktree"):
@@ -48,7 +48,8 @@ def load_engine(arm=None):
                           capture_output=True, text=True, check=True).stdout.strip()
     if head != PINNED:
         raise SystemExit(f"worktree HEAD {head} != pinned {PINNED}")
-    dirty = subprocess.run(["git", "-C", str(WORKTREE), "status", "--porcelain", "--untracked-files=no"],
+    scope = ["--", ".", ":(exclude)bench/**", ":(exclude)tests/**"] if allow_bench_edits else ["--untracked-files=no"]
+    dirty = subprocess.run(["git", "--no-optional-locks", "-C", str(WORKTREE), "status", "--porcelain", *scope],
                            capture_output=True, text=True, check=True).stdout.strip()
     if dirty:
         raise SystemExit("product worktree has tracked changes; refusing to import")
@@ -97,7 +98,7 @@ def _wrap_level_recorder(engine_mod):
     recorded._s2_wrapped = True
     engine_mod.summarize_with_escalation = recorded
 
-def set_lane(name: str, scratch: Path):
+def set_lane(name: str, scratch: Path, *, default_effort=None):
     sys.path.insert(0, str(HARNESS))
     lanes = importlib.import_module("lanes")
     if name == "fake":
@@ -106,7 +107,8 @@ def set_lane(name: str, scratch: Path):
     elif name == "glm":
         lane = lanes.get_lane("glm")
     else:
-        lane = CodexEffortLane(name, {"codex-sol": "gpt-6.1-sol", "codex-astra": "gpt-6-astra"}[name], scratch)
+        lane = CodexEffortLane(name, {"codex-sol": "gpt-6.1-sol", "codex-astra": "gpt-6-astra"}[name], scratch,
+                              default_effort=default_effort)
     _LANE["lane"] = lane
     return lane
 
@@ -169,8 +171,9 @@ class CodexEffortLane:
     """The harness `codex exec` command shape with the plugin's effort (else the lane default medium) and timeout;
     scratch under the run dir instead of `<D>/eval/scratch`. Calls are sequential (one engine per process)."""
 
-    def __init__(self, name, model, scratch: Path):
+    def __init__(self, name, model, scratch: Path, *, default_effort=None):
         self.name, self.model, self.scratch = name, model, scratch.resolve()
+        self.default_effort = default_effort
 
     def call_with(self, system, user_parts, timeout, effort):
         lanes = sys.modules["lanes"]
@@ -178,7 +181,7 @@ class CodexEffortLane:
         (work := base / "work").mkdir(parents=True)
         prompt, out = base / "prompt.txt", base / "last-message.txt"
         prompt.write_text(lanes.flat_prompt(system, user_parts))
-        eff = effort or ("low" if os.environ.get("C1_BUDGET_ROOT") else "medium")
+        eff = effort or self.default_effort or ("low" if os.environ.get("C1_BUDGET_ROOT") else "medium")
         limit = float(timeout or lanes.CALL_TIMEOUT_S)
         cmd = ["codex", "exec", "--ephemeral", "--skip-git-repo-check", "--sandbox", "read-only", "-m", self.model,
                "-c", f"model_reasoning_effort={eff}", "-c", 'service_tier="default"', "--output-last-message", str(out), "-"]
