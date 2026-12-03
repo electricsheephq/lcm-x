@@ -5788,11 +5788,49 @@ def _chunk_backfill_run(
                     )
                     latest_request_id = request_id
 
+                def after_rejection(exc: VoyageError, will_retry: bool) -> None:
+                    nonlocal latest_request_id
+                    request_id = latest_request_id
+                    if request_id is None:
+                        raise EmbeddingProviderError("provider rejected a request before dispatch")
+                    indexes = sorted(indexes_by_request[request_id])
+                    ids = [batch[index][0] for index in indexes]
+                    reason = f"provider_{exc.kind}:{exc}"
+                    if not _owned_inflight_transition(
+                        conn, identity, lease, request_id,
+                        error=reason, retryable=True,
+                        authorized_uncertain_ids=batch_authorized_ids,
+                    ):
+                        raise _BackfillLeaseLost("embedding lease lost after provider rejection")
+                    del indexes_by_request[request_id]
+                    latest_request_id = None
+                    for index in indexes:
+                        del request_by_index[index]
+                    if will_retry:
+                        _mark_inflight(
+                            conn, identity, lease, ids,
+                            authorized_uncertain_ids=batch_authorized_ids,
+                        )
+                    else:
+                        rejected_indexes.update(indexes)
+                        failed.extend((embedded_id, reason) for embedded_id in ids)
+
                 try:
+                    from .embedding_provider import (
+                        ChunkDispatchCallbacks,
+                        VoyageChunkRejectionBudgetExhausted,
+                    )
+
                     accepted_indexes: set[int] = set()
+                    rejected_indexes: set[int] = set()
+                    dispatch_hook = (
+                        ChunkDispatchCallbacks(before_dispatch, after_rejection)
+                        if getattr(provider, "supports_contextualized_grouping", False)
+                        else before_dispatch
+                    )
                     for accepted_batch in _provider_chunk_document_batches(
                         provider, batch, chunk_meta,
-                        before_dispatch=before_dispatch, stop_event=stop_event,
+                        before_dispatch=dispatch_hook, stop_event=stop_event,
                     ):
                         if len(accepted_batch.indexes) != len(accepted_batch.vectors):
                             raise EmbeddingProviderError(
@@ -5915,11 +5953,15 @@ def _chunk_backfill_run(
                             lease_lost = True
                             stop_reason = "lease_lost"
                             break
-                    unresolved = set(range(len(batch))) - accepted_indexes - skipped_indexes
+                    unresolved = (
+                        set(range(len(batch))) - accepted_indexes - skipped_indexes - rejected_indexes
+                    )
                     if unresolved:
                         raise EmbeddingProviderError(
                             "provider did not resolve every dispatched document"
                         )
+                except _BackfillLeaseLost:
+                    raise
                 except Exception as exc:
                     if isinstance(exc, _LocalPublishError):
                         # Local storage/lock failure of the batch publish call:
@@ -5951,6 +5993,8 @@ def _chunk_backfill_run(
                             lease_lost = True
                             stop_reason = "lease_lost"
                     if not lease_lost:
+                        if isinstance(exc, VoyageChunkRejectionBudgetExhausted):
+                            failed.extend((batch[index][0], reason) for index in exc.pending_indexes)
                         for index, item in enumerate(batch):
                             if index in request_by_index:
                                 continue
