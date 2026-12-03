@@ -56,6 +56,7 @@ CONFIG_ROWS = (
     ('large_output_active_replay_stubbing_enabled', 'LCM_LARGE_OUTPUT_ACTIVE_REPLAY_STUBBING_ENABLED', 'bool', True),
     ('large_output_transcript_gc_enabled', 'LCM_LARGE_OUTPUT_TRANSCRIPT_GC_ENABLED', 'bool', False),
     ('stub_first_exit_target_ratio', 'LCM_STUB_FIRST_EXIT_TARGET_RATIO', 'float', 0.0),
+    ('embedding_request_fill', 'LCM_EMBEDDING_REQUEST_FILL', 'float', 0.0),
     ('depth_target_ratio', 'LCM_DEPTH_TARGET_RATIO', 'float', 0.0),
     ('summary_prefix_target_ratio', 'LCM_SUMMARY_PREFIX_TARGET_RATIO', 'float', 0.0),
     ('native_recovery', 'LCM_NATIVE_RECOVERY', 'bool', False),
@@ -183,6 +184,7 @@ EXTRA_CONFIG_ROWS = (
 
 # from_env has validation after the primitive reader for these fields.
 SPECIAL = {
+    "embedding_request_fill": (D, D, D, D, 1.0, 0.0, D, D, D, D, D, D, D, D, 0.5, D),
     "recall_snippet_window_hits": (D, D, D, D, 1, 0, D, D, D, D, D, D, D, D, D, 25),
     "recall_extra_entries": (D, D, D, D, 1, 0, D, D, D, D, D, D, D, D, D, 25),
     "embeddings_enabled": FLAG,  # R3: unset local ON; invalid/blank stays OFF.
@@ -435,6 +437,7 @@ def test_key_inventory_is_complete():
     ("LCM_SUMMARY_TIMEOUT_MS", "0", "summary_timeout_ms", 0, True),
     ("LCM_MAX_ASSEMBLY_TOKENS", "garbage", "max_assembly_tokens", 0, True),
     ("LCM_EMBEDDING_PROVIDER", "garbage", "embedding_provider", "garbage", True),
+    ("LCM_EMBEDDING_REQUEST_FILL", "1.1", "embedding_request_fill", 0.0, True),
     ("LCM_PREANSWER_EVIDENCE_MODE", "garbage", "preanswer_evidence_mode", "garbage", True),
     ("LCM_EMBEDDING_STORAGE_DTYPE", "garbage", "embedding_storage_dtype", "garbage", True),
 ))
