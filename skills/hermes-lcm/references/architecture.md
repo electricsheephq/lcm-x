@@ -59,11 +59,15 @@ Repeat the backfill apply only while `remaining` is above 0 and each run lowers 
 Stop on `status: partial`, `status: error`, or `status: failed`, or if `remaining`
 stops falling, and inspect the warnings, errors, and detail output.
 
-With embeddings on and a registered profile, new leaf summaries are embedded by a bounded
-background pass after each published leaf summary and on session bind; new message chunks are
-embedded the same way only with fastembed or a loopback Ollama endpoint, because chunk consent
-(`--confirm-raw-text`) is per invocation. The pass shares the backfill lease and skips while a
-manual backfill holds it. `/lcm status` reports the backlog per corpus and the last pass.
+With embeddings on and registered profiles, bounded background passes embed new leaf
+summaries after publication and on session bind. They embed message chunks for FastEmbed,
+loopback Ollama and configured cloud providers. For cloud providers, turn completion also
+enqueues work when it stores new messages. Catch-up continues on the worker and retries
+uncertain rows after the regular backlog drains, at most once per hour per database in
+each process. Set `LCM_EMBEDDING_AUTO_CATCHUP_ENABLED=false` to restore
+manual cloud chunk embedding and a single pass per trigger. The pass shares the backfill
+lease and skips while manual backfill holds it. `/lcm status` reports the backlog per
+corpus and the last pass.
 
 Background embedding maintenance follows the foreground session. A genuine session end (exit, `/new`, or an
 end after a cancelled compaction; never a compaction commit) stops scheduling new passes and drops this engine's

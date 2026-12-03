@@ -431,6 +431,7 @@ def test_schema_preparation_retries_and_caches_per_database_and_chunk_policy(
 ):
     from hermes_lcm import maintenance_scheduler
     engine = _make_engine(tmp_path, home, provider="voyage", register=False)
+    engine._config.embedding_auto_catchup_enabled = False
     scheduled = []
     ensured_paths = []
     real_ensure = command_mod._ensure_inflight_table
@@ -629,7 +630,7 @@ def test_c_unavailable_provider_never_raises_counts_and_recovers(
         engine.shutdown()
 
 
-def test_d_cloud_provider_embeds_summaries_but_never_chunks(
+def test_d_cloud_provider_with_catchup_disabled_embeds_summaries_but_never_chunks(
     tmp_path, home, providers, monkeypatch
 ):
     monkeypatch.setattr(
@@ -645,6 +646,7 @@ def test_d_cloud_provider_embeds_summaries_but_never_chunks(
         lambda *args, **kwargs: chunk_runs.append(kwargs) or real_chunk_run(*args, **kwargs),
     )
     engine = _make_engine(tmp_path, home, provider="voyage")
+    engine._config.embedding_auto_catchup_enabled = False
     try:
         _drive_until_leaf(engine, monkeypatch)
         _drain(engine)

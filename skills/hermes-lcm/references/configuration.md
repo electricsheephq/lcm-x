@@ -113,6 +113,11 @@ Restart Hermes, then run `/lcm embed warmup`, `/lcm embed backfill` (dry run),
 unfiltered copies by default (the `privacy:off` revision); durable storage stays raw. See
 [Voyage setup, key creation and current limits](https://github.com/electricsheephq/lcm-x/blob/main/docs/embeddings-setup.md#option-1--voyage-ai-free-tier).
 
+`LCM_EMBEDDING_AUTO_CATCHUP_ENABLED` defaults to `true`. After upgrading, a
+configured cloud provider with registered profiles embeds message history
+automatically on the install's provider key. Set it to `false` for manual
+cloud chunk embedding and single-pass summary maintenance.
+
 `LCM_EMBEDDING_REQUEST_FILL` accepts `0` through `1` and defaults to `0` (off).
 For example, `LCM_EMBEDDING_REQUEST_FILL=0.5` targets half of Voyage's request
 token and input limits during manual chunk backfill with `--apply`. Both Voyage
@@ -396,6 +401,7 @@ without changing its behavior until removal.
 | `LCM_EMBEDDING_BACKFILL_TIMEOUT_S` | `float` | `120.0` | — | — |
 | `LCM_EMBEDDING_MAX_BATCH_ITEMS` | `int` | `1000` | — | — |
 | `LCM_EMBEDDING_REQUEST_FILL` | `float` | `0.0` | — | — |
+| `LCM_EMBEDDING_AUTO_CATCHUP_ENABLED` | `bool` | `true` | — | — |
 | `LCM_EMBEDDING_QUERY_SPEND_MAX_CALLS` | `int` | `600` | — | — |
 | `LCM_EMBEDDING_QUERY_SPEND_WINDOW_SECONDS` | `float` | `60.0` | — | — |
 | `LCM_EMBEDDING_QUERY_SPEND_BACKOFF_SECONDS` | `float` | `60.0` | — | — |

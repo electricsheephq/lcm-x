@@ -111,6 +111,7 @@ from .embedding_provider import (
     _VOYAGE_CONTEXT_MAX_REQUEST_CHUNKS,
     _VOYAGE_CONTEXT_REQUEST_TOKEN_BUDGET,
     _VOYAGE_MAX_BATCH_ITEMS,
+    _cloud_embedding_catchup_enabled,
     _is_local_embedding_provider,
     _is_voyage_context_model,
     _plan_contextualized_requests,
@@ -3693,7 +3694,7 @@ def _summary_backfill_privacy_migration(
 def _embedding_backfill_summary_run(
     config, db_path, *, apply: bool, limit: int, retry_uncertain: bool,
     include_next_hint: bool = True, expected_dtype: str | None = None, stop_event=None,
-    maintenance_slice: float = 0.0,
+    maintenance_slice: float = 0.0, cloud_catchup: bool = False,
 ) -> str | dict[str, Any]:
     """Summary backfill core: refusal text, or the report fields (#1014).
 
@@ -3832,6 +3833,7 @@ def _embedding_backfill_summary_run(
     consumed_tokens = 0
     error: str | None = None
     stop_reason: str | None = None
+    retry_after_s = None
     lease_lost = False
     identity_superseded = False
     budget_exhausted = False
@@ -4210,6 +4212,9 @@ def _embedding_backfill_summary_run(
                     if isinstance(exc, VoyageError) and exc.kind == "auth":
                         error = f"provider authentication failed; {exc}"
                         break
+                    if cloud_catchup and not lease_lost and getattr(exc, "status_code", None) == 429:
+                        stop_reason, retry_after_s = "rate_limit", getattr(exc, "retry_after_s", None)
+                        break
                     if (
                         isinstance(exc, ProviderPreDispatchError)
                         and "cloud embedding privacy" in str(exc).lower()
@@ -4275,6 +4280,7 @@ def _embedding_backfill_summary_run(
         in_flight=in_flight_count,
         uncertain=uncertain_count,
         stop_reason=stop_reason,
+        **({"retry_after_s": retry_after_s} if cloud_catchup else {}),
         privacy_revision=privacy_revision,
         privacy_transformed=privacy_transformed,
         privacy_blocked=privacy_blocked,
@@ -5603,6 +5609,7 @@ def _chunk_backfill_run(
         )
 
     request_fill = 0.0
+    cloud_catchup = incremental and _cloud_embedding_catchup_enabled(config)
     if not (retry_uncertain or incremental or maintenance_slice) and embedding_provider_id(provider_name) == "voyage":
         request_fill = getattr(config, "embedding_request_fill", 0.0)
 
@@ -5610,9 +5617,9 @@ def _chunk_backfill_run(
     # summaries), the chunk corpus sends RAW, VERBATIM message text — including
     # tool-result and error/traceback content, exactly the content most likely to
     # carry secrets — to the embedding provider. Require an explicit
-    # acknowledgment before sending that to a CLOUD provider; local providers
-    # (fastembed/ollama) keep the text on this machine and are exempt (F1).
-    if not _is_local_embedding_provider(provider_name) and not confirm_raw_text:
+    # acknowledgment for manual cloud runs. Automatic cloud runs use the
+    # configured provider and catch-up switch instead.
+    if not _is_local_embedding_provider(provider_name) and not (confirm_raw_text or cloud_catchup):
         try:
             consent_privacy_revision = embedding_privacy_revision(config)
         except EmbeddingPrivacyPolicyError as exc:
@@ -5655,6 +5662,7 @@ def _chunk_backfill_run(
     consumed_tokens = 0
     error: str | None = None
     stop_reason: str | None = None
+    retry_after_s = None
     backoff_lines: list[str] = []
     fallback_failures: dict[str, str] = {}
     built_batches = 0
@@ -6106,6 +6114,9 @@ def _chunk_backfill_run(
                     if isinstance(exc, VoyageError) and exc.kind == "auth":
                         error = f"provider authentication failed; {exc}"
                         break
+                    if cloud_catchup and not lease_lost and getattr(exc, "status_code", None) == 429:
+                        stop_reason, retry_after_s = "rate_limit", getattr(exc, "retry_after_s", None)
+                        break
                     if (
                         isinstance(exc, ProviderPreDispatchError)
                         and "cloud embedding privacy" in str(exc).lower()
@@ -6246,6 +6257,8 @@ def _chunk_backfill_run(
         privacy_blocked=privacy_blocked,
         privacy_withheld=privacy_withheld,
     )
+    if cloud_catchup:
+        report["retry_after_s"] = retry_after_s
     if backoff_lines:
         return "\n".join([_embedding_backfill_report(**report), *backoff_lines])
     return report
