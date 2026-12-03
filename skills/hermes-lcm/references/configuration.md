@@ -114,6 +114,12 @@ by default for provider-bound copies (opt in with `LCM_EMBEDDING_PRIVACY_ENABLED
 durable storage stays raw. See
 [Voyage setup, key creation and current limits](https://github.com/electricsheephq/lcm-x/blob/main/docs/embeddings-setup.md#option-1--voyage-ai-free-tier).
 
+`LCM_EMBEDDING_REQUEST_FILL` accepts `0` through `1` and defaults to `0` (off).
+For example, `LCM_EMBEDDING_REQUEST_FILL=0.5` targets half of Voyage's request
+token and input limits during manual chunk backfill with `--apply`. Both Voyage
+embedding endpoints support the setting. Other providers ignore it. The last
+selected message can take the run past `--limit` by its remaining chunks.
+
 Use [docs/operator-guide.md](https://github.com/electricsheephq/lcm-x/blob/main/docs/operator-guide.md) as the complete current source. Start with:
 
 - `LCM_CONTEXT_THRESHOLD` (default `0.75`): when normal context pressure triggers compaction;
@@ -399,6 +405,7 @@ without changing its behavior until removal.
 | `LCM_RECALL_QUERY_TIMEOUT_S` | `float` | `8.0` | — | — |
 | `LCM_EMBEDDING_BACKFILL_TIMEOUT_S` | `float` | `120.0` | — | — |
 | `LCM_EMBEDDING_MAX_BATCH_ITEMS` | `int` | `1000` | — | — |
+| `LCM_EMBEDDING_REQUEST_FILL` | `float` | `0.0` | — | — |
 | `LCM_EMBEDDING_QUERY_SPEND_MAX_CALLS` | `int` | `600` | — | — |
 | `LCM_EMBEDDING_QUERY_SPEND_WINDOW_SECONDS` | `float` | `60.0` | — | — |
 | `LCM_EMBEDDING_QUERY_SPEND_BACKOFF_SECONDS` | `float` | `60.0` | — | — |

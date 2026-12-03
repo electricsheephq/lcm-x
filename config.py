@@ -1096,6 +1096,7 @@ ENV_FIELD_SPECS: tuple[_EnvFieldSpec, ...] = (
     _EnvFieldSpec("recall_query_timeout_s", "LCM_RECALL_QUERY_TIMEOUT_S", float),
     _EnvFieldSpec("embedding_backfill_timeout_s", "LCM_EMBEDDING_BACKFILL_TIMEOUT_S", float),
     _EnvFieldSpec("embedding_max_batch_items", "LCM_EMBEDDING_MAX_BATCH_ITEMS", int),
+    _EnvFieldSpec("embedding_request_fill", "LCM_EMBEDDING_REQUEST_FILL", float),
     _EnvFieldSpec("embedding_query_spend_max_calls", "LCM_EMBEDDING_QUERY_SPEND_MAX_CALLS", int),
     _EnvFieldSpec("embedding_query_spend_window_seconds", "LCM_EMBEDDING_QUERY_SPEND_WINDOW_SECONDS", float),
     _EnvFieldSpec("embedding_query_spend_backoff_seconds", "LCM_EMBEDDING_QUERY_SPEND_BACKOFF_SECONDS", float),
@@ -1144,6 +1145,7 @@ _SOURCE_TRACKED_ENV_FIELDS = frozenset({
     "summary_timeout_ms",
     "summary_prompt_version",
     "stub_first_exit_target_ratio",
+    "embedding_request_fill",
     "depth_target_ratio",
     "summary_prefix_target_ratio",
     "turn_start_defer_ceiling",
@@ -1528,6 +1530,8 @@ class LCMConfig:
     # Voyage caps a single embeddings request at 1000 input items; document
     # batches split at this many items in addition to the token budget.
     embedding_max_batch_items: int = 1000
+    # Share of Voyage's request limits for manual chunk backfill (0 = off).
+    embedding_request_fill: float = 0.0
     # Sliding-window spend guard for the latency-sensitive QUERY embedding path
     # (resolve_provider(for_backfill=False)). The historical hardcoded default
     # was 60 calls / 60s window / 60s backoff -- a backfill-economy control that
@@ -1919,6 +1923,15 @@ class LCMConfig:
                        "(must be >= 0 and <= 1)")
             c.stub_first_exit_target_ratio, source = LCMConfig.stub_first_exit_target_ratio, "default"
         _record("stub_first_exit_target_ratio", source, warning)
+        fill_key = "LCM_EMBEDDING_REQUEST_FILL"
+        c.embedding_request_fill, source, warning = _parse_float_env_with_source(
+            fill_key, c.embedding_request_fill
+        )
+        if not 0 <= c.embedding_request_fill <= 1:
+            warning = (f"invalid env {fill_key}={c.embedding_request_fill!r} ignored "
+                       "(must be >= 0 and <= 1)")
+            c.embedding_request_fill, source = LCMConfig.embedding_request_fill, "default"
+        _record("embedding_request_fill", source, warning)
         for name, key in (
             ("depth_target_ratio", "LCM_DEPTH_TARGET_RATIO"),
             ("summary_prefix_target_ratio", "LCM_SUMMARY_PREFIX_TARGET_RATIO"),

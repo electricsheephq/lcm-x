@@ -680,7 +680,10 @@ class VoyageProvider(_ResilientProvider):
             else "[SKIPPED: response-processing deadline]"
         )
         logger.warning("Voyage embedding error status=%s body=%s", status, scrubbed)
-        return VoyageError(kind, f"Voyage embedding request failed ({status})", status_code=status)
+        error = VoyageError(kind, f"Voyage embedding request failed ({status})", status_code=status)
+        if status == 429 and (retry_after := _header(response.headers, "Retry-After")) is not None:
+            error.retry_after_s = _retry_after_seconds(retry_after)
+        return error
 
     def _request(
         self,
