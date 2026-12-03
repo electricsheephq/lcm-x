@@ -159,6 +159,7 @@ Use [docs/operator-guide.md](https://github.com/electricsheephq/lcm-x/blob/main/
 - `LCM_BACKGROUND_LEAF_PREP_ENABLED` (default `false`, #787 slice 1): prepare leaf summaries off-turn above P = threshold − 0.15 × window and publish matching leaves at the threshold crossing with no model call. Stored preserved objectives and task lists can appear inside a prepared leaf. Preparation stops when one would start the next leaf. If the host view implies different coverage, the mismatch ends promotion and foreground compaction resumes. The default low water is L = threshold − max(2 × chunk, 0.1 × window). During automatic threshold sweeps, preparation aims at a positive depth target below L. Promotion uses the active depth target when set and L otherwise. `LCM_BACKGROUND_LEAF_PREP_MAX_CALLS` (default `8`) and `LCM_BACKGROUND_LEAF_PREP_WINDOW_S` (default `600`) bound its own spend guard;
   Preparation yields during marked turns and `compress()`. A call already admitted keeps its normal timeout. Turn completion or session end clears the mark, with a one-hour fallback. Each prep call logs estimated input, source and summary tokens, elapsed seconds and outcome at INFO. Provider usage is unavailable on this path.
   Quota or billing refusals pause prep for the profile for `LCM_SUMMARY_SPEND_BACKOFF_SECONDS` (default `1800`). The failed call records `outcome=quota_stop` and emits a WARNING with IDs and the backoff duration.
+- `LCM_BACKGROUND_MERGE_PREP_ENABLED` (default `false`): allow compaction to publish matching prepared merges from memory without a model call. This release step leaves the cache empty.
 - `LCM_TEMPORAL_ROLLUPS_ENABLED` (default `true` from v0.27.0): background day/week rollup summaries; the first session bind creates the rollup tables and schedules maintenance; `false` opts out;
 - `LCM_LEAF_TARGET_RATIO` (default `0.20`), `LCM_LEAF_TARGET_MIN_TOKENS` (default `2000`) and `LCM_LEAF_TARGET_MAX_TOKENS` (default `2000`): leaf summary target `min(MAX, max(MIN, int(source_tokens * RATIO)))`; the first summary call gets twice the target as `max_tokens`. Defaults give a fixed 2,000-token target. Setting only RATIO has no effect while MIN equals MAX and warns; set `LCM_LEAF_TARGET_MAX_TOKENS` above MIN to enable the ratio. A MIN above the default cap also needs MAX, otherwise MIN resets with a warning naming that key (#614, #1138);
 - `LCM_DATABASE_PATH`: profile-local SQLite path when the default is unsuitable;
@@ -411,6 +412,7 @@ without changing its behavior until removal.
 | `LCM_BACKGROUND_LEAF_PREP_ENABLED` | `bool` | `false` | — | — |
 | `LCM_BACKGROUND_LEAF_PREP_MAX_CALLS` | `int` | `8` | — | — |
 | `LCM_BACKGROUND_LEAF_PREP_WINDOW_S` | `float` | `600.0` | — | — |
+| `LCM_BACKGROUND_MERGE_PREP_ENABLED` | `bool` | `false` | — | — |
 <!-- END GENERATED CONFIG REFERENCE -->
 
 ## Hand-written reference: explicit configuration readers
