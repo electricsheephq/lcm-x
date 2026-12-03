@@ -234,6 +234,14 @@ def planned_counts(ops: list[dict]) -> dict:
 
 
 # -- events --------------------------------------------------------------------------------------------------------
+# Some failed turns send no settled session.info at all. They end with an ``error`` event (an ownership refusal, a
+# cancel before the agent was ready) or with a ``message.complete`` whose status is ``error`` (no agent attached,
+# tui_gateway/prompt_turn.py:151-167; tui_gateway/session_auto_continue.py:378-404). So after a failed end the settle
+# wait is short; after any other ``message.complete`` the settled session.info follows from the turn's finally path,
+# and the wait keeps the full turn timeout.
+SETTLE_AFTER_ERROR_S = 30.0
+
+
 class EventLogError(RuntimeError):
     """The events file cannot be written: the run stops (the operations' own error handling never catches this)."""
 
@@ -262,13 +270,15 @@ class Events:
 class Gateway(AD.AcpProcess):
     """``python -m tui_gateway.entry``: the same newline JSON-RPC framing and process-group lifecycle as AcpProcess,
     plus ``event`` notifications (``params.type``, ``params.session_id``), of which the turn-ending ones are kept: a
-    turn is over once ``message.complete`` and then a settled ``session.info`` (``running`` false) have arrived."""
+    turn is over once ``message.complete`` and then a settled ``session.info`` (``running`` false) have arrived, in
+    that order. Each kept event carries ``_seq``, its arrival order, so a wait can refuse events read before a point."""
 
     KEEP = frozenset({"gateway.ready", "message.complete", "error", "session.info"})
 
     def __init__(self, *a, **kw):
         super().__init__(*a, **kw)
         self.events: list[dict] = []
+        self.seq = 0
 
     def _pump(self, deadline: float) -> dict | None:
         msg = self._read(deadline)
@@ -278,7 +288,8 @@ class Gateway(AD.AcpProcess):
                              "error": {"code": -32601, "message": "gate-kit driver has no client handler"}})
             elif msg["method"] == "event" and (p := msg.get("params") or {}).get("type") in self.KEEP and not (
                     p["type"] == "session.info" and (p.get("payload") or {}).get("running") is not False):
-                self.events.append(p)
+                self.seq += 1
+                self.events.append({**p, "_seq": self.seq})
             return None
         return msg
 
@@ -294,11 +305,12 @@ class Gateway(AD.AcpProcess):
                 raise AD.JsonRpcError(method, msg["error"])
             return msg.get("result") if isinstance(msg.get("result"), dict) else {}
 
-    def wait(self, kinds: tuple, sid: str | None, timeout: float) -> dict:
+    def wait(self, kinds: tuple, sid: str | None, timeout: float, after: int = 0) -> dict:
+        """The first kept event of these kinds for ``sid`` that arrived after event number ``after``."""
         deadline = time.monotonic() + timeout
         while True:
             for i, e in enumerate(self.events):
-                if e.get("type") in kinds and e.get("session_id") == sid:
+                if e.get("type") in kinds and e.get("session_id") == sid and e.get("_seq", 0) > after:
                     return self.events.pop(i)
             self._pump(deadline)
 
@@ -322,6 +334,7 @@ class Driver:
                  acp_factory=None, tui_factory=None, age_turns: int = 4):
         self.src, self.home, self.workdir, self.ev = Path(src), Path(home), Path(workdir), events
         self.timeout, self.cancel_after = prompt_timeout, cancel_after
+        self.settle_after_error = SETTLE_AFTER_ERROR_S
         self.age_turns = age_turns
         self.stop_at = time.monotonic() + max_hours * 3600
         # Children of an earlier run in a retained home are outside this run, as the audit's --since excludes them.
@@ -412,6 +425,7 @@ class Driver:
     # one prompt
     def send(self, slot: str, ix: int, cancel: bool = False) -> str:
         text = prompt_text(ix, self.workdir)
+        settle = None
         self.prompts[BANK[ix][0]] += 1
         if slot.startswith("A"):
             sid = self.acp_sid(slot)
@@ -435,11 +449,32 @@ class Driver:
                 end = self.tui.wait(("message.complete", "error"), rt, self.timeout)
                 stop = (end.get("payload") or {}).get("status") or "complete" if end["type"] == "message.complete" \
                     else "session_error"
-                self.tui.wait(("session.info",), rt, self.timeout)  # settled: the session takes the next request
+                failed = end["type"] == "error" or (end.get("payload") or {}).get("status") == "error"
+                settle = (rt, end.get("_seq", 0), self.settle_after_error if failed else self.timeout)
+        # The turn and any turn_ error are written before the settle wait, so a turn failure is always visible.
         self.ev.write("turn", self.slots[slot]["session"], f"slot={slot} prompt={ix} cat={BANK[ix][0]} stop={stop}")
         if stop not in ("end_turn", "complete", "cancelled"):
             self.ev.write("error", self.slots[slot]["session"], f"turn_{stop} slot={slot} prompt={ix}")
+        if settle is not None and not self.settled(*settle):
+            self.ev.write("error", self.slots[slot]["session"], f"turn_settle_timeout slot={slot} prompt={ix}")
+            return "settle_timeout"
         return stop
+
+    def settled(self, rt: str, after: int, timeout: float) -> bool:
+        """Settled: the session takes the next request. Hermes sends a turn's settled session.info only after its
+        message.complete, once the turn has fully finished (tui_gateway/prompt_turn.py, the finally path). One read
+        earlier (a resume's, read during the turn) must not count, or the next prompt.submit lands while the turn
+        still runs and comes back queued or redirected. False when ``timeout`` passes first."""
+        deadline = time.monotonic() + timeout
+        try:
+            self.tui.wait(("session.info",), rt, timeout, after=after)
+            return True
+        except AD.ProcessGone:
+            raise
+        except AD.DriverError:
+            if time.monotonic() < deadline:
+                raise  # not the wait running out: a broken frame, say
+            return False
 
     def probe_context(self, slot: str) -> None:
         """The context window the host uses for this session (ACP ``/context``); only the numbers are kept."""

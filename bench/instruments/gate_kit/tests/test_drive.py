@@ -157,7 +157,7 @@ class StubTui:
         assert method == "prompt.submit" and params["session_id"] in self.live
         return {"status": "streaming"}
 
-    def wait(self, kinds, sid, _t):
+    def wait(self, kinds, sid, _t, after=0):
         if "message.complete" in kinds:
             return {"type": "message.complete", "session_id": sid, "payload": {"status": "complete", "text": S}}
         return {"type": "session.info", "session_id": sid, "payload": {"running": False}}
@@ -167,6 +167,132 @@ class StubTui:
 
     def close(self):
         return 0
+
+
+def scripted_gateway(stream):
+    """The real Gateway client over a scripted host stream (no process): _read hands out the next message."""
+    gw = object.__new__(drive.Gateway)
+    gw.events, gw.seq, gw.next_id, gw.sent = [], 0, 1, []
+
+    def read(deadline):
+        if stream:
+            return stream.pop(0)
+        time.sleep(max(0.0, deadline - time.monotonic()))  # nothing more from the host: the wait runs out
+        raise drive.AD.DriverError("ACP response timeout")
+    gw._read = read
+    gw._write = lambda msg: gw.sent.append((msg["method"], len(stream)))  # what was still unread
+    return gw
+
+
+def tui_event(kind, sid="rt1", **payload):
+    return {"jsonrpc": "2.0", "method": "event", "params": {"type": kind, "session_id": sid, "payload": payload}}
+
+
+def test_the_settle_wait_takes_only_a_session_info_sent_after_the_turn_ended():
+    """X12 smoke, 2026-12-03: right after a warm restart, a resume's settled session.info was read during the next
+    turn and met the settle wait, so the following prompt.submit landed while that turn still ran (queued)."""
+    stream = [
+        tui_event("session.info", running=False, mark="resume"),   # sent before the turn, read during it
+        {"jsonrpc": "2.0", "id": 1, "result": {"status": "streaming"}},
+        tui_event("session.info", running=True),                   # mid-turn: never kept
+        tui_event("message.complete", status="complete"),
+        tui_event("session.info", running=False, mark="settled"),  # the finally path of the turn
+    ]
+    gw = scripted_gateway(stream)
+    assert gw.call("prompt.submit", {"session_id": "rt1", "text": "x"}, 5) == {"status": "streaming"}
+    end = gw.wait(("message.complete", "error"), "rt1", 5)
+    assert end["type"] == "message.complete"
+    settled = gw.wait(("session.info",), "rt1", 5, after=end["_seq"])
+    assert settled["payload"]["mark"] == "settled" and not stream
+    # without the bound the stale one would have been taken: it is still there, older than message.complete
+    assert [e["payload"].get("mark") for e in gw.events] == ["resume"] and gw.events[0]["_seq"] < end["_seq"]
+
+
+class EventsSeen:
+    def __init__(self):
+        self.lines = []
+
+    def write(self, kind, session=None, detail="", **_extra):
+        self.lines.append(f"{kind} {detail}")
+
+
+def scripted_driver(gw, timeout=5.0, settle_after_error=0.2):
+    d = object.__new__(drive.Driver)
+    d.tui, d.timeout, d.settle_after_error, d.workdir = gw, timeout, settle_after_error, Path("/nonexistent")
+    d.prompts, d.slots, d.ev = Counter(), {"T1": {"session": "s1"}}, EventsSeen()
+    d.tui_rt = lambda slot: "rt1"
+    return d
+
+
+@pytest.mark.parametrize(("end", "settled", "returned", "errors", "wait"), [
+    ("complete", True, "complete", [], "none"),
+    ("complete", False, "settle_timeout", ["turn_settle_timeout"], "full"),           # no settled session.info at all
+    ("error", False, "settle_timeout", ["turn_session_error", "turn_settle_timeout"], "short"),  # an error event
+    ("error", True, "session_error", ["turn_session_error"], "none"),
+    ("failed", False, "settle_timeout", ["turn_error", "turn_settle_timeout"], "short"),  # message.complete, status error
+    ("failed", True, "error", ["turn_error"], "none"),
+])
+def test_a_turn_is_written_before_the_settle_wait_and_a_failed_end_waits_only_briefly(end, settled, returned, errors, wait):
+    """The turn timeout (2.5 s here) and the cap after a failed end (0.2 s) are far apart, so the elapsed time shows
+    which bound applied."""
+    ends = {"complete": tui_event("message.complete", status="complete"), "error": tui_event("error", message="x"),
+            "failed": tui_event("message.complete", status="error")}
+    stream = [{"jsonrpc": "2.0", "id": 1, "result": {"status": "streaming"}}, ends[end]]
+    if settled:
+        stream.append(tui_event("session.info", running=False))
+    d = scripted_driver(scripted_gateway(stream), timeout=2.5, settle_after_error=0.2)
+    start = time.monotonic()
+    assert d.send("T1", 0) == returned
+    elapsed = time.monotonic() - start
+    assert elapsed >= 2.4 if wait == "full" else elapsed < 1.2, (wait, elapsed)
+    stop = {"complete": "complete", "error": "session_error", "failed": "error"}[end]
+    lines = d.ev.lines
+    assert lines[0].startswith("turn ") and lines[0].endswith(f"stop={stop}")
+    assert [line.split()[1] for line in lines[1:]] == errors and all(line.startswith("error ") for line in lines[1:])
+
+
+def test_other_sessions_events_neither_end_nor_settle_a_turn():
+    stream = [
+        {"jsonrpc": "2.0", "id": 1, "result": {"status": "streaming"}},
+        tui_event("session.info", sid="rt2", running=False),
+        tui_event("message.complete", sid="rt2", status="complete"),
+        tui_event("error", sid="rt2", message="x"),
+        tui_event("message.complete", status="complete"),
+        tui_event("session.info", sid="rt2", running=False),
+        tui_event("session.info", running=False, mark="settled"),
+    ]
+    gw = scripted_gateway(stream)
+    d = scripted_driver(gw)
+    assert d.send("T1", 0) == "complete" and not stream
+    assert d.ev.lines == ["turn slot=T1 prompt=0 cat=%s stop=complete" % drive.BANK[0][0]]
+    assert sorted(e["type"] for e in gw.events) == ["error", "message.complete", "session.info", "session.info"]
+    assert {e["session_id"] for e in gw.events} == {"rt2"}
+
+
+def test_a_broken_frame_during_the_settle_wait_is_not_a_settle_timeout():
+    stream = [{"jsonrpc": "2.0", "id": 1, "result": {"status": "streaming"}}, tui_event("message.complete")]
+    gw = scripted_gateway(stream)
+    gw._read = lambda deadline, _s=stream: _s.pop(0) if _s else (_ for _ in ()).throw(drive.AD.DriverError("invalid frame"))
+    with pytest.raises(drive.AD.DriverError, match="invalid frame"):
+        scripted_driver(gw, timeout=30).send("T1", 0)
+
+
+def test_send_waits_past_a_stale_settled_session_info():
+    stream = [
+        tui_event("session.info", running=False, mark="resume"),
+        {"jsonrpc": "2.0", "id": 1, "result": {"status": "streaming"}},
+        tui_event("message.complete", status="complete"),
+        tui_event("session.info", running=False, mark="settled"),
+        {"jsonrpc": "2.0", "id": 2, "result": {"status": "streaming"}},
+        tui_event("message.complete", status="complete"),
+        tui_event("session.info", running=False, mark="settled-2"),
+    ]
+    gw = scripted_gateway(stream)
+    d = scripted_driver(gw)
+    assert d.send("T1", 0) == "complete" and d.send("T1", 0) == "complete"
+    # the second submit went out only after the first turn's own settled session.info had been read (7 -> 3 left);
+    # taking the stale one would have sent it with that event still unread (4 left)
+    assert gw.sent == [("prompt.submit", 7), ("prompt.submit", 3)] and not stream
 
 
 def stub_driver(tmp_path, workdir_name=S):
