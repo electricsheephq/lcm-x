@@ -69,8 +69,8 @@ def test_write_metadata_is_not_consulted(monkeypatch):
         )) is expected
 
 
-def test_dedupe_mark_is_a_write_that_requires_session_ownership():
-    path = "doctor dedupe mark"
+@pytest.mark.parametrize("path", ["doctor dedupe mark", "doctor dedupe rehearse", "doctor dedupe rehearse users"])
+def test_new_dedupe_writes_require_session_ownership(path):
     assert path in REGISTERED_PATHS
     assert path in command_auth.WRITE_LCM_SUBCOMMANDS
     assert path not in command_auth.READ_LCM_SUBCOMMANDS

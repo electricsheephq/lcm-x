@@ -86,7 +86,8 @@ def backup_database(engine) -> dict[str, Any]:
         }
 
     backup_dir = engine.backup_dir()
-    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    # Rehearse and apply can create separate backups in the same second.
+    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
     backup_path = backup_dir / f"{db_path.stem}-{timestamp}.sqlite3"
 
     try:

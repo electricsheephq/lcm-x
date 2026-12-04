@@ -22,7 +22,11 @@ from . import config as config_choices
 from .ingest_policy import embedding_prefix_suffix, split_prefix_revision
 from .config import effective_embedding_model, embedding_provider_id, lcm_env_get
 from .command_auth import CommandInvocation, Decision, authorize
+from .doctor_dedupe import _doctor_dedupe_apply_text as _doctor_dedupe_apply_text
+from .doctor_dedupe import _doctor_dedupe_apply_users_text as _doctor_dedupe_apply_users_text
 from .doctor_dedupe import _doctor_dedupe_mark_text as _doctor_dedupe_mark_text
+from .doctor_dedupe import _doctor_dedupe_rehearse_text as _doctor_dedupe_rehearse_text
+from .doctor_dedupe import _doctor_dedupe_rehearse_users_text as _doctor_dedupe_rehearse_users_text
 from .doctor_dedupe import _doctor_dedupe_text as _doctor_dedupe_text
 from .command_doctor import (
     _doctor_text as _doctor_text,
@@ -515,6 +519,9 @@ def _help_text(error: str | None = None) -> str:
         "- /lcm doctor clean lifecycle apply: backup-first cleanup of empty lifecycle rows only",
         "- /lcm doctor dedupe: read-only report of exact-copy markers",
         "- /lcm doctor dedupe mark: backfill stored hashes and copy markers without deleting messages",
+        "- /lcm doctor dedupe rehearse [users]: test the eligible deletion on a backup copy, optionally including user rows",
+        "- /lcm doctor dedupe apply [users]: delete the same rehearsed selection after a fresh backup",
+        "- Dedupe rehearse and apply require LCM_DOCTOR_DEDUPE_APPLY_ENABLED=true",
         "- /lcm doctor repair: read-only scan for SQLite/FTS index repair needs",
         "- /lcm doctor repair apply: backup-first repair/rebuild of message and summary FTS indexes",
         "- /lcm doctor repair level3: read-only scan for level 3 truncation fragments and the condensed nodes built on them",
