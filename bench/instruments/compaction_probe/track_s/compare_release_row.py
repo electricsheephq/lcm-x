@@ -130,9 +130,27 @@ def value_diffs(old, new, path=()):
         yield path
 
 
+def reader_setting_diffs(base, candidate):
+    differences = {}
+    for label, before, after in (
+        ("offered_tools", base.get("offered_tools"), candidate.get("offered_tools")),
+        ("guidance.sha256", (base.get("guidance") or {}).get("sha256"),
+         (candidate.get("guidance") or {}).get("sha256")),
+    ):
+        if before is None or after is None or before != after:
+            differences[label] = dict(base=before, candidate=after)
+    return differences
+
+
 def compare_release_rows(base, candidate):
     before, base_docs, base_counts = inventory(base)
     after, candidate_docs, candidate_counts = inventory(candidate)
+    base_run = base_docs.get("views.json") or base_docs.get("summary.json") or [{}]
+    candidate_run = candidate_docs.get("views.json") or candidate_docs.get("summary.json") or [{}]
+    base_meta, candidate_meta = base_run[0], candidate_run[0]
+    settings = (reader_setting_diffs(base_meta, candidate_meta)
+                if "views.json" in base_docs or "views.json" in candidate_docs
+                or "offered_tools" in base_meta or "offered_tools" in candidate_meta else {})
     key_changes, value_changes = {}, {}
     for name in sorted(base_docs.keys() & candidate_docs.keys()):
         old, new = base_docs[name], candidate_docs[name]
@@ -152,10 +170,11 @@ def compare_release_rows(base, candidate):
             value_changes[name] = differences
     removed, added = sorted(before - after), sorted(after - before)
     equal_payload_count = base_counts["payloads"] == candidate_counts["payloads"]
-    return dict(passed=not (removed or added or key_changes or value_changes) and equal_payload_count,
+    return dict(passed=not (removed or added or key_changes or value_changes or settings) and equal_payload_count,
                 base=base_counts, candidate=candidate_counts, normalized_paths=len(before),
                 equal_payload_count=equal_payload_count, removed_files=removed, added_files=added,
-                normalised_fields=NORMALISED_FIELDS, json_key_diffs=key_changes, json_value_diffs=value_changes)
+                normalised_fields=NORMALISED_FIELDS, json_key_diffs=key_changes, json_value_diffs=value_changes,
+                **({"reader_setting_diffs": settings} if settings else {}))
 
 
 # Use the same offline tokenizer for both source trees, without changing either
@@ -241,6 +260,8 @@ def main(argv=None):
     with args.out.open("x") as output:
         output.write(json.dumps(result, indent=2) + "\n")
     for case, receipt in result.get("cases", {"comparison": result}).items():
+        if settings := receipt.get("reader_setting_diffs"):
+            print(f"{case}: incomparable reader settings ({', '.join(settings)}). Use a matching baseline.")
         for name, keys in receipt["json_value_diffs"].items():
             for path in keys:
                 print(f"{case}: {name} value differs at {path or '<root>'}")

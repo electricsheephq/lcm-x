@@ -418,11 +418,22 @@ def probe(run: Run, view: list[dict], reader, is_store: bool, src=None) -> list[
     receipts = {r["id"]: r for r in run.receipts_out}
     is_open = run.arm["open"]
     oracle = getattr(run.args, "reader", None) == "oracle"
+    paired = getattr(run.args, "paired_views", False)
     schemas = [s for s in run.m.engine.LCMEngine.get_tool_schemas(run.engine) if s.get("name") in R.PUBLIC_TOOLS] \
         if is_open else None
-    guidance = run.m.guidance.get_recall_policy() if is_open else ""
+    override = getattr(run.args, "guidance_text", None)
+    guidance = ""
+    if is_open:
+        guidance = run.m.guidance.get_recall_policy() if override is None else override
+        if paired:
+            settings = dict(offered_tools=[s["name"] for s in schemas],
+                            guidance=dict(source="product recall policy" if override is None else "file",
+                                          sha256=hashlib.sha256(guidance.encode("utf-8")).hexdigest(),
+                                          characters=len(guidance)))
+            if settings != getattr(run, "open_reader_settings", settings):
+                raise ValueError("open reader settings changed between checkpoints")
+            run.open_reader_settings = settings
     window = R.READER_WINDOW.get(run.args.reader) if run.arm["name"] == "C0" else None
-    paired = getattr(run.args, "paired_views", False)
     (out / "answers").mkdir(exist_ok=True)
     results = []
     batches = batches_for(run.sdir, src["checkpoint"]) if src and "checkpoint" in src else batches_for(run.sdir)
@@ -545,6 +556,7 @@ def main():
     ap.add_argument("--fault-hang", choices=("T", "P"), help="1096-H: one hang (T) or two-turn hang episode (P)")
     ap.add_argument("--checkpoints", default=None, help="manifest ids or lifecycle for v4; comma-separated rows for v3")
     ap.add_argument("--paired-views", action="store_true", help="read the four Track S views from one fleet-rc3 replay")
+    ap.add_argument("--guidance-stdin", action="store_true", help=argparse.SUPPRESS)
     ap.add_argument("--context-length", type=int, default=DEFAULT_CTX)
     ap.add_argument("--fixed-load-tokens", type=int, default=0,
                     help="fixed tokens added to the host prompt figure used by compaction (default: 0)")
@@ -563,6 +575,10 @@ def main():
     if args.paired_views and (args.arm != A.PAIRED_ARM or not args.checkpoints or
                               any((args.new_at, args.dry_run, args.prefix60k, args.full_stream))):
         ap.error(f"--paired-views requires {A.PAIRED_ARM}, checkpoints, and a single-session replay")
+    if args.guidance_stdin:
+        if not args.paired_views:
+            ap.error("--guidance-stdin requires --paired-views")
+        args.guidance_text = sys.stdin.buffer.read().decode("utf-8")
     if args.fixed_load_tokens < 0:
         ap.error("--fixed-load-tokens must be non-negative")
     if args.new_at is not None and (args.seed_db or args.prefix60k):
@@ -711,6 +727,7 @@ def main():
         checkpoint_id = cp.get("checkpoint", {}).get("id")
         (out / "summary.json").write_text(json.dumps({**summary, "stop_row_index": cp["row"], "checkpoint": cp["row"],
             **({"arm": view_arm} if view_arm is not None else {}),
+            **(run.open_reader_settings if view_arm and view_arm["open"] else {}),
             **({"session_boundaries": boundaries} if boundaries is not None else {}),
             **({"checkpoint_id": checkpoint_id} if isinstance(checkpoint_id, str) else {}),
             "events": evs, "receipts": run.receipts_out, "admission": cp["admission"] if store_backed else {},
@@ -742,6 +759,7 @@ def main():
                     summary["status"] = "FAILED"
             run.arm = arm
     if run.snaps:
+        summary.update(getattr(run, "open_reader_settings", {}))
         if fixed_load_tokens := summary.get("fixed_load_tokens"):
             summary["prompt_tokens"] = summary["final_context"]["tokens"] + fixed_load_tokens
         summary.setdefault("status", "DONE")

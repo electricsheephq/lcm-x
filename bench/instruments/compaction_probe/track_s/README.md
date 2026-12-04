@@ -48,13 +48,23 @@ The open prompt now follows the answer format in the probe batch. Open results
 from before that prompt change are incomparable with current open results.
 
 The fake-route oracle searches using the last word of the question and checks for
-literal matches using the answer key. Its smoke shows agreement between the
-replay, tool loop, and scorer. Reader recall requires a real reader run. C1 and
-plain score 0 of 60 by construction because the planted facts precede the tail
-and fake summaries contain none. Eight open-view facts fall past the search
-snippets, and the oracle makes one call per question. A reader must follow a
-search hit to its source. `lcm_expand` opens rows in Hermes. In this driver,
-use the exposed `lcm_expand_query` evidence mode to read expanded source text.
+literal matches using the answer key. It uses `lcm_expand` to open clipped search
+hits and follow externalized payload references. The smoke checks replay, tool
+wiring, and scoring. C1 and plain score 0 of 60 by construction because the
+planted facts precede the tail and fake summaries contain none.
+
+With the product and material environment set as above, run a synthetic smoke
+into a fresh output directory:
+
+```bash
+KIT=bench/instruments/compaction_probe/track_s
+python3 -B "$KIT/run_views.py" --seed 1 --out "$VIEWS_OUT" --lane fake --reader oracle
+```
+
+The report records the tools offered to the open reader and the exact recall
+guidance hash. To substitute a UTF-8 guidance file of up to 16,000 characters,
+pass `--guidance-file PATH`. Use matching tool lists and guidance hashes for
+comparisons.
 
 At seed 1's checkpoints, C0 is about 281,000 and 622,000 tokens by the character
 estimate. Both exceed the pinned reader's 272,000-token window minus its
@@ -64,8 +74,12 @@ marks C0 `UNAVAILABLE` where the fit check fails and omits its score columns
 when neither checkpoint fits.
 
 A `PARTIAL` cell uses facts from answered batches, with the excluded fact count
-and failed batches shown alongside it. The plain/open comparison uses facts
-scored in both views. The files under `scores/` retain the scorer's raw diagnostics.
+and failed batches shown alongside it. Its unfiltered scorer diagnostics are
+available as `scores/cp-<row>-<view>.raw.json`. An `OK` cell publishes the normal
+scorecard. Each scored cell gives the kit's strict count first, then the
+right-value count, which also credits the current value without its reason or
+with backticks when the stale value is absent. The plain/open comparison uses
+facts scored in both views.
 
 ## 1096-H hang cell (opt-in)
 

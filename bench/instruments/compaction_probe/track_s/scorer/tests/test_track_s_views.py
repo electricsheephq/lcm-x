@@ -1,5 +1,6 @@
 """Exercise the four-view driver and its tool budget on synthetic material."""
 import copy
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -15,6 +16,8 @@ from compare_release_row import NORMALISED_FIELDS, compare_release_rows, main as
 import run_views as views
 from s2.s2lib import reader
 from s2.s2lib.fakes import OracleReader
+
+EXPECTED_TOOLS = {"lcm_grep", "lcm_expand_query", "lcm_describe", "lcm_recall", "lcm_expand"}
 
 
 @pytest.fixture(scope="module")
@@ -40,6 +43,10 @@ def test_fake_views_share_checkpoints_and_scorer_truth(tmp_path, seed_env):
     transcript = [json.loads(row) for row in (material / "transcript.jsonl").read_text().splitlines()]
     run = out / "lcmx-runs" / views.PAIRED_ARM / "seed-1" / "views"
     assert table["material_sha256"] == views.digest(material / "material.manifest.json")
+    assert set(table["offered_tools"]) == set(reader.PUBLIC_TOOLS) == EXPECTED_TOOLS
+    policy = (TRACK.parents[3] / "skills/hermes-lcm/references/recall-policy.md").read_text(encoding="utf-8").strip()
+    assert table["guidance"] == dict(source="product recall policy", sha256=hashlib.sha256(policy.encode()).hexdigest(),
+                                     characters=len(policy))
     assert {p.parent.parent.name for p in run.rglob("store/lcm.db")} == {"cp-176", "cp-304"}
     assert len(list(run.rglob("store/lcm.db"))) == 2
     for cp in views.CHECKPOINTS:
@@ -49,10 +56,11 @@ def test_fake_views_share_checkpoints_and_scorer_truth(tmp_path, seed_env):
         for name in views.PAIRED_VIEWS:
             cell = item["views"][name]
             assert cell["status"] == "OK"
-            assert cell["total"] == {"correct": 0, "scheduled": 60, "scored": 60}
+            assert cell["total"] == {"correct": 0, "right_value_given": 0, "scheduled": 60, "scored": 60}
             assert cell["by_class"] == {
-                f["class"]: {"correct": 0, "scheduled": 5, "scored": 5} for f in facts}
+                f["class"]: {"correct": 0, "right_value_given": 0, "scheduled": 5, "scored": 5} for f in facts}
             card = views.load(out / "scores" / f"{key}-{name}.json")
+            assert not (out / "scores" / f"{key}-{name}.raw.json").exists()
             assert card["schema"] == "score-s-v1"
             assert card["metrics"]["facts_kept"]["denominator"] == 60
         prefix = [r["content"] for r in transcript[:cp + 1] if r["role"] != "system"]
@@ -65,7 +73,10 @@ def test_fake_views_share_checkpoints_and_scorer_truth(tmp_path, seed_env):
         assert len(item["open_tools"]) == 8
         assert set(tuple(d.values()) for d in item["open_tools"].values()) == {(1, 1, 0, 0, False)}
         assert item["flips"] == {"open_only": [], "plain_only": [], "comparable": 60}
-    assert (out / "views.md").read_text().count("0/60") == 8
+    markdown = (out / "views.md").read_text()
+    assert markdown.count("0/60, 0/60") == 8
+    assert all(tool in markdown for tool in EXPECTED_TOOLS)
+    assert table["guidance"]["sha256"] in markdown
 
     cp = run / "views" / "C0" / "cp-176"
     summary = views.load(cp / "summary.json")
@@ -110,6 +121,15 @@ from s2lib import fakes, reader
 
 if mode == "window":
     reader.READER_WINDOW["fake"] = 0
+    original = fakes.Reader.ask
+    def ask(self, system, view, turns, replies):
+        if reader.OPEN_BATCH_SEPARATOR in turns[0]:
+            frame = turns[0].split(reader.OPEN_BATCH_SEPARATOR, 1)[0]
+            assert "\\n\\nRecall guidance:\\nUse the fixture index. café\\r\\n\\n\\nTo call a tool" in frame
+            from hermes_lcm.guidance import get_recall_policy
+            assert get_recall_policy() not in frame
+        return original(self, system, view, turns, replies)
+    fakes.Reader.ask = ask
 elif mode == "partial":
     original = fakes.OracleReader.ask
     def ask(self, system, view, turns, replies):
@@ -144,7 +164,13 @@ def test_driver_reports_partial_unavailable_and_failed_views(
         return result
 
     monkeypatch.setattr(views.subprocess, "run", replay)
-    assert views.main(["--seed", "1", "--out", str(out), "--lane", "fake", "--reader", reader_name]) == exit_code
+    args = ["--seed", "1", "--out", str(out), "--lane", "fake", "--reader", reader_name]
+    guidance = "Use the fixture index. café\r\n"
+    if mode == "window":
+        path = tmp_path / "guidance.txt"
+        path.write_bytes(guidance.encode())
+        args += ["--guidance-file", str(path)]
+    assert views.main(args) == exit_code
     report = views.load(out / "views.json")
     markdown = (out / "views.md").read_text()
     for cp in ("176", "304"):
@@ -154,7 +180,10 @@ def test_driver_reports_partial_unavailable_and_failed_views(
             assert opened["status"] == "PARTIAL"
             assert opened["failed_batch_count"] == 1
             assert opened["failed_batches"] == {"S1-B0": ["ValueError: unparseable reader answer"]}
-            scores = views.load(out / "scores" / f"cp-{cp}-{views.OPEN}.json")
+            assert opened["scorecard"] is None
+            assert opened["raw_scorecard"] == f"scores/cp-{cp}-{views.OPEN}.raw.json"
+            scores = views.load(out / opened["raw_scorecard"])
+            assert not (out / "scores" / f"cp-{cp}-{views.OPEN}.json").exists()
             rows = [json.loads(line) for line in
                     (run_root / "views" / views.OPEN / f"cp-{cp}" / "results.jsonl").read_text().splitlines()]
             failed = [row for row in rows if row["batch_id"] == "S1-B0" and row["fact_class"]]
@@ -162,10 +191,13 @@ def test_driver_reports_partial_unavailable_and_failed_views(
             assert all(not scores["probes"][row["probe_id"]].get("success") for row in failed)
             assert opened["total"]["scheduled"] == 60
             assert opened["total"]["scored"] == 60 - len(failed)
-            assert opened["total"]["correct"] == 43
+            assert opened["total"]["correct"] == scores["metrics"]["facts_kept"]["correct"]
             assert report["checkpoints"][cp]["open_tools"]["S1-B0"]["cap_hit"]
             assert "Failed batches" in markdown and "S1-B0: ValueError: unparseable reader answer" in markdown
+            assert "Only the unfiltered scorecard" in markdown and opened["raw_scorecard"] in markdown
         elif mode == "window":
+            assert report["guidance"] == dict(source="file", sha256=hashlib.sha256(guidance.encode()).hexdigest(),
+                                              characters=len(guidance))
             assert cells["C0"]["status"] == "UNAVAILABLE"
             assert "C0 context" in cells["C0"]["reason"]
             assert all(cells[name]["status"] == "OK" for name in views.PAIRED_VIEWS if name != "C0")
@@ -308,6 +340,27 @@ def test_oracle_only_counts_exact_view_and_tool_text():
     assert meta["tool_results"] == ['{"matches": ["exact-TWO"]}', '{"matches": []}']
 
 
+@pytest.mark.parametrize("direct", [False, True])
+def test_oracle_opens_externalized_payload(direct):
+    oracle = OracleReader((("P1", "What was fixture label-1?", "exact-value"),))
+    calls = []
+
+    def handle(tool, args):
+        calls.append((tool, args))
+        return json.dumps(next(responses))
+
+    hit = {"ref": "payload.json"} if direct else {"store_id": 42}
+    row_reply = [] if direct else [{"source_type": "raw_message", "externalized_ref": "payload.json"}]
+    responses = iter([{"results": [hit, {"store_id": 99}]}, *row_reply,
+                      {"source_type": "externalized_payload", "content": "exact-value"}])
+    got, meta = reader.answer(oracle, "", [], "P1: What?", SimpleNamespace(handle_tool_call=handle))
+    row_call = [] if direct else [("lcm_expand", {"store_id": 42})]
+    assert calls == [("lcm_grep", {"query": "label-1", "content_scope": "both"}), *row_call,
+                     ("lcm_expand", {"externalized_ref": "payload.json"})]
+    assert got == {"P1": "exact-value"}
+    assert [entry["status"] for entry in meta["tool_log"]] == ["OK"] * len(calls)
+
+
 def test_oracle_report_compares_literal_evidence_per_batch(tmp_path):
     (tmp_path / "answers").mkdir()
     fx.wj(tmp_path / "assembled_context.json", {"system": "", "view": []})
@@ -428,16 +481,16 @@ def test_batch_coverage_and_scorer_failures(mode, exit_code, tmp_path, monkeypat
         assert all(cell["status"] == "OK" for name, cell in checkpoint["views"].items() if name != views.OPEN)
         if exit_code == 3:
             assert opened["status"] == "PARTIAL"
-            assert opened["total"] == {"correct": 2, "scheduled": 6, "scored": 3}
+            assert opened["total"] == {"correct": 2, "right_value_given": 2, "scheduled": 6, "scored": 3}
             assert opened["facts_not_scored"] == 3
             why = "reader returned no answers" if mode == "partial_blank" else "RuntimeError: planted usage limit"
             assert opened["failed_batches"] == {"X-B0": [why]}
-            assert "| 2/3 |" in markdown and "3 facts not scored across 1 failed batch" in markdown
+            assert "| 2/3, 2/3 |" in markdown and "3 facts not scored across 1 failed batch" in markdown
             assert f"X-B0: {why}" in markdown
             assert checkpoint["flips"] == {"open_only": ["X-F3"], "plain_only": ["X-F4"], "comparable": 3}
             continue
         assert opened["status"] == "FAILED"
-        assert opened["total"] == {"correct": None, "scheduled": 6, "scored": 0}
+        assert opened["total"] == {"correct": None, "right_value_given": None, "scheduled": 6, "scored": 0}
         assert not (out / "scores" / f"cp-{cp}-{views.OPEN}.json").exists()
         assert checkpoint["flips"] is None
         assert "| FAILED |" in markdown
@@ -484,6 +537,56 @@ def test_release_row_replay_receipt_records_source_pins(tmp_path, monkeypatch):
     assert result["candidate_base_sha"] == candidate_sha
     assert result["candidate_dirty"] is True
     assert {case: item["passed"] for case, item in result["cases"].items()} == {"success": True, "reader-error": True}
+
+
+@pytest.mark.parametrize(("change", "expected"), [
+    ("same", set()),
+    ("tools", {"offered_tools"}),
+    ("guidance", {"guidance.sha256"}),
+    ("legacy", {"offered_tools", "guidance.sha256"}),
+])
+def test_release_comparison_flags_incompatible_open_settings(tmp_path, capsys, change, expected):
+    base, candidate = tmp_path / "base", tmp_path / "candidate"
+    settings = dict(offered_tools=sorted(EXPECTED_TOOLS), guidance={"sha256": "a" * 64})
+    old = copy.deepcopy(settings)
+    if change == "tools":
+        old["offered_tools"].remove("lcm_expand")
+    elif change == "guidance":
+        old["guidance"]["sha256"] = "b" * 64
+    elif change == "legacy":
+        old = {}
+    fx.wj(base / "views.json", old)
+    fx.wj(candidate / "views.json", settings)
+    receipt = tmp_path / "compare.json"
+    assert compare_main([str(base), str(candidate), "--out", str(receipt)]) == bool(expected)
+    assert set(views.load(receipt).get("reader_setting_diffs", {})) == expected
+    assert ("incomparable reader settings" in capsys.readouterr().out) == bool(expected)
+
+
+@pytest.mark.parametrize(("change", "field"), [("tools", "offered_tools"), ("guidance", "guidance.sha256")])
+def test_driver_flags_incompatible_paired_baseline(tmp_path, monkeypatch, change, field):
+    out, baseline = tmp_path / "out", tmp_path / "baseline"
+    material = tmp_path / "material"
+    run = out / "lcmx-runs" / views.PAIRED_ARM / material.name / "views"
+    settings = dict(offered_tools=sorted(EXPECTED_TOOLS), guidance={"sha256": "a" * 64})
+    old = copy.deepcopy(settings)
+    if change == "tools":
+        old["offered_tools"].remove("lcm_expand")
+    else:
+        old["guidance"]["sha256"] = "b" * 64
+    fx.wj(baseline / "views.json", old)
+    monkeypatch.setattr(views.subprocess, "run", lambda *_, **__: fx.wj(run / "summary.json", settings))
+    monkeypatch.setattr(views, "digest", lambda _: "pin")
+
+    def report_checkpoint(*args, **_kwargs):
+        assert args[6] is None
+        return {}
+
+    monkeypatch.setattr(views, "report_checkpoint", report_checkpoint)
+    report = {"checkpoints": {}}
+    args = SimpleNamespace(seed=1, lane="fake", reader="fake", baseline=baseline, guidance_text=None)
+    views.replay_checkpoints(args, report, out, material, "pin", {}, [])
+    assert report["error"] == f"Incomparable reader settings: {field}"
 
 
 @pytest.mark.parametrize("filename", ["receipt", "receipt.json", "receipt.part.json"])
@@ -548,6 +651,31 @@ def saved_rows(directory):
     return [json.loads(line) for line in (directory / "results.jsonl").read_text().splitlines()]
 
 
+@pytest.mark.parametrize(("answer", "strict", "right_value"), [
+    ("snapshot-gamma", False, True),
+    ("`snapshot-gamma` because cursors mixed", False, True),
+    ("snapshot-gamma or mutable-gamma", False, False),
+    ("snapshot-gamma because cursors mixed", True, True),
+    ("snapshot-delta", False, False),
+])
+def test_right_value_diagnostic_preserves_kit_strict_score(checkpoint_fixture, answer, strict, right_value):
+    directories, out, report = checkpoint_fixture
+    directory = directories[views.OPEN]
+    rows = saved_rows(directory)
+    next(row for row in rows if row["probe_id"] == "X-F2")["answer"] = answer
+    fx.wl(directory / "results.jsonl", rows)
+    checkpoint = report()
+    opened = checkpoint["views"][views.OPEN]
+    card = views.load(out / "scores" / f"cp-176-{views.OPEN}.json")
+    assert card["probes"]["X-F2"]["success"] is strict
+    assert card["metrics"]["facts_kept"]["correct"] == opened["total"]["correct"] == 5 + strict
+    assert opened["total"]["right_value_given"] == 5 + right_value
+    assert opened["by_class"]["superseded_value"] == dict(
+        correct=int(strict), right_value_given=int(right_value), scheduled=1, scored=1)
+    markdown = views.markdown(dict(seed=1, lane="fake", reader="fake", checkpoints={176: checkpoint}))
+    assert f"| {int(strict)}/1, {int(right_value)}/1 |" in markdown
+
+
 def test_b3_truncated_batch_keeps_answered_probes(checkpoint_fixture):
     directories, out, report = checkpoint_fixture
     path = directories[views.OPEN] / "results.jsonl"
@@ -561,12 +689,12 @@ def test_b3_truncated_batch_keeps_answered_probes(checkpoint_fixture):
     result = report()
     opened = result["views"][views.OPEN]
     assert opened["status"] == "PARTIAL"
-    assert opened["total"] == {"correct": 5, "scheduled": 6, "scored": 5}
+    assert opened["total"] == {"correct": 5, "right_value_given": 5, "scheduled": 6, "scored": 5}
     assert opened["facts_not_scored"] == 1
     assert opened["unscored_probes"] == {"X-F1": error, "X-T0": error}
     assert opened["failed_batches"] == {}
     assert result["flips"]["comparable"] == 5
-    assert views.load(out / "scores" / f"cp-176-{views.OPEN}.json")["probes"]["X-F0"]["success"]
+    assert views.load(out / "scores" / f"cp-176-{views.OPEN}.raw.json")["probes"]["X-F0"]["success"]
     assert result["views"]["C0"]["total"]["scored"] == 6
 
 
@@ -647,7 +775,7 @@ def test_b6_rejected_scorecard_is_saved_and_excluded(checkpoint_fixture):
     assert rejected["metrics"]["facts_kept"]["lost_before_compaction"]["ids"] == ["X-F5"]
     assert (out / "scores" / f"cp-176-{views.PAIRED_ARM}.raw.json").exists()
     assert not (out / "scores" / f"cp-176-{views.OPEN}.json").exists()
-    assert result["views"][views.OPEN]["total"] == dict(correct=None, scheduled=6, scored=0)
+    assert result["views"][views.OPEN]["total"] == dict(correct=None, right_value_given=None, scheduled=6, scored=0)
     assert result["flips"] is None and result["plain_baseline"] is None
 
 
@@ -665,6 +793,44 @@ def test_b7_reused_output_preserves_existing_reports(tmp_path, monkeypatch, caps
     assert "output path already exists" in capsys.readouterr().err
     assert [(path.read_bytes(), path.stat().st_mtime_ns) for path in paths] == before
     assert sorted(p.name for p in out.iterdir()) == ["views.json", "views.md"]
+
+
+@pytest.mark.parametrize(("content", "error"), [
+    (None, "cannot read UTF-8 guidance"),
+    (b"\xff", "cannot read UTF-8 guidance"),
+    (("é" * 16_001).encode(), "guidance exceeds 16,000 characters"),
+])
+def test_invalid_guidance_fails_before_output_or_replay(tmp_path, monkeypatch, capsys, content, error):
+    path, out = tmp_path / "guidance.txt", tmp_path / "out"
+    if content is not None:
+        path.write_bytes(content)
+    monkeypatch.setattr(views.subprocess, "run", lambda *_, **__: pytest.fail("invalid guidance started a replay"))
+    with pytest.raises(SystemExit) as exc:
+        views.main(["--seed", "1", "--out", str(out), "--lane", "fake", "--reader", "fake",
+                    "--guidance-file", str(path)])
+    assert exc.value.code == 2
+    assert error in capsys.readouterr().err
+    assert not out.exists()
+
+
+def test_default_open_frame_uses_product_policy(probe_fixture):
+    runner, run = probe_fixture
+    policy = "Default product policy text."
+    run.m.guidance.get_recall_policy = lambda: policy
+    frames = []
+
+    def ask(_system, _view, turns, _replies):
+        frames.extend(turns)
+        return '{"P":"yes"}', {}
+
+    [row] = runner.probe(run, [], SimpleNamespace(ask=ask, readback={}), True)
+    assert row["answer"] == "yes"
+    assert frames == [
+        "You may search the compacted conversation history with these tools before answering:\n[]"
+        "\n\nRecall guidance:\nDefault product policy text."
+        '\n\nTo call a tool reply with ONLY {"tool": "<name>", "args": {...}}. '
+        "When done follow the answer format in the probe batch.\n\nProbe batch:\n\nP: What?"
+    ]
 
 
 def test_b8_c0_fit_includes_each_batch_prompt(monkeypatch, probe_fixture, checkpoint_fixture):
@@ -701,11 +867,12 @@ def test_b8_c0_fit_includes_each_batch_prompt(monkeypatch, probe_fixture, checkp
     result = report()
     full = result["views"]["C0"]
     assert full["status"] == "PARTIAL"
-    assert full["total"] == dict(correct=3, scheduled=6, scored=3)
+    assert full["total"] == dict(correct=3, right_value_given=3, scheduled=6, scored=3)
     assert full["unscored_probes"] == dict.fromkeys(fx.BATCHES[0], "does not fit")
     assert "X-F1: does not fit" in views.markdown(
         dict(seed=1, lane="codex-sol", reader="sol-low", checkpoints={176: result}))
-    assert (out / "scores" / "cp-176-C0.json").exists()
+    assert (out / "scores" / "cp-176-C0.raw.json").exists()
+    assert not (out / "scores" / "cp-176-C0.json").exists()
 
 
 def test_b9_paired_checkout_overrides_untracked_setting(monkeypatch, tmp_path):

@@ -10,9 +10,10 @@ from pathlib import Path
 import subprocess
 import sys
 
+from compare_release_row import reader_setting_diffs
 from s2.s2lib.arms import PAIRED_ARM, PAIRED_VIEWS
 from s2.s2lib.reader import RUNAWAY_GUARD, flatten
-from scorer.score_s import score
+from scorer.score_s import normalize, score
 
 KIT = Path(__file__).resolve().parent
 CHECKPOINTS = (176, 304)
@@ -66,15 +67,31 @@ def tool_batches(directory):
     return batches
 
 
-def fact_counts(facts, correctness=None):
+def right_values(facts, card, correctness):
+    results = {}
+    for fact in facts:
+        pid = fact["id"]
+        if pid not in correctness:
+            continue
+        answer = card["probes"][pid]["answer"]
+        given = normalize(answer.replace("`", "")) if isinstance(answer, str) else ""
+        value = normalize(fact["value"].split(" because ", 1)[0])
+        stale = normalize((fact.get("stale") or "").split(" because ", 1)[0])
+        results[pid] = correctness[pid] or bool(value and value in given and (not stale or stale not in given))
+    return results
+
+
+def fact_counts(facts, correctness=None, right_value_given=None):
     by_class = {}
     for fact in facts:
-        cell = by_class.setdefault(fact["class"], dict(correct=None, scheduled=0, scored=0))
+        cell = by_class.setdefault(fact["class"], dict(correct=None, right_value_given=None, scheduled=0, scored=0))
         cell["scheduled"] += 1
         if correctness and fact["id"] in correctness:
             cell["correct"] = (cell["correct"] or 0) + correctness[fact["id"]]
+            cell["right_value_given"] = (cell["right_value_given"] or 0) + right_value_given[fact["id"]]
             cell["scored"] += 1
     return dict(by_class=by_class, total=dict(correct=sum(correctness.values()) if correctness else None,
+                                             right_value_given=sum(right_value_given.values()) if right_value_given else None,
                                              scheduled=len(facts), scored=len(correctness or {})))
 
 
@@ -213,16 +230,20 @@ def report_checkpoint(run, material, material_sha, facts, out, checkpoint, basel
             raw_card = out / "scores" / f"{cp}-{name}.raw.json"
             write_json(raw_card, card)
             correctness = scored_facts(facts, card, excluded)
-            cell = dict(status="PARTIAL" if excluded else "OK", **fact_counts(facts, correctness))
+            right_value_given = right_values(facts, card, correctness)
+            cell = dict(status="PARTIAL" if excluded else "OK", **fact_counts(facts, correctness, right_value_given))
             if excluded:
-                cell.update(batch_details)
+                cell.update(batch_details, scorecard=None, raw_scorecard=str(raw_card.relative_to(out)))
             if oracle:
                 selected = [fact for fact in facts if fact["id"] in correctness]
                 cell.update(literal_counts(directory, selected, rows, card, cell, name == OPEN))
             baseline_match = None
             if name == PAIRED_ARM and baseline and not excluded:
-                baseline_match = compare_plain(load(baseline / f"score-{checkpoint}.json"), card, checkpoint)
-            raw_card.replace(out / "scores" / f"{cp}-{name}.json")
+                baseline_card = (baseline / "scores" / f"{cp}-{name}.json" if (baseline / "views.json").is_file()
+                                 else baseline / f"score-{checkpoint}.json")
+                baseline_match = compare_plain(load(baseline_card), card, checkpoint)
+            if not excluded:
+                raw_card.replace(out / "scores" / f"{cp}-{name}.json")
             if baseline_match is not None:
                 comparison = baseline_match
             views[name], scored[name] = cell, correctness
@@ -245,8 +266,14 @@ def markdown(report):
     out = ["# Track S four-view scores", "",
            f"Seed {report['seed']}, summary {report['lane']}, reader {report['reader']}. "
            + ("Fake routes exercise replay and scoring only." if report["reader"] == "fake" else ""), ""]
+    out.extend(["Each cell shows strict score, then right value given. The second score also accepts the "
+                "current value without its reason or with backticks, provided the stale value is absent.", ""])
     if oracle:
-        out.extend(["Cells show literal occurrences / scored correct / scored facts.", ""])
+        out.extend(["Oracle cells also show the literal count.", ""])
+    if "offered_tools" in report:
+        out.extend(["Open-view tools offered — " + ", ".join(report["offered_tools"]), ""])
+        guidance = report["guidance"]
+        out.extend([f"Open-view recall guidance — {guidance['source']}, SHA-256 `{guidance['sha256']}`.", ""])
     if report.get("error"):
         out.extend([f"Run failed. {report['error']}", ""])
     omit_c0 = report["reader"] == "sol-low" and all(
@@ -263,10 +290,9 @@ def markdown(report):
             cell = view["total"] if cls == "Total" else view["by_class"][cls]
             if cell["correct"] is None:
                 values.append("—" if view["status"] == "PARTIAL" else view["status"])
-            elif oracle:
-                values.append(f"{cell['literal']} / {cell['correct']} / {cell['scored']}")
             else:
-                values.append(f"{cell['correct']}/{cell['scored']}")
+                pair = f"{cell['correct']}/{cell['scored']}, {cell['right_value_given']}/{cell['scored']}"
+                values.append(f"{pair} (literal {cell['literal']})" if oracle else pair)
         out.append(f"| {cls} | " + " | ".join(values) + " |")
     if any(view["status"] == "PARTIAL" for _, view in columns):
         counts = [str(view.get("failed_batch_count", "—")) for _, view in columns]
@@ -282,6 +308,7 @@ def markdown(report):
                     detail = (f" across {view['failed_batch_count']} failed batch(es). "
                               f"{batch_reasons(view['failed_batches'])}")
                 out.append(f"- {name} — PARTIAL. {view['facts_not_scored']} facts not scored" + (detail or "."))
+                out.append(f"  - Only the unfiltered scorecard was saved at `{view['raw_scorecard']}`.")
                 for pid, reason in view["unscored_probes"].items():
                     out.append(f"  - {pid}: {reason}")
             elif view["status"] != "OK":
@@ -309,7 +336,16 @@ def main(argv=None):
     ap.add_argument("--lane", choices=("fake", "codex-sol"), required=True)
     ap.add_argument("--reader", choices=("fake", "oracle", "sol-low"), required=True)
     ap.add_argument("--baseline", type=Path, help="directory with pre-change standalone score-176.json and score-304.json")
+    ap.add_argument("--guidance-file", type=Path, help="UTF-8 recall guidance for the open view (up to 16,000 characters)")
     args = ap.parse_args(argv)
+    args.guidance_text = None
+    if args.guidance_file is not None:
+        try:
+            args.guidance_text = args.guidance_file.read_bytes().decode("utf-8")
+        except (OSError, UnicodeError) as exc:
+            ap.error(f"--guidance-file {args.guidance_file}: cannot read UTF-8 guidance ({exc})")
+        if len(args.guidance_text) > 16_000:
+            ap.error(f"--guidance-file {args.guidance_file}: guidance exceeds 16,000 characters")
     out = args.out.resolve()
     try:
         out.mkdir(parents=True)
@@ -360,13 +396,27 @@ def replay_checkpoints(args, report, out, material, material_sha, material_shas,
     cmd = [sys.executable, "-B", str(KIT / "s2" / "run_s_lcmx.py"), "--paired-views",
            "--arm", PAIRED_ARM, "--seed", str(args.seed), "--run", "views", "--lane", args.lane,
            "--reader", args.reader, "--turn-end-notify", "--checkpoints", ",".join(map(str, CHECKPOINTS))]
+    replay_input = {}
+    if args.guidance_text is not None:
+        cmd.append("--guidance-stdin")
+        replay_input["input"] = args.guidance_text.encode("utf-8")
     try:
-        subprocess.run(cmd, env=env, check=True)
+        subprocess.run(cmd, env=env, check=True, **replay_input)
     except subprocess.CalledProcessError as exc:
         report["error"] = f"Paired replay exited {exc.returncode}. See the runner output."
     except OSError as exc:
         report["error"] = f"{type(exc).__name__}: {exc}"
     try:
+        summary = run / "summary.json"
+        if summary.is_file():
+            saved = load(summary)
+            report.update(offered_tools=saved["offered_tools"], guidance=saved["guidance"])
+        baseline = args.baseline
+        if baseline and (baseline / "views.json").is_file():
+            differences = reader_setting_diffs(load(baseline / "views.json"), report)
+            if differences:
+                report["error"] = "Incomparable reader settings: " + ", ".join(differences)
+                baseline = None
         for name, pinned_hash in {**material_shas, "material.manifest.json": material_sha}.items():
             if digest(material / name) != pinned_hash:
                 raise ValueError(f"material changed during replay: {name}")
@@ -378,7 +428,7 @@ def replay_checkpoints(args, report, out, material, material_sha, material_shas,
     for cp in CHECKPOINTS:
         try:
             report["checkpoints"][cp] = report_checkpoint(
-                run, material, material_sha, facts, out, cp, args.baseline, oracle=args.reader == "oracle")
+                run, material, material_sha, facts, out, cp, baseline, oracle=args.reader == "oracle")
         except Exception as exc:
             report["checkpoints"][cp] = failed_checkpoint(facts, exc)
 

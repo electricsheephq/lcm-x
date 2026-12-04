@@ -3,7 +3,7 @@ import json
 import re
 from types import SimpleNamespace
 
-from .reader import OPEN_BATCH_SEPARATOR, TOOL_RESULT_PREFIX, flatten
+from .reader import OPEN_BATCH_SEPARATOR, TOOL_RESULT_PREFIX, flatten, parse_json_obj
 
 
 class SummaryLane:
@@ -56,6 +56,25 @@ class OracleReader:
             words = re.findall(r"\w+(?:[-.]\w+)*", question)
             query = words[-1] if words else question
             return json.dumps({"tool": "lcm_grep", "args": {"query": query, "content_scope": "both"}}), info
+        if OPEN_BATCH_SEPARATOR in turns[0] and len(replies) == len(tool_texts):
+            requested = [parse_json_obj(reply)["args"] for reply in replies]
+            for (_, _, gold), text in zip(missing, tool_texts):
+                hits = (parse_json_obj(text) or {}).get("results", [])
+                if gold and hits and not any(gold in result for result in tool_texts):
+                    # Try the top hit once so a noisy search cannot consume the batch budget.
+                    hit = hits[0]
+                    if ref := hit.get("ref"):
+                        args = {"externalized_ref": ref}
+                    else:
+                        args = {"store_id": hit["store_id"]} if hit.get("store_id") else None
+                    if args and args not in requested:
+                        return json.dumps({"tool": "lcm_expand", "args": args}), info
+            for text in tool_texts[len(missing):]:
+                row = parse_json_obj(text) or {}
+                if row.get("source_type") == "raw_message" and (ref := row.get("externalized_ref")):
+                    args = {"externalized_ref": ref}
+                    if args not in requested:
+                        return json.dumps({"tool": "lcm_expand", "args": args}), info
         answers = {pid: gold if gold and any(gold in text for text in (view_text, *tool_texts)) else "I don't know."
                    for pid, _, gold in self.probes}
         return json.dumps(answers), info

@@ -7,7 +7,7 @@ import json, re, shutil, sys, time, urllib.error, urllib.request, uuid  # noqa: 
 from pathlib import Path
 
 READER_TIMEOUT_S, RUNAWAY_GUARD = 600, 20
-PUBLIC_TOOLS = ("lcm_grep", "lcm_expand_query", "lcm_describe", "lcm_recall")
+PUBLIC_TOOLS = ("lcm_grep", "lcm_expand_query", "lcm_describe", "lcm_recall", "lcm_expand")
 OPEN_BATCH_SEPARATOR = "\n\nProbe batch:\n"
 TOOL_RESULT_PREFIX = "Tool result for "
 # Windows for the C0 UNAVAILABLE rule only (plugin token counter, minus an answer reserve). glm = ASSUMPTION.
