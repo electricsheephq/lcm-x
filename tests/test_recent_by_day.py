@@ -101,7 +101,8 @@ def _read(engine, period, limit=10):
 
 
 def _sections(result):
-    return {section["period"]: section for section in result["sections"]}
+    # Carried main sections keep their original keys, including period_start.
+    return {section["period"]: section for section in result["sections"] if "period" in section}
 
 
 def _leads(result):
@@ -166,13 +167,14 @@ def test_ready_day_discloses_uncovered_tail(reader):
     _ready(store, day, leaf)
     tail = _raw(engine, day + timedelta(hours=20))
     _, result = _read(engine, _period(day))
+    assert result["returned_sections"] == 1
     section = _sections(result)[_period(day)]
     assert section["source"] == "rollup"
     assert section["uncovered"]["count"] == 1
     assert section["uncovered"]["store_ids"] == [tail]
 
 
-def test_sparse_week_rollup_keeps_uncovered_tail_and_empty_days(reader):
+def test_sparse_week_rollup_keeps_uncovered_tail_and_empty_days(reader, monkeypatch):
     engine, store = reader
     monday = DAY - timedelta(days=DAY.weekday() + 7)
     active_day = monday + timedelta(days=2)
@@ -183,13 +185,16 @@ def test_sparse_week_rollup_keeps_uncovered_tail_and_empty_days(reader):
     tail = _raw(engine, active_day + timedelta(hours=20))
     period = f"week:{monday:%G-W%V}"
     legacy = _legacy(engine, period)
-    assert "weekly rollup" in json.loads(legacy)["sections"][0]["content"]
+    main_section = json.loads(legacy)["sections"][0]
+    assert "weekly rollup" in main_section["content"]
 
     payload, result = _read(engine, period)
 
     assert payload != legacy
-    assert list(_sections(result)) == [_period(active_day)]
+    assert result["sections"][1:] == [main_section]
+    assert result["returned_sections"] == result["total_sections"] == 2
     section = result["sections"][0]
+    assert section["period"] == _period(active_day)
     assert section["source"] == "rollup"
     assert section["leads"] == [{"node_id": leaf}]
     assert section["uncovered"]["store_ids"] == [tail]
@@ -198,6 +203,60 @@ def test_sparse_week_rollup_keeps_uncovered_tail_and_empty_days(reader):
         {"start": "2026-07-09", "end": "2026-07-12", "days": 4},
     ]
     assert result["unknown_ranges"] == []
+    assert _read(engine, period, limit=1)[0] == _legacy(engine, period, limit=1)
+    monkeypatch.setattr(tools, "_LCM_RECENT_MAX_RESPONSE_CHARS", len(payload) - 100)
+    assert _read(engine, period)[0] == _legacy(engine, period)
+
+
+def test_week_keeps_main_rollup_while_daily_rollup_rebuilds(reader):
+    engine, store = reader
+    monday = DAY - timedelta(days=DAY.weekday() + 7)
+    wednesday = monday + timedelta(days=2)
+    source = _raw(engine, monday + timedelta(days=7))
+    node = _node(engine, "Monday decision", monday + timedelta(hours=12), ids=[source])
+    wednesday_node, _ = _leaf(engine, wednesday)
+    _ready(store, monday, node)
+    _ready(store, wednesday, wednesday_node)
+    token = store.upsert_building("week", monday.date().isoformat(), CURRENT)
+    assert store.mark_ready(token, "Monday decision", 4, [node], "fingerprint")
+    store.upsert_building("day", monday.date().isoformat(), CURRENT)
+    tail = _raw(engine, wednesday + timedelta(hours=20))
+    period = f"week:{monday:%G-W%V}"
+    legacy = _legacy(engine, period)
+    main_section = json.loads(legacy)["sections"][0]
+    assert main_section["kind"] == "rollup"
+    assert "Monday decision" in main_section["content"]
+
+    payload, result = _read(engine, period)
+
+    assert payload != legacy
+    assert _sections(result)[_period(wednesday)]["uncovered"]["store_ids"] == [tail]
+    assert result["empty_ranges"][0] == {"start": "2026-07-06", "end": "2026-07-07", "days": 2}
+    assert main_section in result["sections"]
+
+
+def test_week_keeps_main_rollup_with_unresolved_daily_source(reader):
+    engine, store = reader
+    monday = DAY - timedelta(days=DAY.weekday() + 7)
+    node = _node(engine, "Monday summary", monday + timedelta(hours=12), ids=[99999])
+    store.drain_invalidations()
+    token = store.upsert_building("week", monday.date().isoformat(), CURRENT)
+    assert store.mark_ready(token, "Monday decision", 4, [node], "fingerprint")
+    period = f"week:{monday:%G-W%V}"
+    legacy = _legacy(engine, period)
+    main_section = json.loads(legacy)["sections"][0]
+    assert main_section["kind"] == "rollup"
+
+    payload, result = _read(engine, period)
+
+    assert payload != legacy
+    section = _sections(result)[_period(monday)]
+    assert section["coverage_proof"] == "uncertain"
+    assert section["leads"] == [{"node_id": node}]
+    assert result["empty_ranges"] == [
+        {"start": "2026-07-07", "end": "2026-07-12", "days": 6},
+    ]
+    assert main_section in result["sections"]
 
 
 def test_rotation_keeps_old_message_covered(reader):
@@ -465,8 +524,9 @@ def test_floor_declines_fitting_open_rollup(reader):
     assert not legacy["truncated"]
     assert legacy["sections"][0]["kind"] == "rollup"
     payload, result = _read(engine, "today")
-    assert result["mode"] == "leaf_summary_fallback"
+    assert result["mode"] == "mixed"
     assert _sections(result)[_period(DAY)]["source"] == "summaries"
+    assert legacy["sections"][0] in result["sections"]
     assert payload != _legacy(engine, "today")
 
 

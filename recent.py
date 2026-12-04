@@ -853,6 +853,8 @@ def _read_recent_snapshot(engine, window, now, requested_limit, limit, deadline)
                                 enabled, requested_limit, limit, newest, count, deadline,
                             )
                 except _RecentQueryDeadline:
+                    if not days and rollups:
+                        return legacy_bytes
                     failure = "deadline"
             finally:
                 if owns_transaction and conn.in_transaction:
@@ -1039,37 +1041,8 @@ def _legacy_keys(legacy_sections):
                          if "node_id" in leaf)
 
 
-def _represents_legacy_rollups(legacy_sections, sections, fields, empty_ranges, now):
-    shown_rollups = {
-        (field["rollup_id"], field["period_kind"], field["period_start"])
-        for field in fields if field["source"] == "rollup" and field["content"]
-    }
-    intervals = [(section.start, section.end) for section, field in zip(sections, fields)
-                 if field.get("leads") and field["content"]]
-    closed_day_boundary = now.replace(hour=0, minute=0, second=0, microsecond=0)
-    intervals.extend((datetime.fromisoformat(item["start"]).replace(tzinfo=_UTC),
-                      min(datetime.fromisoformat(item["end"]).replace(tzinfo=_UTC) + _DAY,
-                          closed_day_boundary))
-                     for item in empty_ranges)
-    intervals.sort()
-    for legacy in legacy_sections:
-        if legacy["kind"] != "rollup":
-            continue
-        identity = legacy["rollup_id"], legacy["period_kind"], legacy["period_start"]
-        if identity in shown_rollups:
-            continue
-        start, end = _rollup_interval(legacy)
-        # A composed answer covers only the elapsed part of an open period.
-        end = min(end, now)
-        covered = start
-        for interval_start, interval_end in intervals:
-            if interval_start <= covered < interval_end:
-                covered = interval_end
-                if covered >= end:
-                    break
-        else:
-            return False
-    return True
+def _rollup_identity(section):
+    return section["rollup_id"], section["period_kind"], section["period_start"]
 
 
 def _lead_fields(sections, optional_budget, required, scope):
@@ -1098,7 +1071,7 @@ def _lead_fields(sections, optional_budget, required, scope):
 
 def _section_metadata(result, sections, total, truncated):
     rollups = [{"rollup_id": section["rollup_id"], "status": section["status"]}
-               for section in sections if section["source"] == "rollup"]
+               for section in sections if section.get("kind") == "rollup"]
     mode = "leaf_summary_fallback"
     if rollups:
         mode = "rollup" if len(rollups) == len(sections) else "mixed"
@@ -1241,7 +1214,6 @@ def _fit_content(fields, parts, budget):
 
 def _fit_recent(result, sections, now, limit, legacy_sections, scope, legacy_bytes):
     cap = result["char_limit"]
-    empty_ranges = result["empty_ranges"]
     labels = [section.fields["period"] for section in sections]
     sections = sections[:limit]
     required = _legacy_keys(legacy_sections)
@@ -1295,12 +1267,24 @@ def _fit_recent(result, sections, now, limit, legacy_sections, scope, legacy_byt
     fields = [fields for fields, _ in candidates]
     for field, sec, allocation in zip(fields, sections, _water_fill(needs, budget, today)):
         _fit_content(field, sec.parts, allocation)
-    if not _represents_legacy_rollups(legacy_sections, sections, fields, empty_ranges, now):
+
+    # Keep main's section mappings intact alongside the fitted day evidence.
+    served = {_rollup_identity(field) for field in fields
+              if field.get("kind") == "rollup" and field["content"]}
+    carried = [legacy for legacy in legacy_sections
+               if legacy["kind"] == "rollup" and _rollup_identity(legacy) not in served]
+    if len(fields) + len(carried) > limit:
         return legacy_bytes
+    if carried:
+        dated = [(section.start.date().isoformat(), field) for section, field in zip(sections, fields)]
+        dated.extend((section["period_start"], section) for section in carried)
+        fields = [field for _, field in sorted(dated, key=lambda item: item[0], reverse=True)]
+
+    total = len(labels) + len(carried)
     truncated = (
-        len(fields) != len(labels) or omitted_handles or coalesced or result["coverage"] == "incomplete"
-        or any(field["content_truncated"] or field["omitted"] for field in fields)
+        len(fields) != total or omitted_handles or coalesced or result["coverage"] == "incomplete"
+        or any(field["content_truncated"] or field.get("omitted") for field in fields)
     )
-    _section_metadata(result, fields, len(labels), truncated)
+    _section_metadata(result, fields, total, truncated)
     payload = _encode_recent(result)
     return payload if len(payload) <= cap else legacy_bytes
