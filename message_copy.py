@@ -72,7 +72,6 @@ def mark_copies(store, *, batch_rows=2000, max_batches=None, time_budget_s=None)
           AND {same_message_copy_sql('k', 'm')}
         ORDER BY c.store_id LIMIT 1
     """
-    _prune_orphan_markers(store)
     while (max_batches is None or batches < max_batches) and (deadline is None or time.monotonic() < deadline):
         with store.atomic(immediate=True):
             if not batches:
@@ -102,6 +101,9 @@ def mark_copies(store, *, batch_rows=2000, max_batches=None, time_budget_s=None)
             break
     cursor = cursor_sql if message_copy_table_exists(conn) else "0"
     remaining = conn.execute(f"SELECT COUNT(*) FROM messages WHERE store_id > {cursor}").fetchone()[0]
+    if not remaining:
+        # Only once marking is complete, so the orphan scan never takes a run's budget from marking.
+        _prune_orphan_markers(store)
     return dict(rows_hashed=rows_hashed, copies_marked=copies_marked, rows_remaining=remaining,
                 batches=batches, complete=remaining == 0)
 

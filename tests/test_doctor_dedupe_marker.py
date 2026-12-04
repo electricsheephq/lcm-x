@@ -131,3 +131,14 @@ def test_same_observed_at_option_hides_only_same_known_host_time(store, kept_at,
     assert found == ({kept} if hidden else {kept, copy})
     like = {row["store_id"] for row in store.search("札幌", hide_copies=True, hide_copies_same_observed_at=True)}
     assert like == ({kept} if hidden else {kept, copy})
+
+
+def test_mark_makes_progress_before_pruning(store, monkeypatch):
+    # Review (#3259): the orphan scan runs only after marking completes, so it never stalls a resumable run.
+    for _ in range(3):
+        append(store)
+    calls = []
+    monkeypatch.setattr(message_copy, "_prune_orphan_markers", lambda store: calls.append(1))
+    first = mark_copies(store, batch_rows=1, max_batches=1)
+    assert first["rows_hashed"] == 1 and not first["complete"] and calls == []
+    assert mark_copies(store)["complete"] and calls == [1]
