@@ -1377,6 +1377,28 @@ class VectorStore:
         )
         return rowids, loaded_ids, kinds, matrix
 
+    @staticmethod
+    def _summary_time_overlap(
+        columns: set[str], since: float | None, until: float | None
+    ) -> tuple[list[str], list[float]]:
+        """Filter covered spans by closed-interval overlap."""
+        where = []
+        args = []
+        for bound, operator, endpoints in (
+            (since, ">=", ("latest_at", "earliest_at")),
+            (until, "<=", ("earliest_at", "latest_at")),
+        ):
+            if bound is None:
+                continue
+            available = [f"sn.{column}" for column in endpoints if column in columns]
+            expression = (
+                f"COALESCE({', '.join(available)}, sn.created_at)"
+                if available else "sn.created_at"
+            )
+            where.append(f"{expression} {operator} ?")
+            args.append(float(bound))
+        return where, args
+
     def _bounded_candidate_ids(
         self,
         identity_hash: str,
@@ -1430,12 +1452,9 @@ class VectorStore:
         args: list[object] = [str(identity_hash)]
         if "suppressed_at" in columns:
             where.append("sn.suppressed_at IS NULL")
-        if since is not None:
-            where.append(f"{recency_expr} >= ?")
-            args.append(float(since))
-        if until is not None:
-            where.append(f"{recency_expr} <= ?")
-            args.append(float(until))
+        time_where, time_args = self._summary_time_overlap(columns, since, until)
+        where.extend(time_where)
+        args.extend(time_args)
         args.append(int(limit))
         with self._optional_temp_id_table(conversation_ids) as conversation_table:
             conversation_join = (
@@ -1851,21 +1870,13 @@ class VectorStore:
         gates on ``source is None`` before calling this).
         """
         columns = self._table_columns("summary_nodes")
-        recency_expr = (
-            "COALESCE(sn.latest_at, sn.created_at)"
-            if "latest_at" in columns
-            else "sn.created_at"
-        )
         where = ["m.identity_hash = ?", "m.archived = 0"]
         args: list[object] = [str(identity_hash)]
         if "suppressed_at" in columns:
             where.append("sn.suppressed_at IS NULL")
-        if since is not None:
-            where.append(f"{recency_expr} >= ?")
-            args.append(float(since))
-        if until is not None:
-            where.append(f"{recency_expr} <= ?")
-            args.append(float(until))
+        time_where, time_args = self._summary_time_overlap(columns, since, until)
+        where.extend(time_where)
+        args.extend(time_args)
         with self._optional_temp_id_table(conversation_ids) as conversation_table:
             conversation_join = (
                 f"JOIN {conversation_table} c ON c.id = sn.session_id"

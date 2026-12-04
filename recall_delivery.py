@@ -78,6 +78,7 @@ def deliver_recall(
     extra_entries: int = 0,
     read_extra_entries: Callable[..., tuple[dict, str | None]] | None = None,
     copy_filter: dict[str, Any] | None = None,
+    time_window: dict[str, float | None] | None = None,
     _fit_snippets: bool = True,
 ) -> str:
     """Deliver ranked entries without changing retrieval or host-read policy."""
@@ -442,6 +443,8 @@ def deliver_recall(
         },
         "degraded": degraded,
     }
+    if time_window is not None:
+        response["time_window"] = time_window
     if copy_filter is not None:
         response["provenance"]["copy_filter"] = copy_filter
     if session_floor_info is not None:

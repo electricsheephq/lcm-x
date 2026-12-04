@@ -2435,7 +2435,7 @@ def _lcm_grep_semantic(
     if session_scope != "current":
         return degraded("broader scopes return raw-message hits only")
     if time_from is not None or time_to is not None:
-        return degraded("time-scoped queries return raw-message hits only")
+        return degraded("time-scoped queries use the full-text fallback")
     if conversation_id is not None:
         return degraded("conversation-scoped queries return raw-message hits only")
 
@@ -3871,6 +3871,8 @@ def _lcm_recall_fts_arm(
     candidate_limit: int,
     deadline: float,
     excluded_session_ids: set[str],
+    time_from: float | None = None,
+    time_to: float | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, Any] | None]:
     """FTS arm: raw messages across all eligible sessions."""
     # Emoji cannot reach MATCH: keep the raw query on the existing LIKE route.
@@ -3885,6 +3887,10 @@ def _lcm_recall_fts_arm(
         "limit": candidate_limit,
         "_excluded_session_ids": excluded_session_ids,
     }
+    if time_from is not None:
+        args["time_from"] = time_from
+    if time_to is not None:
+        args["time_to"] = time_to
     payload = None
     if is_identifier_shaped_query(query):
         payload = _lcm_grep_full_text_with_deadline(
@@ -3963,6 +3969,8 @@ def _lcm_recall_summary_source_hits(
     candidate_limit: int,
     lead_limit: int,
     deadline: float,
+    time_from: float | None = None,
+    time_to: float | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """Carry summary-KNN relevance onto the nodes' SOURCE MESSAGES.
 
@@ -4052,6 +4060,11 @@ def _lcm_recall_summary_source_hits(
             require_remaining("message shaping")
             row = rows.get(store_id)
             if row is None:
+                continue
+            timestamp = row.get("timestamp")
+            if time_from is not None and (timestamp is None or not timestamp >= time_from):
+                continue
+            if time_to is not None and (timestamp is None or not timestamp <= time_to):
                 continue
             content = str(row.get("content") or "")
             if not content:
@@ -4144,6 +4157,8 @@ def _lcm_recall_summary_arm(
     deadline: float,
     candidate_session_ids: list[str] | None,
     reference_strict: bool = False,
+    time_from: float | None = None,
+    time_to: float | None = None,
 ) -> tuple[list[dict[str, Any]], str, int | None, int | None, list[dict[str, Any]]]:
     """Summary KNN arm: embedded summaries across all eligible sessions."""
     knn_results = _run_within_deadline(
@@ -4153,8 +4168,8 @@ def _lcm_recall_summary_arm(
             provider=provider,
             knn_limit=candidate_limit,
             deadline=deadline,
-            since=None,
-            until=None,
+            since=time_from,
+            until=time_to,
             conversation_ids=candidate_session_ids,
             source=None,
             vector_store_cls=_engine_vector_store_cls(engine),
@@ -4187,6 +4202,8 @@ def _lcm_recall_summary_arm(
             candidate_limit=candidate_limit,
             lead_limit=lead_limit,
             deadline=deadline,
+            time_from=time_from,
+            time_to=time_to,
         )
         return source_hits, coverage, knn_results.scanned, knn_results.total, leads
     hits: list[dict[str, Any]] = []
@@ -4218,6 +4235,8 @@ def _lcm_recall_chunk_arm(
     candidate_limit: int,
     deadline: float,
     candidate_session_ids: list[str] | None,
+    time_from: float | None = None,
+    time_to: float | None = None,
 ) -> tuple[list[dict[str, Any]], str, int | None, int | None]:
     """Chunk KNN arm: verbatim chunk vectors across all eligible sessions."""
     knn_results = _run_within_deadline(
@@ -4227,8 +4246,8 @@ def _lcm_recall_chunk_arm(
             provider=provider,
             knn_limit=candidate_limit,
             deadline=deadline,
-            since=None,
-            until=None,
+            since=time_from,
+            until=time_to,
             conversation_ids=candidate_session_ids,
             source=None,
             vector_store_cls=_engine_vector_store_cls(engine),
@@ -4899,13 +4918,13 @@ def _lcm_recall_session_floor(
 
 
 def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
-    """Search the agent's entire memory (all conversations, all time) by meaning.
+    """Search the agent's memory across all conversations by meaning.
 
     Fuses three arms over the whole local database — FTS raw messages, embedded
     summary KNN, and verbatim chunk KNN — with RRF, then applies a soft
     scope/recency prior and (optionally) a cross-encoder rerank. The current
     conversation is a ranking boost by default; explicit session exclusions are
-    hard filters applied before fusion.
+    hard filters applied before fusion, as are optional time bounds.
     """
     request_started = time.monotonic()
     engine = _require_engine(kwargs)
@@ -4915,6 +4934,19 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
     query = _coerce_query_arg(args.get("query"))
     if not query:
         return json.dumps({"error": "No query provided"})
+
+    time_from, time_from_error = _parse_optional_timestamp(args.get("time_from"), "time_from")
+    if time_from_error:
+        return json.dumps({"error": time_from_error})
+    time_to, time_to_error = _parse_optional_timestamp(args.get("time_to"), "time_to")
+    if time_to_error:
+        return json.dumps({"error": time_to_error})
+    if time_from is not None and time_to is not None and time_to < time_from:
+        return json.dumps({"error": "time_to must be greater than or equal to time_from"})
+    time_window = (
+        {"time_from": time_from, "time_to": time_to}
+        if time_from is not None or time_to is not None else None
+    )
 
     excluded_session_ids, exclusions_error = _parse_retrieval_excluded_session_ids(
         args, engine.current_session_id
@@ -5089,6 +5121,7 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
                 candidate_limit=candidate_limit,
                 deadline=fts_deadline,
                 excluded_session_ids=excluded_session_ids,
+                **(time_window or {}),
             )
         except (_WorkerCapacityError, TimeoutError) as exc:
             hits, fts_error = [], {"error": str(exc)}
@@ -5281,6 +5314,7 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
                             deadline=deadline,
                             candidate_session_ids=candidate_session_ids,
                             reference_strict=reference_strict,
+                            **(time_window or {}),
                         )
                         arm_hits["summary"] = hits
                         coverage["summary"] = cov
@@ -5326,6 +5360,7 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
                             candidate_limit=candidate_limit,
                             deadline=deadline,
                             candidate_session_ids=candidate_session_ids,
+                            **(time_window or {}),
                         )
                         arm_hits["chunk"] = hits
                         coverage["chunk"] = cov
@@ -5532,6 +5567,7 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
         ),
         delivery_order=delivery_order,
         copy_filter=copy_filter if folded_copies else None,
+        **({"time_window": time_window} if time_window else {}),
         **({"read_summary_event_time": read_summary_event_time} if read_summary_event_time else {}),
     )
     if copy_filter is None or folded_copies or delivery_unit == "session":
