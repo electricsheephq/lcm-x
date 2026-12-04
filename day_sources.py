@@ -109,7 +109,7 @@ def _leaf_messages(conn, nodes, start, end):
     return found, in_day
 
 
-def _finest_sources(nodes, roots, sessions, found, in_day, start, end, merge_when_over):
+def _finest_sources(nodes, roots, sessions, found, in_day, start, end):
     # For each subtree keep its finest nodes, all its day messages, and every
     # descendant so that a retained parent can suppress its children as a group.
     result = {}
@@ -143,10 +143,6 @@ def _finest_sources(nodes, roots, sessions, found, in_day, start, end, merge_whe
             if (missing_child or not sources or (covered and not selected)) and (
                 covered or node.overlaps(start, end)
             ):
-                selected = {node_id}
-            if (merge_when_over is not None and len(selected) > merge_when_over
-                    and node.earliest_at is not None and node.latest_at is not None
-                    and start <= node.earliest_at <= node.latest_at < end):
                 selected = {node_id}
         else:
             unresolved, covered = True, set()
@@ -185,13 +181,12 @@ def _legacy_span_sources(conn, sessions, start, end, cap):
     return DaySources(tuple(map(_node, rows)), frozenset(), uncertain=True)
 
 
-def day_sources(conn, session_ids, day_start, day_end, *, cap, merge_when_over=None) -> DaySources:
+def day_sources(conn, session_ids, day_start, day_end, *, cap) -> DaySources:
     """Return finest surviving sources and proved message IDs in a UTC interval.
 
     Bounds are Unix timestamps, start inclusive and end exclusive. The cap
-    bounds candidate rows. An optional builder budget allows a wholly contained
-    parent to replace its children if that branch exceeds the budget. The caller
-    owns the connection and transaction. Neither shared probe writes to it.
+    bounds candidate rows. The caller owns the connection and transaction.
+    Neither shared probe writes to it.
     """
     session_ids = tuple(session_ids)
     candidates = []
@@ -219,7 +214,7 @@ def day_sources(conn, session_ids, day_start, day_end, *, cap, merge_when_over=N
         found, in_day, uncertain = set(), set(), True
     try:
         selected, covered, unresolved = _finest_sources(
-            nodes, roots, set(session_ids), found, in_day, day_start, day_end, merge_when_over,
+            nodes, roots, set(session_ids), found, in_day, day_start, day_end,
         )
     except RecursionError:
         selected, covered, unresolved = set(roots), set(), True

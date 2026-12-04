@@ -77,18 +77,6 @@ def test_sample_is_bounded_per_session_and_ordered_globally(conn):
     assert coverage.uncovered == ((3, 9.0), (2, 9.0), (4, 7.0))
 
 
-def test_optional_builder_bound_chooses_wholly_contained_parent(conn):
-    conn.executemany("INSERT INTO messages VALUES (?, 'current', ?)", [(1, 2), (2, 3)])
-    _save(conn, 10, 2, 2, [1])
-    _save(conn, 11, 3, 3, [2])
-    _save(conn, 20, 2, 3, [10, 11], "nodes")
-    finest = day_sources(conn, ["current"], 0, 10, cap=20)
-    merged = day_sources(conn, ["current"], 0, 10, cap=20, merge_when_over=1)
-    assert [node.node_id for node in finest.nodes] == [11, 10]
-    assert [node.node_id for node in merged.nodes] == [20]
-    assert merged.covered_ids == finest.covered_ids == {1, 2}
-
-
 def test_missing_summary_table_still_probes_raw(conn):
     conn.execute("DROP TABLE summary_nodes")
     conn.execute("INSERT INTO messages VALUES (1, 'current', 4)")
