@@ -1114,3 +1114,58 @@ def test_compress_deadline_after_a_noop_attempt_still_counts_the_op(tmp_path, mo
     assert [e["kind"] for e in events if e["kind"].startswith("compress")] == [
         "compress_request", "compress_request_failed", "compress_request", "compress_result"]  # paste (closed unused), trigger
     assert d.done["compress"] == 1
+
+
+# -- X12 rerun: the paste size and the pastes per compress op are flags (defaults unchanged) -------------------------
+def test_long_text_default_is_unchanged_and_its_size_follows_the_flag():
+    # chars // 10 words, cut at chars: a paste is at most ``chars`` long (about 96% of it on average)
+    assert drive.LONG_CHARS == 9000 and 8000 < len(drive.long_text(3)) <= 9000
+    assert drive.long_text(3) == drive.long_text(3, drive.LONG_CHARS)
+    assert 25000 < len(drive.long_text(3, 28000)) <= 28000
+    assert drive.prompt_text(drive.CATS["long"][0], Path("w")) == drive.prompt_text(drive.CATS["long"][0], Path("w"), 9000)
+
+
+def test_paste_prompts_are_fixed_by_the_plan_and_cycle_the_long_bank():
+    longs = drive.CATS["long"]
+    assert drive.paste_prompts(longs[0], 1) == [longs[0]]
+    assert drive.paste_prompts(longs[-1], 3) == [longs[-1], longs[0], longs[1]]
+    assert len(set(drive.paste_prompts(longs[5], 4))) == 4
+
+
+@pytest.mark.parametrize("slot", ["A1", "T1"])
+def test_compress_sends_every_paste_at_the_flag_size_before_the_ageing_turns(tmp_path, monkeypatch, slot):
+    d, _ev, _log = stub_driver(tmp_path)
+    d.pastes, d.paste_chars = 4, 28000
+    ix = drive.CATS["long"][0]
+    compress_stub_log(d, slot, monkeypatch, ["LCM compaction #1: published"])
+    send, sent, sized = d.send, [], []
+    real_text = drive.prompt_text
+    monkeypatch.setattr(drive, "prompt_text",
+                        lambda i, w, c=drive.LONG_CHARS: sized.append((i, c)) or real_text(i, w, c))
+
+    def record(s, prompt):
+        sent.append(prompt)
+        return send(s, prompt)
+
+    monkeypatch.setattr(d, "send", record)
+    d.op({"op": "compress", "slot": slot, "prompt": ix})
+    pastes = drive.paste_prompts(ix, 4)
+    assert sent == pastes + [drive.CATS["plain"][(ix + j) % len(drive.CATS["plain"])] for j in range(d.age_turns + 1)]
+    assert [c for i, c in sized if i in pastes] == [28000] * 4
+
+
+def test_dry_run_records_the_paste_flags(capsys):
+    assert drive.main(["--hermes-python", "x", "--hermes-src", "x", "--home", "h", "--workdir", "w", "--events",
+                       "e.jsonl", "--compactions", "40", "--paste-chars", "28000", "--pastes-per-compress", "4",
+                       "--dry-run"]) == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["paste"] == {"chars": 28000, "per_compress": 4}
+    assert out["targets"]["compactions"] == out["planned"]["ops"]["compress"] == 40
+
+
+@pytest.mark.parametrize("flags", [["--pastes-per-compress", "0"], ["--pastes-per-compress", "31"],
+                                   ["--paste-chars", "5"]])
+def test_paste_flags_out_of_range_are_refused(flags):
+    with pytest.raises(SystemExit):
+        drive.main(["--hermes-python", "x", "--hermes-src", "x", "--home", "h", "--workdir", "w", "--events",
+                    "e.jsonl", "--dry-run", *flags])

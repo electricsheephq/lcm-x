@@ -114,17 +114,24 @@ def _bank() -> list[tuple[str, str]]:
 
 BANK = _bank()
 CATS = {c: [i for i, (cat, _t) in enumerate(BANK) if cat == c] for c in ("plain", "tool", "long", "delegate", "undo")}
-LONG_CHARS = 9000
+LONG_CHARS = 9000  # a paste's default cap in characters (--paste-chars); LCM-X estimates about 0.25 tokens per character
 
 
-def long_text(k: int) -> str:
+def long_text(k: int, chars: int = LONG_CHARS) -> str:
     rng = random.Random(f"long-{k}")
-    return " ".join(rng.choice(WORDS) + str(rng.randrange(1000)) for _ in range(LONG_CHARS // 10))[:LONG_CHARS]
+    return " ".join(rng.choice(WORDS) + str(rng.randrange(1000)) for _ in range(chars // 10))[:chars]
 
 
-def prompt_text(index: int, workdir: Path) -> str:
+def prompt_text(index: int, workdir: Path, paste_chars: int = LONG_CHARS) -> str:
     text = BANK[index][1].replace("{workdir}", str(workdir))
-    return re.sub(r"\{long:(\d+)\}", lambda m: long_text(int(m.group(1))), text)
+    return re.sub(r"\{long:(\d+)\}", lambda m: long_text(int(m.group(1)), paste_chars), text)
+
+
+def paste_prompts(first: int, pastes: int) -> list[int]:
+    """The long prompts of one compress op: its planned one, then the next ``pastes - 1`` in the bank, cyclically.
+    Fixed by the plan and the flag, so both arms send the same prompts."""
+    at = CATS["long"].index(first)
+    return [CATS["long"][(at + j) % len(CATS["long"])] for j in range(pastes)]
 
 
 def write_notes(workdir: Path) -> None:
@@ -331,11 +338,13 @@ def host_env(base: dict, home: Path, workdir: Path, src: Path) -> dict:
 class Driver:
     def __init__(self, *, python: str, src: Path, home: Path, workdir: Path, events: Events, env: dict,
                  prompt_timeout: float = 600.0, max_hours: float = 6.0, cancel_after: float = 2.0, wrap=(),
-                 acp_factory=None, tui_factory=None, age_turns: int = 4):
+                 acp_factory=None, tui_factory=None, age_turns: int = 4, paste_chars: int = LONG_CHARS,
+                 pastes: int = 1):
         self.src, self.home, self.workdir, self.ev = Path(src), Path(home), Path(workdir), events
         self.timeout, self.cancel_after = prompt_timeout, cancel_after
         self.settle_after_error = SETTLE_AFTER_ERROR_S
         self.age_turns = age_turns
+        self.paste_chars, self.pastes = paste_chars, pastes
         self.stop_at = time.monotonic() + max_hours * 3600
         # Children of an earlier run in a retained home are outside this run, as the audit's --since excludes them.
         self.run_start = time.time()
@@ -424,7 +433,7 @@ class Driver:
 
     # one prompt
     def send(self, slot: str, ix: int, cancel: bool = False) -> str:
-        text = prompt_text(ix, self.workdir)
+        text = prompt_text(ix, self.workdir, getattr(self, "paste_chars", LONG_CHARS))
         settle = None
         self.prompts[BANK[ix][0]] += 1
         if slot.startswith("A"):
@@ -531,8 +540,11 @@ class Driver:
             # 2 s after it, so a phase=paste request opens an attribution window before the paste. It is a window
             # only: requests counts the phase=trigger request below.
             self.ev.write("compress_request", self.slots[slot]["session"], f"slot={slot} phase=paste", retry=retry)
-            # Age the paste outside LCM-X's eight-message fresh tail before the measured triggering turn.
-            for ix in (o["prompt"], *(CATS["plain"][(o["prompt"] + j) % len(CATS["plain"])] for j in range(self.age_turns))):
+            # The pastes (--pastes-per-compress of them, --paste-chars each) put raw backlog outside LCM-X's fresh tail;
+            # a manual compress is a no-op below LCM-X's leaf chunk (24,000 tokens by default). The ageing turns then
+            # move the last paste out of the fresh tail before the measured triggering turn.
+            for ix in (*paste_prompts(o["prompt"], getattr(self, "pastes", 1)),
+                       *(CATS["plain"][(o["prompt"] + j) % len(CATS["plain"])] for j in range(self.age_turns))):
                 try:
                     stop = self.send(slot, ix)
                 except (AD.DriverError, OSError, KeyError, ValueError):
@@ -722,7 +734,8 @@ class Driver:
                                 "attempts": self.attempts["delegate"],
                                 "children_in_state_db": self.children()},
                    "context_length": self.context, "stopped": stopped, "sessions": len(self.slots),
-                   "age_turns": self.age_turns, "fresh_tail": getattr(self, "fresh_tail", None)}
+                   "age_turns": self.age_turns, "fresh_tail": getattr(self, "fresh_tail", None),
+                   "paste": {"chars": getattr(self, "paste_chars", LONG_CHARS), "per_compress": getattr(self, "pastes", 1)}}
         self.ev.write("summary", None, "end of run", **summary)
         summary["exit"] = EXIT_LCM_INACTIVE if stopped == "lcm_inactive" else 0
         return summary
@@ -741,12 +754,20 @@ def main(argv=None) -> int:
     ap.add_argument("--compactions", type=int, help="at least this many compaction ops (never below the floor x1.2)")
     ap.add_argument("--age-turns", type=int, help="plain turns to age each paste before the triggering turn "
                     "(default: ceil(LCM_FRESH_TAIL_COUNT / 2) from the hosts' environment, product tail 24 when unset)")
+    ap.add_argument("--paste-chars", type=int, default=LONG_CHARS,
+                    help="characters in each pasted long prompt of a compress op (default %(default)s)")
+    ap.add_argument("--pastes-per-compress", type=int, default=1,
+                    help="long prompts pasted before each compress op's ageing turns (default %(default)s)")
     ap.add_argument("--seed", type=int, default=2055)
     ap.add_argument("--max-hours", type=float, default=6.0)
     ap.add_argument("--prompt-timeout", type=float, default=600.0)
     ap.add_argument("--cancel-after", type=float, default=2.0, help="seconds into a prompt before session/cancel")
     ap.add_argument("--dry-run", action="store_true")
     a = ap.parse_args(argv)
+    if a.paste_chars < 10:
+        ap.error("--paste-chars must be at least 10")
+    if not 1 <= a.pastes_per_compress <= len(CATS["long"]):
+        ap.error(f"--pastes-per-compress must be between 1 and {len(CATS['long'])}")
     if a.age_turns is not None and a.age_turns < 0:
         ap.error("--age-turns must be non-negative")
     for name in ("home", "workdir", "events"):
@@ -758,7 +779,9 @@ def main(argv=None) -> int:
     tg = targets(a.turns, a.children, a.compactions)
     ops = plan(a.seed, tg)
     if a.dry_run:
-        print(json.dumps({"targets": tg, "planned": planned_counts(ops)}, indent=1, sort_keys=True))
+        print(json.dumps({"targets": tg, "planned": planned_counts(ops),
+                          "paste": {"chars": a.paste_chars, "per_compress": a.pastes_per_compress}},
+                         indent=1, sort_keys=True))
         return 0
     if not (a.home / "config.yaml").is_file():
         ap.error(f"{a.home} has no config.yaml: prepare the home first (see the gate_kit README)")
@@ -774,7 +797,7 @@ def main(argv=None) -> int:
         a.age_turns = default_age_turns(env, a.home)
     d = Driver(python=a.hermes_python, src=a.hermes_src, home=a.home, workdir=a.workdir, events=events,
                env=env, prompt_timeout=a.prompt_timeout, max_hours=a.max_hours, cancel_after=a.cancel_after,
-               age_turns=a.age_turns)
+               age_turns=a.age_turns, paste_chars=a.paste_chars, pastes=a.pastes_per_compress)
     d.fresh_tail = {"count": tail, "source": tail_source}
     try:
         summary = d.run(ops, tg)
