@@ -363,7 +363,9 @@ is refused until the pass ends, as with two manual runs.
   pauses for 600 seconds in the current process while cloud catch-up is active.
   After an authentication error (HTTP 401 or 403) that starts a hold, the next trigger
   after each hold sends the same batch again until the key is fixed.
-  Rate limits use their own delayed pass.
+  A failing chunk batch pauses only chunks for 600 seconds while summaries make progress, and rate
+  limits use the provider's `Retry-After` (60 seconds by default, capped at 3,600) for both the delayed
+  retry and the hold on both corpora if the chain ends on a rate limit without progress.
 - If the provider is unavailable (for example fastembed is not installed), the pass is skipped and
   counted; the first skip in a process logs a `WARNING`, later ones log at `DEBUG`.
 
