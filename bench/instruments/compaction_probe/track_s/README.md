@@ -75,7 +75,7 @@ stem and must be unique, using only letters, digits, dashes and underscores.
 `policy`. With no files, the product policy is used under the original open
 view name, with or without the flag.
 
-Each file adds an `LCMX-fleet-rc3-open@<label>` view in `views.json`,
+Each file adds an `<arm>-open@<label>` view in `views.json`,
 `views.md` and the scorecard filenames. The label also applies when using a
 single file, which changes the name used by the earlier single-file driver.
 One replay freezes each checkpoint. Each re-asked probe gets a fresh clone
@@ -94,6 +94,49 @@ python3 -B "$KIT/run_views.py" --seed 1 --out "$VIEWS_GUIDANCE_OUT" --lane fake 
   --guidance-file "$GUIDANCE_DIR/short.txt" --guidance-file detailed="$GUIDANCE_DIR/long.txt" \
   --default-guidance
 ```
+
+### Deep-compaction arms on v3 material
+
+Choose an arm with `--arm` and give each arm a fresh `--out` directory. The
+default is `LCMX-fleet-rc3`. Run C0 and C1 with one arm per seed, then pass
+`--no-controls` for the other arms. All arms use v3 rows 176 and 304.
+
+| Arm | Preferred max depth | Fan-in | Prefix target (tokens) |
+| --- | ---: | ---: | ---: |
+| `LCMX-deep-d0` | 0 | 2 | 50,000 |
+| `LCMX-deep-d1` | 1 | 2 | 30,000 |
+| `LCMX-deep-d2` | 2 | 2 | 12,000 |
+| `LCMX-deep-d3` | 3 | 2 | 4,000 |
+| `LCMX-deep-d1f4` | 1 | 4 | 30,000 |
+
+These arms inherit fleet-rc3 and use a 900-second foreground soft budget.
+The prefix targets calibrate the offline experiment: a sweep can merge beyond
+its preferred depth if the frontier stays above target. The measured depth
+and node counts in each report describe that run. Use the same non-secret
+summary settings across arms by passing a JSON object in `S2_DEEP_EXTRA_ENV`.
+The engine receives only `LCM_*` entries from this object, and the run summary
+records the selected values.
+
+Use `--lane codex:<model>[:<effort>]` or `--lane claude:<model>` with
+`--reader sol-low`. Codex effort defaults to low and accepts low, medium, or
+high. A compression request's explicit effort takes precedence over the lane
+default. Set `S2_READER_EFFORT` for the plain reader and
+`S2_SECOND_PASS_READER_EFFORT` for re-asks. Both accept low or medium, and re-asks
+inherit the plain effort by default.
+
+```bash
+S2_FAKE_SUMMARY_FILL=1 python3 -B "$KIT/run_views.py" --seed 1 --out "$VIEWS_DEEP_OUT" \
+  --arm LCMX-deep-d3 --no-controls --lane fake --reader oracle
+```
+
+With an explicit arm, the report includes fact loss by class, strict
+recoveries relative to the plain view, and input/output tokens per merge
+and depth. An answered fact goes in the answered column even when a tool recovered
+it from outside the assembled context. The absent column counts unanswered
+facts whose current value is in no visible summary and whose source is
+outside the raw view. Keep the per-view `coverage.json` files and the arm's
+`frozen-summaries.json` at each checkpoint alongside the scorecards. These
+preserve the coverage inputs for inspection after the store is gone.
 
 At seed 1's checkpoints, C0 is about 281,000 and 622,000 tokens by the character
 estimate. Both exceed the pinned reader's 272,000-token window minus its

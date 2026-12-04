@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 from pathlib import Path
 
 # The managed fleet policy (PCS scripts/rollout-lcm-x-profile.sh `desired`, lines 198-205 of pcs-golden-build-e528dd53),
@@ -63,6 +64,25 @@ BASE_ARMS["LCMX-fleet-v2"] = ({"LCM_SUMMARY_PROMPT_VERSION": "2"}, "fleet + summ
 CONTROLS = {"C0": "no compaction: the full admitted transcript as context; UNAVAILABLE when it does not fit the reader",
             "C1": "tail only: the last LCM_FRESH_TAIL_COUNT (24) rows of the stream, no summaries, no store"}
 PAIRED_ARM = "LCMX-fleet-rc3"
+# A sweep can exceed its preferred depth while the frontier is still over target.
+# Calibrate the targets against the fixed v3 seed-1 offline fill replay.
+DEEP_ARMS = {
+    "LCMX-deep-d0": (0, 2, 50000),
+    "LCMX-deep-d1": (1, 2, 30000),
+    "LCMX-deep-d2": (2, 2, 12000),
+    "LCMX-deep-d3": (3, 2, 4000),
+    "LCMX-deep-d1f4": (1, 4, 30000),
+}
+for _name, (_depth, _fanin, _prefix_target) in DEEP_ARMS.items():
+    BASE_ARMS[_name] = ({
+        **BASE_ARMS[PAIRED_ARM][0],
+        "LCM_INCREMENTAL_MAX_DEPTH": str(_depth),
+        "LCM_CONDENSATION_FANIN": str(_fanin),
+        "LCM_SUMMARY_PREFIX_TARGET_TOKENS": str(_prefix_target),
+        "LCM_FOREGROUND_SOFT_SECONDS": "900",
+    }, f"fleet rc3 + depth {_depth}, fan-in {_fanin}; prefix target and soft budget are "
+       "test-design knobs to force merges (not product tuning)")
+PAIRED_ARMS = (PAIRED_ARM, *DEEP_ARMS)
 PAIRED_VIEWS = ("C0", "C1", PAIRED_ARM, PAIRED_ARM + "-open")
 # Eval-2 arms run the fleet's actual stub threshold (10000, the product default); FLEET keeps 6000 for v3 comparability.
 BASE_ARMS.update({n: ({"LCM_LARGE_OUTPUT_ACTIVE_REPLAY_STUB_THRESHOLD_TOKENS": "10000"},
@@ -102,6 +122,23 @@ def env_file_arm(open_: bool = False) -> dict:
 def all_arms() -> list[str]:
     return [a for b in BASE_ARMS for a in (b, b + "-open")] + list(CONTROLS)
 
+def deep_extra_env() -> dict:
+    name = "S2_DEEP_EXTRA_ENV"
+    try:
+        extra = json.loads(os.environ.get(name, "{}"))
+    except ValueError:
+        raise SystemExit(f"{name} must be a JSON object") from None
+    if not isinstance(extra, dict) or any(
+        not re.fullmatch(r"LCM_[A-Za-z0-9_]+", key)
+        or key == "LCM_EMBEDDING_API_KEY"
+        or not isinstance(value, (str, bool, int, float))
+        or isinstance(value, str) and "\0" in value
+        for key, value in extra.items()
+    ):
+        raise SystemExit(f"{name} requires non-secret LCM_* keys and scalar environment values")
+    return {key: value if isinstance(value, str) else json.dumps(value) for key, value in extra.items()}
+
+
 def resolve(arm: str) -> dict:
     """{name, base, open, kind, env|None, note, unsupported|None}"""
     if is_env_file_arm(arm):
@@ -120,6 +157,8 @@ def resolve(arm: str) -> dict:
     if base not in BASE_ARMS:
         raise SystemExit(f"unknown arm {arm}; known: {', '.join(all_arms())}")
     delta, note = BASE_ARMS[base]
+    if base in DEEP_ARMS:
+        delta = {**delta, **deep_extra_env()}
     return {"name": arm, "base": base, "open": is_open, "kind": "open" if is_open else "plain",
             "env": None if delta is None else {k: v for k, v in {**FLEET, **delta}.items() if v is not None},
             "note": note, "unsupported": UNSUPPORTED.get(base),

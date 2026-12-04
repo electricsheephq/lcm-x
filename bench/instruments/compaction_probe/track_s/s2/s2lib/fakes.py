@@ -1,9 +1,23 @@
 """Explicit model-free wiring lane; deliberately says nothing about retention quality."""
 import json
+import os
 import re
 from types import SimpleNamespace
 
 from .reader import OPEN_BATCH_SEPARATOR, SINGLE_PROBE_SEPARATOR, TOOL_RESULT_PREFIX, flatten, parse_json_obj
+
+
+FACT_LINE = re.compile(r"\[S\d+-F\d+-\d+(?:-OLD)?(?:; fixture [^\]\n]+)?\](?: [^\n]*)?")
+FILL_LINE = "The fixture replay preserves chronological ordering and its pending audit request. "
+
+
+def filled_summary(body, user, max_tokens):
+    intro, hint = body.split("\n", 1)
+    facts = list(dict.fromkeys(match.group().rstrip() for part in user for match in FACT_LINE.finditer(part)))
+    fixed = "\n".join([intro, *facts, "", hint])
+    chars = max(0, 3 * max_tokens - len(fixed))  # 75% of the requested budget at four chars per token.
+    fill = (FILL_LINE * (chars // len(FILL_LINE) + 1))[:chars]
+    return "\n".join([intro, *facts, fill, hint])
 
 
 class SummaryLane:
@@ -11,6 +25,8 @@ class SummaryLane:
 
     def call(self, system, user, max_tokens):
         body = "Offline fixture replay preserves the chronological session and its pending request. This is a model-free wiring summary.\nExpand for details about: the fixture replay."
+        if os.environ.get("S2_FAKE_SUMMARY_FILL") == "1" and max_tokens:
+            body = filled_summary(body, user, max_tokens)
         tag = re.search(r'<lcm-summary nonce="[a-f0-9]+">', system or "")
         text = tag[0] + "\n" + body + "\n</lcm-summary>" if tag else body
         return SimpleNamespace(text=text, meta=dict(prompt_tokens=(len(system or "") + sum(len(x) for x in user)) // 4,

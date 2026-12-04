@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from collections import Counter
 import hashlib
 import json
 import os
@@ -12,7 +13,8 @@ import subprocess
 import sys
 
 from compare_release_row import reader_setting_diffs
-from s2.s2lib.arms import PAIRED_ARM, PAIRED_VIEWS
+from s2.s2lib import seam
+from s2.s2lib.arms import CONTROLS, PAIRED_ARM, PAIRED_ARMS, PAIRED_VIEWS
 from s2.s2lib.reader import RUNAWAY_GUARD, flatten, is_abstain
 from scorer.score_s import normalize, score
 
@@ -128,10 +130,10 @@ def literal_counts(directory, facts, rows, card, counts, opened):
     return dict(tool_only=tool_only, mismatches=mismatches)
 
 
-def compare_plain(baseline, scorecard, checkpoint):
+def compare_plain(baseline, scorecard, checkpoint, arm=PAIRED_ARM):
     metric = "facts_kept"
     if (baseline["checkpoint_row"] != checkpoint or baseline["seed"] != scorecard["seed"]
-            or baseline["arm"] != PAIRED_ARM or baseline["reader"] != "FAKE"):
+            or baseline["arm"] != arm or baseline["reader"] != "FAKE"):
         raise ValueError(f"cp-{checkpoint}: baseline pin mismatch")
     before, after = baseline["metrics"][metric], scorecard["metrics"][metric]
     changed = sorted(pid for pid in baseline["probes"].keys() | scorecard["probes"].keys()
@@ -142,19 +144,19 @@ def compare_plain(baseline, scorecard, checkpoint):
     return dict(correct=after["correct"], denominator=after["denominator"], matching_probes=len(scorecard["probes"]))
 
 
-def compare_plain_baseline(baseline, card, checkpoint, baseline_skip):
+def compare_plain_baseline(baseline, card, checkpoint, baseline_skip, arm):
     report = baseline / "views.json"
     if report.is_file():
         previous = load(report).get("checkpoints", {}).get(str(checkpoint), {}).get("views", {})
-        status = previous.get(PAIRED_ARM, {}).get("status")
+        status = previous.get(arm, {}).get("status")
         if status in {"PARTIAL", "FAILED", "UNAVAILABLE"}:
             return dict(status="SKIPPED", reason=f"Baseline plain view was {status}.")
-        baseline_card = baseline / "scores" / f"cp-{checkpoint}-{PAIRED_ARM}.json"
+        baseline_card = baseline / "scores" / f"cp-{checkpoint}-{arm}.json"
     else:
         baseline_card = baseline / f"score-{checkpoint}.json"
     if baseline_skip:
         return dict(status="SKIPPED", reason=baseline_skip)
-    return compare_plain(load(baseline_card), card, checkpoint)
+    return compare_plain(load(baseline_card), card, checkpoint, arm)
 
 
 def coverage_batch(row):
@@ -254,16 +256,76 @@ def second_pass_summary(fact_ids, rows=(), plain_rows=(), scores=None, plain_sco
                 errors=[pid for pid, meta in asked.items() if meta["error"]])
 
 
+def loss_table(facts, scored, plain=None):
+    counts = {}
+    for fact in facts:
+        cell = counts.setdefault(fact["class"], dict(absent=0, present_not_answered=0, answered=0,
+                                                     recovered_by_tool_view=0))
+        pid = fact["id"]
+        if pid not in scored:
+            continue
+        if scored[pid]:
+            cell["answered"] += 1
+            if plain is not None and plain.get(pid) is False:
+                cell["recovered_by_tool_view"] += 1
+        elif fact["gold_in_summary_view"] or fact["raw"]:
+            cell["present_not_answered"] += 1
+        else:
+            cell["absent"] += 1
+    return counts
+
+
+def compression_by_depth(nodes):
+    token_counts = {node["node_id"]: node["token_count"] for node in nodes}
+    groups = {}
+    for node in nodes:
+        if node["depth"] < 1:
+            continue
+        sources = node["source_ids"]
+        input_tokens = node["source_token_count"]
+        if input_tokens is None:
+            input_tokens = sum(token_counts[sid] for sid in sources)
+        output_tokens = node["token_count"]
+        group = groups.setdefault(str(node["depth"]), dict(merges=[], input_tokens=0, output_tokens=0))
+        group["merges"].append(dict(node_id=node["node_id"], input_tokens=input_tokens, output_tokens=output_tokens))
+        group["input_tokens"] += input_tokens
+        group["output_tokens"] += output_tokens
+    for group in groups.values():
+        group["ratio"] = group["input_tokens"] / group["output_tokens"] if group["output_tokens"] else None
+    return groups
+
+
+def checkpoint_loss(run, cp, arm, open_names, controls, facts, scored):
+    coverage = load(run / cp / "coverage.json")
+    nodes = coverage["nodes"]
+    loss = {arm: loss_table(coverage["facts"], scored.get(arm, {}))}
+    for name in controls:
+        context = load(run / "views" / name / cp / "assembled_context.json")
+        text = normalize(flatten(context["system"], context["view"]))
+        raw_facts = [dict(f, gold_in_summary_view=False,
+                          raw=bool(value and value in text))
+                     for f in facts if (value := normalize(f["value"].split(" because ", 1)[0]))]
+        loss[name] = loss_table(raw_facts, scored.get(name, {}))
+    for name in open_names:
+        opened = load(run / "views" / name / cp / "coverage.json")
+        loss[name] = loss_table(opened["facts"], scored.get(name, {}), plain=scored.get(arm, {}))
+    return dict(loss_by_view=loss, max_depth=max((node["depth"] for node in nodes), default=None),
+                node_count_by_depth=dict(Counter(str(node["depth"]) for node in nodes)),
+                compression_by_depth=compression_by_depth(nodes))
+
+
 def report_checkpoint(run, material, material_sha, facts, out, checkpoint, baseline, oracle=False, *,
-                      open_names=(OPEN,), baseline_skip=None):
+                      open_names=None, baseline_skip=None, arm=PAIRED_ARM, controls=tuple(CONTROLS), coverage=False):
+    open_name = f"{arm}-open"
+    open_names = open_names or (open_name,)
     cp = f"cp-{checkpoint}"
     snap = digest(run / cp / "store" / "lcm.db")
-    views = dict.fromkeys((*PAIRED_VIEWS[:-1], *open_names))
+    views = dict.fromkeys((*controls, arm, *open_names))
     scored, truth, open_tools = {}, None, {}
     rows_by_view, verdicts, right_by_view = {}, {}, {}
     comparison = dict(status="SKIPPED", reason=baseline_skip) if baseline_skip else None
-    for name in (PAIRED_ARM, *(view for view in views if view != PAIRED_ARM)):
-        directory = (run if name == PAIRED_ARM else run / "views" / name) / cp
+    for name in (arm, *(view for view in views if view != arm)):
+        directory = (run if name == arm else run / "views" / name) / cp
         try:
             if name in open_names:
                 open_tools[name] = tool_batches(directory)
@@ -297,8 +359,8 @@ def report_checkpoint(run, material, material_sha, facts, out, checkpoint, basel
                 selected = [fact for fact in facts if fact["id"] in correctness]
                 cell.update(literal_counts(directory, selected, rows, card, cell, name in open_names))
             baseline_match = None
-            if name == PAIRED_ARM and baseline and not excluded:
-                baseline_match = compare_plain_baseline(baseline, card, checkpoint, baseline_skip)
+            if name == arm and baseline and not excluded:
+                baseline_match = compare_plain_baseline(baseline, card, checkpoint, baseline_skip, arm)
             if not excluded:
                 raw_card.replace(out / "scores" / f"{cp}-{name}.json")
             if baseline_match is not None:
@@ -316,18 +378,19 @@ def report_checkpoint(run, material, material_sha, facts, out, checkpoint, basel
     fact_ids = {f["id"] for f in facts}
     for name in open_names:
         views[name]["second_pass"] = second_pass_summary(fact_ids, rows_by_view.get(name, ()),
-                                                        rows_by_view.get(PAIRED_ARM, ()), verdicts.get(name),
-                                                        verdicts.get(PAIRED_ARM), right_by_view.get(name))
-    if PAIRED_ARM in scored:
-        plain = scored[PAIRED_ARM]
+                                                        rows_by_view.get(arm, ()), verdicts.get(name),
+                                                        verdicts.get(arm), right_by_view.get(name))
+    if arm in scored:
+        plain = scored[arm]
         for name in open_names:
             if name in scored:
                 flips[name] = score_flips(plain, scored[name])
-    if open_names == (OPEN,):
-        open_tools, flips = open_tools.get(OPEN, {}), flips[OPEN]
+    if open_names == (open_name,):
+        open_tools, flips = open_tools.get(open_name, {}), flips[open_name]
     truth_sha = hashlib.sha256(json.dumps(truth).encode()).hexdigest() if truth is not None else None
     return dict(snapshot_sha256=snap, truth_sha256=truth_sha,
-                views=views, open_tools=open_tools, flips=flips, plain_baseline=comparison)
+                views=views, open_tools=open_tools, flips=flips, plain_baseline=comparison,
+                **(checkpoint_loss(run, cp, arm, open_names, controls, facts, scored) if coverage else {}))
 
 
 def score_flips(plain, opened):
@@ -340,7 +403,9 @@ def score_flips(plain, opened):
 def markdown(report):
     oracle = report["reader"] == "oracle"
     first = next(iter(report["checkpoints"].values()))
-    variants = [name for name in first["views"] if name not in PAIRED_VIEWS]
+    arm = report.get("arm", PAIRED_ARM)
+    open_name = f"{arm}-open"
+    variants = [name for name in first["views"] if name.startswith(f"{open_name}@")]
     out = ["# Track S paired-view scores" if variants else "# Track S four-view scores", "",
            f"Seed {report['seed']}, summary {report['lane']}, reader {report['reader']}. "
            + ("Fake routes exercise replay and scoring only." if report["reader"] == "fake" else ""), ""]
@@ -362,7 +427,7 @@ def markdown(report):
     if report.get("error"):
         out.extend([f"Run failed. {report['error']}", ""])
     omit_c0 = report["reader"] == "sol-low" and all(
-        data["views"]["C0"]["status"] == "UNAVAILABLE" for data in report["checkpoints"].values())
+        data["views"].get("C0", {}).get("status") == "UNAVAILABLE" for data in report["checkpoints"].values())
     columns = [(f"{cp} {name}", data["views"][name])
                for cp, data in report["checkpoints"].items() for name in data["views"]
                if name != "C0" or not omit_c0]
@@ -408,10 +473,12 @@ def markdown(report):
                 mismatches = view["mismatches"]
                 out.append(f"- {name} literal/scorer mismatches: {len(mismatches)}"
                            + (f" ({', '.join(m['probe_id'] for m in mismatches)})" if mismatches else "") + ".")
-                if name == OPEN or name in variants:
+                if name == open_name or name in variants:
                     prefix = f"{name} — " if variants else ""
                     out.append(f"- {prefix}Gold strings present only in open tool replies: {len(view['tool_only'])}.")
-        for name in variants or (OPEN,):
+        if "loss_by_view" in data:
+            out.extend(loss_markdown(data))
+        for name in variants or (open_name,):
             prefix = f"{name} — " if variants else ""
             flips = data["flips"].get(name) if variants else data["flips"]
             if flips:
@@ -445,7 +512,35 @@ def markdown(report):
     return "\n".join(out) + "\n"
 
 
-def read_guidance(ap, values, include_policy):
+def loss_markdown(data):
+    lines = ["", "### Fact loss by view and class", "",
+             "| View | Class | Absent from summaries and raw | Present but not answered | Answered | "
+             "Recovered by the tool view |",
+             "| --- | --- | ---: | ---: | ---: | ---: |"]
+    for name, classes in data["loss_by_view"].items():
+        for cls, counts in classes.items():
+            lines.append(f"| {name} | {cls} | {counts['absent']} | {counts['present_not_answered']} | "
+                         f"{counts['answered']} | {counts['recovered_by_tool_view']} |")
+    depth = data["max_depth"]
+    lines.extend(["", "### Nodes by depth", "", f"Maximum depth reached: {depth if depth is not None else '—'}.", "",
+                  "| Depth | Nodes |", "| ---: | ---: |"])
+    for depth, count in data["node_count_by_depth"].items():
+        lines.append(f"| {depth} | {count} |")
+    lines.extend(["", "### Compression per merge", "",
+                  "| Depth | Node | Input tokens | Output tokens | Input / output |",
+                  "| ---: | --- | ---: | ---: | ---: |"])
+    for depth, group in data["compression_by_depth"].items():
+        for merge in group["merges"]:
+            source, result = merge["input_tokens"], merge["output_tokens"]
+            ratio = f"{source / result:.2f}" if result else "—"
+            lines.append(f"| {depth} | {merge['node_id']} | {source} | {result} | {ratio} |")
+        ratio = f"{group['ratio']:.2f}" if group["ratio"] is not None else "—"
+        lines.append(f"| {depth} | Total | {group['input_tokens']} | {group['output_tokens']} | {ratio} |")
+    lines.append("")
+    return lines
+
+
+def read_guidance(ap, values, include_policy, open_name=OPEN):
     guidance = {}
     for value in values:
         label, separator, path_string = value.partition("=")
@@ -456,7 +551,7 @@ def read_guidance(ap, values, include_policy):
             path = Path(path_string)
         if label == "policy" or not re.fullmatch(r"[A-Za-z0-9_-]+", label):
             ap.error(f"--guidance-file {value}: invalid or reserved label {label!r}")
-        name = f"{OPEN}@{label}"
+        name = f"{open_name}@{label}"
         if name in guidance:
             ap.error(f"--guidance-file {value}: duplicate label {label!r}")
         try:
@@ -467,7 +562,7 @@ def read_guidance(ap, values, include_policy):
             ap.error(f"--guidance-file {path}: guidance exceeds 16,000 characters")
         guidance[name] = text
     if guidance and include_policy:
-        guidance[f"{OPEN}@policy"] = None
+        guidance[f"{open_name}@policy"] = None
     return guidance
 
 
@@ -475,7 +570,9 @@ def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--seed", type=int, required=True)
     ap.add_argument("--out", type=Path, required=True)
-    ap.add_argument("--lane", choices=("fake", "codex-sol"), required=True)
+    ap.add_argument("--arm", choices=PAIRED_ARMS, help=f"paired store arm (default: {PAIRED_ARM})")
+    ap.add_argument("--no-controls", action="store_true", help="skip the C0 and C1 readers")
+    ap.add_argument("--lane", required=True, help="fake, codex-sol, codex:<model>[:<effort>], or claude:<model>")
     ap.add_argument("--reader", choices=("fake", "oracle", "sol-low"), required=True)
     ap.add_argument("--baseline", type=Path,
                     help="standalone directory with score-176.json and score-304.json, or paired output with views.json")
@@ -483,7 +580,15 @@ def main(argv=None):
                     help="UTF-8 recall guidance (up to 16,000 characters each); repeat for more open views")
     ap.add_argument("--default-guidance", action="store_true", help="include the product policy alongside guidance files")
     args = ap.parse_args(argv)
-    args.guidance_views = read_guidance(ap, args.guidance_file, args.default_guidance)
+    try:
+        summary_route = seam.lane_route(args.lane, default_effort="low")
+    except ValueError as exc:
+        ap.error(str(exc))
+    if args.lane in ("glm", "codex-astra"):
+        ap.error("use fake, codex-sol, codex:<model>[:<effort>], or claude:<model> for paired scoring")
+    arm_selected = args.arm is not None
+    args.arm = args.arm or PAIRED_ARM
+    args.guidance_views = read_guidance(ap, args.guidance_file, args.default_guidance, f"{args.arm}-open")
     out = args.out.resolve()
     try:
         out.mkdir(parents=True)
@@ -491,10 +596,14 @@ def main(argv=None):
         print(f"{out}: output path already exists. Use a fresh output directory.", file=sys.stderr)
         return 1
     report = dict(seed=args.seed, lane=args.lane, reader=args.reader, material_sha256=None, checkpoints={})
+    if arm_selected or args.no_controls:
+        report["arm"] = args.arm
+    if arm_selected or args.no_controls or ":" in args.lane:
+        report["summary_route"] = summary_route
     facts = []
     try:
         if (args.lane == "fake") != (args.reader in ("fake", "oracle")) or (args.baseline and args.reader != "fake"):
-            raise ValueError("use fake/fake, fake/oracle, or codex-sol/sol-low; --baseline requires fake/fake")
+            raise ValueError("use fake/fake, fake/oracle, or a CLI summary lane with sol-low; --baseline requires fake/fake")
         material_root = Path(os.environ["TRACK_S_MATERIAL"]).resolve()
         material = material_root / f"seed-{args.seed}"
         manifest_path = material / "material.manifest.json"
@@ -512,7 +621,8 @@ def main(argv=None):
     except Exception as exc:
         report["error"] = f"{type(exc).__name__}: {exc}"
         for cp in CHECKPOINTS:
-            report["checkpoints"][cp] = failed_checkpoint(facts, exc, tuple(args.guidance_views) or (OPEN,))
+            report["checkpoints"][cp] = failed_checkpoint(facts, exc, tuple(args.guidance_views) or (f"{args.arm}-open",),
+                                                               args.arm, () if args.no_controls else tuple(CONTROLS))
     else:
         replay_checkpoints(args, report, out, material, material_sha, manifest["shas"], facts)
     write_json(out / "views.json", report)
@@ -523,23 +633,27 @@ def main(argv=None):
     return 3 if "PARTIAL" in statuses else 0
 
 
-def failed_checkpoint(facts, exc, open_names):
-    views = {name: failed_view(facts, exc) for name in (*PAIRED_VIEWS[:-1], *open_names)}
+def failed_checkpoint(facts, exc, open_names, arm, controls):
+    views = {name: failed_view(facts, exc) for name in (*controls, arm, *open_names)}
     for name in open_names:
         views[name]["second_pass"] = second_pass_summary(())
     return dict(snapshot_sha256=None, truth_sha256=None,
                 views=views,
-                open_tools={}, flips=None if open_names == (OPEN,) else dict.fromkeys(open_names), plain_baseline=None)
+                open_tools={}, flips=None if open_names == (f"{arm}-open",) else dict.fromkeys(open_names), plain_baseline=None)
 
 
 def replay_checkpoints(args, report, out, material, material_sha, material_shas, facts):
-    run = out / "lcmx-runs" / PAIRED_ARM / material.name / "views"
+    arm = getattr(args, "arm", PAIRED_ARM)
+    controls = () if getattr(args, "no_controls", False) else tuple(CONTROLS)
+    run = out / "lcmx-runs" / arm / material.name / "views"
     env = dict(os.environ, TRACK_S_OUT=str(out), S2_RUN_ROOT=str(out / "lcmx-runs"), TRACK_S_MATERIAL=str(material.parent))
     cmd = [sys.executable, "-B", str(KIT / "s2" / "run_s_lcmx.py"), "--paired-views",
-           "--arm", PAIRED_ARM, "--seed", str(args.seed), "--run", "views", "--lane", args.lane,
+           "--arm", arm, "--seed", str(args.seed), "--run", "views", "--lane", args.lane,
            "--reader", args.reader, "--turn-end-notify", "--checkpoints", ",".join(map(str, CHECKPOINTS))]
     replay_input = {}
-    open_names = tuple(args.guidance_views) or (OPEN,)
+    open_names = tuple(args.guidance_views) or (f"{arm}-open",)
+    if not controls:
+        cmd.append("--no-controls")
     if args.guidance_views:
         cmd.append("--guidance-views-stdin")
         replay_input["input"] = json.dumps(args.guidance_views).encode("utf-8")
@@ -557,6 +671,10 @@ def replay_checkpoints(args, report, out, material, material_sha, material_shas,
         summary = run / "summary.json"
         if summary.is_file():
             saved = load(summary)
+            if "summary_route" in report and "summary_route" in saved:
+                report["summary_route"] = saved["summary_route"]
+            if "reader_readbacks" in saved and ("summary_route" in report or os.environ.get("S2_SECOND_PASS_READER_EFFORT")):
+                report["reader_readbacks"] = saved["reader_readbacks"]
             for key in ("offered_tools", "guidance", "open_reader_settings"):
                 if key in saved:
                     report[key] = saved[key]
@@ -567,6 +685,8 @@ def replay_checkpoints(args, report, out, material, material_sha, material_shas,
                 report["open_baseline_mismatches"] = differences
             plain_fields = ("reader", "lane", "material_sha256")
             mismatches = [field for field in plain_fields if previous.get(field) != report[field]]
+            if previous.get("arm", PAIRED_ARM) != arm:
+                mismatches.append("arm")
             if mismatches:
                 baseline_skip = f"Plain-view baseline settings differ ({', '.join(mismatches)})."
         for name, pinned_hash in {**material_shas, "material.manifest.json": material_sha}.items():
@@ -575,15 +695,16 @@ def replay_checkpoints(args, report, out, material, material_sha, material_shas,
     except Exception as exc:
         report_error(f"{type(exc).__name__}: {exc}")
         for cp in CHECKPOINTS:
-            report["checkpoints"][cp] = failed_checkpoint(facts, exc, open_names)
+            report["checkpoints"][cp] = failed_checkpoint(facts, exc, open_names, arm, controls)
         return
     for cp in CHECKPOINTS:
         try:
             report["checkpoints"][cp] = report_checkpoint(
                 run, material, material_sha, facts, out, cp, baseline, oracle=args.reader == "oracle",
-                open_names=open_names, baseline_skip=baseline_skip)
+                open_names=open_names, baseline_skip=baseline_skip, arm=arm, controls=controls,
+                coverage="summary_route" in report)
         except Exception as exc:
-            report["checkpoints"][cp] = failed_checkpoint(facts, exc, open_names)
+            report["checkpoints"][cp] = failed_checkpoint(facts, exc, open_names, arm, controls)
 
 
 if __name__ == "__main__":
