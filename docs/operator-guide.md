@@ -1427,7 +1427,7 @@ Available commands:
 - `/lcm doctor dedupe` - read-only counts of hashed, unhashed, marked and stale rows across the store
 - `/lcm doctor dedupe mark` - backfill hashes and exact-copy markers in batches. Repeat if rows remain. Marking preserves the message rows and default recall results.
 - `/lcm doctor dedupe rehearse [users]` - keep a backup and test the eligible deletion on a temporary copy. Add `users` to include eligible plain user text.
-- `/lcm doctor dedupe apply [users]` - make a fresh backup and delete the exact selection verified by a rehearsal from the past 24 hours. Use the same session and `users` option. A changed selection requires a new rehearsal. Both deletion commands require `LCM_DOCTOR_DEDUPE_APPLY_ENABLED=true` and idle compaction.
+- `/lcm doctor dedupe apply [users]` - make a fresh backup and delete the exact selection verified by a rehearsal from the past 24 hours. Use the same session and `users` option. A changed selection requires a new rehearsal. Both deletion commands require `LCM_DOCTOR_DEDUPE_APPLY_ENABLED=true` and idle compaction. They hold compaction off until they finish (backup, copy and checks included), so run them while the session is idle.
 - `/lcm doctor repair` - read-only SQLite/FTS repair diagnostics
 - `/lcm doctor repair apply` - backup-first SQLite/FTS repair
 - `/lcm doctor repair level3` - read-only scan for level 3 truncation fragments and the condensed nodes built on them (also `lcm_doctor` with `action: repair_level3`)

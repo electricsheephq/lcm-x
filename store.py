@@ -445,13 +445,15 @@ def equal_message_content_sql(left: str, right: str) -> str:
 
 
 def same_message_copy_sql(left: str, right: str) -> str:
+    """Same session, conversation, source and sender, and byte-equal content fields."""
     return (
         f"{left}.session_id = {right}.session_id AND {left}.conversation_id IS {right}.conversation_id "
-        f"AND {left}.source IS {right}.source AND {equal_message_content_sql(left, right)}"
+        f"AND {left}.source IS {right}.source AND {left}.sender_id IS {right}.sender_id "
+        f"AND {left}.sender_source IS {right}.sender_source AND {equal_message_content_sql(left, right)}"
     )
 
 
-def _hidden_copy_clause(conn, alias, time_from, time_to, *, canonical_filter=""):
+def _hidden_copy_clause(conn, alias, time_from, time_to, *, canonical_filter="", canonical_args=()):
     if not message_copy_table_exists(conn):
         return "", []
     where = [
@@ -467,6 +469,7 @@ def _hidden_copy_clause(conn, alias, time_from, time_to, *, canonical_filter="")
         args.append(time_to)
     if canonical_filter:
         where.append(canonical_filter)
+        args.extend(canonical_args)
     return (
         f"NOT EXISTS (SELECT 1 FROM {MESSAGE_COPY_TABLE} c JOIN messages k ON k.store_id = c.copy_of "
         f"WHERE {' AND '.join(where)})",
@@ -475,10 +478,17 @@ def _hidden_copy_clause(conn, alias, time_from, time_to, *, canonical_filter="")
 
 
 def hidden_copy_clause(
-    conn: sqlite3.Connection, alias: str = "m", time_from=None, time_to=None,
+    conn: sqlite3.Connection, alias: str = "m", time_from=None, time_to=None, *,
+    canonical_filter: str = "", canonical_args=(),
 ) -> tuple[str, list]:
-    """Keep candidate rows unless an earlier, byte-equal canonical is in scope."""
-    return _hidden_copy_clause(conn, alias, time_from, time_to)
+    """Keep candidate rows unless an earlier, byte-equal canonical is in scope.
+
+    ``canonical_filter`` re-applies, on alias ``k``, any predicate equal content does not
+    guarantee (an FTS ``MATCH``: the index can lack the canonical). This works per candidate:
+    under recency sorts or a limit the older canonical can still rank off the page, so an arm
+    that turns hiding on must measure page-level reach (#3259)."""
+    return _hidden_copy_clause(conn, alias, time_from, time_to,
+                               canonical_filter=canonical_filter, canonical_args=canonical_args)
 
 
 def delete_ingest_ledger_rows(conn: sqlite3.Connection, rows_sql: str, args: tuple = ()) -> None:
@@ -3142,7 +3152,13 @@ class MessageStore:
                     where.append("m.timestamp <= ?")
                     args.append(time_to)
                 if hide_copies:
-                    copy_clause, copy_args = hidden_copy_clause(self._conn, "m", time_from, time_to)
+                    k_names, k_name_args = _matching_names_filter(matching_names, "k.")
+                    copy_clause, copy_args = hidden_copy_clause(
+                        self._conn, "m", time_from, time_to,
+                        canonical_filter=" AND ".join(filter(None, (
+                            f"k.store_id IN (SELECT rowid FROM {fts_table} WHERE {fts_table} MATCH ?)", k_names))),
+                        canonical_args=[safe_query, *k_name_args],
+                    )
                     if copy_clause:
                         where.append(copy_clause)
                         args.extend(copy_args)
@@ -3297,7 +3313,9 @@ class MessageStore:
             args.append(f"%{escape_like(term)}%")
         where.append("(" + " OR ".join(like_clauses) + ")")
         if hide_copies:
-            copy_clause, copy_args = hidden_copy_clause(self._conn, "messages", time_from, time_to)
+            k_names, k_name_args = _matching_names_filter(matching_names, "k.")
+            copy_clause, copy_args = hidden_copy_clause(
+                self._conn, "messages", time_from, time_to, canonical_filter=k_names, canonical_args=k_name_args)
             if copy_clause:
                 # Qualify the outer columns without aliasing the default-off SQL.
                 where.append(copy_clause)

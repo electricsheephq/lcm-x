@@ -53,6 +53,12 @@ _CITATIONS = (
     ("lcm_memory_notes", "cites"),
     ("lcm_memory_notes", "retracts_store_ids"),
 )
+# Tables that name one message row by id. Deleting the row would leave the reference unresolved.
+_ROW_CITATIONS = (
+    ("lcm_query_view_sources", "source_store_id"),
+    ("lcm_assertions", "source_store_id"),
+    ("lcm_assertion_relations", "source_store_id"),
+)
 
 
 def _normalize_whitespace(content):
@@ -122,13 +128,26 @@ def _scan(engine, conn, conversation_id, session_id, *, users):
     tables = {row[0] for row in conn.execute(
         "SELECT name FROM sqlite_master WHERE type='table' "
         "AND name IN ('host_uid_bindings', 'message_relations', "
-        "'lcm_entity_aliases', 'lcm_entity_keys', 'lcm_memory_notes', 'lcm_assertion_sources')"
+        "'lcm_entity_aliases', 'lcm_entity_keys', 'lcm_memory_notes', 'lcm_assertion_sources', "
+        "'lcm_query_view_sources', 'lcm_assertions', 'lcm_assertion_relations', 'lcm_chunk_meta')"
     )}
     citations = " UNION ".join(
         f"SELECT CAST(c.value AS INTEGER) FROM {table} t, json_each(t.{column}) c"
         for table, column in _CITATIONS if table in tables
     )
     cited = f"d.store_id IN ({citations})" if citations else "0"
+    row_citations = " UNION ".join(
+        f"SELECT t.{column} FROM {table} t" for table, column in _ROW_CITATIONS if table in tables
+    )
+    row_cited = f"d.store_id IN ({row_citations})" if row_citations else "0"
+    # Archiving the copy's chunks must not leave a span with no vector under that identity.
+    chunk_gap = (
+        "EXISTS (SELECT 1 FROM lcm_chunk_meta cm WHERE cm.store_id = d.store_id AND cm.archived = 0 "
+        "AND NOT EXISTS (SELECT 1 FROM lcm_chunk_meta km WHERE km.store_id = d.kept_id "
+        "AND km.identity_hash = cm.identity_hash AND km.archived = 0 AND km.chunk_index IS cm.chunk_index "
+        "AND km.char_start IS cm.char_start AND km.char_end IS cm.char_end))"
+        if "lcm_chunk_meta" in tables else "0"
+    )
     # Deleting a row invalidates the assertions extracted from it; the kept copy does not inherit them.
     asserted = ("EXISTS (SELECT 1 FROM lcm_assertion_sources a WHERE a.source_store_id = d.store_id "
                 "AND a.invalidated_at IS NULL)" if "lcm_assertion_sources" in tables else "0")
@@ -140,8 +159,8 @@ def _scan(engine, conn, conversation_id, session_id, *, users):
     if not uid_off and "host_uid_bindings" in tables:
         bound = "EXISTS (SELECT 1 FROM host_uid_bindings u WHERE u.store_id = d.store_id)"
         newest_bound = conn.execute(
-            f"SELECT MAX(d.store_id) FROM messages d WHERE d.conversation_id = ? AND {bound}",
-            (conversation_id,),
+            f"SELECT MAX(d.store_id) FROM messages d WHERE d.conversation_id = ? AND d.session_id IS ? AND {bound}",
+            (conversation_id, session_id),
         ).fetchone()[0] or 0
     related = "0"
     if "message_relations" in tables:
@@ -155,11 +174,13 @@ def _scan(engine, conn, conversation_id, session_id, *, users):
         f"""
         WITH grouped AS (
             SELECT store_id, session_id, conversation_id, source, role, content, timestamp, pinned,
-                   tool_call_id, tool_calls, tool_name, observed_at,
+                   tool_call_id, tool_calls, tool_name, observed_at, sender_id, sender_source,
                    MIN(store_id) OVER identity AS group_id, COUNT(*) OVER identity AS copies
             FROM messages
             WHERE conversation_id = :conversation_id AND length(content) >= :minimum
-            WINDOW identity AS (PARTITION BY role, content, tool_call_id, tool_calls, tool_name)
+            -- The kept row must be the same occurrence's twin: same session, source and sender.
+            WINDOW identity AS (PARTITION BY session_id, source, sender_id, sender_source,
+                                role, content, tool_call_id, tool_calls, tool_name)
         ), covered AS (
             SELECT DISTINCT CAST(source.value AS INTEGER) AS store_id
             FROM summary_nodes AS node, json_each(node.source_ids) AS source
@@ -190,6 +211,8 @@ def _scan(engine, conn, conversation_id, session_id, *, users):
                    WHEN {related} THEN 'message relation'
                    WHEN {cited} THEN 'entity or note citation'
                    WHEN {asserted} THEN 'live assertion source'
+                   WHEN {row_cited} THEN 'query view or assertion citation'
+                   WHEN {chunk_gap} THEN 'kept row lacks matching chunks'
                    WHEN NOT EXISTS (
                        SELECT 1 FROM messages m WHERE m.session_id = d.session_id AND m.store_id <> d.store_id
                    ) THEN 'only row in session'
@@ -332,7 +355,7 @@ def _receipt_matches(conn, conversation_id, session_id, *, users, selected):
         and receipt.get("session_id") == session_id
         and receipt.get("conversation_id") == conversation_id
         and type(rehearsed_at) in (float, int)
-        and 0 <= time.time() - rehearsed_at <= _RECEIPT_MAX_AGE
+        and 0 <= time.time() - rehearsed_at < _RECEIPT_MAX_AGE
         and receipt.get("count") == len(selected)
         and receipt.get("ids_sha256") == _selection_hash(selected)
     )
@@ -376,6 +399,7 @@ def _verify_rehearsal(conn, backup_path, selected):
         WHERE d.store_id IS NULL OR kept.store_id IS NULL OR remaining.store_id IS NOT NULL
            OR NOT ({equal_message_content_sql('d', 'kept')})
            OR d.observed_at IS NULL OR d.observed_at IS NOT kept.observed_at
+           OR d.sender_id IS NOT kept.sender_id OR d.sender_source IS NOT kept.sender_source
         LIMIT 1
         """,
         (json.dumps(keepers),),

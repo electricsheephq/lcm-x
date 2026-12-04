@@ -276,7 +276,9 @@ def test_apply_cleans_dependents_and_keeps_cold_cursor_proof(engine):
     with store.atomic():
         conn.executemany("UPDATE messages SET sender_id='synthetic', sender_source='test', observed_at=12, source='cli' "
                          "WHERE store_id=?", [(store_id,) for store_id in removable])
-        conn.execute("UPDATE messages SET source='cli' WHERE store_id=?", (covered[0],))
+        # The kept row carries the same sender and source: a copy must be the same occurrence's twin.
+        conn.execute("UPDATE messages SET sender_id='synthetic', sender_source='test', source='cli' WHERE store_id=?",
+                     (covered[0],))
     timestamps = dict(conn.execute("SELECT store_id,timestamp FROM messages"))
     assert cold_cursor(conn, gone_attempt)[0]["k"] == 11
     assert cold_cursor(conn, live_attempt)[0]["k"] == 2
@@ -332,7 +334,7 @@ def test_apply_cleans_dependents_and_keeps_cold_cursor_proof(engine):
     ("too-new", "unproven (no later host uid binding)"),
     ("uid-off", "unproven (host uid mode off)"),
     ("tail", "fresh tail"),
-    ("only", "only row in session"),
+    ("only", "totals: groups=0"),
     ("relation-from", "message relation"),
     ("relation-to", "message relation"),
     ("frontier", "at or below frontier"),
@@ -405,7 +407,7 @@ def test_apply_guards_keep_rows(engine, monkeypatch, guard, reason):
 
     assert result.startswith("LCM doctor dedupe apply\n")
     assert "deleted: 0" in result
-    assert (reason if guard == "short" else f"{reason}=") in result
+    assert (reason if guard in ("short", "only") else f"{reason}=") in result
     assert ids(conn, "messages") == before
 
 
@@ -848,7 +850,8 @@ def test_dedupe_keeps_session_with_only_cross_session_twins(engine):
 
     assert ids(engine._store.connection, "messages") == {*earlier, older, newest, later}
     assert "deleted: 0" in result
-    assert result.count("not marked (run doctor dedupe mark)=1") == 2
+    # Twins in other sessions never make a group, so nothing is even listed.
+    assert "totals: groups=0" in result
 
 
 @pytest.mark.parametrize("enabled_command", [APPLY, APPLY_USERS])
@@ -888,9 +891,10 @@ def test_dedupe_only_applies_to_the_bound_session(engine, command, role):
 
     host_list(engine, read)
     mark_copies(engine._store)
-    assert "other session (not handled)=1" in handle_lcm_command(APPLY, engine)
+    # The other session's twin is not a group: a kept row must share the copy's session.
+    assert "other session (not handled)" not in handle_lcm_command(APPLY, engine)
     result = apply_rehearsed(engine, command)
-    assert "other session (not handled)=1" in result and "deleted: 1" in result
+    assert "deleted: 1" in result
     assert reads == ["session"] * 10
     remaining = ids(engine._store.connection, "messages")
     assert {other, kept} <= remaining and hidden not in remaining
@@ -1087,3 +1091,84 @@ def test_failed_rehearsal_keeps_live_rows_and_backup_and_releases_owner(engine, 
     assert ids(store.connection, "messages") == set(covered + selected + tail)
     assert not list(engine.backup_dir().glob("*.rehearsal.sqlite3"))
     assert len(list(engine.backup_dir().glob("*.sqlite3"))) == 1
+
+
+def _set(engine, sql, *args):
+    with engine._store.atomic():
+        engine._store.connection.execute(sql, args)
+
+
+def test_kept_row_must_share_the_copys_session(engine):
+    # Review r1 (#3259): a covered twin in another session must not stand in for this session's occurrence.
+    twins = [append(engine, session="other-session") for _ in range(2)]
+    engine._dag.add_node(SummaryNode(session_id="other-session", summary="Earlier facts", source_ids=twins,
+                                     source_type="messages"))
+    first, copy = append(engine), append(engine)
+    append_tail(engine)
+    mark_copies(engine._store)
+    result = handle_lcm_command(REHEARSE, engine)
+    assert "no covered copy=2" in result and "removable=0" in result and "deleted: 0" in result
+    assert {first, copy} <= ids(engine._store.connection, "messages")
+
+
+def test_copy_from_another_sender_is_never_removable(engine):
+    # Review r1 (#3259): identical text at the same host time from two senders is two messages.
+    covered, removable, _ = seed_copies(engine, content=CONTENT)
+    _set(engine, "UPDATE messages SET sender_id='alice', sender_source='test' WHERE store_id IN (%s)"
+         % ",".join(map(str, covered + removable)))
+    control = handle_lcm_command(REHEARSE_USERS, engine)
+    assert "removable=11" in control, control
+    _set(engine, "UPDATE messages SET sender_id='bob' WHERE store_id=?", removable[0])
+    result = handle_lcm_command(REHEARSE_USERS, engine)
+    assert "removable=10" in result and "status: rehearsal verified" in result
+    assert str(removable[0]) not in next(line for line in result.splitlines() if "removable_ids=" in line)
+
+
+def test_copy_whose_kept_row_lacks_its_chunks_is_kept(engine):
+    # Review r1 (#3259): archiving the copy's vectors must not leave the span with none.
+    covered, removable, _ = seed_copies(engine)
+    seed_chunks(engine._store, [removable[0], removable[1], covered[0]])
+    result = handle_lcm_command(REHEARSE, engine)
+    assert "removable=11" in result, result
+    _set(engine, "UPDATE lcm_chunk_meta SET archived=1 WHERE store_id=?", covered[0])
+    result = handle_lcm_command(REHEARSE, engine)
+    assert "kept row lacks matching chunks=2" in result and "removable=9" in result
+
+
+@pytest.mark.parametrize("table", ["lcm_query_view_sources", "lcm_assertions", "lcm_assertion_relations"])
+def test_rows_named_by_query_views_or_assertions_are_kept(engine, table):
+    # Review r1 (#3259): a row another table names by id must not be deleted from under it.
+    _, removable, _ = seed_copies(engine)
+    conn = engine._store.connection
+    if not conn.execute("SELECT 1 FROM sqlite_master WHERE name=?", (table,)).fetchone():
+        conn.execute(f"CREATE TABLE {table} (source_store_id INTEGER NOT NULL)")
+    _set(engine, f"INSERT INTO {table}(source_store_id) VALUES (?)", removable[0])
+    result = handle_lcm_command(REHEARSE, engine)
+    assert "query view or assertion citation=1" in result and "removable=10" in result
+
+
+def test_uid_binding_in_another_session_does_not_prove_this_one(engine):
+    # Review r1 (#3259): the later-binding proof must come from the bound session itself.
+    covered = [append(engine) for _ in range(2)]
+    cover(engine, covered)
+    engine._lifecycle.advance_frontier("conversation", "session", covered[-1])
+    candidate = append(engine)
+    for i in range(2):
+        append(engine, f"fresh row {i}")
+    bind(engine, append(engine, "elsewhere", session="other-session"))
+    mark_copies(engine._store)
+    result = handle_lcm_command(REHEARSE, engine)
+    assert "unproven (no later host uid binding)=1" in result and "removable=0" in result
+    assert candidate in ids(engine._store.connection, "messages")
+
+
+def test_receipt_of_exactly_24_hours_is_stale(engine, monkeypatch):
+    seed_copies(engine)
+    assert "rehearsal verified" in handle_lcm_command(REHEARSE, engine)
+    receipt = engine._store.read_metadata_json(RECEIPT_KEY)
+    conn = engine._store.connection
+    _, selected, _ = doctor_dedupe._scan(engine, conn, "conversation", "session", users=False)
+    for age, expected in ((24 * 3600 - 1, True), (24 * 3600, False)):
+        monkeypatch.setattr(doctor_dedupe, "time", SimpleNamespace(time=lambda age=age: receipt["rehearsed_at"] + age))
+        assert doctor_dedupe._receipt_matches(conn, "conversation", "session", users=False,
+                                              selected=selected) is expected

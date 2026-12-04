@@ -81,7 +81,8 @@ def copy_census(conn) -> dict:
         return dict(rows_total=total, rows_hashed=0, rows_unhashed=total, copies_marked=0,
                     copies_by_role={}, stale_markers=0, table_present=False)
     hashed, marked = conn.execute(
-        f"SELECT COUNT(m.store_id), COUNT(c.copy_of) FROM {MESSAGE_COPY_TABLE} c "
+        # Markers of rows that no longer exist (forget, purge) are neither hashed rows nor stale markers.
+        f"SELECT COUNT(m.store_id), COUNT(CASE WHEN m.store_id IS NOT NULL THEN c.copy_of END) FROM {MESSAGE_COPY_TABLE} c "
         "LEFT JOIN messages m ON m.store_id = c.store_id"
     ).fetchone()
     by_role = dict(conn.execute(

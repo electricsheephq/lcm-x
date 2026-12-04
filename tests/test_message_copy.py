@@ -167,3 +167,43 @@ def test_knn_copy_filter_needs_live_canonical_chunk_under_same_identity(store, b
         assert search(True) == {f"{second}:0", f"{second}:1"}
     finally:
         vectors.close()
+
+
+@pytest.mark.parametrize("index", ["plain", "names"])
+def test_hidden_copy_needs_canonical_in_the_queried_index(store, index):
+    # Review r1 (#3259): an FTS index that lacks the canonical must not hide the copy that it does hold.
+    first = append(store, "orchard keeper")
+    second = append(store, "orchard keeper")
+    mark_copies(store)
+    with store.atomic():
+        store.connection.execute(
+            "INSERT INTO messages_fts(messages_fts, rowid, content) VALUES('delete', ?, ?)", (first, "orchard keeper"))
+    kwargs = {"matching_names": ["keeper"]} if index == "names" else {}
+    off = [row["store_id"] for row in store.search("orchard", **kwargs)]
+    assert off == [second]
+    assert [row["store_id"] for row in store.search("orchard", hide_copies=True, **kwargs)] == off
+    if index == "names":
+        # The LIKE path (CJK query) also re-applies the FTS-backed name filter to the canonical.
+        like_off = [row["store_id"] for row in store.search("札幌", matching_names=["keeper"])]
+        assert [row["store_id"] for row in store.search("札幌", hide_copies=True, matching_names=["keeper"])] == like_off
+
+
+def test_rows_from_different_senders_are_not_copies(store):
+    first = append(store, sender_id=None)
+    second = append(store)
+    with store.atomic():
+        store.connection.execute("UPDATE messages SET sender_id='alice', sender_source='test' WHERE store_id=?", (first,))
+        store.connection.execute("UPDATE messages SET sender_id='bob', sender_source='test' WHERE store_id=?", (second,))
+    mark_copies(store)
+    assert [row[2] for row in markers(store)] == [None, None]
+    assert {row["store_id"] for row in store.search("orchard", hide_copies=True)} == {first, second}
+
+
+def test_census_ignores_markers_of_deleted_rows(store):
+    first, second = append(store), append(store)
+    mark_copies(store)
+    with store.atomic():
+        store.connection.execute("DELETE FROM messages WHERE store_id=?", (second,))
+    census = copy_census(store.connection)
+    assert census["rows_hashed"] == 1 and census["stale_markers"] == 0 and census["copies_marked"] == 0
+    assert first
