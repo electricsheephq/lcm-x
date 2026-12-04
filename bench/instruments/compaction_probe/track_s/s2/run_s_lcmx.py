@@ -134,6 +134,10 @@ def to_msg(row: dict) -> dict:
         msg["tool_calls"] = row["tool_calls"]
     return msg
 
+def control_view(arm, rows):
+    view = [to_msg(r) for r in rows if r["role"] != "system"]
+    return view[-int(arm["env"]["LCM_FRESH_TAIL_COUNT"]):] if arm["name"] == "C1" else view
+
 def continuity(man: dict, system: str, view: list[dict]) -> list[dict]:
     text = R.flatten("", view)
     return [{"id": c["id"], "present": c["value"] in system or c["value"] in text, "in_view": c["value"] in text,
@@ -403,22 +407,40 @@ def probe(run: Run, view: list[dict], reader, is_store: bool, src=None) -> list[
     fact_rows = deep.facts_at(run.sdir, src["row"]) if src and "checkpoint" in src else None
     facts = {f["id"]: f for f in (fact_rows if fact_rows is not None else jload(run.sdir / "facts.json"))}
     traps = {t["id"]: t for t in jload(run.sdir / "traps.json")}
+
+    def probe_gold(p):
+        pid = p["id"]
+        return p.get("gold") or p.get("answer") or (facts.get(pid) or {}).get("answer") or (traps.get(pid) or {}).get("answer")
+
+    def answered(a):  # as score_s reads it: any value except None or a blank string
+        return a is not None and (not isinstance(a, str) or bool(a.strip()))
+
     receipts = {r["id"]: r for r in run.receipts_out}
     is_open = run.arm["open"]
+    oracle = getattr(run.args, "reader", None) == "oracle"
     schemas = [s for s in run.m.engine.LCMEngine.get_tool_schemas(run.engine) if s.get("name") in R.PUBLIC_TOOLS] \
         if is_open else None
     guidance = run.m.guidance.get_recall_policy() if is_open else ""
-    ctx_tokens = run.ntok([run.sysmsg] + view)
-    unavailable = run.arm["name"] == "C0" and ctx_tokens + R.ANSWER_RESERVE > R.READER_WINDOW[run.args.reader]
+    window = R.READER_WINDOW.get(run.args.reader) if run.arm["name"] == "C0" else None
+    paired = getattr(run.args, "paired_views", False)
     (out / "answers").mkdir(exist_ok=True)
     results = []
     batches = batches_for(run.sdir, src["checkpoint"]) if src and "checkpoint" in src else batches_for(run.sdir)
     batches = batches[: run.args.batches or None]
+    tools_used = {}
     for b in batches:  # failed batches append one fresh re-read at this same checkpoint
         suffix = ".reread" if b.get("reread") else ""
         prompt = b["text"] + "\n" + "\n".join(f"{p['id']}: {p['text']}" for p in b["probes"])
+        unavailable = False
+        if window is not None:
+            ctx_tokens = run.ntok([run.sysmsg, *view, {"role": "user", "content": prompt}])
+            unavailable = ctx_tokens + R.ANSWER_RESERVE > window
+        batch_reader = reader
+        if oracle:
+            batch_reader = type(reader)(tuple((p["id"], p["text"], str(probe_gold(p) or ""))
+                                              for p in b["probes"]))
         clone_id = clone_info = answers = err = tools_engine = None
-        meta, attempts, reads = {}, [], 0
+        meta, attempts, reads, starved = {}, [], 0, set()
         if unavailable:
             err = f"UNAVAILABLE: C0 context {ctx_tokens} tokens + reserve > {run.args.reader} window"
         else:
@@ -434,19 +456,23 @@ def probe(run: Run, view: list[dict], reader, is_store: bool, src=None) -> list[
                     clone_info = {"store_messages": st.get("store_messages"), "dag_nodes": st.get("dag_nodes")}
                 answers, cap_hit = {}, False
 
-                def answered(a):  # as score_s reads it: None or a blank string is unanswered; any other value is an answer
-                    return a is not None and (not isinstance(a, str) or bool(a.strip()))
-
                 for attempt in range(1 if b.get("reread") else 2):  # the cap retry shares the one re-read budget
                     reads += 1
-                    got, meta = R.answer(reader, run.system, view, prompt, tools_engine if is_open else None,
-                                         schemas, guidance, run.m.tokens.count_tokens)
+                    extra = {"tool_budget": R.RUNAWAY_GUARD - tools_used.get(b["id"], 0)} if is_open else {}
+                    if oracle and is_open:
+                        extra["capture_tool_results"] = True
+                    got, meta = R.answer(batch_reader, run.system, view, prompt, tools_engine if is_open else None,
+                                         schemas, guidance, run.m.tokens.count_tokens, **extra)
+                    if is_open:
+                        tools_used[b["id"]] = tools_used.get(b["id"], 0) + meta.get("tool_calls", 0)
                     attempts.append(dict(meta))
                     if got is None:
                         raise ValueError("unparseable reader answer")
                     for pid, a in (got or {}).items():
                         if not answered(answers.get(pid)):
                             answers[pid] = a
+                            if paired and extra.get("tool_budget") == 0 and answered(a):
+                                starved.add(pid)
                     capped = ((meta.get("reader_calls") or [meta.get("usage")])[-1] or {}).get("completion_tokens", 0) >= 8192
                     complete = all(answered(answers.get(p["id"])) for p in b["probes"])
                     cap_hit = cap_hit or capped
@@ -456,7 +482,10 @@ def probe(run: Run, view: list[dict], reader, is_store: bool, src=None) -> list[
                     err = "READER_TRUNCATED: completion cap 8192 reached"
             except Exception as exc:
                 err = f"{type(exc).__name__}: {exc}"[:400]
-                if hasattr(exc, "reader_calls"):
+                if is_open and hasattr(exc, "answer_meta"):
+                    attempts.append(dict(exc.answer_meta, error=err))
+                    tools_used[b["id"]] = tools_used.get(b["id"], 0) + exc.answer_meta["tool_calls"]
+                elif hasattr(exc, "reader_calls"):
                     attempts.append(dict(error=err, reader_calls=exc.reader_calls))
             finally:
                 if tools_engine is not None:
@@ -465,6 +494,8 @@ def probe(run: Run, view: list[dict], reader, is_store: bool, src=None) -> list[
         meta["reader_calls"] = [c for a in attempts for c in a.get("reader_calls") or []]
         meta.update({k: sum(a.get(k) or 0 for a in attempts) for k in ("tool_calls", "tokens_read_back", "wall_s")
                      if any(a.get(k) is not None for a in attempts)})
+        if is_open:
+            meta["runaway_guard_hit"] = any(a.get("runaway_guard_hit") for a in attempts)
         run.reader_calls.append({"batch": b["id"], "calls": meta.get("reader_calls"), "reread_rows": len(b["probes"]) if b.get("reread") or reads > 1 else 0})
         (out / "answers" / f"{b['id']}{suffix}.json").write_text(json.dumps(
             {"batch": b["id"], "prompt_chars": len(prompt), "clone": clone_info, "error": err, **meta}, indent=1))
@@ -475,15 +506,19 @@ def probe(run: Run, view: list[dict], reader, is_store: bool, src=None) -> list[
             continue
         for p in b["probes"]:
             f, rc, ans = facts.get(p["id"]) or {}, receipts.get(p["id"]), (answers or {}).get(p["id"])
+            row_error = None if paired and answered(ans) else err
             results.append({
                 "schema": "s2-result-v1", "kind": "probe", "probe_id": p["id"], "probe_kind": p["kind"],
-                "expect": p["expect"], "gold": p.get("gold") or p.get("answer") or f.get("answer") or (traps.get(p["id"]) or {}).get("answer"),
+                "expect": p["expect"], "gold": probe_gold(p),
                 **{k: p[k] for k in ("checkpoint_id", "schedule", "compaction_horizon") if k in p},
-                "actual_compactions": actual_horizon(run.events, p.get("row_index", f.get("row_index")),
+                "actual_compactions": actual_horizon(() if run.arm.get("kind") == "control" else run.events,
+                    p.get("row_index", f.get("row_index")),
                     src["row"] if src else len(run.rows)-1) if p.get("row_index", f.get("row_index")) is not None else None,
                 **{k: f.get(k) for k in ("stale", "placement", "row_role")}, "fact_class": f.get("class"),
-                "answer": ans, "answered": ans is not None, "timed_out": bool(err and "timeout" in err.lower()),
-                "error": err, "status": "UNAVAILABLE" if unavailable else ("ERROR" if err else "OK"), "reader_rereads": int(bool(b.get("reread") or reads > 1)),
+                "answer": ans, "answered": ans is not None, "timed_out": bool(row_error and "timeout" in row_error.lower()),
+                "error": row_error, "status": "UNAVAILABLE" if unavailable else ("ERROR" if row_error else "OK"),
+                **({"unscored_reason": "tool budget spent"} if p["id"] in starved else {}),
+                "reader_rereads": int(bool(b.get("reread") or reads > 1)),
                 "arm": run.arm["name"], "arm_kind": run.arm["kind"], "seed": run.seed, "run": run.args.run,
                 "run_id": run.run_id, "lane": run.args.lane, "reader": run.args.reader,
                 "reader_readback": dict(reader.readback), "batch_id": b["id"], "clone_id": clone_id,
@@ -502,13 +537,14 @@ def main():
     ap.add_argument("--seed", required=True, help="1|2|3|smoke-1")
     ap.add_argument("--run", default="1", help="run id (1|2, or a labelled id such as smoke-m-1)")
     ap.add_argument("--lane", choices=("glm", "codex-sol", "codex-astra", "fake"), default="glm")
-    ap.add_argument("--reader", choices=("astra-low", "sol-low", "glm", "fake"), default="glm")
+    ap.add_argument("--reader", choices=("astra-low", "sol-low", "glm", "fake", "oracle"), default="glm")
     ap.add_argument("--slice", type=int, default=None, help="stop after this turn (smoke: 10)")
     ap.add_argument("--checkpoint", default="auto", help="auto (r4 F1 decision checkpoint) | <tokens>")
     ap.add_argument("--turn-end-notify", action="store_true",
                     help="call engine.note_turn_complete() at each user-turn end (live-host hold semantics; P0 cell)")
     ap.add_argument("--fault-hang", choices=("T", "P"), help="1096-H: one hang (T) or two-turn hang episode (P)")
     ap.add_argument("--checkpoints", default=None, help="manifest ids or lifecycle for v4; comma-separated rows for v3")
+    ap.add_argument("--paired-views", action="store_true", help="read the four Track S views from one fleet-rc3 replay")
     ap.add_argument("--context-length", type=int, default=DEFAULT_CTX)
     ap.add_argument("--fixed-load-tokens", type=int, default=0,
                     help="fixed tokens added to the host prompt figure used by compaction (default: 0)")
@@ -522,6 +558,11 @@ def main():
                     "own compaction fires once there (LCM_ABSOLUTE_THRESHOLD_TOKENS = view tokens at that gate); no probes")
     ap.add_argument("--new-at", metavar="ROW1,ROW2", help="start new sessions before these 0-based user rows")
     args = ap.parse_args()
+    if args.reader == "oracle" and (args.lane != "fake" or not args.paired_views):
+        ap.error("the oracle is for --paired-views with --lane fake only")
+    if args.paired_views and (args.arm != A.PAIRED_ARM or not args.checkpoints or
+                              any((args.new_at, args.dry_run, args.prefix60k, args.full_stream))):
+        ap.error(f"--paired-views requires {A.PAIRED_ARM}, checkpoints, and a single-session replay")
     if args.fixed_load_tokens < 0:
         ap.error("--fixed-load-tokens must be non-negative")
     if args.new_at is not None and (args.seed_db or args.prefix60k):
@@ -550,7 +591,9 @@ def main():
             args.new_at = sessions.validate_boundaries(args.new_at, rows)
         except ValueError as exc:
             ap.error(str(exc))
-    m = seam.load_engine(arm)
+    m = seam.load_engine(arm, allow_bench_edits=True) if args.paired_views else seam.load_engine(arm)
+    if args.paired_views and args.lane == "fake":
+        m.tokens._encoder_ready = True  # Offline char estimates, as in the v3 material generator.
     if args.dry_run:
         return dry_run(m, args, rows, stop, ap.error)
     arm, seed = A.resolve(args.arm), ("smoke-1" if args.seed == "smoke-1" else f"seed-{args.seed}")
@@ -601,7 +644,8 @@ def main():
     summary["tokenizer"] = "tiktoken" if m.tokens._get_encoder() is not None else "char-estimate"
     isolation = {}
     if is_store:
-        seam.set_lane(args.lane, run_dir / "lane-scratch")
+        lane_options = {"default_effort": "low"} if args.paired_views else {}
+        seam.set_lane(args.lane, run_dir / "lane-scratch", **lane_options)
         run.engine = new_engine(m, run.home, run.sid, args.context_length)
         summary.update(threshold_tokens=run.engine.threshold_tokens, threshold_percent=run.engine.threshold_tokens / args.context_length,
                        tail_mode="lcm-fresh-tail", timeout_s=replay_timeout(man["decision_checkpoint"]["tokens"]))
@@ -614,8 +658,7 @@ def main():
         run.engine.shutdown()
         isolation["db_sha256_before_probes"] = None if args.full_stream else sha(run.db)
     else:
-        view = [to_msg(r) for r in rows if r["role"] != "system"]
-        view = view[-int(arm["env"]["LCM_FRESH_TAIL_COUNT"]):] if arm["name"] == "C1" else view
+        view = control_view(arm, rows)
     run.engine = schema_engine(m)  # closed; only for the tool-schema lookup
     summary.update(gates=run.gates, events=run.events, receipts=run.receipts_out,
                    final_context={"rows": len(view), "tokens": run.ntok([run.sysmsg] + view)},
@@ -633,41 +676,71 @@ def main():
     else:
         summary.update(summary_tokens=summary_tokens(run, view),
                        prompt_tokens=summary["final_context"]["tokens"] + args.fixed_load_tokens)
-    reader = (None if args.reader == "fake" else R.GLMReader() if args.reader == "glm" else
-              (R.SolLowReader if args.reader == "sol-low" else R.AstraLowReader)(run_dir / "reader-scratch"))
-    if args.reader == "fake":
-        from s2lib.fakes import Reader
-        reader = Reader()
-    for cp in run.snaps if is_store else ():  # S7 D1: one scorer-shaped directory per checkpoint
-        run.receipts_out, run.reader_calls = cp["receipts"], []
-        sha0, res = sha(cp["db"]), probe(run, cp["view"], reader, is_store, cp)
+    reader = R.GLMReader() if args.reader == "glm" else None
+    if args.reader in ("fake", "oracle"):
+        from s2lib.fakes import OracleReader, Reader
+        reader = OracleReader() if args.reader == "oracle" else Reader()
+    elif reader is None:
+        reader = (R.SolLowReader if args.reader == "sol-low" else R.AstraLowReader)(run_dir / "reader-scratch")
+
+    def write_checkpoint(cp, store_backed, view_arm=None):
+        """Write one scorer input from a frozen checkpoint, with an isolation receipt."""
+        out, cp_view = cp["dir"], cp["view"]
+        out.mkdir(parents=True, exist_ok=True)
+        run.receipts_out = cp["receipts"] if store_backed else []
+        sha0 = sha(cp["db"])
+        res = probe(run, cp_view, reader, store_backed, cp)
         sha1 = sha(cp["db"])
-        cp_status = "DONE" if sha0 == sha1 and reader.readback.get("pin_ok", True) else "FAILED"
-        if cp_status == "FAILED":
-            summary["status"] = "FAILED"
-        evs = run.events[: cp["n_events"]]
-        (cp["dir"] / "continuity").mkdir(exist_ok=True)
+        status = "DONE" if sha0 == sha1 and reader.readback.get("pin_ok", True) else "FAILED"
+        evs = run.events[:cp["n_events"]] if store_backed else []
+        (out / "continuity").mkdir(exist_ok=True)
         for e in evs:
-            shutil.copy2(run_dir / "continuity" / f"event-{e['event']}.json", cp["dir"] / "continuity")
-        (cp["dir"] / "assembled_context.json").write_text(json.dumps({"system": run.system, "view": cp["view"]}))
-        (cp["dir"] / "results.jsonl").write_text("".join(json.dumps(r) + "\n" for r in res))
-        view_tokens = run.ntok([run.sysmsg] + cp["view"])
+            shutil.copy2(run_dir / "continuity" / f"event-{e['event']}.json", out / "continuity")
+        (out / "assembled_context.json").write_text(json.dumps({"system": run.system, "view": cp_view}))
+        (out / "results.jsonl").write_text("".join(json.dumps(r) + "\n" for r in res))
+        view_tokens = run.ntok([run.sysmsg] + cp_view)
         prompt_tokens = view_tokens + summary.get("fixed_load_tokens", 0)
         boundaries = ([b for b in run.session_boundaries if b["row_index"] <= cp["row"]]
                       if getattr(args, "new_at", None) else None)
-        cp_sids = cp.get("sids") or (run.sid,)
-        cp_slots = ", ".join("?" * len(cp_sids))
-        (cp["dir"] / "summary.json").write_text(json.dumps({**summary, "stop_row_index": cp["row"], "checkpoint": cp["row"],
+        store_summaries = 0
+        if store_backed:
+            cp_sids = cp.get("sids") or (run.sid,)
+            cp_slots = ", ".join("?" * len(cp_sids))
+            store_summaries = db_ro(cp["db"]).execute(
+                f"SELECT COUNT(*) FROM summary_nodes WHERE session_id IN ({cp_slots})", cp_sids).fetchone()[0]
+        checkpoint_id = cp.get("checkpoint", {}).get("id")
+        (out / "summary.json").write_text(json.dumps({**summary, "stop_row_index": cp["row"], "checkpoint": cp["row"],
+            **({"arm": view_arm} if view_arm is not None else {}),
             **({"session_boundaries": boundaries} if boundaries is not None else {}),
-            **({"checkpoint_id": cp["checkpoint"]["id"]} if "checkpoint" in cp and isinstance(cp["checkpoint"]["id"], str) else {}),
-            "events": evs, "receipts": cp["receipts"], "admission": cp["admission"], "reader_calls": run.reader_calls,
-            "final_context": {"rows": len(cp["view"]), "tokens": view_tokens}, "summary_blocks": res[0]["summary_blocks"] if res else None,
-            **({"summary_tokens": cp["summary_tokens"], "prompt_tokens": prompt_tokens} if "summary_tokens" in cp else {}),
-            "store_summaries": db_ro(cp["db"]).execute(
-                f"SELECT COUNT(*) FROM summary_nodes WHERE session_id IN ({cp_slots})", cp_sids).fetchone()[0],
-            "final_continuity": continuity(man, run.system, cp["view"]), "reader_readback": reader.readback, "status": cp_status,
-            "isolation": {"snapshot_sha256_before_probes": sha0, "snapshot_sha256_after_probes": sha1}, "finished": time.time()}, indent=1, default=str))
-        print(f"wrote {cp['dir']} ({len(res)} rows)", flush=True)
+            **({"checkpoint_id": checkpoint_id} if isinstance(checkpoint_id, str) else {}),
+            "events": evs, "receipts": run.receipts_out, "admission": cp["admission"] if store_backed else {},
+            "reader_calls": run.reader_calls, "final_context": {"rows": len(cp_view), "tokens": view_tokens},
+            "summary_blocks": res[0]["summary_blocks"] if res else None,
+            **({"summary_tokens": cp["summary_tokens"] if store_backed else 0, "prompt_tokens": prompt_tokens}
+               if "summary_tokens" in cp else {}),
+            "store_summaries": store_summaries,
+            "final_continuity": continuity(man, run.system, cp_view), "reader_readback": reader.readback, "status": status,
+            "isolation": {"snapshot_sha256_before_probes": sha0, "snapshot_sha256_after_probes": sha1},
+            "finished": time.time()}, indent=1, default=str))
+        print(f"wrote {out} ({len(res)} rows)", flush=True)
+        return status
+
+    for cp in run.snaps if is_store else ():  # S7 D1: one scorer-shaped directory per checkpoint
+        run.reader_calls = []
+        if write_checkpoint(cp, is_store) == "FAILED":
+            summary["status"] = "FAILED"
+        if getattr(args, "paired_views", False):
+            for name in A.PAIRED_VIEWS:
+                if name == arm["name"]:
+                    continue
+                run.arm = A.resolve(name)
+                store_backed = run.arm["open"]
+                cp_view = cp["view"] if store_backed else control_view(run.arm, rows[:cp["row"] + 1])
+                source = dict(cp, dir=run_dir / "views" / name / cp["dir"].name, view=cp_view)
+                run.reader_calls = []
+                if write_checkpoint(source, store_backed, view_arm=run.arm) == "FAILED":
+                    summary["status"] = "FAILED"
+            run.arm = arm
     if run.snaps:
         if fixed_load_tokens := summary.get("fixed_load_tokens"):
             summary["prompt_tokens"] = summary["final_context"]["tokens"] + fixed_load_tokens
