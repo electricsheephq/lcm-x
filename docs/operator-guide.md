@@ -331,7 +331,11 @@ that rc tree plus the GA release-notes file. The rollback target for this candid
 is the latest stable release (`v0.29.2`); take a SQLite-safe backup and verify ordered messages and summary
 provenance through rollback and re-upgrade. A rollback to v0.29.2 loses no rows; a tool result Hermes saved
 to a file is stored once more, with its tool call, at the first v0.29.2 replay, and the copy does not grow
-([#2552](https://github.com/electricsheephq/lcm-x/issues/2552)). The current stable release is
+([#2552](https://github.com/electricsheephq/lcm-x/issues/2552)). This tree also stores
+recall-only rows for user messages that reach it only as a sidecar ([#3089](https://github.com/electricsheephq/lcm-x/pull/3089)), in a companion
+session whose id starts with `lcm-sidecar:`. A rollback target without that support keeps them as an ordinary
+stored session: before any cleanup there, check that no ignore or stateless session pattern you set matches that id,
+and take the backup first. The current stable release is
 [v0.29.2](https://github.com/electricsheephq/lcm-x/releases/tag/v0.29.2)
 at `261d41ea928eec3dc5b8db13c70f044392adf124` (2026-11-09); see [project status](project-status.md).
 The rollback target for v0.29.2 is `v0.29.1`; it adds no schema change. Take a

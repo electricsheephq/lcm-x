@@ -795,9 +795,11 @@ class TestEngineCompress:
         result = engine.compress(messages)
 
         assert len(result) == len(messages)
-        assert result[-1]["content"] == "Visible answer"
+        # T1-606 F1/F1b: a no-progress pass keeps the host reasoning.
+        assert result[-1] is messages[-1]
         assert engine._last_compression_status == "sanitized"
         assert engine._last_compression_noop_reason == ""
+        assert engine.compress(messages, force=True)[-1]["content"] == "Visible answer"
 
     def test_compress_drops_unbacked_active_summary_marker_without_leaf_node(
         self,
