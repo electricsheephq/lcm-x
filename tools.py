@@ -2801,17 +2801,25 @@ def lcm_grep(args: Dict[str, Any], **kwargs) -> str:
         stashed = payload.pop("_payload_any_term", None) or []
         query = _coerce_query_arg(args.get("query"))
         safe, tokens, operands = agent_grep_operands(query)
+        # Sanitization already removes unquoted parentheses from retry operands.
+        unquoted_query = re.sub(r'"[^"]*"', " ", query)
+        has_operator_with_parentheses = re.search(r"[()]", unquoted_query) and re.search(
+            r"\b(?:OR|NOT|AND|NEAR)\b", unquoted_query
+        )
         or_query = " OR ".join(operands)
         if (
             payload.get("total_results") == 0 and not payload.get("message_search_error")
             and payload.get("content_scope") in {"history", "both"}
             and not requires_like_fallback(query, safe)
             and not {"OR", "NOT"}.intersection(tokens)
-            and not re.search(r"[()]", re.sub(r'"[^"]*"', "", query))
+            and not has_operator_with_parentheses
             and len(operands) >= 2
         ):
             retry_args = {**parsed_args, "query": or_query,
                           "_agent_operators": True, "_allow_operators": True, "_grep_any_term": True}
+            if not str(retry_args.get("sort") or "").strip():
+                # No order was asked for (absent, null or blank): rank the wider retry by relevance.
+                retry_args["sort"] = "relevance"
             if _reader_any_session(engine):
                 retry_args["content_scope"] = "history"  # one payload budget per call; OR is history syntax
                 retry_args.pop("externalized_refs", None)  # payload-only: refused with content_scope=history
