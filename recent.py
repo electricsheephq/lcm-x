@@ -16,6 +16,7 @@ from typing import Any, Dict, TYPE_CHECKING
 # Resolve shared helpers/constants at call time: tools also imports this family.
 from . import tools as _tools
 from .day_sources import DayCoverage, DaySources, day_coverage, day_coverage_budget, day_sources, missing_schema
+from .lifecycle_state import LifecycleStateStore
 from .rollup_periods import (
     CoverageNode,
     RecentPeriodWindow,
@@ -48,7 +49,7 @@ def _recent_rollup_bounds(window: RecentPeriodWindow) -> tuple[str, str]:
 
 
 def _recent_has_unready_rollups(
-    store: RollupStore,
+    store: RollupStore | _SnapshotStoreReads,
     window: RecentPeriodWindow,
     scope: str,
 ) -> bool:
@@ -139,29 +140,25 @@ def _recent_ready_rollups(
     store: RollupStore | None = None
     try:
         store = RollupStore(engine._dag.db_path)
-        # A summary mutation and its invalidation event commit atomically.  Do
-        # not serve a previously-ready rollup while that durable event is still
-        # waiting for bounded maintenance to reconcile the affected periods.
-        if store.has_pending_invalidations(scope):
-            return [], "rollups_invalidation_pending"
-        start, end = _recent_rollup_bounds(window)
-        if _recent_has_unready_rollups(store, window, scope):
-            return [], "rollups_unavailable"
-        rollups = store.ready_rollups_for_window(
-            window.rollup_kind,
-            start,
-            end,
-            scope,
-        )
-        if not rollups:
-            return [], "rollups_unavailable"
-        return rollups, None
+        return _recent_window_rollups(store, window, scope)
     except Exception:
         logger.debug("LCM recent rollup read failed; using leaf summaries", exc_info=True)
         return [], "rollups_unavailable"
     finally:
         if store is not None:
             store.close()
+
+
+def _recent_window_rollups(store, window, scope):
+    # Invalidation events commit with summary mutations. Wait for maintenance
+    # to reconcile them before serving a previously-ready rollup.
+    if store.has_pending_invalidations(scope):
+        return [], "rollups_invalidation_pending"
+    start, end = _recent_rollup_bounds(window)
+    if _recent_has_unready_rollups(store, window, scope):
+        return [], "rollups_unavailable"
+    rollups = store.ready_rollups_for_window(window.rollup_kind, start, end, scope)
+    return (rollups, None) if rollups else ([], "rollups_unavailable")
 
 
 def _recent_conversation_scope_session_ids(engine: "LCMEngine") -> list[str]:
@@ -488,9 +485,7 @@ def lcm_recent(args: Dict[str, Any], **kwargs: Any) -> str:
     return _read_recent_snapshot(engine, window, now, requested_limit, limit, deadline)
 
 
-def _legacy_response(
-    engine, window, requested_limit, limit, rollups, rollups_covered, fallback_reason, sessions,
-):
+def _legacy_response(engine, window, requested_limit, limit, rollups, fallback_reason, sessions):
     fallback = not rollups
 
     response: dict[str, Any] = {
@@ -505,11 +500,9 @@ def _legacy_response(
         "mode": "leaf_summary_fallback" if fallback else "rollup",
         # ``provenance.rollups`` is filled by _bounded_recent_json from the
         # sections actually returned (bounded by limit + char cap);
-        # ``rollups_covered`` is the O(1) aggregate count of ready rollups the
-        # window matched, so operators still see "N covered, showing M"
-        # (maintainer #389 C2).
+        # ``rollups_covered`` counts all matching rows before the limit and char cap.
         "provenance": {"fallback": fallback},
-        "rollups_covered": rollups_covered,
+        "rollups_covered": len(rollups or ()),
     }
     if fallback_reason is not None:
         response["fallback_reason"] = fallback_reason
@@ -521,7 +514,7 @@ def _legacy_response(
         )
         return _bounded_recent_fallback_json(response, sections, total_sections), total_sections
     sections = _recent_rollup_sections(rollups)[:limit]
-    return _bounded_recent_json(response, sections), rollups_covered
+    return _bounded_recent_json(response, sections), len(rollups)
 
 
 MAX_DAY_PROBES = 400
@@ -563,66 +556,76 @@ def _optional_select(conn, sql, params=()):
         return None
 
 
-def _snapshot_family(conn, engine, scope):
-    family = [scope]
+class _NamedRowQueries:
+    def __init__(self, conn):
+        self.conn = conn
+
+    def execute(self, sql, params=()):
+        cursor = self.conn.execute(sql, params)
+        # The store readers expect named rows. Set this only on the new cursor.
+        cursor.row_factory = sqlite3.Row
+        return cursor
+
+
+class _SnapshotStoreReads:
+    """Run the store read methods on the DAG snapshot without opening a store."""
+
+    get_by_conversation = LifecycleStateStore.get_by_conversation
+    _row_to_state = LifecycleStateStore._row_to_state
+    has_pending_invalidations = RollupStore.has_pending_invalidations
+    ready_rollups_for_window = RollupStore.ready_rollups_for_window
+    _row_to_rollup = RollupStore._row_to_rollup
+
+    def __init__(self, conn):
+        self.connection = conn
+        self._conn = _NamedRowQueries(conn)
+
+
+def _snapshot_family(store, engine, scope):
     conversation = getattr(engine, "current_conversation_id", None)
-    if conversation:
-        rows = _optional_select(
-            conn, "SELECT current_session_id, last_finalized_session_id "
-            "FROM lcm_lifecycle_state WHERE conversation_id = ?", (conversation,),
-        )
-        if rows:
-            family.extend(str(session) for session in rows[0] if session)
-        if rows is None:
-            return family, False
-    return list(dict.fromkeys(family)), True
+    if getattr(engine, "_lifecycle", None) is not None and conversation:
+        try:
+            state = store.get_by_conversation(conversation)
+        except Exception as exc:
+            logger.debug("LCM recent family read failed", exc_info=True)
+            return [scope], exc
+        if state is not None:
+            return list(dict.fromkeys(
+                str(session) for session in (scope, state.current_session_id,
+                                             state.last_finalized_session_id) if session
+            )) or [scope], None
+    return [scope], None
 
 
-def _snapshot_legacy_rollups(conn, window, scope, family, enabled, limit):
+def _missing_recent_schema(exc):
+    return isinstance(exc, sqlite3.OperationalError) and missing_schema(exc)
+
+
+def _snapshot_legacy_rollups(store, window, scope, family, enabled):
     """Return None for rollup rows after a read fault that main tolerates."""
     if window.subday:
-        return [], 0, "subday_window"
+        return [], "subday_window"
     if not enabled:
-        return [], 0, "temporal_rollups_disabled"
+        return [], "temporal_rollups_disabled"
     try:
         for session in family:
-            if session == scope:
+            if not session or session == scope:
                 continue
-            rows = _optional_select(conn, _SESSION_WINDOW_CONTENT_SQL,
-                                    (session, window.end.timestamp(), window.start.timestamp()))
-            if rows is None or rows:
-                return [], 0, "rollups_span_multiple_sessions"
+            row = store.connection.execute(
+                _SESSION_WINDOW_CONTENT_SQL,
+                (session, window.end.timestamp(), window.start.timestamp()),
+            ).fetchone()
+            if row is not None:
+                return [], "rollups_span_multiple_sessions"
     except Exception:
         logger.warning("LCM recent coverage read failed; using leaf summaries", exc_info=True)
-        return None, 0, "rollups_span_multiple_sessions"
+        return None, "rollups_span_multiple_sessions"
     try:
-        return _snapshot_ready_rollups(conn, window, scope, limit)
-    except Exception:
+        return _recent_window_rollups(store, window, scope)
+    except Exception as exc:
         logger.debug("LCM recent rollup read failed; using leaf summaries", exc_info=True)
-        return None, 0, "rollups_unavailable"
-
-
-def _snapshot_ready_rollups(conn, window, scope, limit):
-    pending = _optional_select(
-        conn, "SELECT 1 FROM lcm_rollup_invalidations WHERE scope = ? LIMIT 1", (scope,),
-    )
-    if pending:
-        return [], 0, "rollups_invalidation_pending"
-    start, end = _recent_rollup_bounds(window)
-    expected = (date.fromisoformat(end) - date.fromisoformat(start)).days + 1
-    if pending is None or expected > _tools._LCM_RECENT_FRONTIER_WORK_LIMIT:
-        return [], 0, "rollups_unavailable"
-    criteria = ("FROM lcm_rollups WHERE scope = ? AND period_kind = ? "
-                "AND period_start BETWEEN ? AND ? AND status = 'ready'")
-    params = (scope, window.rollup_kind, start, end)
-    count = _optional_select(conn, f"SELECT COUNT(*) {criteria}", params)
-    if count is None or count[0][0] != expected:
-        return [], 0, "rollups_unavailable"
-    rows = conn.execute(
-        f"SELECT {', '.join(_ROLLUP_COLUMNS)} {criteria} ORDER BY period_start DESC LIMIT ?",
-        (*params, limit),
-    )
-    return [dict(zip(_ROLLUP_COLUMNS, row)) for row in rows], expected, None
+        # Main repairs a missing lcm_rollup_sources table by writing. This reader is read-only.
+        return ([] if _missing_recent_schema(exc) else None), "rollups_unavailable"
 
 
 def _rollup_for_interval(conn, scope, kind, start, end, days):
@@ -771,7 +774,8 @@ class _RecentDayQueries:
             raise _RecentQueryDeadline
 
     def execute(self, sql, params=()):
-        # A query already in progress finishes normally on the shared connection.
+        # The deadline can be exceeded by one indexed query. The day candidate
+        # scan filters earliest_at after the (session_id, latest_at) index seek.
         self.check_deadline()
         return self.conn.execute(sql, params)
 
@@ -804,25 +808,25 @@ def _read_recent_snapshot(engine, window, now, requested_limit, limit, deadline)
             try:
                 if owns_transaction:
                     conn.execute("BEGIN DEFERRED")
-                try:
-                    family, family_known = _snapshot_family(conn, engine, scope)
-                except Exception:
-                    # The legacy family lookup falls back to the current session.
-                    logger.debug("LCM recent family read failed", exc_info=True)
-                    family, family_known = [scope], False
-                    family_failed = True
-                else:
-                    family_failed = False
-                rollups, covered, reason = _snapshot_legacy_rollups(
-                    conn, window, scope, family, enabled, limit,
+                store = _SnapshotStoreReads(conn)
+                family, rollup_family_error = _snapshot_family(store, engine, scope) if enabled else ([scope], None)
+                rollups, reason = _snapshot_legacy_rollups(
+                    store, window, scope, family, enabled,
                 )
+                leaf_family_error = None
+                if not rollups:
+                    # Main resolves the family again on the leaf path, including
+                    # when the earlier rollup lookup failed transiently.
+                    family, leaf_family_error = _snapshot_family(store, engine, scope)
                 # Main's bounded read keeps its own SQLite waits and frontier
                 # semantics even when acquiring the lock spent the deadline.
                 legacy_bytes, frontier_count = _legacy_response(
-                    engine, window, requested_limit, limit, rollups, covered, reason, family,
+                    engine, window, requested_limit, limit, rollups, reason, family,
                 )
-                if family_failed or rollups is None:
+                family_errors = [err for err in (rollup_family_error, leaf_family_error) if err is not None]
+                if rollups is None or any(not _missing_recent_schema(err) for err in family_errors):
                     return legacy_bytes
+                family_known = not family_errors
                 legacy = json.loads(legacy_bytes)
                 legacy_sections = legacy["sections"]
                 queries = _RecentDayQueries(conn, deadline)
@@ -849,6 +853,8 @@ def _read_recent_snapshot(engine, window, now, requested_limit, limit, deadline)
                                 enabled, requested_limit, limit, newest, count, deadline,
                             )
                 except _RecentQueryDeadline:
+                    if not days and rollups:
+                        return legacy_bytes
                     failure = "deadline"
             finally:
                 if owns_transaction and conn.in_transaction:
@@ -1035,6 +1041,10 @@ def _legacy_keys(legacy_sections):
                          if "node_id" in leaf)
 
 
+def _rollup_identity(section):
+    return section["rollup_id"], section["period_kind"], section["period_start"]
+
+
 def _lead_fields(sections, optional_budget, required, scope):
     picked = set(required)
     if optional_budget:
@@ -1061,7 +1071,7 @@ def _lead_fields(sections, optional_budget, required, scope):
 
 def _section_metadata(result, sections, total, truncated):
     rollups = [{"rollup_id": section["rollup_id"], "status": section["status"]}
-               for section in sections if section["source"] == "rollup"]
+               for section in sections if section.get("kind") == "rollup"]
     mode = "leaf_summary_fallback"
     if rollups:
         mode = "rollup" if len(rollups) == len(sections) else "mixed"
@@ -1257,10 +1267,24 @@ def _fit_recent(result, sections, now, limit, legacy_sections, scope, legacy_byt
     fields = [fields for fields, _ in candidates]
     for field, sec, allocation in zip(fields, sections, _water_fill(needs, budget, today)):
         _fit_content(field, sec.parts, allocation)
+
+    # Keep main's section mappings intact alongside the fitted day evidence.
+    served = {_rollup_identity(field) for field in fields
+              if field.get("kind") == "rollup" and field["content"]}
+    carried = [legacy for legacy in legacy_sections
+               if legacy["kind"] == "rollup" and _rollup_identity(legacy) not in served]
+    if len(fields) + len(carried) > limit:
+        return legacy_bytes
+    if carried:
+        dated = [(section.start.date().isoformat(), field) for section, field in zip(sections, fields)]
+        dated.extend((section["period_start"], section) for section in carried)
+        fields = [field for _, field in sorted(dated, key=lambda item: item[0], reverse=True)]
+
+    total = len(labels) + len(carried)
     truncated = (
-        len(fields) != len(labels) or omitted_handles or coalesced or result["coverage"] == "incomplete"
-        or any(field["content_truncated"] or field["omitted"] for field in fields)
+        len(fields) != total or omitted_handles or coalesced or result["coverage"] == "incomplete"
+        or any(field["content_truncated"] or field.get("omitted") for field in fields)
     )
-    _section_metadata(result, fields, len(labels), truncated)
+    _section_metadata(result, fields, total, truncated)
     payload = _encode_recent(result)
     return payload if len(payload) <= cap else legacy_bytes

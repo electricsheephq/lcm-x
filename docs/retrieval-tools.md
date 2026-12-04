@@ -584,7 +584,9 @@ are listed in `more_days` and counted in `total_sections`. The same limit bounds
 summary leads across the sections and the top-level `leads` list, with extra node
 IDs grouped by session when space permits. Expand a lead with `lcm_expand(node_id=..., session_id=...)`
 or an uncovered message with `lcm_expand(store_id=...)`. Complete legacy answers
-keep their original bytes.
+keep their original bytes. A composed answer also carries, unchanged, every rollup
+section the legacy answer returned (fields `kind`, `period_kind`, `period_start`)
+unless it serves the same rollup itself.
 
 ```json
 {"period": "today"}

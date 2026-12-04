@@ -582,7 +582,8 @@ def test_recent_fallback_fails_closed_on_partial_lineage_overlap(recent_parts):
     assert [lead["node_id"] for lead in result["sections"][0]["leads"]] == leaf_ids[::-1]
 
 
-def test_recent_provenance_is_bounded_to_returned_sections(recent_parts):
+@pytest.mark.parametrize("open_day", [True, False], ids=["open-day", "closed-window"])
+def test_recent_provenance_is_bounded_to_returned_sections(recent_parts, monkeypatch, open_day):
     # Maintainer #389 C2 repro: 1,000 ready rollups + limit=1 produced a
     # 39,039-char response — all 1,000 provenance rows, zero content sections —
     # blowing the 20,000-char cap because provenance was serialized outside the
@@ -590,8 +591,10 @@ def test_recent_provenance_is_bounded_to_returned_sections(recent_parts):
     # the total response must respect the cap.
     engine, store = recent_parts
     scope = engine.current_session_id
-    today = datetime.now(timezone.utc).date()
-    days = [today - timedelta(days=offset) for offset in range(1000)]
+    now = datetime.now(timezone.utc)
+    window = parse_recent_period("1000d", now=now if open_day else now - timedelta(days=1))
+    monkeypatch.setattr(recent_module, "parse_recent_period", lambda *args, **kwargs: window)
+    days = [(window.end - timedelta(days=offset + 1)).date() for offset in range(1000)]
     with store.connection:
         store.connection.executemany(
             "INSERT INTO lcm_rollups(period_kind, period_start, scope, summary, "
@@ -607,8 +610,14 @@ def test_recent_provenance_is_bounded_to_returned_sections(recent_parts):
     assert len(raw) <= 20_000
     # Provenance references only the returned section(s), not all 1,000 rollups.
     assert len(result["provenance"]["rollups"]) == result["returned_sections"]
-    # Older content keeps its period labels without counting as returned sections.
     assert result["returned_sections"] == 1
+    assert result["sections"][0]["period_start"] == days[0].isoformat()
+    if open_day:
+        # With no lead for a replacement, keep the rollup main returned.
+        assert result["rollups_covered"] == 1000
+        assert "more_days" not in result
+        return
+    # Older content keeps its period labels without counting as returned sections.
     assert len(result["more_days"]) == result["total_sections"] - 1
     assert result["total_sections"] <= recent_module.MAX_DAY_PROBES
     assert result["truncated"]

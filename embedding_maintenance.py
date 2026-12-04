@@ -38,7 +38,8 @@ _FAILURES: dict[str, int] = {}
 _FAILURE_WARNED: dict[str, bool] = {}
 _CLOUD_UNCERTAIN_RETRY_INTERVAL_S = 3600.0
 _CLOUD_NO_PROGRESS_HOLD_S = 600.0
-_CLOUD_NO_PROGRESS_UNTIL: dict[str, float] = {}
+# Database keys hold both corpora; (database, corpus) keys hold only that corpus.
+_CLOUD_NO_PROGRESS_UNTIL: dict[str | tuple[str, str], float] = {}
 _CLOUD_UNCERTAIN_RETRY_AT: dict[str, float] = {}
 _CLOUD_REJECTED_UNTIL: dict[tuple[str, str], dict[str, float]] = {}
 _STOP_EMBEDDING_MAINTENANCE = threading.Event()
@@ -325,8 +326,16 @@ def _run_pass(
         pass_state["cloud_active"] = cloud
     cloud_state = pass_state if cloud and continue_cloud else None
     identity = database_identity(db_path) if cloud_state is not None else ""
-    if cloud_state is not None and time.monotonic() < _CLOUD_NO_PROGRESS_UNTIL.get(identity, 0.0):
-        return "cloud_no_progress_cooldown", None
+    held_corpora = set()
+    if cloud_state is not None:
+        with _STATE_LOCK:
+            now = time.monotonic()
+            if now < _CLOUD_NO_PROGRESS_UNTIL.get(identity, 0.0):
+                return "cloud_no_progress_cooldown", None
+            held_corpora = {name for name in ("summaries", "chunks")
+                            if now < _CLOUD_NO_PROGRESS_UNTIL.get((identity, name), 0.0)}
+        if len(held_corpora) == 2:
+            return "cloud_no_progress_cooldown", None
     state = local_model_state(config) if local else None
     if state is not None and state[0] == "preparing":
         return "model_preparing", None
@@ -389,14 +398,18 @@ def _run_pass(
             slice_state["cycle_remaining"] = False
         corpora = [corpora[stage % len(corpora)]]
         before = _scan_frontier(db_path, command)
-    if cloud_state is not None:
+    if cloud_state is not None and "chunks" not in held_corpora:
         before = _scan_frontier(db_path, command, cloud=True)
-    cloud_results = []
+    cloud_results = {}
     outcomes: list[str] = []
     failures: list[str] = []
     for name, run in corpora:
         if _STOP_EMBEDDING_MAINTENANCE.is_set():
             return "stopped", None
+        if name in held_corpora:
+            outcomes.append(f"{name}=cloud_no_progress_cooldown")
+            failures.append(f"{name}: previous request made no progress")
+            continue
         embedded = 0
         if sliced and time.monotonic() >= slice_state["deadline"]:
             slice_state["continue"] = True
@@ -425,7 +438,7 @@ def _run_pass(
         if result["stop_reason"] == "process_exit":
             return "stopped", None
         if cloud_state is not None:
-            cloud_results.append(result)
+            cloud_results[name] = result
         failure = _corpus_failure(result)
         if cloud and result["stop_reason"] == "rate_limit":
             failure = failure or "provider rate limited"
@@ -459,19 +472,30 @@ def _run_pass(
             outcomes.append("refused" if progress or any("refused" in s for s in outcomes) else
                             "no_progress" if slice_state["cycle_remaining"] else "complete")
     if cloud_state is not None and cloud_results:
-        last = cloud_results[-1]
-        wrote = any(r["embedded"] for r in cloud_results)
+        last = next(reversed(cloud_results.values()))
+        wrote = any(r["embedded"] for r in cloud_results.values())
+        stalled_corpora = [name for name, result in cloud_results.items()
+                           if result.get("dispatched") and not result["embedded"]]
         if not wrote and last["stop_reason"] != "rate_limit":
             with _STATE_LOCK:
                 if cloud_retry:
                     _CLOUD_UNCERTAIN_RETRY_AT[identity] = time.monotonic() + _CLOUD_UNCERTAIN_RETRY_INTERVAL_S
-                if any(r.get("dispatched") for r in cloud_results):
+                if stalled_corpora:
                     _CLOUD_NO_PROGRESS_UNTIL[identity] = time.monotonic() + _CLOUD_NO_PROGRESS_HOLD_S
                     return " ".join(outcomes), "; ".join(failures) or None
         if (last["status"] != "error" and last["stop_reason"] not in {"lease_lost", "identity_superseded"}
                 and not any("refused" in s or "lease_held" in s for s in outcomes)):
-            progress = wrote or (not cloud_retry and before != _scan_frontier(db_path, command, cloud=True))
-            remaining = any(r.get("remaining") or r.get("in_flight") for r in cloud_results)
+            if stalled_corpora and last["stop_reason"] != "rate_limit":
+                with _STATE_LOCK:
+                    until = time.monotonic() + _CLOUD_NO_PROGRESS_HOLD_S
+                    for name in stalled_corpora:
+                        _CLOUD_NO_PROGRESS_UNTIL[identity, name] = until
+                        del cloud_results[name]
+            results = list(cloud_results.values())
+            last = results[-1]
+            progress = wrote or (not cloud_retry and "chunks" in cloud_results
+                                 and before != _scan_frontier(db_path, command, cloud=True))
+            remaining = any(r.get("remaining") or r.get("in_flight") for r in results)
             if not remaining and last.get("corpus") == "chunks":
                 # The record also sees rows appended between the remaining scan and its write.
                 conn = command._embedding_read_connection(db_path)
@@ -482,21 +506,29 @@ def _run_pass(
                 finally:
                     conn.close()
             if last.get("held_only") and not progress:
-                remaining = any(r.get("remaining") or r.get("in_flight") for r in cloud_results[:-1])
-            _continue_cloud_catchup(db_path, cloud_state, cloud_results, progress, remaining)
+                remaining = any(r.get("remaining") or r.get("in_flight") for r in results[:-1])
+            _continue_cloud_catchup(identity, cloud_state, results, progress, remaining)
     return " ".join(outcomes), "; ".join(failures) or None
 
 
-def _continue_cloud_catchup(db_path, state, results, progress, remaining):
+def _continue_cloud_catchup(identity, state, results, progress, remaining):
     stalled = 0 if progress else state.get("stalled", 0) + 1
     state["stalled"] = stalled
     last = results[-1]
     if last["stop_reason"] == "rate_limit":
-        if not progress and state.get("rate_limited"):
-            return
         retry_after = last.get("retry_after_s") or 0
-        state.update(rate_limited=True, delay=min(3600.0, retry_after) if retry_after > 0 else 60.0,
-                     **{"continue": True})
+        delay = min(3600.0, retry_after) if retry_after > 0 else 60.0
+        if not progress and state.get("rate_limited"):
+            with _STATE_LOCK:
+                now = time.monotonic()
+                _CLOUD_NO_PROGRESS_UNTIL[identity] = now + delay
+                if state.get("retry_uncertain") is not None:
+                    _CLOUD_UNCERTAIN_RETRY_AT[identity] = now + _CLOUD_UNCERTAIN_RETRY_INTERVAL_S
+            return
+        if state.get("retry_uncertain") is not None:
+            # The 429 returned the dispatched rows to uncertain with a new updated_at.
+            state["retry_uncertain"] = time.time()
+        state.update(rate_limited=True, delay=delay, **{"continue": True})
     else:
         was_delayed = state.pop("rate_limited", False)
         if was_delayed and not progress:
@@ -507,7 +539,7 @@ def _continue_cloud_catchup(db_path, state, results, progress, remaining):
         if not remaining or not progress:
             if any(r.get("uncertain", 0) > 0 for r in results):
                 with _STATE_LOCK:
-                    retry_at = _CLOUD_UNCERTAIN_RETRY_AT.get(database_identity(db_path), 0.0)
+                    retry_at = _CLOUD_UNCERTAIN_RETRY_AT.get(identity, 0.0)
                 if time.monotonic() >= retry_at:
                     state.update(retry_uncertain=time.time(), **{"continue": True})
         if remaining and stalled < 2:
