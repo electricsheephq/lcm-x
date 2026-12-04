@@ -208,6 +208,10 @@
           "1700001000.0"
         ],
         [
+          "window_binding:conv",
+          "{\"bound_at\": 1700001000.0, \"engine\": \"00000000000000000000000000000001\", \"host\": \"trace-host|\", \"pid\": 4242, \"session_id\": \"S\", \"v\": 1}"
+        ],
+        [
           "ignored_active_replay_placeholder_hash_counts:S",
           "{}"
         ],
@@ -625,6 +629,10 @@
           "1700001000.0"
         ],
         [
+          "window_binding:conv",
+          "{\"bound_at\": 1700001000.0, \"engine\": \"00000000000000000000000000000001\", \"host\": \"trace-host|\", \"pid\": 4242, \"session_id\": \"S\", \"v\": 1}"
+        ],
+        [
           "ignored_active_replay_placeholder_hash_counts:S",
           "{}"
         ],
@@ -868,6 +876,10 @@
           "1700001000.0"
         ],
         [
+          "window_binding:conv",
+          "{\"bound_at\": 1700001000.0, \"engine\": \"00000000000000000000000000000001\", \"host\": \"trace-host|\", \"pid\": 4242, \"session_id\": \"S\", \"v\": 1}"
+        ],
+        [
           "ignored_active_replay_placeholder_hash_counts:S",
           "{}"
         ],
@@ -1103,6 +1115,10 @@
         [
           "fts_integrity_checked_at:nodes_fts",
           "1700001000.0"
+        ],
+        [
+          "window_binding:conv",
+          "{\"bound_at\": 1700001000.0, \"engine\": \"00000000000000000000000000000001\", \"host\": \"trace-host|\", \"pid\": 4242, \"session_id\": \"S\", \"v\": 1}"
         ],
         [
           "ignored_active_replay_placeholder_hash_counts:S",
@@ -1463,6 +1479,10 @@
           "1700001000.0"
         ],
         [
+          "window_binding:conv",
+          "{\"bound_at\": 1700001000.0, \"engine\": \"00000000000000000000000000000001\", \"host\": \"trace-host|\", \"pid\": 4242, \"session_id\": \"S\", \"v\": 1}"
+        ],
+        [
           "ignored_active_replay_placeholder_hash_counts:S",
           "{}"
         ],
@@ -1733,6 +1753,10 @@
         [
           "fts_integrity_checked_at:nodes_fts",
           "1700001000.0"
+        ],
+        [
+          "window_binding:conv",
+          "{\"bound_at\": 1700001000.0, \"engine\": \"00000000000000000000000000000001\", \"host\": \"trace-host|\", \"pid\": 4242, \"session_id\": \"S\", \"v\": 1}"
         ],
         [
           "ignored_active_replay_placeholder_hash_counts:S",
@@ -2143,6 +2167,10 @@
           "1700001000.0"
         ],
         [
+          "window_binding:conv",
+          "{\"bound_at\": 1700001000.0, \"engine\": \"00000000000000000000000000000001\", \"host\": \"trace-host|\", \"pid\": 4242, \"session_id\": \"S\", \"v\": 1}"
+        ],
+        [
           "ignored_active_replay_placeholder_hash_counts:S",
           "{}"
         ],
@@ -2402,6 +2430,10 @@
           "1700001000.0"
         ],
         [
+          "window_binding:conv",
+          "{\"bound_at\": 1700001000.0, \"engine\": \"00000000000000000000000000000001\", \"host\": \"trace-host|\", \"pid\": 4242, \"session_id\": \"S\", \"v\": 1}"
+        ],
+        [
           "ignored_active_replay_placeholder_hash_counts:S",
           "{}"
         ],
@@ -2635,6 +2667,10 @@
         [
           "fts_integrity_checked_at:nodes_fts",
           "1700001000.0"
+        ],
+        [
+          "window_binding:conv",
+          "{\"bound_at\": 1700001000.0, \"engine\": \"00000000000000000000000000000001\", \"host\": \"trace-host|\", \"pid\": 4242, \"session_id\": \"S\", \"v\": 1}"
         ],
         [
           "ignored_active_replay_placeholder_hash_counts:S",
@@ -3008,6 +3044,10 @@
         [
           "fts_integrity_checked_at:nodes_fts",
           "1700001000.0"
+        ],
+        [
+          "window_binding:conv",
+          "{\"bound_at\": 1700001000.0, \"engine\": \"00000000000000000000000000000001\", \"host\": \"trace-host|\", \"pid\": 4242, \"session_id\": \"S\", \"v\": 1}"
         ],
         [
           "ignored_active_replay_placeholder_hash_counts:S",
@@ -3398,6 +3438,10 @@
         [
           "fts_integrity_checked_at:nodes_fts",
           "1700001000.0"
+        ],
+        [
+          "window_binding:conv",
+          "{\"bound_at\": 1700001000.0, \"engine\": \"00000000000000000000000000000001\", \"host\": \"trace-host|\", \"pid\": 4242, \"session_id\": \"S\", \"v\": 1}"
         ],
         [
           "ignored_active_replay_placeholder_hash_counts:S",
@@ -3791,6 +3835,10 @@
           "1700001000.0"
         ],
         [
+          "window_binding:conv",
+          "{\"bound_at\": 1700001000.0, \"engine\": \"00000000000000000000000000000001\", \"host\": \"trace-host|\", \"pid\": 4242, \"session_id\": \"S\", \"v\": 1}"
+        ],
+        [
           "ignored_active_replay_placeholder_hash_counts:S",
           "{}"
         ],
@@ -4182,6 +4230,10 @@
           "1700001000.0"
         ],
         [
+          "window_binding:conv",
+          "{\"bound_at\": 1700001000.0, \"engine\": \"00000000000000000000000000000001\", \"host\": \"trace-host|\", \"pid\": 4242, \"session_id\": \"S\", \"v\": 1}"
+        ],
+        [
           "ignored_active_replay_placeholder_hash_counts:S",
           "{}"
         ],
@@ -4415,6 +4467,10 @@
         [
           "fts_integrity_checked_at:nodes_fts",
           "1700001000.0"
+        ],
+        [
+          "window_binding:conv",
+          "{\"bound_at\": 1700001000.0, \"engine\": \"00000000000000000000000000000001\", \"host\": \"trace-host|\", \"pid\": 4242, \"session_id\": \"S\", \"v\": 1}"
         ],
         [
           "ignored_active_replay_placeholder_hash_counts:S",
@@ -4773,6 +4829,10 @@
           "1700001000.0"
         ],
         [
+          "window_binding:conv",
+          "{\"bound_at\": 1700001000.0, \"engine\": \"00000000000000000000000000000001\", \"host\": \"trace-host|\", \"pid\": 4242, \"session_id\": \"S\", \"v\": 1}"
+        ],
+        [
           "ignored_active_replay_placeholder_hash_counts:S",
           "{}"
         ],
@@ -5015,6 +5075,10 @@
         [
           "fts_integrity_checked_at:nodes_fts",
           "1700001000.0"
+        ],
+        [
+          "window_binding:conv",
+          "{\"bound_at\": 1700001000.0, \"engine\": \"00000000000000000000000000000001\", \"host\": \"trace-host|\", \"pid\": 4242, \"session_id\": \"S\", \"v\": 1}"
         ],
         [
           "ignored_active_replay_placeholder_hash_counts:S",
@@ -5374,6 +5438,10 @@
         [
           "fts_integrity_checked_at:nodes_fts",
           "1700001000.0"
+        ],
+        [
+          "window_binding:conv",
+          "{\"bound_at\": 1700001000.0, \"engine\": \"00000000000000000000000000000001\", \"host\": \"trace-host|\", \"pid\": 4242, \"session_id\": \"child\", \"v\": 1}"
         ],
         [
           "ignored_active_replay_placeholder_hash_counts:S",
@@ -5817,6 +5885,10 @@
           "1700001000.0"
         ],
         [
+          "window_binding:conv",
+          "{\"bound_at\": 1700001000.0, \"engine\": \"00000000000000000000000000000001\", \"host\": \"trace-host|\", \"pid\": 4242, \"session_id\": \"child\", \"v\": 1}"
+        ],
+        [
           "ignored_active_replay_placeholder_hash_counts:S",
           "{}"
         ],
@@ -6137,6 +6209,10 @@
           "1700001000.0"
         ],
         [
+          "window_binding:conv",
+          "{\"bound_at\": 1700001000.0, \"engine\": \"00000000000000000000000000000001\", \"host\": \"trace-host|\", \"pid\": 4242, \"session_id\": \"S\", \"v\": 1}"
+        ],
+        [
           "ignored_active_replay_placeholder_hash_counts:S",
           "{}"
         ],
@@ -6151,6 +6227,10 @@
         [
           "host_occurrence_snapshot:S",
           "{\"output_length\": 2, \"output_metadata\": [{\"identity_sha256\": null, \"message_uid\": \"engine-fixed\", \"timestamp\": null}, {\"identity_sha256\": \"d9734d3e1d0ae8268f76a4aee5336d5f6bf3f9ceed9b41f4ad4a9a19b51e9635\", \"message_uid\": null, \"timestamp\": 13.0}], \"proof_sha256\": \"28c5a4ee0f7191bb826c9636485354c0eebac12b6aca0ae89f3fad832c93d5a5\"}"
+        ],
+        [
+          "window_binding:other",
+          "{\"bound_at\": 1700001000.0, \"engine\": \"00000000000000000000000000000001\", \"host\": \"trace-host|\", \"pid\": 4242, \"session_id\": \"child\", \"v\": 1}"
         ]
       ],
       "summary_node_provenance": [],
@@ -6540,6 +6620,10 @@
           "1700001000.0"
         ],
         [
+          "window_binding:conv",
+          "{\"bound_at\": 1700001000.0, \"engine\": \"00000000000000000000000000000001\", \"host\": \"trace-host|\", \"pid\": 4242, \"session_id\": \"S\", \"v\": 1}"
+        ],
+        [
           "ignored_active_replay_placeholder_hash_counts:S",
           "{}"
         ],
@@ -6898,6 +6982,10 @@
           "1700001000.0"
         ],
         [
+          "window_binding:conv",
+          "{\"bound_at\": 1700001000.0, \"engine\": \"00000000000000000000000000000001\", \"host\": \"trace-host|\", \"pid\": 4242, \"session_id\": \"S\", \"v\": 1}"
+        ],
+        [
           "ignored_active_replay_placeholder_hash_counts:S",
           "{}"
         ],
@@ -7138,6 +7226,10 @@
         [
           "fts_integrity_checked_at:nodes_fts",
           "1700001000.0"
+        ],
+        [
+          "window_binding:conv",
+          "{\"bound_at\": 1700001000.0, \"engine\": \"00000000000000000000000000000001\", \"host\": \"trace-host|\", \"pid\": 4242, \"session_id\": \"S\", \"v\": 1}"
         ],
         [
           "ignored_active_replay_placeholder_hash_counts:S",
@@ -7557,6 +7649,10 @@
           "1700001000.0"
         ],
         [
+          "window_binding:conv",
+          "{\"bound_at\": 1700001000.0, \"engine\": \"00000000000000000000000000000001\", \"host\": \"trace-host|\", \"pid\": 4242, \"session_id\": \"S\", \"v\": 1}"
+        ],
+        [
           "ignored_active_replay_placeholder_hash_counts:S",
           "{}"
         ],
@@ -7800,6 +7896,10 @@
           "1700001000.0"
         ],
         [
+          "window_binding:conv",
+          "{\"bound_at\": 1700001000.0, \"engine\": \"00000000000000000000000000000001\", \"host\": \"trace-host|\", \"pid\": 4242, \"session_id\": \"S\", \"v\": 1}"
+        ],
+        [
           "ignored_active_replay_placeholder_hash_counts:S",
           "{}"
         ],
@@ -8035,6 +8135,10 @@
         [
           "fts_integrity_checked_at:nodes_fts",
           "1700001000.0"
+        ],
+        [
+          "window_binding:conv",
+          "{\"bound_at\": 1700001000.0, \"engine\": \"00000000000000000000000000000001\", \"host\": \"trace-host|\", \"pid\": 4242, \"session_id\": \"S\", \"v\": 1}"
         ],
         [
           "ignored_active_replay_placeholder_hash_counts:S",
@@ -8395,6 +8499,10 @@
           "1700001000.0"
         ],
         [
+          "window_binding:conv",
+          "{\"bound_at\": 1700001000.0, \"engine\": \"00000000000000000000000000000001\", \"host\": \"trace-host|\", \"pid\": 4242, \"session_id\": \"S\", \"v\": 1}"
+        ],
+        [
           "ignored_active_replay_placeholder_hash_counts:S",
           "{}"
         ],
@@ -8665,6 +8773,10 @@
         [
           "fts_integrity_checked_at:nodes_fts",
           "1700001000.0"
+        ],
+        [
+          "window_binding:conv",
+          "{\"bound_at\": 1700001000.0, \"engine\": \"00000000000000000000000000000001\", \"host\": \"trace-host|\", \"pid\": 4242, \"session_id\": \"S\", \"v\": 1}"
         ],
         [
           "ignored_active_replay_placeholder_hash_counts:S",
@@ -9075,6 +9187,10 @@
           "1700001000.0"
         ],
         [
+          "window_binding:conv",
+          "{\"bound_at\": 1700001000.0, \"engine\": \"00000000000000000000000000000001\", \"host\": \"trace-host|\", \"pid\": 4242, \"session_id\": \"S\", \"v\": 1}"
+        ],
+        [
           "ignored_active_replay_placeholder_hash_counts:S",
           "{}"
         ],
@@ -9334,6 +9450,10 @@
           "1700001000.0"
         ],
         [
+          "window_binding:conv",
+          "{\"bound_at\": 1700001000.0, \"engine\": \"00000000000000000000000000000001\", \"host\": \"trace-host|\", \"pid\": 4242, \"session_id\": \"S\", \"v\": 1}"
+        ],
+        [
           "ignored_active_replay_placeholder_hash_counts:S",
           "{}"
         ],
@@ -9567,6 +9687,10 @@
         [
           "fts_integrity_checked_at:nodes_fts",
           "1700001000.0"
+        ],
+        [
+          "window_binding:conv",
+          "{\"bound_at\": 1700001000.0, \"engine\": \"00000000000000000000000000000001\", \"host\": \"trace-host|\", \"pid\": 4242, \"session_id\": \"S\", \"v\": 1}"
         ],
         [
           "ignored_active_replay_placeholder_hash_counts:S",
@@ -9940,6 +10064,10 @@
         [
           "fts_integrity_checked_at:nodes_fts",
           "1700001000.0"
+        ],
+        [
+          "window_binding:conv",
+          "{\"bound_at\": 1700001000.0, \"engine\": \"00000000000000000000000000000001\", \"host\": \"trace-host|\", \"pid\": 4242, \"session_id\": \"S\", \"v\": 1}"
         ],
         [
           "ignored_active_replay_placeholder_hash_counts:S",
@@ -10330,6 +10458,10 @@
         [
           "fts_integrity_checked_at:nodes_fts",
           "1700001000.0"
+        ],
+        [
+          "window_binding:conv",
+          "{\"bound_at\": 1700001000.0, \"engine\": \"00000000000000000000000000000001\", \"host\": \"trace-host|\", \"pid\": 4242, \"session_id\": \"S\", \"v\": 1}"
         ],
         [
           "ignored_active_replay_placeholder_hash_counts:S",
@@ -10723,6 +10855,10 @@
           "1700001000.0"
         ],
         [
+          "window_binding:conv",
+          "{\"bound_at\": 1700001000.0, \"engine\": \"00000000000000000000000000000001\", \"host\": \"trace-host|\", \"pid\": 4242, \"session_id\": \"S\", \"v\": 1}"
+        ],
+        [
           "ignored_active_replay_placeholder_hash_counts:S",
           "{}"
         ],
@@ -11114,6 +11250,10 @@
           "1700001000.0"
         ],
         [
+          "window_binding:conv",
+          "{\"bound_at\": 1700001000.0, \"engine\": \"00000000000000000000000000000001\", \"host\": \"trace-host|\", \"pid\": 4242, \"session_id\": \"S\", \"v\": 1}"
+        ],
+        [
           "ignored_active_replay_placeholder_hash_counts:S",
           "{}"
         ],
@@ -11347,6 +11487,10 @@
         [
           "fts_integrity_checked_at:nodes_fts",
           "1700001000.0"
+        ],
+        [
+          "window_binding:conv",
+          "{\"bound_at\": 1700001000.0, \"engine\": \"00000000000000000000000000000001\", \"host\": \"trace-host|\", \"pid\": 4242, \"session_id\": \"S\", \"v\": 1}"
         ],
         [
           "ignored_active_replay_placeholder_hash_counts:S",
@@ -11705,6 +11849,10 @@
           "1700001000.0"
         ],
         [
+          "window_binding:conv",
+          "{\"bound_at\": 1700001000.0, \"engine\": \"00000000000000000000000000000001\", \"host\": \"trace-host|\", \"pid\": 4242, \"session_id\": \"S\", \"v\": 1}"
+        ],
+        [
           "ignored_active_replay_placeholder_hash_counts:S",
           "{}"
         ],
@@ -11947,6 +12095,10 @@
         [
           "fts_integrity_checked_at:nodes_fts",
           "1700001000.0"
+        ],
+        [
+          "window_binding:conv",
+          "{\"bound_at\": 1700001000.0, \"engine\": \"00000000000000000000000000000001\", \"host\": \"trace-host|\", \"pid\": 4242, \"session_id\": \"S\", \"v\": 1}"
         ],
         [
           "ignored_active_replay_placeholder_hash_counts:S",
@@ -12334,6 +12486,10 @@
         [
           "fts_integrity_checked_at:nodes_fts",
           "1700001000.0"
+        ],
+        [
+          "window_binding:conv",
+          "{\"bound_at\": 1700001000.0, \"engine\": \"00000000000000000000000000000001\", \"host\": \"trace-host|\", \"pid\": 4242, \"session_id\": \"child\", \"v\": 1}"
         ],
         [
           "ignored_active_replay_placeholder_hash_counts:S",
@@ -12777,6 +12933,10 @@
           "1700001000.0"
         ],
         [
+          "window_binding:conv",
+          "{\"bound_at\": 1700001000.0, \"engine\": \"00000000000000000000000000000001\", \"host\": \"trace-host|\", \"pid\": 4242, \"session_id\": \"child\", \"v\": 1}"
+        ],
+        [
           "ignored_active_replay_placeholder_hash_counts:S",
           "{}"
         ],
@@ -13097,6 +13257,10 @@
           "1700001000.0"
         ],
         [
+          "window_binding:conv",
+          "{\"bound_at\": 1700001000.0, \"engine\": \"00000000000000000000000000000001\", \"host\": \"trace-host|\", \"pid\": 4242, \"session_id\": \"S\", \"v\": 1}"
+        ],
+        [
           "ignored_active_replay_placeholder_hash_counts:S",
           "{}"
         ],
@@ -13111,6 +13275,10 @@
         [
           "host_occurrence_snapshot:S",
           "{\"output_length\": 2, \"output_metadata\": [{\"identity_sha256\": null, \"message_uid\": \"engine-fixed\", \"timestamp\": null}, {\"identity_sha256\": \"d9734d3e1d0ae8268f76a4aee5336d5f6bf3f9ceed9b41f4ad4a9a19b51e9635\", \"message_uid\": null, \"timestamp\": 13.0}], \"proof_sha256\": \"28c5a4ee0f7191bb826c9636485354c0eebac12b6aca0ae89f3fad832c93d5a5\"}"
+        ],
+        [
+          "window_binding:other",
+          "{\"bound_at\": 1700001000.0, \"engine\": \"00000000000000000000000000000001\", \"host\": \"trace-host|\", \"pid\": 4242, \"session_id\": \"child\", \"v\": 1}"
         ]
       ],
       "summary_node_provenance": [],
@@ -13500,6 +13668,10 @@
           "1700001000.0"
         ],
         [
+          "window_binding:conv",
+          "{\"bound_at\": 1700001000.0, \"engine\": \"00000000000000000000000000000001\", \"host\": \"trace-host|\", \"pid\": 4242, \"session_id\": \"S\", \"v\": 1}"
+        ],
+        [
           "ignored_active_replay_placeholder_hash_counts:S",
           "{}"
         ],
@@ -13856,6 +14028,10 @@
         [
           "fts_integrity_checked_at:nodes_fts",
           "1700001000.0"
+        ],
+        [
+          "window_binding:conv",
+          "{\"bound_at\": 1700001000.0, \"engine\": \"00000000000000000000000000000001\", \"host\": \"trace-host|\", \"pid\": 4242, \"session_id\": \"S\", \"v\": 1}"
         ],
         [
           "ignored_active_replay_placeholder_hash_counts:S",

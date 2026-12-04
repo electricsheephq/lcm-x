@@ -40,3 +40,14 @@ def observed_attribute(engine: Any, name: str) -> Any:
     if name == HOLDER_NAME and holder_type is not None and isinstance(value, holder_type):
         return {"absent": True}
     return value
+
+
+def pin_window_binding(patch: Any) -> None:
+    """#2938: the window-binding record names the process (pid), the host and the engine token; pin all three so trace goldens match on any
+    machine and in any process. The pid is pinned through os.getpid itself, so the record and the liveness checks that
+    compare against it agree."""
+    import uuid
+    from hermes_lcm import engine, lifecycle_state
+    patch.setattr(lifecycle_state, "_process_host", lambda: "trace-host|")
+    patch.setattr(engine.uuid, "uuid4", lambda: uuid.UUID(int=1))  # the engine token in the record
+    patch.setattr(lifecycle_state.os, "getpid", lambda: 4242)

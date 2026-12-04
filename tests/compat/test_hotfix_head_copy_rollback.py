@@ -102,7 +102,8 @@ def _snapshot(path):
     queries = {
         "messages": "SELECT * FROM messages ORDER BY store_id",
         "message_relations": "SELECT * FROM message_relations ORDER BY relation_id",
-        "metadata": "SELECT key, value FROM metadata ORDER BY key",
+        # #2938: a bind writes its window-binding record (bookkeeping, a new key); the data rows must not change.
+        "metadata": "SELECT key, value FROM metadata WHERE key NOT LIKE 'window_binding:%' ORDER BY key",
         "summary_nodes": "SELECT * FROM summary_nodes ORDER BY node_id",
         "schema": "SELECT type, name, tbl_name, sql FROM sqlite_master ORDER BY type, name",
     }

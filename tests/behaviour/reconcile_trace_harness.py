@@ -46,6 +46,7 @@ from tests.behaviour.frontier_observer import observed_attribute  # noqa: E402
 from tests.behaviour.trace_config import LCMConfig, trace_config  # noqa: E402
 from tests.phase0_hygiene import product_env_keys
 from tests.harness import engine_context, pin_char_counter  # noqa: E402
+from tests.behaviour.frontier_observer import pin_window_binding  # noqa: E402
 
 reconcile: Any = importlib.import_module("hermes_lcm.reconcile")
 ROOT = Path(__file__).resolve().parents[2]
@@ -404,6 +405,7 @@ def observe(case: Scenario, root: Path) -> Trace:
         pin: Any = pin_char_counter
         context: Any = engine_context
         pin(patch)
+        pin_window_binding(patch)  # #2938: the binding record names the pid and host
         token_module = importlib.import_module("hermes_lcm.tokens")
         counter = token_module._count_tokens_cached
 

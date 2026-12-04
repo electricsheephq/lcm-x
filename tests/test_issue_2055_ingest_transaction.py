@@ -49,7 +49,9 @@ def durable(engine, conn=None):
     tables = [row[0] for row in conn.execute(
         "SELECT name FROM sqlite_master WHERE type='table' "
         "AND (name IN ('messages', 'message_relations', 'metadata') OR name LIKE 'host_uid%') ORDER BY name")]
-    return {table: [tuple(row) for row in conn.execute(f'SELECT * FROM "{table}" ORDER BY rowid')]
+    from tests.recorder_replay import stable_window_binding
+    return {table: [stable_window_binding(tuple(row)) if table == "metadata" else tuple(row)
+                    for row in conn.execute(f'SELECT * FROM "{table}" ORDER BY rowid')]
             for table in tables}
 
 

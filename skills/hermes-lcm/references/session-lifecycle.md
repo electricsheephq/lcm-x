@@ -82,6 +82,12 @@ bound to a recorded rotation predecessor, the check also includes rows from that
 compact a session from one window using the conversation ID that owns its rows. Use that same conversation when
 resuming the session (#1250).
 The returning session-id window treats validated receipt rows as its own for host UID recognition when enabled in mode `on`.
+From v0.31.2 a window takes over the published frontier of another window of the same session when that window is
+not live: it served no turn for 10 minutes (its newest stored row, bind or end is older than that), its process on
+this host is gone, or it is this engine's own earlier binding. The takeover stops at the first row no summary of the
+session covers and retires the other window's binding; a window that served a turn within 10 minutes is never taken
+over, so it keeps the session and the other window keeps the refusal above. `/lcm status` shows
+`last_frontier_adoption` after a takeover (#2938).
 Equal timestamps prove only the receipt's ordered prefix. In every UID mode, a receipt or provisional proof can
 require ingest to re-store a whole tool group, including its opening call, when it cannot prove a held result.
 A new result may still join an unanswered call already owned by the receiving conversation.

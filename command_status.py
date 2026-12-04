@@ -134,6 +134,9 @@ def render_status(facts: StatusFacts) -> str:
         f"last_compression_noop_reason: {status.get('last_compression_noop_reason', '') or '(none)'}",
         *([f"last_compression_failure_reason: {status['last_compression_failure_reason']}"]
           if status.get("last_compression_failure_reason") else []),
+        *([f"last_frontier_adoption: {status['last_frontier_adoption']['reason']} from "
+           f"{status['last_frontier_adoption']['from']} (frontier {status['last_frontier_adoption']['frontier']})"]
+          if status.get("last_frontier_adoption") else []),
         f"context_length: {facts.context_length if session_bound else '(uninitialized)'}",
         f"raw_context_length: {status.get('raw_context_length', 0) if session_bound else '(uninitialized)'}",
         f"effective_context_length_cap: {status.get('effective_context_length_cap') or '(none)'}",

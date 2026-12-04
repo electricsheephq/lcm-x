@@ -80,7 +80,9 @@ does not expose this source SHA.
 The scanner remains enabled. The committed medium-or-higher baseline in
 `tests/fixtures/catalog-scanner-findings.json` includes `proc_access` (high) in
 `cpu_capacity.py` and `python_subprocess` (medium) in `inactive_record.py` and
-`runtime_identity.py`, with occurrence counts (2, 1 and 1 respectively). Added or
+`runtime_identity.py`, with occurrence counts (2, 1 and 1 respectively), and `proc_access` (high) once in
+`lifecycle_state.py`: `_process_host()` reads its own `/proc/self/ns/pid` so that a pid is only compared inside its
+own pid namespace (#2938). That is a read of the process's own namespace id, and the payload verdict stays CAUTION. Added or
 removed medium-or-higher occurrences fail the real-host cell; critical findings fail.
 The CPU detector's read-only proc discovery currently produces CAUTION; no path
 literal is disguised to change that verdict. Historical 0.28.1 and rc1 payloads

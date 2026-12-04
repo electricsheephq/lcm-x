@@ -46,6 +46,7 @@ from tests.behaviour.reconcile_trace_harness import (  # noqa: E402
     first_difference as first_difference, install_clock as install_replay_clock, rows, seed_proof,
 )
 from tests.harness import ScriptedSummarizer, engine_context, pin_char_counter  # noqa: E402
+from tests.behaviour.frontier_observer import pin_window_binding  # noqa: E402
 from tests.phase0_hygiene import product_env_keys  # noqa: E402
 
 engine_module: Any = importlib.import_module("hermes_lcm.engine")
@@ -834,6 +835,7 @@ def observe(case: Scenario, root: Path, *, payloads: list[str] | None = None) ->
         pin(patch)
         install_clock(patch)
         patch.setattr(engine_module.uuid, "uuid4", lambda: uuid.UUID(int=1))
+        pin_window_binding(patch)  # #2938: the binding record names the pid and host
         original_connect = sqlite3.connect
 
         def connect(*args: Any, **kwargs: Any) -> sqlite3.Connection:

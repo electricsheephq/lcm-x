@@ -940,5 +940,23 @@ def test_rollback_restores_ownership_nodes_and_both_frontiers(open_engine, monke
     assert _rows(engine) == before
     assert engine._store.read_metadata_json(key) is None
     assert all(engine._store.read_metadata_json(emission_key) is None for emission_key in emission_keys)
-    assert engine._lifecycle.get_by_conversation(SESSION) == old
-    assert _frontier(engine) == 0 and _coverage(engine) == coverage
+    assert _coverage(engine) == coverage
+    if not compacted:
+        assert engine._lifecycle.get_by_conversation(SESSION) == old
+        assert _frontier(engine) == 0
+        return
+    # #2938: this engine's own session-id window published, then it bound the gateway: the frontier takeover ("left")
+    # commits in its own transaction before publication and, by design, survives the failed publication. The
+    # session-id binding is retired with its published frontier kept; the gateway holds the covered prefix. No row
+    # moved and no re-own key stayed (asserted above).
+    adoption = engine._store.read_metadata_json(f"adopted_frontier:{GATEWAY}")
+    assert adoption["from"] == SESSION and adoption["reason"] == "left"
+    retired = engine._lifecycle.get_by_conversation(SESSION)
+    assert retired.current_session_id is None and retired.last_finalized_session_id == SESSION
+    assert retired.last_finalized_frontier_store_id == old.current_frontier_store_id
+    assert _frontier(engine) == adoption["frontier"] <= old.current_frontier_store_id
+    # I14, directly: no row of the session at or below the gateway's frontier is left without a covering summary. (The
+    # in-callback "session-id window unbound" check above held before staging here: the takeover had retired it.)
+    covered = {sid for node in engine._dag.get_session_nodes(SESSION) for sid in node.source_ids}
+    assert not [r["store_id"] for r in engine._store.get_session_messages(SESSION)
+                if r["store_id"] <= _frontier(engine) and r["store_id"] not in covered]
