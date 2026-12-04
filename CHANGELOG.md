@@ -8,6 +8,38 @@ including the `v1.0.0-beta.*` prereleases, have none. GitHub Releases are publis
 
 - Fix: Ollama embeddings default to `http://127.0.0.1:11434` to avoid IPv6 connection delays on Windows (#2126, PR #2162 by @phatloi0010).
 
+## v0.31.1 (no stall after a large escape, skipped rows covered before compaction moves on, a reset for a stuck window, and prepared leaves that match more often)
+
+A patch release on v0.31.0. The #2819 fix, the #1250 skipped-rows fix and the refusal record behind the stuck-window
+reset are on the default compaction path; the reset itself runs only when a user asks for it. The other changes affect
+only background leaf preparation, which stays off by default (`LCM_BACKGROUND_LEAF_PREP_ENABLED`).
+
+- Fix: compaction no longer stops after a pass escapes more retained rows than its memo keeps (256). Past the cap, the memo
+  keeps every escaped row whose host copy is still in view, so later passes can map those rows again. This stops new
+  stalls; a window that an older build already left stuck stays stuck until the user resets it (see the stuck-window
+  reset below) (#2819, #3209).
+- New: a user can preview and reset a compaction window stuck on missing raw store lineage
+  (`/lcm doctor repair stuck-window`, then `/lcm doctor repair stuck-window apply`). The reset keeps the fresh tail and
+  leaves the stored originals searchable. It fails closed when it cannot prove a copy matches its original; another
+  process on the same store sees an armed reset only after it reopens the store (Refs #3211, #3217, #3220; #3213).
+- Fix: a gateway compaction pass covers a session's skipped provisional rows with a summary, or proves they are excluded,
+  before its frontier passes them. With `ignore_message_patterns` set, or with `LCM_IDENTITY_ANCHOR=0`, the earlier
+  behaviour stays (Refs #1250, #3219; #3216).
+- Fix: with background leaf preparation enabled, LCM-X summarises a range in the foreground whenever its prepared leaf would
+  remove a message the prepared summary did not read (Refs #3191, #3194).
+- Changed: prepared-leaf host-unit split logs now identify the candidate boundary and explain the refusal using store IDs,
+  roles, and counts (#3199).
+- Fix: prepared leaves can promote across hidden rows or oversized stored units while respecting the host prefix, fresh
+  tail, and coverage checks (#3201).
+- Fix: the check that keeps a prepared leaf's tool calls and results together is exact; a prepared summary is no longer
+  refused because a tool result is repeated later or a later call reuses an earlier call id. One refusal remains, for an
+  orphaned result whose id two later calls reuse before either is answered (#3212).
+- Changed: the compaction flow page (`docs/architecture/compaction-flow.md`) now shows how background leaf preparation works,
+  how a prepared leaf is checked before it is published, and what each refusal reason and log line means (Refs #1674, #3221).
+- Changed: the compaction flow page gives the order of the preparation probe's checks, and the skill's configuration
+  reference no longer says cloud privacy filtering is on by default; cloud providers receive unfiltered copies by default
+  (`privacy:off`) (Refs #3221, #1674; #3228).
+
 ## v0.31.0 (deeper compaction toward a target, and background leaf preparation that keeps out of the way)
 
 Both new behaviours are off by default: `LCM_DEPTH_TARGET_RATIO` defaults to 0 (no depth target) and
@@ -40,6 +72,114 @@ Both new behaviours are off by default: `LCM_DEPTH_TARGET_RATIO` defaults to 0 (
   condensed. Publishing a prepared leaf makes no model call, so it is admitted by the step deadline only. Passes with
   preparation off, or with decision extraction on, keep the previous order (#787, by #3187).
 - No schema change. The rollback target is v0.30.4.
+
+## v0.30.4 (a user message kept in the prompt and in the store after compaction)
+
+- Fix: a message the host carried only in a hidden `api_content` field is now stored once, as a recall-only row
+  (#3087, by #3089).
+- Fix: after a compaction pass that makes no progress, LCM-X hands the host back its own user rows unchanged (#3087,
+  by #3094).
+- Fix, the v0.30.3 hotfix carried on this line: a same-length compaction pass no longer makes the next ingest store
+  the summary head again (#3041).
+- Fix: a new user message that repeats an earlier one word for word stays in the prompt and in recall (#3061, by #3086).
+- Fix: the recall tools skip a proven copy of the summary head (#3047), and the head-copy check costs less (#3062, by #3086).
+- Fix: the stub-only exit keeps the host's rows and replaces only the stubbed tool outputs (#3067).
+- Fix: after the host refuses a compaction pass, the next pass drops a replayed row only when every row it absorbed is
+  covered by a summary (#3052).
+- New: `/lcm status` and the doctor warn about SQLite's WAL-reset bug (#3058, by #3085) and show compaction passes that
+  free nothing (#3081, by #3084).
+- New setting, off by default: `LCM_TURN_START_DEFER_CEILING` (#3084).
+- Durable sensitive-pattern redaction (`LCM_SENSITIVE_PATTERNS_ENABLED`) is unsupported: not maintained; do not enable
+  (#3096).
+- No schema change. The known issues, including #3081's fix moving to v0.30.5, are in the v0.30.4 release notes.
+
+## v0.30.3 (2026-11-25)
+
+Released from its own branch, a hotfix on v0.30.2; v0.30.4 carries its fix, rebuilt for this line.
+
+- Fix: a same-length compaction pass (a stub-first exit, or a pass whose only leaf covers hidden rows) no longer
+  makes the next ingest store LCM-X's own summary head again as an extra user row. For that pass LCM-X records, in
+  memory only, exact digests of the user rows it emitted (summary, carrier and objective); the next ingest trusts a
+  row that matches its digest byte for byte, whatever its timestamp. This holds with `LCM_HOST_MESSAGE_UID` unset
+  (the default) or `on`; with `off`, a host whose save stamps the emitted head with a new uid can still get the head
+  stored again, as on v0.30.2 (#3060).
+- Fix: a summary-head copy already stored stays in the store unchanged, but is left out of prompt assembly and out
+  of compaction input. A stored user row counts as LCM-X's own head only when every summary part verifies byte for
+  byte against this session's summary nodes, it carries the existing `generated_unproven` relation, and any carrier
+  remainder binds to exactly one earlier occurrence outside what the head's summaries cover. No setting change, no
+  schema change and no new store write. Recall can still return a stored copy (planned for v0.30.4). The transcript
+  repair planned for v0.30.3 (#3022) moved to the next train.
+- Fix (rc2): a new user message that repeats an earlier one word for word, saved in the same row as a summary head,
+  stays in the prompt. The first release candidate matched it to any earlier row with the same text (#3061, #3063).
+- Known issues: a compaction pass that makes no progress can drop a user message from the prompt (it stays in the
+  store), and a message the host puts only in a user row's `api_content` is not stored, as on v0.30.2 (#3087,
+  planned for v0.30.4). The head-copy check can cost a coverage walk on every turn for a carrier whose message matches an
+  earlier one (#3062; v0.30.4 reduces the cost, and a cache for the rest is planned). With `LCM_HOST_MESSAGE_UID=on`, a stub-first exit can return a
+  summary together with the raw rows it covers, as on v0.30.2 (#3048, planned for v0.31.0). Passes in a row can free
+  no host rows while compaction walks stored rows the host no longer shows (#3081: v0.30.4 is planned to show it in
+  `/lcm status` and the doctor, and the fix is planned for v0.30.5, a patch release after v0.30.4). Durable
+  sensitive-pattern redaction (`LCM_SENSITIVE_PATTERNS_ENABLED`) is unsupported: not maintained; do not enable (#3096).
+  The release notes list the rest.
+- Two crash-path fault cells still show their v0.30.2 behaviour, with no fix release set: a crash after a compaction
+  rotation over ACP on upstream Hermes can store one user turn twice (#2507), and a crash during an upgrade from
+  v0.27.0 keeps a composite row beside its replayed parts (#1506).
+
+## v0.30.2 (the merged-reply loss fix)
+
+- Fix: on both reproduced routes, an assistant reply that calls tools, at the start of a turn whose two user
+  messages Hermes merged, is no longer counted as stored without being stored (#3019; main port #3020). Unmatched
+  tool call and result rows in the changed part of the list before the resume point are looked up by call id in the
+  session's stored rows and its verified lineage, even when the audit finds no missing row; rows not found are stored
+  when they pass the id, ignore and tool-group checks. When the lookup stops early, an eligible row can keep its
+  credit through a matching key (its kind and ids) retained from the same session's previous completed ingest, each
+  key once, and the other eligible rows are stored. Rows lost before this release are not restored; a transcript-based repair is planned
+  for v0.30.3 (#3022). Residual shapes: #3023.
+
+## v0.30.1 (nothing lost, part 2; turn recovery is opt-in)
+
+- Changed (rc3): one docstring in `ingest_pem_scan.py` names a private-key header line in words instead of
+  spelling it out, so the plugin install scanner in Hermes's test builds (plugin-guard v13 and v14) no longer rates
+  the plugin as dangerous and blocks its install. No code change (#2734).
+- Changed (rc2): the #2042 and #2624 recovery paths, and the #2042 check at a session's first ingest, are off by
+  default (`LCM_HOST_ROW_RECOVERY_ENABLED`, default `false`). rc1's checks found, on two-engine shapes, a duplicate
+  of recovered rows (#2624) and a lost task-list user turn (#2042, #2418). With the default, these paths behave as
+  in v0.30.0. Planned fixes: v0.30.2.
+- Fix (opt-in): on Hermes v0.23.1, a Desktop session whose turn failed or was stopped before its reply finished, and that
+  never got a later completed turn or a session end, no longer leaves its rows out of LCM-X (#2042). At a later
+  session start on the same profile, a background job stores such a session from the host's own transcript when its
+  last row is the host's failed-turn notice, it is 10 minutes to 7 days old, and LCM-X holds none of its rows.
+  Forward only: only failures after the profile's first catch-up job are stored; failures before it, including those
+  after the upgrade while the setting is off, are not (#2652). A first turn stopped during a tool round is #2653. Off
+  by default; `LCM_HOST_ROW_RECOVERY_ENABLED=true` turns it on. Named limits: `docs/exactly-once-ingest.md`.
+- Changed (only with `LCM_HOST_ROW_RECOVERY_ENABLED=true`): an engine that binds on an empty store after another
+  writer stored the session's rows (the #2042 catch-up path) now reconciles them as a restart does, so the task-list case of the pasted scaffold-shaped user
+  turn loss (#2110, #2418) also reaches it, including a host composite that carries the user's question. Planned
+  fix: v0.30.2.
+- Fix: Link the reply copies a cold restart stores again after an edit-resend (`possible_replay_of`), so they are visible instead of silent; the durable ledger moving the cursor up from 0 no longer turns the #2305 linking off. Nothing is stored or skipped differently. The turn-local pairing of those replies is tracked for v0.30.2 (#2479, PR #2529; #2537).
+- Fix: After an upgrade from v0.29.2, the first replay no longer stores a tool call and its result a second time when v0.29.2 had stored the result as a bare saved-output marker in the host's temp results directory (including a file with CRLF line endings), or with a data URI in its preview replaced by a payload placeholder (#2558). For such rows the upgraded store keeps the marker v0.29.2 stored, not the saved file's body, as it already did for the plain case (#2521). The upgrade replay and the session-end compare now use one rule for a bare marker: the same row only when the host's marker text is byte-identical once placeholders are restored and redaction is applied on both sides, with no recovery from the saved file. The fix applies with sensitive-pattern redaction on or off.
+- Fix (opt-in): on Hermes v0.21.6 to v0.23.1 with rotating compaction, a turn interrupted by a kill or restart no longer loses
+  the rows the host kept in the abandoned compaction child (#2624). At the next start of that conversation a
+  background worker reads that child with the host's own reader and stores the rows the store lacks, only when the
+  child's durable compaction proof covers everything before them. Those turns do not return to the model's view
+  (#2626). Off by default; `LCM_HOST_ROW_RECOVERY_ENABLED=true` turns it on. With it on, a recovered row can be stored
+  twice while another engine is still bound to that child (planned fix: v0.30.2). Named limits:
+  `docs/exactly-once-ingest.md` M10.
+- Changed: After an upgrade from v0.29.2, a tool call whose saved result (in Hermes's spillover folder) has a data-URI preview and whose call id occurs twice can be stored once more at the second replay; v0.30.0 stores the same copy at the first replay. Nothing is lost (#2558).
+- Fix: Enforce the 64,000-character cap on the whole snippets recall response,
+  including the envelope, provenance and optional markers, with windows off or on,
+  skipped reads and extras. Cut an oversized no-hit envelope's query echo to its
+  first 4,096 characters and report `query_truncated`; drop full hits from the
+  end in rank order with `response_cap_truncated`. Responses that already fit
+  and stored rows are unchanged (PR #2620).
+- Fix: Use the default integer argument value when conversion overflows,
+  including non-finite per-call recall limits (PR #2620).
+- Changed: the identity-anchor presence check returns before any read when it has nothing to check, which shortens
+  the write-lock hold on ingest (on the bench, the probe's median hold fell from 433 to 392 ms). This is one step of
+  #2293; the rest of it is not in this release (#2293, PR #2644).
+- Changed: tests only. Three tests that failed on real host builds in the v0.30.0-rc6 host-suite run are fixed, and a
+  test guard fails any test that changes an `LCM_REAL_*` variable (#2636, #2637, #2638, PR #2660).
+- Store: the schema version stays 5; one new setting, `LCM_HOST_ROW_RECOVERY_ENABLED` (default `false`), which turns
+  on both recovery paths above and the #2042 check at a session's first ingest. Rollback target: v0.30.0.
 
 ## v0.30.0 (nothing lost)
 
