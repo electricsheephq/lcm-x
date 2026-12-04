@@ -24,7 +24,13 @@ REFS = ROOT.parent / "refs"
 MAIN = "5948585c4f807d9bdef14f54261d25f5079d94d8"
 RELEASE = "cf36ccb79adbac1c2cbcbe94b371de4260ae9a5d"
 SEED = 2815005
-CASE_COUNT = 208
+ORIGINAL_CASE_COUNT = 208
+NO_LEAF_SEED = 2815020
+NO_LEAF_EXITS = (
+    "hard-budget", "soft-after-condensation", "stub-first", "below-threshold-cleanup",
+    "route-unavailable", "anchor_ids", "replay_drops", "adopted-replay",
+)
+CASE_COUNT = ORIGINAL_CASE_COUNT + 2 * len(NO_LEAF_EXITS)
 
 
 def _digest(value):
@@ -137,6 +143,165 @@ def _case(home, index, rng):
     return snapshot
 
 
+def _no_leaf_case(home, rng, exit_name, carrier, mode, patch):
+    from hermes_lcm import compaction, engine as engine_module, host_uid_emit
+    from hermes_lcm.config import LCMConfig
+    from hermes_lcm.dag import SummaryNode
+    from hermes_lcm.engine import LCMEngine, _summary_part_text
+    from hermes_lcm.reconcile import _HERMES_PRUNED_TOOL_PLACEHOLDER
+    from hermes_lcm.tokens import count_messages_tokens, count_tokens
+    from tests.test_issue_671_stub_first_exit import STUB, payload_of, tool_pair
+
+    stub_first = exit_name == "stub-first"
+    condense = exit_name == "soft-after-condensation"
+    sweep = exit_name in {"hard-budget", "soft-after-condensation", "route-unavailable", "anchor_ids", "replay_drops"}
+    settings = LCMConfig(
+        database_path=str(home / "lcm.db"), fresh_tail_count=2, leaf_chunk_tokens=1000 if stub_first else 50_000,
+        threshold_full_sweep_enabled=sweep, foreground_soft_seconds=60, foreground_hard_seconds=120,
+        condensation_fanin=2, summary_prefix_target_tokens=400, l3_truncate_tokens=2,
+        survival_fit=exit_name == "route-unavailable", embeddings_enabled=False, temporal_rollups_enabled=False,
+        background_leaf_prep_enabled=False, fresh_tail_pressure_yield_enabled=False,
+        large_output_externalization_enabled=stub_first, large_output_externalization_threshold_chars=1_000_000,
+        large_output_active_replay_stubbing_enabled=stub_first,
+        large_output_externalization_path=str(home / "payloads"),
+    )
+    # Turn 1 always has a tool group. Seed two durable groups from full rows, and
+    # replay one covered tool result as the host's pruned placeholder.
+    first, second, backlog = _turns(rng, 2), _turns(rng, 2, offset=10), _turns(rng, 6, offset=20)
+    if stub_first:
+        for row in backlog:
+            if row["role"] == "tool":
+                row["content"] = payload_of(8000, row["message_uid"])
+    rows = [*first, *second, *backlog]
+    patch.setattr(host_uid_emit, "_host_uid_capability", True)
+    engine = LCMEngine(config=settings, hermes_home=str(home))
+    try:
+        engine.on_session_start("S", platform="telegram", conversation_id="port-a", context_length=200_000)
+        engine.ingest(deepcopy(rows))
+        ids = [row[0] for row in engine._store._conn.execute("SELECT store_id FROM messages ORDER BY store_id")]
+        assert len(ids) == len(rows)
+        frontier, nodes = 0, []
+        for group in (ids[:len(first)], ids[len(first):len(first) + len(second)]):
+            summary = f"Synthetic covered conversation through row {group[-1]}."
+            if condense:
+                summary += " Earlier synthetic conversation detail." * 150
+            node = SummaryNode(session_id="S", summary=summary, token_count=count_tokens(summary),
+                               source_ids=group, created_at=float(group[-1]))
+
+            def publish(conn, node_id):
+                engine._lifecycle.stage_compaction_publication(conn, "port-a", "S", node_id, frontier, group)
+
+            nodes.append(engine._dag.get_node(engine._dag.add_node(node, before_commit=publish)))
+            frontier = group[-1]
+        engine._last_compacted_store_id = frontier
+        head = {"role": "user", "content": "\n\n---\n\n".join(_summary_part_text(node) for node in reversed(nodes))}
+        if carrier:
+            head["content"] += "\n\n" + backlog[0]["content"]
+            head["_absorbed_message_uids"] = [backlog[0]["message_uid"]]
+        engine._mint_engine_uids([(head, "summary", None, "summary")])
+        engine._host_uid_record_engine([head])
+        covered = deepcopy([*first, *second])
+        next(row for row in covered if row["role"] == "tool")["content"] = _HERMES_PRUNED_TOOL_PLACEHOLDER
+        unanswered, _ = tool_pair("port-b-unanswered", "")
+        unanswered.update(content="", message_uid="port-b-unanswered")
+        # A committed raw prefix would make stub-first defer to the replay path.
+        view = [head, *([] if stub_first else covered), *backlog[int(carrier):], unanswered]
+
+        engine.threshold_tokens = 1 if sweep else 8_000
+        tokens = 24_000
+        offset = 0
+        monotonic = compaction.time.monotonic
+        patch.setattr(compaction.time, "monotonic", lambda: monotonic() + offset)
+        summary_calls = []
+
+        def summarize(**kwargs):
+            nonlocal offset
+            summary_calls.append(kwargs["depth"])
+            if condense:
+                offset += 61
+            return "Earlier synthetic turns.\nExpand for details about: turns", 1
+
+        patch.setattr(engine_module, "summarize_with_escalation", summarize)
+        if exit_name == "hard-budget":
+            prepare = engine._prepare_retained_user_anchor
+
+            def spend_budget(*args, **kwargs):
+                nonlocal offset
+                result = prepare(*args, **kwargs)
+                offset += 121
+                return result
+
+            patch.setattr(engine, "_prepare_retained_user_anchor", spend_budget)
+        if exit_name == "route-unavailable":
+            patch.setattr(engine, "_summary_route_available", lambda: False)
+        if exit_name == "below-threshold-cleanup":
+            tokens = count_messages_tokens(view)
+            engine.threshold_tokens = 2 * tokens
+            engine._compaction_request.below_threshold_cleanup_only = True
+        if exit_name == "adopted-replay":
+            tokens = count_messages_tokens(view)
+        if stub_first:
+            tokens = count_messages_tokens(view)
+            engine.threshold_tokens = 14_000
+
+        deadline_steps = []
+        if exit_name in {"anchor_ids", "replay_drops"}:
+            admit = engine._admit_leaf_and_adopt_replay
+
+            def admit_with_deadline(state, leaf, passes, step_done):
+                def clock(step, started):
+                    now = step_done(step, started)
+                    if step == exit_name:
+                        deadline_steps.append(step)
+                        return float("inf")
+                    return now
+
+                return admit(state, leaf, passes, clock)
+
+            patch.setattr(engine, "_admit_leaf_and_adopt_replay", admit_with_deadline)
+
+        trimmed = []
+        if mode == "on":
+            drop = engine._drop_uid_covered_live_rows
+
+            def observe_trim(messages):
+                result = drop(messages)
+                trimmed.append(len(result) < len(messages))
+                return result
+
+            patch.setattr(engine, "_drop_uid_covered_live_rows", observe_trim)
+
+        returned = engine.compress(view, current_tokens=tokens)
+        seeded_ids = {node.node_id for node in nodes}
+        new_nodes = [node for node in engine._dag.get_session_nodes("S") if node.node_id not in seeded_ids]
+        assert all(node.source_type != "messages" for node in new_nodes), exit_name
+        assert engine._last_compression_status != "error", exit_name
+        assert summary_calls == ([1] if condense else []), (exit_name, summary_calls)
+        if stub_first:
+            assert engine._last_stub_first_exit, (carrier, mode, tokens)
+            assert any(row["role"] == "tool" and row["content"].startswith(STUB) for row in returned)
+        if exit_name == "below-threshold-cleanup":
+            assert engine._last_compression_status == "sanitized"
+        if exit_name in {"anchor_ids", "replay_drops"}:
+            assert deadline_steps == [exit_name], (carrier, mode, deadline_steps)
+        stop = (engine._last_threshold_full_sweep or {}).get("stop_reason")
+        expected_stop = {
+            "hard-budget": "time_budget_exhausted", "anchor_ids": "time_budget_exhausted",
+            "replay_drops": "time_budget_exhausted", "soft-after-condensation": "soft_target_reached",
+            "route-unavailable": "summary_route_unavailable",
+        }.get(exit_name)
+        if expected_stop:
+            assert stop == expected_stop, (exit_name, carrier, mode, stop)
+        if mode == "on" and exit_name not in {"stub-first", "below-threshold-cleanup"}:
+            assert any(trimmed), (exit_name, carrier, trimmed)
+        return {f"{exit_name}-{'carrier' if carrier else 'head'}": {
+            **_snapshot(engine, returned), "input": _digest(view), "same_object": returned is view,
+            "stop": stop, "condensations": [node.summary for node in new_nodes],
+        }}
+    finally:
+        engine.shutdown()
+
+
 def _worker(tree, home, mode, output):
     sys.path.insert(0, str(tree))
     import tests.conftest  # noqa: F401
@@ -161,12 +326,20 @@ def _worker(tree, home, mode, output):
         patch.setattr(engine_module, "summarize_with_escalation",
                       lambda **kwargs: ("Earlier turns.\nExpand for details about: turns", 1))
         with output.open("w") as stream:
-            for index in range(CASE_COUNT):
+            for index in range(ORIGINAL_CASE_COUNT):
                 # Reset the single synthetic store in place between isolated cases.
                 with closing(sqlite3.connect(home / "lcm.db")) as target:
                     empty.backup(target)
                 snapshot = _case(home, index, rng)
                 stream.write(json.dumps(snapshot, sort_keys=True, separators=(",", ":")) + "\n")
+            no_leaf_rng = random.Random(NO_LEAF_SEED)
+            for exit_name in NO_LEAF_EXITS:
+                for carrier in (False, True):
+                    with closing(sqlite3.connect(home / "lcm.db")) as target:
+                        empty.backup(target)
+                    with patch.context() as case_patch:
+                        snapshot = _no_leaf_case(home, no_leaf_rng, exit_name, carrier, mode, case_patch)
+                    stream.write(json.dumps(snapshot, sort_keys=True, separators=(",", ":")) + "\n")
 
 
 def _run(tree, home, mode, output):
