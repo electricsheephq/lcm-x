@@ -22,6 +22,7 @@ TABLES = {'sqlite_*': 'global', 'messages': 'session', 'summary_nodes': 'session
           'message_relations': 'link', 'metadata': 'metadata', 'host_uid_bindings': 'message',
           'occurrence_bindings': 'message', 'stamp_observations': 'message', 'ledger_emissions': 'message',
           'ingest_views': 'lineage', 'lineage_marks': 'lineage', 'summary_node_provenance': 'node',
+          'lcm_message_copy': 'message',
           'lcm_embedding_profile': 'global', 'lcm_migration_state': 'global', 'ledger_meta': 'global'}
 for _name in ('lcm_embedding_meta', 'lcm_embedding_vectors', 'lcm_embedding_binary'):
     TABLES[_name] = 'node'
@@ -119,7 +120,8 @@ def plan(conn, removed, row_ids):
                   'stamp_observations': 'occ_id IN O OR lineage_hit(lineage)',
                   'ledger_emissions': 'recovered_store_id IN M OR next_occ_id IN O OR lineage_hit(lineage) OR EXISTS (SELECT 1 FROM json_each(source_store_ids) WHERE value IN M)',
                   'ingest_views': 'lineage_hit(lineage)', 'lineage_marks': 'lineage_hit(lineage)',
-                  'summary_node_provenance': 'node_id IN N', 'lcm_chunk_meta': 'store_id IN M'}
+                  'summary_node_provenance': 'node_id IN N', 'lcm_chunk_meta': 'store_id IN M',
+                  'lcm_message_copy': 'store_id IN M OR copy_of IN M'}
     for table in ('lcm_embedding_meta', 'lcm_embedding_vectors', 'lcm_embedding_binary'):
         conditions[table] = 'CAST(embedded_id AS INTEGER) IN N'
     for table in ('lcm_chunk_vectors', 'lcm_chunk_binary'):

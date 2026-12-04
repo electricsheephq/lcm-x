@@ -423,16 +423,32 @@ MESSAGE_COPY_TABLE = "lcm_message_copy"
 def ensure_message_copy_table(conn: sqlite3.Connection) -> None:
     conn.execute(
         f"CREATE TABLE IF NOT EXISTS {MESSAGE_COPY_TABLE} ("
-        "store_id INTEGER PRIMARY KEY, content_hash TEXT NOT NULL, copy_of INTEGER, marked_at REAL NOT NULL)"
+        "store_id INTEGER PRIMARY KEY, content_hash TEXT NOT NULL, copy_key TEXT NOT NULL, copy_of INTEGER, "
+        "marked_at REAL NOT NULL)"
     )
     conn.execute(
         f"CREATE INDEX IF NOT EXISTS idx_lcm_message_copy_hash ON {MESSAGE_COPY_TABLE}(content_hash, store_id)"
+    )
+    # Kept-row lookup while marking: one entry per copy key, however often the same text repeats elsewhere.
+    conn.execute(
+        f"CREATE INDEX IF NOT EXISTS idx_lcm_message_copy_key ON {MESSAGE_COPY_TABLE}(copy_key, store_id) "
+        "WHERE copy_of IS NULL"
     )
     # Reverse lookup: the copies of a kept row (recall shows "N more occurrences, latest at T").
     conn.execute(
         f"CREATE INDEX IF NOT EXISTS idx_lcm_message_copy_of ON {MESSAGE_COPY_TABLE}(copy_of, store_id) "
         "WHERE copy_of IS NOT NULL"
     )
+
+
+def delete_message_copy_marks(conn: sqlite3.Connection, rows_sql: str, args: tuple = ()) -> None:
+    """Markers of rows about to be deleted go with them (and markers pointing at them), on the caller's
+    transaction. The table is created lazily; when it is absent there is nothing to purge."""
+    if message_copy_table_exists(conn):
+        conn.execute(
+            f"DELETE FROM {MESSAGE_COPY_TABLE} WHERE store_id IN ({rows_sql}) OR copy_of IN ({rows_sql})",
+            (*args, *args),
+        )
 
 
 def message_copy_table_exists(conn: sqlite3.Connection) -> bool:
@@ -1361,6 +1377,7 @@ class MessageStore:
             delete_ingest_ledger_rows(self._conn, "SELECT store_id FROM messages WHERE session_id = ?", (session_id,))
             delete_message_relations(self._conn, "SELECT store_id FROM messages WHERE session_id = ?", (session_id,))
             delete_host_uid_bindings(self._conn, "SELECT store_id FROM messages WHERE session_id = ?", (session_id,))
+            delete_message_copy_marks(self._conn, "SELECT store_id FROM messages WHERE session_id = ?", (session_id,))
             delete_chunk_inflight(self._conn, "SELECT store_id FROM messages WHERE session_id = ?", (session_id,))
             delete_session_lineage(self._conn, "SELECT ?", (session_id,))
             run_session_purges(self._conn, "SELECT ?", (session_id,))

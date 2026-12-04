@@ -135,3 +135,14 @@ def test_a3_empty_entity_tables(tmp_path):
 def sql_hidden(database):
     with closing(sqlite3.connect(database)) as conn:
         return conn.execute('SELECT 1 FROM messages WHERE session_id=?', (HIDDEN,)).fetchall()
+
+
+def test_a3_table_map_copy_markers(tmp_path):
+    # #3259: the doctor's copy-marker table is mapped, so a forget does not stop view builds.
+    from hermes_lcm.store import ensure_message_copy_table
+    database, _ = capture_store(tmp_path)
+    with closing(sqlite3.connect(database)) as conn:
+        ensure_message_copy_table(conn)
+        conn.commit()
+    assert_mapped(database)
+    assert cloud_view.TABLES['lcm_message_copy'] == 'message'

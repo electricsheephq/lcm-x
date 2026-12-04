@@ -76,3 +76,30 @@ def test_hidden_copies_applies_the_time_window_to_the_kept_row(store):
     with store.atomic():
         store.connection.execute("DELETE FROM messages WHERE store_id=?", (kept,))
     assert hidden_copies(store.connection, [copy]) == set()
+
+
+def test_kept_row_lookup_is_bounded_by_the_copy_key(store):
+    # Review (#3259): the same text repeated many times in other sessions must not make each lookup walk it.
+    for session in range(30):
+        for _ in range(5):
+            append(store, "continue", session=f"busy-{session}")
+    kept = append(store, "continue", session="quiet")
+    copy = append(store, "continue", session="quiet")
+    mark_copies(store, batch_rows=7)
+    conn = store.connection
+    assert conn.execute("SELECT copy_of FROM lcm_message_copy WHERE store_id=?", (copy,)).fetchone() == (kept,)
+    assert conn.execute("SELECT COUNT(*) FROM lcm_message_copy WHERE copy_of IS NULL").fetchone()[0] == 31
+    key = conn.execute("SELECT copy_key FROM lcm_message_copy WHERE store_id=?", (copy,)).fetchone()[0]
+    plan = " ".join(str(row[-1]) for row in conn.execute(
+        "EXPLAIN QUERY PLAN SELECT store_id FROM lcm_message_copy WHERE copy_key = ? AND copy_of IS NULL "
+        "ORDER BY store_id LIMIT 1", (key,)))
+    assert "idx_lcm_message_copy_key" in plan
+
+
+def test_session_delete_removes_its_markers(store):
+    kept, copy = append(store), append(store)
+    other = append(store, session="other")
+    mark_copies(store)
+    store.delete_session_messages("session")
+    rows = {row[0] for row in store.connection.execute("SELECT store_id FROM lcm_message_copy")}
+    assert rows == {other} and not {kept, copy} & rows
