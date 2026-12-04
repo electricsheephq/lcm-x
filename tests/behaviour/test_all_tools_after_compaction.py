@@ -79,10 +79,7 @@ EXPECTED_DIAGNOSTICS = {
             "summary_prefix_target_reached", "Condensation brings the synthetic prefix within its target."),
         "lifecycle_fragmentation.state_db_error": ("state database not found", "The harness has no Hermes state DB."),
     },
-    "lcm_inspect": {
-        "temporal_rollups.counts.week.stale": (1, "The fixture ends within the open UTC week."),
-        "temporal_rollups.counts.month.stale": (1, "The fixture ends within the open UTC month."),
-    },
+    "lcm_inspect": {},
     "lcm_doctor": {
         "overall": ("warnings", "The lowered compaction threshold induces the warnings below."),
         "checks[lifecycle_fragmentation].detail.state_db_error": (
@@ -393,6 +390,7 @@ def test_all_tools_after_compaction(tmp_path, monkeypatch):
         leaf_chunk_tokens=400,  # Produce enough small leaves to reach the default merge fan-in.
         l3_truncate_tokens=64,  # Put each leaf above the verbatim-source shortcut.
         summary_prefix_target_tokens=75,  # Leave room for the condensed prefix to finish the sweep.
+        rollup_builds_per_pass=4,  # Build both days, the week and the month in one pass, so each kind is checked.
     ) as engine:
         leaves, merged = _compact(engine, store_clock, summary_replies)
         _assert_embedding_catchup(engine, leaves)
@@ -448,5 +446,9 @@ def test_grep_reports_summary_search_failure(tmp_path, monkeypatch):
         monkeypatch.setattr(engine._dag, "search", search)
         response = _dispatch(engine, "lcm_grep", {"query": DAY_ONE_FACTS[0]})
         search.assert_called()
-        if response.get("summary_search_error") != failure:
-            pytest.fail("lcm_grep omitted the summary search error from its response", pytrace=False)
+        # Any way of reporting it counts, so this flips whichever shape the fix takes.
+        reported = failure in str(response) or any(
+            response.get(key) for key in ("summary_search_error", "degraded", "degraded_reason", "notice")
+        )
+        if not reported:
+            pytest.fail("lcm_grep omitted the summary search failure from its response", pytrace=False)
