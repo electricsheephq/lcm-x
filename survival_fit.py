@@ -38,7 +38,7 @@ from .host_uid import _valid_uid
 from .host_uid_emit import ADDRESS_KEYS, IDENTITY_KEYS, identity_emit_enabled, record_absorbed_message
 from .message_analysis import _is_codex_interim
 from .message_content import normalize_content_value
-from .reconcile import ReconcileMixin, _emission_identity
+from .reconcile import _HERMES_PRUNED_TOOL_PLACEHOLDER, ReconcileMixin, _emission_identity
 from .store import _normalize_observed_at
 from .survival_codec import (
     _HEAD, _TAIL,
@@ -166,6 +166,22 @@ def survival_notice_text(count: int, ranges, rest=None) -> str:
     return _NOTICE_RANGES.format(n=count, first=min(bounds), last=max(bounds), calls=calls)
 
 
+class _HeldStoreIdMap(dict):
+    """A store-id map extended by the fit that keeps the uid map's ``held`` placeholder versions (mode on only)."""
+    held: dict
+
+
+def _extend_store_ids(store_ids, message_id, store_id):
+    """``store_ids`` plus one entry; a uid map's ``held`` survives the copy (a plain dict stays a plain dict)."""
+    held = getattr(store_ids, "held", None)
+    if held is None:
+        return {**store_ids, message_id: store_id}
+    extended = _HeldStoreIdMap(store_ids)
+    extended[message_id] = store_id
+    extended.held = held
+    return extended
+
+
 def survival_fit_notice(engine: Any, messages, shown_node_ids, *, left=(), carried=(), store_ids=None,
                         read: Optional[OutOfViewRead] = None) -> Optional[str]:
     """#2877: for a list about to be returned whose summary heads show ``shown_node_ids``, every range (in session
@@ -180,6 +196,21 @@ def survival_fit_notice(engine: Any, messages, shown_node_ids, *, left=(), carri
     if store_ids is None:
         store_ids = engine._get_store_id_map_for_messages([m for m in messages if m.get("role") != "system"])
     listed = {store_ids[id(m)] for m in messages if id(m) in store_ids}
+    # With uid recognition on, a pruned tool placeholder maps to its canonical full output and the stored placeholder
+    # version is only in ``held`` (version id -> canonical id): the list shows the version's bytes, not the output's.
+    held = getattr(store_ids, "held", None)
+    shows_version = {}
+    if held:
+        version_of = {}
+        for version, canonical in held.items():
+            version_of.setdefault(int(canonical), int(version))
+        for m in messages:
+            target = store_ids.get(id(m))
+            if (target in version_of and m.get("role") == "tool"
+                    and m.get("content") == _HERMES_PRUNED_TOOL_PLACEHOLDER):
+                shows_version[id(m)] = version_of[target]
+        if shows_version:
+            listed = {shows_version.get(id(m), store_ids[id(m)]) for m in messages if id(m) in store_ids}
     if (read is None or not read.kept <= shown <= read.roots_read
             or any(x not in read.position and x not in read.sessions for x in (*left, *carried))):
         read = read_out_of_view(engine._store, session, shown, also=[*left, *carried, *listed])
@@ -546,14 +577,14 @@ class SurvivalFitMixin:
             if identity_emit_enabled():  # site 18 (R3-5): the summary part keeps the engine uid
                 summary_uid = self._carrier_user_row_identity(carrier, body[0])
             if id(carrier) in store_ids:
-                naming_ids = store_ids = {**store_ids, id(body[0]): store_ids[id(carrier)]}
+                naming_ids = store_ids = _extend_store_ids(store_ids, id(body[0]), store_ids[id(carrier)])
             else:
                 # This fit runs before the new carrier's occurrence proof is published (#2895).
                 for emission in getattr(self, "_pending_emission_candidates", ()):
                     source_id = (emission.get("retained_source") or {}).get("store_id")
                     if (source_id and emission.get("kind") == "carrier" and emission.get("row") is carrier
                             and carrier["content"] == emission["span"] + remainder and source_id not in store_ids.values()):
-                        naming_ids = {**store_ids, id(body[0]): source_id}
+                        naming_ids = _extend_store_ids(store_ids, id(body[0]), source_id)
                         break
 
         body_ids = {id(m) for m in body}
