@@ -138,6 +138,8 @@ Use Hermes `session_search` for host-tracked sessions that are not present in `l
 
 Use for `today`, `yesterday`, `Nd`, `week`, `month`, `date:YYYY-MM-DD`, or `last Nh`. Periods are UTC. Ready rollups are used only when they cover the entire requested window; otherwise the tool falls back to bounded summaries and reports provenance.
 
+In fallback mode, the response shows sections newest first and marks shortened content with `content_truncated`. When the response has room, `total_sections` counts the full window and `truncated` marks a limited or shortened response. A `total_sections` greater than `returned_sections` means more sections exist in the window. When space permits, `shortened_sections_note` explains how to open a shortened section with `lcm_expand(node_id=..., session_id=...)` using the values in that section.
+
 For exact raw-message windows, use `lcm_grep` with explicit `time_from`/`time_to` instead.
 
 ## Exact evidence and computation

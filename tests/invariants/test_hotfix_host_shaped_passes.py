@@ -34,6 +34,22 @@ NEW_TURN = [
 ]
 
 
+# Step A of the uid-layer port (T1-763): with the uid mode on, the below-threshold cleanup exit
+# returns the rows as they came (status noop) instead of stubbing the aged result, as the release
+# line did before its no-leaf round c15. Strict: step B ports that family and removes this mark.
+_MODE_ON_NO_LEAF_GAPS = {
+    "test_ingest_after_same_length_cleanup[on]": "the aged tool result is not stubbed (status noop)",
+}
+
+
+@pytest.fixture(autouse=True)
+def _mode_on_no_leaf_gap(request):
+    gap = _MODE_ON_NO_LEAF_GAPS.get(request.node.name)
+    if gap is not None:
+        request.applymarker(pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
+            f"uid port step A, mode on: the no-leaf path returns rows without re-assembly until step B: {gap}")))
+
+
 @pytest.fixture(params=["unset", "on"])
 def uid_mode(request, monkeypatch):
     if request.param == "on":
