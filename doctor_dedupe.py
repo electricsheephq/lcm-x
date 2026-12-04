@@ -131,7 +131,8 @@ def _scan(engine, conn, conversation_id, session_id, *, users):
         "AND name IN ('host_uid_bindings', 'message_relations', "
         "'lcm_entity_aliases', 'lcm_entity_keys', 'lcm_memory_notes', 'lcm_assertion_sources', "
         "'lcm_query_view_sources', 'lcm_assertions', 'lcm_assertion_relations', 'lcm_chunk_meta', "
-        "'lcm_chunk_vectors', 'messages_fts_docsize', 'messages_fts_stem_docsize')"
+        "'lcm_chunk_vectors', 'lcm_embedding_profile', 'messages_fts', 'messages_fts_stem', "
+        "'messages_fts_docsize', 'messages_fts_stem_docsize')"
     )}
     citations = " UNION ".join(
         f"SELECT CAST(c.value AS INTEGER) FROM {table} t, json_each(t.{column}) c"
@@ -150,16 +151,20 @@ def _scan(engine, conn, conversation_id, session_id, *, users):
         "ON kv.chunk_id = km.chunk_id AND kv.identity_hash = km.identity_hash "
         "WHERE km.store_id = d.kept_id AND km.identity_hash = cm.identity_hash AND km.archived = 0 "
         "AND km.chunk_index IS cm.chunk_index AND km.char_start IS cm.char_start AND km.char_end IS cm.char_end "
-        "AND typeof(kv.vec) = 'blob' AND length(kv.vec) > 0))"
-        if {"lcm_chunk_meta", "lcm_chunk_vectors"} <= tables else
+        "AND typeof(kv.vec) = 'blob' AND length(kv.vec) = (SELECT CASE kp.dtype WHEN 'int8' THEN kp.dim + 4 "
+        "ELSE kp.dim * 4 END FROM lcm_embedding_profile kp WHERE kp.identity_hash = km.identity_hash)))"
+        if {"lcm_chunk_meta", "lcm_chunk_vectors", "lcm_embedding_profile"} <= tables else
         "EXISTS (SELECT 1 FROM lcm_chunk_meta cm WHERE cm.store_id = d.store_id AND cm.archived = 0)"
         if "lcm_chunk_meta" in tables else "0"
     )
-    # Deleting the copy must not remove the only entry a keyword index holds for this text.
+    # Deleting the copy must not remove the only entry a keyword index holds for this text. An index without
+    # its size table cannot be checked per row, so nothing is removable while it exists. (The rehearsal also
+    # runs each index's own integrity check, which catches stale terms a size row cannot show.)
     index_gap = " OR ".join(
-        f"(EXISTS (SELECT 1 FROM {table} x WHERE x.id = d.store_id) "
-        f"AND NOT EXISTS (SELECT 1 FROM {table} x WHERE x.id = d.kept_id))"
-        for table in ("messages_fts_docsize", "messages_fts_stem_docsize") if table in tables
+        (f"(EXISTS (SELECT 1 FROM {index}_docsize x WHERE x.id = d.store_id) "
+         f"AND NOT EXISTS (SELECT 1 FROM {index}_docsize x WHERE x.id = d.kept_id))")
+        if f"{index}_docsize" in tables else "1"
+        for index in ("messages_fts", "messages_fts_stem") if index in tables
     ) or "0"
     # Deleting a row invalidates the assertions extracted from it; the kept copy does not inherit them.
     asserted = ("EXISTS (SELECT 1 FROM lcm_assertion_sources a WHERE a.source_store_id = d.store_id "
@@ -426,6 +431,25 @@ def _verify_rehearsal(conn, backup_path, selected):
         raise sqlite3.IntegrityError("rehearsal integrity_check did not return ok")
 
 
+def _check_keyword_indexes(conn):
+    """Each keyword index search answers from must match the stored rows (FTS5's own check against its content
+    table). A stale index could hold the copy's terms but not the kept row's; deleting the copy would then lose
+    the only hit. The stem index is checked only when it is ready, since search answers from it only then."""
+    indexes = ["messages_fts"]
+    state = conn.execute("SELECT value FROM metadata WHERE key='fts_stem_state'").fetchone()
+    if state and state[0] == "ready":
+        indexes.append("messages_fts_stem")
+    for index in indexes:
+        if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (index,)).fetchone():
+            continue
+        try:
+            conn.execute(f"INSERT INTO {index}({index}, rank) VALUES('integrity-check', 1)")
+        except sqlite3.DatabaseError as exc:
+            raise sqlite3.IntegrityError(
+                f"keyword index {index} does not match the stored rows ({exc}); run /lcm doctor repair apply first"
+            ) from exc
+
+
 def _rehearse(engine, backup_path, conversation_id, session_id, selected, *, users):
     with NamedTemporaryFile(dir=backup_path.parent, suffix=".rehearsal.sqlite3", delete=False) as temporary:
         rehearsal_path = Path(temporary.name)
@@ -438,6 +462,7 @@ def _rehearse(engine, backup_path, conversation_id, session_id, selected, *, use
             if rechecked.keys() != selected.keys():
                 raise sqlite3.IntegrityError("selection changed during backup")
             max_store_id = conn.execute("SELECT COALESCE(MAX(store_id), 0) FROM messages").fetchone()[0]
+            _check_keyword_indexes(conn)
             _delete_rows(conn, rechecked)
             _verify_rehearsal(conn, backup_path, rechecked)
     finally:

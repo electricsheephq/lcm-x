@@ -1217,3 +1217,25 @@ def test_rehearsal_verifier_checks_the_full_copy_identity(engine, monkeypatch):
     assert "status: rehearsal failed" in result and "kept row verification failed" in result
     assert engine._store.read_metadata_json(RECEIPT_KEY) is None
     assert ids(engine._store.connection, "messages") == before
+
+
+def test_kept_row_vector_must_be_decodable_like_knn_reads_it(engine):
+    # Review r3 (#2998): a kept-row vector KNN cannot decode (wrong length for its identity) does not qualify.
+    covered, removable, _ = seed_copies(engine)
+    seed_chunks(engine._store, [removable[0], covered[0]])
+    assert "removable=11" in handle_lcm_command(REHEARSE, engine)
+    _set(engine, "UPDATE lcm_chunk_vectors SET vec=x'00' WHERE chunk_id=?", f"{covered[0]}:0")
+    result = handle_lcm_command(REHEARSE, engine)
+    assert "kept row lacks matching chunks=1" in result and "removable=10" in result
+
+
+def test_rehearsal_refuses_when_a_keyword_index_is_stale(engine):
+    # Review r3 (#2998): a size row can exist while the index holds stale terms; FTS5's own check catches it.
+    covered, removable, _ = seed_copies(engine)
+    _set(engine, "INSERT INTO messages_fts(messages_fts, rowid, content) VALUES('delete', ?, ?)", covered[0], CONTENT)
+    _set(engine, "INSERT INTO messages_fts(rowid, content) VALUES(?, 'stale unrelated words')", covered[0])
+    before = ids(engine._store.connection, "messages")
+    result = handle_lcm_command(REHEARSE, engine)
+    assert "status: rehearsal failed" in result and "keyword index messages_fts does not match" in result
+    assert engine._store.read_metadata_json(RECEIPT_KEY) is None
+    assert ids(engine._store.connection, "messages") == before
