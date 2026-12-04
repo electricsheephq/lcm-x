@@ -239,9 +239,18 @@ def report_checkpoint(run, material, material_sha, facts, out, checkpoint, basel
                 cell.update(literal_counts(directory, selected, rows, card, cell, name == OPEN))
             baseline_match = None
             if name == PAIRED_ARM and baseline and not excluded:
-                baseline_card = (baseline / "scores" / f"{cp}-{name}.json" if (baseline / "views.json").is_file()
+                baseline_report = baseline / "views.json"
+                paired_baseline = baseline_report.is_file()
+                baseline_card = (baseline / "scores" / f"{cp}-{name}.json" if paired_baseline
                                  else baseline / f"score-{checkpoint}.json")
-                baseline_match = compare_plain(load(baseline_card), card, checkpoint)
+                baseline_view = {}
+                if paired_baseline and not baseline_card.is_file():
+                    baseline_views = load(baseline_report).get("checkpoints", {}).get(str(checkpoint), {}).get("views", {})
+                    baseline_view = baseline_views.get(name, {})
+                if baseline_view.get("status") == "PARTIAL":
+                    baseline_match = dict(status="SKIPPED", reason="Baseline plain view was PARTIAL.")
+                else:
+                    baseline_match = compare_plain(load(baseline_card), card, checkpoint)
             if not excluded:
                 raw_card.replace(out / "scores" / f"{cp}-{name}.json")
             if baseline_match is not None:
@@ -301,6 +310,9 @@ def markdown(report):
         out.append("| Facts not scored | " + " | ".join(unscored) + " |")
     for cp, data in report["checkpoints"].items():
         out.extend(["", f"## Checkpoint {cp}", ""])
+        baseline = data["plain_baseline"]
+        if baseline and baseline.get("status") == "SKIPPED":
+            out.append(f"- Plain baseline comparison skipped. {baseline['reason']}")
         for name, view in data["views"].items():
             if view["status"] == "PARTIAL":
                 detail = ""
@@ -335,7 +347,8 @@ def main(argv=None):
     ap.add_argument("--out", type=Path, required=True)
     ap.add_argument("--lane", choices=("fake", "codex-sol"), required=True)
     ap.add_argument("--reader", choices=("fake", "oracle", "sol-low"), required=True)
-    ap.add_argument("--baseline", type=Path, help="directory with pre-change standalone score-176.json and score-304.json")
+    ap.add_argument("--baseline", type=Path,
+                    help="standalone directory with score-176.json and score-304.json, or paired output with views.json")
     ap.add_argument("--guidance-file", type=Path, help="UTF-8 recall guidance for the open view (up to 16,000 characters)")
     args = ap.parse_args(argv)
     args.guidance_text = None
@@ -400,6 +413,10 @@ def replay_checkpoints(args, report, out, material, material_sha, material_shas,
     if args.guidance_text is not None:
         cmd.append("--guidance-stdin")
         replay_input["input"] = args.guidance_text.encode("utf-8")
+
+    def report_error(message):
+        report["error"] = "\n".join(filter(None, (report.get("error"), message)))
+
     try:
         subprocess.run(cmd, env=env, check=True, **replay_input)
     except subprocess.CalledProcessError as exc:
@@ -415,13 +432,13 @@ def replay_checkpoints(args, report, out, material, material_sha, material_shas,
         if baseline and (baseline / "views.json").is_file():
             differences = reader_setting_diffs(load(baseline / "views.json"), report)
             if differences:
-                report["error"] = "Incomparable reader settings: " + ", ".join(differences)
+                report_error("Incomparable reader settings: " + ", ".join(differences))
                 baseline = None
         for name, pinned_hash in {**material_shas, "material.manifest.json": material_sha}.items():
             if digest(material / name) != pinned_hash:
                 raise ValueError(f"material changed during replay: {name}")
     except Exception as exc:
-        report["error"] = f"{type(exc).__name__}: {exc}"
+        report_error(f"{type(exc).__name__}: {exc}")
         for cp in CHECKPOINTS:
             report["checkpoints"][cp] = failed_checkpoint(facts, exc)
         return

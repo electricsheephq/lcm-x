@@ -425,14 +425,13 @@ def probe(run: Run, view: list[dict], reader, is_store: bool, src=None) -> list[
     guidance = ""
     if is_open:
         guidance = run.m.guidance.get_recall_policy() if override is None else override
-        if paired:
-            settings = dict(offered_tools=[s["name"] for s in schemas],
-                            guidance=dict(source="product recall policy" if override is None else "file",
-                                          sha256=hashlib.sha256(guidance.encode("utf-8")).hexdigest(),
-                                          characters=len(guidance)))
-            if settings != getattr(run, "open_reader_settings", settings):
-                raise ValueError("open reader settings changed between checkpoints")
-            run.open_reader_settings = settings
+        settings = dict(offered_tools=[s["name"] for s in schemas],
+                        guidance=dict(source="product recall policy" if override is None else "file",
+                                      sha256=hashlib.sha256(guidance.encode("utf-8")).hexdigest(),
+                                      characters=len(guidance)))
+        if settings != getattr(run, "open_reader_settings", settings):
+            raise ValueError("open reader settings changed between checkpoints")
+        run.open_reader_settings = settings
     window = R.READER_WINDOW.get(run.args.reader) if run.arm["name"] == "C0" else None
     (out / "answers").mkdir(exist_ok=True)
     results = []
@@ -725,9 +724,11 @@ def main():
             store_summaries = db_ro(cp["db"]).execute(
                 f"SELECT COUNT(*) FROM summary_nodes WHERE session_id IN ({cp_slots})", cp_sids).fetchone()[0]
         checkpoint_id = cp.get("checkpoint", {}).get("id")
+        checkpoint_arm = view_arm if view_arm is not None else summary.get("arm", {})
+        reader_settings = getattr(run, "open_reader_settings", {}) if checkpoint_arm.get("open") else {}
         (out / "summary.json").write_text(json.dumps({**summary, "stop_row_index": cp["row"], "checkpoint": cp["row"],
             **({"arm": view_arm} if view_arm is not None else {}),
-            **(run.open_reader_settings if view_arm and view_arm["open"] else {}),
+            **reader_settings,
             **({"session_boundaries": boundaries} if boundaries is not None else {}),
             **({"checkpoint_id": checkpoint_id} if isinstance(checkpoint_id, str) else {}),
             "events": evs, "receipts": run.receipts_out, "admission": cp["admission"] if store_backed else {},
@@ -767,6 +768,7 @@ def main():
         (run_dir / "summary.json").write_text(json.dumps(summary, indent=1, default=str))
         return 1 if summary["status"] == "FAILED" else 0
     results = probe(run, view, reader, is_store)
+    summary.update(getattr(run, "open_reader_settings", {}))
     isolation["db_sha256_after_probes"] = sha(run.db)
     summary.update(reader_readback=reader.readback, isolation=isolation, status="DONE", finished=time.time())
     if (is_store and isolation["db_sha256_before_probes"] != isolation["db_sha256_after_probes"]

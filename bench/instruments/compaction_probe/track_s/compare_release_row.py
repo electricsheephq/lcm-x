@@ -142,20 +142,36 @@ def reader_setting_diffs(base, candidate):
     return differences
 
 
+def open_run(document):
+    arm = document.get("arm")
+    return (any(key in document for key in ("offered_tools", "guidance"))
+            or isinstance(arm, dict) and arm.get("open", False)
+            or isinstance(arm, str) and arm.endswith("-open"))
+
+
+def run_reader_settings(documents):
+    summary = documents.get("summary.json", [{}])[0]
+    views = documents.get("views.json", [{}])[0]
+    settings = {key: doc[key] for doc in (summary, views) for key in ("offered_tools", "guidance")
+                if doc.get(key) is not None}
+    return settings, bool(settings or "views.json" in documents or open_run(summary))
+
+
 def compare_release_rows(base, candidate):
     before, base_docs, base_counts = inventory(base)
     after, candidate_docs, candidate_counts = inventory(candidate)
-    base_run = base_docs.get("views.json") or base_docs.get("summary.json") or [{}]
-    candidate_run = candidate_docs.get("views.json") or candidate_docs.get("summary.json") or [{}]
-    base_meta, candidate_meta = base_run[0], candidate_run[0]
-    settings = (reader_setting_diffs(base_meta, candidate_meta)
-                if "views.json" in base_docs or "views.json" in candidate_docs
-                or "offered_tools" in base_meta or "offered_tools" in candidate_meta else {})
+    base_meta, base_open = run_reader_settings(base_docs)
+    candidate_meta, candidate_open = run_reader_settings(candidate_docs)
+    settings = reader_setting_diffs(base_meta, candidate_meta) if base_open or candidate_open else {}
     key_changes, value_changes = {}, {}
     for name in sorted(base_docs.keys() & candidate_docs.keys()):
         old, new = base_docs[name], candidate_docs[name]
         if len(old) == len(new) == 1:
             old, new = old[0], new[0]
+            if name.endswith("/summary.json") and (open_run(old) or open_run(new)):
+                for field, difference in reader_setting_diffs(old, new).items():
+                    if difference != settings.get(field):
+                        settings[f"{name}:{field}"] = difference
         else:
             # More than one payload can have the same timestamp-free name.
             def sort_key(doc):

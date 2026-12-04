@@ -46,6 +46,10 @@ checkpoints. In paired mode the seam requires the exact pinned HEAD and checks
 Git status for tracked and untracked changes outside `bench/` and `tests/`.
 The open prompt now follows the answer format in the probe batch. Open results
 from before that prompt change are incomparable with current open results.
+The open view now offers `lcm_grep`, `lcm_expand_query`,
+`lcm_describe`, `lcm_recall`, and `lcm_expand`. Adding `lcm_expand` sets a new
+baseline. Open-view scores from before the tool was offered are incomparable
+with current scores. This also applies to standalone `-open` arms.
 
 The fake-route oracle searches using the last word of the question and checks for
 literal matches using the answer key. It uses `lcm_expand` to open clipped search
@@ -78,8 +82,10 @@ and failed batches shown alongside it. Its unfiltered scorer diagnostics are
 available as `scores/cp-<row>-<view>.raw.json`. An `OK` cell publishes the normal
 scorecard. Each scored cell gives the kit's strict count first, then the
 right-value count, which also credits the current value without its reason or
-with backticks when the stale value is absent. The plain/open comparison uses
-facts scored in both views.
+with backticks when the stale value is absent. “Right value given” reads the
+reader's raw answer and bypasses the kit's duplicate-row and timeout rules.
+Those cases do not arise in paired mode. The plain/open comparison uses facts
+scored in both views.
 
 ## 1096-H hang cell (opt-in)
 

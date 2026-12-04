@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 from types import SimpleNamespace
@@ -119,7 +120,15 @@ mode, runner, *args = sys.argv[1:]
 sys.path.insert(0, str(Path(runner).parent))
 from s2lib import fakes, reader
 
-if mode == "window":
+if mode == "standalone":
+    from s2lib import seam
+    load_engine = seam.load_engine
+    def offline_engine(arm):
+        engine = load_engine(arm, allow_bench_edits=True)
+        engine.tokens._encoder_ready = True
+        return engine
+    seam.load_engine = offline_engine
+elif mode == "window":
     reader.READER_WINDOW["fake"] = 0
     original = fakes.Reader.ask
     def ask(self, system, view, turns, replies):
@@ -143,6 +152,48 @@ runpy.run_path(runner, run_name="__main__")
 """
 
 
+@pytest.mark.parametrize("checkpoints", [[], ["--checkpoints", "176"]])
+def test_standalone_open_summary_records_reader_settings(tmp_path, seed_env, checkpoints):
+    env = dict(seed_env, TRACK_S_OUT=str(tmp_path), S2_RUN_ROOT=str(tmp_path))
+    arm = views.OPEN
+    runner = TRACK / "s2" / "run_s_lcmx.py"
+    result = subprocess.run(
+        [sys.executable, "-B", "-c", VIEW_REPLAY, "standalone", str(runner), "--arm", arm,
+         "--seed", "1", "--lane", "fake", "--reader", "fake", "--batches", "1", *checkpoints],
+        env=env, capture_output=True, text=True, timeout=90,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    run = tmp_path / arm / "seed-1" / "1"
+    summaries = [run / "summary.json"]
+    if checkpoints:
+        summaries.append(run / "cp-176" / "summary.json")
+    policy = (TRACK.parents[3] / "skills/hermes-lcm/references/recall-policy.md").read_text(encoding="utf-8").strip()
+    for path in summaries:
+        summary = views.load(path)
+        assert set(summary["offered_tools"]) == EXPECTED_TOOLS
+        assert summary["guidance"] == dict(source="product recall policy", sha256=hashlib.sha256(policy.encode()).hexdigest(),
+                                          characters=len(policy))
+
+
+def material_requiring_payload_expansion(source, destination):
+    shutil.copytree(source, destination)
+    transcript = destination / "transcript.jsonl"
+    facts = views.load(destination / "facts.json")
+    fact = next(fact for fact in facts if fact["id"] == "S1-F11-2")
+    rows = [json.loads(line) for line in transcript.read_text().splitlines()]
+    row = rows[fact["row_index"]]
+    marker = "[S1-F11-2; fixture beacon-1-11-2]"
+    content = row["content"]
+    assert content.index(marker) > 2000
+    # Leave the value in place and move the search label outside its grep snippet.
+    row["content"] = content[:1000] + marker + content[1000:].replace(marker, "", 1)
+    fx.wl(transcript, rows)
+    manifest_path = destination / "material.manifest.json"
+    manifest = views.load(manifest_path)
+    manifest["shas"][transcript.name] = views.digest(transcript)
+    fx.wj(manifest_path, manifest)
+
+
 @pytest.mark.parametrize(("mode", "reader_name", "exit_code"),
                          [("partial", "oracle", 3), ("window", "fake", 0), ("failed-view", "fake", 1)])
 def test_driver_reports_partial_unavailable_and_failed_views(
@@ -151,6 +202,10 @@ def test_driver_reports_partial_unavailable_and_failed_views(
     run_root = out / "lcmx-runs" / views.PAIRED_ARM / "seed-1" / "views"
     for key in ("TRACK_S_MATERIAL", "S2_PRODUCT_WORKTREE", "S2_PRODUCT_SHA"):
         monkeypatch.setenv(key, seed_env[key])
+    if mode == "partial":
+        material = tmp_path / "material"
+        material_requiring_payload_expansion(Path(seed_env["TRACK_S_MATERIAL"]) / "seed-1", material / "seed-1")
+        monkeypatch.setenv("TRACK_S_MATERIAL", str(material))
     real_run = subprocess.run
 
     def replay(cmd, **kwargs):
@@ -184,14 +239,21 @@ def test_driver_reports_partial_unavailable_and_failed_views(
             assert opened["raw_scorecard"] == f"scores/cp-{cp}-{views.OPEN}.raw.json"
             scores = views.load(out / opened["raw_scorecard"])
             assert not (out / "scores" / f"cp-{cp}-{views.OPEN}.json").exists()
+            opened_run = run_root / "views" / views.OPEN / f"cp-{cp}"
             rows = [json.loads(line) for line in
-                    (run_root / "views" / views.OPEN / f"cp-{cp}" / "results.jsonl").read_text().splitlines()]
+                    (opened_run / "results.jsonl").read_text().splitlines()]
             failed = [row for row in rows if row["batch_id"] == "S1-B0" and row["fact_class"]]
             assert failed and all(row["answer"] is None for row in failed)
             assert all(not scores["probes"][row["probe_id"]].get("success") for row in failed)
-            assert opened["total"]["scheduled"] == 60
-            assert opened["total"]["scored"] == 60 - len(failed)
-            assert opened["total"]["correct"] == scores["metrics"]["facts_kept"]["correct"]
+            # A change in literal reach or correct counts flags a fixture, tool or scorer
+            # regression. Open needs both store-ID and externalized-reference expansion.
+            for name, correct, scored in (("C0", 60, 60), ("C1", 0, 60),
+                                          (views.PAIRED_ARM, 0, 60), (views.OPEN, 50, 50)):
+                assert cells[name]["total"] == dict(literal=correct, correct=correct, right_value_given=correct,
+                                                    scheduled=60, scored=scored)
+            calls = [call for attempt in views.load(opened_run / "answers" / "S1-B3.json")["attempts"]
+                     for call in attempt["tool_log"] if call["tool"] == "lcm_expand" and call["status"] == "OK"]
+            assert {key for call in calls for key in call["args"]} >= {"store_id", "externalized_ref"}
             assert report["checkpoints"][cp]["open_tools"]["S1-B0"]["cap_hit"]
             assert "Failed batches" in markdown and "S1-B0: ValueError: unparseable reader answer" in markdown
             assert "Only the unfiltered scorecard" in markdown and opened["raw_scorecard"] in markdown
@@ -539,13 +601,14 @@ def test_release_row_replay_receipt_records_source_pins(tmp_path, monkeypatch):
     assert {case: item["passed"] for case, item in result["cases"].items()} == {"success": True, "reader-error": True}
 
 
+@pytest.mark.parametrize("location", ["views.json", "summary.json", "cp-176/summary.json"])
 @pytest.mark.parametrize(("change", "expected"), [
     ("same", set()),
     ("tools", {"offered_tools"}),
     ("guidance", {"guidance.sha256"}),
     ("legacy", {"offered_tools", "guidance.sha256"}),
 ])
-def test_release_comparison_flags_incompatible_open_settings(tmp_path, capsys, change, expected):
+def test_release_comparison_flags_incompatible_open_settings(tmp_path, capsys, location, change, expected):
     base, candidate = tmp_path / "base", tmp_path / "candidate"
     settings = dict(offered_tools=sorted(EXPECTED_TOOLS), guidance={"sha256": "a" * 64})
     old = copy.deepcopy(settings)
@@ -555,16 +618,20 @@ def test_release_comparison_flags_incompatible_open_settings(tmp_path, capsys, c
         old["guidance"]["sha256"] = "b" * 64
     elif change == "legacy":
         old = {}
-    fx.wj(base / "views.json", old)
-    fx.wj(candidate / "views.json", settings)
+    if location != "views.json":
+        old["arm"] = settings["arm"] = {"name": views.OPEN, "open": True}
+    fx.wj(base / location, old)
+    fx.wj(candidate / location, settings)
     receipt = tmp_path / "compare.json"
     assert compare_main([str(base), str(candidate), "--out", str(receipt)]) == bool(expected)
-    assert set(views.load(receipt).get("reader_setting_diffs", {})) == expected
+    prefix = f"{location}:" if "/" in location else ""
+    assert set(views.load(receipt).get("reader_setting_diffs", {})) == {prefix + field for field in expected}
     assert ("incomparable reader settings" in capsys.readouterr().out) == bool(expected)
 
 
 @pytest.mark.parametrize(("change", "field"), [("tools", "offered_tools"), ("guidance", "guidance.sha256")])
-def test_driver_flags_incompatible_paired_baseline(tmp_path, monkeypatch, change, field):
+@pytest.mark.parametrize("replay_fails", [False, True])
+def test_driver_flags_incompatible_paired_baseline(tmp_path, monkeypatch, change, field, replay_fails):
     out, baseline = tmp_path / "out", tmp_path / "baseline"
     material = tmp_path / "material"
     run = out / "lcmx-runs" / views.PAIRED_ARM / material.name / "views"
@@ -575,7 +642,12 @@ def test_driver_flags_incompatible_paired_baseline(tmp_path, monkeypatch, change
     else:
         old["guidance"]["sha256"] = "b" * 64
     fx.wj(baseline / "views.json", old)
-    monkeypatch.setattr(views.subprocess, "run", lambda *_, **__: fx.wj(run / "summary.json", settings))
+    def replay(cmd, **_kwargs):
+        fx.wj(run / "summary.json", settings)
+        if replay_fails:
+            raise subprocess.CalledProcessError(1, cmd)
+
+    monkeypatch.setattr(views.subprocess, "run", replay)
     monkeypatch.setattr(views, "digest", lambda _: "pin")
 
     def report_checkpoint(*args, **_kwargs):
@@ -586,7 +658,10 @@ def test_driver_flags_incompatible_paired_baseline(tmp_path, monkeypatch, change
     report = {"checkpoints": {}}
     args = SimpleNamespace(seed=1, lane="fake", reader="fake", baseline=baseline, guidance_text=None)
     views.replay_checkpoints(args, report, out, material, "pin", {}, [])
-    assert report["error"] == f"Incomparable reader settings: {field}"
+    expected = f"Incomparable reader settings: {field}"
+    if replay_fails:
+        expected = "Paired replay exited 1. See the runner output.\n" + expected
+    assert report["error"] == expected
 
 
 @pytest.mark.parametrize("filename", ["receipt", "receipt.json", "receipt.part.json"])
@@ -649,6 +724,18 @@ def checkpoint_fixture(tmp_path):
 
 def saved_rows(directory):
     return [json.loads(line) for line in (directory / "results.jsonl").read_text().splitlines()]
+
+
+def test_driver_skips_partial_plain_baseline(checkpoint_fixture, tmp_path):
+    _, out, report = checkpoint_fixture
+    baseline = tmp_path / "baseline"
+    fx.wj(baseline / "views.json", {"checkpoints": {"176": {"views": {views.PAIRED_ARM: {"status": "PARTIAL"}}}}})
+    checkpoint = report(baseline)
+    assert checkpoint["views"][views.PAIRED_ARM]["status"] == "OK"
+    assert (out / "scores" / f"cp-176-{views.PAIRED_ARM}.json").is_file()
+    assert checkpoint["plain_baseline"] == dict(status="SKIPPED", reason="Baseline plain view was PARTIAL.")
+    markdown = views.markdown(dict(seed=1, lane="fake", reader="fake", checkpoints={176: checkpoint}))
+    assert "Plain baseline comparison skipped. Baseline plain view was PARTIAL." in markdown
 
 
 @pytest.mark.parametrize(("answer", "strict", "right_value"), [

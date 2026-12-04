@@ -10,6 +10,10 @@ In `--paired-views` mode, the same exact HEAD check applies. The seam permits
 edits under `bench/` and `tests/` and refuses tracked or untracked changes
 elsewhere. The open prompt now tells the reader to follow the probe batch's
 answer format. Open-arm outputs from before the change are incomparable.
+The open view now offers `lcm_grep`, `lcm_expand_query`,
+`lcm_describe`, `lcm_recall`, and `lcm_expand`. Adding `lcm_expand` sets a new
+baseline. Open-view scores from before the tool was offered are incomparable
+with current scores. This also applies to standalone `-open` arms.
 
 The fake-route oracle takes its search query from the question's last word and
 uses the answer key for literal matches. It follows clipped hits through
@@ -18,6 +22,10 @@ row. The smoke checks the tool wiring and scorer. C1 and plain score 0 of 60 by
 construction because all planted facts precede the tail and the fake summaries
 contain none. See the [paired-view recipe](../README.md#paired-views) for the
 driver and its optional guidance file.
+
+The paired driver's “right value given” count reads the reader's raw answer
+and bypasses the kit's duplicate-row and timeout rules. Those cases do not
+arise in paired mode.
 
 For seed 1, the full transcript is about 281,000 and 622,000 tokens at the two
 checkpoints by the character estimate. Both exceed the pinned real reader's
