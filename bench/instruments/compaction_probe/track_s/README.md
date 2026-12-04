@@ -39,6 +39,34 @@ commit or tracked modifications. `TRACK_S_OUT` is required for driver output;
 `GLM_API_KEY` comes only from the caller's environment. No key files are read by GLM.
 Runs, stores, material, logs, credentials, and receipts are never source artifacts.
 
+## Paired views
+
+`run_views.py` scores C0, C1, LCMX-fleet-rc3, and its open view from the same
+checkpoints. In paired mode the seam requires the exact pinned HEAD and checks
+Git status for tracked and untracked changes outside `bench/` and `tests/`.
+The open prompt now follows the answer format in the probe batch. Open results
+from before that prompt change are incomparable with current open results.
+
+The fake-route oracle searches using the last word of the question and checks for
+literal matches using the answer key. Its smoke shows agreement between the
+replay, tool loop, and scorer. Reader recall requires a real reader run. C1 and
+plain score 0 of 60 by construction because the planted facts precede the tail
+and fake summaries contain none. Eight open-view facts fall past the search
+snippets, and the oracle makes one call per question. A reader must follow a
+search hit to its source. `lcm_expand` opens rows in Hermes. In this driver,
+use the exposed `lcm_expand_query` evidence mode to read expanded source text.
+
+At seed 1's checkpoints, C0 is about 281,000 and 622,000 tokens by the character
+estimate. Both exceed the pinned reader's 272,000-token window minus its
+16,000-token answer reserve. The first checkpoint is close to the limit, and
+whether it fits depends on the tokenizer loaded by the real lane. The report
+marks C0 `UNAVAILABLE` where the fit check fails and omits its score columns
+when neither checkpoint fits.
+
+A `PARTIAL` cell uses facts from answered batches, with the excluded fact count
+and failed batches shown alongside it. The plain/open comparison uses facts
+scored in both views. The files under `scores/` retain the scorer's raw diagnostics.
+
 ## 1096-H hang cell (opt-in)
 
 `s2/run_s_lcmx.py --fault-hang T|P` injects a host-deadline `TimeoutError` before

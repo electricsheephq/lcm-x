@@ -172,10 +172,14 @@ Run `actionlint` when workflows change. Record exact commands and results in the
   owner's `pull_request` bypass is for a recorded emergency only, noted on the PR.
 - Use merge commits for PRs so contributor and upstream commits remain intact. Do not squash
   or rebase-merge into `main`.
-- Enqueue deterministically with the pinned head (a dequeue after failed merge-group CI is a stop):
+- Enqueue deterministically with the pinned head through the merge queue's `enqueuePullRequest`
+  mutation (a dequeue after failed merge-group CI is a stop). Do not use `gh pr merge`: on a pull
+  request whose merge state is UNSTABLE it requests auto-merge, which is forbidden here.
 
 ```bash
-gh pr merge <PR> --merge --match-head-commit <HEAD_SHA>
+PR_ID=$(gh pr view <PR> --json id --jq .id)
+gh api graphql -f query='mutation($id:ID!,$h:GitObjectID!){enqueuePullRequest(input:{pullRequestId:$id,expectedHeadOid:$h}){mergeQueueEntry{position state}}}' \
+  -f id="$PR_ID" -f h=<HEAD_SHA>
 ```
 
 - After merging, verify the merge commit, linked issue state, final `main` SHA, and required
@@ -239,11 +243,12 @@ gh pr merge <PR> --merge --match-head-commit <HEAD_SHA>
   named in the Phase B receipt. The shape is disclosed at P2 with a tracked fix planned for
   the next patch release. If any condition fails, the normal P0/P1 rule applies and the rc
   respins. A duplicate on any path without an injected fault still respins. The spec records
-  three exceptions: its v0.29.1-only D5 rc3-window decision, extended to rc4 (#1286's
+  four exceptions: its v0.29.1-only D5 rc3-window decision, extended to rc4 (#1286's
   upgrade-time duplicate, probe P-S2; #1674's cold-bind re-store, probes P-S6 and P-S6R, and
   from amendment 5 its comparison with v0.29.0 on each bind's own inputs, shape S7); from
   v0.29.2 while #1674 is open, a cold-bind copy that the D5 clone run's bar 2 matches against
-  the previous GA (KNOWN under #1674 and disclosed); and, for v0.30.0 only, the named
+  the previous GA (KNOWN under #1674 and disclosed), and for v0.30.4 alone the same copy in
+  the D9-D12 cells under the v0.30.4-only row's four conditions; and, for v0.30.0 only, the named
   duplicates #2558 and #2559 at their recorded shapes and counts, in the probe cells the smoke
   stage runs again, and #2547's helper-agent copy with payload externalization turned off; none
   is covered in the driven audit. From the 2026-11-11 amendment, and for v0.30.0 only, the
@@ -257,12 +262,18 @@ gh pr merge <PR> --merge --match-head-commit <HEAD_SHA>
   probe cells, none in the driven audit;
   #2599's extra after a write fault clears may stay at v0.30.0's count in the same write-fault
   replay cells (KNOWN under #2605);
-  #2558 (fixed in v0.30.1) and the trade on rc-written stores are not covered. No other
+  #2558 (fixed in v0.30.1) and the trade on rc-written stores are not covered. The fourth, for
+  v0.30.4 only, is #3102's two companion-session shapes of a recovered block at their measured
+  counts, as the v0.30.4-only row records them. No other
   duplicate is covered. Separately, and for v0.30.0
   alone, the upgrade/rollback roundtrip row's 0-duplicated-rows bar excludes one named case
   (#2552), as the spec records where it adopts that row. From v0.29.2
   the reference-agent canary is judged only by the spec's canary rule and never triggers this
   respin.
+- A release's "only" row in the readiness spec's decision table, recorded before the GA tag
+  under a named release decision, may take a row off the GA path. The row keeps its raw verdict
+  and grants no PASS, and the release notes list every row taken off the GA path that way, with
+  its raw verdict.
 - Agents preparing a release produce the rc tag and receipts; the GA cut itself follows the
   maintainers-own-releases rule above, which the release-manager delegation meets.
 - LCM-X for Claude Code is its own release unit: annotated `claude-code-v<version>` tags on a
