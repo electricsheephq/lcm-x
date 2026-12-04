@@ -358,12 +358,16 @@ is refused until the pass ends, as with two manual runs.
   for each invocation.
 - **Cloud catch-up** also starts when a turn stores new messages and continues in bounded passes on the
   embedding worker. Passes prioritize new messages before scanning older history. Catch-up
-  stops after a whole-run error or repeated lack of progress. If a pass sends a request
-  and writes no vectors, automatic summary and chunk maintenance for that database
-  pauses for 600 seconds in the current process while cloud catch-up is active.
+  stops after a whole-run error or repeated lack of progress. If a pass sends a request,
+  writes no vectors, and ends without HTTP 429, automatic summary and chunk
+  maintenance for that database pauses for 600 seconds in the current process
+  while cloud catch-up is active.
   After an authentication error (HTTP 401 or 403) that starts a hold, the next trigger
-  after each hold sends the same batch again until the key is fixed.
-  Rate limits use their own delayed pass.
+  after the hold can retry pending work.
+  A corpus whose batch fails pauses alone for 600 seconds while the other corpus makes progress, and rate
+  limits use the provider's `Retry-After` (60 seconds by default, capped at 3,600) to schedule a delayed
+  retry. If the delayed pass also ends in HTTP 429 without progress, both corpora
+  are held for the latest retry delay.
 - If the provider is unavailable (for example fastembed is not installed), the pass is skipped and
   counted; the first skip in a process logs a `WARNING`, later ones log at `DEBUG`.
 
@@ -499,6 +503,11 @@ with `--apply`, a value such as `0.5` groups whole messages into batches that
 target half of Voyage's request token and input limits. This applies to both
 Voyage embedding endpoints. Other providers ignore the setting. The run can
 exceed `--limit` by the remaining chunks of the last selected message.
+A dry run selects whole messages the same way. The two differ when an
+interrupted run left rows claimed: `--apply` recovers those first, and a dry
+run leaves them out. With fill on, the `--apply` report adds `outer_batches`,
+the number of outer batches the run built, including default-sized ones after
+a fallback; `estimated_batches` keeps the default request estimate.
 If Voyage rate-limits a filled request, the run uses default-sized batches for
 the unpublished documents from the refused batch, followed by the remaining
 selected documents. The report shows `request_fill_backed_off: rate_limit`

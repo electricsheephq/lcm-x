@@ -263,6 +263,9 @@ class VoyageStub:
             groups = [[text] for text in payload["input"]]
         else:
             raise ValueError(f"unsupported Voyage stub endpoint: {endpoint}")
+        dimension = int(payload.get("output_dimension", 1024))
+        if dimension < 1:
+            raise ValueError("output_dimension must be positive")
         texts = [text for group in groups for text in group]
         group_tokens = [sum(map(self.count_tokens, group)) for group in groups]
         total_tokens = sum(group_tokens)
@@ -308,9 +311,6 @@ class VoyageStub:
         if status != 200:
             response_headers = {"Retry-After": str(retry_after)} if retry_after is not None else {}
             return HttpResponse(status, response_headers, b'{"detail":"synthetic Voyage rejection"}')
-        dimension = int(payload.get("output_dimension", 1024))
-        if dimension < 1:
-            raise ValueError("output_dimension must be positive")
 
         def rows(group: Sequence[str]) -> list[dict[str, Any]]:
             return [{"index": index, "embedding": _vector(text, dimension)}

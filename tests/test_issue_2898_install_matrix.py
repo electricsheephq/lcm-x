@@ -332,8 +332,11 @@ def observe(cell, path, patch):
                         assert main.drain_embedding_maintenance(10)
                         result[checkpoint] = failure_snapshot()
             finally:
-                assert scheduler.quiesce(5)
-                embedding_maintenance._STOP_EMBEDDING_MAINTENANCE.clear()
+                try:
+                    quiesced = scheduler.quiesce(5)
+                finally:
+                    embedding_maintenance._STOP_EMBEDDING_MAINTENANCE.clear()
+        assert quiesced
 
         result["drained_backlog"] = _backlog(db_path, chunk_identity)
         result["drained_chunk_schema"] = _chunk_schema(db_path)
