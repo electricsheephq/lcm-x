@@ -504,8 +504,8 @@ target half of Voyage's request token and input limits. This applies to both
 Voyage embedding endpoints. Other providers ignore the setting. The run can
 exceed `--limit` by the remaining chunks of the last selected message.
 A dry run selects the same whole messages, so its counts match what `--apply`
-would send. With fill on, the report adds `outer_batches`, the number of filled
-batches built; `estimated_batches` keeps the default request estimate.
+would send. With fill on, the `--apply` report adds `outer_batches`, the number
+of filled batches built; `estimated_batches` keeps the default request estimate.
 If Voyage rate-limits a filled request, the run uses default-sized batches for
 the unpublished documents from the refused batch, followed by the remaining
 selected documents. The report shows `request_fill_backed_off: rate_limit`

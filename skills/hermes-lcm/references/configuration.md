@@ -123,8 +123,8 @@ For example, `LCM_EMBEDDING_REQUEST_FILL=0.5` targets half of Voyage's request
 token and input limits during manual chunk backfill with `--apply`. Both Voyage
 embedding endpoints support the setting. Other providers ignore it. The last
 selected message can take the run past `--limit` by its remaining chunks.
-A dry run selects the same whole messages. With fill on, the report adds
-`outer_batches`, the number of filled batches built.
+A dry run selects the same whole messages. With fill on, the `--apply` report
+adds `outer_batches`, the number of filled batches built.
 
 Use [docs/operator-guide.md](https://github.com/electricsheephq/lcm-x/blob/main/docs/operator-guide.md) as the complete current source. Start with:
 
