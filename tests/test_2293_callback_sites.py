@@ -60,6 +60,7 @@ ALLOWLIST = (
     ('recall_session.py', 'deliver_session', 'set_progress_handler', 'local conn from sqlite3.connect(mode=ro) in this function; separate from MessageStore._conn'),
     ('retrieval_core.py', '_run_pooled_knn', 'set_progress_handler', 'VectorStore/ReadOnlyVectorStore._conn; each constructor opens its own connection, separate from MessageStore'),
     ('retrieval_core.py', '_run_pooled_knn', 'set_progress_handler', 'VectorStore/ReadOnlyVectorStore._conn; each constructor opens its own connection, separate from MessageStore'),
+    ('retrieval_core.py', 'recall_copy_occurrences', 'set_progress_handler', 'local conn from sqlite3.connect(mode=ro) in this function; separate from MessageStore._conn'),
     ('retrieval_core.py', 'hydrate_chunk_hits', 'set_progress_handler', 'local conn from sqlite3.connect(mode=ro) in this function; separate from MessageStore._conn'),
     ('retrieval_core.py', 'hydrate_semantic_nodes', 'set_progress_handler', 'local conn from sqlite3.connect(mode=ro) in this function; separate from MessageStore._conn'),
     ('retrieval_core.py', 'duplicate_identity_rows', 'set_progress_handler', 'local conn from sqlite3.connect(mode=ro) in this function; separate from MessageStore._conn'),

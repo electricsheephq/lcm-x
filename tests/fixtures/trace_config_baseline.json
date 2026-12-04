@@ -110,6 +110,7 @@
     },
     "recall_delivery_order": "score",
     "recall_delivery_unit": "hits",
+    "recall_hide_copies": "off",
     "recall_fts_anchor": true,
     "recall_min_sessions": 0,
     "recall_session_hints": false,

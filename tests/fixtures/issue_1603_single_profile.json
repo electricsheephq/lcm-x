@@ -278,6 +278,7 @@
     },
     "recall_delivery_unit": "hits",
     "recall_delivery_order": "score",
+    "recall_hide_copies": "off",
     "recall_adjacent_reply": false,
     "recall_snippet_window_hits": 0,
     "recall_extra_entries": 0,
