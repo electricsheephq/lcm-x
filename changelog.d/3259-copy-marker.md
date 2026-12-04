@@ -1,0 +1,1 @@
+- New: `/lcm doctor dedupe` reports exact-copy markers, and `/lcm doctor dedupe mark` backfills a stored content hash and a copy marker per row in resumable batches. It deletes nothing and changes no default recall; store search and chunk KNN accept a default-off option to leave marked copies out of their candidates (#3259).
