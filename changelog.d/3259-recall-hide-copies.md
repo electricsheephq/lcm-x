@@ -1,0 +1,1 @@
+- New: The off-by-default `LCM_RECALL_HIDE_COPIES` setting lets `lcm_recall` hide marked copies and show how often a hit's text occurs (#3259).

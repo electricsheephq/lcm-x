@@ -24,6 +24,17 @@ _EVENT_TIME_KEYS = ("event_time", "event_time_source", "time_uncertain",
                     "event_time_start", "event_time_end")
 
 
+def copy_occurrence_fields(occurrences, store_id):
+    """Public occurrence metadata, separate from the kept row's own identity."""
+    copies = occurrences.get(store_id) if occurrences else None
+    if copies is None:
+        return {}
+    count, latest_store_id, latest_timestamp = copies
+    return {"copy_occurrences": {
+        "count": count, "latest_store_id": latest_store_id, "latest_timestamp": latest_timestamp,
+    }}
+
+
 def deliver_recall(
     ordered: list[dict[str, Any]],
     *,
@@ -77,6 +88,8 @@ def deliver_recall(
     read_snippet_windows: Callable[..., tuple[dict, str | None]] | None = None,
     extra_entries: int = 0,
     read_extra_entries: Callable[..., tuple[dict, str | None]] | None = None,
+    copy_filter: dict[str, str] | None = None,
+    copy_occurrences: dict | None = None,
     _fit_snippets: bool = True,
 ) -> str:
     """Deliver ranked entries without changing retrieval or host-read policy."""
@@ -278,6 +291,8 @@ def deliver_recall(
         for key in ("later_statement_of", "has_later_statements"):
             if key in hit:
                 item[key] = hit[key]
+        if copy_occurrences and hit.get("kind") == "message_excerpt":
+            item.update(copy_occurrence_fields(copy_occurrences, hit.get("store_id")))
         window = snippet_window_content.get(_hit_identity(hit))
         if window is not None:
             item["snippet"] = window["content"]
@@ -439,6 +454,8 @@ def deliver_recall(
         },
         "degraded": degraded,
     }
+    if copy_filter is not None:
+        response["provenance"]["copy_filter"] = copy_filter
     if session_floor_info is not None:
         response["provenance"]["session_floor"] = {**session_floor_info, "delivered": _sessions(hits_out)}
     if later_statements is not None:

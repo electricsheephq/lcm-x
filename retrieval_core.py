@@ -27,6 +27,8 @@ from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from typing import Any, Dict, Iterator, TYPE_CHECKING
 
+from . import message_copy
+
 if TYPE_CHECKING:
     from .engine import LCMEngine
 
@@ -311,6 +313,7 @@ def run_chunk_knn(
     full_scan: bool = False,
     scan_max_rows: int = 0,
     scan_budget_s: float = 0.0,
+    copy_mode: str | None = None,
 ) -> Any:
     """Run the chunk-corpus KNN query inside the operation's absolute deadline.
 
@@ -341,8 +344,30 @@ def run_chunk_knn(
             scan_max_rows=scan_max_rows,
             scan_budget_s=scan_budget_s,
             deadline=deadline,
+            **({"hide_copies": True, "hide_copies_same_observed_at": copy_mode == "same_observed_at"}
+               if copy_mode else {}),
         ),
     )
+
+
+def recall_copy_occurrences(engine: "LCMEngine", entries: list[dict[str, Any]], *, deadline: float) -> dict:
+    """Read live copy counts for all fused message candidates in one bounded batch."""
+    ids = {entry["hit"]["store_id"] for entry in entries
+           if entry["hit"].get("kind") == "message_excerpt" and entry["hit"].get("store_id") is not None}
+    if not ids or time.monotonic() >= deadline:
+        return {}
+    conn = None
+    try:
+        uri = f"{Path(engine._store.db_path).resolve().as_uri()}?mode=ro"
+        conn = sqlite3.connect(uri, uri=True, timeout=max(0.001, deadline - time.monotonic()))
+        conn.set_progress_handler(lambda: int(time.monotonic() >= deadline), 1000)
+        occurrences = message_copy.copy_occurrences(conn, ids)
+        return occurrences if time.monotonic() < deadline else {}
+    except (sqlite3.Error, OSError):
+        return {}
+    finally:
+        if conn is not None:
+            conn.close()
 
 
 def hydrate_chunk_hits(
@@ -830,6 +855,7 @@ def fuse_candidates(
 def apply_prior(
     entries: list[dict[str, Any]], scope_ids: set[str], now: float, bias: float,
     *, recency_floor: float = _LCM_RECALL_RECENCY_FLOOR,
+    copy_occurrences: dict | None = None,
 ) -> list[dict[str, Any]]:
     """Return scope/recency-ranked entries using the caller's explicit clock.
 
@@ -846,7 +872,12 @@ def apply_prior(
         hit = entry["hit"]
         rank_score = float(entry.get("rrf_score", 0.0))
         is_current = 1.0 if hit.get("session_id") in scope_ids else 0.0
-        recency = _lcm_recall_recency_boost(hit.get("timestamp"), now=now, floor=recency_floor)
+        timestamp = hit.get("timestamp")
+        if copy_occurrences and hit.get("kind") == "message_excerpt":
+            copies = copy_occurrences.get(hit.get("store_id"))
+            if copies and copies[2] is not None:
+                timestamp = max(float(timestamp or 0), float(copies[2]))
+        recency = _lcm_recall_recency_boost(timestamp, now=now, floor=recency_floor)
         entry["_final_score"] = rank_score * (1.0 + bias * is_current) * recency
     ordered.sort(
         key=lambda entry: (

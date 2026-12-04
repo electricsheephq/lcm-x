@@ -23,6 +23,7 @@ from pathlib import Path
 from typing import Any, Dict, TYPE_CHECKING
 
 from . import recall_delivery
+from . import message_copy
 from .cpu_capacity import effective_cpus
 from .externalize import (
     _inspect_top_level_json_string_fields_before_content as _externalized_top_level_fields_before_content,
@@ -91,6 +92,7 @@ from .retrieval_core import (
     duplicate_identity_rows,
     fts_anchor_index,
     place_fts_anchor,
+    recall_copy_occurrences,
     _lcm_grep_confidence,
     _lcm_grep_deadline_error,
     _resolve_semantic_conversation_scope,
@@ -107,7 +109,10 @@ from .search_query import (
     normalize_search_sort, recall_content_terms,
     requires_like_fallback, agent_grep_operands,
 )
-from .store import _normalize_observed_at, build_message_fts_spec
+from .store import (
+    _normalize_observed_at, build_message_fts_spec, message_copy_table_exists,
+    same_message_copy_sql,
+)
 from .vector_store import VectorStore, _interrupt_read_on_deadline
 from .config import effective_embedding_model, LCMConfig, embedding_provider_id, normalize_embedding_provider, profile_bound
 from .config import _recall_extra_entries, _recall_later_statements, _recall_snippet_window_hits
@@ -1348,6 +1353,60 @@ def _payload_match(content: str, query: str, tokens: list[str], operands: list[s
     return (1 if full else 2), first.start(), first.end(), len(hits)
 
 
+def _lcm_recall_keyword_rows(store, query, *, copy_mode, recall_limit, **options):
+    """Keep the original page's reach while refilling it with distinct rows."""
+    same_observed_at = copy_mode == "same_observed_at"
+    with store._read_snapshot():
+        visible = store.search(query, hide_copies=True,
+                               hide_copies_same_observed_at=same_observed_at, **options)
+        if len(visible) < recall_limit:
+            return visible
+
+        # A recent copy can qualify for the page when its kept row sorts too
+        # far back. Consult only the original bounded candidate pool, and use
+        # the matching copy's search rank without changing the kept row's time.
+        original = store.search(query, **options)
+        conn = store.connection
+        hidden = message_copy.hidden_copies(
+            conn, [row["store_id"] for row in original],
+            options.get("time_from"), options.get("time_to"),
+            same_observed_at=same_observed_at,
+        )
+        if not hidden:
+            return visible
+        # The marker verifier establishes that a live kept row exists. Read
+        # the first byte-equal occurrence using the marker's identity predicate.
+        # MIN's accompanying timestamp is from that same SQLite row.
+        same_time = "AND kept.observed_at = replay.observed_at" if same_observed_at else ""
+        kept_rows = {
+            copy_id: (kept_id, timestamp)
+            for copy_id, kept_id, timestamp in conn.execute(
+                f"""
+                SELECT replay.store_id, MIN(kept.store_id), kept.timestamp
+                FROM json_each(?) AS wanted
+                JOIN messages AS replay ON replay.store_id = wanted.value
+                JOIN messages AS kept ON kept.store_id < replay.store_id
+                    AND {same_message_copy_sql("kept", "replay")}
+                    {same_time}
+                GROUP BY replay.store_id
+                """,
+                (json.dumps(sorted(hidden)),),
+            )
+        }
+        by_id = {row["store_id"]: row for row in visible}
+        for row in original:
+            kept = kept_rows.get(row["store_id"])
+            if kept is None:
+                continue
+            kept_id, timestamp = kept
+            candidate = by_id.get(kept_id)
+            ranking_row = (candidate or {}).get("_duplicate_rank_hit", candidate)
+            if ranking_row is None or row["timestamp"] > ranking_row["timestamp"]:
+                by_id[kept_id] = {**row, "store_id": kept_id, "timestamp": timestamp,
+                                 "_duplicate_rank_hit": row}
+        return list(by_id.values())
+
+
 def _lcm_grep_full_text(args: Dict[str, Any], **kwargs) -> str:
     """Search raw messages + summaries with optional cross-session scoping.
 
@@ -1513,7 +1572,11 @@ def _lcm_grep_full_text(args: Dict[str, Any], **kwargs) -> str:
                 if scoped_id not in excluded_session_ids
             ]
             for scoped_session_id in scoped_session_ids:
-                msg_hits = engine._store.search(
+                copy_mode = args.get("_recall_hide_copies")
+                search = (partial(_lcm_recall_keyword_rows, engine._store, copy_mode=copy_mode,
+                                  recall_limit=limit)
+                          if copy_mode else engine._store.search)
+                msg_hits = search(
                     query,
                     session_id=scoped_session_id,
                     limit=source_limit,
@@ -2788,6 +2851,7 @@ def lcm_grep(args: Dict[str, Any], **kwargs) -> str:
     parsed_args.pop("_agent_operators", None)
     parsed_args.pop("_grep_any_term", None)
     parsed_args.pop("_stemmed", None)
+    parsed_args.pop("_recall_hide_copies", None)
     parsed_args.pop("_payload_any_term_stash", None)
     parsed_args["_agent_operators"] = True
     parsed_args["_reader_default_payloads"] = _reader_any_session(engine) and mode == "full_text" and "content_scope" not in args
@@ -3855,6 +3919,7 @@ def _lcm_recall_fts_arm(
     candidate_limit: int,
     deadline: float,
     excluded_session_ids: set[str],
+    copy_mode: str | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, Any] | None]:
     """FTS arm: raw messages across all eligible sessions."""
     # Emoji cannot reach MATCH: keep the raw query on the existing LIKE route.
@@ -3869,6 +3934,8 @@ def _lcm_recall_fts_arm(
         "limit": candidate_limit,
         "_excluded_session_ids": excluded_session_ids,
     }
+    if copy_mode:
+        args["_recall_hide_copies"] = copy_mode
     payload = None
     if is_identifier_shaped_query(query):
         payload = _lcm_grep_full_text_with_deadline(
@@ -3947,6 +4014,7 @@ def _lcm_recall_summary_source_hits(
     candidate_limit: int,
     lead_limit: int,
     deadline: float,
+    copy_mode: str | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """Carry summary-KNN relevance onto the nodes' SOURCE MESSAGES.
 
@@ -4028,6 +4096,11 @@ def _lcm_recall_summary_source_hits(
                 ordered_ids.append(store_id)
         require_remaining("message hydration")
 
+        if copy_mode:
+            hidden = message_copy.hidden_copies(
+                conn, ordered_ids, same_observed_at=copy_mode == "same_observed_at",
+            )
+            ordered_ids = [store_id for store_id in ordered_ids if store_id not in hidden]
         hits: list[dict[str, Any]] = []
         rows = (
             read_store.get_batch(ordered_ids[:candidate_limit]) if ordered_ids else {}
@@ -4128,6 +4201,7 @@ def _lcm_recall_summary_arm(
     deadline: float,
     candidate_session_ids: list[str] | None,
     reference_strict: bool = False,
+    copy_mode: str | None = None,
 ) -> tuple[list[dict[str, Any]], str, int | None, int | None, list[dict[str, Any]]]:
     """Summary KNN arm: embedded summaries across all eligible sessions."""
     knn_results = _run_within_deadline(
@@ -4171,6 +4245,7 @@ def _lcm_recall_summary_arm(
             candidate_limit=candidate_limit,
             lead_limit=lead_limit,
             deadline=deadline,
+            **({"copy_mode": copy_mode} if copy_mode else {}),
         )
         return source_hits, coverage, knn_results.scanned, knn_results.total, leads
     hits: list[dict[str, Any]] = []
@@ -4202,26 +4277,52 @@ def _lcm_recall_chunk_arm(
     candidate_limit: int,
     deadline: float,
     candidate_session_ids: list[str] | None,
+    copy_filter: dict[str, str] | None = None,
 ) -> tuple[list[dict[str, Any]], str, int | None, int | None]:
     """Chunk KNN arm: verbatim chunk vectors across all eligible sessions."""
+    scan = partial(
+        run_chunk_knn,
+        engine,
+        query_vector=query_vector,
+        provider=provider,
+        knn_limit=candidate_limit,
+        since=None,
+        until=None,
+        conversation_ids=candidate_session_ids,
+        source=None,
+        vector_store_cls=_engine_vector_store_cls(engine),
+        scan_rows=max(1, int(getattr(engine._config, "recall_scan_rows", 25_000))),
+        **_lcm_recall_scan_bounds(engine),
+    )
     knn_results = _run_within_deadline(
-        lambda: run_chunk_knn(
-            engine,
-            query_vector=query_vector,
-            provider=provider,
-            knn_limit=candidate_limit,
-            deadline=deadline,
-            since=None,
-            until=None,
-            conversation_ids=candidate_session_ids,
-            source=None,
-            vector_store_cls=_engine_vector_store_cls(engine),
-            scan_rows=max(1, int(getattr(engine._config, "recall_scan_rows", 25_000))),
-            **_lcm_recall_scan_bounds(engine),
-        ),
+        partial(scan, deadline=deadline),
         remaining_s=deadline - time.monotonic(),
         name="lcm-recall-chunk-knn",
     )
+    if copy_filter is not None:
+        if knn_results.coverage in ("bounded", "full_approx"):
+            copy_filter["chunk"] = (
+                "skipped_bounded_scan" if knn_results.coverage == "bounded" else "skipped_approximate_scan"
+            )
+        elif knn_results.coverage == "full" and knn_results:
+            # Keep the original result available. A filtered scan can still
+            # hit its deadline, and a partial filtered result loses reach.
+            remaining = (deadline - time.monotonic()) / 2
+            try:
+                filtered = _run_within_deadline(
+                    partial(scan, deadline=deadline - remaining, copy_mode=copy_filter["mode"]),
+                    remaining_s=remaining,
+                    name="lcm-recall-chunk-copy-filter",
+                )
+                if filtered.coverage == "full":
+                    knn_results = filtered
+                    copy_filter["chunk"] = "applied"
+                elif filtered.coverage == "bounded":
+                    copy_filter["chunk"] = "skipped_bounded_scan"
+                else:
+                    copy_filter["chunk"] = "skipped_incomplete_filtered_scan"
+            except (_WorkerCapacityError, OSError, sqlite3.Error):
+                copy_filter["chunk"] = "skipped_incomplete_filtered_scan"
     coverage = knn_results.coverage
     ranked_rows = list(knn_results)
     if coverage == "none" or not ranked_rows:
@@ -4892,6 +4993,8 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
     hard filters applied before fusion.
     """
     request_started = time.monotonic()
+    if "_recall_hide_copies" in args:
+        args = {key: value for key, value in args.items() if key != "_recall_hide_copies"}
     engine = _require_engine(kwargs)
     if engine is None:
         return json.dumps({"error": "LCM engine not initialized"})
@@ -4964,6 +5067,19 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
     # (larger) budget rather than lcm_grep's single-arm query deadline (sprint-opt-2).
     timeout_s = max(0.001, float(getattr(engine._config, "recall_query_timeout_s", 8.0)))
     deadline = request_started + timeout_s
+    copy_mode = getattr(engine._config, "recall_hide_copies", "off")
+    copy_filter = None
+    # Internal evidence, preanswer, adaptive and proactive callers explicitly
+    # select the delivery unit and order. The reader has its own engine marker.
+    if (copy_mode in ("all", "same_observed_at")
+            and (kwargs.get("delivery_unit"), kwargs.get("delivery_order")) != ("hits", "score")
+            and not _reader_any_session(engine)):
+        try:
+            if message_copy_table_exists(engine._store.connection):
+                copy_filter = {"mode": copy_mode}
+        except sqlite3.Error:
+            logger.debug("LCM recall copy marker probe failed", exc_info=True)
+    copy_options = {"copy_mode": copy_mode} if copy_filter is not None else {}
 
     # Resolved under the deadline, not before it: this is DB work, and the
     # vector arms below consume its result as a hard scope filter.
@@ -5073,6 +5189,7 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
                 candidate_limit=candidate_limit,
                 deadline=fts_deadline,
                 excluded_session_ids=excluded_session_ids,
+                **copy_options,
             )
         except (_WorkerCapacityError, TimeoutError) as exc:
             hits, fts_error = [], {"error": str(exc)}
@@ -5265,6 +5382,7 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
                             deadline=deadline,
                             candidate_session_ids=candidate_session_ids,
                             reference_strict=reference_strict,
+                            **copy_options,
                         )
                         arm_hits["summary"] = hits
                         coverage["summary"] = cov
@@ -5310,6 +5428,7 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
                             candidate_limit=candidate_limit,
                             deadline=deadline,
                             candidate_session_ids=candidate_session_ids,
+                            **({"copy_filter": copy_filter} if copy_filter is not None else {}),
                         )
                         arm_hits["chunk"] = hits
                         coverage["chunk"] = cov
@@ -5359,6 +5478,9 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
     )
     identity_rows = duplicate_identity_rows(engine, ordered, deadline=deadline)
     ordered = collapse_duplicate_candidates(ordered, identity_rows)
+    occurrences = (
+        recall_copy_occurrences(engine, ordered, deadline=deadline) if copy_filter is not None else {}
+    )
     fts_arm_index = arm_order.index("fts") if "fts" in arm_order else None
     now = time.time()
     scope_session_ids = set(_recent._recent_conversation_scope_session_ids(engine))
@@ -5370,6 +5492,7 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
     ordered = apply_prior(
         ordered, scope_session_ids, now, scope_bias,
         recency_floor=kwargs.get("recency_floor", getattr(engine._config, "recall_recency_floor", 0.5)),
+        **({"copy_occurrences": occurrences} if occurrences else {}),
     )
 
     # -- Optional rerank stage (default OFF): a pure rank-REORDER within the top
@@ -5430,7 +5553,11 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
         session_delivery = partial(
             deliver_session, engine=engine, deadline=deadline, excluded=excluded_session_ids,
             allowed=candidate_session_ids, seen_refs=seen_refs, delta_requested=delta_requested,
-            event_time_fields=_lcm_recall_event_time,
+            event_time_fields=(
+                lambda row: {**_lcm_recall_event_time(row), **recall_delivery.copy_occurrence_fields(
+                    occurrences, row.get("store_id") if row else None,
+                )}
+            ) if occurrences else _lcm_recall_event_time,
             occurrence=include_occurrence_time,
             summary_leads=summary_leads,
             **({"summary_event_time": read_summary_event_time} if read_summary_event_time else {}),
@@ -5494,6 +5621,7 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
             kwargs.get("snippet_window_hits", getattr(engine._config, "recall_snippet_window_hits", 0)),
         ),
         delivery_order=kwargs.get("delivery_order", getattr(engine._config, "recall_delivery_order", "score")),
+        **({"copy_filter": copy_filter, "copy_occurrences": occurrences} if copy_filter is not None else {}),
         **({"read_summary_event_time": read_summary_event_time} if read_summary_event_time else {}),
     )
 
