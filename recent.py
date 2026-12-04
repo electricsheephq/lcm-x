@@ -29,6 +29,9 @@ if TYPE_CHECKING:
 # ``hermes_plugins.<name>`` in Hermes), so the moved recent family keeps logging where tools.py logs.
 logger = logging.getLogger(f"{__package__}.tools" if __package__ else "tools")
 
+# Leave room for ten ordinary previews and their metadata in the 20,000-character cap.
+_RECENT_MIN_PREVIEW_CHARS = 1250
+
 
 def _recent_iso(value: datetime) -> str:
     return value.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
@@ -429,7 +432,7 @@ def _bounded_recent_fallback_json(
     response: dict[str, Any],
     sections: list[dict[str, Any]],
     omitted_by_limit: list[tuple[int, str]],
-    current_session_id: str,
+    current_session_id: str | None,
 ) -> str:
     cap = _tools._LCM_RECENT_MAX_RESPONSE_CHARS
     kept = len(sections)
@@ -454,9 +457,11 @@ def _bounded_recent_fallback_json(
         "Use lcm_expand with node_id to open the sources of shortened or listed omitted sections. "
         "Pass session_id from the section or omitted_node_sessions for another session."
     )
-    omitted = omitted_by_limit.copy()
+    nodes = [(section["node_id"], section["session_id"]) for section in sections]
+    nodes.extend(omitted_by_limit)
+    total = len(nodes)
 
-    def set_preview(length: int) -> None:
+    def set_previews(kept: int, length: int) -> None:
         response["sections"] = [
             dict(
                 section,
@@ -467,52 +472,61 @@ def _bounded_recent_fallback_json(
         ]
         response["returned_sections"] = kept
 
-    def encode_with_omissions(count: int) -> str:
-        if omitted:
-            listed = omitted[:count]
+    def encode_with_omissions(start: int, stop: int) -> str:
+        if start < total:
+            listed = nodes[start:stop]
             response["omitted_node_ids"] = [node_id for node_id, _ in listed]
             sessions = {node_id: sid for node_id, sid in listed if sid != current_session_id}
             if sessions:
                 response["omitted_node_sessions"] = sessions
             else:
                 response.pop("omitted_node_sessions", None)
-            if count < len(omitted):
+            if stop < total:
                 response["omitted_node_ids_truncated"] = True
             else:
                 response.pop("omitted_node_ids_truncated", None)
+        else:
+            response.pop("omitted_node_ids", None)
+            response.pop("omitted_node_sessions", None)
+            response.pop("omitted_node_ids_truncated", None)
         return encode()
 
-    set_preview(0)
-    # Keep as many section headers as fit, then spend the remaining space on
-    # omitted IDs before previews. Check both list shapes because the complete
-    # list can be shorter than the empty list plus its truncation flag.
-    while (
-        kept
-        and len(encode_with_omissions(0)) > cap
-        and len(encode_with_omissions(len(omitted))) > cap
-    ):
-        kept -= 1
-        section = sections[kept]
-        omitted.insert(0, (section["node_id"], section["session_id"]))
-        set_preview(0)
-
-    if len(encode_with_omissions(len(omitted))) > cap:
-        # Partial lists always carry the flag, so adding IDs only grows the JSON.
+    set_previews(0, 0)
+    if len(encode_with_omissions(0, total)) > cap:
+        # The full list has no flag and can be shorter than a partial list near
+        # completion. Once that full shape fails, search only flagged prefixes.
         count = bisect_right(
-            range(1, len(omitted)), False,
-            key=lambda count: len(encode_with_omissions(count)) > cap,
+            range(1, total), False,
+            key=lambda stop: len(encode_with_omissions(0, stop)) > cap,
         )
-        encode_with_omissions(count)
+        return encode_with_omissions(0, count)
+
+    def headers_overflow(count: int) -> bool:
+        set_previews(count, _RECENT_MIN_PREVIEW_CHARS)
+        return len(encode_with_omissions(count, total)) > cap
+
+    # Moving an ID into a header adds more metadata than the complete omission
+    # list loses, even when its last ID or session-map field disappears. The
+    # same preview minimum applies to every candidate, so size grows with count.
+    kept = bisect_right(range(1, kept + 1), False, key=headers_overflow)
 
     def preview_overflows(length: int) -> bool:
-        set_preview(length)
+        set_previews(kept, length)
         return len(encode()) > cap
 
+    set_previews(kept, _RECENT_MIN_PREVIEW_CHARS)
+    fitted = encode_with_omissions(kept, total)
     longest = max((len(section["content"]) for section in sections[:kept]), default=0)
+    upper = min(longest, cap)
+    if longest <= _RECENT_MIN_PREVIEW_CHARS:
+        return fitted
+
     # Each extra preview character grows the serialized section, including when
     # a section becomes complete and its flag changes from true to false.
-    length = bisect_right(range(1, min(longest, cap) + 1), False, key=preview_overflows)
-    set_preview(length)
+    length = _RECENT_MIN_PREVIEW_CHARS + bisect_right(
+        range(_RECENT_MIN_PREVIEW_CHARS + 1, upper + 1), False, key=preview_overflows,
+    )
+    set_previews(kept, length)
     return encode()
 
 
@@ -571,6 +585,6 @@ def lcm_recent(args: Dict[str, Any], **kwargs: Any) -> str:
         response["limit_clamped_from"] = requested_limit
     if fallback:
         sections, omitted = _recent_leaf_sections(engine, window, requested_scope, limit)
-        return _bounded_recent_fallback_json(response, sections, omitted, str(rollup_scope))
+        return _bounded_recent_fallback_json(response, sections, omitted, rollup_scope)
     sections = _recent_rollup_sections(rollups)[:limit]
     return _bounded_recent_json(response, sections)
