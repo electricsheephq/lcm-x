@@ -159,6 +159,9 @@ def test_canonical_of_maps_live_copies_to_their_kept_row(store):
     assert canonical_of(store.connection, everyone) == expected
     assert canonical_of(store.connection, [kept, lone, 10**9]) == {}
     assert set(canonical_of(store.connection, everyone)) == hidden_copies(store.connection, everyone)
+    # No time window: a copy maps even where a windowed filter keeps it, because its kept row is out of scope.
+    assert hidden_copies(store.connection, [copies[0]], time_from=15) == set()
+    assert canonical_of(store.connection, [copies[0]]) == {copies[0]: kept}
     # Stale markers map nothing: an edited copy, and a copy whose kept row is gone.
     with store.atomic():
         store.connection.execute("UPDATE messages SET content='edited' WHERE store_id=?", (copies[1],))
@@ -168,8 +171,8 @@ def test_canonical_of_maps_live_copies_to_their_kept_row(store):
 
 
 @pytest.mark.parametrize(("kept_at", "copy_at", "hidden"), [
-    (5.0, 5.0, True), (5.0, 6.0, False), (None, None, False), (5.0, None, False),
-], ids=["same", "different", "both-unknown", "copy-unknown"])
+    (5.0, 5.0, True), (5.0, 6.0, False), (None, None, False), (5.0, None, False), (None, 5.0, False),
+], ids=["same", "different", "both-unknown", "copy-unknown", "kept-unknown"])
 def test_canonical_of_and_occurrences_follow_same_observed_at(store, kept_at, copy_at, hidden):
     kept, copy = append(store, timestamp=10), append(store, timestamp=20)
     with store.atomic():
@@ -185,10 +188,22 @@ def test_canonical_of_and_occurrences_follow_same_observed_at(store, kept_at, co
 
 
 def test_canonical_of_is_one_indexed_lookup(store):
-    kept, copy = append(store), append(store)
+    # The helper's own query, on an analyzed store, where the planner would otherwise prefer the marker index.
+    for session in range(10):
+        for _ in range(3):
+            append(store, session=f"s{session}")
     mark_copies(store)
-    plan = " ".join(str(row[-1]) for row in store.connection.execute(
-        "EXPLAIN QUERY PLAN SELECT c.store_id FROM json_each(?) wanted "
-        "JOIN lcm_message_copy c ON c.store_id = wanted.value", ("[1]",)))
-    assert "SEARCH c USING INTEGER PRIMARY KEY" in plan
-    assert canonical_of(store.connection, [kept, copy]) == {copy: kept}
+    conn = store.connection
+    conn.execute("ANALYZE")
+    sql = []
+    conn.set_trace_callback(sql.append)
+    try:
+        mapped = canonical_of(conn, [2, 3])
+    finally:
+        conn.set_trace_callback(None)
+    query = next(statement for statement in sql if "json_each" in statement)
+    plan = [str(row[-1]) for row in conn.execute("EXPLAIN QUERY PLAN " + query)]
+    assert plan[0].startswith("SCAN wanted")
+    assert sum("USING INTEGER PRIMARY KEY" in step or "USING INDEX" in step for step in plan[1:]) == 3
+    assert not any(step.startswith("SCAN") for step in plan[1:])
+    assert mapped == {2: 1, 3: 1}

@@ -184,17 +184,24 @@ def canonical_of(conn, store_ids, *, same_observed_at=False) -> dict:
     It uses the copy filter's own live check (an earlier, byte-equal kept row that still exists in the same
     session, conversation, source and sender) and no time window, so the mapped ids are exactly the ones
     ``hidden_copies`` returns without a window. A caller that folds copies after ranking can use it to keep
-    one row per copy family. Read-only."""
+    one row per copy family. Read-only.
+
+    The kept row may lie outside the caller's own scope (a time window, a keyword match the index lacks for
+    it), so a caller that folds must pick the family's representative among the rows it actually has, never
+    assume the kept row is one of them. ``kept_id`` is the row the marker points at; ``mark_copies`` only
+    points a copy at a row that is not itself a copy, so families are one level deep."""
     ids = sorted({int(store_id) for store_id in store_ids})
     if not ids or not message_copy_table_exists(conn):
         return {}
+    # CROSS JOIN keeps the wanted ids outermost: SQLite does not reorder it, so a small analyzed store
+    # cannot flip the plan into a walk of the marker index.
     rows = conn.execute(
         f"""
         SELECT c.store_id, c.copy_of
         FROM json_each(?) wanted
-        JOIN {MESSAGE_COPY_TABLE} c ON c.store_id = wanted.value
-        JOIN messages m ON m.store_id = c.store_id
-        JOIN messages k ON k.store_id = c.copy_of
+        CROSS JOIN {MESSAGE_COPY_TABLE} c ON c.store_id = wanted.value
+        CROSS JOIN messages m ON m.store_id = c.store_id
+        CROSS JOIN messages k ON k.store_id = c.copy_of
         WHERE c.copy_of IS NOT NULL AND k.store_id < m.store_id
           AND {same_message_copy_sql('k', 'm')}{_same_observed_at_sql(same_observed_at)}
         """,
