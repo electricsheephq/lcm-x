@@ -3352,11 +3352,12 @@ class LCMEngine(
             database_path = Path(raw_database_path).resolve()
             config = copy.deepcopy(self._config)
             from . import command
-            from .embedding_maintenance import start_local_model_prepare
+            from .embedding_maintenance import _cloud_embedding_catchup_active, start_local_model_prepare
             from .embedding_provider import _automatic_chunks_allowed
             from .vector_store import VectorStore
 
-            chunks_allowed = _automatic_chunks_allowed(config)
+            cloud_active = _cloud_embedding_catchup_active(config, lambda: self._store.connection)
+            chunks_allowed = cloud_active or _automatic_chunks_allowed(config)
             schema_key = (database_path, chunks_allowed)
             with _EMBEDDING_SCHEMA_LOCK:
                 if schema_key not in _EMBEDDING_SCHEMA_READY:
@@ -3374,27 +3375,32 @@ class LCMEngine(
             breaker = getattr(cached[1], "breaker", None) if cached else None
 
             def maintain() -> None:
-                if slice_state is not None:
+                if pass_state is not None:
                     with self._embedding_maintenance_lock:
                         if self._embedding_maintenance_retired or owner is not self._embedding_maintenance_owner:
                             maintenance_scheduler._EMBEDDING_MAINTENANCE_SCHEDULER.handoff(maintenance_key, owner)
                             return
-                        start_local_model_prepare(database_path, config, on_ready=bound_enqueue, owner=owner)
+                        if slice_state is not None:
+                            start_local_model_prepare(database_path, config, on_ready=bound_enqueue, owner=owner)
                 run_incremental_embedding_pass(database_path, config, breaker=breaker,
-                                               **({"slice_state": slice_state} if slice_state is not None else {}))
-                if slice_state is not None and slice_state.get("continue"):
-                    enqueue(delay=max(1e-9, slice_state["delay"]))
+                                               **pass_options)
+                if pass_state is not None and pass_state.get("continue"):
+                    enqueue(delay=max(1e-9, pass_state["delay"]))
 
             maintenance_key = self._rollup_maintenance_key("embeddings")
             owner = self._embedding_maintenance_owner
             slice_state = {} if config.embedding_provider.strip().lower() in {"fastembed", "fast-embed"} else None
+            cloud_state = {} if cloud_active else None
+            pass_state = slice_state if slice_state is not None else cloud_state
+            pass_options = ({"slice_state": slice_state} if slice_state is not None else
+                            {"cloud_state": cloud_state} if cloud_state is not None else {})
             bound_maintain = profile_bound(maintain)
 
             def enqueue(delay=0.0) -> None:
                 with self._embedding_maintenance_lock:
                     if not self._embedding_maintenance_retired and owner is self._embedding_maintenance_owner:
-                        maintenance_scheduler._EMBEDDING_MAINTENANCE_SCHEDULER.schedule(maintenance_key, bound_maintain, owner=owner, delay=delay, handoff=slice_state is not None)
-                    elif slice_state is not None:
+                        maintenance_scheduler._EMBEDDING_MAINTENANCE_SCHEDULER.schedule(maintenance_key, bound_maintain, owner=owner, delay=delay, handoff=pass_state is not None)
+                    elif pass_state is not None:
                         maintenance_scheduler._EMBEDDING_MAINTENANCE_SCHEDULER.handoff(maintenance_key, owner, delay=delay)
 
             bound_enqueue = profile_bound(enqueue)
