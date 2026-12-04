@@ -43,8 +43,12 @@ def test_plan_meets_every_floor_with_margin_and_is_deterministic():
     assert got["host_sources"] == 2
     assert drive.plan(2055, tg) == ops and drive.plan(2056, tg) != ops
     assert drive.targets(turns=100, children=30)["turns"] == 240 and drive.targets(children=30)["delegated_children"] == 30
-    # Pin the complete pre-ageing seed-2055 plan, including operation order and prompt indices.
+    # Pin the complete pre-ageing seed-2055 plan, including operation order and prompt indices. Review round 1 added
+    # each compress op's ordinal ("n", its pastes); without it the plan is the earlier pin, b75268e9...
     assert hashlib.sha256(json.dumps(ops, sort_keys=True).encode()).hexdigest() == (
+        "b8d530d132265e91bebea8ecf43e4eb090ac63bbf85c7d1214fb2f0d9cfea5e6")
+    bare = [{k: v for k, v in o.items() if k != "n"} for o in ops]
+    assert hashlib.sha256(json.dumps(bare, sort_keys=True).encode()).hexdigest() == (
         "b75268e934ff3fb25f72e9d7a950904a2a4b80390c25b8cf4a796e91a516a6a2")
 
 
@@ -434,7 +438,8 @@ def test_compress_request_precedes_triggering_turn(tmp_path, monkeypatch, slot, 
     d.op({"op": "compress", "slot": slot, "prompt": ix})
     events = [json.loads(x) for x in ev.path.read_text().splitlines()]
     assert len(attempts) == 1
-    assert sent == [ix] + [drive.CATS["plain"][(ix + j) % len(drive.CATS["plain"])] for j in range(age_turns + 1)]
+    assert sent == drive.paste_prompts(0, 0, 1) + [drive.CATS["plain"][(ix + j) % len(drive.CATS["plain"])]
+                                                   for j in range(age_turns + 1)]
     sequence = [e["kind"] for e in events if e["kind"] != "source2_session"]
     assert sequence == (["compress_request"] + ["turn"] * (age_turns + 1)  # no ageing compaction: the paste window closes
                         + ["compress_request_failed", "compress_request", "turn", "compress_result"])
@@ -520,7 +525,7 @@ def test_compress_noop_retries_are_bounded_and_summary_counts_real(tmp_path, mon
     assert [e["kind"] for e in sequence] == (
         ["compress_request"] + ["turn"] * 5 + ["compress_request", "turn", "compress_result"]) * n
     assert [e["retry"] for e in sequence if e["kind"] == "compress_request"] == [r for r in range(n) for _ in "pt"]
-    assert len(attempts) == n and summary["prompts_by_category"] == {"long": n, "plain": n * 5}
+    assert len(attempts) == n and summary["prompts_by_category"] == {"paste": n, "plain": n * 5}
     assert summary["executed"] == {"compress": 1}  # retries do not change the seeded plan's op counts
     assert summary["compactions"] == {"planned": 1, "requests": n, "real": int(noops < 3),
                                       "noop": min(noops, 3) if missing == "noop" else 0,
@@ -1114,3 +1119,106 @@ def test_compress_deadline_after_a_noop_attempt_still_counts_the_op(tmp_path, mo
     assert [e["kind"] for e in events if e["kind"].startswith("compress")] == [
         "compress_request", "compress_request_failed", "compress_request", "compress_result"]  # paste (closed unused), trigger
     assert d.done["compress"] == 1
+
+
+# -- X12 rerun: the paste size and the pastes per compress op are flags (defaults unchanged) -------------------------
+def test_long_text_default_is_unchanged_and_its_size_follows_the_flag():
+    # chars // 10 words, cut at chars: a paste is at most ``chars`` long (about 96% of it on average)
+    assert drive.LONG_CHARS == 9000 and 8000 < len(drive.long_text(3)) <= 9000
+    assert drive.long_text(3) == drive.long_text(3, drive.LONG_CHARS)
+    assert 25000 < len(drive.long_text(3, 28000)) <= 28000
+    assert drive.prompt_text(drive.CATS["long"][0], Path("w")) == drive.prompt_text(drive.CATS["long"][0], Path("w"), 9000)
+
+
+def test_every_paste_of_the_counted_plan_is_sent_at_most_once_and_earlier_indices_stay():
+    ops = drive.plan(2055, drive.targets(compactions=40))
+    ns = [o["n"] for o in ops if o["op"] == "compress"]
+    assert sorted(ns) == list(range(len(ns))) and len(ns) >= 40
+    every = [ix for n in ns for r in range(drive.ATTEMPTS) for ix in drive.paste_prompts(n, r, 5)]
+    assert len(every) == len(set(every))  # every op, attempt and position: a paste of its own
+    texts = {drive.prompt_text(ix, Path("w"), 200) for ix in every}
+    assert len(texts) == len(every)
+    assert drive.BANK[:len(drive.BANK) - drive.PASTE_POOL] == drive._bank()[:len(drive.BANK) - drive.PASTE_POOL]
+    assert drive.CATS["paste"][0] == len(drive.BANK) - drive.PASTE_POOL  # appended last
+
+
+def test_reconstruction_targets_come_from_the_launched_plan_and_flags():
+    ops = drive.plan(2055, drive.targets(compactions=40))
+    got = drive.reconstruction_targets(ops, 5, 28000)
+    assert len(got) == 20 and len({g["prompt_sha256"] for g in got}) == 20
+    first = next(i for i, o in enumerate(ops) if o["op"] == "compress")
+    assert got[0]["op_index"] == first and got[0]["prompt_index"] == drive.paste_prompts(ops[first]["n"], 0, 5)[0]
+    want = hashlib.sha256(drive.prompt_text(got[0]["prompt_index"], Path("x"), 28000).encode()).hexdigest()
+    assert got[0]["prompt_sha256"] == want
+    assert got != drive.reconstruction_targets(ops, 5, 9000)  # the paste size is part of each hash
+    assert got != drive.reconstruction_targets(drive.plan(2055, drive.targets()), 5, 28000)  # the default plan differs
+
+
+@pytest.mark.parametrize("slot", ["A1", "T1"])
+def test_compress_sends_every_paste_at_the_flag_size_before_the_ageing_turns(tmp_path, monkeypatch, slot):
+    d, _ev, _log = stub_driver(tmp_path)
+    d.pastes, d.paste_chars = 4, 28000
+    ix = drive.CATS["long"][0]
+    compress_stub_log(d, slot, monkeypatch, ["LCM compaction #1: published"])
+    send, sent, sized = d.send, [], []
+    real_text = drive.prompt_text
+    monkeypatch.setattr(drive, "prompt_text",
+                        lambda i, w, c=drive.LONG_CHARS: sized.append((i, c)) or real_text(i, w, c))
+
+    def record(s, prompt):
+        sent.append(prompt)
+        return send(s, prompt)
+
+    monkeypatch.setattr(d, "send", record)
+    d.op({"op": "compress", "slot": slot, "prompt": ix, "n": 7})
+    pastes = drive.paste_prompts(7, 0, 4)
+    assert sent == pastes + [drive.CATS["plain"][(ix + j) % len(drive.CATS["plain"])] for j in range(d.age_turns + 1)]
+    assert [c for i, c in sized if i in pastes] == [28000] * 4
+
+
+def test_dry_run_records_the_paste_flags(capsys):
+    assert drive.main(["--hermes-python", "x", "--hermes-src", "x", "--home", "h", "--workdir", "w", "--events",
+                       "e.jsonl", "--compactions", "40", "--paste-chars", "28000", "--pastes-per-compress", "4",
+                       "--dry-run"]) == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["paste"] == {"chars": 28000, "per_compress": 4}
+    assert out["targets"]["compactions"] == out["planned"]["ops"]["compress"] == 40
+
+
+@pytest.mark.parametrize(("flags", "message"), [(["--pastes-per-compress", "0"], "--pastes-per-compress must be"),
+                                              (["--pastes-per-compress", "31"], "--pastes-per-compress must be"),
+                                              (["--paste-chars", "5"], "--paste-chars must be")])
+def test_paste_flags_out_of_range_are_refused(flags, message, capsys):
+    with pytest.raises(SystemExit):
+        drive.main(["--hermes-python", "x", "--hermes-src", "x", "--home", "h", "--workdir", "w", "--events",
+                    "e.jsonl", "--dry-run", *flags])
+    assert message in capsys.readouterr().err
+
+
+def test_a_plan_whose_pastes_would_repeat_is_refused(capsys):
+    # Review round 3: every paste of every attempt is sent at most once, or the driver refuses to start.
+    args = ["--hermes-python", "x", "--hermes-src", "x", "--home", "h", "--workdir", "w", "--events", "e.jsonl",
+            "--seed", "2055", "--dry-run"]
+    with pytest.raises(SystemExit):
+        drive.main(args + ["--compactions", "41", "--pastes-per-compress", "30"])
+    assert "a paste would be sent twice" in capsys.readouterr().err
+    assert drive.main(args + ["--compactions", "40", "--pastes-per-compress", "30"]) == 0  # 40 x 3 x 30 = 3600 fits
+
+
+@pytest.mark.parametrize("slot", ["A1", "T1"])
+def test_each_turn_event_names_the_prompt_it_sent(tmp_path, monkeypatch, slot):
+    # Review round 3: the audit's resend check reads the sha256 of the text each turn sent.
+    d, ev, _log = stub_driver(tmp_path)
+    d.pastes, d.paste_chars = 2, 3000
+    compress_stub_log(d, slot, monkeypatch, ["LCM compaction #1: published"])
+    send, sent = d.send, []
+
+    def record(s, prompt):
+        sent.append(prompt)
+        return send(s, prompt)
+
+    monkeypatch.setattr(d, "send", record)
+    d.op({"op": "compress", "slot": slot, "prompt": drive.CATS["long"][0], "n": 3})
+    turns = [e for e in map(json.loads, ev.path.read_text().splitlines()) if e["kind"] == "turn"]
+    want = [hashlib.sha256(drive.prompt_text(ix, Path("w"), 3000).strip().encode()).hexdigest() for ix in sent]
+    assert len(turns) == len(sent) and [t["prompt_sha256"] for t in turns] == want
