@@ -1,5 +1,6 @@
 """`/lcm doctor dedupe` and `mark` (#3259), and the read helpers the recall filter uses."""
 
+import re
 from types import SimpleNamespace
 
 import pytest
@@ -203,7 +204,9 @@ def test_canonical_of_is_one_indexed_lookup(store):
         conn.set_trace_callback(None)
     query = next(statement for statement in sql if "json_each" in statement)
     plan = [str(row[-1]) for row in conn.execute("EXPLAIN QUERY PLAN " + query)]
-    assert plan[0].startswith("SCAN wanted")
-    assert sum("USING INTEGER PRIMARY KEY" in step or "USING INDEX" in step for step in plan[1:]) == 3
+    # Older SQLite spells a step "SCAN TABLE json_each AS wanted"; match the operation and alias, not the wording.
+    assert re.match(r"SCAN (TABLE \S+ AS )?wanted\b", plan[0])
+    for alias in ("c", "m", "k"):
+        assert any(re.match(rf"SEARCH (TABLE \S+ AS )?{alias}\b", step) for step in plan[1:]), plan
     assert not any(step.startswith("SCAN") for step in plan[1:])
     assert mapped == {2: 1, 3: 1}
