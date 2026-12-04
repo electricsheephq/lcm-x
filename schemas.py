@@ -906,9 +906,10 @@ LCM_RETRIEVE = {
 LCM_RECENT = {
     "name": "lcm_recent",
     "description": (
-        "Retrieve recent conversation summaries by a natural UTC time period. "
-        "Ready temporal rollups are served when available; otherwise the tool "
-        "transparently falls back to existing leaf summaries in the same window."
+        "Read recent conversation history composed by UTC day. Closed days may use ready rollups. "
+        "The open day uses summaries and uncovered message handles. In composed answers, source names "
+        "each section’s input, coverage reports probe completeness, and ranges identify verified empty "
+        "days or days without a coverage result."
     ),
     "parameters": {
         "type": "object",
@@ -917,7 +918,8 @@ LCM_RECENT = {
                 "type": "string",
                 "description": (
                     "UTC period: today, yesterday, Nd (for example 7d), week, "
-                    "month, date:YYYY-MM-DD, or last Nh (for example last 6h)."
+                    "month, date:YYYY-MM-DD, month:YYYY-MM, week:YYYY-Www (ISO week), "
+                    "or last Nh (an exact rolling interval, for example last 6h)."
                 ),
             },
             "scope": {

@@ -2,23 +2,30 @@
 
 from __future__ import annotations
 
+import inspect
 import json
 import logging
 import sqlite3
-from datetime import datetime, timedelta, timezone
+from dataclasses import dataclass, replace
+from datetime import date, datetime, timedelta, timezone
+from functools import lru_cache
+from time import monotonic
 from typing import Any, Dict, TYPE_CHECKING
 
 # Resolve shared helpers/constants at call time: tools also imports this family.
 from . import tools as _tools
+from .day_sources import DayCoverage, DaySources, day_coverage, day_sources, missing_schema
 from .rollup_periods import (
+    CanonicalFrontierOverlapError,
     CoverageNode,
     RecentPeriodWindow,
     canonical_frontier,
     load_source_lineage,
     parse_recent_period,
+    period_bounds,
 )
 from .rollup_store import RollupStore
-from .sqlite_util import _sqlite_savepoint
+from .sqlite_util import _sqlite_savepoint, _temporary_sqlite_busy_timeout
 
 if TYPE_CHECKING:
     from .engine import LCMEngine
@@ -209,6 +216,9 @@ def _recent_leaf_sections_staged(
     window: RecentPeriodWindow,
     requested_scope: str,
     limit: int,
+    *,
+    snapshot_sessions: list[str] | None = None,
+    deadline: float | None = None,
 ) -> tuple[list[dict[str, Any]], int]:
     connection = engine._dag.connection
     if connection is None:
@@ -227,7 +237,10 @@ def _recent_leaf_sections_staged(
     ]
     params: list[object] = [window.end.timestamp(), window.start.timestamp()]
     if requested_scope == "conversation":
-        session_ids = _recent_conversation_scope_session_ids(engine)
+        session_ids = (
+            _recent_conversation_scope_session_ids(engine)
+            if snapshot_sessions is None else snapshot_sessions
+        )
         placeholders = ",".join("?" for _ in session_ids)
         where.append(f"session_id IN ({placeholders})")
         params.extend(session_ids)
@@ -286,7 +299,7 @@ def _recent_leaf_sections_staged(
                 connection,
                 [int(row[0]) for row in rows],
                 limit=_tools._LCM_RECENT_FRONTIER_WORK_LIMIT,
-            )
+            ) if snapshot_sessions is None or any(row[6] == "nodes" for row in rows) else {}
     except Exception:
         logger.debug(
             "LCM recent fallback or transitive lineage read failed closed",
@@ -323,8 +336,10 @@ def _recent_leaf_sections_staged(
     try:
         frontier_rows = [
             by_id[node.node_id]
-            for node in canonical_frontier(
-                candidates, source_lineage=source_lineage
+            for node in (
+                canonical_frontier(candidates, source_lineage=source_lineage)
+                if deadline is None else
+                _snapshot_frontier(candidates, source_lineage, deadline)
             )
         ]
     except Exception:
@@ -344,6 +359,43 @@ def _recent_leaf_sections_staged(
         for row in frontier_rows[:limit]
     ]
     return sections, len(frontier_rows)
+
+
+def _snapshot_frontier(candidates, lineage, deadline):
+    """Same canonical frontier as main, with bounded pair comparisons and time."""
+    if not lineage:
+        return candidates
+    terminals = {}
+    active = set()
+
+    def leaves(node_id):
+        if monotonic() >= deadline:
+            raise TimeoutError("recent legacy frontier exceeded snapshot deadline")
+        if node_id in active:
+            raise CanonicalFrontierOverlapError("summary lineage cycle")
+        if node_id not in terminals:
+            active.add(node_id)
+            children = lineage.get(node_id)
+            terminals[node_id] = (
+                frozenset().union(*(leaves(child) for child in children))
+                if children else frozenset({node_id})
+            )
+            active.remove(node_id)
+        return terminals[node_id]
+
+    # Larger sets precede subsets; equal sets use main's depth and ID tiebreak.
+    ordered = sorted(candidates, key=lambda node: (-len(leaves(node.node_id)), -node.depth, node.node_id))
+    owner = {}
+    selected = set()
+    for node in ordered:
+        coverage = leaves(node.node_id)
+        parents = {owner[leaf] for leaf in coverage if leaf in owner}
+        if any(not coverage <= parent for parent in parents):
+            raise CanonicalFrontierOverlapError("summary lineages partially overlap without containment")
+        if not parents:
+            selected.add(node.node_id)
+        owner.update(dict.fromkeys(coverage, coverage))
+    return [node for node in candidates if node.node_id in selected]
 
 
 def _recent_rollup_sections(rollups: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -447,14 +499,16 @@ def _bounded_recent_fallback_json(
 
 
 def lcm_recent(args: Dict[str, Any], **kwargs: Any) -> str:
-    """Serve conversation rollups or fall back; cross-session rollups are future work."""
+    """Read recent conversation evidence from one bounded SQLite snapshot."""
+    deadline = monotonic() + _READ_SECONDS
     engine = _tools._require_engine(kwargs)
     if engine is None:
         return json.dumps({"error": "LCM engine not initialized"})
 
     try:
         # The parser intentionally validates missing/untyped tool input.
-        window = parse_recent_period(args.get("period"))  # type: ignore[arg-type]
+        now = datetime.now(timezone.utc)
+        window = parse_recent_period(args.get("period"), now=now)  # type: ignore[arg-type]
     except ValueError as exc:
         return json.dumps({"error": str(exc)})
 
@@ -473,13 +527,17 @@ def lcm_recent(args: Dict[str, Any], **kwargs: Any) -> str:
     requested_limit = parsed_limit
     limit = min(requested_limit, _tools._LCM_RECENT_HARD_LIMIT_CAP)
 
-    rollup_scope = engine.current_session_id
-    rollups, fallback_reason = _recent_ready_rollups(engine, window, rollup_scope)
+    return _read_recent_snapshot(engine, window, now, requested_limit, limit, deadline)
+
+
+def _legacy_response(
+    engine, window, requested_limit, limit, rollups, rollups_covered, fallback_reason, sessions, deadline,
+):
     fallback = not rollups
 
     response: dict[str, Any] = {
         "period": window.period,
-        "scope": requested_scope,
+        "scope": "conversation",
         "window": {
             "start": _recent_iso(window.start),
             "end": _recent_iso(window.end),
@@ -493,14 +551,667 @@ def lcm_recent(args: Dict[str, Any], **kwargs: Any) -> str:
         # window matched, so operators still see "N covered, showing M"
         # (maintainer #389 C2).
         "provenance": {"fallback": fallback},
-        "rollups_covered": len(rollups),
+        "rollups_covered": rollups_covered,
     }
     if fallback_reason is not None:
         response["fallback_reason"] = fallback_reason
     if requested_limit > _tools._LCM_RECENT_HARD_LIMIT_CAP:
         response["limit_clamped_from"] = requested_limit
     if fallback:
-        sections, total_sections = _recent_leaf_sections(engine, window, requested_scope, limit)
+        sections, total_sections = _recent_leaf_sections_staged(
+            engine, window, "conversation", limit, snapshot_sessions=sessions, deadline=deadline,
+        )
         return _bounded_recent_fallback_json(response, sections, total_sections)
     sections = _recent_rollup_sections(rollups)[:limit]
     return _bounded_recent_json(response, sections)
+
+
+MAX_DAY_PROBES = 400
+_DAY_SAMPLE = 16
+_RAW_HANDLES = 3
+_MAX_SEEDS = 16
+_READ_SECONDS = 0.5
+_UTC = timezone.utc
+_DAY = timedelta(days=1)
+_ROLLUP_COLUMNS = ("rollup_id", "period_kind", "period_start", "status", "token_count", "summary")
+
+
+@dataclass
+class _DayRead:
+    start: datetime
+    end: datetime
+    sources: DaySources
+    raw: DayCoverage
+    rollup: dict | None = None
+    miss: str | None = None
+    lead: int | None = None
+
+    @property
+    def has_content(self) -> bool:
+        return bool(self.sources.nodes or self.raw.uncovered or self.rollup)
+
+    def has_other_session(self, scope: str) -> bool:
+        return bool(self.raw.sessions_with_messages - {scope}) or any(
+            node.session_id != scope for node in self.sources.nodes
+        )
+
+
+def _optional_select(conn, sql, params=()):
+    try:
+        return conn.execute(sql, params).fetchall()
+    except sqlite3.OperationalError as exc:
+        if not missing_schema(exc):
+            raise
+        return None
+
+
+def _snapshot_family(conn, engine, scope):
+    family = [scope]
+    conversation = getattr(engine, "current_conversation_id", None)
+    if conversation:
+        rows = _optional_select(
+            conn, "SELECT current_session_id, last_finalized_session_id "
+            "FROM lcm_lifecycle_state WHERE conversation_id = ?", (conversation,),
+        )
+        if rows:
+            family.extend(str(session) for session in rows[0] if session)
+        if rows is None:
+            return family, False
+    return list(dict.fromkeys(family)), True
+
+
+def _snapshot_legacy_rollups(conn, window, scope, family, enabled, limit):
+    if window.subday:
+        return [], 0, "subday_window"
+    if not enabled:
+        return [], 0, "temporal_rollups_disabled"
+    for session in family:
+        if session == scope:
+            continue
+        rows = _optional_select(conn, """
+            SELECT 1 FROM summary_nodes WHERE session_id = ?
+            AND COALESCE(earliest_at, created_at) < ?
+            AND COALESCE(latest_at, created_at) >= ? LIMIT 1
+        """, (session, window.end.timestamp(), window.start.timestamp()))
+        if rows is None or rows:
+            return [], 0, "rollups_span_multiple_sessions"
+    pending = _optional_select(
+        conn, "SELECT 1 FROM lcm_rollup_invalidations WHERE scope = ? LIMIT 1", (scope,),
+    )
+    if pending:
+        return [], 0, "rollups_invalidation_pending"
+    start, end = _recent_rollup_bounds(window)
+    expected = (date.fromisoformat(end) - date.fromisoformat(start)).days + 1
+    if pending is None or expected > _tools._LCM_RECENT_FRONTIER_WORK_LIMIT:
+        return [], 0, "rollups_unavailable"
+    criteria = ("FROM lcm_rollups WHERE scope = ? AND period_kind = ? "
+                "AND period_start BETWEEN ? AND ? AND status = 'ready'")
+    params = (scope, window.rollup_kind, start, end)
+    count = _optional_select(conn, f"SELECT COUNT(*) {criteria}", params)
+    if count is None or count[0][0] != expected:
+        return [], 0, "rollups_unavailable"
+    rows = conn.execute(
+        f"SELECT {', '.join(_ROLLUP_COLUMNS)} {criteria} ORDER BY period_start DESC LIMIT ?",
+        (*params, limit),
+    )
+    return [dict(zip(_ROLLUP_COLUMNS, row)) for row in rows], expected, None
+
+
+def _rollup_for_interval(conn, scope, kind, start, end, days):
+    rows = _optional_select(conn, """
+        SELECT rollup_id, period_kind, period_start, status, token_count, summary
+        FROM lcm_rollups WHERE scope = ? AND period_kind = ? AND period_start = ?
+    """, (scope, kind, start.date().isoformat()))
+    if any(day.has_other_session(scope) for day in days):
+        return None, "family", None
+    if not rows:
+        return None, "absent", None
+    row = dict(zip(_ROLLUP_COLUMNS, rows[0]))
+    if row["status"] != "ready":
+        return None, str(row["status"]), None
+    pending = _optional_select(conn, """
+        SELECT 1 FROM lcm_rollup_invalidations WHERE scope = ?
+        AND covered_start < ? AND covered_end >= ? LIMIT 1
+    """, (scope, end.timestamp(), start.timestamp()))
+    if pending is None or pending:
+        return None, "invalidation", None
+    sources = _optional_select(conn, """
+        SELECT source.node_id FROM lcm_rollup_sources source
+        LEFT JOIN summary_nodes node ON node.node_id = source.node_id
+        WHERE source.rollup_id = ?
+        ORDER BY COALESCE(node.latest_at, node.created_at) DESC, source.node_id DESC LIMIT 1
+    """, (row["rollup_id"],))
+    if sources is None:
+        return None, "absent", None
+    return row, None, int(sources[0][0]) if sources else None
+
+
+def _probe_recent_day(conn, family, start, end, closed, enabled, family_known):
+    lo, hi = start.timestamp(), end.timestamp()
+    sources = day_sources(conn, family, lo, hi, cap=_tools._LCM_RECENT_FRONTIER_WORK_LIMIT)
+    if not family_known:
+        sources = replace(sources, uncertain=True)
+    raw = day_coverage(conn, family, lo, hi, sources, sample=_DAY_SAMPLE)
+    day = _DayRead(start, end, sources, raw)
+    if closed and enabled:
+        if family_known:
+            day.rollup, day.miss, day.lead = _rollup_for_interval(
+                conn, family[0], "day", start, end, [day],
+            )
+        else:
+            day.miss = "family"
+    return day
+
+
+def _rollup_interval(row):
+    return period_bounds(row["period_kind"], date.fromisoformat(row["period_start"]), _UTC)
+
+
+def _rollup_has_full_coverage(days, scope):
+    return all(day.raw.proof == "exact" and not day.raw.uncovered
+               and not day.has_other_session(scope) for day in days)
+
+
+def _legacy_rollups_eligible(conn, rollups, days, now, scope, enabled):
+    for row in rollups:
+        start, end = _rollup_interval(row)
+        included = [day for day in days if start <= day.start < end]
+        if (not enabled or end > now or len(included) != (end - start).days
+                or not _rollup_has_full_coverage(included, scope)):
+            return False
+        selected, _, _ = _rollup_for_interval(conn, scope, row["period_kind"], start, end, included)
+        if selected is None:
+            return False
+    return True
+
+
+def _legacy_represents_day(sections, day, rollups):
+    if rollups:
+        return any(start <= day.start < end for start, end in map(_rollup_interval, sections))
+    # Legacy sections used span overlap, including parents that represent the
+    # finer children chosen for this day. Coverage certainty is checked separately.
+    return any(section["latest_at"] >= day.start.timestamp()
+               and section["earliest_at"] < day.end.timestamp() for section in sections)
+
+
+def _use_legacy_floor(conn, legacy, rollups, days, now, scope, enabled, incomplete):
+    # Temporary compatibility floor (#3286). Remove after one release with composition.
+    return (
+        not incomplete
+        and not legacy["truncated"]
+        and all(section.get("earliest_at", float("-inf")) < now.timestamp()
+                for section in legacy["sections"])
+        and all(day.raw.proof == "exact" and not day.raw.uncovered for day in days)
+        and all(_legacy_represents_day(legacy["sections"], day, rollups)
+                for day in days if day.has_content)
+        and _legacy_rollups_eligible(conn, rollups, days, now, scope, enabled)
+    )
+
+
+@lru_cache(maxsize=32)
+def _accepts_seed(function):
+    parameters = inspect.signature(function).parameters
+    return any(parameter.kind == inspect.Parameter.VAR_KEYWORD or (
+        parameter.name == "seed" and parameter.kind in {
+            inspect.Parameter.KEYWORD_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD,
+        }
+    ) for parameter in parameters.values())
+
+
+def _request_recent_seeds(engine, scope, days):
+    seed = tuple(
+        ("day", day.start.date().isoformat()) for day in days
+        if day.miss in {"absent", "stale", "failed"}
+        and any(node.session_id == scope for node in day.sources.nodes)
+    )[:_MAX_SEEDS]
+    if not seed:
+        return
+    try:
+        schedule = getattr(engine, "_schedule_rollup_maintenance", None)
+        if schedule is not None and _accepts_seed(getattr(schedule, "__func__", schedule)):
+            schedule(scope, seed=seed)
+    except Exception:
+        logger.debug("LCM recent rollup seed request failed", exc_info=True)
+
+
+def _recent_day_bounds(window, now):
+    end = min(window.end, now)
+    if end <= window.start:
+        return window.start.date(), 0
+    newest = (end - timedelta(microseconds=1)).date()
+    return newest, (newest - window.start.date()).days + 1
+
+
+def _read_recent_snapshot(engine, window, now, requested_limit, limit, deadline):
+    scope = str(engine.current_session_id or "")
+    enabled = engine._config.temporal_rollups_enabled and not window.subday
+    newest, count = _recent_day_bounds(window, now)
+    visits = min(count, MAX_DAY_PROBES)
+    days = []
+    sections = None
+    legacy_sections = []
+    failure = None
+    legacy_payload = None
+    lock = engine._dag._db_lock
+    if lock.acquire(timeout=max(0, deadline - monotonic())):
+        try:
+            conn = engine._dag.connection
+            if conn is None or conn.in_transaction:
+                failure = "contention"
+            else:
+                with _temporary_sqlite_busy_timeout([conn], int(max(0, deadline - monotonic()) * 1000)):
+                    conn.set_progress_handler(lambda: monotonic() >= deadline, 200)
+                    try:
+                        conn.execute("BEGIN DEFERRED")
+                        conn.execute("SELECT name FROM sqlite_master LIMIT 1").fetchone()
+                        family, family_known = _snapshot_family(conn, engine, scope)
+                        for offset in range(visits):
+                            if monotonic() >= deadline:
+                                failure = "contention"
+                                break
+                            start, end = period_bounds("day", newest - offset * _DAY, _UTC)
+                            days.append(_probe_recent_day(
+                                conn, family, max(window.start, start), min(now, end),
+                                end <= now, enabled, family_known,
+                            ))
+                        if failure is None and monotonic() < deadline:
+                            rollups, covered, reason = _snapshot_legacy_rollups(
+                                conn, window, scope, family, enabled, limit,
+                            )
+                            legacy_bytes = _legacy_response(
+                                engine, window, requested_limit, limit, rollups, covered, reason, family, deadline,
+                            )
+                            legacy = json.loads(legacy_bytes)
+                            if _use_legacy_floor(
+                                conn, legacy, rollups, days, now, scope, enabled, count > visits,
+                            ) and monotonic() < deadline:
+                                legacy_payload = legacy_bytes
+                            else:
+                                legacy_sections = legacy["sections"]
+                                sections = _coarsen_recent(conn, window, now, days, legacy_sections, scope,
+                                                           enabled, requested_limit, limit, newest, count)
+                    finally:
+                        conn.set_progress_handler(None, 0)
+                        if conn.in_transaction:
+                            conn.rollback()
+        except sqlite3.Error as exc:
+            code = getattr(exc, "sqlite_errorcode", 0) & 255
+            if code in {sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED, sqlite3.SQLITE_INTERRUPT}:
+                failure = "contention"
+            else:
+                failure = "read_error"
+                logger.debug("LCM recent snapshot read failed", exc_info=True)
+        finally:
+            lock.release()
+    else:
+        failure = "contention"
+
+    if legacy_payload is not None:
+        _request_recent_seeds(engine, scope, days)
+        return legacy_payload
+
+    if len(days) < visits and failure is None:
+        failure = "contention"
+    result = _composed_response(
+        window, days, newest, count, requested_limit, limit, failure,
+    )
+    if sections is None:
+        sections = _compose_sections(days, window, legacy_sections, scope)
+    payload = _fit_recent(result, sections, now, limit, legacy_sections, scope)
+    _request_recent_seeds(engine, scope, days)
+    return payload
+
+
+@dataclass
+class _RecentSection:
+    start: datetime
+    end: datetime
+    fields: dict[str, Any]
+    parts: list[str]
+    nodes: list[tuple[str, int]]
+
+
+def _range(start, end, reason=None):
+    value = {"start": start.isoformat(), "end": end.isoformat(), "days": (end - start).days + 1}
+    if reason:
+        value["reason"] = reason
+    return value
+
+
+def _composed_response(window, days, newest, count, requested_limit, limit, failure):
+    empty_ranges, unknown_ranges = [], []
+    reasons = []
+    unvisited = count - min(count, MAX_DAY_PROBES)
+    unanswered = count - len(days) - unvisited
+    if unanswered:
+        reason = failure or "contention"
+        reasons.append(reason)
+        unknown_ranges.append(_range(newest - (count - unvisited - 1) * _DAY,
+                                     newest - len(days) * _DAY, reason))
+    if unvisited:
+        reasons.append("work_bound")
+        unknown_ranges.append(_range(window.start.date(), newest - (count - unvisited) * _DAY,
+                                     "unvisited"))
+    for day in reversed(days):
+        when = day.start.date()
+        proof = day.raw.proof
+        if proof != "exact" and proof not in reasons:
+            reasons.append(proof)
+        if not day.has_content and proof == "exact":
+            if empty_ranges and empty_ranges[-1]["end"] == (when - _DAY).isoformat():
+                empty_ranges[-1]["end"] = when.isoformat()
+                empty_ranges[-1]["days"] += 1
+            else:
+                empty_ranges.append(_range(when, when))
+        elif not day.has_content:
+            if (unknown_ranges and unknown_ranges[-1]["reason"] == proof
+                    and unknown_ranges[-1]["end"] == (when - _DAY).isoformat()):
+                unknown_ranges[-1]["end"] = when.isoformat()
+                unknown_ranges[-1]["days"] += 1
+            else:
+                unknown_ranges.append(_range(when, when, proof))
+    result = {
+        "period": window.period, "scope": "conversation",
+        "window": {"start": _recent_iso(window.start), "end": _recent_iso(window.end)},
+        "limit": limit, "char_limit": _tools._LCM_RECENT_MAX_RESPONSE_CHARS,
+        "coverage": "incomplete" if reasons else "complete", "incomplete_reasons": reasons,
+        "empty_ranges": empty_ranges, "unknown_ranges": unknown_ranges,
+    }
+    if requested_limit != limit:
+        result["limit_clamped_from"] = requested_limit
+    return result
+
+
+def _format_uncovered(raw):
+    uncovered = raw.uncovered
+    block = {"store_ids": [store_id for store_id, _ in uncovered[:_RAW_HANDLES]],
+             "newest_timestamp": uncovered[0][1]}
+    if raw.proof == "exact":
+        block.update(count=len(uncovered), oldest_timestamp=uncovered[-1][1])
+    elif raw.proof == "sampled":
+        block["count_at_least"] = len(uncovered)
+    return block
+
+
+def _period_label(kind, start):
+    if kind == "week":
+        iso = start.isocalendar()
+        return f"week:{iso.year:04d}-W{iso.week:02d}"
+    if kind == "month":
+        return f"month:{start.year:04d}-{start.month:02d}"
+    return f"date:{start.date().isoformat()}"
+
+
+def _span_timestamp(timestamp):
+    try:
+        return _recent_iso(datetime.fromtimestamp(timestamp, _UTC))
+    except (ValueError, OverflowError, OSError):
+        return str(timestamp)
+
+
+def _summary_parts(days, label):
+    nodes = {}
+    uncovered = {}
+    for day in days:
+        nodes.update(((node.session_id, node.node_id), node) for node in day.sources.nodes)
+        uncovered.update(day.raw.uncovered)
+    ordered = sorted(nodes.values(), key=lambda node: (node.latest_at or 0, node.node_id), reverse=True)
+    parts = []
+    for node in ordered:
+        if node.earliest_at is not None and node.latest_at is not None and (
+            node.earliest_at < days[-1].start.timestamp() or node.latest_at >= days[0].end.timestamp()
+        ):
+            start = _span_timestamp(node.earliest_at)
+            end = _span_timestamp(node.latest_at)
+            parts.append(f"[{start} to {end}]\n{node.content}")
+        else:
+            parts.append(node.content)
+    proof = next((level for level in ("uncertain", "sampled")
+                  if any(day.raw.proof == level for day in days)), "exact")
+    raw = DayCoverage(frozenset(), tuple(sorted(
+        uncovered.items(), key=lambda pair: (pair[1], pair[0]), reverse=True,
+    )), proof)
+    fields = {"period": label, "source": "summaries"}
+    if proof != "exact":
+        fields["coverage_proof"] = proof
+    if uncovered:
+        fields["uncovered"] = _format_uncovered(raw)
+    if len(days) == 1 and days[0].miss:
+        fields["rollup_miss"] = days[0].miss
+    fields["omitted"] = max(0, len(uncovered) - _RAW_HANDLES)
+    return _RecentSection(days[-1].start, days[0].end, fields, parts, [
+        (node.session_id, node.node_id) for node in ordered
+    ])
+
+
+def _rollup_section(day, scope, label):
+    fields = _recent_rollup_sections([day.rollup])[0]
+    content = fields.pop("content")
+    fields.update(period=label, source="rollup", omitted=max(0, len(day.raw.uncovered) - _RAW_HANDLES))
+    if day.raw.proof != "exact":
+        fields["coverage_proof"] = day.raw.proof
+    if day.raw.uncovered:
+        fields["uncovered"] = _format_uncovered(day.raw)
+    nodes = [(scope, day.lead)] if day.lead is not None else []
+    # Uncertain source nodes are still reachable even alongside a ready rollup.
+    if day.raw.proof == "uncertain":
+        nodes.extend((node.session_id, node.node_id) for node in day.sources.nodes)
+    return _RecentSection(day.start, day.end, fields, [content], nodes)
+
+
+def _compose_sections(days, window, legacy_sections, scope):
+    if window.subday:
+        sections = [_summary_parts(days, window.period)] if any(
+            day.has_content for day in days
+        ) else []
+    else:
+        sections = []
+        for day in days:
+            if day.has_content:
+                label = _period_label("day", day.start)
+                sections.append(_rollup_section(day, scope, label) if day.rollup else
+                                _summary_parts([day], label))
+    # A legacy parent can have been replaced by finer nodes. Preserve the
+    # parent's handle on the newest section it represents.
+    visible = {key for section in sections for key in section.nodes}
+    for leaf in legacy_sections:
+        if "node_id" not in leaf:
+            continue
+        key = leaf["session_id"], leaf["node_id"]
+        if key in visible:
+            continue
+        for section in sections:
+            if leaf["earliest_at"] < section.end.timestamp() and leaf["latest_at"] >= section.start.timestamp():
+                section.nodes.append(key)
+                visible.add(key)
+                break
+    return sections
+
+
+def _node_lead(key, scope):
+    session, node_id = key
+    lead = {"node_id": node_id}
+    if session != scope:
+        lead["session_id"] = session
+    return lead
+
+
+def _lead_fields(sections, limit, legacy_sections, scope, *, preserve_dropped=False):
+    visible = {key for section in sections for key in section.nodes}
+    required = dict.fromkeys((leaf["session_id"], leaf["node_id"]) for leaf in legacy_sections
+                             if "node_id" in leaf)
+    if not preserve_dropped:
+        required = {key: None for key in required if key in visible}
+    ordered = dict.fromkeys(key for section in sections for key in section.nodes)
+    picked = required.keys() | set([key for key in ordered if key not in required][:limit - len(required)])
+    result = []
+    seen = set()
+    for section in sections:
+        fields = dict(section.fields, content="", content_truncated=False)
+        leads, more = [], {}
+        for session, node_id in dict.fromkeys(section.nodes):
+            key = session, node_id
+            if key in picked and key not in seen:
+                leads.append(_node_lead(key, scope))
+                seen.add(key)
+            else:
+                more.setdefault(session, []).append(node_id)
+        if leads:
+            fields["leads"] = leads
+        result.append((fields, more))
+    dropped = [_node_lead(key, scope) for key in required if key not in visible]
+    return result, dropped
+
+
+def _section_metadata(result, sections, total, truncated):
+    rollups = [{"rollup_id": section["rollup_id"], "status": section["status"]}
+               for section in sections if section["source"] == "rollup"]
+    mode = "leaf_summary_fallback"
+    if rollups:
+        mode = "rollup" if len(rollups) == len(sections) else "mixed"
+    result.update(mode=mode, provenance={"fallback": mode != "rollup", "rollups": rollups},
+                  rollups_covered=len(rollups), total_sections=total,
+                  returned_sections=len(sections), truncated=truncated, sections=sections)
+
+
+def _encode_recent(result):
+    return json.dumps(result, ensure_ascii=False)
+
+
+def _labels_fit(result, sections, limit, legacy_sections, scope):
+    candidates, _ = _lead_fields(sections, limit, legacy_sections, scope)
+    fields = [dict(fields, omitted=fields["omitted"] + len(section.parts))
+              for (fields, _), section in zip(candidates, sections)]
+    _section_metadata(result, fields, len(sections), False)
+    return len(_encode_recent(result)) <= result["char_limit"]
+
+
+def _coarsen_recent(conn, window, now, days, legacy_sections, scope, enabled,
+                    requested_limit, limit, newest, count):
+    daily = _compose_sections(days, window, legacy_sections, scope)
+    sections = daily
+    result = _composed_response(window, days, newest, count, requested_limit, limit, None)
+    if not enabled or _labels_fit(result, sections, limit, legacy_sections, scope):
+        return sections
+    for kind in ("week", "month"):
+        intervals = dict.fromkeys(period_bounds(kind, section.start.date(), _UTC) for section in sections)
+        for start, end in intervals:
+            if start < window.start or end > min(now, window.end):
+                continue
+            included = [day for day in days if start <= day.start < end]
+            if len(included) != (end - start).days or not _rollup_has_full_coverage(included, scope):
+                continue
+            overlap = [section for section in sections if section.start < end and section.end > start]
+            if len(overlap) <= 1:
+                continue
+            rollup, miss, lead = _rollup_for_interval(conn, scope, kind, start, end, included)
+            if rollup is None:
+                continue
+            label = _period_label(kind, start)
+            aggregate = _DayRead(start, end, DaySources((), frozenset()), DayCoverage(frozenset(), (), "exact"),
+                                 rollup, miss, lead)
+            replacement = _rollup_section(aggregate, scope, label)
+            replacement.nodes.extend(key for section in daily if start <= section.start < end
+                                     for key in section.nodes)
+            remaining = [section for section in sections if section not in overlap]
+            # A week can straddle the month. Restore its days outside the month
+            # before using the month rollup, so it cannot hide adjacent content.
+            remaining.extend(section for section in daily if (section.end <= start or section.start >= end)
+                             and any(item.start <= section.start < item.end for item in overlap))
+            if len(remaining) + 1 < len(sections):
+                sections = sorted([*remaining, replacement], key=lambda section: section.start, reverse=True)
+            if _labels_fit(result, sections, limit, legacy_sections, scope):
+                return sections
+    return sections
+
+
+def _water_fill(needs, budget, today):
+    allocations = [0] * len(needs)
+    if today is not None:
+        allocations[today] = min(needs[today], budget // 4)
+        budget -= allocations[today]
+    active = [index for index, need in enumerate(needs) if need > allocations[index]]
+    while active and budget:
+        share, extra = divmod(budget, len(active))
+        grants = [min(needs[index] - allocations[index], share + (rank < extra))
+                  for rank, index in enumerate(active)]
+        for index, grant in zip(active, grants):
+            allocations[index] += grant
+        budget -= sum(grants)
+        active = [index for index in active if allocations[index] < needs[index]]
+    return allocations
+
+
+def _json_text_cost(value):
+    return len(json.dumps(value, ensure_ascii=False)) - 2
+
+
+def _fit_content(fields, parts, budget):
+    shown = []
+    for part in parts:
+        separator = 4 if shown else 0  # JSON-escaped double newline.
+        if separator > budget:
+            break
+        budget -= separator
+        cost = _json_text_cost(part) if len(part) <= budget else budget + 1
+        if cost <= budget:
+            budget -= cost
+            shown.append(part)
+        else:
+            low, high = 0, min(len(part), budget)
+            while low < high:
+                half = (low + high + 1) // 2
+                if _json_text_cost(part[:half]) <= budget:
+                    low = half
+                else:
+                    high = half - 1
+            if low:
+                shown.append(part[:low])
+            fields["content_truncated"] = True
+            break
+    fields["content"] = "\n\n".join(shown)
+    fields["omitted"] += len(parts) - len(shown)
+    fields["content_truncated"] |= len(shown) < len(parts)
+
+
+def _fit_recent(result, sections, now, limit, legacy_sections, scope):
+    cap = result["char_limit"]
+    total = len(sections)
+    # Reserve labels, lead mappings, and provenance before assigning any text.
+    while True:
+        candidates, dropped = _lead_fields(
+            sections, limit, legacy_sections, scope, preserve_dropped=len(sections) != total,
+        )
+        if dropped:
+            result["leads"] = dropped
+        fields = [fields for fields, _ in candidates]
+        reserved = [dict(field, omitted=field["omitted"] + len(section.parts))
+                    for field, section in zip(fields, sections)]
+        _section_metadata(result, reserved, total, False)
+        budget = cap - len(_encode_recent(result))
+        if budget >= 0 or not sections:
+            break
+        sections = sections[:-1]
+    # Extra IDs remain plain lists. Include them whenever the response can fit them.
+    for field, more in candidates:
+        if more:
+            size = len(_encode_recent({"more_node_ids": more}))
+            if size <= budget:
+                field["more_node_ids"] = more
+                budget -= size
+    needs = []
+    for section in sections:
+        need = 0
+        for index, part in enumerate(section.parts):
+            need += _json_text_cost(part[:cap]) + (4 if index else 0)
+            if need >= cap:
+                break
+        needs.append(need)
+    today = next((i for i, sec in enumerate(sections)
+                  if sec.start.date() == now.date() and sec.end.date() == now.date()), None)
+    budget = max(0, budget)
+    for field, sec, allocation in zip(fields, sections, _water_fill(needs, budget, today)):
+        _fit_content(field, sec.parts, allocation)
+    truncated = len(fields) != total or any(field["content_truncated"] for field in fields)
+    _section_metadata(result, fields, total, truncated)
+    return _encode_recent(result)

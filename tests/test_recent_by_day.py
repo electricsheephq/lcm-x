@@ -1,0 +1,533 @@
+"""Synthetic reader acceptance cases for day composition (issue 3286)."""
+
+import json
+import sqlite3
+import time
+from datetime import datetime, timedelta, timezone
+from threading import Event, Thread
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import pytest
+
+from hermes_lcm import recent, tools
+from hermes_lcm.adaptive_retrieval import _extract_search_leads
+from hermes_lcm.config import LCMConfig
+from hermes_lcm.dag import SummaryDAG, SummaryNode
+from hermes_lcm.lifecycle_state import LifecycleStateStore
+from hermes_lcm.rollup_periods import parse_recent_period
+from hermes_lcm.rollup_store import RollupStore
+from hermes_lcm.store import MessageStore
+
+
+DAY = datetime(2026, 7, 15, tzinfo=timezone.utc)
+NOW = DAY + timedelta(hours=18)
+CURRENT = "current"
+FINALIZED = "finalized"
+
+
+@pytest.fixture
+def reader(tmp_path, monkeypatch):
+    class FrozenDateTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return NOW.astimezone(tz) if tz else NOW.replace(tzinfo=None)
+
+    monkeypatch.setattr(recent, "datetime", FrozenDateTime)
+    monkeypatch.setattr(recent, "parse_recent_period", lambda period, **_: parse_recent_period(period, now=NOW))
+    path = tmp_path / "recent.db"
+    messages = MessageStore(path)
+    dag = SummaryDAG(path)
+    rollups = RollupStore(path)
+    lifecycle = LifecycleStateStore(path)
+    engine = SimpleNamespace(
+        _dag=dag, _store=messages, _lifecycle=lifecycle,
+        _config=LCMConfig(database_path=str(path), temporal_rollups_enabled=True),
+        current_session_id=CURRENT, current_conversation_id="conversation",
+    )
+    with lifecycle.connection:
+        lifecycle.connection.execute(
+            "INSERT INTO lcm_lifecycle_state "
+            "(conversation_id, current_session_id, last_finalized_session_id) VALUES (?, ?, ?)",
+            (engine.current_conversation_id, CURRENT, FINALIZED),
+        )
+    try:
+        yield engine, rollups
+    finally:
+        lifecycle.close()
+        rollups.close()
+        dag.close()
+        messages.close()
+
+
+def _raw(engine, when, content="stored message", *, session=CURRENT):
+    # The indexed timestamp records ingest time. Set both clocks for replay fixtures.
+    with patch("hermes_lcm.store.time.time", return_value=when.timestamp()):
+        return engine._store.append(
+            session, {"role": "user", "content": content, "timestamp": when.timestamp()}
+        )
+
+
+def _node(engine, content, start, end=None, *, ids, session=CURRENT, merged=False):
+    earliest = start.timestamp()
+    latest = (end or start).timestamp()
+    return engine._dag.add_node(SummaryNode(
+        session_id=session, depth=2 if merged else 0, summary=content, token_count=4,
+        source_token_count=8, source_ids=ids, source_type="nodes" if merged else "messages",
+        created_at=latest, earliest_at=earliest, latest_at=latest,
+    ))
+
+
+def _leaf(engine, day, content="leaf summary", *, session=CURRENT, hour=12):
+    when = day + timedelta(hours=hour)
+    source = _raw(engine, when, session=session)
+    return _node(engine, content, when, ids=[source], session=session), source
+
+
+def _ready(store, day, *nodes):
+    store.drain_invalidations()
+    token = store.upsert_building("day", day.date().isoformat(), CURRENT)
+    assert store.mark_ready(token, "ready rollup", 4, nodes, "fingerprint")
+
+
+def _period(day):
+    return f"date:{day.date()}"
+
+
+def _read(engine, period, limit=10):
+    payload = recent.lcm_recent({"period": period, "limit": limit}, engine=engine)
+    assert len(payload) <= tools._LCM_RECENT_MAX_RESPONSE_CHARS
+    return payload, json.loads(payload)
+
+
+def _sections(result):
+    return {section["period"]: section for section in result["sections"]}
+
+
+def _leads(result):
+    return [
+        lead.payload for lead in _extract_search_leads(result, exact_store_ids=set())
+        if "node_id" in lead.payload
+    ]
+
+
+def _legacy(engine, period, limit=10):
+    window = recent.parse_recent_period(period)
+    rollups, reason = recent._recent_ready_rollups(engine, window, CURRENT)
+    response = {
+        "period": period, "scope": "conversation",
+        "window": {"start": recent._recent_iso(window.start), "end": recent._recent_iso(window.end)},
+        "limit": limit, "char_limit": tools._LCM_RECENT_MAX_RESPONSE_CHARS,
+        "mode": "rollup" if rollups else "leaf_summary_fallback",
+        "provenance": {"fallback": not rollups}, "rollups_covered": len(rollups),
+    }
+    if rollups:
+        return recent._bounded_recent_json(response, recent._recent_rollup_sections(rollups)[:limit])
+    response["fallback_reason"] = reason
+    sections, total = recent._recent_leaf_sections(engine, window, "conversation", limit)
+    return recent._bounded_recent_fallback_json(response, sections, total)
+
+
+@pytest.mark.parametrize("other", ["summary", "summary_and_raw", "raw", None])
+def test_family_rollup_gate(reader, other):
+    engine, store = reader
+    day = DAY - timedelta(days=1)
+    leaf, _ = _leaf(engine, day, "current summary")
+    if other in {"summary", "summary_and_raw"}:
+        _leaf(engine, day, "finalized summary", session=FINALIZED)
+    if other in {"summary_and_raw", "raw"}:
+        other_id = _raw(engine, day, session=FINALIZED)
+    _ready(store, day, leaf)
+
+    payload, result = _read(engine, _period(day))
+
+    if other is None:
+        assert result["mode"] == "rollup"
+        assert payload == _legacy(engine, _period(day))
+        return
+    if other == "summary":
+        # A complete legacy family fallback keeps its original bytes.
+        assert result["mode"] == "leaf_summary_fallback"
+        assert payload == _legacy(engine, _period(day))
+        assert "finalized summary" in payload
+        return
+    section = _sections(result)[_period(day)]
+    assert section["source"] == "summaries"
+    assert section["rollup_miss"] == "family"
+    if other == "summary_and_raw":
+        assert "finalized summary" in payload
+    assert section["uncovered"]["store_ids"] == [other_id]
+
+
+def test_ready_day_discloses_uncovered_tail(reader):
+    engine, store = reader
+    day = DAY - timedelta(days=1)
+    leaf, _ = _leaf(engine, day)
+    _ready(store, day, leaf)
+    tail = _raw(engine, day + timedelta(hours=20))
+    _, result = _read(engine, _period(day))
+    section = _sections(result)[_period(day)]
+    assert section["source"] == "rollup"
+    assert section["uncovered"]["count"] == 1
+    assert section["uncovered"]["store_ids"] == [tail]
+
+
+def test_rotation_keeps_old_message_covered(reader):
+    engine, _ = reader
+    leaf, _ = _leaf(engine, DAY, session=FINALIZED)
+    assert engine._dag.reassign_session_nodes(FINALIZED, CURRENT) == 1
+    payload, result = _read(engine, "today")
+    assert payload == _legacy(engine, "today")
+    assert _leads(result)[0]["node_id"] == leaf
+    assert "uncovered" not in result["sections"][0]
+
+
+def test_reset_discloses_uncovered_message_below_frontier(reader):
+    engine, _ = reader
+    leaf, source = _leaf(engine, DAY)
+    with engine._lifecycle.connection:
+        engine._lifecycle.connection.execute(
+            "UPDATE lcm_lifecycle_state SET current_frontier_store_id = ?", (source,),
+        )
+    with engine._dag.connection:
+        engine._dag.connection.execute("DELETE FROM summary_nodes WHERE node_id = ?", (leaf,))
+    section = _sections(_read(engine, "today")[1])[_period(DAY)]
+    assert section["uncovered"]["store_ids"] == [source]
+
+
+def test_raw_only_closed_day_is_not_empty(reader):
+    engine, _ = reader
+    day = DAY - timedelta(days=1)
+    _raw(engine, day)
+    section = _sections(_read(engine, "yesterday")[1])[_period(day)]
+    assert section["source"] == "summaries"
+    assert section["uncovered"]["count"] == 1
+
+
+def test_invalidation_is_local_to_its_day(reader):
+    engine, store = reader
+    first, second = DAY - timedelta(days=2), DAY - timedelta(days=1)
+    first_leaf, _ = _leaf(engine, first)
+    second_leaf, _ = _leaf(engine, second)
+    _ready(store, first, first_leaf)
+    _ready(store, second, second_leaf)
+    with engine._dag.connection:
+        engine._dag.connection.execute("UPDATE summary_nodes SET summary = 'changed' WHERE node_id = ?", (first_leaf,))
+    # An uncovered open-day message makes the otherwise complete legacy fallback compose.
+    _raw(engine, DAY)
+    sections = _sections(_read(engine, "week")[1])
+    assert sections[_period(first)]["rollup_miss"] == "invalidation"
+    assert sections[_period(second)]["source"] == "rollup"
+
+
+@pytest.mark.parametrize("lost", [False, True])
+def test_spanning_parent_uses_finest_surviving_sources(reader, lost):
+    engine, _ = reader
+    days = [DAY - timedelta(days=offset) for offset in (3, 2, 1)]
+    children = [_leaf(engine, day, f"child {index}") for index, day in enumerate(days)]
+    start, end = [day + timedelta(hours=12) for day in (days[0], days[-1])]
+    _node(engine, "spanning parent", start, end, ids=[node for node, _ in children], merged=True)
+    if lost:
+        with engine._dag.connection:
+            engine._dag.connection.execute("DELETE FROM summary_nodes WHERE node_id = ?", (children[1][0],))
+    # Force composition even if the single legacy parent represents every day.
+    _raw(engine, DAY)
+    sections = _sections(_read(engine, "4d")[1])
+    for index, day in enumerate(days):
+        section = sections[_period(day)]
+        expected = "spanning parent" if lost else f"child {index}"
+        assert expected in section["content"]
+    if lost:
+        assert sections[_period(days[1])]["uncovered"]["store_ids"] == [children[1][1]]
+        assert all(sections[_period(day)]["coverage_proof"] == "uncertain" for day in days)
+    else:
+        assert all("spanning parent" not in sections[_period(day)]["content"] for day in days)
+
+
+def test_sparse_leaf_span_keeps_sunday_empty(reader):
+    engine, _ = reader
+    friday, sunday, monday = [DAY - timedelta(days=offset) for offset in (5, 3, 2)]
+    ids = [_raw(engine, day) for day in (friday, monday)]
+    _node(engine, "sparse span", friday, monday, ids=ids)
+    _raw(engine, DAY)
+    _, result = _read(engine, "6d")
+    assert _period(sunday) not in _sections(result)
+    assert sunday.date().isoformat() in json.dumps(result["empty_ranges"])
+
+
+def test_backlog_keeps_today_quarter_share(reader):
+    engine, _ = reader
+    for offset in range(30):
+        _leaf(engine, DAY - timedelta(days=offset), "x" * 10_000)
+    _, result = _read(engine, "30d")
+    sections = _sections(result)
+    sizes = {period: len(section["content"]) for period, section in sections.items()}
+    assert len(sizes) == 30
+    assert sizes[_period(DAY)] >= sum(sizes.values()) // 4
+
+
+def test_busy_day_reuses_empty_days_space(reader):
+    engine, _ = reader
+    _leaf(engine, DAY - timedelta(days=1), "x" * 25_000)
+    _, result = _read(engine, "week")
+    sections = _sections(result)
+    assert set(sections) == {_period(DAY - timedelta(days=1))}
+    assert len(next(iter(sections.values()))["content"]) > 18_000
+    ranges = json.dumps(result["empty_ranges"])
+    assert DAY.date().isoformat() in ranges
+    assert (DAY + timedelta(days=1)).date().isoformat() not in ranges
+
+
+def test_newer_empty_days_do_not_spend_leads(reader):
+    engine, _ = reader
+    day = DAY - timedelta(days=3)
+    leaf, _ = _leaf(engine, day, "x" * 25_000)
+    _, result = _read(engine, "4d", limit=1)
+    assert set(_sections(result)) == {_period(day)}
+    assert [lead["node_id"] for lead in _leads(result)] == [leaf]
+
+
+def test_held_python_lock_is_bounded(reader):
+    engine, _ = reader
+    ready, release = Event(), Event()
+
+    def hold():
+        with engine._dag._db_lock:
+            ready.set()
+            release.wait(1.5)
+
+    worker = Thread(target=hold)
+    worker.start()
+    try:
+        assert ready.wait(2)
+        start = time.monotonic()
+        _, result = _read(engine, "yesterday")
+        assert time.monotonic() - start < 0.65
+        assert result["sections"] == []
+        assert result["coverage"] == "incomplete"
+        assert "contention" in result["incomplete_reasons"]
+    finally:
+        release.set()
+        worker.join(timeout=2)
+
+
+def test_wal_writer_allows_read_snapshot(reader):
+    engine, _ = reader
+    _leaf(engine, DAY, "snapshot summary")
+    writer = sqlite3.connect(engine._dag.db_path)
+    try:
+        assert writer.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
+        writer.execute("BEGIN IMMEDIATE")
+        writer.execute("UPDATE summary_nodes SET summary = 'uncommitted change'")
+        payload, result = _read(engine, "today")
+        assert "snapshot summary" in payload and "uncommitted change" not in payload
+        assert result.get("coverage", "complete") == "complete"
+    finally:
+        writer.rollback()
+        writer.close()
+
+
+def test_large_window_reports_unvisited_without_reading_it(reader):
+    engine, _ = reader
+    _raw(engine, DAY - timedelta(days=400))
+    start = time.monotonic()
+    _, result = _read(engine, "100000d")
+    assert time.monotonic() - start < 0.65
+    assert result["sections"] == []
+    assert result["coverage"] == "incomplete"
+    assert "work_bound" in result["incomplete_reasons"]
+    assert "unvisited" in json.dumps(result["unknown_ranges"])
+
+
+@pytest.mark.parametrize("spread", [False, True])
+def test_adaptive_node_leads_keep_budget_and_session(reader, spread):
+    engine, _ = reader
+    expected = []
+    for index in range(40):
+        session = FINALIZED if index == 39 else CURRENT
+        when = DAY + timedelta(hours=8) + (timedelta(days=index - 39) if spread else timedelta(minutes=index))
+        source = _raw(engine, when, session=session)
+        node = _node(engine, f"summary {index}", when, ids=[source], session=session)
+        expected.append(node)
+    period = "40d" if spread else "today"
+    _, result = _read(engine, period, limit=8)
+    leads = _leads(result)
+    assert [lead["node_id"] for lead in leads] == expected[:-9:-1]
+    assert leads[0]["session_id"] == FINALIZED
+    assert set(_sections(result))
+
+
+def test_seeds_skip_raw_only_days_and_are_post_read(reader):
+    engine, _ = reader
+    for offset in range(1, 17):
+        _raw(engine, DAY - timedelta(days=offset))
+    older = DAY - timedelta(days=17)
+    _leaf(engine, older)
+    calls = []
+
+    def schedule(scope, *, seed):
+        assert not engine._dag.connection.in_transaction
+        assert not engine._dag._db_lock._is_owned()
+        calls.append((scope, seed))
+
+    engine._schedule_rollup_maintenance = schedule
+    before = tuple(engine._dag.connection.iterdump())
+    _read(engine, "18d")
+    assert calls == [(CURRENT, (("day", older.date().isoformat()),))]
+    assert tuple(engine._dag.connection.iterdump()) == before
+
+
+def test_disabled_reader_does_not_serve_ready_row(reader):
+    engine, store = reader
+    day = DAY - timedelta(days=1)
+    leaf, _ = _leaf(engine, day)
+    _ready(store, day, leaf)
+    engine._config.temporal_rollups_enabled = False
+    payload, result = _read(engine, "yesterday")
+    assert result["mode"] == "leaf_summary_fallback"
+    assert payload == _legacy(engine, "yesterday")
+
+
+@pytest.mark.parametrize("failure", ["truncated", "unrepresented", "uncertain", "uncovered", "rollup_check"])
+def test_floor_declines_each_failed_condition(reader, monkeypatch, failure):
+    engine, store = reader
+    period, limit = "yesterday", 10
+    day = DAY - timedelta(days=1)
+    leaf, _ = _leaf(engine, day, "x" * 25_000 if failure == "truncated" else "leaf summary")
+    if failure == "unrepresented":
+        # Legacy counts the ready rows before slicing, but tests truncation after slicing.
+        # Bypass the current day so only representation fails the floor.
+        earlier = day - timedelta(days=1)
+        earlier_leaf, _ = _leaf(engine, earlier)
+        _ready(store, earlier, earlier_leaf)
+        _ready(store, day, leaf)
+        period, limit = "2d", 1
+        window = parse_recent_period(period, now=NOW)
+        closed_window = type(window)(window.period, earlier, DAY, window.rollup_kind)
+        monkeypatch.setattr(recent, "parse_recent_period", lambda *args, **kwargs: closed_window)
+    elif failure == "uncertain":
+        with engine._dag.connection:
+            engine._dag.connection.execute("UPDATE summary_nodes SET source_ids = 'malformed' WHERE node_id = ?", (leaf,))
+    elif failure == "uncovered":
+        _raw(engine, day)
+    elif failure == "rollup_check":
+        # Cross-session source is covered by the current leaf but makes its rollup ineligible.
+        other = _raw(engine, day, session=FINALIZED)
+        with engine._dag.connection:
+            engine._dag.connection.execute("UPDATE summary_nodes SET source_ids = ? WHERE node_id = ?", (json.dumps([other]), leaf))
+        # Move the original raw message out of the window so coverage is exact.
+        with engine._store.connection:
+            engine._store.connection.execute("UPDATE messages SET timestamp = ? WHERE session_id = ?", (DAY.timestamp(), CURRENT))
+        _ready(store, day, leaf)
+    legacy = _legacy(engine, period, limit)
+    payload, result = _read(engine, period, limit)
+    assert payload != legacy
+    assert "coverage" in result
+    current_ids = {lead["node_id"] for lead in _leads(result)}
+    for section in json.loads(legacy)["sections"]:
+        if "node_id" in section:
+            assert section["node_id"] in current_ids
+
+
+def test_floor_declines_fitting_open_rollup(reader):
+    engine, store = reader
+    leaf, _ = _leaf(engine, DAY)
+    _ready(store, DAY, leaf)
+    legacy = json.loads(_legacy(engine, "today"))
+    assert not legacy["truncated"]
+    assert legacy["sections"][0]["kind"] == "rollup"
+    payload, result = _read(engine, "today")
+    assert result["mode"] == "leaf_summary_fallback"
+    assert _sections(result)[_period(DAY)]["source"] == "summaries"
+    assert payload != _legacy(engine, "today")
+
+
+def test_legacy_snapshot_path_preserves_main_database(reader):
+    engine, _ = reader
+    _leaf(engine, DAY)
+    connection = engine._dag.connection
+    before = tuple(connection.iterdump())
+    main_writes = []
+    write_actions = {
+        sqlite3.SQLITE_INSERT, sqlite3.SQLITE_UPDATE, sqlite3.SQLITE_DELETE,
+        sqlite3.SQLITE_CREATE_TABLE, sqlite3.SQLITE_DROP_TABLE, sqlite3.SQLITE_ALTER_TABLE,
+    }
+
+    def observe(action, table, column, database, trigger):
+        if database == "main" and action in write_actions:
+            main_writes.append((action, table))
+        return sqlite3.SQLITE_OK
+
+    connection.set_authorizer(observe)
+    try:
+        _read(engine, "today")
+    finally:
+        connection.set_authorizer(None)
+    assert not main_writes
+    assert tuple(connection.iterdump()) == before
+
+
+def test_sampled_tail_has_no_exact_count_or_oldest_timestamp(reader):
+    engine, _ = reader
+    for minute in range(18):
+        _raw(engine, DAY + timedelta(minutes=minute))
+    section = _sections(_read(engine, "today")[1])[_period(DAY)]
+    assert section["coverage_proof"] == "sampled"
+    assert section["uncovered"]["count_at_least"] == 16
+    assert len(section["uncovered"]["store_ids"]) == 3
+    assert "count" not in section["uncovered"]
+    assert "oldest_timestamp" not in section["uncovered"]
+
+
+def test_rolling_window_composes_one_exact_interval(reader):
+    engine, _ = reader
+    inside = _raw(engine, NOW - timedelta(minutes=30))
+    _raw(engine, NOW - timedelta(hours=2))
+    _raw(engine, NOW)
+    _, result = _read(engine, "last 1h")
+    assert list(_sections(result)) == ["last 1h"]
+    assert result["sections"][0]["uncovered"]["store_ids"] == [inside]
+
+
+def test_small_cap_coarsens_a_closed_full_week(reader, monkeypatch):
+    engine, store = reader
+    monday = DAY - timedelta(days=DAY.weekday() + 7)
+    leaves = [_leaf(engine, monday + timedelta(days=offset))[0] for offset in range(7)]
+    store.drain_invalidations()
+    token = store.upsert_building("week", monday.date().isoformat(), CURRENT)
+    assert store.mark_ready(token, "weekly rollup", 3, leaves, "fingerprint")
+    period = "11d"
+    _raw(engine, DAY)
+    assert f"week:{monday:%G-W%V}" not in _sections(_read(engine, period)[1])
+    monkeypatch.setattr(tools, "_LCM_RECENT_MAX_RESPONSE_CHARS", 1500)
+    _, result = _read(engine, period)
+    assert _sections(result)[f"week:{monday:%G-W%V}"]["source"] == "rollup"
+
+
+def test_dropped_oldest_day_keeps_its_legacy_lead(reader, monkeypatch):
+    engine, _ = reader
+    old = DAY - timedelta(days=8)
+    node, _ = _leaf(engine, old)
+    for offset in range(8):
+        _raw(engine, DAY - timedelta(days=offset))
+    monkeypatch.setattr(tools, "_LCM_RECENT_MAX_RESPONSE_CHARS", 1100)
+
+    _, result = _read(engine, "9d", limit=1)
+    assert _period(old) not in _sections(result)
+    assert result["total_sections"] == 9
+    assert result["truncated"]
+    assert [lead["node_id"] for lead in _leads(result)] == [node]
+
+
+def test_missing_lifecycle_schema_leaves_family_coverage_uncertain(reader):
+    engine, store = reader
+    day = DAY - timedelta(days=1)
+    node, _ = _leaf(engine, day)
+    _ready(store, day, node)
+    with engine._dag.connection:
+        engine._dag.connection.execute("DROP TABLE lcm_lifecycle_state")
+    _, result = _read(engine, "yesterday")
+    section = _sections(result)[_period(day)]
+    assert section["source"] == "summaries"
+    assert section["coverage_proof"] == "uncertain"
+    assert [lead["node_id"] for lead in _leads(result)] == [node]

@@ -44,7 +44,7 @@ tool, even when its flag is enabled. The manifest retains all 16 declarations.
 | `lcm_compile_evidence` | Turn one bounded semantic proposal into an exact-source-grounded evidence brief. The proposal may name facets and operands, but product code validates refs, quotes, spans, entities, dates, values, units, distinct keys, roles, and sources; finite coverage is never accepted from the proposal alone. |
 | `lcm_evidence_pack` | Build a bounded, same-`lcm.db` packet from baseline exact refs. It resolves only unique quote spans inside declared windows, validates facets and occurrence time, deduplicates refs, and may emit an immutable canonical computation trace. It returns no prose and never accepts caller-asserted open-cardinality completeness as proof. |
 | `lcm_retrieve` | With `LCM_ADAPTIVE_RETRIEVAL_ENABLED=true`, coordinate one bounded retrieval episode inside the existing answerer turn. Named evidence requirements close only against exact observed refs; at most three calls to `lcm_recall`, `lcm_recent`, `lcm_query_state`, `lcm_load_session`, or `lcm_expand` are allowed. Warm reuse validates exact positive dependencies and the corpus coverage watermark. Final prose is never cached. |
-| `lcm_recent` | Retrieve recent summaries with natural UTC periods. Ready temporal rollups are preferred; missing, stale, disabled, and sub-day windows transparently use leaf summaries instead. |
+| `lcm_recent` | Read recent UTC days from ready rollups, summaries, and uncovered-message handles. |
 | `lcm_load_session` | Load one ordered raw-message transcript page for an explicit `session_id`. This is not search: it returns raw rows in `store_id` order, bounded by `limit`, with per-message content bounded by `max_content_chars`, and continues with `after_store_id` from `next_cursor`. Set `include_exact_ref=true` when rows will feed exact citation or computation; the default response stays byte-compatible. |
 | `lcm_describe` | Inspect the current-session DAG by default, or pass `session_id` to inspect a known node/DAG in another LCM session; a node must belong to the requested session. Previews an `externalized_ref` without loading full content; `externalized_ref` reads a payload of the current session or of a session it replaced at a compression-boundary rotation, and cannot be combined with `session_id`. |
 | `lcm_expand` | Recover source messages, child summaries, or externalized payloads with pagination. `node_id` lookup defaults to the current session; cross-session DAG expansion requires a matching explicit `session_id` (also accepted with `externalized_ref`, rejected with `store_id`). Use `store_id` to fetch a single raw message regardless of session, suitable for drilling into a cross-session `lcm_grep` result; in `store_id` mode, `include_exact_ref=true` adds the exact returned slice without changing default bytes. `externalized_ref` reads a payload of the current or explicitly requested session, or of a session it replaced at a compression-boundary rotation. Cross-session `store_id` rows referencing a payload carry `externalized_expand_hint` with the exact call. |
@@ -528,12 +528,25 @@ even when the sources still belong to the previous session.
 ### Natural-time retrieval
 
 `lcm_recent` accepts `today`, `yesterday`, `Nd`, `week`, `month`,
-`date:YYYY-MM-DD`, and `last Nh`. All periods are normalized to UTC `[start,
-end)` windows. Results are newest-first, limited to 200 sections, and bounded to
-the same 20,000-character response ceiling used by the retrieval tools. The
-current schema supports only the active conversation: omit `scope` to use the
-default, or pass `scope: "conversation"` explicitly. Cross-session/global
-rollups remain future work.
+`date:YYYY-MM-DD`, `month:YYYY-MM`, `week:YYYY-Www` (ISO week), and
+`last Nh`. Windows use UTC and an exclusive end. `last Nh` keeps the exact
+rolling interval, with summaries and uncovered-message handles in one section.
+Omit `scope` or pass `"conversation"` to read the active conversation.
+
+Composed responses combine ready closed-day rollups with summary sections.
+The open day always uses summary evidence and any uncovered-message handles.
+Each section names its `source` and can report a `rollup_miss`.
+`empty_ranges` lists verified empty days. `unknown_ranges` lists days the reader
+could not verify or visit. Range endpoints are inclusive UTC dates.
+`coverage` and `incomplete_reasons` describe the limits of the read.
+`uncovered.count_at_least` gives a sampled lower bound. An uncertain probe can
+give handles without an exact count.
+
+Sections are newest first and fit within 20,000 serialized characters.
+`limit` caps inline summary leads at 200, with extra node IDs grouped by session
+when space permits. Expand a lead with `lcm_expand(node_id=..., session_id=...)`
+or an uncovered message with `lcm_expand(store_id=...)`. Complete legacy answers
+keep their original bytes.
 
 ```json
 {"period": "today"}
