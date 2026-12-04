@@ -786,7 +786,8 @@ def test_recent_fallback_releases_transaction_on_lineage_exception(
     assert connection.in_transaction is False
 
 
-def test_recent_coverage_read_failure_uses_leaf_fallback(recent_parts, monkeypatch, caplog):
+@pytest.mark.parametrize("when", ["legacy_family", "day_probe"])
+def test_recent_coverage_read_failure_uses_leaf_fallback(recent_parts, monkeypatch, caplog, when):
     engine, store = recent_parts
     current, previous = engine.current_session_id, "previous"
     retained = _add_leaf(engine._dag, previous, date(2026, 7, 15), "retained previous leaf")
@@ -800,9 +801,17 @@ def test_recent_coverage_read_failure_uses_leaf_fallback(recent_parts, monkeypat
             ("conversation", current, previous),
         )
     connection = engine._dag.connection
+    args = {"period": "date:2026-07-15"}
+    expected = lcm_recent(args, engine=engine)
+    with connection:
+        connection.execute(
+            "INSERT INTO messages(session_id, role, content, timestamp) VALUES (?, 'user', ?, ?)",
+            (current, "uncovered synthetic source", _timestamp(date(2026, 7, 15))),
+        )
 
     def execute(sql, *args):
-        if "summary_nodes" in sql and "latest_at >= ?" in sql:
+        match = "SELECT 1" if when == "legacy_family" else "latest_at >= ?"
+        if match in sql and "summary_nodes" in sql:
             raise sqlite3.OperationalError("injected coverage read failure")
         return connection.execute(sql, *args)
 
@@ -813,10 +822,11 @@ def test_recent_coverage_read_failure_uses_leaf_fallback(recent_parts, monkeypat
     with monkeypatch.context() as patch:
         patch.setattr(engine._dag, "_conn", FailingCoverage())
         with caplog.at_level("DEBUG", logger="hermes_lcm.tools"):
-            result = json.loads(lcm_recent({"period": "date:2026-07-15"}, engine=engine))
-    # The failed day is unknown, but main already found the retained leaf.
+            payload = lcm_recent(args, engine=engine)
+    result = json.loads(payload)
+    assert payload == expected
     assert result["mode"] == "leaf_summary_fallback"
-    assert result["incomplete_reasons"] == ["read_error"]
-    assert result["leads"] == [{"node_id": retained, "session_id": previous}]
-    assert result["unknown_ranges"][0]["reason"] == "read_error"
-    assert "snapshot read failed" in caplog.text
+    assert result["fallback_reason"] == "rollups_span_multiple_sessions"
+    assert [(s["node_id"], s["content"]) for s in result["sections"]] == [(retained, "retained previous leaf")]
+    if when == "legacy_family":
+        assert any("coverage read failed" in record.message and record.levelname == "WARNING" for record in caplog.records)

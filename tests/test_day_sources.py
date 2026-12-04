@@ -55,6 +55,19 @@ def test_missing_child_keeps_parent_and_reports_lost_message(conn):
     assert coverage.proof == "uncertain"
 
 
+def test_outside_family_child_is_missing_for_source_selection(conn):
+    conn.executemany("INSERT INTO messages VALUES (?, 'current', ?)", [(1, 4), (2, 5)])
+    _save(conn, 10, 4, 4, [1])
+    _save(conn, 11, 5, 5, [2], session="outside")
+    _save(conn, 20, 4, 5, [10, 11], "nodes")
+    sources = day_sources(conn, ["current"], 0, 10, cap=20)
+    assert [node.node_id for node in sources.nodes] == [20]
+    assert sources.covered_ids == {1, 2}
+    coverage = day_coverage(conn, ["current"], 0, 10, sources, sample=16)
+    assert coverage.uncovered == ()
+    assert coverage.proof == "exact"
+
+
 def test_candidate_overflow_keeps_proof_uncertain(conn):
     for index in range(1, 4):
         conn.execute("INSERT INTO messages VALUES (?, 'current', ?)", (index, index))

@@ -583,6 +583,161 @@ def test_public_reader_reuses_caller_transaction_and_busy_timeout(reader):
         conn.rollback()
 
 
+def test_deadline_preserves_other_threads_active_statement(reader, monkeypatch):
+    engine, _ = reader
+    conn = engine._dag.connection
+    active, resume = Event(), Event()
+    rows, errors = [], []
+    probe = recent._probe_recent_day
+
+    def read_shared_connection():
+        try:
+            cursor = conn.execute("SELECT value FROM json_each('[1, 2, 3]')")
+            rows.append(cursor.fetchone()[0])
+            active.set()
+            assert resume.wait(2)
+            rows.extend(row[0] for row in cursor)
+        except Exception as exc:
+            errors.append(exc)
+
+    def slow_day(*args):
+        time.sleep(recent._READ_SECONDS + 0.05)
+        resume.set()
+        worker.join(timeout=2)
+        return probe(*args)
+
+    monkeypatch.setattr(recent, "_probe_recent_day", slow_day)
+    worker = Thread(target=read_shared_connection)
+    worker.start()
+    try:
+        assert active.wait(2)
+        _read(engine, "today")
+    finally:
+        resume.set()
+        worker.join(timeout=2)
+    assert not errors
+    assert rows == [1, 2, 3]
+
+
+def test_deadline_preserves_callers_pending_returning_cursor(reader, monkeypatch):
+    engine, _ = reader
+    nodes = [_leaf(engine, DAY)[0] for _ in range(3)]
+    conn = engine._dag.connection
+    conn.execute("BEGIN")
+    cursor = conn.execute("UPDATE summary_nodes SET summary = 'pending text' RETURNING node_id")
+    first = cursor.fetchone()[0]
+    probe = recent._probe_recent_day
+
+    def slow_day(*args):
+        time.sleep(recent._READ_SECONDS + 0.05)
+        return probe(*args)
+
+    monkeypatch.setattr(recent, "_probe_recent_day", slow_day)
+    try:
+        _read(engine, "today")
+        assert {first, *(row[0] for row in cursor)} == set(nodes)
+        assert conn.in_transaction
+        assert conn.execute("SELECT COUNT(*) FROM summary_nodes WHERE summary = 'pending text'").fetchone()[0] == 3
+    finally:
+        cursor.close()
+        conn.rollback()
+
+
+def test_deadline_is_checked_between_day_queries(reader, monkeypatch):
+    engine, _ = reader
+    clock = [0.0]
+    later_reads = []
+    probe = recent._probe_recent_day
+
+    def slow_day(conn, *args):
+        conn.execute("SELECT 1").fetchone()
+        clock[0] = 1.0
+        later_reads.append(conn.execute("SELECT 2").fetchone()[0])
+        return probe(conn, *args)
+
+    monkeypatch.setattr(recent, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(recent, "_probe_recent_day", slow_day)
+    _, result = _read(engine, "today")
+    assert later_reads == []
+    assert result["unknown_ranges"][0]["reason"] == "deadline"
+
+
+def test_main_frontier_finishes_after_near_deadline_lock_acquisition(reader, monkeypatch):
+    engine, _ = reader
+    when = DAY + timedelta(hours=12)
+    sources = _raw_batch(engine, DAY, 1000)
+    parents = []
+    for source in sources:
+        leaf = _node(engine, "leaf summary", when, ids=[source])
+        parents.append(_node(engine, "parent summary", when, ids=[leaf], merged=True))
+    expected = list(reversed(parents[-10:]))
+
+    clock = [0.0]
+    lock = engine._dag._db_lock
+    load_lineage = recent.load_source_lineage
+
+    class LateLock:
+        def acquire(self, *, timeout):
+            assert lock.acquire(timeout=timeout)
+            clock[0] = 0.488
+            return True
+
+        def release(self):
+            lock.release()
+
+        def __enter__(self):
+            return lock.__enter__()
+
+        def __exit__(self, *exc):
+            return lock.__exit__(*exc)
+
+    def slow_lineage(*args, **kwargs):
+        result = load_lineage(*args, **kwargs)
+        clock[0] += 0.020
+        return result
+
+    monkeypatch.setattr(engine._dag, "_db_lock", LateLock())
+    monkeypatch.setattr(recent, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(recent, "load_source_lineage", slow_lineage)
+    _, result = _read(engine, "today")
+    assert result["incomplete_reasons"] == ["deadline"]
+    assert [lead["node_id"] for lead in _leads(result)] == expected
+
+
+@pytest.mark.parametrize("stage", ["_probe_recent_day", "_compose_sections", "_fit_recent"])
+def test_composed_failure_returns_legacy_bytes(reader, monkeypatch, stage):
+    engine, _ = reader
+    _leaf(engine, DAY, "retained original summary", session=FINALIZED)
+    _raw(engine, DAY + timedelta(hours=15))
+    expected = _legacy(engine, "today")
+
+    def fail(*_args, **_kwargs):
+        if stage == "_probe_recent_day":
+            raise sqlite3.OperationalError("synthetic day read error")
+        raise RuntimeError("synthetic composition error")
+
+    monkeypatch.setattr(recent, stage, fail)
+    assert _read(engine, "today")[0] == expected
+
+
+def test_day_does_not_hide_messages_covered_by_outside_family_child(reader):
+    engine, _ = reader
+    when = DAY + timedelta(hours=12)
+    sources = _raw_batch(engine, DAY, 19)
+    outside = _node(engine, "outside family child", when, ids=sources, session="older")
+    inside, _ = _leaf(engine, DAY, "inside family child", hour=11)
+    parent = _node(engine, "in-family parent", DAY, when, ids=[outside, inside], merged=True)
+    newest, _ = _leaf(engine, DAY, "newest leaf", hour=15)
+    _, result = _read(engine, "today", limit=1)
+    section = _sections(result)[_period(DAY)]
+    assert _leads(result) == [{"node_id": newest}]
+    assert "outside family child" not in section["content"]
+    assert "in-family parent" in section["content"]
+    assert parent in section["more_node_ids"][CURRENT]
+    assert "uncovered" not in section
+    assert result["coverage"] == "complete"
+
+
 def test_deep_source_json_keeps_leaf_and_probes_raw(reader):
     engine, _ = reader
     node, raw = _leaf(engine, DAY)
@@ -682,9 +837,12 @@ def test_main_is_read_before_day_probe_stops(reader, monkeypatch, stop):
         return result
 
     monkeypatch.setattr(recent, "_probe_recent_day", stop_after_day)
-    _, result = _read(engine, "10d")
-    assert result["incomplete_reasons"] == ["deadline"]
-    assert _leads(result) == [{"node_id": node}]
+    payload, result = _read(engine, "10d")
+    if stop == "interrupt":
+        assert payload == _legacy(engine, "10d")
+    else:
+        assert result["incomplete_reasons"] == ["deadline"]
+    assert [lead["node_id"] for lead in _leads(result)] == [node]
 
 
 def test_limit_counts_returned_days_and_lists_older_periods(reader):

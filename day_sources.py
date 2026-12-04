@@ -151,7 +151,11 @@ def _finest_sources(nodes, roots, sessions, found, in_day, start, end):
             selected, covered = set(), set()
             missing_child = False
             for child in sources:
-                missing_child |= child not in nodes or child in visiting
+                # An outside-family child is missing as a displayable source.
+                # Its proved lineage can still be represented by this parent.
+                missing_child |= (
+                    child not in nodes or child in visiting or nodes[child].session_id not in sessions
+                )
                 child_selected, child_covered, nested, child_unresolved = visit(child)
                 descendants.update(nested)
                 descendants.add(child)
@@ -171,16 +175,17 @@ def _finest_sources(nodes, roots, sessions, found, in_day, start, end):
         result[node_id] = selected, covered, descendants, unresolved
         return result[node_id]
 
-    selected, covered, suppressed = set(), set(), set()
+    selected, suppressed = set(), set()
     uncertain = False
     for root in roots:
-        branch, messages, _, unresolved = visit(root)
+        branch, _, _, unresolved = visit(root)
         selected.update(branch)
-        covered.update(messages)
         uncertain |= unresolved and bool(branch)
         for node_id in branch:
             suppressed.update(result[node_id][2])
-    return selected - suppressed, covered, uncertain
+    selected.difference_update(suppressed)
+    covered = {message for node_id in selected for message in result[node_id][1]}
+    return selected, covered, uncertain
 
 
 def _legacy_span_sources(conn, sessions, start, end, cap):
