@@ -38,7 +38,7 @@ from .host_uid import _valid_uid
 from .host_uid_emit import ADDRESS_KEYS, IDENTITY_KEYS, identity_emit_enabled, record_absorbed_message
 from .message_analysis import _is_codex_interim
 from .message_content import normalize_content_value
-from .reconcile import ReconcileMixin, _emission_identity
+from .reconcile import _HERMES_PRUNED_TOOL_PLACEHOLDER, ReconcileMixin, _emission_identity
 from .store import _normalize_observed_at
 from .survival_codec import (
     _HEAD, _TAIL,
@@ -180,6 +180,21 @@ def survival_fit_notice(engine: Any, messages, shown_node_ids, *, left=(), carri
     if store_ids is None:
         store_ids = engine._get_store_id_map_for_messages([m for m in messages if m.get("role") != "system"])
     listed = {store_ids[id(m)] for m in messages if id(m) in store_ids}
+    # With uid recognition on, a pruned tool placeholder maps to its canonical full output and the stored placeholder
+    # version is only in ``held`` (version id -> canonical id): the list shows the version's bytes, not the output's.
+    held = getattr(store_ids, "held", None)
+    shows_version = {}
+    if held:
+        version_of = {}
+        for version, canonical in held.items():
+            version_of.setdefault(int(canonical), int(version))
+        for m in messages:
+            target = store_ids.get(id(m))
+            if (target in version_of and m.get("role") == "tool"
+                    and m.get("content") == _HERMES_PRUNED_TOOL_PLACEHOLDER):
+                shows_version[id(m)] = version_of[target]
+        if shows_version:
+            listed = {shows_version.get(id(m), store_ids[id(m)]) for m in messages if id(m) in store_ids}
     if (read is None or not read.kept <= shown <= read.roots_read
             or any(x not in read.position and x not in read.sessions for x in (*left, *carried))):
         read = read_out_of_view(engine._store, session, shown, also=[*left, *carried, *listed])
