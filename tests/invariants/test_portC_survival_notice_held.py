@@ -5,8 +5,9 @@ version is only in the map's ``held``. The list shows the placeholder's bytes, s
 (out of view, uncovered) and not the placeholder version (in view)."""
 import re
 
+from hermes_lcm import engine as engine_module
 from hermes_lcm import survival_fit
-from tests.invariants.test_issue_2781_placeholder_walk import PRUNED, _far_store, _mode, _open
+from tests.invariants.test_issue_2781_placeholder_walk import PAD, PRUNED, _far_store, _mode, _open
 from tests.test_issue_581_582_store_complete_survival import _covered, summaries  # noqa: F401
 
 
@@ -54,3 +55,31 @@ def test_a_carrier_split_copy_keeps_the_held_versions(tmp_path, monkeypatch, sum
         for version, canonical in held.items():
             if canonical in kept and canonical not in covered:
                 assert canonical in named and version not in named, (named, held, kept)
+
+
+def test_survival_cut_with_a_carrier_head_names_the_full_output(tmp_path, monkeypatch, summaries):  # noqa: F811
+    # Delta review 2 of step C: drive _survival_cut itself with a verified carrier ending the kept prefix, so a
+    # revert of either carrier-split copy to a plain dict fails here (the helper cell alone would stay green).
+    _mode(monkeypatch, "on")
+    with _open(tmp_path / "store") as engine:
+        view, _units, _canonical, _resolve, _proofs, _after = _far_store(engine)
+        node = engine._dag.get_session_nodes("S")[-1]
+        opening = next(row for row in engine._store.get_session_messages("S", limit=1000)
+                       if row["content"].startswith("opening"))
+        carrier = {"role": "user", "content": engine_module._summary_part_text(node) + "\n\n" + opening["content"]}
+        older = [{"role": "user", "content": "older" + PAD * 6}, {"role": "assistant", "content": "oldreply" + PAD * 6}]
+        result = [carrier, *older, *view[1:]]
+        ids = engine._get_store_id_map_for_messages([m for m in view if m.get("role") != "system"])
+        held = dict(getattr(ids, "held", {}))
+        ids[id(carrier)] = int(opening["store_id"])
+        assert engine._carried_user_text(carrier, ids.get(id(carrier))) == opening["content"] and held
+        engine._survival_view_read = None
+        cut = engine._survival_cut(result, 1, engine._survival_measure(result) - 50, True, "test", ids, True)
+        assert cut is not None
+        fitted, _count, _cut_ids, _projected, notice = cut
+        still = [ids.get(id(m)) for m in fitted if m.get("content") == PRUNED]
+        assert still
+        covered, named = set(_covered(engine)), _named(notice)
+        for version, canonical in held.items():
+            if canonical in still and canonical not in covered:
+                assert canonical in named and version not in named, (sorted(named), held)
