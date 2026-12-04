@@ -11,7 +11,9 @@ edits under `bench/` and `tests/` and refuses tracked or untracked changes
 elsewhere. Each paired open view copies the plain results and sends a separate
 question for each plain answer that normalizes to `I don't know`. Compare
 paired open outputs with runs using this protocol. The `sol-low` reader runs at low effort
-unless `S2_READER_EFFORT=medium` is set; the read-back must match the effort requested.
+unless `S2_READER_EFFORT=medium` is set; the read-back must match the effort requested. A paired
+open view's reader calls and usage cover its second pass only; the copied answers' cost
+stays with the plain view.
 The open view offers ten tools named by the product's tool descriptions and
 recall guidance. They are `lcm_grep`, `lcm_expand_query`, `lcm_describe`,
 `lcm_recall`, `lcm_expand`, `lcm_load_session`, `lcm_recent`,

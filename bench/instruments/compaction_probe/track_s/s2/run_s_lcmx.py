@@ -672,6 +672,8 @@ def main():
                     "own compaction fires once there (LCM_ABSOLUTE_THRESHOLD_TOKENS = view tokens at that gate); no probes")
     ap.add_argument("--new-at", metavar="ROW1,ROW2", help="start new sessions before these 0-based user rows")
     args = ap.parse_args()
+    if args.reader == "sol-low":
+        R.SolLowReader.requested_effort()  # refuse a bad S2_READER_EFFORT before any paid replay
     if args.reader == "oracle" and (args.lane != "fake" or not args.paired_views):
         ap.error("the oracle is for --paired-views with --lane fake only")
     if args.paired_views and (args.arm != A.PAIRED_ARM or not args.checkpoints or

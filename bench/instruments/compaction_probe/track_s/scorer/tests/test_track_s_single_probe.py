@@ -145,7 +145,8 @@ def test_single_probe_template_and_tool_result():
 
 @pytest.mark.parametrize(("reply", "answer"), [
     ('{"answer": {"P": "nested"}}', "nested"), ("garbled reply", None),
-    ('{"answer": {"Q": "other probe"}}', None), ('{"P": "batch reply"}', None), ('{"answer": 123}', None),
+    ('{"answer": {"Q": "other probe"}}', None), ('{"P": "batch reply"}', None), ('{"answer": 123}', "123"),
+    ('{"answer": ""}', None), ('{"answer": "  "}', None), ('{"answer": null}', None), ('{"answer": true}', "true"),
 ])
 def test_single_probe_final_answer_forms(reply, answer):
     scripted = SimpleNamespace(ask=lambda *_: (reply, {}))
@@ -366,3 +367,23 @@ def test_sol_reader_rejects_unknown_effort_and_mismatched_readback(monkeypatch, 
     monkeypatch.setattr(c1_budget, "run", run)
     with pytest.raises(RuntimeError, match="pin mismatch"):
         sol.ask("", [], ["P: q"], [])
+
+
+def test_coverage_groups_reasked_rows_with_their_plain_batch():
+    def row(pid, answer, batch="B", source=None, status="OK"):
+        out = dict(probe_id=pid, answer=answer, batch_id=batch, status=status, error=None)
+        return dict(out, source_batch_id=source) if source else out
+    plain = [row("P1", "I don't know"), row("P2", "I don't know"), row("P3", None)]
+    tool = [row("P1", "value", "B.P1", "B"), row("P2", "I don't know", "B.P2", "B"), row("P3", None)]
+    assert views.probe_coverage(plain) == ({}, {})
+    assert views.probe_coverage(tool) == ({}, {})
+
+
+def test_bad_reader_effort_refused_before_replay(monkeypatch, tmp_path):
+    runner = module(TRACK / "s2" / "run_s_lcmx.py", monkeypatch, tmp_path)
+    monkeypatch.setenv("S2_READER_EFFORT", "Medium")
+    monkeypatch.setattr(runner.A, "resolve", lambda *_: pytest.fail("reached arm resolution"))
+    monkeypatch.setattr(sys, "argv", ["run_s_lcmx.py", "--arm", "LCMX-fleet-rc3", "--seed", "1",
+                                      "--lane", "fake", "--reader", "sol-low"])
+    with pytest.raises(SystemExit, match="S2_READER_EFFORT"):
+        runner.main()

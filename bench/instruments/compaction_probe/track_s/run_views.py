@@ -159,8 +159,8 @@ def compare_plain_baseline(baseline, card, checkpoint, baseline_skip):
 
 def probe_coverage(rows):
     batches = {}
-    for row in rows:
-        batches.setdefault(row["batch_id"], []).append(row)
+    for row in rows:  # a paired re-asked row counts with the plain batch it came from
+        batches.setdefault(row.get("source_batch_id") or row["batch_id"], []).append(row)
     failures, excluded = {}, {}
     for batch, items in batches.items():
         unanswered = [row for row in items if row["answer"] is None or

@@ -349,8 +349,9 @@ def test_driver_reports_partial_unavailable_and_failed_views(
             opened = cells[views.OPEN]
             failed_key = "S1-B0.S1-F11-1"
             assert opened["status"] == "PARTIAL"
-            assert opened["failed_batch_count"] == 1
-            assert opened["failed_batches"] == {failed_key: ["tool budget spent"]}
+            # A re-asked probe counts with its plain batch, which still has answers: no failed batch.
+            assert opened["failed_batch_count"] == 0
+            assert opened["failed_batches"] == {}
             assert opened["unscored_probes"] == {"S1-F11-1": "tool budget spent"}
             assert opened["scorecard"] is None
             assert opened["raw_scorecard"] == f"scores/cp-{cp}-{views.OPEN}.raw.json"
@@ -373,7 +374,7 @@ def test_driver_reports_partial_unavailable_and_failed_views(
                      for call in attempt["tool_log"] if call["tool"] == "lcm_expand" and call["status"] == "OK"]
             assert {key for call in calls for key in call["args"]} >= {"store_id", "externalized_ref"}
             assert report["checkpoints"][cp]["open_tools"][failed_key]["cap_hit"]
-            assert "Failed batches" in markdown and f"{failed_key}: tool budget spent" in markdown
+            assert "Failed batches" in markdown and "S1-F11-1: tool budget spent" in markdown
             assert "Only the unfiltered scorecard" in markdown and opened["raw_scorecard"] in markdown
         elif mode == "window":
             opened = f"{views.OPEN}@guidance"

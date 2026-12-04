@@ -114,10 +114,14 @@ class SolLowReader(AstraLowReader):
 
     def __init__(self, scratch: Path):
         super().__init__(scratch)
-        effort = os.environ.get("S2_READER_EFFORT", self.EFFORT)
-        if effort not in self.EFFORTS:
-            raise SystemExit(f"S2_READER_EFFORT must be one of {', '.join(self.EFFORTS)}, got {effort!r}")
-        self.EFFORT = effort
+        self.EFFORT = self.requested_effort()
+
+    @classmethod
+    def requested_effort(cls):
+        effort = os.environ.get("S2_READER_EFFORT", cls.EFFORT)
+        if effort not in cls.EFFORTS:
+            raise SystemExit(f"S2_READER_EFFORT must be one of {', '.join(cls.EFFORTS)}, got {effort!r}")
+        return effort
 
 def parse_json_obj(text: str):
     t = re.sub(r"^```(?:json)?|```$", "", (text or "").strip(), flags=re.M).strip()
@@ -284,4 +288,6 @@ def answer_single(reader, system, view, probe_id, question, tools_engine, schema
     final = obj["answer"] if isinstance(obj, dict) and "answer" in obj else None
     if isinstance(final, dict) and final.keys() == {probe_id}:
         final = final[probe_id]
-    return final if isinstance(final, str) else None, meta
+    if final is None or isinstance(final, dict) or isinstance(final, str) and not final.strip():
+        return None, meta  # missing, blank or another probe's map: unparseable, so the caller re-reads once
+    return (final if isinstance(final, str) else json.dumps(final)), meta  # numbers as the batch path keeps them
