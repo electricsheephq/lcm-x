@@ -1,0 +1,1 @@
+- Fix: Voyage chunk backfill respects the 32,000-token document limit and retries requests rejected with HTTP 400 in smaller pieces so other chunks can still be embedded.
