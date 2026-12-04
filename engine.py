@@ -197,7 +197,7 @@ from .sqlite_util import (
     _sqlite_savepoint,
     _temporary_sqlite_busy_timeout,
 )
-from .head_copy import has_head_copy_shape, is_known_head_copy
+from .head_copy import has_head_copy_shape, is_known_head_copy, known_head_copy_parts
 from .store import MessageStore, _normalize_conversation_id_value, _normalize_observed_at
 from .summary_prefix import _LCM_SUMMARY_PART_HEADER_RE, _summary_part_text, verify_summary_prefix
 from .tokens import _get_encoder, count_message_tokens, count_messages_tokens, count_tokens
@@ -11818,23 +11818,77 @@ class LCMEngine(
         body = "\n".join([header, *lines])
         return f"<relevant-memories>\n{body}\n</relevant-memories>"
 
-    def _without_known_head_copies(self, messages):
-        """Filter store-backed occurrences while leaving the host's emitted head in place."""
+    def _without_known_head_copies(self, messages, *, rebuilt_heads=None):
+        """Filter stored copies and recover a sole carrier's constituents for compaction."""
         kept = []
-        for row in messages:
+        uid_rows = None
+        replayed_sources = set()
+        changed = False
+        for index, row in enumerate(messages):
             content = row.get("content")
-            if (row.get("role") == "user" and has_head_copy_shape(content) and row.get("session_id")
-                    and type(row.get("store_id")) is int
-                    and not any(row.get(key) for key in ("api_content", "tool_calls", "tool_call_id", "name"))
-                    and (stored := self._store.get(row["store_id"]))
-                    and stored["session_id"] == row["session_id"] and stored["content"] == content
-                    and stored.get("conversation_id") in ("", self._conversation_id)
-                    and (stored["session_id"] == self._session_id
-                         or self._identity_anchor_owned(stored, self._load_compression_carry_ranges()))
-                    and is_known_head_copy(getattr(self._store, "connection", None), stored)):
+            if (row.get("role") != "user" or not has_head_copy_shape(content)
+                    or any(row.get(key) for key in ("api_content", "tool_calls", "tool_call_id", "name"))):
+                kept.append(row)
                 continue
-            kept.append(row)
-        return messages if len(kept) == len(messages) else kept
+            stored = None
+            if row.get("session_id") and type(row.get("store_id")) is int:
+                stored = self._store.get(row["store_id"])
+                if stored and stored["session_id"] != row["session_id"]:
+                    stored = None
+            elif rebuilt_heads is not None:
+                if uid_rows is None:
+                    uid_rows = self._host_uid_resolve(messages)
+                stored = uid_rows.get(index)
+                if stored is None:
+                    stored = self._head_copy_at_host_stamp(row, messages)
+            if (not stored or stored["content"] != content
+                    or stored.get("conversation_id") not in ("", self._conversation_id)
+                    or not (stored["session_id"] == self._session_id
+                            or self._identity_anchor_owned(stored, self._load_compression_carry_ranges()))):
+                kept.append(row)
+                continue
+            connection = getattr(self._store, "connection", None)
+            if rebuilt_heads is None:
+                if is_known_head_copy(connection, stored):
+                    changed = True
+                else:
+                    kept.append(row)
+                continue
+            parts = known_head_copy_parts(connection, stored)
+            if parts is None:
+                kept.append(row)
+                continue
+            prefix_end, source_id = parts
+            if source_id is not None and source_id not in replayed_sources:
+                source = self._store.get(source_id)
+                if source is None:
+                    kept.append(row)
+                    continue
+                replayed_sources.add(source_id)
+                if not any(other.get("role") == "user" and other.get("content") == source["content"]
+                           for other in messages):
+                    head = {"role": "user", "content": content[:prefix_end]}
+                    original = self._store.to_openai_msg(source)
+                    if source["observed_at"] is not None:
+                        original["timestamp"] = source["observed_at"]
+                    kept.extend((head, original))
+                    rebuilt_heads.append(head)
+            changed = True
+        return kept if changed else messages
+
+    def _head_copy_at_host_stamp(self, row, messages):
+        """Find one exact carrier occurrence when the host omitted its store address."""
+        stamp = _normalize_observed_at(row.get("timestamp"))
+        if stamp is None:
+            return None
+        content = row["content"]
+        if sum(other.get("role") == "user" and other.get("content") == content
+               and _normalize_observed_at(other.get("timestamp")) == stamp for other in messages) != 1:
+            return None
+        matches = [stored for stored in self._store.find_rows_by_observed_at(
+            self._conversation_id, [self._session_id], [stamp], ensure_schema=False,
+        ) if stored["role"] == "user" and stored["content"] == content]
+        return matches[0] if len(matches) == 1 else None
 
     def _escape_witness_key(self, row, *, stored=False):
         content = normalize_content_value(row.get("content")) or ""

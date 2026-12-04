@@ -239,6 +239,7 @@ class _CompressionState:
     force_overflow: bool = False
     recovery_assembly_cap: Optional[int] = None
     working_messages: List[Dict[str, Any]] = field(default_factory=list)
+    rebuilt_heads: List[Dict[str, Any]] = field(default_factory=list)
     ingest_cleanup_changed_active_context: bool = False
     fit_would_strand: bool = False
     anchor_source_messages: List[Dict[str, Any]] = field(default_factory=list)
@@ -3321,7 +3322,14 @@ class CompactionMixin:
             return "return", messages
         self._snapshot_compression_input(getattr(self._thread_context, "compress_refusal", None))
         self._note_deadline_after_ingest(state)
-        state.working_messages = self._without_known_head_copies(state.working_messages)
+        state.working_messages = self._without_known_head_copies(
+            state.working_messages, rebuilt_heads=state.rebuilt_heads,
+        )
+        # A cleanup-only return can emit the rebuilt head without assembly.
+        for head in state.rebuilt_heads:
+            self._pending_emission_candidates.append({
+                "kind": "summary", "span": head["content"], "full_identity": _emission_identity(head), "row": head,
+            })
         if self._stuck_window_reset_enabled:
             state.window_reset_input = (state.working_messages, messages, host_pairs)
             if _compaction_binding_check.get()[0] is self:
@@ -3490,7 +3498,10 @@ class CompactionMixin:
             and state.observed_prompt_tokens >= self.threshold_tokens
         )
         state.anchor_source_messages = list(state.working_messages)
-        state.pressure_messages = messages if len(messages) == len(state.working_messages) else state.working_messages
+        state.pressure_messages = (
+            messages if not state.rebuilt_heads and len(messages) == len(state.working_messages)
+            else state.working_messages
+        )
         state.estimated_active_tokens = (
             state.observed_prompt_tokens
             if state.observed_prompt_tokens is not None and state.observed_prompt_tokens > 0
@@ -3813,11 +3824,17 @@ class CompactionMixin:
             return "break", None
 
         leaf.candidate_start = leaf.leading_anchor_count
-        while leaf.candidate_start < leaf.fresh_tail_start and (
-            self._is_replayed_context_scaffold_message(state.working_messages[leaf.candidate_start])
-            if self._compress_occurrences is None  # no v4 proof in force: the rc4 contract
-            else self._compress_occurrences.get(id(state.working_messages[leaf.candidate_start]), (None, ()))[1] is None
-        ):
+        rebuilt_head_ids = {id(head) for head in state.rebuilt_heads}
+        while leaf.candidate_start < leaf.fresh_tail_start:
+            row = state.working_messages[leaf.candidate_start]
+            if id(row) not in rebuilt_head_ids:
+                scaffold = (
+                    self._is_replayed_context_scaffold_message(row)
+                    if self._compress_occurrences is None  # no v4 proof in force: the rc4 contract
+                    else self._compress_occurrences.get(id(row), (None, ()))[1] is None
+                )
+                if not scaffold:
+                    break
             leaf.candidate_start += 1
         # #457: a retry replays rows a cancelled attempt already committed; drop
         # those with the scaffold, keeping any row committed lineage does not hold.
@@ -3871,11 +3888,11 @@ class CompactionMixin:
                 return "break", None
             state.no_call_only, adopt_before_stop = True, False
         if drops:
-            leaf.publication_excluded_store_ids.extend(
-                self._get_store_ids_for_messages(
-                    state.working_messages[leaf.leading_anchor_count:leaf.candidate_start]
-                )
-            )
+            scaffold = state.working_messages[leaf.leading_anchor_count:leaf.candidate_start]
+            if rebuilt_head_ids:
+                scaffold = [row for row in scaffold if id(row) not in rebuilt_head_ids]
+            if scaffold or not rebuilt_head_ids:
+                leaf.publication_excluded_store_ids.extend(self._get_store_ids_for_messages(scaffold))
             state.dropped_replayed_scaffold_messages = True
             state.working_messages = [message for index, message in enumerate(state.working_messages) if index not in drops]
             state.pressure_messages = [message for index, message in enumerate(state.pressure_messages) if index not in drops]
