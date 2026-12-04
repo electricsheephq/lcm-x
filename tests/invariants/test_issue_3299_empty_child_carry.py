@@ -1,5 +1,6 @@
 """#3299: UID replay in an empty compression child preserves parent carry."""
 
+import json
 import sqlite3
 from collections import Counter
 from contextlib import contextmanager
@@ -225,3 +226,26 @@ def test_carry_across_second_rotation(tmp_path, monkeypatch, edit_grandchild):
             remaining = _carry(engine, GRANDCHILD)
             assert remaining.keys() == kept
             assert {row["session_id"] for row in remaining.values()} == {PARENT, CHILD}
+
+
+def _break_proof_match(engine, session):
+    """The proof stops matching the host list (every effective digest replaced), so the bind takes R2."""
+    key = f"compaction_commit_proof:{session}"
+    payload = engine._store.read_metadata_json(key)
+    for name in [name for name in payload if name.startswith("effective_sha256")]:
+        payload[name] = ["0" * 64 for _ in payload[name]]
+    with engine._store.atomic(immediate=True):
+        engine._store.write_metadata_json([key], json.dumps(payload, sort_keys=True))
+
+
+def test_uid_prefix_covering_the_whole_carry_keeps_it(tmp_path, monkeypatch):
+    # Review of #3301 (Nit 1): every carried row resolves by uid but the proof does not match, so R2 runs and its
+    # kept ranges equal the stored carry. Base R2 cleared the carry here and the child lost all 16 parent rows.
+    with _empty_child(tmp_path, monkeypatch, restart=True) as (engine, child):
+        expected = _carry(engine, CHILD)
+        _break_proof_match(engine, CHILD)
+        _append(engine, child, [{"role": "assistant", "content": "reply to T16"}])
+        assert _reachability(engine, CHILD, expected) == ([], [])
+        for i in range(17, 20):
+            _append(engine, child, _turn(i))
+        assert _reachability(engine, CHILD, expected, _compress(engine, child)) == ([], [])
