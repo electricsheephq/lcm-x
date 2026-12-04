@@ -360,8 +360,6 @@ def _d5_walk(home, monkeypatch, shape, restored, *, mode="on", default_max=False
 
 
 @pytest.mark.parametrize("restored", [70, 700], ids=["fits", "over"])
-@pytest.mark.xfail(strict=True, raises=AssertionError,
-                   reason="Step C restores the full tool result and cuts the leaf at the tool-group boundary")
 def test_d5_carrier_and_user_walk_extent(lineage, monkeypatch, restored):
     user, _ = _d5_walk(lineage, monkeypatch, "user", restored)
     carrier, _ = _d5_walk(lineage, monkeypatch, "carrier", restored)
@@ -376,8 +374,6 @@ def test_d5_recognition_off_keeps_head_budget(lineage, monkeypatch, mode):
     assert (extent, budget) == (("UMARK", "CMARK"), full_chunk)
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError,
-                   reason="Step C substitutes the stored result for the visible tool placeholder in the leaf")
 def test_d5_default_max_keeps_head_extent(lineage, monkeypatch):
     extent, _ = _d5_walk(lineage, monkeypatch, "carrier", 70, default_max=True)
     assert extent == ("UMARK", "CMARK", "RMARK")
@@ -428,8 +424,6 @@ def _d6_passes(home, monkeypatch, arm, *, system, plain):
         return records, texts
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError,
-                   reason="Step C restores the tool result in the carrier-led leaf")
 def test_d6_carrier_led_passes_advance(lineage, monkeypatch):
     records, texts = _d6_passes(lineage, monkeypatch, "carrier", system=False, plain=True)
     assert all(after > before and leaves == 1 and fit == (False,) and

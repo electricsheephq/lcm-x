@@ -1,4 +1,4 @@
-"""Two-tree UID differential. Set PORTA_MAIN_REF to the detached 5948585c checkout.
+"""Two-tree UID differential. Set PORTA_MAIN_REF to the detached 6e4cbadd checkout.
 
 The lane checkout is discovered automatically. PORTA_UID_ON_REF optionally supplies the
 detached cf36ccb7 checkout for the same workload in mode on.
@@ -21,7 +21,7 @@ import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
 REFS = ROOT.parent / "refs"
-MAIN = "5948585c4f807d9bdef14f54261d25f5079d94d8"
+MAIN = "6e4cbadd6b56db0c9afaee43eee51cdcd6335735"
 RELEASE = "cf36ccb79adbac1c2cbcbe94b371de4260ae9a5d"
 SEED = 2815005
 ORIGINAL_CASE_COUNT = 208
@@ -354,6 +354,18 @@ def _run(tree, home, mode, output):
     return [json.loads(line) for line in output.read_text().splitlines()]
 
 
+def _known_main_storage_difference(change, before, after):
+    """#3013 (7bcaa80d3) stores the otherwise unproven stub-first caller on main."""
+    cases = {(212, "stub-first-head"), (213, "stub-first-carrier")}
+    if (change["case"], change["at"]) not in cases or change["fields"] != ["bindings", "rows"]:
+        return False
+    store_id = before["rows"][-1][0] + 1
+    lineage = before["bindings"][-1][2]
+    row = [store_id, "S", "assistant", _digest(""), None]
+    binding = [store_id, "port-b-unanswered", lineage, "canonical", 1, "stored_new", 1_700_001_000.0, None, 0]
+    return after["rows"] == [*before["rows"], row] and after["bindings"] == [*before["bindings"], binding]
+
+
 def _compare(tmp_path, mode, variable, name, sha):
     explicit = os.environ.get(variable)
     ref = Path(explicit).resolve() if explicit else REFS / name
@@ -376,7 +388,12 @@ def _compare(tmp_path, mode, variable, name, sha):
                              if before.get(stage, {}).get(k) != after.get(stage, {}).get(k)))
     ]
     (tmp_path / "differences.json").write_text(json.dumps(differences, indent=2) + "\n")
-    assert not differences, f"{mode}: {len(differences)} differing checkpoints; see {tmp_path}/differences.json"
+    unexplained = [
+        change for change in differences
+        if mode != "on" or not _known_main_storage_difference(
+            change, expected[change["case"]].get(change["at"], {}), actual[change["case"]].get(change["at"], {}))
+    ]
+    assert not unexplained, f"{mode}: {len(unexplained)} unexplained checkpoints; see {tmp_path}/differences.json"
 
 
 @pytest.mark.parametrize("mode", ("unset", "shadow"))
