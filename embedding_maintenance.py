@@ -408,6 +408,7 @@ def _run_pass(
             return "stopped", None
         if name in held_corpora:
             outcomes.append(f"{name}=cloud_no_progress_cooldown")
+            failures.append(f"{name}: previous request made no progress")
             continue
         embedded = 0
         if sliced and time.monotonic() >= slice_state["deadline"]:
@@ -519,7 +520,10 @@ def _continue_cloud_catchup(identity, state, results, progress, remaining):
         delay = min(3600.0, retry_after) if retry_after > 0 else 60.0
         if not progress and state.get("rate_limited"):
             with _STATE_LOCK:
-                _CLOUD_NO_PROGRESS_UNTIL[identity] = time.monotonic() + delay
+                now = time.monotonic()
+                _CLOUD_NO_PROGRESS_UNTIL[identity] = now + delay
+                if state.get("retry_uncertain") is not None:
+                    _CLOUD_UNCERTAIN_RETRY_AT[identity] = now + _CLOUD_UNCERTAIN_RETRY_INTERVAL_S
             return
         if state.get("retry_uncertain") is not None:
             # The 429 returned the dispatched rows to uncertain with a new updated_at.
