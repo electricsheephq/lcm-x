@@ -90,12 +90,13 @@ def test_paired_arm_command_and_report(tmp_path, monkeypatch, seed_env, with_con
     assert f"176 {name}-open@trial" in (out / "views.md").read_text()
 
 
-@pytest.mark.parametrize(("spec", "model", "effort"), [
-    ("codex:fixture-model", "fixture-model", "low"),
-    ("codex:fixture-model:high", "fixture-model", "high"),
-    ("claude:fixture-model", "fixture-model", None),
+@pytest.mark.parametrize(("spec", "model", "effort", "used"), [
+    ("codex:fixture-model", "fixture-model", "low", "medium"),
+    ("codex:fixture-model:high", "fixture-model", "high", "high"),
+    ("claude:fixture-model", "fixture-model", None, None),
 ])
-def test_summary_route_runs_stubbed_subprocess(tmp_path, monkeypatch, spec, model, effort):
+def test_summary_route_runs_stubbed_subprocess(tmp_path, monkeypatch, spec, model, effort, used):
+    """An effort written in the route wins over the request's; without one the request's effort is used."""
     from s2.s2lib import c1_budget, seam
 
     monkeypatch.setenv("TRACK_S_OUT", str(tmp_path))
@@ -119,12 +120,12 @@ def test_summary_route_runs_stubbed_subprocess(tmp_path, monkeypatch, spec, mode
     kind = spec.split(":")[0]
     assert seam.lane_route(spec) == dict(kind=kind, model=model, effort=effort)
     seam.set_lane(spec, tmp_path / "lane")
-    assert seam.call_llm(messages=[{"role": "user", "content": "fixture"}], timeout=11).choices[0].message.content == (
-        "fixture summary")
+    assert seam.call_llm(messages=[{"role": "user", "content": "fixture"}], timeout=11,
+                         reasoning_config={"effort": "medium"}).choices[0].message.content == "fixture summary"
     cmd, timeout = seen.pop()
     assert timeout == 11
     if effort:
-        assert cmd[cmd.index("-m") + 1] == model and f"model_reasoning_effort={effort}" in cmd
+        assert cmd[cmd.index("-m") + 1] == model and f"model_reasoning_effort={used}" in cmd
     else:
         assert cmd[cmd.index("--model") + 1] == model
         assert (claude.MODEL, claude.CALL_TIMEOUT_S) == (saved_model, saved_timeout)
@@ -485,3 +486,65 @@ def test_loss_table_splits_every_miss_three_ways():
     assert cell["wrong_value"] + cell["abstained"] + cell["right_value_incomplete"] == \
         cell["absent"] + cell["present_not_answered"] == 3
     assert views.miss_kind("Z") == "wrong_value"
+
+
+def test_frozen_coverage_raw_presence_uses_normalized_gold(tmp_path, monkeypatch):
+    """A fact counts as raw only when its normalised value is in a raw row of the view."""
+    from test_eval2_harness import TRACK, module
+
+    runner = module(TRACK / "s2/run_s_lcmx.py", monkeypatch, tmp_path)
+    db = tmp_path / "store.db"
+    sources = [dict(id="R0", role="user", tool_call_id=None, content="Current name: Blue-Atlas."),
+               dict(id="R1", role="tool", tool_call_id="call-1", content="Current name: Red-Cedar.")]
+    facts = [dict(id=f"F{i}", **{"class": "name"}, row_index=i, row_id=row["id"], row_role=row["role"],
+                  value=row["content"].split(": ")[1].rstrip(".")) for i, row in enumerate(sources)]
+    with sqlite3.connect(db) as conn:
+        conn.executescript("""
+            CREATE TABLE messages (store_id, session_id, role, content, tool_call_id);
+            CREATE TABLE summary_nodes (
+                node_id, session_id, depth, source_type, source_ids, token_count, source_token_count, summary);
+        """)
+        conn.executemany("INSERT INTO messages VALUES (?, 'fixture', ?, ?, ?)",
+                         [(i + 11, row["role"], row["content"], row["tool_call_id"]) for i, row in enumerate(sources)])
+    # The view keeps R0 reworded (same value, other case) and only a stub of the tool reply with the same call id.
+    view = [dict(role="user", content="current name: BLUE ATLAS"),
+            dict(role="tool", tool_call_id="call-1", content="[large output stubbed]")]
+    snap = dict(row=1, view=view, db=db, home=tmp_path, sids=("fixture",))
+    coverage, _frozen = runner.frozen_coverage(SimpleNamespace(system="", rows=sources), snap, facts)
+    items = {f["id"]: f for f in coverage["facts"]}
+    assert items["F0"]["raw"] and not items["F1"]["raw"]
+
+
+def _loss_fixture(tmp_path, coverage):
+    run = tmp_path / "run"
+    (run / "cp-304").mkdir(parents=True)
+    (run / "cp-304" / "coverage.json").write_text(json.dumps(coverage))
+    return run
+
+
+def test_checkpoint_loss_reports_facts_by_frontier_depth(tmp_path):
+    nodes = [dict(node_id=1, depth=0, source_ids=[11], token_count=10, source_token_count=40),
+             dict(node_id=2, depth=0, source_ids=[12], token_count=10, source_token_count=40),
+             dict(node_id=3, depth=1, source_ids=[1, 2], token_count=5, source_token_count=20)]
+    facts = [dict(id="A", **{"class": "c"}, frontier=dict(node_id=3, depth=1), gold_in_summary_view=True, raw=False),
+             dict(id="B", **{"class": "c"}, frontier=dict(node_id=3, depth=1), gold_in_summary_view=False, raw=False),
+             dict(id="C", **{"class": "c"}, frontier=None, gold_in_summary_view=False, raw=True),
+             dict(id="D", **{"class": "c"}, frontier=None, gold_in_summary_view=False, raw=False)]
+    run = _loss_fixture(tmp_path, dict(nodes=nodes, facts=facts, frontier_node_ids=[3]))
+    data = views.checkpoint_loss(run, "cp-304", "ARM", (), (), [], {"ARM": dict(A=True, B=False, C=True, D=False)})
+    assert data["facts_by_frontier_depth"] == {"1": 2, "raw": 1, "none": 1}
+    assert data["max_depth"] == 1
+    text = "\n".join(views.loss_markdown(data))
+    assert "1: 2, none: 1, raw: 1" in text and "uncompacted" not in text
+    empty = views.checkpoint_loss(_loss_fixture(tmp_path / "e", dict(nodes=[], facts=[], frontier_node_ids=[])),
+                                  "cp-304", "ARM", (), (), [], {})
+    assert empty["max_depth"] is None and "uncompacted" in "\n".join(views.loss_markdown(empty))
+
+
+def test_loss_map_fault_is_recorded_not_fatal(tmp_path):
+    run = _loss_fixture(tmp_path, dict(error="ValueError: fixture", nodes=[], facts=[]))
+    with pytest.raises(ValueError, match="fixture"):
+        views.checkpoint_loss(run, "cp-304", "ARM", (), (), [], {})
+    data = views.safe_checkpoint_loss(run, "cp-304", "ARM", (), (), [], {})
+    assert data == {"loss_error": "ValueError: coverage of ARM: ValueError: fixture"}
+    assert views.safe_checkpoint_loss(tmp_path / "missing", "cp-304", "ARM", (), (), [], {})["loss_error"]

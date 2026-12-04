@@ -137,6 +137,8 @@ def set_lane(name: str, scratch: Path, *, default_effort=None):
     else:
         lane = CodexEffortLane(name, route["model"], scratch,
                               default_effort=default_effort if name in CODEX_MODELS else route["effort"])
+        if name.count(":") == 2:  # codex:<model>:<effort> names its effort, which wins over each request's effort
+            lane.forced_effort = route["effort"]
     _LANE["lane"] = lane
     return lane
 
@@ -211,7 +213,8 @@ class CodexEffortLane:
         (work := base / "work").mkdir(parents=True)
         prompt, out = base / "prompt.txt", base / "last-message.txt"
         prompt.write_text(lanes.flat_prompt(system, user_parts))
-        eff = effort or self.default_effort or ("low" if os.environ.get("C1_BUDGET_ROOT") else "medium")
+        eff = (getattr(self, "forced_effort", None) or effort or self.default_effort
+               or ("low" if os.environ.get("C1_BUDGET_ROOT") else "medium"))
         limit = float(timeout or lanes.CALL_TIMEOUT_S)
         cmd = ["codex", "exec", "--ephemeral", "--skip-git-repo-check", "--sandbox", "read-only", "-m", self.model,
                "-c", f"model_reasoning_effort={eff}", "-c", 'service_tier="default"', "--output-last-message", str(out), "-"]

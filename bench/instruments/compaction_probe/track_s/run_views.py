@@ -320,6 +320,8 @@ def compression_by_depth(nodes):
 def checkpoint_loss(run, cp, arm, open_names, controls, facts, scored, right=None, classes=None):
     right, classes = right or {}, classes or {}
     coverage = load(run / cp / "coverage.json")
+    if coverage.get("error"):
+        raise ValueError(f"coverage of {arm}: {coverage['error']}")
     nodes = coverage["nodes"]
     loss = {arm: loss_table(coverage["facts"], scored.get(arm, {}), right=right.get(arm), classes=classes.get(arm))}
     for name in controls:
@@ -331,9 +333,15 @@ def checkpoint_loss(run, cp, arm, open_names, controls, facts, scored, right=Non
         loss[name] = loss_table(raw_facts, scored.get(name, {}), right=right.get(name), classes=classes.get(name))
     for name in open_names:
         opened = load(run / "views" / name / cp / "coverage.json")
+        if opened.get("error"):
+            raise ValueError(f"coverage of {name}: {opened['error']}")
         loss[name] = loss_table(opened["facts"], scored.get(name, {}), plain=scored.get(arm, {}),
                                 right=right.get(name), classes=classes.get(name))
+    depth_of = {fact["id"]: ("raw" if fact.get("raw") else
+                             str((fact.get("frontier") or {}).get("depth")) if fact.get("frontier") else "none")
+                for fact in coverage["facts"]}
     return dict(loss_by_view=loss, max_depth=max((node["depth"] for node in nodes), default=None),
+                facts_by_frontier_depth=dict(Counter(depth_of.values())),
                 node_count_by_depth=dict(Counter(str(node["depth"]) for node in nodes)),
                 leaf_compression=compression_stats([(n["source_token_count"], n["token_count"])
                                                     for n in nodes if n["depth"] == 0]),
@@ -417,8 +425,16 @@ def report_checkpoint(run, material, material_sha, facts, out, checkpoint, basel
     truth_sha = hashlib.sha256(json.dumps(truth).encode()).hexdigest() if truth is not None else None
     return dict(snapshot_sha256=snap, truth_sha256=truth_sha,
                 views=views, open_tools=open_tools, flips=flips, plain_baseline=comparison,
-                **(checkpoint_loss(run, cp, arm, open_names, controls, facts, scored, right_by_view, classes_by_view)
-                   if coverage else {}))
+                **(safe_checkpoint_loss(run, cp, arm, open_names, controls, facts, scored, right_by_view,
+                                        classes_by_view) if coverage else {}))
+
+
+def safe_checkpoint_loss(*args):
+    """A loss-map fault is recorded beside the scores; it never discards the scored views."""
+    try:
+        return checkpoint_loss(*args)
+    except Exception as exc:  # noqa: BLE001
+        return dict(loss_error=f"{type(exc).__name__}: {exc}"[:400])
 
 
 def score_flips(plain, opened):
@@ -504,6 +520,8 @@ def markdown(report):
                 if name == open_name or name in variants:
                     prefix = f"{name} — " if variants else ""
                     out.append(f"- {prefix}Gold strings present only in open tool replies: {len(view['tool_only'])}.")
+        if data.get("loss_error"):
+            out.extend(["", f"Loss map unavailable at this checkpoint: {data['loss_error']}"])
         if "loss_by_view" in data:
             out.extend(loss_markdown(data))
             out.extend(compression_markdown(data, report.get("reference_compression")))
@@ -552,7 +570,10 @@ def loss_markdown(data):
                          f"{counts['answered']} | {counts['recovered_by_tool_view']} | {counts['wrong_value']} | "
                          f"{counts['abstained']} | {counts['right_value_incomplete']} |")
     depth = data["max_depth"]
-    lines.extend(["", "### Nodes by depth", "", f"Maximum depth reached: {depth if depth is not None else '—'}.", "",
+    by_depth = ", ".join(f"{k}: {v}" for k, v in sorted(data.get("facts_by_frontier_depth", {}).items()))
+    lines.extend(["", "### Nodes by depth", "", f"Maximum depth reached: {depth if depth is not None else '—'}."
+                  + ("" if depth is not None else " No summary node at this checkpoint: the view is uncompacted.")
+                  + f" Facts by the depth of the node covering them: {by_depth or '—'}.", "",
                   "| Depth | Nodes |", "| ---: | ---: |"])
     for depth, count in data["node_count_by_depth"].items():
         lines.append(f"| {depth} | {count} |")

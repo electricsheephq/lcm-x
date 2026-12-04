@@ -468,11 +468,8 @@ def frozen_coverage(run, snap, facts):
         while frontier is not None and frontier not in visible:
             frontier = parents.get(frontier)
         gold = normalize(fact["value"].split(" because ", 1)[0])
-        present_raw = any(
-            role == row["role"] and (row["content"] in text or
-                                     row["role"] == "tool" and call_id == row["tool_call_id"])
-            for role, call_id, text in raw
-        )
+        # The value must be visible in a raw row of the view (the same normalisation as the summary half).
+        present_raw = bool(gold) and any(gold in normalize(text) for _role, _call_id, text in raw)
         details.append(dict(id=fact["id"], **{"class": fact["class"]}, source_store_id=store_id,
                             leaf=node_ref(leaf), frontier=node_ref(frontier),
                             gold_in_leaf=bool(gold and gold in summaries.get(leaf, "")),
@@ -928,9 +925,12 @@ def main():
         error = None
         if store_backed and man.get("material_version") == "track-s-v3" and (args.paired_views or arm["base"] in A.DEEP_ARMS):
             if "coverage" not in cp:
-                coverage, frozen = frozen_coverage(run, cp, jload(sdir / "facts.json"))
+                try:  # a coverage fault is recorded, never fatal to the run
+                    coverage, frozen = frozen_coverage(run, cp, jload(sdir / "facts.json"))
+                    (out / "frozen-summaries.json").write_text(json.dumps(frozen, indent=1))
+                except Exception as exc:  # noqa: BLE001
+                    coverage = {"error": f"{type(exc).__name__}: {exc}"[:400], "nodes": [], "facts": []}
                 cp["coverage"] = coverage
-                (out / "frozen-summaries.json").write_text(json.dumps(frozen, indent=1))
             (out / "coverage.json").write_text(json.dumps(cp["coverage"], indent=1))
         try:
             res = probe(run, cp_view, checkpoint_reader, store_backed, cp)

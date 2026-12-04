@@ -114,6 +114,12 @@ for a configured ratio of 12:1. Fan-in 3 stopped at depth 2 in the seed-1 fake
 fill replay, so d3 uses fan-in 2. A sweep can merge beyond its preferred depth
 if the frontier stays above target. The prefix targets calibrate the offline
 experiment, and each report shows the depth and node counts it observed.
+The depth contrast is at row 304 only: in the deep arms the product's first
+event before row 176 only stubs large outputs, so row 176 is uncompacted (no
+summary node). Each checkpoint reports the facts by the depth of the node that
+covers them (`facts_by_frontier_depth`; `raw` when still uncompacted, `none`
+when neither). A coverage or loss-map fault is recorded (`coverage.json`
+`error`, `loss_error` in `views.json`) and never discards the scored views.
 Use the same non-secret summary settings across arms by passing a JSON object
 in `S2_DEEP_EXTRA_ENV`.
 The engine receives only `LCM_*` entries from this object, and the run summary
@@ -121,8 +127,9 @@ records the selected values.
 
 Use `--lane codex:<model>[:<effort>]` or `--lane claude:<model>` with
 `--reader sol-low`. Codex effort defaults to low and accepts low, medium, or
-high. A compression request's explicit effort takes precedence over the lane
-default. Set `S2_READER_EFFORT` for the plain reader and
+high. An effort written in the route (`codex:<model>:<effort>`) is used for every
+summary call; without one, a compression request's own effort takes precedence
+over the low default. Set `S2_READER_EFFORT` for the plain reader and
 `S2_SECOND_PASS_READER_EFFORT` for re-asks. Both accept low or medium, and re-asks
 inherit the plain effort by default.
 
