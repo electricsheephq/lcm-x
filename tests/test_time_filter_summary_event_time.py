@@ -163,8 +163,8 @@ def test_summary_time_filter_reaches_past_newer_matches(grep_engine):
     assert _summary_ids(result) == [inside]
     match_query = next(sql for sql in statements if "nodes_fts MATCH" in sql)
     before_limit = match_query.split("LIMIT", 1)[0]
-    assert "COALESCE(n.earliest_at, n.created_at) <=" in before_limit
-    assert "COALESCE(n.latest_at, n.created_at) >=" in before_limit
+    assert "COALESCE(n.earliest_at, n.latest_at, n.created_at) <=" in before_limit
+    assert "COALESCE(n.latest_at, n.earliest_at, n.created_at) >=" in before_limit
 
 
 def test_summary_that_spans_the_entire_window_is_found(grep_engine):
@@ -204,6 +204,41 @@ def test_unscoped_dag_search_uses_created_at_for_missing_event_times(grep_engine
     ))
 
     assert [node.node_id for node in dag.search(QUERY, time_from=DAY.timestamp())] == [inside]
+
+
+@pytest.mark.parametrize("endpoint", ["earliest_at", "latest_at"])
+def test_summary_time_bounds_use_the_only_recorded_endpoint(grep_engine, endpoint):
+    start = DAY.timestamp()
+    end = (DAY + timedelta(days=1)).timestamp()
+    created_at = start - 100 if endpoint == "earliest_at" else end + 100
+    inside = grep_engine._dag.add_node(SummaryNode(
+        session_id=grep_engine.current_session_id, summary=QUERY, created_at=created_at,
+        **{endpoint: (start + end) / 2},
+    ))
+    for outside in (start - 1, end + 1):
+        grep_engine._dag.add_node(SummaryNode(
+            session_id=grep_engine.current_session_id, summary=QUERY, created_at=start + 1,
+            **{endpoint: outside},
+        ))
+
+    assert _summary_ids(_grep(grep_engine, **WINDOW)) == [inside]
+
+
+def test_unbounded_dag_search_keeps_the_existing_recency_order(grep_engine):
+    dag = grep_engine._dag
+    written_later = dag.add_node(SummaryNode(summary=QUERY, earliest_at=100, created_at=500))
+    covered_later = dag.add_node(SummaryNode(summary=QUERY, latest_at=300, created_at=600))
+    statements = []
+    dag.connection.set_trace_callback(statements.append)
+    try:
+        nodes = dag.search(QUERY)
+    finally:
+        dag.connection.set_trace_callback(None)
+
+    assert [node.node_id for node in nodes] == [written_later, covered_later]
+    match_query = next(sql for sql in statements if "nodes_fts MATCH" in sql)
+    assert "AND COALESCE" not in match_query
+    assert "ORDER BY COALESCE(n.latest_at, n.created_at) DESC LIMIT" in match_query
 
 
 @pytest.mark.parametrize("mode", ["semantic", "hybrid"])

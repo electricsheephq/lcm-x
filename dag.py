@@ -187,8 +187,10 @@ class SummaryDAG:
 
     DELETE_SESSION_SCOPE_TABLE = _DELETE_SESSION_SCOPE_TABLE
     _search_node_select = _NODE_SELECT_N
-    _search_earliest_sql = "COALESCE(n.earliest_at, n.created_at)"
-    _search_latest_sql = "COALESCE(n.latest_at, n.created_at)"
+    _search_recency_sql = "COALESCE(n.latest_at, n.created_at)"
+    _search_earliest_sql = "COALESCE(n.earliest_at, n.latest_at, n.created_at)"
+    _search_latest_sql = "COALESCE(n.latest_at, n.earliest_at, n.created_at)"
+    _bounded_search_projection: tuple[str, str] | None = None
 
     def __init__(self, db_path: str | Path):
         self.db_path = Path(db_path)
@@ -680,6 +682,11 @@ class SummaryDAG:
 
     # -- Search -------------------------------------------------------------
 
+    def _summary_search_projection(self, time_bounded: bool) -> tuple[str, str]:
+        if time_bounded and self._bounded_search_projection is not None:
+            return self._bounded_search_projection
+        return self._search_node_select, self._search_recency_sql
+
     def _summary_search_overlap(
         self, time_from: float | None, time_to: float | None,
     ) -> tuple[list[str], list[float]]:
@@ -710,7 +717,8 @@ class SummaryDAG:
           session-level source presence
         - mixed-source nodes may match more than one ``source`` filter
         - ``time_from`` and ``time_to`` require overlap with the inclusive
-          covered event span, falling back to ``created_at`` for missing endpoints
+          covered event span. A missing endpoint uses the other endpoint, then
+          ``created_at`` if neither is available.
         """
         safe_query = sanitize_fts5_query(query, agent_operators=agent_operators, allow_operators=allow_operators)
         syntax_retried = False
@@ -728,7 +736,8 @@ class SummaryDAG:
 
         overlap_clauses, overlap_params = self._summary_search_overlap(time_from, time_to)
         overlap_sql = "".join(f" AND {clause}" for clause in overlap_clauses)
-        order_by = _build_search_order_by(sort, self._search_latest_sql)
+        node_select, recency_sql = self._summary_search_projection(bool(overlap_clauses))
+        order_by = _build_search_order_by(sort, recency_sql)
         fetch_limit = compute_search_fetch_limit(limit, terms, phrases)
         candidate_cap = compute_search_candidate_cap(limit)
         apply_directness_adjustment = should_apply_directness_rank_adjustment(terms, phrases)
@@ -742,7 +751,7 @@ class SummaryDAG:
                 with self._db_lock:
                     if session_id is not None:
                         rows = self._conn.execute(
-                            f"""SELECT {self._search_node_select}, rank as search_rank FROM nodes_fts fts
+                            f"""SELECT {node_select}, rank as search_rank FROM nodes_fts fts
                                JOIN summary_nodes n ON n.node_id = fts.rowid
                                WHERE nodes_fts MATCH ? AND n.session_id = ?{overlap_sql}
                                ORDER BY {order_by} LIMIT ? OFFSET ?""",
@@ -750,7 +759,7 @@ class SummaryDAG:
                         ).fetchall()
                     else:
                         rows = self._conn.execute(
-                            f"""SELECT {self._search_node_select}, rank as search_rank FROM nodes_fts fts
+                            f"""SELECT {node_select}, rank as search_rank FROM nodes_fts fts
                                JOIN summary_nodes n ON n.node_id = fts.rowid
                                WHERE nodes_fts MATCH ?{overlap_sql}
                                ORDER BY {order_by} LIMIT ? OFFSET ?""",
@@ -830,6 +839,7 @@ class SummaryDAG:
             args.append(f"%{escape_like(term)}%")
         where.append("(" + " OR ".join(like_clauses) + ")")
         overlap_clauses, overlap_params = self._summary_search_overlap(time_from, time_to)
+        node_select, _ = self._summary_search_projection(bool(overlap_clauses))
         where.extend(overlap_clauses)
         args.extend(overlap_params)
         fetch_limit = compute_like_fallback_fetch_limit(limit, terms, phrases)
@@ -843,7 +853,7 @@ class SummaryDAG:
         while True:
             with self._db_lock:
                 rows = self._conn.execute(
-                    f"""SELECT {self._search_node_select} FROM summary_nodes n
+                    f"""SELECT {node_select} FROM summary_nodes n
                         WHERE {' AND '.join(where)}
                         LIMIT ? OFFSET ?""",
                     [*base_args, fetch_limit, offset],

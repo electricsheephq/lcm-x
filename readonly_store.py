@@ -28,7 +28,7 @@ from pathlib import Path
 from typing import Any
 
 from .config import LCMConfig
-from .dag import SummaryDAG, _NODE_SELECT_WITHOUT_EVENT_SPAN, build_nodes_fts_spec
+from .dag import SummaryDAG, _NODE_COLUMNS, _NODE_SELECT_WITHOUT_EVENT_SPAN, build_nodes_fts_spec
 from .db_bootstrap import (
     SCHEMA_VERSION,
     _fts_missing_triggers,
@@ -367,10 +367,22 @@ class ReadOnlySummaryDAG(_CloseWithoutCheckpoint, SummaryDAG):
         self._fts_usable = bool(fts_usable)
         self._provenance_table = bool(provenance_table)
         columns = {row[1] for row in conn.execute("PRAGMA table_info(summary_nodes)").fetchall()}
-        if not {"earliest_at", "latest_at"} <= columns:
-            # Unlike the writer, the reader cannot add missing event-time columns.
+        missing_span_columns = {"earliest_at", "latest_at"} - columns
+        if missing_span_columns:
+            # Preserve the projection and recency order of unbounded searches on legacy stores.
             self._search_node_select = _NODE_SELECT_WITHOUT_EVENT_SPAN
+            self._search_recency_sql = "n.created_at"
             self._search_earliest_sql = self._search_latest_sql = "n.created_at"
+        if len(missing_span_columns) == 1:
+            present_column = "earliest_at" if "earliest_at" in columns else "latest_at"
+            endpoint_sql = f"COALESCE(n.{present_column}, n.created_at)"
+            self._search_earliest_sql = self._search_latest_sql = endpoint_sql
+            node_select = ", ".join(
+                f"NULL AS {column}" if column in missing_span_columns else f"n.{column}"
+                for column in _NODE_COLUMNS
+            )
+            recency_sql = endpoint_sql if present_column == "latest_at" else "n.created_at"
+            self._bounded_search_projection = node_select, recency_sql
 
     def search(self, query: str, session_id: str | None = None, limit: int = 20,
                sort: str | None = None, source: str | None = None, *,
