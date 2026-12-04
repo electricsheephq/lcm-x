@@ -181,13 +181,65 @@ def test_expand_opens_shortened_and_omitted_nodes_across_sessions(recent_parts):
         assert [message["content"] for message in expanded["expanded"]] == [content]
 
 
+def test_escape_heavy_day_keeps_all_ten_previews(recent_parts):
+    engine, rollups = recent_parts
+    content = '"\n' * 500
+    ids = [
+        _add_leaf(engine, DAY + timedelta(hours=hour), content)
+        for hour in range(10, 0, -1)
+    ]
+    rollups.drain_invalidations()
+
+    raw = lcm_recent({"period": f"date:{DAY.date()}", "limit": 10}, engine=engine)
+    result = json.loads(raw)
+
+    assert [section["node_id"] for section in result["sections"]] == ids
+    previews = {section["content"] for section in result["sections"]}
+    assert len(previews) == 1
+    preview = previews.pop()
+    assert 300 <= len(preview) < len(content)
+    assert content.startswith(preview)
+    assert all(section["content_truncated"] for section in result["sections"])
+    assert "omitted_node_ids" not in result
+    assert len(raw) <= result["char_limit"] < len(raw) + 2 * len(ids)
+
+
+def test_default_limit_keeps_a_preview_when_cross_session_ids_overflow(recent_parts):
+    engine, rollups = recent_parts
+    previous = _use_finalized_session(engine, "01234567-89ab-cdef-0123-456789abcdef")
+    content = "zindle " * 300
+    ids = [
+        _add_leaf(
+            engine, DAY + timedelta(seconds=second), content,
+            session_id=previous if second % 2 else engine.current_session_id,
+        )
+        for second in range(800, 0, -1)
+    ]
+    rollups.drain_invalidations()
+
+    raw = lcm_recent({"period": f"date:{DAY.date()}"}, engine=engine)
+    result = json.loads(raw)
+
+    assert len(raw) <= result["char_limit"]
+    assert result["total_sections"] == len(ids)
+    assert result["returned_sections"] == 1
+    section, = result["sections"]
+    assert section["node_id"] == ids[0]
+    assert len(section["content"]) >= 300
+    assert content.startswith(section["content"])
+    listed = result["omitted_node_ids"]
+    assert 0 < len(listed) < len(ids) - 1
+    assert listed == ids[1:1 + len(listed)]
+    assert result["omitted_node_ids_truncated"] is True
+
+
 def test_char_cap_flags_incomplete_ids_when_the_full_list_cannot_fit(recent_parts, monkeypatch):
     engine, rollups = recent_parts
-    cap = 650
+    cap = 850
     monkeypatch.setattr(tools, "_LCM_RECENT_MAX_RESPONSE_CHARS", cap)
     ids = [
         _add_leaf(engine, DAY + timedelta(minutes=minute), f"zindle {minute}")
-        for minute in range(60, 0, -1)
+        for minute in range(100, 0, -1)
     ]
 
     rollups.drain_invalidations()
@@ -196,11 +248,13 @@ def test_char_cap_flags_incomplete_ids_when_the_full_list_cannot_fit(recent_part
 
     assert len(raw) <= cap
     assert result["total_sections"] == len(ids)
-    assert result["returned_sections"] == 0
-    assert result["sections"] == []
+    assert result["returned_sections"] == 1
+    section, = result["sections"]
+    assert section["node_id"] == ids[0]
+    assert section["content"] == "zindle 100"
     omitted = result["omitted_node_ids"]
-    assert 0 < len(omitted) < len(ids)
-    assert omitted == ids[:len(omitted)]
+    assert 0 < len(omitted) < len(ids) - 1
+    assert omitted == ids[1:1 + len(omitted)]
     assert result["omitted_node_ids_truncated"] is True
 
 
@@ -245,16 +299,19 @@ def test_full_frontier_bounds_encodes_and_lists_newest_ids(
     result = json.loads(raw)
     record_property("fallback_full_encodes", encode_count)
 
-    # One complete-list probe, at most 12 partial-list probes, and the final encode.
-    assert encode_count <= 14
+    # Three complete-list probes, at most 12 partial-list probes, and the final encode.
+    assert encode_count <= 16
     assert len(raw) <= result["char_limit"]
     assert result["total_sections"] == len(ids)
-    assert result["sections"] == []
+    assert result["returned_sections"] == 1
+    section, = result["sections"]
+    assert section["node_id"] == ids[0]
+    assert section["content"] == "x"
     assert result["omitted_node_ids_truncated"] is True
     listed = result["omitted_node_ids"]
-    assert 0 < len(listed) < len(ids)
-    assert listed == ids[:len(listed)]
-    assert result["omitted_node_sessions"] == {str(node_id): previous for node_id in listed[1::2]}
+    assert 0 < len(listed) < len(ids) - 1
+    assert listed == ids[1:1 + len(listed)]
+    assert result["omitted_node_sessions"] == {str(node_id): previous for node_id in listed[::2]}
 
 
 def test_large_limit_preserves_weekly_preview_text(recent_parts, monkeypatch, record_property):

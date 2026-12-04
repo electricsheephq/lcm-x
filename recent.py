@@ -29,7 +29,8 @@ if TYPE_CHECKING:
 # ``hermes_plugins.<name>`` in Hermes), so the moved recent family keeps logging where tools.py logs.
 logger = logging.getLogger(f"{__package__}.tools" if __package__ else "tools")
 
-# Leave room for ten ordinary previews and their metadata in the 20,000-character cap.
+# Keep every section when smaller previews suffice, then favor longer previews.
+_RECENT_MIN_SMALL_PREVIEW_CHARS = 300
 _RECENT_MIN_PREVIEW_CHARS = 1250
 
 
@@ -491,40 +492,46 @@ def _bounded_recent_fallback_json(
             response.pop("omitted_node_ids_truncated", None)
         return encode()
 
-    set_previews(0, 0)
-    if len(encode_with_omissions(0, total)) > cap:
+    def fits(count: int, length: int) -> bool:
+        set_previews(count, length)
+        return len(encode_with_omissions(count, total)) <= cap
+
+    minimum = _RECENT_MIN_SMALL_PREVIEW_CHARS
+    if not fits(kept, minimum):
+        if fits(1, _RECENT_MIN_PREVIEW_CHARS):
+            minimum = _RECENT_MIN_PREVIEW_CHARS
+            # A header costs more than its ID and any session metadata that
+            # leave the complete omission list, so size grows with count.
+            kept = 1 + bisect_right(
+                range(2, kept + 1), False, key=lambda count: not fits(count, minimum),
+            )
+        else:
+            kept = 1
+
+    set_previews(kept, minimum)
+    fitted = encode_with_omissions(kept, total)
+    if len(fitted) > cap:
         # The full list has no flag and can be shorter than a partial list near
-        # completion. Once that full shape fails, search only flagged prefixes.
-        count = bisect_right(
-            range(1, total), False,
-            key=lambda stop: len(encode_with_omissions(0, stop)) > cap,
+        # completion. Keep the newest preview and search only flagged prefixes.
+        stop = kept + bisect_right(
+            range(kept + 1, total), False,
+            key=lambda stop: len(encode_with_omissions(kept, stop)) > cap,
         )
-        return encode_with_omissions(0, count)
-
-    def headers_overflow(count: int) -> bool:
-        set_previews(count, _RECENT_MIN_PREVIEW_CHARS)
-        return len(encode_with_omissions(count, total)) > cap
-
-    # Moving an ID into a header adds more metadata than the complete omission
-    # list loses, even when its last ID or session-map field disappears. The
-    # same preview minimum applies to every candidate, so size grows with count.
-    kept = bisect_right(range(1, kept + 1), False, key=headers_overflow)
+        fitted = encode_with_omissions(kept, stop)
 
     def preview_overflows(length: int) -> bool:
         set_previews(kept, length)
         return len(encode()) > cap
 
-    set_previews(kept, _RECENT_MIN_PREVIEW_CHARS)
-    fitted = encode_with_omissions(kept, total)
     longest = max((len(section["content"]) for section in sections[:kept]), default=0)
     upper = min(longest, cap)
-    if longest <= _RECENT_MIN_PREVIEW_CHARS:
+    if upper <= minimum:
         return fitted
 
     # Each extra preview character grows the serialized section, including when
     # a section becomes complete and its flag changes from true to false.
-    length = _RECENT_MIN_PREVIEW_CHARS + bisect_right(
-        range(_RECENT_MIN_PREVIEW_CHARS + 1, upper + 1), False, key=preview_overflows,
+    length = minimum + bisect_right(
+        range(minimum + 1, upper + 1), False, key=preview_overflows,
     )
     set_previews(kept, length)
     return encode()
