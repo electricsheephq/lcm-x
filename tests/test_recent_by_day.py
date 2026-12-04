@@ -259,7 +259,7 @@ def test_backlog_keeps_today_quarter_share(reader):
     engine, _ = reader
     for offset in range(30):
         _leaf(engine, DAY - timedelta(days=offset), "x" * 10_000)
-    _, result = _read(engine, "30d")
+    _, result = _read(engine, "30d", limit=30)
     sections = _sections(result)
     sizes = {period: len(section["content"]) for period, section in sections.items()}
     assert len(sizes) == 30
@@ -469,8 +469,7 @@ def test_legacy_snapshot_path_preserves_main_database(reader):
 
 def test_sampled_tail_has_no_exact_count_or_oldest_timestamp(reader):
     engine, _ = reader
-    for minute in range(18):
-        _raw(engine, DAY + timedelta(minutes=minute))
+    _raw_batch(engine, DAY, 2001)
     section = _sections(_read(engine, "today")[1])[_period(DAY)]
     assert section["coverage_proof"] == "sampled"
     assert section["uncovered"]["count_at_least"] == 16
@@ -531,3 +530,364 @@ def test_missing_lifecycle_schema_leaves_family_coverage_uncertain(reader):
     assert section["source"] == "summaries"
     assert section["coverage_proof"] == "uncertain"
     assert [lead["node_id"] for lead in _leads(result)] == [node]
+
+
+def _raw_batch(engine, day, count):
+    with engine._store.connection as conn:
+        conn.executemany(
+            "INSERT INTO messages(session_id, role, content, timestamp) VALUES (?, 'user', 'raw', ?)",
+            [(CURRENT, day.timestamp() + index) for index in range(count)],
+        )
+        return [row[0] for row in conn.execute(
+            "SELECT store_id FROM messages WHERE session_id = ? AND timestamp >= ? AND timestamp < ?",
+            (CURRENT, day.timestamp(), (day + timedelta(days=1)).timestamp()),
+        )]
+
+
+def test_floor_declines_exact_cap_with_undercounted_frontier(reader):
+    engine, _ = reader
+    _, source = _leaf(engine, DAY)
+    when = DAY + timedelta(hours=12)
+    for _ in range(98):
+        _node(engine, "other summary", when, ids=[source])
+    node = _node(engine, "", when, ids=[source])
+    conn = engine._dag.connection
+    template = json.loads(_legacy(engine, "today", 1))
+    template.pop("shortened_sections_note", None)
+    template.update(total_sections=1, truncated=False)
+    text_size = tools._LCM_RECENT_MAX_RESPONSE_CHARS - len(json.dumps(template, ensure_ascii=False))
+    with conn:
+        conn.execute("UPDATE summary_nodes SET summary = ? WHERE node_id = ?", ("x" * text_size, node))
+    legacy = json.loads(_legacy(engine, "today", 1))
+    assert legacy["total_sections"] == 1
+    assert not legacy["truncated"]
+    _, result = _read(engine, "today", limit=1)
+    assert result["truncated"]
+    assert result["sections"][0]["omitted"] > 0
+    assert _leads(result) == [{"node_id": node}]
+
+
+def test_public_reader_reuses_caller_transaction_and_busy_timeout(reader):
+    engine, _ = reader
+    node, _ = _leaf(engine, DAY)
+    conn = engine._dag.connection
+    conn.execute("PRAGMA busy_timeout=1234")
+    conn.execute("BEGIN")
+    conn.execute("UPDATE summary_nodes SET summary = 'caller text' WHERE node_id = ?", (node,))
+    try:
+        _, result = _read(engine, "today")
+        assert result["sections"][0]["content"] == "caller text"
+        assert conn.in_transaction
+        assert conn.execute("PRAGMA busy_timeout").fetchone()[0] == 1234
+    finally:
+        conn.rollback()
+
+
+def test_deadline_preserves_other_threads_active_statement(reader, monkeypatch):
+    engine, _ = reader
+    conn = engine._dag.connection
+    active, resume = Event(), Event()
+    rows, errors = [], []
+    probe = recent._probe_recent_day
+
+    def read_shared_connection():
+        try:
+            cursor = conn.execute("SELECT value FROM json_each('[1, 2, 3]')")
+            rows.append(cursor.fetchone()[0])
+            active.set()
+            assert resume.wait(2)
+            rows.extend(row[0] for row in cursor)
+        except Exception as exc:
+            errors.append(exc)
+
+    def slow_day(*args):
+        time.sleep(recent._READ_SECONDS + 0.05)
+        resume.set()
+        worker.join(timeout=2)
+        return probe(*args)
+
+    monkeypatch.setattr(recent, "_probe_recent_day", slow_day)
+    worker = Thread(target=read_shared_connection)
+    worker.start()
+    try:
+        assert active.wait(2)
+        _read(engine, "today")
+    finally:
+        resume.set()
+        worker.join(timeout=2)
+    assert not errors
+    assert rows == [1, 2, 3]
+
+
+def test_deadline_preserves_callers_pending_returning_cursor(reader, monkeypatch):
+    engine, _ = reader
+    nodes = [_leaf(engine, DAY)[0] for _ in range(3)]
+    conn = engine._dag.connection
+    conn.execute("BEGIN")
+    cursor = conn.execute("UPDATE summary_nodes SET summary = 'pending text' RETURNING node_id")
+    first = cursor.fetchone()[0]
+    probe = recent._probe_recent_day
+
+    def slow_day(*args):
+        time.sleep(recent._READ_SECONDS + 0.05)
+        return probe(*args)
+
+    monkeypatch.setattr(recent, "_probe_recent_day", slow_day)
+    try:
+        _read(engine, "today")
+        assert {first, *(row[0] for row in cursor)} == set(nodes)
+        assert conn.in_transaction
+        assert conn.execute("SELECT COUNT(*) FROM summary_nodes WHERE summary = 'pending text'").fetchone()[0] == 3
+    finally:
+        cursor.close()
+        conn.rollback()
+
+
+def test_deadline_is_checked_between_day_queries(reader, monkeypatch):
+    engine, _ = reader
+    clock = [0.0]
+    later_reads = []
+    probe = recent._probe_recent_day
+
+    def slow_day(conn, *args):
+        conn.execute("SELECT 1").fetchone()
+        clock[0] = 1.0
+        later_reads.append(conn.execute("SELECT 2").fetchone()[0])
+        return probe(conn, *args)
+
+    monkeypatch.setattr(recent, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(recent, "_probe_recent_day", slow_day)
+    _, result = _read(engine, "today")
+    assert later_reads == []
+    assert result["unknown_ranges"][0]["reason"] == "deadline"
+
+
+def test_main_frontier_finishes_after_near_deadline_lock_acquisition(reader, monkeypatch):
+    engine, _ = reader
+    when = DAY + timedelta(hours=12)
+    sources = _raw_batch(engine, DAY, 1000)
+    parents = []
+    for source in sources:
+        leaf = _node(engine, "leaf summary", when, ids=[source])
+        parents.append(_node(engine, "parent summary", when, ids=[leaf], merged=True))
+    expected = list(reversed(parents[-10:]))
+
+    clock = [0.0]
+    lock = engine._dag._db_lock
+    load_lineage = recent.load_source_lineage
+
+    class LateLock:
+        def acquire(self, *, timeout):
+            assert lock.acquire(timeout=timeout)
+            clock[0] = 0.488
+            return True
+
+        def release(self):
+            lock.release()
+
+        def __enter__(self):
+            return lock.__enter__()
+
+        def __exit__(self, *exc):
+            return lock.__exit__(*exc)
+
+    def slow_lineage(*args, **kwargs):
+        result = load_lineage(*args, **kwargs)
+        clock[0] += 0.020
+        return result
+
+    monkeypatch.setattr(engine._dag, "_db_lock", LateLock())
+    monkeypatch.setattr(recent, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(recent, "load_source_lineage", slow_lineage)
+    _, result = _read(engine, "today")
+    assert result["incomplete_reasons"] == ["deadline"]
+    assert [lead["node_id"] for lead in _leads(result)] == expected
+
+
+@pytest.mark.parametrize("stage", ["_probe_recent_day", "_compose_sections", "_fit_recent"])
+def test_composed_failure_returns_legacy_bytes(reader, monkeypatch, stage):
+    engine, _ = reader
+    _leaf(engine, DAY, "retained original summary", session=FINALIZED)
+    _raw(engine, DAY + timedelta(hours=15))
+    expected = _legacy(engine, "today")
+
+    def fail(*_args, **_kwargs):
+        if stage == "_probe_recent_day":
+            raise sqlite3.OperationalError("synthetic day read error")
+        raise RuntimeError("synthetic composition error")
+
+    monkeypatch.setattr(recent, stage, fail)
+    assert _read(engine, "today")[0] == expected
+
+
+def test_day_does_not_hide_messages_covered_by_outside_family_child(reader):
+    engine, _ = reader
+    when = DAY + timedelta(hours=12)
+    sources = _raw_batch(engine, DAY, 19)
+    outside = _node(engine, "outside family child", when, ids=sources, session="older")
+    inside, _ = _leaf(engine, DAY, "inside family child", hour=11)
+    parent = _node(engine, "in-family parent", DAY, when, ids=[outside, inside], merged=True)
+    newest, _ = _leaf(engine, DAY, "newest leaf", hour=15)
+    _, result = _read(engine, "today", limit=1)
+    section = _sections(result)[_period(DAY)]
+    assert _leads(result) == [{"node_id": newest}]
+    assert "outside family child" not in section["content"]
+    assert "in-family parent" in section["content"]
+    assert parent in section["more_node_ids"][CURRENT]
+    assert "uncovered" not in section
+    assert result["coverage"] == "complete"
+
+
+def test_deep_source_json_keeps_leaf_and_probes_raw(reader):
+    engine, _ = reader
+    node, raw = _leaf(engine, DAY)
+    conn = engine._dag.connection
+    with conn:
+        conn.execute(
+            "UPDATE summary_nodes SET source_ids = ? WHERE node_id = ?",
+            ("[" * 2000 + "1" + "]" * 2000, node),
+        )
+    _, result = _read(engine, "today")
+    section = _sections(result)[_period(DAY)]
+    assert section["coverage_proof"] == "uncertain"
+    assert section["uncovered"]["store_ids"] == [raw]
+    assert _leads(result) == [{"node_id": node}]
+
+
+def test_candidate_overflow_keeps_finalized_family_and_blocks_rollup(reader, monkeypatch):
+    engine, store = reader
+    day = DAY - timedelta(days=1)
+    when = day + timedelta(hours=12)
+    previous = _node(engine, "retained family node", when, ids=[99999], session=FINALIZED, merged=True)
+    nodes = [_leaf(engine, day)[0] for _ in range(4)]
+    _ready(store, day, *nodes)
+    monkeypatch.setattr(tools, "_LCM_RECENT_FRONTIER_WORK_LIMIT", 3)
+    section = _sections(_read(engine, "yesterday")[1])[_period(day)]
+    assert section["source"] == "summaries"
+    assert section["coverage_proof"] == "uncertain"
+    assert "retained family node" in section["content"]
+    assert previous in [lead["node_id"] for lead in _leads(section)]
+
+
+@pytest.mark.parametrize("age, period", [(400, "401d"), (500, "1000d")])
+def test_main_lead_survives_unvisited_days(reader, age, period):
+    engine, _ = reader
+    node, _ = _leaf(engine, DAY - timedelta(days=age), session=FINALIZED)
+    assert [lead["node_id"] for lead in _leads(json.loads(_legacy(engine, period)))] == [node]
+    _, result = _read(engine, period)
+    assert result["leads"] == [{"node_id": node, "session_id": FINALIZED}]
+    assert result["truncated"]
+
+
+def test_alternating_ranges_and_long_session_leads_fit_cap(reader):
+    engine, _ = reader
+    session = "f" * 200
+    with engine._lifecycle.connection as conn:
+        conn.execute("UPDATE lcm_lifecycle_state SET last_finalized_session_id = ?", (session,))
+    for offset in range(0, 400, 2):
+        _leaf(engine, DAY - timedelta(days=offset), session=session)
+    legacy = json.loads(_legacy(engine, "400d", 200))
+    _, result = _read(engine, "400d", limit=200)
+    assert {lead["node_id"] for lead in _leads(legacy)} <= {
+        lead["node_id"] for lead in _leads(result)
+    }
+    assert result["truncated"]
+    assert result["empty_ranges"]["count"] == 200
+    assert result["returned_sections"] > 0
+
+
+def test_omitted_raw_handles_set_truncated(reader):
+    engine, _ = reader
+    _raw_batch(engine, DAY, 4)
+    _, result = _read(engine, "today")
+    assert result["sections"][0]["omitted"] == 1
+    assert result["truncated"]
+
+
+def test_missing_span_uses_creation_day_and_does_not_seed(reader):
+    engine, _ = reader
+    closed = DAY - timedelta(days=1)
+    node = _node(engine, "unresolved", closed, ids=[99999])
+    with engine._dag.connection as conn:
+        conn.execute("UPDATE summary_nodes SET earliest_at = NULL WHERE node_id = ?", (node,))
+    calls = []
+    engine._schedule_rollup_maintenance = lambda scope, *, seed: calls.append(seed)
+    _, older = _read(engine, "month:2025-01")
+    _, created = _read(engine, "yesterday")
+    assert older["sections"] == []
+    assert _sections(created)[_period(closed)]["coverage_proof"] == "uncertain"
+    assert calls == []
+
+
+@pytest.mark.parametrize("stop", ["deadline", "interrupt"])
+def test_main_is_read_before_day_probe_stops(reader, monkeypatch, stop):
+    engine, _ = reader
+    node, _ = _leaf(engine, DAY - timedelta(days=1))
+    clock = [0.0]
+    monkeypatch.setattr(recent, "monotonic", lambda: clock[0])
+    probe = recent._probe_recent_day
+
+    def stop_after_day(*args, **kwargs):
+        if stop == "interrupt":
+            error = sqlite3.OperationalError("interrupted")
+            error.sqlite_errorcode = sqlite3.SQLITE_INTERRUPT
+            raise error
+        result = probe(*args, **kwargs)
+        clock[0] += 1
+        return result
+
+    monkeypatch.setattr(recent, "_probe_recent_day", stop_after_day)
+    payload, result = _read(engine, "10d")
+    if stop == "interrupt":
+        assert payload == _legacy(engine, "10d")
+    else:
+        assert result["incomplete_reasons"] == ["deadline"]
+    assert [lead["node_id"] for lead in _leads(result)] == [node]
+
+
+def test_limit_counts_returned_days_and_lists_older_periods(reader):
+    engine, _ = reader
+    older = DAY - timedelta(days=1)
+    _raw(engine, older)
+    _raw(engine, DAY)
+    _, result = _read(engine, "2d", limit=1)
+    assert list(_sections(result)) == [_period(DAY)]
+    assert result["more_days"] == [_period(older)]
+    assert result["total_sections"] == 2
+    assert result["truncated"]
+
+
+def test_active_days_prove_exact_coverage_for_ready_rollup(reader):
+    engine, store = reader
+    day = DAY - timedelta(days=1)
+    sources = _raw_batch(engine, day, 500)
+    node = _node(engine, "summarized day", day, day + timedelta(seconds=499), ids=sources)
+    _ready(store, day, node)
+    assert _read(engine, "yesterday")[0] == _legacy(engine, "yesterday")
+
+
+def test_exact_message_budget_is_shared_across_days(reader, monkeypatch):
+    engine, _ = reader
+    monkeypatch.setattr("hermes_lcm.day_sources._EXACT_MESSAGES_PER_CALL", 1000, raising=False)
+    for offset in range(3):
+        _raw_batch(engine, DAY - timedelta(days=offset), 500)
+    _, result = _read(engine, "3d")
+    assert len(result["sections"]) == 3
+    assert result["sections"][0]["uncovered"]["count"] == 500
+    assert result["sections"][1]["uncovered"]["count"] == 500
+    assert result["sections"][-1]["coverage_proof"] == "sampled"
+    assert result["sections"][-1]["uncovered"]["count_at_least"] == 16
+
+
+def test_caller_progress_handler_survives_read(reader):
+    engine, _ = reader
+    conn = engine._dag.connection
+    calls = []
+    conn.set_progress_handler(lambda: calls.append(True) or 0, 1)
+    try:
+        _read(engine, "today")
+        calls.clear()
+        conn.execute("SELECT COUNT(*) FROM messages").fetchone()
+        assert calls
+    finally:
+        conn.set_progress_handler(None, 0)

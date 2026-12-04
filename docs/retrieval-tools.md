@@ -491,12 +491,16 @@ key is absent otherwise.
 
 A backlog recorded by the last embedding backfill pass also sets `degraded: true`
 with a `summary semantic index catching up` or `chunk semantic index catching up`
-reason (and remaining rows when known). The record is per corpus and embedding
-identity; completing catch-up clears it. Non-FastEmbed uncertain rows instead report
+reason. The summary reason includes `(N rows not yet embedded)` when the count is
+known. The record is per corpus and embedding identity, and completing catch-up
+clears it. Non-FastEmbed uncertain rows instead report
 `<corpus> semantic index has N rows awaiting /lcm embed backfill --apply --retry-uncertain --corpus <summary|chunks>`.
-Ingest marks an existing chunk record when automatic chunk passes cannot run;
-a manual backfill clears it. Ordinary automatic ingest lag and no recorded pass
-add no reason. Recall uses a keyed metadata
+On cloud stores with an existing chunk record, an append sets the
+`chunk semantic index catching up` marker. Active cloud catch-up clears it
+when the backlog is covered. For inactive cloud catch-up and remote Ollama,
+only manual chunk backfill clears the marker and only `--retry-uncertain` resends
+uncertain rows.
+Recall uses a keyed metadata
 lookup, without counting corpus rows; coverage enums still describe the kNN scan.
 
 ### Privacy-policy errors are not a degrade
@@ -568,13 +572,17 @@ the evidence already available.
 Each section names its `source` and can report a `rollup_miss`.
 `empty_ranges` lists verified empty days. `unknown_ranges` lists days the reader
 could not verify or visit. Range endpoints are inclusive UTC dates.
+When a range list has more than eight runs, it gives their count and the first
+and last dates.
 `coverage` and `incomplete_reasons` describe the limits of the read.
 `uncovered.count_at_least` gives a sampled lower bound. An uncertain probe can
 give handles without an exact count.
 
 Sections are newest first and fit within 20,000 serialized characters.
-`limit` caps inline summary leads at 200, with extra node IDs grouped by session
-when space permits. Expand a lead with `lcm_expand(node_id=..., session_id=...)`
+`limit` caps the number of returned sections at 200. Older periods with content
+are listed in `more_days` and counted in `total_sections`. The same limit bounds
+summary leads across the sections and the top-level `leads` list, with extra node
+IDs grouped by session when space permits. Expand a lead with `lcm_expand(node_id=..., session_id=...)`
 or an uncovered message with `lcm_expand(store_id=...)`. Complete legacy answers
 keep their original bytes.
 

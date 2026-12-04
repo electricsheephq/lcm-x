@@ -282,7 +282,11 @@ Set `LCM_EMBEDDING_PRIVACY_ENABLED=true` to opt in to the experimental filter.
 When it is enabled, configure at least one recognized name in
 `LCM_SENSITIVE_PATTERNS`. `LCM_SENSITIVE_PATTERNS_ENABLED` controls irreversible
 durable redaction separately. Run `/lcm embed backfill` without `--apply` first.
-Raw-chunk cloud backfill requires `--confirm-raw-text`.
+Manual cloud chunk backfill requires `--confirm-raw-text`. After upgrading, an
+install with a summary and a chunk profile for the configured cloud provider
+embeds its message history on its own provider key. Set
+`LCM_EMBEDDING_AUTO_CATCHUP_ENABLED=false` to restore manual cloud chunk
+embedding and single-pass summary maintenance.
 
 When temporal rollups are enabled, a bounded background pass can run at session
 bind, after a new leaf summary is published, or when `lcm_recent` requests a
@@ -644,6 +648,8 @@ Useful environment variables:
 | `LCM_RECALL_EXTRA_ENTRIES` | `0` | `recall_extra_entries` (env `LCM_RECALL_EXTRA_ENTRIES`, YAML `lcm.recall_extra_entries`; environment overrides YAML) is off by default (`0`). The value is a cap (clamped to 25); a call appends at most min(cap, floor(L/2)) extras from ranks L+1.. in snippets-only hits delivery, where L is the call's delivered limit (`limit` clamped to 25): at cap 25, L=20 → 10 extras and L=25 → 12. Extras are not counted in `total_results`; the candidate pool and rerank window are still sized from L. Each extra has exactly `kind`, `store_id`, `session_id`, `event_time`, `window` (up to 300 characters centred like snippet windows), and `extra=true`; `event_time` is the row's own host time, or null for summaries, missing rows and rows whose time was carried from a neighbour; summaries and missing rows use their own snippet. Duplicates of full hits (including `duplicate_store_ids`) or earlier extras are skipped without refill. Full hits and existing envelope fields stay unchanged; extras are dropped from the end to fit the response cap. A skipped read reports `extra_entries_skipped` (`deadline` or `read_error`). Response-cap truncation of full hits or exhausted ranking gives no extras or reason flag. Internal recall, `answer_ready` and session delivery ignore it. Invalid values warn and use `0`. |
 | `LCM_RECALL_FTS_ANCHOR` | `true` | With two or more `lcm_recall` arms, keep the full-text arm's best match in the ranked window when fusion pushed it out (at most one session displaced; the hit keeps its own score). Reported under `provenance.fts_anchor` (`fired`, `position`, `delivered`). Embeddings-off output is unchanged; an `fts` weight of `0` turns it off; `false` restores the previous order. Managed (evaOS fleet) profiles can set it only after a provisioning release adds it to the environment allowlist. See [retrieval tools](retrieval-tools.md#fts-anchor-slot-lcm_recall_fts_anchor) |
 | `LCM_EMBEDDING_BACKFILL_BATCH_SIZE` | `32` | Documents claimed per backfill batch (`/lcm embed backfill` and state/chunk backfill). Non-positive or non-integer values fall back to the default. The effective value also clamps to the provider request-item ceiling — the lower of `LCM_EMBEDDING_MAX_BATCH_ITEMS` (normalized like the provider: non-positive means 1) and 1000 — so the dry-run estimate always matches real request splits |
+| `LCM_EMBEDDING_REQUEST_FILL` | `0` | Share of Voyage's request limits (0 to 1) to target with whole messages in a manual chunk backfill. At 0, use default batches. If a filled request is rate-limited, use default batches for its unpublished documents and the remaining selection |
+| `LCM_EMBEDDING_AUTO_CATCHUP_ENABLED` | `true` | Enable continued cloud catch-up across background passes when both profiles are registered for the configured provider. When catch-up is inactive, registered summary profiles use single-pass maintenance and cloud chunks require manual backfill |
 | `LCM_PROACTIVE_RECALL_ENABLED` | `false` | Opt in to proactive memory injection: at assembly, embed the newest user message and inject one budget-capped "relevant memories" block (needs `LCM_EMBEDDINGS_ENABLED`). Dates use the host's event time, or are marked `stored` when only LCM's write time is known. Default-off keeps assembly byte-identical |
 | `LCM_PROACTIVE_RECALL_MIN_SCORE` | `0.01` | Relevance floor for an injected memory on the RRF/composite scale (a top-of-arm hit is ~0.016). Reranking changes candidate order only and does not replace this score with Voyage's incompatible `0..1` relevance score |
 | `LCM_PROACTIVE_RECALL_BUDGET_TOKENS` | `500` | Hard token budget for the single injected block (1-3 items) |
@@ -1574,7 +1580,7 @@ actually conditions each chunk's embedding on its sibling chunks from the same
 message. Non-context providers and models (fastembed, ollama, plain Voyage
 embedding models) are unaffected and continue to embed chunks independently.
 Grouped requests are bounded by the provider's per-document and per-request
-caps (32K tokens per chunk, 120K tokens per document, 120K tokens and 16,000
+caps (32K tokens per chunk, 32K tokens per document, 120K tokens and 16,000
 chunks per request); a document over the per-document budget is split into
 contiguous sub-documents so no single request is rejected. The retry path for
 uncertain chunks (`/lcm embed backfill`'s retry-uncertain pass) selects rows

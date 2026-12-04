@@ -607,8 +607,9 @@ def test_recent_provenance_is_bounded_to_returned_sections(recent_parts):
     assert len(raw) <= 20_000
     # Provenance references only the returned section(s), not all 1,000 rollups.
     assert len(result["provenance"]["rollups"]) == result["returned_sections"]
-    # On a composed answer, limit caps leads. Day visits and labels have their own bounds.
-    assert 1 < result["returned_sections"] <= recent_module.MAX_DAY_PROBES
+    # Older content keeps its period labels without counting as returned sections.
+    assert result["returned_sections"] == 1
+    assert len(result["more_days"]) == result["total_sections"] - 1
     assert result["total_sections"] <= recent_module.MAX_DAY_PROBES
     assert result["truncated"]
     assert "work_bound" in result["incomplete_reasons"]
@@ -785,10 +786,11 @@ def test_recent_fallback_releases_transaction_on_lineage_exception(
     assert connection.in_transaction is False
 
 
-def test_recent_coverage_read_failure_uses_leaf_fallback(recent_parts, monkeypatch, caplog):
+@pytest.mark.parametrize("when", ["legacy_family", "day_probe"])
+def test_recent_coverage_read_failure_uses_leaf_fallback(recent_parts, monkeypatch, caplog, when):
     engine, store = recent_parts
     current, previous = engine.current_session_id, "previous"
-    _add_leaf(engine._dag, previous, date(2026, 7, 15), "retained previous leaf")
+    retained = _add_leaf(engine._dag, previous, date(2026, 7, 15), "retained previous leaf")
     store.drain_invalidations()
     _ready(store, "day", "2026-07-15", current)
     engine.current_conversation_id = "conversation"
@@ -799,9 +801,17 @@ def test_recent_coverage_read_failure_uses_leaf_fallback(recent_parts, monkeypat
             ("conversation", current, previous),
         )
     connection = engine._dag.connection
+    args = {"period": "date:2026-07-15"}
+    expected = lcm_recent(args, engine=engine)
+    with connection:
+        connection.execute(
+            "INSERT INTO messages(session_id, role, content, timestamp) VALUES (?, 'user', ?, ?)",
+            (current, "uncovered synthetic source", _timestamp(date(2026, 7, 15))),
+        )
 
     def execute(sql, *args):
-        if "summary_nodes" in sql and "latest_at >= ?" in sql:
+        match = "SELECT 1" if when == "legacy_family" else "latest_at >= ?"
+        if match in sql and "summary_nodes" in sql:
             raise sqlite3.OperationalError("injected coverage read failure")
         return connection.execute(sql, *args)
 
@@ -812,10 +822,11 @@ def test_recent_coverage_read_failure_uses_leaf_fallback(recent_parts, monkeypat
     with monkeypatch.context() as patch:
         patch.setattr(engine._dag, "_conn", FailingCoverage())
         with caplog.at_level("DEBUG", logger="hermes_lcm.tools"):
-            result = json.loads(lcm_recent({"period": "date:2026-07-15"}, engine=engine))
-    # A failed probe is an unknown day, with no ready-rollup or empty claim.
+            payload = lcm_recent(args, engine=engine)
+    result = json.loads(payload)
+    assert payload == expected
     assert result["mode"] == "leaf_summary_fallback"
-    assert result["incomplete_reasons"] == ["read_error"]
-    assert result["sections"] == []
-    assert result["unknown_ranges"][0]["reason"] == "read_error"
-    assert "snapshot read failed" in caplog.text
+    assert result["fallback_reason"] == "rollups_span_multiple_sessions"
+    assert [(s["node_id"], s["content"]) for s in result["sections"]] == [(retained, "retained previous leaf")]
+    if when == "legacy_family":
+        assert any("coverage read failed" in record.message and record.levelname == "WARNING" for record in caplog.records)

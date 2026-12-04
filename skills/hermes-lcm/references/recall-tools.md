@@ -104,7 +104,7 @@ Use for semantic discovery across all conversations stored in the local LCM data
 
 - `scope_bias` and recency are ranking boosts, never hard filters.
 - `include` selects all, summary, or verbatim hits.
-- A recorded embedding backlog adds `degraded: true` and a `summary semantic index catching up` or `chunk semantic index catching up` reason, with remaining rows when known. Non-FastEmbed uncertain rows instead report `<corpus> semantic index has N rows awaiting /lcm embed backfill --apply --retry-uncertain --corpus <summary|chunks>`. Ingest marks an existing chunk backlog when automatic chunk passes cannot run; manual backfill clears it. Ordinary automatic ingest lag and no recorded pass add no reason. Coverage values describe the kNN scan and stay unchanged.
+- A recorded embedding backlog adds `degraded: true` and a `summary semantic index catching up` or `chunk semantic index catching up` reason. The summary reason includes `(N rows not yet embedded)` when the count is known. On cloud stores with an existing chunk record, an append sets the chunk catch-up marker. Active cloud catch-up clears it when the backlog is covered. For inactive cloud catch-up and remote Ollama, only manual chunk backfill clears the marker and only `--retry-uncertain` resends uncertain rows. Rows still uncertain are reported as `<corpus> semantic index has N rows awaiting /lcm embed backfill --apply --retry-uncertain --corpus <summary|chunks>`. Coverage values describe the kNN scan.
 - `detail='snippets'` is the default. Its 64,000-character `response_char_cap` covers the whole serialized JSON, including the query, envelope, provenance and escaping, with windows off or on, skipped reads and extras. Hits are dropped from the end in rank order when needed, setting `response_cap_truncated: true`. With windows off or a skipped window read, an over-cap whole response cuts a query longer than 4,096 characters to its first 4,096 characters before stripping optional event-time fields or dropping hits. After a successful window read, the query is cut only if the no-hit envelope, including every marker the fit can add, exceeds the cap. A query cut adds top-level `query_truncated: true` (absent otherwise). On the successful windows path, the envelope fit budgets the time-order marker and can evict hits to make room for it; it does not strip event-time fields first. On plain snippets and skipped window reads, optional event-time fields give way before hits and the time-order marker is included only if it fits without evicting a hit. Optional `event_time_unavailable` and `extra_entries_skipped` markers are included only when they fit. Responses that already fit stay unchanged; no stored rows change.
 - `detail='answer_ready'` adds bounded per-session diversity and exact-ref hydration.
 - Stamped message copies (same session/conversation, source, role, tool-call id, assistant tool calls and full content, with one shared recorded occurrence time) count once against delivery, per-session, expansion and response budgets. By default unstamped rows and groups with multiple recorded times remain separate. The best-ranked member represents the group at its best-ranked position with the maximum fused score and union of arms. `duplicate_store_ids` lists the sorted other IDs when non-empty. Summaries are never grouped. Raw reads and expansion can still retrieve any ID.
@@ -146,9 +146,13 @@ hour windows use summaries and uncovered message handles. Check `coverage` and
 `incomplete_reasons` before making exhaustive claims. `empty_ranges` identifies
 verified empty days. `unknown_ranges` identifies days the tool could not verify,
 including those past its work limit. A complete legacy response retains its bytes.
+With more than eight runs, a range list gives their count and first and last dates.
+`limit` is the maximum number of returned sections. `more_days` lists older periods
+with content, and `total_sections` includes them.
 
 Open summary leads with `lcm_expand(node_id=..., session_id=...)`, using the
-lead's session when present. `more_node_ids` groups additional handles by
+lead's session when present. Leads may also appear in the top-level `leads` list.
+`more_node_ids` groups additional handles by
 session. Open uncovered messages with `lcm_expand(store_id=...)`. A sampled
 count is a lower bound. For exact raw-message windows, use `lcm_grep` with
 explicit `time_from` and `time_to`.
