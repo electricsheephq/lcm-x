@@ -36,7 +36,7 @@ Use for discovery across current-session raw messages and summary nodes.
 
 - `query` is FTS5 text by default; it is not a regex.
 - Indexed history full-text queries AND terms by default; uppercase OR/NOT, quoted phrases, and term* prefixes (2+ alphanumeric characters) are honoured.
-- Indexed history zero hits with multiple terms retry once with any-term matching; `retried='any_term'` reports this. Top-level OR/NOT queries and CJK/emoji substring searches do not retry.
+- Indexed history zero hits with multiple terms retry once with any-term matching; `retried='any_term'` reports this. The retry ranks by relevance unless a `sort` was given. Top-level OR/NOT queries and CJK/emoji substring searches do not retry.
 - `content_scope='externalized'` matches the query as typed or all its terms in any order (quoted phrases kept, uppercase OR honoured); a NOT query matches only as typed.
 - Keep `sort='recency'` for recent events, use `sort='relevance'` for the strongest older match, and use `sort='hybrid'` when both matter.
 - With `LCM_RECALL_GREP_STEMMED=true` (default false), full-text history search uses the ready Porter index (for example, `cake` matches `cakes`) and falls back to the plain index if unavailable or failing. A top-level uppercase OR query defaults to relevance unless you pass `sort`; other queries retain recency ordering.
