@@ -627,7 +627,7 @@ def test_semantic_time_scoped_query_degrades_to_raw_full_text(semantic_engine, m
 
     assert payload["degraded_to_fts"] is True
     assert "time" in payload["degraded_reason"].lower()
-    assert all(hit.get("type") != "summary" for hit in payload.get("results", []))
+    assert "summary_results_omitted" not in payload
 
 
 def test_semantic_source_filter_excludes_ineligible_before_top_k(semantic_engine, monkeypatch):

@@ -49,6 +49,13 @@ def recall(engine, mode, **args):
     return result
 
 
+def assert_succeeded(raw):
+    result = json.loads(raw)
+    assert "error" not in result and result.get("timeout") is not True, result
+    assert result["hits"], result
+    return result
+
+
 def ids(result):
     return [hit["store_id"] for hit in result["hits"]]
 
@@ -354,7 +361,10 @@ def test_t6_marker_failure_preserves_base_hits_and_provenance(engine, monkeypatc
             return result
 
         monkeypatch.setattr(message_copy, "canonical_of", expire)
-    assert_only_status(recall_raw(engine, "all"), base, "skipped_marker_unavailable")
+    result = recall_raw(engine, "all")
+    assert_succeeded(base)
+    assert_succeeded(result)
+    assert_only_status(result, base, "skipped_marker_unavailable")
 
 
 @pytest.mark.parametrize("table_present", [False, True], ids=["missing-table", "no-marks"])
@@ -418,8 +428,10 @@ def test_t6_marker_deadline_leaves_time_for_normal_delivery(engine, monkeypatch)
     monkeypatch.setattr(time, "monotonic", monotonic)
     monkeypatch.setattr(message_copy, "canonical_of", slow_marker_read)
     base = recall_raw(engine, "off")
-    assert "event_time" in json.loads(base)["hits"][0]
-    assert_only_status(recall_raw(engine, "all"), base, "skipped_marker_unavailable")
+    assert "event_time" in assert_succeeded(base)["hits"][0]
+    result = recall_raw(engine, "all")
+    assert_succeeded(result)
+    assert_only_status(result, base, "skipped_marker_unavailable")
 
 
 @pytest.mark.parametrize(("config", "args"), [
@@ -438,7 +450,10 @@ def test_t7_excluded_delivery_adds_only_skip_status(engine, config, args, monkey
     for key, value in config.items():
         setattr(engine._config, key, value)
     base = recall_raw(engine, "off", **args)
-    assert_only_status(recall_raw(engine, "all", **args), base, "skipped_delivery_mode")
+    result = recall_raw(engine, "all", **args)
+    assert_succeeded(base)
+    assert_succeeded(result)
+    assert_only_status(result, base, "skipped_delivery_mode")
 
 
 @pytest.mark.parametrize("detail", ["snippets", "answer_ready"])

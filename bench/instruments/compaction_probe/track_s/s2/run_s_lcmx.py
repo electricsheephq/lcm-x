@@ -186,6 +186,7 @@ class Run:
         self.events, self.node_event, self.receipts_out, self.gates = [], {}, [], 0
         selected = CP.select(sdir, args.checkpoints) if args.checkpoints else []
         self.cps, self.snaps, self.reader_calls = {c["row_index"] for c in selected}, [], []
+        self.plain_results = {}
         self.selected = selected
         self.ntok = m.tokens.count_messages_tokens
         self.run_id = f"{arm['name']}/{seed}/r{args.run}/{int(time.time())}"
@@ -400,6 +401,103 @@ def schema_engine(m):
     shell._config = m.config.LCMConfig.from_env()
     return shell
 
+
+class PairedProbeError(ValueError):
+    """The paired tool view cannot be read against its plain checkpoint."""
+
+
+def read_paired_probe(run, reader, view, src, row, question, schemas, guidance):
+    pid, source_batch = row["probe_id"], row["batch_id"]
+    key = f"{source_batch}.{pid}"
+    receipts, calls = [], []
+    tool_calls = 0
+    for suffix in ("", ".reread"):
+        clone_id = f"clones/{key}{suffix}"
+        clone_info = engine = answer = error = None
+        meta = {}
+        try:
+            cdb, chome = clone_store(src["db"], src["home"], src["dir"] / clone_id)
+            apply_env(run.arm["env"], chome, cdb)
+            engine = new_engine(run.m, chome, src.get("sid", run.sid), run.args.context_length,
+                                conversation_id=src["sids"][0])
+            status = engine.get_status()
+            clone_info = {"store_messages": status.get("store_messages"), "dag_nodes": status.get("dag_nodes")}
+            answer, meta = R.answer_single(reader, run.system, view, pid, question, engine, schemas, guidance,
+                                           run.m.tokens.count_tokens, tool_budget=R.RUNAWAY_GUARD - tool_calls)
+            if answer is None and not meta.get("budget_spent"):
+                raise ValueError("unparseable reader answer")
+        except Exception as exc:
+            error = f"{type(exc).__name__}: {exc}"[:400]
+            answer = None
+            meta = getattr(exc, "answer_meta", meta)
+        finally:
+            if engine is not None:
+                try:
+                    engine.shutdown()
+                except Exception as exc:
+                    if error is None:
+                        error = f"{type(exc).__name__}: {exc}"[:400]
+                        answer = None
+        if run.args.reader != "oracle":
+            meta.pop("tool_results", None)
+        attempt = dict(meta, error=error)
+        receipts.append((suffix, clone_info, attempt))
+        tool_calls += attempt.get("tool_calls", 0)
+        calls.extend(attempt.get("reader_calls", []))
+        print(f"  probe {key}{suffix}: {'ERROR ' + error if error else 'read'} "
+              f"wall {attempt.get('wall_s')}s calls {attempt.get('tool_calls', 0)}", flush=True)
+        if error is None:
+            break
+
+    attempts = [attempt for _, _, attempt in receipts]
+    tool_log = [entry for attempt in attempts for entry in attempt.get("tool_log", [])]
+    # The scorer indexes the last file it sees for a key. Each receipt carries the complete
+    # tool labels at top level; accounting and literal evidence still read each attempt once.
+    for suffix, clone_info, attempt in receipts:
+        (src["dir"] / "answers" / f"{key}{suffix}.json").write_text(json.dumps(
+            {"batch": key, "clone": clone_info, **attempt, "tool_log": tool_log, "attempts": [attempt]}, indent=1))
+    dispatched = sum(entry["status"] != "REFUSED" for entry in tool_log)
+    tokens_read_back = sum(a.get("tokens_read_back", 0) for a in attempts)
+    usage = {k: sum(values) if (values := [call[k] for call in calls if call and call.get(k) is not None]) else None
+             for k in ("prompt_tokens", "completion_tokens")}
+    spent = error is None and meta.get("budget_spent", False)
+    run.reader_calls.append({"batch": key, "calls": calls, "reread_rows": len(attempts) - 1})
+    row.update(batch_id=key, source_batch_id=source_batch, clone_id=clone_id, answer=answer,
+               answered=answer is not None, error=error, status="ERROR" if error else "OK",
+               timed_out=bool(error and "timeout" in error.lower()), reader_rereads=len(attempts) - 1,
+               reader_readback=dict(reader.readback), context_format=meta.get("context_format"),
+               tool_calls_batch=tool_calls, tokens_read_back_batch=tokens_read_back,
+               answer_wall_s_batch=round(sum(a.get("wall_s", 0) for a in attempts), 2),
+               runaway_guard_hit=any(a.get("runaway_guard_hit") for a in attempts),
+               second_pass=dict(asked=True, plain_answer=row["answer"], tool_calls=tool_calls, dispatched=dispatched,
+                                reader_calls=len(calls), **usage, tokens_read_back=tokens_read_back,
+                                error=error, budget_spent=spent))
+    if spent:
+        row["unscored_reason"] = "tool budget spent"
+
+
+def paired_tool_rows(run, reader, view, src, batches, schemas, guidance):
+    plain = run.plain_results.get(src["row"]) if src else None
+    if not plain:
+        raise PairedProbeError("missing plain results for paired checkpoint")
+    scheduled = [p for batch in batches for p in batch["probes"]]
+    probes = {p["id"]: p for p in scheduled}
+    if {r["probe_id"] for r in plain} != probes.keys() or not len(plain) == len(probes) == len(scheduled):
+        raise PairedProbeError("plain and open probe ids differ at paired checkpoint")
+    results = []
+    for original in plain:
+        row = dict(original, arm=run.arm["name"], arm_kind=run.arm["kind"], store_backed=True, clone_id=None,
+                   tool_calls_batch=0, tokens_read_back_batch=0, answer_wall_s_batch=None, runaway_guard_hit=False,
+                   attribution="probe", second_pass={"asked": False})
+        if R.is_abstain(row["answer"]):
+            pid = row["probe_id"]
+            question = probes[pid]["text"]
+            probe_reader = type(reader)(((pid, question, str(row["gold"] or "")),)) if run.args.reader == "oracle" else reader
+            read_paired_probe(run, probe_reader, view, src, row, question, schemas, guidance)
+        results.append(row)
+    return results
+
+
 def probe(run: Run, view: list[dict], reader, is_store: bool, src=None) -> list[dict]:
     src_db, src_home, out = (src["db"], src["home"], src["dir"]) if src else (run.db, run.home, run.dir)
     blocks = sum(len(SUMMARY_RE.findall(m["content"] if isinstance(m.get("content"), str) else json.dumps(m.get("content"))))
@@ -438,6 +536,8 @@ def probe(run: Run, view: list[dict], reader, is_store: bool, src=None) -> list[
     results = []
     batches = batches_for(run.sdir, src["checkpoint"]) if src and "checkpoint" in src else batches_for(run.sdir)
     batches = batches[: run.args.batches or None]
+    if paired and is_open:
+        return paired_tool_rows(run, reader, view, src, batches, schemas, guidance)
     tools_used = {}
     for b in batches:  # failed batches append one fresh re-read at this same checkpoint
         suffix = ".reread" if b.get("reread") else ""
@@ -540,6 +640,8 @@ def probe(run: Run, view: list[dict], reader, is_store: bool, src=None) -> list[
                 "attribution": "batch" if is_open else None, "context_format": meta.get("context_format"),
                 "checkpoint_row": src["row"] if src else None, "summary_blocks": blocks,
                 "timing_label": run.timing_label})
+    if paired and src and run.arm["name"] == A.PAIRED_ARM:
+        run.plain_results[src["row"]] = results
     return results
 
 def main():
@@ -570,6 +672,8 @@ def main():
                     "own compaction fires once there (LCM_ABSOLUTE_THRESHOLD_TOKENS = view tokens at that gate); no probes")
     ap.add_argument("--new-at", metavar="ROW1,ROW2", help="start new sessions before these 0-based user rows")
     args = ap.parse_args()
+    if args.reader == "sol-low":
+        R.SolLowReader.requested_effort()  # refuse a bad S2_READER_EFFORT before any paid replay
     if args.reader == "oracle" and (args.lane != "fake" or not args.paired_views):
         ap.error("the oracle is for --paired-views with --lane fake only")
     if args.paired_views and (args.arm != A.PAIRED_ARM or not args.checkpoints or
@@ -715,9 +819,13 @@ def main():
         out.mkdir(parents=True, exist_ok=True)
         run.receipts_out = cp["receipts"] if store_backed else []
         sha0 = sha(cp["db"])
-        res = probe(run, cp_view, reader, store_backed, cp)
+        error = None
+        try:
+            res = probe(run, cp_view, reader, store_backed, cp)
+        except PairedProbeError as exc:
+            res, error = [], str(exc)
         sha1 = sha(cp["db"])
-        status = "DONE" if sha0 == sha1 and reader.readback.get("pin_ok", True) else "FAILED"
+        status = "DONE" if not error and sha0 == sha1 and reader.readback.get("pin_ok", True) else "FAILED"
         evs = run.events[:cp["n_events"]] if store_backed else []
         (out / "continuity").mkdir(exist_ok=True)
         for e in evs:
@@ -749,6 +857,7 @@ def main():
                if "summary_tokens" in cp else {}),
             "store_summaries": store_summaries,
             "final_continuity": continuity(man, run.system, cp_view), "reader_readback": reader.readback, "status": status,
+            **({"error": error} if error else {}),
             "isolation": {"snapshot_sha256_before_probes": sha0, "snapshot_sha256_after_probes": sha1},
             "finished": time.time()}, indent=1, default=str))
         print(f"wrote {out} ({len(res)} rows)", flush=True)

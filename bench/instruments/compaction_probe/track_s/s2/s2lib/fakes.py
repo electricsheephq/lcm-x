@@ -3,7 +3,7 @@ import json
 import re
 from types import SimpleNamespace
 
-from .reader import OPEN_BATCH_SEPARATOR, TOOL_RESULT_PREFIX, flatten, parse_json_obj
+from .reader import OPEN_BATCH_SEPARATOR, SINGLE_PROBE_SEPARATOR, TOOL_RESULT_PREFIX, flatten, parse_json_obj
 
 
 class SummaryLane:
@@ -21,12 +21,16 @@ class Reader:
     readback = dict(model="FAKE", pin_ok=True)
 
     def ask(self, system, view, turns, replies):
-        open_view = OPEN_BATCH_SEPARATOR in turns[0]
-        batch_prompt = turns[0].split(OPEN_BATCH_SEPARATOR, 1)[1] if open_view else turns[-1]
+        single = SINGLE_PROBE_SEPARATOR in turns[0]
+        separator = SINGLE_PROBE_SEPARATOR if single else OPEN_BATCH_SEPARATOR
+        open_view = separator in turns[0]
+        batch_prompt = turns[0].split(separator, 1)[1] if open_view else turns[-1]
         ids = re.findall(r"^([^\s:]+): ", batch_prompt, re.M)
         answers = dict.fromkeys(ids, "I don't know.")
         for pid in re.findall(r"^([^\s:]+): .*Begin your answer with exactly one line:", batch_prompt, re.M):
             answers[pid] = "STATUS: LIVE\nOffline fixture; no recall claim."
+        if single:
+            answers = {"answer": "I don't know."}
         reply = ({"tool": "lcm_grep", "args": {"query": "fixture", "limit": 1}}
                  if open_view and not replies else answers)
         return json.dumps(reply), dict(context_format="FAKE",
@@ -46,17 +50,19 @@ class OracleReader:
 
     def ask(self, system, view, turns, replies):
         view_text = flatten(system, view)
+        single = SINGLE_PROBE_SEPARATOR in turns[0]
+        open_view = single or OPEN_BATCH_SEPARATOR in turns[0]
         missing = [(pid, question, gold) for pid, question, gold in self.probes
                    if not gold or gold not in view_text]
         tool_texts = [turn.partition("\n")[2] for turn in turns[1:] if turn.startswith(TOOL_RESULT_PREFIX)]
         info = dict(context_format="ORACLE", usage=None)
-        if OPEN_BATCH_SEPARATOR in turns[0] and len(replies) == len(tool_texts) < len(missing):
+        if open_view and len(replies) == len(tool_texts) < len(missing):
             _, question, _ = missing[len(tool_texts)]
             # The last word is the fixture label in fact questions. Use question text only.
             words = re.findall(r"\w+(?:[-.]\w+)*", question)
             query = words[-1] if words else question
             return json.dumps({"tool": "lcm_grep", "args": {"query": query, "content_scope": "both"}}), info
-        if OPEN_BATCH_SEPARATOR in turns[0] and len(replies) == len(tool_texts):
+        if open_view and len(replies) == len(tool_texts):
             requested = [parse_json_obj(reply)["args"] for reply in replies]
             for (_, _, gold), text in zip(missing, tool_texts):
                 hits = (parse_json_obj(text) or {}).get("results", [])
@@ -77,4 +83,6 @@ class OracleReader:
                         return json.dumps({"tool": "lcm_expand", "args": args}), info
         answers = {pid: gold if gold and any(gold in text for text in (view_text, *tool_texts)) else "I don't know."
                    for pid, _, gold in self.probes}
+        if single:
+            answers = {"answer": next(iter(answers.values()))}
         return json.dumps(answers), info

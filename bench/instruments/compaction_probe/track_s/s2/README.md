@@ -8,8 +8,15 @@ No installed host code or product source is edited.
 
 In `--paired-views` mode, the same exact HEAD check applies. The seam permits
 edits under `bench/` and `tests/` and refuses tracked or untracked changes
-elsewhere. The open prompt now tells the reader to follow the probe batch's
-answer format. Open-arm outputs from before the change are incomparable.
+elsewhere. Each paired open view copies the plain results and sends a separate
+question for each plain answer that normalizes to `I don't know`. The match is exact on purpose:
+only the abstention string the batch format offers triggers a re-ask. A plain answer
+that abstains in other words is not re-asked and is counted under "wrong but not
+re-asked" in the second-pass report (the plain view's scorecard gives its class). Compare
+paired open outputs with runs using this protocol. The `sol-low` reader runs at low effort
+unless `S2_READER_EFFORT=medium` is set; the read-back must match the effort requested. A paired
+open view's reader calls and usage cover its second pass only; the copied answers' cost
+stays with the plain view.
 The open view offers ten tools named by the product's tool descriptions and
 recall guidance. They are `lcm_grep`, `lcm_expand_query`, `lcm_describe`,
 `lcm_recall`, `lcm_expand`, `lcm_load_session`, `lcm_recent`,
@@ -57,9 +64,11 @@ row stays in the system slot. Every sweep records before/after tokens, node prov
 escalation levels, summariser calls and continuity. `is_compaction=false` means no
 summary publication, even if the sweep took time.
 
-At each `--checkpoints` row, the store and payloads are snapshotted. Each probe batch
-uses a fresh clone, with before/after digests. Plain arms answer from the frozen context;
-open arms may call the public tools on the clone. `results.jsonl`, `summary.json`,
+At each `--checkpoints` row, the store and payloads are snapshotted and checked
+with before/after digests. Plain arms answer from the frozen context. Standalone
+open arms use public tools on a fresh clone per batch. Paired open arms clone
+per re-asked probe and again on retry, with the remaining tool budget.
+`results.jsonl`, `summary.json`,
 `config.json`, assembled contexts, answers, continuity and engine logs remain run outputs.
 
 `prefix60k.py <material-seed-dir>` freezes the first eligible 60k-token workload row
