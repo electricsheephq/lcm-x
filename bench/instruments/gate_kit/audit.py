@@ -324,16 +324,24 @@ def host_expected(rows, group, markers, strip, scored=None):
     carrier verified in the store and goes on with the user's own text is that text (``strip``): one occurrence with
     a row of the same text and timestamp. A merged row of a text the lineage also holds at another timestamp may be
     the host's merged copy of that row (a rotation handoff stamps it anew) or a resend: it is not counted, and it is
-    listed for a hand check (``merged_carrier_repeat``); a text held only by merged rows counts its first. A row that begins
+    listed for a hand check (``merged_carrier_repeat``), unless it opens an in-place compaction's block (the row before
+    it in its session, by id, is archived: compacted = 1, active = 0), which makes it that compaction's own copy: then it
+    is returned apart, not a hand check; a text held only by merged rows counts its first. A row that begins
     with one of LCM-X's prefix carriers (objective, task list, overflow recovery) is not expected: where such a carrier
     ends is not marked (``todo_expected`` expects a stored copy of a displayed todo row). ``scored``: the sessions in the audit window; only their rows are expected, and an identity's
     copies in an unscored segment of the lineage (a row carried from a parent that started before the window) are the
     parent's rows: the scored segments expect only the occurrences beyond the most any unscored segment holds.
-    Returns (expected per lineage, carrier rows excluded per lineage, hand checks)."""
+    Returns (expected per lineage, carrier rows excluded per lineage, hand checks, compaction-copy host ids)."""
     _header, prefixes = markers
     per_segment, first, plain, merged = Counter(), {}, set(), set()
     merged_rows, earlier_texts = defaultdict(list), defaultdict(list)  # for the hand-check detectors only
     carried = in_place_carried_ids(rows, strip, prefixes, _todo_header())
+    opens, last = set(), {}  # host ids whose previous row in the session (by id) is archived by an in-place compaction
+    for row in rows:
+        before = last.get(row[1])
+        if before is not None and not before[6] and before[11] == 0 and before[12] == 1:
+            opens.add(row[0])
+        last[row[1]] = row
     for row in rows:
         rid, sid, role, content, calls, call_id, summary, ts, tool_name, displayed = row[:10]
         if summary or not displayed or rid in carried:
@@ -374,13 +382,16 @@ def host_expected(rows, group, markers, strip, scored=None):
         if scored is not None and sid in scored and earlier_ids:
             hand_checks.append({"reason": "merged_carrier_window_repeat", "lineage": identity[0],
                                 "host_ids": sorted(earlier_ids + ids)})
+    compaction_copies = []
     for (g, _text), identities in by_text.items():
         dropped = [i for i in identities[1:] if i not in plain]
-        if dropped:
+        listed = [i for i in dropped if first[i][0][0] not in opens]
+        compaction_copies += [first[i][0][0] for i in dropped if first[i][0][0] in opens]
+        if listed:
             hand_checks.append({"reason": "merged_carrier_repeat", "lineage": g,
-                                "host_ids": sorted(first[i][0][0] for i in dropped)})
-            for identity in dropped:
-                copies[identity] = 0
+                                "host_ids": sorted(first[i][0][0] for i in listed)})
+        for identity in dropped:
+            copies[identity] = 0
     count, texts, excluded = defaultdict(Counter), {}, Counter()
     for identity, n in copies.items():
         g = identity[0]
@@ -403,7 +414,7 @@ def host_expected(rows, group, markers, strip, scored=None):
         items = [(k[0], texts[k]) for k, n in sorted(keys.items(), key=repr) if k[0] in ("user", "assistant")
                  for _ in range(n)]
         out[g] = (items, Counter({k: n for k, n in keys.items() if k[0] not in ("user", "assistant")}))
-    return out, excluded, hand_checks
+    return out, excluded, hand_checks, sorted(compaction_copies)
 
 
 # #2087: Hermes's empty-response recovery pair (host commit 8cfaaa8e). After tool results with an empty reply, the
@@ -829,8 +840,8 @@ def audit(state_db: Path, lcm_db: Path, logs=(), since=None, events_path=None, l
 
     def strip(content, sid):  # a user row's text behind a summary carrier its store verifies (``carrier_remainder``)
         return carrier_remainder(content, markers[0], nodes, lambda s: group(s) == group(sid))
-    expected, carriers, hand_checks = host_expected([r for r in host_rows if group(r[1]) in roots], group, markers,
-                                                    strip, scored)
+    expected, carriers, hand_checks, compaction_copies = host_expected(
+        [r for r in host_rows if group(r[1]) in roots], group, markers, strip, scored)
     # Payloads sit beside the state.db the link points to, not beside a symlink to it.
     resolved, ext, _ids = externalized.resolve([r[:6] for r in stored], Path(state_db).resolve().parent)
     extra = {r[0]: r for r in stored}
@@ -1071,6 +1082,7 @@ def audit(state_db: Path, lcm_db: Path, logs=(), since=None, events_path=None, l
             "undo_retained": {"rows": len(retained), "store_ids": sorted(retained),
                               "host_rewind_count": {s: sessions[s]["rewind_count"] for s in sorted(scored)
                                                     if sessions[s]["rewind_count"]}}, "exempted_surplus": exempted, "issue_1931": issue_1931,
+            "merged_carrier_compaction_copies": {"rows": len(compaction_copies), "host_ids": compaction_copies},
             "gate": {"bars": bars, "verdict": verdict, "hand_checks": hand_checks}}
 
 

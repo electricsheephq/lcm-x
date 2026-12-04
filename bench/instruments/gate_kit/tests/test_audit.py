@@ -1598,3 +1598,28 @@ def test_a_carried_copy_with_the_todo_snapshot_merged_after_it_is_the_same_copy(
 def test_only_a_same_stamp_same_text_copy_before_the_todo_header_is_excused(tmp_path, text, ts):
     # Each look-alike stays a row of its own (as before this rule): never excused as the carried copy.
     assert todo_carry_home(tmp_path, text, ts)["parity"]["totals"]["missing_rows"] == 1
+
+
+# -- X12: a merged carrier that opens an in-place compaction's block is that compaction's copy ------------------------
+@pytest.mark.parametrize(("before", "copy"), [
+    ({"_active": 0, "_compacted": 1}, True),  # the rows before it were archived by the compaction it opens
+    ({"_active": 0, "_compacted": 0}, False),  # rewound by an undo, not archived: still a hand check
+    ({}, False),  # displayed rows before it: a later send or a merged copy, a hand check as before
+], ids=["after-archived", "after-undone", "after-displayed"])
+def test_a_merged_carrier_opening_a_compacted_block_is_the_compactions_copy(tmp_path, before, copy):
+    # An earlier displayed "continue" makes the merged row a repeat of its text; the rows just before the merged row
+    # decide whether it opens a compacted block.
+    earlier = [("S1", dict(u("continue"), _ts=T0 - 50)), ("S1", dict(a("ok first"), _ts=T0 - 49))]
+    originals = [("S1", dict(u("continue"), _ts=T0, **before)), ("S1", dict(a("ok"), _ts=T0 + 1, **before))]
+    merged = {"role": "user", "content": CARRIER + "\n\n" + S + " continue", "_ts": T0 + 100}
+    displayed = earlier + (originals if before.get("_compacted", 1) else [])
+    out = Home(tmp_path, ONE, earlier + originals + [("S1", merged)],
+               stored=[(s, {k: v for k, v in m.items() if not k.startswith("_")}) for s, m in displayed],
+               nodes=NODE).run()
+    repeat = {"reason": "merged_carrier_repeat", "lineage": "S1", "host_ids": [5]}
+    if copy:
+        assert repeat not in out["gate"]["hand_checks"]
+        assert out["merged_carrier_compaction_copies"] == {"rows": 1, "host_ids": [5]}
+    else:
+        assert repeat in out["gate"]["hand_checks"]
+        assert out["merged_carrier_compaction_copies"] == {"rows": 0, "host_ids": []}
