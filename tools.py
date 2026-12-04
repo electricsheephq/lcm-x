@@ -5534,12 +5534,12 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
         copy_filter=copy_filter if folded_copies else None,
         **({"read_summary_event_time": read_summary_event_time} if read_summary_event_time else {}),
     )
-    if copy_filter is None or folded_copies:
+    if copy_filter is None or folded_copies or delivery_unit == "session":
         return result
     # A receipt alone must not change which hits or event fields fit the cap.
     response = json.loads(result)
     response["provenance"]["copy_filter"] = copy_filter
-    encoded = json.dumps(response, ensure_ascii=detail == "snippets" and delivery_unit != "session")
+    encoded = json.dumps(response, ensure_ascii=detail == "snippets")
     return encoded if len(encoded) <= _LCM_RECALL_RESPONSE_CHAR_CAP else result
 
 

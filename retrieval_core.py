@@ -558,17 +558,12 @@ def _union_recall_copy_groups(
     for members in groups.values():
         if len(members) < 2:
             continue
-        by_host_time: dict[Any, list[int]] = {}
-        for member in members:
-            observed_at = rows[member["hit"]["store_id"]]["observed_at"]
-            by_host_time.setdefault(observed_at, []).append(positions[id(member)])
-        for indices in by_host_time.values():
-            # Keep the ordinary mixed-time safeguard for rows outside marked
-            # families. A marked member can also bring in its exact-time twins
-            # when other members of the family have different host times.
-            if len(by_host_time) == 1 or any(index in marked for index in indices):
-                for index in indices[1:]:
-                    union(indices[0], index)
+        # As in off mode, the entire content group must share one host time.
+        first, *rest = members
+        observed_at = rows[first["hit"]["store_id"]]["observed_at"]
+        if all(rows[member["hit"]["store_id"]]["observed_at"] == observed_at for member in rest):
+            for member in rest:
+                union(positions[id(first)], positions[id(member)])
 
     combined: dict[int, list[dict[str, Any]]] = {}
     for index, entry in enumerate(entries):

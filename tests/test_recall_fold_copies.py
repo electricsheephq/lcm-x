@@ -7,7 +7,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from hermes_lcm import message_copy, retrieval_core, tools
+from hermes_lcm import message_copy, retrieval_core, tokens, tools
 from hermes_lcm.config import LCMConfig
 from hermes_lcm.engine import LCMEngine
 from hermes_lcm.mcp_reader import StoreReader
@@ -25,14 +25,17 @@ ARCHIVE = "archive"
 TEXT = "ceramic kiln calibration"
 
 
-def append(engine, text=TEXT, *, session=ARCHIVE, stored_at=NOW, observed_at=None):
+def append(engine, text=TEXT, *, session=ARCHIVE, stored_at=NOW, observed_at=None, sender=None):
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(time, "time", lambda: stored_at)
-        return engine._store.append(
+        store_id = engine._store.append(
             session,
             {"role": "user", "content": text, "timestamp": observed_at},
             conversation_id=session,
         )
+    if sender is not None:
+        assert engine._store.set_sender_if_null(store_id, sender, "synthetic", [session]) == 1
+    return store_id
 
 
 def recall_raw(engine, mode, **args):
@@ -54,11 +57,22 @@ def occurrences(copy, timestamp=NOW):
     return {"count": 1, "latest_store_id": copy, "latest_timestamp": timestamp}
 
 
-def assert_only_status(result, base, status, **fields):
-    assert result["provenance"].pop("copy_filter", None) == {
+def assert_only_status(result, base, status=None, **fields):
+    if status is None:
+        assert result == base
+        return
+    response = json.loads(result)
+    assert response["provenance"].pop("copy_filter", None) == {
         "mode": "all", "status": status, **fields,
     }
-    assert result == base
+    assert response == json.loads(base)
+
+
+def groups(result):
+    return {
+        frozenset([hit["store_id"], *hit.get("duplicate_store_ids", [])])
+        for hit in result["hits"]
+    }
 
 
 @pytest.fixture
@@ -89,6 +103,38 @@ def test_g0_existing_stage_groups_only_one_known_host_time(engine):
     }
     assert len(result["hits"]) == 3
     assert "copy_filter" not in result["provenance"]
+
+
+def test_marked_family_keeps_other_senders_independent_hit(engine):
+    kept = append(engine, stored_at=NOW - DAY, observed_at=NOW - DAY, sender="A")
+    copy = append(engine, observed_at=NOW, sender="A")
+    independent = append(engine, observed_at=NOW, sender="B")
+    assert message_copy.mark_copies(engine._store)["copies_marked"] == 1
+
+    base = recall(engine, "off")
+    assert groups(base) == {
+        frozenset({store_id}) for store_id in (kept, copy, independent)
+    }
+    result = recall(engine, "all")
+    assert groups(result) == {frozenset({kept, copy}), frozenset({independent})}
+    assert next(hit for hit in result["hits"] if hit["store_id"] == independent) == next(
+        hit for hit in base["hits"] if hit["store_id"] == independent
+    )
+
+
+def test_marked_families_of_two_senders_stay_separate_in_mixed_time_group(engine):
+    first = append(engine, stored_at=NOW - DAY, observed_at=NOW - DAY, sender="A")
+    second = append(engine, stored_at=NOW - 2 * DAY, observed_at=NOW - 2 * DAY, sender="B")
+    first_copy = append(engine, observed_at=NOW, sender="A")
+    second_copy = append(engine, observed_at=NOW, sender="B")
+    assert message_copy.mark_copies(engine._store)["copies_marked"] == 2
+
+    assert groups(recall(engine, "off")) == {
+        frozenset({store_id}) for store_id in (first, second, first_copy, second_copy)
+    }
+    assert groups(recall(engine, "all")) == {
+        frozenset({first, first_copy}), frozenset({second, second_copy}),
+    }
 
 
 @pytest.mark.parametrize("suffix", ["", " 🧪"], ids=["fts", "like"])
@@ -181,7 +227,7 @@ def test_unmarked_different_host_time_replay_stays_separate(engine):
     assert family["copy_occurrences"] == occurrences(copy)
 
 
-def test_unmarked_replay_joins_only_the_family_with_a_matching_member(engine):
+def test_unmarked_replay_stays_separate_in_mixed_time_group(engine):
     kept = append(engine, stored_at=NOW - DAY, observed_at=NOW - DAY)
     copy = append(engine, observed_at=NOW)
     other_kept = append(engine, session="other", stored_at=NOW - DAY, observed_at=NOW - DAY)
@@ -190,13 +236,15 @@ def test_unmarked_replay_joins_only_the_family_with_a_matching_member(engine):
     replay = append(engine, observed_at=NOW)
 
     result = recall(engine, "all")
-    assert {
-        frozenset([hit["store_id"], *hit.get("duplicate_store_ids", [])])
-        for hit in result["hits"]
-    } == {frozenset({kept, copy, replay}), frozenset({other_kept, other_copy})}
+    assert groups(result) == {
+        frozenset({kept, copy}), frozenset({other_kept, other_copy}), frozenset({replay}),
+    }
     for hit in result["hits"]:
-        latest = other_copy if hit["store_id"] in {other_kept, other_copy} else copy
-        assert hit["copy_occurrences"] == occurrences(latest)
+        if hit["store_id"] == replay:
+            assert "copy_occurrences" not in hit
+        else:
+            latest = other_copy if hit["store_id"] in {other_kept, other_copy} else copy
+            assert hit["copy_occurrences"] == occurrences(latest)
 
 
 @pytest.mark.parametrize("original", [False, True], ids=["copy", "original"])
@@ -285,7 +333,7 @@ def test_t6_marker_failure_preserves_base_hits_and_provenance(engine, monkeypatc
 
     if failure == "closed":
         engine._store.close()
-    base = recall(engine, "off")
+    base = recall_raw(engine, "off")
     if failure in ("sqlite", "os", "occurrences"):
         error = OSError if failure == "os" else sqlite3.DatabaseError
 
@@ -306,24 +354,25 @@ def test_t6_marker_failure_preserves_base_hits_and_provenance(engine, monkeypatc
             return result
 
         monkeypatch.setattr(message_copy, "canonical_of", expire)
-    assert_only_status(recall(engine, "all"), base, "skipped_marker_unavailable")
+    assert_only_status(recall_raw(engine, "all"), base, "skipped_marker_unavailable")
 
 
 @pytest.mark.parametrize("table_present", [False, True], ids=["missing-table", "no-marks"])
-def test_t6_empty_lookup_distinguishes_unavailable_table(engine, table_present, monkeypatch):
+@pytest.mark.parametrize("detail", ["snippets", "answer_ready"])
+def test_t6_empty_lookup_distinguishes_unavailable_table(engine, table_present, detail, monkeypatch):
     append(engine, TEXT + " 🧪", observed_at=NOW)
     if table_present:
         assert message_copy.mark_copies(engine._store)["copies_marked"] == 0
-    base = recall_raw(engine, "off")
+    base = recall_raw(engine, "off", detail=detail)
     assert json.loads(base)["hits"]
     status = "applied" if table_present else "skipped_marker_unavailable"
-    assert_only_status(recall(engine, "all"), json.loads(base), status,
+    assert_only_status(recall_raw(engine, "all", detail=detail), base, status,
                        **({"grouped": 0} if table_present else {}))
 
     monkeypatch.setattr(tools, "_LCM_RECALL_RESPONSE_CHAR_CAP", len(base))
-    result = recall_raw(engine, "all")
-    assert len(result) <= len(base)
-    assert result == base
+    base = recall_raw(engine, "off", detail=detail)
+    assert json.loads(base)["hits"]
+    assert_only_status(recall_raw(engine, "all", detail=detail), base)
 
 
 def test_lone_copy_receipt_does_not_consume_hit_budget(engine, monkeypatch):
@@ -368,20 +417,19 @@ def test_t6_marker_deadline_leaves_time_for_normal_delivery(engine, monkeypatch)
 
     monkeypatch.setattr(time, "monotonic", monotonic)
     monkeypatch.setattr(message_copy, "canonical_of", slow_marker_read)
-    base = recall(engine, "off")
-    assert "event_time" in base["hits"][0]
-    assert_only_status(recall(engine, "all"), base, "skipped_marker_unavailable")
+    base = recall_raw(engine, "off")
+    assert "event_time" in json.loads(base)["hits"][0]
+    assert_only_status(recall_raw(engine, "all"), base, "skipped_marker_unavailable")
 
 
 @pytest.mark.parametrize(("config", "args"), [
-    ({"recall_delivery_unit": "session"}, {}),
     ({"recall_delivery_order": "time"}, {}),
     ({"recall_adjacent_reply": True}, {}),
     ({"recall_later_statements": 1}, {}),
     ({"recall_min_sessions": 2}, {}),
     ({}, {"min_sessions": 2}),
     ({}, {"detail": "answer_ready", "seen_refs": []}),
-], ids=["session", "time", "adjacent", "later", "session-floor-config", "session-floor-arg", "seen"])
+], ids=["time", "adjacent", "later", "session-floor-config", "session-floor-arg", "seen"])
 def test_t7_excluded_delivery_adds_only_skip_status(engine, config, args, monkeypatch):
     # Keep the existing later-statements elapsed-ms receipt comparable.
     clock = time.monotonic()
@@ -389,21 +437,23 @@ def test_t7_excluded_delivery_adds_only_skip_status(engine, config, args, monkey
     repeated(engine)
     for key, value in config.items():
         setattr(engine._config, key, value)
-    base = recall(engine, "off", **args)
-    assert_only_status(recall(engine, "all", **args), base, "skipped_delivery_mode")
+    base = recall_raw(engine, "off", **args)
+    assert_only_status(recall_raw(engine, "all", **args), base, "skipped_delivery_mode")
 
 
-def test_skipped_session_delivery_receipt_respects_serialized_cap(engine, monkeypatch):
-    append(engine, TEXT + " 🧪", observed_at=NOW)
+@pytest.mark.parametrize("detail", ["snippets", "answer_ready"])
+def test_session_delivery_preserves_bytes_and_reported_sizes(engine, detail, monkeypatch):
+    monkeypatch.setattr(tokens, "_get_encoder", lambda: None)
+    repeated(engine, text=TEXT + " 🧪")
     engine._config.recall_delivery_unit = "session"
-    base = recall_raw(engine, "off")
+    base = recall_raw(engine, "off", detail=detail)
     assert "🧪" in base and json.loads(base)["hits"]
-    assert_only_status(recall(engine, "all"), json.loads(base), "skipped_delivery_mode")
-
-    monkeypatch.setattr(tools, "_LCM_RECALL_RESPONSE_CHAR_CAP", len(base))
-    result = recall_raw(engine, "all")
-    assert len(result) <= len(base)
-    assert result == base
+    result = recall_raw(engine, "all", detail=detail)
+    assert_only_status(result, base)
+    delivery = json.loads(result)["provenance"]["delivery"]
+    assert delivery["response_chars"] == len(result) <= delivery["char_budget"]
+    actual_tokens = tokens.count_tokens_with_encoder(result, encoder=None)
+    assert delivery["response_tokens"] == actual_tokens <= delivery["token_budget"]
 
 
 def test_t8_read_only_reader_keeps_both_rows(engine):
