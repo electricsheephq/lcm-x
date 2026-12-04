@@ -146,3 +146,18 @@ def test_a3_table_map_copy_markers(tmp_path):
         conn.commit()
     assert_mapped(database)
     assert cloud_view.TABLES['lcm_message_copy'] == 'message'
+
+
+def test_view_plan_drops_orphan_copy_markers():
+    # Review (#3259): a marker whose own row is gone is removed from the view, even with no session forgotten.
+    import sqlite3 as _sqlite3
+    conn = _sqlite3.connect(':memory:')
+    conn.execute('CREATE TABLE messages (store_id INTEGER PRIMARY KEY)')
+    from hermes_lcm.store import ensure_message_copy_table
+    ensure_message_copy_table(conn)
+    conn.executemany('INSERT INTO messages VALUES (?)', [(1,), (2,)])
+    conn.executemany("INSERT INTO lcm_message_copy VALUES (?, 'h', 'k', ?, 0)", [(1, None), (2, 1), (3, 1)])
+    conn.execute('CREATE TEMP TABLE M(id PRIMARY KEY)')
+    predicate = cloud_view.COPY_MARKER_CONDITION
+    conn.execute(f'DELETE FROM lcm_message_copy WHERE {predicate}')
+    assert [row[0] for row in conn.execute('SELECT store_id FROM lcm_message_copy ORDER BY store_id')] == [1, 2]

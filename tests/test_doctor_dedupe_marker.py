@@ -103,3 +103,13 @@ def test_session_delete_removes_its_markers(store):
     store.delete_session_messages("session")
     rows = {row[0] for row in store.connection.execute("SELECT store_id FROM lcm_message_copy")}
     assert rows == {other} and not {kept, copy} & rows
+
+
+def test_mark_prunes_markers_of_rows_an_older_release_deleted(store):
+    # Review (#3259): an older release deletes rows without their markers; mark drops those markers.
+    kept, copy = append(store), append(store)
+    mark_copies(store)
+    with store.atomic():
+        store.connection.execute("DELETE FROM messages WHERE store_id=?", (copy,))  # what an older release does
+    mark_copies(store)
+    assert {row[0] for row in store.connection.execute("SELECT store_id FROM lcm_message_copy")} == {kept}

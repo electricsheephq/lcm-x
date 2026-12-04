@@ -56,6 +56,11 @@ def mark_copies(store, *, batch_rows=2000, max_batches=None, time_budget_s=None)
         with store.atomic(immediate=True):
             if not batches:
                 ensure_message_copy_table(conn)
+                # An older release deletes rows without their markers; drop markers whose own row is gone.
+                conn.execute(
+                    f"DELETE FROM {MESSAGE_COPY_TABLE} WHERE NOT EXISTS "
+                    f"(SELECT 1 FROM messages m WHERE m.store_id = {MESSAGE_COPY_TABLE}.store_id)"
+                )
             rows = conn.execute(
                 f"SELECT store_id, session_id, conversation_id, source, sender_id, sender_source, "
                 f"role, content, tool_call_id, tool_calls, tool_name FROM messages "

@@ -39,6 +39,10 @@ METADATA = {**dict.fromkeys(('capture:forgotten:', 'capture:compact:', 'capture:
                             'capture:local_gc:', 'rotation_predecessor_session:'), 'session'),
             **dict.fromkeys(('capture:cursor:', 'capture:pending:', 'capture:ended:'), 'lineage')}
 LINEAGES = ('claude-code:',)
+# Copy markers of removed rows, and markers whose own row is gone (an older release deleted it without its
+# marker), which would still carry a forgotten text's hash.
+COPY_MARKER_CONDITION = ('store_id IN M OR copy_of IN M OR NOT EXISTS '
+                         '(SELECT 1 FROM messages kept WHERE kept.store_id = lcm_message_copy.store_id)')
 COPY_ID = r'[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}'
 VIEW = r'view-[1-9][0-9]*-[1-9][0-9]*-[0-9a-f]{16}'
 FLOOR = 5_000_000_000
@@ -121,7 +125,7 @@ def plan(conn, removed, row_ids):
                   'ledger_emissions': 'recovered_store_id IN M OR next_occ_id IN O OR lineage_hit(lineage) OR EXISTS (SELECT 1 FROM json_each(source_store_ids) WHERE value IN M)',
                   'ingest_views': 'lineage_hit(lineage)', 'lineage_marks': 'lineage_hit(lineage)',
                   'summary_node_provenance': 'node_id IN N', 'lcm_chunk_meta': 'store_id IN M',
-                  'lcm_message_copy': 'store_id IN M OR copy_of IN M'}
+                  'lcm_message_copy': COPY_MARKER_CONDITION}
     for table in ('lcm_embedding_meta', 'lcm_embedding_vectors', 'lcm_embedding_binary'):
         conditions[table] = 'CAST(embedded_id AS INTEGER) IN N'
     for table in ('lcm_chunk_vectors', 'lcm_chunk_binary'):
