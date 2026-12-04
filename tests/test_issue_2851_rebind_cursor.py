@@ -482,8 +482,6 @@ def test_rebind_before_cursor_write(tmp_path, monkeypatch, where, uid_mode, expe
     assert raced["returned_original"]
     if where == "reset-gap":
         assert raced["a_before"] == raced["a_before_successor_ingest"] == raced["a_after"]
-        if uid_mode == "on" and raced["cursor"] == (0, 4):
-            pytest.xfail("Main #2851 (dc9d99d64) returns at the reset epoch check before restoring the UID view")
     assert raced["cursor"] == (start, expected_cursors[uid_mode == "on"])
 
 
@@ -554,8 +552,6 @@ def test_shutdown_with_a_switch_after_the_pass_matches_main(tmp_path, monkeypatc
         assert [record.message for record in caplog.records if record.message == STOP] == [STOP]
         observed = (engine._session_id, engine._last_compression_status, engine._last_compression_noop_reason,
                     engine._ingest_cursor, engine._ingest_cursor_needs_reconcile)
-        if uid_mode == "on" and observed == ("B", "idle", "", 0, True):
-            pytest.xfail("Main #2851 (dc9d99d64) checks rebind before shutdown, leaving B idle")
         assert observed == expected
     finally:
         engine.shutdown()
