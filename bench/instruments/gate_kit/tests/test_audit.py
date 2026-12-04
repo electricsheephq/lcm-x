@@ -1540,3 +1540,33 @@ def test_a_recovery_pair_in_front_of_a_replay_copy_does_not_unplace_it(tmp_path)
         pytest.fail("setup: the recovery pair was not matched")
     assert out["exempted_surplus"]["store_ids"]["#2203"] == [7]
     assert out["gate"]["bars"]["unattributed_silent_surplus"]["pass"]
+
+
+# -- X12: the pair after the model's saved empty reply (a background delegate dispatch, then an empty reply) ---------
+BLANK = {"role": "assistant", "content": ""}
+
+
+def blank_recovery_home(tmp_path, between, pair):
+    """The host saves turn 1, a tool call, its result, ``between`` (the model's empty reply), then turn 2; the store also
+    holds ``pair`` after ``between``."""
+    host = turn(1) + [("S1", call("c1")), ("S1", result("c1"))] + [("S1", m) for m in between] + turn(2)
+    cut = 4 + len(between)
+    stored = host[:cut] + [("S1", m) for m in pair] + host[cut:]
+    return Home(tmp_path, ONE, host, stored=stored).run()
+
+
+def test_the_pair_after_a_saved_empty_reply_is_listed_not_surplus(tmp_path):
+    out = blank_recovery_home(tmp_path, [BLANK], [EMPTY, NUDGE])
+    t = out["parity"]["totals"]
+    assert (t["missing_rows"], t["surplus_rows"], t["silent_surplus_rows"]) == (0, 0, 0)
+    assert out["host_empty_recovery"] == {"rows": 2, "store_ids": [6, 7], "ambiguous_store_ids": []}
+
+
+@pytest.mark.parametrize("between", [
+    [dict(BLANK, tool_calls=call("c2")["tool_calls"])],  # the reply in between carries tool calls
+    [a("a real reply")],  # a reply with text in between
+    [BLANK, BLANK],  # two replies in between
+], ids=["blank-with-tool-calls", "reply-with-text", "two-blanks"])
+def test_only_one_saved_empty_reply_may_stand_before_the_pair(tmp_path, between):
+    out = blank_recovery_home(tmp_path, between, [EMPTY, NUDGE])
+    assert out["host_empty_recovery"]["rows"] == 0 and out["parity"]["totals"]["silent_surplus_rows"] >= 1

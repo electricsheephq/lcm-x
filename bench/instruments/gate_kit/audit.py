@@ -397,7 +397,10 @@ EMPTY_RECOVERY_NUDGE = ("You just executed tool calls but returned an empty resp
 def empty_recovery_rows(rows, host_rows=(), group=lambda session: session, strip=lambda content, session: content):
     """Stored copies of the host's empty-response recovery pair (#2087), matched by structure and exact host text: in
     one session's store order, a tool row, then an assistant row whose content is exactly ``EMPTY_RECOVERY_REPLY`` with
-    no tool calls, then a user row whose content is exactly ``EMPTY_RECOVERY_NUDGE``. A user row with the nudge's text
+    no tool calls, then a user row whose content is exactly ``EMPTY_RECOVERY_NUDGE``. One saved empty reply (an
+    assistant row with empty content and no tool calls, which the host saves and which stays scored) may stand between
+    the tool row and the pair: the loop appends the pair after the model's empty reply (X12, after a background
+    delegate dispatch). Only the pair is matched, never that reply. A user row with the nudge's text
     and no such pair in front of it is a real turn and stays scored. The host never saves the flagged pair, so a pair in a
     lineage (``group``: a compression rotation joins its parent) whose host rows hold a saved row with either text is
     ambiguous: it may be a copy of a real reply or turn, or the host's scaffolding standing in for a lost real row. A
@@ -412,9 +415,15 @@ def empty_recovery_rows(rows, host_rows=(), group=lambda session: session, strip
     for r in sorted(rows):
         by_session[r[1]].append(r)
     matched, ambiguous = set(), set()
+    def blank(row):  # the model's saved empty reply: no text, no tool calls
+        return row[2] == "assistant" and row[3] in ("", None) and not row[4]
+
     for session, seq in by_session.items():
-        for before, reply, nudge in zip(seq, seq[1:], seq[2:]):
-            if before[2] == "tool" and reply[2] == "assistant" and reply[3] == EMPTY_RECOVERY_REPLY and not reply[4] \
+        for i, (reply, nudge) in enumerate(zip(seq, seq[1:])):
+            front = [r for r in seq[max(0, i - 2):i]]
+            in_front = (len(front) >= 1 and front[-1][2] == "tool") or (
+                len(front) == 2 and blank(front[-1]) and front[0][2] == "tool")
+            if in_front and reply[2] == "assistant" and reply[3] == EMPTY_RECOVERY_REPLY and not reply[4] \
                     and nudge[2] == "user" and nudge[3] == EMPTY_RECOVERY_NUDGE:
                 (ambiguous if group(session) in saved else matched).update({reply[0], nudge[0]})
     return matched, ambiguous
