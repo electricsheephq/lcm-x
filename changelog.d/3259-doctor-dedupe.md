@@ -1,1 +1,0 @@
-- New: `/lcm doctor dedupe` reports exact-copy markers, and `mark` backfills them without deleting messages or changing default recall. Opt-in `rehearse [users]` verifies eligible deletions on a backup copy. Backup-first `apply [users]` requires the same verified selection within 24 hours and an earlier summary-covered copy with the same recorded host time (#3259; refs #2998).

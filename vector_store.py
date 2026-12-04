@@ -1788,6 +1788,7 @@ class VectorStore:
         conversation_ids: Sequence[str] | None,
         source: str | None,
         hide_copies: bool = False,
+        hide_copies_same_observed_at: bool = False,
     ) -> tuple[list[str], Any]:
         """Load the FULL live sign-bit corpus for a chunk identity as a uint8 matrix.
 
@@ -1808,7 +1809,8 @@ class VectorStore:
             where.append("m.source = ?")
             args.append(str(source))
         if hide_copies:
-            clause, copy_args = self._chunk_copy_clause(since, until, binary=True)
+            clause, copy_args = self._chunk_copy_clause(
+                since, until, binary=True, same_observed_at=hide_copies_same_observed_at)
             if clause:
                 where.append(clause)
                 args.extend(copy_args)
@@ -2617,7 +2619,7 @@ class VectorStore:
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name='lcm_chunk_meta'"
         ).fetchone() is not None
 
-    def _chunk_copy_clause(self, since, until, *, binary=False):
+    def _chunk_copy_clause(self, since, until, *, binary=False, same_observed_at=False):
         # A partial canonical chunk backfill must leave the copy's unmatched
         # spans reachable. The prescreen also needs a live binary entry.
         binary_join = ""
@@ -2626,7 +2628,7 @@ class VectorStore:
                 "JOIN lcm_chunk_binary kb ON kb.chunk_id = km.chunk_id AND kb.identity_hash = km.identity_hash "
                 "AND typeof(kb.bits) = 'blob' AND length(kb.bits) = length(b.bits)"
             )
-        return _hidden_copy_clause(self._conn, "m", since, until, canonical_filter=f"""
+        return _hidden_copy_clause(self._conn, "m", since, until, same_observed_at=same_observed_at, canonical_filter=f"""
             EXISTS (
                 SELECT 1 FROM lcm_chunk_meta km
                 JOIN lcm_chunk_vectors kv ON kv.chunk_id = km.chunk_id AND kv.identity_hash = km.identity_hash
@@ -2649,6 +2651,7 @@ class VectorStore:
         source: str | None,
         limit: int,
         hide_copies: bool = False,
+        hide_copies_same_observed_at: bool = False,
     ) -> list[str]:
         """Enumerate at most ``limit`` live chunk ids, most-recent-message first.
 
@@ -2682,7 +2685,8 @@ class VectorStore:
             where.append("m.source = ?")
             args.append(str(source))
         if hide_copies:
-            clause, copy_args = self._chunk_copy_clause(since, until)
+            clause, copy_args = self._chunk_copy_clause(
+                since, until, same_observed_at=hide_copies_same_observed_at)
             if clause:
                 where.append(clause)
                 args.extend(copy_args)
@@ -2865,6 +2869,7 @@ class VectorStore:
         revision_suffix: str | None = None,
         *,
         hide_copies: bool = False,
+        hide_copies_same_observed_at: bool = False,
     ) -> KNNResult:
         """Chunk KNN with the summary coverage contract.
 
@@ -2932,7 +2937,8 @@ class VectorStore:
                             until=until,
                             conversation_ids=conversation_ids,
                             source=source,
-                            **({"hide_copies": True} if hide_copies else {}),
+                            **({"hide_copies": True, "hide_copies_same_observed_at": hide_copies_same_observed_at}
+                               if hide_copies else {}),
                         ),
                         deadline,
                     ),
@@ -2989,7 +2995,8 @@ class VectorStore:
                     conversation_ids=conversation_ids,
                     source=source,
                     limit=probe_limit,
-                    **({"hide_copies": True} if hide_copies else {}),
+                    **({"hide_copies": True, "hide_copies_same_observed_at": hide_copies_same_observed_at}
+                               if hide_copies else {}),
                 ),
                 scan_deadline,
             )

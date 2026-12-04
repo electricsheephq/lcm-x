@@ -1424,8 +1424,8 @@ Available commands:
 - `/lcm doctor clean apply` - backup-first cleanup for safe pattern-matched candidates; requires `LCM_DOCTOR_CLEAN_APPLY_ENABLED=true`
 - `/lcm doctor clean lifecycle` - read-only scan for lifecycle rows with zero messages/nodes
 - `/lcm doctor clean lifecycle apply` - backup-first cleanup of empty lifecycle rows; requires `LCM_DOCTOR_CLEAN_APPLY_ENABLED=true`
-- `/lcm doctor dedupe` - read-only counts of hashed, unhashed, marked and stale rows across the store
-- `/lcm doctor dedupe mark` - backfill hashes and exact-copy markers in batches. Repeat if rows remain. Marking preserves the message rows and default recall results.
+- `/lcm doctor dedupe` - read-only report of exact-copy markers: rows, rows hashed and not yet hashed, marked copies by role, and markers no longer in effect.
+- `/lcm doctor dedupe mark` - backfill a stored content hash and a copy marker for each row, in short batches that resume where the last run stopped (about 20 seconds a run; run it again until it reports `complete: true`). A copy is a later row in the same session, conversation and source, from the same sender, whose role, content and tool fields are byte-equal to an earlier row. It writes only the `lcm_message_copy` side table and deletes nothing. Search can leave marked copies out of its candidates; no recall tool does so by default.
 - `/lcm doctor dedupe rehearse [users]` - keep a backup and test the eligible deletion on a temporary copy. Add `users` to include eligible plain user text.
 - `/lcm doctor dedupe apply [users]` - make a fresh backup and delete the exact selection verified by a rehearsal from the past 24 hours. Use the same session and `users` option. A changed selection requires a new rehearsal. Both deletion commands require `LCM_DOCTOR_DEDUPE_APPLY_ENABLED=true` and idle compaction. They hold compaction off until they finish (backup, copy and checks included), so run them while the session is idle.
 - `/lcm doctor repair` - read-only SQLite/FTS repair diagnostics

@@ -656,10 +656,9 @@ Available commands:
 - `/lcm doctor clean` - read-only scan for obvious junk/noise session candidates
 - `/lcm doctor clean apply` - backup-first cleanup for safe pattern-matched
   candidates; requires `LCM_DOCTOR_CLEAN_APPLY_ENABLED=true`
-- `/lcm doctor dedupe` - read-only report of exact-copy markers across the store.
-- `/lcm doctor dedupe mark` - backfills stored hashes and copy markers in batches.
-  Repeat the command if it reports more rows to process. Marking preserves all
-  messages and keeps default search results intact.
+- `/lcm doctor dedupe` - read-only report of exact-copy markers
+- `/lcm doctor dedupe mark` - resumable backfill of stored content hashes and copy
+  markers; deletes nothing
 - `/lcm doctor dedupe rehearse [users]` - backs up the store and verifies the proposed
   deletion on a temporary copy. By default only eligible plain assistant text is
   selected. Add `users` to include eligible plain user text.
@@ -681,8 +680,8 @@ Available commands:
 - `/lcm help` - command help
 
 Deletion eligibility requires a live marker, at least 8,000 characters, a
-stored age of at least one hour, and an earlier summary-covered copy with the
-same recorded host time. It also requires later host UID evidence and a
+stored age of at least one hour, and an earlier summary-covered copy in the
+same session, from the same known sender, with the same recorded host time. It also requires later host UID evidence and a
 readable active Hermes message list with no match. Covered and compacted rows,
 pins, citations, message relations, tool-call groups, and the bound session's
 fresh tail are protected. At least one row remains in the bound session.
