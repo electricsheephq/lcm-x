@@ -46,10 +46,12 @@ checkpoints. In paired mode the seam requires the exact pinned HEAD and checks
 Git status for tracked and untracked changes outside `bench/` and `tests/`.
 The open prompt now follows the answer format in the probe batch. Open results
 from before that prompt change are incomparable with current open results.
-The open view now offers `lcm_grep`, `lcm_expand_query`,
-`lcm_describe`, `lcm_recall`, and `lcm_expand`. Adding `lcm_expand` sets a new
-baseline. Open-view scores from before the tool was offered are incomparable
-with current scores. This also applies to standalone `-open` arms.
+The open view offers ten tools named by the product's tool descriptions and
+recall guidance. They are `lcm_grep`, `lcm_expand_query`, `lcm_describe`,
+`lcm_recall`, `lcm_expand`, `lcm_load_session`, `lcm_recent`,
+`lcm_compile_evidence`, `lcm_evidence_pack`, and `lcm_compute`. The expanded
+tool list sets a new baseline. Compare open-view scores only with runs that
+offer the same tools. This also applies to standalone `-open` arms.
 
 The fake-route oracle searches using the last word of the question and checks for
 literal matches using the answer key. It uses `lcm_expand` to open clipped search
@@ -78,7 +80,8 @@ single file, which changes the name used by the earlier single-file driver.
 One replay freezes each checkpoint, then each open reader gets that same
 checkpoint and a separate per-batch tool budget. C0, C1 and plain run once
 per checkpoint. The report records each variant's tools, guidance source,
-SHA-256 and character count, and its score flips against plain. An open view
+SHA-256 and character count, rejected and refused call totals per checkpoint,
+and score flips against plain. An open view
 and its named baseline must have matching tool lists and guidance hashes.
 For paired output, plain baseline eligibility uses the reader, summary lane
 and material.
@@ -102,7 +105,9 @@ available as `scores/cp-<row>-<view>.raw.json`. An `OK` cell publishes the norma
 scorecard. Each scored cell gives the kit's strict count first, then the
 right-value count, which also credits the current value without its reason or
 with backticks when the stale value is absent. “Right value given” reads the
-reader's raw answer and bypasses the kit's duplicate-row and timeout rules.
+reader's raw answer and can be lower than the strict count when an otherwise
+strictly correct answer also names the stale value. It bypasses the kit's
+duplicate-row and timeout rules.
 Those cases do not arise in paired mode. The plain/open comparison uses facts
 scored in both views.
 

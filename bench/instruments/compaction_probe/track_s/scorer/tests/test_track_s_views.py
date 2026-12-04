@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -18,7 +19,10 @@ import run_views as views
 from s2.s2lib import reader
 from s2.s2lib.fakes import OracleReader
 
-EXPECTED_TOOLS = {"lcm_grep", "lcm_expand_query", "lcm_describe", "lcm_recall", "lcm_expand"}
+EXPECTED_TOOLS = {
+    "lcm_grep", "lcm_expand_query", "lcm_describe", "lcm_recall", "lcm_expand", "lcm_load_session",
+    "lcm_recent", "lcm_compile_evidence", "lcm_evidence_pack", "lcm_compute",
+}
 
 
 @pytest.fixture(scope="module")
@@ -30,6 +34,31 @@ def seed_env(tmp_path_factory):
     subprocess.run([sys.executable, "-B", str(TRACK.parent / "gen_material.py"), "--seed", "1",
                     "--placements", "--classes12", "--out-dir", str(material)], env=env, check=True)
     return env
+
+
+def test_product_guidance_names_only_offered_active_tools(tmp_path, monkeypatch, seed_env):
+    runner = module(TRACK / "s2/run_s_lcmx.py", monkeypatch, tmp_path)
+    monkeypatch.setattr(runner.seam, "WORKTREE", Path(seed_env["S2_PRODUCT_WORKTREE"]))
+    monkeypatch.setattr(runner.seam, "PINNED", seed_env["S2_PRODUCT_SHA"])
+    product = runner.seam.load_engine(allow_bench_edits=True)
+    from hermes_lcm.tool_registry import TOOL_REGISTRY
+
+    engine = runner.schema_engine(product)
+    schemas = [schema for schema in engine.get_tool_schemas() if schema["name"] in reader.PUBLIC_TOOLS]
+    offered = {schema["name"] for schema in schemas}
+    active = {spec.name for spec in TOOL_REGISTRY if not spec.dormant_unless}
+    descriptions = [product.guidance.get_recall_policy()]
+    pending = list(schemas)
+    while pending:
+        value = pending.pop()
+        if isinstance(value, dict):
+            if "description" in value:
+                descriptions.append(value["description"])
+            pending.extend(value.values())
+        elif isinstance(value, list):
+            pending.extend(value)
+    mentioned = set(re.findall(r"\blcm_[a-z0-9_]+\b", "\n".join(descriptions))) & active
+    assert mentioned <= offered, f"Product guidance names tools the open reader cannot call: {sorted(mentioned - offered)}"
 
 
 @pytest.mark.parametrize("default_guidance", [[], ["--default-guidance"]])
@@ -225,7 +254,9 @@ def test_multiple_guidance_views_share_one_replay(tmp_path, monkeypatch, seed_en
             assert item["flips"][name] == dict(open_only=[], plain_only=[], comparable=60)
             assert len(item["open_tools"][name]) == 8
             assert all(batch["calls"] == 1 for batch in item["open_tools"][name].values())
+            assert item["views"][name]["tool_totals"] == {"rejected": 0, "refused": 0}
             assert f"{cp} {name}" in markdown and f"{name} — Open-only correct" in markdown
+            assert f"{name} tool totals — rejected 0, refused 0." in markdown
 
 
 @pytest.mark.parametrize("checkpoints", [[], ["--checkpoints", "176"]])
@@ -709,6 +740,33 @@ def test_release_comparison_flags_incompatible_open_settings(tmp_path, capsys, l
     assert ("incomparable reader settings" in capsys.readouterr().out) == bool(expected)
 
 
+@pytest.mark.parametrize("metadata", [
+    {"status": "DONE", "population": "full-stream", "prefix60k": None},
+    {"status": "DONE", "population": "prefix60k", "prefix60k": {}},
+    {"status": "UNSUPPORTED"},
+])
+def test_probe_free_open_run_compares_without_reader_settings(tmp_path, metadata):
+    fx.wj(tmp_path / "summary.json", {"arm": {"name": views.OPEN, "open": True}, **metadata})
+    assert compare_release_rows(tmp_path, tmp_path)["passed"]
+
+
+@pytest.mark.parametrize("location", ["summary.json", "cp-176/summary.json"])
+def test_scored_open_run_requires_reader_settings_on_both_sides(tmp_path, location):
+    base, candidate = tmp_path / "base", tmp_path / "candidate"
+    summary = {"arm": {"name": views.OPEN, "open": True}, "status": "DONE", "reader_readback": {}}
+    fx.wj(base / location, summary)
+    missing = compare_release_rows(base, base)
+    prefix = f"{location}:" if "/" in location else ""
+    assert not missing["passed"]
+    assert set(missing["reader_setting_diffs"]) == {prefix + field for field in ("offered_tools", "guidance.sha256")}
+
+    fx.wj(base / location, dict(summary, offered_tools=[], guidance={"sha256": "a" * 64}))
+    fx.wj(candidate / location, dict(summary, offered_tools=[]))
+    one_sided = compare_release_rows(base, candidate)
+    assert not one_sided["passed"]
+    assert one_sided["reader_setting_diffs"] == {prefix + "guidance.sha256": {"base": "a" * 64, "candidate": None}}
+
+
 @pytest.mark.parametrize("change", ["offered_tools", "guidance.sha256", "reader", "lane", "material_sha256"])
 def test_plain_baseline_uses_only_plain_settings(tmp_path, monkeypatch, checkpoint_fixture, change):
     directories, out, _ = checkpoint_fixture
@@ -719,6 +777,7 @@ def test_plain_baseline_uses_only_plain_settings(tmp_path, monkeypatch, checkpoi
                     guidance=dict(source="file", sha256="a" * 64, characters=12))
     report = dict(seed=1, reader="fake", lane="fake", material_sha256=material_sha, checkpoints={})
     old = copy.deepcopy({**report, **settings})
+    old["checkpoints"]["176"] = {"views": {views.PAIRED_ARM: {"status": "OK"}}}
     open_mismatch = change in ("offered_tools", "guidance.sha256")
     if change == "offered_tools":
         old[change].remove("lcm_expand")
@@ -836,16 +895,23 @@ def saved_rows(directory):
     return [json.loads(line) for line in (directory / "results.jsonl").read_text().splitlines()]
 
 
-def test_driver_skips_partial_plain_baseline(checkpoint_fixture, tmp_path):
-    _, out, report = checkpoint_fixture
+@pytest.mark.parametrize(("status", "has_scorecard"), [
+    ("PARTIAL", False), ("PARTIAL", True), ("FAILED", False), ("UNAVAILABLE", True),
+])
+def test_driver_skips_unusable_plain_baseline(checkpoint_fixture, tmp_path, status, has_scorecard):
+    directories, out, report = checkpoint_fixture
     baseline = tmp_path / "baseline"
-    fx.wj(baseline / "views.json", {"checkpoints": {"176": {"views": {views.PAIRED_ARM: {"status": "PARTIAL"}}}}})
+    fx.wj(baseline / "views.json", {"checkpoints": {"176": {"views": {views.PAIRED_ARM: {"status": status}}}}})
+    if has_scorecard:
+        card = views.score(tmp_path / "seed-x", directories[views.PAIRED_ARM], views.PAIRED_ARM)
+        card["metrics"]["facts_kept"]["correct"] -= 1
+        fx.wj(baseline / "scores" / f"cp-176-{views.PAIRED_ARM}.json", card)
     checkpoint = report(baseline)
     assert checkpoint["views"][views.PAIRED_ARM]["status"] == "OK"
     assert (out / "scores" / f"cp-176-{views.PAIRED_ARM}.json").is_file()
-    assert checkpoint["plain_baseline"] == dict(status="SKIPPED", reason="Baseline plain view was PARTIAL.")
+    assert checkpoint["plain_baseline"] == dict(status="SKIPPED", reason=f"Baseline plain view was {status}.")
     markdown = views.markdown(dict(seed=1, lane="fake", reader="fake", checkpoints={176: checkpoint}))
-    assert "Plain baseline comparison skipped. Baseline plain view was PARTIAL." in markdown
+    assert f"Plain baseline comparison skipped. Baseline plain view was {status}." in markdown
 
 
 @pytest.mark.parametrize(("answer", "strict", "right_value"), [
@@ -853,6 +919,7 @@ def test_driver_skips_partial_plain_baseline(checkpoint_fixture, tmp_path):
     ("`snapshot-gamma` because cursors mixed", False, True),
     ("snapshot-gamma or mutable-gamma", False, False),
     ("snapshot-gamma because cursors mixed", True, True),
+    ("snapshot-gamma because cursors mixed. Previously mutable-gamma.", True, False),
     ("snapshot-delta", False, False),
 ])
 def test_right_value_diagnostic_preserves_kit_strict_score(checkpoint_fixture, answer, strict, right_value):
@@ -871,6 +938,23 @@ def test_right_value_diagnostic_preserves_kit_strict_score(checkpoint_fixture, a
         correct=int(strict), right_value_given=int(right_value), scheduled=1, scored=1)
     markdown = views.markdown(dict(seed=1, lane="fake", reader="fake", checkpoints={176: checkpoint}))
     assert f"| {int(strict)}/1, {int(right_value)}/1 |" in markdown
+
+
+def test_open_tool_totals_sum_refused_and_rejected_calls(checkpoint_fixture):
+    directories, _, report = checkpoint_fixture
+    answers = directories[views.OPEN] / "answers"
+    fx.wj(answers / "first.json", {"batch": "X-B0", "attempts": [
+        {"tool_log": [{"status": "OK"}, {"status": "REFUSED"}, {"status": "REJECTED"}], "budget_refusals": 2},
+    ]})
+    fx.wj(answers / "second.json", {"batch": "X-B1", "attempts": [
+        {"tool_log": [{"status": "REJECTED"}, {"status": "REJECTED"}]},
+        {"tool_log": [{"status": "REFUSED"}]},
+    ]})
+    checkpoint = report()
+    serial = json.loads(json.dumps(checkpoint))
+    assert serial["views"][views.OPEN]["tool_totals"] == {"rejected": 3, "refused": 4}
+    markdown = views.markdown(dict(seed=1, lane="fake", reader="fake", checkpoints={176: checkpoint}))
+    assert f"{views.OPEN} tool totals — rejected 3, refused 4." in markdown
 
 
 def test_b3_truncated_batch_keeps_answered_probes(checkpoint_fixture):

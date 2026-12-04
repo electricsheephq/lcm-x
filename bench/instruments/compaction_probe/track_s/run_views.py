@@ -78,7 +78,7 @@ def right_values(facts, card, correctness):
         given = normalize(answer.replace("`", "")) if isinstance(answer, str) else ""
         value = normalize(fact["value"].split(" because ", 1)[0])
         stale = normalize((fact.get("stale") or "").split(" because ", 1)[0])
-        results[pid] = correctness[pid] or bool(value and value in given and (not stale or stale not in given))
+        results[pid] = (not stale or stale not in given) and (correctness[pid] or bool(value and value in given))
     return results
 
 
@@ -138,6 +138,21 @@ def compare_plain(baseline, scorecard, checkpoint):
         raise ValueError(f"I1 failed at cp-{checkpoint}: baseline {before['correct']}/{before['denominator']}, "
                          f"driver {after['correct']}/{after['denominator']}; differing probes: {changed}")
     return dict(correct=after["correct"], denominator=after["denominator"], matching_probes=len(scorecard["probes"]))
+
+
+def compare_plain_baseline(baseline, card, checkpoint, baseline_skip):
+    report = baseline / "views.json"
+    if report.is_file():
+        previous = load(report).get("checkpoints", {}).get(str(checkpoint), {}).get("views", {})
+        status = previous.get(PAIRED_ARM, {}).get("status")
+        if status in {"PARTIAL", "FAILED", "UNAVAILABLE"}:
+            return dict(status="SKIPPED", reason=f"Baseline plain view was {status}.")
+        baseline_card = baseline / "scores" / f"cp-{checkpoint}-{PAIRED_ARM}.json"
+    else:
+        baseline_card = baseline / f"score-{checkpoint}.json"
+    if baseline_skip:
+        return dict(status="SKIPPED", reason=baseline_skip)
+    return compare_plain(load(baseline_card), card, checkpoint)
 
 
 def probe_coverage(rows):
@@ -242,18 +257,7 @@ def report_checkpoint(run, material, material_sha, facts, out, checkpoint, basel
                 cell.update(literal_counts(directory, selected, rows, card, cell, name in open_names))
             baseline_match = None
             if name == PAIRED_ARM and baseline and not excluded:
-                baseline_report = baseline / "views.json"
-                paired_baseline = baseline_report.is_file()
-                baseline_card = (baseline / "scores" / f"{cp}-{name}.json" if paired_baseline
-                                 else baseline / f"score-{checkpoint}.json")
-                baseline_view = {}
-                if paired_baseline and not baseline_card.is_file():
-                    baseline_views = load(baseline_report).get("checkpoints", {}).get(str(checkpoint), {}).get("views", {})
-                    baseline_view = baseline_views.get(name, {})
-                if baseline_view.get("status") == "PARTIAL":
-                    baseline_match = dict(status="SKIPPED", reason="Baseline plain view was PARTIAL.")
-                else:
-                    baseline_match = compare_plain(load(baseline_card), card, checkpoint)
+                baseline_match = compare_plain_baseline(baseline, card, checkpoint, baseline_skip)
             if not excluded:
                 raw_card.replace(out / "scores" / f"{cp}-{name}.json")
             if baseline_match is not None:
@@ -262,6 +266,9 @@ def report_checkpoint(run, material, material_sha, facts, out, checkpoint, basel
         except Exception as exc:
             views[name] = failed_view(facts, exc)
     flips = dict.fromkeys(open_names)
+    for name, batches in open_tools.items():
+        views[name]["tool_totals"] = {key: sum(batch[key] for batch in batches.values())
+                                      for key in ("rejected", "refused")}
     if PAIRED_ARM in scored:
         plain = scored[PAIRED_ARM]
         for name in open_names:
@@ -288,8 +295,9 @@ def markdown(report):
     out = ["# Track S paired-view scores" if variants else "# Track S four-view scores", "",
            f"Seed {report['seed']}, summary {report['lane']}, reader {report['reader']}. "
            + ("Fake routes exercise replay and scoring only." if report["reader"] == "fake" else ""), ""]
-    out.extend(["Each cell shows strict score, then right value given. The second score also accepts the "
-                "current value without its reason or with backticks, provided the stale value is absent.", ""])
+    out.extend(["Each cell shows strict score, then right value given. The second score accepts the current value "
+                "without its reason or with backticks and can be lower than the strict score when an answer also "
+                "names the stale value.", ""])
     if oracle:
         out.extend(["Oracle cells also show the literal count.", ""])
     if "offered_tools" in report:
@@ -361,6 +369,9 @@ def markdown(report):
                 out.append(f"- {prefix}Open-only correct {len(flips['open_only'])}, "
                            f"plain-only correct {len(flips['plain_only'])} across {flips['comparable']} paired facts.")
             tools = data["open_tools"].get(name, {}) if variants else data["open_tools"]
+            totals = data["views"][name].get("tool_totals")
+            if totals is not None:
+                out.append(f"- {name} tool totals — rejected {totals['rejected']}, refused {totals['refused']}.")
             for batch, stats in tools.items():
                 out.append(f"- {prefix}{batch} used {stats['calls']} tool slots, dispatched {stats['dispatched']}, "
                            f"rejected {stats['rejected']}, refused {stats['refused']}, cap "
@@ -489,7 +500,6 @@ def replay_checkpoints(args, report, out, material, material_sha, material_shas,
             mismatches = [field for field in plain_fields if previous.get(field) != report[field]]
             if mismatches:
                 baseline_skip = f"Plain-view baseline settings differ ({', '.join(mismatches)})."
-                baseline = None
         for name, pinned_hash in {**material_shas, "material.manifest.json": material_sha}.items():
             if digest(material / name) != pinned_hash:
                 raise ValueError(f"material changed during replay: {name}")

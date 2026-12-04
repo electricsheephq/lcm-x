@@ -10,10 +10,11 @@ In `--paired-views` mode, the same exact HEAD check applies. The seam permits
 edits under `bench/` and `tests/` and refuses tracked or untracked changes
 elsewhere. The open prompt now tells the reader to follow the probe batch's
 answer format. Open-arm outputs from before the change are incomparable.
-The open view now offers `lcm_grep`, `lcm_expand_query`,
-`lcm_describe`, `lcm_recall`, and `lcm_expand`. Adding `lcm_expand` sets a new
-baseline. Open-view scores from before the tool was offered are incomparable
-with current scores. This also applies to standalone `-open` arms.
+The open view offers ten tools named by the product's tool descriptions and
+recall guidance. They are `lcm_grep`, `lcm_expand_query`, `lcm_describe`,
+`lcm_recall`, `lcm_expand`, `lcm_load_session`, `lcm_recent`,
+`lcm_compile_evidence`, `lcm_evidence_pack`, and `lcm_compute`. The expanded
+tool list sets a new baseline for paired views and standalone `-open` arms.
 
 The fake-route oracle takes its search query from the question's last word and
 uses the answer key for literal matches. It follows clipped hits through

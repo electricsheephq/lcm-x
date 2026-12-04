@@ -158,12 +158,17 @@ def open_run(document):
             or isinstance(arm, str) and arm.endswith("-open"))
 
 
+def needs_reader_settings(summary):
+    # Both timing-only modes emit a prefix60k key, even when its value is null.
+    return open_run(summary) and summary.get("status") != "UNSUPPORTED" and "prefix60k" not in summary
+
+
 def run_reader_settings(documents):
     summary = documents.get("summary.json", [{}])[0]
     views = documents.get("views.json", [{}])[0]
     settings = {key: doc[key] for doc in (summary, views) for key in ("offered_tools", "guidance", "open_reader_settings")
                 if doc.get(key) is not None}
-    return settings, bool(settings or "views.json" in documents or open_run(summary))
+    return settings, bool(settings or "views.json" in documents or needs_reader_settings(summary))
 
 
 def compare_release_rows(base, candidate):
@@ -177,7 +182,7 @@ def compare_release_rows(base, candidate):
         old, new = base_docs[name], candidate_docs[name]
         if len(old) == len(new) == 1:
             old, new = old[0], new[0]
-            if name.endswith("/summary.json") and (open_run(old) or open_run(new)):
+            if name.endswith("/summary.json") and (needs_reader_settings(old) or needs_reader_settings(new)):
                 for field, difference in reader_setting_diffs(old, new).items():
                     if difference != settings.get(field):
                         settings[f"{name}:{field}"] = difference
