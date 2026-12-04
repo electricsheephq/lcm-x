@@ -1099,7 +1099,7 @@ def test_rollup_scheduler_gates_all_entry_points(tmp_path, monkeypatch, gate):
         _request_recent_seeds(engine, scope, [
             SimpleNamespace(
                 start=datetime.combine(day, datetime.min.time(), tzinfo=timezone.utc),
-                miss="absent", sources=SimpleNamespace(nodes=[SimpleNamespace(session_id=scope)]),
+                miss="absent", sources=SimpleNamespace(uncertain=False, nodes=[SimpleNamespace(session_id=scope)]),
             )
         ])
         # Also call the common entry point directly so bind's own gate cannot
@@ -1186,7 +1186,7 @@ def test_reader_seeds_merge_into_queued_pass_and_build_newest_first(
         _request_recent_seeds(engine, scope, [
             SimpleNamespace(
                 start=datetime.combine(older, datetime.min.time(), tzinfo=timezone.utc),
-                miss="absent", sources=SimpleNamespace(nodes=[SimpleNamespace(session_id=scope)]),
+                miss="absent", sources=SimpleNamespace(uncertain=False, nodes=[SimpleNamespace(session_id=scope)]),
             )
         ])
         engine._schedule_rollup_maintenance(scope, seed=(
