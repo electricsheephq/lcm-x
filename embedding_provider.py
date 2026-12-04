@@ -379,11 +379,11 @@ def _is_local_embedding_provider(provider_name: str) -> bool:
     return str(provider_name or "").strip().lower() in _LOCAL_EMBEDDING_PROVIDERS
 
 
-def _automatic_chunks_allowed(config: Any) -> bool:
+def _automatic_chunks_allowed(config: Any, *, include_cloud: bool = False) -> bool:
     provider = str(getattr(config, "embedding_provider", "") or "").strip().lower()
     provider = embedding_provider_id(provider)
     if not _is_local_embedding_provider(provider):
-        return False
+        return include_cloud
     if provider != "ollama":
         return True  # FastEmbed runs in this process
     # Read the base URL exactly as resolve_provider/OllamaProvider do.
@@ -1815,9 +1815,13 @@ class OpenAICompatibleProvider(_ResilientProvider):
                     f"OpenAI-compatible network error: {exc}"
                 ) from exc
             if not 200 <= response.status < 300:
-                raise EmbeddingProviderError(
+                error = EmbeddingProviderError(
                     f"OpenAI-compatible embedding request failed ({response.status})"
                 )
+                error.status_code = response.status
+                if response.status == 429 and (retry_after := _header(response.headers, "Retry-After")) is not None:
+                    error.retry_after_s = _retry_after_seconds(retry_after)
+                raise error
             remaining = (
                 None if deadline is None else deadline - time.monotonic()
             )
