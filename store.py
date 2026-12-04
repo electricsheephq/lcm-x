@@ -2761,17 +2761,18 @@ class MessageStore:
                     where.append("m.timestamp <= ?")
                     args.append(time_to)
                 if hide_copies:
+                    # Own names: copy_where/copy_args above hold the head-copy filter, reused on every pass.
                     k_names, k_name_args = _matching_names_filter(matching_names, "k.")
-                    copy_clause, copy_args = hidden_copy_clause(
+                    hide_clause, hide_args = hidden_copy_clause(
                         self._conn, "m", time_from, time_to,
                         canonical_filter=" AND ".join(filter(None, (
                             f"k.store_id IN (SELECT rowid FROM {fts_table} WHERE {fts_table} MATCH ?)", k_names))),
                         canonical_args=[safe_query, *k_name_args],
                         same_observed_at=hide_copies_same_observed_at,
                     )
-                    if copy_clause:
-                        where.append(copy_clause)
-                        args.extend(copy_args)
+                    if hide_clause:
+                        where.append(hide_clause)
+                        args.extend(hide_args)
                 args.extend([fetch_limit, offset])
                 rows = _fetch_ranked_search_rows(
                     self._conn,

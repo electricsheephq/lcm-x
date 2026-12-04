@@ -208,3 +208,31 @@ def test_census_ignores_markers_of_deleted_rows(store):
     census = copy_census(store.connection)
     assert census["rows_hashed"] == 1 and census["stale_markers"] == 0 and census["copies_marked"] == 0
     assert first
+
+
+@pytest.mark.parametrize("head_copies", [None, {10**9}], ids=["no-head-copies", "head-copies"])
+def test_fts_later_pages_keep_their_arguments_with_hide_copies(store, monkeypatch, head_copies):
+    # Port review (#3264 onto release/v0.31.0): every pass of the FTS loop must bind the head-copy and hide
+    # arguments in their own slots; a mixed-up pass fails or falls back to LIKE.
+    import hermes_lcm.store as store_mod
+
+    for i in range(60):
+        append(store, f"orchard number {i}")
+    append(store, "orchard number 0")  # one marked copy
+    mark_copies(store)
+    calls = []
+    real = store_mod._fetch_ranked_search_rows
+
+    def spy(conn, sql, args):
+        calls.append((sql.count("?"), len(args), list(args)))
+        return real(conn, sql, args)
+
+    monkeypatch.setattr(store_mod, "_fetch_ranked_search_rows", spy)
+    monkeypatch.setattr(store_mod, "should_apply_directness_rank_adjustment", lambda *a, **k: True)
+    monkeypatch.setattr(store_mod, "compute_directness_rank_bonus_upper_bound", lambda *a, **k: 1e12)
+    memory = {"rows": []}
+    store._search_fts("orchard", limit=2, hide_copies=True, _memory=memory, _copy_ids=head_copies)
+    assert len(calls) >= 2 and not memory.get("like")
+    assert all(placeholders == bound for placeholders, bound, _ in calls)
+    if head_copies:
+        assert all(json.dumps(sorted(head_copies)) in args for _, _, args in calls)
