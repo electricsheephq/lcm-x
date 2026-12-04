@@ -679,6 +679,26 @@ def test_reader_recall_filters_summary_time_window(fx, monkeypatch, missing_colu
     assert "unavailable" not in text
 
 
+@pytest.mark.parametrize("missing_columns", [
+    pytest.param(("earliest_at", "latest_at"), id="created-at"),
+    pytest.param(("latest_at",), id="earliest-column"),
+    pytest.param(("earliest_at",), id="latest-column"),
+])
+def test_reader_unbounded_recall_hydrates_legacy_summaries(fx, monkeypatch, missing_columns):
+    _seed_summary_time_window(fx, missing_columns, None, vectors=True)
+    with closing(sqlite3.connect(fx.db)) as conn:
+        expected_ids = {row[0] for row in conn.execute("SELECT node_id FROM summary_nodes")}
+
+    reader = make_reader(fx, monkeypatch)
+    payload, is_error, _ = call(reader, "lcm_recall", {
+        "query": "windowmarker", "include": "summaries", "limit": 10,
+    })
+    assert not is_error, payload
+    assert {row["node_id"] for row in payload["hits"]} == expected_ids, payload
+    assert payload["provenance"]["coverage"]["summary"] in {"full", "bounded"}
+    assert payload["degraded"] is False
+
+
 # -- T6: the writer's checkpoints keep progressing --------------------------------
 
 def test_t6_writer_checkpoints_never_busy_across_50_calls(fx, monkeypatch):

@@ -9,5 +9,8 @@
   copy occurrences inside the requested window. An empty window over a healthy
   vector index reports full coverage, and routed replica responses retain the
   applied window.
+- Fixed: On read-only stores whose summary table lacks a span column, summary
+  hydration no longer fails; `lcm_recall` there now returns summaries where it
+  silently returned none.
 - Fixed: `lcm_recall` and `lcm_grep` reject non-finite timestamps, including
   numeric bounds that overflow to infinity.
