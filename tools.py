@@ -4158,24 +4158,6 @@ def _lcm_recall_catchup_reason(engine, provider, task: str) -> str | None:
     return None
 
 
-def _lcm_recall_vector_coverage(
-    engine, knn_results, *, provider, deadline, time_from, time_to,
-    excluded_session_ids, chunk=False,
-) -> str:
-    if (knn_results.coverage == "none"
-            and getattr(knn_results, "reason", None) is None
-            and (time_from is not None or time_to is not None)
-            and _lcm_recall_has_usable_vector_corpus(
-                engine, run_summary=not chunk, run_chunk=chunk,
-                provider_name=provider.provider_id, model_name=provider.model_id,
-                excluded_session_ids=excluded_session_ids or set(), deadline=deadline,
-                resolved_provider=provider,
-            )):
-        # A healthy corpus with no candidates in the window completed its scan.
-        return "full"
-    return knn_results.coverage
-
-
 def _lcm_recall_summary_arm(
     engine: "LCMEngine",
     *,
@@ -4188,7 +4170,6 @@ def _lcm_recall_summary_arm(
     reference_strict: bool = False,
     time_from: float | None = None,
     time_to: float | None = None,
-    excluded_session_ids: set[str] | None = None,
 ) -> tuple[list[dict[str, Any]], str, int | None, int | None, list[dict[str, Any]]]:
     """Summary KNN arm: embedded summaries across all eligible sessions."""
     knn_results = _run_within_deadline(
@@ -4209,10 +4190,7 @@ def _lcm_recall_summary_arm(
         remaining_s=deadline - time.monotonic(),
         name="lcm-recall-summary-knn",
     )
-    coverage = _lcm_recall_vector_coverage(
-        engine, knn_results, provider=provider, deadline=deadline,
-        time_from=time_from, time_to=time_to, excluded_session_ids=excluded_session_ids,
-    )
+    coverage = knn_results.coverage
     ranked_rows = list(knn_results)
     if coverage == "none" or not ranked_rows:
         return [], coverage, knn_results.scanned, knn_results.total, []
@@ -4275,7 +4253,6 @@ def _lcm_recall_chunk_arm(
     candidate_session_ids: list[str] | None,
     time_from: float | None = None,
     time_to: float | None = None,
-    excluded_session_ids: set[str] | None = None,
 ) -> tuple[list[dict[str, Any]], str, int | None, int | None]:
     """Chunk KNN arm: verbatim chunk vectors across all eligible sessions."""
     knn_results = _run_within_deadline(
@@ -4296,10 +4273,7 @@ def _lcm_recall_chunk_arm(
         remaining_s=deadline - time.monotonic(),
         name="lcm-recall-chunk-knn",
     )
-    coverage = _lcm_recall_vector_coverage(
-        engine, knn_results, provider=provider, deadline=deadline,
-        time_from=time_from, time_to=time_to, excluded_session_ids=excluded_session_ids, chunk=True,
-    )
+    coverage = knn_results.coverage
     ranked_rows = list(knn_results)
     if coverage == "none" or not ranked_rows:
         return [], coverage, knn_results.scanned, knn_results.total
@@ -5011,7 +4985,6 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
     )
     if exclusions_error:
         return json.dumps({"error": exclusions_error})
-    vector_window = {**time_window, "excluded_session_ids": excluded_session_ids} if time_window else {}
 
     parsed_limit = _parse_int_value(args.get("limit", _LCM_RECALL_DEFAULT_LIMIT), _LCM_RECALL_DEFAULT_LIMIT)
     if parsed_limit <= 0:
@@ -5373,7 +5346,7 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
                             deadline=deadline,
                             candidate_session_ids=candidate_session_ids,
                             reference_strict=reference_strict,
-                            **vector_window,
+                            **(time_window or {}),
                         )
                         arm_hits["summary"] = hits
                         coverage["summary"] = cov
@@ -5419,7 +5392,7 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
                             candidate_limit=candidate_limit,
                             deadline=deadline,
                             candidate_session_ids=candidate_session_ids,
-                            **vector_window,
+                            **(time_window or {}),
                         )
                         arm_hits["chunk"] = hits
                         coverage["chunk"] = cov

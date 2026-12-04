@@ -186,6 +186,7 @@ class SummaryDAG:
     """SQLite-backed DAG of summary nodes."""
 
     DELETE_SESSION_SCOPE_TABLE = _DELETE_SESSION_SCOPE_TABLE
+    _get_node_select = _NODE_SELECT_N
     _search_node_select = _NODE_SELECT_N
     _search_recency_sql = "COALESCE(n.latest_at, n.created_at)"
     _search_earliest_sql = "COALESCE(n.earliest_at, n.latest_at, n.created_at)"
@@ -522,7 +523,7 @@ class SummaryDAG:
 
     def get_node(self, node_id: int) -> Optional[SummaryNode]:
         row = self._conn.execute(
-            f"SELECT {_NODE_SELECT} FROM summary_nodes WHERE node_id = ?", (node_id,)
+            f"SELECT {self._get_node_select} FROM summary_nodes n WHERE n.node_id = ?", (node_id,)
         ).fetchone()
         return self._row_to_node(row) if row else None
 

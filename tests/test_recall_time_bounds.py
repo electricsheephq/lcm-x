@@ -297,6 +297,69 @@ def test_healthy_vectors_outside_window_are_empty_not_unavailable(recall_engine,
     assert summaries["degraded"] is False
 
 
+@pytest.mark.parametrize("arm", ["summary", "chunk"])
+@pytest.mark.parametrize("backfill_at", ["after_knn", "after_candidate_read"])
+def test_backfill_does_not_change_empty_window_coverage(recall_engine, monkeypatch, arm, backfill_at):
+    engine = recall_engine
+    monkeypatch.setattr(tools, "resolve_provider", lambda _config: MockProvider())
+    text = "kiln calibration"
+    message = _message(engine, monkeypatch, CURRENT, text, MID)
+    if arm == "summary":
+        node = _summary(engine, MID, MID, created_at=MID)
+        seed = _seed_summary_vectors
+        rows = [(node, SCORE)]
+        runner_name = "run_knn"
+        reader_name = "_bounded_candidate_ids"
+        include = "summaries"
+    else:
+        seed = _seed_chunk_vectors
+        rows = [(message, 0, 0, len(text), SCORE)]
+        runner_name = "run_chunk_knn"
+        reader_name = "_bounded_chunk_candidate_ids"
+        include = "verbatim"
+
+    if backfill_at == "after_candidate_read":
+        seed(engine, [])
+        if arm == "chunk":
+            with closing(VectorStore(engine._store.db_path, config=engine._config)) as vectors:
+                vectors.ensure_chunk_schema()
+    run = getattr(tools, runner_name)
+    read_candidates = getattr(VectorStore, reader_name)
+    bounds = {"include": include, "time_from": START, "time_to": END}
+    before = _recall(engine, **bounds)
+    backfills = []
+
+    def run_then_backfill(*args, **kwargs):
+        result = run(*args, **kwargs)
+        assert result.coverage == "none"
+        seed(engine, rows)
+        backfills.append(arm)
+        return result
+
+    def read_then_backfill(*args, **kwargs):
+        ids = read_candidates(*args, **kwargs)
+        if kwargs["since"] is not None:
+            assert not ids
+            seed(engine, rows)
+            backfills.append(arm)
+        return ids
+
+    with monkeypatch.context() as patch:
+        if backfill_at == "after_knn":
+            patch.setattr(tools, runner_name, run_then_backfill)
+        else:
+            patch.setattr(VectorStore, reader_name, read_then_backfill)
+        during = _recall(engine, **bounds)
+
+    assert backfills == [arm]
+    assert before["provenance"]["coverage"][arm] == "none"
+    assert during["provenance"]["coverage"] == before["provenance"]["coverage"]
+    assert during["degraded"] is True
+    assert [hit["store_id"] for hit in during["hits"]] == [message]
+    after = _recall(engine, **bounds)
+    assert any(arm in hit["arms"] for hit in after["hits"])
+
+
 @pytest.mark.parametrize("tool", [tools.lcm_recall, tools.lcm_grep], ids=["recall", "grep"])
 @pytest.mark.parametrize("value", ["NaN", "inf", "1e999", float("-inf"), 10**400],
                          ids=["nan", "inf", "overflow-string", "negative-inf", "overflow-int"])
