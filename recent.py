@@ -28,7 +28,6 @@ if TYPE_CHECKING:
 # ``hermes_plugins.<name>`` in Hermes), so the moved recent family keeps logging where tools.py logs.
 logger = logging.getLogger(f"{__package__}.tools" if __package__ else "tools")
 
-
 def _recent_iso(value: datetime) -> str:
     return value.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
 
@@ -190,12 +189,12 @@ def _recent_leaf_sections(
     window: RecentPeriodWindow,
     requested_scope: str,
     limit: int,
-) -> list[dict[str, Any]]:
+) -> tuple[list[dict[str, Any]], int]:
     """Load fallback nodes without retaining their TEMP-staging snapshot."""
     with engine._dag._db_lock:
         connection = engine._dag.connection
         if connection is None:
-            return []
+            return [], 0
         with _sqlite_savepoint(connection):
             return _recent_leaf_sections_staged(
                 engine,
@@ -210,10 +209,10 @@ def _recent_leaf_sections_staged(
     window: RecentPeriodWindow,
     requested_scope: str,
     limit: int,
-) -> list[dict[str, Any]]:
+) -> tuple[list[dict[str, Any]], int]:
     connection = engine._dag.connection
     if connection is None:
-        return []
+        return [], 0
     # Include retained higher-depth/carry-forward summaries, not just depth-0
     # current-session leaves, mirroring how lcm_grep/describe select across
     # depths and retained lineage (maintainer #389 blocker 2).
@@ -253,9 +252,9 @@ def _recent_leaf_sections_staged(
                     "bound; returning no partial frontier",
                     _tools._LCM_RECENT_FRONTIER_WORK_LIMIT,
                 )
-                return []
+                return [], 0
             if not id_rows:
-                return []
+                return [], 0
 
             connection.execute(
                 "CREATE TEMP TABLE IF NOT EXISTS lcm_recent_frontier_ids "
@@ -293,7 +292,7 @@ def _recent_leaf_sections_staged(
             "LCM recent fallback or transitive lineage read failed closed",
             exc_info=True,
         )
-        return []
+        return [], 0
 
     candidates: list[CoverageNode] = []
     by_id: dict[int, sqlite3.Row] = {}
@@ -327,11 +326,11 @@ def _recent_leaf_sections_staged(
             for node in canonical_frontier(
                 candidates, source_lineage=source_lineage
             )
-        ][:limit]
+        ]
     except Exception:
         logger.debug("LCM recent canonical frontier failed closed", exc_info=True)
-        return []
-    return [
+        return [], 0
+    sections = [
         {
             "kind": "leaf_summary",
             "node_id": int(row[0]),
@@ -342,8 +341,9 @@ def _recent_leaf_sections_staged(
             "content": str(row[2] or ""),
             "content_truncated": False,
         }
-        for row in frontier_rows
+        for row in frontier_rows[:limit]
     ]
+    return sections, len(frontier_rows)
 
 
 def _recent_rollup_sections(rollups: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -422,6 +422,30 @@ def _bounded_recent_json(response: dict[str, Any], sections: list[dict[str, Any]
     return encode()
 
 
+def _bounded_recent_fallback_json(
+    response: dict[str, Any],
+    sections: list[dict[str, Any]],
+    total_sections: int,
+) -> str:
+    original = _bounded_recent_json(response, sections)
+    if not response["truncated"] and total_sections == len(sections):
+        return original
+
+    # Add metadata only after the serializer has selected and sized the sections.
+    cap = _tools._LCM_RECENT_MAX_RESPONSE_CHARS
+    response.update(total_sections=total_sections, truncated=True)
+    with_total = json.dumps(response, ensure_ascii=False)
+    if len(with_total) > cap:
+        return original
+
+    response["shortened_sections_note"] = (
+        "Open shortened sections with lcm_expand(node_id=..., session_id=...). "
+        "If total_sections exceeds returned_sections, more sections exist in the window."
+    )
+    with_note = json.dumps(response, ensure_ascii=False)
+    return with_note if len(with_note) <= cap else with_total
+
+
 def lcm_recent(args: Dict[str, Any], **kwargs: Any) -> str:
     """Serve conversation rollups or fall back; cross-session rollups are future work."""
     engine = _tools._require_engine(kwargs)
@@ -452,10 +476,6 @@ def lcm_recent(args: Dict[str, Any], **kwargs: Any) -> str:
     rollup_scope = engine.current_session_id
     rollups, fallback_reason = _recent_ready_rollups(engine, window, rollup_scope)
     fallback = not rollups
-    if fallback:
-        sections = _recent_leaf_sections(engine, window, requested_scope, limit)
-    else:
-        sections = _recent_rollup_sections(rollups)[:limit]
 
     response: dict[str, Any] = {
         "period": window.period,
@@ -479,4 +499,8 @@ def lcm_recent(args: Dict[str, Any], **kwargs: Any) -> str:
         response["fallback_reason"] = fallback_reason
     if requested_limit > _tools._LCM_RECENT_HARD_LIMIT_CAP:
         response["limit_clamped_from"] = requested_limit
+    if fallback:
+        sections, total_sections = _recent_leaf_sections(engine, window, requested_scope, limit)
+        return _bounded_recent_fallback_json(response, sections, total_sections)
+    sections = _recent_rollup_sections(rollups)[:limit]
     return _bounded_recent_json(response, sections)
