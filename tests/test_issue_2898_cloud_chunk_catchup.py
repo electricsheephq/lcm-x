@@ -888,10 +888,15 @@ def test_post_turn_returns_while_provider_is_blocked(tmp_path, monkeypatch, enab
                 assert conn.execute("SELECT COUNT(*) FROM messages").fetchone()[0] == 2
         finally:
             release.set()
-            assert engine.drain_embedding_maintenance(10)
-            engine.shutdown()
-            scheduler.quiesce(5)
-            embedding_maintenance._STOP_EMBEDDING_MAINTENANCE.clear()
+            try:
+                drained = engine.drain_embedding_maintenance(10)
+            finally:
+                try:
+                    engine.shutdown()
+                    scheduler.quiesce(5)
+                finally:
+                    embedding_maintenance._STOP_EMBEDDING_MAINTENANCE.clear()
+        assert drained
 
 
 def test_manual_cloud_chunks_still_require_raw_text_confirmation(cloud_store):

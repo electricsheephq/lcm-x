@@ -358,14 +358,16 @@ is refused until the pass ends, as with two manual runs.
   for each invocation.
 - **Cloud catch-up** also starts when a turn stores new messages and continues in bounded passes on the
   embedding worker. Passes prioritize new messages before scanning older history. Catch-up
-  stops after a whole-run error or repeated lack of progress. If a pass sends a request
-  and writes no vectors, automatic summary and chunk maintenance for that database
-  pauses for 600 seconds in the current process while cloud catch-up is active.
+  stops after a whole-run error or repeated lack of progress. If a pass sends a request,
+  writes no vectors, and ends without HTTP 429, automatic summary and chunk
+  maintenance for that database pauses for 600 seconds in the current process
+  while cloud catch-up is active.
   After an authentication error (HTTP 401 or 403) that starts a hold, the next trigger
-  after each hold sends the same batch again until the key is fixed.
-  A failing chunk batch pauses only chunks for 600 seconds while summaries make progress, and rate
-  limits use the provider's `Retry-After` (60 seconds by default, capped at 3,600) for both the delayed
-  retry and the hold on both corpora if the chain ends on a rate limit without progress.
+  after the hold can retry pending work.
+  A corpus whose batch fails pauses alone for 600 seconds while the other corpus makes progress, and rate
+  limits use the provider's `Retry-After` (60 seconds by default, capped at 3,600) to schedule a delayed
+  retry. If the delayed pass also ends in HTTP 429 without progress, both corpora
+  are held for the latest retry delay.
 - If the provider is unavailable (for example fastembed is not installed), the pass is skipped and
   counted; the first skip in a process logs a `WARNING`, later ones log at `DEBUG`.
 

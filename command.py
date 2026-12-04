@@ -5404,7 +5404,14 @@ def _chunk_backfill_text(
         confirm_raw_text=confirm_raw_text, include_next_hint=include_next_hint,
         expected_dtype=expected_dtype,
     )
-    return str(result) if isinstance(result, str) else _embedding_backfill_report(**result)
+    return str(result) if isinstance(result, str) else _chunk_backfill_report(**result)
+
+
+def _chunk_backfill_report(*, outer_batches: int | None = None, **report) -> str:
+    rendered = _embedding_backfill_report(**report)
+    if outer_batches is not None:
+        rendered += f"\nouter_batches: {outer_batches}"
+    return rendered
 
 
 def _chunk_backfill_estimates(
@@ -5553,8 +5560,13 @@ def _chunk_backfill_run(
             )
         if apply and profile is not None and profile_suffix != embedding_prefix_suffix(config, configured_provider):
             return _refused("configured provider does not match the chunk profile: embedding prefix settings changed; run /lcm embed warmup, then backfill")
+        request_fill = 0.0
+        if not (retry_uncertain or incremental or maintenance_slice) and embedding_provider_id(provider_name) == "voyage":
+            request_fill = getattr(config, "embedding_request_fill", 0.0)
         if not apply:
-            pending, rows, _ = _chunk_pending_rows(read_conn, identity, policy, limit)
+            pending, rows, _ = _chunk_pending_rows(
+                read_conn, identity, policy, limit, whole_messages=request_fill > 0,
+            )
     except sqlite3.Error as exc:
         return _refused(f"could not discover pending chunks ({exc})")
     finally:
@@ -5626,10 +5638,6 @@ def _chunk_backfill_run(
             "no chunk embedding profile is registered; register one before "
             "`--corpus chunks --apply`"
         )
-
-    request_fill = 0.0
-    if not (retry_uncertain or incremental or maintenance_slice) and embedding_provider_id(provider_name) == "voyage":
-        request_fill = getattr(config, "embedding_request_fill", 0.0)
 
     # Consent gate: unlike the summary corpus (which sends only generated
     # summaries), the chunk corpus sends RAW, VERBATIM message text — including
@@ -5709,6 +5717,7 @@ def _chunk_backfill_run(
         while (
             _prepare_inflight_for_lease(conn, identity, lease)
             and not (incremental or maintenance_slice or retry_uncertain)
+            and not (budget_s > 0 and time.monotonic() - started > budget_s)
             and conn.execute(
                 "SELECT 1 FROM lcm_embedding_backfill_inflight "
                 "WHERE identity_hash = ? AND state IN ('claimed', 'dispatched') "
@@ -6269,8 +6278,6 @@ def _chunk_backfill_run(
     estimated_tokens, estimated_cost_tokens, estimated_batches = _chunk_backfill_estimates(
         documents=documents, provider_name=provider_name, model=model, config=config,
     )
-    if request_fill > 0:
-        estimated_batches = built_batches
     report = dict(
         mode=mode, status=status, provider=provider_name, model=model,
         pending=pending, selected=len(documents) + privacy_withheld,
@@ -6285,11 +6292,13 @@ def _chunk_backfill_run(
         privacy_blocked=privacy_blocked,
         privacy_withheld=privacy_withheld,
     )
+    if request_fill > 0:
+        report["outer_batches"] = built_batches
     if cloud_catchup:
         report.update(retry_after_s=retry_after_s, dispatched=bool(request_by_index or failed))
         report["held_only"] = bool(not retry_uncertain and pending and not documents and not privacy_withheld)
     if backoff_lines:
-        return "\n".join([_embedding_backfill_report(**report), *backoff_lines])
+        return "\n".join([_chunk_backfill_report(**report), *backoff_lines])
     return report
 
 
