@@ -3638,7 +3638,7 @@ class ReconcileMixin:
                     break
         return fits
 
-    def _reconcile_empty_store_session(self, run: _StoreCursorRun) -> int:
+    def _reconcile_empty_store_session(self, run: _StoreCursorRun, *, uid_prefix=()) -> int:
         """Reconcile an empty session against its carry, proofs and placeholders."""
         messages = run.messages
         session_count = run.session_count
@@ -3711,8 +3711,19 @@ class ReconcileMixin:
                 )
                 return cursor
         stale = self._load_compression_carry_ranges(with_anchor=False)
-        if stale:  # #519 R2: the re-stored copies are the child's only rows; publication owns them alone
-            self._rewrite_own_carry_ranges([], "empty child re-stores its list", [(a + 1, b) for _s, a, b in stale])
+        if stale:
+            if uid_prefix:
+                # The UID cursor wins over this fallback's zero. Keep the parent
+                # rows it skips and let #519 R2 re-store the unmatched suffix.
+                kept = self._coalesce_compression_carry_ranges(
+                    (row["session_id"], row["store_id"] - 1, row["store_id"])
+                    for row in uid_prefix
+                    if row is not None and self._identity_anchor_owned(row, stale)
+                )
+                if kept != stale:
+                    self._rewrite_own_carry_ranges(kept, "empty child replays UID-bound carry", kept)
+            else:  # #519 R2: publication owns only the re-stored copies
+                self._rewrite_own_carry_ranges([], "empty child re-stores its list", [(a + 1, b) for _s, a, b in stale])
         return 0
 
     def _reconcile_unmatched_store_history(self, run: _StoreCursorRun) -> int:
@@ -4036,7 +4047,8 @@ class ReconcileMixin:
                     stored_tail_count=0, effective_incoming=provisional_cursor,
                 )
                 return provisional_cursor
-            cursor = self._reconcile_empty_store_session(run)
+            uid_prefix = [uid_matches[i] for i in range(uid_cursor)] if uid_cursor else ()
+            cursor = self._reconcile_empty_store_session(run, uid_prefix=uid_prefix)
             return self._record_uid_cursor(messages, uid_cursor, session_count, 0) if uid_cursor > cursor else cursor
 
         tail_limit = min(max(len(messages) * 4, 64), session_count)
