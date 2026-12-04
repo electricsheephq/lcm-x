@@ -214,15 +214,6 @@ def doctor_guidance_for_check(check: dict[str, Any]) -> dict[str, Any] | None:
             command = detail["reason"]
             warning_only = True
             rationale = "the stored profile is held; full-text recall is active"
-        elif isinstance(detail, dict) and detail.get("cloud_setup"):
-            action = DOCTOR_ACTION_INSPECT
-            command = detail["cloud_setup"]
-            if command.startswith("registration failed"):
-                command += ". Check the provider settings and credentials. A later turn or session bind retries after the hold."
-            elif command.startswith("this process's setup differs"):
-                command += ". Restart this process or fix its settings."
-            warning_only = True
-            rationale = "cloud embedding setup affects semantic recall only"
         elif isinstance(detail, dict) and "coverage: unavailable" in str(detail.get("readiness", "")):
             action = DOCTOR_ACTION_INSPECT
             command = "inspect embedding coverage SQLite read errors and database access, then re-run `/lcm doctor`"
@@ -374,12 +365,30 @@ def doctor_guidance_for_check(check: dict[str, Any]) -> dict[str, Any] | None:
 
 
 def doctor_guidance_for_checks(checks: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Return actionable guidance for warning/failing lcm_doctor checks."""
+    """Return check guidance and any additional cloud setup guidance."""
     guidance = []
     for check in checks:
         item = doctor_guidance_for_check(check)
         if item is not None:
             guidance.append(item)
+        if check.get("check") != "embedding_provider_health":
+            continue
+        detail = check.get("detail")
+        command = detail.get("cloud_setup") if isinstance(detail, dict) else None
+        if not command:
+            continue
+        if command.startswith("registration failed"):
+            command += ". A later turn or session bind retries. Provider failures have a retry hold."
+        elif command.startswith("this process's setup differs"):
+            command += ". Restart this process or fix its settings."
+        guidance.append({
+            "check": "embedding_cloud_setup",
+            "status": check["status"],
+            "action": DOCTOR_ACTION_INSPECT,
+            "operator_action": command,
+            "warning_only": True,
+            "rationale": "cloud embedding setup affects semantic recall only",
+        })
     return guidance
 
 

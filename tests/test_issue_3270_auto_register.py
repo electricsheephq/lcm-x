@@ -1,5 +1,6 @@
 """Cloud registration and catch-up through the background worker, offline."""
 
+import json
 import logging
 import sqlite3
 from contextlib import closing
@@ -29,9 +30,13 @@ def maintenance_stop_event(monkeypatch):
 
 @pytest.fixture
 def fresh_store(tmp_path, monkeypatch):
-    config = LCMConfig(database_path=str(tmp_path / "embedding.db"), embeddings_enabled=True,
-                       embedding_provider="voyage", embedding_model=MODEL_A,
-                       embedding_max_batch_items=2, temporal_rollups_enabled=False)
+    monkeypatch.setenv("LCM_DATABASE_PATH", str(tmp_path / "embedding.db"))
+    monkeypatch.setenv("LCM_EMBEDDINGS_ENABLED", "true")
+    monkeypatch.setenv("LCM_EMBEDDING_PROVIDER", "voyage")
+    monkeypatch.setenv("LCM_EMBEDDING_MODEL", MODEL_A)
+    monkeypatch.setenv("LCM_EMBEDDING_MAX_BATCH_ITEMS", "2")
+    monkeypatch.setenv("LCM_TEMPORAL_ROLLUPS_ENABLED", "false")
+    config = LCMConfig.from_env()
     scheduler = maintenance_scheduler._RollupMaintenanceScheduler(kind="incremental embedding")
     monkeypatch.setattr(maintenance_scheduler, "_EMBEDDING_MAINTENANCE_SCHEDULER", scheduler)
     monkeypatch.setattr(maintenance_scheduler, "_EMBEDDING_EXIT_QUIESCE_REGISTERED", True)
@@ -79,7 +84,8 @@ def _warnings(caplog):
 
 def _health_and_guidance(engine):
     health = tools._embedding_provider_health_check(engine)
-    return health["detail"]["reason"], str(diagnostics.doctor_guidance_for_check(health))
+    detail = health["detail"]
+    return detail.get("cloud_setup") or detail["reason"], str(diagnostics.doctor_guidance_for_checks([health]))
 
 
 def test_fresh_bind_drains_both_corpora(fresh_store, caplog):
@@ -150,7 +156,7 @@ def test_model_change_and_switch_back_reuse_vectors(fresh_store, monkeypatch, ca
 
         _seed(engine, 5, 6)
         # A new process has no record of observing the old pair active.
-        monkeypatch.setattr(maintenance, "_CLOUD_ACTIVE_SETUPS", set())
+        monkeypatch.setattr(maintenance, "_CLOUD_ACTIVE_SETUPS", {})
         engine._config.embedding_model = MODEL_A
         start = len(stub.log)
         _trigger(engine)
@@ -198,20 +204,115 @@ def test_partial_registration_is_retried(fresh_store, monkeypatch):
     def fail_once(store, *args, **kwargs):
         if kwargs.get("task") == "chunk" and not failures:
             failures.append(True)
-            raise sqlite3.OperationalError("synthetic chunk profile write failure")
+            raise sqlite3.OperationalError("database is locked")
         return register(store, *args, **kwargs)
 
-    monkeypatch.setattr(VectorStore, "register_profile", fail_once)
     with VoyageStub(clock=clock.now).installed() as stub:
         _seed(engine)
         _bind(engine)
+        original = _active(path)
+        assert _counts(path, original) == (5, 5)
+        monkeypatch.setattr(VectorStore, "register_profile", fail_once)
+        engine._config.embedding_model = MODEL_B
+        stub.log.clear()
+        _trigger(engine)
         summary, chunk = _active(path)
-        assert summary is not None and chunk is None
-        assert len(stub.log) == 2
-        clock.advance(600)
+        assert summary["model_name"] == MODEL_B and chunk == original[1]
+        assert len(stub.log) == 1
+        assert _counts(path, (summary, chunk)) == (0, 5)
         _trigger(engine)
     assert _counts(path, _active(path)) == (5, 5)
+    assert _counts(path, original) == (5, 5)
     assert failures == [True]
+
+
+def test_summary_only_store_keeps_summary_and_drains_chunks_on_bind(fresh_store):
+    engine = fresh_store
+    config = engine._config
+    path = config.database_path
+    _seed(engine)
+    with closing(VectorStore(path, config=config)) as store:
+        identity = store.register_profile(MODEL_A, "voyage", 1024, revision=command.embedding_privacy_revision(config))
+    with VoyageStub().installed() as stub:
+        report = command.handle_lcm_command("embed backfill --apply --limit 50", engine)
+        assert "status: complete" in report
+        summary, chunk = _active(path)
+        assert summary["identity_hash"] == identity and chunk is None
+        stub.log.clear()
+        _bind(engine)
+    profiles = _active(path)
+    assert profiles[0] == summary
+    assert _counts(path, profiles) == (5, 5)
+    assert sum(request.model == MODEL_A for request in stub.log) == 1  # only the warmup probe
+
+
+def test_recall_reports_only_catchup_after_registration(fresh_store):
+    engine = fresh_store
+    config = engine._config
+    path = config.database_path
+    args = {"query": "synthetic", "include": "summaries"}
+    _seed(engine)
+    with closing(VectorStore(path, config=config)) as store:
+        store.register_profile(MODEL_A, "voyage", 1024, revision="synthetic-stale-revision")
+    with VoyageStub().installed():
+        before = json.loads(tools.lcm_recall(args, engine=engine))
+        assert "embedding_identity_stale" in before["degraded_reason"]
+        # One bounded pass leaves real pending work for recall to report.
+        maintenance.run_incremental_embedding_pass(path, config)
+        assert _counts(path, _active(path)) == (2, 2)
+        after = json.loads(tools.lcm_recall(args, engine=engine))
+    assert after["degraded_reason"] == "summary semantic index catching up (3 rows not yet embedded)"
+
+
+@pytest.mark.parametrize(("old_setting", "old_text", "new_text"), [
+    ({"revision": "synthetic-stale-revision"}, "revision=synthetic-stale-revision", "revision=privacy:off"),
+    ({"dtype": "int8"}, "dtype=int8", "dtype=float32"),
+])
+def test_registration_warning_identifies_changed_field(fresh_store, caplog, old_setting, old_text, new_text):
+    config = fresh_store._config
+    identity = {"revision": command.embedding_privacy_revision(config), **old_setting}
+    with closing(VectorStore(config.database_path, config=config)) as store:
+        store.register_profile(MODEL_A, "voyage", 1024, **identity)
+        store.register_profile(command.default_chunk_model("voyage", MODEL_A), "voyage", 1024, task="chunk", **identity)
+    with VoyageStub().installed():
+        _bind(fresh_store)
+    warnings = _warnings(caplog)
+    assert len(warnings) == 1 and old_text in warnings[0] and new_text in warnings[0]
+
+
+def test_stand_down_warns_for_each_database(fresh_store, tmp_path, caplog):
+    for index in range(2):
+        config = replace(fresh_store._config, database_path=str(tmp_path / f"separate-{index}.db"))
+        first = LCMEngine(config=config, hermes_home=str(tmp_path / f"first-{index}"))
+        second = LCMEngine(config=replace(config, embedding_model=MODEL_B), hermes_home=str(tmp_path / f"second-{index}"))
+        try:
+            with VoyageStub().installed() as stub:
+                _bind(first)
+                _bind(second)
+                caplog.clear()
+                stub.log.clear()
+                _trigger(first)
+                _trigger(first)
+                assert not stub.log
+                assert len(_warnings(caplog)) == 1
+        finally:
+            second.shutdown()
+            first.shutdown()
+
+
+def test_reused_database_identity_does_not_stand_down(fresh_store, tmp_path, monkeypatch):
+    first = fresh_store
+    identity = (*maintenance._cloud_registration_database(first._config.database_path)[:3], None)
+    monkeypatch.setattr(maintenance, "_cloud_registration_database", lambda _: identity)
+    config = replace(first._config, database_path=str(tmp_path / "replacement.db"))
+    second = LCMEngine(config=config, hermes_home=str(tmp_path / "replacement"))
+    try:
+        with VoyageStub().installed():
+            _bind(first)
+            _bind(second)
+        assert all(_active(config.database_path))
+    finally:
+        second.shutdown()
 
 
 def test_catchup_off_preserves_no_profile(fresh_store):

@@ -18,6 +18,7 @@ chunk indexing. Remote Ollama chunk indexing stays operator-initiated.
 from __future__ import annotations
 
 import logging
+import sqlite3
 import threading
 import time
 from collections.abc import Callable
@@ -25,7 +26,7 @@ from contextlib import closing
 from pathlib import Path
 from typing import Any
 
-from .config import effective_embedding_model, embedding_provider_id, lcm_env_get, profile_bound
+from .config import effective_embedding_model, embedding_provider_id, profile_bound
 from .embedding_provider import (
     FastembedProvider,
     _automatic_chunks_allowed,
@@ -49,8 +50,8 @@ _RegistrationDatabase = tuple[str, int, int, float | None]
 # Database -> (retry time, next delay, most recent failure). An infinite retry
 # time reserves the attempt while the worker is outside the lock probing.
 _CLOUD_REGISTRATION_HOLDS: dict[_RegistrationDatabase, tuple[float, float, str]] = {}
-_CLOUD_ACTIVE_SETUPS: set[tuple[_RegistrationDatabase, tuple[str, ...]]] = set()
-_CLOUD_SETUP_CHANGE_WARNED = False
+_CLOUD_ACTIVE_SETUPS: dict[tuple[_RegistrationDatabase, tuple[str, ...]], tuple] = {}
+_CLOUD_SETUP_CHANGE_WARNED: set[_RegistrationDatabase] = set()
 _CLOUD_SETUP_DIFFERS = "this process's setup differs from the store's active setup"
 _STOP_EMBEDDING_MAINTENANCE = threading.Event()
 _PREPARE: dict[tuple[str, str, int], tuple[str, str]] = {}
@@ -246,17 +247,18 @@ def retire_local_model_prepare(owner) -> None:
 
 def _cloud_embedding_catchup_configured(config: Any) -> bool:
     """Check prerequisites for automatic registration without touching SQLite or a provider."""
+    from .embedding_provider import probe_provider_availability
+
     provider = embedding_provider_id(str(getattr(config, "embedding_provider", "") or "").strip().lower())
-    if not (getattr(config, "embeddings_enabled", False)
-            and getattr(config, "embedding_auto_catchup_enabled", True)
-            and effective_embedding_model(provider, getattr(config, "embedding_model", ""))):
-        return False
-    if provider == "voyage":
-        return bool(lcm_env_get("VOYAGE_API_KEY", "").strip())
-    if provider == "openai-compatible" and str(getattr(config, "embedding_base_url", "") or "").strip():
-        key_env = str(getattr(config, "embedding_api_key_env", "") or "").strip() or "LCM_EMBEDDING_API_KEY"
-        return bool(lcm_env_get(key_env, "").strip() or lcm_env_get("SILICONFLOW_API_KEY", "").strip())
-    return False
+    # The install loader records provenance. Callers constructing a config
+    # directly can still control registration and dispatch with manual warmup.
+    return (
+        provider in {"voyage", "openai-compatible"}
+        and bool(getattr(config, "embeddings_enabled", False))
+        and bool(getattr(config, "embedding_auto_catchup_enabled", True))
+        and bool(getattr(config, "config_sources", {}))
+        and probe_provider_availability(config)["available"]
+    )
 
 
 def _cloud_embedding_catchup_active(config: Any, get_connection) -> bool:
@@ -285,9 +287,12 @@ def _read_cloud_profiles(conn):
     return command._embedding_current_profile(conn), command._chunk_current_profile(conn)
 
 
+def _cloud_profile_matches(profile, setup):
+    return profile is not None and all(profile[field] == value for field, value in setup.items())
+
+
 def _cloud_profiles_match(profiles, expected):
-    return all(profile is not None and all(profile[field] == value for field, value in setup.items())
-               for profile, setup in zip(profiles, expected))
+    return all(_cloud_profile_matches(profile, setup) for profile, setup in zip(profiles, expected))
 
 
 def _cloud_registration_database(db_path) -> _RegistrationDatabase:
@@ -301,22 +306,71 @@ def _cloud_setup_key(database, expected):
     return database, tuple(value for profile in expected for value in profile.values())
 
 
+def _cloud_profile_receipt(profiles):
+    return tuple(value for profile in profiles for value in (profile["identity_hash"], profile["registered_at"]))
+
+
+def _cloud_setup_was_active(conn, receipt) -> bool:
+    # Filesystems can reuse an inode and Python may not expose its birth time.
+    # A peer's registration retains our old rows, including their timestamps.
+    return conn.execute(
+        "SELECT COUNT(*) FROM lcm_embedding_profile "
+        "WHERE (identity_hash, registered_at) IN ((?, ?), (?, ?))",
+        receipt,
+    ).fetchone()[0] == 2
+
+
+def _cloud_registration_write_failed(db_path, profiles, expected, reason) -> bool:
+    from . import command
+
+    # Warmup returns text even for SQLite errors. These errors identify a local
+    # failure even when re-registering the summary did not change its identity.
+    if reason in {
+        "database is locked", "database table is locked", "attempt to write a readonly database",
+        "disk I/O error", "database or disk is full", "unable to open database file",
+    }:
+        return True
+    try:
+        with closing(command._embedding_read_connection(db_path)) as conn:
+            active = _read_cloud_profiles(conn)
+    except (OSError, sqlite3.Error):
+        return False
+    # Warmup probes both models before either write. A newly active matching
+    # profile is evidence the probes completed before the registration failed.
+    return any(_cloud_profile_matches(after, setup)
+               and (before is None or before["identity_hash"] != after["identity_hash"])
+               for before, after, setup in zip(profiles, active, expected))
+
+
+def _cloud_profile_description(profile) -> str:
+    if profile is None:
+        return "unregistered"
+    return (
+        f"{profile['provider']}/{profile['model_name']} "
+        f"(revision={profile['revision']}, dtype={profile['dtype']}, "
+        f"byteorder={profile['byteorder']}, task={profile['task']})"
+    )
+
+
 def _ensure_cloud_embedding_profiles(db_path, config, profiles, expected, breaker):
     """Return the active pair or a terminal outcome for this pass."""
     from . import command
 
-    global _CLOUD_SETUP_CHANGE_WARNED
     database = _cloud_registration_database(db_path)
     key = _cloud_setup_key(database, expected)
     with _STATE_LOCK:
         if _cloud_profiles_match(profiles, expected):
-            _CLOUD_ACTIVE_SETUPS.add(key)
+            _CLOUD_ACTIVE_SETUPS[key] = _cloud_profile_receipt(profiles)
             return profiles, None
-        superseded = key in _CLOUD_ACTIVE_SETUPS
-        warn = superseded and not _CLOUD_SETUP_CHANGE_WARNED
-        if warn:
-            _CLOUD_SETUP_CHANGE_WARNED = True
+        receipt = _CLOUD_ACTIVE_SETUPS.get(key)
+    superseded = False
+    if receipt is not None:
+        with closing(command._embedding_read_connection(db_path)) as conn:
+            superseded = _cloud_setup_was_active(conn, receipt)
     if superseded:
+        with _STATE_LOCK:
+            warn = database not in _CLOUD_SETUP_CHANGE_WARNED
+            _CLOUD_SETUP_CHANGE_WARNED.add(database)
         if warn:
             logger.warning("LCM: another process registered a different embedding setup; "
                            "restart this process or fix its settings")
@@ -329,21 +383,28 @@ def _ensure_cloud_embedding_profiles(db_path, config, profiles, expected, breake
             return profiles, ("auto_register_cooldown", None)
         _CLOUD_REGISTRATION_HOLDS[database] = (float("inf"), delay, reason)
 
-    result = command._embedding_register_profiles(config, db_path, allow_download=False)
-    if isinstance(result, str):
-        reason = result.rpartition("error: ")[2].strip() or result
+    try:
+        result = command._embedding_register_profiles(config, db_path, allow_download=False)
+        if isinstance(result, str):
+            reason = result.rpartition("\nerror: ")[2].strip() or result
+            write_failed = _cloud_registration_write_failed(db_path, profiles, expected, reason)
+            with _STATE_LOCK:
+                _CLOUD_REGISTRATION_HOLDS[database] = (
+                    (0.0, _CLOUD_REGISTRATION_HOLD_S, reason) if write_failed else
+                    (time.monotonic() + delay, min(3600.0, 2 * delay), reason)
+                )
+            return profiles, ("auto_register_write_failed" if write_failed else "auto_register_unavailable", reason)
+    finally:
         with _STATE_LOCK:
-            _CLOUD_REGISTRATION_HOLDS[database] = (time.monotonic() + delay, min(3600.0, 2 * delay), reason)
-        return profiles, ("auto_register_unavailable", reason)
+            if _CLOUD_REGISTRATION_HOLDS.get(database, (0.0,))[0] == float("inf"):
+                _CLOUD_REGISTRATION_HOLDS.pop(database, None)
 
-    with _STATE_LOCK:
-        _CLOUD_REGISTRATION_HOLDS.pop(database, None)
     with closing(command._embedding_read_connection(db_path)) as conn:
         active = _read_cloud_profiles(conn)
     if not _cloud_profiles_match(active, expected):
         return active, ("auto_register_superseded", None)
     with _STATE_LOCK:
-        _CLOUD_ACTIVE_SETUPS.add(key)
+        _CLOUD_ACTIVE_SETUPS[key] = _cloud_profile_receipt(active)
         # A previous identity's no-progress hold must not sideline the new one.
         if any(before is None or before["identity_hash"] != after["identity_hash"]
                for before, after in zip(profiles, active)):
@@ -351,8 +412,8 @@ def _ensure_cloud_embedding_profiles(db_path, config, profiles, expected, breake
             for scope in (path, (path, "summaries"), (path, "chunks")):
                 _CLOUD_NO_PROGRESS_UNTIL.pop(scope, None)
             _CLOUD_UNCERTAIN_RETRY_AT.pop(path, None)
-    previous = ", ".join(f"{p['provider']}/{p['model_name']}" if p is not None else "unregistered" for p in profiles)
-    configured = ", ".join(f"{p['provider']}/{p['model_name']}" for p in expected)
+    previous = ", ".join(_cloud_profile_description(profile) for profile in profiles)
+    configured = ", ".join(_cloud_profile_description(profile) for profile in expected)
     logger.warning("LCM cloud embedding setup changed (summary, chunk) from %s to %s; "
                    "the store is now embedded in the background on the configured key", previous, configured)
     return active, None
@@ -371,9 +432,10 @@ def cloud_embedding_status(config, db_path, conn, profiles) -> str | None:
     if not _cloud_profiles_match(profiles, expected):
         database = _cloud_registration_database(db_path)
         with _STATE_LOCK:
-            if _cloud_setup_key(database, expected) in _CLOUD_ACTIVE_SETUPS:
-                return _CLOUD_SETUP_DIFFERS
+            receipt = _CLOUD_ACTIVE_SETUPS.get(_cloud_setup_key(database, expected))
             _, _, reason = _CLOUD_REGISTRATION_HOLDS.get(database, (0.0, 0.0, ""))
+        if receipt is not None and _cloud_setup_was_active(conn, receipt):
+            return _CLOUD_SETUP_DIFFERS
         return f"registration failed: {reason}" if reason else "catching up (waiting for profile registration)"
 
     pending = []
