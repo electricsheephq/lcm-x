@@ -166,6 +166,22 @@ def survival_notice_text(count: int, ranges, rest=None) -> str:
     return _NOTICE_RANGES.format(n=count, first=min(bounds), last=max(bounds), calls=calls)
 
 
+class _HeldStoreIdMap(dict):
+    """A store-id map extended by the fit that keeps the uid map's ``held`` placeholder versions (mode on only)."""
+    held: dict
+
+
+def _extend_store_ids(store_ids, message_id, store_id):
+    """``store_ids`` plus one entry; a uid map's ``held`` survives the copy (a plain dict stays a plain dict)."""
+    held = getattr(store_ids, "held", None)
+    if held is None:
+        return {**store_ids, message_id: store_id}
+    extended = _HeldStoreIdMap(store_ids)
+    extended[message_id] = store_id
+    extended.held = held
+    return extended
+
+
 def survival_fit_notice(engine: Any, messages, shown_node_ids, *, left=(), carried=(), store_ids=None,
                         read: Optional[OutOfViewRead] = None) -> Optional[str]:
     """#2877: for a list about to be returned whose summary heads show ``shown_node_ids``, every range (in session
@@ -561,14 +577,14 @@ class SurvivalFitMixin:
             if identity_emit_enabled():  # site 18 (R3-5): the summary part keeps the engine uid
                 summary_uid = self._carrier_user_row_identity(carrier, body[0])
             if id(carrier) in store_ids:
-                naming_ids = store_ids = {**store_ids, id(body[0]): store_ids[id(carrier)]}
+                naming_ids = store_ids = _extend_store_ids(store_ids, id(body[0]), store_ids[id(carrier)])
             else:
                 # This fit runs before the new carrier's occurrence proof is published (#2895).
                 for emission in getattr(self, "_pending_emission_candidates", ()):
                     source_id = (emission.get("retained_source") or {}).get("store_id")
                     if (source_id and emission.get("kind") == "carrier" and emission.get("row") is carrier
                             and carrier["content"] == emission["span"] + remainder and source_id not in store_ids.values()):
-                        naming_ids = {**store_ids, id(body[0]): source_id}
+                        naming_ids = _extend_store_ids(store_ids, id(body[0]), source_id)
                         break
 
         body_ids = {id(m) for m in body}

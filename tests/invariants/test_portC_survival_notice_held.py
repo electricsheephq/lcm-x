@@ -11,7 +11,11 @@ from tests.test_issue_581_582_store_complete_survival import _covered, summaries
 
 
 def _named(notice):
-    return {int(m) + 1 for m in re.findall(r"after_store_id=(\d+)", notice or "")}
+    """Every store id the notice names: each range is "after_store_id=<first - 1> limit=<n> to <last>"."""
+    named = set()
+    for before, last in re.findall(r"after_store_id=(\d+) limit=\d+ to (\d+)", notice or ""):
+        named.update(range(int(before) + 1, int(last) + 1))
+    return named
 
 
 def test_notice_names_the_full_output_not_the_held_placeholder(tmp_path, monkeypatch, summaries):  # noqa: F811
@@ -30,3 +34,23 @@ def test_notice_names_the_full_output_not_the_held_placeholder(tmp_path, monkeyp
             if canonical in kept and canonical not in covered:
                 assert canonical in named, (notice, held, kept)
                 assert version not in named, (notice, held, kept)
+
+
+def test_a_carrier_split_copy_keeps_the_held_versions(tmp_path, monkeypatch, summaries):  # noqa: F811
+    # _survival_cut re-forms a carrier that ends the kept prefix and extends its store-id map for the notice;
+    # the extended map must keep the uid map's held versions, or the notice names the placeholder again.
+    _mode(monkeypatch, "on")
+    with _open(tmp_path / "store") as engine:
+        view, _units, _canonical, _resolve, _proofs, _after = _far_store(engine)
+        ids = engine._get_store_id_map_for_messages([m for m in view if m.get("role") != "system"])
+        held = dict(getattr(ids, "held", {}))
+        extended = survival_fit._extend_store_ids(ids, id(object()), 10**9)
+        assert dict(getattr(extended, "held", {})) == held and held
+        assert not hasattr(survival_fit._extend_store_ids({1: 2}, 3, 4), "held")
+        kept = [ids.get(id(m)) for m in view if m.get("content") == PRUNED]
+        nodes = {node.node_id for node in engine._dag.get_session_nodes("S")}
+        named = _named(survival_fit.survival_fit_notice(engine, view, nodes, store_ids=extended))
+        covered = set(_covered(engine))
+        for version, canonical in held.items():
+            if canonical in kept and canonical not in covered:
+                assert canonical in named and version not in named, (named, held, kept)
