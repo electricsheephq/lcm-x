@@ -227,9 +227,12 @@ def test_5_grep_or_relevance_and_explicit_sort(engine):
         explicit = json.loads(tools.lcm_grep({**args, "sort": sort}, engine=engine))
         assert explicit["sort"] == "recency"
         assert explicit["results"][0]["store_id"] == engine.fresh
-    for query in ('"cake OR orchard"', "cake or orchard", "(cake OR orchard)", "OR cake", "cake"):
+    for query in ('"cake OR orchard"', "(cake OR orchard)", "OR cake", "cake"):
         result = json.loads(tools.lcm_grep({**args, "query": query}, engine=engine))
-        assert result["sort"] == "recency"
+        assert (result["sort"], result.get("retried")) == ("recency", None)
+    # Lowercase "or" is a word: the all-terms pass misses, and the any-term retry ranks by relevance.
+    retried = json.loads(tools.lcm_grep({**args, "query": "cake or orchard"}, engine=engine))
+    assert (retried["sort"], retried["retried"]) == ("relevance", "any_term")
 
 
 def test_6_fmp_options_reach_engine(tmp_path, monkeypatch):
