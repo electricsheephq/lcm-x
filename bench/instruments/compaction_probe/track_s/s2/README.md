@@ -9,7 +9,10 @@ No installed host code or product source is edited.
 In `--paired-views` mode, the same exact HEAD check applies. The seam permits
 edits under `bench/` and `tests/` and refuses tracked or untracked changes
 elsewhere. Each paired open view copies the plain results and sends a separate
-question for each plain answer that normalizes to `I don't know`. Compare
+question for each plain answer that normalizes to `I don't know`. The match is exact on purpose:
+only the abstention string the batch format offers triggers a re-ask. A plain answer
+that abstains in other words is not re-asked and is counted under "wrong but not
+re-asked" in the second-pass report (the plain view's scorecard gives its class). Compare
 paired open outputs with runs using this protocol. The `sol-low` reader runs at low effort
 unless `S2_READER_EFFORT=medium` is set; the read-back must match the effort requested. A paired
 open view's reader calls and usage cover its second pass only; the copied answers' cost
