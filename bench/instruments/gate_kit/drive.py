@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import hashlib
 import json
 import os
 import random
@@ -109,11 +110,17 @@ def _bank() -> list[tuple[str, str]]:
     bank += [("delegate", f"Use the delegate_task tool to have a subagent compute {a} + {a * 3 + 7} and reply with "
                           f"the number only. Then tell me the subagent's answer.") for a in range(11, 31)]
     bank += [("undo", f"Write a detailed 600-word explanation of {t}, with an example.") for t in TOPICS]
+    # One paste of its own per compress op, attempt and position (``paste_prompts``), appended last so that every
+    # earlier index stays where it was.
+    bank += [("paste", "Keep these pasted notes in mind; reply only 'noted'.\n\n{long:%d}" % (30 + k))
+             for k in range(PASTE_POOL)]
     return bank
 
 
+PASTE_POOL, ATTEMPTS = 3600, 3  # paste bank size; a compress op's planned attempt plus at most two retries
 BANK = _bank()
-CATS = {c: [i for i, (cat, _t) in enumerate(BANK) if cat == c] for c in ("plain", "tool", "long", "delegate", "undo")}
+CATS = {c: [i for i, (cat, _t) in enumerate(BANK) if cat == c]
+        for c in ("plain", "tool", "long", "delegate", "undo", "paste")}
 LONG_CHARS = 9000  # a paste's default cap in characters (--paste-chars); LCM-X estimates about 0.25 tokens per character
 
 
@@ -127,13 +134,27 @@ def prompt_text(index: int, workdir: Path, paste_chars: int = LONG_CHARS) -> str
     return re.sub(r"\{long:(\d+)\}", lambda m: long_text(int(m.group(1)), paste_chars), text)
 
 
-def paste_prompts(first: int, pastes: int) -> list[int]:
-    """The long prompts of one compress op: the ``pastes`` long prompts from position ``k * pastes`` of the long bank,
-    cyclically, where ``k`` is the position of the op's planned long prompt. Consecutive ops (consecutive ``k``) share
-    no paste for ``len(CATS["long"]) // pastes`` ops; one paste per op is the planned prompt itself. Fixed by the plan and
-    the flag, so both arms send the same prompts."""
-    at = CATS["long"].index(first)
-    return [CATS["long"][(at * pastes + j) % len(CATS["long"])] for j in range(pastes)]
+def paste_prompts(n: int, retry: int, pastes: int) -> list[int]:
+    """The pastes of attempt ``retry`` of compress op ``n`` (its ordinal in the plan, ``plan``'s ``n``): ``pastes``
+    entries of the paste bank from position ``(n * ATTEMPTS + retry) * pastes``. No two attempts of any ops share a
+    paste while ops x ATTEMPTS x pastes stays within PASTE_POOL (the counted run: 40 x 3 x 5 = 600), so each paste is
+    sent at most once. Fixed by the plan and the flag, so both arms send the same prompts."""
+    base = (n * ATTEMPTS + retry) * pastes
+    return [CATS["paste"][(base + j) % PASTE_POOL] for j in range(pastes)]
+
+
+def reconstruction_targets(ops: list[dict], pastes: int, paste_chars: int, n: int = 20) -> list[dict]:
+    """The registered reconstruction targets (section 7.5.5): the first ``n`` first-attempt pastes of the plan's
+    compress ops, in plan order, each sent at most once (``paste_prompts``): slot, op index, bank index and the sha256
+    of the prompt text at ``paste_chars``."""
+    out = []
+    for at, o in enumerate(ops):
+        for ix in paste_prompts(o["n"], 0, pastes) if o["op"] == "compress" else ():
+            if len(out) < n:
+                text = prompt_text(ix, Path("/unused"), paste_chars)
+                out.append({"slot": o["slot"], "op_index": at, "prompt_index": ix,
+                            "prompt_sha256": hashlib.sha256(text.encode()).hexdigest()})
+    return out
 
 
 def write_notes(workdir: Path) -> None:
@@ -209,10 +230,12 @@ def plan(seed: int, tg: dict) -> list[dict]:
             start = end
         seq += ops[start:] or [{"op": "turn", "slot": s, "prompt": rng.choice(CATS["plain"])}]
         seqs[s] = seq
+    n = 0
     for s in seqs:
         for o in seqs[s]:
             if o["op"] == "compress":
-                o["prompt"] = next(long_ix)
+                o["prompt"], o["n"] = next(long_ix), n  # n: the op's pastes (paste_prompts)
+                n += 1
     out = []
     while any(seqs.values()):
         live = [s for s in seqs if seqs[s]]
@@ -525,7 +548,7 @@ class Driver:
     def compress(self, o):
         slot = o["slot"]
         self.acp_sid(slot) if slot.startswith("A") else self.tui_rt(slot)
-        for retry in range(3):  # the planned attempt and at most two retries without a real compaction
+        for retry in range(ATTEMPTS):  # the planned attempt and at most two retries without a real compaction
             if time.monotonic() >= self.stop_at:
                 return True if retry else None  # an attempt already ran and was counted
             paths = (self.logs / ("acp.stderr" if slot.startswith("A") else "tui.stderr"),
@@ -545,7 +568,7 @@ class Driver:
             # The pastes (--pastes-per-compress of them, --paste-chars each) put raw backlog outside LCM-X's fresh tail;
             # a manual compress is a no-op below LCM-X's leaf chunk (24,000 tokens by default). The ageing turns then
             # move the last paste out of the fresh tail before the measured triggering turn.
-            for ix in (*paste_prompts(o["prompt"], getattr(self, "pastes", 1)),
+            for ix in (*paste_prompts(o.get("n", 0), retry, getattr(self, "pastes", 1)),
                        *(CATS["plain"][(o["prompt"] + j) % len(CATS["plain"])] for j in range(self.age_turns))):
                 try:
                     stop = self.send(slot, ix)
@@ -782,7 +805,9 @@ def main(argv=None) -> int:
     ops = plan(a.seed, tg)
     if a.dry_run:
         print(json.dumps({"targets": tg, "planned": planned_counts(ops),
-                          "paste": {"chars": a.paste_chars, "per_compress": a.pastes_per_compress}},
+                          "paste": {"chars": a.paste_chars, "per_compress": a.pastes_per_compress},
+                          "plan": ops,
+                          "reconstruction_targets": reconstruction_targets(ops, a.pastes_per_compress, a.paste_chars)},
                          indent=1, sort_keys=True))
         return 0
     if not (a.home / "config.yaml").is_file():
