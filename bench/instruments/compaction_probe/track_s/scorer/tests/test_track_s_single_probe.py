@@ -387,3 +387,11 @@ def test_bad_reader_effort_refused_before_replay(monkeypatch, tmp_path):
                                       "--lane", "fake", "--reader", "sol-low"])
     with pytest.raises(SystemExit, match="S2_READER_EFFORT"):
         runner.main()
+
+
+def test_every_reask_failing_still_fails_the_whole_view():
+    rows = [dict(probe_id=pid, answer=None, batch_id=f"{batch}.{pid}", source_batch_id=batch, status="ERROR",
+                 error="RuntimeError: planted outage") for batch, pid in (("B", "P1"), ("B", "P2"), ("C", "P3"))]
+    failures, excluded = views.probe_coverage(rows)
+    assert failures.keys() == {views.coverage_batch(row) for row in rows} == {"B", "C"}
+    assert set(excluded) == {"P1", "P2", "P3"}

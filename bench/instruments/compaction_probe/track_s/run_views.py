@@ -157,10 +157,15 @@ def compare_plain_baseline(baseline, card, checkpoint, baseline_skip):
     return compare_plain(load(baseline_card), card, checkpoint)
 
 
+def coverage_batch(row):
+    """A paired re-asked row counts with the plain batch it came from."""
+    return row.get("source_batch_id") or row["batch_id"]
+
+
 def probe_coverage(rows):
     batches = {}
-    for row in rows:  # a paired re-asked row counts with the plain batch it came from
-        batches.setdefault(row.get("source_batch_id") or row["batch_id"], []).append(row)
+    for row in rows:
+        batches.setdefault(coverage_batch(row), []).append(row)
     failures, excluded = {}, {}
     for batch, items in batches.items():
         unanswered = [row for row in items if row["answer"] is None or
@@ -276,7 +281,7 @@ def report_checkpoint(run, material, material_sha, facts, out, checkpoint, basel
             if excluded:
                 batch_details.update(facts_not_scored=sum(fact["id"] in excluded for fact in facts),
                                      unscored_probes=excluded)
-            if failures.keys() == {row["batch_id"] for row in rows}:
+            if failures.keys() == {coverage_batch(row) for row in rows}:
                 views[name] = dict(status="FAILED", reason=batch_reasons(failures),
                                    **batch_details, **fact_counts(facts))
                 continue
