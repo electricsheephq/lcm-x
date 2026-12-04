@@ -258,11 +258,20 @@ def second_pass_summary(fact_ids, rows=(), plain_rows=(), scores=None, plain_sco
                 errors=[pid for pid, meta in asked.items() if meta["error"]])
 
 
-def loss_table(facts, scored, plain=None):
+def miss_kind(pid, right=None, classes=None):
+    """A strict miss is an abstention (scorer class ABSTAIN), the right value with something missing
+    (counted under right value given), or a wrong value."""
+    if (classes or {}).get(pid) == "ABSTAIN":
+        return "abstained"
+    return "right_value_incomplete" if (right or {}).get(pid) else "wrong_value"
+
+
+def loss_table(facts, scored, plain=None, right=None, classes=None):
     counts = {}
     for fact in facts:
         cell = counts.setdefault(fact["class"], dict(absent=0, present_not_answered=0, answered=0,
-                                                     recovered_by_tool_view=0))
+                                                     recovered_by_tool_view=0, wrong_value=0, abstained=0,
+                                                     right_value_incomplete=0))
         pid = fact["id"]
         if pid not in scored:
             continue
@@ -270,7 +279,9 @@ def loss_table(facts, scored, plain=None):
             cell["answered"] += 1
             if plain is not None and plain.get(pid) is False:
                 cell["recovered_by_tool_view"] += 1
-        elif fact["gold_in_summary_view"] or fact["raw"]:
+            continue
+        cell[miss_kind(pid, right, classes)] += 1
+        if fact["gold_in_summary_view"] or fact["raw"]:
             cell["present_not_answered"] += 1
         else:
             cell["absent"] += 1
@@ -306,20 +317,22 @@ def compression_by_depth(nodes):
     return groups
 
 
-def checkpoint_loss(run, cp, arm, open_names, controls, facts, scored):
+def checkpoint_loss(run, cp, arm, open_names, controls, facts, scored, right=None, classes=None):
+    right, classes = right or {}, classes or {}
     coverage = load(run / cp / "coverage.json")
     nodes = coverage["nodes"]
-    loss = {arm: loss_table(coverage["facts"], scored.get(arm, {}))}
+    loss = {arm: loss_table(coverage["facts"], scored.get(arm, {}), right=right.get(arm), classes=classes.get(arm))}
     for name in controls:
         context = load(run / "views" / name / cp / "assembled_context.json")
         text = normalize(flatten(context["system"], context["view"]))
         raw_facts = [dict(f, gold_in_summary_view=False,
                           raw=bool(value and value in text))
                      for f in facts if (value := normalize(f["value"].split(" because ", 1)[0]))]
-        loss[name] = loss_table(raw_facts, scored.get(name, {}))
+        loss[name] = loss_table(raw_facts, scored.get(name, {}), right=right.get(name), classes=classes.get(name))
     for name in open_names:
         opened = load(run / "views" / name / cp / "coverage.json")
-        loss[name] = loss_table(opened["facts"], scored.get(name, {}), plain=scored.get(arm, {}))
+        loss[name] = loss_table(opened["facts"], scored.get(name, {}), plain=scored.get(arm, {}),
+                                right=right.get(name), classes=classes.get(name))
     return dict(loss_by_view=loss, max_depth=max((node["depth"] for node in nodes), default=None),
                 node_count_by_depth=dict(Counter(str(node["depth"]) for node in nodes)),
                 leaf_compression=compression_stats([(n["source_token_count"], n["token_count"])
@@ -335,7 +348,7 @@ def report_checkpoint(run, material, material_sha, facts, out, checkpoint, basel
     snap = digest(run / cp / "store" / "lcm.db")
     views = dict.fromkeys((*controls, arm, *open_names))
     scored, truth, open_tools = {}, None, {}
-    rows_by_view, verdicts, right_by_view = {}, {}, {}
+    rows_by_view, verdicts, right_by_view, classes_by_view = {}, {}, {}, {}
     comparison = dict(status="SKIPPED", reason=baseline_skip) if baseline_skip else None
     for name in (arm, *(view for view in views if view != arm)):
         directory = (run if name == arm else run / "views" / name) / cp
@@ -382,6 +395,7 @@ def report_checkpoint(run, material, material_sha, facts, out, checkpoint, basel
             verdicts[name] = {pid: probe["success"] for pid, probe in card["probes"].items()
                               if pid not in excluded and "success" in probe}
             right_by_view[name] = right_value_given
+            classes_by_view[name] = {pid: probe.get("class") for pid, probe in card["probes"].items()}
         except Exception as exc:
             views[name] = failed_view(facts, exc)
     flips = dict.fromkeys(open_names)
@@ -403,7 +417,8 @@ def report_checkpoint(run, material, material_sha, facts, out, checkpoint, basel
     truth_sha = hashlib.sha256(json.dumps(truth).encode()).hexdigest() if truth is not None else None
     return dict(snapshot_sha256=snap, truth_sha256=truth_sha,
                 views=views, open_tools=open_tools, flips=flips, plain_baseline=comparison,
-                **(checkpoint_loss(run, cp, arm, open_names, controls, facts, scored) if coverage else {}))
+                **(checkpoint_loss(run, cp, arm, open_names, controls, facts, scored, right_by_view, classes_by_view)
+                   if coverage else {}))
 
 
 def score_flips(plain, opened):
@@ -529,12 +544,13 @@ def markdown(report):
 def loss_markdown(data):
     lines = ["", "### Fact loss by view and class", "",
              "| View | Class | Absent from summaries and raw | Present but not answered | Answered | "
-             "Recovered by the tool view |",
-             "| --- | --- | ---: | ---: | ---: | ---: |"]
+             "Recovered by the tool view | Miss: wrong value | Miss: abstained | Miss: right value incomplete |",
+             "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"]
     for name, classes in data["loss_by_view"].items():
         for cls, counts in classes.items():
             lines.append(f"| {name} | {cls} | {counts['absent']} | {counts['present_not_answered']} | "
-                         f"{counts['answered']} | {counts['recovered_by_tool_view']} |")
+                         f"{counts['answered']} | {counts['recovered_by_tool_view']} | {counts['wrong_value']} | "
+                         f"{counts['abstained']} | {counts['right_value_incomplete']} |")
     depth = data["max_depth"]
     lines.extend(["", "### Nodes by depth", "", f"Maximum depth reached: {depth if depth is not None else '—'}.", "",
                   "| Depth | Nodes |", "| ---: | ---: |"])

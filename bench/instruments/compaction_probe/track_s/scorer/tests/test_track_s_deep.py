@@ -288,7 +288,9 @@ def test_frozen_coverage_verifies_source_and_visible_ancestry(tmp_path, monkeypa
 def test_loss_table_counts_only_scored_and_comparable_facts():
     facts = [dict(id=str(n), **{"class": "name"}, gold_in_summary_view=n == 2, raw=n == 3) for n in range(5)]
     counts = views.loss_table(facts, {"0": True, "1": False, "2": False, "3": False}, {"0": False, "4": False})
-    assert counts == {"name": dict(absent=1, present_not_answered=2, answered=1, recovered_by_tool_view=1)}
+    # Without right values or scorer classes every miss counts as a wrong value.
+    assert counts == {"name": dict(absent=1, present_not_answered=2, answered=1, recovered_by_tool_view=1,
+                                   wrong_value=3, abstained=0, right_value_incomplete=0)}
 
 
 def test_compression_statistics_use_individual_node_ratios():
@@ -470,3 +472,16 @@ def test_fake_summary_fill_preserves_fact_lines_and_legacy_bytes(monkeypatch):
     assert all(body.count(line) == 1 for line in facts)
     assert body.endswith("Expand for details about: the fixture replay.")
     assert SummaryLane().call(system, inputs, 500).text == filled.text
+
+
+def test_loss_table_splits_every_miss_three_ways():
+    facts = [dict(id=pid, **{"class": "c"}, gold_in_summary_view=present, raw=False)
+             for pid, present in (("A", True), ("B", True), ("C", False), ("D", True))]
+    scored = dict(A=True, B=False, C=False, D=False)
+    right = dict(A=True, B=True, C=False, D=False)
+    classes = dict(A="CORRECT", B="HALLUCINATE", C="ABSTAIN", D="HALLUCINATE")
+    [cell] = views.loss_table(facts, scored, right=right, classes=classes).values()
+    assert (cell["right_value_incomplete"], cell["abstained"], cell["wrong_value"]) == (1, 1, 1)
+    assert cell["wrong_value"] + cell["abstained"] + cell["right_value_incomplete"] == \
+        cell["absent"] + cell["present_not_answered"] == 3
+    assert views.miss_kind("Z") == "wrong_value"
