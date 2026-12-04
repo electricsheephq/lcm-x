@@ -912,7 +912,8 @@ def main():
         reader = (R.SolLowReader if args.reader == "sol-low" else R.AstraLowReader)(run_dir / "reader-scratch")
 
     second_reader = reader
-    if args.paired_views and args.reader == "sol-low":
+    paired = getattr(args, "paired_views", False)  # callers that build args by hand may omit it
+    if paired and args.reader == "sol-low":
         second_reader = R.SolLowReader(run_dir / "second-pass-reader-scratch", second_pass=True)
     paired_readbacks = {}
 
@@ -923,7 +924,7 @@ def main():
         run.receipts_out = cp["receipts"] if store_backed else []
         sha0 = sha(cp["db"])
         error = None
-        if store_backed and man.get("material_version") == "track-s-v3" and (args.paired_views or arm["base"] in A.DEEP_ARMS):
+        if store_backed and man.get("material_version") == "track-s-v3" and (paired or arm["base"] in A.DEEP_ARMS):
             if "coverage" not in cp:
                 try:  # a coverage fault is recorded, never fatal to the run
                     coverage, frozen = frozen_coverage(run, cp, jload(sdir / "facts.json"))
