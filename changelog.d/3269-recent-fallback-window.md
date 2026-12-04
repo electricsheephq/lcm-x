@@ -1,3 +1,3 @@
-- Fix: `lcm_recent` fallback counts the full window, keeps its newest-first sections, and lists
-  omitted IDs when space permits. Use `lcm_expand` for shortened sections or listed omissions.
-  Request a narrower period for omitted sections whose IDs are missing.
+- Fix: `lcm_recent` fallback reports the full window count and truncation flag when they fit
+  alongside its sections. When there is room for a note, it explains how to open shortened
+  sections with `lcm_expand`.

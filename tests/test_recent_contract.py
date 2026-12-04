@@ -36,9 +36,9 @@ def test_recent_facade_response_bytes(
         calls.append("ready")
         return ([], "rollups_unavailable") if fallback else (rows, None)
 
-    def leaves(*args: Any) -> tuple[list[dict[str, Any]], list[tuple[int, str]]]:
+    def leaves(*args: Any) -> tuple[list[dict[str, Any]], int]:
         calls.append("leaves")
-        return [leaf], []
+        return [leaf], 1
 
     monkeypatch.setattr(recent_module, "_recent_ready_rollups", ready)
     monkeypatch.setattr(recent_module, "_recent_leaf_sections", leaves)

@@ -5,8 +5,6 @@ from __future__ import annotations
 import json
 import logging
 import sqlite3
-from bisect import bisect_right
-from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, TYPE_CHECKING
 
@@ -29,9 +27,6 @@ if TYPE_CHECKING:
 # The tools logger, under whatever package name the host loads this plugin as (``hermes_lcm`` in tests,
 # ``hermes_plugins.<name>`` in Hermes), so the moved recent family keeps logging where tools.py logs.
 logger = logging.getLogger(f"{__package__}.tools" if __package__ else "tools")
-
-_RECENT_OMITTED_ID_RESERVE_CHARS = 1_000
-
 
 def _recent_iso(value: datetime) -> str:
     return value.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
@@ -194,12 +189,12 @@ def _recent_leaf_sections(
     window: RecentPeriodWindow,
     requested_scope: str,
     limit: int,
-) -> tuple[list[dict[str, Any]], list[tuple[int, str]]]:
+) -> tuple[list[dict[str, Any]], int]:
     """Load fallback nodes without retaining their TEMP-staging snapshot."""
     with engine._dag._db_lock:
         connection = engine._dag.connection
         if connection is None:
-            return [], []
+            return [], 0
         with _sqlite_savepoint(connection):
             return _recent_leaf_sections_staged(
                 engine,
@@ -214,10 +209,10 @@ def _recent_leaf_sections_staged(
     window: RecentPeriodWindow,
     requested_scope: str,
     limit: int,
-) -> tuple[list[dict[str, Any]], list[tuple[int, str]]]:
+) -> tuple[list[dict[str, Any]], int]:
     connection = engine._dag.connection
     if connection is None:
-        return [], []
+        return [], 0
     # Include retained higher-depth/carry-forward summaries, not just depth-0
     # current-session leaves, mirroring how lcm_grep/describe select across
     # depths and retained lineage (maintainer #389 blocker 2).
@@ -257,9 +252,9 @@ def _recent_leaf_sections_staged(
                     "bound; returning no partial frontier",
                     _tools._LCM_RECENT_FRONTIER_WORK_LIMIT,
                 )
-                return [], []
+                return [], 0
             if not id_rows:
-                return [], []
+                return [], 0
 
             connection.execute(
                 "CREATE TEMP TABLE IF NOT EXISTS lcm_recent_frontier_ids "
@@ -297,7 +292,7 @@ def _recent_leaf_sections_staged(
             "LCM recent fallback or transitive lineage read failed closed",
             exc_info=True,
         )
-        return [], []
+        return [], 0
 
     candidates: list[CoverageNode] = []
     by_id: dict[int, sqlite3.Row] = {}
@@ -334,7 +329,7 @@ def _recent_leaf_sections_staged(
         ]
     except Exception:
         logger.debug("LCM recent canonical frontier failed closed", exc_info=True)
-        return [], []
+        return [], 0
     sections = [
         {
             "kind": "leaf_summary",
@@ -348,8 +343,7 @@ def _recent_leaf_sections_staged(
         }
         for row in frontier_rows[:limit]
     ]
-    omitted = [(int(row[0]), str(row[1])) for row in frontier_rows[limit:]]
-    return sections, omitted
+    return sections, len(frontier_rows)
 
 
 def _recent_rollup_sections(rollups: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -391,21 +385,10 @@ def _bounded_recent_json(response: dict[str, Any], sections: list[dict[str, Any]
         ]
         return json.dumps(response, ensure_ascii=False)
 
-    _fill_recent_sections(response, sections, _tools._LCM_RECENT_MAX_RESPONSE_CHARS, encode)
-    return encode()
-
-
-def _fill_recent_sections(
-    response: dict[str, Any],
-    sections: list[dict[str, Any]],
-    cap: int,
-    encode: Callable[[], str],
-) -> None:
-    """Keep whole sections in order, then fit a prefix of the first overflow."""
     for section in sections:
         response["sections"].append(section)
         response["returned_sections"] = len(response["sections"])
-        if len(encode()) <= cap:
+        if len(encode()) <= _tools._LCM_RECENT_MAX_RESPONSE_CHARS:
             continue
 
         response["sections"].pop()
@@ -420,7 +403,7 @@ def _fill_recent_sections(
             candidate["content_truncated"] = midpoint < len(content)
             response["sections"].append(candidate)
             response["returned_sections"] = len(response["sections"])
-            fits = len(encode()) <= cap
+            fits = len(encode()) <= _tools._LCM_RECENT_MAX_RESPONSE_CHARS
             response["sections"].pop()
             response["returned_sections"] = len(response["sections"])
             if fits:
@@ -436,121 +419,31 @@ def _fill_recent_sections(
 
     if response["returned_sections"] < response["total_sections"]:
         response["truncated"] = True
+    return encode()
 
 
 def _bounded_recent_fallback_json(
     response: dict[str, Any],
     sections: list[dict[str, Any]],
-    omitted_by_limit: list[tuple[int, str]],
-    current_session_id: str | None,
+    total_sections: int,
 ) -> str:
+    original = _bounded_recent_json(response, sections)
+    if not response["truncated"] and total_sections == len(sections):
+        return original
+
+    # Add metadata only after the serializer has selected and sized the sections.
     cap = _tools._LCM_RECENT_MAX_RESPONSE_CHARS
-    kept = len(sections)
-    response.update(
-        sections=sections,
-        total_sections=kept + len(omitted_by_limit),
-        returned_sections=kept,
-        truncated=bool(omitted_by_limit),
+    response.update(total_sections=total_sections, truncated=True)
+    with_total = json.dumps(response, ensure_ascii=False)
+    if len(with_total) > cap:
+        return original
+
+    response["shortened_sections_note"] = (
+        "Open shortened sections with lcm_expand(node_id=..., session_id=...). "
+        "If total_sections exceeds returned_sections, more sections exist in the window."
     )
-    response["provenance"]["rollups"] = []
-
-    def encode() -> str:
-        return json.dumps(response, ensure_ascii=False)
-
-    if not omitted_by_limit and sum(len(section["content"]) for section in sections) <= cap:
-        original = encode()
-        if len(original) <= cap:
-            return original
-
-    # Select exactly the sections the original serializer would show, then
-    # spend only the final section's content budget on the additional fields.
-    _bounded_recent_json(response, sections)
-    response.update(total_sections=kept + len(omitted_by_limit), truncated=True)
-    visible = response["sections"]
-    last = visible[-1] if visible else None
-    empty_last = {**last, "content": "", "content_truncated": True} if last and last["content"] else last
-
-    def encode_with_last(section: dict[str, Any] | None) -> str:
-        if section is not None:
-            visible[-1] = section
-        return encode()
-
-    def fit_last_content(limit: int, empty_chars: int) -> str:
-        original = encode_with_last(last)
-        if last is None or len(original) <= limit:
-            return original
-        content = last["content"]
-        room = limit - empty_chars
-        # The empty encoding already includes the quotes around the content.
-        length = bisect_right(
-            range(1, len(content)), False,
-            key=lambda n: len(json.dumps(content[:n], ensure_ascii=False)) - 2 > room,
-        )
-        return encode_with_last({**last, "content": content[:length], "content_truncated": True})
-
-    shortened_sections_note = (
-        "Use lcm_expand with node_id to open the sources of shortened or listed omitted sections. "
-        "Pass session_id from the section or omitted_node_sessions for another session."
-    )
-    incomplete_list_note = (
-        "Use lcm_expand by node_id (see section or omitted_node_sessions for session_id). "
-        "The ID list is incomplete. List a narrower period with date:YYYY-MM-DD or last Nh."
-    )
-    omitted = [
-        (section["node_id"], section["session_id"])
-        for section in sections[response["returned_sections"]:]
-    ]
-    omitted.extend(omitted_by_limit)
-
-    def encode_with_omissions(count: int) -> str:
-        complete = count == len(omitted)
-        response["shortened_sections_note"] = (
-            shortened_sections_note if complete else incomplete_list_note
-        )
-        if omitted:
-            listed = omitted[:count]
-            response["omitted_node_ids"] = [node_id for node_id, _ in listed]
-            sessions = {node_id: sid for node_id, sid in listed if sid != current_session_id}
-            if sessions:
-                response["omitted_node_sessions"] = sessions
-            else:
-                response.pop("omitted_node_sessions", None)
-        else:
-            response.pop("omitted_node_ids", None)
-        if complete:
-            response.pop("omitted_node_ids_truncated", None)
-        else:
-            response["omitted_node_ids_truncated"] = True
-        return encode()
-
-    encode_with_omissions(0)
-    empty_chars = len(encode_with_last(empty_last))
-    if empty_chars > cap:
-        response.pop("shortened_sections_note")
-        response.pop("omitted_node_ids", None)
-        response.pop("omitted_node_ids_truncated", None)
-        empty_chars = len(encode())
-        if empty_chars <= cap:
-            return fit_last_content(cap, empty_chars)
-        return json.dumps({"error": "lcm_recent response metadata exceeds the character limit"})
-
-    if not omitted:
-        return fit_last_content(cap, empty_chars)
-
-    reserve = min(_RECENT_OMITTED_ID_RESERVE_CHARS, cap - empty_chars)
-    fit_last_content(cap - reserve, empty_chars)
-
-    complete = encode_with_omissions(len(omitted))
-    if len(complete) <= cap:
-        return complete
-
-    # The complete list can be shorter than a flagged prefix. It was checked
-    # separately so the remaining sizes increase monotonically with count.
-    count = bisect_right(
-        range(1, len(omitted)), False,
-        key=lambda count: len(encode_with_omissions(count)) > cap,
-    )
-    return encode_with_omissions(count)
+    with_note = json.dumps(response, ensure_ascii=False)
+    return with_note if len(with_note) <= cap else with_total
 
 
 def lcm_recent(args: Dict[str, Any], **kwargs: Any) -> str:
@@ -607,7 +500,7 @@ def lcm_recent(args: Dict[str, Any], **kwargs: Any) -> str:
     if requested_limit > _tools._LCM_RECENT_HARD_LIMIT_CAP:
         response["limit_clamped_from"] = requested_limit
     if fallback:
-        sections, omitted = _recent_leaf_sections(engine, window, requested_scope, limit)
-        return _bounded_recent_fallback_json(response, sections, omitted, rollup_scope)
+        sections, total_sections = _recent_leaf_sections(engine, window, requested_scope, limit)
+        return _bounded_recent_fallback_json(response, sections, total_sections)
     sections = _recent_rollup_sections(rollups)[:limit]
     return _bounded_recent_json(response, sections)
