@@ -118,6 +118,7 @@ def _bank() -> list[tuple[str, str]]:
 
 
 PASTE_POOL, ATTEMPTS = 3600, 3  # paste bank size; a compress op's planned attempt plus at most two retries
+MAX_PASTES = 30  # --pastes-per-compress at most; the plan's compress ops x ATTEMPTS x pastes must fit PASTE_POOL too
 BANK = _bank()
 CATS = {c: [i for i, (cat, _t) in enumerate(BANK) if cat == c]
         for c in ("plain", "tool", "long", "delegate", "undo", "paste")}
@@ -791,8 +792,8 @@ def main(argv=None) -> int:
     a = ap.parse_args(argv)
     if a.paste_chars < 10:
         ap.error("--paste-chars must be at least 10")
-    if not 1 <= a.pastes_per_compress <= len(CATS["long"]):
-        ap.error(f"--pastes-per-compress must be between 1 and {len(CATS['long'])}")
+    if not 1 <= a.pastes_per_compress <= MAX_PASTES:
+        ap.error(f"--pastes-per-compress must be between 1 and {MAX_PASTES}")
     if a.age_turns is not None and a.age_turns < 0:
         ap.error("--age-turns must be non-negative")
     for name in ("home", "workdir", "events"):
@@ -803,6 +804,9 @@ def main(argv=None) -> int:
     a.hermes_python = str(Path(a.hermes_python).expanduser().absolute())  # retain the venv executable's symlink
     tg = targets(a.turns, a.children, a.compactions)
     ops = plan(a.seed, tg)
+    if sum(o["op"] == "compress" for o in ops) * ATTEMPTS * a.pastes_per_compress > PASTE_POOL:
+        ap.error(f"compress ops x {ATTEMPTS} attempts x --pastes-per-compress exceeds the paste bank ({PASTE_POOL}): "
+                 "a paste would be sent twice")
     if a.dry_run:
         print(json.dumps({"targets": tg, "planned": planned_counts(ops),
                           "paste": {"chars": a.paste_chars, "per_compress": a.pastes_per_compress},

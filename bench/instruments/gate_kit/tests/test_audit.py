@@ -1370,7 +1370,10 @@ def test_the_hosts_empty_response_recovery_pair_is_listed_not_surplus(tmp_path):
     out = recovery_home(tmp_path, [EMPTY, NUDGE])
     t = out["parity"]["totals"]
     assert (t["missing_rows"], t["surplus_rows"], t["silent_surplus_rows"]) == (0, 0, 0)
-    assert out["host_empty_recovery"] == {"rows": 2, "store_ids": [5, 6], "ambiguous_store_ids": []}  # every excluded row is named
+    assert out["host_empty_recovery"] == {"rows": 2, "store_ids": [5, 6], "ambiguous_store_ids": [],
+                                          "unwitnessed_store_ids": [5, 6]}  # every excluded row is named
+    # Round 3: the direct shape has no host witness, so it is out of parity and a hand check.
+    assert {"reason": "host_empty_recovery_unwitnessed", "store_ids": [5, 6]} in out["gate"]["hand_checks"]
     assert out["m3"]["numerator"] == 0 and out["m3"]["denominator"] == 8
 
 
@@ -1383,7 +1386,7 @@ def test_the_hosts_empty_response_recovery_pair_is_listed_not_surplus(tmp_path):
 ], ids=["lone-nudge", "no-empty-reply", "empty-with-tool-calls", "inexact-nudge", "inexact-reply"])
 def test_a_look_alike_of_the_recovery_pair_stays_scored(tmp_path, pair):
     out = recovery_home(tmp_path, pair)
-    assert out["host_empty_recovery"] == {"rows": 0, "store_ids": [], "ambiguous_store_ids": []}
+    assert out["host_empty_recovery"] == {"rows": 0, "store_ids": [], "ambiguous_store_ids": [], "unwitnessed_store_ids": []}
     assert out["parity"]["totals"]["surplus_rows"] >= 1
 
 
@@ -1443,7 +1446,7 @@ def test_a_session_whose_host_saved_the_texts_matches_nothing(tmp_path):
     host = turn(1) + [("S1", call("c1")), ("S1", result("c1")), ("S1", EMPTY), ("S1", NUDGE)] + turn(2)
     stored = host + [("S1", call("c1")), ("S1", result("c1")), ("S1", EMPTY), ("S1", NUDGE)]
     out = Home(tmp_path, ONE, host, stored=stored).run()
-    assert out["host_empty_recovery"] == {"rows": 0, "store_ids": [], "ambiguous_store_ids": [5, 6, 11, 12]}
+    assert out["host_empty_recovery"] == {"rows": 0, "store_ids": [], "ambiguous_store_ids": [5, 6, 11, 12], "unwitnessed_store_ids": []}
     assert out["parity"]["totals"]["surplus_rows"] == 4
     assert {"reason": "host_empty_recovery_ambiguous", "store_ids": [5, 6, 11, 12]} in out["gate"]["hand_checks"]
 
@@ -1524,7 +1527,7 @@ def test_a_nudge_the_host_saved_behind_a_summary_carrier_makes_the_pair_ambiguou
     out = Home(tmp_path, ONE, host, stored=stored, nodes=NODE).run()
     if out["parity"]["lineages"]["S1"]["expected_rows"] != 7:
         pytest.fail("setup: the merged row is not expected behind its verified carrier")
-    assert out["host_empty_recovery"] == {"rows": 0, "store_ids": [], "ambiguous_store_ids": [5, 6]}
+    assert out["host_empty_recovery"] == {"rows": 0, "store_ids": [], "ambiguous_store_ids": [5, 6], "unwitnessed_store_ids": []}
     assert out["parity"]["totals"]["missing_rows"] == 0
     assert {"reason": "host_empty_recovery_ambiguous", "store_ids": [5, 6]} in out["gate"]["hand_checks"]
 
@@ -1560,7 +1563,7 @@ def test_the_pair_after_a_saved_empty_reply_is_listed_not_surplus(tmp_path):
     out = blank_recovery_home(tmp_path, [SAVED_BLANK], [EMPTY, NUDGE])
     t = out["parity"]["totals"]
     assert (t["missing_rows"], t["surplus_rows"], t["silent_surplus_rows"]) == (0, 0, 0)
-    assert out["host_empty_recovery"] == {"rows": 2, "store_ids": [6, 7], "ambiguous_store_ids": []}
+    assert out["host_empty_recovery"] == {"rows": 2, "store_ids": [6, 7], "ambiguous_store_ids": [], "unwitnessed_store_ids": []}
 
 
 @pytest.mark.parametrize("between", [
@@ -1656,6 +1659,7 @@ def test_planted_a_duplicated_nudge_behind_a_matched_pair_is_silent_surplus(tmp_
     out = Home(tmp_path, ONE, host, stored=stored).run()
     assert out["host_empty_recovery"]["store_ids"] == [6, 7]
     assert out["parity"]["totals"]["surplus_rows"] == 1
+    assert out["gate"]["bars"]["unattributed_silent_surplus"]["pass"] is False  # the gate sees it, not only the total
 
 
 # -- review round 1, fix 2: only the host's snapshot shape after the header is excused, and the copy is listed -------
@@ -1784,3 +1788,50 @@ def test_planted_the_stored_original_of_a_compaction_copy_deleted_is_missing(tmp
                             stored=[("S1", a("ok"))])
     assert out["merged_carrier_compaction_copies"]["rows"] == 1
     assert out["parity"]["totals"]["missing_rows"] == 1
+
+
+# -- review round 3: when in doubt, hand check ------------------------------------------------------------------------
+def test_one_saved_blank_carried_across_a_compaction_admits_one_pair(tmp_path):
+    # Astra r2: the host's archived row and its carried copy are one reply (one session, one stamp): one pair only.
+    host = turn(1) + [("S1", call("c1")), ("S1", result("c1")), ("S1", dict(SAVED_BLANK, _active=0, _compacted=1)),
+                      ("S1", dict(a("host summary"), _compressed_summary=1, _ts=2600.0)), ("S1", SAVED_BLANK)] + turn(2)
+    replay = [call("c2"), result("c2"), dict(BLANK, _obs=2500.0), EMPTY, NUDGE]
+    stored = host[:5] + [("S1", EMPTY), ("S1", NUDGE)] + host[7:] + [("S1", m) for m in replay]
+    out = Home(tmp_path, ONE, host, stored=stored).run()
+    assert out["host_empty_recovery"]["store_ids"] == [6, 7]
+    assert out["parity"]["totals"]["surplus_rows"] >= 2
+
+
+def test_a_resend_held_only_by_a_merged_carrier_is_a_hand_check(tmp_path):
+    # Astra r2: compaction A carries continue@T0 forward; the driver sends "continue" again; compaction B archives
+    # the carried row and holds the new send only in its merged carrier; the store holds only the original.
+    host = [("S1", dict(u("continue"), _ts=T0, **ARCHIVED)), ("S1", dict(a("ok"), _ts=T0 + 1, **ARCHIVED)),
+            ("S1", dict(a("host summary"), _compressed_summary=1, _ts=T0 + 50, **ARCHIVED)),
+            ("S1", dict(u("continue"), _ts=T0, **ARCHIVED)), ("S1", dict(a("ok"), _ts=T0 + 1, **ARCHIVED)),
+            ("S1", dict(u("other"), _ts=T0 + 60, **ARCHIVED)), ("S1", dict(a("ok 2"), _ts=T0 + 61, **ARCHIVED)),
+            ("S1", dict(MERGED, _ts=T0 + 200, _merged=True))]
+    turns = [{"kind": "turn", "session": "S1", "t": t} for t in (T0 + 2, T0 + 62, T0 + 190)]
+    out, ids = merged_home(tmp_path, host, [dict(RESULT, t=T0 + 200.04), *turns],
+                           stored=[("S1", u("continue")), ("S1", a("ok")), ("S1", u("other")), ("S1", a("ok 2"))])
+    assert out["merged_carrier_compaction_copies"]["rows"] == 0
+    assert {"reason": "merged_carrier_repeat", "lineage": "S1", "host_ids": ids} in out["gate"]["hand_checks"]
+
+
+@pytest.mark.parametrize(("turn_ends", "copy"), [((T0 + 2,), True), ((T0 + 2, T0 + 50), False), ((), True)],
+                         ids=["its-own-turn", "a-later-send", "no-turn-events"])
+def test_only_the_claimed_rows_own_turn_may_end_before_the_merged_row(tmp_path, turn_ends, copy):
+    events = [dict(RESULT, t=T0 + 100.04)] + [{"kind": "turn", "session": "S1", "t": t} for t in turn_ends]
+    out, ids = merged_home(tmp_path, block(T0 + 100), events)
+    assert (out["merged_carrier_compaction_copies"]["rows"] == 1) == copy
+    assert ({"reason": "merged_carrier_repeat", "lineage": "S1", "host_ids": ids} in out["gate"]["hand_checks"]) != copy
+
+
+def test_the_walk_back_stops_at_an_earlier_merged_carrier(tmp_path):
+    # The earlier compaction's opening row is a merged carrier (a user row behind a verified carrier), not a summary.
+    earlier = dict(MERGED, content=CARRIER + "\n\n" + S + " other", _ts=T0 + 50, **ARCHIVED)
+    host = [("S1", dict(u("continue"), _ts=T0, **ARCHIVED)), ("S1", dict(a("ok"), _ts=T0 + 1, **ARCHIVED)),
+            ("S1", earlier), ("S1", dict(a("ok 2"), _ts=T0 + 61, **ARCHIVED)),
+            ("S1", dict(MERGED, _ts=T0 + 100, _merged=True))]
+    out, ids = merged_home(tmp_path, host, [dict(RESULT, t=T0 + 100.04)])
+    assert out["merged_carrier_compaction_copies"]["rows"] == 0
+    assert {"reason": "merged_carrier_repeat", "lineage": "S1", "host_ids": ids} in out["gate"]["hand_checks"]

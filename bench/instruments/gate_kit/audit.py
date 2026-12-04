@@ -370,8 +370,10 @@ def host_expected(rows, group, markers, strip, scored=None, events=None):
     compactions >= 1 within COMPRESS_RESULT_WINDOW_S after its stamp, each result anchoring one row, and no turn event
     of its session within TURN_GUARD_S of its stamp); the archived rows just before it in its session (by id,
     compacted = 1, active = 0, back to the previous compaction's opening row, never past it) hold a user row of its
-    text that no carried copy (``in_place_carried_ids``, a todo-snapshot copy included) and no other merged row has
-    claimed, which it then claims; and no displayed plain row after it holds that text at that archived row's stamp.
+    text; the newest such row is unclaimed by any carried copy (``in_place_carried_ids``, a todo-snapshot copy
+    included) or other merged row, which it then claims; no driver turn of its session other than that row's own ends
+    between that row's stamp and the merged row's (a later send may be held only by the merged row); and no displayed
+    plain row after it holds that text at that archived row's stamp.
     Merged rows are judged in host id order. Such a row is returned apart, not a hand check; without events every such
     row stays a hand check, as does a merged row of an automatic compaction. A text held only by merged rows counts its
     first. A row that begins
@@ -418,12 +420,18 @@ def host_expected(rows, group, markers, strip, scored=None, events=None):
             j -= 1
         later = {(multiset.norm(r[3] or ""), r[7]) for r in seq[position[row[0]] + 1:]
                  if r[2] == "user" and r[9] and not r[6] and strip(r[3], sid) == r[3]}
-        for r in reversed(block):  # host id order
-            if r[2] == "user" and r[0] not in claims["archived"] and (want, r[7]) not in later \
-                    and multiset.norm(strip(r[3], sid) or "") == want:
-                claims["archived"].add(r[0])
-                used.add((sid, anchors[0][1]))
-                return True
+        for r in block:  # newest first: the archived row of its text nearest the merged row, and no other
+            if r[2] != "user" or multiset.norm(strip(r[3], sid) or "") != want:
+                continue
+            if r[0] in claims["archived"] or (want, r[7]) in later or r[7] is None:
+                return False
+            # Its own turn ends after its stamp; any other turn of the session ending before the merged row is a later
+            # send (the same text, maybe) that only the merged row may hold: a hand check.
+            if sum(1 for t in turns[sid] if float(r[7]) < t < ts) > 1:
+                return False
+            claims["archived"].add(r[0])
+            used.add((sid, anchors[0][1]))
+            return True
         return False
     for row in rows:
         rid, sid, role, content, calls, call_id, summary, ts, tool_name, displayed = row[:10]
@@ -528,7 +536,9 @@ def empty_recovery_rows(rows, host_rows=(), group=lambda session: session, strip
     saved user row is read behind its verified summary carrier (``strip``), as parity reads it. It
     is not excluded (it stays scored) and it is returned apart, for a hand check. ``rows``: every stored row of the
     audited sessions, (store_id, session, role, content, tool_calls, ...), so adjacency is the store's own order;
-    ``host_rows``: (id, session, role, content, ...). Returns (matched store ids, ambiguous store ids)."""
+    ``host_rows``: (id, session, role, content, ...). A saved reply is one slot per (session, stamp): its archived and
+    carried host rows are one reply. The direct shape (tool row, then the pair) has no host witness, so its pair is
+    returned apart for a hand check. Returns (matched store ids, ambiguous store ids, unwitnessed store ids)."""
     saved = {group(r[1]) for r in host_rows
              if (r[2], strip(r[3], r[1]) if r[2] == "user" else r[3]) in {("assistant", EMPTY_RECOVERY_REPLY),
                                                                          ("user", EMPTY_RECOVERY_NUDGE)}}
@@ -539,23 +549,26 @@ def empty_recovery_rows(rows, host_rows=(), group=lambda session: session, strip
     def blank(row):  # the model's empty reply: no text, no tool calls
         return row[2] == "assistant" and row[3] in ("", None) and not row[4]
 
-    host_blanks = Counter((r[1], float(r[7])) for r in host_rows if len(r) > 7 and blank(r) and r[7] is not None)
+    host_blanks = {(r[1], float(r[7])) for r in host_rows if len(r) > 7 and blank(r) and r[7] is not None}
+    unwitnessed = set()
     for session, seq in by_session.items():
         for i, (reply, nudge) in enumerate(zip(seq, seq[1:])):
             if not (reply[2] == "assistant" and reply[3] == EMPTY_RECOVERY_REPLY and not reply[4]
                     and nudge[2] == "user" and nudge[3] == EMPTY_RECOVERY_NUDGE):
                 continue
             front = seq[max(0, i - 2):i]
-            if not (front and front[-1][2] == "tool"):  # else only behind one host-saved empty reply after a tool row
-                if not (len(front) == 2 and blank(front[-1]) and front[0][2] == "tool"):
-                    continue
-                stamp = front[-1][6] if len(front[-1]) > 6 else None
-                slot = (session, float(stamp)) if stamp is not None else None
-                if slot is None or host_blanks[slot] <= 0:
-                    continue
-                host_blanks[slot] -= 1
+            if front and front[-1][2] == "tool":  # the direct shape: nothing the host saved witnesses it
+                (ambiguous if group(session) in saved else unwitnessed).update({reply[0], nudge[0]})
+                continue
+            if not (len(front) == 2 and blank(front[-1]) and front[0][2] == "tool"):
+                continue
+            stamp = front[-1][6] if len(front[-1]) > 6 else None
+            slot = (session, float(stamp)) if stamp is not None else None
+            if slot is None or slot not in host_blanks:
+                continue
+            host_blanks.discard(slot)
             (ambiguous if group(session) in saved else matched).update({reply[0], nudge[0]})
-    return matched, ambiguous
+    return matched, ambiguous, unwitnessed
 
 
 def todo_expected(host_rows, stored_rows, group, header):
@@ -963,9 +976,12 @@ def audit(state_db: Path, lcm_db: Path, logs=(), since=None, events_path=None, l
         by_lineage[g] = [r for r in rows if r[0] not in retained]
     # Matched on every stored row of the audited sessions, before any is set aside, so a removed row never makes two
     # rows adjacent; an undo's retained row stays the undo's.
-    recovery, ambiguous_recovery = empty_recovery_rows([r for r in stored if audited(r[0])],
+    recovery, ambiguous_recovery, unwitnessed = empty_recovery_rows([r for r in stored if audited(r[0])],
                                                        [r for r in host_rows if group(r[1]) in roots], group, strip)
-    recovery, ambiguous_recovery = recovery - retained, ambiguous_recovery - retained
+    recovery, ambiguous_recovery, unwitnessed = recovery - retained, ambiguous_recovery - retained, unwitnessed - retained
+    if unwitnessed:  # the direct shape: out of parity like the pair, but no host row witnesses it, so a person checks it
+        hand_checks.append({"reason": "host_empty_recovery_unwitnessed", "store_ids": sorted(unwitnessed)})
+    recovery = recovery | unwitnessed
     if ambiguous_recovery:  # scored, but parity alone cannot tell a copy of a real row from scaffolding for a lost one
         hand_checks.append({"reason": "host_empty_recovery_ambiguous", "store_ids": sorted(ambiguous_recovery)})
     for g, rows in by_lineage.items():  # the host's recovery scaffolding (#2087): out of parity, surplus and M3's numerator
@@ -1176,7 +1192,8 @@ def audit(state_db: Path, lcm_db: Path, logs=(), since=None, events_path=None, l
             "m3": m3, "recorder": recorder,
             "verified_summary_head_surplus": {"rows": len(summary_surplus), "store_ids": summary_surplus},
             "host_empty_recovery": {"rows": len(recovery), "store_ids": sorted(recovery),
-                                    "ambiguous_store_ids": sorted(ambiguous_recovery)},
+                                    "ambiguous_store_ids": sorted(ambiguous_recovery),
+                                    "unwitnessed_store_ids": sorted(unwitnessed)},
             "undo_retained": {"rows": len(retained), "store_ids": sorted(retained),
                               "host_rewind_count": {s: sessions[s]["rewind_count"] for s in sorted(scored)
                                                     if sessions[s]["rewind_count"]}}, "exempted_surplus": exempted, "issue_1931": issue_1931,

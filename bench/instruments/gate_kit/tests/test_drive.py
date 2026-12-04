@@ -1193,3 +1193,13 @@ def test_paste_flags_out_of_range_are_refused(flags, message, capsys):
         drive.main(["--hermes-python", "x", "--hermes-src", "x", "--home", "h", "--workdir", "w", "--events",
                     "e.jsonl", "--dry-run", *flags])
     assert message in capsys.readouterr().err
+
+
+def test_a_plan_whose_pastes_would_repeat_is_refused(capsys):
+    # Review round 3: every paste of every attempt is sent at most once, or the driver refuses to start.
+    args = ["--hermes-python", "x", "--hermes-src", "x", "--home", "h", "--workdir", "w", "--events", "e.jsonl",
+            "--seed", "2055", "--dry-run"]
+    with pytest.raises(SystemExit):
+        drive.main(args + ["--compactions", "41", "--pastes-per-compress", "30"])
+    assert "a paste would be sent twice" in capsys.readouterr().err
+    assert drive.main(args + ["--compactions", "40", "--pastes-per-compress", "30"]) == 0  # 40 x 3 x 30 = 3600 fits
