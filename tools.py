@@ -2508,6 +2508,9 @@ def lcm_grep(args: Dict[str, Any], **kwargs) -> str:
         ):
             retry_args = {**parsed_args, "query": or_query,
                           "_agent_operators": True, "_allow_operators": True, "_grep_any_term": True}
+            if not str(retry_args.get("sort") or "").strip():
+                # No order was asked for (absent, null or blank): rank the wider retry by relevance.
+                retry_args["sort"] = "relevance"
             payload = json.loads(_lcm_grep_full_text(retry_args, **kwargs))
             payload["query"] = query
             payload["retried"] = "any_term"
