@@ -13,6 +13,7 @@ from hermes_lcm.adaptive_retrieval import (
     MAX_CONTEXT_TOKENS,
     MAX_REQUIREMENTS,
     MAX_RETRIEVAL_ROUNDS,
+    MAX_SEARCH_LEADS,
     EvidenceRequirement,
     requirements_digest,
 )
@@ -558,6 +559,43 @@ def test_summary_handle_is_bounded_lead_progress_not_evidence(
         assert result["leads"][0]["evidence_eligible"] is False
         assert result["leads"][0]["node_id"] == "node-123"
         assert result["requirements"][0]["closed"] is False
+    finally:
+        engine.shutdown()
+
+
+@pytest.mark.parametrize("omitted_count", [3, MAX_SEARCH_LEADS], ids=["all", "capped"])
+def test_recent_omitted_nodes_are_ordered_search_leads(monkeypatch, tmp_path, omitted_count):
+    engine = _engine(tmp_path)
+    section_id = 100
+    omitted_ids = list(range(section_id - 1, section_id - 1 - omitted_count, -1))
+    cross_session_id = omitted_ids[1]
+
+    def recent_with_omissions(args, *, engine):
+        return json.dumps({
+            "omitted_node_ids": [omitted_ids[0], *omitted_ids],
+            "omitted_node_sessions": {cross_session_id: "session-b"},
+            "sections": [{"node_id": section_id, "session_id": "session-a"}],
+        })
+
+    monkeypatch.setattr(lcm_tools, "lcm_recent", recent_with_omissions)
+    try:
+        started = _start(engine)
+        result = _call(
+            engine,
+            action="search",
+            retrieval_id=started["retrieval_id"],
+            missing_slot="visits",
+            tool="lcm_recent",
+            tool_args={"period": "month", "scope": "global", "limit": 8},
+        )
+        assert [lead["node_id"] for lead in result["leads"]] == [
+            section_id, *omitted_ids[:MAX_SEARCH_LEADS - 1],
+        ]
+        assert [lead.get("session_id") for lead in result["leads"][:4]] == [
+            "session-a", None, "session-b", None,
+        ]
+        assert result["evidence"] == []
+        assert result["budgets"]["exhausted"] is (omitted_count >= MAX_SEARCH_LEADS)
     finally:
         engine.shutdown()
 

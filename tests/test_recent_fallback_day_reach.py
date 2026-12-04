@@ -71,6 +71,20 @@ def _returned_ids(result):
     return {section["node_id"] for section in result["sections"]}
 
 
+def _assert_main_inline_ids_reachable(engine, args, result, monkeypatch, record_property):
+    # Use the same tool path and frontier, with main's fallback serializer.
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            recent, "_bounded_recent_fallback_json",
+            lambda response, sections, *_: recent._bounded_recent_json(response, sections),
+        )
+        main_ids = _returned_ids(json.loads(lcm_recent(args, engine=engine)))
+
+    record_property("main_inline_ids", sorted(main_ids))
+    assert main_ids
+    assert main_ids <= _returned_ids(result) | set(result["omitted_node_ids"])
+
+
 def _use_finalized_session(engine, previous="recent-finalized"):
     engine.current_conversation_id = "recent-conversation"
     engine._lifecycle = SimpleNamespace(
@@ -153,6 +167,7 @@ def test_default_limit_lists_the_two_oldest_nodes(recent_parts):
     assert result["truncated"] is True
     assert result["omitted_node_ids"] == ids[1::-1]
     assert "omitted_node_ids_truncated" not in result
+    assert "narrower period" not in result["shortened_sections_note"]
     assert all(not section["content_truncated"] for section in result["sections"])
 
 
@@ -204,7 +219,9 @@ def test_escape_heavy_day_keeps_all_ten_previews(recent_parts):
     assert len(raw) <= result["char_limit"] < len(raw) + 2 * len(ids)
 
 
-def test_default_limit_keeps_a_preview_when_cross_session_ids_overflow(recent_parts):
+def test_default_limit_keeps_a_preview_when_cross_session_ids_overflow(
+    recent_parts, monkeypatch, record_property,
+):
     engine, rollups = recent_parts
     previous = _use_finalized_session(engine, "01234567-89ab-cdef-0123-456789abcdef")
     content = "zindle " * 300
@@ -217,11 +234,13 @@ def test_default_limit_keeps_a_preview_when_cross_session_ids_overflow(recent_pa
     ]
     rollups.drain_invalidations()
 
-    raw = lcm_recent({"period": f"date:{DAY.date()}"}, engine=engine)
+    args = {"period": f"date:{DAY.date()}"}
+    raw = lcm_recent(args, engine=engine)
     result = json.loads(raw)
 
     assert len(raw) <= result["char_limit"]
     assert result["total_sections"] == len(ids)
+    assert result["truncated"] is True
     assert result["returned_sections"] == 1
     section, = result["sections"]
     assert section["node_id"] == ids[0]
@@ -231,6 +250,29 @@ def test_default_limit_keeps_a_preview_when_cross_session_ids_overflow(recent_pa
     assert 0 < len(listed) < len(ids) - 1
     assert listed == ids[1:1 + len(listed)]
     assert result["omitted_node_ids_truncated"] is True
+    assert (
+        "The ID list is incomplete. List a narrower period with date:YYYY-MM-DD or last Nh."
+        in result["shortened_sections_note"]
+    )
+    _assert_main_inline_ids_reachable(engine, args, result, monkeypatch, record_property)
+
+
+def test_newest_preview_shortens_below_the_floor_to_fit(recent_parts):
+    engine, rollups = recent_parts
+    engine.current_session_id = "s" * 19_000
+    content = "\x01" * 500
+    node_id = _add_leaf(engine, DAY, content)
+    rollups.drain_invalidations()
+
+    raw = lcm_recent({"period": f"date:{DAY.date()}"}, engine=engine)
+    result = json.loads(raw)
+
+    assert len(raw) <= tools._LCM_RECENT_MAX_RESPONSE_CHARS < len(raw) + len(r"\u0001")
+    assert result["total_sections"] == result["returned_sections"] == 1
+    section, = result["sections"]
+    assert section["node_id"] == node_id
+    assert content.startswith(section["content"])
+    assert section["content_truncated"] is True
 
 
 def test_char_cap_flags_incomplete_ids_when_the_full_list_cannot_fit(recent_parts, monkeypatch):
@@ -331,7 +373,8 @@ def test_large_limit_preserves_weekly_preview_text(recent_parts, monkeypatch, re
     rollups.drain_invalidations()
 
     default = json.loads(lcm_recent({"period": "7d", "limit": 10}, engine=engine))
-    raw = lcm_recent({"period": "7d", "limit": 200}, engine=engine)
+    args = {"period": "7d", "limit": 200}
+    raw = lcm_recent(args, engine=engine)
     wide = json.loads(raw)
 
     assert len(raw) <= wide["char_limit"]
@@ -339,6 +382,7 @@ def test_large_limit_preserves_weekly_preview_text(recent_parts, monkeypatch, re
     listed = wide["omitted_node_ids"]
     assert _returned_ids(wide) | set(listed) == ids
     assert "omitted_node_ids_truncated" not in wide
+    _assert_main_inline_ids_reachable(engine, args, wide, monkeypatch, record_property)
     id_list_chars = len(json.dumps({"omitted_node_ids": listed}))
     default_chars = sum(len(section["content"]) for section in default["sections"])
     wide_chars = sum(len(section["content"]) for section in wide["sections"])

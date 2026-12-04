@@ -454,7 +454,7 @@ def _bounded_recent_fallback_json(
             return original
 
     response["truncated"] = True
-    response["shortened_sections_note"] = (
+    shortened_sections_note = (
         "Use lcm_expand with node_id to open the sources of shortened or listed omitted sections. "
         "Pass session_id from the section or omitted_node_sessions for another session."
     )
@@ -474,6 +474,7 @@ def _bounded_recent_fallback_json(
         response["returned_sections"] = kept
 
     def encode_with_omissions(start: int, stop: int) -> str:
+        response["shortened_sections_note"] = shortened_sections_note
         if start < total:
             listed = nodes[start:stop]
             response["omitted_node_ids"] = [node_id for node_id, _ in listed]
@@ -484,6 +485,10 @@ def _bounded_recent_fallback_json(
                 response.pop("omitted_node_sessions", None)
             if stop < total:
                 response["omitted_node_ids_truncated"] = True
+                response["shortened_sections_note"] = (
+                    "Use lcm_expand by node_id (see section or omitted_node_sessions for session_id). "
+                    "The ID list is incomplete. List a narrower period with date:YYYY-MM-DD or last Nh."
+                )
             else:
                 response.pop("omitted_node_ids_truncated", None)
         else:
@@ -522,6 +527,14 @@ def _bounded_recent_fallback_json(
     def preview_overflows(length: int) -> bool:
         set_previews(kept, length)
         return len(encode()) > cap
+
+    if len(fitted) > cap:
+        # Keep the chosen omission prefix while shrinking the newest preview.
+        length = bisect_right(range(minimum), False, key=preview_overflows) - 1
+        if length < 0:
+            return json.dumps({"error": "lcm_recent response metadata exceeds the character limit"})
+        set_previews(kept, length)
+        return encode()
 
     longest = max((len(section["content"]) for section in sections[:kept]), default=0)
     upper = min(longest, cap)
