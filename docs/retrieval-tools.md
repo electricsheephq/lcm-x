@@ -256,6 +256,14 @@ the tools remove matching session ids before candidate caps, fusion, and final
 ranking. Excluding the only session selected by `session_scope='current'` or
 `'session'` returns a normal bounded response with no results.
 
+`lcm_recall` accepts either or both inclusive bounds, `time_from` and `time_to`.
+Pass Unix seconds as a number or numeric string, or an ISO 8601 timestamp with
+`Z` or an explicit offset. Keyword and chunk retrieval filter on the stored
+message timestamp. Summary retrieval matches covered spans that overlap the
+window. A missing span endpoint uses the other endpoint, then the summary's
+creation time if both are missing. A bounded response includes `time_window`
+with the applied bounds in seconds and `null` for an omitted bound.
+
 Within the current session, `source` filters raw rows directly and filters
 summary nodes by descendant raw-message source lineage. `unknown` is a real
 source value, not a wildcard. Legacy blank-source rows are treated as `unknown`.
