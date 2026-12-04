@@ -22,6 +22,8 @@ from . import config as config_choices
 from .ingest_policy import embedding_prefix_suffix, split_prefix_revision
 from .config import effective_embedding_model, embedding_provider_id, lcm_env_get
 from .command_auth import CommandInvocation, Decision, authorize
+from .doctor_dedupe import _doctor_dedupe_mark_text as _doctor_dedupe_mark_text
+from .doctor_dedupe import _doctor_dedupe_text as _doctor_dedupe_text
 from .command_doctor import (
     _doctor_text as _doctor_text,
 )
@@ -84,7 +86,7 @@ from . import rollup_builder
 from .rollup_store import RollupStore
 from .sidecar_ingest import SIDECAR_SESSION_PREFIX
 from .session_patterns import build_session_match_keys, matches_session_pattern
-from .store import build_message_fts_spec, build_message_stem_fts_spec, delete_chunk_inflight, delete_host_uid_bindings, delete_ingest_ledger_rows, delete_message_relations, delete_session_lineage, \
+from .store import build_message_fts_spec, build_message_stem_fts_spec, delete_chunk_inflight, delete_host_uid_bindings, delete_ingest_ledger_rows, delete_message_copy_marks, delete_message_relations, delete_session_lineage, \
     run_session_purges
 from .survival_fit import SURVIVAL_FIT_COUNTER_KEY as SURVIVAL_FIT_COUNTER_KEY, survival_counter_store_key as survival_counter_store_key
 from .host_uid import host_uid_doctor_lines as host_uid_doctor_lines
@@ -513,6 +515,8 @@ def _help_text(error: str | None = None) -> str:
         "- /lcm doctor clean apply: backup-first cleanup for safe pattern-matched candidates only",
         "- /lcm doctor clean lifecycle: read-only scan for lifecycle rows with zero messages/nodes",
         "- /lcm doctor clean lifecycle apply: backup-first cleanup of empty lifecycle rows only",
+        "- /lcm doctor dedupe: read-only report of exact-copy markers",
+        "- /lcm doctor dedupe mark: backfill stored hashes and copy markers without deleting messages",
         "- /lcm doctor repair: read-only scan for SQLite/FTS index repair needs",
         "- /lcm doctor repair apply: backup-first repair/rebuild of message and summary FTS indexes",
         "- /lcm doctor repair stuck-window [apply]: preview or arm a reset of the current stuck window",
@@ -1461,6 +1465,11 @@ def _delete_clean_candidates_atomically(engine, session_ids: set[str]) -> dict[s
             "WHERE scope.session_id = messages.session_id)"
         ))
         delete_host_uid_bindings(conn, (
+            f"SELECT store_id FROM messages WHERE EXISTS ("
+            f"SELECT 1 FROM {scope_table} AS scope "
+            "WHERE scope.session_id = messages.session_id)"
+        ))
+        delete_message_copy_marks(conn, (
             f"SELECT store_id FROM messages WHERE EXISTS ("
             f"SELECT 1 FROM {scope_table} AS scope "
             "WHERE scope.session_id = messages.session_id)"

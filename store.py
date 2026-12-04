@@ -445,6 +445,105 @@ def delete_host_uid_bindings(conn: sqlite3.Connection, rows_sql: str, args: tupl
         conn.execute(f"DELETE FROM host_uid_bindings WHERE store_id IN ({rows_sql})", args)
 
 
+MESSAGE_COPY_TABLE = "lcm_message_copy"
+
+
+def ensure_message_copy_table(conn: sqlite3.Connection) -> None:
+    conn.execute(
+        f"CREATE TABLE IF NOT EXISTS {MESSAGE_COPY_TABLE} ("
+        "store_id INTEGER PRIMARY KEY, content_hash TEXT NOT NULL, copy_key TEXT NOT NULL, copy_of INTEGER, "
+        "marked_at REAL NOT NULL)"
+    )
+    conn.execute(
+        f"CREATE INDEX IF NOT EXISTS idx_lcm_message_copy_hash ON {MESSAGE_COPY_TABLE}(content_hash, store_id)"
+    )
+    # Kept-row lookup while marking: one entry per copy key, however often the same text repeats elsewhere.
+    conn.execute(
+        f"CREATE INDEX IF NOT EXISTS idx_lcm_message_copy_key ON {MESSAGE_COPY_TABLE}(copy_key, store_id) "
+        "WHERE copy_of IS NULL"
+    )
+    # Reverse lookup: the copies of a kept row (recall shows "N more occurrences, latest at T").
+    conn.execute(
+        f"CREATE INDEX IF NOT EXISTS idx_lcm_message_copy_of ON {MESSAGE_COPY_TABLE}(copy_of, store_id) "
+        "WHERE copy_of IS NOT NULL"
+    )
+
+
+def delete_message_copy_marks(conn: sqlite3.Connection, rows_sql: str, args: tuple = ()) -> None:
+    """Markers of rows about to be deleted go with them (and markers pointing at them), on the caller's
+    transaction. The table is created lazily; when it is absent there is nothing to purge."""
+    if message_copy_table_exists(conn):
+        conn.execute(
+            f"DELETE FROM {MESSAGE_COPY_TABLE} WHERE store_id IN ({rows_sql}) OR copy_of IN ({rows_sql})",
+            (*args, *args),
+        )
+
+
+def message_copy_table_exists(conn: sqlite3.Connection) -> bool:
+    return conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", (MESSAGE_COPY_TABLE,)
+    ).fetchone() is not None
+
+
+def equal_message_content_sql(left: str, right: str) -> str:
+    """Compare the stored fields that contribute to a message's content hash."""
+    return " AND ".join(
+        f"{left}.{column} IS {right}.{column}"
+        for column in ("role", "content", "tool_call_id", "tool_calls", "tool_name")
+    )
+
+
+def same_message_copy_sql(left: str, right: str) -> str:
+    """Same session, conversation, source and sender, and byte-equal content fields."""
+    return (
+        f"{left}.session_id = {right}.session_id AND {left}.conversation_id IS {right}.conversation_id "
+        f"AND {left}.source IS {right}.source AND {left}.sender_id IS {right}.sender_id "
+        f"AND {left}.sender_source IS {right}.sender_source AND {equal_message_content_sql(left, right)}"
+    )
+
+
+def _hidden_copy_clause(conn, alias, time_from, time_to, *, canonical_filter="", canonical_args=(),
+                        same_observed_at=False):
+    if not message_copy_table_exists(conn):
+        return "", []
+    where = [
+        f"c.store_id = {alias}.store_id", "c.copy_of IS NOT NULL", f"k.store_id < {alias}.store_id",
+        same_message_copy_sql("k", alias),
+    ]
+    args = []
+    if same_observed_at:
+        # Only a copy with the same known host time as its kept row (issue 1681's rule); NULL never matches.
+        where.append(f"k.observed_at = {alias}.observed_at")
+    if time_from is not None:
+        where.append("k.timestamp >= ?")
+        args.append(time_from)
+    if time_to is not None:
+        where.append("k.timestamp <= ?")
+        args.append(time_to)
+    if canonical_filter:
+        where.append(canonical_filter)
+        args.extend(canonical_args)
+    return (
+        f"NOT EXISTS (SELECT 1 FROM {MESSAGE_COPY_TABLE} c JOIN messages k ON k.store_id = c.copy_of "
+        f"WHERE {' AND '.join(where)})",
+        args,
+    )
+
+
+def hidden_copy_clause(
+    conn: sqlite3.Connection, alias: str = "m", time_from=None, time_to=None, *,
+    canonical_filter: str = "", canonical_args=(), same_observed_at: bool = False,
+) -> tuple[str, list]:
+    """Keep candidate rows unless an earlier, byte-equal canonical is in scope.
+
+    ``canonical_filter`` re-applies, on alias ``k``, any predicate equal content does not
+    guarantee (an FTS ``MATCH``: the index can lack the canonical). This works per candidate:
+    under recency sorts or a limit the older canonical can still rank off the page, so an arm
+    that turns hiding on must measure page-level reach (#3259)."""
+    return _hidden_copy_clause(conn, alias, time_from, time_to, canonical_filter=canonical_filter,
+                               canonical_args=canonical_args, same_observed_at=same_observed_at)
+
+
 def delete_ingest_ledger_rows(conn: sqlite3.Connection, rows_sql: str, args: tuple = ()) -> None:
     """Join the caller's forget/purge transaction; never create absent ledger tables.
 
@@ -963,6 +1062,7 @@ class MessageStore:
             delete_ingest_ledger_rows(self._conn, "SELECT store_id FROM messages WHERE session_id = ?", (session_id,))
             delete_message_relations(self._conn, "SELECT store_id FROM messages WHERE session_id = ?", (session_id,))
             delete_host_uid_bindings(self._conn, "SELECT store_id FROM messages WHERE session_id = ?", (session_id,))
+            delete_message_copy_marks(self._conn, "SELECT store_id FROM messages WHERE session_id = ?", (session_id,))
             delete_chunk_inflight(self._conn, "SELECT store_id FROM messages WHERE session_id = ?", (session_id,))
             delete_session_lineage(self._conn, "SELECT ?", (session_id,))
             run_session_purges(self._conn, "SELECT ?", (session_id,))
@@ -2565,7 +2665,8 @@ class MessageStore:
                     agent_operators: bool = False,
                     stemmed: bool = False,
                     matching_names: Collection[str] | None = None,
-                    _include_like_excerpt: bool = False, _memory=None, *, _copy_ids=None) -> List[Dict[str, Any]]:
+                    _include_like_excerpt: bool = False, _memory=None, *, _copy_ids=None,
+                    hide_copies: bool = False, hide_copies_same_observed_at: bool = False) -> List[Dict[str, Any]]:
         """FTS5 search across raw messages.
 
         Retrieval contract:
@@ -2605,6 +2706,8 @@ class MessageStore:
                 time_to=time_to,
                 exclude_session_ids=exclude_session_ids,
                 **({"matching_names": matching_names} if matching_names is not None else {}),
+                **({"hide_copies": True} if hide_copies else {}),
+                **({"hide_copies_same_observed_at": True} if hide_copies_same_observed_at else {}),
                 _include_excerpt=_include_like_excerpt, _memory=_memory,
             )
 
@@ -2657,6 +2760,18 @@ class MessageStore:
                 if time_to is not None:
                     where.append("m.timestamp <= ?")
                     args.append(time_to)
+                if hide_copies:
+                    k_names, k_name_args = _matching_names_filter(matching_names, "k.")
+                    copy_clause, copy_args = hidden_copy_clause(
+                        self._conn, "m", time_from, time_to,
+                        canonical_filter=" AND ".join(filter(None, (
+                            f"k.store_id IN (SELECT rowid FROM {fts_table} WHERE {fts_table} MATCH ?)", k_names))),
+                        canonical_args=[safe_query, *k_name_args],
+                        same_observed_at=hide_copies_same_observed_at,
+                    )
+                    if copy_clause:
+                        where.append(copy_clause)
+                        args.extend(copy_args)
                 args.extend([fetch_limit, offset])
                 rows = _fetch_ranked_search_rows(
                     self._conn,
@@ -2727,6 +2842,8 @@ class MessageStore:
                     time_to=time_to,
                     exclude_session_ids=exclude_session_ids,
                     **({"matching_names": matching_names} if matching_names is not None else {}),
+                    **({"hide_copies": True} if hide_copies else {}),
+                **({"hide_copies_same_observed_at": True} if hide_copies_same_observed_at else {}),
                     _include_excerpt=_include_like_excerpt, _memory=_memory,
                 )
 
@@ -2772,7 +2889,8 @@ class MessageStore:
                      time_to: float | None = None,
                      exclude_session_ids: Collection[str] | None = None, *,
                      matching_names: Collection[str] | None = None,
-                     _include_excerpt: bool = False, _memory=None, _copy_ids=None) -> List[Dict[str, Any]]:
+                     _include_excerpt: bool = False, _memory=None, _copy_ids=None,
+                     hide_copies: bool = False, hide_copies_same_observed_at: bool = False) -> List[Dict[str, Any]]:
         # LIKE keeps every character the index cannot spell (emoji, punctuation)
         # because substring matching is the only way to find those rows.
         if _memory is not None:
@@ -2818,6 +2936,15 @@ class MessageStore:
             like_clauses.append("content LIKE ? ESCAPE '\\'")
             args.append(f"%{escape_like(term)}%")
         where.append("(" + " OR ".join(like_clauses) + ")")
+        if hide_copies:
+            k_names, k_name_args = _matching_names_filter(matching_names, "k.")
+            copy_clause, copy_args = hidden_copy_clause(
+                self._conn, "messages", time_from, time_to, canonical_filter=k_names, canonical_args=k_name_args,
+                same_observed_at=hide_copies_same_observed_at)
+            if copy_clause:
+                # Qualify the outer columns without aliasing the default-off SQL.
+                where.append(copy_clause)
+                args.extend(copy_args)
         normalized_sort = normalize_search_sort(sort)
         results: List[Dict[str, Any]] = []
         collapse_risky_repeats = contains_risky_fts_ascii(query)
