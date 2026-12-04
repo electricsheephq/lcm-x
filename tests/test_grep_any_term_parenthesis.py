@@ -1,4 +1,4 @@
-"""Full-text any-term retry on parenthesized queries."""
+"""Full-text any-term retry, including parenthesized queries and sort order."""
 
 import json
 from types import SimpleNamespace
@@ -23,6 +23,97 @@ def grep_engine(tmp_path):
     finally:
         dag.close()
         store.close()
+
+
+@pytest.fixture
+def trip_rows(grep_engine):
+    store = grep_engine._store
+    session = grep_engine.current_session_id
+    targets = [
+        store.append(session, {"role": "user", "content": content})
+        for content in ("trip home", "flight AB123")
+    ]
+    fillers = [
+        store.append(session, {"role": "user", "content": f"filler note {i} written in the log"})
+        for i in range(40)
+    ]
+    return targets, fillers
+
+
+@pytest.mark.parametrize("query", ["trip home in March flight AB123", "trip home in March (flight AB123)"])
+def test_grep_any_term_defaults_to_relevance(grep_engine, trip_rows, query):
+    targets, _ = trip_rows
+    args = {"query": query, "mode": "full_text", "limit": 40}
+    payload = json.loads(lcm_grep(args, engine=grep_engine))
+
+    assert payload["retried"] == "any_term"
+    assert len(payload["results"]) == 40
+    hits = {hit["store_id"] for hit in payload["results"]}
+    assert set(targets) <= hits, (payload["sort"], sorted(set(targets) - hits))
+    assert payload["sort"] == "relevance"
+
+
+@pytest.mark.parametrize("blank_sort", [None, "", "  "])
+def test_grep_any_term_treats_blank_sort_as_no_order(grep_engine, trip_rows, blank_sort):
+    targets, _ = trip_rows
+    args = {
+        "query": "trip home in March flight AB123", "mode": "full_text",
+        "limit": 40, "sort": blank_sort,
+    }
+    payload = json.loads(lcm_grep(args, engine=grep_engine))
+
+    assert payload["retried"] == "any_term"
+    assert payload["sort"] == "relevance"
+    assert set(targets) <= {hit["store_id"] for hit in payload["results"]}
+
+
+def test_grep_any_term_keeps_unknown_sort_on_default_order(grep_engine, trip_rows):
+    _, fillers = trip_rows
+    args = {
+        "query": "trip home in March flight AB123", "mode": "full_text",
+        "limit": 40, "sort": "newest",
+    }
+    payload = json.loads(lcm_grep(args, engine=grep_engine))
+
+    assert payload["retried"] == "any_term"
+    assert payload["sort"] == "recency"
+    assert [hit["store_id"] for hit in payload["results"]] == fillers[::-1]
+
+
+def test_grep_any_term_keeps_explicit_recency(grep_engine, trip_rows):
+    _, fillers = trip_rows
+    args = {
+        "query": "trip home in March flight AB123", "mode": "full_text",
+        "limit": 40, "sort": "recency",
+    }
+    payload = json.loads(lcm_grep(args, engine=grep_engine))
+
+    assert payload["retried"] == "any_term"
+    assert payload["sort"] == "recency"
+    assert [hit["store_id"] for hit in payload["results"]] == fillers[::-1]
+
+
+def test_grep_any_term_keeps_explicit_relevance(grep_engine, trip_rows):
+    targets, _ = trip_rows
+    args = {
+        "query": "trip home in March flight AB123", "mode": "full_text",
+        "limit": 40, "sort": "relevance",
+    }
+    payload = json.loads(lcm_grep(args, engine=grep_engine))
+
+    assert payload["retried"] == "any_term"
+    assert payload["sort"] == "relevance"
+    assert set(targets) <= {hit["store_id"] for hit in payload["results"]}
+
+
+def test_grep_first_pass_keeps_default_recency(grep_engine, trip_rows):
+    _, fillers = trip_rows
+    args = {"query": "written in the log", "mode": "full_text", "limit": 40}
+    payload = json.loads(lcm_grep(args, engine=grep_engine))
+
+    assert "retried" not in payload
+    assert payload["sort"] == "recency"
+    assert [hit["store_id"] for hit in payload["results"]] == fillers[::-1]
 
 
 def test_grep_prose_parenthesis_retries_as_any_term(grep_engine):
