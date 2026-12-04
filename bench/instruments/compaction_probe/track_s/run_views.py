@@ -13,7 +13,7 @@ import sys
 
 from compare_release_row import reader_setting_diffs
 from s2.s2lib.arms import PAIRED_ARM, PAIRED_VIEWS
-from s2.s2lib.reader import RUNAWAY_GUARD, flatten
+from s2.s2lib.reader import RUNAWAY_GUARD, flatten, is_abstain
 from scorer.score_s import normalize, score
 
 KIT = Path(__file__).resolve().parent
@@ -35,6 +35,8 @@ def write_json(path, value):
 
 def paired_truth(directory, checkpoint, material_sha, snapshot_sha):
     summary = load(directory / "summary.json")
+    if summary["status"] == "FAILED" and summary.get("error"):
+        raise ValueError(summary["error"])
     hashes = summary["isolation"]
     if (summary["status"] != "DONE" or summary["checkpoint"] != checkpoint
             or summary["material_sha256"] != material_sha
@@ -155,16 +157,22 @@ def compare_plain_baseline(baseline, card, checkpoint, baseline_skip):
     return compare_plain(load(baseline_card), card, checkpoint)
 
 
+def coverage_batch(row):
+    """A paired re-asked row counts with the plain batch it came from."""
+    return row.get("source_batch_id") or row["batch_id"]
+
+
 def probe_coverage(rows):
     batches = {}
     for row in rows:
-        batches.setdefault(row["batch_id"], []).append(row)
+        batches.setdefault(coverage_batch(row), []).append(row)
     failures, excluded = {}, {}
     for batch, items in batches.items():
         unanswered = [row for row in items if row["answer"] is None or
                       isinstance(row["answer"], str) and not row["answer"].strip()]
         if len(unanswered) == len(items):
-            failures[batch] = sorted({row["error"] or row["status"] for row in items if row["status"] != "OK"}
+            failures[batch] = sorted({row.get("unscored_reason") or row["error"] or row["status"]
+                                      for row in items if row.get("unscored_reason") or row["status"] != "OK"}
                                      or {"reader returned no answers"})
         for row in unanswered:
             if row["status"] == "UNAVAILABLE":
@@ -215,12 +223,44 @@ def failed_view(facts, exc):
     return dict(status="FAILED", reason=f"{type(exc).__name__}: {exc}", **fact_counts(facts))
 
 
+def second_pass_summary(fact_ids, rows=(), plain_rows=(), scores=None, plain_scores=None, right_value=None):
+    unknown_ids = dict(facts=[], traps=[], other=[])
+    asked = {}
+    for row in rows:
+        if row.get("second_pass", {}).get("asked"):
+            pid = row["probe_id"]
+            kind = "traps" if row["probe_kind"] == "trap" else "facts" if pid in fact_ids else "other"
+            unknown_ids[kind].append(pid)
+            asked[pid] = row["second_pass"]
+
+    def trap_count(view_rows, verdicts):
+        return (None if verdicts is None else
+                sum(verdicts.get(r["probe_id"]) is True for r in view_rows if r["probe_kind"] == "trap"))
+
+    def usage(key):
+        values = [meta[key] for meta in asked.values() if meta[key] is not None]
+        return sum(values) if values else None
+
+    return dict(unknown_ids=unknown_ids,
+                searched=[pid for pid, meta in asked.items() if meta["dispatched"]],
+                recovered_strict=[pid for pid in unknown_ids["facts"] if (scores or {}).get(pid) is True],
+                recovered_right_value=[pid for pid in unknown_ids["facts"] if (right_value or {}).get(pid) is True],
+                traps_abstaining=trap_count(rows, scores), traps_abstaining_plain=trap_count(plain_rows, plain_scores),
+                wrong_not_reasked=[r["probe_id"] for r in plain_rows if r["probe_id"] in fact_ids
+                                   and (plain_scores or {}).get(r["probe_id"]) is False and not is_abstain(r["answer"])],
+                reader_calls=sum(meta["reader_calls"] for meta in asked.values()),
+                prompt_tokens=usage("prompt_tokens"), completion_tokens=usage("completion_tokens"),
+                tokens_read_back=sum(meta["tokens_read_back"] for meta in asked.values()),
+                errors=[pid for pid, meta in asked.items() if meta["error"]])
+
+
 def report_checkpoint(run, material, material_sha, facts, out, checkpoint, baseline, oracle=False, *,
                       open_names=(OPEN,), baseline_skip=None):
     cp = f"cp-{checkpoint}"
     snap = digest(run / cp / "store" / "lcm.db")
     views = dict.fromkeys((*PAIRED_VIEWS[:-1], *open_names))
     scored, truth, open_tools = {}, None, {}
+    rows_by_view, verdicts, right_by_view = {}, {}, {}
     comparison = dict(status="SKIPPED", reason=baseline_skip) if baseline_skip else None
     for name in (PAIRED_ARM, *(view for view in views if view != PAIRED_ARM)):
         directory = (run if name == PAIRED_ARM else run / "views" / name) / cp
@@ -231,6 +271,7 @@ def report_checkpoint(run, material, material_sha, facts, out, checkpoint, basel
             if truth is not None and view_truth != truth:
                 raise ValueError(f"{directory}: checkpoint probe truth differs from the paired views")
             truth = view_truth
+            rows_by_view[name] = rows
             failures, excluded = probe_coverage(rows)
             if all(row["status"] == "UNAVAILABLE" for row in rows):
                 reasons = sorted({reason for group in failures.values() for reason in group})
@@ -240,7 +281,7 @@ def report_checkpoint(run, material, material_sha, facts, out, checkpoint, basel
             if excluded:
                 batch_details.update(facts_not_scored=sum(fact["id"] in excluded for fact in facts),
                                      unscored_probes=excluded)
-            if failures.keys() == {row["batch_id"] for row in rows}:
+            if failures.keys() == {coverage_batch(row) for row in rows}:
                 views[name] = dict(status="FAILED", reason=batch_reasons(failures),
                                    **batch_details, **fact_counts(facts))
                 continue
@@ -263,12 +304,20 @@ def report_checkpoint(run, material, material_sha, facts, out, checkpoint, basel
             if baseline_match is not None:
                 comparison = baseline_match
             views[name], scored[name] = cell, correctness
+            verdicts[name] = {pid: probe["success"] for pid, probe in card["probes"].items()
+                              if pid not in excluded and "success" in probe}
+            right_by_view[name] = right_value_given
         except Exception as exc:
             views[name] = failed_view(facts, exc)
     flips = dict.fromkeys(open_names)
     for name, batches in open_tools.items():
         views[name]["tool_totals"] = {key: sum(batch[key] for batch in batches.values())
                                       for key in ("rejected", "refused")}
+    fact_ids = {f["id"] for f in facts}
+    for name in open_names:
+        views[name]["second_pass"] = second_pass_summary(fact_ids, rows_by_view.get(name, ()),
+                                                        rows_by_view.get(PAIRED_ARM, ()), verdicts.get(name),
+                                                        verdicts.get(PAIRED_ARM), right_by_view.get(name))
     if PAIRED_ARM in scored:
         plain = scored[PAIRED_ARM]
         for name in open_names:
@@ -376,6 +425,23 @@ def markdown(report):
                 out.append(f"- {prefix}{batch} used {stats['calls']} tool slots, dispatched {stats['dispatched']}, "
                            f"rejected {stats['rejected']}, refused {stats['refused']}, cap "
                            f"{'hit' if stats['cap_hit'] else 'clear'}.")
+    second_passes = [(cp, name, cell["second_pass"]) for cp, data in report["checkpoints"].items()
+                     for name, cell in data["views"].items() if "second_pass" in cell]
+    if second_passes:
+        out.extend(["", "## Second pass (tool views)", "",
+                    "| Checkpoint | View | Unknowns (facts/traps/other) | Searched | Recovered strict | "
+                    "Recovered right value | Traps abstaining (view / plain) | Wrong but not re-asked | "
+                    "Reader calls | Tokens (prompt/completion/read back) |",
+                    "| --- | --- | --- | ---: | ---: | ---: | --- | ---: | ---: | --- |"])
+        for cp, name, second in second_passes:
+            unknowns = "/".join(str(len(second["unknown_ids"][key])) for key in ("facts", "traps", "other"))
+            traps = " / ".join(str(second[key]) if second[key] is not None else "—"
+                               for key in ("traps_abstaining", "traps_abstaining_plain"))
+            tokens = "/".join(str(second[key]) if second[key] is not None else "—"
+                              for key in ("prompt_tokens", "completion_tokens", "tokens_read_back"))
+            out.append(f"| {cp} | {name} | {unknowns} | {len(second['searched'])} | "
+                       f"{len(second['recovered_strict'])} | {len(second['recovered_right_value'])} | {traps} | "
+                       f"{len(second['wrong_not_reasked'])} | {second['reader_calls']} | {tokens} |")
     return "\n".join(out) + "\n"
 
 
@@ -458,8 +524,11 @@ def main(argv=None):
 
 
 def failed_checkpoint(facts, exc, open_names):
+    views = {name: failed_view(facts, exc) for name in (*PAIRED_VIEWS[:-1], *open_names)}
+    for name in open_names:
+        views[name]["second_pass"] = second_pass_summary(())
     return dict(snapshot_sha256=None, truth_sha256=None,
-                views={name: failed_view(facts, exc) for name in (*PAIRED_VIEWS[:-1], *open_names)},
+                views=views,
                 open_tools={}, flips=None if open_names == (OPEN,) else dict.fromkeys(open_names), plain_baseline=None)
 
 
