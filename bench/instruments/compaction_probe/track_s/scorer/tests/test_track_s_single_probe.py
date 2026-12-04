@@ -25,6 +25,12 @@ BATCH_INSTRUCTIONS = "Reply only as a JSON object mapping each probe id to its a
 PREFACE = "Answer from the conversation below only; use no shell or file tools."
 
 
+@pytest.fixture(autouse=True)
+def default_reader_effort(monkeypatch):
+    """The golden and preface tests pin the default (low) reader; effort tests set S2_READER_EFFORT themselves."""
+    monkeypatch.delenv("S2_READER_EFFORT", raising=False)
+
+
 def sha256(text):
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
