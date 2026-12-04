@@ -337,8 +337,8 @@ def checkpoint_loss(run, cp, arm, open_names, controls, facts, scored, right=Non
             raise ValueError(f"coverage of {name}: {opened['error']}")
         loss[name] = loss_table(opened["facts"], scored.get(name, {}), plain=scored.get(arm, {}),
                                 right=right.get(name), classes=classes.get(name))
-    depth_of = {fact["id"]: ("raw" if fact.get("raw") else
-                             str((fact.get("frontier") or {}).get("depth")) if fact.get("frontier") else "none")
+    depth_of = {fact["id"]: (str(fact["frontier"]["depth"]) if fact.get("frontier") else
+                             "raw" if fact.get("raw") else "none")
                 for fact in coverage["facts"]}
     return dict(loss_by_view=loss, max_depth=max((node["depth"] for node in nodes), default=None),
                 facts_by_frontier_depth=dict(Counter(depth_of.values())),

@@ -529,13 +529,15 @@ def test_checkpoint_loss_reports_facts_by_frontier_depth(tmp_path):
     facts = [dict(id="A", **{"class": "c"}, frontier=dict(node_id=3, depth=1), gold_in_summary_view=True, raw=False),
              dict(id="B", **{"class": "c"}, frontier=dict(node_id=3, depth=1), gold_in_summary_view=False, raw=False),
              dict(id="C", **{"class": "c"}, frontier=None, gold_in_summary_view=False, raw=True),
-             dict(id="D", **{"class": "c"}, frontier=None, gold_in_summary_view=False, raw=False)]
+             dict(id="D", **{"class": "c"}, frontier=None, gold_in_summary_view=False, raw=False),
+             dict(id="E", **{"class": "c"}, frontier=dict(node_id=3, depth=1), gold_in_summary_view=True, raw=True)]
     run = _loss_fixture(tmp_path, dict(nodes=nodes, facts=facts, frontier_node_ids=[3]))
-    data = views.checkpoint_loss(run, "cp-304", "ARM", (), (), [], {"ARM": dict(A=True, B=False, C=True, D=False)})
-    assert data["facts_by_frontier_depth"] == {"1": 2, "raw": 1, "none": 1}
+    data = views.checkpoint_loss(run, "cp-304", "ARM", (), (), [], {"ARM": dict(A=True, B=False, C=True, D=False, E=True)})
+    # A covered fact counts under its node's depth even when its value is also in a raw row.
+    assert data["facts_by_frontier_depth"] == {"1": 3, "raw": 1, "none": 1}
     assert data["max_depth"] == 1
     text = "\n".join(views.loss_markdown(data))
-    assert "1: 2, none: 1, raw: 1" in text and "uncompacted" not in text
+    assert "1: 3, none: 1, raw: 1" in text and "uncompacted" not in text
     empty = views.checkpoint_loss(_loss_fixture(tmp_path / "e", dict(nodes=[], facts=[], frontier_node_ids=[])),
                                   "cp-304", "ARM", (), (), [], {})
     assert empty["max_depth"] is None and "uncompacted" in "\n".join(views.loss_markdown(empty))

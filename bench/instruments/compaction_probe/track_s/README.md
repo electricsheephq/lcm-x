@@ -117,7 +117,8 @@ experiment, and each report shows the depth and node counts it observed.
 The depth contrast is at row 304 only: in the deep arms the product's first
 event before row 176 only stubs large outputs, so row 176 is uncompacted (no
 summary node). Each checkpoint reports the facts by the depth of the node that
-covers them (`facts_by_frontier_depth`; `raw` when still uncompacted, `none`
+covers them (`facts_by_frontier_depth`; a covered fact counts under its node's
+depth, `raw` when no node covers it and its value is still in a raw row, `none`
 when neither). A coverage or loss-map fault is recorded (`coverage.json`
 `error`, `loss_error` in `views.json`) and never discards the scored views.
 Use the same non-secret summary settings across arms by passing a JSON object
