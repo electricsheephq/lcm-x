@@ -845,6 +845,81 @@ def test_main_is_read_before_day_probe_stops(reader, monkeypatch, stop):
     assert [lead["node_id"] for lead in _leads(result)] == [node]
 
 
+class _FaultingRead:
+    def __init__(self, conn, table, *, once=False):
+        self.conn = conn
+        self.table = table
+        self.once = once
+        self.failures = 0
+
+    def execute(self, sql, *args):
+        if f"FROM {self.table}" in sql and (not self.once or not self.failures):
+            self.failures += 1
+            raise sqlite3.OperationalError("synthetic read fault")
+        return self.conn.execute(sql, *args)
+
+    def __getattr__(self, name):
+        return getattr(self.conn, name)
+
+
+def test_main_bytes_after_transient_family_lookup_fault(reader, monkeypatch):
+    engine, _ = reader
+    node, _ = _leaf(engine, DAY, session=FINALIZED)
+    with monkeypatch.context() as patch:
+        main_conn = _FaultingRead(engine._lifecycle.connection, "lcm_lifecycle_state", once=True)
+        patch.setattr(engine._lifecycle, "_conn", main_conn)
+        expected = _legacy(engine, "today")
+    assert main_conn.failures == 1
+    assert [section["node_id"] for section in json.loads(expected)["sections"]] == [node]
+
+    snapshot_conn = _FaultingRead(engine._dag.connection, "lcm_lifecycle_state", once=True)
+    monkeypatch.setattr(engine._dag, "_conn", snapshot_conn)
+    assert _read(engine, "today")[0] == expected
+
+
+def test_main_bytes_after_rollup_source_read_fault(reader, monkeypatch):
+    engine, store = reader
+    day = DAY - timedelta(days=1)
+    node, _ = _leaf(engine, day)
+    _ready(store, day, node)
+
+    def faulting_store(path):
+        main_store = RollupStore(path)
+        main_store._conn = _FaultingRead(main_store.connection, "lcm_rollup_sources")
+        return main_store
+
+    with monkeypatch.context() as patch:
+        patch.setattr(recent, "RollupStore", faulting_store)
+        expected = _legacy(engine, "yesterday")
+    main = json.loads(expected)
+    assert main["fallback_reason"] == "rollups_unavailable"
+    assert [section["node_id"] for section in main["sections"]] == [node]
+
+    monkeypatch.setattr(engine._dag, "_conn", _FaultingRead(engine._dag.connection, "lcm_rollup_sources"))
+    assert _read(engine, "yesterday")[0] == expected
+
+
+def test_main_rollup_survives_deadline_after_legacy_read(reader, monkeypatch):
+    engine, store = reader
+    day = DAY - timedelta(days=1)
+    node, _ = _leaf(engine, day)
+    _ready(store, day, node)
+    expected = _legacy(engine, "yesterday")
+    assert "ready rollup" in json.loads(expected)["sections"][0]["content"]
+
+    clock = [0.0]
+    legacy_response = recent._legacy_response
+
+    def expire_after_legacy(*args, **kwargs):
+        result = legacy_response(*args, **kwargs)
+        clock[0] = 0.501
+        return result
+
+    monkeypatch.setattr(recent, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(recent, "_legacy_response", expire_after_legacy)
+    assert _read(engine, "yesterday")[0] == expected
+
+
 def test_limit_counts_returned_days_and_lists_older_periods(reader):
     engine, _ = reader
     older = DAY - timedelta(days=1)
