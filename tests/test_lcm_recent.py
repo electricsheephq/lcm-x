@@ -93,7 +93,9 @@ def test_parse_recent_period_rejects_unrepresentable_lower_day_bounds():
 
 
 @pytest.fixture
-def recent_parts(tmp_path):
+def recent_parts(tmp_path, monkeypatch):
+    # These cases exercise reader semantics and SQL bounds after day probes finish.
+    monkeypatch.setattr(recent_module, "monotonic", lambda: 0.0)
     db_path = tmp_path / "recent.db"
     messages = MessageStore(db_path)
     dag = SummaryDAG(db_path)
@@ -712,8 +714,6 @@ def test_recent_fallback_candidate_work_is_sql_bounded(recent_parts, monkeypatch
         return real_frontier(candidates)
 
     monkeypatch.setattr(recent_module, "canonical_frontier", counted_frontier)
-    # Keep the deadline from masking the SQL candidate bound on slow runners.
-    monkeypatch.setattr(recent_module, "monotonic", lambda: 0.0)
     result = json.loads(
         lcm_recent({"period": "date:2026-07-15", "limit": 1}, engine=engine)
     )

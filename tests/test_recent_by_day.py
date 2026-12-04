@@ -27,7 +27,7 @@ FINALIZED = "finalized"
 
 
 @pytest.fixture
-def reader(tmp_path, monkeypatch):
+def timed_reader(tmp_path, monkeypatch):
     class FrozenDateTime(datetime):
         @classmethod
         def now(cls, tz=None):
@@ -58,6 +58,13 @@ def reader(tmp_path, monkeypatch):
         rollups.close()
         dag.close()
         messages.close()
+
+
+@pytest.fixture
+def reader(timed_reader, monkeypatch):
+    # Composition tests need all day probes. Deadline tests can advance this clock.
+    monkeypatch.setattr(recent, "monotonic", lambda: 0.0)
+    return timed_reader
 
 
 def _raw(engine, when, content="stored message", *, session=CURRENT):
@@ -374,8 +381,8 @@ def test_newer_empty_days_do_not_spend_leads(reader):
     assert [lead["node_id"] for lead in _leads(result)] == [leaf]
 
 
-def test_held_python_lock_is_bounded(reader):
-    engine, _ = reader
+def test_held_python_lock_is_bounded(timed_reader):
+    engine, _ = timed_reader
     ready, release = Event(), Event()
 
     def hold():
@@ -414,8 +421,8 @@ def test_wal_writer_allows_read_snapshot(reader):
         writer.close()
 
 
-def test_large_window_reports_unvisited_without_reading_it(reader):
-    engine, _ = reader
+def test_large_window_reports_unvisited_without_reading_it(timed_reader):
+    engine, _ = timed_reader
     _raw(engine, DAY - timedelta(days=400))
     start = time.monotonic()
     _, result = _read(engine, "100000d")
@@ -671,8 +678,8 @@ def test_public_reader_reuses_caller_transaction_and_busy_timeout(reader):
         conn.rollback()
 
 
-def test_deadline_preserves_other_threads_active_statement(reader, monkeypatch):
-    engine, _ = reader
+def test_deadline_preserves_other_threads_active_statement(timed_reader, monkeypatch):
+    engine, _ = timed_reader
     conn = engine._dag.connection
     active, resume = Event(), Event()
     rows, errors = [], []
@@ -707,8 +714,8 @@ def test_deadline_preserves_other_threads_active_statement(reader, monkeypatch):
     assert rows == [1, 2, 3]
 
 
-def test_deadline_preserves_callers_pending_returning_cursor(reader, monkeypatch):
-    engine, _ = reader
+def test_deadline_preserves_callers_pending_returning_cursor(timed_reader, monkeypatch):
+    engine, _ = timed_reader
     nodes = [_leaf(engine, DAY)[0] for _ in range(3)]
     conn = engine._dag.connection
     conn.execute("BEGIN")

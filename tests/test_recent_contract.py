@@ -55,6 +55,8 @@ def test_recent_facade_response_bytes(
     def unsnapped(*args, **kwargs):
         pytest.fail("the facade must read the DAG snapshot without opening a rollup store")
 
+    # Pin the complete-window bytes after the reader evaluates the compatibility floor.
+    monkeypatch.setattr(recent_module, "monotonic", lambda: 0.0)
     monkeypatch.setattr(recent_module, "RollupStore", unsnapped)
     try:
         raw = tools.lcm_recent({"period": "date:2026-07-15", "limit": 500}, engine=engine)
