@@ -65,10 +65,29 @@ KIT=bench/instruments/compaction_probe/track_s
 python3 -B "$KIT/run_views.py" --seed 1 --out "$VIEWS_OUT" --lane fake --reader oracle
 ```
 
-The report records the tools offered to the open reader and the exact recall
-guidance hash. To substitute a UTF-8 guidance file of up to 16,000 characters,
-pass `--guidance-file PATH`. Use matching tool lists and guidance hashes for
-comparisons.
+Repeat `--guidance-file PATH` or `--guidance-file LABEL=PATH` to test several
+UTF-8 texts of up to 16,000 characters each. Labels default to the filename
+stem and must be unique, using only letters, digits, dashes and underscores.
+`--default-guidance` adds the product's recall policy under the reserved label
+`policy`. With no files, the product policy is used under the original open
+view name, with or without the flag.
+
+Each file adds an `LCMX-fleet-rc3-open@<label>` view in `views.json`,
+`views.md` and the scorecard filenames. The label also applies when using a
+single file, which changes the name used by the earlier single-file driver.
+One replay freezes each checkpoint, then each open reader gets that same
+checkpoint and a separate per-batch tool budget. C0, C1 and plain run once
+per checkpoint. The report records each variant's tools, guidance source,
+SHA-256 and character count, and its score flips against plain. An open view
+and its named baseline must have matching tool lists and guidance hashes.
+For paired output, plain baseline eligibility uses the reader, summary lane
+and material.
+
+```bash
+python3 -B "$KIT/run_views.py" --seed 1 --out "$VIEWS_GUIDANCE_OUT" --lane fake --reader oracle \
+  --guidance-file "$GUIDANCE_DIR/short.txt" --guidance-file detailed="$GUIDANCE_DIR/long.txt" \
+  --default-guidance
+```
 
 At seed 1's checkpoints, C0 is about 281,000 and 622,000 tokens by the character
 estimate. Both exceed the pinned reader's 272,000-token window minus its

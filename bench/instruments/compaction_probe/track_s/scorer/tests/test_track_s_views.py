@@ -32,14 +32,16 @@ def seed_env(tmp_path_factory):
     return env
 
 
-def test_fake_views_share_checkpoints_and_scorer_truth(tmp_path, seed_env):
+@pytest.mark.parametrize("default_guidance", [[], ["--default-guidance"]])
+def test_fake_views_share_checkpoints_and_scorer_truth(tmp_path, seed_env, default_guidance):
     material = Path(seed_env["TRACK_S_MATERIAL"]) / "seed-1"
     out = tmp_path / "out"
     cmd = [sys.executable, "-B", str(TRACK / "run_views.py"), "--seed", "1", "--out", str(out),
-           "--lane", "fake", "--reader", "fake"]
+           "--lane", "fake", "--reader", "fake", *default_guidance]
     result = subprocess.run(cmd, env=seed_env, capture_output=True, text=True, timeout=90)
     assert result.returncode == 0, result.stdout + result.stderr
     table = views.load(out / "views.json")
+    assert tuple(table) == ("seed", "lane", "reader", "material_sha256", "checkpoints", "offered_tools", "guidance")
     facts = views.load(material / "facts.json")
     transcript = [json.loads(row) for row in (material / "transcript.jsonl").read_text().splitlines()]
     run = out / "lcmx-runs" / views.PAIRED_ARM / "seed-1" / "views"
@@ -53,6 +55,8 @@ def test_fake_views_share_checkpoints_and_scorer_truth(tmp_path, seed_env):
     for cp in views.CHECKPOINTS:
         key = f"cp-{cp}"
         item = table["checkpoints"][str(cp)]
+        assert tuple(item) == ("snapshot_sha256", "truth_sha256", "views", "open_tools", "flips", "plain_baseline")
+        assert tuple(item["views"]) == ("C0", "C1", "LCMX-fleet-rc3", "LCMX-fleet-rc3-open")
         assert item["snapshot_sha256"] == views.digest(run / key / "store" / "lcm.db")
         for name in views.PAIRED_VIEWS:
             cell = item["views"][name]
@@ -146,10 +150,82 @@ elif mode == "partial":
             return json.dumps({"tool": "lcm_grep", "args": {"query": "fixture", "limit": 1}}), {"usage": {}}
         return original(self, system, view, turns, replies)
     fakes.OracleReader.ask = ask
+elif mode == "guidance":
+    import atexit
+    import os
+    calls = {"frames": [], "summary_calls": 0}
+    original_summary = fakes.SummaryLane.call
+    def summarize(self, *args):
+        assert not calls["frames"], "summary call after probes began"
+        calls["summary_calls"] += 1
+        return original_summary(self, *args)
+    fakes.SummaryLane.call = summarize
+    original = fakes.Reader.ask
+    def ask(self, system, view, turns, replies):
+        if not replies:
+            frame, sep, _batch = turns[0].partition(reader.OPEN_BATCH_SEPARATOR)
+            text = frame.partition("\\n\\nRecall guidance:\\n")[2].rsplit("\\n\\nTo call a tool", 1)[0]
+            calls["frames"].append(text if sep else None)
+        return original(self, system, view, turns, replies)
+    fakes.Reader.ask = ask
+    atexit.register(lambda: (Path(os.environ["TRACK_S_OUT"]) / "calls.json").write_text(json.dumps(calls)))
 
 sys.argv = [runner, *args]
 runpy.run_path(runner, run_name="__main__")
 """
+
+
+def test_multiple_guidance_views_share_one_replay(tmp_path, monkeypatch, seed_env):
+    out = tmp_path / "out"
+    first, second = tmp_path / "short.txt", tmp_path / "long.txt"
+    texts = ("Use the fixture index. café\r\n", "Check the summaries and follow matching source rows.\n")
+    first.write_bytes(texts[0].encode())
+    second.write_bytes(texts[1].encode())
+    policy = (TRACK.parents[3] / "skills/hermes-lcm/references/recall-policy.md").read_text(encoding="utf-8").strip()
+    names = [f"{views.OPEN}@{label}" for label in ("short", "detailed-v2", "policy")]
+    for key in ("TRACK_S_MATERIAL", "S2_PRODUCT_WORKTREE", "S2_PRODUCT_SHA"):
+        monkeypatch.setenv(key, seed_env[key])
+    real_run = subprocess.run
+    replays = []
+
+    def replay(cmd, **kwargs):
+        replays.append(cmd)
+        return real_run([*cmd[:2], "-c", VIEW_REPLAY, "guidance", *cmd[2:]], timeout=90, **kwargs)
+
+    monkeypatch.setattr(views.subprocess, "run", replay)
+    assert views.main(["--seed", "1", "--out", str(out), "--lane", "fake", "--reader", "fake",
+                       "--guidance-file", str(first), "--guidance-file", f"detailed-v2={second}",
+                       "--default-guidance"]) == 0
+    assert len(replays) == 1
+    report = views.load(out / "views.json")
+    markdown = (out / "views.md").read_text()
+    run = out / "lcmx-runs" / views.PAIRED_ARM / "seed-1" / "views"
+    replay_summary = views.load(run / "summary.json")
+    calls = views.load(out / "calls.json")
+    assert calls["summary_calls"] == sum(len(event["summariser_calls"]) for event in replay_summary["events"]) > 0
+    assert calls["frames"] == ([None] * 24 + [text for text in (*texts, policy) for _ in range(8)]) * 2
+    assert len(list(run.rglob("store/lcm.db"))) == 2
+    assert tuple(report["open_reader_settings"]) == tuple(names)
+    for name, text, source in zip(names, (*texts, policy), ("file", "file", "product recall policy")):
+        settings = report["open_reader_settings"][name]
+        assert set(settings["offered_tools"]) == EXPECTED_TOOLS
+        assert settings["guidance"] == dict(source=source, sha256=hashlib.sha256(text.encode()).hexdigest(),
+                                            characters=len(text))
+        assert f"{name} recall guidance" in markdown and settings["guidance"]["sha256"] in markdown
+    for cp in views.CHECKPOINTS:
+        item = report["checkpoints"][str(cp)]
+        assert list(item["views"]) == [*views.PAIRED_VIEWS[:-1], *names]
+        assert item["snapshot_sha256"] == views.digest(run / f"cp-{cp}" / "store" / "lcm.db")
+        for name in names:
+            summary = views.load(run / "views" / name / f"cp-{cp}" / "summary.json")
+            assert summary["isolation"] == dict.fromkeys(
+                ["snapshot_sha256_before_probes", "snapshot_sha256_after_probes"], item["snapshot_sha256"])
+            assert summary["guidance"] == report["open_reader_settings"][name]["guidance"]
+            assert (out / "scores" / f"cp-{cp}-{name}.json").is_file()
+            assert item["flips"][name] == dict(open_only=[], plain_only=[], comparable=60)
+            assert len(item["open_tools"][name]) == 8
+            assert all(batch["calls"] == 1 for batch in item["open_tools"][name].values())
+            assert f"{cp} {name}" in markdown and f"{name} — Open-only correct" in markdown
 
 
 @pytest.mark.parametrize("checkpoints", [[], ["--checkpoints", "176"]])
@@ -258,11 +334,15 @@ def test_driver_reports_partial_unavailable_and_failed_views(
             assert "Failed batches" in markdown and "S1-B0: ValueError: unparseable reader answer" in markdown
             assert "Only the unfiltered scorecard" in markdown and opened["raw_scorecard"] in markdown
         elif mode == "window":
-            assert report["guidance"] == dict(source="file", sha256=hashlib.sha256(guidance.encode()).hexdigest(),
-                                              characters=len(guidance))
+            opened = f"{views.OPEN}@guidance"
+            [settings] = report["open_reader_settings"].values()
+            assert settings["guidance"] == dict(source="file", sha256=hashlib.sha256(guidance.encode()).hexdigest(),
+                                                characters=len(guidance))
+            assert tuple(cells) == (*views.PAIRED_VIEWS[:-1], opened)
+            assert (out / "scores" / f"cp-{cp}-{opened}.json").is_file()
             assert cells["C0"]["status"] == "UNAVAILABLE"
             assert "C0 context" in cells["C0"]["reason"]
-            assert all(cells[name]["status"] == "OK" for name in views.PAIRED_VIEWS if name != "C0")
+            assert all(cell["status"] == "OK" for name, cell in cells.items() if name != "C0")
             assert "176 C0" not in views.markdown(dict(report, reader="sol-low"))
         else:
             assert all(cells[name]["status"] == "OK" for name in views.PAIRED_VIEWS if name != "C1" or cp == "176")
@@ -629,39 +709,69 @@ def test_release_comparison_flags_incompatible_open_settings(tmp_path, capsys, l
     assert ("incomparable reader settings" in capsys.readouterr().out) == bool(expected)
 
 
-@pytest.mark.parametrize(("change", "field"), [("tools", "offered_tools"), ("guidance", "guidance.sha256")])
-@pytest.mark.parametrize("replay_fails", [False, True])
-def test_driver_flags_incompatible_paired_baseline(tmp_path, monkeypatch, change, field, replay_fails):
-    out, baseline = tmp_path / "out", tmp_path / "baseline"
-    material = tmp_path / "material"
+@pytest.mark.parametrize("change", ["offered_tools", "guidance.sha256", "reader", "lane", "material_sha256"])
+def test_plain_baseline_uses_only_plain_settings(tmp_path, monkeypatch, checkpoint_fixture, change):
+    directories, out, _ = checkpoint_fixture
+    baseline, material = tmp_path / "baseline", tmp_path / "seed-x"
     run = out / "lcmx-runs" / views.PAIRED_ARM / material.name / "views"
-    settings = dict(offered_tools=sorted(EXPECTED_TOOLS), guidance={"sha256": "a" * 64})
-    old = copy.deepcopy(settings)
-    if change == "tools":
-        old["offered_tools"].remove("lcm_expand")
-    else:
+    material_sha = views.digest(material / "material.manifest.json")
+    settings = dict(offered_tools=sorted(EXPECTED_TOOLS),
+                    guidance=dict(source="file", sha256="a" * 64, characters=12))
+    report = dict(seed=1, reader="fake", lane="fake", material_sha256=material_sha, checkpoints={})
+    old = copy.deepcopy({**report, **settings})
+    open_mismatch = change in ("offered_tools", "guidance.sha256")
+    if change == "offered_tools":
+        old[change].remove("lcm_expand")
+    elif change == "guidance.sha256":
         old["guidance"]["sha256"] = "b" * 64
+    else:
+        old[change] = "different"
     fx.wj(baseline / "views.json", old)
-    def replay(cmd, **_kwargs):
+    plain_dir = directories[views.PAIRED_ARM]
+    summary = views.load(plain_dir / "summary.json")
+    fx.wj(plain_dir / "summary.json", dict(summary, reader_readback={"model": "FAKE"}))
+    if open_mismatch:
+        fx.wj(baseline / "scores" / f"cp-176-{views.PAIRED_ARM}.json",
+              views.score(material, plain_dir, views.PAIRED_ARM))
+
+    def replay(*_args, **_kwargs):
+        shutil.copytree(tmp_path / "run", run)
         fx.wj(run / "summary.json", settings)
-        if replay_fails:
-            raise subprocess.CalledProcessError(1, cmd)
 
     monkeypatch.setattr(views.subprocess, "run", replay)
-    monkeypatch.setattr(views, "digest", lambda _: "pin")
+    monkeypatch.setattr(views, "CHECKPOINTS", (176,))
+    args = SimpleNamespace(seed=1, lane="fake", reader="fake", baseline=baseline, guidance_views={})
+    views.replay_checkpoints(args, report, out, material, material_sha, {}, views.load(material / "facts.json"))
+    assert "error" not in report
+    checkpoint = report["checkpoints"][176]
+    assert checkpoint["views"][views.PAIRED_ARM]["status"] == "OK"
+    markdown = views.markdown(report)
+    if open_mismatch:
+        assert set(report["open_baseline_mismatches"]) == {change}
+        assert checkpoint["plain_baseline"]["matching_probes"] > 0
+        assert f"Open-view baseline settings differ ({change})" in markdown and "Plain baseline matched" in markdown
+    else:
+        assert "open_baseline_mismatches" not in report
+        assert checkpoint["plain_baseline"] == dict(status="SKIPPED", reason=f"Plain-view baseline settings differ ({change}).")
+        assert f"Plain baseline comparison skipped. Plain-view baseline settings differ ({change})" in markdown
 
-    def report_checkpoint(*args, **_kwargs):
-        assert args[6] is None
-        return {}
 
-    monkeypatch.setattr(views, "report_checkpoint", report_checkpoint)
-    report = {"checkpoints": {}}
-    args = SimpleNamespace(seed=1, lane="fake", reader="fake", baseline=baseline, guidance_text=None)
-    views.replay_checkpoints(args, report, out, material, "pin", {}, [])
-    expected = f"Incomparable reader settings: {field}"
-    if replay_fails:
-        expected = "Paired replay exited 1. See the runner output.\n" + expected
-    assert report["error"] == expected
+@pytest.mark.parametrize("change", [None, "offered_tools", "guidance.sha256"])
+def test_comparison_checks_each_labelled_open_view(tmp_path, change):
+    base, candidate = tmp_path / "base", tmp_path / "candidate"
+    names = [f"{views.OPEN}@{label}" for label in ("short", "policy")]
+    settings = {name: dict(offered_tools=sorted(EXPECTED_TOOLS), guidance={"sha256": value * 64})
+                for name, value in zip(names, "ab")}
+    changed = copy.deepcopy(settings)
+    if change == "offered_tools":
+        changed[names[0]][change].remove("lcm_expand")
+    elif change:
+        changed[names[0]]["guidance"]["sha256"] = "c" * 64
+    fx.wj(base / "views.json", {"open_reader_settings": settings})
+    fx.wj(candidate / "views.json", {"open_reader_settings": changed})
+    receipt = compare_release_rows(base, candidate)
+    assert receipt["passed"] == (change is None)
+    assert set(receipt.get("reader_setting_diffs", {})) == ({f"{names[0]}:{change}"} if change else set())
 
 
 @pytest.mark.parametrize("filename", ["receipt", "receipt.json", "receipt.part.json"])
@@ -889,12 +999,29 @@ def test_b7_reused_output_preserves_existing_reports(tmp_path, monkeypatch, caps
 ])
 def test_invalid_guidance_fails_before_output_or_replay(tmp_path, monkeypatch, capsys, content, error):
     path, out = tmp_path / "guidance.txt", tmp_path / "out"
+    first = tmp_path / "first.txt"
+    first.write_text("Use the fixture index.")
     if content is not None:
         path.write_bytes(content)
     monkeypatch.setattr(views.subprocess, "run", lambda *_, **__: pytest.fail("invalid guidance started a replay"))
     with pytest.raises(SystemExit) as exc:
         views.main(["--seed", "1", "--out", str(out), "--lane", "fake", "--reader", "fake",
-                    "--guidance-file", str(path)])
+                    "--guidance-file", str(first), "--guidance-file", str(path)])
+    assert exc.value.code == 2
+    assert error in capsys.readouterr().err
+    assert not out.exists()
+
+
+@pytest.mark.parametrize(("label", "error"), [
+    ("guidance", "duplicate label"), ("policy", "reserved label"), ("two words", "invalid or reserved label"),
+])
+def test_invalid_guidance_label_fails_before_output_or_replay(tmp_path, monkeypatch, capsys, label, error):
+    path, out = tmp_path / "guidance.txt", tmp_path / "out"
+    path.write_text("Use the fixture index.")
+    monkeypatch.setattr(views.subprocess, "run", lambda *_, **__: pytest.fail("invalid label started a replay"))
+    with pytest.raises(SystemExit) as exc:
+        views.main(["--seed", "1", "--out", str(out), "--lane", "fake", "--reader", "fake",
+                    "--guidance-file", str(path), "--guidance-file", f"{label}={path}"])
     assert exc.value.code == 2
     assert error in capsys.readouterr().err
     assert not out.exists()

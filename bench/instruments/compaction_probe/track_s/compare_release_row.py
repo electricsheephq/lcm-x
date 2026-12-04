@@ -8,6 +8,8 @@ import re
 import subprocess
 import sys
 
+from s2.s2lib.arms import PAIRED_VIEWS
+
 
 # externalize.py puts the wall-clock time at the front and time_ns at the end.
 PAYLOAD_NAME = re.compile(r"[0-9]{8}_[0-9]{6}_(.+_[0-9a-f]{12})_[0-9a-f]+\.json")
@@ -131,6 +133,13 @@ def value_diffs(old, new, path=()):
 
 
 def reader_setting_diffs(base, candidate):
+    if "open_reader_settings" in base or "open_reader_settings" in candidate:
+        default = PAIRED_VIEWS[-1]
+        old = base.get("open_reader_settings", {default: base})
+        new = candidate.get("open_reader_settings", {default: candidate})
+        return {f"{name}:{field}": difference
+                for name in sorted(old.keys() | new.keys())
+                for field, difference in reader_setting_diffs(old.get(name, {}), new.get(name, {})).items()}
     differences = {}
     for label, before, after in (
         ("offered_tools", base.get("offered_tools"), candidate.get("offered_tools")),
@@ -144,7 +153,7 @@ def reader_setting_diffs(base, candidate):
 
 def open_run(document):
     arm = document.get("arm")
-    return (any(key in document for key in ("offered_tools", "guidance"))
+    return (any(key in document for key in ("offered_tools", "guidance", "open_reader_settings"))
             or isinstance(arm, dict) and arm.get("open", False)
             or isinstance(arm, str) and arm.endswith("-open"))
 
@@ -152,7 +161,7 @@ def open_run(document):
 def run_reader_settings(documents):
     summary = documents.get("summary.json", [{}])[0]
     views = documents.get("views.json", [{}])[0]
-    settings = {key: doc[key] for doc in (summary, views) for key in ("offered_tools", "guidance")
+    settings = {key: doc[key] for doc in (summary, views) for key in ("offered_tools", "guidance", "open_reader_settings")
                 if doc.get(key) is not None}
     return settings, bool(settings or "views.json" in documents or open_run(summary))
 
