@@ -487,7 +487,8 @@ class Driver:
                 failed = end["type"] == "error" or (end.get("payload") or {}).get("status") == "error"
                 settle = (rt, end.get("_seq", 0), self.settle_after_error if failed else self.timeout)
         # The turn and any turn_ error are written before the settle wait, so a turn failure is always visible.
-        self.ev.write("turn", self.slots[slot]["session"], f"slot={slot} prompt={ix} cat={BANK[ix][0]} stop={stop}")
+        self.ev.write("turn", self.slots[slot]["session"], f"slot={slot} prompt={ix} cat={BANK[ix][0]} stop={stop}",
+                      prompt_sha256=hashlib.sha256(text.strip().encode()).hexdigest())  # the audit's resend check
         if stop not in ("end_turn", "complete", "cancelled"):
             self.ev.write("error", self.slots[slot]["session"], f"turn_{stop} slot={slot} prompt={ix}")
         if settle is not None and not self.settled(*settle):

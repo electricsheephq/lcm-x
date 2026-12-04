@@ -1203,3 +1203,22 @@ def test_a_plan_whose_pastes_would_repeat_is_refused(capsys):
         drive.main(args + ["--compactions", "41", "--pastes-per-compress", "30"])
     assert "a paste would be sent twice" in capsys.readouterr().err
     assert drive.main(args + ["--compactions", "40", "--pastes-per-compress", "30"]) == 0  # 40 x 3 x 30 = 3600 fits
+
+
+@pytest.mark.parametrize("slot", ["A1", "T1"])
+def test_each_turn_event_names_the_prompt_it_sent(tmp_path, monkeypatch, slot):
+    # Review round 3: the audit's resend check reads the sha256 of the text each turn sent.
+    d, ev, _log = stub_driver(tmp_path)
+    d.pastes, d.paste_chars = 2, 3000
+    compress_stub_log(d, slot, monkeypatch, ["LCM compaction #1: published"])
+    send, sent = d.send, []
+
+    def record(s, prompt):
+        sent.append(prompt)
+        return send(s, prompt)
+
+    monkeypatch.setattr(d, "send", record)
+    d.op({"op": "compress", "slot": slot, "prompt": drive.CATS["long"][0], "n": 3})
+    turns = [e for e in map(json.loads, ev.path.read_text().splitlines()) if e["kind"] == "turn"]
+    want = [hashlib.sha256(drive.prompt_text(ix, Path("w"), 3000).strip().encode()).hexdigest() for ix in sent]
+    assert len(turns) == len(sent) and [t["prompt_sha256"] for t in turns] == want

@@ -2,6 +2,7 @@
 created through the product's own MessageStore/SummaryDAG) scored end to end."""
 from __future__ import annotations
 
+import hashlib
 import json
 import sqlite3
 import sys
@@ -1810,17 +1811,32 @@ def test_a_resend_held_only_by_a_merged_carrier_is_a_hand_check(tmp_path):
             ("S1", dict(u("continue"), _ts=T0, **ARCHIVED)), ("S1", dict(a("ok"), _ts=T0 + 1, **ARCHIVED)),
             ("S1", dict(u("other"), _ts=T0 + 60, **ARCHIVED)), ("S1", dict(a("ok 2"), _ts=T0 + 61, **ARCHIVED)),
             ("S1", dict(MERGED, _ts=T0 + 200, _merged=True))]
-    turns = [{"kind": "turn", "session": "S1", "t": t} for t in (T0 + 2, T0 + 62, T0 + 190)]
+    turns = [{"kind": "turn", "session": "S1", "t": t, "prompt_sha256": h}
+             for t, h in ((T0 + 2, CONT), (T0 + 62, sha(u("other")["content"])), (T0 + 190, CONT))]
     out, ids = merged_home(tmp_path, host, [dict(RESULT, t=T0 + 200.04), *turns],
                            stored=[("S1", u("continue")), ("S1", a("ok")), ("S1", u("other")), ("S1", a("ok 2"))])
     assert out["merged_carrier_compaction_copies"]["rows"] == 0
     assert {"reason": "merged_carrier_repeat", "lineage": "S1", "host_ids": ids} in out["gate"]["hand_checks"]
 
 
-@pytest.mark.parametrize(("turn_ends", "copy"), [((T0 + 2,), True), ((T0 + 2, T0 + 50), False), ((), True)],
-                         ids=["its-own-turn", "a-later-send", "no-turn-events"])
-def test_only_the_claimed_rows_own_turn_may_end_before_the_merged_row(tmp_path, turn_ends, copy):
-    events = [dict(RESULT, t=T0 + 100.04)] + [{"kind": "turn", "session": "S1", "t": t} for t in turn_ends]
+def sha(text):
+    return hashlib.sha256(audit.multiset.norm(text).encode()).hexdigest()
+
+
+CONT = sha(u("continue")["content"])
+
+
+@pytest.mark.parametrize(("later", "copy"), [
+    ((), True),  # only the archived row's own turn
+    (({"prompt_sha256": sha("another question")},), True),  # a later send of another text
+    (({"prompt_sha256": CONT},), False),  # a later send of the same text: a resend only the merged row may hold
+    (({},), False),  # a later send the event cannot name: taken as the same text
+    (({"detail": "slot=A1 prompt=0 cat=plain stop=end_turn"},), True),  # a bank prompt of another text
+], ids=["own-turn-only", "other-text", "same-text", "unnamed", "other-bank-prompt"])
+def test_a_later_send_of_the_same_text_leaves_a_hand_check(tmp_path, later, copy):
+    turn_ends = [{"kind": "turn", "session": "S1", "t": T0 + 2, "prompt_sha256": CONT}]
+    turn_ends += [dict({"kind": "turn", "session": "S1", "t": T0 + 50 + i}, **x) for i, x in enumerate(later)]
+    events = [dict(RESULT, t=T0 + 100.04), *turn_ends]
     out, ids = merged_home(tmp_path, block(T0 + 100), events)
     assert (out["merged_carrier_compaction_copies"]["rows"] == 1) == copy
     assert ({"reason": "merged_carrier_repeat", "lineage": "S1", "host_ids": ids} in out["gate"]["hand_checks"]) != copy

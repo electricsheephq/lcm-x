@@ -16,6 +16,7 @@ and results), externalized.resolve (externalized payloads) and multiset.split_su
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -245,6 +246,23 @@ TODO_ITEM = re.compile(r"(?:  )*- (\[[ x>~]\]) \S(?:.*\S)?\. .+ \((pending|in_pr
 TODO_MARKERS = {"pending": "[ ]", "in_progress": "[>]", "completed": "[x]", "cancelled": "[~]"}
 
 
+def sent_text_may_be(event, want):
+    """Whether a driver turn event may have sent the text ``want`` (normalized): by the event's ``prompt_sha256`` when the
+    driver recorded one, else by its bank prompt (``prompt=<index>`` in its detail) with the placeholders read as any
+    text. An event that tells neither is taken as the same text: a hand check, never a guess."""
+    if event.get("prompt_sha256"):
+        return event["prompt_sha256"] == hashlib.sha256(want.encode()).hexdigest()
+    m = re.search(r"\bprompt=(\d+)\b", str(event.get("detail") or ""))
+    if not m:
+        return True
+    from bench.instruments.gate_kit import drive  # here, not at the top: the driver imports this module
+    ix = int(m.group(1))
+    if not 0 <= ix < len(drive.BANK):
+        return True
+    pattern = re.sub(r"\\\{(?:workdir|long:\d+)\\\}", lambda _m: "(?s:.+)", re.escape(drive.BANK[ix][1].strip()))
+    return re.fullmatch(pattern, want, flags=re.S) is not None
+
+
 def todo_snapshot(text, header):
     """Whether ``text`` is exactly a host todo snapshot: the header line, then one or more item lines, each marker
     the one its status takes. Anything else (user prose, a row the host glued behind it, the pruned-skill reload
@@ -371,9 +389,9 @@ def host_expected(rows, group, markers, strip, scored=None, events=None):
     of its session within TURN_GUARD_S of its stamp); the archived rows just before it in its session (by id,
     compacted = 1, active = 0, back to the previous compaction's opening row, never past it) hold a user row of its
     text; the newest such row is unclaimed by any carried copy (``in_place_carried_ids``, a todo-snapshot copy
-    included) or other merged row, which it then claims; no driver turn of its session other than that row's own ends
-    between that row's stamp and the merged row's (a later send may be held only by the merged row); and no displayed
-    plain row after it holds that text at that archived row's stamp.
+    included) or other merged row, which it then claims; no driver turn of its session after that row's own, ending
+    before the merged row, may have sent its text (``sent_text_may_be``: a resend may be held only by the merged row);
+    and no displayed plain row after it holds that text at that archived row's stamp.
     Merged rows are judged in host id order. Such a row is returned apart, not a hand check; without events every such
     row stays a hand check, as does a merged row of an automatic compaction. A text held only by merged rows counts its
     first. A row that begins
@@ -398,7 +416,7 @@ def host_expected(rows, group, markers, strip, scored=None, events=None):
         if e.get("kind") == "compress_result" and int(e.get("compactions") or 0) >= 1:
             results[sid].append(float(e.get("t") or 0))
         elif e.get("kind") == "turn":
-            turns[sid].append(float(e.get("t") or 0))
+            turns[sid].append((float(e.get("t") or 0), e))
 
     def opening(row):  # a compaction's opening row: the host's summary row, or a user row behind a verified carrier
         return bool(row[6]) or (row[2] == "user" and isinstance(row[3], str) and strip(row[3], row[1]) != row[3])
@@ -408,7 +426,7 @@ def host_expected(rows, group, markers, strip, scored=None, events=None):
         if events is None or row[7] is None or not want:
             return False
         ts = float(row[7])
-        if any(abs(t - ts) <= TURN_GUARD_S for t in turns[sid]):
+        if any(abs(t - ts) <= TURN_GUARD_S for t, _e in turns[sid]):
             return False
         anchors = sorted((t - ts, i) for i, t in enumerate(results[sid])
                          if 0 < t - ts <= COMPRESS_RESULT_WINDOW_S and (sid, i) not in used)
@@ -425,9 +443,10 @@ def host_expected(rows, group, markers, strip, scored=None, events=None):
                 continue
             if r[0] in claims["archived"] or (want, r[7]) in later or r[7] is None:
                 return False
-            # Its own turn ends after its stamp; any other turn of the session ending before the merged row is a later
-            # send (the same text, maybe) that only the merged row may hold: a hand check.
-            if sum(1 for t in turns[sid] if float(r[7]) < t < ts) > 1:
+            # Its own turn is the session's first to end after its stamp. A later turn of the session ending before the
+            # merged row that may have sent the same text is a resend only the merged row may hold: a hand check.
+            sends = sorted((x for x in turns[sid] if float(r[7]) < x[0] < ts), key=lambda x: x[0])[1:]
+            if any(sent_text_may_be(e, want) for _t, e in sends):
                 return False
             claims["archived"].add(r[0])
             used.add((sid, anchors[0][1]))
