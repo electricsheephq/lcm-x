@@ -20,6 +20,7 @@ import subprocess
 import sys
 import threading
 import time
+from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
@@ -577,6 +578,46 @@ def test_t5_full_store_reports_all_capabilities(fx, monkeypatch):
         "embeddings": True, "chunks": True, "summary_node_provenance": True,
         "lifecycle_state": True, "host_uid_bindings": caps["host_uid_bindings"],
     }
+
+
+@pytest.mark.parametrize("fts_usable", [True, False], ids=["fts", "like"])
+@pytest.mark.parametrize("legacy", [False, True], ids=["event-span", "created-at"])
+def test_reader_current_grep_filters_summary_time_window(fx, monkeypatch, fts_usable, legacy):
+    start, end = 1_700_000_100.0, 1_700_000_200.0
+    with closing(SummaryDAG(fx.db)) as dag:
+        inside = _node("s1", "windowmarker inside", fx.s1_ids, at=end if legacy else end + 100)
+        inside.earliest_at, inside.latest_at = end, end + 10
+        inside_id = dag.add_node(inside)
+        for at in (start - 1, end + 1):
+            dag.add_node(_node("s1", "windowmarker outside", fx.s1_ids, at=at))
+
+    with closing(sqlite3.connect(fx.db)) as conn:
+        if legacy:
+            conn.execute("DROP INDEX idx_nodes_session_latest")
+            conn.execute("ALTER TABLE summary_nodes DROP COLUMN earliest_at")
+            conn.execute("ALTER TABLE summary_nodes DROP COLUMN latest_at")
+        if not fts_usable:
+            conn.execute("ALTER TABLE nodes_fts RENAME TO fixture_nodes_fts")
+
+    reader = make_reader(fx, monkeypatch, prepare=False)
+    open_call = reader._open_call
+
+    @contextmanager
+    def open_bound_call():
+        with open_call() as (engine, context):
+            # The standalone reader has no foreground session. Bind just the test session.
+            engine.current_session_id = "s1"
+            yield engine, context
+
+    monkeypatch.setattr(reader, "_open_call", open_bound_call)
+    payload, is_error, _ = call(reader, "lcm_grep", {
+        "query": "windowmarker", "mode": "full_text", "session_scope": "current",
+        "time_from": start, "time_to": end,
+    })
+    assert not is_error, payload
+    assert payload["reader"]["capabilities"]["fts_nodes"] is fts_usable
+    assert [row["node_id"] for row in payload["results"] if row["type"] == "summary"] == [inside_id]
+    assert "summary_results_omitted" not in payload
 
 
 # -- T6: the writer's checkpoints keep progressing --------------------------------

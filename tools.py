@@ -1424,12 +1424,8 @@ def _lcm_grep_full_text(args: Dict[str, Any], **kwargs) -> str:
         return json.dumps({"error": time_to_error})
     if time_from is not None and time_to is not None and time_to < time_from:
         return json.dumps({"error": "time_to must be greater than or equal to time_from"})
-    raw_message_filter_active = (
-        role is not None
-        or time_from is not None
-        or time_to is not None
-        or conversation_id is not None
-    )
+    summary_filter_active = role is not None or conversation_id is not None
+    raw_message_filter_active = summary_filter_active or time_from is not None or time_to is not None
     externalized_filter_active = raw_message_filter_active or source is not None
 
     if requested_session_scope == "current":
@@ -1561,7 +1557,7 @@ def _lcm_grep_full_text(args: Dict[str, Any], **kwargs) -> str:
     if (
         content_scope in {"history", "both"}
         and session_scope == "current"
-        and not raw_message_filter_active
+        and not summary_filter_active
         and search_session_id not in excluded_session_ids
     ):
         try:
@@ -1571,6 +1567,8 @@ def _lcm_grep_full_text(args: Dict[str, Any], **kwargs) -> str:
                 limit=source_limit,
                 sort=sort,
                 source=source,
+                time_from=time_from,
+                time_to=time_to,
                 **({"agent_operators": True} if args.get("_agent_operators") else {}),
                 **({"allow_operators": True} if args.get("_grep_any_term") else {}),
             )
@@ -1901,7 +1899,7 @@ def _lcm_grep_full_text(args: Dict[str, Any], **kwargs) -> str:
         response["time_from"] = time_from
     if time_to is not None:
         response["time_to"] = time_to
-    if raw_message_filter_active:
+    if summary_filter_active:
         response["summary_results_omitted"] = True
     if externalized_results_omitted:
         response["externalized_results_omitted"] = True

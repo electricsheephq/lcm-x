@@ -28,7 +28,7 @@ from pathlib import Path
 from typing import Any
 
 from .config import LCMConfig
-from .dag import SummaryDAG, build_nodes_fts_spec
+from .dag import SummaryDAG, _NODE_SELECT_WITHOUT_EVENT_SPAN, build_nodes_fts_spec
 from .db_bootstrap import (
     SCHEMA_VERSION,
     _fts_missing_triggers,
@@ -366,16 +366,26 @@ class ReadOnlySummaryDAG(_CloseWithoutCheckpoint, SummaryDAG):
         self._db_lock = threading.RLock()
         self._fts_usable = bool(fts_usable)
         self._provenance_table = bool(provenance_table)
+        columns = {row[1] for row in conn.execute("PRAGMA table_info(summary_nodes)").fetchall()}
+        if not {"earliest_at", "latest_at"} <= columns:
+            # Unlike the writer, the reader cannot add missing event-time columns.
+            self._search_node_select = _NODE_SELECT_WITHOUT_EVENT_SPAN
+            self._search_earliest_sql = self._search_latest_sql = "n.created_at"
 
     def search(self, query: str, session_id: str | None = None, limit: int = 20,
                sort: str | None = None, source: str | None = None, *,
-               agent_operators: bool = False, allow_operators: bool = False) -> list[Any]:
+               agent_operators: bool = False, allow_operators: bool = False,
+               time_from: float | None = None, time_to: float | None = None) -> list[Any]:
         if self._fts_usable:
             return super().search(
                 query, session_id, limit, sort, source,
                 agent_operators=agent_operators, allow_operators=allow_operators,
+                time_from=time_from, time_to=time_to,
             )
-        return self._search_like(query, session_id=session_id, limit=limit, sort=sort, source=source)
+        return self._search_like(
+            query, session_id=session_id, limit=limit, sort=sort, source=source,
+            time_from=time_from, time_to=time_to,
+        )
 
     def get_node_provenance(self, node_id: int) -> dict[str, Any] | None:
         # The sidecar arrived without a schema bump (#441); an older v5 store lacks it.
