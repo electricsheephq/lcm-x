@@ -682,6 +682,7 @@ def test_dedupe_protects_merged_users_from_repaired_host_list(engine):
         return [{"role": "user", "content": text} for text in texts]
 
     host_list(engine, read)
+    _set(engine, "UPDATE messages SET sender_id='owner', sender_source='test' WHERE role='user'")
     mark_copies(engine._store)
     result = handle_lcm_command(APPLY_USERS, engine)
     assert "deleted: 0" in result and "host listed=1" in result
@@ -807,6 +808,9 @@ def test_dedupe_users_require_explicit_apply_and_minimum_age(engine):
     append_tail(engine)
     conn = engine._store.connection
     mark_copies(engine._store)
+    # Review r2 (#3259): a user copy whose sender is unknown could be another person's identical message.
+    assert "unproven (unknown sender)=1" in handle_lcm_command(REHEARSE_USERS, engine)
+    _set(engine, "UPDATE messages SET sender_id='owner', sender_source='test' WHERE role='user'")
     assert "needs `rehearse users` and `apply users`=1" in handle_lcm_command(REHEARSE, engine)
     assert "deleted: 0" in handle_lcm_command(APPLY, engine)
     assert {kept, old, young} <= ids(conn, "messages")
@@ -876,6 +880,10 @@ def test_dedupe_flag_defaults_off_and_enables_both_forms(engine, monkeypatch, en
 def test_dedupe_only_applies_to_the_bound_session(engine, command, role):
     kept = append(engine, role=role)
     cover(engine, [kept])
+    # The other session has its own covered twin and a later copy: a full group there that only the
+    # bound-session check keeps out of the deletion.
+    other_kept = append(engine, session="other-session", role=role)
+    cover(engine, [other_kept])
     other = append(engine, session="other-session", role=role)
     for i in range(2):
         append(engine, f"other session tail {i}", session="other-session")
@@ -890,14 +898,14 @@ def test_dedupe_only_applies_to_the_bound_session(engine, command, role):
         return []
 
     host_list(engine, read)
+    _set(engine, "UPDATE messages SET sender_id='owner', sender_source='test' WHERE role='user'")
     mark_copies(engine._store)
-    # The other session's twin is not a group: a kept row must share the copy's session.
-    assert "other session (not handled)" not in handle_lcm_command(APPLY, engine)
+    assert "other session (not handled)=1" in handle_lcm_command(APPLY, engine)
     result = apply_rehearsed(engine, command)
-    assert "deleted: 1" in result
+    assert "other session (not handled)=1" in result and "deleted: 1" in result
     assert reads == ["session"] * 10
     remaining = ids(engine._store.connection, "messages")
-    assert {other, kept} <= remaining and hidden not in remaining
+    assert {other, other_kept, kept} <= remaining and hidden not in remaining
 
 
 def test_dedupe_keeps_rows_with_live_assertion_sources(engine):
@@ -1172,3 +1180,40 @@ def test_receipt_of_exactly_24_hours_is_stale(engine, monkeypatch):
         monkeypatch.setattr(doctor_dedupe, "time", SimpleNamespace(time=lambda age=age: receipt["rehearsed_at"] + age))
         assert doctor_dedupe._receipt_matches(conn, "conversation", "session", users=False,
                                               selected=selected) is expected
+
+
+def test_kept_row_with_chunk_metadata_but_no_vector_does_not_qualify(engine):
+    # Review r2 (#3259): matching chunk metadata without a stored vector is no vector at all.
+    covered, removable, _ = seed_copies(engine)
+    seed_chunks(engine._store, [removable[0], covered[0]])
+    assert "removable=11" in handle_lcm_command(REHEARSE, engine)
+    _set(engine, "DELETE FROM lcm_chunk_vectors WHERE chunk_id=?", f"{covered[0]}:0")
+    result = handle_lcm_command(REHEARSE, engine)
+    assert "kept row lacks matching chunks=1" in result and "removable=10" in result
+
+
+def test_copy_is_kept_when_its_kept_row_is_missing_from_the_search_index(engine):
+    # Review r2 (#3259): deleting the copy must not remove the only keyword-index entry for the text.
+    covered, removable, _ = seed_copies(engine)
+    assert "removable=11" in handle_lcm_command(REHEARSE, engine)
+    _set(engine, "INSERT INTO messages_fts(messages_fts, rowid, content) VALUES('delete', ?, ?)", covered[0], CONTENT)
+    result = handle_lcm_command(REHEARSE, engine)
+    assert "kept row missing from search index=11" in result and "removable=0" in result
+
+
+def test_rehearsal_verifier_checks_the_full_copy_identity(engine, monkeypatch):
+    # Review r2 (#3259): the verifier compares session, conversation, source and sender, not only content.
+    covered, removable, _ = seed_copies(engine)
+    delete_rows = doctor_dedupe._delete_rows
+
+    def delete_and_move_keeper(conn, selected):
+        deleted = delete_rows(conn, selected)
+        conn.execute("UPDATE messages SET source='moved' WHERE store_id=?", (covered[0],))
+        return deleted
+
+    monkeypatch.setattr(doctor_dedupe, "_delete_rows", delete_and_move_keeper)
+    before = ids(engine._store.connection, "messages")
+    result = handle_lcm_command(REHEARSE, engine)
+    assert "status: rehearsal failed" in result and "kept row verification failed" in result
+    assert engine._store.read_metadata_json(RECEIPT_KEY) is None
+    assert ids(engine._store.connection, "messages") == before

@@ -26,7 +26,7 @@ from .store import (
     delete_host_uid_bindings,
     delete_ingest_ledger_message_refs,
     delete_message_relations,
-    equal_message_content_sql,
+    same_message_copy_sql,
     hidden_copy_clause,
 )
 from .vector_store import VectorStore
@@ -44,6 +44,7 @@ _PROTECTED_CONTENT = "unproven (protected content)"
 _HOST_LISTED = "host listed"
 _NOT_MARKED = "not marked (run doctor dedupe mark)"
 _HOST_TIME_UNPROVEN = "unproven (distinct or unknown host time)"
+_UNKNOWN_SENDER = "unproven (unknown sender)"
 _RECEIPT_PREFIX = "doctor_dedupe_rehearsal:"
 _RECEIPT_MAX_AGE = 24 * 3600
 _SELECTION_CHANGED = "selection changed since the rehearsal; run /lcm doctor dedupe rehearse again"
@@ -129,7 +130,8 @@ def _scan(engine, conn, conversation_id, session_id, *, users):
         "SELECT name FROM sqlite_master WHERE type='table' "
         "AND name IN ('host_uid_bindings', 'message_relations', "
         "'lcm_entity_aliases', 'lcm_entity_keys', 'lcm_memory_notes', 'lcm_assertion_sources', "
-        "'lcm_query_view_sources', 'lcm_assertions', 'lcm_assertion_relations', 'lcm_chunk_meta')"
+        "'lcm_query_view_sources', 'lcm_assertions', 'lcm_assertion_relations', 'lcm_chunk_meta', "
+        "'lcm_chunk_vectors', 'messages_fts_docsize', 'messages_fts_stem_docsize')"
     )}
     citations = " UNION ".join(
         f"SELECT CAST(c.value AS INTEGER) FROM {table} t, json_each(t.{column}) c"
@@ -141,13 +143,24 @@ def _scan(engine, conn, conversation_id, session_id, *, users):
     )
     row_cited = f"d.store_id IN ({row_citations})" if row_citations else "0"
     # Archiving the copy's chunks must not leave a span with no vector under that identity.
+    # The kept row needs a live chunk with a stored vector for every span the copy has.
     chunk_gap = (
         "EXISTS (SELECT 1 FROM lcm_chunk_meta cm WHERE cm.store_id = d.store_id AND cm.archived = 0 "
-        "AND NOT EXISTS (SELECT 1 FROM lcm_chunk_meta km WHERE km.store_id = d.kept_id "
-        "AND km.identity_hash = cm.identity_hash AND km.archived = 0 AND km.chunk_index IS cm.chunk_index "
-        "AND km.char_start IS cm.char_start AND km.char_end IS cm.char_end))"
+        "AND NOT EXISTS (SELECT 1 FROM lcm_chunk_meta km JOIN lcm_chunk_vectors kv "
+        "ON kv.chunk_id = km.chunk_id AND kv.identity_hash = km.identity_hash "
+        "WHERE km.store_id = d.kept_id AND km.identity_hash = cm.identity_hash AND km.archived = 0 "
+        "AND km.chunk_index IS cm.chunk_index AND km.char_start IS cm.char_start AND km.char_end IS cm.char_end "
+        "AND typeof(kv.vec) = 'blob' AND length(kv.vec) > 0))"
+        if {"lcm_chunk_meta", "lcm_chunk_vectors"} <= tables else
+        "EXISTS (SELECT 1 FROM lcm_chunk_meta cm WHERE cm.store_id = d.store_id AND cm.archived = 0)"
         if "lcm_chunk_meta" in tables else "0"
     )
+    # Deleting the copy must not remove the only entry a keyword index holds for this text.
+    index_gap = " OR ".join(
+        f"(EXISTS (SELECT 1 FROM {table} x WHERE x.id = d.store_id) "
+        f"AND NOT EXISTS (SELECT 1 FROM {table} x WHERE x.id = d.kept_id))"
+        for table in ("messages_fts_docsize", "messages_fts_stem_docsize") if table in tables
+    ) or "0"
     # Deleting a row invalidates the assertions extracted from it; the kept copy does not inherit them.
     asserted = ("EXISTS (SELECT 1 FROM lcm_assertion_sources a WHERE a.source_store_id = d.store_id "
                 "AND a.invalidated_at IS NULL)" if "lcm_assertion_sources" in tables else "0")
@@ -222,6 +235,8 @@ def _scan(engine, conn, conversation_id, session_id, *, users):
                    ) THEN 'fresh tail'
                    WHEN d.session_id IS NOT :session_id THEN 'other session (not handled)'
                    WHEN typeof(content) <> 'text' THEN :non_text_reason
+                   WHEN role = 'user' AND sender_id IS NULL THEN :unknown_sender_reason
+                   WHEN {index_gap} THEN 'kept row missing from search index'
                    WHEN {not_marked} THEN :not_marked_reason
                    WHEN d.observed_at IS NULL OR NOT EXISTS (
                        SELECT 1 FROM messages kept WHERE kept.store_id = d.kept_id AND kept.observed_at = d.observed_at
@@ -234,6 +249,7 @@ def _scan(engine, conn, conversation_id, session_id, *, users):
              uid_off=uid_off, off_reason=_UID_OFF, newest_bound=newest_bound, missing_reason=_UID_MISSING,
              tail=tail, tail_offset=max(0, tail - 1), non_text_reason=_NON_TEXT,
              not_marked_reason=_NOT_MARKED, host_time_reason=_HOST_TIME_UNPROVEN,
+             unknown_sender_reason=_UNKNOWN_SENDER,
              cutoff=time.time() - MIN_DEDUPE_AGE_SECONDS),
     ).fetchall()
     host = _host_evidence(engine, session_id) if any(row[-1] is None for row in rows) else (set(), {})
@@ -282,7 +298,8 @@ def _scan(engine, conn, conversation_id, session_id, *, users):
             reasons["last row of session"] += 1
         kept = sum(reasons.values())
         unproven = sum(reasons[reason] for reason in (_UID_OFF, _UID_MISSING, _HOST_UNAVAILABLE,
-                                                      _NON_TEXT, _PROTECTED_CONTENT, _HOST_TIME_UNPROVEN))
+                                                      _NON_TEXT, _PROTECTED_CONTENT, _HOST_TIME_UNPROVEN,
+                                                      _UNKNOWN_SENDER))
         detail = [f"{reason}={count}" for reason, count in reasons.items()]
         if group_removable:
             detail.append(f"removable_ids={','.join(map(str, group_removable))}")
@@ -397,9 +414,8 @@ def _verify_rehearsal(conn, backup_path, selected):
         LEFT JOIN main.messages kept ON kept.store_id = pairs.value
         LEFT JOIN main.messages remaining ON remaining.store_id = d.store_id
         WHERE d.store_id IS NULL OR kept.store_id IS NULL OR remaining.store_id IS NOT NULL
-           OR NOT ({equal_message_content_sql('d', 'kept')})
+           OR NOT ({same_message_copy_sql('d', 'kept')})
            OR d.observed_at IS NULL OR d.observed_at IS NOT kept.observed_at
-           OR d.sender_id IS NOT kept.sender_id OR d.sender_source IS NOT kept.sender_source
         LIMIT 1
         """,
         (json.dumps(keepers),),

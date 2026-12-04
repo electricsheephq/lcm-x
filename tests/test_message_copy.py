@@ -172,12 +172,12 @@ def test_knn_copy_filter_needs_live_canonical_chunk_under_same_identity(store, b
 @pytest.mark.parametrize("index", ["plain", "names"])
 def test_hidden_copy_needs_canonical_in_the_queried_index(store, index):
     # Review r1 (#3259): an FTS index that lacks the canonical must not hide the copy that it does hold.
-    first = append(store, "orchard keeper")
-    second = append(store, "orchard keeper")
+    first = append(store, "orchard keeper 札幌")
+    second = append(store, "orchard keeper 札幌")
     mark_copies(store)
     with store.atomic():
         store.connection.execute(
-            "INSERT INTO messages_fts(messages_fts, rowid, content) VALUES('delete', ?, ?)", (first, "orchard keeper"))
+            "INSERT INTO messages_fts(messages_fts, rowid, content) VALUES('delete', ?, ?)", (first, "orchard keeper 札幌"))
     kwargs = {"matching_names": ["keeper"]} if index == "names" else {}
     off = [row["store_id"] for row in store.search("orchard", **kwargs)]
     assert off == [second]
@@ -185,6 +185,7 @@ def test_hidden_copy_needs_canonical_in_the_queried_index(store, index):
     if index == "names":
         # The LIKE path (CJK query) also re-applies the FTS-backed name filter to the canonical.
         like_off = [row["store_id"] for row in store.search("札幌", matching_names=["keeper"])]
+        assert like_off == [second]
         assert [row["store_id"] for row in store.search("札幌", hide_copies=True, matching_names=["keeper"])] == like_off
 
 
