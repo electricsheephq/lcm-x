@@ -193,7 +193,7 @@ from .sqlite_util import (
     _sqlite_savepoint,
     _temporary_sqlite_busy_timeout,
 )
-from .head_copy import has_head_copy_shape, is_known_head_copy
+from .head_copy import has_head_copy_shape, known_head_copy_parts
 from .store import MessageStore, _normalize_conversation_id_value, _normalize_observed_at
 from .summary_prefix import _LCM_SUMMARY_PART_HEADER_RE, _summary_part_text, verify_summary_prefix
 from .tokens import _get_encoder, count_message_tokens, count_messages_tokens, count_tokens
@@ -11862,10 +11862,12 @@ class LCMEngine(
         body = "\n".join([header, *lines])
         return f"<relevant-memories>\n{body}\n</relevant-memories>"
 
-    def _without_known_head_copies(self, messages, *, resolve_uids=False):
-        """Filter store-backed occurrences while leaving the host's emitted head in place."""
+    def _without_known_head_copies(self, messages, *, resolve_uids=False, replayed_head_parts=None):
+        """Filter proven copies. Compaction can replay a sole carrier's durable constituents."""
         kept = []
         uid_rows = None
+        replayed_sources = set()
+        changed = False
         for index, row in enumerate(messages):
             content = row.get("content")
             if (row.get("role") != "user" or not has_head_copy_shape(content)
@@ -11883,14 +11885,46 @@ class LCMEngine(
                 if uid_rows is None:
                     uid_rows = self._host_uid_resolve(messages)
                 stored = uid_rows.get(index)
+            elif replayed_head_parts is not None and (stamp := _normalize_observed_at(row.get("timestamp"))) is not None:
+                # The host can omit the store address even when UID recognition is off.
+                # Require an unambiguous stamp and exact content on both sides.
+                matches = [
+                    candidate for candidate in self._store.find_rows_by_observed_at(
+                        self._conversation_id, [self._session_id], [stamp],
+                    )
+                    if candidate["role"] == "user" and candidate["content"] == content
+                ]
+                if len(matches) == 1 and sum(
+                    other.get("role") == "user" and other.get("content") == content
+                    and _normalize_observed_at(other.get("timestamp")) == stamp for other in messages
+                ) == 1:
+                    stored = matches[0]
             if (stored and stored["content"] == content
                     and stored.get("conversation_id") in ("", self._conversation_id)
                     and (stored["session_id"] == self._session_id
                          or self._identity_anchor_owned(stored, self._load_compression_carry_ranges()))
-                    and is_known_head_copy(getattr(self._store, "connection", None), stored)):
+                    and (parts := known_head_copy_parts(getattr(self._store, "connection", None), stored)) is not None):
+                prefix_end, source_id = parts
+                if replayed_head_parts is not None and source_id is not None and source_id not in replayed_sources:
+                    source = self._store.get(source_id)
+                    if source is None:
+                        kept.append(row)
+                        continue
+                    replayed_sources.add(source_id)
+                    if not any(other.get("role") == "user" and other.get("content") == source["content"]
+                               for other in messages):
+                        # Replay the two constituents. The leaf sees the original user text
+                        # with its own lineage, and a no-leaf exit still has the summary head.
+                        prefix = {"role": "user", "content": content[:prefix_end]}
+                        user = self._store.to_openai_msg(source)
+                        if source["observed_at"] is not None:
+                            user["timestamp"] = source["observed_at"]
+                        kept.extend((prefix, user))
+                        replayed_head_parts.append(prefix)
+                changed = True
                 continue
             kept.append(row)
-        return messages if len(kept) == len(messages) else kept
+        return kept if changed else messages
 
     @payload_lookup_scope()
     def _assemble_context(
