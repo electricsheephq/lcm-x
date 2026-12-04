@@ -324,9 +324,11 @@ def host_expected(rows, group, markers, strip, scored=None):
     carrier verified in the store and goes on with the user's own text is that text (``strip``): one occurrence with
     a row of the same text and timestamp. A merged row of a text the lineage also holds at another timestamp may be
     the host's merged copy of that row (a rotation handoff stamps it anew) or a resend: it is not counted, and it is
-    listed for a hand check (``merged_carrier_repeat``), unless it opens an in-place compaction's block (the row before
-    it in its session, by id, is archived: compacted = 1, active = 0), which makes it that compaction's own copy: then it
-    is returned apart, not a hand check; a text held only by merged rows counts its first. A row that begins
+    listed for a hand check (``merged_carrier_repeat``), unless it is its compaction's copy of a row that compaction
+    archived: the rows just before it in its session (by id) are archived (compacted = 1, active = 0), one of them is a
+    user row of its text, and no displayed plain row after it holds that text at that archived row's stamp (a same-stamp
+    carried copy would be the row's copy instead). Such a row is returned apart, not a hand check; a text held only by
+    merged rows counts its first. A row that begins
     with one of LCM-X's prefix carriers (objective, task list, overflow recovery) is not expected: where such a carrier
     ends is not marked (``todo_expected`` expects a stored copy of a displayed todo row). ``scored``: the sessions in the audit window; only their rows are expected, and an identity's
     copies in an unscored segment of the lineage (a row carried from a parent that started before the window) are the
@@ -336,12 +338,21 @@ def host_expected(rows, group, markers, strip, scored=None):
     per_segment, first, plain, merged = Counter(), {}, set(), set()
     merged_rows, earlier_texts = defaultdict(list), defaultdict(list)  # for the hand-check detectors only
     carried = in_place_carried_ids(rows, strip, prefixes, _todo_header())
-    opens, last = set(), {}  # host ids whose previous row in the session (by id) is archived by an in-place compaction
+    by_session = defaultdict(list)
     for row in rows:
-        before = last.get(row[1])
-        if before is not None and not before[6] and before[11] == 0 and before[12] == 1:
-            opens.add(row[0])
-        last[row[1]] = row
+        by_session[row[1]].append(row)
+    position = {row[0]: i for seq in by_session.values() for i, row in enumerate(seq)}
+
+    def compaction_copy(row, text):  # see the docstring: a merged row that is its compaction's copy of an archived row
+        sid, seq, want = row[1], by_session[row[1]], multiset.norm(text or "")
+        block, j = [], position[row[0]] - 1
+        while j >= 0 and not seq[j][6] and seq[j][11] == 0 and seq[j][12] == 1:
+            block.append(seq[j])
+            j -= 1
+        later = {(multiset.norm(r[3] or ""), r[7]) for r in seq[position[row[0]] + 1:]
+                 if r[2] == "user" and r[9] and not r[6] and strip(r[3], sid) == r[3]}
+        return bool(want) and any(r[2] == "user" and multiset.norm(strip(r[3], sid) or "") == want
+                                  and (want, r[7]) not in later for r in block)
     for row in rows:
         rid, sid, role, content, calls, call_id, summary, ts, tool_name, displayed = row[:10]
         if summary or not displayed or rid in carried:
@@ -385,8 +396,9 @@ def host_expected(rows, group, markers, strip, scored=None):
     compaction_copies = []
     for (g, _text), identities in by_text.items():
         dropped = [i for i in identities[1:] if i not in plain]
-        listed = [i for i in dropped if first[i][0][0] not in opens]
-        compaction_copies += [first[i][0][0] for i in dropped if first[i][0][0] in opens]
+        copy = {i: compaction_copy(first[i][0], first[i][1]) for i in dropped}
+        listed = [i for i in dropped if not copy[i]]
+        compaction_copies += [first[i][0][0] for i in dropped if copy[i]]
         if listed:
             hand_checks.append({"reason": "merged_carrier_repeat", "lineage": g,
                                 "host_ids": sorted(first[i][0][0] for i in listed)})

@@ -1601,19 +1601,22 @@ def test_only_a_same_stamp_same_text_copy_before_the_todo_header_is_excused(tmp_
 
 
 # -- X12: a merged carrier that opens an in-place compaction's block is that compaction's copy ------------------------
-@pytest.mark.parametrize(("before", "copy"), [
-    ({"_active": 0, "_compacted": 1}, True),  # the rows before it were archived by the compaction it opens
-    ({"_active": 0, "_compacted": 0}, False),  # rewound by an undo, not archived: still a hand check
-    ({}, False),  # displayed rows before it: a later send or a merged copy, a hand check as before
-], ids=["after-archived", "after-undone", "after-displayed"])
-def test_a_merged_carrier_opening_a_compacted_block_is_the_compactions_copy(tmp_path, before, copy):
+@pytest.mark.parametrize(("before", "copy", "text", "claimed"), [
+    ({"_active": 0, "_compacted": 1}, True, "continue", False),  # it copies a row the compaction it opens archived
+    ({"_active": 0, "_compacted": 0}, False, "continue", False),  # rewound by an undo, not archived: a hand check
+    ({}, False, "continue", False),  # displayed rows before it: a later send or a merged copy, a hand check as before
+    ({"_active": 0, "_compacted": 1}, False, "something else", False),  # the block archived another text
+    ({"_active": 0, "_compacted": 1}, False, "continue", True),  # the archived row's own same-stamp copy follows
+], ids=["after-archived", "after-undone", "after-displayed", "archived-other-text", "archived-row-claimed"])
+def test_a_merged_carrier_opening_a_compacted_block_is_the_compactions_copy(tmp_path, before, copy, text, claimed):
     # An earlier displayed "continue" makes the merged row a repeat of its text; the rows just before the merged row
     # decide whether it opens a compacted block.
     earlier = [("S1", dict(u("continue"), _ts=T0 - 50)), ("S1", dict(a("ok first"), _ts=T0 - 49))]
-    originals = [("S1", dict(u("continue"), _ts=T0, **before)), ("S1", dict(a("ok"), _ts=T0 + 1, **before))]
+    originals = [("S1", dict(u(text), _ts=T0, **before)), ("S1", dict(a("ok"), _ts=T0 + 1, **before))]
     merged = {"role": "user", "content": CARRIER + "\n\n" + S + " continue", "_ts": T0 + 100}
+    after = [("S1", dict(u(text), _ts=T0))] if claimed else []  # a same-stamp carried copy of the archived row
     displayed = earlier + (originals if before.get("_compacted", 1) else [])
-    out = Home(tmp_path, ONE, earlier + originals + [("S1", merged)],
+    out = Home(tmp_path, ONE, earlier + originals + [("S1", merged)] + after,
                stored=[(s, {k: v for k, v in m.items() if not k.startswith("_")}) for s, m in displayed],
                nodes=NODE).run()
     repeat = {"reason": "merged_carrier_repeat", "lineage": "S1", "host_ids": [5]}
