@@ -1128,8 +1128,10 @@ def test_long_text_default_is_unchanged_and_its_size_follows_the_flag():
 def test_paste_prompts_are_fixed_by_the_plan_and_cycle_the_long_bank():
     longs = drive.CATS["long"]
     assert drive.paste_prompts(longs[0], 1) == [longs[0]]
-    assert drive.paste_prompts(longs[-1], 3) == [longs[-1], longs[0], longs[1]]
+    assert drive.paste_prompts(longs[-1], 3) == [longs[27], longs[28], longs[29]]  # (29 * 3 + j) % 30
     assert len(set(drive.paste_prompts(longs[5], 4))) == 4
+    for k in range(len(longs) // 5 - 1):  # consecutive compress ops share no paste
+        assert not set(drive.paste_prompts(longs[k], 5)) & set(drive.paste_prompts(longs[k + 1], 5))
 
 
 @pytest.mark.parametrize("slot", ["A1", "T1"])

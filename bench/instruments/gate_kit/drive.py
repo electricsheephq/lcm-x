@@ -128,10 +128,12 @@ def prompt_text(index: int, workdir: Path, paste_chars: int = LONG_CHARS) -> str
 
 
 def paste_prompts(first: int, pastes: int) -> list[int]:
-    """The long prompts of one compress op: its planned one, then the next ``pastes - 1`` in the bank, cyclically.
-    Fixed by the plan and the flag, so both arms send the same prompts."""
+    """The long prompts of one compress op: the ``pastes`` long prompts from position ``k * pastes`` of the long bank,
+    cyclically, where ``k`` is the position of the op's planned long prompt. Consecutive ops (consecutive ``k``) share
+    no paste for ``len(CATS["long"]) // pastes`` ops; one paste per op is the planned prompt itself. Fixed by the plan and
+    the flag, so both arms send the same prompts."""
     at = CATS["long"].index(first)
-    return [CATS["long"][(at + j) % len(CATS["long"])] for j in range(pastes)]
+    return [CATS["long"][(at * pastes + j) % len(CATS["long"])] for j in range(pastes)]
 
 
 def write_notes(workdir: Path) -> None:
