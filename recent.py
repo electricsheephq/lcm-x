@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import sqlite3
+from bisect import bisect_right
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, TYPE_CHECKING
 
@@ -190,12 +191,12 @@ def _recent_leaf_sections(
     window: RecentPeriodWindow,
     requested_scope: str,
     limit: int,
-) -> list[dict[str, Any]]:
+) -> tuple[list[dict[str, Any]], list[tuple[int, str]]]:
     """Load fallback nodes without retaining their TEMP-staging snapshot."""
     with engine._dag._db_lock:
         connection = engine._dag.connection
         if connection is None:
-            return []
+            return [], []
         with _sqlite_savepoint(connection):
             return _recent_leaf_sections_staged(
                 engine,
@@ -210,10 +211,10 @@ def _recent_leaf_sections_staged(
     window: RecentPeriodWindow,
     requested_scope: str,
     limit: int,
-) -> list[dict[str, Any]]:
+) -> tuple[list[dict[str, Any]], list[tuple[int, str]]]:
     connection = engine._dag.connection
     if connection is None:
-        return []
+        return [], []
     # Include retained higher-depth/carry-forward summaries, not just depth-0
     # current-session leaves, mirroring how lcm_grep/describe select across
     # depths and retained lineage (maintainer #389 blocker 2).
@@ -253,9 +254,9 @@ def _recent_leaf_sections_staged(
                     "bound; returning no partial frontier",
                     _tools._LCM_RECENT_FRONTIER_WORK_LIMIT,
                 )
-                return []
+                return [], []
             if not id_rows:
-                return []
+                return [], []
 
             connection.execute(
                 "CREATE TEMP TABLE IF NOT EXISTS lcm_recent_frontier_ids "
@@ -293,7 +294,7 @@ def _recent_leaf_sections_staged(
             "LCM recent fallback or transitive lineage read failed closed",
             exc_info=True,
         )
-        return []
+        return [], []
 
     candidates: list[CoverageNode] = []
     by_id: dict[int, sqlite3.Row] = {}
@@ -327,11 +328,11 @@ def _recent_leaf_sections_staged(
             for node in canonical_frontier(
                 candidates, source_lineage=source_lineage
             )
-        ][:limit]
+        ]
     except Exception:
         logger.debug("LCM recent canonical frontier failed closed", exc_info=True)
-        return []
-    return [
+        return [], []
+    sections = [
         {
             "kind": "leaf_summary",
             "node_id": int(row[0]),
@@ -342,8 +343,10 @@ def _recent_leaf_sections_staged(
             "content": str(row[2] or ""),
             "content_truncated": False,
         }
-        for row in frontier_rows
+        for row in frontier_rows[:limit]
     ]
+    omitted = [(int(row[0]), str(row[1])) for row in frontier_rows[limit:]]
+    return sections, omitted
 
 
 def _recent_rollup_sections(rollups: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -422,6 +425,97 @@ def _bounded_recent_json(response: dict[str, Any], sections: list[dict[str, Any]
     return encode()
 
 
+def _bounded_recent_fallback_json(
+    response: dict[str, Any],
+    sections: list[dict[str, Any]],
+    omitted_by_limit: list[tuple[int, str]],
+    current_session_id: str,
+) -> str:
+    cap = _tools._LCM_RECENT_MAX_RESPONSE_CHARS
+    kept = len(sections)
+    response.update(
+        sections=sections,
+        total_sections=kept + len(omitted_by_limit),
+        returned_sections=kept,
+        truncated=bool(omitted_by_limit),
+    )
+    response["provenance"]["rollups"] = []
+
+    def encode() -> str:
+        return json.dumps(response, ensure_ascii=False)
+
+    if not omitted_by_limit and sum(len(section["content"]) for section in sections) <= cap:
+        original = encode()
+        if len(original) <= cap:
+            return original
+
+    response["truncated"] = True
+    response["shortened_sections_note"] = (
+        "Use lcm_expand with node_id to open the sources of shortened or listed omitted sections. "
+        "Pass session_id from the section or omitted_node_sessions for another session."
+    )
+    omitted = omitted_by_limit.copy()
+
+    def set_preview(length: int) -> None:
+        response["sections"] = [
+            dict(
+                section,
+                content=section["content"][:length],
+                content_truncated=len(section["content"]) > length,
+            )
+            for section in sections[:kept]
+        ]
+        response["returned_sections"] = kept
+
+    def encode_with_omissions(count: int) -> str:
+        if omitted:
+            listed = omitted[:count]
+            response["omitted_node_ids"] = [node_id for node_id, _ in listed]
+            sessions = {node_id: sid for node_id, sid in listed if sid != current_session_id}
+            if sessions:
+                response["omitted_node_sessions"] = sessions
+            else:
+                response.pop("omitted_node_sessions", None)
+            if count < len(omitted):
+                response["omitted_node_ids_truncated"] = True
+            else:
+                response.pop("omitted_node_ids_truncated", None)
+        return encode()
+
+    set_preview(0)
+    # Keep as many section headers as fit, then spend the remaining space on
+    # omitted IDs before previews. Check both list shapes because the complete
+    # list can be shorter than the empty list plus its truncation flag.
+    while (
+        kept
+        and len(encode_with_omissions(0)) > cap
+        and len(encode_with_omissions(len(omitted))) > cap
+    ):
+        kept -= 1
+        section = sections[kept]
+        omitted.insert(0, (section["node_id"], section["session_id"]))
+        set_preview(0)
+
+    if len(encode_with_omissions(len(omitted))) > cap:
+        # Partial lists always carry the flag, so adding IDs only grows the JSON.
+        count = bisect_right(
+            range(1, len(omitted)), False,
+            key=lambda count: len(encode_with_omissions(count)) > cap,
+        )
+        encode_with_omissions(count)
+
+    def preview_overflows(length: int) -> bool:
+        set_preview(length)
+        return len(encode()) > cap
+
+    longest = max((len(section["content"]) for section in sections[:kept]), default=0)
+    # Each extra preview character grows the serialized section, including when
+    # a section becomes complete and its flag changes from true to false.
+    length = bisect_right(range(1, min(longest, cap) + 1), False, key=preview_overflows)
+    set_preview(length)
+    return encode()
+
+
 def lcm_recent(args: Dict[str, Any], **kwargs: Any) -> str:
     """Serve conversation rollups or fall back; cross-session rollups are future work."""
     engine = _tools._require_engine(kwargs)
@@ -452,10 +546,6 @@ def lcm_recent(args: Dict[str, Any], **kwargs: Any) -> str:
     rollup_scope = engine.current_session_id
     rollups, fallback_reason = _recent_ready_rollups(engine, window, rollup_scope)
     fallback = not rollups
-    if fallback:
-        sections = _recent_leaf_sections(engine, window, requested_scope, limit)
-    else:
-        sections = _recent_rollup_sections(rollups)[:limit]
 
     response: dict[str, Any] = {
         "period": window.period,
@@ -479,4 +569,8 @@ def lcm_recent(args: Dict[str, Any], **kwargs: Any) -> str:
         response["fallback_reason"] = fallback_reason
     if requested_limit > _tools._LCM_RECENT_HARD_LIMIT_CAP:
         response["limit_clamped_from"] = requested_limit
+    if fallback:
+        sections, omitted = _recent_leaf_sections(engine, window, requested_scope, limit)
+        return _bounded_recent_fallback_json(response, sections, omitted, str(rollup_scope))
+    sections = _recent_rollup_sections(rollups)[:limit]
     return _bounded_recent_json(response, sections)

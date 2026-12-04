@@ -307,7 +307,7 @@ def test_lcm_recent_limit_order_and_response_char_bound(recent_parts):
     engine, _store = recent_parts
     engine._config.temporal_rollups_enabled = False
     target_day = date(2026, 7, 15)
-    _add_leaf(engine._dag, engine.current_session_id, target_day, "older " * 6000, timestamp=_timestamp(target_day, 8))
+    oldest_id = _add_leaf(engine._dag, engine.current_session_id, target_day, "older " * 6000, timestamp=_timestamp(target_day, 8))
     newest_id = _add_leaf(
         engine._dag,
         engine.current_session_id,
@@ -315,15 +315,17 @@ def test_lcm_recent_limit_order_and_response_char_bound(recent_parts):
         "newer " * 6000,
         timestamp=_timestamp(target_day, 20),
     )
-    _add_leaf(engine._dag, engine.current_session_id, target_day, "middle", timestamp=_timestamp(target_day, 12))
+    middle_id = _add_leaf(engine._dag, engine.current_session_id, target_day, "middle", timestamp=_timestamp(target_day, 12))
 
     raw = lcm_recent({"period": "date:2026-07-15", "limit": 2}, engine=engine)
     result = json.loads(raw)
 
     assert len(raw) <= 20_000
-    assert result["total_sections"] == 2
-    assert len(result["sections"]) <= 2
-    assert result["sections"][0]["node_id"] == newest_id
+    assert result["total_sections"] == 3
+    assert [section["node_id"] for section in result["sections"]] == [newest_id, middle_id]
+    assert result["sections"][0]["content_truncated"] is True
+    assert result["sections"][1]["content"] == "middle"
+    assert result["omitted_node_ids"] == [oldest_id]
     assert result["truncated"] is True
 
 
@@ -694,11 +696,12 @@ def test_recent_fallback_releases_snapshot_before_later_dag_write(recent_parts):
     assert connection is not None
     window = parse_recent_period("date:2026-07-15", now=NOW)
 
-    sections = recent_module._recent_leaf_sections(
+    sections, omitted = recent_module._recent_leaf_sections(
         engine, window, "conversation", 10
     )
 
     assert [section["node_id"] for section in sections] == [first_id]
+    assert omitted == []
     assert connection.in_transaction is False
     with sqlite3.connect(engine._dag.db_path) as independent:
         independent.execute(
@@ -752,7 +755,7 @@ def test_recent_fallback_releases_transaction_on_lineage_exception(
     monkeypatch.setattr(recent_module, "load_source_lineage", fail_lineage)
     assert recent_module._recent_leaf_sections(
         engine, window, "conversation", 10
-    ) == []
+    ) == ([], [])
     assert connection.in_transaction is False
 
 
