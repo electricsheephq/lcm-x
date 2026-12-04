@@ -1,0 +1,136 @@
+"""Resumable doctor backfill and read-only census of exact message copies."""
+
+import hashlib
+import json
+import time
+
+from .store import (
+    MESSAGE_COPY_TABLE,
+    ensure_message_copy_table,
+    hidden_copy_clause,
+    message_copy_table_exists,
+    same_message_copy_sql,
+)
+
+
+def _encode_blob(value):
+    # Legacy SQLite BLOB values are distinct from text and have no native JSON type.
+    if isinstance(value, bytes):
+        return {"blob_hex": value.hex()}
+    raise TypeError(f"unsupported stored message value: {type(value).__name__}")
+
+
+def content_hash(role, content, tool_call_id, tool_calls, tool_name) -> str:
+    encoded = json.dumps(
+        [role, content, tool_call_id, tool_calls, tool_name],
+        ensure_ascii=False, separators=(",", ":"), default=_encode_blob,
+    )
+    return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+
+
+def mark_copies(store, *, batch_rows=2000, max_batches=None, time_budget_s=None) -> dict:
+    """Hash new rows in short transactions, advancing the cursor with each commit."""
+    if batch_rows <= 0:
+        raise ValueError("batch_rows must be positive")
+    conn = store.connection
+    deadline = None if time_budget_s is None else time.monotonic() + time_budget_s
+    rows_hashed = copies_marked = batches = 0
+    cursor_sql = f"(SELECT COALESCE(MAX(store_id), 0) FROM {MESSAGE_COPY_TABLE})"
+    canonical_sql = f"""
+        SELECT k.store_id
+        FROM {MESSAGE_COPY_TABLE} c
+        JOIN messages k ON k.store_id = c.store_id
+        JOIN messages m ON m.store_id = ?
+        WHERE c.content_hash = ? AND c.copy_of IS NULL AND k.store_id < m.store_id
+          AND {same_message_copy_sql('k', 'm')}
+        ORDER BY c.store_id LIMIT 1
+    """
+    while (max_batches is None or batches < max_batches) and (deadline is None or time.monotonic() < deadline):
+        with store.atomic(immediate=True):
+            if not batches:
+                ensure_message_copy_table(conn)
+            rows = conn.execute(
+                f"SELECT store_id, role, content, tool_call_id, tool_calls, tool_name FROM messages "
+                f"WHERE store_id > {cursor_sql} ORDER BY store_id LIMIT ?", (batch_rows,),
+            ).fetchall()
+            marked_at = time.time()
+            for store_id, *fields in rows:
+                digest = content_hash(*fields)
+                canonical = conn.execute(canonical_sql, (store_id, digest)).fetchone()
+                conn.execute(
+                    f"INSERT INTO {MESSAGE_COPY_TABLE} (store_id, content_hash, copy_of, marked_at) VALUES (?, ?, ?, ?)",
+                    (store_id, digest, canonical[0] if canonical else None, marked_at),
+                )
+                copies_marked += canonical is not None
+        if not rows:
+            break
+        rows_hashed += len(rows)
+        batches += 1
+        if len(rows) < batch_rows:
+            break
+    cursor = cursor_sql if message_copy_table_exists(conn) else "0"
+    remaining = conn.execute(f"SELECT COUNT(*) FROM messages WHERE store_id > {cursor}").fetchone()[0]
+    return dict(rows_hashed=rows_hashed, copies_marked=copies_marked, rows_remaining=remaining,
+                batches=batches, complete=remaining == 0)
+
+
+def copy_census(conn) -> dict:
+    total = conn.execute("SELECT COUNT(*) FROM messages").fetchone()[0]
+    visible, _ = hidden_copy_clause(conn)
+    if not visible:
+        return dict(rows_total=total, rows_hashed=0, rows_unhashed=total, copies_marked=0,
+                    copies_by_role={}, stale_markers=0, table_present=False)
+    hashed, marked = conn.execute(
+        # Markers of rows that no longer exist (forget, purge) are neither hashed rows nor stale markers.
+        f"SELECT COUNT(m.store_id), COUNT(CASE WHEN m.store_id IS NOT NULL THEN c.copy_of END) FROM {MESSAGE_COPY_TABLE} c "
+        "LEFT JOIN messages m ON m.store_id = c.store_id"
+    ).fetchone()
+    by_role = dict(conn.execute(
+        f"SELECT m.role, COUNT(*) FROM {MESSAGE_COPY_TABLE} marker "
+        f"JOIN messages m ON m.store_id = marker.store_id "
+        f"WHERE marker.copy_of IS NOT NULL AND NOT ({visible}) GROUP BY m.role ORDER BY m.role"
+    ))
+    copies = sum(by_role.values())
+    return dict(rows_total=total, rows_hashed=hashed, rows_unhashed=total - hashed, copies_marked=copies,
+                copies_by_role=by_role, stale_markers=marked - copies, table_present=True)
+
+
+def copy_occurrences(conn, canonical_ids) -> dict:
+    """For kept rows, the live copies marked against them: ``{id: (count, latest_store_id, latest_timestamp)}``.
+
+    A copy counts only while it is still the same message as its kept row (the check the search filter
+    uses), so a stale marker never inflates the count. Ids with no live copy are absent."""
+    ids = sorted({int(store_id) for store_id in canonical_ids})
+    if not ids or not message_copy_table_exists(conn):
+        return {}
+    rows = conn.execute(
+        f"""
+        SELECT c.copy_of, COUNT(*), MAX(m.store_id), m.timestamp
+        FROM json_each(?) wanted
+        JOIN {MESSAGE_COPY_TABLE} c ON c.copy_of = wanted.value
+        JOIN messages k ON k.store_id = c.copy_of
+        JOIN messages m ON m.store_id = c.store_id
+        WHERE m.store_id > k.store_id AND {same_message_copy_sql('k', 'm')}
+        GROUP BY c.copy_of
+        """,
+        (json.dumps(ids),),
+    )
+    # SQLite takes a bare column next to a single MAX() from the row that holds the maximum.
+    return {int(kept): (int(count), int(latest), timestamp) for kept, count, latest, timestamp in rows}
+
+
+def hidden_copies(conn, store_ids, time_from=None, time_to=None) -> set:
+    """The ids among ``store_ids`` that the copy filter would hide: rows whose earlier, byte-equal kept row
+    exists and falls inside the time window. For rows that never pass through ``MessageStore.search``
+    (summary sources, for example); it re-applies only the time window to the kept row."""
+    ids = sorted({int(store_id) for store_id in store_ids})
+    if not ids:
+        return set()
+    visible, args = hidden_copy_clause(conn, "m", time_from, time_to)
+    if not visible:
+        return set()
+    return {int(row[0]) for row in conn.execute(
+        f"SELECT m.store_id FROM json_each(?) wanted JOIN messages m ON m.store_id = wanted.value "
+        f"WHERE NOT ({visible})",
+        (json.dumps(ids), *args),
+    )}

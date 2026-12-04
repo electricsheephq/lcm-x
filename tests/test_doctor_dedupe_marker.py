@@ -1,0 +1,78 @@
+"""`/lcm doctor dedupe` and `mark` (#3259), and the read helpers the recall filter uses."""
+
+from types import SimpleNamespace
+
+import pytest
+
+from hermes_lcm import doctor_dedupe, message_copy
+from hermes_lcm.message_copy import copy_occurrences, hidden_copies, mark_copies
+from hermes_lcm.store import MessageStore, message_copy_table_exists
+
+
+@pytest.fixture
+def store(tmp_path):
+    instance = MessageStore(tmp_path / "messages.db")
+    try:
+        yield instance
+    finally:
+        instance.close()
+
+
+def append(store, content="orchard 札幌", *, session="session", role="user", timestamp=100):
+    store_id = store.append(session, {"role": role, "content": content}, source="cli", conversation_id="conversation")
+    with store.atomic():
+        store.connection.execute("UPDATE messages SET timestamp=? WHERE store_id=?", (timestamp, store_id))
+    return store_id
+
+
+def test_census_is_read_only_and_mark_resumes(store, monkeypatch):
+    engine = SimpleNamespace(_store=store)
+    first = append(store, timestamp=1)
+    for i in range(4):
+        append(store, timestamp=2 + i)
+    text = doctor_dedupe._doctor_dedupe_text(engine)
+    assert "table_present: false" in text and "rows_unhashed: 5" in text
+    assert not message_copy_table_exists(store.connection)
+
+    real = message_copy.mark_copies
+    monkeypatch.setattr(doctor_dedupe, "mark_copies",
+                        lambda store, time_budget_s: real(store, batch_rows=2, max_batches=1))
+    partial = doctor_dedupe._doctor_dedupe_mark_text(engine)
+    assert "complete: false" in partial and "Run /lcm doctor dedupe mark again to resume." in partial
+    monkeypatch.setattr(doctor_dedupe, "mark_copies", real)
+    done = doctor_dedupe._doctor_dedupe_mark_text(engine)
+    assert "complete: true" in done
+    text = doctor_dedupe._doctor_dedupe_text(engine)
+    assert "copies_marked: 4" in text and 'copies_by_role: {"user": 4}' in text
+    assert store.connection.execute("SELECT COUNT(*) FROM messages").fetchone()[0] == 5
+    assert first
+
+
+def test_copy_occurrences_counts_live_copies_with_the_latest(store):
+    kept = append(store, timestamp=10)
+    copies = [append(store, timestamp=t) for t in (20, 30, 40)]
+    other = append(store, "different", timestamp=50)
+    assert copy_occurrences(store.connection, [kept]) == {}  # no table yet
+    mark_copies(store)
+    assert copy_occurrences(store.connection, [kept, other, copies[0]]) == {kept: (3, copies[-1], 40.0)}
+    # A copy whose text changed is no longer counted, so the latest moves back.
+    with store.atomic():
+        store.connection.execute("UPDATE messages SET content='edited' WHERE store_id=?", (copies[-1],))
+    assert copy_occurrences(store.connection, [kept]) == {kept: (2, copies[1], 30.0)}
+    assert store.connection.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='index' AND name='idx_lcm_message_copy_of'").fetchone()
+
+
+def test_hidden_copies_applies_the_time_window_to_the_kept_row(store):
+    kept = append(store, timestamp=10)
+    copy = append(store, timestamp=20)
+    lone = append(store, "lone", timestamp=30)
+    assert hidden_copies(store.connection, [kept, copy, lone]) == set()  # no table yet
+    mark_copies(store)
+    assert hidden_copies(store.connection, [kept, copy, lone]) == {copy}
+    # The kept row is outside the window: the copy stays visible.
+    assert hidden_copies(store.connection, [copy], time_from=15) == set()
+    assert hidden_copies(store.connection, [copy], time_to=15) == {copy}
+    with store.atomic():
+        store.connection.execute("DELETE FROM messages WHERE store_id=?", (kept,))
+    assert hidden_copies(store.connection, [copy]) == set()
