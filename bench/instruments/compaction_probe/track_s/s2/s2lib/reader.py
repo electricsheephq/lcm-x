@@ -3,8 +3,9 @@
 JSON tool protocol over the PUBLIC LCM tools, dispatched through `LCMEngine.handle_tool_call` -> tools.py on a clone."""
 from __future__ import annotations
 
-import json, re, shutil, sys, time, urllib.error, urllib.request, uuid  # noqa: E401
+import json, os, re, shutil, sys, time, urllib.error, urllib.request, uuid  # noqa: E401
 from pathlib import Path
+import unicodedata
 
 READER_TIMEOUT_S, RUNAWAY_GUARD = 600, 20
 PUBLIC_TOOLS = (
@@ -12,6 +13,7 @@ PUBLIC_TOOLS = (
     "lcm_recent", "lcm_compile_evidence", "lcm_evidence_pack", "lcm_compute",
 )
 OPEN_BATCH_SEPARATOR = "\n\nProbe batch:\n"
+SINGLE_PROBE_SEPARATOR = "\n\nQuestion:\n"
 TOOL_RESULT_PREFIX = "Tool result for "
 # Windows for the C0 UNAVAILABLE rule only (plugin token counter, minus an answer reserve). glm = ASSUMPTION.
 READER_WINDOW, ANSWER_RESERVE = {"astra-low": 272_000, "sol-low": 272_000, "glm": 200_000}, 16_000
@@ -80,7 +82,11 @@ class AstraLowReader:
         base = self.scratch / uuid.uuid4().hex[:12]
         (work := base / "work").mkdir(parents=True)
         prompt, out = base / "prompt.txt", base / "last.txt"
-        self.request_prompt = "Answer from the conversation below only; use no shell or file tools.\n\n" + flatten(system, view) + convo
+        if turns and SINGLE_PROBE_SEPARATOR in turns[0]:
+            preface = "Answer from the conversation below and from the LCM history tools listed after it; use no shell or file tools.\n\n"
+        else:
+            preface = "Answer from the conversation below only; use no shell or file tools.\n\n"
+        self.request_prompt = preface + flatten(system, view) + convo
         prompt.write_text(self.request_prompt)
         cmd = ["codex", "exec", "--ephemeral", "--skip-git-repo-check", "--sandbox", "read-only", "-m", self.MODEL,
                "-c", f"model_reasoning_effort={self.EFFORT}", "--output-last-message", str(out), "-"]
@@ -104,6 +110,14 @@ class AstraLowReader:
 
 class SolLowReader(AstraLowReader):
     MODEL, EFFORT = "gpt-6.1-sol", "low"
+    EFFORTS = ("low", "medium")  # S2_READER_EFFORT; the run card sets it, the read-back checks it
+
+    def __init__(self, scratch: Path):
+        super().__init__(scratch)
+        effort = os.environ.get("S2_READER_EFFORT", self.EFFORT)
+        if effort not in self.EFFORTS:
+            raise SystemExit(f"S2_READER_EFFORT must be one of {', '.join(self.EFFORTS)}, got {effort!r}")
+        self.EFFORT = effort
 
 def parse_json_obj(text: str):
     t = re.sub(r"^```(?:json)?|```$", "", (text or "").strip(), flags=re.M).strip()
@@ -192,3 +206,82 @@ def answer(reader, system, view, batch_prompt, tools_engine=None, schemas=None, 
         meta["budget_refusals"] += 1  # another request in place of the forced final answer
         return None, meta
     return _answers(obj.get("answer") if isinstance(obj, dict) and isinstance(obj.get("answer"), dict) else obj), meta
+
+
+def is_abstain(answer):
+    """Match the exact abstention after the scorer's case, space and punctuation folding."""
+    return isinstance(answer, str) and "".join(
+        c for c in answer.casefold() if not c.isspace() and not unicodedata.category(c).startswith("P")
+    ) == "idontknow"
+
+
+def answer_single(reader, system, view, probe_id, question, tools_engine, schemas, guidance, count_tokens=len,
+                  tool_budget=None):
+    """Answer one paired probe and account for only its calls and tool replies."""
+    t0 = time.monotonic()
+    meta = dict(tool_calls=0, tool_log=[], tool_results=[], tokens_read_back=0, runaway_guard_hit=False,
+                budget_refusals=0, budget_spent=False, reader_calls=[], attribution="probe")
+    budget = RUNAWAY_GUARD if tool_budget is None else tool_budget
+    turns = [
+        "These tools read the stored history of the conversation above:\n"
+        + json.dumps(schemas, ensure_ascii=False) + "\n\nRecall guidance:\n" + guidance
+        + '\n\nReply with exactly one JSON object: either one tool call {"tool": "<name>", "args": {...}} '
+          'or the final answer {"answer": "<answer string>"} (use I don\'t know for ABSTAIN).'
+        + SINGLE_PROBE_SEPARATOR + f"{probe_id}: {question}"
+    ]
+    replies = []
+    while True:
+        reader.request_prompt = flatten(system, view) + "\n" + json.dumps(_convo(turns, replies), ensure_ascii=False)
+        try:
+            text, info = reader.ask(system, view, turns, replies)
+        except Exception as exc:
+            meta["reader_calls"].append(dict(prompt_tokens=count_tokens(reader.request_prompt), completion_tokens=0,
+                                             estimated=True))
+            exc.reader_calls = list(meta["reader_calls"])
+            exc.answer_meta = meta
+            raise
+        usage = info.get("usage")
+        if "throttle_retries" in info:
+            usage = dict(usage or {}, throttle_retries=info["throttle_retries"])
+        meta["reader_calls"].append(usage)
+        obj = parse_json_obj(text)
+        tool = obj.get("tool") if isinstance(obj, dict) else None
+        if not tool:
+            break
+        if meta["runaway_guard_hit"]:
+            meta["budget_refusals"] += 1
+            meta["budget_spent"] = True
+            break
+        replies.append(text)
+        if meta["tool_calls"] >= budget:
+            meta["runaway_guard_hit"] = True
+            meta["budget_refusals"] += 1
+            turns.append("Tool budget exhausted. Reply now with the final answer object.")
+            continue
+        meta["tool_calls"] += 1
+        c0 = time.monotonic()
+        args = obj.get("args")
+        status = "OK"
+        if tool not in PUBLIC_TOOLS or (args is not None and not isinstance(args, dict)):
+            status = "REFUSED"
+            result = json.dumps({"error": "tool must be public and args must be an object"})
+        else:
+            try:
+                result = tools_engine.handle_tool_call(tool, args or {})
+                payload = parse_json_obj(result)
+                if isinstance(payload, dict) and (payload.get("error") or payload.get("status") in ("error", "refused")):
+                    status = "REJECTED"
+            except Exception as exc:
+                status = "REJECTED"
+                result = json.dumps({"error": f"{type(exc).__name__}: {exc}"[:300]})
+        meta["tokens_read_back"] += count_tokens(result)
+        meta["tool_log"].append({"tool": tool, "args": args, "result_chars": len(result), "status": status,
+                                 "wall_s": round(time.monotonic() - c0, 2)})
+        meta["tool_results"].append(result)
+        turns.append(f"{TOOL_RESULT_PREFIX}{tool}:\n{result}")
+
+    meta.update(info, usage=usage, wall_s=round(time.monotonic() - t0, 2), raw_reply=text)
+    final = obj["answer"] if isinstance(obj, dict) and "answer" in obj else None
+    if isinstance(final, dict) and final.keys() == {probe_id}:
+        final = final[probe_id]
+    return final if isinstance(final, str) else None, meta

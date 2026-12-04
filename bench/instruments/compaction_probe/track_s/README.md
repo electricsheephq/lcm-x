@@ -44,8 +44,9 @@ Runs, stores, material, logs, credentials, and receipts are never source artifac
 `run_views.py` scores C0, C1, LCMX-fleet-rc3, and its open view from the same
 checkpoints. In paired mode the seam requires the exact pinned HEAD and checks
 Git status for tracked and untracked changes outside `bench/` and `tests/`.
-The open prompt now follows the answer format in the probe batch. Open results
-from before that prompt change are incomparable with current open results.
+Each paired open view starts from the plain answers and re-asks only exact
+abstentions, ignoring case, punctuation, and whitespace. The reader receives
+one question per prompt. Compare paired open results with runs using this protocol.
 The open view offers ten tools named by the product's tool descriptions and
 recall guidance. They are `lcm_grep`, `lcm_expand_query`, `lcm_describe`,
 `lcm_recall`, `lcm_expand`, `lcm_load_session`, `lcm_recent`,
@@ -77,11 +78,13 @@ view name, with or without the flag.
 Each file adds an `LCMX-fleet-rc3-open@<label>` view in `views.json`,
 `views.md` and the scorecard filenames. The label also applies when using a
 single file, which changes the name used by the earlier single-file driver.
-One replay freezes each checkpoint, then each open reader gets that same
-checkpoint and a separate per-batch tool budget. C0, C1 and plain run once
+One replay freezes each checkpoint. Each re-asked probe gets a fresh clone
+and its own tool budget, shared with its retry. C0, C1 and plain run once
 per checkpoint. The report records each variant's tools, guidance source,
 SHA-256 and character count, rejected and refused call totals per checkpoint,
-and score flips against plain. An open view
+and score flips against plain. The second-pass table shows how many probes
+were re-asked, searched, and recovered, along with trap abstention and reader
+usage. An open view
 and its named baseline must have matching tool lists and guidance hashes.
 For paired output, plain baseline eligibility uses the reader, summary lane
 and material.

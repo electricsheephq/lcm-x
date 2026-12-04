@@ -23,6 +23,9 @@ EXPECTED_TOOLS = {
     "lcm_grep", "lcm_expand_query", "lcm_describe", "lcm_recall", "lcm_expand", "lcm_load_session",
     "lcm_recent", "lcm_compile_evidence", "lcm_evidence_pack", "lcm_compute",
 }
+# Two checkpoints, each with up to 69 fresh clones per guidance variant.
+ONE_GUIDANCE_TIMEOUT_S = 120
+THREE_GUIDANCE_TIMEOUT_S = 300
 
 
 @pytest.fixture(scope="module")
@@ -67,7 +70,7 @@ def test_fake_views_share_checkpoints_and_scorer_truth(tmp_path, seed_env, defau
     out = tmp_path / "out"
     cmd = [sys.executable, "-B", str(TRACK / "run_views.py"), "--seed", "1", "--out", str(out),
            "--lane", "fake", "--reader", "fake", *default_guidance]
-    result = subprocess.run(cmd, env=seed_env, capture_output=True, text=True, timeout=90)
+    result = subprocess.run(cmd, env=seed_env, capture_output=True, text=True, timeout=ONE_GUIDANCE_TIMEOUT_S)
     assert result.returncode == 0, result.stdout + result.stderr
     table = views.load(out / "views.json")
     assert tuple(table) == ("seed", "lane", "reader", "material_sha256", "checkpoints", "offered_tools", "guidance")
@@ -104,13 +107,18 @@ def test_fake_views_share_checkpoints_and_scorer_truth(tmp_path, seed_env, defau
         plain = views.load(run / key / "assembled_context.json")
         opened = views.load(run / "views" / views.OPEN / key / "assembled_context.json")
         assert opened == plain
-        assert len(item["open_tools"]) == 8
+        assert len(item["open_tools"]) == 69
         assert set(tuple(d.values()) for d in item["open_tools"].values()) == {(1, 1, 0, 0, False)}
+        second_pass = item["views"][views.OPEN]["second_pass"]
+        assert [len(ids) for ids in second_pass["unknown_ids"].values()] == [60, 5, 4]
+        assert len(second_pass["searched"]) == 69 and second_pass["reader_calls"] == 138
         assert item["flips"] == {"open_only": [], "plain_only": [], "comparable": 60}
     markdown = (out / "views.md").read_text()
     assert markdown.count("0/60, 0/60") == 8
     assert all(tool in markdown for tool in EXPECTED_TOOLS)
     assert table["guidance"]["sha256"] in markdown
+    assert markdown.count("## Second pass (tool views)") == 1
+    assert f"| 176 | {views.OPEN} | 60/5/4 | 69 | 0 | 0 | 5 / 5 | 0 | 138 |" in markdown
 
     cp = run / "views" / "C0" / "cp-176"
     summary = views.load(cp / "summary.json")
@@ -165,9 +173,9 @@ elif mode == "window":
     reader.READER_WINDOW["fake"] = 0
     original = fakes.Reader.ask
     def ask(self, system, view, turns, replies):
-        if reader.OPEN_BATCH_SEPARATOR in turns[0]:
-            frame = turns[0].split(reader.OPEN_BATCH_SEPARATOR, 1)[0]
-            assert "\\n\\nRecall guidance:\\nUse the fixture index. café\\r\\n\\n\\nTo call a tool" in frame
+        if reader.SINGLE_PROBE_SEPARATOR in turns[0]:
+            frame = turns[0].split(reader.SINGLE_PROBE_SEPARATOR, 1)[0]
+            assert "\\n\\nRecall guidance:\\nUse the fixture index. café\\r\\n\\n\\nReply with exactly one JSON object:" in frame
             from hermes_lcm.guidance import get_recall_policy
             assert get_recall_policy() not in frame
         return original(self, system, view, turns, replies)
@@ -175,7 +183,7 @@ elif mode == "window":
 elif mode == "partial":
     original = fakes.OracleReader.ask
     def ask(self, system, view, turns, replies):
-        if reader.OPEN_BATCH_SEPARATOR in turns[0] and "\\nS1-F11-1: " in turns[0]:
+        if turns[0].partition(reader.SINGLE_PROBE_SEPARATOR)[2].startswith("S1-F11-1: "):
             return json.dumps({"tool": "lcm_grep", "args": {"query": "fixture", "limit": 1}}), {"usage": {}}
         return original(self, system, view, turns, replies)
     fakes.OracleReader.ask = ask
@@ -192,8 +200,8 @@ elif mode == "guidance":
     original = fakes.Reader.ask
     def ask(self, system, view, turns, replies):
         if not replies:
-            frame, sep, _batch = turns[0].partition(reader.OPEN_BATCH_SEPARATOR)
-            text = frame.partition("\\n\\nRecall guidance:\\n")[2].rsplit("\\n\\nTo call a tool", 1)[0]
+            frame, sep, _probe = turns[0].partition(reader.SINGLE_PROBE_SEPARATOR)
+            text = frame.partition("\\n\\nRecall guidance:\\n")[2].rsplit("\\n\\nReply with exactly one JSON object:", 1)[0]
             calls["frames"].append(text if sep else None)
         return original(self, system, view, turns, replies)
     fakes.Reader.ask = ask
@@ -219,7 +227,7 @@ def test_multiple_guidance_views_share_one_replay(tmp_path, monkeypatch, seed_en
 
     def replay(cmd, **kwargs):
         replays.append(cmd)
-        return real_run([*cmd[:2], "-c", VIEW_REPLAY, "guidance", *cmd[2:]], timeout=90, **kwargs)
+        return real_run([*cmd[:2], "-c", VIEW_REPLAY, "guidance", *cmd[2:]], timeout=THREE_GUIDANCE_TIMEOUT_S, **kwargs)
 
     monkeypatch.setattr(views.subprocess, "run", replay)
     assert views.main(["--seed", "1", "--out", str(out), "--lane", "fake", "--reader", "fake",
@@ -232,7 +240,7 @@ def test_multiple_guidance_views_share_one_replay(tmp_path, monkeypatch, seed_en
     replay_summary = views.load(run / "summary.json")
     calls = views.load(out / "calls.json")
     assert calls["summary_calls"] == sum(len(event["summariser_calls"]) for event in replay_summary["events"]) > 0
-    assert calls["frames"] == ([None] * 24 + [text for text in (*texts, policy) for _ in range(8)]) * 2
+    assert calls["frames"] == ([None] * 24 + [text for text in (*texts, policy) for _ in range(69)]) * 2
     assert len(list(run.rglob("store/lcm.db"))) == 2
     assert tuple(report["open_reader_settings"]) == tuple(names)
     for name, text, source in zip(names, (*texts, policy), ("file", "file", "product recall policy")):
@@ -252,7 +260,7 @@ def test_multiple_guidance_views_share_one_replay(tmp_path, monkeypatch, seed_en
             assert summary["guidance"] == report["open_reader_settings"][name]["guidance"]
             assert (out / "scores" / f"cp-{cp}-{name}.json").is_file()
             assert item["flips"][name] == dict(open_only=[], plain_only=[], comparable=60)
-            assert len(item["open_tools"][name]) == 8
+            assert len(item["open_tools"][name]) == 69
             assert all(batch["calls"] == 1 for batch in item["open_tools"][name].values())
             assert item["views"][name]["tool_totals"] == {"rejected": 0, "refused": 0}
             assert f"{cp} {name}" in markdown and f"{name} — Open-only correct" in markdown
@@ -316,7 +324,7 @@ def test_driver_reports_partial_unavailable_and_failed_views(
     real_run = subprocess.run
 
     def replay(cmd, **kwargs):
-        result = real_run([*cmd[:2], "-c", VIEW_REPLAY, mode, *cmd[2:]], timeout=90, **kwargs)
+        result = real_run([*cmd[:2], "-c", VIEW_REPLAY, mode, *cmd[2:]], timeout=ONE_GUIDANCE_TIMEOUT_S, **kwargs)
         if mode == "failed-view":
             summary_path = run_root / "views" / "C1" / "cp-304" / "summary.json"
             summary = views.load(summary_path)
@@ -339,9 +347,11 @@ def test_driver_reports_partial_unavailable_and_failed_views(
         cells = report["checkpoints"][cp]["views"]
         if mode == "partial":
             opened = cells[views.OPEN]
+            failed_key = "S1-B0.S1-F11-1"
             assert opened["status"] == "PARTIAL"
             assert opened["failed_batch_count"] == 1
-            assert opened["failed_batches"] == {"S1-B0": ["ValueError: unparseable reader answer"]}
+            assert opened["failed_batches"] == {failed_key: ["tool budget spent"]}
+            assert opened["unscored_probes"] == {"S1-F11-1": "tool budget spent"}
             assert opened["scorecard"] is None
             assert opened["raw_scorecard"] == f"scores/cp-{cp}-{views.OPEN}.raw.json"
             scores = views.load(out / opened["raw_scorecard"])
@@ -349,20 +359,21 @@ def test_driver_reports_partial_unavailable_and_failed_views(
             opened_run = run_root / "views" / views.OPEN / f"cp-{cp}"
             rows = [json.loads(line) for line in
                     (opened_run / "results.jsonl").read_text().splitlines()]
-            failed = [row for row in rows if row["batch_id"] == "S1-B0" and row["fact_class"]]
-            assert failed and all(row["answer"] is None for row in failed)
-            assert all(not scores["probes"][row["probe_id"]].get("success") for row in failed)
+            [failed] = [row for row in rows if row["batch_id"] == failed_key]
+            assert failed["answer"] is None and failed["second_pass"]["budget_spent"]
+            assert not scores["probes"][failed["probe_id"]].get("success")
             # A change in literal reach or correct counts flags a fixture, tool or scorer
             # regression. Open needs both store-ID and externalized-reference expansion.
             for name, correct, scored in (("C0", 60, 60), ("C1", 0, 60),
-                                          (views.PAIRED_ARM, 0, 60), (views.OPEN, 50, 50)):
+                                          (views.PAIRED_ARM, 0, 60), (views.OPEN, 59, 59)):
                 assert cells[name]["total"] == dict(literal=correct, correct=correct, right_value_given=correct,
                                                     scheduled=60, scored=scored)
-            calls = [call for attempt in views.load(opened_run / "answers" / "S1-B3.json")["attempts"]
+            calls = [call for receipt in (opened_run / "answers").glob("S1-B3.*.json")
+                     for attempt in views.load(receipt)["attempts"]
                      for call in attempt["tool_log"] if call["tool"] == "lcm_expand" and call["status"] == "OK"]
             assert {key for call in calls for key in call["args"]} >= {"store_id", "externalized_ref"}
-            assert report["checkpoints"][cp]["open_tools"]["S1-B0"]["cap_hit"]
-            assert "Failed batches" in markdown and "S1-B0: ValueError: unparseable reader answer" in markdown
+            assert report["checkpoints"][cp]["open_tools"][failed_key]["cap_hit"]
+            assert "Failed batches" in markdown and f"{failed_key}: tool budget spent" in markdown
             assert "Only the unfiltered scorecard" in markdown and opened["raw_scorecard"] in markdown
         elif mode == "window":
             opened = f"{views.OPEN}@guidance"
@@ -979,50 +990,51 @@ def test_b3_truncated_batch_keeps_answered_probes(checkpoint_fixture):
     assert result["views"]["C0"]["total"]["scored"] == 6
 
 
-@pytest.mark.parametrize("first_kept", [False, True])
-def test_b4_zero_budget_reread_excludes_only_its_answers(
-        monkeypatch, probe_fixture, checkpoint_fixture, first_kept):
+@pytest.mark.parametrize("requests_tool", [False, True])
+def test_b4_zero_budget_reread_excludes_only_its_probe(
+        monkeypatch, probe_fixture, checkpoint_fixture, requests_tool):
     runner, run = probe_fixture
     run.args.paired_views = True
     directories, _, report = checkpoint_fixture
     run.dir = directories[views.OPEN]
     initial = saved_rows(run.dir)
-    probes = [dict(id=r["probe_id"], kind="canary", expect="value", gold=r["gold"], text="What?")
-              for r in initial if r["probe_id"] in {"X-F0", "X-F1"}]
+    plain = [dict(r, answer="I don't know." if r["probe_id"] == "X-F1" else r["answer"])
+             for r in initial if r["probe_id"] in {"X-F0", "X-F1"}]
+    run.plain_results = {176: plain}
+    probes = [dict(id=r["probe_id"], kind="canary", expect="value", gold=r["gold"], text="What?") for r in plain]
     monkeypatch.setattr(runner, "batches_for", lambda *_: [dict(id="X-B0", text="", probes=probes)])
     budgets = []
+    real_answer = runner.R.answer_single
 
-    def answer(*_, tool_budget):
+    def answer(*args, tool_budget):
         budgets.append(tool_budget)
         if len(budgets) == 1:
-            meta = dict(tool_calls=20, tool_log=[{"status": "OK"}] * 20,
-                        reader_calls=[{"completion_tokens": 8192}])
-            if first_kept:
-                return {"X-F0": fx.GOOD["X-F0"]}, meta
             error = RuntimeError("interrupted after 20 tool calls")
-            error.answer_meta = meta
+            error.answer_meta = dict(tool_calls=20, tool_log=[{"status": "OK"}] * 20,
+                                     reader_calls=[{"completion_tokens": 8192}])
             raise error
-        return {p["id"]: p["gold"] for p in probes}, dict(tool_calls=0, budget_refusals=1, runaway_guard_hit=True)
+        return real_answer(*args, tool_budget=tool_budget)
 
-    monkeypatch.setattr(runner.R, "answer", answer)
-    results = runner.probe(run, [], SimpleNamespace(readback={}), True)
+    reply = {"tool": "lcm_grep"} if requests_tool else {"answer": fx.GOOD["X-F1"]}
+    scripted = SimpleNamespace(ask=lambda *_: (json.dumps(reply), {}), readback={})
+    monkeypatch.setattr(runner.R, "answer_single", answer)
+    src = {"db": None, "home": None, "sids": ["s"], "row": 176, "dir": run.dir}
+    by_id = {row["probe_id"]: row for row in runner.probe(run, [], scripted, True, src)}
     assert budgets == [20, 0]
-    assert all(row["answer"] == row["gold"] for row in results)
-    by_id = {row["probe_id"]: row for row in results}
-    for row in initial:
-        if actual := by_id.get(row["probe_id"]):
-            row["answer"] = actual["answer"]
-            if "unscored_reason" in actual:
-                row["unscored_reason"] = actual["unscored_reason"]
-    fx.wl(run.dir / "results.jsonl", initial)
+    assert by_id["X-F0"]["second_pass"] == {"asked": False}
+    assert by_id["X-F0"]["answer"] == fx.GOOD["X-F0"]
+    updated = by_id["X-F1"]
+    assert updated["second_pass"]["budget_spent"] == requests_tool
+    assert updated["answer"] == (None if requests_tool else fx.GOOD["X-F1"])
+    fx.wl(run.dir / "results.jsonl", [by_id.get(r["probe_id"], r) for r in initial])
 
     result = report()
     opened = result["views"][views.OPEN]
-    excluded = {"X-F1"} if first_kept else {"X-F0", "X-F1"}
-    assert opened["status"] == "PARTIAL"
-    assert opened["unscored_probes"] == dict.fromkeys(excluded, "tool budget spent")
-    assert opened["total"]["correct"] == result["flips"]["comparable"] == 6 - len(excluded)
-    assert result["open_tools"]["X-B0"] == dict(calls=20, dispatched=20, rejected=0, refused=1, cap_hit=True)
+    assert opened["status"] == ("PARTIAL" if requests_tool else "OK")
+    assert opened.get("unscored_probes", {}) == ({"X-F1": "tool budget spent"} if requests_tool else {})
+    assert opened["total"]["correct"] == result["flips"]["comparable"] == 6 - requests_tool
+    assert result["open_tools"]["X-B0.X-F1"] == dict(calls=20, dispatched=20, rejected=0,
+                                                     refused=2 * requests_tool, cap_hit=requests_tool)
 
 
 def test_b5_failed_open_view_keeps_tool_usage(checkpoint_fixture):
