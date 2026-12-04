@@ -158,6 +158,10 @@ def test_view_plan_drops_orphan_copy_markers():
     conn.executemany('INSERT INTO messages VALUES (?)', [(1,), (2,)])
     conn.executemany("INSERT INTO lcm_message_copy VALUES (?, 'h', 'k', ?, 0)", [(1, None), (2, 1), (3, 1)])
     conn.execute('CREATE TEMP TABLE M(id PRIMARY KEY)')
+    conn.execute('CREATE TEMP TABLE R(id PRIMARY KEY)')
     predicate = cloud_view.COPY_MARKER_CONDITION
+    # Nothing forgotten: orphans alone do not match, so the build stays unfiltered.
+    assert not conn.execute(f'SELECT 1 FROM lcm_message_copy WHERE {predicate}').fetchone()
+    conn.execute("INSERT INTO R VALUES ('forgotten-session')")
     conn.execute(f'DELETE FROM lcm_message_copy WHERE {predicate}')
     assert [row[0] for row in conn.execute('SELECT store_id FROM lcm_message_copy ORDER BY store_id')] == [1, 2]

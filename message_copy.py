@@ -35,6 +35,26 @@ def copy_key(session_id, conversation_id, source, sender_id, sender_source, dige
     return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
 
 
+def _prune_orphan_markers(store, chunk=1000):
+    """An older release deletes rows without their markers; drop markers whose own row is gone.
+
+    The orphans are found with a plain read (no write lock), then deleted in short transactions."""
+    conn = store.connection
+    if not message_copy_table_exists(conn):
+        return
+    orphans = [row[0] for row in conn.execute(
+        f"SELECT c.store_id FROM {MESSAGE_COPY_TABLE} c "
+        "WHERE NOT EXISTS (SELECT 1 FROM messages m WHERE m.store_id = c.store_id)"
+    )]
+    for offset in range(0, len(orphans), chunk):
+        with store.atomic(immediate=True):
+            conn.execute(
+                f"DELETE FROM {MESSAGE_COPY_TABLE} WHERE store_id IN (SELECT value FROM json_each(?)) "
+                "AND NOT EXISTS (SELECT 1 FROM messages m WHERE m.store_id = lcm_message_copy.store_id)",
+                (json.dumps(orphans[offset:offset + chunk]),),
+            )
+
+
 def mark_copies(store, *, batch_rows=2000, max_batches=None, time_budget_s=None) -> dict:
     """Hash new rows in short transactions, advancing the cursor with each commit."""
     if batch_rows <= 0:
@@ -52,15 +72,11 @@ def mark_copies(store, *, batch_rows=2000, max_batches=None, time_budget_s=None)
           AND {same_message_copy_sql('k', 'm')}
         ORDER BY c.store_id LIMIT 1
     """
+    _prune_orphan_markers(store)
     while (max_batches is None or batches < max_batches) and (deadline is None or time.monotonic() < deadline):
         with store.atomic(immediate=True):
             if not batches:
                 ensure_message_copy_table(conn)
-                # An older release deletes rows without their markers; drop markers whose own row is gone.
-                conn.execute(
-                    f"DELETE FROM {MESSAGE_COPY_TABLE} WHERE NOT EXISTS "
-                    f"(SELECT 1 FROM messages m WHERE m.store_id = {MESSAGE_COPY_TABLE}.store_id)"
-                )
             rows = conn.execute(
                 f"SELECT store_id, session_id, conversation_id, source, sender_id, sender_source, "
                 f"role, content, tool_call_id, tool_calls, tool_name FROM messages "
@@ -135,14 +151,14 @@ def copy_occurrences(conn, canonical_ids) -> dict:
     return {int(kept): (int(count), int(latest), timestamp) for kept, count, latest, timestamp in rows}
 
 
-def hidden_copies(conn, store_ids, time_from=None, time_to=None) -> set:
+def hidden_copies(conn, store_ids, time_from=None, time_to=None, *, same_observed_at=False) -> set:
     """The ids among ``store_ids`` that the copy filter would hide: rows whose earlier, byte-equal kept row
     exists and falls inside the time window. For rows that never pass through ``MessageStore.search``
     (summary sources, for example); it re-applies only the time window to the kept row."""
     ids = sorted({int(store_id) for store_id in store_ids})
     if not ids:
         return set()
-    visible, args = hidden_copy_clause(conn, "m", time_from, time_to)
+    visible, args = hidden_copy_clause(conn, "m", time_from, time_to, same_observed_at=same_observed_at)
     if not visible:
         return set()
     return {int(row[0]) for row in conn.execute(

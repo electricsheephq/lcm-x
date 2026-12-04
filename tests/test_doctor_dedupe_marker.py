@@ -113,3 +113,21 @@ def test_mark_prunes_markers_of_rows_an_older_release_deleted(store):
         store.connection.execute("DELETE FROM messages WHERE store_id=?", (copy,))  # what an older release does
     mark_copies(store)
     assert {row[0] for row in store.connection.execute("SELECT store_id FROM lcm_message_copy")} == {kept}
+
+
+@pytest.mark.parametrize(("kept_at", "copy_at", "hidden"), [
+    (5.0, 5.0, True), (5.0, 6.0, False), (None, None, False), (5.0, None, False),
+], ids=["same", "different", "both-unknown", "copy-unknown"])
+def test_same_observed_at_option_hides_only_same_known_host_time(store, kept_at, copy_at, hidden):
+    # her-fix request (#3259): an opt-in narrower filter, issue 1681's same-host-time rule.
+    kept, copy = append(store, timestamp=10), append(store, timestamp=20)
+    with store.atomic():
+        store.connection.executemany("UPDATE messages SET observed_at=? WHERE store_id=?",
+                                     [(kept_at, kept), (copy_at, copy)])
+    mark_copies(store)
+    assert hidden_copies(store.connection, [copy]) == {copy}
+    assert hidden_copies(store.connection, [copy], same_observed_at=True) == ({copy} if hidden else set())
+    found = {row["store_id"] for row in store.search("orchard", hide_copies=True, hide_copies_same_observed_at=True)}
+    assert found == ({kept} if hidden else {kept, copy})
+    like = {row["store_id"] for row in store.search("札幌", hide_copies=True, hide_copies_same_observed_at=True)}
+    assert like == ({kept} if hidden else {kept, copy})
