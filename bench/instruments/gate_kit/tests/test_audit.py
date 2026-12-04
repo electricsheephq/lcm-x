@@ -1544,6 +1544,7 @@ def test_a_recovery_pair_in_front_of_a_replay_copy_does_not_unplace_it(tmp_path)
 
 # -- X12: the pair after the model's saved empty reply (a background delegate dispatch, then an empty reply) ---------
 BLANK = {"role": "assistant", "content": ""}
+SAVED_BLANK = dict(BLANK, _ts=2500.0, _obs=2500.0)  # the host saved it; its stored copy carries the host stamp
 
 
 def blank_recovery_home(tmp_path, between, pair):
@@ -1556,7 +1557,7 @@ def blank_recovery_home(tmp_path, between, pair):
 
 
 def test_the_pair_after_a_saved_empty_reply_is_listed_not_surplus(tmp_path):
-    out = blank_recovery_home(tmp_path, [BLANK], [EMPTY, NUDGE])
+    out = blank_recovery_home(tmp_path, [SAVED_BLANK], [EMPTY, NUDGE])
     t = out["parity"]["totals"]
     assert (t["missing_rows"], t["surplus_rows"], t["silent_surplus_rows"]) == (0, 0, 0)
     assert out["host_empty_recovery"] == {"rows": 2, "store_ids": [6, 7], "ambiguous_store_ids": []}
@@ -1618,7 +1619,7 @@ def test_a_merged_carrier_opening_a_compacted_block_is_the_compactions_copy(tmp_
     displayed = earlier + (originals if before.get("_compacted", 1) else [])
     out = Home(tmp_path, ONE, earlier + originals + [("S1", merged)] + after,
                stored=[(s, {k: v for k, v in m.items() if not k.startswith("_")}) for s, m in displayed],
-               nodes=NODE).run()
+               nodes=NODE).run(events=[dict(RESULT, t=T0 + 100.04)])
     repeat = {"reason": "merged_carrier_repeat", "lineage": "S1", "host_ids": [5]}
     if copy:
         assert repeat not in out["gate"]["hand_checks"]
@@ -1626,3 +1627,160 @@ def test_a_merged_carrier_opening_a_compacted_block_is_the_compactions_copy(tmp_
     else:
         assert repeat in out["gate"]["hand_checks"]
         assert out["merged_carrier_compaction_copies"] == {"rows": 0, "host_ids": []}
+
+
+# -- review round 1, fix 1: the blank-shape pair needs a blank the host saved, one pair per saved blank -------------
+@pytest.mark.parametrize("stamp", [None, 2500.0, 2600.0], ids=["unstamped", "replayed-stamp", "own-stamp"])
+def test_a_pair_behind_a_store_only_blank_stays_scored(tmp_path, stamp):
+    # The host saved one blank and the pair behind it; a replay adds a second tool exchange, a blank the host never
+    # saved (with no stamp, the saved blank's stamp, or one of its own) and a second pair: that pair stays scored.
+    host = turn(1) + [("S1", call("c1")), ("S1", result("c1")), ("S1", SAVED_BLANK)] + turn(2)
+    replay = [call("c2"), result("c2"), dict(BLANK, **({} if stamp is None else {"_obs": stamp})), EMPTY, NUDGE]
+    stored = host[:5] + [("S1", EMPTY), ("S1", NUDGE)] + host[5:] + [("S1", m) for m in replay]
+    out = Home(tmp_path, ONE, host, stored=stored).run()
+    assert out["host_empty_recovery"]["store_ids"] == [6, 7]
+    assert out["parity"]["totals"]["surplus_rows"] >= 2
+
+
+def test_a_pair_behind_a_blank_the_host_never_saved_stays_scored(tmp_path):
+    host = turn(1) + [("S1", call("c1")), ("S1", result("c1"))] + turn(2)
+    stored = host[:4] + [("S1", dict(BLANK, _obs=2500.0)), ("S1", EMPTY), ("S1", NUDGE)] + host[4:]
+    out = Home(tmp_path, ONE, host, stored=stored).run()
+    assert out["host_empty_recovery"]["rows"] == 0 and out["parity"]["totals"]["surplus_rows"] >= 2
+
+
+def test_planted_a_duplicated_nudge_behind_a_matched_pair_is_silent_surplus(tmp_path):
+    # PLANTED.txt fix1-duplicate-nudge: the matched pair stays excused, the planted copy is surplus.
+    host = turn(1) + [("S1", call("c1")), ("S1", result("c1")), ("S1", SAVED_BLANK)] + turn(2)
+    stored = host[:5] + [("S1", EMPTY), ("S1", NUDGE), ("S1", NUDGE)] + host[5:]
+    out = Home(tmp_path, ONE, host, stored=stored).run()
+    assert out["host_empty_recovery"]["store_ids"] == [6, 7]
+    assert out["parity"]["totals"]["surplus_rows"] == 1
+
+
+# -- review round 1, fix 2: only the host's snapshot shape after the header is excused, and the copy is listed -------
+@pytest.mark.parametrize("tail", [
+    "\nand please also check nickel",  # user prose after the item lines
+    "\n\nan entirely new question",  # a later user row the host glued behind the snapshot
+    " trailing words on the header line",  # text on the header line itself
+    "\n\n[Skills pruned during compression — reload before acting on these tasks]\nreload them",  # the reload notice
+], ids=["prose", "glued-row", "header-line", "reload-notice"])
+def test_any_other_text_after_the_todo_header_is_not_the_carried_copy(tmp_path, tail):
+    note = TODO_NOTE.replace(audit.multiset.todo_header(), audit.multiset.todo_header() + tail, 1) \
+        if tail.startswith(" ") else TODO_NOTE + tail
+    assert todo_carry_home(tmp_path, "a long question" + note, 3000.0)["parity"]["totals"]["missing_rows"] == 1
+
+
+@pytest.mark.parametrize("line", ["- [x] check-cobalt. check cobalt (pending)", "- [ ] check cobalt (pending)",
+                                  "* [ ] check-cobalt. check cobalt (pending)", "- [ ] check-cobalt. check cobalt"],
+                         ids=["marker-status-mismatch", "no-id", "other-bullet", "no-status"])
+def test_a_malformed_item_line_is_not_a_todo_snapshot(tmp_path, line):
+    note = "\n\n" + audit.multiset.todo_header() + "\n" + line
+    assert todo_carry_home(tmp_path, "a long question" + note, 3000.0)["parity"]["totals"]["missing_rows"] == 1
+
+
+def test_the_todo_snapshot_copy_is_listed_and_nested_items_count(tmp_path):
+    note = TODO_NOTE + "\n  - [>] sub. a subtask (in_progress)\n- [~] old. dropped parent (cancelled)"
+    out = todo_carry_home(tmp_path, "a long question" + note, 3000.0)
+    assert (out["parity"]["totals"]["missing_rows"], out["parity"]["totals"]["surplus_rows"]) == (0, 0)
+    assert out["in_place_todo_snapshot_copies"]["rows"] == 1
+
+
+def test_planted_the_stored_original_of_a_todo_carried_copy_deleted_is_missing(tmp_path):
+    # PLANTED.txt fix2-delete: with the original gone from the store, its expected row is missing.
+    original = turn(0) + [("S1", dict(u("a long question"), _ts=3000.0)), ("S1", dict(a("its answer"), _ts=3001.0))]
+    archived = [(x, dict(m, _active=0, _compacted=1)) for x, m in original]
+    boundary = [("S1", dict(a("host summary"), _compressed_summary=1, _ts=4000.0))]
+    carried = [("S1", dict(u("a long question" + TODO_NOTE), _ts=3000.0)), ("S1", dict(a("its answer"), _ts=3001.0))]
+    out = Home(tmp_path, ONE, archived + boundary + carried, stored=original[:2] + original[3:]).run()
+    assert out["parity"]["totals"]["missing_rows"] == 1
+
+
+# -- review round 1, fix 3: driver events tie a merged carrier to its compaction, one-to-one, inside its block -----
+RESULT = {"kind": "compress_result", "session": "S1", "compactions": 1}
+MERGED = {"role": "user", "content": CARRIER + "\n\n" + S + " continue"}
+ARCHIVED = {"_active": 0, "_compacted": 1}
+
+
+def merged_home(tmp_path, host, events, stored=None):
+    """Audit ``host`` (rows (session, message)); the store holds every displayed plain row unless ``stored`` is given.
+    Returns (the result, the host ids of the merged rows)."""
+    plain = [(x, {k: v for k, v in m.items() if not k.startswith("_")}) for x, m in host
+             if m is not MERGED and not m.get("_merged") and (m.get("_active", 1) or m.get("_compacted", 0))
+             and not m.get("_compressed_summary")]
+    out = Home(tmp_path, ONE, host, stored=plain if stored is None else stored, nodes=NODE).run(events=events)
+    return out, [i + 1 for i, (_x, m) in enumerate(host) if m.get("_merged")]
+
+
+def block(ts_merged, extra=()):
+    archived = [("S1", dict(u("continue"), _ts=T0, **ARCHIVED)), ("S1", dict(a("ok"), _ts=T0 + 1, **ARCHIVED))]
+    return archived + [("S1", dict(MERGED, _ts=ts_merged, _merged=True))] + list(extra)
+
+
+@pytest.mark.parametrize("events", [
+    None,  # no driver events: nothing ties it to a compaction
+    [dict(RESULT, t=T0 + 100 + 5.0)],  # the result too late
+    [dict(RESULT, t=T0 + 100 - 0.5)],  # the result before its stamp
+    [dict(RESULT, t=T0 + 100.04, compactions=0)],  # a result that compacted nothing
+    [dict(RESULT, t=T0 + 100.04, session="S2")],  # another session's result
+    [dict(RESULT, t=T0 + 100.04), {"kind": "turn", "session": "S1", "t": T0 + 101.5}],  # a driver turn near it
+    [dict(RESULT, t=T0 + 100.04), {"kind": "turn", "session": "S1", "t": T0 + 98.0}],  # a turn just before it
+], ids=["no-events", "late", "before", "no-compaction", "other-session", "turn-after", "turn-before"])
+def test_a_merged_carrier_needs_its_compactions_driver_events(tmp_path, events):
+    out, ids = merged_home(tmp_path, block(T0 + 100), events)
+    assert {"reason": "merged_carrier_repeat", "lineage": "S1", "host_ids": ids} in out["gate"]["hand_checks"]
+    assert out["merged_carrier_compaction_copies"]["rows"] == 0
+
+
+def test_a_merged_carrier_with_its_compaction_events_is_the_copy_and_another_session_turn_is_ignored(tmp_path):
+    events = [dict(RESULT, t=T0 + 100.04), {"kind": "turn", "session": "S2", "t": T0 + 101.0}]
+    out, ids = merged_home(tmp_path, block(T0 + 100), events)
+    assert out["merged_carrier_compaction_copies"] == {"rows": 1, "host_ids": ids}
+    assert out["parity"]["totals"]["missing_rows"] == 0
+
+
+def test_two_merged_rows_never_claim_one_archived_row(tmp_path):
+    # The second merged row has its own result, but the only archived "continue" is claimed: a hand check.
+    host = block(T0 + 100, [("S1", dict(MERGED, _ts=T0 + 200, _merged=True))])
+    out, ids = merged_home(tmp_path, host, [dict(RESULT, t=T0 + 100.04), dict(RESULT, t=T0 + 200.04)])
+    assert out["merged_carrier_compaction_copies"] == {"rows": 1, "host_ids": ids[:1]}
+    assert {"reason": "merged_carrier_repeat", "lineage": "S1", "host_ids": ids[1:]} in out["gate"]["hand_checks"]
+
+
+def test_one_result_anchors_one_merged_row(tmp_path):
+    # Two compactions archived a "continue" each, but only one result is near both merged rows.
+    host = block(T0 + 100) + [("S1", dict(u("continue"), _ts=T0 + 150, **ARCHIVED)),
+                              ("S1", dict(MERGED, _ts=T0 + 100.5, _merged=True))]
+    out, ids = merged_home(tmp_path, host, [dict(RESULT, t=T0 + 101.0)])
+    assert out["merged_carrier_compaction_copies"]["rows"] == 1
+    assert out["gate"]["hand_checks"].count({"reason": "merged_carrier_repeat", "lineage": "S1",
+                                             "host_ids": ids[1:]}) == 1
+
+
+def test_the_walk_back_stops_at_the_previous_compaction(tmp_path):
+    # The I1 shape: the only archived "continue" lies before an earlier compaction's opening row, and the repeat was
+    # persisted only in the merged carrier of a later compaction: never excused, a hand check.
+    host = [("S1", dict(u("continue"), _ts=T0, **ARCHIVED)), ("S1", dict(a("ok"), _ts=T0 + 1, **ARCHIVED)),
+            ("S1", dict(a("host summary"), _compressed_summary=1, _ts=T0 + 50, **ARCHIVED)),
+            ("S1", dict(u("other"), _ts=T0 + 60, **ARCHIVED)), ("S1", dict(a("ok 2"), _ts=T0 + 61, **ARCHIVED)),
+            ("S1", dict(MERGED, _ts=T0 + 100, _merged=True))]
+    out, ids = merged_home(tmp_path, host, [dict(RESULT, t=T0 + 100.04)])
+    assert out["merged_carrier_compaction_copies"]["rows"] == 0
+    assert {"reason": "merged_carrier_repeat", "lineage": "S1", "host_ids": ids} in out["gate"]["hand_checks"]
+
+
+def test_a_todo_snapshot_copy_claims_the_archived_row_first(tmp_path):
+    # Astra item 3: the carried copy with the todo snapshot merged after it stands for the archived "continue", so the
+    # merged row (a new "continue" persisted only there) is not that row's copy: a hand check.
+    host = block(T0 + 100, [("S1", dict(u("continue" + TODO_NOTE), _ts=T0))])
+    out, ids = merged_home(tmp_path, host, [dict(RESULT, t=T0 + 100.04)])
+    assert out["merged_carrier_compaction_copies"]["rows"] == 0
+    assert {"reason": "merged_carrier_repeat", "lineage": "S1", "host_ids": ids} in out["gate"]["hand_checks"]
+
+
+def test_planted_the_stored_original_of_a_compaction_copy_deleted_is_missing(tmp_path):
+    # PLANTED.txt fix3-delete-original: the merged row stays excused, the archived original stays expected.
+    out, _ids = merged_home(tmp_path, block(T0 + 100), [dict(RESULT, t=T0 + 100.04)],
+                            stored=[("S1", a("ok"))])
+    assert out["merged_carrier_compaction_copies"]["rows"] == 1
+    assert out["parity"]["totals"]["missing_rows"] == 1
