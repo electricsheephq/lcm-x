@@ -959,6 +959,7 @@ def companion_enable_command() -> str:
 _ENV_CHOICES = {
     "recall_delivery_unit": (("hits", "session"), str.lower, "ignored; using 'hits'"),
     "recall_delivery_order": (("score", "time"), str.lower, "ignored; using 'score'"),
+    "recall_hide_copies": (("off", "all"), str.lower, "ignored; using 'off'"),
     "embedding_provider": (
         tuple(spelling for spellings in EMBEDDING_PROVIDER_SPELLINGS.values() for spelling in spellings),
         str.lower, "provider resolution raises ProviderUnavailable when requested",
@@ -1098,6 +1099,7 @@ ENV_FIELD_SPECS: tuple[_EnvFieldSpec, ...] = (
     _EnvFieldSpec("recall_reference_strict", "LCM_RECALL_REFERENCE_STRICT", bool),
     _EnvFieldSpec("recall_delivery_unit", "LCM_RECALL_DELIVERY_UNIT", str),
     _EnvFieldSpec("recall_delivery_order", "LCM_RECALL_DELIVERY_ORDER", str),
+    _EnvFieldSpec("recall_hide_copies", "LCM_RECALL_HIDE_COPIES", str),
     _EnvFieldSpec("recall_summary_event_time", "LCM_RECALL_SUMMARY_EVENT_TIME", bool),
     _EnvFieldSpec("recall_adjacent_reply", "LCM_RECALL_ADJACENT_REPLY", bool),
     _EnvFieldSpec("recall_snippet_window_hits", "LCM_RECALL_SNIPPET_WINDOW_HITS", int),
@@ -1487,6 +1489,7 @@ class LCMConfig:
     recall_reference_strict: bool = True
     recall_delivery_unit: str = "hits"
     recall_delivery_order: str = "score"
+    recall_hide_copies: str = "off"
     # Opt-in: model-called lcm_recall summary hits carry event_time_start/end,
     # the MIN/MAX host observed_at over all their source messages (never write
     # time). Default-off keeps every response byte-identical.
@@ -1950,6 +1953,9 @@ class LCMConfig:
         c.recall_delivery_order = c.recall_delivery_order.strip().lower()
         if c.recall_delivery_order not in ("score", "time"):
             c.recall_delivery_order = "score"
+        c.recall_hide_copies = c.recall_hide_copies.strip().lower()
+        if c.recall_hide_copies not in ("off", "all"):
+            c.recall_hide_copies = "off"
         # The environment (applied above) wins; otherwise lcm.recall_summary_event_time.
         raw, source = _lcm_config_string_with_source(
             "LCM_RECALL_SUMMARY_EVENT_TIME", "recall_summary_event_time", "", env=env)

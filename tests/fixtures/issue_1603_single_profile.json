@@ -288,6 +288,7 @@
     "recall_extra_entries": 0,
     "recall_fts_anchor": true,
     "recall_query_timeout_s": 8.0,
+    "recall_hide_copies": "off",
     "recall_reference_strict": true,
     "recall_scan_budget_s": 0.0,
     "recall_scan_max_rows": 0,

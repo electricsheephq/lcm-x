@@ -60,6 +60,30 @@ score order; ties keep score order. The default `score` preserves existing outpu
 Only time mode adds `provenance.delivery_order: "time"`; session delivery and
 internal recall consumers keep their existing order.
 
+#### Grouping marked copies
+
+Set `LCM_RECALL_HIDE_COPIES=all` to group live marked message copies in an
+agent's own `lcm_recall` after fusion, with score-ordered hits, adjacent replies
+off, and no `seen_refs` cursor. The setting is environment-only and defaults to
+`off`, which keeps the existing same-host-time replay grouping. Populate
+markers with `/lcm doctor dedupe mark`. The first fused member represents the
+family even when the original row lies outside the candidate pool. Unmarked
+replays can join through ordinary grouping when the entire content group shares
+one known host timestamp. Other candidate IDs appear in `duplicate_store_ids`.
+Grouping does not refill an arm's candidate slots.
+
+- A marked family hit carries `copy_occurrences` with the `count` of live marked
+  copies, `latest_store_id`, and `latest_timestamp` (the storage time of that
+  copy). Ranking uses the later of this time and the candidate members' storage
+  times. The representative retains its own `timestamp` and citation.
+- `provenance.copy_filter` reports `{"mode":"all","status":"applied","grouped":N}`
+  with the number of folded candidates. If no candidates fold, the receipt is
+  included only when it fits the response cap. Time-ordered delivery, adjacent
+  replies, and a `seen_refs` cursor report `skipped_delivery_mode` when it fits.
+  Unavailable marker reads report `skipped_marker_unavailable` when it fits.
+  Session delivery omits the receipt entirely. Internal calls and the read-only
+  reader keep existing grouping.
+
 Set `recall_summary_event_time: true` (or `LCM_RECALL_SUMMARY_EVENT_TIME=true`,
 which wins over the YAML key) to give model-called `lcm_recall` summary hits, and
 session-delivery summary leads, the span of their events:
