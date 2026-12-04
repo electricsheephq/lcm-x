@@ -237,6 +237,20 @@ def test_manual_limit_finishes_message_and_resumes_at_next_one(tmp_path, monkeyp
     assert [ids for ids, _, _ in requests] == [("2:0", "2:1", "2:2"), ("1:0",)]
 
 
+@pytest.mark.parametrize(("fill", "expected"), [(0, ("2:0",)), (0.5, ("2:0", "2:1"))])
+def test_dry_run_matches_apply_selection_at_manual_limit(tmp_path, monkeypatch, fill, expected):
+    db_path = tmp_path / "preview.db"
+    engine, chunks = _seed(db_path, monkeypatch, ["older", _sentences("newest", 2)], fill=fill)
+    stub = _stub()
+    with _observe_transport(monkeypatch, engine, chunks, stub) as requests:
+        preview = command.handle_lcm_command("embed backfill --corpus chunks --limit 1", engine)
+        assert not requests
+        applied = _run_cli(engine, limit=1)
+
+    assert [ids for ids, _, _ in requests] == [expected]
+    assert _report_values(preview)["selected"] == _report_values(applied)["selected"] == str(len(expected))
+
+
 def _first_429(db_path, monkeypatch, fill):
     engine, chunks = _seed(
         db_path, monkeypatch, [f"short {i}" for i in range(120)], fill=fill, max_items=100,
@@ -403,9 +417,8 @@ def test_fallback_refusal_keeps_one_latest_failure_per_row(tmp_path, monkeypatch
         row_id for row_id, reason in failures if reason.startswith("provider_server_error:")
     } == (set(requests[1][0]) if fallback_status == 500 else set())
     with closing(sqlite3.connect(db_path)) as conn:
-        assert {state for state, _ in _inflight(conn).values()} == (
-            {"uncertain"} if fallback_status == 500 else set()
-        )
+        uncertain_ids = requests[1][0] if fallback_status == 500 else ()
+        assert {row: state for row, (state, _) in _inflight(conn).items()} == dict.fromkeys(uncertain_ids, "uncertain")
     assert not _stored(db_path)
     assert fields["request_fill_backed_off"] == "rate_limit"
     assert fields["retry_after_s"] == "1"
@@ -535,13 +548,13 @@ def test_filled_429_with_lease_loss_stops_without_backoff(tmp_path, monkeypatch)
             command._prepare_inflight_for_lease(conn, identity, lease)
             lease.release()
 
-    with _observe_transport(monkeypatch, engine, chunks, stub, after_response=take_over_after_429):
+    with _observe_transport(monkeypatch, engine, chunks, stub, after_response=take_over_after_429) as requests:
         fields = _report_values(_run_cli(engine))
     assert [(request.chunks, request.status) for request in stub.log] == [(50, 429)]
     assert fields["status"] == "partial" and fields["stop_reason"] == "lease_lost"
     assert "request_fill_backed_off" not in fields and "retry_after_s" not in fields
     with closing(sqlite3.connect(db_path)) as conn:
-        assert {state for state, _ in _inflight(conn).values()} == {"uncertain"}
+        assert {row: state for row, (state, _) in _inflight(conn).items()} == dict.fromkeys(requests[0][0], "uncertain")
 
 
 def test_crash_after_settled_429_recovers_without_resending_accepted_rows(tmp_path, monkeypatch):
@@ -628,13 +641,15 @@ def test_crash_after_fallback_dispatch_recovers_without_publishing_twice(tmp_pat
         assert _inflight(conn) == {}
 
 
-def test_retry_uncertain_and_dry_run_ignore_setting(tmp_path, monkeypatch):
+def test_retry_uncertain_and_message_aligned_preview_match_with_fill_off_and_on(tmp_path, monkeypatch):
     def observe(fill):
         db_path = tmp_path / f"controls-{fill}.db"
         engine, chunks = _seed(db_path, monkeypatch, _mixed_messages(), fill=fill)
         ambiguous = _stub(FailureRule(500, sequence=1))
         with _observe_transport(monkeypatch, engine, chunks, ambiguous):
-            dry = _run(engine, apply=False, limit=2)
+            # The newest message has 22 chunks, so this limit finishes it in either mode.
+            dry = _run(engine, apply=False, limit=22)
+            assert dry["selected"] == 22
             assert not ambiguous.log
             # Seed uncertainty with the same default-off interrupted request in each store.
             if fill:
@@ -725,11 +740,11 @@ def test_filled_400_still_splits_and_publishes_each_row_once_without_a_write_loc
         assert _inflight(conn) == {}
 
 
-def _crash_after_claiming(db_path, monkeypatch, count):
+def _crash_after_claiming(db_path, monkeypatch, count, *, fill=1):
     class ProcessCrash(BaseException):
         pass
 
-    engine, chunks = _seed(db_path, monkeypatch, [f"row {i:03d}" for i in range(count)], fill=1)
+    engine, chunks = _seed(db_path, monkeypatch, [f"row {i:03d}" for i in range(count)], fill=fill)
     stub = _stub()
     mark = command._mark_inflight
 
@@ -738,6 +753,8 @@ def _crash_after_claiming(db_path, monkeypatch, count):
         raise ProcessCrash
 
     with _observe_transport(monkeypatch, engine, chunks, stub), monkeypatch.context() as patch:
+        if fill is None:
+            patch.setenv("LCM_EMBEDDING_BACKFILL_BATCH_SIZE", str(count))
         patch.setattr(command, "_mark_inflight", crash_after_reserve)
         patch.setattr(command._BackfillLease, "release", lambda _: None)
         with pytest.raises(ProcessCrash):
@@ -752,10 +769,37 @@ def _crash_after_claiming(db_path, monkeypatch, count):
     return engine, chunks
 
 
+def test_predecessor_recovery_stops_between_pages_at_operation_budget(tmp_path, monkeypatch):
+    db_path = tmp_path / "budget.db"
+    engine, chunks = _crash_after_claiming(db_path, monkeypatch, 300)
+    monkeypatch.setenv("LCM_EMBEDDING_BACKFILL_BUDGET_S", "1")
+    clock = FakeClock()
+    recover_page = command._prepare_inflight_for_lease
+
+    def recover_then_advance_clock(*args):
+        page_full = recover_page(*args)
+        clock.advance(2)
+        return page_full
+
+    monkeypatch.setattr(command, "time", SimpleNamespace(monotonic=clock.now, time=command.time.time))
+    monkeypatch.setattr(command, "_prepare_inflight_for_lease", recover_then_advance_clock)
+    stub = _stub()
+    with _observe_transport(monkeypatch, engine, chunks, stub):
+        report = _run(engine)
+
+    assert (report["status"], report["stop_reason"]) == ("partial", "op_budget_exhausted")
+    assert not stub.log and not _stored(db_path)
+    with closing(sqlite3.connect(db_path)) as conn:
+        remaining = _inflight(conn)
+    assert len(remaining) == 44
+    assert remaining == dict.fromkeys(remaining.keys() & chunks.keys(), ("claimed", None))
+
+
 @pytest.mark.parametrize("count", [255, 256, 300])
-def test_filled_claim_crash_recovers_every_row_before_selection(tmp_path, monkeypatch, count):
+@pytest.mark.parametrize("fill", [1, None])
+def test_claim_crash_recovers_every_row_before_selection(tmp_path, monkeypatch, count, fill):
     db_path = tmp_path / "claims.db"
-    engine, chunks = _crash_after_claiming(db_path, monkeypatch, count)
+    engine, chunks = _crash_after_claiming(db_path, monkeypatch, count, fill=fill)
     published = Counter()
     publish = VectorStore.publish_chunk_embedding_batch_under_lease
 
@@ -768,7 +812,9 @@ def test_filled_claim_crash_recovers_every_row_before_selection(tmp_path, monkey
     with _observe_transport(monkeypatch, engine, chunks, stub) as requests:
         report = _run(engine)
     assert (report["status"], report["embedded"], report["in_flight"]) == ("complete", count, 0)
-    assert [ids for ids, _, _ in requests] == [tuple(chunks)]
+    assert tuple(chunk_id for ids, _, _ in requests for chunk_id in ids) == tuple(chunks)
+    if fill:
+        assert len(requests) == 1
     assert _stored(db_path) == published == Counter(chunks.keys())
     with closing(sqlite3.connect(db_path)) as conn:
         assert _inflight(conn) == {}
@@ -790,7 +836,8 @@ def test_plain_filled_400_falls_back_and_matches_default_vectors(tmp_path, monke
             assert fields["status"] == "complete" and fields["embedded"] == str(len(chunks))
             assert fields["failed"] == "0" and "retry_after_s" not in fields
             assert fields.get("request_fill_backed_off") == ("bad_request" if fill else None)
-            assert fields["estimated_batches"] == str(len(history))
+            batch_key = "outer_batches" if fill else "estimated_batches"
+            assert fields[batch_key] == str(len(history))
             assert _report_values(_run_cli(engine))["embedded"] == "0"
             assert len(stub.log) == len(history)
         with closing(sqlite3.connect(path)) as conn:
@@ -863,7 +910,7 @@ def test_contextualized_429_fallback_excludes_a_settled_singleton_400(tmp_path, 
     fields = _report_values(report)
     assert fields["status"] == "partial" and fields["remaining"] == "1"
     assert fields["request_fill_backed_off"] == "rate_limit"
-    assert fields["estimated_batches"] == "3"
+    assert fields["outer_batches"] == "3"
     assert [(row, reason.split(":", 1)[0]) for row, reason in _failure_details(report)] == [
         ("4:0", "provider_bad_request")
     ]
@@ -881,7 +928,12 @@ def test_apply_estimates_outer_batches_and_preview_uses_default(tmp_path, monkey
         assert not stub.log
         applied = _run(engine)
     assert applied["status"] == "complete"
-    assert applied["estimated_batches"] == len(stub.log) == expected
+    if fill:
+        assert applied["outer_batches"] == len(stub.log) == expected
+        assert applied["estimated_batches"] == 4
+    else:
+        assert applied["estimated_batches"] == len(stub.log) == expected
+        assert "outer_batches" not in applied
 
 
 @pytest.mark.parametrize("value, expected", [("0", 0), ("0.5", 0.5), ("1", 1), ("-0.1", 0), ("1.1", 0)])

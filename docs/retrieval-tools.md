@@ -536,6 +536,7 @@ treats the latest stored turn as the current one. The summary reason includes `(
 when the count is known. The record is per corpus and embedding identity, and
 completing catch-up clears it. Non-FastEmbed uncertain rows instead report
 `<corpus> semantic index has N rows awaiting /lcm embed backfill --apply --retry-uncertain --corpus <summary|chunks>`.
+Active cloud catch-up retries uncertain rows automatically when regular work drains or stalls.
 On cloud stores with an existing chunk record, an append sets the chunk
 catch-up marker. Active cloud catch-up clears it when the backlog is covered.
 For inactive cloud catch-up and remote Ollama, only manual chunk backfill
