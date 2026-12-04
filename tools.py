@@ -109,10 +109,7 @@ from .search_query import (
     normalize_search_sort, recall_content_terms,
     requires_like_fallback, agent_grep_operands,
 )
-from .store import (
-    _normalize_observed_at, build_message_fts_spec, message_copy_table_exists,
-    same_message_copy_sql,
-)
+from .store import _normalize_observed_at, build_message_fts_spec, message_copy_table_exists
 from .vector_store import VectorStore, _interrupt_read_on_deadline
 from .config import effective_embedding_model, LCMConfig, embedding_provider_id, normalize_embedding_provider, profile_bound
 from .config import _recall_extra_entries, _recall_later_statements, _recall_snippet_window_hits
@@ -1353,60 +1350,6 @@ def _payload_match(content: str, query: str, tokens: list[str], operands: list[s
     return (1 if full else 2), first.start(), first.end(), len(hits)
 
 
-def _lcm_recall_keyword_rows(store, query, *, copy_mode, recall_limit, **options):
-    """Keep the original page's reach while refilling it with distinct rows."""
-    same_observed_at = copy_mode == "same_observed_at"
-    with store._read_snapshot():
-        visible = store.search(query, hide_copies=True,
-                               hide_copies_same_observed_at=same_observed_at, **options)
-        if len(visible) < recall_limit:
-            return visible
-
-        # A recent copy can qualify for the page when its kept row sorts too
-        # far back. Consult only the original bounded candidate pool, and use
-        # the matching copy's search rank without changing the kept row's time.
-        original = store.search(query, **options)
-        conn = store.connection
-        hidden = message_copy.hidden_copies(
-            conn, [row["store_id"] for row in original],
-            options.get("time_from"), options.get("time_to"),
-            same_observed_at=same_observed_at,
-        )
-        if not hidden:
-            return visible
-        # The marker verifier establishes that a live kept row exists. Read
-        # the first byte-equal occurrence using the marker's identity predicate.
-        # MIN's accompanying timestamp is from that same SQLite row.
-        same_time = "AND kept.observed_at = replay.observed_at" if same_observed_at else ""
-        kept_rows = {
-            copy_id: (kept_id, timestamp)
-            for copy_id, kept_id, timestamp in conn.execute(
-                f"""
-                SELECT replay.store_id, MIN(kept.store_id), kept.timestamp
-                FROM json_each(?) AS wanted
-                JOIN messages AS replay ON replay.store_id = wanted.value
-                JOIN messages AS kept ON kept.store_id < replay.store_id
-                    AND {same_message_copy_sql("kept", "replay")}
-                    {same_time}
-                GROUP BY replay.store_id
-                """,
-                (json.dumps(sorted(hidden)),),
-            )
-        }
-        by_id = {row["store_id"]: row for row in visible}
-        for row in original:
-            kept = kept_rows.get(row["store_id"])
-            if kept is None:
-                continue
-            kept_id, timestamp = kept
-            candidate = by_id.get(kept_id)
-            ranking_row = (candidate or {}).get("_duplicate_rank_hit", candidate)
-            if ranking_row is None or row["timestamp"] > ranking_row["timestamp"]:
-                by_id[kept_id] = {**row, "store_id": kept_id, "timestamp": timestamp,
-                                 "_duplicate_rank_hit": row}
-        return list(by_id.values())
-
-
 def _lcm_grep_full_text(args: Dict[str, Any], **kwargs) -> str:
     """Search raw messages + summaries with optional cross-session scoping.
 
@@ -1571,12 +1514,15 @@ def _lcm_grep_full_text(args: Dict[str, Any], **kwargs) -> str:
                 scoped_id for scoped_id in (search_session_id, *descendant_ids)
                 if scoped_id not in excluded_session_ids
             ]
+            copy_mode = args.get("_recall_hide_copies")
+            copy_options = {}
+            if copy_mode and sort == "relevance":
+                copy_options = {
+                    "hide_copies": True,
+                    "hide_copies_same_observed_at": copy_mode == "same_observed_at",
+                }
             for scoped_session_id in scoped_session_ids:
-                copy_mode = args.get("_recall_hide_copies")
-                search = (partial(_lcm_recall_keyword_rows, engine._store, copy_mode=copy_mode,
-                                  recall_limit=limit)
-                          if copy_mode else engine._store.search)
-                msg_hits = search(
+                msg_hits = engine._store.search(
                     query,
                     session_id=scoped_session_id,
                     limit=source_limit,
@@ -1591,6 +1537,7 @@ def _lcm_grep_full_text(args: Dict[str, Any], **kwargs) -> str:
                     **({"stemmed": True} if args.get("_stemmed") else {}),
                     **({"_include_like_excerpt": True} if args.get("mode") == "recall" else {}),
                     **({"agent_operators": True} if args.get("_agent_operators") else {}),
+                    **copy_options,
                 )
                 if args.get("mode") != "recall":
                     msg_hits = collapse_duplicate_hits(msg_hits)
@@ -3919,7 +3866,7 @@ def _lcm_recall_fts_arm(
     candidate_limit: int,
     deadline: float,
     excluded_session_ids: set[str],
-    copy_mode: str | None = None,
+    copy_filter: dict[str, str] | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, Any] | None]:
     """FTS arm: raw messages across all eligible sessions."""
     # Emoji cannot reach MATCH: keep the raw query on the existing LIKE route.
@@ -3934,8 +3881,8 @@ def _lcm_recall_fts_arm(
         "limit": candidate_limit,
         "_excluded_session_ids": excluded_session_ids,
     }
-    if copy_mode:
-        args["_recall_hide_copies"] = copy_mode
+    if copy_filter is not None:
+        args["_recall_hide_copies"] = copy_filter["mode"]
     payload = None
     if is_identifier_shaped_query(query):
         payload = _lcm_grep_full_text_with_deadline(
@@ -3964,6 +3911,8 @@ def _lcm_recall_fts_arm(
     message_search_error = payload.get("message_search_error")
     if message_search_error:
         return [], {"error": f"full-text message search failed: {message_search_error}"}
+    if copy_filter is not None:
+        copy_filter["fts"] = "applied" if payload["sort"] == "relevance" else "skipped_time_order"
     hits = _RecallFtsHits()
     hits.fts_index = payload.get("fts_index", "plain")
     for row in payload.get("results", []):
@@ -5069,10 +5018,10 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
     deadline = request_started + timeout_s
     copy_mode = getattr(engine._config, "recall_hide_copies", "off")
     copy_filter = None
-    # Internal evidence, preanswer, adaptive and proactive callers explicitly
-    # select the delivery unit and order. The reader has its own engine marker.
+    # Agent dispatch supplies only the engine. Any internal override opts the
+    # call out, regardless of its value. The reader has its own engine marker.
     if (copy_mode in ("all", "same_observed_at")
-            and (kwargs.get("delivery_unit"), kwargs.get("delivery_order")) != ("hits", "score")
+            and kwargs.keys() == {"engine"}
             and not _reader_any_session(engine)):
         try:
             if message_copy_table_exists(engine._store.connection):
@@ -5189,7 +5138,7 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
                 candidate_limit=candidate_limit,
                 deadline=fts_deadline,
                 excluded_session_ids=excluded_session_ids,
-                **copy_options,
+                **({"copy_filter": copy_filter} if copy_filter is not None else {}),
             )
         except (_WorkerCapacityError, TimeoutError) as exc:
             hits, fts_error = [], {"error": str(exc)}

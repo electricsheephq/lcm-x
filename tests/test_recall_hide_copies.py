@@ -7,6 +7,7 @@ import pytest
 
 from hermes_lcm import message_copy, tools
 from hermes_lcm.config import LCMConfig
+from hermes_lcm.engine import LCMEngine
 from hermes_lcm.mcp_reader import StoreReader
 from tests.test_lcm_recall import (
     MockProvider,
@@ -105,24 +106,68 @@ def test_t2_different_host_days_are_only_hidden_in_all_mode(engine, monkeypatch)
     assert set(ids(recall(engine, "same_observed_at"))) == {kept, copy}
 
 
-def test_t3_recent_copy_keeps_old_canonical_on_the_page(engine):
-    text = "ceramic kiln calibration target 🧪"
+def test_t3_relevance_keeps_old_row_and_ranks_it_as_recent(engine):
+    text = "ceramic kiln calibration 🧪"
     kept = append(engine, text, stored_at=NOW - 90 * DAY, observed_at=NOW - 90 * DAY)
-    for i in range(220):
-        append(engine, f"ceramic kiln calibration filler {i:03d} 🧪", session=f"filler-{i}",
-               stored_at=NOW - DAY)
+    fillers = {
+        append(engine, f"ceramic kiln maintenance {i} 🧪", session=f"filler-{i}",
+               stored_at=NOW - (i + 1) * DAY)
+        for i in range(3)
+    }
     copy = append(engine, text, observed_at=NOW)
     assert message_copy.mark_copies(engine._store)["copies_marked"] == 1
-    query = "ceramic kiln calibration 🧪"
-    off = recall(engine, "off", query=query, limit=1)
-    assert ids(off) == [copy]
-    assert kept not in {row["store_id"] for row in engine._store.search(
-        query, sort="recency", limit=200, hide_copies=True,
-    )}
-    result = recall(engine, "all", query=query, limit=1)
-    assert ids(result) == [kept]
+    off = recall(engine, "off", query=text)
+    assert ids(off)[0] == copy
+    result = recall(engine, "all", query=text)
+    assert set(ids(result)) == {kept, *fillers}
+    assert ids(result)[0] == kept
     assert result["hits"][0]["score"] == off["hits"][0]["score"]
     assert result["hits"][0]["timestamp"] == NOW - 90 * DAY
+    assert result["hits"][0]["copy_occurrences"] == {
+        "count": 1, "latest_store_id": copy, "latest_timestamp": NOW,
+    }
+    assert result["provenance"]["copy_filter"]["fts"] == "applied"
+
+
+def test_t3_time_order_delivers_both_occurrences(engine, monkeypatch):
+    kept, copy = repeated(engine, text="the ceramic kiln")
+    search = engine._store.search
+    calls = []
+
+    def record_search(query, **options):
+        calls.append((options["sort"], options.get("hide_copies", False)))
+        return search(query, **options)
+
+    monkeypatch.setattr(engine._store, "search", record_search)
+    assert set(ids(recall(engine, "off", query="the"))) == {kept, copy}
+    result = recall(engine, "all", query="the")
+    assert calls == [("recency", False), ("recency", False)]
+    assert set(ids(result)) == {kept, copy}
+    assert result["provenance"]["copy_filter"]["fts"] == "skipped_time_order"
+
+
+@pytest.mark.parametrize(("query", "expected_searches"), [
+    (TEXT, 1),
+    ("kiln_90210", 2),
+], ids=["any-term", "identifier-literal-miss"])
+def test_copy_filter_does_not_add_keyword_searches(engine, monkeypatch, query, expected_searches):
+    repeated(engine)
+    for i in range(60):
+        append(engine, f"{TEXT} filler {i}", session=f"filler-{i}")
+    search = engine._store.search
+    calls = []
+
+    def count_search(query, **options):
+        calls.append(query)
+        return search(query, **options)
+
+    monkeypatch.setattr(engine._store, "search", count_search)
+    recall(engine, "off", query=query)
+    assert len(calls) == expected_searches
+    off_calls = calls[:]
+    calls.clear()
+    recall(engine, "all", query=query)
+    assert calls == off_calls
 
 
 def test_t4_unmarked_store_is_byte_identical(engine):
@@ -164,6 +209,22 @@ def test_internal_fts_and_read_only_reader_keep_both_rows(engine):
     )
     assert error is None
     assert {hit["store_id"] for hit in hits} == {kept, copy}
+
+
+def test_internal_delivery_override_with_a_different_pair_ignores_setting(tmp_path):
+    config = LCMConfig(database_path=str(tmp_path / "recall.db"), embeddings_enabled=False)
+    engine = LCMEngine(config=config, hermes_home=str(tmp_path / "home"))
+    args = {"query": TEXT}
+    overrides = {"delivery_unit": "hits", "delivery_order": "time"}
+    try:
+        kept, copy = repeated(engine)
+        base = engine.handle_tool_call("lcm_recall", args, **overrides)
+        assert set(ids(json.loads(base))) == {kept, copy}
+        engine._config.recall_hide_copies = "all"
+        assert engine.handle_tool_call("lcm_recall", args, **overrides) == base
+        assert ids(json.loads(engine.handle_tool_call("lcm_recall", args))) == [kept]
+    finally:
+        engine.shutdown()
 
 
 @pytest.mark.parametrize("cap", [0, 2], ids=["exact", "bounded"])
