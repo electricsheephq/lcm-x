@@ -1,0 +1,1 @@
+- Fix: Automatic cloud embedding catch-up honors `Retry-After` across triggers when rate limits persist, pauses failing chunk requests while summary embedding continues, and retries uncertain rows after a rate limit clears.

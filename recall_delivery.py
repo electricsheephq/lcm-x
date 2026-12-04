@@ -24,6 +24,15 @@ _EVENT_TIME_KEYS = ("event_time", "event_time_source", "time_uncertain",
                     "event_time_start", "event_time_end")
 
 
+def _timestamp_in_window(timestamp: float | None, window: dict[str, float | None]) -> bool:
+    since, until = window["time_from"], window["time_to"]
+    return (
+        timestamp is not None
+        and (since is None or timestamp >= since)
+        and (until is None or timestamp <= until)
+    )
+
+
 def deliver_recall(
     ordered: list[dict[str, Any]],
     *,
@@ -78,6 +87,7 @@ def deliver_recall(
     extra_entries: int = 0,
     read_extra_entries: Callable[..., tuple[dict, str | None]] | None = None,
     copy_filter: dict[str, Any] | None = None,
+    time_window: dict[str, float | None] | None = None,
     _fit_snippets: bool = True,
 ) -> str:
     """Deliver ranked entries without changing retrieval or host-read policy."""
@@ -442,6 +452,8 @@ def deliver_recall(
         },
         "degraded": degraded,
     }
+    if time_window is not None:
+        response["time_window"] = time_window
     if copy_filter is not None:
         response["provenance"]["copy_filter"] = copy_filter
     if session_floor_info is not None:
