@@ -24,6 +24,15 @@ _EVENT_TIME_KEYS = ("event_time", "event_time_source", "time_uncertain",
                     "event_time_start", "event_time_end")
 
 
+def _timestamp_in_window(timestamp: float | None, window: dict[str, float | None]) -> bool:
+    since, until = window["time_from"], window["time_to"]
+    return (
+        timestamp is not None
+        and (since is None or timestamp >= since)
+        and (until is None or timestamp <= until)
+    )
+
+
 def deliver_recall(
     ordered: list[dict[str, Any]],
     *,

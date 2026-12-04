@@ -341,28 +341,30 @@ def _parse_optional_float(value: Any, name: str) -> tuple[float | None, str | No
 def _parse_optional_timestamp(value: Any, name: str) -> tuple[float | None, str | None]:
     if value is None:
         return None, None
+    invalid = f"{name} must be a Unix timestamp or timezone-aware ISO 8601 string"
+    non_finite = f"{name} must be a finite Unix timestamp or timezone-aware ISO 8601 string"
     if isinstance(value, bool):
-        return None, f"{name} must be a Unix timestamp or timezone-aware ISO 8601 string"
-    if isinstance(value, (int, float)):
-        try:
-            return float(value), None
-        except (TypeError, ValueError, OverflowError):
-            return None, f"{name} must be a Unix timestamp or timezone-aware ISO 8601 string"
-    text = str(value).strip()
-    if not text:
+        return None, invalid
+    numeric = isinstance(value, (int, float))
+    candidate = value if numeric else str(value).strip()
+    if candidate == "":
         return None, f"{name} must not be empty"
     try:
-        return float(text), None
-    except (TypeError, ValueError, OverflowError):
-        pass
-    iso_text = text[:-1] + "+00:00" if text.endswith("Z") else text
-    try:
-        parsed = datetime.fromisoformat(iso_text)
-    except ValueError:
-        return None, f"{name} must be a Unix timestamp or timezone-aware ISO 8601 string"
-    if parsed.tzinfo is None or parsed.utcoffset() is None:
-        return None, f"{name} ISO timestamp must include a timezone offset or Z"
-    return parsed.timestamp(), None
+        timestamp = float(candidate)
+    except OverflowError:
+        return None, non_finite
+    except (TypeError, ValueError):
+        if numeric:
+            return None, invalid
+        iso_text = candidate[:-1] + "+00:00" if candidate.endswith("Z") else candidate
+        try:
+            parsed = datetime.fromisoformat(iso_text)
+        except ValueError:
+            return None, invalid
+        if parsed.tzinfo is None or parsed.utcoffset() is None:
+            return None, f"{name} ISO timestamp must include a timezone offset or Z"
+        timestamp = parsed.timestamp()
+    return (timestamp, None) if math.isfinite(timestamp) else (None, non_finite)
 
 
 def _parse_grep_role(value: Any) -> tuple[str | None, str | None]:
@@ -3971,6 +3973,7 @@ def _lcm_recall_summary_source_hits(
     deadline: float,
     time_from: float | None = None,
     time_to: float | None = None,
+    reference_strict: bool = True,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """Carry summary-KNN relevance onto the nodes' SOURCE MESSAGES.
 
@@ -3994,7 +3997,12 @@ def _lcm_recall_summary_source_hits(
     ordered slice per node is taken and the arm stays inside its candidate
     budget. The purpose is to make the SESSION reachable with citable evidence,
     not to rank inside it.
+
+    Bounded snippets use this same lineage lookup for their first source only.
     """
+    bounded = time_from is not None or time_to is not None
+    source_bounds = {"since": time_from, "until": time_to} if bounded else {}
+
     def require_remaining(stage: str) -> float:
         remaining = deadline - time.monotonic()
         if remaining <= 0:
@@ -4022,6 +4030,8 @@ def _lcm_recall_summary_source_hits(
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA query_only=ON")
         conn.set_progress_handler(interrupt_if_expired, 1000)
+        if bounded:
+            conn.execute("BEGIN")
         read_io = RetrievalContext(engine._store, engine._dag).bind(conn, conn)
         read_store, read_dag = read_io.store, read_io.dag
 
@@ -4030,8 +4040,9 @@ def _lcm_recall_summary_source_hits(
         seen: set[int] = set()
         for node, _score in nodes:
             require_remaining("lineage traversal")
+            lead = None
             if len(leads) < max(0, lead_limit):
-                lead: dict[str, Any] = {
+                lead = {
                     "node_id": node.node_id,
                     "session_id": node.session_id,
                     "from_current_session": bool(current)
@@ -4041,11 +4052,18 @@ def _lcm_recall_summary_source_hits(
                 if hint:
                     lead["expand_hint"] = hint
                 leads.append(lead)
-            if len(ordered_ids) >= candidate_limit:
+            collect_hits = reference_strict and len(ordered_ids) < candidate_limit
+            if not collect_hits and not (bounded and lead is not None):
                 continue
-            for store_id in read_dag.source_message_ids(
-                node.node_id, limit=_LCM_RECALL_SUMMARY_SOURCE_PER_NODE
-            ):
+            source_ids = read_dag.source_message_ids(
+                node.node_id, limit=_LCM_RECALL_SUMMARY_SOURCE_PER_NODE if collect_hits else 1,
+                **source_bounds,
+            )
+            if bounded and lead is not None and source_ids:
+                lead["store_id"] = source_ids[0]
+            if not collect_hits:
+                continue
+            for store_id in source_ids:
                 if store_id in seen:
                     continue
                 seen.add(store_id)
@@ -4060,11 +4078,6 @@ def _lcm_recall_summary_source_hits(
             require_remaining("message shaping")
             row = rows.get(store_id)
             if row is None:
-                continue
-            timestamp = row.get("timestamp")
-            if time_from is not None and (timestamp is None or not timestamp >= time_from):
-                continue
-            if time_to is not None and (timestamp is None or not timestamp <= time_to):
                 continue
             content = str(row.get("content") or "")
             if not content:
@@ -4147,6 +4160,24 @@ def _lcm_recall_catchup_reason(engine, provider, task: str) -> str | None:
     return None
 
 
+def _lcm_recall_vector_coverage(
+    engine, knn_results, *, provider, deadline, time_from, time_to,
+    excluded_session_ids, chunk=False,
+) -> str:
+    if (knn_results.coverage == "none"
+            and getattr(knn_results, "reason", None) is None
+            and (time_from is not None or time_to is not None)
+            and _lcm_recall_has_usable_vector_corpus(
+                engine, run_summary=not chunk, run_chunk=chunk,
+                provider_name=provider.provider_id, model_name=provider.model_id,
+                excluded_session_ids=excluded_session_ids or set(), deadline=deadline,
+                resolved_provider=provider,
+            )):
+        # A healthy corpus with no candidates in the window completed its scan.
+        return "full"
+    return knn_results.coverage
+
+
 def _lcm_recall_summary_arm(
     engine: "LCMEngine",
     *,
@@ -4159,6 +4190,7 @@ def _lcm_recall_summary_arm(
     reference_strict: bool = False,
     time_from: float | None = None,
     time_to: float | None = None,
+    excluded_session_ids: set[str] | None = None,
 ) -> tuple[list[dict[str, Any]], str, int | None, int | None, list[dict[str, Any]]]:
     """Summary KNN arm: embedded summaries across all eligible sessions."""
     knn_results = _run_within_deadline(
@@ -4179,7 +4211,10 @@ def _lcm_recall_summary_arm(
         remaining_s=deadline - time.monotonic(),
         name="lcm-recall-summary-knn",
     )
-    coverage = knn_results.coverage
+    coverage = _lcm_recall_vector_coverage(
+        engine, knn_results, provider=provider, deadline=deadline,
+        time_from=time_from, time_to=time_to, excluded_session_ids=excluded_session_ids,
+    )
     ranked_rows = list(knn_results)
     if coverage == "none" or not ranked_rows:
         return [], coverage, knn_results.scanned, knn_results.total, []
@@ -4194,21 +4229,26 @@ def _lcm_recall_summary_arm(
         name="lcm-recall-summary-hydrate",
     )
     current = engine.current_session_id
-    if reference_strict:
+    bounded = time_from is not None or time_to is not None
+    source_anchors = {}
+    if reference_strict or bounded:
         source_hits, leads = _lcm_recall_summary_source_hits(
             engine,
             nodes,
             current=current,
             candidate_limit=candidate_limit,
-            lead_limit=lead_limit,
+            lead_limit=lead_limit if reference_strict else len(nodes),
             deadline=deadline,
             time_from=time_from,
             time_to=time_to,
+            reference_strict=reference_strict,
         )
-        return source_hits, coverage, knn_results.scanned, knn_results.total, leads
+        if reference_strict:
+            return source_hits, coverage, knn_results.scanned, knn_results.total, leads
+        source_anchors = {lead["node_id"]: lead.get("store_id") for lead in leads}
     hits: list[dict[str, Any]] = []
     for node, _score in nodes:
-        source_store_id = (
+        source_store_id = source_anchors.get(node.node_id) if bounded else (
             int(node.source_ids[0])
             if node.source_type == "messages" and node.source_ids
             else None
@@ -4237,6 +4277,7 @@ def _lcm_recall_chunk_arm(
     candidate_session_ids: list[str] | None,
     time_from: float | None = None,
     time_to: float | None = None,
+    excluded_session_ids: set[str] | None = None,
 ) -> tuple[list[dict[str, Any]], str, int | None, int | None]:
     """Chunk KNN arm: verbatim chunk vectors across all eligible sessions."""
     knn_results = _run_within_deadline(
@@ -4257,7 +4298,10 @@ def _lcm_recall_chunk_arm(
         remaining_s=deadline - time.monotonic(),
         name="lcm-recall-chunk-knn",
     )
-    coverage = knn_results.coverage
+    coverage = _lcm_recall_vector_coverage(
+        engine, knn_results, provider=provider, deadline=deadline,
+        time_from=time_from, time_to=time_to, excluded_session_ids=excluded_session_ids, chunk=True,
+    )
     ranked_rows = list(knn_results)
     if coverage == "none" or not ranked_rows:
         return [], coverage, knn_results.scanned, knn_results.total
@@ -4470,6 +4514,7 @@ def _lcm_recall_has_usable_vector_corpus(
     model_name: str,
     excluded_session_ids: set[str],
     deadline: float,
+    resolved_provider: Any = None,
 ) -> bool:
     """Return whether a requested semantic arm has vectors for its selected profile.
 
@@ -4502,6 +4547,10 @@ def _lcm_recall_has_usable_vector_corpus(
             privacy_revision = embedding_privacy_revision(engine._config)
         except EmbeddingPrivacyPolicyError:
             pass  # Preserve the preflight; query dispatch still raises (#367).
+    revision_suffix = (
+        embedding_prefix_suffix(engine._config, provider_name)
+        if resolved_provider is None else getattr(resolved_provider, "identity_revision_suffix", "")
+    )
     scan_deadline = _lcm_recall_preflight_scan_deadline(time.monotonic(), deadline)
 
     conn: sqlite3.Connection | None = None
@@ -4551,7 +4600,7 @@ def _lcm_recall_has_usable_vector_corpus(
                 return False
             if privacy_revision is not None and _lcm_embedding_profile_revision(
                 conn, provider=provider_name, model=selected_model, task=task,
-                revision_suffix=embedding_prefix_suffix(engine._config, provider_name),
+                revision_suffix=revision_suffix,
             ) != privacy_revision:
                 return False
             profile = conn.execute(
@@ -4559,12 +4608,12 @@ def _lcm_recall_has_usable_vector_corpus(
                 SELECT identity_hash
                 FROM lcm_embedding_profile
                 WHERE model_name = ? AND provider = ? AND replace(task, '+prefix', '') = ?
-                  AND CASE WHEN instr(revision, '+prefix:') = 0 THEN '' ELSE substr(revision, instr(revision, '+prefix:')) END = ?
+                  AND (? IS NULL OR CASE WHEN instr(revision, '+prefix:') = 0 THEN '' ELSE substr(revision, instr(revision, '+prefix:')) END = ?)
                 ORDER BY (active = 1 AND archived_at IS NULL) DESC,
                          registered_at DESC, identity_hash DESC
                 LIMIT 1
                 """,
-                (selected_model, provider_name, task, embedding_prefix_suffix(engine._config, provider_name)),
+                (selected_model, provider_name, task, revision_suffix, revision_suffix),
             ).fetchone()
             if profile is None:
                 return False
@@ -4619,7 +4668,8 @@ def _lcm_recall_has_usable_vector_corpus(
                 return True
         if run_chunk and corpus_has_vectors(
             task="chunk",
-            selected_model=default_chunk_model(provider_name, model_name),
+            selected_model=(default_chunk_model(provider_name, model_name)
+                            if resolved_provider is None else model_name),
             meta_table="lcm_chunk_meta",
             vector_table="lcm_chunk_vectors",
             id_column="chunk_id",
@@ -4657,6 +4707,7 @@ def _lcm_recall_next_row(conn, session_id: str, store_id: int) -> dict[str, Any]
 
 def _lcm_recall_adjacent_reply(
     engine, ordered, source_rows, *, limit, deadline, excluded, allowed, read_next=None,
+    time_window=None,
 ):
     """Atomically place up to three same-conversation replies; never write rows.
 
@@ -4693,6 +4744,10 @@ def _lcm_recall_adjacent_reply(
             if time.monotonic() >= deadline:
                 raise TimeoutError
             if neighbour is None:
+                continue
+            if time_window is not None and not recall_delivery._timestamp_in_window(
+                neighbour.get("timestamp"), time_window,
+            ):
                 continue
             content = str(neighbour.get("content") or "")
             sid = neighbour.get("session_id")
@@ -4762,7 +4817,7 @@ def _lcm_recall_adjacent_reply(
 
 def _lcm_recall_later_statements(engine, ordered, identity_rows, *, n, limit, query, seen_refs, fts_arm_index, deadline, excluded, allowed,
                                hydrate=None, rows_by_id=None, reference_strict=False, answer_ready_content=None,
-                               delta_requested=False, fts_anchor_identity=None):
+                               delta_requested=False, fts_anchor_identity=None, time_window=None):
     """Place one later lexical match per source, atomically and read-only."""
     started, now = time.monotonic(), time.time()
     info = dict(requested=n, searched=0, found=0, delivered=0, ms=0, displaced=0)
@@ -4794,6 +4849,7 @@ def _lcm_recall_later_statements(engine, ordered, identity_rows, *, n, limit, qu
             candidates, error = _lcm_recall_fts_arm(
                 engine, hit.get("_fts_snippet") or hit.get("snippet") or "",
                 candidate_limit=10, deadline=deadline, excluded_session_ids=excluded,
+                **(time_window or {}),
             )
             if error:
                 raise TimeoutError if time.monotonic() >= deadline or error.get("timeout") else OSError
@@ -4867,13 +4923,17 @@ def _lcm_recall_later_statements(engine, ordered, identity_rows, *, n, limit, qu
     return placed, info, reason
 
 
-def _lcm_recall_session_hint(engine: "LCMEngine", hit: dict[str, Any]) -> str | None:
+def _lcm_recall_session_hint(
+    engine: "LCMEngine", hit: dict[str, Any], *, time_window: dict[str, float | None] | None = None,
+) -> str | None:
     try:
         store_id = hit.get("store_id")
-        if hit.get("node_id") is not None and (hit.get("kind") == "summary" or store_id is None):
+        if time_window is None and hit.get("node_id") is not None and (hit.get("kind") == "summary" or store_id is None):
             sources = engine._dag.source_message_ids(hit["node_id"], limit=1)
             store_id = sources[0] if sources else None
         row = engine._store.get(store_id) if store_id is not None else None
+        if row and time_window is not None and not recall_delivery._timestamp_in_window(row.get("timestamp"), time_window):
+            return None
         session = row.get("session_id") if row else None
         return f"lcm_load_session(session_id={session!r}, anchor_store_id={store_id})" if session else None
     except Exception:  # Optional hints must not fail recall or suppress other hints.
@@ -4953,6 +5013,7 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
     )
     if exclusions_error:
         return json.dumps({"error": exclusions_error})
+    vector_window = {**time_window, "excluded_session_ids": excluded_session_ids} if time_window else {}
 
     parsed_limit = _parse_int_value(args.get("limit", _LCM_RECALL_DEFAULT_LIMIT), _LCM_RECALL_DEFAULT_LIMIT)
     if parsed_limit <= 0:
@@ -5314,7 +5375,7 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
                             deadline=deadline,
                             candidate_session_ids=candidate_session_ids,
                             reference_strict=reference_strict,
-                            **(time_window or {}),
+                            **vector_window,
                         )
                         arm_hits["summary"] = hits
                         coverage["summary"] = cov
@@ -5360,7 +5421,7 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
                             candidate_limit=candidate_limit,
                             deadline=deadline,
                             candidate_session_ids=candidate_session_ids,
-                            **(time_window or {}),
+                            **vector_window,
                         )
                         arm_hits["chunk"] = hits
                         coverage["chunk"] = cov
@@ -5424,7 +5485,10 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
             copy_options["copy_families"] = RecallCopyFamilies()
         else:
             copy_filter = {"mode": "all", "status": "skipped_delivery_mode"}
-    identity_rows = duplicate_identity_rows(engine, ordered, deadline=deadline, **copy_options)
+    identity_rows = duplicate_identity_rows(
+        engine, ordered, deadline=deadline, **copy_options,
+        **((time_window or {}) if copy_options else {}),
+    )
     ordered = collapse_duplicate_candidates(ordered, identity_rows, **copy_options)
     if copy_options:
         families = copy_options["copy_families"]
@@ -5464,6 +5528,7 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
         ordered, adjacent_pairs, adjacent_unavailable = _lcm_recall_adjacent_reply(
             engine, ordered, identity_rows, limit=limit, deadline=deadline,
             excluded=excluded_session_ids, allowed=candidate_session_ids,
+            **({"time_window": time_window} if time_window else {}),
         )
     fts_anchor_info: dict[str, Any] | None = None
     if bool(kwargs.get("fts_anchor", True)) and bool(
@@ -5487,6 +5552,7 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
         deadline=deadline, excluded=excluded_session_ids, allowed=candidate_session_ids,
         query=query, fts_arm_index=fts_arm_index,
         fts_anchor_identity=_hit_identity(protected_entry["hit"]) if protected_entry is not None else None,
+        **({"time_window": time_window} if time_window else {}),
     ) if later_n and delivery_unit != "session" else None
 
     _annotate_subagent_lineage(engine, [entry["hit"] for entry in ordered if isinstance(entry.get("hit"), dict)])
@@ -5535,8 +5601,9 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
         session_floor_info=session_floor_info,
         fts_rerun=fts_rerun,
         summary_leads=summary_leads,
-        session_hint=partial(_lcm_recall_session_hint, engine) if kwargs.get(
-            "session_hints", getattr(engine._config, "recall_session_hints", False)) else None,
+        session_hint=partial(
+            _lcm_recall_session_hint, engine, **({"time_window": time_window} if time_window else {}),
+        ) if kwargs.get("session_hints", getattr(engine._config, "recall_session_hints", False)) else None,
         guidance_v2=kwargs.get("recall_guidance", getattr(engine._config, "recall_guidance", "v1")) == "v2",
         limit_cap=_LCM_RECALL_LIMIT_CAP,
         snippet_chars=_LCM_RECALL_SNIPPET_CHARS,
