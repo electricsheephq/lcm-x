@@ -1,7 +1,8 @@
-"""Two-tree UID differential. Set PORTA_MAIN_REF to the detached 6e4cbadd checkout.
+"""Two-tree UID differential. Set PORTA_MAIN_REF to a detached checkout of main at MAIN.
 
-The lane checkout is discovered automatically. PORTA_UID_ON_REF optionally supplies the
-detached cf36ccb7 checkout for the same workload in mode on.
+The lane checkout is discovered automatically. PORTA_UID_ON_REF optionally supplies a detached
+checkout of the release line's tip at RELEASE (all uid rounds, steps A to C) for the same workload
+in mode on.
 """
 
 import hashlib
@@ -21,7 +22,9 @@ import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
 REFS = ROOT.parent / "refs"
-MAIN = "6e4cbadd6b56db0c9afaee43eee51cdcd6335735"
+# The comparators: main at the port's last main merge (a later merge sets PORTA_MAIN_SHA to the new
+# main commit), and the release line's tip with every uid round in.
+MAIN = os.environ.get("PORTA_MAIN_SHA", "6e4cbadd6b56db0c9afaee43eee51cdcd6335735")
 RELEASE = "cf36ccb79adbac1c2cbcbe94b371de4260ae9a5d"
 SEED = 2815005
 ORIGINAL_CASE_COUNT = 208
@@ -372,7 +375,7 @@ def _compare(tmp_path, mode, variable, name, sha):
     if not ref.is_dir() and not explicit:
         pytest.skip(f"provide the pinned detached checkout via {variable}")
     head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ref, text=True).strip()
-    assert head == sha
+    assert head in ((sha,) if isinstance(sha, str) else sha)
     assert subprocess.run(["git", "symbolic-ref", "-q", "HEAD"], cwd=ref).returncode == 1
     assert not subprocess.check_output(
         ["git", "status", "--porcelain", "--untracked-files=no"], cwd=ref, text=True)
