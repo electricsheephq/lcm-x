@@ -129,11 +129,18 @@ def copy_census(conn) -> dict:
                 copies_by_role=by_role, stale_markers=marked - copies, table_present=True)
 
 
-def copy_occurrences(conn, canonical_ids) -> dict:
+def _same_observed_at_sql(same_observed_at) -> str:
+    # The same rule as hidden_copy_clause's same_observed_at (issue 1681): NULL never matches.
+    return " AND k.observed_at = m.observed_at" if same_observed_at else ""
+
+
+def copy_occurrences(conn, canonical_ids, *, same_observed_at=False) -> dict:
     """For kept rows, the live copies marked against them: ``{id: (count, latest_store_id, latest_timestamp)}``.
 
     A copy counts only while it is still the same message as its kept row (the check the search filter
-    uses), so a stale marker never inflates the count. Ids with no live copy are absent."""
+    uses), so a stale marker never inflates the count. With ``same_observed_at`` a copy counts only when it
+    and its kept row have the same known host time, so the count matches what that filter mode hides.
+    Ids with no live copy are absent."""
     ids = sorted({int(store_id) for store_id in canonical_ids})
     if not ids or not message_copy_table_exists(conn):
         return {}
@@ -144,7 +151,7 @@ def copy_occurrences(conn, canonical_ids) -> dict:
         JOIN {MESSAGE_COPY_TABLE} c ON c.copy_of = wanted.value
         JOIN messages k ON k.store_id = c.copy_of
         JOIN messages m ON m.store_id = c.store_id
-        WHERE m.store_id > k.store_id AND {same_message_copy_sql('k', 'm')}
+        WHERE m.store_id > k.store_id AND {same_message_copy_sql('k', 'm')}{_same_observed_at_sql(same_observed_at)}
         GROUP BY c.copy_of
         """,
         (json.dumps(ids),),
@@ -168,3 +175,29 @@ def hidden_copies(conn, store_ids, time_from=None, time_to=None, *, same_observe
         f"WHERE NOT ({visible})",
         (json.dumps(ids), *args),
     )}
+
+
+def canonical_of(conn, store_ids, *, same_observed_at=False) -> dict:
+    """For the ids among ``store_ids`` that are live marked copies, the id of their kept row:
+    ``{copy_id: kept_id}``. Ids that are not copies, or whose marker is stale, are absent.
+
+    It uses the copy filter's own live check (an earlier, byte-equal kept row that still exists in the same
+    session, conversation, source and sender) and no time window, so the mapped ids are exactly the ones
+    ``hidden_copies`` returns without a window. A caller that folds copies after ranking can use it to keep
+    one row per copy family. Read-only."""
+    ids = sorted({int(store_id) for store_id in store_ids})
+    if not ids or not message_copy_table_exists(conn):
+        return {}
+    rows = conn.execute(
+        f"""
+        SELECT c.store_id, c.copy_of
+        FROM json_each(?) wanted
+        JOIN {MESSAGE_COPY_TABLE} c ON c.store_id = wanted.value
+        JOIN messages m ON m.store_id = c.store_id
+        JOIN messages k ON k.store_id = c.copy_of
+        WHERE c.copy_of IS NOT NULL AND k.store_id < m.store_id
+          AND {same_message_copy_sql('k', 'm')}{_same_observed_at_sql(same_observed_at)}
+        """,
+        (json.dumps(ids),),
+    )
+    return {int(copy): int(kept) for copy, kept in rows}

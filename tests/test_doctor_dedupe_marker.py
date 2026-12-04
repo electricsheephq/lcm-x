@@ -5,7 +5,7 @@ from types import SimpleNamespace
 import pytest
 
 from hermes_lcm import doctor_dedupe, message_copy
-from hermes_lcm.message_copy import copy_occurrences, hidden_copies, mark_copies
+from hermes_lcm.message_copy import canonical_of, copy_occurrences, hidden_copies, mark_copies
 from hermes_lcm.store import MessageStore, message_copy_table_exists
 
 
@@ -142,3 +142,53 @@ def test_mark_makes_progress_before_pruning(store, monkeypatch):
     first = mark_copies(store, batch_rows=1, max_batches=1)
     assert first["rows_hashed"] == 1 and not first["complete"] and calls == []
     assert mark_copies(store)["complete"] and calls == [1]
+
+
+def test_canonical_of_maps_live_copies_to_their_kept_row(store):
+    # her-fix seam (#3259, PR 3277): recall folds copies after ranking and needs each copy's kept row.
+    kept = append(store, timestamp=10)
+    copies = [append(store, timestamp=t) for t in (20, 30)]
+    other_kept = append(store, "different", timestamp=40)
+    other_copy = append(store, "different", timestamp=50)
+    lone = append(store, "lone", timestamp=60)
+    everyone = [kept, *copies, other_kept, other_copy, lone]
+    assert canonical_of(store.connection, everyone) == {}  # no table yet
+    assert canonical_of(store.connection, []) == {}
+    mark_copies(store)
+    expected = {copies[0]: kept, copies[1]: kept, other_copy: other_kept}
+    assert canonical_of(store.connection, everyone) == expected
+    assert canonical_of(store.connection, [kept, lone, 10**9]) == {}
+    assert set(canonical_of(store.connection, everyone)) == hidden_copies(store.connection, everyone)
+    # Stale markers map nothing: an edited copy, and a copy whose kept row is gone.
+    with store.atomic():
+        store.connection.execute("UPDATE messages SET content='edited' WHERE store_id=?", (copies[1],))
+        store.connection.execute("DELETE FROM messages WHERE store_id=?", (other_kept,))
+    assert canonical_of(store.connection, everyone) == {copies[0]: kept}
+    assert set(canonical_of(store.connection, everyone)) == hidden_copies(store.connection, everyone)
+
+
+@pytest.mark.parametrize(("kept_at", "copy_at", "hidden"), [
+    (5.0, 5.0, True), (5.0, 6.0, False), (None, None, False), (5.0, None, False),
+], ids=["same", "different", "both-unknown", "copy-unknown"])
+def test_canonical_of_and_occurrences_follow_same_observed_at(store, kept_at, copy_at, hidden):
+    kept, copy = append(store, timestamp=10), append(store, timestamp=20)
+    with store.atomic():
+        store.connection.executemany("UPDATE messages SET observed_at=? WHERE store_id=?",
+                                     [(kept_at, kept), (copy_at, copy)])
+    mark_copies(store)
+    conn = store.connection
+    assert canonical_of(conn, [kept, copy]) == {copy: kept}
+    assert canonical_of(conn, [kept, copy], same_observed_at=True) == ({copy: kept} if hidden else {})
+    assert set(canonical_of(conn, [copy], same_observed_at=True)) == hidden_copies(conn, [copy], same_observed_at=True)
+    assert copy_occurrences(conn, [kept]) == {kept: (1, copy, 20.0)}
+    assert copy_occurrences(conn, [kept], same_observed_at=True) == ({kept: (1, copy, 20.0)} if hidden else {})
+
+
+def test_canonical_of_is_one_indexed_lookup(store):
+    kept, copy = append(store), append(store)
+    mark_copies(store)
+    plan = " ".join(str(row[-1]) for row in store.connection.execute(
+        "EXPLAIN QUERY PLAN SELECT c.store_id FROM json_each(?) wanted "
+        "JOIN lcm_message_copy c ON c.store_id = wanted.value", ("[1]",)))
+    assert "SEARCH c USING INTEGER PRIMARY KEY" in plan
+    assert canonical_of(store.connection, [kept, copy]) == {copy: kept}
