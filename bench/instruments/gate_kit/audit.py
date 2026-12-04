@@ -231,7 +231,7 @@ def verified_summary_head_store_ids(rows, strip):
                   if isinstance(content, str) and content and strip(content, session) == "")
 
 
-def in_place_carried_ids(rows, strip, prefixes):
+def in_place_carried_ids(rows, strip, prefixes, todo=None):
     """Same-session copies at EVERY in-place compaction, in host id order, even if later archived.
 
     A compaction archives the active rows (compacted = 1) and inserts its compressed list after a boundary: the host's
@@ -245,6 +245,9 @@ def in_place_carried_ids(rows, strip, prefixes):
     reorder or drop rows of the list). A new row has a stamp of its own, so a resend or repeat is never a copy; a copy
     the host re-stamps stays expected (a false alarm, never a hidden loss). User carriers (verified strip changes,
     empty text or LCM prefixes) are left to the existing carrier logic. No compacted evidence means no deduction.
+    ``todo``: the todo injection header. A user copy whose text is an archived row's text, then ``"\n\n"`` and that
+    header (the host merged its post-compression todo snapshot into the carried row), at that row's exact stamp, is the
+    same copy; the snapshot itself is never expected (``todo_expected`` covers a todo row of its own).
     """
     sessions = defaultdict(list)
     for row in rows:
@@ -264,6 +267,14 @@ def in_place_carried_ids(rows, strip, prefixes):
         _rid, sid, role, content, calls, call_id = row[:6]
         return display_key(role, strip(content, sid) if role == "user" else content, row[7], call_id, calls, row[8])
 
+    def todo_key(row):  # the key of a user copy behind the host's merged todo snapshot, or None
+        if not todo or row[2] != "user" or not isinstance(row[3], str):
+            return None
+        cut = row[3].find("\n\n" + todo)
+        if cut <= 0:
+            return None
+        return display_key("user", strip(row[3][:cut], row[1]), row[7], row[5], row[4], row[8])
+
     carried = set()
     for segment in sessions.values():
         segment.sort(key=lambda r: r[0])
@@ -279,10 +290,20 @@ def in_place_carried_ids(rows, strip, prefixes):
             opened = False
             window.append(row)
             k = key(row)
+            if row[7] is not None and pool[k] <= 0:
+                k = todo_key(row) or k
             if row[7] is not None and pool[k] > 0:
                 pool[k] -= 1
                 carried.add(row[0])
     return carried
+
+
+def _todo_header():
+    """The todo injection header (``multiset.todo_header``), or None when the tree has none to read."""
+    try:
+        return multiset.todo_header()
+    except (OSError, SyntaxError, StopIteration, ValueError):
+        return None
 
 
 def host_expected(rows, group, markers, strip, scored=None):
@@ -312,7 +333,7 @@ def host_expected(rows, group, markers, strip, scored=None):
     _header, prefixes = markers
     per_segment, first, plain, merged = Counter(), {}, set(), set()
     merged_rows, earlier_texts = defaultdict(list), defaultdict(list)  # for the hand-check detectors only
-    carried = in_place_carried_ids(rows, strip, prefixes)
+    carried = in_place_carried_ids(rows, strip, prefixes, _todo_header())
     for row in rows:
         rid, sid, role, content, calls, call_id, summary, ts, tool_name, displayed = row[:10]
         if summary or not displayed or rid in carried:

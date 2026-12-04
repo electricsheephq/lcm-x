@@ -1570,3 +1570,31 @@ def test_the_pair_after_a_saved_empty_reply_is_listed_not_surplus(tmp_path):
 def test_only_one_saved_empty_reply_may_stand_before_the_pair(tmp_path, between):
     out = blank_recovery_home(tmp_path, between, [EMPTY, NUDGE])
     assert out["host_empty_recovery"]["rows"] == 0 and out["parity"]["totals"]["silent_surplus_rows"] >= 1
+
+
+# -- X12: an in-place compaction's carried user copy with the host's todo snapshot merged after it ---------------------
+TODO_NOTE = "\n\n" + audit.multiset.todo_header() + "\n- [ ] check-cobalt. check cobalt (pending)"
+
+
+def todo_carry_home(tmp_path, copy_text, copy_ts):
+    original = turn(0) + [("S1", dict(u("a long question"), _ts=3000.0)), ("S1", dict(a("its answer"), _ts=3001.0))]
+    archived = [(s, dict(m, _active=0, _compacted=1)) for s, m in original]
+    boundary = [("S1", dict(a("host summary"), _compressed_summary=1, _ts=4000.0))]
+    carried = [("S1", dict(u(copy_text), _ts=copy_ts)), ("S1", dict(a("its answer"), _ts=3001.0))]
+    return Home(tmp_path, ONE, archived + boundary + carried, stored=original).run()
+
+
+def test_a_carried_copy_with_the_todo_snapshot_merged_after_it_is_the_same_copy(tmp_path):
+    totals = todo_carry_home(tmp_path, "a long question" + TODO_NOTE, 3000.0)["parity"]["totals"]
+    assert (totals["missing_rows"], totals["surplus_rows"]) == (0, 0)
+
+
+@pytest.mark.parametrize(("text", "ts"), [
+    ("a long question\n\n- [ ] check-cobalt. check cobalt (pending)", 3000.0),  # no todo header: a changed row
+    ("a long question" + TODO_NOTE, 3500.0),  # the header, at another stamp: a new row
+    ("another question" + TODO_NOTE, 3000.0),  # the header, but not the archived row's text
+    (TODO_NOTE.lstrip("\n"), 3000.0),  # the snapshot alone: no carried text in front
+], ids=["no-header", "other-stamp", "other-text", "snapshot-alone"])
+def test_only_a_same_stamp_same_text_copy_before_the_todo_header_is_excused(tmp_path, text, ts):
+    # Each look-alike stays a row of its own (as before this rule): never excused as the carried copy.
+    assert todo_carry_home(tmp_path, text, ts)["parity"]["totals"]["missing_rows"] == 1
