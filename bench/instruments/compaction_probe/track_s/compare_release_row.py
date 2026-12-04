@@ -8,6 +8,8 @@ import re
 import subprocess
 import sys
 
+from s2.s2lib.arms import PAIRED_VIEWS
+
 
 # externalize.py puts the wall-clock time at the front and time_ns at the end.
 PAYLOAD_NAME = re.compile(r"[0-9]{8}_[0-9]{6}_(.+_[0-9a-f]{12})_[0-9a-f]+\.json")
@@ -130,14 +132,60 @@ def value_diffs(old, new, path=()):
         yield path
 
 
+def reader_setting_diffs(base, candidate):
+    if "open_reader_settings" in base or "open_reader_settings" in candidate:
+        default = PAIRED_VIEWS[-1]
+        old = base.get("open_reader_settings", {default: base})
+        new = candidate.get("open_reader_settings", {default: candidate})
+        return {f"{name}:{field}": difference
+                for name in sorted(old.keys() | new.keys())
+                for field, difference in reader_setting_diffs(old.get(name, {}), new.get(name, {})).items()}
+    differences = {}
+    for label, before, after in (
+        ("offered_tools", base.get("offered_tools"), candidate.get("offered_tools")),
+        ("guidance.sha256", (base.get("guidance") or {}).get("sha256"),
+         (candidate.get("guidance") or {}).get("sha256")),
+    ):
+        if before is None or after is None or before != after:
+            differences[label] = dict(base=before, candidate=after)
+    return differences
+
+
+def open_run(document):
+    arm = document.get("arm")
+    return (any(key in document for key in ("offered_tools", "guidance", "open_reader_settings"))
+            or isinstance(arm, dict) and arm.get("open", False)
+            or isinstance(arm, str) and arm.endswith("-open"))
+
+
+def needs_reader_settings(summary):
+    # Both timing-only modes emit a prefix60k key, even when its value is null.
+    return open_run(summary) and summary.get("status") != "UNSUPPORTED" and "prefix60k" not in summary
+
+
+def run_reader_settings(documents):
+    summary = documents.get("summary.json", [{}])[0]
+    views = documents.get("views.json", [{}])[0]
+    settings = {key: doc[key] for doc in (summary, views) for key in ("offered_tools", "guidance", "open_reader_settings")
+                if doc.get(key) is not None}
+    return settings, bool(settings or "views.json" in documents or needs_reader_settings(summary))
+
+
 def compare_release_rows(base, candidate):
     before, base_docs, base_counts = inventory(base)
     after, candidate_docs, candidate_counts = inventory(candidate)
+    base_meta, base_open = run_reader_settings(base_docs)
+    candidate_meta, candidate_open = run_reader_settings(candidate_docs)
+    settings = reader_setting_diffs(base_meta, candidate_meta) if base_open or candidate_open else {}
     key_changes, value_changes = {}, {}
     for name in sorted(base_docs.keys() & candidate_docs.keys()):
         old, new = base_docs[name], candidate_docs[name]
         if len(old) == len(new) == 1:
             old, new = old[0], new[0]
+            if name.endswith("/summary.json") and (needs_reader_settings(old) or needs_reader_settings(new)):
+                for field, difference in reader_setting_diffs(old, new).items():
+                    if difference != settings.get(field):
+                        settings[f"{name}:{field}"] = difference
         else:
             # More than one payload can have the same timestamp-free name.
             def sort_key(doc):
@@ -152,10 +200,11 @@ def compare_release_rows(base, candidate):
             value_changes[name] = differences
     removed, added = sorted(before - after), sorted(after - before)
     equal_payload_count = base_counts["payloads"] == candidate_counts["payloads"]
-    return dict(passed=not (removed or added or key_changes or value_changes) and equal_payload_count,
+    return dict(passed=not (removed or added or key_changes or value_changes or settings) and equal_payload_count,
                 base=base_counts, candidate=candidate_counts, normalized_paths=len(before),
                 equal_payload_count=equal_payload_count, removed_files=removed, added_files=added,
-                normalised_fields=NORMALISED_FIELDS, json_key_diffs=key_changes, json_value_diffs=value_changes)
+                normalised_fields=NORMALISED_FIELDS, json_key_diffs=key_changes, json_value_diffs=value_changes,
+                **({"reader_setting_diffs": settings} if settings else {}))
 
 
 # Use the same offline tokenizer for both source trees, without changing either
@@ -241,6 +290,8 @@ def main(argv=None):
     with args.out.open("x") as output:
         output.write(json.dumps(result, indent=2) + "\n")
     for case, receipt in result.get("cases", {"comparison": result}).items():
+        if settings := receipt.get("reader_setting_diffs"):
+            print(f"{case}: incomparable reader settings ({', '.join(settings)}). Use a matching baseline.")
         for name, keys in receipt["json_value_diffs"].items():
             for path in keys:
                 print(f"{case}: {name} value differs at {path or '<root>'}")

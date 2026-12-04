@@ -418,11 +418,22 @@ def probe(run: Run, view: list[dict], reader, is_store: bool, src=None) -> list[
     receipts = {r["id"]: r for r in run.receipts_out}
     is_open = run.arm["open"]
     oracle = getattr(run.args, "reader", None) == "oracle"
+    paired = getattr(run.args, "paired_views", False)
     schemas = [s for s in run.m.engine.LCMEngine.get_tool_schemas(run.engine) if s.get("name") in R.PUBLIC_TOOLS] \
         if is_open else None
-    guidance = run.m.guidance.get_recall_policy() if is_open else ""
+    override = getattr(run.args, "guidance_views", {}).get(run.arm["name"])
+    guidance = ""
+    if is_open:
+        guidance = run.m.guidance.get_recall_policy() if override is None else override
+        settings = dict(offered_tools=[s["name"] for s in schemas],
+                        guidance=dict(source="product recall policy" if override is None else "file",
+                                      sha256=hashlib.sha256(guidance.encode("utf-8")).hexdigest(),
+                                      characters=len(guidance)))
+        if not hasattr(run, "open_reader_settings"):
+            run.open_reader_settings = {}
+        if settings != run.open_reader_settings.setdefault(run.arm["name"], settings):
+            raise ValueError("open reader settings changed between checkpoints")
     window = R.READER_WINDOW.get(run.args.reader) if run.arm["name"] == "C0" else None
-    paired = getattr(run.args, "paired_views", False)
     (out / "answers").mkdir(exist_ok=True)
     results = []
     batches = batches_for(run.sdir, src["checkpoint"]) if src and "checkpoint" in src else batches_for(run.sdir)
@@ -544,7 +555,8 @@ def main():
                     help="call engine.note_turn_complete() at each user-turn end (live-host hold semantics; P0 cell)")
     ap.add_argument("--fault-hang", choices=("T", "P"), help="1096-H: one hang (T) or two-turn hang episode (P)")
     ap.add_argument("--checkpoints", default=None, help="manifest ids or lifecycle for v4; comma-separated rows for v3")
-    ap.add_argument("--paired-views", action="store_true", help="read the four Track S views from one fleet-rc3 replay")
+    ap.add_argument("--paired-views", action="store_true", help="read the Track S views from one fleet-rc3 replay")
+    ap.add_argument("--guidance-views-stdin", action="store_true", help=argparse.SUPPRESS)
     ap.add_argument("--context-length", type=int, default=DEFAULT_CTX)
     ap.add_argument("--fixed-load-tokens", type=int, default=0,
                     help="fixed tokens added to the host prompt figure used by compaction (default: 0)")
@@ -563,6 +575,20 @@ def main():
     if args.paired_views and (args.arm != A.PAIRED_ARM or not args.checkpoints or
                               any((args.new_at, args.dry_run, args.prefix60k, args.full_stream))):
         ap.error(f"--paired-views requires {A.PAIRED_ARM}, checkpoints, and a single-session replay")
+    args.guidance_views = {}
+    if args.guidance_views_stdin:
+        if not args.paired_views:
+            ap.error("--guidance-views-stdin requires --paired-views")
+        try:
+            args.guidance_views = json.load(sys.stdin.buffer)
+        except (ValueError, UnicodeError) as exc:
+            ap.error(f"invalid guidance views: {exc}")
+        name_pattern = re.escape(A.PAIRED_VIEWS[-1]) + r"@[A-Za-z0-9_-]+"
+        if not isinstance(args.guidance_views, dict) or any(
+                not re.fullmatch(name_pattern, name)
+                or not (text is None or isinstance(text, str) and len(text) <= 16_000)
+                for name, text in args.guidance_views.items()):
+            ap.error("invalid guidance view names or texts")
     if args.fixed_load_tokens < 0:
         ap.error("--fixed-load-tokens must be non-negative")
     if args.new_at is not None and (args.seed_db or args.prefix60k):
@@ -709,8 +735,11 @@ def main():
             store_summaries = db_ro(cp["db"]).execute(
                 f"SELECT COUNT(*) FROM summary_nodes WHERE session_id IN ({cp_slots})", cp_sids).fetchone()[0]
         checkpoint_id = cp.get("checkpoint", {}).get("id")
+        checkpoint_arm = view_arm if view_arm is not None else summary.get("arm", {})
+        reader_settings = getattr(run, "open_reader_settings", {}).get(checkpoint_arm.get("name"), {})
         (out / "summary.json").write_text(json.dumps({**summary, "stop_row_index": cp["row"], "checkpoint": cp["row"],
             **({"arm": view_arm} if view_arm is not None else {}),
+            **reader_settings,
             **({"session_boundaries": boundaries} if boundaries is not None else {}),
             **({"checkpoint_id": checkpoint_id} if isinstance(checkpoint_id, str) else {}),
             "events": evs, "receipts": run.receipts_out, "admission": cp["admission"] if store_backed else {},
@@ -725,23 +754,36 @@ def main():
         print(f"wrote {out} ({len(res)} rows)", flush=True)
         return status
 
+    paired_arms = []
+    if getattr(args, "paired_views", False):
+        for name in A.PAIRED_VIEWS:
+            if name == arm["name"]:
+                continue
+            view_arm = A.resolve(name)
+            if view_arm["open"] and args.guidance_views:
+                paired_arms.extend(dict(view_arm, name=variant) for variant in args.guidance_views)
+            else:
+                paired_arms.append(view_arm)
     for cp in run.snaps if is_store else ():  # S7 D1: one scorer-shaped directory per checkpoint
         run.reader_calls = []
         if write_checkpoint(cp, is_store) == "FAILED":
             summary["status"] = "FAILED"
-        if getattr(args, "paired_views", False):
-            for name in A.PAIRED_VIEWS:
-                if name == arm["name"]:
-                    continue
-                run.arm = A.resolve(name)
-                store_backed = run.arm["open"]
-                cp_view = cp["view"] if store_backed else control_view(run.arm, rows[:cp["row"] + 1])
-                source = dict(cp, dir=run_dir / "views" / name / cp["dir"].name, view=cp_view)
-                run.reader_calls = []
-                if write_checkpoint(source, store_backed, view_arm=run.arm) == "FAILED":
-                    summary["status"] = "FAILED"
+        for view_arm in paired_arms:
+            run.arm = view_arm
+            store_backed = view_arm["open"]
+            cp_view = cp["view"] if store_backed else control_view(view_arm, rows[:cp["row"] + 1])
+            source = dict(cp, dir=run_dir / "views" / view_arm["name"] / cp["dir"].name, view=cp_view)
+            run.reader_calls = []
+            if write_checkpoint(source, store_backed, view_arm=view_arm) == "FAILED":
+                summary["status"] = "FAILED"
+        if paired_arms:
             run.arm = arm
     if run.snaps:
+        open_settings = getattr(run, "open_reader_settings", {})
+        if getattr(args, "guidance_views", {}):
+            summary["open_reader_settings"] = open_settings
+        else:
+            summary.update(next(iter(open_settings.values()), {}))
         if fixed_load_tokens := summary.get("fixed_load_tokens"):
             summary["prompt_tokens"] = summary["final_context"]["tokens"] + fixed_load_tokens
         summary.setdefault("status", "DONE")
@@ -749,6 +791,7 @@ def main():
         (run_dir / "summary.json").write_text(json.dumps(summary, indent=1, default=str))
         return 1 if summary["status"] == "FAILED" else 0
     results = probe(run, view, reader, is_store)
+    summary.update(next(iter(getattr(run, "open_reader_settings", {}).values()), {}))
     isolation["db_sha256_after_probes"] = sha(run.db)
     summary.update(reader_readback=reader.readback, isolation=isolation, status="DONE", finished=time.time())
     if (is_store and isolation["db_sha256_before_probes"] != isolation["db_sha256_after_probes"]

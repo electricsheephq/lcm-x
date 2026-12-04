@@ -10,15 +10,23 @@ In `--paired-views` mode, the same exact HEAD check applies. The seam permits
 edits under `bench/` and `tests/` and refuses tracked or untracked changes
 elsewhere. The open prompt now tells the reader to follow the probe batch's
 answer format. Open-arm outputs from before the change are incomparable.
+The open view offers ten tools named by the product's tool descriptions and
+recall guidance. They are `lcm_grep`, `lcm_expand_query`, `lcm_describe`,
+`lcm_recall`, `lcm_expand`, `lcm_load_session`, `lcm_recent`,
+`lcm_compile_evidence`, `lcm_evidence_pack`, and `lcm_compute`. The expanded
+tool list sets a new baseline for paired views and standalone `-open` arms.
 
 The fake-route oracle takes its search query from the question's last word and
-uses the answer key for literal matches. The smoke checks the tool wiring and
-scorer. Real reader recall requires a real route. C1 and plain score 0 of 60 by
+uses the answer key for literal matches. It follows clipped hits through
+`lcm_expand`, including externalized payload references returned when opening a
+row. The smoke checks the tool wiring and scorer. C1 and plain score 0 of 60 by
 construction because all planted facts precede the tail and the fake summaries
-contain none. Open misses eight facts whose values fall after the search snippet.
-The oracle makes one call per question. A real reader has to follow search hits
-to the source text. Hermes opens rows with `lcm_expand`. This runner exposes
-`lcm_expand_query` in the open loop, which can return expanded evidence.
+contain none. See the [paired-view recipe](../README.md#paired-views) for the
+driver and its optional guidance file.
+
+The paired driver's “right value given” count reads the reader's raw answer
+and bypasses the kit's duplicate-row and timeout rules. Those cases do not
+arise in paired mode.
 
 For seed 1, the full transcript is about 281,000 and 622,000 tokens at the two
 checkpoints by the character estimate. Both exceed the pinned real reader's
