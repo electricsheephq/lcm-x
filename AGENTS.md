@@ -262,7 +262,9 @@ gh api graphql -f query='mutation($id:ID!,$h:GitObjectID!){enqueuePullRequest(in
   probe cells, none in the driven audit;
   #2599's extra after a write fault clears may stay at v0.30.0's count in the same write-fault
   replay cells (KNOWN under #2605);
-  #2558 (fixed in v0.30.1) and the trade on rc-written stores are not covered. The fourth, for
+  #2558 (fixed in v0.30.1) and the trade on rc-written stores are not covered. For v0.31.2 alone, the v0.31.2-only row
+  re-adopts the 2026-11-13 amendment with v0.31.1 as the base arm, at the counts v0.31.1 stores in the same
+  probe cells; none in the driven audit. The fourth, for
   v0.30.4 only, is #3102's two companion-session shapes of a recovered block at their measured
   counts, as the v0.30.4-only row records them. No other
   duplicate is covered. Separately, and for v0.30.0
