@@ -1430,6 +1430,7 @@ Available commands:
 - `/lcm doctor source` - read-only scan for legacy blank-source rows
 - `/lcm doctor source apply` - backup-first normalization of legacy blank-source rows to `unknown`
 - `/lcm doctor retention` - read-only retention analysis
+- `/lcm doctor retention archive` - read-only whole-database preview: which closed sessions' raw rows are already fully summarized, below the published frontier, unpinned, assertion-free, aged past `LCM_RETENTION_ARCHIVE_DAYS` (default 30) and unbound, plus a per-table byte footprint of `lcm.db` (dbstat when available) and the externalized payload store size. Nothing is deleted or modified; no row-level apply command ships — there is no supported store reset (`/lcm rotate` previews a compact but is read-only and its apply is refused, #1141) — because deliberate raw-row deletion changes what recall and resume see and needs archive-readback doctrine settled first.
 - `/lcm backup` - timestamped SQLite backup. The snapshot holds the database only; copy the externalized payload directory named in the output alongside it when moving a backup to another host.
 - `/lcm rotate` - read-only preview of an in-place tail-preserving compact of the active session
 - `/lcm rotate apply` - refused on Hermes (#1141); use `/compress here N`

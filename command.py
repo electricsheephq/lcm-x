@@ -98,6 +98,7 @@ from .chunking import (
 from .embedding_maintenance import clear_incremental_embedding_failures
 from .embedding_maintenance import incremental_embedding_state as incremental_embedding_state
 from .engine_registry import live_bound_session_ids
+from .retention import MAX_PREVIEW_CANDIDATES, scan_archive_candidates, scan_db_footprint
 from .embedding_provider import (
     EmbeddedDocumentBatch,
     EmbeddingProviderError,
@@ -520,6 +521,7 @@ def _help_text(error: str | None = None) -> str:
         "- /lcm doctor source: read-only scan for legacy blank-source rows",
         "- /lcm doctor source apply: backup-first normalization of legacy blank-source rows to unknown",
         "- /lcm doctor retention: read-only retention analysis for stored session footprint and age",
+        "- /lcm doctor retention archive: read-only whole-database preview of archive-first raw-row retention and per-table footprint",
         "- /lcm backup: create a timestamped SQLite backup before any future cleanup workflow",
         "- /lcm rotate: preview a tail-preserving in-place compact of the active session (read-only)",
         "- /lcm rotate apply: refused on Hermes (#1141); use /compress here N",
@@ -1390,6 +1392,81 @@ def _doctor_retention_text(engine) -> str:
     lines.append("note: stale sessions are listed before fresh ones; within each bucket, candidates are sorted by footprint (tokens/nodes/messages), with protected current-session entries listed after non-protected ones")
     lines.append("note: read-only analysis only — no rows were deleted")
     lines.append("note: if you prune later, create a safety snapshot first with `/lcm backup`")
+    lines.append("note: for whole-database archive-first retention of summarized raw rows, "
+                 "see `/lcm doctor retention archive`")
+    return "\n".join(lines)
+
+
+def _archive_bytes_label(value: int) -> str:
+    if value >= 1_000_000:
+        return f"{value} (~{value / 1_000_000:.1f} MB)"
+    if value >= 1_000:
+        return f"{value} (~{value / 1_000:.1f} kB)"
+    return str(value)
+
+
+def _doctor_retention_archive_text(engine) -> str:
+    days: int | None = None
+    scan = scan_archive_candidates(engine, days=days)
+    lines = ["LCM doctor retention archive"]
+    if scan["error"]:
+        lines += [
+            "status: error", f"error: {scan['error']}",
+                  "note: read-only preview — no rows were deleted"]
+        return "\n".join(lines)
+    lines += [
+        "status: preview",
+        f"database_path: {engine._store.db_path}",
+        f"retention_days: {scan['days']}",
+        f"sessions_total: {scan['sessions_total']}",
+        f"protected_sessions: {scan['protected_sessions']}",
+        f"eligible_sessions: {len(scan['candidates'])}",
+        f"eligible_messages: {scan['candidate_messages']}",
+        f"eligible_content_bytes: {_archive_bytes_label(scan['candidate_content_bytes'])}",
+        f"existing_archives: {scan['archive_files']} file(s), "
+        f"{_archive_bytes_label(scan['archive_bytes'])} under {scan['archive_dir']}",
+    ]
+    if scan["excluded"]:
+        lines.append("excluded: " + ", ".join(
+            f"{reason}={count}" for reason, count in scan["excluded"].items()))
+    if scan["candidates"]:
+        lines.append("eligible_sessions (oldest first):")
+        for item in scan["candidates"][:MAX_PREVIEW_CANDIDATES]:
+            lines.append(
+                f"  - {item['session_id']}: messages={item['message_count']} "
+                f"tokens={item['token_total']} bytes~={item['content_bytes']} "
+                f"age_days={item['age_days']:.1f} conversation={item['conversation_id']}"
+            )
+        if len(scan["candidates"]) > MAX_PREVIEW_CANDIDATES:
+            lines.append(f"  ... {len(scan['candidates']) - MAX_PREVIEW_CANDIDATES} more")
+    else:
+        lines.append("result: no sessions are eligible for retention archiving")
+    fp = scan_db_footprint(engine)
+    lines.append("footprint:")
+    lines.append(f"  db_file: {fp['file_bytes']} bytes ({fp['page_count']} pages, "
+                 f"{fp['freelist_pages']} free, auto_vacuum={fp['auto_vacuum']})")
+    if fp["error"]:
+        lines.append(f"  error: {fp['error']}")
+    if fp["source"] == "dbstat":
+        for item in fp["tables"][:10]:
+            lines.append(f"  - {item['name']}: {item['bytes']} bytes")
+    else:
+        lines.append("  per-table breakdown unavailable (dbstat compiled out or locked); "
+                     "file-level facts only")
+    if fp["payload_status"] == "unavailable":
+        lines.append(f"  externalized_payloads: unavailable ({fp['payload_error']})")
+    else:
+        lines.append(f"  externalized_payloads: {fp['payload_files']} file(s), "
+                     f"{_archive_bytes_label(fp['payload_bytes'])} under {fp['payload_dir']}")
+    lines += [
+        "note: read-only preview — nothing was deleted or modified",
+        "note: eligibility requires every raw row covered by a summary node, below the "
+        "published frontier, unpinned, assertion-free, aged, and unbound",
+        "note: per-table bytes are dbstat page counts x page_size; the payload store holds "
+        "externalized tool output that lives outside lcm.db",
+        "note: no row-deleting apply ships in this build; there is no supported store "
+        "reset (/lcm rotate is a read-only preview; its apply is refused, #1141)",
+    ]
     return "\n".join(lines)
 
 
