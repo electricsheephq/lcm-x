@@ -1424,12 +1424,8 @@ def _lcm_grep_full_text(args: Dict[str, Any], **kwargs) -> str:
         return json.dumps({"error": time_to_error})
     if time_from is not None and time_to is not None and time_to < time_from:
         return json.dumps({"error": "time_to must be greater than or equal to time_from"})
-    raw_message_filter_active = (
-        role is not None
-        or time_from is not None
-        or time_to is not None
-        or conversation_id is not None
-    )
+    summary_filter_active = role is not None or conversation_id is not None
+    raw_message_filter_active = summary_filter_active or time_from is not None or time_to is not None
     externalized_filter_active = raw_message_filter_active or source is not None
 
     if requested_session_scope == "current":
@@ -1561,7 +1557,7 @@ def _lcm_grep_full_text(args: Dict[str, Any], **kwargs) -> str:
     if (
         content_scope in {"history", "both"}
         and session_scope == "current"
-        and not raw_message_filter_active
+        and not summary_filter_active
         and search_session_id not in excluded_session_ids
     ):
         try:
@@ -1571,6 +1567,8 @@ def _lcm_grep_full_text(args: Dict[str, Any], **kwargs) -> str:
                 limit=source_limit,
                 sort=sort,
                 source=source,
+                time_from=time_from,
+                time_to=time_to,
                 **({"agent_operators": True} if args.get("_agent_operators") else {}),
                 **({"allow_operators": True} if args.get("_grep_any_term") else {}),
             )
@@ -1901,7 +1899,7 @@ def _lcm_grep_full_text(args: Dict[str, Any], **kwargs) -> str:
         response["time_from"] = time_from
     if time_to is not None:
         response["time_to"] = time_to
-    if raw_message_filter_active:
+    if summary_filter_active:
         response["summary_results_omitted"] = True
     if externalized_results_omitted:
         response["externalized_results_omitted"] = True
@@ -5373,8 +5371,31 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
     ordered, arm_order, arm_weights = fuse_candidates(
         arm_hits, getattr(engine._config, "recall_arm_weights", None)
     )
-    identity_rows = duplicate_identity_rows(engine, ordered, deadline=deadline)
-    ordered = collapse_duplicate_candidates(ordered, identity_rows)
+    delivery_unit = kwargs.get("delivery_unit", getattr(engine._config, "recall_delivery_unit", "hits"))
+    delivery_order = kwargs.get("delivery_order", getattr(engine._config, "recall_delivery_order", "score"))
+    adjacent_reply = kwargs.get("adjacent_reply", getattr(engine._config, "recall_adjacent_reply", False))
+    later_n = _recall_later_statements(kwargs.get("later_statements", getattr(engine._config, "recall_later_statements", 0)))
+    copy_options = {}
+    copy_filter = None
+    folded_copies = False
+    if (getattr(engine._config, "recall_hide_copies", "off") == "all"
+            and kwargs.keys() == {"engine"} and not _reader_any_session(engine)):
+        if (delivery_unit == "hits" and delivery_order == "score"
+                and not (adjacent_reply or later_n or min_sessions or delta_requested)):
+            from .retrieval_core import RecallCopyFamilies
+
+            copy_options["copy_families"] = RecallCopyFamilies()
+        else:
+            copy_filter = {"mode": "all", "status": "skipped_delivery_mode"}
+    identity_rows = duplicate_identity_rows(engine, ordered, deadline=deadline, **copy_options)
+    ordered = collapse_duplicate_candidates(ordered, identity_rows, **copy_options)
+    if copy_options:
+        families = copy_options["copy_families"]
+        if families.canonical is None:
+            copy_filter = {"mode": "all", "status": "skipped_marker_unavailable"}
+        else:
+            folded_copies = families.grouped > 0
+            copy_filter = {"mode": "all", "status": "applied", "grouped": families.grouped}
     fts_arm_index = arm_order.index("fts") if "fts" in arm_order else None
     now = time.time()
     scope_session_ids = set(_recent._recent_conversation_scope_session_ids(engine))
@@ -5402,13 +5423,11 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
     # -- Optional adjacent replies (default OFF), before the FTS anchor so the
     #    #950 anchor guarantee still holds over the final window. --
     adjacent_pairs, adjacent_unavailable = [], None
-    if (kwargs.get("delivery_unit", getattr(engine._config, "recall_delivery_unit", "hits")) != "session"
-            and kwargs.get("adjacent_reply", getattr(engine._config, "recall_adjacent_reply", False))):
+    if delivery_unit != "session" and adjacent_reply:
         ordered, adjacent_pairs, adjacent_unavailable = _lcm_recall_adjacent_reply(
             engine, ordered, identity_rows, limit=limit, deadline=deadline,
             excluded=excluded_session_ids, allowed=candidate_session_ids,
         )
-    later_n = _recall_later_statements(kwargs.get("later_statements", getattr(engine._config, "recall_later_statements", 0)))
     fts_anchor_info: dict[str, Any] | None = None
     if bool(kwargs.get("fts_anchor", True)) and bool(
         getattr(engine._config, "recall_fts_anchor", True)
@@ -5431,7 +5450,7 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
         deadline=deadline, excluded=excluded_session_ids, allowed=candidate_session_ids,
         query=query, fts_arm_index=fts_arm_index,
         fts_anchor_identity=_hit_identity(protected_entry["hit"]) if protected_entry is not None else None,
-    ) if later_n and kwargs.get("delivery_unit", getattr(engine._config, "recall_delivery_unit", "hits")) != "session" else None
+    ) if later_n and delivery_unit != "session" else None
 
     _annotate_subagent_lineage(engine, [entry["hit"] for entry in ordered if isinstance(entry.get("hit"), dict)])
     # Only the model's own call follows config; internal callers pin it off.
@@ -5441,7 +5460,7 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
         else None
     )
     session_delivery = None
-    if kwargs.get("delivery_unit", getattr(engine._config, "recall_delivery_unit", "hits")) == "session":
+    if delivery_unit == "session":
         from .recall_session import deliver_session
         session_delivery = partial(
             deliver_session, engine=engine, deadline=deadline, excluded=excluded_session_ids,
@@ -5451,7 +5470,7 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
             summary_leads=summary_leads,
             **({"summary_event_time": read_summary_event_time} if read_summary_event_time else {}),
         )
-    return recall_delivery.deliver_recall(
+    result = recall_delivery.deliver_recall(
         ordered,
         query=query,
         limit=limit,
@@ -5509,9 +5528,17 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
         snippet_window_hits=_recall_snippet_window_hits(
             kwargs.get("snippet_window_hits", getattr(engine._config, "recall_snippet_window_hits", 0)),
         ),
-        delivery_order=kwargs.get("delivery_order", getattr(engine._config, "recall_delivery_order", "score")),
+        delivery_order=delivery_order,
+        copy_filter=copy_filter if folded_copies else None,
         **({"read_summary_event_time": read_summary_event_time} if read_summary_event_time else {}),
     )
+    if copy_filter is None or folded_copies or delivery_unit == "session":
+        return result
+    # A receipt alone must not change which hits or event fields fit the cap.
+    response = json.loads(result)
+    response["provenance"]["copy_filter"] = copy_filter
+    encoded = json.dumps(response, ensure_ascii=detail == "snippets")
+    return encoded if len(encoded) <= _LCM_RECALL_RESPONSE_CHAR_CAP else result
 
 
 def lcm_describe(args: Dict[str, Any], **kwargs) -> str:
