@@ -1163,9 +1163,11 @@ def test_dry_run_records_the_paste_flags(capsys):
     assert out["targets"]["compactions"] == out["planned"]["ops"]["compress"] == 40
 
 
-@pytest.mark.parametrize("flags", [["--pastes-per-compress", "0"], ["--pastes-per-compress", "31"],
-                                   ["--paste-chars", "5"]])
-def test_paste_flags_out_of_range_are_refused(flags):
+@pytest.mark.parametrize(("flags", "message"), [(["--pastes-per-compress", "0"], "--pastes-per-compress must be"),
+                                              (["--pastes-per-compress", "31"], "--pastes-per-compress must be"),
+                                              (["--paste-chars", "5"], "--paste-chars must be")])
+def test_paste_flags_out_of_range_are_refused(flags, message, capsys):
     with pytest.raises(SystemExit):
         drive.main(["--hermes-python", "x", "--hermes-src", "x", "--home", "h", "--workdir", "w", "--events",
                     "e.jsonl", "--dry-run", *flags])
+    assert message in capsys.readouterr().err
