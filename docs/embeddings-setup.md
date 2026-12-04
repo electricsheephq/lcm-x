@@ -347,29 +347,41 @@ once when a session binds. Each pass handles at most one backfill batch per corp
 turn path, and uses the same lease, privacy policy, operation budget and provider timeout as
 `/lcm embed backfill`. If a manual backfill or another process holds the lease, the pass skips;
 the next pass picks up whatever is still unembedded. A manual backfill started while a pass runs
-is refused until the pass ends, as with two manual runs. There is no new setting.
+is refused until the pass ends, as with two manual runs.
 
 - **Summaries** are embedded with any provider. With a cloud provider this means new summaries
   are sent to it automatically, one bounded batch per pass, without a manual backfill.
-- **Message chunks** are embedded automatically only with fastembed, or with Ollama whose
-  `LCM_OLLAMA_BASE_URL` host is loopback (`localhost`, `127.0.0.0/8`, `::1`). Each pass takes new
-  messages first, then older history newest first, one bounded batch at a time, so its cost follows
-  new messages, not the store, and an existing store's recent messages are covered before its old
-  history; `/lcm embed backfill` embeds the whole backlog in one go. On a cloud provider or a
-  remote Ollama the chunk corpus stays operator-initiated: `--confirm-raw-text` authorizes one invocation and is never
-  stored, so run `/lcm embed backfill --corpus chunks --apply --confirm-raw-text` yourself when you
-  want chunk recall.
+- **Message chunks** are embedded automatically with FastEmbed, loopback Ollama
+  (`localhost`, `127.0.0.0/8`, `::1`), and cloud providers with both a summary and a
+  chunk profile registered for that provider. Set `LCM_EMBEDDING_AUTO_CATCHUP_ENABLED=false`
+  for one cloud summary pass per trigger and manual chunk indexing. A summary-only
+  cloud install already uses one summary pass per trigger. Remote Ollama chunk embedding
+  stays operator-initiated. Manual cloud chunk backfill requires `--confirm-raw-text`
+  for each invocation.
+- **Cloud catch-up** also starts when a turn stores new messages and continues in bounded passes on the
+  embedding worker. Passes prioritize new messages before scanning older history. Catch-up
+  stops after a whole-run error or repeated lack of progress. If a pass sends a request
+  and writes no vectors, automatic summary and chunk maintenance for that database
+  pauses for 600 seconds in the current process while cloud catch-up is active.
+  After an authentication error (HTTP 401 or 403) that starts a hold, the next trigger
+  after each hold sends the same batch again until the key is fixed.
+  Rate limits use their own delayed pass.
 - If the provider is unavailable (for example fastembed is not installed), the pass is skipped and
   counted; the first skip in a process logs a `WARNING`, later ones log at `DEBUG`.
 
 `/lcm status` shows `embedding_backlog_summaries`, `embedding_backlog_chunks` (what the automatic passes
 still have ahead of them, counted over at most 2,000 messages and shown as `N+` beyond that; a chunk the
 passes skipped inside the embedded range is not counted, and a dry run of
-`/lcm embed backfill --corpus chunks` gives the exact total; with any rows left
-`uncertain` by a failure after dispatch, which only `--retry-uncertain` resends), the time and outcome
+`/lcm embed backfill --corpus chunks` gives the exact total), the time and outcome
 of the last incremental pass (`embedding_incremental_last_pass`) and the process's skipped-pass
 count (`embedding_incremental_failures`). `/lcm embed backfill --apply` is still the way to embed
-an existing history in one go instead of waiting for bounded background catch-up.
+an existing history in one go. When the regular backlog drains or stops making progress,
+active cloud catch-up retries uncertain rows in successive bounded passes while each
+retry pass writes vectors. A retry pass that writes none delays automatic uncertain retries
+for 3,600 seconds in the same process. A row definitively rejected with HTTP 400 waits
+3,600 seconds before the same process can send it again. When cloud catch-up is inactive
+or the provider is remote Ollama, uncertain rows are resent only by `--retry-uncertain`,
+and only a manual chunk backfill clears the append marker.
 
 ## Performance & footprint
 
@@ -453,6 +465,10 @@ FTS-only instantly.
   head and error chunks of tool results; `full` embeds every role.
 - `both` — runs the summary backfill, then the chunk backfill, in one command.
 
+For Voyage contextualized chunk embeddings, each document (one list of chunks) has a limit
+of 32,000 tokens. A long message is sent as several documents in chunk order. Each request
+can contain up to 1,000 documents, 120,000 total tokens, and 16,000 total chunks.
+
 The distinction matters for privacy. The summary corpus starts from model-generated summaries; the
 chunk corpus starts from raw message bytes, including tool-result output and error/traceback content.
 Known cloud providers receive unfiltered chunk text by default under the
@@ -477,3 +493,20 @@ send anything and never require the flag.
 > applies only to outbound provider input, uses pattern-only placeholders, and binds its policy to the
 > vector identity. Prefer a local provider for the chunk corpus when broader source content should not
 > leave the machine even after configured detector matches are removed.
+
+### Request fill for manual chunk backfill
+
+`LCM_EMBEDDING_REQUEST_FILL` defaults to `0` (off). For manual chunk backfill
+with `--apply`, a value such as `0.5` groups whole messages into batches that
+target half of Voyage's request token and input limits. This applies to both
+Voyage embedding endpoints. Other providers ignore the setting. The run can
+exceed `--limit` by the remaining chunks of the last selected message.
+If Voyage rate-limits a filled request, the run uses default-sized batches for
+the unpublished documents from the refused batch, followed by the remaining
+selected documents. The report shows `request_fill_backed_off: rate_limit`
+and, for a positive `Retry-After` of at most 86,400 seconds, `retry_after_s`
+rounded up to whole seconds. The next run starts with fill enabled again.
+The same fallback follows an HTTP 400 on a filled request containing multiple documents when the endpoint does not split and retry it.
+The setting is meant to raise request size, so a fill value that produces
+requests smaller than the default batch size makes fallback batches larger
+than the refused request.
