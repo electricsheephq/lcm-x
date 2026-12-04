@@ -63,13 +63,14 @@ internal recall consumers keep their existing order.
 
 #### Grouping marked copies
 
-Set `recall_hide_copies: all` or `LCM_RECALL_HIDE_COPIES=all` to group live
+Set the environment variable `LCM_RECALL_HIDE_COPIES=all` to group live
 marked message copies in an agent's own `lcm_recall` after the search arms
 have run. The default `off` keeps the existing same-host-time replay grouping.
 Populate markers with `/lcm doctor dedupe mark`. The first fused member of a
 family represents it, even when the original row lies outside the candidate
-pool. Other candidate IDs appear in `duplicate_store_ids`. Grouping does not
-refill an arm's candidate slots.
+pool. Unmarked replays with the same ordinary identity and host timestamp as
+a family member join its group. Other candidate IDs appear in
+`duplicate_store_ids`. Grouping does not refill an arm's candidate slots.
 
 - A marked family hit carries `copy_occurrences` with `count` of live marked
   copies, `latest_store_id`, and `latest_timestamp` (the storage time of that

@@ -534,6 +534,48 @@ class RecallCopyFamilies:
     grouped: int = 0
 
 
+def _union_recall_copy_groups(
+    entries: list[dict[str, Any]], rows: dict[int, dict[str, Any]],
+    groups: dict[tuple, list[dict[str, Any]]], positions: dict[int, int],
+    marked: dict[int, int],
+) -> list[list[dict[str, Any]]]:
+    """Connect ordinary replay groups and marked families by fused position."""
+    parents = list(range(len(entries)))
+
+    def root(index: int) -> int:
+        while parents[index] != index:
+            parents[index] = parents[parents[index]]
+            index = parents[index]
+        return index
+
+    def union(first: int, second: int) -> None:
+        parents[root(second)] = root(first)
+
+    first_by_family: dict[int, int] = {}
+    for index, family_id in marked.items():
+        union(first_by_family.setdefault(family_id, index), index)
+
+    for members in groups.values():
+        if len(members) < 2:
+            continue
+        by_host_time: dict[Any, list[int]] = {}
+        for member in members:
+            observed_at = rows[member["hit"]["store_id"]]["observed_at"]
+            by_host_time.setdefault(observed_at, []).append(positions[id(member)])
+        for indices in by_host_time.values():
+            # Keep the ordinary mixed-time safeguard for rows outside marked
+            # families. A marked member can also bring in its exact-time twins
+            # when other members of the family have different host times.
+            if len(by_host_time) == 1 or any(index in marked for index in indices):
+                for index in indices[1:]:
+                    union(indices[0], index)
+
+    combined: dict[int, list[dict[str, Any]]] = {}
+    for index, entry in enumerate(entries):
+        combined.setdefault(root(index), []).append(entry)
+    return list(combined.values())
+
+
 def collapse_duplicate_candidates(
     entries: list[dict[str, Any]], rows: dict[int, dict[str, Any]],
     *, copy_families: RecallCopyFamilies | None = None,
@@ -548,6 +590,7 @@ def collapse_duplicate_candidates(
     canonical = (copy_families.canonical or {}) if copy_families is not None else {}
     family_ids = frozenset(canonical.values())
     groups: dict[tuple, list[dict[str, Any]]] = {}
+    marked: dict[int, int] = {}
     for index, entry in enumerate(entries):
         hit = entry["hit"]
         store_id = hit.get("store_id")
@@ -556,8 +599,8 @@ def collapse_duplicate_candidates(
         is_message = hit.get("kind", hit.get("type")) != "summary" and hit.get("node_id") is None
         family_id = canonical.get(store_id, store_id)
         if is_message and family_id in family_ids:
-            key = ("marked_family", family_id)
-        elif (
+            marked[index] = family_id
+        if (
             is_message and row is not None
             and row.get("session_id")
             and row.get("role")
@@ -575,11 +618,17 @@ def collapse_duplicate_candidates(
             )
         groups.setdefault(key, []).append(entry)
     positions = {id(entry): index for index, entry in enumerate(entries)}
+    grouped_members = (
+        _union_recall_copy_groups(entries, rows, groups, positions, marked)
+        if marked else groups.values()
+    )
     output = []
-    for key, members in groups.items():
+    for members in grouped_members:
         representative = members[0]
-        marked = copy_families is not None and key[0] == "marked_family"
-        if not marked:
+        member_families = {
+            marked[positions[id(member)]] for member in members if positions[id(member)] in marked
+        } if marked else None
+        if not member_families:
             observed_ats = {
                 rows.get(member["hit"].get("store_id"), {}).get("observed_at")
                 for member in members
@@ -592,13 +641,17 @@ def collapse_duplicate_candidates(
                 continue
 
         entry = {**representative, "hit": dict(representative["hit"]), "ranks": {}}
-        if marked:
+        if member_families and copy_families is not None:
             copy_families.grouped += len(members) - 1
-            count, latest_id, latest_timestamp = copy_families.occurrences[key[1]]
+            occurrences = [copy_families.occurrences[family_id] for family_id in member_families]
+            _, latest_id, latest_timestamp = max(occurrences, key=lambda occurrence: occurrence[1])
             entry["hit"]["copy_occurrences"] = {
-                "count": count, "latest_store_id": latest_id, "latest_timestamp": latest_timestamp,
+                "count": sum(count for count, _, _ in occurrences),
+                "latest_store_id": latest_id,
+                "latest_timestamp": latest_timestamp,
             }
-            timestamps = [latest_timestamp, *(member["hit"].get("timestamp") for member in members)]
+            timestamps = [timestamp for _, _, timestamp in occurrences]
+            timestamps.extend(member["hit"].get("timestamp") for member in members)
             entry["_prior_timestamp"] = max(
                 (value for value in timestamps if isinstance(value, (int, float))), default=0,
             )

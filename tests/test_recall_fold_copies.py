@@ -132,6 +132,70 @@ def test_t2_never_counts_a_copy_delivered_next_to_its_family(engine, text, query
     assert result["provenance"]["copy_filter"] == {"mode": "all", "status": "applied", "grouped": 1}
 
 
+@pytest.mark.parametrize("limit", [3, 8])
+def test_marked_family_includes_unmarked_same_host_time_replay(engine, limit):
+    observed_at = NOW - DAY
+    copy_stored_at = NOW - 60
+    kept = append(engine, stored_at=observed_at, observed_at=observed_at)
+    copy = append(engine, stored_at=copy_stored_at, observed_at=observed_at)
+    assert message_copy.mark_copies(engine._store)["copies_marked"] == 1
+    replay = append(engine, observed_at=observed_at)
+    for index in range(4):
+        append(engine, f"ceramic kiln shelf {index}", session="shelves",
+               stored_at=NOW - (index + 1) * DAY)
+
+    base = recall(engine, "off", limit=limit)
+    base_hit, = (hit for hit in base["hits"] if hit["store_id"] in {kept, copy, replay})
+    assert base_hit["store_id"] == replay
+    assert set(base_hit["duplicate_store_ids"]) == {kept, copy}
+    distinct = set(ids(base)) - {replay}
+    assert len(distinct) == min(limit - 1, 4)
+
+    result = recall(engine, "all", limit=limit)
+    family = [hit for hit in result["hits"] if hit["store_id"] in {kept, copy, replay}]
+    assert len(family) == 1
+    hit = family[0]
+    assert hit["store_id"] == replay
+    assert set(hit["duplicate_store_ids"]) == {kept, copy}
+    assert hit["copy_occurrences"] == occurrences(copy, copy_stored_at)
+    assert distinct <= set(ids(result))
+
+
+def test_unmarked_different_host_time_replay_stays_separate(engine):
+    observed_at = NOW - DAY
+    kept, copy = repeated(engine, old=observed_at, copy_observed_at=observed_at)
+    replay = append(engine, observed_at=NOW)
+
+    base = recall(engine, "off")
+    assert set(ids(base)) == {kept, copy, replay}
+    result = recall(engine, "all")
+    assert len(result["hits"]) == 2
+    unmarked, = (hit for hit in result["hits"] if hit["store_id"] == replay)
+    assert "duplicate_store_ids" not in unmarked
+    assert "copy_occurrences" not in unmarked
+    family, = (hit for hit in result["hits"] if hit["store_id"] in {kept, copy})
+    assert {family["store_id"], *family["duplicate_store_ids"]} == {kept, copy}
+    assert family["copy_occurrences"] == occurrences(copy)
+
+
+def test_unmarked_replay_joins_only_the_family_with_a_matching_member(engine):
+    kept = append(engine, stored_at=NOW - DAY, observed_at=NOW - DAY)
+    copy = append(engine, observed_at=NOW)
+    other_kept = append(engine, session="other", stored_at=NOW - DAY, observed_at=NOW - DAY)
+    other_copy = append(engine, session="other", observed_at=NOW)
+    assert message_copy.mark_copies(engine._store)["copies_marked"] == 2
+    replay = append(engine, observed_at=NOW)
+
+    result = recall(engine, "all")
+    assert {
+        frozenset([hit["store_id"], *hit.get("duplicate_store_ids", [])])
+        for hit in result["hits"]
+    } == {frozenset({kept, copy, replay}), frozenset({other_kept, other_copy})}
+    for hit in result["hits"]:
+        latest = other_copy if hit["store_id"] in {other_kept, other_copy} else copy
+        assert hit["copy_occurrences"] == occurrences(latest)
+
+
 def test_t3_reference_strict_summary_keeps_its_only_source(engine):
     _, copy = repeated(engine)
     engine._config.embeddings_enabled = True
