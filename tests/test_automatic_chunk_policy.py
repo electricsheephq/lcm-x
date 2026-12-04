@@ -38,6 +38,12 @@ def test_automatic_chunks_allowed(provider, base_url, allowed):
     assert embedding_provider._automatic_chunks_allowed(config) is allowed
 
 
+@pytest.mark.parametrize("provider", ["voyage", "openai"])
+def test_automatic_chunks_allowed_with_cloud(provider):
+    config = LCMConfig(embedding_provider=provider)
+    assert embedding_provider._automatic_chunks_allowed(config, include_cloud=True)
+
+
 def test_automatic_chunks_allowed_empty_provider():
     # LCMConfig resolves an empty provider to fastembed, unless only a model is set.
     assert embedding_provider._automatic_chunks_allowed(LCMConfig(embedding_provider=""))

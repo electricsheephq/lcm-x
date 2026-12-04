@@ -58,6 +58,7 @@ CONFIG_ROWS = (
     ('large_output_transcript_gc_enabled', 'LCM_LARGE_OUTPUT_TRANSCRIPT_GC_ENABLED', 'bool', False),
     ('stub_first_exit_target_ratio', 'LCM_STUB_FIRST_EXIT_TARGET_RATIO', 'float', 0.0),
     ('embedding_request_fill', 'LCM_EMBEDDING_REQUEST_FILL', 'float', 0.0),
+    ('embedding_auto_catchup_enabled', 'LCM_EMBEDDING_AUTO_CATCHUP_ENABLED', 'bool', True),
     ('depth_target_ratio', 'LCM_DEPTH_TARGET_RATIO', 'float', 0.0),
     ('summary_prefix_target_ratio', 'LCM_SUMMARY_PREFIX_TARGET_RATIO', 'float', 0.0),
     ('native_recovery', 'LCM_NATIVE_RECOVERY', 'bool', False),
