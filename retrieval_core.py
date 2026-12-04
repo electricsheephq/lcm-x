@@ -584,11 +584,11 @@ def collapse_duplicate_candidates(
 
     Keep the group's first ranked position and best-ranked representation,
     maximum fused score and union of best arm ranks. Missing source identity
-    degrades to ungrouped delivery. A lone marked copy still carries its
+    degrades to ungrouped delivery. A lone member still carries its marked
     family's occurrence metadata.
     """
     canonical = (copy_families.canonical or {}) if copy_families is not None else {}
-    family_ids = frozenset(canonical.values())
+    family_ids = copy_families.occurrences if copy_families is not None else ()
     groups: dict[tuple, list[dict[str, Any]]] = {}
     marked: dict[int, int] = {}
     for index, entry in enumerate(entries):
@@ -763,7 +763,9 @@ def _read_recall_copy_families(
         if not canonical and not message_copy_table_exists(conn):
             return
         kept_ids = set(canonical.values())
-        occurrences = message_copy.copy_occurrences(conn, kept_ids) if kept_ids else {}
+        # A kept row can be the only candidate from its family.
+        lookup_ids = kept_ids | (set(ids) - canonical.keys())
+        occurrences = message_copy.copy_occurrences(conn, lookup_ids) if lookup_ids else {}
         if time.monotonic() < deadline and kept_ids <= occurrences.keys():
             families.canonical = canonical
             families.occurrences = occurrences

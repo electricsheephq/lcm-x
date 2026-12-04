@@ -5379,7 +5379,7 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
     later_n = _recall_later_statements(kwargs.get("later_statements", getattr(engine._config, "recall_later_statements", 0)))
     copy_options = {}
     copy_filter = None
-    has_marked_candidates = False
+    folded_copies = False
     if (getattr(engine._config, "recall_hide_copies", "off") == "all"
             and kwargs.keys() == {"engine"} and not _reader_any_session(engine)):
         if (delivery_unit == "hits" and delivery_order == "score"
@@ -5396,7 +5396,7 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
         if families.canonical is None:
             copy_filter = {"mode": "all", "status": "skipped_marker_unavailable"}
         else:
-            has_marked_candidates = bool(families.canonical)
+            folded_copies = families.grouped > 0
             copy_filter = {"mode": "all", "status": "applied", "grouped": families.grouped}
     fts_arm_index = arm_order.index("fts") if "fts" in arm_order else None
     now = time.time()
@@ -5531,15 +5531,16 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
             kwargs.get("snippet_window_hits", getattr(engine._config, "recall_snippet_window_hits", 0)),
         ),
         delivery_order=delivery_order,
-        copy_filter=copy_filter if has_marked_candidates else None,
+        copy_filter=copy_filter if folded_copies else None,
         **({"read_summary_event_time": read_summary_event_time} if read_summary_event_time else {}),
     )
-    if copy_filter is None or has_marked_candidates:
+    if copy_filter is None or folded_copies:
         return result
     # A receipt alone must not change which hits or event fields fit the cap.
     response = json.loads(result)
     response["provenance"]["copy_filter"] = copy_filter
-    return json.dumps(response, ensure_ascii=detail == "snippets" and delivery_unit != "session")
+    encoded = json.dumps(response, ensure_ascii=detail == "snippets" and delivery_unit != "session")
+    return encoded if len(encoded) <= _LCM_RECALL_RESPONSE_CHAR_CAP else result
 
 
 def lcm_describe(args: Dict[str, Any], **kwargs) -> str:

@@ -35,10 +35,13 @@ def append(engine, text=TEXT, *, session=ARCHIVE, stored_at=NOW, observed_at=Non
         )
 
 
-def recall(engine, mode, **args):
+def recall_raw(engine, mode, **args):
     engine._config.recall_hide_copies = mode
-    raw = tools.lcm_recall({"query": TEXT, "scope_bias": 0, **args}, engine=engine)
-    result = json.loads(raw)
+    return tools.lcm_recall({"query": TEXT, "scope_bias": 0, **args}, engine=engine)
+
+
+def recall(engine, mode, **args):
+    result = json.loads(recall_raw(engine, mode, **args))
     assert "error" not in result and "timeout" not in result, result
     return result
 
@@ -196,17 +199,19 @@ def test_unmarked_replay_joins_only_the_family_with_a_matching_member(engine):
         assert hit["copy_occurrences"] == occurrences(latest)
 
 
-def test_t3_reference_strict_summary_keeps_its_only_source(engine):
-    _, copy = repeated(engine)
+@pytest.mark.parametrize("original", [False, True], ids=["copy", "original"])
+def test_t3_reference_strict_summary_keeps_its_only_source(engine, original):
+    kept, copy = repeated(engine)
+    source = kept if original else copy
     engine._config.embeddings_enabled = True
     node = _add_summary(engine, "Synthetic sketch", session_id=ARCHIVE,
-                        created_at=NOW, source_ids=[copy])
+                        created_at=NOW, source_ids=[source])
     _seed_summary_vectors(engine, [(node, [1.0, 0.0])])
 
     result = recall(engine, "all", query="concept", include="summaries", detail="answer_ready")
     assert result["provenance"]["coverage"]["summary"] == "full"
     assert result["provenance"]["answer_ready"]["summary_leads"][0]["node_id"] == node
-    assert ids(result) == [copy]
+    assert ids(result) == [source]
     assert result["hits"][0]["content"] == TEXT
     assert result["hits"][0].get("copy_occurrences") == occurrences(copy)
 
@@ -224,6 +229,28 @@ def test_t4_only_the_copy_matches_the_semantic_arm(engine):
     assert result["hits"][0]["arms"] == ["chunk"]
     assert result["hits"][0].get("copy_occurrences") == occurrences(copy)
     assert "duplicate_store_ids" not in result["hits"][0]
+
+
+def test_only_the_original_matches_the_semantic_arm(engine):
+    kept, copy = repeated(engine)
+    filler_text = "auxiliary graph"
+    filler = append(engine, filler_text, session="other", stored_at=NOW - DAY)
+    engine._config.embeddings_enabled = True
+    _seed_chunk_vectors(engine, [
+        (kept, 0, 0, len(TEXT), [1.0, 0.0]),
+        (filler, 0, 0, len(filler_text), [1.0, 0.1]),
+    ])
+
+    base = recall(engine, "off", query="concept", include="verbatim")
+    assert ids(base) == [filler, kept]
+    result = recall(engine, "all", query="concept", include="verbatim")
+    assert ids(result) == [kept, filler]
+    hit = result["hits"][0]
+    assert hit["arms"] == ["chunk"]
+    assert hit["timestamp"] == NOW - 90 * DAY
+    assert hit["copy_occurrences"] == occurrences(copy)
+    assert "duplicate_store_ids" not in hit
+    assert result["hits"][1] == base["hits"][0]
 
 
 @pytest.mark.parametrize("copy_observed_at", [NOW, None], ids=["other-day", "unstamped"])
@@ -249,7 +276,7 @@ def test_t5_recency_lift_preserves_first_fused_members_timestamp(engine, copy_ob
     assert hit["score"] > base["hits"][0]["score"]
 
 
-@pytest.mark.parametrize("failure", ["sqlite", "os", "occurrences", "closed", "deadline"])
+@pytest.mark.parametrize("failure", ["sqlite", "os", "occurrences", "partial", "closed", "deadline"])
 def test_t6_marker_failure_preserves_base_hits_and_provenance(engine, monkeypatch, failure):
     repeated(engine)
     # Failure must preserve ordinary same-host-time grouping as well.
@@ -267,6 +294,8 @@ def test_t6_marker_failure_preserves_base_hits_and_provenance(engine, monkeypatc
 
         method = "copy_occurrences" if failure == "occurrences" else "canonical_of"
         monkeypatch.setattr(message_copy, method, fail)
+    elif failure == "partial":
+        monkeypatch.setattr(message_copy, "copy_occurrences", lambda *_args: {})
     elif failure == "deadline":
         original = message_copy.canonical_of
 
@@ -282,14 +311,35 @@ def test_t6_marker_failure_preserves_base_hits_and_provenance(engine, monkeypatc
 
 @pytest.mark.parametrize("table_present", [False, True], ids=["missing-table", "no-marks"])
 def test_t6_empty_lookup_distinguishes_unavailable_table(engine, table_present, monkeypatch):
-    append(engine, observed_at=NOW)
+    append(engine, TEXT + " 🧪", observed_at=NOW)
     if table_present:
         assert message_copy.mark_copies(engine._store)["copies_marked"] == 0
-    base = recall(engine, "off")
-    # A receipt alone must preserve even the fields of a full response.
-    monkeypatch.setattr(tools, "_LCM_RECALL_RESPONSE_CHAR_CAP", len(json.dumps(base)))
+    base = recall_raw(engine, "off")
+    assert json.loads(base)["hits"]
     status = "applied" if table_present else "skipped_marker_unavailable"
-    assert_only_status(recall(engine, "all"), base, status, **({"grouped": 0} if table_present else {}))
+    assert_only_status(recall(engine, "all"), json.loads(base), status,
+                       **({"grouped": 0} if table_present else {}))
+
+    monkeypatch.setattr(tools, "_LCM_RECALL_RESPONSE_CHAR_CAP", len(base))
+    result = recall_raw(engine, "all")
+    assert len(result) <= len(base)
+    assert result == base
+
+
+def test_lone_copy_receipt_does_not_consume_hit_budget(engine, monkeypatch):
+    _, copy = repeated(engine)
+    engine._config.embeddings_enabled = True
+    _seed_chunk_vectors(engine, [(copy, 0, 0, len(TEXT), [1.0, 0.0])])
+    args = {"query": "concept", "include": "verbatim"}
+    base = recall(engine, "all", **args)
+    assert base["hits"][0]["copy_occurrences"] == occurrences(copy)
+    assert base["provenance"].pop("copy_filter") == {"mode": "all", "status": "applied", "grouped": 0}
+
+    cap = len(json.dumps(base))
+    monkeypatch.setattr(tools, "_LCM_RECALL_RESPONSE_CHAR_CAP", cap)
+    result = recall_raw(engine, "all", **args)
+    assert len(result) <= cap
+    assert json.loads(result) == base
 
 
 def test_t6_marker_deadline_leaves_time_for_normal_delivery(engine, monkeypatch):
@@ -341,6 +391,19 @@ def test_t7_excluded_delivery_adds_only_skip_status(engine, config, args, monkey
         setattr(engine._config, key, value)
     base = recall(engine, "off", **args)
     assert_only_status(recall(engine, "all", **args), base, "skipped_delivery_mode")
+
+
+def test_skipped_session_delivery_receipt_respects_serialized_cap(engine, monkeypatch):
+    append(engine, TEXT + " 🧪", observed_at=NOW)
+    engine._config.recall_delivery_unit = "session"
+    base = recall_raw(engine, "off")
+    assert "🧪" in base and json.loads(base)["hits"]
+    assert_only_status(recall(engine, "all"), json.loads(base), "skipped_delivery_mode")
+
+    monkeypatch.setattr(tools, "_LCM_RECALL_RESPONSE_CHAR_CAP", len(base))
+    result = recall_raw(engine, "all")
+    assert len(result) <= len(base)
+    assert result == base
 
 
 def test_t8_read_only_reader_keeps_both_rows(engine):

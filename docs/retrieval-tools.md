@@ -77,7 +77,8 @@ a family member join its group. Other candidate IDs appear in
   copy). Ranking uses the later of this time and the candidate members' storage
   times. The representative retains its own `timestamp` and citation.
 - `provenance.copy_filter` reports `{"mode":"all","status":"applied","grouped":N}`
-  with the number of folded candidates. The status is `skipped_delivery_mode`
+  with the number of folded candidates and is omitted if no candidates are
+  folded and the receipt would exceed the response cap. The status is `skipped_delivery_mode`
   for session or time-ordered delivery, adjacent replies, later statements,
   a nonzero session floor, or a `seen_refs` cursor. It is
   `skipped_marker_unavailable` when a needed marker read is unavailable.
