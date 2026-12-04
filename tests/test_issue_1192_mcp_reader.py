@@ -20,6 +20,7 @@ import subprocess
 import sys
 import threading
 import time
+from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
@@ -577,6 +578,75 @@ def test_t5_full_store_reports_all_capabilities(fx, monkeypatch):
         "embeddings": True, "chunks": True, "summary_node_provenance": True,
         "lifecycle_state": True, "host_uid_bindings": caps["host_uid_bindings"],
     }
+
+
+@pytest.mark.parametrize("fts_usable", [True, False], ids=["fts", "like"])
+@pytest.mark.parametrize(("missing_columns", "null_column"), [
+    pytest.param((), None, id="event-span"),
+    pytest.param(("earliest_at", "latest_at"), None, id="created-at"),
+    pytest.param(("latest_at",), None, id="earliest-column"),
+    pytest.param(("earliest_at",), None, id="latest-column"),
+    pytest.param((), "latest_at", id="earliest-value"),
+    pytest.param((), "earliest_at", id="latest-value"),
+])
+def test_reader_current_grep_filters_summary_time_window(
+    fx, monkeypatch, fts_usable, missing_columns, null_column,
+):
+    start, end = 1_700_000_100.0, 1_700_000_200.0
+    legacy = len(missing_columns) == 2
+    partial = len(missing_columns) == 1 or null_column is not None
+    created_at = end if legacy else end + 100
+    if null_column == "latest_at":
+        created_at = start - 100
+    with closing(SummaryDAG(fx.db)) as dag:
+        inside = _node("s1", "windowmarker inside", fx.s1_ids, at=created_at)
+        inside.earliest_at = None if null_column == "earliest_at" else end
+        inside.latest_at = None if null_column == "latest_at" else end + 10
+        if missing_columns == ("earliest_at",) or null_column == "earliest_at":
+            inside.latest_at = start
+        inside_id = dag.add_node(inside)
+        for at in (start - 1, end + 1):
+            outside = _node("s1", "windowmarker outside", fx.s1_ids, at=at)
+            if partial:
+                outside.created_at = start + 1
+            if null_column is not None:
+                setattr(outside, null_column, None)
+            dag.add_node(outside)
+
+    with closing(sqlite3.connect(fx.db)) as conn:
+        if "latest_at" in missing_columns:
+            conn.execute("DROP INDEX idx_nodes_session_latest")
+        for column in missing_columns:
+            conn.execute(f"ALTER TABLE summary_nodes DROP COLUMN {column}")
+        if not fts_usable:
+            conn.execute("ALTER TABLE nodes_fts RENAME TO fixture_nodes_fts")
+
+    reader = make_reader(fx, monkeypatch, prepare=False)
+    open_call = reader._open_call
+
+    @contextmanager
+    def open_bound_call():
+        with open_call() as (engine, context):
+            # The standalone reader has no foreground session. Bind just the test session.
+            engine.current_session_id = "s1"
+            yield engine, context
+
+    monkeypatch.setattr(reader, "_open_call", open_bound_call)
+    args = {"query": "windowmarker", "mode": "full_text", "session_scope": "current"}
+    if len(missing_columns) == 1:
+        unbounded, is_error, _ = call(reader, "lcm_grep", args)
+        assert not is_error, unbounded
+        assert unbounded["results"][0]["node_id"] == inside_id
+
+    payload, is_error, _ = call(reader, "lcm_grep", {**args, "time_from": start, "time_to": end})
+    assert not is_error, payload
+    assert payload["reader"]["capabilities"]["fts_nodes"] is fts_usable
+    summaries = [row for row in payload["results"] if row["type"] == "summary"]
+    assert [row["node_id"] for row in summaries] == [inside_id]
+    for column in ("earliest_at", "latest_at"):
+        expected = None if column in missing_columns else getattr(inside, column)
+        assert summaries[0][column] == expected
+    assert "summary_results_omitted" not in payload
 
 
 # -- T6: the writer's checkpoints keep progressing --------------------------------
