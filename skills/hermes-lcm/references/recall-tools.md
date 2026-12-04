@@ -146,6 +146,8 @@ hour windows use summaries and uncovered message handles. Check `coverage` and
 `incomplete_reasons` before making exhaustive claims. `empty_ranges` identifies
 verified empty days. `unknown_ranges` identifies days the tool could not verify,
 including those past its work limit. A complete legacy response retains its bytes.
+A composed response also carries the legacy rollup sections unchanged (with `kind`,
+`period_kind` and `period_start` instead of `period` and `source`).
 With more than eight runs, a range list gives their count and first and last dates.
 `limit` is the maximum number of returned sections. `more_days` lists older periods
 with content, and `total_sections` includes them.
