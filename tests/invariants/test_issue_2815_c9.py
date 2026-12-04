@@ -235,10 +235,6 @@ def test_published_pass_skips_uid_guard_after_rebind(tmp_path, monkeypatch, capl
                                   seam="after-leaf")
     assert candidate[:2] == base[:2] == (0, [(_FIRST_ROWS[first]["role"], "Session B first synthetic row")])
     guard_logs = [r.message for r in caplog.records if r.message.startswith(_REBIND_LOG)]
-    if not guard_logs:
-        assert candidate[2] == base[2] == (0, 28, "idle")
-        assert caplog.text.count("LCM compaction stopped because the session binding changed") == 2
-        pytest.xfail("Main #2851 (dc9d99d64) exits before the UID-specific guard log")
     assert guard_logs == [f"{_REBIND_LOG} input_rows=28"]
 
 

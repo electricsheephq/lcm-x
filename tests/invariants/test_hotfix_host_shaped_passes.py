@@ -46,7 +46,7 @@ _MODE_ON_NO_LEAF_GAPS = {
 def _mode_on_no_leaf_gap(request):
     gap = _MODE_ON_NO_LEAF_GAPS.get(request.node.name)
     if gap is not None:
-        request.applymarker(pytest.mark.xfail(strict=True, reason=(
+        request.applymarker(pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
             f"uid port step A, mode on: the no-leaf path returns rows without re-assembly until step B: {gap}")))
 
 

@@ -1,7 +1,8 @@
-"""Two-tree UID differential. Set PORTA_MAIN_REF to the detached 5948585c checkout.
+"""Two-tree UID differential. Set PORTA_MAIN_REF to a detached checkout of main at MAIN.
 
-The lane checkout is discovered automatically. PORTA_UID_ON_REF optionally supplies the
-detached cf36ccb7 checkout for the same workload in mode on.
+The lane checkout is discovered automatically. PORTA_UID_ON_REF optionally supplies a detached
+checkout of the release line at one of RELEASES (round c10, or just before round c15) for the same
+workload in mode on.
 """
 
 import hashlib
@@ -21,8 +22,10 @@ import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
 REFS = ROOT.parent / "refs"
-MAIN = "5948585c4f807d9bdef14f54261d25f5079d94d8"
-RELEASE = "cf36ccb79adbac1c2cbcbe94b371de4260ae9a5d"
+# The comparators step A was measured against: main at its last merge, and the release line at round c10
+# and just before round c15. A later main merge sets PORTA_MAIN_SHA to the new main commit.
+MAIN = os.environ.get("PORTA_MAIN_SHA", "6e4cbadd6b56db0c9afaee43eee51cdcd6335735")
+RELEASES = ("8f8c881f0670be3caec7ce98184dfdf3b0ac0aa7", "32270043062f179eacbfcb51deb359b359c97d40")
 SEED = 2815005
 CASE_COUNT = 208
 
@@ -187,7 +190,7 @@ def _compare(tmp_path, mode, variable, name, sha):
     if not ref.is_dir() and not explicit:
         pytest.skip(f"provide the pinned detached checkout via {variable}")
     head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ref, text=True).strip()
-    assert head == sha
+    assert head in ((sha,) if isinstance(sha, str) else sha)
     assert subprocess.run(["git", "symbolic-ref", "-q", "HEAD"], cwd=ref).returncode == 1
     assert not subprocess.check_output(
         ["git", "status", "--porcelain", "--untracked-files=no"], cwd=ref, text=True)
@@ -212,7 +215,7 @@ def test_mode_unset_identity(tmp_path, mode):
 
 
 def test_mode_on_release_identity(tmp_path):
-    _compare(tmp_path, "on", "PORTA_UID_ON_REF", "portA-release", RELEASE)
+    _compare(tmp_path, "on", "PORTA_UID_ON_REF", "portA-release", RELEASES)
 
 
 if __name__ == "__main__":

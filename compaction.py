@@ -996,7 +996,7 @@ class CompactionMixin:
                     recovery_attempt=bypass_cooldown,
                     **({"host_pairs": host_pairs} if host_pairs else {}),
                 )
-            if binding_changed():
+            if uid_binding is None and binding_changed():  # #2851: main's place when the uid mode is not active
                 return caller_messages
             if self._compaction_is_closing():
                 self._stop_pass_for_shutdown()
@@ -1016,6 +1016,8 @@ class CompactionMixin:
                     if scope.matches_binding():
                         self._ingest_cursor = len(result)
                         self._compress_host_rows_consumed = 0
+            if uid_binding is not None and binding_changed():  # #2851: under the uid mode, after its block above
+                return caller_messages
             if (
                 isinstance(result, list)
                 and result is not messages
@@ -3426,8 +3428,9 @@ class CompactionMixin:
                 state.working_messages,
                 state.preexisting_dependent_reply_records,
             )
-            kept_replayed_head = (
-                state.dropped_replayed_scaffold_messages and not state.pre_leaf_condensation_passes
+            kept_replayed_head = (  # #2854; under the uid mode the base's replay decision below stays
+                not uid_recognition_enabled(self)
+                and state.dropped_replayed_scaffold_messages and not state.pre_leaf_condensation_passes
                 and not (state.resumed_prefix or state.ingest_cleanup_changed_active_context
                          or self._compress_dropped_ignored_rows or self._ingest_cursor_needs_reconcile)
                 and self._ingest_cursor == len(messages)

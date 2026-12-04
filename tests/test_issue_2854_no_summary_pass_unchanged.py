@@ -27,8 +27,8 @@ pytestmark = pytest.mark.issue(2854)
 
 # Step A of the uid-layer port (T1-763): with the uid mode on, the mode's no-leaf path returns the
 # restored rows without re-assembly, as on the release line at the same round (its 2ec0d53316 marks).
-# Strict: step B ports the no-leaf family (round c15 onward), these cells turn green, and the marks
-# come out there.
+# Strict: step B ports the no-leaf family (round c15 onward); five cells then turn green and their marks
+# come out. The assembly-cap cell keeps its mark there, as on the line: meeting it would drop uncovered context.
 _MODE_ON_NO_LEAF_GAPS = {
     "test_new_condensation_is_assembled[on]": "the newly stored condensation is not assembled",
     "test_missing_result_behind_replayed_head_is_stubbed[on-at-end]": "no stub for an unanswered tool call",
@@ -43,7 +43,7 @@ _MODE_ON_NO_LEAF_GAPS = {
 def _mode_on_no_leaf_gap(request):
     gap = _MODE_ON_NO_LEAF_GAPS.get(request.node.name)
     if gap is not None:
-        request.applymarker(pytest.mark.xfail(strict=True, reason=(
+        request.applymarker(pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
             f"uid port step A, mode on: the no-leaf path returns rows without re-assembly until step B: {gap}")))
 
 
@@ -694,3 +694,32 @@ def test_fitting_assembly_cap_behind_replayed_head_returns_input(
     assert engine._last_compress_leaves[1] == 0 and summaries == calls
     assert_unchanged(engine, view, output, snapshot)
     assert json.dumps(output[:2], ensure_ascii=False).encode() == head_bytes
+
+
+
+TODO_HEADER = "[Your active task list was preserved across context compression]"
+
+
+@pytest.mark.parametrize("mode", ["unset", "on"])
+def test_uid_mode_keeps_the_base_replay_decision(open_engine, monkeypatch, mode):
+    # The release line's #2854 port gates the kept-replayed-head shortcut on uid recognition being off
+    # ("under the uid mode the base's replay decision below stays"); step A keeps that gate. A published
+    # summary that quotes the task-list header keeps the uid trim from running, so the gate is what decides.
+    if mode == "on":
+        monkeypatch.setenv("LCM_HOST_MESSAGE_UID", "on")
+    else:
+        monkeypatch.delenv("LCM_HOST_MESSAGE_UID", raising=False)
+    summary = f"Earlier turns.\n{TODO_HEADER}\nExpand for details about: turns"
+    monkeypatch.setattr(engine_module, "summarize_with_escalation", lambda **_: (summary, 1))
+    engine = open_engine(survival_fit=False)
+    output = published_head(engine)
+    asked = []
+    covers = engine._replayed_head_covers_frontier
+    monkeypatch.setattr(engine, "_replayed_head_covers_frontier", lambda state: asked.append(1) or covers(state))
+    call, result = tool_pair("short-answered", "done")
+    engine.compress([*output, user_row(0), call, result, {"role": "assistant", "content": "Done."}],
+                    current_tokens=4_000)
+    assert engine._last_compress_leaves[1] == 0
+    assert bool(asked) is (mode == "unset"), (engine._last_compression_status, engine._last_compression_noop_reason)
+    if mode == "on":
+        assert engine._last_compression_status == "sanitized"  # the release line at 32270043 reports this
