@@ -80,7 +80,7 @@ delivery omits the copy-filter status receipt. Other candidate IDs appear in
 - `provenance.copy_filter` reports `{"mode":"all","status":"applied","grouped":N}`
   with the number of folded candidates and is omitted if no candidates are
   folded and the receipt would exceed the response cap. The status is `skipped_delivery_mode`
-  for session or time-ordered delivery, adjacent replies, later statements,
+  for time-ordered delivery, adjacent replies, later statements,
   a nonzero session floor, or a `seen_refs` cursor. It is
   `skipped_marker_unavailable` when a needed marker read is unavailable.
   Internal calls and the read-only reader follow existing grouping.
