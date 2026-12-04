@@ -1,0 +1,1 @@
+- New: `LCM_RECALL_HIDE_COPIES=all` groups marked message copies after fusion in agent-called `lcm_recall` under default delivery and reports their occurrence counts. The setting defaults to `off`. Grouping does not refill an arm's candidate slots (#3259).

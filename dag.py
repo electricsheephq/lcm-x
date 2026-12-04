@@ -168,6 +168,10 @@ _NODE_COLUMNS = (
 )
 _NODE_SELECT = ", ".join(_NODE_COLUMNS)
 _NODE_SELECT_N = ", ".join(f"n.{column}" for column in _NODE_COLUMNS)
+_NODE_SELECT_WITHOUT_EVENT_SPAN = ", ".join(
+    f"NULL AS {column}" if column in {"earliest_at", "latest_at"} else f"n.{column}"
+    for column in _NODE_COLUMNS
+)
 
 
 class CondensationPublicationRejected(RuntimeError):
@@ -182,6 +186,11 @@ class SummaryDAG:
     """SQLite-backed DAG of summary nodes."""
 
     DELETE_SESSION_SCOPE_TABLE = _DELETE_SESSION_SCOPE_TABLE
+    _search_node_select = _NODE_SELECT_N
+    _search_recency_sql = "COALESCE(n.latest_at, n.created_at)"
+    _search_earliest_sql = "COALESCE(n.earliest_at, n.latest_at, n.created_at)"
+    _search_latest_sql = "COALESCE(n.latest_at, n.earliest_at, n.created_at)"
+    _bounded_search_projection: tuple[str, str] | None = None
 
     def __init__(self, db_path: str | Path):
         self.db_path = Path(db_path)
@@ -673,11 +682,31 @@ class SummaryDAG:
 
     # -- Search -------------------------------------------------------------
 
+    def _summary_search_projection(self, time_bounded: bool) -> tuple[str, str]:
+        if time_bounded and self._bounded_search_projection is not None:
+            return self._bounded_search_projection
+        return self._search_node_select, self._search_recency_sql
+
+    def _summary_search_overlap(
+        self, time_from: float | None, time_to: float | None,
+    ) -> tuple[list[str], list[float]]:
+        clauses: list[str] = []
+        params: list[float] = []
+        if time_to is not None:
+            clauses.append(f"{self._search_earliest_sql} <= ?")
+            params.append(time_to)
+        if time_from is not None:
+            clauses.append(f"{self._search_latest_sql} >= ?")
+            params.append(time_from)
+        return clauses, params
+
     def search(self, query: str, session_id: str | None = None,
                limit: int = 20, sort: str | None = None,
                source: str | None = None, *,
                agent_operators: bool = False,
-               allow_operators: bool = False) -> List[SummaryNode]:
+               allow_operators: bool = False,
+               time_from: float | None = None,
+               time_to: float | None = None) -> List[SummaryNode]:
         """FTS5 search across summary nodes.
 
         Retrieval contract:
@@ -687,6 +716,9 @@ class SummaryDAG:
         - ``source`` filters summaries by descendant raw-message lineage, not by
           session-level source presence
         - mixed-source nodes may match more than one ``source`` filter
+        - ``time_from`` and ``time_to`` require overlap with the inclusive
+          covered event span. A missing endpoint uses the other endpoint, then
+          ``created_at`` if neither is available.
         """
         safe_query = sanitize_fts5_query(query, agent_operators=agent_operators, allow_operators=allow_operators)
         syntax_retried = False
@@ -697,9 +729,15 @@ class SummaryDAG:
         # NOT one of those: it sanitizes to a term form the index answers, so it
         # stays on the FTS path (F31 §3).
         if requires_like_fallback(query, safe_query):
-            return self._search_like(query, session_id=session_id, limit=limit, sort=sort, source=source)
+            return self._search_like(
+                query, session_id=session_id, limit=limit, sort=sort, source=source,
+                time_from=time_from, time_to=time_to,
+            )
 
-        order_by = _build_search_order_by(sort, "COALESCE(n.latest_at, n.created_at)")
+        overlap_clauses, overlap_params = self._summary_search_overlap(time_from, time_to)
+        overlap_sql = "".join(f" AND {clause}" for clause in overlap_clauses)
+        node_select, recency_sql = self._summary_search_projection(bool(overlap_clauses))
+        order_by = _build_search_order_by(sort, recency_sql)
         fetch_limit = compute_search_fetch_limit(limit, terms, phrases)
         candidate_cap = compute_search_candidate_cap(limit)
         apply_directness_adjustment = should_apply_directness_rank_adjustment(terms, phrases)
@@ -713,19 +751,19 @@ class SummaryDAG:
                 with self._db_lock:
                     if session_id is not None:
                         rows = self._conn.execute(
-                            f"""SELECT {_NODE_SELECT_N}, rank as search_rank FROM nodes_fts fts
+                            f"""SELECT {node_select}, rank as search_rank FROM nodes_fts fts
                                JOIN summary_nodes n ON n.node_id = fts.rowid
-                               WHERE nodes_fts MATCH ? AND n.session_id = ?
+                               WHERE nodes_fts MATCH ? AND n.session_id = ?{overlap_sql}
                                ORDER BY {order_by} LIMIT ? OFFSET ?""",
-                            (safe_query, session_id, fetch_limit, offset),
+                            (safe_query, session_id, *overlap_params, fetch_limit, offset),
                         ).fetchall()
                     else:
                         rows = self._conn.execute(
-                            f"""SELECT {_NODE_SELECT_N}, rank as search_rank FROM nodes_fts fts
+                            f"""SELECT {node_select}, rank as search_rank FROM nodes_fts fts
                                JOIN summary_nodes n ON n.node_id = fts.rowid
-                               WHERE nodes_fts MATCH ?
+                               WHERE nodes_fts MATCH ?{overlap_sql}
                                ORDER BY {order_by} LIMIT ? OFFSET ?""",
-                            (safe_query, fetch_limit, offset),
+                            (safe_query, *overlap_params, fetch_limit, offset),
                         ).fetchall()
                 scanned_rows += len(rows)
             except sqlite3.Error as exc:
@@ -736,7 +774,10 @@ class SummaryDAG:
                     results.clear()
                     continue
                 logger.warning("FTS node search failed, falling back to LIKE: %s", exc)
-                return self._search_like(query, session_id=session_id, limit=limit, sort=sort, source=source)
+                return self._search_like(
+                    query, session_id=session_id, limit=limit, sort=sort, source=source,
+                    time_from=time_from, time_to=time_to,
+                )
 
             raw_nodes = [self._row_to_node(r) for r in rows]
             for node in raw_nodes:
@@ -775,7 +816,9 @@ class SummaryDAG:
 
     def _search_like(self, query: str, session_id: str | None = None,
                      limit: int = 20, sort: str | None = None,
-                     source: str | None = None) -> List[SummaryNode]:
+                     source: str | None = None, *,
+                     time_from: float | None = None,
+                     time_to: float | None = None) -> List[SummaryNode]:
         # LIKE keeps every character the index cannot spell (emoji, punctuation)
         # because substring matching is the only way to find those rows.
         safe_query = sanitize_like_query(query)
@@ -795,6 +838,10 @@ class SummaryDAG:
             like_clauses.append("summary LIKE ? ESCAPE '\\'")
             args.append(f"%{escape_like(term)}%")
         where.append("(" + " OR ".join(like_clauses) + ")")
+        overlap_clauses, overlap_params = self._summary_search_overlap(time_from, time_to)
+        node_select, _ = self._summary_search_projection(bool(overlap_clauses))
+        where.extend(overlap_clauses)
+        args.extend(overlap_params)
         fetch_limit = compute_like_fallback_fetch_limit(limit, terms, phrases)
         base_args = list(args)
         collapse_risky_repeats = contains_risky_fts_ascii(query)
@@ -806,7 +853,7 @@ class SummaryDAG:
         while True:
             with self._db_lock:
                 rows = self._conn.execute(
-                    f"""SELECT {_NODE_SELECT} FROM summary_nodes
+                    f"""SELECT {node_select} FROM summary_nodes n
                         WHERE {' AND '.join(where)}
                         LIMIT ? OFFSET ?""",
                     [*base_args, fetch_limit, offset],

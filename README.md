@@ -1204,9 +1204,11 @@ LCM database.
 Within the current session, `source` filters raw rows directly and filters
 summary nodes by descendant raw-message source lineage. `unknown` is a real
 source value, not a wildcard. Legacy blank-source rows are treated as `unknown`.
-`role`, `time_from`, and `time_to` are raw-message filters applied in the message
-search query before result limiting. When a raw-message filter is active,
-`lcm_grep` returns raw rows only and reports `summary_results_omitted`.
+The `lcm_grep` message search query applies `role`, `time_from`, and `time_to`
+before result limiting.
+Current-scope full-text search also returns summaries whose covered span overlaps
+the time window, inclusive at both ends. With a `role` or `conversation_id` filter,
+it returns only raw message hits and reports `summary_results_omitted`.
 
 Tool responses are bounded so one retrieval call cannot flood the main context.
 
