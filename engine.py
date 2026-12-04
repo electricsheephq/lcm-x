@@ -3290,8 +3290,16 @@ class LCMEngine(
     def release_rollup_operator_lease(self, key: tuple[str, str]) -> None:
         maintenance_scheduler._ROLLUP_MAINTENANCE_SCHEDULER.release_exclusive(key)
 
-    def _schedule_rollup_maintenance(self, scope: str) -> None:
+    def _schedule_rollup_maintenance(
+        self, scope: str, seed: tuple[tuple[str, str], ...] = (),
+    ) -> None:
         """Enqueue one best-effort rollup pass using private SQLite helpers."""
+        if (
+            not self._config.temporal_rollups_enabled
+            or self._session_ignored
+            or self._session_stateless
+        ):
+            return
         try:
             raw_database_path = str(self._dag.db_path)
             if raw_database_path == ":memory:":
@@ -3305,25 +3313,39 @@ class LCMEngine(
             config = copy.deepcopy(self._config)
             circuit_breaker = self._summary_circuit_breaker
             spend_guard = self._rollup_spend_guard
+            scheduler = maintenance_scheduler._ROLLUP_MAINTENANCE_SCHEDULER
 
             def maintain() -> None:
+                with scheduler._condition:
+                    seeds = tuple(pending_seeds)
+                    pending_seeds.clear()
                 private_dag = SummaryDAG(database_path)
                 try:
                     run_rollup_maintenance(
                         private_dag,
                         config,
                         scope,
+                        seed=seeds,
                         circuit_breaker=circuit_breaker,
                         spend_guard=spend_guard,
                     )
                 finally:
                     private_dag.close()
 
-            maintenance_scheduler._ROLLUP_MAINTENANCE_SCHEDULER.schedule(
-                key,
-                profile_bound(maintain),
-                owner=self._rollup_maintenance_owner,
-            )
+            # Keep seeds on the pending callback so its retirement also
+            # discards the seeds. Admission and the worker share this lock.
+            with scheduler._condition:
+                queued = next(
+                    (job for queued_key, job in scheduler._jobs if queued_key == key),
+                    None,
+                )
+                if queued is None and scheduler._follow_up_key == key:
+                    queued = scheduler._follow_up_job
+                pending_seeds = getattr(queued, "rollup_seeds", set())
+                job = profile_bound(maintain)
+                job.rollup_seeds = pending_seeds
+                if scheduler.schedule(key, job, owner=self._rollup_maintenance_owner):
+                    pending_seeds.update(seed[:16])
         except Exception:
             # Maintenance is opportunistic; a scheduler/setup failure must never
             # turn a successful foreground session bind into a host failure.
@@ -3508,29 +3530,26 @@ class LCMEngine(
             self._schedule_embedding_maintenance()
 
     def _invalidate_rollups_for_published_node(self, node: "SummaryNode") -> None:
-        """Stale the rollups covering EVERY UTC day a just-published node spans.
+        """Drain publication invalidations and schedule maintenance after a leaf.
 
-        Rollups consume published summary nodes, so publication — not raw ingest
-        — is the load-bearing staleness signal (maintainer #388 blocker 1). This
-        is called after every ``_dag.add_node`` on the engine so a later summary
-        cannot leave an older rollup ``ready`` and apparently current. The node's
-        ``earliest_at``/``latest_at`` coverage span is passed through so a summary
-        crossing midnight stales BOTH days, not only its newest (maintainer #388
-        blocker 2 / B2).
-        A leaf publication is also the trigger for incremental embedding
-        (#1014); condensed nodes are not embedding targets.
+        A new leaf invalidates every UTC day its coverage spans and also
+        triggers incremental embedding (#1014). Merges preserve the
+        published coverage and create no invalidation.
         """
         if node.depth == 0:
             self._schedule_embedding_maintenance()
         if not self._config.temporal_rollups_enabled:
             return
+        scope = str(node.session_id or "")
         mark_stale_for_published_summary(
             self._dag,
-            str(node.session_id or ""),
+            scope,
             node.latest_at,
             node.created_at,
             earliest_at=node.earliest_at,
         )
+        if node.depth == 0 and scope:
+            self._schedule_rollup_maintenance(scope)
 
     def _register_active_engine_binding(self) -> None:
         session_id = str(self._session_id or "")

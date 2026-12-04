@@ -315,7 +315,7 @@ flowchart TD
 
 ## S4 Rollups and time
 
-Temporal rollups are on by default. SQLite triggers on `summary_nodes` write an invalidation row on every node insert, update or delete, in the same transaction. Raw ingest never marks rollups stale. When a node is published, the outbox is drained into stale day, week and month rows.
+Temporal rollups are on by default. SQLite triggers on `summary_nodes` write invalidation rows in the same transaction for leaf inserts (`depth = 0`), updates to tracked columns, and deletes. Raw ingest never marks rollups stale. When a node is published, the outbox is drained into stale day, week and month rows.
 
 Builds do not follow publication. They run in a background pass scheduled at session bind or after a level 3 repair, or synchronously from the rebuild command. A pass builds at most 2 rows within a 5 s budget. A daily rollup summarises the summary nodes that cover that UTC day. A week or month rollup is built only when every content day in it has a ready daily. `lcm_recent` serves ready rollups from the current session only; otherwise it falls back to leaf and higher-depth summaries.
 

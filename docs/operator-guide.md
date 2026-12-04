@@ -284,11 +284,9 @@ When it is enabled, configure at least one recognized name in
 durable redaction separately. Run `/lcm embed backfill` without `--apply` first.
 Raw-chunk cloud backfill requires `--confirm-raw-text`.
 
-Temporal rollup settings do not change. When rollups are enabled, maintenance
-now runs through bounded eventual background work instead of blocking session
-start. A busy or full maintenance queue defers work to a later opportunity;
-`lcm_recent` continues to fall back to bounded leaf summaries while rollups are
-missing or stale.
+When temporal rollups are enabled, a bounded background pass can run at session
+bind, after a new leaf summary is published, or when `lcm_recent` requests a
+missing rollup. A busy or full maintenance queue defers work to a later pass.
 
 ## Verify
 
@@ -809,16 +807,17 @@ are UTC calendar periods. Enabling the feature creates its tables lazily; a
 disabled install creates no rollup tables and leaves the core schema untouched,
 so a base build still opens the database.
 
-Automatic maintenance marks a day (and its containing week and month) stale when
-a **summary node covering that day is published** — publication, not raw
-ingest, is the signal a rollup consumes — and rebuilds at most
-`LCM_ROLLUP_BUILDS_PER_PASS` rows per pass, with daily rollups ahead of
-aggregates. A week or month is only published `ready` once every day in the
-period that has content has a `ready` daily rollup; while any content day is
-missing, stale, or building the aggregate stays stale with a recorded reason and
-`lcm_recent` falls back to daily/leaf summaries for the whole window. Rebuilding
-a daily re-stales its containing week and month so aggregates never remain
-`ready` against an outdated day.
+A new leaf summary marks every day it covers stale, along with the containing
+weeks and months. A merge leaves those rollups ready. Background passes build
+closed UTC periods for the session, newest first, up to
+`LCM_ROLLUP_BUILDS_PER_PASS` rows. A closed day is eligible once its messages
+are covered or it has been closed for 24 hours. Automatic attempts have a
+60-minute cooldown per row and use the rollup spend guard. A matching source
+fingerprint lets the worker restore the published rollup without a model call.
+
+A week or month becomes `ready` once every day with content has a `ready`
+daily rollup. Publishing a changed daily marks its containing week and month
+stale. An operator can rebuild a period while it is still open.
 
 **Scope and rotation boundary.** Rollups are scoped to the LCM session id.
 Summary nodes carry no conversation-family key at this layer, so a rollup does

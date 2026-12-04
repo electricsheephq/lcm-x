@@ -49,6 +49,9 @@ class RollupBuildToken(NamedTuple):
     rollup_id: int
     generation: int
     nonce: str = ""
+    summary: str | None = None
+    token_count: int | None = None
+    source_fingerprint: str | None = None
 
 
 class RollupStore:
@@ -165,8 +168,9 @@ class RollupStore:
         return self._row_to_rollup(row)
 
     def upsert_building(
-        self, period_kind: str, period_start: str, scope: str
-    ) -> RollupBuildToken:
+        self, period_kind: str, period_start: str, scope: str, *,
+        attempt_cutoff: str | None = None,
+    ) -> RollupBuildToken | None:
         """Claim a build lease, returning the row id and its NEW generation.
 
         The claim is itself a compare-and-set: re-claiming an existing row
@@ -177,8 +181,11 @@ class RollupStore:
         ``lease_expires_at`` is stamped so a crashed builder's row can later be
         reclaimed by :meth:`reclaim_stale_building`.
 
-        The claim deliberately does NOT clear ``lcm_rollup_sources``: the prior
-        last-known-good lineage stays queryable until :meth:`mark_ready` swaps it
+        Automatic claims supply a cutoff and may only take stale or failed
+        rows whose last attempt predates it. The operator claims without it.
+
+        The claim keeps the published text, fingerprint and lineage. The prior
+        lineage stays queryable until :meth:`mark_ready` swaps it
         (sources-replace + ``status = 'ready'`` in one transaction). Clearing at
         claim once opened a purge/deletion race: the purge-by-node path (since removed) queried
         the affected rollups, found ZERO sources (lineage already cleared) and so
@@ -186,7 +193,7 @@ class RollupStore:
         content as ``ready`` (maintainer #387 A2).
         """
         with self._write_transaction():
-            self._conn.execute(
+            claim = self._conn.execute(
                 """
                 INSERT INTO lcm_rollups(
                     period_kind, period_start, scope, status, built_at,
@@ -200,17 +207,24 @@ class RollupStore:
                     lease_expires_at = excluded.lease_expires_at,
                     lease_nonce = excluded.lease_nonce,
                     failed_at = NULL,
-                    source_fingerprint = NULL,
                     error = NULL
+                WHERE ? IS NULL OR (
+                    lcm_rollups.status IN ('stale', 'failed')
+                    AND (lcm_rollups.built_at IS NULL OR lcm_rollups.built_at <= ?)
+                )
                 """,
                 (
                     period_kind, period_start, scope, self._now(),
                     self._lease_deadline(), uuid.uuid4().hex,
+                    attempt_cutoff, attempt_cutoff,
                 ),
             )
+            if claim.rowcount == 0:
+                return None
             row = self._conn.execute(
                 """
-                SELECT rollup_id, generation, lease_nonce
+                SELECT rollup_id, generation, lease_nonce, summary, token_count,
+                       source_fingerprint
                 FROM lcm_rollups
                 WHERE period_kind = ? AND period_start = ? AND scope = ?
                 """,
@@ -218,7 +232,8 @@ class RollupStore:
             ).fetchone()
             rollup_id = int(row["rollup_id"])
         return RollupBuildToken(
-            rollup_id, int(row["generation"] or 0), str(row["lease_nonce"] or "")
+            rollup_id, int(row["generation"] or 0), str(row["lease_nonce"] or ""),
+            row["summary"], row["token_count"], row["source_fingerprint"],
         )
 
     def mark_ready(
@@ -529,6 +544,19 @@ class RollupStore:
                 )
                 affected += int(cur.rowcount or 0)
         return affected
+
+    def seed_missing(self, targets: Sequence[tuple[str, str, str]]) -> None:
+        """Create only absent requested periods, preserving concurrent builds."""
+        if targets:
+            with self._write_transaction():
+                self._conn.executemany(
+                    """
+                    INSERT INTO lcm_rollups(period_kind, period_start, scope, status)
+                    VALUES(?, ?, ?, 'stale')
+                    ON CONFLICT(period_kind, period_start, scope) DO NOTHING
+                    """,
+                    targets,
+                )
 
     def defer_incomplete(self, token: RollupBuildToken, reason: str) -> bool:
         """Release a claimed aggregate build back to ``stale`` with a reason.

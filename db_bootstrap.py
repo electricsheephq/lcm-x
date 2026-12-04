@@ -1101,7 +1101,7 @@ def ensure_temporal_rollup_invalidation_triggers(conn: sqlite3.Connection) -> No
     trigger_sql = {
         "lcm_rollup_node_insert": """
             CREATE TRIGGER lcm_rollup_node_insert
-            AFTER INSERT ON summary_nodes BEGIN
+            AFTER INSERT ON summary_nodes WHEN new.depth = 0 BEGIN
                 INSERT INTO lcm_rollup_invalidations(
                     node_id, scope, covered_start, covered_end, operation
                 ) VALUES(
