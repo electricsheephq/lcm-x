@@ -5564,9 +5564,9 @@ def _chunk_backfill_run(
         if not (retry_uncertain or incremental or maintenance_slice) and embedding_provider_id(provider_name) == "voyage":
             request_fill = getattr(config, "embedding_request_fill", 0.0)
         if not apply:
-            pending, rows, _ = _chunk_pending_rows(
-                read_conn, identity, policy, limit, whole_messages=request_fill > 0,
-            )
+            # With fill off this call stays positional: tests stub this seam that way.
+            fill_selection = {"whole_messages": True} if request_fill > 0 else {}
+            pending, rows, _ = _chunk_pending_rows(read_conn, identity, policy, limit, **fill_selection)
     except sqlite3.Error as exc:
         return _refused(f"could not discover pending chunks ({exc})")
     finally:
