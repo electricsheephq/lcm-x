@@ -283,6 +283,12 @@ it returns only raw message hits and reports `summary_results_omitted`.
 The existing `sort` argument still controls ordering inside that full-text arm;
 it is separate from the retrieval `mode`.
 
+If full-text search raises while searching raw messages or summary nodes, the
+response includes `message_search_error` or `summary_search_error`, respectively.
+Each field contains the exception text, or the exception type if the text is
+empty. The response still carries available hits, which represent incomplete
+search coverage when either field is present.
+
 `mode='semantic'` embeds the query with the configured provider's query path
 (preserving query/document input asymmetry), then searches the current embedding
 profile with cosine KNN. Semantic hits are summary nodes and retain the normal

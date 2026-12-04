@@ -1498,6 +1498,7 @@ def _lcm_grep_full_text(args: Dict[str, Any], **kwargs) -> str:
     excluded_session_ids = set(args.get("_excluded_session_ids") or ())
     results: list[Dict[str, Any]] = []
     message_search_error: str | None = None
+    summary_search_error: str | None = None
 
     if content_scope in {"history", "both"}:
         try:
@@ -1579,6 +1580,7 @@ def _lcm_grep_full_text(args: Dict[str, Any], **kwargs) -> str:
                     continue
                 results.append(_shape_summary_hit(node))
         except Exception as exc:
+            summary_search_error = str(exc) or type(exc).__name__
             logger.warning("Node search failed: %s", exc)
 
     if reader_default_payloads and len(results) >= limit:
@@ -1928,6 +1930,8 @@ def _lcm_grep_full_text(args: Dict[str, Any], **kwargs) -> str:
                                "prefix_bytes": _LCM_GREP_EXTERNALIZED_CONTENT_BYTES}
     if message_search_error is not None:
         response["message_search_error"] = message_search_error
+    if summary_search_error is not None:
+        response["summary_search_error"] = summary_search_error
     if stashed_any_term:
         response["_payload_any_term"] = stashed_any_term  # private: the dispatch pops it (#2586)
     return json.dumps(response)
@@ -2819,7 +2823,9 @@ def lcm_grep(args: Dict[str, Any], **kwargs) -> str:
         )
         or_query = " OR ".join(operands)
         if (
-            payload.get("total_results") == 0 and not payload.get("message_search_error")
+            payload.get("total_results") == 0
+            and not payload.get("message_search_error")
+            and not payload.get("summary_search_error")
             and payload.get("content_scope") in {"history", "both"}
             and not requires_like_fallback(query, safe)
             and not {"OR", "NOT"}.intersection(tokens)
