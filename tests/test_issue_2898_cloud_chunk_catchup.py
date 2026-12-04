@@ -14,7 +14,7 @@ import hermes_lcm
 from hermes_lcm import command, embedding_maintenance, embedding_provider, maintenance_scheduler
 from hermes_lcm.config import LCMConfig
 from hermes_lcm.dag import SummaryNode
-from hermes_lcm.engine import LCMEngine
+from hermes_lcm.engine import LCMEngine, run_incremental_embedding_pass
 from hermes_lcm.vector_store import VectorStore
 from tests.behaviour.voyage_stub import FailureRule, FakeClock, VoyageStub
 from tests.test_chunk_backfill import _seed_messages
@@ -126,6 +126,50 @@ def _chunk_inflight(engine):
         return dict(conn.execute(
             "SELECT embedded_id, state FROM lcm_embedding_backfill_inflight WHERE embedded_id LIKE '%:%'"
         ))
+
+
+def test_summary_progress_with_chunk_http_500(cloud_store, monkeypatch, record_property):
+    engine, _ = cloud_store
+    config = engine._config
+    config.embedding_provider = "openai-compatible"
+    config.embedding_base_url = "https://provider.test/v1"
+    config.embedding_max_batch_items = 2
+    monkeypatch.setenv("LCM_EMBEDDING_API_KEY", "synthetic-embedding-key")
+    _register_profiles(config)
+    _append(engine, 20)
+    for i in range(8):
+        engine._dag.add_node(SummaryNode(session_id="seed", depth=0, summary=f"synthetic leaf {i}",
+                                        created_at=float(i), latest_at=float(i)))
+    requests = []
+
+    def observe_pass(*args, **kwargs):
+        requests.append([])
+        assert len(requests) <= 12, "unbounded mixed-outcome chain"
+        return run_incremental_embedding_pass(*args, **kwargs)
+
+    def transport(*, payload, **_kwargs):
+        documents = payload["input"]
+        if documents[0].startswith("synthetic leaf"):
+            requests[-1].append("summary")
+            return embedding_provider.HttpResponse(200, {}, json.dumps({
+                "data": [{"index": i, "embedding": [1.0] * 1024} for i in range(len(documents))],
+            }).encode())
+        assert all(text.startswith("cloud catch-up canary") for text in documents)
+        requests[-1].append("chunk")
+        return embedding_provider.HttpResponse(500, {}, b"{}")
+
+    monkeypatch.setattr("hermes_lcm.engine.run_incremental_embedding_pass", observe_pass)
+    monkeypatch.setattr(embedding_provider, "_default_http_transport", transport)
+    _bind_and_drain(engine)
+
+    with closing(sqlite3.connect(config.database_path)) as conn:
+        summary_vectors = conn.execute("SELECT COUNT(*) FROM lcm_embedding_vectors").fetchone()[0]
+    uncertain = sum(state == "uncertain" for state in _chunk_inflight(engine).values())
+    record_property("mixed_outcome", {"requests_by_pass": requests, "uncertain": uncertain})
+    assert all(corpora.count("chunk") <= 1 for corpora in requests)
+    assert (len(requests), sum(corpora.count("summary") for corpora in requests), summary_vectors) == (5, 4, 8)
+    assert (sum(corpora.count("chunk") for corpora in requests), uncertain) == (5, 10)
+    assert not _chunk_ids(engine)
 
 
 @pytest.mark.parametrize("failure", [500, TimeoutError, 401], ids=["500", "timeout", "401"])

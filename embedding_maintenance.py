@@ -28,7 +28,6 @@ from .config import effective_embedding_model, embedding_provider_id, profile_bo
 from .embedding_provider import (
     FastembedProvider,
     _automatic_chunks_allowed,
-    _cloud_embedding_catchup_active,
 )
 
 logger = logging.getLogger(__name__)
@@ -234,6 +233,21 @@ def retire_local_model_prepare(owner) -> None:
                     callbacks.pop(callback_key, None)
 
 
+def _cloud_embedding_catchup_active(config: Any, get_connection) -> bool:
+    provider = embedding_provider_id(str(getattr(config, "embedding_provider", "") or "").strip().lower())
+    if not (provider in {"voyage", "openai-compatible"} and getattr(config, "embeddings_enabled", False)
+            and getattr(config, "embedding_auto_catchup_enabled", True)):
+        return False
+    from .command import _chunk_current_profile, _embedding_current_profile
+    try:
+        conn = get_connection()
+        return conn is not None and all(profile is not None and embedding_provider_id(profile[2]) == provider
+                                       for profile in (_embedding_current_profile(conn), _chunk_current_profile(conn)))
+    except Exception:
+        logger.debug("Cloud embedding catch-up profile check failed", exc_info=True)
+        return False
+
+
 def run_incremental_embedding_pass(
     db_path: str | Path, config: Any, *, breaker: Any = None, slice_state: dict | None = None,
     cloud_state: dict | None = None,
@@ -246,7 +260,9 @@ def run_incremental_embedding_pass(
     if cloud_state is not None:
         cloud_state.update(cloud_active=False, delay=0.0, **{"continue": False})
     try:
-        outcome, failure = _run_pass(db_path, config, breaker, slice_state, cloud_state, cloud_state is not None)
+        outcome, failure = _run_pass(db_path, config, breaker, slice_state, **(
+            {"pass_state": cloud_state, "continue_cloud": True} if cloud_state is not None else {}
+        ))
     except Exception as exc:
         outcome, failure = "error", str(exc)
     if cloud_state is not None and not cloud_state["continue"]:
@@ -264,9 +280,9 @@ def run_incremental_embedding_pass(
         slice_state["rows_written"] = slice_state["vectors_written"]
     if outcome == "stopped":
         logger.info("LCM embedding maintenance stopped for database=%s scope=embeddings", db_path)
-    _record(db_path, outcome, failure, delayed=bool(
-        cloud_state and cloud_state.get("continue") and cloud_state.get("rate_limited")
-    ), cloud=bool(cloud_state and cloud_state["cloud_active"]))
+    _record(db_path, outcome, failure, **({"cloud": True, "delayed": bool(
+        cloud_state.get("continue") and cloud_state.get("rate_limited")
+    )} if cloud_state and cloud_state["cloud_active"] else {}))
     return dict(slice_state, outcome=outcome) if slice_state is not None else outcome
 
 
@@ -296,7 +312,7 @@ def _run_pass(
     sliced = local and slice_state is not None
     read_conn = command._embedding_read_connection(db_path)
     try:
-        cloud = pass_state is not None and _cloud_embedding_catchup_active(config, read_conn)
+        cloud = pass_state is not None and _cloud_embedding_catchup_active(config, lambda: read_conn)
         profile = command._embedding_current_profile(read_conn)
         if (local and not getattr(config, "embeddings_enabled_explicit", True) and profile is not None
                 and embedding_provider_id(str(profile["provider"])) != "fastembed"):
@@ -331,7 +347,7 @@ def _run_pass(
             cloud_state["stalled"] += 1
             cloud_state["continue"] = cloud_state["stalled"] < 2
         return "circuit_open", None  # the query path's breaker is cooling down
-    chunks_allowed = _automatic_chunks_allowed(config, include_cloud=cloud)
+    chunks_allowed = _automatic_chunks_allowed(config, **({"include_cloud": True} if cloud else {}))
     if not chunks_allowed:
         try:
             command._validate_cloud_chunk_metadata(config, db_path)

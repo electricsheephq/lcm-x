@@ -687,7 +687,7 @@ class MessageStore:
             if not config.embeddings_enabled:
                 return
             from . import embedding_provider
-            if embedding_provider._automatic_chunks_allowed(config, include_cloud=False):
+            if embedding_provider._automatic_chunks_allowed(config):
                 return
             if self._conn.in_transaction and not (getattr(self, "_foreground_ingest_owner", False)
                                                   and self._transaction_owner.owns_connection(self._conn)):

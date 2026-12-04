@@ -379,16 +379,6 @@ def _is_local_embedding_provider(provider_name: str) -> bool:
     return str(provider_name or "").strip().lower() in _LOCAL_EMBEDDING_PROVIDERS
 
 
-def _cloud_embedding_catchup_active(config: Any, conn) -> bool:
-    provider = embedding_provider_id(str(getattr(config, "embedding_provider", "") or "").strip().lower())
-    if not (provider in {"voyage", "openai-compatible"} and getattr(config, "embeddings_enabled", False)
-            and getattr(config, "embedding_auto_catchup_enabled", True) and conn is not None):
-        return False
-    from .command import _chunk_current_profile, _embedding_current_profile
-    return all(profile is not None and embedding_provider_id(profile[2]) == provider
-               for profile in (_embedding_current_profile(conn), _chunk_current_profile(conn)))
-
-
 def _automatic_chunks_allowed(config: Any, *, include_cloud: bool = False) -> bool:
     provider = str(getattr(config, "embedding_provider", "") or "").strip().lower()
     provider = embedding_provider_id(provider)

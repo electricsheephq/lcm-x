@@ -359,8 +359,11 @@ is refused until the pass ends, as with two manual runs.
 - **Cloud catch-up** also starts when a turn stores new messages and continues in bounded passes on the
   embedding worker. Passes prioritize new messages before scanning older history. Catch-up
   stops after a whole-run error or repeated lack of progress. If a pass sends a request
-  and writes no vectors, automatic chunk passes for that database pause for 600 seconds
-  in the current process. Rate limits use their own delayed pass.
+  and writes no vectors, automatic summary and chunk maintenance for that database
+  pauses for 600 seconds in the current process while cloud catch-up is active.
+  After an authentication error (HTTP 401 or 403) that starts a hold, the next trigger
+  after each hold sends the same batch again until the key is fixed.
+  Rate limits use their own delayed pass.
 - If the provider is unavailable (for example fastembed is not installed), the pass is skipped and
   counted; the first skip in a process logs a `WARNING`, later ones log at `DEBUG`.
 

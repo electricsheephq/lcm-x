@@ -3885,8 +3885,9 @@ def _embedding_backfill_summary_run(
         # can never displace an older authorized row under --limit.
         deferred = cloud_bad_requests(db_path, identity) if cloud_catchup else frozenset()
         if retry_uncertain:
+            cutoff = time.time() - 600.0 if maintenance_slice else retry_before
             pending, rows = _embedding_authorized_uncertain_rows(
-                conn, identity, limit, retry_before=time.time() - 600.0 if maintenance_slice else retry_before,
+                conn, identity, limit, **({"retry_before": cutoff} if cutoff is not None else {}),
             )
             rows = [row for row in rows if str(row["node_id"]) not in deferred]
             authorized_uncertain_ids = {
@@ -5736,9 +5737,10 @@ def _chunk_backfill_run(
             )
         deferred = cloud_bad_requests(db_path, identity) if cloud_catchup else frozenset()
         if retry_uncertain:
+            cutoff = time.time() - 600.0 if maintenance_slice else retry_before
             pending, rows, chunk_meta = _chunk_authorized_uncertain_rows(
                 conn, identity, policy, limit, chunk_cache=chunk_cache,
-                retry_before=time.time() - 600.0 if maintenance_slice else retry_before,
+                **({"retry_before": cutoff} if cutoff is not None else {}),
             )
             rows = [row for row in rows if row[0] not in deferred]
             authorized_uncertain_ids = {row[0] for row in rows}
@@ -5758,7 +5760,7 @@ def _chunk_backfill_run(
                 whole_messages=request_fill > 0,
                 record_progress=incremental, chunk_cache=chunk_cache,
                 partial_window=partial_window, partial_turn=partial_turn,
-                gap_scan_state=gap_scan_state, deferred=deferred,
+                gap_scan_state=gap_scan_state, **({"deferred": deferred} if cloud_catchup else {}),
             )
             if incremental:
                 _record_chunk_gapfill_walk(conn, identity, gap_scan_state)

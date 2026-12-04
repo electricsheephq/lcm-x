@@ -852,11 +852,11 @@ def register(ctx):
     # existing _ingest_messages cursor prevents duplicates if compress() runs
     # later the same turn.
     try:
-        from .embedding_provider import _cloud_embedding_catchup_active
+        from .embedding_maintenance import _cloud_embedding_catchup_active
 
         def _cloud_turn_catchup_ready(active_engine):
             try:
-                return _cloud_embedding_catchup_active(active_engine._config, active_engine._store.connection)
+                return _cloud_embedding_catchup_active(active_engine._config, lambda: active_engine._store.connection)
             except Exception:
                 return False
 
