@@ -1842,7 +1842,11 @@ def _lcm_grep_full_text(args: Dict[str, Any], **kwargs) -> str:
                 break
             response_chars += item_chars
             results.append(item)
-        any_term_matches.sort(key=lambda result: (-result["_terms"], _combined_result_sort_key(result, sort)))
+        if any_term_matches:
+            stash_sort = normalize_search_sort(args.get("_payload_any_term_sort", sort))
+            any_term_matches.sort(
+                key=lambda result: (-result["_terms"], _combined_result_sort_key(result, stash_sort))
+            )
         for item in any_term_matches[:payload_slots]:
             for key in ("_sort_ts", "_sort_rank", "_sort_directness", "_match_tier", "_terms"):
                 item.pop(key, None)
@@ -2789,6 +2793,7 @@ def lcm_grep(args: Dict[str, Any], **kwargs) -> str:
     parsed_args.pop("_grep_any_term", None)
     parsed_args.pop("_stemmed", None)
     parsed_args.pop("_payload_any_term_stash", None)
+    parsed_args.pop("_payload_any_term_sort", None)
     parsed_args["_agent_operators"] = True
     parsed_args["_reader_default_payloads"] = _reader_any_session(engine) and mode == "full_text" and "content_scope" not in args
     if mode == "full_text":
@@ -2797,7 +2802,13 @@ def lcm_grep(args: Dict[str, Any], **kwargs) -> str:
             parsed_args["_stemmed"] = True
             if "sort" not in args and "OR" in agent_grep_operands(_coerce_query_arg(args.get("query")))[1]:
                 parsed_args["sort"] = "relevance"
-        payload = json.loads(_lcm_grep_full_text({**parsed_args, "_payload_any_term_stash": True}, **kwargs))
+        retry_sort = parsed_args.get("sort")
+        if not str(retry_sort or "").strip():
+            # No order was asked for (absent, null or blank): rank the wider retry by relevance.
+            retry_sort = "relevance"
+        payload = json.loads(_lcm_grep_full_text({
+            **parsed_args, "_payload_any_term_stash": True, "_payload_any_term_sort": retry_sort,
+        }, **kwargs))
         stashed = payload.pop("_payload_any_term", None) or []
         query = _coerce_query_arg(args.get("query"))
         safe, tokens, operands = agent_grep_operands(query)
@@ -2815,11 +2826,8 @@ def lcm_grep(args: Dict[str, Any], **kwargs) -> str:
             and not has_operator_with_parentheses
             and len(operands) >= 2
         ):
-            retry_args = {**parsed_args, "query": or_query,
+            retry_args = {**parsed_args, "query": or_query, "sort": retry_sort,
                           "_agent_operators": True, "_allow_operators": True, "_grep_any_term": True}
-            if not str(retry_args.get("sort") or "").strip():
-                # No order was asked for (absent, null or blank): rank the wider retry by relevance.
-                retry_args["sort"] = "relevance"
             if _reader_any_session(engine):
                 retry_args["content_scope"] = "history"  # one payload budget per call; OR is history syntax
                 retry_args.pop("externalized_refs", None)  # payload-only: refused with content_scope=history

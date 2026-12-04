@@ -8,6 +8,7 @@ import pytest
 from hermes_lcm import tools
 from hermes_lcm.config import LCMConfig
 from hermes_lcm.dag import SummaryDAG
+from hermes_lcm.externalize import DEFAULT_LARGE_OUTPUT_DIRNAME
 from hermes_lcm.mcp_reader import StoreReader
 from hermes_lcm.store import MessageStore
 from hermes_lcm.tools import lcm_grep
@@ -230,3 +231,54 @@ def test_grep_reader_any_term_ranks_history_without_rescanning_payloads(
     assert payload["sort"] == "relevance"
     assert len(payload["results"]) == 40
     assert set(targets) <= {hit["store_id"] for hit in payload["results"]}
+
+
+@pytest.fixture
+def payload_reader(grep_engine, tmp_path):
+    session = grep_engine.current_session_id
+    grep_engine._store.append(session, {"role": "user", "content": "Unrelated inventory log"})
+    payload_dir = tmp_path / DEFAULT_LARGE_OUTPUT_DIRNAME
+    payload_dir.mkdir()
+    for ref, created_at, content in (
+        ("older.json", 1, "quartz"),
+        ("middle.json", 2, "sample quartz"),
+        ("newer.json", 3, "another sample quartz"),
+    ):
+        (payload_dir / ref).write_text(json.dumps({
+            "kind": "tool_result", "role": "tool", "tool_call_id": ref,
+            "session_id": session, "content": content, "created_at": created_at,
+            "content_chars": len(content), "content_bytes": len(content.encode("utf-8")),
+        }), encoding="utf-8")
+    config = grep_engine._config
+    return StoreReader(config.database_path, tmp_path, config=config)
+
+
+def test_grep_reader_any_term_defaults_to_relevance_for_payloads(payload_reader):
+    args = {"query": "quartz zephyr", "limit": 2}
+    default_text, default_error = payload_reader.call("lcm_grep", args)
+    explicit_text, explicit_error = payload_reader.call("lcm_grep", {**args, "sort": "relevance"})
+    assert not default_error, default_text
+    assert not explicit_error, explicit_text
+
+    default, explicit = json.loads(default_text), json.loads(explicit_text)
+    for payload in (default, explicit):
+        assert payload["retried"] == "any_term"
+        assert payload["sort"] == "relevance"
+        assert all(hit["type"] == "externalized" for hit in payload["results"])
+    explicit_refs = [hit["ref"] for hit in explicit["results"]]
+    assert explicit_refs == ["older.json", "middle.json"]
+    assert [hit["ref"] for hit in default["results"]] == explicit_refs
+
+
+@pytest.mark.parametrize(("args", "retried"), [
+    ({"query": "quartz zephyr", "sort": "recency"}, "any_term"),
+    ({"query": "quartz zephyr", "sort": "recency", "_payload_any_term_sort": "relevance"}, "any_term"),
+    ({"query": "quartz sample"}, None),
+])
+def test_grep_reader_payloads_keep_recency(payload_reader, args, retried):
+    text, is_error = payload_reader.call("lcm_grep", {**args, "limit": 2})
+    assert not is_error, text
+    payload = json.loads(text)
+    assert payload.get("retried") == retried
+    assert payload["sort"] == "recency"
+    assert [hit["ref"] for hit in payload["results"]] == ["newer.json", "middle.json"]
