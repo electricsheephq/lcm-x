@@ -580,8 +580,7 @@ def test_t5_full_store_reports_all_capabilities(fx, monkeypatch):
     }
 
 
-@pytest.mark.parametrize("fts_usable", [True, False], ids=["fts", "like"])
-@pytest.mark.parametrize(("missing_columns", "null_column"), [
+summary_time_layout = pytest.mark.parametrize(("missing_columns", "null_column"), [
     pytest.param((), None, id="event-span"),
     pytest.param(("earliest_at", "latest_at"), None, id="created-at"),
     pytest.param(("latest_at",), None, id="earliest-column"),
@@ -589,8 +588,10 @@ def test_t5_full_store_reports_all_capabilities(fx, monkeypatch):
     pytest.param((), "latest_at", id="earliest-value"),
     pytest.param((), "earliest_at", id="latest-value"),
 ])
-def test_reader_current_grep_filters_summary_time_window(
-    fx, monkeypatch, fts_usable, missing_columns, null_column,
+
+
+def _seed_summary_time_window(
+    fx, missing_columns, null_column, *, fts_usable=True, vectors=False,
 ):
     start, end = 1_700_000_100.0, 1_700_000_200.0
     legacy = len(missing_columns) == 2
@@ -605,13 +606,17 @@ def test_reader_current_grep_filters_summary_time_window(
         if missing_columns == ("earliest_at",) or null_column == "earliest_at":
             inside.latest_at = start
         inside_id = dag.add_node(inside)
+        texts = {inside_id: inside.summary}
         for at in (start - 1, end + 1):
             outside = _node("s1", "windowmarker outside", fx.s1_ids, at=at)
             if partial:
                 outside.created_at = start + 1
             if null_column is not None:
                 setattr(outside, null_column, None)
-            dag.add_node(outside)
+            texts[dag.add_node(outside)] = outside.summary
+
+    if vectors:
+        _seed_vectors(fx.db, fx.config, texts, {})
 
     with closing(sqlite3.connect(fx.db)) as conn:
         if "latest_at" in missing_columns:
@@ -620,7 +625,17 @@ def test_reader_current_grep_filters_summary_time_window(
             conn.execute(f"ALTER TABLE summary_nodes DROP COLUMN {column}")
         if not fts_usable:
             conn.execute("ALTER TABLE nodes_fts RENAME TO fixture_nodes_fts")
+    return start, end, inside_id, inside
 
+
+@pytest.mark.parametrize("fts_usable", [True, False], ids=["fts", "like"])
+@summary_time_layout
+def test_reader_current_grep_filters_summary_time_window(
+    fx, monkeypatch, fts_usable, missing_columns, null_column,
+):
+    start, end, inside_id, inside = _seed_summary_time_window(
+        fx, missing_columns, null_column, fts_usable=fts_usable,
+    )
     reader = make_reader(fx, monkeypatch, prepare=False)
     open_call = reader._open_call
 
@@ -647,6 +662,41 @@ def test_reader_current_grep_filters_summary_time_window(
         expected = None if column in missing_columns else getattr(inside, column)
         assert summaries[0][column] == expected
     assert "summary_results_omitted" not in payload
+
+
+@summary_time_layout
+def test_reader_recall_filters_summary_time_window(fx, monkeypatch, missing_columns, null_column):
+    start, end, inside_id, _ = _seed_summary_time_window(
+        fx, missing_columns, null_column, vectors=True,
+    )
+    reader = make_reader(fx, monkeypatch)
+    payload, is_error, text = call(reader, "lcm_recall", {
+        "query": "windowmarker", "include": "summaries", "time_from": start, "time_to": end,
+    })
+    assert not is_error, payload
+    assert [row["node_id"] for row in payload["hits"]] == [inside_id], payload
+    assert "unverifiable_provenance" not in text
+    assert "unavailable" not in text
+
+
+@pytest.mark.parametrize("missing_columns", [
+    pytest.param(("earliest_at", "latest_at"), id="created-at"),
+    pytest.param(("latest_at",), id="earliest-column"),
+    pytest.param(("earliest_at",), id="latest-column"),
+])
+def test_reader_unbounded_recall_hydrates_legacy_summaries(fx, monkeypatch, missing_columns):
+    _seed_summary_time_window(fx, missing_columns, None, vectors=True)
+    with closing(sqlite3.connect(fx.db)) as conn:
+        expected_ids = {row[0] for row in conn.execute("SELECT node_id FROM summary_nodes")}
+
+    reader = make_reader(fx, monkeypatch)
+    payload, is_error, _ = call(reader, "lcm_recall", {
+        "query": "windowmarker", "include": "summaries", "limit": 10,
+    })
+    assert not is_error, payload
+    assert {row["node_id"] for row in payload["hits"]} == expected_ids, payload
+    assert payload["provenance"]["coverage"]["summary"] in {"full", "bounded"}
+    assert payload["degraded"] is False
 
 
 # -- T6: the writer's checkpoints keep progressing --------------------------------
