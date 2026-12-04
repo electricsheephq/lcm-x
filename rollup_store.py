@@ -521,11 +521,14 @@ class RollupStore:
         is left half-queued (maintainer #391 D2). For each target, a
         currently-``building`` row is left untouched; any other existing row is
         re-staled with ``generation`` advanced, which invalidates any older
-        build token for that row.
+        build token for that row. Explicitly requested periods also lose their
+        fingerprint so a later maintenance pass rebuilds them with the current
+        summarizer. Implicit week and month targets retain their fingerprints.
         """
         rows = self._expand_stale_targets(targets)
         if not rows:
             return 0
+        requested = set(targets)
         affected = 0
         with self._write_transaction():
             for period_kind, period_start, scope in rows:
@@ -536,11 +539,13 @@ class RollupStore:
                     ON CONFLICT(period_kind, period_start, scope) DO UPDATE SET
                         status = 'stale',
                         generation = lcm_rollups.generation + 1,
+                        source_fingerprint = CASE WHEN ? THEN NULL
+                            ELSE lcm_rollups.source_fingerprint END,
                         lease_expires_at = NULL,
                         lease_nonce = ''
                     WHERE lcm_rollups.status != 'building'
                     """,
-                    (period_kind, period_start, scope),
+                    (period_kind, period_start, scope, (period_kind, period_start, scope) in requested),
                 )
                 affected += int(cur.rowcount or 0)
         return affected

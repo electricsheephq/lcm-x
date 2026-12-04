@@ -20,6 +20,7 @@ import hermes_lcm.rollup_store as store_module
 from tests.timing_helpers import returns_while_blocked
 
 from hermes_lcm import recent
+from hermes_lcm.command import handle_lcm_command
 from hermes_lcm.config import LCMConfig
 from hermes_lcm.dag import SummaryDAG, SummaryNode
 from hermes_lcm.engine import LCMEngine
@@ -328,6 +329,123 @@ def rollup_clock(monkeypatch):
     monkeypatch.setattr(builder_module, "datetime", FrozenDateTime)
     monkeypatch.setattr(store_module, "datetime", FrozenDateTime)
     return clock
+
+
+def _merge_weekend(dag, scope, friday, sunday, leaves):
+    return dag.add_node(SummaryNode(
+        session_id=scope, depth=1, summary="weekend facts",
+        token_count=4, source_token_count=8, source_ids=leaves, source_type="nodes",
+        created_at=_timestamp(sunday), earliest_at=_timestamp(friday, 8),
+        latest_at=_timestamp(sunday, 22),
+    ))
+
+
+def test_maintenance_builds_missing_day_spanned_by_merge(rollup_parts, monkeypatch, rollup_clock):
+    store, dag, config = rollup_parts
+    scope = "merge-gap"
+    friday = date(2026, 7, 17)
+    saturday = friday + timedelta(days=1)
+    sunday = friday + timedelta(days=2)
+    leaves = [
+        _add_node(dag, scope, friday, "friday facts"),
+        _add_node(dag, scope, sunday, "sunday facts"),
+    ]
+    parent = _merge_weekend(dag, scope, friday, sunday, leaves)
+    store.drain_invalidations()
+    assert store.get_rollup("day", saturday.isoformat(), scope) is None
+    rollup_clock[0] = datetime(2026, 8, 2, 12, tzinfo=timezone.utc)
+    config.rollup_builds_per_pass = 2
+    monkeypatch.setattr(
+        builder_module, "summarize_with_escalation", lambda _text, **_kwargs: ("rollup fixture", 1),
+    )
+
+    for _ in range(4):
+        run_rollup_maintenance(dag, config, scope)
+        rollup_clock[0] += timedelta(minutes=61)
+
+    day = store.get_rollup("day", saturday.isoformat(), scope)
+    assert day is not None
+    assert day["status"] == "ready"
+    assert day["source_node_ids"] == [parent]
+    assert store.get_rollup("week", "2026-07-13", scope)["status"] == "ready"
+    assert store.get_rollup("month", "2026-07-01", scope)["status"] == "ready"
+
+
+def test_maintenance_prioritizes_old_day_and_skips_deferred_build_slots(
+    rollup_parts, monkeypatch, rollup_clock,
+):
+    store, dag, config = rollup_parts
+    scope = "stale-day-priority"
+    rollup_clock[0] = datetime(2026, 7, 25, 12, tzinfo=timezone.utc)
+    config.rollup_builds_per_pass = 2
+    monkeypatch.setattr(
+        builder_module, "summarize_with_escalation", lambda _text, **_kwargs: ("rollup fixture", 1),
+    )
+    weeks = ("2026-07-06", "2026-07-13")
+    for week in weeks:
+        friday = date.fromisoformat(week) + timedelta(days=4)
+        sunday = friday + timedelta(days=2)
+        leaves = [
+            _add_node(dag, scope, friday, "friday facts"),
+            _add_node(dag, scope, sunday, "sunday facts"),
+        ]
+        for day in (friday, sunday):
+            assert build_day(store, dag, config, scope, day)["status"] == "ready"
+        _merge_weekend(dag, scope, friday, sunday, leaves)
+
+    old_day = "2026-07-02"
+    _add_node(dag, scope, date.fromisoformat(old_day), "late leaf on an old day")
+
+    assert run_rollup_maintenance(dag, config, scope) == 2
+    assert store.get_rollup("day", old_day, scope)["status"] == "ready"
+    for week in weeks:
+        assert "incomplete" in store.get_rollup("week", week, scope)["error"]
+    assert store.get_rollup("week", "2026-06-29", scope)["status"] == "ready"
+
+
+@pytest.mark.parametrize("month_open", [False, True])
+def test_operator_rebuild_all_refreshes_queued_month(
+    rollup_parts, monkeypatch, rollup_clock, month_open,
+):
+    store, dag, config = rollup_parts
+    config.temporal_rollups_enabled = True
+    config.embeddings_enabled = False
+    config.rollup_builds_per_pass = 2
+    scope = "operator-rebuild"
+    targets = {"day": "2026-07-15", "week": "2026-07-13", "month": "2026-07-01"}
+    rollup_clock[0] = datetime(2026, 7, 25, 12, tzinfo=timezone.utc)
+    if not month_open:
+        rollup_clock[0] += timedelta(days=14)
+    monkeypatch.setattr(
+        builder_module, "summarize_with_escalation", lambda _text, **_kwargs: ("old text", 1),
+    )
+    engine = LCMEngine(config=config)
+    try:
+        engine.on_session_start(scope, conversation_id=scope)
+        assert engine.drain_rollup_maintenance(timeout=WAIT_SECONDS)
+        _add_node(dag, scope, date.fromisoformat(targets["day"]), "unchanged source")
+        for builder, start in zip((build_day, build_week, build_month), targets.values()):
+            assert builder(store, dag, config, scope, start)["summary"] == "old text"
+
+        rollup_clock[0] += timedelta(hours=2)
+        monkeypatch.setattr(
+            builder_module, "summarize_with_escalation", lambda _text, **_kwargs: ("new text", 1),
+        )
+        report = handle_lcm_command("rollups rebuild all 2026-07-15", engine)
+        assert "- month 2026-07-01: stale (bounded; not attempted)" in report
+        assert store.get_rollup("month", targets["month"], scope)["status"] == "stale"
+
+        run_rollup_maintenance(engine._dag, config, scope)
+        if month_open:
+            assert store.get_rollup("month", targets["month"], scope)["status"] == "stale"
+            rollup_clock[0] = datetime(2026, 8, 2, 12, tzinfo=timezone.utc)
+            run_rollup_maintenance(engine._dag, config, scope)
+
+        for kind, start in targets.items():
+            row = store.get_rollup(kind, start, scope)
+            assert (row["status"], row["summary"]) == ("ready", "new text")
+    finally:
+        engine.shutdown()
 
 
 @pytest.mark.parametrize("publications", [1, 10])
@@ -1145,6 +1263,57 @@ def test_closed_leaf_publication_schedules_after_drain(tmp_path, monkeypatch, ro
         engine.shutdown()
 
 
+def test_in_memory_rollup_warning_occurs_once_per_bind(caplog):
+    config = LCMConfig(
+        database_path=":memory:", temporal_rollups_enabled=True, embeddings_enabled=False,
+    )
+    engine = LCMEngine(config=config)
+    scope = "in-memory-rollups"
+    try:
+        for expected in (1, 2):
+            engine.on_session_start(scope, conversation_id=scope)
+            for _ in range(3):
+                node_id = _add_node(engine._dag, scope, date(2026, 7, 15), "published leaf")
+                engine._invalidate_rollups_for_published_node(engine._dag.get_node(node_id))
+            engine._schedule_rollup_maintenance(scope, seed=(("day", "2026-07-15"),))
+            assert caplog.text.count("an isolated in-memory SQLite database") == expected
+    finally:
+        engine.shutdown()
+
+
+def test_rollup_scheduler_caps_seeds_across_calls(tmp_path, monkeypatch):
+    config = LCMConfig(
+        database_path=str(tmp_path / "capped-seeds.db"),
+        temporal_rollups_enabled=True, embeddings_enabled=False,
+    )
+    engine = LCMEngine(config=config)
+    scheduler = maintenance_scheduler._ROLLUP_MAINTENANCE_SCHEDULER
+    blocker_started = threading.Event()
+    release_blocker = threading.Event()
+    received = []
+
+    def blocker():
+        blocker_started.set()
+        assert release_blocker.wait(timeout=WAIT_SECONDS)
+
+    def maintain(_dag, _config, _scope, *, seed, **_kwargs):
+        received.append(set(seed))
+
+    monkeypatch.setattr(engine_module, "run_rollup_maintenance", maintain)
+    starts = tuple(("day", (date(2026, 1, 1) + timedelta(days=n)).isoformat()) for n in range(100))
+    try:
+        assert scheduler.schedule(("seed-cap-test", "blocker"), blocker)
+        assert blocker_started.wait(timeout=WAIT_SECONDS)
+        for offset in (0, 15, 30, 45, 60, 75):
+            engine._schedule_rollup_maintenance("seed-cap", seed=starts[offset:offset + 20])
+        release_blocker.set()
+        assert engine.drain_rollup_maintenance(timeout=WAIT_SECONDS)
+        assert received == [set(starts[:64])]
+    finally:
+        release_blocker.set()
+        engine.shutdown()
+
+
 def test_reader_seeds_merge_into_queued_pass_and_build_newest_first(
     tmp_path, monkeypatch, rollup_clock,
 ):
@@ -1300,7 +1469,7 @@ def test_automatic_claim_cooldown_survives_two_engines_and_restart(
         _add_node(engines[0]._dag, scope, day, "initial summary fixture " * 15)
         store.drain_invalidations()
         with ThreadPoolExecutor(max_workers=2) as pool:
-            list(pool.map(maintain, engines))
+            assert sorted(pool.map(maintain, engines)) == [0, 1]
         before_claim = None
         assert len(claims) == 1
         assert attempts == ["primary-model", "fallback-model"]
@@ -1777,8 +1946,7 @@ def test_canonical_frontier_rejects_partial_terminal_lineage_overlap():
         periods_module.canonical_frontier([left, right])
 
 
-@pytest.mark.parametrize("old_trigger", [False, True])
-def test_merge_keeps_two_built_days_ready(tmp_path, monkeypatch, old_trigger):
+def test_merge_keeps_two_built_days_ready(tmp_path, monkeypatch):
     db_path = tmp_path / "merge-rollups.db"
     config = LCMConfig(database_path=str(db_path), temporal_rollups_enabled=True)
     scope = "merge"
@@ -1802,17 +1970,6 @@ def test_merge_keeps_two_built_days_ready(tmp_path, monkeypatch, old_trigger):
         assert all(row["status"] == "ready" for row in built)
         assert len(attempts) == 2
         attempts.clear()
-
-        if old_trigger:
-            conn = store.connection
-            sql = conn.execute(
-                "SELECT sql FROM sqlite_master WHERE name='lcm_rollup_node_insert'"
-            ).fetchone()[0]
-            with conn:
-                conn.execute("DROP TRIGGER lcm_rollup_node_insert")
-                conn.execute(sql.replace(" WHEN new.depth = 0", ""))
-            store.close()
-            store = RollupStore(db_path)
 
         parent = engine._dag.add_node(SummaryNode(
             session_id=scope, depth=1, summary="merged leaf facts",

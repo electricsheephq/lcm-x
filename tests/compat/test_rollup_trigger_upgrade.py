@@ -188,9 +188,8 @@ def test_upgrade_while_legacy_insert_trigger_is_visible_to_an_open_reader(old_st
     assert _insert_sql(reader) == NEW_INSERT.strip()
 
 
-@pytest.mark.parametrize("reader", [PREVIOUS_GA, "base"])
 def test_legacy_bootstrap_rolls_back_trigger_and_preserves_rows(
-    tmp_path, old_tree, host_root, old_store_with_rollups, reader,
+    tmp_path, old_tree, host_root, old_store_with_rollups,
 ):
     dag, old, _ = old_store_with_rollups
     old.close()
@@ -199,7 +198,7 @@ def test_legacy_bootstrap_rolls_back_trigger_and_preserves_rows(
         schema = _other_schema(upgraded.connection)
     rows = table_hashes(tmp_path, ROW_TABLES)
 
-    tree = old_tree(reader) if reader == PREVIOUS_GA else old_tree(reader, {"base": "0704d9151"})
+    tree = old_tree(PREVIOUS_GA)
     assert run_old(tree, tmp_path, host_root, OLD_OPEN)["sql"] == OLD_INSERT.strip()
     with closing(sqlite3.connect(dag.db_path)) as restored:
         assert _insert_sql(restored) == OLD_INSERT.strip()

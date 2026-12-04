@@ -3303,10 +3303,6 @@ class LCMEngine(
         try:
             raw_database_path = str(self._dag.db_path)
             if raw_database_path == ":memory:":
-                logger.warning(
-                    "LCM cannot run background temporal rollup maintenance for "
-                    "an isolated in-memory SQLite database; maintenance skipped"
-                )
                 return
             database_path = Path(raw_database_path).resolve()
             key = self._rollup_maintenance_key(scope)
@@ -3345,7 +3341,10 @@ class LCMEngine(
                 job = profile_bound(maintain)
                 job.rollup_seeds = pending_seeds
                 if scheduler.schedule(key, job, owner=self._rollup_maintenance_owner):
-                    pending_seeds.update(seed[:16])
+                    for target in seed[:16]:
+                        if len(pending_seeds) >= 64:
+                            break
+                        pending_seeds.add(target)
         except Exception:
             # Maintenance is opportunistic; a scheduler/setup failure must never
             # turn a successful foreground session bind into a host failure.
@@ -3531,7 +3530,13 @@ class LCMEngine(
             and not self._session_ignored
             and not self._session_stateless
         ):
-            self._schedule_rollup_maintenance(session_id)
+            if str(self._dag.db_path) == ":memory:":
+                logger.warning(
+                    "LCM cannot run background temporal rollup maintenance for "
+                    "an isolated in-memory SQLite database; maintenance skipped"
+                )
+            else:
+                self._schedule_rollup_maintenance(session_id)
         if not self._session_ignored and not self._session_stateless:
             self._schedule_embedding_maintenance()
 

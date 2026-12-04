@@ -505,10 +505,9 @@ def _days_with_content(
 
     A rollup consumes the scope's canonical frontier; a day counts as having
     content when a frontier node's full interval intersects it. This MUST use
-    the same frontier as :func:`_daily_sources`: a day whose only node is a child
-    suppressed by a multi-day parent has NO daily to build, so it must not count
-    as content and block the aggregate's completeness gate (maintainer #388 B1).
-    A day with no frontier content legitimately has no daily rollup.
+    the same frontier as :func:`_daily_sources`. A parent that spans an idle
+    day counts as content for that day, even without a leaf there. A day with
+    no frontier content legitimately has no daily rollup.
     """
     frontier = _scope_frontier(dag, scope)
     result: set[str] = set()
@@ -672,6 +671,12 @@ def _build_aggregate(
             if str((statuses.get(day_key) or {}).get("status")) != "ready"
         )
         if pending_days:
+            now = datetime.now(timezone.utc)
+            store.seed_missing([
+                ("day", day_key, scope)
+                for day_key in pending_days
+                if day_key not in statuses and _period_end("day", day_key) < now
+            ])
             preview = ", ".join(pending_days[:5])
             store.defer_incomplete(
                 token,
@@ -913,13 +918,20 @@ def run_rollup_maintenance(
             rows.extend(connection.execute(query, params).fetchall())
         # Materialize before claiming. An open SQLite cursor on the DAG
         # connection could pin an older source snapshot across the claim.
-        rows.sort(key=lambda row: (row[1], row[0] == "day"), reverse=True)
+        rows.sort(key=lambda row: (row[0] == "day", row[1]), reverse=True)
         builders: dict[str, Callable[..., dict[str, object] | None]] = {
             "day": build_day,
             "week": build_week,
             "month": build_month,
         }
         builds_started = 0
+        summarization_started = False
+
+        def summarize(text: str, **kwargs: object) -> tuple[str, int]:
+            nonlocal summarization_started
+            summarization_started = True
+            return summarize_with_escalation(text, **kwargs)
+
         for kind, start in rows:
             if builds_started >= limit or not within_budget():
                 break
@@ -931,17 +943,22 @@ def run_rollup_maintenance(
             if not _rollup_route_available(config, circuit_breaker):  # #669: no build while refused
                 logger.info("LCM rollup maintenance skipped: summary route refused")
                 break
-            builders[kind](
+            summarization_started = False
+            result = builders[kind](
                 store,
                 dag,
                 config,
                 scope,
                 start,
+                summarizer=summarize,
                 circuit_breaker=circuit_breaker,
                 spend_guard=spend_guard,
                 attempt_cutoff=attempt_cutoff,
             )
-            builds_started += 1
+            # Refused claims and pre-summary deferrals did no build work.
+            # A summarization attempt still counts if it cannot publish.
+            if result is not None or summarization_started:
+                builds_started += 1
         return builds_started
     except Exception:
         logger.debug("LCM temporal rollup maintenance failed", exc_info=True)
