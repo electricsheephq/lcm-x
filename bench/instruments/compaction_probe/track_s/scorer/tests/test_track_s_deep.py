@@ -18,12 +18,13 @@ from s2.s2lib import arms
 seed_env = v3_seed_fixture
 
 ARMS = {
-    "d0": (0, 2, 50000),
-    "d1": (1, 2, 30000),
-    "d2": (2, 2, 12000),
-    "d3": (3, 2, 4000),
-    "d1f4": (1, 4, 30000),
+    "d0": (0, 4, 50000),
+    "d1": (1, 4, 11000),
+    "d2": (2, 4, 2500),
+    "d3": (3, 2, 1000),
 }
+LEAF_CHUNK = 12_000
+LEAF_TARGET = LEAF_CHUNK // 12
 
 
 @pytest.mark.parametrize("suffix", ARMS)
@@ -37,9 +38,16 @@ def test_deep_arm(suffix):
         "LCM_CONDENSATION_FANIN": str(fanin),
         "LCM_SUMMARY_PREFIX_TARGET_TOKENS": str(prefix_target),
         "LCM_FOREGROUND_SOFT_SECONDS": "900",
+        "LCM_LEAF_CHUNK_TOKENS": str(LEAF_CHUNK),
+        "LCM_LEAF_TARGET_MIN_TOKENS": str(LEAF_TARGET),
+        "LCM_LEAF_TARGET_MAX_TOKENS": str(LEAF_TARGET),
     }
     assert opened["base"] == name and opened["open"] and opened["env"] == plain["env"]
-    assert "test-design" in plain["note"] and "product tuning" in plain["note"]
+    assert all(text in plain["note"] for text in ("12:1", f"fan-in {fanin}", "test-design"))
+
+
+def test_obsolete_d1f4_arm_is_removed():
+    assert "LCMX-deep-d1f4" not in arms.PAIRED_ARMS
 
 
 def test_deep_extra_env(monkeypatch):
@@ -57,7 +65,7 @@ def test_deep_extra_env_refuses_invalid_input(monkeypatch, value):
 
 @pytest.mark.parametrize("with_controls", [True, False])
 def test_paired_arm_command_and_report(tmp_path, monkeypatch, seed_env, with_controls):
-    name = "LCMX-deep-d1f4"
+    name = "LCMX-deep-d1"
     out = tmp_path / "out"
     guidance = tmp_path / "fixture.md"
     guidance.write_text("Use the fixture index.")
@@ -281,12 +289,41 @@ def test_loss_table_counts_only_scored_and_comparable_facts():
     facts = [dict(id=str(n), **{"class": "name"}, gold_in_summary_view=n == 2, raw=n == 3) for n in range(5)]
     counts = views.loss_table(facts, {"0": True, "1": False, "2": False, "3": False}, {"0": False, "4": False})
     assert counts == {"name": dict(absent=1, present_not_answered=2, answered=1, recovered_by_tool_view=1)}
+
+
+def test_compression_statistics_use_individual_node_ratios():
+    assert views.compression_stats([(60, 12), (160, 16), (150, 10), (100, 5)]) == dict(
+        count=4, ratio_median=12.5, ratio_min=5, ratio_max=20, node_tokens_median=11)
     assert views.compression_by_depth([
         dict(node_id=1, depth=0, token_count=12, source_token_count=100, source_ids=[12]),
         dict(node_id=2, depth=0, token_count=16, source_token_count=110, source_ids=[13]),
         dict(node_id=3, depth=1, token_count=10, source_token_count=29, source_ids=[1, 2]),
-    ]) == {"1": dict(merges=[dict(node_id=3, input_tokens=29, output_tokens=10)],
-                    input_tokens=29, output_tokens=10, ratio=29 / 10)}
+        dict(node_id=4, depth=0, token_count=10, source_token_count=100, source_ids=[14]),
+        dict(node_id=5, depth=0, token_count=5, source_token_count=110, source_ids=[15]),
+        dict(node_id=6, depth=1, token_count=8, source_token_count=None, source_ids=[4, 5]),
+    ]) == {"1": dict(merges=[dict(node_id=3, input_tokens=28, output_tokens=10),
+                            dict(node_id=6, input_tokens=15, output_tokens=8)],
+                    input_tokens=43, output_tokens=18, ratio=43 / 18,
+                    count=2, ratio_median=(2.8 + 1.875) / 2, ratio_min=1.875,
+                    ratio_max=2.8, node_tokens_median=9)}
+
+
+@pytest.mark.parametrize("contents", [
+    "{",
+    '{"leaf": {"ratio_median": "large"}, "merge": {}}',
+    '{"leaf": {}, "merge": {"1": {"node_tokens_median": true}}}',
+    '{"leaf": {}, "merge": {"1": {"ratio_median": NaN}}}',
+])
+def test_reference_compression_refuses_invalid_file(tmp_path, capsys, contents):
+    reference = tmp_path / "reference.json"
+    reference.write_text(contents)
+    out = tmp_path / "out"
+    with pytest.raises(SystemExit) as exc:
+        views.main(["--seed", "1", "--out", str(out), "--lane", "fake", "--reader", "fake",
+                    "--reference-compression", str(reference)])
+    assert exc.value.code == 2
+    assert "--reference-compression: " in capsys.readouterr().err
+    assert not out.exists()
 
 
 def allocated_bytes(root):
@@ -329,11 +366,17 @@ def test_deep_paired_oracle_replay(tmp_path, seed_env, suffix):
     arm = f"LCMX-deep-{suffix}"
     flags = [] if suffix == "d0" else ["--no-controls"]
     open_name = f"{arm}-open"
-    if suffix == "d1f4":
+    if suffix == "d1":
         guidance = tmp_path / "fixture.md"
         guidance.write_text("Use the fixture index.")
         flags += ["--guidance-file", f"trial={guidance}"]
         open_name += "@trial"
+    if suffix == "d2":
+        reference = {"leaf": {"ratio_median": 9.25},
+                     "merge": {"1": {"ratio_median": 3.75, "node_tokens_median": 3456}}}
+        reference_path = tmp_path / "reference.json"
+        reference_path.write_text(json.dumps(reference))
+        flags += ["--reference-compression", str(reference_path)]
     out = tmp_path / "out"
     result = timed_replay(
         [sys.executable, "-B", str(TRACK / "run_views.py"), "--seed", "1", "--out", str(out), "--lane", "fake",
@@ -346,11 +389,17 @@ def test_deep_paired_oracle_replay(tmp_path, seed_env, suffix):
     summary = views.load(run / "summary.json")
     assert summary["arm"]["env"]["LCM_SUMMARY_PROMPT_VERSION"] == "1"
     assert summary["effective_lcm_env"]["LCM_SUMMARY_PROMPT_VERSION"] == "1"
+    config = views.load(run / "config.json")
+    assert config["condensation_fanin"] == ARMS[suffix][1]
+    assert config["leaf_chunk_tokens"] == LEAF_CHUNK
+    target = config["leaf_target_max_tokens"]
+    assert target == LEAF_TARGET and target >= 1_000
+    assert config["leaf_target_min_tokens"] <= target
     report = views.load(out / "views.json")
     assert report["arm"] == arm and report["summary_route"] == dict(kind="fake", model="FAKE", effort=None)
     assert tuple(report["checkpoints"]) == ("176", "304")
     assert report["checkpoints"]["304"]["max_depth"] == ARMS[suffix][0]
-    if suffix == "d1f4":
+    if suffix == "d1":
         nodes = views.load(run / "cp-304/coverage.json")["nodes"]
         assert any(node["depth"] == 1 and len(node["source_ids"]) == 4 for node in nodes)
     material = Path(seed_env["TRACK_S_MATERIAL"]) / "seed-1"
@@ -365,6 +414,15 @@ def test_deep_paired_oracle_replay(tmp_path, seed_env, suffix):
         assert coverage == views.load(run / "views" / open_name / f"cp-{row}" / "coverage.json")
         nodes = coverage["nodes"]
         assert checkpoint["node_count_by_depth"] == dict(Counter(str(node["depth"]) for node in nodes))
+        leaf_count = checkpoint["node_count_by_depth"].get("0", 0)
+        assert checkpoint["leaf_compression"]["count"] == leaf_count
+        if leaf_count:
+            stats = checkpoint["leaf_compression"]
+            assert 0 < stats["ratio_min"] <= stats["ratio_median"] <= stats["ratio_max"]
+        for depth, stats in checkpoint["compression_by_depth"].items():
+            assert stats["count"] == checkpoint["node_count_by_depth"][depth]
+            assert stats["ratio_min"] <= stats["ratio_median"] <= stats["ratio_max"]
+            assert stats["node_tokens_median"] > 0
         merges = [merge for group in checkpoint["compression_by_depth"].values() for merge in group["merges"]]
         assert {merge["node_id"] for merge in merges} == {n["node_id"] for n in nodes if n["depth"] >= 1}
         assert all(merge["input_tokens"] >= merge["output_tokens"] for merge in merges)
@@ -384,6 +442,13 @@ def test_deep_paired_oracle_replay(tmp_path, seed_env, suffix):
             not rec["gold_in_summary_view"] and not rec["raw"] for rec in records)
     markdown = (out / "views.md").read_text()
     assert "Recovered by the tool view" in markdown and "Compression per merge" in markdown and "Nodes by depth" in markdown
+    assert markdown.count("### Leaf and merge compression") == 2
+    if suffix == "d2":
+        assert report["reference_compression"] == reference
+        assert markdown.count("Ratio median (reference store)") == 2
+        assert "9.25" in markdown and "3.75 | 3456" in markdown
+    else:
+        assert "reference_compression" not in report and "reference store" not in markdown
 
 
 def test_fake_summary_fill_preserves_fact_lines_and_legacy_bytes(monkeypatch):

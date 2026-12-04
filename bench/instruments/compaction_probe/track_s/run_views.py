@@ -6,9 +6,11 @@ import argparse
 from collections import Counter
 import hashlib
 import json
+from math import isfinite
 import os
 from pathlib import Path
 import re
+from statistics import median
 import subprocess
 import sys
 
@@ -275,6 +277,14 @@ def loss_table(facts, scored, plain=None):
     return counts
 
 
+def compression_stats(pairs):
+    sizes = [size for _, size in pairs]
+    ratios = [source / size for source, size in pairs if source is not None and size > 0]
+    return dict(count=len(ratios), ratio_median=median(ratios) if ratios else None,
+                ratio_min=min(ratios, default=None), ratio_max=max(ratios, default=None),
+                node_tokens_median=median(sizes) if sizes else None)
+
+
 def compression_by_depth(nodes):
     token_counts = {node["node_id"]: node["token_count"] for node in nodes}
     groups = {}
@@ -283,7 +293,7 @@ def compression_by_depth(nodes):
             continue
         sources = node["source_ids"]
         input_tokens = node["source_token_count"]
-        if input_tokens is None:
+        if input_tokens is None or (sources and all(sid in token_counts for sid in sources)):
             input_tokens = sum(token_counts[sid] for sid in sources)
         output_tokens = node["token_count"]
         group = groups.setdefault(str(node["depth"]), dict(merges=[], input_tokens=0, output_tokens=0))
@@ -292,6 +302,7 @@ def compression_by_depth(nodes):
         group["output_tokens"] += output_tokens
     for group in groups.values():
         group["ratio"] = group["input_tokens"] / group["output_tokens"] if group["output_tokens"] else None
+        group.update(compression_stats([(merge["input_tokens"], merge["output_tokens"]) for merge in group["merges"]]))
     return groups
 
 
@@ -311,6 +322,8 @@ def checkpoint_loss(run, cp, arm, open_names, controls, facts, scored):
         loss[name] = loss_table(opened["facts"], scored.get(name, {}), plain=scored.get(arm, {}))
     return dict(loss_by_view=loss, max_depth=max((node["depth"] for node in nodes), default=None),
                 node_count_by_depth=dict(Counter(str(node["depth"]) for node in nodes)),
+                leaf_compression=compression_stats([(n["source_token_count"], n["token_count"])
+                                                    for n in nodes if n["depth"] == 0]),
                 compression_by_depth=compression_by_depth(nodes))
 
 
@@ -478,6 +491,7 @@ def markdown(report):
                     out.append(f"- {prefix}Gold strings present only in open tool replies: {len(view['tool_only'])}.")
         if "loss_by_view" in data:
             out.extend(loss_markdown(data))
+            out.extend(compression_markdown(data, report.get("reference_compression")))
         for name in variants or (open_name,):
             prefix = f"{name} — " if variants else ""
             flips = data["flips"].get(name) if variants else data["flips"]
@@ -540,6 +554,45 @@ def loss_markdown(data):
     return lines
 
 
+def compression_markdown(data, reference):
+    measured = {"0": data["leaf_compression"], **data["compression_by_depth"]}
+    comparison = {} if reference is None else {"0": reference["leaf"], **reference["merge"]}
+    columns = ["Depth", "Count", "Ratio median", "Ratio min", "Ratio max", "Median node tokens"]
+    if reference is not None:
+        columns.extend(["Ratio median (reference store)", "Median node tokens (reference store)"])
+    lines = ["", "### Leaf and merge compression", "", "| " + " | ".join(columns) + " |",
+             "| " + " | ".join(["---"] + ["---:"] * (len(columns) - 1)) + " |"]
+    for depth in sorted(measured.keys() | comparison.keys(), key=lambda key: (len(key), key)):
+        stats = measured.get(depth, {})
+        values = [stats.get(key) for key in ("count", "ratio_median", "ratio_min", "ratio_max", "node_tokens_median")]
+        formats = ["d", ".2f", ".2f", ".2f", "g"]
+        if reference is not None:
+            cell = comparison.get(depth, {})
+            values.extend([cell.get("ratio_median"), cell.get("node_tokens_median")])
+            formats.extend([".2f", "g"])
+        label = "0 (leaf)" if depth == "0" else depth
+        cells = [format(value, spec) if value is not None else "—" for value, spec in zip(values, formats)]
+        lines.append("| " + " | ".join([label, *cells]) + " |")
+    return lines + [""]
+
+
+def read_reference_compression(ap, path):
+    try:
+        reference = load(path)
+        if not isinstance(reference, dict) or set(reference) != {"leaf", "merge"}:
+            raise ValueError("expected an object with leaf and merge keys")
+        merges = reference["merge"]
+        if not isinstance(merges, dict) or any(not re.fullmatch(r"[1-9][0-9]*", depth) for depth in merges):
+            raise ValueError("merge must map positive depth strings to medians")
+        for stats in (reference["leaf"], *merges.values()):
+            if (not isinstance(stats, dict) or set(stats) - {"ratio_median", "node_tokens_median"}
+                    or any(type(value) not in (int, float) or not isfinite(value) for value in stats.values())):
+                raise ValueError("expected finite numeric ratio_median and/or node_tokens_median values")
+    except (OSError, ValueError, OverflowError) as exc:
+        ap.error(f"--reference-compression: {exc}")
+    return reference
+
+
 def read_guidance(ap, values, include_policy, open_name=OPEN):
     guidance = {}
     for value in values:
@@ -576,6 +629,8 @@ def main(argv=None):
     ap.add_argument("--reader", choices=("fake", "oracle", "sol-low"), required=True)
     ap.add_argument("--baseline", type=Path,
                     help="standalone directory with score-176.json and score-304.json, or paired output with views.json")
+    ap.add_argument("--reference-compression", type=Path, metavar="PATH",
+                    help="JSON file of leaf and per-depth merge medians for side-by-side compression reporting")
     ap.add_argument("--guidance-file", action="append", default=[], metavar="[LABEL=]PATH",
                     help="UTF-8 recall guidance (up to 16,000 characters each); repeat for more open views")
     ap.add_argument("--default-guidance", action="store_true", help="include the product policy alongside guidance files")
@@ -589,6 +644,8 @@ def main(argv=None):
     arm_selected = args.arm is not None
     args.arm = args.arm or PAIRED_ARM
     args.guidance_views = read_guidance(ap, args.guidance_file, args.default_guidance, f"{args.arm}-open")
+    reference = (read_reference_compression(ap, args.reference_compression)
+                 if args.reference_compression is not None else None)
     out = args.out.resolve()
     try:
         out.mkdir(parents=True)
@@ -600,6 +657,8 @@ def main(argv=None):
         report["arm"] = args.arm
     if arm_selected or args.no_controls or ":" in args.lane:
         report["summary_route"] = summary_route
+    if reference is not None:
+        report["reference_compression"] = reference
     facts = []
     try:
         if (args.lane == "fake") != (args.reader in ("fake", "oracle")) or (args.baseline and args.reader != "fake"):
@@ -702,7 +761,7 @@ def replay_checkpoints(args, report, out, material, material_sha, material_shas,
             report["checkpoints"][cp] = report_checkpoint(
                 run, material, material_sha, facts, out, cp, baseline, oracle=args.reader == "oracle",
                 open_names=open_names, baseline_skip=baseline_skip, arm=arm, controls=controls,
-                coverage="summary_route" in report)
+                coverage="summary_route" in report or "reference_compression" in report)
         except Exception as exc:
             report["checkpoints"][cp] = failed_checkpoint(facts, exc, open_names, arm, controls)
 

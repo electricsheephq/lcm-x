@@ -66,22 +66,26 @@ CONTROLS = {"C0": "no compaction: the full admitted transcript as context; UNAVA
 PAIRED_ARM = "LCMX-fleet-rc3"
 # A sweep can exceed its preferred depth while the frontier is still over target.
 # Calibrate the targets against the fixed v3 seed-1 offline fill replay.
+_DEEP_LEAF_CHUNK = 12_000
+_DEEP_LEAF_TARGET = max(1_000, _DEEP_LEAF_CHUNK // 12)
 DEEP_ARMS = {
-    "LCMX-deep-d0": (0, 2, 50000),
-    "LCMX-deep-d1": (1, 2, 30000),
-    "LCMX-deep-d2": (2, 2, 12000),
-    "LCMX-deep-d3": (3, 2, 4000),
-    "LCMX-deep-d1f4": (1, 4, 30000),
+    "LCMX-deep-d0": (0, 4, 50_000),
+    "LCMX-deep-d1": (1, 4, 11_000),
+    "LCMX-deep-d2": (2, 4, 2_500),
+    "LCMX-deep-d3": (3, 2, 1_000),  # Fan-in 3 stopped at depth 2 with this chunk size.
 }
 for _name, (_depth, _fanin, _prefix_target) in DEEP_ARMS.items():
     BASE_ARMS[_name] = ({
         **BASE_ARMS[PAIRED_ARM][0],
+        "LCM_LEAF_CHUNK_TOKENS": str(_DEEP_LEAF_CHUNK),
+        "LCM_LEAF_TARGET_MIN_TOKENS": str(_DEEP_LEAF_TARGET),
+        "LCM_LEAF_TARGET_MAX_TOKENS": str(_DEEP_LEAF_TARGET),
         "LCM_INCREMENTAL_MAX_DEPTH": str(_depth),
         "LCM_CONDENSATION_FANIN": str(_fanin),
         "LCM_SUMMARY_PREFIX_TARGET_TOKENS": str(_prefix_target),
         "LCM_FOREGROUND_SOFT_SECONDS": "900",
-    }, f"fleet rc3 + depth {_depth}, fan-in {_fanin}; prefix target and soft budget are "
-       "test-design knobs to force merges (not product tuning)")
+    }, f"fleet rc3 + depth {_depth}, 12:1 leaf chunk/target, fan-in {_fanin}; "
+       "leaf settings, fan-in, prefix target and soft budget are test-design knobs")
 PAIRED_ARMS = (PAIRED_ARM, *DEEP_ARMS)
 PAIRED_VIEWS = ("C0", "C1", PAIRED_ARM, PAIRED_ARM + "-open")
 # Eval-2 arms run the fleet's actual stub threshold (10000, the product default); FLEET keeps 6000 for v3 comparability.

@@ -103,17 +103,19 @@ default is `LCMX-fleet-rc3`. Run C0 and C1 with one arm per seed, then pass
 
 | Arm | Preferred max depth | Fan-in | Prefix target (tokens) |
 | --- | ---: | ---: | ---: |
-| `LCMX-deep-d0` | 0 | 2 | 50,000 |
-| `LCMX-deep-d1` | 1 | 2 | 30,000 |
-| `LCMX-deep-d2` | 2 | 2 | 12,000 |
-| `LCMX-deep-d3` | 3 | 2 | 4,000 |
-| `LCMX-deep-d1f4` | 1 | 4 | 30,000 |
+| `LCMX-deep-d0` | 0 | 4 | 50,000 |
+| `LCMX-deep-d1` | 1 | 4 | 11,000 |
+| `LCMX-deep-d2` | 2 | 4 | 2,500 |
+| `LCMX-deep-d3` | 3 | 2 | 1,000 |
 
-These arms inherit fleet-rc3 and use a 900-second foreground soft budget.
-The prefix targets calibrate the offline experiment: a sweep can merge beyond
-its preferred depth if the frontier stays above target. The measured depth
-and node counts in each report describe that run. Use the same non-secret
-summary settings across arms by passing a JSON object in `S2_DEEP_EXTRA_ENV`.
+These arms inherit fleet-rc3 and use a 900-second foreground soft budget. The
+shared leaf chunk is 12,000 tokens and both leaf targets are 1,000 tokens,
+for a configured ratio of 12:1. Fan-in 3 stopped at depth 2 in the seed-1 fake
+fill replay, so d3 uses fan-in 2. A sweep can merge beyond its preferred depth
+if the frontier stays above target. The prefix targets calibrate the offline
+experiment, and each report shows the depth and node counts it observed.
+Use the same non-secret summary settings across arms by passing a JSON object
+in `S2_DEEP_EXTRA_ENV`.
 The engine receives only `LCM_*` entries from this object, and the run summary
 records the selected values.
 
@@ -130,8 +132,17 @@ S2_FAKE_SUMMARY_FILL=1 python3 -B "$KIT/run_views.py" --seed 1 --out "$VIEWS_DEE
 ```
 
 With an explicit arm, the report includes fact loss by class, strict
-recoveries relative to the plain view, and input/output tokens per merge
-and depth. An answered fact goes in the answered column even when a tool recovered
+recoveries relative to the plain view, and compression by checkpoint and depth.
+Ratios use each leaf's source tokens or the sum of each merge's child tokens
+divided by its stored summary size. The report shows the ratio median, range,
+count, and median node size, alongside per-merge token counts.
+Pass `--reference-compression PATH` to add "reference store" medians to the
+Markdown table. The JSON file has a `leaf` object and a `merge` object keyed by
+positive depth strings. Each stats object accepts finite numeric `ratio_median`
+and `node_tokens_median` fields. The flag also enables compression reporting
+for the default fleet-rc3 arm.
+
+An answered fact goes in the answered column even when a tool recovered
 it from outside the assembled context. The absent column counts unanswered
 facts whose current value is in no visible summary and whose source is
 outside the raw view. Keep the per-view `coverage.json` files and the arm's
