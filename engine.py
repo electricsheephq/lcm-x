@@ -21,7 +21,7 @@ from bisect import bisect_left, bisect_right
 from collections import Counter, defaultdict, deque
 from contextlib import contextmanager
 from datetime import datetime
-from functools import lru_cache, wraps
+from functools import cached_property, lru_cache, wraps
 from pathlib import Path
 from time import perf_counter as _perf_counter
 from typing import Any, Callable, Dict, List, NamedTuple, Optional, Tuple
@@ -154,12 +154,16 @@ from .placeholder_ledger import PlaceholderLedgerMixin
 from .reconcile import _COMPACTION_COMMIT_PROOF_METADATA_PREFIX, ReconcileMixin, _PRESERVED_OBJECTIVE_CONTEXT_PREFIX
 from .reconcile import _HERMES_PRUNED_TOOL_PLACEHOLDER, _emission_identity, _strip_volatile_host_scaffolding
 from .reconcile import _hermes_salvage_protected_positions
-from .reconcile import _commit_proof_identity_digest, _has_lossy_redacted_identity, _merge_append_cut, _proof_user_identity
+from .reconcile import (
+    _commit_proof_identity_digest, _emitted_user_replay_digest, _has_lossy_redacted_identity,
+    _merge_append_cut, _proof_user_identity,
+)
+from . import compaction
 from .compaction import CompactionMixin, select_oldest_leaf_chunk
 from . import leaf_prep
 from .compaction_request import CompactionRequest
 from .compress_run import CompressRun
-from .identity_anchor import IdentityAnchorMixin, _ROTATION_LINEAGE_UNRECORDED, _raw_remainder
+from .identity_anchor import IdentityAnchorMixin, _ROTATION_LINEAGE_UNRECORDED, _raw_remainder, _trip_key
 from .host_uid import HostUidShadowMixin, _uid_recognition_pass, _valid_uid
 from .host_row_recovery import HostRowRecoveryMixin
 from .unended_catchup import UnendedCatchupMixin
@@ -189,6 +193,7 @@ from .sqlite_util import (
     _sqlite_savepoint,
     _temporary_sqlite_busy_timeout,
 )
+from .head_copy import is_known_head_copy
 from .store import MessageStore, _normalize_conversation_id_value, _normalize_observed_at
 from .tokens import _get_encoder, count_message_tokens, count_messages_tokens, count_tokens
 from .assembly_plan import PrefixBudgetFacts, default_prefix_budget, select_prefix, select_tail
@@ -776,6 +781,12 @@ class LCMEngine(
         self._ingest_lock_records = deque(maxlen=512)
         self._ingest_lock_totals = Counter()
         self._config = config or LCMConfig.from_env()
+        # None is turn start. An empty ID denotes a direct response from a host without turn IDs.
+        self._turn_start_defer_mid_turn_id: str | None = None
+        self._turn_start_defer_logged = False
+        self._turn_start_deferred_checks = 0
+        self._turn_start_defer_seen: set[tuple[int, int, float, bool]] = set()
+        self._window_anchored_trigger: tuple[int, int] | None = None
         self._absolute_threshold_tokens = getattr(
             self._config, "_absolute_threshold_tokens", None
         )
@@ -1047,7 +1058,8 @@ class LCMEngine(
         self._compress_calls = 0  # #1116: which compress() a stub-first proof came from
         self._last_compression_status = "idle"
         self._last_compression_noop_reason = ""
-        self._last_compression_made_progress = False  # #2863: read by the host after each compress()
+        if compaction._host_has_post_tool_reanchor():
+            self._last_compression_made_progress = False  # #2863: read by the host after each compress()
         # Ingest-failure tracking. The core promise is that nothing is ever
         # lost, but a swallowed persistence error (disk full, DB locked,
         # corruption) silently breaks it: the turn continues while messages
@@ -1625,6 +1637,7 @@ class LCMEngine(
             self.effective_context_length_reason = ""
             self._context_length_source = source
             self.threshold_tokens = 0
+            self._window_anchored_trigger = None
             self.context_threshold, self._context_threshold_source, self._context_threshold_autoraised = (
                 self._runtime_context_threshold(model=model, provider=provider)
             )
@@ -1647,6 +1660,7 @@ class LCMEngine(
         context_threshold_tokens = int(
             effective_context_length * self.context_threshold
         )
+        self._window_anchored_trigger = (effective_context_length, context_threshold_tokens)
         self.threshold_tokens = self._effective_threshold_tokens(
             context_threshold_tokens
         )
@@ -1665,12 +1679,52 @@ class LCMEngine(
             # with LCM_ABSOLUTE_THRESHOLD_TOKENS taking precedence (#48).
             absolute_threshold_tokens = int(getattr(self._config, "absolute_threshold_tokens", 0) or 0)
         if absolute_threshold_tokens > 0:
+            self._window_anchored_trigger = None
             self.threshold_tokens = absolute_threshold_tokens
             # Keep route-specific ratio auto-raise from re-climbing the
             # intermediate ratio on later recomputes; absolute still wins
             # above, but disabling auto-raise keeps status/percent honest.
             self._config.codex_gpt55_autoraise_enabled = False
         return True
+
+    def _warn_turn_start_defer_ceiling(self) -> None:
+        ceiling = self._config.turn_start_defer_ceiling
+        context_length, trigger = self.context_length, self.threshold_tokens
+        if not ceiling or context_length <= 0 or trigger <= 0:
+            return
+        # A host clamp can land on the same numbers as a different model's quiet ratio.
+        anchored = self._window_anchored_trigger == (context_length, trigger)
+        key = (context_length, trigger, ceiling, anchored)
+        if key in self._turn_start_defer_seen:
+            return
+        with self._compaction_gate:
+            if key in self._turn_start_defer_seen:
+                return
+            ceiling_tokens = self._turn_start_defer_ceiling_tokens(ceiling, context_length)
+            # Use the same cap calculation as forced overflow recovery.
+            assembly_cap, _ = assembly_token_cap(
+                context_length, self._config.max_assembly_tokens, self._config.reserve_tokens_floor,
+            )
+            bound = ""
+            if assembly_cap is not None and assembly_cap < ceiling_tokens:
+                bound = f"; assembly_cap={assembly_cap} limits deferral (configured_ceiling_tokens={ceiling_tokens})"
+                ceiling_tokens = assembly_cap
+            self._turn_start_defer_seen.add(key)
+            if ceiling_tokens <= trigger:
+                # An inert ceiling stays inert for these numbers regardless of the anchor.
+                self._turn_start_defer_seen.add((context_length, trigger, ceiling, not anchored))
+                reason = "inert: the defer ceiling is at or below the compaction trigger; the gate never defers"
+            elif anchored:
+                return
+            else:
+                reason = "unanchored: the defer ceiling follows the model window with an absolute or adjusted compaction trigger"
+        try:
+            logger.warning(
+                "LCM defer ceiling is %s (ceiling_tokens=%s threshold_tokens=%d context_length=%d)%s",
+                reason, ceiling_tokens, trigger, context_length, bound,
+            )
+        except Exception:
+            pass  # A diagnostic handler cannot interrupt binding or the gate decision.
 
     def _session_metadata_matches_active_runtime(
         self,
@@ -1867,6 +1921,38 @@ class LCMEngine(
 
     # -- ContextEngine required methods ------------------------------------
 
+    @cached_property
+    def _relay_current_turn(self):
+        try:
+            from agent.relay_runtime import current_turn
+        except ImportError:
+            return None
+        return current_turn
+
+    def _host_turn_id_for_deferral(self) -> str:
+        try:
+            current_turn = self._relay_current_turn
+            turn = current_turn() if current_turn is not None else None
+            return str(turn.turn_id or "") if turn is not None and not turn.closed else ""
+        except Exception:
+            return ""
+
+    def _note_turn_start_defer_response(self, reason: str | None, *, turn_id: str | None = None) -> None:
+        if not self._config.turn_start_defer_ceiling or self._bypasses_lcm_context_management():
+            return
+        active_turn_id = self._host_turn_id_for_deferral()
+        if turn_id is not None and (not turn_id or turn_id != active_turn_id):
+            return
+        # A direct ContextEngine response is already scoped to this engine. A hook
+        # observation must match the active host turn so an early exit fails open.
+        self._turn_start_defer_mid_turn_id = active_turn_id if reason in ("tool_use", "tool_calls") else None
+        if self._turn_start_defer_mid_turn_id is None:
+            self._end_turn_start_defer_episode()
+
+    def _turn_start_defer_is_mid_turn(self) -> bool:
+        turn_id = self._turn_start_defer_mid_turn_id
+        return turn_id is not None and (not turn_id or turn_id == self._host_turn_id_for_deferral())
+
     def update_from_response(self, usage: Dict[str, Any]) -> None:
         if self._thread_context_stateless():
             auxiliary_session_id = self._thread_context_session_id()
@@ -1930,6 +2016,7 @@ class LCMEngine(
         self.last_prompt_tokens = int(usage.get("prompt_tokens", 0) or 0)
         self.last_completion_tokens = int(usage.get("completion_tokens", 0) or 0)
         self.last_total_tokens = int(usage.get("total_tokens", 0) or 0)
+        self._note_turn_start_defer_response(usage.get("stop_reason") or usage.get("finish_reason"))
 
         cache_keys = {"cache_read_tokens", "cache_write_tokens"}
         self.cache_metrics_available = any(key in usage for key in cache_keys)
@@ -1948,8 +2035,9 @@ class LCMEngine(
         # 3b421578:1779-1785), so a response seen here is its bound session's own, ignored or stateless ones included.
         # Known limit: on a host that shares one engine across agents, a side channel's response clears these flags
         # for the foreground too.
-        self._verify_compaction_cleared_threshold = False
-        self.awaiting_real_usage_after_compression = False
+        if compaction._host_has_post_tool_reanchor():
+            self._verify_compaction_cleared_threshold = False
+            self.awaiting_real_usage_after_compression = False
 
     @property
     def cache_read_ratio(self) -> float:
@@ -2501,6 +2589,22 @@ class LCMEngine(
         streak = self.__dict__.get("_zero_leaf_streaks", {}).get(self._hold_conversation_key())
         return dict(streak) if streak else None
 
+    def _hidden_only_streak_status(self) -> dict:
+        """#3081: this conversation's hidden-only streak and most recent pass."""
+        last_pass = self.__dict__.get("_hidden_only_streaks", {}).get(self._hold_conversation_key())
+        if not last_pass:
+            return {"hidden_only_streak": 0}
+        detail = dict(last_pass)
+        return {"hidden_only_streak": detail.pop("passes"), "hidden_only_last_pass": detail}
+
+    def _clear_compaction_streaks_below_threshold(self) -> None:
+        key = self._hold_conversation_key()
+        self.__dict__.get("_zero_leaf_streaks", {}).pop(key, None)  # #1162
+        try:
+            self.__dict__.get("_hidden_only_streaks", {}).pop(key, None)  # #3081
+        except Exception:
+            logger.debug("LCM hidden-only streak reset failed", exc_info=True)
+
     def record_rejected_compaction(self) -> None:
         """#651 host breaker hook: the host refused the last compaction (the result would be larger). Called
         without arguments inside an error-swallowing wrapper. #665: a refusal of a bypassed (auxiliary or
@@ -2657,6 +2761,9 @@ class LCMEngine(
         """#597/#922/#904: end turn-paced holds at the end of a foreground turn of this engine (never a
         bypassed auxiliary/stateless call); cheap, fail-soft host notification."""
         try:
+            if not self._bypasses_lcm_context_management():
+                self._turn_start_defer_mid_turn_id = None
+                self._end_turn_start_defer_episode()
             if (self._sweep_budget_hold_turn_paced and (strike := self._hung_summary_strike) is not None
                     and strike[0] == self._hold_conversation_key()
                     and self._sweep_budget_hold_conversation == self._hold_conversation_key()
@@ -3002,6 +3109,10 @@ class LCMEngine(
     def on_turn_complete(self, messages: List[Dict[str, Any]], usage=None, **meta) -> None:
         """Persist stopped turns on the already-bound engine (#1623)."""
         try:
+            # Stopped turns can skip post_llm_call and stopped-tail ingest.
+            if not self._bypasses_lcm_context_management():
+                self._turn_start_defer_mid_turn_id = None
+                self._end_turn_start_defer_episode()
             base = getattr(super(), "on_turn_complete", None)
             if callable(base):
                 base(messages, usage=usage, **meta)
@@ -3341,10 +3452,13 @@ class LCMEngine(
         conversation_id: str | None = None,
     ) -> None:
         state = self._lifecycle.bind_session(session_id, conversation_id=conversation_id)
+        self._warn_turn_start_defer_ceiling()
         self._rearm_embedding_maintenance()
         if getattr(self, "_survival_overhead_observation", None) is not None and \
                 self._survival_overhead_observation[0] != state.conversation_id:
             self._survival_overhead_observation = None
+        if self._conversation_id != state.conversation_id:
+            self.__dict__.pop("_hidden_only_streaks", None)
         self._conversation_id = state.conversation_id
         self._lcm_session_last_conversation_id[session_id] = state.conversation_id
         self._frontier_holder().bind_frontier(state.current_frontier_store_id)
@@ -3727,7 +3841,7 @@ class LCMEngine(
         observed = int(observed_tokens or 0)
         if observed < self.threshold_tokens:
             self._note_fresh_tail_pressure_relieved()
-            self.__dict__.get("_zero_leaf_streaks", {}).pop(self._hold_conversation_key(), None)  # #1162
+            self._clear_compaction_streaks_below_threshold()
             return False
         boundary = self._fresh_tail_boundary(messages)
         leading_anchor_count = self._leading_anchor_count(messages)
@@ -4410,6 +4524,7 @@ class LCMEngine(
         if frontier > int(state.current_frontier_store_id or 0):
             state = self._lifecycle.advance_frontier(self._conversation_id, session_id, frontier) or state
         self._apply_session_start_metadata(session_id, kwargs)
+        self._warn_turn_start_defer_ceiling()
         self._frontier_holder().publish_frontier(int(state.current_frontier_store_id or 0))
         proof = self._compress_commit_proof
         if (
@@ -4733,6 +4848,9 @@ class LCMEngine(
 
         self._apply_session_start_metadata(session_id, kwargs)
         self._bind_lifecycle_state(session_id, conversation_id=conversation_id)
+        if session_id != previous_session_id:
+            # A compression continuation can retain the tool-turn phase across session IDs.
+            self._reset_turn_start_deferred_checks()
         for digest in boundary_native_recovery_snapshot_digests:
             self._remember_native_recovery_replay_snapshot_digest(digest)
         commit_proof = getattr(self, "_compress_commit_proof", None)
@@ -5223,6 +5341,9 @@ class LCMEngine(
             suppress_as_foreground_reuse=not side_channel_rebind,
         )
         self._clear_thread_context_stateless()
+        if not (boundary_reason == "compression" and old_session_id == session_id == previous_session_id):
+            self._turn_start_defer_mid_turn_id = None
+            self._end_turn_start_defer_episode()
         if previous_session_id and previous_session_id != session_id:
             self._finalize_pending_reset_boundary(previous_session_id)
             self._reset_session_scoped_runtime_state()
@@ -6537,6 +6658,7 @@ class LCMEngine(
             **({"background_leaf_prep": leaf_prep.status()}  # #787 D-13; absent while off
                if getattr(self._config, "background_leaf_prep_enabled", False) else {}),
             "zero_leaf_streak": self._zero_leaf_streak_status(),
+            **self._hidden_only_streak_status(),
             "ingest_failure_count": self._ingest_failure_count,
             "consecutive_ingest_failures": self._consecutive_ingest_failures,
             "last_ingest_error": self._last_ingest_error,
@@ -6552,6 +6674,14 @@ class LCMEngine(
             "config_source_warnings": list(getattr(self._config, "config_source_warnings", []) or []),
             "ignored_config_yaml_lcm_keys": list(getattr(self._config, "ignored_config_yaml_lcm_keys", []) or []),
         })
+        if ceiling := self._config.turn_start_defer_ceiling:
+            status.update(
+                turn_start_defer_ceiling=ceiling,
+                turn_start_defer_ceiling_tokens=format(
+                    self._turn_start_defer_ceiling_tokens(ceiling, self.context_length).normalize(), "f",
+                ) if self.context_length > 0 else None,
+                turn_start_deferred_checks=self._turn_start_deferred_checks,
+            )
         with self._assertion_extraction_metrics_lock:
             status["assertion_extraction"] = {
                 "store_enabled": self._assertions is not None,
@@ -6712,6 +6842,7 @@ class LCMEngine(
         self.provider = str(provider or "")
         self.api_mode = str(api_mode or "")
         self._set_context_length(context_length, source="update_model")
+        self._warn_turn_start_defer_ceiling()
         self._update_model_pending_session_start = True
 
     def _refresh_session_filters(self) -> None:
@@ -7106,6 +7237,67 @@ class LCMEngine(
                 return current
         return None
 
+    def _restored_objective_index(self, messages, proof):
+        """Bind the persist override to a standalone objective and its stored source.
+
+        Hermes stamps the generated row when it adopts the compacted view.
+        Its finalizer replaces the content but keeps that occurrence's metadata.
+        The caller still has to prove the ordered compaction tail.
+        """
+        emissions = proof.get("emissions")
+        if proof.get("native") or not emissions:
+            return None
+        index = next((i for i, row in enumerate(messages) if row.get("role") != "system"), None)
+        if index is None or index + 2 >= len(messages) or messages[index + 2].get("role") != "tool":
+            return None
+        row = messages[index]
+        content = row.get("content")
+        prefix = _PRESERVED_OBJECTIVE_CONTEXT_PREFIX + "\n"
+        if (row.get("role") != "user" or not isinstance(content, str) or row.get("tool_calls")
+                or not content or content.startswith(prefix) or row.get("tool_call_id")
+                or messages[index + 1].get("role") != "assistant" or not messages[index + 1].get("tool_calls")):
+            return None
+        binding = self._emission_binding()
+        if not self._emission_proof_matches_binding(proof, binding):
+            return None
+        cached = self._last_active_replay_source_identities
+        replay = self._last_active_replay_messages
+        if index >= min(len(cached), len(replay)):
+            return None
+        prior = replay[index]
+        span = prior.get("content")
+        metadata = self._host_occurrence_metadata(row)
+        if (prior.get("role") != "user" or not isinstance(span, str) or cached[index][:2] != ("user", span)
+                or not any(value is not None for value in metadata.values())
+                or metadata != self._host_occurrence_metadata(prior) or not span.startswith(prefix + content)):
+            return None
+        suffix = span[len(prefix) + len(content):]
+        if suffix and (not suffix.startswith("\n\n---\n\n")
+                       or self._verified_lcm_summary_prefix_end(suffix[7:]) != len(suffix) - 7):
+            return None
+        data = span.encode("utf-8")
+        digest = hashlib.sha256(data).hexdigest()
+        descriptor = next((
+            e for e in emissions
+            if e.get("kind") == "objective" and e.get("role") == "user" and e.get("scope") == binding
+            and e.get("retained_source") is None and e.get("output_occurrence", {}).get("index") == index
+            and e.get("output_multiplicity") == 1 and e.get("generated_span_bytes") == len(data)
+            and e.get("generated_span_sha256") == digest
+        ), None)
+        if descriptor is None or (descriptor.get("engine_uid") is not None
+                                  and descriptor["engine_uid"] != metadata["message_uid"]):
+            return None
+        frontier = int(self._last_compacted_store_id or 0)
+        sources = self._store.find_session_rows_by_content(self._session_id, "user", content, frontier, limit=2)
+        if len(sources) != 1 or sources[0].get("conversation_id") != self._conversation_id:
+            return None
+        source = sources[0]
+        identity = self._message_replay_identity(row, strip_carrier=False)
+        if (not _has_lossy_redacted_identity(identity)
+                and identity == self._message_replay_identity(source, stored_row=True, strip_carrier=False)):
+            return index
+        return None
+
     def _remap_cursor_through_host_merge(self, messages, proof) -> Optional[int]:
         """Re-index the post-compress cursor after the host merged scaffold rows.
 
@@ -7117,7 +7309,7 @@ class LCMEngine(
         if not target:
             return None
         effective: list = []
-        projection, identities = self._occurrence_replay_identities(messages, proof)
+        projection, identities = self._occurrence_replay_identities(messages, proof, restore_objective=True)
         for index, identity in enumerate(identities):
             if len(effective) == len(target):
                 if identity is None and projection.entries[index].kind == "recovery":
@@ -7243,20 +7435,22 @@ class LCMEngine(
         session_id = getattr(self, "_session_id", "")
         if dag is None or not session_id:
             return None, []
+        return self._verify_summary_prefix(content, dag.get_node, lambda sid: sid == session_id, self._LCM_SUMMARY_PART_HEADER_RE)
+
+    @staticmethod
+    def _verify_summary_prefix(content, get_node, owns_session, header_re=_LCM_SUMMARY_PART_HEADER_RE):
         pos = 0
         node_ids: list[int] = []
         while True:
-            header = self._LCM_SUMMARY_PART_HEADER_RE.match(content, pos)
+            header = header_re.match(content, pos)
             if header is None:
                 break
             try:
-                node = dag.get_node(int(header.group(2)))
+                node = get_node(int(header.group(2)))
             except Exception:
                 return None, []
-            # Only the bound session's own nodes: compress() renders them, and a
-            # rotation carries them to the child. A quoted part of another
-            # session's summary is content (#484 item 11j).
-            if node is None or node.session_id != session_id or int(node.depth) != int(header.group(1)):
+            # A quoted part of an unrelated session's summary is user content (#484 item 11j).
+            if node is None or not owns_session(node.session_id) or int(node.depth) != int(header.group(1)):
                 return None, []
             label = {0: "Recent", 1: "Session Arc", 2: "Durable"}.get(node.depth, f"Depth-{node.depth}")
             part = (
@@ -7267,7 +7461,7 @@ class LCMEngine(
                 return None, []
             pos += len(part)
             node_ids.append(int(node.node_id))
-            if content.startswith("\n\n---\n\n", pos) and self._LCM_SUMMARY_PART_HEADER_RE.match(content, pos + 7):
+            if content.startswith("\n\n---\n\n", pos) and header_re.match(content, pos + 7):
                 pos += 7
                 continue
             break
@@ -7619,7 +7813,7 @@ class LCMEngine(
         if not target:
             return {}
         result, matched = {}, 0
-        projection, identities = self._occurrence_replay_identities(messages[:cursor], proof)
+        projection, identities = self._occurrence_replay_identities(messages[:cursor], proof, restore_objective=True)
         for index, identity in enumerate(identities):
             if identity is None:
                 continue
@@ -8108,6 +8302,7 @@ class LCMEngine(
                     "_generated_ignored_active_replay_placeholder_hash_ordinals",
                     "_out_of_band_durable_rows", "_emitted_carriers_seen", "_emitted_carriers_retired",
                     "_pending_session_tails",
+                    "_trip_witness",  # topic 9: a rolled-back attempt restores the witness for its retry
                 )}
                 # Stores and host objects are identity-bearing; never deepcopy them.
                 for name in ("_host_rewrite_store", "_pruned_tool_source_store"):
@@ -9172,6 +9367,13 @@ class LCMEngine(
         Store-dependent protection/token counts are part of lock_hold_ms, and
         would move out with classification under the design's section 5 fallback.
         """
+        # Topic 9 (F8): the trip witness counts only when this session's previous completed ingest froze it. It is
+        # taken once here and cleared, so a failed or read-only pass never leaves a stale witness behind.
+        witness = getattr(self, "_trip_witness", None)
+        self._trip_witness_for_audit = (Counter(witness[1]) if isinstance(witness, tuple) and len(witness) == 2
+                                        and witness[0] == self._session_id else Counter())
+        if getattr(self, "_ingest_read_only", None) is None:
+            self._trip_witness = None
         # This guard belongs to #2042's catch-up and runs only when host_row_recovery_enabled is on.
         # The eager write lock serializes the probe and writes if another writer filled an empty-store bind.
         if getattr(getattr(self, "_config", None), "host_row_recovery_enabled", False) and self._ingest_cursor == 0 and not self._ingest_cursor_needs_reconcile:
@@ -9203,6 +9405,7 @@ class LCMEngine(
         unchanged_prefix_occurrences = set()
         proven_cursor = 0  # Full matched prefix, before new occurrences rewind the cursor.
         accepted_compaction_prefix = 0
+        accepted_emitted_users = set()
         proof = stored_proof = getattr(self, "_compress_commit_proof", None)
         if proof and proof.get("durable") is False:
             metadata = proof.get("output_metadata")
@@ -9245,11 +9448,12 @@ class LCMEngine(
                 # Content proves position, but a known metadata conflict proves
                 # a new occurrence. Use the output snapshot, not the input cache.
                 proven_cursor = self._ingest_cursor
+                output_metadata = proof.get("output_metadata", ())
                 new_prefix_occurrences = {
-                    idx for idx, previous in enumerate(proof.get("output_metadata", ()))
+                    idx for idx, previous in enumerate(output_metadata)
                     if self._host_occurrence_changed(messages[idx], previous)
                 }
-                restamp_metadata.update({idx: (self._session_id, proof["output_metadata"][idx])
+                restamp_metadata.update({idx: (self._session_id, output_metadata[idx])
                                          for idx in new_prefix_occurrences})
                 if new_prefix_occurrences:
                     unchanged_prefix_occurrences = {
@@ -9258,6 +9462,11 @@ class LCMEngine(
                     }
                     cursor = self._ingest_cursor = min(new_prefix_occurrences)
                 accepted_compaction_prefix = cursor
+                if len(output_metadata) == proven_cursor:
+                    accepted_emitted_users = {
+                        idx for idx, digest in proof.get("emitted_user_digests", {}).items()
+                        if idx < accepted_compaction_prefix and digest == _emitted_user_replay_digest(messages[idx])
+                    }
                 self._compress_commit_proof = None
             elif (proof.get("end_consumed") or proof.get("native")) and host_input is not None and n >= len(host_input) and [
                 self._proof_replay_identity(m, strip_carrier=False, allow_pruned_tool_alias=idx not in recent_tools)
@@ -9306,6 +9515,10 @@ class LCMEngine(
             for idx, previous in enumerate(cached_active_replay_messages[:cursor]):
                 if current_prefix_identities[idx] != cached_source_identities[idx]:
                     break  # content changes retain the existing anchor audit
+                if idx in accepted_emitted_users:
+                    # The host can stamp the exact new emission. The cached
+                    # timestamp belongs to the head before reassembly.
+                    continue
                 if self._host_occurrence_changed(messages[idx], previous):
                     new_prefix_occurrences.add(idx)
                 elif (messages[idx].get("content") == previous.get("content")
@@ -9542,12 +9755,16 @@ class LCMEngine(
                         self._message_replay_identity(message, strip_carrier=False) for message in messages[:cursor]
                     ]
                 if current_prefix_identities == cached_source_identities[:cursor]:
+                    cached_prefix = self._copy_active_replay_messages_preserving_generated_ids(
+                        cached_active_replay_messages[:cursor]
+                    )
+                    for idx in accepted_emitted_users:
+                        if idx < cursor:
+                            cached_prefix[idx] = fresh_replay_messages[idx]
                     replay_messages = (
                         self._keep_host_held_stubs(
                             messages[:cursor],
-                            self._copy_active_replay_messages_preserving_generated_ids(
-                                cached_active_replay_messages[:cursor]
-                            ),
+                            cached_prefix,
                             fresh_replay_messages[:cursor],
                         )
                         + replay_messages[cursor:]
@@ -9593,7 +9810,41 @@ class LCMEngine(
         new_messages = replay_messages[cursor:] if cursor < n else []
         original_new_messages = messages[cursor:] if cursor < n else []
 
+        def freeze_trip_witness(active):
+            # Topic 9: keys from the active replay list this ingest publishes, where every ignored row is already a
+            # generated placeholder (an ignored call carries no tool_calls). Only rows below the published cursor
+            # count: a cursor short of the list leaves the rest unwitnessed, so they fail toward storing. A list
+            # that is not index-aligned with the host list freezes no witness (copies, never a loss).
+            keys = Counter()
+            active = list(active or ())
+            # A pass whose audit fell open stored nothing that proves its unaudited prefix [unaudited_from, entry
+            # cursor): those rows never witness. Rows it stored past the entry cursor still do.
+            limit = min(len(active), int(self._ingest_cursor or 0))
+            skip = range(int(unaudited_from), entry_cursor) if unaudited_from is not None else range(0)
+            if len(active) == len(messages):
+                for idx, message in enumerate(active[:max(0, limit)]):
+                    if idx in skip:
+                        continue
+                    # The active copy decides whether the row is ignored or a placeholder. Both its key and the host
+                    # row's witness: redaction can change a call id in the active copy, and a later host list can
+                    # carry either form (its own raw id, or the redacted copy echoed back).
+                    key = _trip_key(message)
+                    if key is None:
+                        continue  # text rows and ignored calls never witness
+                    host_key = _trip_key(messages[idx]) or key
+                    try:
+                        text = text_content_for_pattern_matching(message.get("content")) or ""
+                        if self._is_ignored_active_replay_placeholder(message, text):
+                            continue  # a generated placeholder is never stored, so it never witnesses (F4)
+                    except Exception:
+                        continue
+                    keys[key] += 1
+                    if host_key != key:
+                        keys[host_key] += 1
+            self._trip_witness = (self._session_id, keys)
+
         def remember(active):
+            freeze_trip_witness(active)
             previous_replay = getattr(self, "_last_active_replay_messages", ())
             previous_generated_ids = (
                 self._generated_ignored_active_replay_placeholder_message_ids.copy() if unaudited_from is not None else ()
@@ -9621,7 +9872,9 @@ class LCMEngine(
                 self._persist_ingest_replay_evidence(replay_messages)
 
             def finish_no_new():
-                cached_replay = self._cached_active_replay_messages(messages, fresh_replay_messages)
+                freeze_trip_witness(replay_messages)
+                cached_replay = (None if accepted_emitted_users else
+                                 self._cached_active_replay_messages(messages, fresh_replay_messages))
                 return cached_replay if cached_replay is not None else remember(replay_messages)
 
             return replay_messages, finish_no_new
@@ -10596,6 +10849,7 @@ class LCMEngine(
         on its own — merging there would force an all-or-nothing decision on a
         combined row and could drop a small tail turn glued to an oversized one.
         """
+        messages = self._without_known_head_copies(messages)
         cleaned: list[Dict[str, Any]] = []
         dropped_assistant_messages = 0
         stripped_assistant_messages = 0
@@ -11198,6 +11452,7 @@ class LCMEngine(
         pass_budget: int,
         deadline: float,
         focus_topic: Optional[str] = None,
+        on_stored: Callable[[int, int], None] | None = None,
     ) -> tuple[int, str]:
         """Condense an oversized summary frontier within the remaining sweep budget."""
         passes = 0
@@ -11255,6 +11510,10 @@ class LCMEngine(
                 if _is_sqlite_locked_error(exc):
                     setattr(exc, "lcm_completed_condensation_passes", passes)
                 raise
+            if on_stored is not None:
+                on_stored(before, after)
+                if budget is not None:
+                    deadline = budget.step_deadline
             if after >= before:
                 return passes, "condensation_no_progress"
         return passes, "summary_prefix_target_reached"
@@ -11643,6 +11902,23 @@ class LCMEngine(
         body = "\n".join([header, *lines])
         return f"<relevant-memories>\n{body}\n</relevant-memories>"
 
+    def _without_known_head_copies(self, messages):
+        """Filter store-backed occurrences while leaving the host's emitted head in place."""
+        kept = []
+        for row in messages:
+            if (row.get("role") == "user" and row.get("session_id")
+                    and type(row.get("store_id")) is int
+                    and not any(row.get(key) for key in ("api_content", "tool_calls", "tool_call_id", "name"))
+                    and (stored := self._store.get(row["store_id"]))
+                    and stored["session_id"] == row["session_id"] and stored["content"] == row.get("content")
+                    and stored.get("conversation_id") in ("", self._conversation_id)
+                    and (stored["session_id"] == self._session_id
+                         or self._identity_anchor_owned(stored, self._load_compression_carry_ranges()))
+                    and is_known_head_copy(self._store.connection, stored)):
+                continue
+            kept.append(row)
+        return messages if len(kept) == len(messages) else kept
+
     @payload_lookup_scope()
     def _assemble_context(
         self,
@@ -11655,6 +11931,7 @@ class LCMEngine(
         persist: bool = True,
         _reply_rejected: tuple = (),
         _prepared_tail: Optional[List[Dict[str, Any]]] = None,
+        _choose_stub_replay: Callable | None = None,
     ) -> List[Dict[str, Any]]:
         """Build the active context from DAG summaries + fresh tail. ``persist=False`` (#671: the stub-first
         trial) writes nothing: no payload file, fold lineage, snapshot digest or emission candidates, no recall.
@@ -11665,6 +11942,7 @@ class LCMEngine(
           [highest-depth summary nodes first, then lower]
           [fresh tail messages]
         """
+        tail_messages = self._without_known_head_copies(tail_messages)
         result = []
         emission_candidates: list[dict[str, Any]] = []
         summary_candidate: Optional[dict[str, Any]] = None
@@ -11835,7 +12113,8 @@ class LCMEngine(
             # Without a replacement prefix, rerun selection with the original carrier intact.
             return self._assemble_context(
                 system_msg, tail_messages, assembly_cap_override, include_lcm_note, retained_user_message,
-                stub_over_cap_tool_results, persist, _reply_rejected, _prepared_tail=assembly_tail_messages)
+                stub_over_cap_tool_results, persist, _reply_rejected, _prepared_tail=assembly_tail_messages,
+                **({"_choose_stub_replay": _choose_stub_replay} if _choose_stub_replay is not None else {}))
 
         # Proactive memory injection (SPEC F, default-off). One bounded block is
         # placed adjacent to the summary prefix — a stable position below the
@@ -11878,7 +12157,27 @@ class LCMEngine(
         # ── Active-context cleanup / tool-pair guardrail ──
         # Drop assistant turns that carry only blank/internal structured content,
         # then ensure provider-valid tool-call/result sequencing.
-        result = self._sanitize_active_context_messages(result, generated_rows=generated_rows)
+        stub_replay = None
+        if _choose_stub_replay is not None:
+            # Compare against the host before coalescing adjacent assistant rows.
+            # Tool pairing and the other cleanup checks still apply to the splice.
+            unmerged_generated_rows = generated_rows.copy()
+            unmerged = self._sanitize_active_context_messages(
+                result, merge_adjacent_assistants=False, generated_rows=unmerged_generated_rows,
+            )
+            if leading_msg is not None or not unmerged or unmerged[0].get("role") not in {"assistant", "tool"}:
+                _stamp_generated_model_only(unmerged, unmerged_generated_rows, copy_rows=True)
+                stub_replay = _choose_stub_replay(unmerged, summary_message, carried_tail)
+            if stub_replay is not None:
+                if len(stub_replay) > len(unmerged):
+                    # The host kept the generated summary and following user in separate rows.
+                    head_index = 1 if stub_replay[0].get("role") == "system" else 0
+                    head = stub_replay[head_index]
+                    summary_candidate.update(kind="summary", span=head["content"], retained_source=None,
+                                             full_identity=_emission_identity(head), row=head)
+                result = stub_replay
+        if stub_replay is None:
+            result = self._sanitize_active_context_messages(result, generated_rows=generated_rows)
         if leading_msg is None:
             while result and result[0].get("role") in {"assistant", "tool"}:
                 result = result[1:]
@@ -11897,10 +12196,12 @@ class LCMEngine(
             return self._assemble_context(  # #1162 E: the next step, or the base output with the residual log
                 system_msg, tail_messages, assembly_cap_override, include_lcm_note, retained_user_message,
                 stub_over_cap_tool_results, persist, (*kept_reply["rejected"], f"step{kept_reply['step']}={why}"),
-                _prepared_tail=_prepared_tail)
+                _prepared_tail=_prepared_tail,
+                **({"_choose_stub_replay": _choose_stub_replay} if _choose_stub_replay is not None else {}))
 
         if not persist:
-            _stamp_generated_model_only(result, generated_rows)
+            if stub_replay is None:
+                _stamp_generated_model_only(result, generated_rows)
             return result
 
         result = self._persist_folded_lineage(
@@ -11909,7 +12210,8 @@ class LCMEngine(
 
         # Decide only after the final cleanup, including fold recovery. Trial
         # assemblies above use the same decision without publishing proof.
-        _stamp_generated_model_only(result, generated_rows)
+        if stub_replay is None or result is not stub_replay:
+            _stamp_generated_model_only(result, generated_rows)
         # Persist proof only for the exact provider-visible compacted snapshot
         # assembled by this engine. Ingested input is not trusted replay proof.
         self._remember_compacted_active_replay_snapshot(result)
@@ -12456,6 +12758,7 @@ class LCMEngine(
         assembly_cap_override: Optional[int] = None,
         retained_user_message: Optional[Dict[str, Any]] = None,
     ) -> List[Dict[str, Any]]:
+        tail_messages = self._without_known_head_copies(tail_messages)
         if tail_messages:
             first = tail_messages[0]
             content = first.get("content") or ""
@@ -13537,6 +13840,23 @@ class LCMEngine(
                 self._stable_use_closed = True
 
     def _shutdown_unlocked(self, *, deadline: float):
+        snapshot = getattr(self, "_compress_refusal", None)
+        if snapshot and snapshot.get("refused") and (store := self._bound_store_unopened()) is not None:
+            try:
+                now = time.monotonic()
+                restore_deadline = min(deadline, now + _SESSION_END_BUSY_TIMEOUT_MS / 1000)
+                remaining = max(0.0, restore_deadline - now)
+                if not store._write_lock.acquire(timeout=remaining):
+                    logger.warning("LCM shutdown: deferred compaction refusal restore skipped; store lock busy")
+                else:
+                    try:
+                        timeout_ms = max(0, int((restore_deadline - time.monotonic()) * 1000))
+                        with _temporary_sqlite_busy_timeout([store._conn], timeout_ms):
+                            self._restore_refused_compaction(snapshot, store, deferred=True)
+                    finally:
+                        store._write_lock.release()
+            except Exception:
+                logger.warning("LCM shutdown: deferred compaction refusal restore failed", exc_info=True)
         self._retry_pending_session_tails(
             deadline=deadline, exiting=True, shutdown=True,
         )

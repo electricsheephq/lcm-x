@@ -1,6 +1,6 @@
 # LCM-X project state
 
-This page separates released product identity, current development source, evaluation evidence, and later roadmap work. GitHub issues, pull requests, tags, releases, and exact commit heads are the live source of truth. This snapshot was reconciled on 2026-09-05 and is updated at every release; the latest update is 2026-11-19, for LCM-X for Claude Code 1.0.0 GA.
+This page separates released product identity, current development source, evaluation evidence, and later roadmap work. GitHub issues, pull requests, tags, releases, and exact commit heads are the live source of truth. This snapshot was reconciled on 2026-09-05 and is updated at every release; the latest update is 2026-12-02, for v0.31.0 GA.
 
 ## Naming and compatibility
 
@@ -12,13 +12,13 @@ The project is **LCM-X — Lossless Context Memory eXtension**. From v0.24.0 (#4
 | Plugin manifest and install directory | `hermes-lcm-x` (legacy, v0.23.x and earlier: `hermes-lcm`) |
 | Runtime context engine | `lcm-x` (legacy alias `lcm` accepted with a deprecation warning) |
 | Bundled skill | `hermes-lcm` (unchanged) |
-| Latest stable | `v0.30.0@6260c31fbce11e4cd542878f1f6a37410d678ae8` (ships `hermes-lcm-x` / `lcm-x`; GA date 2026-11-12) |
+| Latest stable | `v0.31.0@1e995694c2940896fefeaa57e47efe448de90c9a` (ships `hermes-lcm-x` / `lcm-x`; GA date 2026-12-02) |
 
 The rename is a breaking change with a documented migration path; see the operator guide's migration section. Historical notes and upstream evidence retain the names and identities used when they were created.
 
 ## Released product and development source
 
-The latest stable release is [v0.30.0](https://github.com/electricsheephq/lcm-x/releases/tag/v0.30.0), released 2026-11-12 at `6260c31fbce11e4cd542878f1f6a37410d678ae8`. The previous stable release is `v0.29.2` at `261d41ea928eec3dc5b8db13c70f044392adf124`.
+The latest stable release is [v0.31.0](https://github.com/electricsheephq/lcm-x/releases/tag/v0.31.0), tagged 2026-12-02 at `1e995694c2940896fefeaa57e47efe448de90c9a` (the rc2 tree plus the notes). Its [GA notes](https://github.com/electricsheephq/lcm-x/releases/tag/v0.31.0) describe deeper compaction toward a target and background leaf preparation, both off by default; there is no schema change, and the rollback target is v0.30.4. v0.31.1 is the next release, in progress. The previous stable release is `v0.30.4` at `0ab1160716f1c5167d17885a92aaa1ed10b0919f`; v0.30.1 to v0.30.4 each have a published GitHub release with its own notes. The rest of this section is v0.30.0's summary, kept from its GA: v0.30.0 was released 2026-11-12 at `6260c31fbce11e4cd542878f1f6a37410d678ae8`, and the stable release before it was `v0.29.2` at `261d41ea928eec3dc5b8db13c70f044392adf124`.
 
 The [published GA notes](https://github.com/electricsheephq/lcm-x/releases/tag/v0.30.0) describe a minor release that works toward "nothing lost": storing each message once across retries, replays and restarts. The schema version stays 5, with no new columns in `messages`; the ingest ledger adds its own tables. Rolling back to v0.29.2 loses no rows; one case stores a copy (#2552). No answer-quality gain is claimed. Local semantic recall stays the shipped default, as from v0.29.0:
 
@@ -30,7 +30,7 @@ The [published GA notes](https://github.com/electricsheephq/lcm-x/releases/tag/v
 - **Known issues:** the notes list every known exception, one line each. Among them: the busy-session check failed (#2293; its bar gates v0.30.1); a reply in flight at a host crash right after a rotation is in the host's database but not yet in the store (#2624); and the limits of saved-result matching and what a replay can still store again (#2544, #2604, #2605).
 - **Qualification:** on the final candidate, v0.30.0-rc6, which has the same code; no result carries over from an earlier candidate. Pass: the certifying driven run (0 lost rows; 1,166 rows expected, 1,174 stored, with 11 visible extra copies, and 3 stored rows each hold two expected rows; delegated helper agents 12 of 12), the required CI checks, the smoke stage (the reliability matrix on its second run; the fault-cell pairs with no regression, raw FAILs kept as known issues), Phase A, D1 with embeddings off (0 changes over 500 questions), the review sweep, D4/D8 as a paired sample of 100 questions (87 against 86 on v0.29.2), D7 (mean wait per turn 5.02 s), same-store recall latency and the host cells. Not green, each by a disclosed decision: the busy-session check (FAIL), the Phase B probe matrix (raw FAIL; the differential reading finds 0 worse cells) and host-suite comparison, two bars each of Phase C and D5-B, D2 and D3 (not run), D5 (not run), two test-kit rows (removed), and the D6 rows other than its `OFF` recall row, which run after the release with D1 with local embeddings and the full D4 and D8 rows (#2649).
 
-The source snapshot used for this reconciliation is `main@1fc6112e38a11e99080ccc0a9288b93aea396cd7`. Stable and main are different proof planes: stable is the released product baseline, while main contains later development and documentation work. Do not describe a main checkout as the installed stable release merely because it contains stable commits.
+The source snapshot used for this reconciliation is `main@2c1ca2c9aa639cd00fc615680d3164e75a4c4e92`. Stable and main are different proof planes: stable is the released product baseline, while main contains later development and documentation work. Do not describe a main checkout as the installed stable release merely because it contains stable commits.
 
 v0.30.0 is its sixth candidate's tree plus the release notes. Its candidates were cut from main up to rc3 and from rc4 on the `release/v0.30.x` branch, so main stayed open during the gate. Later v0.30.x patch trains, starting with v0.30.1, are cut from that branch. Main still carries the identity `0.30.0` (`hermes-lcm-x`). The order after v0.30.0, including LCM-X for Claude Code as its own release unit and the cloud steps, is in the [roadmap](../ROADMAP.md#the-order-roadmap-v6). Releases with product code are rc-first under `bench/specs/RELEASE-READINESS-V1.md`; the release identity test keeps `plugin.yaml`, README, the operator guide, CHANGELOG and the bug-report template synchronized.
 

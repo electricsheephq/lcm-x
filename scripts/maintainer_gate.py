@@ -54,6 +54,7 @@ TURN_PATH_FILES = {
     "__init__.py", "assembly_plan.py", "aux_session.py", "bypass.py", "codex_routing.py", "compaction.py",
     "compaction_policy.py", "compaction_request.py", "compress_run.py",
     "dag.py", "engine.py", "escalation.py", "externalize.py", "extraction.py", "fresh_tail.py",
+    "head_copy.py",  # v0.30.3: a stored copy of the summary head stays out of assembly and compaction input.
     "host_rewrite.py", "host_uid.py", "host_uid_emit.py", "identity_anchor.py", "ingest_protection.py",
     "leaf_prep.py", "lifecycle_state.py", "message_analysis.py", "message_content.py", "placeholder_ledger.py",
     "prefix_matching.py", "reconcile.py", "sanitize.py", "sender_capture.py", "store_complete.py",
@@ -111,6 +112,7 @@ NON_TURN_PATH_FILES = {
     "command_doctor.py",  # Read-only /lcm doctor text diagnostics only.
     "command_router.py",  # Explicit slash-command grammar only.
     "command_status.py",  # Operator status rendering only.
+    "doctor_dedupe.py",  # Explicit /lcm doctor dedupe command only; no ingest, assembly or compaction path.
     "cpu_capacity.py",  # Explicit recall/doctor policy; no ingest or context shaping.
     "embedding_maintenance.py",  # Default-off embedding maintenance.
     "embedding_provider.py",  # Default-off embedding provider path.
@@ -127,6 +129,7 @@ NON_TURN_PATH_FILES = {
     "maintenance.py",  # Explicit backup, repair or rotation only.
     "mcp_reader.py",  # Separate read-only `lcm-x mcp` process; never loaded by Hermes.
     "memory_tools.py",  # Default-off, read-only entity cards.
+    "message_copy.py",  # Doctor dedupe marking and the default-off search copy filter; no ingest, assembly or compaction path.
     "occurrence_time.py",  # Retrieval metadata; never durable turn occurrence.
     "presets.py",  # Status/dry-run suggestions; no live config mutation.
     "query_view_store.py",  # Default-off query views; optional-schema verification.

@@ -1,0 +1,44 @@
+{
+  "LCMX-fleet-rc3": [
+    {
+      "stdin": "27ca14b4a741160536ad07062f16130edf906de79270520d89967fdebf6fff54",
+      "argv": "4325f8d68be21e7627bea0b656d7599759677c96a8d8d16ee31ac862731dcd44"
+    },
+    {
+      "stdin": "c9e868ad0456b857209644d86bc44ea9834f1a8d73717f7201e3a16fd77004e6",
+      "argv": "4325f8d68be21e7627bea0b656d7599759677c96a8d8d16ee31ac862731dcd44"
+    },
+    {
+      "stdin": "a6087f1d5fe46ef1104354cd1399097ba5a9e975b21d0f51afe05763b6ecfc4f",
+      "argv": "4325f8d68be21e7627bea0b656d7599759677c96a8d8d16ee31ac862731dcd44"
+    }
+  ],
+  "C1": [
+    {
+      "stdin": "27ca14b4a741160536ad07062f16130edf906de79270520d89967fdebf6fff54",
+      "argv": "4325f8d68be21e7627bea0b656d7599759677c96a8d8d16ee31ac862731dcd44"
+    },
+    {
+      "stdin": "c9e868ad0456b857209644d86bc44ea9834f1a8d73717f7201e3a16fd77004e6",
+      "argv": "4325f8d68be21e7627bea0b656d7599759677c96a8d8d16ee31ac862731dcd44"
+    },
+    {
+      "stdin": "a6087f1d5fe46ef1104354cd1399097ba5a9e975b21d0f51afe05763b6ecfc4f",
+      "argv": "4325f8d68be21e7627bea0b656d7599759677c96a8d8d16ee31ac862731dcd44"
+    }
+  ],
+  "C0": [
+    {
+      "stdin": "e9c5ed7e7677d079683db99f5a5cad4aa1fec029c7447d6fcbd00e92668c268b",
+      "argv": "4325f8d68be21e7627bea0b656d7599759677c96a8d8d16ee31ac862731dcd44"
+    },
+    {
+      "stdin": "be84c1144dd80c79de66c614317758423b7274faae57f6ca3026f0de658dc13e",
+      "argv": "4325f8d68be21e7627bea0b656d7599759677c96a8d8d16ee31ac862731dcd44"
+    },
+    {
+      "stdin": "78fb21f83d73af3201ff6eff2e5672a938ec53220d1b17dd25d4a20171b0da18",
+      "argv": "4325f8d68be21e7627bea0b656d7599759677c96a8d8d16ee31ac862731dcd44"
+    }
+  ]
+}

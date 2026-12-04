@@ -21,12 +21,14 @@ MODES = {
     "checkpoints": ["--checkpoints", "2,4"],
     "unsupported": [],
 }
-# SHA-256 over the ordered file names and file-byte digests from main at 4dd077a6.
+# SHA-256 over the ordered file names and file-byte digests from main at 4dd077a6, re-pinned for G1: the only
+# change is five null depth-target keys per event (sweep_this_event, depth_target_active, depth_target_met,
+# stop_reason, whole_prompt_tokens_after); "unsupported" writes no events and keeps its main pin.
 MAIN_OUTPUTS = {
-    "probes": "83d0cbfe444133f8253107806a898c6f68e2f4ac35657c36ee77abfbee5a5094",
-    "full-stream": "28eacd455effcdc048f88f05108d04ced440cb84f9f582a3b680e39dd2f9b528",
-    "prefix60k": "e34794f1e2b3be3a118e01c23a36e24fe31c327a6ae8b3edd490a1d31d73e833",
-    "checkpoints": "8519fc355c7503413ed150e000bbac0900b53d467eb8c9fecd62de0ef34e61a6",
+    "probes": "f8782042ffa8187d235b170cb9d7733a11601aa685687f64275ec7ea2d8d504d",
+    "full-stream": "c9179bee8ccdb307ad0f7fa5b766d7a3519dfef2bbfab2633c605721b8276b83",
+    "prefix60k": "8ca8362fc6cd3864c2e8584ddf926da5a2d9852abc9442e055afc1f9ea986664",
+    "checkpoints": "c233299be56463bb98141720357d5d77fd4686f3ba6ebde4381385b25eabeed1",
     "unsupported": "f2425c246e8dde4d7abdafb0c7a89485372daa05cba784cce6851425cf788920",
 }
 
@@ -200,3 +202,49 @@ def test_negative_load_is_argparse_error(replay, capsys):
         run("probes", "--fixed-load-tokens", "-1")
     assert exc.value.code == 2
     assert "--fixed-load-tokens must be non-negative" in capsys.readouterr().err
+
+
+DEPTH_KEYS = ("sweep_this_event", "depth_target_active", "depth_target_met", "stop_reason",
+              "whole_prompt_tokens_after")
+NO_SWEEP = dict(sweep_this_event=False, depth_target_active=None, depth_target_met=None, stop_reason=None,
+                whole_prompt_tokens_after=None)
+
+
+@pytest.mark.parametrize("sweep", ["missing", "no-target", "target"])
+def test_event_records_depth_target_outcome(replay, monkeypatch, sweep):
+    """G1: event() records the depth-target outcome of the compress() that ran in that event only. The engine
+    rebinds _last_threshold_full_sweep when a sweep runs; a later event without a sweep keeps the old dict and
+    must record no sweep (four nulls), never the previous sweep's outcome. No attribute = all five null."""
+    runner, run = replay
+    swept = dict(depth_target_tokens=200_000, depth_target_met=True, stop_reason="depth_target_met",
+                 whole_prompt_tokens_after=187_500, fixed_load_tokens=18_768, leaf_passes=3)
+    if sweep == "no-target":
+        swept = dict(status="completed", stop_reason="target_reached", leaf_passes=1)
+
+    class Engine(FakeEngine):
+        def __init__(self, db, sid):
+            super().__init__(db, sid)
+            if sweep != "missing":
+                self._last_threshold_full_sweep = dict(status="never_run", stop_reason="")
+
+        def compress(self, view, *, current_tokens, force):
+            if sweep != "missing" and not self.calls:  # first call sweeps: the engine rebinds the dict
+                self._last_threshold_full_sweep = dict(swept)
+            return super().compress(view, current_tokens=current_tokens, force=force)
+
+    monkeypatch.setattr(sys.modules[__name__], "FakeEngine", Engine)
+    files, engine = run("probes")
+    assert hasattr(engine, "_last_threshold_full_sweep") is (sweep != "missing")
+    events = json.loads(files["summary.json"])["events"]
+    assert len(events) >= 2 and len(engine.calls) == len(events)
+    got = [{key: event[key] for key in DEPTH_KEYS} for event in events]
+    if sweep == "missing":
+        assert got == [dict.fromkeys(DEPTH_KEYS)] * len(events)
+        return
+    first = {
+        "no-target": dict(sweep_this_event=True, depth_target_active=False, depth_target_met=None,
+                          stop_reason="target_reached", whole_prompt_tokens_after=None),
+        "target": dict(sweep_this_event=True, depth_target_active=True, depth_target_met=True,
+                       stop_reason="depth_target_met", whole_prompt_tokens_after=187_500),
+    }[sweep]
+    assert got == [first] + [NO_SWEEP] * (len(events) - 1)

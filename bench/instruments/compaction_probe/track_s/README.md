@@ -39,6 +39,81 @@ commit or tracked modifications. `TRACK_S_OUT` is required for driver output;
 `GLM_API_KEY` comes only from the caller's environment. No key files are read by GLM.
 Runs, stores, material, logs, credentials, and receipts are never source artifacts.
 
+## Paired views
+
+`run_views.py` scores C0, C1, LCMX-fleet-rc3, and its open view from the same
+checkpoints. In paired mode the seam requires the exact pinned HEAD and checks
+Git status for tracked and untracked changes outside `bench/` and `tests/`.
+Each paired open view starts from the plain answers and re-asks only exact
+abstentions, ignoring case, punctuation, and whitespace. The reader receives
+one question per prompt. Compare paired open results with runs using this protocol.
+The open view offers ten tools named by the product's tool descriptions and
+recall guidance. They are `lcm_grep`, `lcm_expand_query`, `lcm_describe`,
+`lcm_recall`, `lcm_expand`, `lcm_load_session`, `lcm_recent`,
+`lcm_compile_evidence`, `lcm_evidence_pack`, and `lcm_compute`. The expanded
+tool list sets a new baseline. Compare open-view scores only with runs that
+offer the same tools. This also applies to standalone `-open` arms.
+
+The fake-route oracle searches using the last word of the question and checks for
+literal matches using the answer key. It uses `lcm_expand` to open clipped search
+hits and follow externalized payload references. The smoke checks replay, tool
+wiring, and scoring. C1 and plain score 0 of 60 by construction because the
+planted facts precede the tail and fake summaries contain none.
+
+With the product and material environment set as above, run a synthetic smoke
+into a fresh output directory:
+
+```bash
+KIT=bench/instruments/compaction_probe/track_s
+python3 -B "$KIT/run_views.py" --seed 1 --out "$VIEWS_OUT" --lane fake --reader oracle
+```
+
+Repeat `--guidance-file PATH` or `--guidance-file LABEL=PATH` to test several
+UTF-8 texts of up to 16,000 characters each. Labels default to the filename
+stem and must be unique, using only letters, digits, dashes and underscores.
+`--default-guidance` adds the product's recall policy under the reserved label
+`policy`. With no files, the product policy is used under the original open
+view name, with or without the flag.
+
+Each file adds an `LCMX-fleet-rc3-open@<label>` view in `views.json`,
+`views.md` and the scorecard filenames. The label also applies when using a
+single file, which changes the name used by the earlier single-file driver.
+One replay freezes each checkpoint. Each re-asked probe gets a fresh clone
+and its own tool budget, shared with its retry. C0, C1 and plain run once
+per checkpoint. The report records each variant's tools, guidance source,
+SHA-256 and character count, rejected and refused call totals per checkpoint,
+and score flips against plain. The second-pass table shows how many probes
+were re-asked, searched, and recovered, along with trap abstention and reader
+usage. An open view
+and its named baseline must have matching tool lists and guidance hashes.
+For paired output, plain baseline eligibility uses the reader, summary lane
+and material.
+
+```bash
+python3 -B "$KIT/run_views.py" --seed 1 --out "$VIEWS_GUIDANCE_OUT" --lane fake --reader oracle \
+  --guidance-file "$GUIDANCE_DIR/short.txt" --guidance-file detailed="$GUIDANCE_DIR/long.txt" \
+  --default-guidance
+```
+
+At seed 1's checkpoints, C0 is about 281,000 and 622,000 tokens by the character
+estimate. Both exceed the pinned reader's 272,000-token window minus its
+16,000-token answer reserve. The first checkpoint is close to the limit, and
+whether it fits depends on the tokenizer loaded by the real lane. The report
+marks C0 `UNAVAILABLE` where the fit check fails and omits its score columns
+when neither checkpoint fits.
+
+A `PARTIAL` cell uses facts from answered batches, with the excluded fact count
+and failed batches shown alongside it. Its unfiltered scorer diagnostics are
+available as `scores/cp-<row>-<view>.raw.json`. An `OK` cell publishes the normal
+scorecard. Each scored cell gives the kit's strict count first, then the
+right-value count, which also credits the current value without its reason or
+with backticks when the stale value is absent. “Right value given” reads the
+reader's raw answer and can be lower than the strict count when an otherwise
+strictly correct answer also names the stale value. It bypasses the kit's
+duplicate-row and timeout rules.
+Those cases do not arise in paired mode. The plain/open comparison uses facts
+scored in both views.
+
 ## 1096-H hang cell (opt-in)
 
 `s2/run_s_lcmx.py --fault-hang T|P` injects a host-deadline `TimeoutError` before

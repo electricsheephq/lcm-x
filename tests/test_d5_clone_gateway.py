@@ -320,6 +320,7 @@ import subprocess  # A group member that ignores SIGTERM.
 child = subprocess.Popen([sys.executable, '-c', 'import signal,time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(60)'])
 Path(os.environ['D5_LOCAL_PORT_FILE'] + '.child').write_text(str(child.pid))
 server = HTTPServer(('127.0.0.1', 0), Handler)
+import time; time.sleep(float(os.environ.get('D5_FAKE_DELAY', '0')))  # A slow start: no /health answer yet.
 Path(os.environ['D5_LOCAL_PORT_FILE']).write_text(str(server.server_port))
 server.serve_forever()
 ''')
@@ -497,5 +498,35 @@ def test_readiness_waits_for_the_host_restore_gate(fake_gateway, restoring, read
         else:
             with pytest.raises(RuntimeError, match="host startup-restore gate: " + ("True" if restoring == "true" else "absent")):
                 fake_gateway.start(1.5)
+    finally:
+        fake_gateway.stop(1)
+
+
+@pytest.mark.parametrize("restoring, ready", [("false", True), ("true", False)])
+def test_a_slow_first_health_answer_is_waited_for(fake_gateway, restoring, ready):
+    """A gateway that answers /health only after the caller's timeout (a slow start under load) is still read: it
+    reads ready, or the error names the gate's state, never "never read" (lcm-x #3137)."""
+    fake_gateway.env.update(D5_FAKE_RESTORING=restoring, D5_FAKE_DELAY="2.5")
+    try:
+        if ready:
+            fake_gateway.start(1)
+            assert int(Path(f"{fake_gateway.port_file}.polls").read_text()) >= 1
+        else:
+            with pytest.raises(RuntimeError, match="host startup-restore gate: True"):
+                fake_gateway.start(1)
+    finally:
+        fake_gateway.stop(1)
+
+
+def test_a_gateway_that_never_answers_fails_never_read(fake_gateway, monkeypatch):
+    """The startup grace is bounded: a gateway that never answers /health still fails, and says the gate was never
+    read."""
+    monkeypatch.setattr(g, "STARTUP_GRACE_S", 1.5)
+    fake_gateway.env["D5_FAKE_DELAY"] = "60"
+    started = time.monotonic()
+    try:
+        with pytest.raises(RuntimeError, match="host startup-restore gate: never read"):
+            fake_gateway.start(0.5)
+        assert 1.5 <= time.monotonic() - started < 10
     finally:
         fake_gateway.stop(1)

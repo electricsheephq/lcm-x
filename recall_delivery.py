@@ -77,6 +77,7 @@ def deliver_recall(
     read_snippet_windows: Callable[..., tuple[dict, str | None]] | None = None,
     extra_entries: int = 0,
     read_extra_entries: Callable[..., tuple[dict, str | None]] | None = None,
+    copy_filter: dict[str, Any] | None = None,
     _fit_snippets: bool = True,
 ) -> str:
     """Deliver ranked entries without changing retrieval or host-read policy."""
@@ -298,6 +299,8 @@ def deliver_recall(
             item["store_id"] = hit.get("store_id")
             if hit.get("duplicate_store_ids"):
                 item["duplicate_store_ids"] = hit["duplicate_store_ids"]
+            if "copy_occurrences" in hit:
+                item["copy_occurrences"] = hit["copy_occurrences"]
             if hit.get("chunk_span"):
                 item["chunk_span"] = hit["chunk_span"]
             if _hit_identity(hit) not in answer_ready_content and hit.get("store_id") is not None:
@@ -439,6 +442,8 @@ def deliver_recall(
         },
         "degraded": degraded,
     }
+    if copy_filter is not None:
+        response["provenance"]["copy_filter"] = copy_filter
     if session_floor_info is not None:
         response["provenance"]["session_floor"] = {**session_floor_info, "delivered": _sessions(hits_out)}
     if later_statements is not None:
