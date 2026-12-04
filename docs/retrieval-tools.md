@@ -61,6 +61,30 @@ score order; ties keep score order. The default `score` preserves existing outpu
 Only time mode adds `provenance.delivery_order: "time"`; session delivery and
 internal recall consumers keep their existing order.
 
+#### Grouping marked copies
+
+Set the environment variable `LCM_RECALL_HIDE_COPIES=all` to group live
+marked message copies in an agent's own `lcm_recall` after the search arms
+have run. The default `off` keeps the existing same-host-time replay grouping.
+Populate markers with `/lcm doctor dedupe mark`. The first fused member of a
+family represents it, even when the original row lies outside the candidate
+pool. Unmarked replays join a marked family only through ordinary grouping
+when the entire content group shares one known host timestamp, and session
+delivery omits the copy-filter status receipt. Other candidate IDs appear in
+`duplicate_store_ids`. Grouping does not refill an arm's candidate slots.
+
+- A marked family hit carries `copy_occurrences` with `count` of live marked
+  copies, `latest_store_id`, and `latest_timestamp` (the storage time of that
+  copy). Ranking uses the later of this time and the candidate members' storage
+  times. The representative retains its own `timestamp` and citation.
+- `provenance.copy_filter` reports `{"mode":"all","status":"applied","grouped":N}`
+  with the number of folded candidates and is omitted if no candidates are
+  folded and the receipt would exceed the response cap. The status is `skipped_delivery_mode`
+  for session or time-ordered delivery, adjacent replies, later statements,
+  a nonzero session floor, or a `seen_refs` cursor. It is
+  `skipped_marker_unavailable` when a needed marker read is unavailable.
+  Internal calls and the read-only reader follow existing grouping.
+
 Set `recall_guidance: v2` (env `LCM_RECALL_GUIDANCE=v2`; default `v1`) to
 give the model guidance for questions spanning several conversations. The engine,
 plugin registry and read-only MCP reader serve the same guidance. In hits delivery,
