@@ -146,9 +146,13 @@ hour windows use summaries and uncovered message handles. Check `coverage` and
 `incomplete_reasons` before making exhaustive claims. `empty_ranges` identifies
 verified empty days. `unknown_ranges` identifies days the tool could not verify,
 including those past its work limit. A complete legacy response retains its bytes.
+With more than eight runs, a range list gives their count and first and last dates.
+`limit` is the maximum number of returned sections. `more_days` lists older periods
+with content, and `total_sections` includes them.
 
 Open summary leads with `lcm_expand(node_id=..., session_id=...)`, using the
-lead's session when present. `more_node_ids` groups additional handles by
+lead's session when present. Leads may also appear in the top-level `leads` list.
+`more_node_ids` groups additional handles by
 session. Open uncovered messages with `lcm_expand(store_id=...)`. A sampled
 count is a lower bound. For exact raw-message windows, use `lcm_grep` with
 explicit `time_from` and `time_to`.

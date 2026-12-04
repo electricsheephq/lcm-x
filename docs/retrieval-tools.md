@@ -565,13 +565,17 @@ The open day always uses summary evidence and any uncovered-message handles.
 Each section names its `source` and can report a `rollup_miss`.
 `empty_ranges` lists verified empty days. `unknown_ranges` lists days the reader
 could not verify or visit. Range endpoints are inclusive UTC dates.
+When a range list has more than eight runs, it gives their count and the first
+and last dates.
 `coverage` and `incomplete_reasons` describe the limits of the read.
 `uncovered.count_at_least` gives a sampled lower bound. An uncertain probe can
 give handles without an exact count.
 
 Sections are newest first and fit within 20,000 serialized characters.
-`limit` caps inline summary leads at 200, with extra node IDs grouped by session
-when space permits. Expand a lead with `lcm_expand(node_id=..., session_id=...)`
+`limit` caps the number of returned sections at 200. Older periods with content
+are listed in `more_days` and counted in `total_sections`. The same limit bounds
+summary leads across the sections and the top-level `leads` list, with extra node
+IDs grouped by session when space permits. Expand a lead with `lcm_expand(node_id=..., session_id=...)`
 or an uncovered message with `lcm_expand(store_id=...)`. Complete legacy answers
 keep their original bytes.
 

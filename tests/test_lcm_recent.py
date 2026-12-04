@@ -607,8 +607,9 @@ def test_recent_provenance_is_bounded_to_returned_sections(recent_parts):
     assert len(raw) <= 20_000
     # Provenance references only the returned section(s), not all 1,000 rollups.
     assert len(result["provenance"]["rollups"]) == result["returned_sections"]
-    # On a composed answer, limit caps leads. Day visits and labels have their own bounds.
-    assert 1 < result["returned_sections"] <= recent_module.MAX_DAY_PROBES
+    # Older content keeps its period labels without counting as returned sections.
+    assert result["returned_sections"] == 1
+    assert len(result["more_days"]) == result["total_sections"] - 1
     assert result["total_sections"] <= recent_module.MAX_DAY_PROBES
     assert result["truncated"]
     assert "work_bound" in result["incomplete_reasons"]
@@ -788,7 +789,7 @@ def test_recent_fallback_releases_transaction_on_lineage_exception(
 def test_recent_coverage_read_failure_uses_leaf_fallback(recent_parts, monkeypatch, caplog):
     engine, store = recent_parts
     current, previous = engine.current_session_id, "previous"
-    _add_leaf(engine._dag, previous, date(2026, 7, 15), "retained previous leaf")
+    retained = _add_leaf(engine._dag, previous, date(2026, 7, 15), "retained previous leaf")
     store.drain_invalidations()
     _ready(store, "day", "2026-07-15", current)
     engine.current_conversation_id = "conversation"
@@ -813,9 +814,9 @@ def test_recent_coverage_read_failure_uses_leaf_fallback(recent_parts, monkeypat
         patch.setattr(engine._dag, "_conn", FailingCoverage())
         with caplog.at_level("DEBUG", logger="hermes_lcm.tools"):
             result = json.loads(lcm_recent({"period": "date:2026-07-15"}, engine=engine))
-    # A failed probe is an unknown day, with no ready-rollup or empty claim.
+    # The failed day is unknown, but main already found the retained leaf.
     assert result["mode"] == "leaf_summary_fallback"
     assert result["incomplete_reasons"] == ["read_error"]
-    assert result["sections"] == []
+    assert result["leads"] == [{"node_id": retained, "session_id": previous}]
     assert result["unknown_ranges"][0]["reason"] == "read_error"
     assert "snapshot read failed" in caplog.text

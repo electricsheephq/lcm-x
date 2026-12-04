@@ -66,7 +66,8 @@ def test_candidate_overflow_keeps_proof_uncertain(conn):
     assert coverage.proof == "uncertain"
 
 
-def test_sample_is_bounded_per_session_and_ordered_globally(conn):
+def test_sample_is_bounded_per_session_and_ordered_globally(conn, monkeypatch):
+    monkeypatch.setattr("hermes_lcm.day_sources._EXACT_MESSAGES_PER_SESSION", 2)
     conn.executemany("INSERT INTO messages VALUES (?, ?, ?)", [
         (1, "current", 1), (2, "current", 9), (3, "current", 9), (4, "old", 7),
     ])
