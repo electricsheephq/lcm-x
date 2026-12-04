@@ -214,6 +214,15 @@ def doctor_guidance_for_check(check: dict[str, Any]) -> dict[str, Any] | None:
             command = detail["reason"]
             warning_only = True
             rationale = "the stored profile is held; full-text recall is active"
+        elif isinstance(detail, dict) and detail.get("cloud_setup"):
+            action = DOCTOR_ACTION_INSPECT
+            command = detail["cloud_setup"]
+            if command.startswith("registration failed"):
+                command += ". Check the provider settings and credentials. A later turn or session bind retries after the hold."
+            elif command.startswith("this process's setup differs"):
+                command += ". Restart this process or fix its settings."
+            warning_only = True
+            rationale = "cloud embedding setup affects semantic recall only"
         elif isinstance(detail, dict) and "coverage: unavailable" in str(detail.get("readiness", "")):
             action = DOCTOR_ACTION_INSPECT
             command = "inspect embedding coverage SQLite read errors and database access, then re-run `/lcm doctor`"

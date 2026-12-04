@@ -290,6 +290,9 @@ def test_1063_c_other_providers_still_require_warmup(
     monkeypatch.setattr(command_mod, "resolve_provider", forbidden)
     monkeypatch.setattr(provider_mod, "probe_provider_availability", forbidden)
     engine = _make_engine(tmp_path, home, provider=provider, register=False)
+    if provider == "voyage":
+        # A configured cloud install still needs warmup when auto-catch-up is off.
+        engine._config.embedding_auto_catchup_enabled = False
     try:
         # Direct worker calls bypass the scheduler's first-use storage open.
         engine._ensure_storage()

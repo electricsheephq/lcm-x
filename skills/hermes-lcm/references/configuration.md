@@ -105,17 +105,19 @@ export LCM_EMBEDDINGS_ENABLED=true
 export LCM_EMBEDDING_PROVIDER=voyage
 export LCM_EMBEDDING_MODEL=voyage-4-lite
 export VOYAGE_API_KEY=...
-export LCM_ENABLE_SLASH_COMMAND=1   # registers /lcm for the setup commands
+export LCM_ENABLE_SLASH_COMMAND=1   # optional, for /lcm status and /lcm doctor
 ```
 
-Restart Hermes, then run `/lcm embed warmup`, `/lcm embed backfill` (dry run),
-`/lcm embed backfill --apply`, then `/lcm status`. Cloud privacy filtering is off
+Restart Hermes. The worker registers and indexes eligible history on session
+bind. OpenAI-compatible providers also need `LCM_EMBEDDING_BASE_URL`. Check
+progress with `/lcm status`. A change to `LCM_EMBEDDING_STORE_DIM` alone needs
+`/lcm embed warmup`. Cloud privacy filtering is off
 by default for provider-bound copies (opt in with `LCM_EMBEDDING_PRIVACY_ENABLED=true`);
 durable storage stays raw. See
 [Voyage setup, key creation and current limits](https://github.com/electricsheephq/lcm-x/blob/main/docs/embeddings-setup.md#option-1--voyage-ai-free-tier).
 
-`LCM_EMBEDDING_AUTO_CATCHUP_ENABLED` defaults to `true`. Cloud catch-up requires
-both a summary and a chunk profile registered for the configured provider.
+`LCM_EMBEDDING_AUTO_CATCHUP_ENABLED` defaults to `true`. The worker registers
+missing or changed cloud profiles, then continues catch-up in bounded passes.
 When cloud catch-up is inactive, registered summary profiles use single-pass
 maintenance and cloud chunks require manual backfill.
 
@@ -178,7 +180,10 @@ Use [docs/operator-guide.md](https://github.com/electricsheephq/lcm-x/blob/main/
 `LCM_EMBEDDING_QUERY_PREFIX` / `LCM_EMBEDDING_DOCUMENT_PREFIX` default to `""` and apply only to Ollama and OpenAI-compatible embeddings.
 Environment values override `lcm.embedding_query_prefix` and `lcm.embedding_document_prefix` in YAML; quote values such as `"search_query: "` to keep whitespace.
 The provider announces a 12-hex SHA-256 digest of the JSON pair as an identity suffix; status and doctor show active sides and the digest only.
-After a change or removal, restart Hermes, run `/lcm embed warmup`, then `/lcm embed backfill --apply`; include chunk corpus/consent options as needed.
+After a change or removal, restart Hermes. OpenAI-compatible providers with cloud
+catch-up enabled register and rebuild automatically. For Ollama or with catch-up
+off, run `/lcm embed warmup` and `/lcm embed backfill --apply` with chunk corpus
+and consent options as needed.
 
 Optional slash commands are disabled by default with `LCM_ENABLE_SLASH_COMMAND=false`. Destructive cleanup apply is separately guarded. Do not enable mutation surfaces merely to diagnose a problem.
 

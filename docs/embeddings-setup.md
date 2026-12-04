@@ -61,18 +61,12 @@ export LCM_EMBEDDINGS_ENABLED=true
 export LCM_EMBEDDING_PROVIDER=voyage
 export LCM_EMBEDDING_MODEL=voyage-4-lite   # or voyage-4 / voyage-4-large
 export VOYAGE_API_KEY=...
-export LCM_ENABLE_SLASH_COMMAND=1   # registers /lcm for the commands below
+export LCM_ENABLE_SLASH_COMMAND=1   # optional, for /lcm status and /lcm doctor
 ```
 
-Then verify in Hermes:
-
-```text
-# The experimental cloud embedding filter defaults to off.
-/lcm embed warmup                   # probes API; registers model, dimensions, privacy revision
-/lcm embed backfill                 # dry run: shows counts + estimated tokens, writes nothing
-/lcm embed backfill --apply         # embeds your history in bounded batches
-/lcm status                        # checks the active provider and coverage
-```
+On the next session bind, the background worker registers the configured setup
+and catches up on eligible summaries and message chunks using your key. Check
+progress with `/lcm status` or `/lcm doctor`.
 
 Known cloud providers receive unfiltered embedding documents, queries, and
 rerank inputs by default under the `privacy:off` vector revision. Set
@@ -293,8 +287,9 @@ export LCM_EMBEDDING_PROVIDER=openai-compatible
 export LCM_EMBEDDING_MODEL=BAAI/bge-m3     # any model id your endpoint serves
 export LCM_EMBEDDING_BASE_URL=https://api.siliconflow.cn/v1
 export LCM_EMBEDDING_API_KEY=sk-...        # falls back to SILICONFLOW_API_KEY
-/lcm embed warmup && /lcm embed backfill --apply
 ```
+
+Restart Hermes to register the setup and index eligible history in the background.
 
 `LCM_EMBEDDING_BASE_URL` is the API root (a trailing slash is stripped) and
 `/embeddings` is appended. The request body is the standard OpenAI shape —
@@ -339,8 +334,8 @@ therefore reports bounded coverage rather than claiming universal pre-bound sour
 
 ## New content is embedded automatically
 
-With embeddings enabled (the default) and a registered profile (automatic local
-preparation, or explicit `/lcm embed warmup` for other providers), LCM-X
+With embeddings enabled and a registered profile (automatic for FastEmbed and
+configured cloud providers, or explicit `/lcm embed warmup` for other providers), LCM-X
 embeds new content in the background: after each leaf summary is published (condensed summaries
 are not embedding targets, as with `/lcm embed backfill`), and
 once when a session binds. Each pass handles at most one backfill batch per corpus, runs off the
@@ -352,10 +347,9 @@ is refused until the pass ends, as with two manual runs.
 - **Summaries** are embedded with any provider. With a cloud provider this means new summaries
   are sent to it automatically, one bounded batch per pass, without a manual backfill.
 - **Message chunks** are embedded automatically with FastEmbed, loopback Ollama
-  (`localhost`, `127.0.0.0/8`, `::1`), and cloud providers with both a summary and a
-  chunk profile registered for that provider. Set `LCM_EMBEDDING_AUTO_CATCHUP_ENABLED=false`
-  for one cloud summary pass per trigger and manual chunk indexing. A summary-only
-  cloud install already uses one summary pass per trigger. Remote Ollama chunk embedding
+  (`localhost`, `127.0.0.0/8`, `::1`), and configured cloud providers. Set
+  `LCM_EMBEDDING_AUTO_CATCHUP_ENABLED=false` to keep manual cloud registration and
+  chunk indexing, with one summary pass per trigger after warmup. Remote Ollama chunk embedding
   stays operator-initiated. Manual cloud chunk backfill requires `--confirm-raw-text`
   for each invocation.
 - **Cloud catch-up** also starts when a turn stores new messages and continues in bounded passes on the
@@ -411,7 +405,11 @@ and only a manual chunk backfill clears the append marker.
 
 ## Switching or removing providers
 
-A prefix change (including removal) registers a new identity: restart Hermes, then run `/lcm embed warmup` and `/lcm embed backfill --apply` (add corpus/consent options for chunks). Provider caches keep their existing provider/model keys.
+A prefix change (including removal) uses a new identity. For a configured cloud
+provider with automatic catch-up enabled, restart Hermes to register it and catch
+up. For Ollama or with cloud catch-up off, restart Hermes, then run `/lcm embed
+warmup` and `/lcm embed backfill --apply` with corpus and consent options as needed.
+Provider caches keep their existing provider/model keys.
 
 Prefixed profiles use distinct `summary+prefix` / `chunk+prefix` tasks as well as the
 revision digest. v0.28.1 cannot select these profiles or write into them on rollback;
@@ -426,17 +424,19 @@ unprefixed vectors. Backfill rebuilds the selected corpus from the unchanged sou
 rows. For chunks, also run `/lcm embed backfill --apply --corpus chunks --confirm-raw-text`
 with your existing chunk policy. No raw messages or summary DAG nodes are migrated.
 
-Change provider/model → run `/lcm embed warmup` (registers the new profile as the current identity)
-→ `/lcm embed backfill --apply` (embeds under the new identity; the previous model's vectors are
-kept separate and never mixed). Every vector is published under the exact identity that produced it
+For a configured cloud provider, restart Hermes after changing the provider or
+model. The worker registers the new identity and catches up automatically. If only
+`LCM_EMBEDDING_STORE_DIM` changes, run `/lcm embed warmup` to register the new width.
+With automatic catch-up off, run `/lcm embed warmup` and `/lcm embed backfill --apply`
+to switch profiles and index history. Every vector is published under the exact identity that produced it
 — the identity is captured at provider-resolution time and carried through the write, so switching
 the active provider A→B mid-backfill can never rebind an A-vector onto B. If A becomes inactive
 after its request was accepted but before publication, the exact A request is atomically moved to
 `uncertain`, the still-owned backfill lease is released, and the run stops before another dispatch.
 Because each identity
 `(provider, model, revision, dim, dtype, byteorder, task)` owns its own vectors, switching **back**
-to a previously-registered provider reactivates it with its existing vectors — no re-backfill
-needed. The stored representation is currently restricted to `float32` / `little` / `summary`;
+to a previously registered identity reuses its existing vectors and embeds only
+eligible rows added or missed since the previous run. The stored representation is currently restricted to `float32` / `little` / `summary`;
 unsupported identity variants are rejected rather than normalized onto another profile.
 
 Backfill records each actual remote dispatch durably. Every accepted sub-batch is published

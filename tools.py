@@ -5756,6 +5756,9 @@ def _embedding_provider_health_check(engine: "LCMEngine") -> dict[str, Any]:
         }
     provider_id = str(probe.get("provider") or "")
     if embedding_provider_requires_privacy(provider_id):
+        from . import command
+        from .embedding_maintenance import _cloud_embedding_catchup_configured, cloud_embedding_status
+
         provider_id = embedding_provider_id(provider_id)
         try:
             current_revision = embedding_privacy_revision(config)
@@ -5770,6 +5773,13 @@ def _embedding_provider_health_check(engine: "LCMEngine") -> dict[str, Any]:
         db_path = Path(engine._store.db_path).resolve()
         conn = sqlite3.connect(f"{db_path.as_uri()}?mode=ro", uri=True)
         try:
+            if _cloud_embedding_catchup_configured(config) and db_path.is_file():
+                conn.row_factory = sqlite3.Row
+                profiles = command._embedding_current_profile(conn), command._chunk_current_profile(conn)
+                cloud_status = cloud_embedding_status(config, db_path, conn, profiles)
+                if cloud_status:
+                    detail.update(cloud_setup=cloud_status, reason=cloud_status)
+                    return {"check": "embedding_provider_health", "status": "warn", "detail": detail}
             stale_tasks = []
             if _lcm_embedding_profile_revision(
                 conn, provider=provider_id, model=model, task="summary",

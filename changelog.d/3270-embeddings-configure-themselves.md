@@ -1,0 +1,1 @@
+Installs with cloud embeddings enabled, a configured model and key, and no prior warmup start embedding eligible history after upgrade. Set `LCM_EMBEDDING_AUTO_CATCHUP_ENABLED=false` to keep manual cloud registration and chunk indexing.
