@@ -172,6 +172,34 @@ def test_ready_day_discloses_uncovered_tail(reader):
     assert section["uncovered"]["store_ids"] == [tail]
 
 
+def test_sparse_week_rollup_keeps_uncovered_tail_and_empty_days(reader):
+    engine, store = reader
+    monday = DAY - timedelta(days=DAY.weekday() + 7)
+    active_day = monday + timedelta(days=2)
+    leaf, _ = _leaf(engine, active_day)
+    _ready(store, active_day, leaf)
+    token = store.upsert_building("week", monday.date().isoformat(), CURRENT)
+    assert store.mark_ready(token, "weekly rollup", 4, [leaf], "fingerprint")
+    tail = _raw(engine, active_day + timedelta(hours=20))
+    period = f"week:{monday:%G-W%V}"
+    legacy = _legacy(engine, period)
+    assert "weekly rollup" in json.loads(legacy)["sections"][0]["content"]
+
+    payload, result = _read(engine, period)
+
+    assert payload != legacy
+    assert list(_sections(result)) == [_period(active_day)]
+    section = result["sections"][0]
+    assert section["source"] == "rollup"
+    assert section["leads"] == [{"node_id": leaf}]
+    assert section["uncovered"]["store_ids"] == [tail]
+    assert result["empty_ranges"] == [
+        {"start": "2026-07-06", "end": "2026-07-07", "days": 2},
+        {"start": "2026-07-09", "end": "2026-07-12", "days": 4},
+    ]
+    assert result["unknown_ranges"] == []
+
+
 def test_rotation_keeps_old_message_covered(reader):
     engine, _ = reader
     leaf, _ = _leaf(engine, DAY, session=FINALIZED)

@@ -624,6 +624,7 @@ def _snapshot_legacy_rollups(store, window, scope, family, enabled):
         return _recent_window_rollups(store, window, scope)
     except Exception as exc:
         logger.debug("LCM recent rollup read failed; using leaf summaries", exc_info=True)
+        # Main repairs a missing lcm_rollup_sources table by writing. This reader is read-only.
         return ([] if _missing_recent_schema(exc) else None), "rollups_unavailable"
 
 
@@ -1038,11 +1039,19 @@ def _legacy_keys(legacy_sections):
                          if "node_id" in leaf)
 
 
-def _represents_legacy_rollups(legacy_sections, sections, fields, now):
+def _represents_legacy_rollups(legacy_sections, sections, fields, empty_ranges, now):
     shown_rollups = {
         (field["rollup_id"], field["period_kind"], field["period_start"])
         for field in fields if field["source"] == "rollup" and field["content"]
     }
+    intervals = [(section.start, section.end) for section, field in zip(sections, fields)
+                 if field.get("leads") and field["content"]]
+    closed_day_boundary = now.replace(hour=0, minute=0, second=0, microsecond=0)
+    intervals.extend((datetime.fromisoformat(item["start"]).replace(tzinfo=_UTC),
+                      min(datetime.fromisoformat(item["end"]).replace(tzinfo=_UTC) + _DAY,
+                          closed_day_boundary))
+                     for item in empty_ranges)
+    intervals.sort()
     for legacy in legacy_sections:
         if legacy["kind"] != "rollup":
             continue
@@ -1053,9 +1062,9 @@ def _represents_legacy_rollups(legacy_sections, sections, fields, now):
         # A composed answer covers only the elapsed part of an open period.
         end = min(end, now)
         covered = start
-        for section, field in zip(reversed(sections), reversed(fields)):
-            if section.start <= covered < section.end and field.get("leads") and field["content"]:
-                covered = section.end
+        for interval_start, interval_end in intervals:
+            if interval_start <= covered < interval_end:
+                covered = interval_end
                 if covered >= end:
                     break
         else:
@@ -1232,6 +1241,7 @@ def _fit_content(fields, parts, budget):
 
 def _fit_recent(result, sections, now, limit, legacy_sections, scope, legacy_bytes):
     cap = result["char_limit"]
+    empty_ranges = result["empty_ranges"]
     labels = [section.fields["period"] for section in sections]
     sections = sections[:limit]
     required = _legacy_keys(legacy_sections)
@@ -1285,7 +1295,7 @@ def _fit_recent(result, sections, now, limit, legacy_sections, scope, legacy_byt
     fields = [fields for fields, _ in candidates]
     for field, sec, allocation in zip(fields, sections, _water_fill(needs, budget, today)):
         _fit_content(field, sec.parts, allocation)
-    if not _represents_legacy_rollups(legacy_sections, sections, fields, now):
+    if not _represents_legacy_rollups(legacy_sections, sections, fields, empty_ranges, now):
         return legacy_bytes
     truncated = (
         len(fields) != len(labels) or omitted_handles or coalesced or result["coverage"] == "incomplete"
