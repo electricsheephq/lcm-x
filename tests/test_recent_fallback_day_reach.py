@@ -9,6 +9,7 @@ import pytest
 from hermes_lcm import recent, tools
 from hermes_lcm.config import LCMConfig
 from hermes_lcm.dag import SummaryDAG, SummaryNode
+from hermes_lcm.engine import LCMEngine
 from hermes_lcm.rollup_store import RollupStore
 from hermes_lcm.store import MessageStore
 from hermes_lcm.tools import lcm_expand, lcm_recent
@@ -71,18 +72,43 @@ def _returned_ids(result):
     return {section["node_id"] for section in result["sections"]}
 
 
-def _assert_main_inline_ids_reachable(engine, args, result, monkeypatch, record_property):
+def _main_recent_response(engine, args, monkeypatch):
     # Use the same tool path and frontier, with main's fallback serializer.
     with monkeypatch.context() as patch:
         patch.setattr(
             recent, "_bounded_recent_fallback_json",
             lambda response, sections, *_: recent._bounded_recent_json(response, sections),
         )
-        main_ids = _returned_ids(json.loads(lcm_recent(args, engine=engine)))
+        return json.loads(lcm_recent(args, engine=engine))
 
-    record_property("main_inline_ids", sorted(main_ids))
-    assert main_ids
-    assert main_ids <= _returned_ids(result) | set(result["omitted_node_ids"])
+
+def _assert_main_section_prefix(result, main):
+    actual, expected = result["sections"], main["sections"]
+    assert _returned_ids(main) <= _returned_ids(result) | set(result.get("omitted_node_ids", []))
+    # Measure fixed JSON overhead with the same sections and an empty ID list.
+    fixed = {**result, "omitted_node_ids": []}
+    fixed.pop("omitted_node_sessions", None)
+    main_with_empty_last = {
+        **fixed,
+        "sections": [*expected[:-1], {**expected[-1], "content": "", "content_truncated": True}],
+        "returned_sections": len(expected),
+    }
+    min_chars = len(json.dumps(main_with_empty_last, ensure_ascii=False))
+    assert [section["node_id"] for section in actual] == [section["node_id"] for section in expected], (
+        f"Main's {len(expected)} sections need {min_chars} characters with an empty final section "
+        f"and an empty omitted ID list, before the 1,000-character reserve."
+    )
+    assert actual[:-1] == expected[:-1]
+    assert expected[-1]["content"].startswith(actual[-1]["content"])
+    assert actual[-1]["content_truncated"] is (
+        expected[-1]["content_truncated"] or actual[-1]["content"] != expected[-1]["content"]
+    )
+    assert {**actual[-1], "content": expected[-1]["content"],
+            "content_truncated": expected[-1]["content_truncated"]} == expected[-1]
+    overhead = len(json.dumps(fixed, ensure_ascii=False)) - len(json.dumps(
+        {**main, "sections": actual}, ensure_ascii=False,
+    ))
+    assert len(expected[-1]["content"]) - len(actual[-1]["content"]) <= 1000 + overhead
 
 
 def _use_finalized_session(engine, previous="recent-finalized"):
@@ -110,14 +136,14 @@ def test_day_response_makes_every_long_section_reachable(recent_parts):
     result = _recent_day(engine, rollups)
 
     sections = result["sections"]
-    assert [section["node_id"] for section in sections] == sorted(expected_ids, reverse=True)
-    assert all(section["content_truncated"] for section in sections)
-    assert "omitted_node_ids" not in result
+    listed = result["omitted_node_ids"]
+    assert [section["node_id"] for section in sections] + listed == sorted(expected_ids, reverse=True)
+    assert [section["content_truncated"] for section in sections] == [False] * (len(sections) - 1) + [True]
     assert result["truncated"] is True
     assert "lcm_expand" in result["shortened_sections_note"]
-    assert len({len(section["content"]) for section in sections}) == 1
     raw_length = len(json.dumps(result, ensure_ascii=False))
-    assert raw_length <= result["char_limit"] < raw_length + len(sections)
+    assert raw_length <= result["char_limit"]
+    assert len(json.dumps(listed)) - len("[]") <= 1000
 
 
 def test_day_total_counts_sections_beyond_the_default_limit(recent_parts):
@@ -177,18 +203,21 @@ def test_expand_opens_shortened_and_omitted_nodes_across_sessions(recent_parts):
     omitted_content = "full finalized source"
     omitted_id = _add_leaf(engine, DAY, omitted_content, session_id=previous)
     full_content = '"zindle"\n' * 440
-    for hour in range(1, 11):
-        shortened_id = _add_leaf(engine, DAY + timedelta(hours=hour), full_content)
+    recent_ids = [
+        _add_leaf(engine, DAY + timedelta(hours=hour), full_content)
+        for hour in range(1, 11)
+    ]
 
     result = _recent_day(engine, rollups)
 
-    shortened = result["sections"][0]
-    assert shortened["node_id"] == shortened_id
+    shortened = result["sections"][-1]
     assert shortened["content_truncated"] is True
-    assert result["omitted_node_ids"] == [omitted_id]
+    kept = result["returned_sections"]
+    assert [section["node_id"] for section in result["sections"]] == recent_ids[::-1][:kept]
+    assert result["omitted_node_ids"] == recent_ids[::-1][kept:] + [omitted_id]
     for node_id, session_id, content in (
         (shortened["node_id"], shortened["session_id"], full_content),
-        (result["omitted_node_ids"][0], result["omitted_node_sessions"][str(omitted_id)], omitted_content),
+        (omitted_id, result["omitted_node_sessions"][str(omitted_id)], omitted_content),
     ):
         expanded = json.loads(lcm_expand({"node_id": node_id, "session_id": session_id}, engine=engine))
         assert expanded["node_id"] == node_id
@@ -196,7 +225,7 @@ def test_expand_opens_shortened_and_omitted_nodes_across_sessions(recent_parts):
         assert [message["content"] for message in expanded["expanded"]] == [content]
 
 
-def test_escape_heavy_day_keeps_all_ten_previews(recent_parts):
+def test_escape_heavy_day_caps_the_last_section(recent_parts):
     engine, rollups = recent_parts
     content = '"\n' * 500
     ids = [
@@ -208,20 +237,16 @@ def test_escape_heavy_day_keeps_all_ten_previews(recent_parts):
     raw = lcm_recent({"period": f"date:{DAY.date()}", "limit": 10}, engine=engine)
     result = json.loads(raw)
 
-    assert [section["node_id"] for section in result["sections"]] == ids
-    previews = {section["content"] for section in result["sections"]}
-    assert len(previews) == 1
-    preview = previews.pop()
-    assert 300 <= len(preview) < len(content)
-    assert content.startswith(preview)
-    assert all(section["content_truncated"] for section in result["sections"])
-    assert "omitted_node_ids" not in result
-    assert len(raw) <= result["char_limit"] < len(raw) + 2 * len(ids)
+    sections = result["sections"]
+    assert [section["node_id"] for section in sections] + result["omitted_node_ids"] == ids
+    assert all(section["content"] == content and not section["content_truncated"] for section in sections[:-1])
+    shortened = sections[-1]
+    assert shortened["content_truncated"] is True
+    assert shortened["content"] == content[:len(shortened["content"])]
+    assert len(raw) <= result["char_limit"]
 
 
-def test_default_limit_keeps_a_preview_when_cross_session_ids_overflow(
-    recent_parts, monkeypatch, record_property,
-):
+def test_busy_day_preserves_main_sections_and_lists_newest_omissions(recent_parts, monkeypatch):
     engine, rollups = recent_parts
     previous = _use_finalized_session(engine, "01234567-89ab-cdef-0123-456789abcdef")
     content = "zindle " * 300
@@ -237,27 +262,38 @@ def test_default_limit_keeps_a_preview_when_cross_session_ids_overflow(
     args = {"period": f"date:{DAY.date()}"}
     raw = lcm_recent(args, engine=engine)
     result = json.loads(raw)
+    main = _main_recent_response(engine, args, monkeypatch)
 
     assert len(raw) <= result["char_limit"]
     assert result["total_sections"] == len(ids)
     assert result["truncated"] is True
-    assert result["returned_sections"] == 1
-    section, = result["sections"]
-    assert section["node_id"] == ids[0]
-    assert len(section["content"]) >= 300
-    assert content.startswith(section["content"])
+    kept = result["returned_sections"]
     listed = result["omitted_node_ids"]
-    assert 0 < len(listed) < len(ids) - 1
-    assert listed == ids[1:1 + len(listed)]
+    assert 0 < len(listed) < len(ids) - kept
+    assert listed == ids[kept:kept + len(listed)]
+    assert result["omitted_node_sessions"] == {
+        str(ids[index]): previous for index in range(kept, kept + len(listed)) if index % 2
+    }
     assert result["omitted_node_ids_truncated"] is True
     assert (
         "The ID list is incomplete. List a narrower period with date:YYYY-MM-DD or last Nh."
         in result["shortened_sections_note"]
     )
-    _assert_main_inline_ids_reachable(engine, args, result, monkeypatch, record_property)
+    next_index = kept + len(listed)
+    next_id = ids[next_index]
+    with_next = {
+        **result,
+        "omitted_node_ids": [*listed, next_id],
+        "omitted_node_sessions": result["omitted_node_sessions"].copy(),
+    }
+    if next_index % 2:
+        with_next["omitted_node_sessions"][str(next_id)] = previous
+    assert len(json.dumps(with_next, ensure_ascii=False)) > result["char_limit"]
+    assert main["returned_sections"] == 9
+    _assert_main_section_prefix(result, main)
 
 
-def test_newest_preview_shortens_below_the_floor_to_fit(recent_parts):
+def test_huge_session_id_still_allows_a_shortened_first_section(recent_parts):
     engine, rollups = recent_parts
     engine.current_session_id = "s" * 19_000
     content = "\x01" * 500
@@ -267,12 +303,25 @@ def test_newest_preview_shortens_below_the_floor_to_fit(recent_parts):
     raw = lcm_recent({"period": f"date:{DAY.date()}"}, engine=engine)
     result = json.loads(raw)
 
-    assert len(raw) <= tools._LCM_RECENT_MAX_RESPONSE_CHARS < len(raw) + len(r"\u0001")
+    assert len(raw) <= tools._LCM_RECENT_MAX_RESPONSE_CHARS
     assert result["total_sections"] == result["returned_sections"] == 1
     section, = result["sections"]
     assert section["node_id"] == node_id
-    assert content.startswith(section["content"])
+    assert section["content"] and content.startswith(section["content"])
     assert section["content_truncated"] is True
+
+
+def test_unfit_first_section_can_still_be_listed(recent_parts):
+    engine, rollups = recent_parts
+    engine.current_session_id = "s" * 20_000
+    node_id = _add_leaf(engine, DAY, "zindle")
+
+    result = _recent_day(engine, rollups)
+
+    assert result["sections"] == []
+    assert result["omitted_node_ids"] == [node_id]
+    assert result["truncated"] is True
+    assert len(json.dumps(result, ensure_ascii=False)) <= result["char_limit"]
 
 
 def test_char_cap_flags_incomplete_ids_when_the_full_list_cannot_fit(recent_parts, monkeypatch):
@@ -285,7 +334,7 @@ def test_char_cap_flags_incomplete_ids_when_the_full_list_cannot_fit(recent_part
     ]
 
     rollups.drain_invalidations()
-    raw = lcm_recent({"period": f"date:{DAY.date()}"}, engine=engine)
+    raw = lcm_recent({"period": f"date:{DAY.date()}", "limit": 1}, engine=engine)
     result = json.loads(raw)
 
     assert len(raw) <= cap
@@ -293,103 +342,116 @@ def test_char_cap_flags_incomplete_ids_when_the_full_list_cannot_fit(recent_part
     assert result["returned_sections"] == 1
     section, = result["sections"]
     assert section["node_id"] == ids[0]
-    assert section["content"] == "zindle 100"
+    assert "zindle 100".startswith(section["content"])
     omitted = result["omitted_node_ids"]
     assert 0 < len(omitted) < len(ids) - 1
     assert omitted == ids[1:1 + len(omitted)]
     assert result["omitted_node_ids_truncated"] is True
 
 
-def test_large_limit_keeps_every_tiny_day_section_reachable(recent_parts):
+def _assert_minimal_fallback(raw, main, total_sections):
+    result = json.loads(raw)
+    assert len(raw) <= result["char_limit"]
+    assert result.keys() == main.keys()
+    assert result["total_sections"] == total_sections
+    assert result["truncated"] is True
+    _assert_main_section_prefix(result, main)
+
+
+def test_large_limit_keeps_main_sections_when_the_omission_fields_do_not_fit(recent_parts, monkeypatch):
     engine, rollups = recent_parts
-    ids = {
+    for minute in range(200):
         _add_leaf(engine, DAY + timedelta(minutes=minute), "x")
-        for minute in range(200)
-    }
     rollups.drain_invalidations()
 
-    raw = lcm_recent({"period": f"date:{DAY.date()}", "limit": 200}, engine=engine)
-    result = json.loads(raw)
-
-    assert len(raw) <= result["char_limit"]
-    assert _returned_ids(result) | set(result["omitted_node_ids"]) == ids
-    assert "omitted_node_ids_truncated" not in result
+    args = {"period": f"date:{DAY.date()}", "limit": 200}
+    main = _main_recent_response(engine, args, monkeypatch)
+    assert main["returned_sections"] == 102
+    _assert_minimal_fallback(lcm_recent(args, engine=engine), main, 200)
 
 
-def test_full_frontier_bounds_encodes_and_lists_newest_ids(
-    recent_parts, monkeypatch, record_property,
-):
+@pytest.mark.parametrize("total", [800, 1000])
+def test_default_limit_keeps_main_sections_when_the_omission_fields_do_not_fit(recent_parts, monkeypatch, total):
     engine, rollups = recent_parts
-    previous = _use_finalized_session(engine)
-    ids = [
+    previous = _use_finalized_session(engine, "01234567-89ab-cdef-0123-456789abcdef")
+    content = "zindle " * 300
+    for second in range(total, 0, -1):
+        extra = "x" * 990 if second == total else ""
         _add_leaf(
-            engine, DAY + timedelta(seconds=second), "x",
+            engine, DAY + timedelta(seconds=second), content + extra,
             session_id=previous if second % 2 else engine.current_session_id,
         )
-        for second in range(4096, 0, -1)
-    ]
     rollups.drain_invalidations()
-    encode_count = 0
 
-    def count_encode(*args, **kwargs):
-        nonlocal encode_count
-        encode_count += 1
-        return json.dumps(*args, **kwargs)
-
-    monkeypatch.setattr(recent, "json", SimpleNamespace(dumps=count_encode, loads=json.loads))
-    raw = lcm_recent({"period": f"date:{DAY.date()}", "limit": 200}, engine=engine)
-    result = json.loads(raw)
-    record_property("fallback_full_encodes", encode_count)
-
-    # Three complete-list probes, at most 12 partial-list probes, and the final encode.
-    assert encode_count <= 16
-    assert len(raw) <= result["char_limit"]
-    assert result["total_sections"] == len(ids)
-    assert result["returned_sections"] == 1
-    section, = result["sections"]
-    assert section["node_id"] == ids[0]
-    assert section["content"] == "x"
-    assert result["omitted_node_ids_truncated"] is True
-    listed = result["omitted_node_ids"]
-    assert 0 < len(listed) < len(ids) - 1
-    assert listed == ids[1:1 + len(listed)]
-    assert result["omitted_node_sessions"] == {str(node_id): previous for node_id in listed[::2]}
+    args = {"period": f"date:{DAY.date()}"}
+    main = _main_recent_response(engine, args, monkeypatch)
+    assert main["returned_sections"] == 9
+    raw = lcm_recent(args, engine=engine)
+    _assert_minimal_fallback(raw, main, total)
+    last_content = main["sections"][-1]["content"]
+    assert len(last_content) == 3
+    assert json.loads(raw)["sections"][-1]["content"] == (last_content if total == 800 else last_content[:-1])
 
 
-def test_large_limit_preserves_weekly_preview_text(recent_parts, monkeypatch, record_property):
+def test_large_limit_preserves_main_weekly_sections(recent_parts, monkeypatch):
     engine, rollups = recent_parts
     previous = _use_finalized_session(engine)
     parse_period = recent.parse_recent_period
     monkeypatch.setattr(
         recent, "parse_recent_period", lambda period: parse_period(period, now=DAY),
     )
-    ids = {
+    ids = [
         _add_leaf(
             engine, DAY + timedelta(hours=12 - hour), "x" * 2000,
             session_id=previous if hour % 2 else engine.current_session_id,
         )
         for hour in range(150)
-    }
+    ]
     rollups.drain_invalidations()
 
-    default = json.loads(lcm_recent({"period": "7d", "limit": 10}, engine=engine))
     args = {"period": "7d", "limit": 200}
     raw = lcm_recent(args, engine=engine)
     wide = json.loads(raw)
 
     assert len(raw) <= wide["char_limit"]
-    assert wide["sections"] and all(section["content"] for section in wide["sections"])
-    listed = wide["omitted_node_ids"]
-    assert _returned_ids(wide) | set(listed) == ids
-    assert "omitted_node_ids_truncated" not in wide
-    _assert_main_inline_ids_reachable(engine, args, wide, monkeypatch, record_property)
-    id_list_chars = len(json.dumps({"omitted_node_ids": listed}))
-    default_chars = sum(len(section["content"]) for section in default["sections"])
-    wide_chars = sum(len(section["content"]) for section in wide["sections"])
-    record_property("default_preview_chars", default_chars)
-    record_property("large_limit_preview_chars", wide_chars)
-    record_property("omitted_id_list_chars", id_list_chars)
-    assert wide_chars >= default_chars - id_list_chars
+    assert wide["total_sections"] == len(ids)
+    _assert_main_section_prefix(wide, _main_recent_response(engine, args, monkeypatch))
+    assert [section["node_id"] for section in wide["sections"]] + wide["omitted_node_ids"] == ids[
+        :wide["returned_sections"] + len(wide["omitted_node_ids"])
+    ]
+
+
+def test_adaptive_recent_uses_eight_inline_leads_without_exhausting_budget(tmp_path):
+    engine = LCMEngine(config=LCMConfig(
+        database_path=str(tmp_path / "adaptive-recent.db"),
+        adaptive_retrieval_enabled=True,
+        embeddings_enabled=False,
+    ))
+    try:
+        engine.on_session_start("recent-session", conversation_id="recent-conversation")
+        ids = [
+            _add_leaf(engine, DAY + timedelta(minutes=minute), f"zindle {minute}")
+            for minute in range(40)
+        ]
+        started = json.loads(engine.handle_tool_call("lcm_retrieve", {
+            "action": "start",
+            "question": "What did I record?",
+            "identity": {
+                "intent_type": "notes", "operation": "evidence_only", "subject_key": "user:self",
+                "predicate_key": "notes.record", "scope_key": "personal",
+                "conversation_id": "recent-conversation", "time_mode": "none",
+                "policy_version": "adaptive-v1",
+            },
+            "requirements": [{"slot_id": "notes", "description": "recorded notes", "minimum_refs": 1}],
+        }))
+        found = json.loads(engine.handle_tool_call("lcm_retrieve", {
+            "action": "search", "retrieval_id": started["retrieval_id"], "missing_slot": "notes",
+            "tool": "lcm_recent", "tool_args": {"period": f"date:{DAY.date()}", "limit": 8},
+        }))
+        assert found["budgets"]["exhausted"] is False
+        assert [lead["node_id"] for lead in found["leads"]] == ids[-8:][::-1]
+    finally:
+        engine.shutdown()
 
 
 def test_missing_current_session_still_names_the_omitted_session(recent_parts):

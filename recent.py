@@ -6,6 +6,7 @@ import json
 import logging
 import sqlite3
 from bisect import bisect_right
+from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, TYPE_CHECKING
 
@@ -29,9 +30,7 @@ if TYPE_CHECKING:
 # ``hermes_plugins.<name>`` in Hermes), so the moved recent family keeps logging where tools.py logs.
 logger = logging.getLogger(f"{__package__}.tools" if __package__ else "tools")
 
-# Keep every section when smaller previews suffice, then favor longer previews.
-_RECENT_MIN_SMALL_PREVIEW_CHARS = 300
-_RECENT_MIN_PREVIEW_CHARS = 1250
+_RECENT_OMITTED_ID_RESERVE_CHARS = 1_000
 
 
 def _recent_iso(value: datetime) -> str:
@@ -392,10 +391,21 @@ def _bounded_recent_json(response: dict[str, Any], sections: list[dict[str, Any]
         ]
         return json.dumps(response, ensure_ascii=False)
 
+    _fill_recent_sections(response, sections, _tools._LCM_RECENT_MAX_RESPONSE_CHARS, encode)
+    return encode()
+
+
+def _fill_recent_sections(
+    response: dict[str, Any],
+    sections: list[dict[str, Any]],
+    cap: int,
+    encode: Callable[[], str],
+) -> None:
+    """Keep whole sections in order, then fit a prefix of the first overflow."""
     for section in sections:
         response["sections"].append(section)
         response["returned_sections"] = len(response["sections"])
-        if len(encode()) <= _tools._LCM_RECENT_MAX_RESPONSE_CHARS:
+        if len(encode()) <= cap:
             continue
 
         response["sections"].pop()
@@ -410,7 +420,7 @@ def _bounded_recent_json(response: dict[str, Any], sections: list[dict[str, Any]
             candidate["content_truncated"] = midpoint < len(content)
             response["sections"].append(candidate)
             response["returned_sections"] = len(response["sections"])
-            fits = len(encode()) <= _tools._LCM_RECENT_MAX_RESPONSE_CHARS
+            fits = len(encode()) <= cap
             response["sections"].pop()
             response["returned_sections"] = len(response["sections"])
             if fits:
@@ -426,7 +436,6 @@ def _bounded_recent_json(response: dict[str, Any], sections: list[dict[str, Any]
 
     if response["returned_sections"] < response["total_sections"]:
         response["truncated"] = True
-    return encode()
 
 
 def _bounded_recent_fallback_json(
@@ -453,101 +462,95 @@ def _bounded_recent_fallback_json(
         if len(original) <= cap:
             return original
 
-    response["truncated"] = True
+    # Select exactly the sections the original serializer would show, then
+    # spend only the final section's content budget on the additional fields.
+    _bounded_recent_json(response, sections)
+    response.update(total_sections=kept + len(omitted_by_limit), truncated=True)
+    visible = response["sections"]
+    last = visible[-1] if visible else None
+    empty_last = {**last, "content": "", "content_truncated": True} if last and last["content"] else last
+
+    def encode_with_last(section: dict[str, Any] | None) -> str:
+        if section is not None:
+            visible[-1] = section
+        return encode()
+
+    def fit_last_content(limit: int, empty_chars: int) -> str:
+        original = encode_with_last(last)
+        if last is None or len(original) <= limit:
+            return original
+        content = last["content"]
+        room = limit - empty_chars
+        # The empty encoding already includes the quotes around the content.
+        length = bisect_right(
+            range(1, len(content)), False,
+            key=lambda n: len(json.dumps(content[:n], ensure_ascii=False)) - 2 > room,
+        )
+        return encode_with_last({**last, "content": content[:length], "content_truncated": True})
+
     shortened_sections_note = (
         "Use lcm_expand with node_id to open the sources of shortened or listed omitted sections. "
         "Pass session_id from the section or omitted_node_sessions for another session."
     )
-    nodes = [(section["node_id"], section["session_id"]) for section in sections]
-    nodes.extend(omitted_by_limit)
-    total = len(nodes)
+    incomplete_list_note = (
+        "Use lcm_expand by node_id (see section or omitted_node_sessions for session_id). "
+        "The ID list is incomplete. List a narrower period with date:YYYY-MM-DD or last Nh."
+    )
+    omitted = [
+        (section["node_id"], section["session_id"])
+        for section in sections[response["returned_sections"]:]
+    ]
+    omitted.extend(omitted_by_limit)
 
-    def set_previews(kept: int, length: int) -> None:
-        response["sections"] = [
-            dict(
-                section,
-                content=section["content"][:length],
-                content_truncated=len(section["content"]) > length,
-            )
-            for section in sections[:kept]
-        ]
-        response["returned_sections"] = kept
-
-    def encode_with_omissions(start: int, stop: int) -> str:
-        response["shortened_sections_note"] = shortened_sections_note
-        if start < total:
-            listed = nodes[start:stop]
+    def encode_with_omissions(count: int) -> str:
+        complete = count == len(omitted)
+        response["shortened_sections_note"] = (
+            shortened_sections_note if complete else incomplete_list_note
+        )
+        if omitted:
+            listed = omitted[:count]
             response["omitted_node_ids"] = [node_id for node_id, _ in listed]
             sessions = {node_id: sid for node_id, sid in listed if sid != current_session_id}
             if sessions:
                 response["omitted_node_sessions"] = sessions
             else:
                 response.pop("omitted_node_sessions", None)
-            if stop < total:
-                response["omitted_node_ids_truncated"] = True
-                response["shortened_sections_note"] = (
-                    "Use lcm_expand by node_id (see section or omitted_node_sessions for session_id). "
-                    "The ID list is incomplete. List a narrower period with date:YYYY-MM-DD or last Nh."
-                )
-            else:
-                response.pop("omitted_node_ids_truncated", None)
         else:
             response.pop("omitted_node_ids", None)
-            response.pop("omitted_node_sessions", None)
+        if complete:
             response.pop("omitted_node_ids_truncated", None)
-        return encode()
-
-    def fits(count: int, length: int) -> bool:
-        set_previews(count, length)
-        return len(encode_with_omissions(count, total)) <= cap
-
-    minimum = _RECENT_MIN_SMALL_PREVIEW_CHARS
-    if not fits(kept, minimum):
-        if fits(1, _RECENT_MIN_PREVIEW_CHARS):
-            minimum = _RECENT_MIN_PREVIEW_CHARS
-            # A header costs more than its ID and any session metadata that
-            # leave the complete omission list, so size grows with count.
-            kept = 1 + bisect_right(
-                range(2, kept + 1), False, key=lambda count: not fits(count, minimum),
-            )
         else:
-            kept = 1
-
-    set_previews(kept, minimum)
-    fitted = encode_with_omissions(kept, total)
-    if len(fitted) > cap:
-        # The full list has no flag and can be shorter than a partial list near
-        # completion. Keep the newest preview and search only flagged prefixes.
-        stop = kept + bisect_right(
-            range(kept + 1, total), False,
-            key=lambda stop: len(encode_with_omissions(kept, stop)) > cap,
-        )
-        fitted = encode_with_omissions(kept, stop)
-
-    def preview_overflows(length: int) -> bool:
-        set_previews(kept, length)
-        return len(encode()) > cap
-
-    if len(fitted) > cap:
-        # Keep the chosen omission prefix while shrinking the newest preview.
-        length = bisect_right(range(minimum), False, key=preview_overflows) - 1
-        if length < 0:
-            return json.dumps({"error": "lcm_recent response metadata exceeds the character limit"})
-        set_previews(kept, length)
+            response["omitted_node_ids_truncated"] = True
         return encode()
 
-    longest = max((len(section["content"]) for section in sections[:kept]), default=0)
-    upper = min(longest, cap)
-    if upper <= minimum:
-        return fitted
+    encode_with_omissions(0)
+    empty_chars = len(encode_with_last(empty_last))
+    if empty_chars > cap:
+        response.pop("shortened_sections_note")
+        response.pop("omitted_node_ids", None)
+        response.pop("omitted_node_ids_truncated", None)
+        empty_chars = len(encode())
+        if empty_chars <= cap:
+            return fit_last_content(cap, empty_chars)
+        return json.dumps({"error": "lcm_recent response metadata exceeds the character limit"})
 
-    # Each extra preview character grows the serialized section, including when
-    # a section becomes complete and its flag changes from true to false.
-    length = minimum + bisect_right(
-        range(minimum + 1, upper + 1), False, key=preview_overflows,
+    if not omitted:
+        return fit_last_content(cap, empty_chars)
+
+    reserve = min(_RECENT_OMITTED_ID_RESERVE_CHARS, cap - empty_chars)
+    fit_last_content(cap - reserve, empty_chars)
+
+    complete = encode_with_omissions(len(omitted))
+    if len(complete) <= cap:
+        return complete
+
+    # The complete list can be shorter than a flagged prefix. It was checked
+    # separately so the remaining sizes increase monotonically with count.
+    count = bisect_right(
+        range(1, len(omitted)), False,
+        key=lambda count: len(encode_with_omissions(count)) > cap,
     )
-    set_previews(kept, length)
-    return encode()
+    return encode_with_omissions(count)
 
 
 def lcm_recent(args: Dict[str, Any], **kwargs: Any) -> str:

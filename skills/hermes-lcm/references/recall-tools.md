@@ -136,7 +136,7 @@ Use Hermes `session_search` for host-tracked sessions that are not present in `l
 
 Use for `today`, `yesterday`, `Nd`, `week`, `month`, `date:YYYY-MM-DD`, or `last Nh`. Periods are UTC. Ready rollups are used only when they cover the entire requested window; otherwise the tool falls back to bounded summaries and reports provenance.
 
-In fallback mode, `total_sections` counts all sections in the window. Shortened sections carry `content_truncated`. `omitted_node_ids` lists sections left out, newest first. Open shortened or omitted sections with `lcm_expand(node_id=..., session_id=...)`, using the section's `session_id` or the matching entry in `omitted_node_sessions` for another session. If `omitted_node_ids_truncated` is true, the list is incomplete. Request a narrower period such as `date:YYYY-MM-DD` or `last Nh` to list sections for that period. Rollup mode is unchanged.
+In fallback mode, `total_sections` counts all sections in the window. The response shows sections newest first and marks a shortened final section with `content_truncated`. When space permits, `omitted_node_ids` lists omitted sections, newest first. Open shortened or omitted sections with `lcm_expand(node_id=..., session_id=...)`, using the section's `session_id` or the matching entry in `omitted_node_sessions` for another session. Request a narrower period such as `date:YYYY-MM-DD` or `last Nh` when `omitted_node_ids_truncated` is true or when `total_sections` exceeds `returned_sections` and the response has no ID list.
 
 For exact raw-message windows, use `lcm_grep` with explicit `time_from`/`time_to` instead.
 

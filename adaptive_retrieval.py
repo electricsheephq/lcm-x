@@ -551,7 +551,6 @@ def _extract_search_leads(
 ) -> list[SearchLead]:
     """Return bounded drill-down handles; leads can never close evidence slots."""
     found: dict[str, SearchLead] = {}
-    omitted_groups: list[tuple[list[Any], Any]] = []
     locator_keys = (
         "node_id",
         "store_id",
@@ -632,9 +631,6 @@ def _extract_search_leads(
                         context_chars=len(canonical),
                     ),
                 )
-            omitted_ids = value.get("omitted_node_ids")
-            if isinstance(omitted_ids, list):
-                omitted_groups.append((omitted_ids, value.get("omitted_node_sessions")))
             for key, item in value.items():
                 if key not in {"source_ref", "expand_args"}:
                     visit(item)
@@ -643,16 +639,6 @@ def _extract_search_leads(
                 visit(item)
 
     visit(payload)
-    # Keep inline leads first when the controller applies its lead cap.
-    for node_ids, sessions in omitted_groups:
-        if not isinstance(sessions, Mapping):
-            sessions = {}
-        for node_id in node_ids:
-            if type(node_id) is int:
-                visit({
-                    "node_id": node_id,
-                    "session_id": sessions.get(node_id, sessions.get(str(node_id))),
-                })
     return list(found.values())
 
 

@@ -322,10 +322,9 @@ def test_lcm_recent_limit_order_and_response_char_bound(recent_parts):
 
     assert len(raw) <= 20_000
     assert result["total_sections"] == 3
-    assert [section["node_id"] for section in result["sections"]] == [newest_id, middle_id]
+    assert [section["node_id"] for section in result["sections"]] == [newest_id]
     assert result["sections"][0]["content_truncated"] is True
-    assert result["sections"][1]["content"] == "middle"
-    assert result["omitted_node_ids"] == [oldest_id]
+    assert result["omitted_node_ids"] == [middle_id, oldest_id]
     assert result["truncated"] is True
 
 
