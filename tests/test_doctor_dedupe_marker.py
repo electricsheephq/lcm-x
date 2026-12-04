@@ -142,3 +142,21 @@ def test_mark_makes_progress_before_pruning(store, monkeypatch):
     first = mark_copies(store, batch_rows=1, max_batches=1)
     assert first["rows_hashed"] == 1 and not first["complete"] and calls == []
     assert mark_copies(store)["complete"] and calls == [1]
+
+
+def test_doctor_clean_removes_the_session_markers(store):
+    # Review (#2998): the doctor's session clean-up must drop markers like the store's session delete does.
+    from hermes_lcm import command
+    from hermes_lcm.dag import SummaryDAG
+
+    kept, copy = append(store), append(store)
+    other = append(store, session="other")
+    mark_copies(store)
+    dag = SummaryDAG(store.db_path)
+    try:
+        engine = SimpleNamespace(_store=store, _dag=dag, _session_id="active")
+        assert command._delete_clean_candidates_atomically(engine, {"session"})["messages_deleted"] == 2
+    finally:
+        dag.close()
+    rows = {row[0] for row in store.connection.execute("SELECT store_id FROM lcm_message_copy")}
+    assert rows == {other} and not {kept, copy} & rows
