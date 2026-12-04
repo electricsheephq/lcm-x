@@ -67,3 +67,15 @@ def test_write_metadata_is_not_consulted(monkeypatch):
             session_context_present=True,
             bound_session_id="",
         )) is expected
+
+
+@pytest.mark.parametrize("path", ["doctor dedupe mark", "doctor dedupe rehearse", "doctor dedupe rehearse users"])
+def test_new_dedupe_writes_require_session_ownership(path):
+    assert path in REGISTERED_PATHS
+    assert path in command_auth.WRITE_LCM_SUBCOMMANDS
+    assert path not in command_auth.READ_LCM_SUBCOMMANDS
+    invocation = CommandInvocation(
+        command=tuple(path.split()), session_context_present=True,
+        context_session_id="owner", bound_session_id="owner",
+    )
+    assert authorize(invocation) is Decision.ALLOW

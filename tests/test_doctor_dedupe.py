@@ -11,7 +11,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from hermes_lcm import ingest_ledger, maintenance
+from hermes_lcm import doctor_dedupe, ingest_ledger, maintenance
 from hermes_lcm.command import _ensure_inflight_table, handle_lcm_command
 from hermes_lcm.compaction import _CompressionState, _LeafState
 from hermes_lcm.config import LCMConfig
@@ -19,6 +19,7 @@ from hermes_lcm.dag import SummaryNode
 from hermes_lcm.engine import LCMEngine
 from hermes_lcm.entity_store import EntityStore
 from hermes_lcm.ingest_protection import protect_message_for_ingest
+from hermes_lcm.message_copy import mark_copies
 from hermes_lcm.vector_store import EmbeddingIdentity, VectorStore
 from tests.test_host_uid_shadow import _state_db
 
@@ -27,6 +28,10 @@ CONTENT = "café " * 1600
 HASH = sha256(CONTENT.encode()).hexdigest()
 TODO = "[Your active task list was preserved across context compression]\n- [>] 1. Review (in_progress)"
 SCAN = "doctor dedupe"
+MARK = f"{SCAN} mark"
+REHEARSE = f"{SCAN} rehearse"
+REHEARSE_USERS = f"{REHEARSE} users"
+RECEIPT_KEY = "doctor_dedupe_rehearsal:conversation"
 APPLY = "doctor dedupe apply"
 APPLY_USERS = f"{APPLY} users"
 
@@ -56,7 +61,7 @@ def host_list(engine, read):
 
 def append(engine, content=CONTENT, *, session="session", conversation="conversation", role="assistant", **fields):
     store_id = engine._store.append(
-        session, {"role": role, "content": content, **fields}, conversation_id=conversation,
+        session, {"role": role, "content": content, "timestamp": 12, **fields}, conversation_id=conversation,
     )
     with engine._store.atomic():
         engine._store.connection.execute("UPDATE messages SET timestamp=1 WHERE store_id=?", (store_id,))
@@ -83,7 +88,16 @@ def seed_copies(engine, content=CONTENT):
     cover(engine, covered)
     engine._lifecycle.advance_frontier("conversation", "session", covered[-1])
     removable = [append(engine, content) for _ in range(11)]
-    return covered, removable, append_tail(engine)
+    tail = append_tail(engine)
+    mark_copies(engine._store)
+    return covered, removable, tail
+
+
+def apply_rehearsed(engine, command=APPLY):
+    mark_copies(engine._store)
+    rehearsal = handle_lcm_command(REHEARSE_USERS if command == APPLY_USERS else REHEARSE, engine)
+    assert "status: rehearsal verified" in rehearsal, rehearsal
+    return handle_lcm_command(command, engine)
 
 
 def ids(conn, table, column="store_id"):
@@ -152,7 +166,7 @@ def seed_chunks(store, messages):
 
 
 @pytest.mark.parametrize("mapped", [False, True], ids=["absent", "mapping-veto"])
-def test_scan_reports_twenty_five_copies_without_changing_store(engine, monkeypatch, mapped):
+def test_apply_without_receipt_reports_selection_without_changing_store(engine, monkeypatch, mapped):
     covered, removable, _ = seed_copies(engine)
     mapped_ids = []
     if mapped:
@@ -175,10 +189,11 @@ def test_scan_reports_twenty_five_copies_without_changing_store(engine, monkeypa
     paths = [Path(f"{engine._store.db_path}{suffix}") for suffix in ("", "-wal")]
     before = [path.read_bytes() for path in paths]
 
-    result = handle_lcm_command(SCAN, engine)
+    result = handle_lcm_command(APPLY, engine)
 
     assert [path.read_bytes() for path in paths] == before
-    assert result.startswith("LCM doctor dedupe\n")
+    assert result.startswith("LCM doctor dedupe apply\n")
+    assert "selection changed since the rehearsal" in result and "deleted: 0" in result
     if mapped:
         assert mapped_ids == [removable[0], removable[0]]
         assert "copies=25 kept=15 removable=10 unproven=0" in result
@@ -197,16 +212,16 @@ def test_dedupe_scan_preserves_compress_placeholder_counts(engine):
     previous = {("tool", "synthetic placeholder", "call", "read"): 2}
     engine._current_compress_placeholder_identity_counts = previous.copy()
 
-    assert "removable=11" in handle_lcm_command(SCAN, engine)
+    assert "removable=11" in handle_lcm_command(APPLY, engine)
     assert engine._current_compress_placeholder_identity_counts == previous
 
 
 def test_dedupe_is_unproven_while_a_compress_registry_exists(engine):
     seed_copies(engine)
-    assert "removable=11" in handle_lcm_command(SCAN, engine)
+    assert "removable=11" in handle_lcm_command(APPLY, engine)
     engine._compress_occurrences = {}
     try:
-        text = handle_lcm_command(SCAN, engine)
+        text = handle_lcm_command(APPLY, engine)
     finally:
         engine._compress_occurrences = None
     assert "removable=0" in text
@@ -217,6 +232,8 @@ def test_dedupe_is_unproven_while_a_compress_registry_exists(engine):
 def test_dedupe_is_unproven_during_compaction_without_registry(engine, monkeypatch, starts_after_backup):
     covered, removable, tail = seed_copies(engine)
     engine._compress_occurrences = None
+    if starts_after_backup:
+        assert "rehearsal verified" in handle_lcm_command(REHEARSE, engine)
 
     def start_compaction():
         with engine._compaction_gate:
@@ -234,18 +251,17 @@ def test_dedupe_is_unproven_during_compaction_without_registry(engine, monkeypat
         start_compaction()
 
     try:
-        result = handle_lcm_command(APPLY if starts_after_backup else SCAN, engine)
+        result = handle_lcm_command(APPLY if starts_after_backup else REHEARSE, engine)
         if starts_after_backup:
             assert "deleted: 0" in result
-            assert "recheck: unproven (host list unavailable)" in result
+            assert "status: unproven (host list unavailable)" in result
         else:
-            assert "removable=0" in result
-            assert "unproven (host list unavailable)=11" in result
+            assert "status: compaction busy" in result and "deleted: 0" in result
         assert ids(engine._store.connection, "messages") == set(covered + removable + tail)
     finally:
         with engine._compaction_gate:
             engine._compaction_inflight = 0
-    assert "removable=11" in handle_lcm_command(SCAN, engine)
+    assert "removable=11" in handle_lcm_command(APPLY, engine)
 
 
 def test_apply_cleans_dependents_and_keeps_cold_cursor_proof(engine):
@@ -260,6 +276,7 @@ def test_apply_cleans_dependents_and_keeps_cold_cursor_proof(engine):
     with store.atomic():
         conn.executemany("UPDATE messages SET sender_id='synthetic', sender_source='test', observed_at=12, source='cli' "
                          "WHERE store_id=?", [(store_id,) for store_id in removable])
+        conn.execute("UPDATE messages SET source='cli' WHERE store_id=?", (covered[0],))
     timestamps = dict(conn.execute("SELECT store_id,timestamp FROM messages"))
     assert cold_cursor(conn, gone_attempt)[0]["k"] == 11
     assert cold_cursor(conn, live_attempt)[0]["k"] == 2
@@ -267,7 +284,7 @@ def test_apply_cleans_dependents_and_keeps_cold_cursor_proof(engine):
     for table in fts_tables:
         assert set(removable) <= ids(conn, table, "id")
 
-    result = handle_lcm_command(APPLY, engine)
+    result = apply_rehearsed(engine)
 
     assert result.startswith("LCM doctor dedupe apply\n")
     assert "deleted: 11" in result and CONTENT not in result
@@ -382,6 +399,7 @@ def test_apply_guards_keep_rows(engine, monkeypatch, guard, reason):
         append(engine, content)  # Make the uncovered rows a group without the nonidentical covered row.
         append_tail(engine)
     before = ids(conn, "messages")
+    mark_copies(engine._store)
 
     result = handle_lcm_command(APPLY, engine)
 
@@ -393,7 +411,7 @@ def test_apply_guards_keep_rows(engine, monkeypatch, guard, reason):
 
 def test_apply_is_idempotent(engine):
     seed_copies(engine)
-    result = handle_lcm_command(APPLY, engine)
+    result = apply_rehearsed(engine)
     assert result.startswith("LCM doctor dedupe apply\n")
     assert "deleted: 11" in result
     before = {p: p.read_bytes() for p in engine.backup_dir().glob("*.sqlite3")}
@@ -403,6 +421,7 @@ def test_apply_is_idempotent(engine):
 
 def test_apply_aborts_on_failed_backup(engine, monkeypatch):
     covered, removable, tail = seed_copies(engine)
+    assert "rehearsal verified" in handle_lcm_command(REHEARSE, engine)
 
     def fail(*args):
         raise OSError("synthetic backup failure")
@@ -417,6 +436,7 @@ def test_apply_aborts_on_failed_backup(engine, monkeypatch):
 
 def test_apply_rechecks_after_backup(engine, monkeypatch):
     covered, removable, tail = seed_copies(engine)
+    assert "rehearsal verified" in handle_lcm_command(REHEARSE, engine)
     backup_pair = maintenance._backup_pair
     added = []
 
@@ -431,12 +451,13 @@ def test_apply_rechecks_after_backup(engine, monkeypatch):
     result = handle_lcm_command(APPLY, engine)
 
     assert result.startswith("LCM doctor dedupe apply\n")
-    assert "deleted: 9" in result
-    assert ids(engine._store.connection, "messages") == set(covered + removable[:2] + tail + added)
+    assert "selection changed since the rehearsal" in result and "deleted: 0" in result
+    assert ids(engine._store.connection, "messages") == set(covered + removable + tail + added)
 
 
 def test_apply_rolls_back_on_delete_count_mismatch(engine):
     covered, removable, tail = seed_copies(engine)
+    assert "rehearsal verified" in handle_lcm_command(REHEARSE, engine)
     conn = engine._store.connection
     with engine._store.atomic():
         conn.execute(f"""
@@ -454,7 +475,7 @@ def test_apply_rolls_back_on_delete_count_mismatch(engine):
 
 def test_store_complete_walk_skips_deleted_positions(engine, caplog):
     covered, removable, tail = seed_copies(engine)
-    result = handle_lcm_command(APPLY, engine)
+    result = apply_rehearsed(engine)
     assert result.startswith("LCM doctor dedupe apply\n")
     assert "deleted: 11" in result
 
@@ -487,6 +508,8 @@ def start_live_session(engine, monkeypatch):
     engine._last_compacted_store_id = kept
     with store.atomic():
         store.connection.execute("UPDATE messages SET timestamp=1 WHERE store_id=?", (candidate,))
+        store.connection.execute("UPDATE messages SET observed_at=20 WHERE store_id=?", (kept,))
+    mark_copies(store)
     return historical, live, kept, candidate
 
 
@@ -504,7 +527,7 @@ def test_dedupe_host_visible_copy_is_protected(engine, monkeypatch):
     host_list(engine, lambda _, repair_alternation=False: deepcopy(view))
     assert engine._get_store_id_map_for_messages(view)[id(historical)] == candidate
     assert prepare_leaf(engine, view) == ("next", "")
-    scan = handle_lcm_command(SCAN, engine)
+    scan = handle_lcm_command(APPLY, engine)
     result = handle_lcm_command(APPLY, engine)
     assert "removable=0" in scan and "host listed=1" in scan
     assert "deleted: 0" in result and "host listed=1" in result
@@ -524,7 +547,7 @@ def test_dedupe_deletes_unlisted_copy_with_empty_and_short_host_rows(engine):
             {"id": "read-1", "type": "function", "function": {"name": "read", "arguments": "{}"}},
         ]},
         {"role": "tool", "content": "File contents", "tool_call_id": "read-1", "tool_name": "read"},
-        {"role": "assistant", "content": long_reply},
+        {"role": "assistant", "content": long_reply, "timestamp": 12},
         {"role": "user", "content": "Thanks."},
         {"role": "assistant", "content": "ok"},
         {"role": "user", "content": "What did the file say?"},
@@ -536,7 +559,7 @@ def test_dedupe_deletes_unlisted_copy_with_empty_and_short_host_rows(engine):
     bind(engine, listed_ids[-1])
     host_list(engine, lambda _, repair_alternation=False: deepcopy(listed))
 
-    result = handle_lcm_command(APPLY, engine)
+    result = apply_rehearsed(engine)
 
     assert f"removable_ids={candidate}" in result and "deleted: 1" in result
     assert "host listed=1" in result
@@ -583,8 +606,9 @@ def test_dedupe_transformed_host_text_is_protected(engine, shape):
         return [{"role": "assistant", "content": host, "tool_call_id": "synthetic-host-call"}]
 
     host_list(engine, read)
+    mark_copies(engine._store)
 
-    result = handle_lcm_command(APPLY, engine)
+    result = apply_rehearsed(engine) if shape == "short-contained" else handle_lcm_command(APPLY, engine)
     remaining = ids(engine._store.connection, "messages")
     if shape == "short-contained":
         assert "deleted: 1" in result and candidate not in remaining
@@ -604,6 +628,7 @@ def test_dedupe_redacts_raw_host_text_for_comparison(engine):
     append_tail(engine)
     host_list(engine, lambda _, repair_alternation=False: [dict(raw)])
 
+    mark_copies(engine._store)
     result = handle_lcm_command(APPLY, engine)
     assert "deleted: 0" in result and "host listed=1" in result
     assert candidate in ids(engine._store.connection, "messages")
@@ -619,6 +644,7 @@ def test_dedupe_unmatched_protected_content_is_unproven(engine, marker):
     candidate = append(engine, content)
     append_tail(engine)
 
+    mark_copies(engine._store)
     result = handle_lcm_command(APPLY, engine)
     assert "deleted: 0" in result and "unproven (protected content)=1" in result
     assert "removable=0 unproven=1" in result
@@ -633,6 +659,7 @@ def test_dedupe_non_text_content_is_kept(engine):
         conn.execute("UPDATE messages SET content=CAST(content AS BLOB) WHERE store_id IN (?,?)", (kept, candidate))
     append_tail(engine)
 
+    mark_copies(engine._store)
     result = handle_lcm_command(APPLY, engine)
     assert "deleted: 0" in result and "unproven (non-text content)=1" in result
     assert candidate in ids(conn, "messages")
@@ -653,13 +680,14 @@ def test_dedupe_protects_merged_users_from_repaired_host_list(engine):
         return [{"role": "user", "content": text} for text in texts]
 
     host_list(engine, read)
+    mark_copies(engine._store)
     result = handle_lcm_command(APPLY_USERS, engine)
     assert "deleted: 0" in result and "host listed=1" in result
     assert reads == [False, True]
     assert candidate in ids(engine._store.connection, "messages")
 
     show_merged = False
-    assert "deleted: 1" in handle_lcm_command(APPLY_USERS, engine)
+    assert "deleted: 1" in apply_rehearsed(engine, APPLY_USERS)
     assert candidate not in ids(engine._store.connection, "messages")
 
 
@@ -667,6 +695,7 @@ def test_dedupe_requires_host_reader_with_alternation_repair(engine):
     _, removable, _ = seed_copies(engine)
     host_list(engine, lambda _: [])
 
+    mark_copies(engine._store)
     result = handle_lcm_command(APPLY, engine)
     assert "deleted: 0" in result and "unproven (host list unavailable)=11" in result
     assert set(removable) <= ids(engine._store.connection, "messages")
@@ -681,7 +710,7 @@ def test_dedupe_host_list_unavailable(engine, read_fails):
         host_list(engine, unreadable)
     else:
         engine._host_session_db = None
-    for command in (SCAN, APPLY):
+    for command in (REHEARSE, APPLY):
         result = handle_lcm_command(command, engine)
         assert "removable=0" in result and "unproven (host list unavailable)=11" in result
     assert set(removable) <= ids(engine._store.connection, "messages")
@@ -700,6 +729,8 @@ def test_dedupe_host_list_is_reread_after_backup(engine, monkeypatch, read_fails
         return deepcopy(view)
 
     host_list(engine, read)
+    assert "rehearsal verified" in handle_lcm_command(REHEARSE, engine)
+    reads.clear()
     backup_pair = maintenance._backup_pair
 
     def back_up_then_list_copy(store, path):
@@ -710,7 +741,7 @@ def test_dedupe_host_list_is_reread_after_backup(engine, monkeypatch, read_fails
     result = handle_lcm_command(APPLY, engine)
     assert "deleted: 0" in result and "recheck_skipped: 11" in result
     if read_fails:
-        assert "recheck: unproven (host list unavailable)" in result
+        assert "status: unproven (host list unavailable)" in result
     assert reads == [("session", False), ("session", True), ("session", False)] + (
         [] if read_fails else [("session", True)]
     )
@@ -742,7 +773,7 @@ def test_dedupe_hidden_copy_preserves_same_lineage_cursor_and_leaf(engine, monke
                    chain=ingest_ledger.prefix_chain(salt, entries))
     assert cold_cursor(conn, attempt)[0]["k"] == len(proof_view)
 
-    assert "deleted: 1" in handle_lcm_command(APPLY, engine)
+    assert "deleted: 1" in apply_rehearsed(engine)
     assert ids(conn, "messages") == before
     views_after = list(conn.execute("SELECT * FROM ingest_views ORDER BY view_seq"))
     cold = LCMEngine(config=engine._config, hermes_home=engine._hermes_home)
@@ -773,10 +804,11 @@ def test_dedupe_users_require_explicit_apply_and_minimum_age(engine):
     young = engine._store.append("session", {"role": "user", "content": CONTENT}, conversation_id="conversation")
     append_tail(engine)
     conn = engine._store.connection
-    assert "needs `apply users`=1" in handle_lcm_command(SCAN, engine)
+    mark_copies(engine._store)
+    assert "needs `rehearse users` and `apply users`=1" in handle_lcm_command(REHEARSE, engine)
     assert "deleted: 0" in handle_lcm_command(APPLY, engine)
     assert {kept, old, young} <= ids(conn, "messages")
-    assert "deleted: 1" in handle_lcm_command(APPLY_USERS, engine)
+    assert "deleted: 1" in apply_rehearsed(engine, APPLY_USERS)
     assert {kept, young} <= ids(conn, "messages") and old not in ids(conn, "messages")
 
 
@@ -792,16 +824,16 @@ def test_dedupe_keeps_tool_call_group_members(engine, role, fields):
     candidate = append(engine, role=role, **fields)
     append_tail(engine)
 
-    for command in (APPLY_USERS, APPLY, SCAN):
+    mark_copies(engine._store)
+    for command in (APPLY_USERS, APPLY, REHEARSE):
         result = handle_lcm_command(command, engine)
         assert candidate in ids(engine._store.connection, "messages")
         assert "tool-call group (not handled)=2" in result
         assert "removable=0" in result
-        if command != SCAN:
-            assert "deleted: 0" in result
+        assert "deleted: 0" in result
 
 
-def test_dedupe_keeps_newest_when_selection_would_empty_bound_session(engine):
+def test_dedupe_keeps_session_with_only_cross_session_twins(engine):
     engine._config.fresh_tail_count = 0
     contents = (CONTENT, "another copy " * 700)
     earlier = [append(engine, content, session="earlier-session") for content in contents]
@@ -811,11 +843,12 @@ def test_dedupe_keeps_newest_when_selection_would_empty_bound_session(engine):
     later = append(engine, "later binding", session="later-session")
     bind(engine, later)
 
-    result = handle_lcm_command(APPLY, engine)
+    mark_copies(engine._store)
+    result = handle_lcm_command(REHEARSE, engine)
 
-    assert ids(engine._store.connection, "messages") == {*earlier, newest, later}
-    assert f"removable_ids={older}" in result and "deleted: 1" in result
-    assert "last row of session=1" in result
+    assert ids(engine._store.connection, "messages") == {*earlier, older, newest, later}
+    assert "deleted: 0" in result
+    assert result.count("not marked (run doctor dedupe mark)=1") == 2
 
 
 @pytest.mark.parametrize("enabled_command", [APPLY, APPLY_USERS])
@@ -824,8 +857,8 @@ def test_dedupe_flag_defaults_off_and_enables_both_forms(engine, monkeypatch, en
     _, removable, _ = seed_copies(engine)
     engine._config = LCMConfig.from_env()
     engine._config.fresh_tail_count = 2
-    assert "removable=11" in handle_lcm_command(SCAN, engine)
-    for command in (APPLY, APPLY_USERS):
+    assert "copies_marked: 24" in handle_lcm_command(SCAN, engine)
+    for command in (REHEARSE, REHEARSE_USERS, APPLY, APPLY_USERS):
         result = handle_lcm_command(command, engine)
         assert "LCM_DOCTOR_DEDUPE_APPLY_ENABLED" in result and "deleted: 0" in result
     assert set(removable) <= ids(engine._store.connection, "messages")
@@ -833,7 +866,7 @@ def test_dedupe_flag_defaults_off_and_enables_both_forms(engine, monkeypatch, en
     monkeypatch.setenv("LCM_DOCTOR_DEDUPE_APPLY_ENABLED", "true")
     engine._config = LCMConfig.from_env()
     engine._config.fresh_tail_count = 2
-    assert "deleted: 11" in handle_lcm_command(enabled_command, engine)
+    assert "deleted: 11" in apply_rehearsed(engine, enabled_command)
 
 
 @pytest.mark.parametrize(("command", "role"), [(APPLY, "assistant"), (APPLY_USERS, "user")])
@@ -854,10 +887,11 @@ def test_dedupe_only_applies_to_the_bound_session(engine, command, role):
         return []
 
     host_list(engine, read)
-    assert "other session (not handled)=1" in handle_lcm_command(SCAN, engine)
-    result = handle_lcm_command(command, engine)
+    mark_copies(engine._store)
+    assert "other session (not handled)=1" in handle_lcm_command(APPLY, engine)
+    result = apply_rehearsed(engine, command)
     assert "other session (not handled)=1" in result and "deleted: 1" in result
-    assert reads == ["session"] * 6
+    assert reads == ["session"] * 10
     remaining = ids(engine._store.connection, "messages")
     assert {other, kept} <= remaining and hidden not in remaining
 
@@ -874,9 +908,9 @@ def test_dedupe_keeps_rows_with_live_assertion_sources(engine):
         conn.execute(
             "INSERT INTO lcm_assertion_sources(source_store_id, invalidated_at, invalidation_reason) "
             "VALUES (?, 1.0, 'superseded')", (removable[1],))
-    text = handle_lcm_command(SCAN, engine)
+    text = handle_lcm_command(APPLY, engine)
     assert "live assertion source=1" in text and "removable=10" in text
-    assert "deleted: 10" in handle_lcm_command(APPLY, engine)
+    assert "deleted: 10" in apply_rehearsed(engine)
     assert removable[0] in ids(conn, "messages") and removable[1] not in ids(conn, "messages")
 
 
@@ -891,8 +925,165 @@ def test_dedupe_keeps_entity_and_note_citations(engine):
         note = entities.add_note("Synthetic note", cites=[removable[2]])
         entities.add_note("Synthetic retraction", kind="retraction", cites=[kept[0]],
                           retracts_store_ids=[removable[3]])
-        assert "deleted: 7" in handle_lcm_command(APPLY, engine)
+        assert "deleted: 7" in apply_rehearsed(engine)
         assert set(removable[:4]) <= ids(engine._store.connection, "messages")
         assert entities.get_note(note) is not None
     finally:
         entities.close()
+
+
+def test_dedupe_census_is_read_only_and_never_uses_host_evidence(engine, monkeypatch):
+    covered, removable, tail = seed_copies(engine)
+
+    def unexpected(*args):
+        pytest.fail("the marker census must not consult the host")
+
+    monkeypatch.setattr(doctor_dedupe, "_host_evidence", unexpected)
+    conn = engine._store.connection
+    conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+    paths = [Path(f"{engine._store.db_path}{suffix}") for suffix in ("", "-wal")]
+    before = [path.read_bytes() for path in paths]
+    result = handle_lcm_command(SCAN, engine)
+    assert [path.read_bytes() for path in paths] == before
+    for line in ("rows_total: 27", "rows_hashed: 27", "rows_unhashed: 0", "copies_marked: 24",
+                 'copies_by_role: {"assistant": 24}', "stale_markers: 0", "Run /lcm doctor dedupe mark"):
+        assert line in result
+    assert ids(conn, "messages") == set(covered + removable + tail)
+
+
+def test_dedupe_mark_works_with_opt_in_off_and_reports_resume(engine, monkeypatch):
+    engine._config.doctor_dedupe_apply_enabled = False
+    append(engine)
+    append(engine)
+    append_tail(engine)
+
+    def bounded_mark(store, *, time_budget_s):
+        assert time_budget_s == 20
+        return mark_copies(store, batch_rows=2, max_batches=1)
+
+    monkeypatch.setattr(doctor_dedupe, "mark_copies", bounded_mark)
+    assert "table_present: false" in handle_lcm_command(SCAN, engine)
+    marked = handle_lcm_command(MARK, engine)
+    assert "copies_marked: 1" in marked and "rows_remaining: 2" in marked and "again to resume" in marked
+    assert "complete: true" in handle_lcm_command(MARK, engine)
+    assert not engine.backup_dir().exists()
+
+
+@pytest.mark.parametrize(("observed", "reason"), [
+    ("unmarked", "not marked (run doctor dedupe mark)"),
+    (13, "unproven (distinct or unknown host time)"),
+    (None, "unproven (distinct or unknown host time)"),
+])
+def test_dedupe_requires_marker_and_same_known_occurrence(engine, observed, reason):
+    kept = append(engine)
+    cover(engine, [kept])
+    candidate = append(engine, timestamp=12 if observed == "unmarked" else observed)
+    append_tail(engine)
+    if observed != "unmarked":
+        mark_copies(engine._store)
+        assert "copies_marked: 1" in handle_lcm_command(SCAN, engine)
+    result = handle_lcm_command(REHEARSE, engine)
+    assert f"{reason}=1" in result and "deleted: 0" in result
+    assert "removable=0" in result
+    if observed != "unmarked":
+        assert "removable=0 unproven=1" in result
+    assert {kept, candidate} <= ids(engine._store.connection, "messages")
+    assert engine._store.read_metadata_json(RECEIPT_KEY) is None
+
+
+def test_rehearse_and_apply_use_exact_ids_and_keep_both_backups(engine):
+    covered, selected, tail = seed_copies(engine)
+    before = set(covered + selected + tail)
+    conn = engine._store.connection
+
+    rehearsal = handle_lcm_command(REHEARSE, engine)
+    assert "status: rehearsal verified" in rehearsal and "deleted: 0" in rehearsal
+    receipt = engine._store.read_metadata_json(RECEIPT_KEY)
+    backup = Path(receipt["backup_path"])
+    assert receipt == dict(
+        ids_sha256=sha256(json.dumps(selected).encode()).hexdigest(), count=len(selected), users=False,
+        session_id="session", conversation_id="conversation", max_store_id=max(before),
+        rehearsed_at=receipt["rehearsed_at"], backup_path=str(backup), verified=True,
+    )
+    assert f"removable_ids={','.join(map(str, selected))}" in rehearsal
+    assert ids(conn, "messages") == before
+    assert not list(backup.parent.glob("*.rehearsal.sqlite3"))
+    assert engine._compress_owner is None
+
+    apply = handle_lcm_command(APPLY, engine)
+    assert "deleted: 11" in apply and f"backup_path: {backup}\n" not in apply
+    assert ids(conn, "messages") == set(covered + tail)
+    assert engine._store.read_metadata_json(RECEIPT_KEY) is None
+    assert engine._compress_owner is None
+    with closing(sqlite3.connect(backup.as_uri() + "?mode=ro", uri=True)) as saved:
+        assert ids(saved, "messages") == before
+        assert saved.execute("SELECT value FROM metadata WHERE key=?", (RECEIPT_KEY,)).fetchone() is None
+
+
+@pytest.mark.parametrize("change", ["new-copy", "stale-receipt", "users", "session"])
+def test_apply_refuses_to_delete_when_rehearsal_no_longer_matches(engine, change):
+    seed_copies(engine)
+    assert "rehearsal verified" in handle_lcm_command(REHEARSE, engine)
+    store = engine._store
+    command = APPLY
+    if change == "new-copy":
+        append(engine)
+        append_tail(engine)
+        mark_copies(store)
+    elif change == "users":
+        command = APPLY_USERS
+    else:
+        receipt = store.read_metadata_json(RECEIPT_KEY)
+        if change == "stale-receipt":
+            receipt["rehearsed_at"] -= 25 * 3600
+        else:
+            receipt["session_id"] = "elsewhere"
+        store.write_metadata_json([RECEIPT_KEY], json.dumps(receipt))
+
+    before = ids(store.connection, "messages")
+    result = handle_lcm_command(command, engine)
+    assert "status: selection changed since the rehearsal" in result and "deleted: 0" in result
+    assert ids(store.connection, "messages") == before
+    assert len(list(engine.backup_dir().glob("*.sqlite3"))) == 1
+
+
+@pytest.mark.parametrize("busy", ["_compress_owner", "_compaction_inflight", "_compaction_closing"])
+def test_dedupe_rehearse_and_apply_refuse_busy_compaction(engine, monkeypatch, busy):
+    seed_copies(engine)
+    store = engine._store
+    assert "rehearsal verified" in handle_lcm_command(REHEARSE, engine)
+    before = ids(store.connection, "messages")
+    with monkeypatch.context() as patched:
+        patched.setattr(engine, busy, 1)
+        patched.setattr(doctor_dedupe, "_scan", lambda *args, **kwargs: pytest.fail("read before claiming ownership"))
+        for command in (REHEARSE, APPLY):
+            result = handle_lcm_command(command, engine)
+            assert "status: compaction busy" in result and "deleted: 0" in result
+        assert getattr(engine, busy) == 1
+    assert ids(store.connection, "messages") == before
+    assert len(list(engine.backup_dir().glob("*.sqlite3"))) == 1
+
+
+def test_failed_rehearsal_keeps_live_rows_and_backup_and_releases_owner(engine, monkeypatch):
+    covered, selected, tail = seed_copies(engine)
+    store = engine._store
+    with store.atomic():
+        store.connection.execute(f"""
+            CREATE TRIGGER change_synthetic_kept AFTER DELETE ON messages
+            BEGIN UPDATE messages SET content='changed' WHERE store_id={covered[0]}; END
+        """)
+    verify = doctor_dedupe._verify_rehearsal
+
+    def verify_with_owner(*args):
+        assert engine._compress_owner is not None
+        verify(*args)
+
+    monkeypatch.setattr(doctor_dedupe, "_verify_rehearsal", verify_with_owner)
+    result = handle_lcm_command(REHEARSE, engine)
+    assert "status: rehearsal failed" in result and "kept row verification failed" in result
+    assert engine._compress_owner is None
+    assert engine._compress_owner_depth == 0
+    assert store.read_metadata_json(RECEIPT_KEY) is None
+    assert ids(store.connection, "messages") == set(covered + selected + tail)
+    assert not list(engine.backup_dir().glob("*.rehearsal.sqlite3"))
+    assert len(list(engine.backup_dir().glob("*.sqlite3"))) == 1

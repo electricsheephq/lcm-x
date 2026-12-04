@@ -417,6 +417,70 @@ def delete_host_uid_bindings(conn: sqlite3.Connection, rows_sql: str, args: tupl
         conn.execute(f"DELETE FROM host_uid_bindings WHERE store_id IN ({rows_sql})", args)
 
 
+MESSAGE_COPY_TABLE = "lcm_message_copy"
+
+
+def ensure_message_copy_table(conn: sqlite3.Connection) -> None:
+    conn.execute(
+        f"CREATE TABLE IF NOT EXISTS {MESSAGE_COPY_TABLE} ("
+        "store_id INTEGER PRIMARY KEY, content_hash TEXT NOT NULL, copy_of INTEGER, marked_at REAL NOT NULL)"
+    )
+    conn.execute(
+        f"CREATE INDEX IF NOT EXISTS idx_lcm_message_copy_hash ON {MESSAGE_COPY_TABLE}(content_hash, store_id)"
+    )
+
+
+def message_copy_table_exists(conn: sqlite3.Connection) -> bool:
+    return conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", (MESSAGE_COPY_TABLE,)
+    ).fetchone() is not None
+
+
+def equal_message_content_sql(left: str, right: str) -> str:
+    """Compare the stored fields that contribute to a message's content hash."""
+    return " AND ".join(
+        f"{left}.{column} IS {right}.{column}"
+        for column in ("role", "content", "tool_call_id", "tool_calls", "tool_name")
+    )
+
+
+def same_message_copy_sql(left: str, right: str) -> str:
+    return (
+        f"{left}.session_id = {right}.session_id AND {left}.conversation_id IS {right}.conversation_id "
+        f"AND {left}.source IS {right}.source AND {equal_message_content_sql(left, right)}"
+    )
+
+
+def _hidden_copy_clause(conn, alias, time_from, time_to, *, canonical_filter=""):
+    if not message_copy_table_exists(conn):
+        return "", []
+    where = [
+        f"c.store_id = {alias}.store_id", "c.copy_of IS NOT NULL", f"k.store_id < {alias}.store_id",
+        same_message_copy_sql("k", alias),
+    ]
+    args = []
+    if time_from is not None:
+        where.append("k.timestamp >= ?")
+        args.append(time_from)
+    if time_to is not None:
+        where.append("k.timestamp <= ?")
+        args.append(time_to)
+    if canonical_filter:
+        where.append(canonical_filter)
+    return (
+        f"NOT EXISTS (SELECT 1 FROM {MESSAGE_COPY_TABLE} c JOIN messages k ON k.store_id = c.copy_of "
+        f"WHERE {' AND '.join(where)})",
+        args,
+    )
+
+
+def hidden_copy_clause(
+    conn: sqlite3.Connection, alias: str = "m", time_from=None, time_to=None,
+) -> tuple[str, list]:
+    """Keep candidate rows unless an earlier, byte-equal canonical is in scope."""
+    return _hidden_copy_clause(conn, alias, time_from, time_to)
+
+
 def delete_ingest_ledger_rows(conn: sqlite3.Connection, rows_sql: str, args: tuple = ()) -> None:
     """Join the caller's forget/purge transaction; never create absent ledger tables.
 
@@ -2986,7 +3050,7 @@ class MessageStore:
                     agent_operators: bool = False,
                     stemmed: bool = False,
                     matching_names: Collection[str] | None = None,
-                    _include_like_excerpt: bool = False, _memory=None) -> List[Dict[str, Any]]:
+                    _include_like_excerpt: bool = False, _memory=None, *, hide_copies: bool = False) -> List[Dict[str, Any]]:
         """FTS5 search across raw messages.
 
         Retrieval contract:
@@ -3026,6 +3090,7 @@ class MessageStore:
                 time_to=time_to,
                 exclude_session_ids=exclude_session_ids,
                 **({"matching_names": matching_names} if matching_names is not None else {}),
+                **({"hide_copies": True} if hide_copies else {}),
                 _include_excerpt=_include_like_excerpt, _memory=_memory,
             )
 
@@ -3076,6 +3141,11 @@ class MessageStore:
                 if time_to is not None:
                     where.append("m.timestamp <= ?")
                     args.append(time_to)
+                if hide_copies:
+                    copy_clause, copy_args = hidden_copy_clause(self._conn, "m", time_from, time_to)
+                    if copy_clause:
+                        where.append(copy_clause)
+                        args.extend(copy_args)
                 args.extend([fetch_limit, offset])
                 rows = _fetch_ranked_search_rows(
                     self._conn,
@@ -3136,6 +3206,7 @@ class MessageStore:
                     time_to=time_to,
                     exclude_session_ids=exclude_session_ids,
                     **({"matching_names": matching_names} if matching_names is not None else {}),
+                    **({"hide_copies": True} if hide_copies else {}),
                     _include_excerpt=_include_like_excerpt, _memory=_memory,
                 )
 
@@ -3180,7 +3251,7 @@ class MessageStore:
                      time_to: float | None = None,
                      exclude_session_ids: Collection[str] | None = None, *,
                      matching_names: Collection[str] | None = None,
-                     _include_excerpt: bool = False, _memory=None) -> List[Dict[str, Any]]:
+                     _include_excerpt: bool = False, _memory=None, hide_copies: bool = False) -> List[Dict[str, Any]]:
         # LIKE keeps every character the index cannot spell (emoji, punctuation)
         # because substring matching is the only way to find those rows.
         if _memory is not None:
@@ -3225,6 +3296,12 @@ class MessageStore:
             like_clauses.append("content LIKE ? ESCAPE '\\'")
             args.append(f"%{escape_like(term)}%")
         where.append("(" + " OR ".join(like_clauses) + ")")
+        if hide_copies:
+            copy_clause, copy_args = hidden_copy_clause(self._conn, "messages", time_from, time_to)
+            if copy_clause:
+                # Qualify the outer columns without aliasing the default-off SQL.
+                where.append(copy_clause)
+                args.extend(copy_args)
         base_args = list(args)
         normalized_sort = normalize_search_sort(sort)
         results: List[Dict[str, Any]] = []

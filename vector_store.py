@@ -38,6 +38,7 @@ from .db_bootstrap import (
 )
 from .sqlite_session import ConnectionPolicy, open_connection
 from .sqlite_util import _is_sqlite_locked_error
+from .store import _hidden_copy_clause
 
 logger = logging.getLogger(__name__)
 
@@ -1786,6 +1787,7 @@ class VectorStore:
         until: float | None,
         conversation_ids: Sequence[str] | None,
         source: str | None,
+        hide_copies: bool = False,
     ) -> tuple[list[str], Any]:
         """Load the FULL live sign-bit corpus for a chunk identity as a uint8 matrix.
 
@@ -1805,6 +1807,11 @@ class VectorStore:
         if source is not None:
             where.append("m.source = ?")
             args.append(str(source))
+        if hide_copies:
+            clause, copy_args = self._chunk_copy_clause(since, until, binary=True)
+            if clause:
+                where.append(clause)
+                args.extend(copy_args)
         with self._optional_temp_id_table(conversation_ids) as conversation_table:
             conversation_join = (
                 f"JOIN {conversation_table} c ON c.id = m.session_id"
@@ -2610,6 +2617,28 @@ class VectorStore:
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name='lcm_chunk_meta'"
         ).fetchone() is not None
 
+    def _chunk_copy_clause(self, since, until, *, binary=False):
+        # A partial canonical chunk backfill must leave the copy's unmatched
+        # spans reachable. The prescreen also needs a live binary entry.
+        binary_join = ""
+        if binary:
+            binary_join = (
+                "JOIN lcm_chunk_binary kb ON kb.chunk_id = km.chunk_id AND kb.identity_hash = km.identity_hash "
+                "AND typeof(kb.bits) = 'blob' AND length(kb.bits) = length(b.bits)"
+            )
+        return _hidden_copy_clause(self._conn, "m", since, until, canonical_filter=f"""
+            EXISTS (
+                SELECT 1 FROM lcm_chunk_meta km
+                JOIN lcm_chunk_vectors kv ON kv.chunk_id = km.chunk_id AND kv.identity_hash = km.identity_hash
+                JOIN lcm_embedding_profile kp ON kp.identity_hash = km.identity_hash
+                {binary_join}
+                WHERE km.store_id = k.store_id AND km.identity_hash = cm.identity_hash AND km.archived = 0
+                  AND km.chunk_index IS cm.chunk_index AND km.char_start IS cm.char_start
+                  AND km.char_end IS cm.char_end AND typeof(kv.vec) = 'blob'
+                  AND length(kv.vec) = CASE kp.dtype WHEN 'int8' THEN kp.dim + 4 ELSE kp.dim * 4 END
+            )
+        """)
+
     def _bounded_chunk_candidate_ids(
         self,
         identity_hash: str,
@@ -2619,6 +2648,7 @@ class VectorStore:
         conversation_ids: Sequence[str] | None,
         source: str | None,
         limit: int,
+        hide_copies: bool = False,
     ) -> list[str]:
         """Enumerate at most ``limit`` live chunk ids, most-recent-message first.
 
@@ -2651,6 +2681,11 @@ class VectorStore:
         if source is not None:
             where.append("m.source = ?")
             args.append(str(source))
+        if hide_copies:
+            clause, copy_args = self._chunk_copy_clause(since, until)
+            if clause:
+                where.append(clause)
+                args.extend(copy_args)
         args.append(int(limit))
         with self._optional_temp_id_table(conversation_ids) as conversation_table:
             conversation_join = (
@@ -2828,6 +2863,8 @@ class VectorStore:
         scan_budget_s: float = 0.0,
         deadline: float | None = None,
         revision_suffix: str | None = None,
+        *,
+        hide_copies: bool = False,
     ) -> KNNResult:
         """Chunk KNN with the summary coverage contract.
 
@@ -2881,6 +2918,7 @@ class VectorStore:
             unfiltered = (
                 since is None and until is None
                 and conversation_ids is None and source is None
+                and not hide_copies
             )
             try:
                 binary_ids, binary_matrix = self._cached_binary_matrix(
@@ -2894,6 +2932,7 @@ class VectorStore:
                             until=until,
                             conversation_ids=conversation_ids,
                             source=source,
+                            **({"hide_copies": True} if hide_copies else {}),
                         ),
                         deadline,
                     ),
@@ -2950,6 +2989,7 @@ class VectorStore:
                     conversation_ids=conversation_ids,
                     source=source,
                     limit=probe_limit,
+                    **({"hide_copies": True} if hide_copies else {}),
                 ),
                 scan_deadline,
             )

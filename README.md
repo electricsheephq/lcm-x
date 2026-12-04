@@ -656,18 +656,18 @@ Available commands:
 - `/lcm doctor clean` - read-only scan for obvious junk/noise session candidates
 - `/lcm doctor clean apply` - backup-first cleanup for safe pattern-matched
   candidates; requires `LCM_DOCTOR_CLEAN_APPLY_ENABLED=true`
-- `/lcm doctor dedupe` - read-only scan for byte-identical message copies of at
-  least 8,000 characters in the current conversation. Candidates in other
-  sessions are listed as `other session (not handled)`.
-- `/lcm doctor dedupe apply` - backs up the store before removing eligible copies
-  of plain assistant text in the bound session, stored at least one hour ago with an earlier,
-  summary-covered twin. Apply requires host UID evidence and a readable active
-  Hermes message list with no matching role and content while compaction is idle.
-  It protects covered and compacted rows, pins, citations, message relations,
-  tool-call groups, and the bound session's fresh tail. It always leaves at least
-  one row in the bound session.
-- `/lcm doctor dedupe apply users` - also includes eligible plain user text copies. Both
-  apply forms require `LCM_DOCTOR_DEDUPE_APPLY_ENABLED=true`.
+- `/lcm doctor dedupe` - read-only report of exact-copy markers across the store.
+- `/lcm doctor dedupe mark` - backfills stored hashes and copy markers in batches.
+  Repeat the command if it reports more rows to process. Marking preserves all
+  messages and keeps default search results intact.
+- `/lcm doctor dedupe rehearse [users]` - backs up the store and verifies the proposed
+  deletion on a temporary copy. By default only eligible plain assistant text is
+  selected. Add `users` to include eligible plain user text.
+- `/lcm doctor dedupe apply [users]` - takes a fresh backup and removes the exact
+  eligible selection from a verified rehearsal less than 24 hours old. Run both
+  commands with the same bound session and `users` choice. A changed selection
+  requires a fresh rehearsal. Both commands require `LCM_DOCTOR_DEDUPE_APPLY_ENABLED=true`
+  and idle compaction.
 - `/lcm doctor repair` - read-only SQLite/FTS repair diagnostics
 - `/lcm doctor repair apply` - backup-first SQLite/FTS repair
 - `/lcm doctor source` - read-only scan for legacy blank-source rows
@@ -679,6 +679,13 @@ Available commands:
   the active session
 - `/lcm rotate apply` - refused on Hermes (#1141); use `/compress here N`
 - `/lcm help` - command help
+
+Deletion eligibility requires a live marker, at least 8,000 characters, a
+stored age of at least one hour, and an earlier summary-covered copy with the
+same recorded host time. It also requires later host UID evidence and a
+readable active Hermes message list with no match. Covered and compacted rows,
+pins, citations, message relations, tool-call groups, and the bound session's
+fresh tail are protected. At least one row remains in the bound session.
 
 Apply paths are intentionally narrow and backup-first. Start with diagnostics
 before cleanup or repair.
@@ -796,7 +803,7 @@ describes index fallback and timestamp handling.
 | `LCM_DEPTH_TARGET_RATIO` | `0` | Stop a threshold sweep when the estimated whole prompt reaches this share of the model window. Env only, off at `0`, and active only below the compaction trigger. Active sweeps calibrate estimated token savings against the host prompt figure after subtracting booked fixed load, using a scale from 1 to 4. Setting the ratio also enables bounded catch-up with the default foreground budgets. Known issue with a target set: a pass can make more leaf calls, so each pass has more chances to meet [#2869](https://github.com/electricsheephq/lcm-x/issues/2869) (see the v0.31.0 release notes). |
 | `LCM_LARGE_OUTPUT_TRANSCRIPT_GC_ENABLED` | `false` | Removed in v0.30.0; parsed and ignored (#1246). Setting it true logs one warning per process; summarized tool rows are no longer rewritten |
 | `LCM_DOCTOR_CLEAN_APPLY_ENABLED` | `false` | Permit destructive `/lcm doctor clean apply` in trusted operator contexts |
-| `LCM_DOCTOR_DEDUPE_APPLY_ENABLED` | `false` | Permit backup-first duplicate cleanup in trusted operator contexts |
+| `LCM_DOCTOR_DEDUPE_APPLY_ENABLED` | `false` | Permit verified duplicate-deletion rehearsals and backup-first apply in trusted operator contexts |
 | `LCM_EMPTY_LIFECYCLE_GC_ENABLED` | `true` | Master toggle for automatic pruning of lifecycle rows for sessions that never ingested any messages or summary nodes |
 | `LCM_EMPTY_LIFECYCLE_GC_THRESHOLD` | `200` | Number of lifecycle rows at which the GC pass fires |
 | `LCM_EMPTY_LIFECYCLE_GC_MAX_AGE_HOURS` | `24` | Automatic GC only deletes empty lifecycle rows at least this old; set `0` only in trusted/test environments that intentionally want immediate empty-row pruning |

@@ -650,7 +650,7 @@ Useful environment variables:
 | `LCM_PROACTIVE_RECALL_BUDGET_TOKENS` | `500` | Hard token budget for the single injected block (1-3 items) |
 | `LCM_PROACTIVE_RECALL_PROVIDER` | empty | Embedding-provider override for the injection query only (e.g. keep a local `fastembed` provider offline even when search uses `voyage`). Empty reuses the main provider. The override provider must have embedded the corpus for its arms to return hits |
 | `LCM_DOCTOR_CLEAN_APPLY_ENABLED` | `false` | Permit destructive `/lcm doctor clean apply` in trusted operator contexts |
-| `LCM_DOCTOR_DEDUPE_APPLY_ENABLED` | `false` | Permit backup-first duplicate cleanup in trusted operator contexts |
+| `LCM_DOCTOR_DEDUPE_APPLY_ENABLED` | `false` | Permit verified duplicate-deletion rehearsals and backup-first apply in trusted operator contexts |
 | `LCM_EMPTY_LIFECYCLE_GC_ENABLED` | `true` | Master toggle for automatic pruning of lifecycle rows for sessions that never ingested any messages or summary nodes |
 | `LCM_EMPTY_LIFECYCLE_GC_THRESHOLD` | `200` | Number of lifecycle rows at which the GC pass fires (default 200 so fresh installs skip the work) |
 | `LCM_EMPTY_LIFECYCLE_GC_MAX_AGE_HOURS` | `24` | Automatic GC only deletes empty lifecycle rows at least this old; set `0` only in trusted/test environments that intentionally want immediate empty-row pruning |
@@ -1424,6 +1424,10 @@ Available commands:
 - `/lcm doctor clean apply` - backup-first cleanup for safe pattern-matched candidates; requires `LCM_DOCTOR_CLEAN_APPLY_ENABLED=true`
 - `/lcm doctor clean lifecycle` - read-only scan for lifecycle rows with zero messages/nodes
 - `/lcm doctor clean lifecycle apply` - backup-first cleanup of empty lifecycle rows; requires `LCM_DOCTOR_CLEAN_APPLY_ENABLED=true`
+- `/lcm doctor dedupe` - read-only counts of hashed, unhashed, marked and stale rows across the store
+- `/lcm doctor dedupe mark` - backfill hashes and exact-copy markers in batches. Repeat if rows remain. Marking preserves the message rows and default recall results.
+- `/lcm doctor dedupe rehearse [users]` - keep a backup and test the eligible deletion on a temporary copy. Add `users` to include eligible plain user text.
+- `/lcm doctor dedupe apply [users]` - make a fresh backup and delete the exact selection verified by a rehearsal from the past 24 hours. Use the same session and `users` option. A changed selection requires a new rehearsal. Both deletion commands require `LCM_DOCTOR_DEDUPE_APPLY_ENABLED=true` and idle compaction.
 - `/lcm doctor repair` - read-only SQLite/FTS repair diagnostics
 - `/lcm doctor repair apply` - backup-first SQLite/FTS repair
 - `/lcm doctor repair level3` - read-only scan for level 3 truncation fragments and the condensed nodes built on them (also `lcm_doctor` with `action: repair_level3`)
