@@ -57,14 +57,14 @@ _VOYAGE_DOCUMENT_TOKEN_BUDGET = int(
 # voyage-context-* /v1/contextualizedembeddings caps. Per the official docs
 # (2026-07) a single request allows at most 1,000 inputs (inner lists), 120K
 # total tokens across all inputs, and 16K total chunks across all inputs. The
-# chunk-grouping spec additionally bounds one document (a single inputs inner
-# list = one message's chunks) at 120K tokens and one chunk at 32K tokens.
+# reference says of each document's inner list: "The total number of tokens
+# in the list must not exceed 32,000 tokens."
 # A document above the per-doc budget is split into contiguous sub-documents;
 # a single chunk above the per-chunk cap is non-embeddable and skipped by the
 # backfill path (chunking already caps a chunk well below 32K, so this is only
 # a defensive guard).
 _VOYAGE_CONTEXT_MAX_CHUNK_TOKENS = 32_000
-_VOYAGE_CONTEXT_MAX_DOCUMENT_TOKENS = 120_000
+_VOYAGE_CONTEXT_MAX_DOCUMENT_TOKENS = 32_000
 _VOYAGE_CONTEXT_MAX_REQUEST_TOKENS = 120_000
 _VOYAGE_CONTEXT_MAX_REQUEST_CHUNKS = 16_000
 _VOYAGE_CONTEXT_DOCUMENT_TOKEN_BUDGET = int(
@@ -265,6 +265,29 @@ class VoyageError(EmbeddingProviderError):
         self.status_code = status_code
 
 
+class VoyageChunkRejectionBudgetExhausted(VoyageError):
+    """The last 400 and the indexes of the unsent pieces in its retry tree."""
+
+    def __init__(self, rejection: VoyageError, pending_indexes: tuple[int, ...]):
+        super().__init__(rejection.kind, str(rejection), status_code=rejection.status_code)
+        self.pending_indexes = pending_indexes
+
+
+class ChunkDispatchCallbacks:
+    """A dispatch hook that can also settle a definitive rejection."""
+
+    def __init__(
+        self,
+        before_dispatch: BeforeDispatch,
+        after_rejection: Callable[[VoyageError, bool], None],
+    ) -> None:
+        self.before_dispatch = before_dispatch
+        self.after_rejection = after_rejection
+
+    def __call__(self, indexes: tuple[int, ...]) -> None:
+        self.before_dispatch(indexes)
+
+
 @dataclass(frozen=True)
 class HttpResponse:
     status: int
@@ -356,17 +379,17 @@ def _is_local_embedding_provider(provider_name: str) -> bool:
     return str(provider_name or "").strip().lower() in _LOCAL_EMBEDDING_PROVIDERS
 
 
-def _automatic_chunks_allowed(config: Any) -> bool:
+def _automatic_chunks_allowed(config: Any, *, include_cloud: bool = False) -> bool:
     provider = str(getattr(config, "embedding_provider", "") or "").strip().lower()
     provider = embedding_provider_id(provider)
     if not _is_local_embedding_provider(provider):
-        return False
+        return include_cloud
     if provider != "ollama":
         return True  # FastEmbed runs in this process
     # Read the base URL exactly as resolve_provider/OllamaProvider do.
     base_url = str(
-        getattr(config, "ollama_base_url", "http://localhost:11434")
-    ).strip().rstrip("/") or "http://localhost:11434"
+        getattr(config, "ollama_base_url", "http://127.0.0.1:11434")
+    ).strip().rstrip("/") or "http://127.0.0.1:11434"
     return _is_loopback_url(base_url)
 
 
@@ -506,7 +529,11 @@ class _ResilientProvider:
             if not (isinstance(exc, VoyageError) and exc.kind == "auth"):
                 self.breaker.record_failure()
             raise
-        self.breaker.record_success()
+        # A caller handling a definitive rejection can return the error as
+        # data. Preserve the breaker state until a request actually succeeds
+        # or raises a failure.
+        if not isinstance(result, EmbeddingProviderError):
+            self.breaker.record_success()
         return result
 
 
@@ -653,7 +680,10 @@ class VoyageProvider(_ResilientProvider):
             else "[SKIPPED: response-processing deadline]"
         )
         logger.warning("Voyage embedding error status=%s body=%s", status, scrubbed)
-        return VoyageError(kind, f"Voyage embedding request failed ({status})", status_code=status)
+        error = VoyageError(kind, f"Voyage embedding request failed ({status})", status_code=status)
+        if status == 429 and (retry_after := _header(response.headers, "Retry-After")) is not None:
+            error.retry_after_s = _retry_after_seconds(retry_after)
+        return error
 
     def _request(
         self,
@@ -1036,13 +1066,14 @@ class VoyageProvider(_ResilientProvider):
         one inputs inner-list so voyage-context-* contextualizes them across the
         message, then each yielded :class:`EmbeddedDocumentBatch` still carries
         per-chunk flat indexes + vectors so the caller publishes every chunk as
-        its own independent row (the batch-publish + lease/inflight path is
-        unchanged).
+        its own independent row. Each request, including a smaller request
+        after a definitive rejection, gets its own dispatch hook call.
 
-        Oversize documents (> the per-doc token budget) are split into
-        contiguous sub-documents; a single chunk above the per-chunk cap is
-        recorded in ``last_skipped_documents`` and never dispatched. Requests
-        respect the 120K-token / 16K-chunk / 1,000-input caps.
+        Documents above the 28,800-token budget are split into contiguous
+        sub-documents to respect the 32,000-token limit per inner list. A
+        single chunk above the per-chunk cap is recorded in
+        ``last_skipped_documents`` and never dispatched. Requests have separate
+        120K-token / 16K-chunk / 1,000-input caps.
         """
         deadline = time.monotonic() + max(0.0, self.timeout)
         self.last_skipped_documents = []
@@ -1100,33 +1131,108 @@ class VoyageProvider(_ResilientProvider):
             max_inputs=self.max_batch_items,
         )
         for request in plan:
-            if _remaining() <= 0:
-                raise VoyageError("timeout", "Voyage operation deadline exceeded")
-            inputs = [[documents[d][c][1] for d, c in sub] for sub in request]
-            flat_indexes = tuple(
-                documents[d][c][0] for sub in request for d, c in sub
+            yield from self._embed_chunk_group_request(
+                [[documents[d][c] for d, c in sub] for sub in request],
+                deadline=deadline,
+                before_dispatch=before_dispatch,
             )
-            if before_dispatch is not None:
-                dispatch = partial(before_dispatch, flat_indexes)
-            else:
-                dispatch = None
-            nested = self._guarded(
-                lambda inputs=inputs, dispatch=dispatch, budget=_remaining(): (
-                    self._contextualized_request(
+
+    def _embed_chunk_group_request(
+        self,
+        request: list[list[tuple[int, str]]],
+        *,
+        deadline: float,
+        before_dispatch: BeforeDispatch | None,
+    ) -> Iterator[EmbeddedDocumentBatch]:
+        # Both split shapes form a binary tree with at most one leaf per
+        # chunk. Visit the left half first to preserve the planned order.
+        chunk_count = sum(map(len, request))
+        # ceil(log2(chunk_count)) + 1 allows for the root and a rejected leaf.
+        rejections_left = 4 * ((chunk_count - 1).bit_length() + 1)
+        pending = [request]
+        split_request = False
+        accepted_piece = False
+        first_rejection: VoyageError | None = None
+        while pending:
+            if time.monotonic() >= deadline:
+                raise VoyageError("timeout", "Voyage operation deadline exceeded")
+            piece = pending.pop()
+            flat_indexes = tuple(index for group in piece for index, _ in group)
+            inputs = [[text for _, text in group] for group in piece]
+            dispatch = (
+                partial(before_dispatch, flat_indexes)
+                if before_dispatch is not None else None
+            )
+            can_split = len(flat_indexes) > 1
+
+            def send() -> list[list[list[float]]] | VoyageError:
+                nonlocal rejections_left
+                try:
+                    return self._contextualized_request(
                         inputs,
                         input_type="document",
                         max_attempts=1 if before_dispatch is not None else _MAX_ATTEMPTS,
-                        deadline_budget_s=budget,
+                        deadline_budget_s=deadline - time.monotonic(),
                         before_transport=dispatch,
                     )
-                )
-            )
-            vectors = [vector for sub_vectors in nested for vector in sub_vectors]
+                except VoyageError as exc:
+                    if exc.kind != "bad_request" or exc.status_code != 400:
+                        raise
+                    rejections_left -= 1
+                    if rejections_left == 0:
+                        exhausted = VoyageChunkRejectionBudgetExhausted(
+                            exc,
+                            tuple(
+                                index
+                                for pending_piece in reversed(pending)
+                                for group in pending_piece
+                                for index, _ in group
+                            ),
+                        )
+                        if accepted_piece:
+                            # Preserve the breaker reset from the accepted piece.
+                            exhausted.__cause__ = exc
+                            return exhausted
+                        raise exhausted from exc
+                    if not (can_split or split_request):
+                        raise
+                    # The endpoint rejected this piece definitively. Let the
+                    # siblings run without changing the breaker count.
+                    return exc
+
+            outcome = self._guarded(send)
+            if isinstance(outcome, VoyageError):
+                if isinstance(outcome, VoyageChunkRejectionBudgetExhausted):
+                    raise outcome
+                if isinstance(before_dispatch, ChunkDispatchCallbacks):
+                    before_dispatch.after_rejection(outcome, can_split)
+                elif not can_split and first_rejection is None:
+                    first_rejection = outcome
+                if not can_split:
+                    continue
+                split_request = True
+                if len(piece) > 1:
+                    midpoint = len(piece) // 2
+                    pending.extend((piece[midpoint:], piece[:midpoint]))
+                else:
+                    chunks = piece[0]
+                    midpoint = len(chunks) // 2
+                    pending.extend(([chunks[midpoint:]], [chunks[:midpoint]]))
+                continue
+
+            vectors = [vector for sub_vectors in outcome for vector in sub_vectors]
             self._remember_dim(vectors)
+            accepted_piece = True
             yield EmbeddedDocumentBatch(
                 flat_indexes,
                 tuple(tuple(vector) for vector in vectors),
             )
+        # A lone rejection or budget exhaustion raises before this point.
+        # Only a completed split tree can reach here without an acceptance.
+        if split_request and not accepted_piece:
+            self.breaker.record_failure()
+        if first_rejection is not None:
+            raise first_rejection
 
     def _sleep_within_deadline(self, delay: float, deadline: float | None) -> bool:
         """Sleep ``delay`` only if it fits the absolute deadline; else give up.
@@ -1397,7 +1503,7 @@ class OllamaProvider(_ResilientProvider):
         model: str,
         *,
         config: LCMConfig | None = None,
-        base_url: str = "http://localhost:11434",
+        base_url: str = "http://127.0.0.1:11434",
         transport: HttpTransport | None = None,
         timeout: float = 3.0,
         sleeper: Callable[[float], None] = time.sleep,
@@ -1408,7 +1514,7 @@ class OllamaProvider(_ResilientProvider):
         self._model_id = str(model).strip()
         if not self._model_id:
             raise ValueError("Ollama embedding model must not be empty")
-        self.base_url = str(base_url).strip().rstrip("/") or "http://localhost:11434"
+        self.base_url = str(base_url).strip().rstrip("/") or "http://127.0.0.1:11434"
         self._transport = transport or _default_http_transport
         self.timeout = float(timeout)
         self._sleep = sleeper
@@ -1709,9 +1815,13 @@ class OpenAICompatibleProvider(_ResilientProvider):
                     f"OpenAI-compatible network error: {exc}"
                 ) from exc
             if not 200 <= response.status < 300:
-                raise EmbeddingProviderError(
+                error = EmbeddingProviderError(
                     f"OpenAI-compatible embedding request failed ({response.status})"
                 )
+                error.status_code = response.status
+                if response.status == 429 and (retry_after := _header(response.headers, "Retry-After")) is not None:
+                    error.retry_after_s = _retry_after_seconds(retry_after)
+                raise error
             remaining = (
                 None if deadline is None else deadline - time.monotonic()
             )
@@ -2057,7 +2167,7 @@ def resolve_provider(
     if embedding_provider_id(provider) == "ollama":
         return OllamaProvider(
             model, config=config,
-            base_url=getattr(config, "ollama_base_url", "http://localhost:11434"),
+            base_url=getattr(config, "ollama_base_url", "http://127.0.0.1:11434"),
             timeout=timeout,
             spend_guard=spend_guard,
         )

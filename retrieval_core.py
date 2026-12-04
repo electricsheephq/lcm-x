@@ -24,6 +24,7 @@ import threading
 import time
 from collections import OrderedDict
 from contextlib import contextmanager, nullcontext
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, Iterator, TYPE_CHECKING
 
@@ -564,24 +565,77 @@ def _hit_identity(hit: dict[str, Any]) -> tuple[str, Any]:
     return ("message", hit.get("store_id"))
 
 
+@dataclass
+class RecallCopyFamilies:
+    # None means the lookup was unavailable. An empty mapping is a successful read.
+    canonical: dict[int, int] | None = None
+    occurrences: dict[int, tuple[int, int, float | None]] = field(default_factory=dict)
+    grouped: int = 0
+
+
+def _union_recall_copy_groups(
+    entries: list[dict[str, Any]], rows: dict[int, dict[str, Any]],
+    groups: dict[tuple, list[dict[str, Any]]], positions: dict[int, int],
+    marked: dict[int, int],
+) -> list[list[dict[str, Any]]]:
+    """Connect ordinary replay groups and marked families by fused position."""
+    parents = list(range(len(entries)))
+
+    def root(index: int) -> int:
+        while parents[index] != index:
+            parents[index] = parents[parents[index]]
+            index = parents[index]
+        return index
+
+    def union(first: int, second: int) -> None:
+        parents[root(second)] = root(first)
+
+    first_by_family: dict[int, int] = {}
+    for index, family_id in marked.items():
+        union(first_by_family.setdefault(family_id, index), index)
+
+    for members in groups.values():
+        if len(members) < 2:
+            continue
+        # As in off mode, the entire content group must share one host time.
+        first, *rest = members
+        observed_at = rows[first["hit"]["store_id"]]["observed_at"]
+        if all(rows[member["hit"]["store_id"]]["observed_at"] == observed_at for member in rest):
+            for member in rest:
+                union(positions[id(first)], positions[id(member)])
+
+    combined: dict[int, list[dict[str, Any]]] = {}
+    for index, entry in enumerate(entries):
+        combined.setdefault(root(index), []).append(entry)
+    return list(combined.values())
+
+
 def collapse_duplicate_candidates(
     entries: list[dict[str, Any]], rows: dict[int, dict[str, Any]],
+    *, copy_families: RecallCopyFamilies | None = None,
 ) -> list[dict[str, Any]]:
     """Group exact message copies before delivery quotas, without changing rows.
 
     Keep the group's first ranked position and best-ranked representation,
     maximum fused score and union of best arm ranks. Missing source identity
-    degrades to ungrouped delivery. Singleton entries remain untouched.
+    degrades to ungrouped delivery. A lone member still carries its marked
+    family's occurrence metadata.
     """
+    canonical = (copy_families.canonical or {}) if copy_families is not None else {}
+    family_ids = copy_families.occurrences if copy_families is not None else ()
     groups: dict[tuple, list[dict[str, Any]]] = {}
+    marked: dict[int, int] = {}
     for index, entry in enumerate(entries):
         hit = entry["hit"]
-        row = rows.get(hit.get("store_id"))
+        store_id = hit.get("store_id")
+        row = rows.get(store_id)
         key: tuple = ("ungrouped", index)
+        is_message = hit.get("kind", hit.get("type")) != "summary" and hit.get("node_id") is None
+        family_id = canonical.get(store_id, store_id)
+        if is_message and family_id in family_ids:
+            marked[index] = family_id
         if (
-            hit.get("kind", hit.get("type")) != "summary"
-            and hit.get("node_id") is None
-            and row is not None
+            is_message and row is not None
             and row.get("session_id")
             and row.get("role")
             and isinstance(row.get("content"), str)
@@ -598,23 +652,43 @@ def collapse_duplicate_candidates(
             )
         groups.setdefault(key, []).append(entry)
     positions = {id(entry): index for index, entry in enumerate(entries)}
+    grouped_members = (
+        _union_recall_copy_groups(entries, rows, groups, positions, marked)
+        if marked else groups.values()
+    )
     output = []
-    for members in groups.values():
-        observed_ats = {
-            rows.get(member["hit"].get("store_id"), {}).get("observed_at")
-            for member in members
-        } - {None}
-        if len(observed_ats) > 1:
-            output.extend((positions[id(member)], member) for member in members)
-            continue
-        if len(members) == 1:
-            output.append((positions[id(members[0])], members[0]))
-            continue
-        representative = next((
-            member for member in members
-            if rows[member["hit"]["store_id"]].get("observed_at") is not None
-        ), members[0])
+    for members in grouped_members:
+        representative = members[0]
+        member_families = {
+            marked[positions[id(member)]] for member in members if positions[id(member)] in marked
+        } if marked else None
+        if not member_families:
+            observed_ats = {
+                rows.get(member["hit"].get("store_id"), {}).get("observed_at")
+                for member in members
+            } - {None}
+            if len(observed_ats) > 1:
+                output.extend((positions[id(member)], member) for member in members)
+                continue
+            if len(members) == 1:
+                output.append((positions[id(representative)], representative))
+                continue
+
         entry = {**representative, "hit": dict(representative["hit"]), "ranks": {}}
+        if member_families and copy_families is not None:
+            copy_families.grouped += len(members) - 1
+            occurrences = [copy_families.occurrences[family_id] for family_id in member_families]
+            _, latest_id, latest_timestamp = max(occurrences, key=lambda occurrence: occurrence[1])
+            entry["hit"]["copy_occurrences"] = {
+                "count": sum(count for count, _, _ in occurrences),
+                "latest_store_id": latest_id,
+                "latest_timestamp": latest_timestamp,
+            }
+            timestamps = [timestamp for _, _, timestamp in occurrences]
+            timestamps.extend(member["hit"].get("timestamp") for member in members)
+            entry["_prior_timestamp"] = max(
+                (value for value in timestamps if isinstance(value, (int, float))), default=0,
+            )
         entry["_rank_hit"] = members[0]["hit"]
         # Full content is identical, so another copy's verified excerpt can
         # cite the representative row too, including past the hydration cap.
@@ -649,14 +723,20 @@ def collapse_duplicate_hits(hits: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
 def duplicate_identity_rows(
     engine: "LCMEngine", entries: list[dict[str, Any]], *, deadline: float,
+    copy_families: RecallCopyFamilies | None = None,
 ) -> dict[int, dict[str, Any]]:
-    """One bounded read of full identity, never a SELECT per candidate."""
+    """Read full identity and optional marker metadata in bounded batches."""
     ids = list(dict.fromkeys(
         entry["hit"]["store_id"] for entry in entries
         if entry["hit"].get("kind") != "summary"
         and entry["hit"].get("store_id") is not None
     ))
-    if not ids or time.monotonic() >= deadline:
+    if not ids:
+        if (copy_families is not None and engine._store.connection is not None
+                and time.monotonic() < deadline):
+            copy_families.canonical = {}
+        return {}
+    if time.monotonic() >= deadline:
         return {}
     conn = None
     try:
@@ -664,7 +744,8 @@ def duplicate_identity_rows(
         conn = sqlite3.connect(uri, uri=True, timeout=max(0.001, deadline - time.monotonic()))
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA query_only=ON")
-        conn.set_progress_handler(lambda: int(time.monotonic() >= deadline), 1000)
+        read_deadline = deadline
+        conn.set_progress_handler(lambda: int(time.monotonic() >= read_deadline), 1000)
         placeholders = ",".join("?" for _ in ids)
         rows = conn.execute(
             "SELECT store_id, session_id, conversation_id, role, tool_call_id, tool_name, source, tool_calls, content, observed_at "
@@ -672,13 +753,59 @@ def duplicate_identity_rows(
         ).fetchall()
         if time.monotonic() >= deadline:
             return {}
-        return {int(row["store_id"]): dict(row) for row in rows}
+        identities = {int(row["store_id"]): dict(row) for row in rows}
+        if copy_families is not None and engine._store.connection is not None:
+            message_ids = [entry["hit"]["store_id"] for entry in entries
+                           if entry["hit"].get("kind", entry["hit"].get("type")) != "summary"
+                           and entry["hit"].get("node_id") is None
+                           and entry["hit"].get("store_id") in identities]
+            # Give the optional lookup half the remaining budget and leave
+            # the rest for normal delivery.
+            started = time.monotonic()
+            busy_ms = int((deadline - started) * 500)
+            if busy_ms > 0:
+                read_deadline = started + busy_ms / 1000
+                _read_recall_copy_families(
+                    conn, message_ids, copy_families, deadline=read_deadline, busy_ms=busy_ms,
+                )
+        return identities
     except (sqlite3.Error, OSError):
         # A failed identity read must never hide a potentially distinct row.
         return {}
     finally:
         if conn is not None:
             conn.close()
+
+
+def _read_recall_copy_families(
+    conn: sqlite3.Connection, ids: list[int], families: RecallCopyFamilies,
+    *, deadline: float, busy_ms: int,
+) -> None:
+    from . import message_copy
+    from .store import message_copy_table_exists
+
+    try:
+        if time.monotonic() >= deadline:
+            return
+        # Keep the canonical and occurrence reads on one snapshot.
+        conn.execute(f"PRAGMA busy_timeout={busy_ms}")
+        conn.execute("BEGIN")
+        canonical = message_copy.canonical_of(conn, ids)
+        if time.monotonic() >= deadline:
+            return
+        # An empty mapping also represents a missing table.
+        if not canonical and not message_copy_table_exists(conn):
+            return
+        kept_ids = set(canonical.values())
+        # A kept row can be the only candidate from its family.
+        lookup_ids = kept_ids | (set(ids) - canonical.keys())
+        occurrences = message_copy.copy_occurrences(conn, lookup_ids) if lookup_ids else {}
+        if time.monotonic() < deadline and kept_ids <= occurrences.keys():
+            families.canonical = canonical
+            families.occurrences = occurrences
+    except (sqlite3.Error, OSError):
+        # The ordinary duplicate stage still has its identity rows.
+        return
 
 
 def rrf_fuse(
@@ -885,7 +1012,9 @@ def apply_prior(
         hit = entry["hit"]
         rank_score = float(entry.get("rrf_score", 0.0))
         is_current = 1.0 if hit.get("session_id") in scope_ids else 0.0
-        recency = _lcm_recall_recency_boost(hit.get("timestamp"), now=now, floor=recency_floor)
+        recency = _lcm_recall_recency_boost(
+            entry.get("_prior_timestamp", hit.get("timestamp")), now=now, floor=recency_floor,
+        )
         entry["_final_score"] = rank_score * (1.0 + bias * is_current) * recency
     ordered.sort(
         key=lambda entry: (

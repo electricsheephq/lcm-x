@@ -37,7 +37,7 @@ tool, even when its flag is enabled. The manifest retains all 16 declarations.
 
 | Tool | Use |
 |------|-----|
-| `lcm_grep` | Search current-session raw messages and summaries. `mode='full_text'` is the byte-compatible default; `mode='semantic'` searches embedded summaries; `mode='hybrid'` combines full-text and semantic ranks with RRF. Set `exclude_current_session=true` or pass `exclude_session_ids` to remove sessions before candidate caps, fusion, and final ranking. Opt into `content_scope='externalized'` or `'both'` for bounded literal search over recoverable payload prefixes owned by the active session. Opt into `session_scope='all'` or `session_scope='session'` (with `session_id`) for bounded archive recovery over rows already present in `lcm.db`, including externally backfilled rows that may carry source strings such as `openclaw-lcm:*`; broader scopes return raw-message hits only in full-text mode and cannot search externalized payloads. Raw-message filters `role`, `time_from`, `time_to`, `source`, and `conversation_id` are pushed into the full-text query; when any is supplied, externalized payload results are omitted, and summary hits are omitted for the role/time filters so the filter contract stays exact. Use `session_search` for earlier separate sessions or broad cross-session recall. |
+| `lcm_grep` | Search current-session raw messages and summaries. `mode='full_text'` is the byte-compatible default; `mode='semantic'` searches embedded summaries; `mode='hybrid'` combines full-text and semantic ranks with RRF. Set `exclude_current_session=true` or pass `exclude_session_ids` to remove sessions before candidate caps, fusion, and final ranking. Opt into `content_scope='externalized'` or `'both'` for bounded literal search over recoverable payload prefixes owned by the active session. Opt into `session_scope='all'` or `session_scope='session'` (with `session_id`) for bounded archive recovery over rows already present in `lcm.db`, including externally backfilled rows that may carry source strings such as `openclaw-lcm:*`; broader scopes return raw-message hits only in full-text mode and cannot search externalized payloads. Raw-message filters `role`, `time_from`, `time_to`, `source`, and `conversation_id` are pushed into the full-text query; when any is supplied, externalized payload results are omitted, and summary hits are omitted for the role/conversation filters so the filter contract stays exact; with `time_from`/`time_to`, current-scope full-text search also returns summaries whose covered span overlaps the window (inclusive at both ends). Use `session_search` for earlier separate sessions or broad cross-session recall. |
 | `lcm_recall` | Search the agent's entire memory across ALL conversations and all time by meaning. Runs three arms over the whole local database — full-text raw messages, embedded summary KNN, and verbatim chunk KNN — removes sessions selected by `exclude_current_session` or `exclude_session_ids`, then fuses the remaining candidates with RRF, dedupes chunk hits against FTS by `store_id`, and applies a soft prior `final_score = rank_score × (1 + scope_bias × is_current_conversation) × recency_boost(half_life=30d, floor 0.5)`. `scope_bias` (0..1, default 0.5) and recency are ranking BOOSTS, never filters. `include` selects `all`/`summaries`/`verbatim`. An optional voyage `rerank-2.5-lite` stage (`LCM_RERANK_ENABLED`, default off) reorders the top window of candidates AFTER the scope/recency prior, as a pure rank-reorder (voyage relevance is never spliced onto the RRF scale); transient failures (no provider, network, deadline) skip silently to RRF order, while an embedding-privacy policy error propagates as an error instead. When embeddings are disabled or the vector corpora are empty the tool degrades to the full-text arm — including for `include='summaries'`, whose only vector arm is dead in that state, so a summaries request still returns full-text hits rather than nothing; a stale cloud identity preserves the full-text arm and reports `embedding_identity_stale:`, while invalid-policy, residual-blocked, and dispatch-drift errors still raise (#370). Each hit carries an `expand_hint`: verbatim excerpts get `lcm_expand(store_id=..., content_offset=...)`, current-session summary hits get `lcm_expand(node_id=...)`, and cross-session summary hits get `lcm_expand(node_id=..., session_id=...)`. Every verbatim message hit, in both `detail='snippets'` and `detail='answer_ready'`, also carries `event_time` (ISO 8601 UTC to the second, e.g. `2024-03-20T13:45:30Z`) when the row has a host observation time (`messages.observed_at`), plus `event_time_source` (e.g. `host_message_timestamp`) when that is recorded; rows without one, such as imported history, carry neither key, and the hit `timestamp` stays LCM's write time. Summary hits do not carry the fields, and they change neither ranking nor `content`. A missing `event_time` means no recorded time only when the response has no `event_time_unavailable` marker: when the event-time read was skipped because the request deadline was spent, or failed, the response carries `event_time_unavailable: true` and `event_time_unavailable_reason` (`deadline` or `read_error`), and the hits it covered carry no event-time fields. The fields never cost a hit under the response cap: the cap sizes the whole response without them, and a response over the cap with them loses the fields, lowest-ranked hit first, before any hit, with reason `response_cap` (left out only when the marker itself would be what evicts a hit). The read is bounded by `recall_query_timeout_s` and never extends the call. Use `lcm_grep(mode='full_text')` for exact text in a known range and `lcm_load_session` for full transcripts. |
 | `lcm_query_state` | Query the feature-flagged same-DB V4 assertion sidecar by canonical subject, optional predicate/kind/scope/speaker, and optional as-of boundary. Returns typed lifecycle state with exact message store IDs, character spans, hashes, and quotes. It preserves unresolved conflicts and never treats recency alone as supersession. |
 | `lcm_compute` | Execute a question-derived, provider-neutral date/count/sum/difference/order/latest-state operation over exact raw spans or assertion IDs. Values, units, labels, keys, dates, operand order, completeness, and final wording are validated; unsupported or ambiguous inputs return an evidence-only fallback. |
@@ -60,6 +60,30 @@ selection and response caps. Untimed hits and summaries follow timed hits in
 score order; ties keep score order. The default `score` preserves existing output.
 Only time mode adds `provenance.delivery_order: "time"`; session delivery and
 internal recall consumers keep their existing order.
+
+#### Grouping marked copies
+
+Set the environment variable `LCM_RECALL_HIDE_COPIES=all` to group live
+marked message copies in an agent's own `lcm_recall` after the search arms
+have run. The default `off` keeps the existing same-host-time replay grouping.
+Populate markers with `/lcm doctor dedupe mark`. The first fused member of a
+family represents it, even when the original row lies outside the candidate
+pool. Unmarked replays join a marked family only through ordinary grouping
+when the entire content group shares one known host timestamp, and session
+delivery omits the copy-filter status receipt. Other candidate IDs appear in
+`duplicate_store_ids`. Grouping does not refill an arm's candidate slots.
+
+- A marked family hit carries `copy_occurrences` with `count` of live marked
+  copies, `latest_store_id`, and `latest_timestamp` (the storage time of that
+  copy). Ranking uses the later of this time and the candidate members' storage
+  times. The representative retains its own `timestamp` and citation.
+- `provenance.copy_filter` reports `{"mode":"all","status":"applied","grouped":N}`
+  with the number of folded candidates and is omitted if no candidates are
+  folded and the receipt would exceed the response cap. The status is `skipped_delivery_mode`
+  for time-ordered delivery, adjacent replies, later statements,
+  a nonzero session floor, or a `seen_refs` cursor. It is
+  `skipped_marker_unavailable` when a needed marker read is unavailable.
+  Internal calls and the read-only reader follow existing grouping.
 
 Set `recall_guidance: v2` (env `LCM_RECALL_GUIDANCE=v2`; default `v1`) to
 give the model guidance for questions spanning several conversations. The engine,
@@ -235,11 +259,14 @@ ranking. Excluding the only session selected by `session_scope='current'` or
 Within the current session, `source` filters raw rows directly and filters
 summary nodes by descendant raw-message source lineage. `unknown` is a real
 source value, not a wildcard. Legacy blank-source rows are treated as `unknown`.
-`role`, `time_from`, and `time_to` are raw-message filters and are applied in the
-message search query before result limiting. `time_from` and `time_to` accept Unix
-seconds or timezone-aware ISO 8601 strings; naive ISO strings are rejected so the
-same query means the same thing across machines. When a raw-message filter is
-active, `lcm_grep` returns raw rows only and reports `summary_results_omitted`.
+The `lcm_grep` message search query applies `role`, `time_from`, and `time_to`
+before result limiting.
+`time_from` and `time_to` accept Unix seconds or timezone-aware ISO 8601 strings;
+naive ISO strings are rejected so the same query means the same thing across
+machines.
+Current-scope full-text search also returns summaries whose covered span overlaps
+the time window, inclusive at both ends. With a `role` or `conversation_id` filter,
+it returns only raw message hits and reports `summary_results_omitted`.
 
 ### Full-text, semantic, and hybrid modes
 
@@ -464,12 +491,16 @@ key is absent otherwise.
 
 A backlog recorded by the last embedding backfill pass also sets `degraded: true`
 with a `summary semantic index catching up` or `chunk semantic index catching up`
-reason (and remaining rows when known). The record is per corpus and embedding
-identity; completing catch-up clears it. Non-FastEmbed uncertain rows instead report
+reason. The summary reason includes `(N rows not yet embedded)` when the count is
+known. The record is per corpus and embedding identity, and completing catch-up
+clears it. Non-FastEmbed uncertain rows instead report
 `<corpus> semantic index has N rows awaiting /lcm embed backfill --apply --retry-uncertain --corpus <summary|chunks>`.
-Ingest marks an existing chunk record when automatic chunk passes cannot run;
-a manual backfill clears it. Ordinary automatic ingest lag and no recorded pass
-add no reason. Recall uses a keyed metadata
+On cloud stores with an existing chunk record, an append sets the
+`chunk semantic index catching up` marker. Active cloud catch-up clears it
+when the backlog is covered. For inactive cloud catch-up and remote Ollama,
+only manual chunk backfill clears the marker and only `--retry-uncertain` resends
+uncertain rows.
+Recall uses a keyed metadata
 lookup, without counting corpus rows; coverage enums still describe the kNN scan.
 
 ### Privacy-policy errors are not a degrade

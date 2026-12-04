@@ -932,6 +932,7 @@ def companion_enable_command() -> str:
 _ENV_CHOICES = {
     "recall_delivery_unit": (("hits", "session"), str.lower, "ignored; using 'hits'"),
     "recall_delivery_order": (("score", "time"), str.lower, "ignored; using 'score'"),
+    "recall_hide_copies": (("off", "all"), str.lower, "ignored; using 'off'"),
     "embedding_provider": (
         tuple(spelling for spellings in EMBEDDING_PROVIDER_SPELLINGS.values() for spelling in spellings),
         str.lower, "provider resolution raises ProviderUnavailable when requested",
@@ -1071,6 +1072,7 @@ ENV_FIELD_SPECS: tuple[_EnvFieldSpec, ...] = (
     _EnvFieldSpec("recall_reference_strict", "LCM_RECALL_REFERENCE_STRICT", bool),
     _EnvFieldSpec("recall_delivery_unit", "LCM_RECALL_DELIVERY_UNIT", str),
     _EnvFieldSpec("recall_delivery_order", "LCM_RECALL_DELIVERY_ORDER", str),
+    _EnvFieldSpec("recall_hide_copies", "LCM_RECALL_HIDE_COPIES", str),
     _EnvFieldSpec("recall_summary_event_time", "LCM_RECALL_SUMMARY_EVENT_TIME", bool),
     _EnvFieldSpec("recall_adjacent_reply", "LCM_RECALL_ADJACENT_REPLY", bool),
     _EnvFieldSpec("recall_snippet_window_hits", "LCM_RECALL_SNIPPET_WINDOW_HITS", int),
@@ -1111,6 +1113,8 @@ ENV_FIELD_SPECS: tuple[_EnvFieldSpec, ...] = (
     _EnvFieldSpec("recall_query_timeout_s", "LCM_RECALL_QUERY_TIMEOUT_S", float),
     _EnvFieldSpec("embedding_backfill_timeout_s", "LCM_EMBEDDING_BACKFILL_TIMEOUT_S", float),
     _EnvFieldSpec("embedding_max_batch_items", "LCM_EMBEDDING_MAX_BATCH_ITEMS", int),
+    _EnvFieldSpec("embedding_request_fill", "LCM_EMBEDDING_REQUEST_FILL", float),
+    _EnvFieldSpec("embedding_auto_catchup_enabled", "LCM_EMBEDDING_AUTO_CATCHUP_ENABLED", bool),
     _EnvFieldSpec("embedding_query_spend_max_calls", "LCM_EMBEDDING_QUERY_SPEND_MAX_CALLS", int),
     _EnvFieldSpec("embedding_query_spend_window_seconds", "LCM_EMBEDDING_QUERY_SPEND_WINDOW_SECONDS", float),
     _EnvFieldSpec("embedding_query_spend_backoff_seconds", "LCM_EMBEDDING_QUERY_SPEND_BACKOFF_SECONDS", float),
@@ -1159,6 +1163,7 @@ _SOURCE_TRACKED_ENV_FIELDS = frozenset({
     "summary_timeout_ms",
     "summary_prompt_version",
     "stub_first_exit_target_ratio",
+    "embedding_request_fill",
     "depth_target_ratio",
     "summary_prefix_target_ratio",
     "turn_start_defer_ceiling",
@@ -1465,6 +1470,7 @@ class LCMConfig:
     recall_reference_strict: bool = True
     recall_delivery_unit: str = "hits"
     recall_delivery_order: str = "score"
+    recall_hide_copies: str = "off"
     # Opt-in: model-called lcm_recall summary hits carry event_time_start/end,
     # the MIN/MAX host observed_at over all their source messages (never write
     # time). Default-off keeps every response byte-identical.
@@ -1525,7 +1531,7 @@ class LCMConfig:
     # conversational (default) | heads | full. Unknown values degrade to the
     # default in the chunker's normalize_content_policy.
     embedding_content_policy: str = "conversational"
-    ollama_base_url: str = "http://localhost:11434"
+    ollama_base_url: str = "http://127.0.0.1:11434"
     embedding_base_url: str = ""
     embedding_api_key_env: str = "LCM_EMBEDDING_API_KEY"
     embedding_query_timeout_s: float = 3.0
@@ -1542,6 +1548,8 @@ class LCMConfig:
     # Voyage caps a single embeddings request at 1000 input items; document
     # batches split at this many items in addition to the token budget.
     embedding_max_batch_items: int = 1000
+    # Share of Voyage's request limits for manual chunk backfill (0 = off).
+    embedding_request_fill: float = 0.0
     # Sliding-window spend guard for the latency-sensitive QUERY embedding path
     # (resolve_provider(for_backfill=False)). The historical hardcoded default
     # was 60 calls / 60s window / 60s backoff -- a backfill-economy control that
@@ -1632,6 +1640,7 @@ class LCMConfig:
     # Below this share of the model window, wait until turn start to compact. Zero disables deferral.
     # Appended last so positional LCMConfig(...) construction keeps every earlier field's position.
     turn_start_defer_ceiling: float = 0.0
+    embedding_auto_catchup_enabled: bool = True
 
     def __post_init__(self):
         self.turn_start_defer_ceiling = _parse_turn_start_defer_ceiling(
@@ -1933,6 +1942,15 @@ class LCMConfig:
                        "(must be >= 0 and <= 1)")
             c.stub_first_exit_target_ratio, source = LCMConfig.stub_first_exit_target_ratio, "default"
         _record("stub_first_exit_target_ratio", source, warning)
+        fill_key = "LCM_EMBEDDING_REQUEST_FILL"
+        c.embedding_request_fill, source, warning = _parse_float_env_with_source(
+            fill_key, c.embedding_request_fill
+        )
+        if not 0 <= c.embedding_request_fill <= 1:
+            warning = (f"invalid env {fill_key}={c.embedding_request_fill!r} ignored "
+                       "(must be >= 0 and <= 1)")
+            c.embedding_request_fill, source = LCMConfig.embedding_request_fill, "default"
+        _record("embedding_request_fill", source, warning)
         for name, key in (
             ("depth_target_ratio", "LCM_DEPTH_TARGET_RATIO"),
             ("summary_prefix_target_ratio", "LCM_SUMMARY_PREFIX_TARGET_RATIO"),
@@ -1984,6 +2002,9 @@ class LCMConfig:
         c.recall_delivery_order = c.recall_delivery_order.strip().lower()
         if c.recall_delivery_order not in ("score", "time"):
             c.recall_delivery_order = "score"
+        c.recall_hide_copies = c.recall_hide_copies.strip().lower()
+        if c.recall_hide_copies not in ("off", "all"):
+            c.recall_hide_copies = "off"
         # The environment (applied above) wins; otherwise lcm.recall_summary_event_time.
         raw, source = _lcm_config_string_with_source(
             "LCM_RECALL_SUMMARY_EVENT_TIME", "recall_summary_event_time", "", env=env)

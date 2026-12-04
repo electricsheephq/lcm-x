@@ -16,6 +16,7 @@ and results), externalized.resolve (externalized payloads) and multiset.split_su
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -54,6 +55,12 @@ MESSAGE_SESSION = re.compile(r"\bsession=([^\s,;)]+)")
 # within this window around the request (seconds before, after): some log formats have one-second resolution, and
 # the compaction follows the request after the summary model call.
 COMPRESS_REQUEST_WINDOW = (2.0, 120.0)
+# A merged carrier is tied to its compaction only by driver events (``host_expected``): a compress_result of its session
+# with compactions >= 1 at most this many seconds after its stamp (X12's first run: 0.033 to 0.055 s), and no driver
+# turn event of its session within TURN_GUARD_S of its stamp (the turn before a manual compress ended 11.6 s or more
+# before it). A compaction with no such result (an automatic one, or one without --events) leaves a hand check.
+COMPRESS_RESULT_WINDOW_S = 2.0
+TURN_GUARD_S = 3.0
 LCM_LOGGER = re.compile(r"(?:^|\.)hermes_lcm(?:_x)?(?:\.|$)")
 COMPACTION = re.compile(r"LCM compaction #\d+:")  # compaction.py:2910, one line per published LCM pass
 # A session LCM classes AUXILIARY (stores nothing): engine.py:2770's late reclassification, and the #2042 session
@@ -86,6 +93,7 @@ ROUTE_2305 = "persisted_batch"  # at cursor 0: reconcile.py "persisted ambiguous
 TAIL_RULES = frozenset({"digest", "off", "no_ledger", "salt_changed", "read_failed"})
 EVENT_KINDS = ("restart_cold", "restart_cold_shared", "restart_warm", "undo_resend", "delegate_prompt",
                "compress_request", "compress_request_failed")
+DRIVER_MARKS = ("compress_result", "turn")  # what ties a merged carrier to its compaction (host_expected)
 RESTARTS = ("restart_cold", "restart_cold_shared", "restart_warm")
 
 
@@ -231,7 +239,45 @@ def verified_summary_head_store_ids(rows, strip):
                   if isinstance(content, str) and content and strip(content, session) == "")
 
 
-def in_place_carried_ids(rows, strip, prefixes):
+# The host's todo snapshot (hermes-agent tools/todo_tool.py TodoStore.format_for_injection, 97-124 at the CI pin): the
+# header, then one line per kept item, "{two spaces per depth}- {marker} {id}. {content} ({status})", the marker
+# fixed by the status. LCM-X parses the same shape (reconcile.py _TODO_ITEM_LINE_RE, _TODO_ITEM_END_RE).
+TODO_ITEM = re.compile(r"(?:  )*- (\[[ x>~]\]) \S(?:.*\S)?\. .+ \((pending|in_progress|completed|cancelled)\)")
+TODO_MARKERS = {"pending": "[ ]", "in_progress": "[>]", "completed": "[x]", "cancelled": "[~]"}
+
+
+def sent_text_may_be(event, want):
+    """Whether a driver turn event may have sent the text ``want`` (normalized): by the event's ``prompt_sha256`` when the
+    driver recorded one, else by its bank prompt (``prompt=<index>`` in its detail) with the placeholders read as any
+    text. An event that tells neither is taken as the same text: a hand check, never a guess."""
+    if event.get("prompt_sha256"):
+        return event["prompt_sha256"] == hashlib.sha256(want.encode()).hexdigest()
+    m = re.search(r"\bprompt=(\d+)\b", str(event.get("detail") or ""))
+    if not m:
+        return True
+    from bench.instruments.gate_kit import drive  # here, not at the top: the driver imports this module
+    ix = int(m.group(1))
+    if not 0 <= ix < len(drive.BANK):
+        return True
+    pattern = re.sub(r"\\\{(?:workdir|long:\d+)\\\}", lambda _m: "(?s:.+)", re.escape(drive.BANK[ix][1].strip()))
+    return re.fullmatch(pattern, want, flags=re.S) is not None
+
+
+def todo_snapshot(text, header):
+    """Whether ``text`` is exactly a host todo snapshot: the header line, then one or more item lines, each marker
+    the one its status takes. Anything else (user prose, a row the host glued behind it, the pruned-skill reload
+    notice) is not a snapshot."""
+    lines = text.split("\n")
+    if len(lines) < 2 or lines[0] != header:
+        return False
+    for line in lines[1:]:
+        m = TODO_ITEM.fullmatch(line)
+        if not m or TODO_MARKERS[m.group(2)] != m.group(1):
+            return False
+    return True
+
+
+def in_place_carried_ids(rows, strip, prefixes, todo=None, claims=None):
     """Same-session copies at EVERY in-place compaction, in host id order, even if later archived.
 
     A compaction archives the active rows (compacted = 1) and inserts its compressed list after a boundary: the host's
@@ -245,6 +291,12 @@ def in_place_carried_ids(rows, strip, prefixes):
     reorder or drop rows of the list). A new row has a stamp of its own, so a resend or repeat is never a copy; a copy
     the host re-stamps stays expected (a false alarm, never a hidden loss). User carriers (verified strip changes,
     empty text or LCM prefixes) are left to the existing carrier logic. No compacted evidence means no deduction.
+    ``todo``: the todo injection header. A user copy whose text is an archived row's text, then ``"\n\n"`` and the
+    host's todo snapshot (``todo_snapshot``: that header and item lines only; the host merged its post-compression
+    snapshot into the carried row), at that row's exact stamp, is the same copy; the snapshot itself is never expected
+    (``todo_expected`` covers a todo row of its own). Any other text after the header leaves the row expected.
+    ``claims``: a dict this fills, when given: ``archived``, the host ids of the archived rows the copies stand for
+    (one each), and ``todo``, the host ids of the copies matched behind a todo snapshot.
     """
     sessions = defaultdict(list)
     for row in rows:
@@ -264,28 +316,56 @@ def in_place_carried_ids(rows, strip, prefixes):
         _rid, sid, role, content, calls, call_id = row[:6]
         return display_key(role, strip(content, sid) if role == "user" else content, row[7], call_id, calls, row[8])
 
+    def todo_key(row):  # the key of a user copy behind the host's merged todo snapshot, or None
+        if not todo or row[2] != "user" or not isinstance(row[3], str):
+            return None
+        cut = row[3].find("\n\n" + todo)
+        if cut <= 0 or not todo_snapshot(row[3][cut + 2:], todo):
+            return None
+        return display_key("user", strip(row[3][:cut], row[1]), row[7], row[5], row[4], row[8])
+
     carried = set()
+    claims = {} if claims is None else claims
+    claims.setdefault("archived", set())
+    claims.setdefault("todo", [])
     for segment in sessions.values():
         segment.sort(key=lambda r: r[0])
-        window, pool, opened = [], Counter(), False
+        window, pool, opened = [], defaultdict(list), False
         for row in segment:
             if boundary(row):
                 if not opened:  # a new compaction: it archived the window since the previous one
-                    pool = Counter(key(r) for r in window if r[12] and r[7] is not None)
+                    pool = defaultdict(list)
+                    for r in window:
+                        if r[12] and r[7] is not None:
+                            pool[key(r)].append(r[0])
                     window, opened = [], True
                 continue
             if not row[9] or carrier(row):
                 continue
             opened = False
             window.append(row)
-            k = key(row)
-            if row[7] is not None and pool[k] > 0:
-                pool[k] -= 1
+            k, behind_todo = key(row), False
+            if row[7] is not None and not pool.get(k):
+                t = todo_key(row)
+                if t is not None:
+                    k, behind_todo = t, True
+            if row[7] is not None and pool.get(k):
+                claims["archived"].add(pool[k].pop(0))
                 carried.add(row[0])
+                if behind_todo:
+                    claims["todo"].append(row[0])
     return carried
 
 
-def host_expected(rows, group, markers, strip, scored=None):
+def _todo_header():
+    """The todo injection header (``multiset.todo_header``), or None when the tree has none to read."""
+    try:
+        return multiset.todo_header()
+    except (OSError, SyntaxError, StopIteration, ValueError):
+        return None
+
+
+def host_expected(rows, group, markers, strip, scored=None, events=None):
     """Per lineage: (role, text) items and the tool-key Counter, counted as the host's lineage display counts rows.
 
     Hermes keeps a rotation parent's originals in the closed parent and gives the child only the compressed handoff
@@ -303,16 +383,75 @@ def host_expected(rows, group, markers, strip, scored=None):
     carrier verified in the store and goes on with the user's own text is that text (``strip``): one occurrence with
     a row of the same text and timestamp. A merged row of a text the lineage also holds at another timestamp may be
     the host's merged copy of that row (a rotation handoff stamps it anew) or a resend: it is not counted, and it is
-    listed for a hand check (``merged_carrier_repeat``); a text held only by merged rows counts its first. A row that begins
+    listed for a hand check (``merged_carrier_repeat``), unless it is its compaction's copy of a row that compaction
+    archived, all of: driver ``events`` tie it to a manual compaction (a compress_result of its session with
+    compactions >= 1 within COMPRESS_RESULT_WINDOW_S after its stamp, each result anchoring one row, and no turn event
+    of its session within TURN_GUARD_S of its stamp); the archived rows just before it in its session (by id,
+    compacted = 1, active = 0, back to the previous compaction's opening row, never past it) hold a user row of its
+    text; the newest such row is unclaimed by any carried copy (``in_place_carried_ids``, a todo-snapshot copy
+    included) or other merged row, which it then claims; no driver turn of its session after that row's own, ending
+    before the merged row, may have sent its text (``sent_text_may_be``: a resend may be held only by the merged row);
+    and no displayed plain row after it holds that text at that archived row's stamp.
+    Merged rows are judged in host id order. Such a row is returned apart, not a hand check; without events every such
+    row stays a hand check, as does a merged row of an automatic compaction. A text held only by merged rows counts its
+    first. A row that begins
     with one of LCM-X's prefix carriers (objective, task list, overflow recovery) is not expected: where such a carrier
     ends is not marked (``todo_expected`` expects a stored copy of a displayed todo row). ``scored``: the sessions in the audit window; only their rows are expected, and an identity's
     copies in an unscored segment of the lineage (a row carried from a parent that started before the window) are the
     parent's rows: the scored segments expect only the occurrences beyond the most any unscored segment holds.
-    Returns (expected per lineage, carrier rows excluded per lineage, hand checks)."""
+    Returns (expected per lineage, carrier rows excluded per lineage, hand checks, compaction-copy host ids, host ids
+    of the copies carried behind a todo snapshot)."""
     _header, prefixes = markers
     per_segment, first, plain, merged = Counter(), {}, set(), set()
     merged_rows, earlier_texts = defaultdict(list), defaultdict(list)  # for the hand-check detectors only
-    carried = in_place_carried_ids(rows, strip, prefixes)
+    claims = {}
+    carried = in_place_carried_ids(rows, strip, prefixes, _todo_header(), claims)
+    by_session = defaultdict(list)
+    for row in sorted(rows):
+        by_session[row[1]].append(row)
+    position = {row[0]: i for seq in by_session.values() for i, row in enumerate(seq)}
+    results, turns, used = defaultdict(list), defaultdict(list), set()
+    for e in events or ():
+        sid = str(e.get("session") or "")
+        if e.get("kind") == "compress_result" and int(e.get("compactions") or 0) >= 1:
+            results[sid].append(float(e.get("t") or 0))
+        elif e.get("kind") == "turn":
+            turns[sid].append((float(e.get("t") or 0), e))
+
+    def opening(row):  # a compaction's opening row: the host's summary row, or a user row behind a verified carrier
+        return bool(row[6]) or (row[2] == "user" and isinstance(row[3], str) and strip(row[3], row[1]) != row[3])
+
+    def compaction_copy(row, text):  # see the docstring: a merged row that is its compaction's copy of an archived row
+        sid, seq, want = row[1], by_session[row[1]], multiset.norm(text or "")
+        if events is None or row[7] is None or not want:
+            return False
+        ts = float(row[7])
+        if any(abs(t - ts) <= TURN_GUARD_S for t, _e in turns[sid]):
+            return False
+        anchors = sorted((t - ts, i) for i, t in enumerate(results[sid])
+                         if 0 < t - ts <= COMPRESS_RESULT_WINDOW_S and (sid, i) not in used)
+        if not anchors:
+            return False
+        block, j = [], position[row[0]] - 1
+        while j >= 0 and not opening(seq[j]) and seq[j][11] == 0 and seq[j][12] == 1:
+            block.append(seq[j])
+            j -= 1
+        later = {(multiset.norm(r[3] or ""), r[7]) for r in seq[position[row[0]] + 1:]
+                 if r[2] == "user" and r[9] and not r[6] and strip(r[3], sid) == r[3]}
+        for r in block:  # newest first: the archived row of its text nearest the merged row, and no other
+            if r[2] != "user" or multiset.norm(strip(r[3], sid) or "") != want:
+                continue
+            if r[0] in claims["archived"] or (want, r[7]) in later or r[7] is None:
+                return False
+            # Its own turn is the session's first to end after its stamp. A later turn of the session ending before the
+            # merged row that may have sent the same text is a resend only the merged row may hold: a hand check.
+            sends = sorted((x for x in turns[sid] if float(r[7]) < x[0] < ts), key=lambda x: x[0])[1:]
+            if any(sent_text_may_be(e, want) for _t, e in sends):
+                return False
+            claims["archived"].add(r[0])
+            used.add((sid, anchors[0][1]))
+            return True
+        return False
     for row in rows:
         rid, sid, role, content, calls, call_id, summary, ts, tool_name, displayed = row[:10]
         if summary or not displayed or rid in carried:
@@ -353,13 +492,19 @@ def host_expected(rows, group, markers, strip, scored=None):
         if scored is not None and sid in scored and earlier_ids:
             hand_checks.append({"reason": "merged_carrier_window_repeat", "lineage": identity[0],
                                 "host_ids": sorted(earlier_ids + ids)})
+    compaction_copies, copy = [], {}
+    dropped_all = [i for identities in by_text.values() for i in identities[1:] if i not in plain]
+    for identity in sorted(dropped_all, key=lambda i: first[i][0][0]):  # claims are made in host id order
+        copy[identity] = compaction_copy(first[identity][0], first[identity][1])
     for (g, _text), identities in by_text.items():
         dropped = [i for i in identities[1:] if i not in plain]
-        if dropped:
+        listed = [i for i in dropped if not copy[i]]
+        compaction_copies += [first[i][0][0] for i in dropped if copy[i]]
+        if listed:
             hand_checks.append({"reason": "merged_carrier_repeat", "lineage": g,
-                                "host_ids": sorted(first[i][0][0] for i in dropped)})
-            for identity in dropped:
-                copies[identity] = 0
+                                "host_ids": sorted(first[i][0][0] for i in listed)})
+        for identity in dropped:
+            copies[identity] = 0
     count, texts, excluded = defaultdict(Counter), {}, Counter()
     for identity, n in copies.items():
         g = identity[0]
@@ -382,7 +527,7 @@ def host_expected(rows, group, markers, strip, scored=None):
         items = [(k[0], texts[k]) for k, n in sorted(keys.items(), key=repr) if k[0] in ("user", "assistant")
                  for _ in range(n)]
         out[g] = (items, Counter({k: n for k, n in keys.items() if k[0] not in ("user", "assistant")}))
-    return out, excluded, hand_checks
+    return out, excluded, hand_checks, sorted(compaction_copies), sorted(claims["todo"])
 
 
 # #2087: Hermes's empty-response recovery pair (host commit 8cfaaa8e). After tool results with an empty reply, the
@@ -397,14 +542,22 @@ EMPTY_RECOVERY_NUDGE = ("You just executed tool calls but returned an empty resp
 def empty_recovery_rows(rows, host_rows=(), group=lambda session: session, strip=lambda content, session: content):
     """Stored copies of the host's empty-response recovery pair (#2087), matched by structure and exact host text: in
     one session's store order, a tool row, then an assistant row whose content is exactly ``EMPTY_RECOVERY_REPLY`` with
-    no tool calls, then a user row whose content is exactly ``EMPTY_RECOVERY_NUDGE``. A user row with the nudge's text
+    no tool calls, then a user row whose content is exactly ``EMPTY_RECOVERY_NUDGE``. One saved empty reply (an
+    assistant row with empty content and no tool calls, which the host saves and which stays scored) may stand between
+    the tool row and the pair: the loop appends the pair after the model's empty reply (X12, after a background
+    delegate dispatch). That reply must be one the host saved: a host row of the same session, an assistant row with
+    empty content and no tool calls, whose timestamp equals the stored reply's observed_at, and each such host row
+    admits one pair; a pair behind a reply the host never saved (a replay, say) stays scored. Only the pair is
+    matched, never that reply. A user row with the nudge's text
     and no such pair in front of it is a real turn and stays scored. The host never saves the flagged pair, so a pair in a
     lineage (``group``: a compression rotation joins its parent) whose host rows hold a saved row with either text is
     ambiguous: it may be a copy of a real reply or turn, or the host's scaffolding standing in for a lost real row. A
     saved user row is read behind its verified summary carrier (``strip``), as parity reads it. It
     is not excluded (it stays scored) and it is returned apart, for a hand check. ``rows``: every stored row of the
     audited sessions, (store_id, session, role, content, tool_calls, ...), so adjacency is the store's own order;
-    ``host_rows``: (id, session, role, content, ...). Returns (matched store ids, ambiguous store ids)."""
+    ``host_rows``: (id, session, role, content, ...). A saved reply is one slot per (session, stamp): its archived and
+    carried host rows are one reply. The direct shape (tool row, then the pair) has no host witness, so its pair is
+    returned apart for a hand check. Returns (matched store ids, ambiguous store ids, unwitnessed store ids)."""
     saved = {group(r[1]) for r in host_rows
              if (r[2], strip(r[3], r[1]) if r[2] == "user" else r[3]) in {("assistant", EMPTY_RECOVERY_REPLY),
                                                                          ("user", EMPTY_RECOVERY_NUDGE)}}
@@ -412,12 +565,29 @@ def empty_recovery_rows(rows, host_rows=(), group=lambda session: session, strip
     for r in sorted(rows):
         by_session[r[1]].append(r)
     matched, ambiguous = set(), set()
+    def blank(row):  # the model's empty reply: no text, no tool calls
+        return row[2] == "assistant" and row[3] in ("", None) and not row[4]
+
+    host_blanks = {(r[1], float(r[7])) for r in host_rows if len(r) > 7 and blank(r) and r[7] is not None}
+    unwitnessed = set()
     for session, seq in by_session.items():
-        for before, reply, nudge in zip(seq, seq[1:], seq[2:]):
-            if before[2] == "tool" and reply[2] == "assistant" and reply[3] == EMPTY_RECOVERY_REPLY and not reply[4] \
-                    and nudge[2] == "user" and nudge[3] == EMPTY_RECOVERY_NUDGE:
-                (ambiguous if group(session) in saved else matched).update({reply[0], nudge[0]})
-    return matched, ambiguous
+        for i, (reply, nudge) in enumerate(zip(seq, seq[1:])):
+            if not (reply[2] == "assistant" and reply[3] == EMPTY_RECOVERY_REPLY and not reply[4]
+                    and nudge[2] == "user" and nudge[3] == EMPTY_RECOVERY_NUDGE):
+                continue
+            front = seq[max(0, i - 2):i]
+            if front and front[-1][2] == "tool":  # the direct shape: nothing the host saved witnesses it
+                (ambiguous if group(session) in saved else unwitnessed).update({reply[0], nudge[0]})
+                continue
+            if not (len(front) == 2 and blank(front[-1]) and front[0][2] == "tool"):
+                continue
+            stamp = front[-1][6] if len(front[-1]) > 6 else None
+            slot = (session, float(stamp)) if stamp is not None else None
+            if slot is None or slot not in host_blanks:
+                continue
+            host_blanks.discard(slot)
+            (ambiguous if group(session) in saved else matched).update({reply[0], nudge[0]})
+    return matched, ambiguous, unwitnessed
 
 
 def todo_expected(host_rows, stored_rows, group, header):
@@ -621,11 +791,11 @@ def auxiliary_sessions(lines: dict) -> tuple[set, set]:
     return excluded, set(lines) - excluded
 
 
-def read_events(path):
+def read_events(path, kinds=EVENT_KINDS):
     if path is None:
         return None
     events = [json.loads(line) for line in Path(path).read_text().splitlines() if line.strip()]
-    return [e for e in events if isinstance(e, dict) and e.get("kind") in EVENT_KINDS]
+    return [e for e in events if isinstance(e, dict) and e.get("kind") in kinds]
 
 
 def stamp_swaps(stored_rows, host_rows, strip):
@@ -799,8 +969,9 @@ def audit(state_db: Path, lcm_db: Path, logs=(), since=None, events_path=None, l
 
     def strip(content, sid):  # a user row's text behind a summary carrier its store verifies (``carrier_remainder``)
         return carrier_remainder(content, markers[0], nodes, lambda s: group(s) == group(sid))
-    expected, carriers, hand_checks = host_expected([r for r in host_rows if group(r[1]) in roots], group, markers,
-                                                    strip, scored)
+    expected, carriers, hand_checks, compaction_copies, todo_copies = host_expected(
+        [r for r in host_rows if group(r[1]) in roots], group, markers, strip, scored,
+        read_events(events_path, DRIVER_MARKS))
     # Payloads sit beside the state.db the link points to, not beside a symlink to it.
     resolved, ext, _ids = externalized.resolve([r[:6] for r in stored], Path(state_db).resolve().parent)
     extra = {r[0]: r for r in stored}
@@ -824,9 +995,12 @@ def audit(state_db: Path, lcm_db: Path, logs=(), since=None, events_path=None, l
         by_lineage[g] = [r for r in rows if r[0] not in retained]
     # Matched on every stored row of the audited sessions, before any is set aside, so a removed row never makes two
     # rows adjacent; an undo's retained row stays the undo's.
-    recovery, ambiguous_recovery = empty_recovery_rows([r for r in stored if audited(r[0])],
+    recovery, ambiguous_recovery, unwitnessed = empty_recovery_rows([r for r in stored if audited(r[0])],
                                                        [r for r in host_rows if group(r[1]) in roots], group, strip)
-    recovery, ambiguous_recovery = recovery - retained, ambiguous_recovery - retained
+    recovery, ambiguous_recovery, unwitnessed = recovery - retained, ambiguous_recovery - retained, unwitnessed - retained
+    if unwitnessed:  # the direct shape: out of parity like the pair, but no host row witnesses it, so a person checks it
+        hand_checks.append({"reason": "host_empty_recovery_unwitnessed", "store_ids": sorted(unwitnessed)})
+    recovery = recovery | unwitnessed
     if ambiguous_recovery:  # scored, but parity alone cannot tell a copy of a real row from scaffolding for a lost one
         hand_checks.append({"reason": "host_empty_recovery_ambiguous", "store_ids": sorted(ambiguous_recovery)})
     for g, rows in by_lineage.items():  # the host's recovery scaffolding (#2087): out of parity, surplus and M3's numerator
@@ -1037,10 +1211,13 @@ def audit(state_db: Path, lcm_db: Path, logs=(), since=None, events_path=None, l
             "m3": m3, "recorder": recorder,
             "verified_summary_head_surplus": {"rows": len(summary_surplus), "store_ids": summary_surplus},
             "host_empty_recovery": {"rows": len(recovery), "store_ids": sorted(recovery),
-                                    "ambiguous_store_ids": sorted(ambiguous_recovery)},
+                                    "ambiguous_store_ids": sorted(ambiguous_recovery),
+                                    "unwitnessed_store_ids": sorted(unwitnessed)},
             "undo_retained": {"rows": len(retained), "store_ids": sorted(retained),
                               "host_rewind_count": {s: sessions[s]["rewind_count"] for s in sorted(scored)
                                                     if sessions[s]["rewind_count"]}}, "exempted_surplus": exempted, "issue_1931": issue_1931,
+            "merged_carrier_compaction_copies": {"rows": len(compaction_copies), "host_ids": compaction_copies},
+            "in_place_todo_snapshot_copies": {"rows": len(todo_copies), "host_ids": todo_copies},
             "gate": {"bars": bars, "verdict": verdict, "hand_checks": hand_checks}}
 
 

@@ -895,6 +895,18 @@ def register(ctx):
     # existing _ingest_messages cursor prevents duplicates if compress() runs
     # later the same turn.
     try:
+        from .embedding_maintenance import _cloud_embedding_catchup_active
+
+        def _cloud_turn_catchup_ready(active_engine):
+            if (getattr(active_engine, "_embedding_maintenance_retired", False)
+                    or getattr(active_engine, "_plugin_is_unloading", lambda: False)()
+                    or not getattr(active_engine, "_storage_ready", True)):
+                return False
+            try:
+                return _cloud_embedding_catchup_active(active_engine._config, lambda: active_engine._store.connection)
+            except Exception:
+                return False
+
         def _forward_reloaded_post_llm_call(payload):
             if not engine._plugin_is_unloading():
                 return False
@@ -930,6 +942,7 @@ def register(ctx):
 
             def _ingest_and_note(active_engine):
                 # The turn ended whether or not its ingest succeeded (#597).
+                prior_ingest = getattr(active_engine, "_last_ingest_attribution", None)
                 try:
                     with getattr(active_engine, "_attribution_span", lambda *_: nullcontext())("post_llm_call", len(history)):
                         ingested = active_engine.ingest(history)
@@ -941,6 +954,10 @@ def register(ctx):
                             note()
                     except Exception as exc:
                         logger.debug("LCM post_llm_call turn-complete notification error: %s", exc)
+                turn_ingest = getattr(active_engine, "_last_ingest_attribution", None)
+                if (turn_ingest is not prior_ingest and turn_ingest and turn_ingest.get("rows_written")
+                        and _cloud_turn_catchup_ready(active_engine)):
+                    active_engine._schedule_embedding_maintenance()
                 # #787 (default off): only an enqueue runs here; the preparation runs off-turn.
                 prepare = getattr(active_engine, "_prepare_leaves_after_turn", None)
                 if callable(prepare) and not kwargs.get("interrupted"):
@@ -953,6 +970,12 @@ def register(ctx):
                 if session_id and callable(store_child):
                     outcome = {}
                     stored = store_child(session_id, history, platform=platform, outcome=outcome, **flags)
+                    try:
+                        if (isinstance(stored, int) and stored > 0
+                                and _cloud_turn_catchup_ready(active_engine)):
+                            active_engine._schedule_embedding_maintenance()
+                    except Exception:
+                        logger.debug("LCM could not schedule delegated-child embedding maintenance", exc_info=True)
                     return isinstance(stored, int) and bool(outcome.get("linked"))
                 return False
 

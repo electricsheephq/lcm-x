@@ -172,8 +172,10 @@ def test_three_recall_labels_s1_and_s2(mat, tmp_path):
     labels = {a["id"]: a["label"] for a in m["per_answer"]}
     assert labels == {"X-F1": "context", "X-F3": "search only", "X-F2": "expand"}
     assert m["value"] == 1.0 and m["by_label"]["expand"] == [1, 1]
-    s2 = fx.s2_run(tmp_path, arm="LCMX-a-open", kind="open", tools=["lcm_grep", "lcm_expand_query"])
-    assert {a["label"] for a in run_score(mat, s2, "LCMX-a-open")["recall"]["per_answer"]} == {"expand"}
+    for tool in ("lcm_expand_query", "lcm_expand"):
+        arm = f"LCMX-{tool}-open"
+        s2 = fx.s2_run(tmp_path, arm=arm, kind="open", tools=["lcm_grep", tool])
+        assert {a["label"] for a in run_score(mat, s2, arm)["recall"]["per_answer"]} == {"expand"}
     s2g = fx.s2_run(tmp_path, arm="LCMX-b-open", kind="open", tools=["lcm_grep", "lcm_describe"])
     assert {a["label"] for a in run_score(mat, s2g, "LCMX-b-open")["recall"]["per_answer"]} == {"search only"}
 

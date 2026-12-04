@@ -629,7 +629,7 @@ def test_c_unavailable_provider_never_raises_counts_and_recovers(
         engine.shutdown()
 
 
-def test_d_cloud_provider_embeds_summaries_but_never_chunks(
+def test_d_cloud_provider_with_catchup_disabled_embeds_summaries_but_never_chunks(
     tmp_path, home, providers, monkeypatch
 ):
     monkeypatch.setattr(
@@ -645,6 +645,7 @@ def test_d_cloud_provider_embeds_summaries_but_never_chunks(
         lambda *args, **kwargs: chunk_runs.append(kwargs) or real_chunk_run(*args, **kwargs),
     )
     engine = _make_engine(tmp_path, home, provider="voyage")
+    engine._config.embedding_auto_catchup_enabled = False
     try:
         _drive_until_leaf(engine, monkeypatch)
         _drain(engine)
@@ -827,6 +828,7 @@ def test_condensed_publication_does_not_schedule_a_pass(tmp_path, home, monkeypa
     [
         ("http://10.1.2.3:11434", False),
         ("https://ollama.example.com", False),
+        ("http://127.0.0.1:11434", True),
         ("http://127.0.0.2:11434/", True),
         ("http://[::1]:11434", True),
         ("http://localhost:11434", True),

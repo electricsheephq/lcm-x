@@ -114,6 +114,17 @@ by default for provider-bound copies (opt in with `LCM_EMBEDDING_PRIVACY_ENABLED
 durable storage stays raw. See
 [Voyage setup, key creation and current limits](https://github.com/electricsheephq/lcm-x/blob/main/docs/embeddings-setup.md#option-1--voyage-ai-free-tier).
 
+`LCM_EMBEDDING_AUTO_CATCHUP_ENABLED` defaults to `true`. Cloud catch-up requires
+both a summary and a chunk profile registered for the configured provider.
+When cloud catch-up is inactive, registered summary profiles use single-pass
+maintenance and cloud chunks require manual backfill.
+
+`LCM_EMBEDDING_REQUEST_FILL` accepts `0` through `1` and defaults to `0` (off).
+For example, `LCM_EMBEDDING_REQUEST_FILL=0.5` targets half of Voyage's request
+token and input limits during manual chunk backfill with `--apply`. Both Voyage
+embedding endpoints support the setting. Other providers ignore it. The last
+selected message can take the run past `--limit` by its remaining chunks.
+
 Use [docs/operator-guide.md](https://github.com/electricsheephq/lcm-x/blob/main/docs/operator-guide.md) as the complete current source. Start with:
 
 - `LCM_CONTEXT_THRESHOLD` (default `0.75`): when normal context pressure triggers compaction;
@@ -150,7 +161,7 @@ Use [docs/operator-guide.md](https://github.com/electricsheephq/lcm-x/blob/main/
 - `LCM_THRESHOLD_FULL_SWEEP_ENABLED` (default `true`): the threshold full sweep;
 - `LCM_SUMMARY_PREFIX_TARGET_TOKENS` (default `0`) sets the threshold sweep's summary-frontier budget. A positive value overrides the ratio. With the tokens setting not positive and the ratio at `0`, the budget is one leaf capped at a quarter of the compaction threshold (#1139).
 - `LCM_SUMMARY_PREFIX_TARGET_RATIO` (default `0`, env only) sets the summary-frontier budget as a share of the model window when the tokens setting is not positive.
-- `LCM_DEPTH_TARGET_RATIO` (default `0`, env only) lets an automatic threshold sweep stop its leaf passes at a whole-prompt estimate expressed as a share of the model window. It is off at `0` and requires a target below the trigger. While the target is active, freed tokens are scaled by the host figure minus the booked fixed load over LCM-X's count (clamped 1-4), and, with the foreground settings at their defaults, a bounded catch-up may admit further summary calls once the pass has stored progress, up to about 210 s from `compress()` entry minus the finalization reserve (each extension call capped at 85% of the summary timeout); forced, overflow and recovery passes keep the base budget. Both window ratios accept values from `0` up to but excluding `1`.
+- `LCM_DEPTH_TARGET_RATIO` (default `0`, env only) lets an automatic threshold sweep stop its leaf passes at a whole-prompt estimate expressed as a share of the model window. It is off at `0` and requires a target below the trigger. While the target is active, freed tokens are scaled by the host figure minus the booked fixed load over LCM-X's count (clamped 1-4), and, with the foreground settings at their defaults, a bounded catch-up may admit further summary calls once the pass has stored progress, up to about 210 s from `compress()` entry minus the finalization reserve (each extension call capped at 85% of the summary timeout); forced, overflow and recovery passes keep the base budget. Both window ratios accept values from `0` up to but excluding `1`. Known issue with a target set: a pass can make more leaf calls, so each pass has more chances to meet [#2869](https://github.com/electricsheephq/lcm-x/issues/2869) (see the v0.31.0 release notes).
 - `LCM_BACKGROUND_LEAF_PREP_ENABLED` (default `false`, #787 slice 1): prepare leaf summaries off-turn above P = threshold − 0.15 × window and publish them at the threshold crossing with no model call, down to L = threshold − max(2 × chunk, 0.1 × window); `LCM_BACKGROUND_LEAF_PREP_MAX_CALLS` (default `8`) and `LCM_BACKGROUND_LEAF_PREP_WINDOW_S` (default `600`) bound its own spend guard;
 - `LCM_TEMPORAL_ROLLUPS_ENABLED` (default `true` from v0.27.0): background day/week rollup summaries; the first session bind creates the rollup tables and schedules maintenance; `false` opts out;
 - `LCM_LEAF_TARGET_RATIO` (default `0.20`), `LCM_LEAF_TARGET_MIN_TOKENS` (default `2000`) and `LCM_LEAF_TARGET_MAX_TOKENS` (default `2000`): leaf summary target `min(MAX, max(MIN, int(source_tokens * RATIO)))`; the first summary call gets twice the target as `max_tokens`. Defaults give a fixed 2,000-token target. Setting only RATIO has no effect while MIN equals MAX and warns; set `LCM_LEAF_TARGET_MAX_TOKENS` above MIN to enable the ratio. A MIN above the default cap also needs MAX, otherwise MIN resets with a warning naming that key (#614, #1138);
@@ -162,7 +173,7 @@ Use [docs/operator-guide.md](https://github.com/electricsheephq/lcm-x/blob/main/
 - `FASTEMBED_CACHE_PATH` (fastembed's own variable, not an `LCM_*` key): the model cache the local `fastembed` provider loads from (default: the user cache directory); it may be a shared, read-only cache. A read-only cache must be pre-seeded, because preparation cannot download into it. Bge-small uses one ONNX Runtime intra-op thread; other models use two;
 - `LCM_IGNORE_SESSION_PATTERNS` and `LCM_STATELESS_SESSION_PATTERNS`: storage ownership boundaries;
 - `LCM_INGEST_LEDGER` (default `shadow`; `off`, `shadow`; env only): write foreground ingest bindings, stamp observations and view vectors in the ingest transaction. On a cold or reconciled start, `shadow` also uses the ledger's occurrence-proven prefix as a cursor candidate. It can only move the cursor forward past rows proven stored or skipped by `LCM_IGNORE_MESSAGE_PATTERNS`, so it can change which incoming rows are stored. Ordinary isolated ledger failures fail open; busy errors still retry the ingest, and a lost owner transaction or savepoint error still rolls it back. `off` disables setup, ledger writes and the candidate, and restores the legacy cursor choice. Unknown values mean `shadow` and warn once per process. Tail drain, delegated children and compaction write no ledger rows at P1b-2b;
-- summary/embedding provider settings only after confirming credentials, cost, and data handling; see [docs/embeddings-setup.md, "Install consent, updates and recovery"](https://github.com/electricsheephq/lcm-x/blob/main/docs/embeddings-setup.md#install-consent-updates-and-recovery) for the embedding-dependency recovery note. Known cloud providers receive unfiltered copies by default under the `privacy:off` vector revision. Set `LCM_EMBEDDING_PRIVACY_ENABLED=true` to opt in to experimental filtering with a nonempty list of known patterns. `LCM_SENSITIVE_PATTERNS_ENABLED=true` separately enables irreversible durable redaction. A change in filter setting requires rebuilding the affected vector identity. `LCM_EMBEDDING_PRIVACY_ENABLED` also governs the query and the candidate snippets that optional cloud rerank (`LCM_RERANK_ENABLED=true`, Voyage only, off by default) sends to Voyage. The privacy transform is off by default, so they are sent unfiltered unless it is `true`.
+- summary/embedding provider settings only after confirming credentials, cost, and data handling; see [docs/embeddings-setup.md, "Install consent, updates and recovery"](https://github.com/electricsheephq/lcm-x/blob/main/docs/embeddings-setup.md#install-consent-updates-and-recovery) for the embedding-dependency recovery note. Known cloud providers receive unfiltered copies by default under the `privacy:off` vector revision. Set `LCM_EMBEDDING_PRIVACY_ENABLED=true` to opt in to experimental filtering with a nonempty list of known patterns. `LCM_SENSITIVE_PATTERNS_ENABLED=true` separately enables irreversible durable redaction (unsupported; do not enable). A change in filter setting requires rebuilding the affected vector identity. `LCM_EMBEDDING_PRIVACY_ENABLED` also governs the query and the candidate snippets that optional cloud rerank (`LCM_RERANK_ENABLED=true`, Voyage only, off by default) sends to Voyage. The privacy transform is off by default, so they are sent unfiltered unless it is `true`.
 
 `LCM_EMBEDDING_QUERY_PREFIX` / `LCM_EMBEDDING_DOCUMENT_PREFIX` default to `""` and apply only to Ollama and OpenAI-compatible embeddings.
 Environment values override `lcm.embedding_query_prefix` and `lcm.embedding_document_prefix` in YAML; quote values such as `"search_query: "` to keep whitespace.
@@ -217,6 +228,7 @@ The manifest continues to declare all 16 tools.
 
 ### Recall ranking
 
+- `LCM_RECALL_HIDE_COPIES` (default `off`): set `all` to group live marked copies in the agent's own `lcm_recall` under default hits delivery. Populate markers with `/lcm doctor dedupe mark`. Grouping happens after fusion and does not refill an arm's candidate slots. Unknown values use `off`.
 - `LCM_RECALL_RECENCY_FLOOR` (float, default `0.5`; YAML `lcm.recall_recency_floor`, nonblank environment wins): lower bound in `0..1` for recall's 30-day half-life multiplier. Missing or zero timestamps receive the floor. Set `1.0` to disable recency decay. Out-of-range, non-numeric, boolean and non-finite values warn and fall back to `0.5`; YAML accepts numbers and the environment accepts numeric strings.
 - `LCM_RECALL_GREP_STEMMED` (bool, default `false`; YAML `lcm.recall_grep_stemmed`, environment wins): full-text `lcm_grep` uses the Porter index when ready, with the same plain-index fallback as recall when unavailable or failing. A top-level uppercase `OR` query defaults to relevance ordering; any caller-supplied `sort` is kept. Quoted, lowercase or parenthesized OR text keeps the existing recency default. Semantic and hybrid modes retain their behavior. Omitted options preserve existing answer bytes and tool schemas. FMP accepts `--recall-option recall_recency_floor=1.0 --recall-option recall_grep_stemmed=true` at recall time.
 - `LCM_RECALL_GUIDANCE` (default `v1`; YAML `lcm.recall_guidance`, environment takes precedence): `v2` adds guidance for questions spanning conversations on all three schema paths and advertises `lcm_load_session` anchor parameters. Pass `anchor_store_id` with its owning `session_id`; a foreign anchor returns an error without rows. `before` defaults to 6 and `after` to 12, each clamped to 0..40. Existing role and inclusive stored-write-time filters apply within the window. When `has_more` is true, continue using `after_store_id=next_cursor` without the anchor; otherwise the cursor is null. With `detail="answer_ready"`, hits delivery adds `provenance.answer_ready.sessions_delivered` and `sessions_in_pool` (distinct sessions in the ranked pool plus delivered later-statement children). Compare the counts; when fewer sessions were delivered than are in the pool, call again with `exclude_session_ids` set to the sessions already read. When a hit carries a `session_hint`, use it to read around that hit. Session delivery omits the hits-only provenance instruction. Values are stripped and lowercased; unknown values use `v1`; defaults keep existing output and schemas.
@@ -269,6 +281,8 @@ A published retained-occurrence escape logs one WARNING per pass naming the stor
 
 
 ## Generated scalar environment reference
+
+> **Unsupported/experimental: not maintained; do not enable.** Durable sensitive-pattern redaction (`LCM_SENSITIVE_PATTERNS_ENABLED`) stays off by default. It is no longer maintained, and a bug that occurs only with it enabled is not fixed. The cloud embedding privacy filter (`LCM_EMBEDDING_PRIVACY_ENABLED`) is a separate setting, and this note does not cover it. If you already enabled it, set it to `false`; rows it already redacted stay redacted, and new content is then stored without redaction.
 
 Regenerate this table with the [reference generator](https://github.com/electricsheephq/lcm-x/blob/main/scripts/gen_config_reference.py) from the
 checkout root. It lists every scalar registry entry using the declared constructor
@@ -372,6 +386,7 @@ without changing its behavior until removal.
 | `LCM_RECALL_REFERENCE_STRICT` | `bool` | `true` | — | — |
 | `LCM_RECALL_DELIVERY_UNIT` | `str` | `"hits"` | `"hits"`, `"session"` | — |
 | `LCM_RECALL_DELIVERY_ORDER` | `str` | `"score"` | `"score"`, `"time"` | — |
+| `LCM_RECALL_HIDE_COPIES` | `str` | `"off"` | `"off"`, `"all"` | — |
 | `LCM_RECALL_SUMMARY_EVENT_TIME` | `bool` | `false` | — | — |
 | `LCM_RECALL_ADJACENT_REPLY` | `bool` | `false` | — | — |
 | `LCM_RECALL_SNIPPET_WINDOW_HITS` | `int` | `0` | — | — |
@@ -401,13 +416,15 @@ without changing its behavior until removal.
 | `LCM_EMBEDDING_QUERY_PREFIX` | `str` | `""` | — | — |
 | `LCM_EMBEDDING_DOCUMENT_PREFIX` | `str` | `""` | — | — |
 | `LCM_EMBED_CONTENT_POLICY` | `str` | `"conversational"` | — | — |
-| `LCM_OLLAMA_BASE_URL` | `str` | `"http://localhost:11434"` | — | — |
+| `LCM_OLLAMA_BASE_URL` | `str` | `"http://127.0.0.1:11434"` | — | — |
 | `LCM_EMBEDDING_BASE_URL` | `str` | `""` | — | — |
 | `LCM_EMBEDDING_API_KEY_ENV` | `str` | `"LCM_EMBEDDING_API_KEY"` | — | — |
 | `LCM_EMBEDDING_QUERY_TIMEOUT_S` | `float` | `3.0` | — | — |
 | `LCM_RECALL_QUERY_TIMEOUT_S` | `float` | `8.0` | — | — |
 | `LCM_EMBEDDING_BACKFILL_TIMEOUT_S` | `float` | `120.0` | — | — |
 | `LCM_EMBEDDING_MAX_BATCH_ITEMS` | `int` | `1000` | — | — |
+| `LCM_EMBEDDING_REQUEST_FILL` | `float` | `0.0` | — | — |
+| `LCM_EMBEDDING_AUTO_CATCHUP_ENABLED` | `bool` | `true` | — | — |
 | `LCM_EMBEDDING_QUERY_SPEND_MAX_CALLS` | `int` | `600` | — | — |
 | `LCM_EMBEDDING_QUERY_SPEND_WINDOW_SECONDS` | `float` | `60.0` | — | — |
 | `LCM_EMBEDDING_QUERY_SPEND_BACKOFF_SECONDS` | `float` | `60.0` | — | — |
@@ -425,6 +442,8 @@ without changing its behavior until removal.
 | `LCM_BACKGROUND_LEAF_PREP_MAX_CALLS` | `int` | `8` | — | — |
 | `LCM_BACKGROUND_LEAF_PREP_WINDOW_S` | `float` | `600.0` | — | — |
 <!-- END GENERATED CONFIG REFERENCE -->
+
+If Ollama listens only on IPv6, override the default `http://127.0.0.1:11434` with `LCM_OLLAMA_BASE_URL=http://[::1]:11434` or use `http://localhost:11434` as its value.
 
 ## Hand-written reference: explicit configuration readers
 

@@ -37,6 +37,7 @@ STRING = (D, *VALUES[1:])
 CONFIG_ROWS = (
     ('recall_delivery_unit', 'LCM_RECALL_DELIVERY_UNIT', 'str', 'hits'),
     ('recall_delivery_order', 'LCM_RECALL_DELIVERY_ORDER', 'str', 'score'),
+    ('recall_hide_copies', 'LCM_RECALL_HIDE_COPIES', 'str', 'off'),
     # config._parse_bool_env -> LCMConfig.from_env (construction time).
     ('fresh_tail_pressure_yield_enabled', 'LCM_FRESH_TAIL_PRESSURE_YIELD_ENABLED', 'bool', True),
     ('dynamic_leaf_chunk_enabled', 'LCM_DYNAMIC_LEAF_CHUNK_ENABLED', 'bool', False),
@@ -56,6 +57,8 @@ CONFIG_ROWS = (
     ('large_output_active_replay_stubbing_enabled', 'LCM_LARGE_OUTPUT_ACTIVE_REPLAY_STUBBING_ENABLED', 'bool', True),
     ('large_output_transcript_gc_enabled', 'LCM_LARGE_OUTPUT_TRANSCRIPT_GC_ENABLED', 'bool', False),
     ('stub_first_exit_target_ratio', 'LCM_STUB_FIRST_EXIT_TARGET_RATIO', 'float', 0.0),
+    ('embedding_request_fill', 'LCM_EMBEDDING_REQUEST_FILL', 'float', 0.0),
+    ('embedding_auto_catchup_enabled', 'LCM_EMBEDDING_AUTO_CATCHUP_ENABLED', 'bool', True),
     ('depth_target_ratio', 'LCM_DEPTH_TARGET_RATIO', 'float', 0.0),
     ('summary_prefix_target_ratio', 'LCM_SUMMARY_PREFIX_TARGET_RATIO', 'float', 0.0),
     ('native_recovery', 'LCM_NATIVE_RECOVERY', 'bool', False),
@@ -169,7 +172,7 @@ CONFIG_ROWS = (
     ('embedding_query_prefix', 'LCM_EMBEDDING_QUERY_PREFIX', 'str', ''),
     ('embedding_document_prefix', 'LCM_EMBEDDING_DOCUMENT_PREFIX', 'str', ''),
     ('embedding_content_policy', 'LCM_EMBED_CONTENT_POLICY', 'str', 'conversational'),
-    ('ollama_base_url', 'LCM_OLLAMA_BASE_URL', 'str', 'http://localhost:11434'),
+    ('ollama_base_url', 'LCM_OLLAMA_BASE_URL', 'str', 'http://127.0.0.1:11434'),
     ('embedding_base_url', 'LCM_EMBEDDING_BASE_URL', 'str', ''),
     ('embedding_api_key_env', 'LCM_EMBEDDING_API_KEY_ENV', 'str', 'LCM_EMBEDDING_API_KEY'),
 )
@@ -189,6 +192,7 @@ EXTRA_CONFIG_ROWS = (
 
 # from_env has validation after the primitive reader for these fields.
 SPECIAL = {
+    "embedding_request_fill": (D, D, D, D, 1.0, 0.0, D, D, D, D, D, D, D, D, 0.5, D),
     "recall_min_sessions": (D, D, D, D, 1, 0, D, D, D, D, D, D, D, 0, D, 10),
     "recall_snippet_window_hits": (D, D, D, D, 1, 0, D, D, D, D, D, D, D, D, D, 25),
     "recall_extra_entries": (D, D, D, D, 1, 0, D, D, D, D, D, D, D, D, D, 25),
@@ -198,6 +202,7 @@ SPECIAL = {
     "embedding_provider": (D, D, *VALUES[2:]),  # R4: blank provider follows unset local default.
     "recall_delivery_unit": ("hits",) * 16,
     "recall_delivery_order": ("score",) * 16,
+    "recall_hide_copies": ("off",) * 16,
     "recall_guidance": ("v1",) * 16,
     "fresh_tail_max_tokens": (D, D, D, D, 1, 0, D, D, D, D, D, D, D, 0, D, HUGE),
     "leaf_target_ratio": (D, D, D, D, 1.0, D, D, D, D, D, D, D, D, D, 0.5, D),
@@ -503,6 +508,7 @@ def test_key_inventory_is_complete():
     ("LCM_SUMMARY_TIMEOUT_MS", "0", "summary_timeout_ms", 0, True),
     ("LCM_MAX_ASSEMBLY_TOKENS", "garbage", "max_assembly_tokens", 0, True),
     ("LCM_EMBEDDING_PROVIDER", "garbage", "embedding_provider", "garbage", True),
+    ("LCM_EMBEDDING_REQUEST_FILL", "1.1", "embedding_request_fill", 0.0, True),
     ("LCM_PREANSWER_EVIDENCE_MODE", "garbage", "preanswer_evidence_mode", "garbage", True),
     ("LCM_EMBEDDING_STORAGE_DTYPE", "garbage", "embedding_storage_dtype", "garbage", True),
 ))
