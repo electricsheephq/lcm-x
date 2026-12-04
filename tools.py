@@ -4580,12 +4580,12 @@ def _lcm_recall_has_usable_vector_corpus(
                 SELECT identity_hash
                 FROM lcm_embedding_profile
                 WHERE model_name = ? AND provider = ? AND replace(task, '+prefix', '') = ?
-                  AND (? IS NULL OR CASE WHEN instr(revision, '+prefix:') = 0 THEN '' ELSE substr(revision, instr(revision, '+prefix:')) END = ?)
+                  AND CASE WHEN instr(revision, '+prefix:') = 0 THEN '' ELSE substr(revision, instr(revision, '+prefix:')) END = ?
                 ORDER BY (active = 1 AND archived_at IS NULL) DESC,
                          registered_at DESC, identity_hash DESC
                 LIMIT 1
                 """,
-                (selected_model, provider_name, task, revision_suffix, revision_suffix),
+                (selected_model, provider_name, task, revision_suffix),
             ).fetchone()
             if profile is None:
                 return False
