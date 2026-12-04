@@ -10,7 +10,7 @@ from hermes_lcm.command_router import ROUTES
 # Literal pre-refactor policy, including the two reads parsed by preset itself.
 READ_PATHS = {
     "status", "help", "doctor clean", "doctor clean lifecycle", "doctor source",
-    "doctor retention", "rotate", "rollups", "preset show", "preset suggest",
+    "doctor dedupe", "doctor retention", "rotate", "rollups", "preset show", "preset suggest",
 }
 REGISTERED_PATHS = tuple(" ".join(entry.path) for entry in ROUTES)
 EXTRA_PATHS = (
@@ -51,7 +51,7 @@ def test_registry_write_metadata_gaps_are_characterized():
     # Check, do not derive or repair the policy sets in this slice.
     assert set(REGISTERED_PATHS) - command_auth.WRITE_LCM_SUBCOMMANDS == {
         "status", "help", "doctor clean", "doctor clean lifecycle", "doctor source",
-        "doctor retention", "rotate", "rollups", "assertions", "preset",
+        "doctor dedupe", "doctor retention", "rotate", "rollups", "assertions", "preset",
     }
     assert {path for path in REGISTERED_PATHS if path not in READ_PATHS} - (
         command_auth.WRITE_LCM_SUBCOMMANDS
@@ -67,3 +67,15 @@ def test_write_metadata_is_not_consulted(monkeypatch):
             session_context_present=True,
             bound_session_id="",
         )) is expected
+
+
+def test_dedupe_mark_is_a_write_that_requires_session_ownership():
+    path = "doctor dedupe mark"
+    assert path in REGISTERED_PATHS
+    assert path in command_auth.WRITE_LCM_SUBCOMMANDS
+    assert path not in command_auth.READ_LCM_SUBCOMMANDS
+    invocation = CommandInvocation(
+        command=tuple(path.split()), session_context_present=True,
+        context_session_id="owner", bound_session_id="owner",
+    )
+    assert authorize(invocation) is Decision.ALLOW
