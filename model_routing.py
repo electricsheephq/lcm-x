@@ -26,9 +26,10 @@ ProviderResolver = Callable[[str], bool]
 # OpenRouter model namespaces, for example ``anthropic/...``, ``google/...``
 # and ``x-ai/...``. ``custom:<name>/...`` is accepted for non-canonical named
 # custom providers because Hermes auxiliary routing normalizes ``provider`` the
-# same way, but canonical built-ins such as ``custom:openai-codex/...`` remain
-# model-only to avoid accidentally selecting the built-in provider.
-_PROVIDER_PREFIXES = frozenset({"cerebras"})
+# same way. ``openai-codex`` is an explicit transport ID rather than a model
+# namespace; accepting it lets a fallback leave the task's default provider.
+# Other canonical built-ins remain model-only unless explicitly allowlisted.
+_PROVIDER_PREFIXES = frozenset({"cerebras", "openai-codex"})
 
 
 def _provider_route_is_resolvable(provider: str) -> bool:
@@ -71,7 +72,7 @@ def parse_lcm_model_override(
     into ``provider=<prefix>`` and ``model=<rest>``. The default resolver only
     treats non-canonical named custom providers (plus conservative registry
     allowlist entries) as resolvable so OpenRouter-style model slugs and
-    canonical built-in provider names remain model-only overrides.
+    non-allowlisted canonical provider names remain model-only overrides.
     """
     model = (value or "").strip()
     if not model:
