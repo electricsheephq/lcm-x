@@ -134,8 +134,10 @@ event before row 176 only stubs large outputs, so row 176 is uncompacted (no
 summary node). Each checkpoint reports the facts by the depth of the node that
 covers them (`facts_by_frontier_depth`; a covered fact counts under its node's
 depth, `raw` when no node covers it and its value is still in a raw row, `none`
-when neither). A coverage or loss-map fault is recorded (`coverage.json`
-`error`, `loss_error` in `views.json`) and never discards the scored views.
+when neither). If coverage extraction fails, the replay records the error in
+`coverage.json` and leaves `frozen-summaries.json` unwritten. The driver marks
+the checkpoint `SUMMARY_ROUTE_INVALID` and exits non-zero. A loss-map error
+is recorded as `loss_error` in `views.json` and the scored views remain available.
 Use the same non-secret summary settings across arms by passing a JSON object
 in `S2_DEEP_EXTRA_ENV`.
 The engine receives only `LCM_*` entries from this object, and the run summary
@@ -226,9 +228,14 @@ and record their isolation from the snapshot.
 
 ## Cell 3: summary prompt version 1 against 3
 
-Cell 3 compares how often the plain reader gives the right name and value
-from the row-304 compacted view when `LCMX-deep-d2` uses merge prompt version 1
-or 3. Use the same summary lane and Track S v3 material for both arms. With
+Cell 3 compares plain-reader answers from the row-304 compacted view when
+`LCMX-deep-d2` uses merge prompt version 1 or 3. The primary count is **right
+and keyed**. An answer must give the current value without stale or other
+facts' tokens, and its frontier summary must contain the fact's name and current
+token in one segment. The report also shows total right, wrong (stale, other,
+or no ID), abstained, and whether the answer text names the fact. The comparator
+checks the version used in each replay's `config.json`. Use the same product
+head, reader, summary route, and Track S v3 material for both arms. With
 the product and material environment set as above, run one replay per arm
 for each seed (1–3). Set `SUMMARY_LANE` to the chosen summary lane.
 

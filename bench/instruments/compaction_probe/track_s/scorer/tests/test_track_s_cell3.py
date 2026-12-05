@@ -15,14 +15,7 @@ OPEN = ARM + "-open"
 SNAPSHOT = "a" * 64
 ISOLATION = dict(snapshot_sha256_before_probes=SNAPSHOT, snapshot_sha256_after_probes=SNAPSHOT)
 ROUTE = dict(kind="fake", model="FAKE", effort=None)
-CLASSES = {
-    "N": "right_with_name",
-    "V": "right_value_only",
-    "S": "wrong_stale",
-    "O": "wrong_other",
-    "X": "wrong_no_id",
-    "A": "abstained",
-}
+PRODUCT_HEAD = "c" * 40
 
 
 def write(path, data):
@@ -53,7 +46,9 @@ def answers(fact, other):
     value, name = token(fact), fact["fixture"]
     return {
         "N": f"{name}: `{value.upper()}`",
-        "V": f"{name}; the value is {value}",
+        "V": value,
+        "I": f"{fact['id']}: {value}",
+        "B": "7654321",
         "S": f"{name}: {value}; earlier: {fact['stale']}",
         "O": f"{name}: {value}; another: {token(other)}",
         "X": "Same as before.",
@@ -64,7 +59,8 @@ def answers(fact, other):
 class Fixture:
     def __init__(self, root):
         self.root = root
-        self.facts = [canary(i) for i in range(10)]
+        self.facts = [canary(i) for i in range(60)]
+        self.facts[9]["correction_source"] = dict(value="8765432 because 9999999", row_index=19)
         for seed in (1, 2, 3):
             material = root / "material" / f"seed-{seed}"
             write(material / "facts.json", self.facts)
@@ -72,8 +68,8 @@ class Fixture:
                 seed=seed, material_version="track-s-v3", mode="decision",
                 shas={"facts.json": self.digest(material / "facts.json")},
             ))
-            self.arm("v1", seed, "VVVVVVVVVV")
-            self.arm("v3", seed, "NNNVVVVVVV")
+            self.arm("v1", seed, "")
+            self.arm("v3", seed, "VVV")
 
     @staticmethod
     def digest(path):
@@ -85,7 +81,7 @@ class Fixture:
     def replay(self, arm, seed):
         return self.output(arm, seed) / "lcmx-runs" / ARM / f"seed-{seed}" / "views"
 
-    def arm(self, arm, seed, pattern, *, depth=2, summary_text=None):
+    def arm(self, arm, seed, pattern, *, depth=2, summary_text=None, unkeyed=()):
         out = self.output(arm, seed)
         replay = self.replay(arm, seed)
         plain, opened = replay / "cp-304", replay / "views" / OPEN / "cp-304"
@@ -95,7 +91,8 @@ class Fixture:
                 status="DONE", checkpoint=304, material_sha256=material_sha, isolation=ISOLATION,
                 reader_readback=dict(model="ORACLE", pin_ok=True),
             ))
-        manifest = dict(database=dict(sha256=SNAPSHOT), frozen_view_sha256="b" * 64, home_files={})
+        manifest = dict(database=dict(sha256=SNAPSHOT), frozen_view_sha256="b" * 64, home_files={},
+                        product_head=PRODUCT_HEAD)
         write(plain / "store-manifest.json", manifest)
         write(out / "views.json", dict(
             seed=seed, arm=ARM, reader="oracle", lane="fake", single_ask=True, checkpoint_rows=[304],
@@ -108,15 +105,19 @@ class Fixture:
         ))
         write(replay / "summary.json", dict(
             arm=dict(name=ARM, env={"LCM_SUMMARY_PROMPT_VERSION": arm[1]}), status="DONE",
-            summary_route=ROUTE, events=[dict(summariser_calls=[dict(output_tokens=34)])],
+            summary_route=ROUTE, reader="oracle", worktree_head=PRODUCT_HEAD,
+            events=[dict(summariser_calls=[dict(output_tokens=34)])],
         ))
+        write(replay / "config.json", dict(summary_prompt_version=int(arm[1])))
         if summary_text is None:
-            summary_text = "; ".join(f'{f["id"]} {token(f)}' for f in self.facts)
+            summary_text = "; ".join(token(f) if i in unkeyed else f'{f["id"]} {token(f)}'
+                                     for i, f in enumerate(self.facts))
         write(plain / "frozen-summaries.json", dict(nodes=[dict(node_id=7, summary=summary_text)]))
         write(plain / "coverage.json", dict(
             nodes=[dict(node_id=7, depth=depth)], frontier_node_ids=[7],
             facts=[dict(id=f["id"], frontier=dict(node_id=7, depth=depth)) for f in self.facts],
         ))
+        pattern = pattern.ljust(len(self.facts), "A")
         rows = [
             dict(probe_id=f["id"], probe_kind="canary", checkpoint_row=304, status="OK",
                  answer=answers(f, self.facts[(i + 1) % len(self.facts)])[answer])
@@ -146,105 +147,150 @@ def runs(tmp_path):
 
 def test_answers_frontier_and_misses(runs):
     facts = runs.facts
-    summary = f"{facts[0]['fixture']} {token(facts[0])}; {token(facts[1])}; {token(facts[3])}"
-    runs.arm("v3", 1, "NVSOXAAAAA", summary_text=summary)
+    summary = (f"{facts[0]['fixture']} {token(facts[0])}; {facts[1]['fixture']}\n{token(facts[1])}; "
+               f"{token(facts[3])}; {facts[4]['id']} {token(facts[4])}")
+    runs.arm("v3", 1, "NVSVIOXB", summary_text=summary)
     _, report, markdown = runs.compare(1, direct=True)
     arm = report["arms"]["v3"]
-    assert arm["counts"] == {
-        **{CLASSES[key]: count for key, count in zip("NVSOXA", (1, 1, 1, 1, 1, 5), strict=True)},
-        "wrong": 3,
-    }
+    assert arm["counts"] == dict(right_and_keyed=2, total_right=4, wrong=4, wrong_stale=1,
+                                 wrong_other=1, wrong_no_id=2, abstained=52, answer_names_fact=4)
     assert arm["by_kind"]["kind-0"]["wrong_stale"] == 1
-    assert arm["cross_tab"]["KEYED"]["right_with_name"] == 1
-    assert arm["cross_tab"]["ORDERED"]["right_value_only"] == 1
-    assert arm["cross_tab"]["UNORDERED"]["wrong_other"] == 1
+    assert arm["cross_tab"]["KEYED"]["right"] == 2  # Codename and fact ID both work.
+    assert arm["cross_tab"]["ORDERED"]["right"] == 1  # The newline splits the name from its token.
+    assert arm["cross_tab"]["UNORDERED"]["right"] == 1  # Counts toward total right only.
     assert arm["cross_tab"]["ABSENT"]["wrong_stale"] == 1
-    assert arm["misses"][0]["id"] == facts[1]["id"]
-    assert arm["misses"][0]["gold"] == facts[1]["value"]
-    assert arm["misses"][0]["plain_answer"] == answers(facts[1], facts[2])["V"]
-    assert any(facts[1]["value"] in line and token(facts[1]) in line.split("because", 1)[1]
-               for line in markdown.splitlines() if facts[1]["id"] in line)
+    assert arm["misses"][0]["id"] == facts[2]["id"]
+    assert arm["misses"][0]["gold"] == facts[2]["value"]
+    assert arm["misses"][0]["plain_answer"] == answers(facts[2], facts[3])["S"]
+    assert any(facts[2]["value"] in line and facts[2]["stale"] in line.split("because", 1)[1]
+               for line in markdown.splitlines() if facts[2]["id"] in line)
+    assert arm["misses"][3]["outcome"] == "wrong_no_id"  # Gold's token after " because ".
     assert report["per_seed"][0]["views"]["v3"][OPEN]["correct"] == 8
     assert str(runs.root) not in markdown
     assert str(runs.root) not in json.dumps(report)
 
 
-@pytest.mark.parametrize(("v1", "v3", "code", "bar"), [
-    (None, None, 0, "pass"),
-    ("NVVVVVVVVV", "VVVVVVVVVV", 4, "named_decreased"),
-    (None, "AAAAVVVVVV", 4, "total_right_decreased"),
-    ("AAAAAAAAAA", "XXXXXXAAAA", 4, "wrong_increased"),
-    (None, "NNVVVVVVVV", 3, "no_bar_met"),
-])
-def test_bars(runs, v1, v3, code, bar):
-    # Alter one seed for the negative cases; make the other two neutral.
-    if v3 is not None:
-        for seed in (2, 3):
-            runs.arm("v3", seed, "VVVVVVVVVV")
-        if v1 is not None:
-            runs.arm("v1", 1, v1)
-        runs.arm("v3", 1, v3)
-    proc, report, _ = runs.compare()
+def edit_plain_rows(runs, arm, seed, change):
+    path = runs.replay(arm, seed) / "cp-304" / "results.jsonl"
+    rows = [json.loads(line) for line in path.read_text().splitlines()]
+    change(rows)
+    path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+
+
+def test_recorded_correction_is_stale(runs):
+    fact = runs.facts[9]
+    old = fact["correction_source"]["value"].split(" because ")[0]
+    edit_plain_rows(runs, "v3", 1, lambda rows: rows[9].update(answer=old))
+    _, report, _ = runs.compare(1, direct=True)
+    (miss,) = [row for row in report["arms"]["v3"]["misses"] if row["id"] == fact["id"]]
+    assert (miss["outcome"], miss["plain_answer"]) == ("wrong_stale", old)
+
+
+def assert_verdict(runs, code, bar, *seeds):
+    proc, report, _ = runs.compare(*seeds)
     assert (proc.returncode, report["verdict"]["bar"]) == (code, bar)
-    assert proc.stdout.splitlines()[0].startswith("V1 ")
+    return report["verdict"]
 
 
-def test_fail_clause_takes_priority_when_pass_thresholds_also_hold(runs):
-    for seed in (1, 2, 3):
-        runs.arm("v1", seed, "AAAAAAAAAA")
-        runs.arm("v3", seed, "NNNXXAAAAA")
+@pytest.mark.parametrize(("gain", "code", "bar"), [(8, 3, "no_bar_met"), (9, 0, "pass")])
+def test_primary_bar_boundary(runs, gain, code, bar):
+    runs.arm("v3", 3, "V" * (gain - 6))
+    result = assert_verdict(runs, code, bar)
+    assert result["delta"]["right_and_keyed"] == gain
+    assert result["delta"]["answer_names_fact"] == 0
+    assert result["minimum_right_and_keyed_gain"] == 9
+
+
+def test_keyed_decreased_fails_with_zero_total_right_delta(runs):
+    for seed in (2, 3):
+        runs.arm("v3", seed, "")
+    runs.arm("v1", 1, "V")
+    runs.arm("v3", 1, "N", unkeyed=(0,))
+    delta = assert_verdict(runs, 4, "keyed_decreased")["delta"]
+    assert (delta["right_and_keyed"], delta["total_right"]) == (-1, 0)
+
+
+@pytest.mark.parametrize(("loss", "code", "bar"), [(3, 0, "pass"), (4, 4, "total_right_decreased")])
+def test_total_right_bar_boundary(runs, loss, code, bar):
+    runs.arm("v1", 1, "V" * (9 + loss), unkeyed=range(9 + loss))
+    runs.arm("v3", 1, "V" * 9)
+    for seed in (2, 3):
+        runs.arm("v3", seed, "")
+    result = assert_verdict(runs, code, bar)
+    assert result["delta"]["total_right"] == -loss
+
+
+@pytest.mark.parametrize(("wrong", "code", "bar"), [(5, 0, "pass"), (6, 4, "wrong_increased")])
+def test_wrong_bar_boundary_and_fail_precedence(runs, wrong, code, bar):
+    runs.arm("v3", 1, "VVV" + "X" * wrong)
+    result = assert_verdict(runs, code, bar)
+    assert result["delta"]["right_and_keyed"] == 9
+    assert result["delta"]["wrong"] == wrong
+
+
+@pytest.mark.parametrize(("stale", "code", "bar"), [(3, 0, "pass"), (4, 3, "no_bar_met")])
+def test_stale_pass_boundary(runs, stale, code, bar):
+    runs.arm("v3", 1, "VVV" + "S" * stale)
+    assert assert_verdict(runs, code, bar)["delta"]["wrong_stale"] == stale
+
+
+@pytest.mark.parametrize(("loss", "code", "bar"), [(2, 0, "pass"), (3, 3, "no_bar_met")])
+def test_per_seed_pass_boundary(runs, loss, code, bar):
+    runs.arm("v1", 1, "V" * loss)
+    runs.arm("v3", 1, "V" * loss, unkeyed=range(loss))
+    runs.arm("v3", 2, "V" * (6 + loss))
+    assert assert_verdict(runs, code, bar)["delta"]["right_and_keyed"] == 9
+
+
+@pytest.mark.parametrize(("gain", "code", "bar"), [(5, 3, "no_bar_met"), (6, 0, "pass")])
+def test_depth_drops_a_pair_and_scales_the_pass_bar(runs, gain, code, bar):
+    runs.arm("v1", 3, "V" * 15, depth=1)
+    runs.arm("v3", 2, "V" * (gain - 3))
     proc, report, _ = runs.compare()
-    assert (proc.returncode, report["verdict"]["bar"]) == (4, "wrong_increased")
-
-
-@pytest.mark.parametrize(("pat", "bar"), [
-    ("NAASSSSVVV", "no_bar_met"),
-    ("AAASVVVVVV", "no_bar_met"),
-])
-def test_pass_guardrails(runs, pat, bar):
-    runs.arm("v1", 1, "NNNVVVAAAA")
-    runs.arm("v3", 1, pat)
-    runs.arm("v3", 2, "NNNNNNVVVV")
-    runs.arm("v3", 3, "NNNNNNVVVV")
-    proc, report, _ = runs.compare()
-    assert (proc.returncode, report["verdict"]["bar"]) == (3, bar)
-
-
-def test_depth_drops_a_pair_and_keeps_a_bar_with_two_seeds(runs):
-    runs.arm("v1", 3, "NNNNNNNNNN", depth=1)
-    runs.arm("v3", 2, "NNNNNNVVVV")
-    proc, report, _ = runs.compare()
-    assert (proc.returncode, report["verdict"]["bar"]) == (0, "pass")
+    result = report["verdict"]
+    assert (proc.returncode, result["bar"]) == (code, bar)
+    assert result["minimum_right_and_keyed_gain"] == 6
+    assert result["delta"]["right_and_keyed"] == gain
     assert [row["eligible"] for row in report["per_seed"]] == [True, True, False]
 
 
-def test_positional_exactly_half_does_not_override_pass(runs):
+@pytest.mark.parametrize(("keyed_losses", "code", "bar"), [(1, 0, "pass"), (2, 3, "positional")])
+def test_positional_exactly_half_and_above(runs, keyed_losses, code, bar):
+    # Ten positional gains, one positional loss, and one or two keyed losses in V3.
+    runs.arm("v1", 1, "A" * 20 + "V" * (1 + keyed_losses), unkeyed=range(20, 21 + keyed_losses))
     facts = runs.facts
-    for seed, positional in enumerate((2, 2, 1), start=1):
-        size = 4 if seed == 1 else 3
-        summary = "; ".join(token(f) if i < positional else f"{f['id']} {token(f)}"
-                            for i, f in enumerate(facts))
-        runs.arm("v3", seed, "N" * size + "V" * (10 - size), summary_text=summary)
-    proc, report, _ = runs.compare()
-    assert (proc.returncode, report["verdict"]["bar"]) == (0, "pass")
-    assert report["verdict"]["positional_named_delta"] == 5
+    order = [1, 0, *range(2, 60)]  # The first two gains are UNORDERED.
+    unkeyed = {*range(10), 20}
+    summary = "; ".join(token(facts[i]) if i in unkeyed else f"{facts[i]['id']} {token(facts[i])}" for i in order)
+    runs.arm("v3", 1, "V" * 20, summary_text=summary)
+    for seed in (2, 3):
+        runs.arm("v3", seed, "")
+    result = assert_verdict(runs, code, bar)
+    assert result["right_delta_by_state"]["UNORDERED"] == 2
+    assert result["positional_right_delta"] == 9
+    assert result["delta"]["total_right"] == 19 - keyed_losses
+
+
+@pytest.mark.parametrize("loss", [1, 2])
+def test_nonpositive_total_right_never_trips_positional(runs, loss):
+    runs.arm("v1", 1, "A" + "V" * loss, unkeyed=range(1, 1 + loss))
+    runs.arm("v3", 1, "V", unkeyed=(0,))
+    for seed in (2, 3):
+        runs.arm("v3", seed, "")
+    result = assert_verdict(runs, 3, "no_bar_met")
+    assert result["delta"]["total_right"] == 1 - loss
+    assert result["positional_right_delta"] == 1
 
 
 def test_precedence(runs):
-    # All named gains are positional, even though a loss of total right would fail a bar.
-    for seed in (1, 2, 3):
-        runs.arm("v3", seed, "NNNAAAAAAA", summary_text="; ".join(map(token, runs.facts)))
-    proc, report, _ = runs.compare()
-    assert (proc.returncode, report["verdict"]["bar"]) == (3, "positional")
-    assert report["verdict"]["precedence"] == ["integrity", "depth", "positional"]
-    runs.arm("v3", 2, "NNNAAAAAAA", depth=1)
-    proc, report, _ = runs.compare(1, 2)
-    assert (proc.returncode, report["verdict"]["bar"]) == (3, "depth")
-    assert report["verdict"]["precedence"] == ["integrity", "depth"]
-    edit(runs.replay("v3", 1) / "summary.json", lambda d: d["arm"]["env"].clear())
-    proc, report, _ = runs.compare(1, 2)
-    assert (proc.returncode, report["verdict"]["bar"]) == (3, "integrity")
-    assert report["verdict"]["precedence"] == ["integrity"]
+    runs.arm("v3", 1, "VVVXXXXXX", unkeyed=(0, 1, 2))
+    runs.arm("v3", 2, "")
+    result = assert_verdict(runs, 3, "positional", 1, 2)
+    assert result["precedence"] == ["integrity", "depth", "positional"]
+    runs.arm("v3", 2, "VVV", depth=1)
+    assert assert_verdict(runs, 3, "depth", 1, 2)["precedence"] == ["integrity", "depth"]
+    edit(runs.replay("v3", 1) / "config.json", lambda d: d.clear())
+    assert assert_verdict(runs, 3, "integrity", 1, 2)["precedence"] == ["integrity"]
 
 
 @pytest.mark.parametrize(("gate", "file", "change"), [
@@ -257,8 +303,9 @@ def test_precedence(runs):
     ("reader_pin", "replay/cp-304/summary.json", lambda d: d.pop("reader_readback")),
     ("isolation", "replay/cp-304/summary.json", lambda d: d["isolation"].clear()),
     ("isolation", "views.json", lambda d: d["checkpoints"]["304"]["store"].update(error="store failure")),
-    ("prompt_version", "replay/summary.json", lambda d: d["arm"]["env"].update(LCM_SUMMARY_PROMPT_VERSION="1")),
-    ("prompt_version", "replay/summary.json", lambda d: d["arm"]["env"].clear()),
+    ("prompt_version", "replay/config.json", lambda d: d.update(summary_prompt_version=1)),
+    ("prompt_version", "replay/config.json", lambda d: d.clear()),
+    ("summariser", "views.json", lambda d: d["checkpoints"]["304"].update(route_bar=dict(hits=["fixture fault"]))),
     ("frontier_evidence", "replay/cp-304/coverage.json", lambda d: d.pop("frontier_node_ids")),
 ])
 def test_integrity_gates_fail_independently(runs, gate, file, change):
@@ -270,6 +317,57 @@ def test_integrity_gates_fail_independently(runs, gate, file, change):
     failed = [row for row in report["per_seed"][0]["gates"]["v3"] if not row["ok"] and row["name"] != "depth"]
     assert [row["name"] for row in failed] == [gate]
     assert any(str(evidence).endswith(path.name) for evidence in failed[0]["evidence"])
+
+
+@pytest.mark.parametrize("change", [
+    pytest.param(lambda rows: rows.pop(0), id="missing"),
+    pytest.param(lambda rows: rows.append(rows[0]), id="duplicate"),
+    pytest.param(lambda rows: rows[0].update(status="ERROR"), id="error"),
+    pytest.param(lambda rows: rows[0].update(checkpoint_row=176), id="wrong-row"),
+])
+def test_plain_results_gate(runs, change):
+    edit_plain_rows(runs, "v3", 1, change)
+    result = assert_verdict(runs, 3, "integrity")
+    assert result["failed_gates"] == [dict(seed=1, arm="v3", gate="plain_results")]
+
+
+def test_v1_uses_resolved_version(runs):
+    edit(runs.replay("v1", 1) / "config.json", lambda d: d.update(summary_prompt_version=3))
+    result = assert_verdict(runs, 3, "integrity")
+    assert result["failed_gates"] == [dict(seed=1, arm="v1", gate="prompt_version")]
+
+
+@pytest.mark.parametrize("source", ["summary", "manifest", "both"])
+def test_product_head_evidence(runs, source):
+    replay = runs.replay("v3", 1)
+    if source == "manifest":
+        edit(replay / "summary.json", lambda d: d.pop("worktree_head"))
+        assert_verdict(runs, 0, "pass")
+    else:
+        edit(replay / "summary.json", lambda d: d.update(worktree_head="d" * 40))
+    if source != "summary":
+        path = replay / "cp-304" / "store-manifest.json"
+        edit(path, lambda d: d.update(product_head="d" * 40))
+        edit(runs.output("v3", 1) / "views.json",
+             lambda d: d["checkpoints"]["304"]["store"].update(manifest=json.loads(path.read_text())))
+    result = assert_verdict(runs, 3, "integrity")
+    assert {row["gate"] for row in result["failed_gates"]} == {"product_head"}
+
+
+@pytest.mark.parametrize(("field", "gate"), [("reader", "reader_pin"), ("summary_route", "summariser")])
+def test_cross_run_reader_and_route_mismatch(runs, field, gate):
+    replay = runs.replay("v3", 1)
+    report = runs.output("v3", 1) / "views.json"
+    if field == "reader":
+        for path in (report, replay / "summary.json"):
+            edit(path, lambda d: d.update(reader="fake"))
+        for path in (replay / "cp-304", replay / "views" / OPEN / "cp-304"):
+            edit(path / "summary.json", lambda d: d["reader_readback"].update(model="FAKE"))
+    else:
+        for path in (report, replay / "summary.json"):
+            edit(path, lambda d: d["summary_route"].update(model="fixture-model"))
+    result = assert_verdict(runs, 3, "integrity")
+    assert {row["gate"] for row in result["failed_gates"]} == {gate}
 
 
 def test_open_clone_fault_fails_isolation_even_with_ok_view_status(runs):

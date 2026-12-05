@@ -121,6 +121,9 @@ def test_summary_route_runs_stubbed_subprocess(tmp_path, monkeypatch, spec, mode
 
         saved_model, saved_timeout = claude.MODEL, claude.CALL_TIMEOUT_S
         monkeypatch.setattr(claude, "_oauth_token", lambda: "fixture")
+        monkeypatch.setattr(claude, "MANAGED_CONFIG_PATHS", (
+            tmp_path / "managed-claude", tmp_path / "managed-claude.plist",
+        ))
         base = tmp_path / "call-base"
         base.mkdir()
         monkeypatch.setenv("TRACK_S_CLAUDE_CWD_BASE", str(base))

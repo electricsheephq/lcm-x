@@ -13,30 +13,32 @@ import sys
 ARM = "LCMX-deep-d2"
 OPEN = ARM + "-open"
 VIEWS = ("views.json",)
-VERSION = "LCM_SUMMARY_PROMPT_VERSION"
+VERSION = "summary_prompt_version"
 TOKEN = re.compile(r"[0-9a-f]{12,}|\d{7,}")
 ABSTAIN = re.compile(
     r"\b(?:i (?:don['’]t|do not) know|i have no idea|i(?:['’]m| am) not sure|"
     r"(?:cannot|can['’]t) (?:tell|determine|answer)|(?:answer is )?unknown)\b"
 )
-NAMED = "right_with_name"
-VALUE_ONLY = "right_value_only"
+RIGHT = "right"
+KEYED_RIGHT = "right_and_keyed"
+TOTAL_RIGHT = "total_right"
+NAMES_FACT = "answer_names_fact"
 STALE = "wrong_stale"
 OTHER = "wrong_other"
 NO_ID = "wrong_no_id"
-CLASSES = (NAMED, VALUE_ONLY, STALE, OTHER, NO_ID, "abstained")
-COUNT_COLUMNS = (NAMED, VALUE_ONLY, "wrong", "abstained", STALE, OTHER, NO_ID)
+CLASSES = (RIGHT, STALE, OTHER, NO_ID, "abstained")
+COUNT_COLUMNS = (KEYED_RIGHT, TOTAL_RIGHT, "wrong", STALE, OTHER, NO_ID, "abstained", NAMES_FACT)
 STATES = ("KEYED", "ORDERED", "UNORDERED", "ABSENT")
 EXIT = {"PASS": 0, "INCONCLUSIVE": 3, "FAIL": 4}
 BAR_DETAIL = {
     "integrity": "One or more integrity gates failed.",
     "depth": "Fewer than two paired seeds reached depth 2 or deeper in both arms.",
-    "positional": "More than half of the net named gain came from ORDERED or UNORDERED facts in V3.",
-    "named_decreased": "V3 gave fewer right answers with the fact's name.",
+    "positional": "More than half of the net gain in total right came from ORDERED or UNORDERED facts in V3.",
+    "keyed_decreased": "V3 gave fewer right answers for facts keyed in the frontier.",
     "total_right_decreased": "V3 gave more than three fewer right answers in total.",
     "wrong_increased": "V3 gave more than five additional wrong answers.",
-    "pass": "V3 gained at least nine named answers, lost at most two per seed and three total right, "
-            "and added at most three stale wrong answers.",
+    "pass": "V3 met the 5% right-and-keyed gain, lost at most two right-and-keyed answers per seed "
+            "and three total right, and added at most three stale wrong answers.",
     "no_bar_met": "The results met neither the PASS bar nor any FAIL clause.",
 }
 
@@ -73,14 +75,25 @@ def value_tokens(value):
     return set(TOKEN.findall((value or "").split(" because ", 1)[0].lower()))
 
 
-def keyed(text, fact, own):
+def stale_tokens(fact):
+    values = [fact.get("stale"), (fact.get("correction_source") or {}).get("value")]
+    values.extend(entry["value"] for entry in fact.get("stale_history", ()))
+    values.extend(entry["value"] for entry in fact.get("versions", ())[:-1])
+    return set().union(*(value_tokens(value) for value in values))
+
+
+def name_pattern(fact):
     names = "|".join(re.escape(fact[key].lower()) for key in ("fixture", "id"))
-    key_pattern = rf"(?<![\w-])(?:{names})(?![\w-])"
+    return rf"(?<![\w-])(?:{names})(?![\w-])"
+
+
+def keyed(text, fact, own):
+    key_pattern = name_pattern(fact)
     return any(own.intersection(TOKEN.findall(segment)) and re.search(key_pattern, segment)
                for segment in re.split(r"[\n;]", text.lower()))
 
 
-def classify(answer, fact, own, stale, other):
+def classify(answer, own, stale, other):
     text = (answer or "").lower()
     tokens = set(TOKEN.findall(text))
     if tokens & stale:
@@ -88,7 +101,7 @@ def classify(answer, fact, own, stale, other):
     if tokens & other:
         return OTHER
     if tokens & own:
-        return NAMED if keyed(text, fact, own) else VALUE_ONLY
+        return RIGHT
     return "abstained" if not tokens and ABSTAIN.search(text) else NO_ID
 
 
@@ -151,7 +164,7 @@ def load_answers(rows, fact_ids):
     by_id = defaultdict(list)
     for row in rows:
         if row.get("probe_kind") == "canary":
-            by_id[row["probe_id"]].append(row)
+            by_id[row.get("probe_id")].append(row)
     answers = {}
     for fid, entries in by_id.items():
         if fid not in fact_ids or len(entries) != 1:
@@ -229,12 +242,19 @@ def read_arm(root, seed, label, facts, material_sha):
     statuses = {name: (cell or {}).get("status") for name, cell in view_names.items()}
     route = report.get("summary_route")
     healthy, failures = summary_health(replay, route)
-    version = ((replay.get("arm") or {}).get("env") or {}).get(VERSION)
-    version_ok = type(version) in (str, int) and str(version) == label[1]
+    route_hits = (checkpoint.get("route_bar") or {}).get("hits")
+    healthy = healthy and checkpoint.get("status") != "SUMMARY_ROUTE_INVALID" and not route_hits
+    config_path = replay_path / "config.json"
+    version = load_object(root / config_path).get(VERSION)
+    version_ok = type(version) is int and version == int(label[1])
     manifest_path = plain / "store-manifest.json"
     manifest = load_object(root / manifest_path)
+    replay_head, manifest_head = replay.get("worktree_head"), manifest.get("product_head")
+    product_head = replay_head or manifest_head
+    head_ok = (isinstance(product_head, str) and bool(product_head.strip())
+               and (not (replay_head and manifest_head) or replay_head == manifest_head))
     own = {fact["id"]: value_tokens(fact["value"]) for fact in facts}
-    stale = {fact["id"]: value_tokens(fact.get("stale")) - own[fact["id"]] for fact in facts}
+    stale = {fact["id"]: stale_tokens(fact) - own[fact["id"]] for fact in facts}
     coverage_path, frozen_path = plain / "coverage.json", plain / "frozen-summaries.json"
     depth, states = frontier_states(load_object(root / coverage_path), load_object(root / frozen_path), facts, own)
     results_path = plain / "results.jsonl"
@@ -250,12 +270,15 @@ def read_arm(root, seed, label, facts, material_sha):
         gates.append(dict(name=name, ok=bool(ok), evidence=[str(path) for path in evidence], observed=observed))
 
     gate("view_statuses", set(statuses.values()) == {"OK"} and "error" not in report, VIEWS, statuses)
-    gate("summariser", healthy, (*VIEWS, replay_receipt), dict(route=route, failed_calls=failures))
+    gate("summariser", healthy, (*VIEWS, replay_receipt),
+         dict(route=route, failed_calls=failures, route_hits=route_hits))
     gate("reader_pin", reader_pin(report.get("reader"), readbacks), (*VIEWS, *view_receipts), readbacks)
     gate("isolation", isolation, (*VIEWS, manifest_path, *view_receipts, *open_results),
          dict(snapshot_sha256=checkpoint.get("snapshot_sha256"), clone_cleanup_faults=clone_faults,
               open_results_present=all(open_rows)))
-    gate("prompt_version", version_ok, (replay_receipt,), {VERSION: version})
+    gate("prompt_version", version_ok, (config_path,), {VERSION: version})
+    gate("product_head", head_ok, (replay_receipt, manifest_path),
+         dict(worktree_head=replay_head, product_head=manifest_head))
     gate("plain_results", complete, (results_path,), dict(scored=len(answers), expected=len(facts)))
     gate("frontier_evidence", depth is not None, (coverage_path, frozen_path), dict(deepest_depth=depth))
     gate("depth", depth is not None and depth >= 2, (coverage_path,), dict(deepest_depth=depth))
@@ -267,25 +290,32 @@ def read_arm(root, seed, label, facts, material_sha):
         other = set().union(*(own[key] | stale[key] for key in own if key != fid)) - own[fid] - stale[fid]
         answer = answers[fid]
         outcomes.append(dict(id=fid, kind=fact["class"], gold=fact["value"], plain_answer=answer,
-                             outcome=classify(answer, fact, own[fid], stale[fid], other), state=states.get(fid)))
+                             outcome=classify(answer, own[fid], stale[fid], other), state=states.get(fid),
+                             answer_names_fact=bool(re.search(name_pattern(fact), (answer or "").lower()))))
     opened = view_names[OPEN] or {}
-    return dict(gates=gates, outcomes=outcomes, reader=report.get("reader"), route=route,
+    return dict(gates=gates, outcomes=outcomes, reader=report.get("reader"), route=route, product_head=product_head,
                 views={OPEN: dict(status=opened.get("status"), **(opened.get("total") or {}))})
 
 
 def count_answers(rows):
-    count = Counter(row["outcome"] for row in rows)
+    count = Counter()
+    for row in rows:
+        count[row["outcome"]] += 1
+        count[KEYED_RIGHT] += row["outcome"] == RIGHT and row["state"] == "KEYED"
+        count[NAMES_FACT] += row["answer_names_fact"]
+    count[TOTAL_RIGHT] = count[RIGHT]
     count["wrong"] = sum(count[key] for key in (STALE, OTHER, NO_ID))
     return {key: count[key] for key in COUNT_COLUMNS}
 
 
 def arm_report(rows):
-    kinds = defaultdict(list)
+    kinds, states = defaultdict(list), defaultdict(Counter)
     for row in rows:
         kinds[row["kind"]].append(row)
+        states[row["state"]][row["outcome"]] += 1
     return dict(counts=count_answers(rows), by_kind={kind: count_answers(group) for kind, group in sorted(kinds.items())},
-                misses=[row for row in rows if row["outcome"] != NAMED],
-                cross_tab={state: count_answers(row for row in rows if row["state"] == state) for state in STATES})
+                misses=[row for row in rows if row["outcome"] != RIGHT],
+                cross_tab={state: {key: states[state][key] for key in CLASSES} for state in STATES})
 
 
 def verdict(pairs, arms):
@@ -306,17 +336,21 @@ def verdict(pairs, arms):
         return result("INCONCLUSIVE", "depth", eligible_seeds=seeds)
     path.append("positional")
     delta = {key: sum(row["delta"][key] for row in eligible) for key in COUNT_COLUMNS}
-    positional = sum(row["positional_named_delta"] for row in eligible)
-    metrics = dict(eligible_seeds=seeds, delta=delta, positional_named_delta=positional)
-    named, total, wrong = delta[NAMED], delta[NAMED] + delta[VALUE_ONLY], delta["wrong"]
-    if named > 0 and 2 * positional > named:
+    by_state = {state: sum(row["right_delta_by_state"][state] for row in eligible) for state in STATES}
+    positional = by_state["ORDERED"] + by_state["UNORDERED"]
+    minimum_gain = (sum(row["facts_scored"] for row in eligible) + 19) // 20
+    metrics = dict(eligible_seeds=seeds, delta=delta, right_delta_by_state=by_state,
+                   positional_right_delta=positional, minimum_right_and_keyed_gain=minimum_gain)
+    keyed_right, total, wrong = delta[KEYED_RIGHT], delta[TOTAL_RIGHT], delta["wrong"]
+    if total > 0 and 2 * positional > total:
         return result("INCONCLUSIVE", "positional", **metrics)
     path.append("bars")
-    for hit, bar in ((named < 0, "named_decreased"), (total < -3, "total_right_decreased"),
+    for hit, bar in ((keyed_right < 0, "keyed_decreased"), (total < -3, "total_right_decreased"),
                      (wrong > 5, "wrong_increased")):
         if hit:
             return result("FAIL", bar, **metrics)
-    if named >= 9 and all(row["delta"][NAMED] >= -2 for row in eligible) and total >= -3 and delta[STALE] <= 3:
+    if (keyed_right >= minimum_gain and all(row["delta"][KEYED_RIGHT] >= -2 for row in eligible)
+            and total >= -3 and delta[STALE] <= 3):
         return result("PASS", "pass", **metrics)
     return result("INCONCLUSIVE", "no_bar_met", **metrics)
 
@@ -326,12 +360,15 @@ def seed_report(seed, comparison):
                    for run in comparison.values())
     counts = {arm: count_answers(run["outcomes"]) for arm, run in comparison.items()}
     first = {row["id"]: row["outcome"] for row in comparison["v1"]["outcomes"]}
-    positional = sum((row["outcome"] == NAMED) - (first[row["id"]] == NAMED)
-                     for row in comparison["v3"]["outcomes"]
-                     if row["id"] in first and row["state"] in ("ORDERED", "UNORDERED"))
+    right_delta = dict.fromkeys(STATES, 0)
+    for row in comparison["v3"]["outcomes"]:
+        if row["id"] in first and row["state"] in right_delta:
+            right_delta[row["state"]] += (row["outcome"] == RIGHT) - (first[row["id"]] == RIGHT)
+    paired_count = len(first.keys() & {row["id"] for row in comparison["v3"]["outcomes"]})
     return dict(seed=seed, eligible=eligible, counts=counts,
                 delta={key: counts["v3"][key] - counts["v1"][key] for key in COUNT_COLUMNS},
-                positional_named_delta=positional, gates={arm: run["gates"] for arm, run in comparison.items()},
+                facts_scored=paired_count, right_delta_by_state=right_delta,
+                gates={arm: run["gates"] for arm, run in comparison.items()},
                 views={arm: run["views"] for arm, run in comparison.items()})
 
 
@@ -344,7 +381,7 @@ def compare(roots, material, seeds):
                                      seed, label, facts, material_sha) for label, root in roots.items()}
     runs = [run for pair in arms.values() for run in pair.values()]
     # Each receipt must also agree with the other completed runs in the comparison.
-    for field, gate_name in (("reader", "reader_pin"), ("route", "summariser")):
+    for field, gate_name in (("product_head", "product_head"), ("reader", "reader_pin"), ("route", "summariser")):
         observed = {json.dumps(run[field], sort_keys=True) for run in runs if run[field]}
         if len(observed) > 1:
             for run in runs:
@@ -397,6 +434,9 @@ def markdown(report):
                      ", ".join(gate["evidence"])) for row in pairs for arm, gates in row["gates"].items()
                     for gate in gates])
     result = report["verdict"]
+    if "right_delta_by_state" in result:
+        lines += ["", f"Minimum right-and-keyed gain for PASS: {result['minimum_right_and_keyed_gain']}.",
+                  f"Net total-right gain from ORDERED or UNORDERED facts: {result['positional_right_delta']}."]
     return "\n".join([*lines, "", verdict_line(result), "", BAR_DETAIL[result["bar"]], ""])
 
 
