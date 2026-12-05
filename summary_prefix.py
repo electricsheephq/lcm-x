@@ -3,6 +3,8 @@
 import json
 import re
 
+from .db_bootstrap import conversation_owns_stored_id
+
 
 _SUMMARY_DEPTH_LABELS = {0: "Recent", 1: "Session Arc", 2: "Durable"}
 _LCM_SUMMARY_PART_HEADER_RE = re.compile(
@@ -65,8 +67,7 @@ def summary_coverage_end(conn, node_ids, *, conversation_id=None):
 
 def complete_summary_coverage(conn, node_ids, candidate_ids, *, conversation_id=None):
     """Return the coverage boundary and covered candidates if every source resolves."""
-    row = conn.execute(
-        """WITH RECURSIVE walk(id) AS (
+    coverage = """WITH RECURSIVE walk(id) AS (
                SELECT value FROM json_each(?)
                UNION
                SELECT CAST(j.value AS INTEGER)
@@ -83,15 +84,30 @@ def complete_summary_coverage(conn, node_ids, candidate_ids, *, conversation_id=
            )
            SELECT MAX(s.id) FILTER (WHERE s.source_type='messages'),
                   json_group_array(s.id) FILTER (WHERE s.source_type='messages'
-                      AND s.id IN (SELECT value FROM json_each(?)))
-           FROM sources s LEFT JOIN messages m ON s.source_type='messages' AND m.store_id=s.id
-           HAVING NOT MAX(CASE
+                      AND s.id IN (SELECT value FROM json_each(?)))"""
+    source_rows = "FROM sources s LEFT JOIN messages m ON s.source_type='messages' AND m.store_id=s.id"
+    invalid_source = """MAX(CASE
                WHEN s.id IS NULL OR s.id <= 0 OR s.type NOT IN ('integer', 'text')
                    OR CAST(s.id AS TEXT) != CAST(s.value AS TEXT) THEN 1
                WHEN s.source_type='messages' THEN m.store_id IS NULL
-                   OR (? IS NOT NULL AND m.conversation_id IS NOT ?)
                WHEN s.source_type='nodes' THEN s.id >= s.node_id
-               ELSE 1 END)""",
-        (json.dumps(node_ids), json.dumps(candidate_ids), conversation_id, conversation_id),
-    ).fetchone()
-    return (row[0], set(json.loads(row[1]))) if row and row[0] is not None else (None, set())
+               ELSE 1 END)"""
+    args = (json.dumps(node_ids), json.dumps(candidate_ids))
+    if conversation_id is None:
+        row = conn.execute(f"{coverage} {source_rows} HAVING NOT {invalid_source}", args).fetchone()
+        return (row[0], set(json.loads(row[1]))) if row and row[0] is not None else (None, set())
+
+    # Check each distinct owner in the DAG snapshot using the publisher's rule.
+    rows = conn.execute(
+        f"{coverage}, {invalid_source}, m.conversation_id {source_rows} GROUP BY m.conversation_id COLLATE BINARY",
+        args,
+    ).fetchall()
+    boundary = None
+    covered = set()
+    for max_id, matched_ids, invalid, owner in rows:
+        if invalid or not conversation_owns_stored_id(conversation_id, owner):
+            return None, set()
+        if max_id is not None:
+            boundary = max(boundary or 0, max_id)
+            covered.update(json.loads(matched_ids))
+    return boundary, covered

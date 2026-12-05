@@ -1,6 +1,7 @@
 """I1/I2/I11/I14: an old DAG-verified summary must not block a later raw leaf."""
 
 import logging
+import sqlite3
 from collections import Counter
 from copy import deepcopy
 
@@ -18,7 +19,18 @@ from tests.test_host_uid_shadow import _state_db
 from tests.test_issue_581_582_store_complete_survival import _covered, _frontier, _rows, _turn
 
 
-@pytest.mark.parametrize("shape", ["verified", "non-engine-uid", "past-frontier", "foreign-conversation", "no-leaf"])
+_LEGACY_OWNERS = {
+    "blank-legacy-row": "",
+    "space-only-owner": "   ",
+    "tab-only-owner": "\t",
+    "null-owner": None,
+    "padded-owner": " conv ",
+}
+
+
+@pytest.mark.parametrize(
+    "shape", ["verified", "non-engine-uid", "past-frontier", "foreign-conversation", "no-leaf", *_LEGACY_OWNERS],
+)
 def test_rekeyed_summary_head_lineage(tmp_path, monkeypatch, caplog, shape):
     def stamped_turn(tag, stamp, *, tool=False):
         rows = _turn(tag, stamp, tool=tool)
@@ -145,6 +157,17 @@ def test_rekeyed_summary_head_lineage(tmp_path, monkeypatch, caplog, shape):
         occurrences, v4 = writer._replay_occurrences(replay)
         assert v4 and occurrences[0][0].generated_span is None
 
+        if shape in _LEGACY_OWNERS:
+            legacy_owner = _LEGACY_OWNERS[shape]
+            conn = writer._store.connection
+            try:
+                conn.execute("UPDATE messages SET conversation_id = ? WHERE store_id = ?", (legacy_owner, local_ids[0]))
+                conn.commit()
+            except sqlite3.IntegrityError:
+                if legacy_owner is not None:
+                    raise
+                pytest.skip("this schema refuses a NULL conversation id")
+
         before = _rows(writer)
         coverage_before = Counter(_covered(writer))
         assert all(count == 1 for count in coverage_before.values())
@@ -166,7 +189,7 @@ def test_rekeyed_summary_head_lineage(tmp_path, monkeypatch, caplog, shape):
             assert cursor == len(replay)
             return
 
-        if shape != "verified":
+        if shape in {"non-engine-uid", "past-frontier", "foreign-conversation"}:
             caplog.clear()
             writer.compress(deepcopy(replay), current_tokens=2_000, force=True)
             assert "LCM skipped a DAG-verified summary head" not in caplog.text
@@ -176,10 +199,12 @@ def test_rekeyed_summary_head_lineage(tmp_path, monkeypatch, caplog, shape):
             return
 
         retries = []
+        skipped_head = False
         for _ in range(3):
             caplog.clear()
             # Forced retries exercise selection without waiting out a host hold.
             writer.compress(deepcopy(replay), current_tokens=2_000, force=True)
+            skipped_head |= "LCM skipped a DAG-verified summary head" in caplog.text
             retries.append(next(line for line in caplog.messages if line.startswith("LCM compaction stop:")))
             assert _rows(writer) == before
             if len(retries) == 1:
@@ -194,6 +219,7 @@ def test_rekeyed_summary_head_lineage(tmp_path, monkeypatch, caplog, shape):
             row["store_id"] for row in before if row["store_id"] <= _frontier(writer)
         )
         assert _frontier(writer) > frontier, f"frontier stayed at {frontier}: {retries}"
+        assert skipped_head
     finally:
         if reader is not None:
             reader.shutdown()
