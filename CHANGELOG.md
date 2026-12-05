@@ -35,6 +35,8 @@ changes act only with background preparation on, which stays off by default.
 - Fix: an empty compression child never rewrites another conversation's carry proof (Refs #3325; #3326).
 - Fix: a forced pass keeps the summary head and the original user turn when the host's carrier is a known head copy
   (Refs #3309; #3311), and a carrier is kept unless its original and its head are both represented (Refs #3328; #3329).
+- Fix: under an assembly cap, a proven head-copy carrier no longer pushes an older user turn out of the prompt
+  (Refs #3328; #3340).
 
 ## v0.31.1 (no stall after a large escape, skipped rows covered before compaction moves on, a reset for a stuck window, and prepared leaves that match more often)
 
