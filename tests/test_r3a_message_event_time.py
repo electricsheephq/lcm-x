@@ -315,6 +315,33 @@ def test_session_count_plan_uses_event_index(engine, monkeypatch):
     assert any(INDEX in row[3] and "<expr>>?" in row[3] for row in plan)
 
 
+def test_bounded_fulltext_plan_skips_event_index(engine, monkeypatch):
+    ids = _seed(engine, monkeypatch)
+    messages = engine._store
+    assert store.ensure_event_time_index(messages.connection) == "built"
+    path = messages.db_path
+    reader = ReadOnlyMessageStore(
+        path, sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True), config=LCMConfig(),
+        hermes_home=engine._hermes_home, stem_usable=False,
+    )
+    with closing(reader):
+        for search_store in (messages, reader):
+            conn = search_store.connection
+            statements = []
+            conn.set_trace_callback(statements.append)
+            try:
+                hits = search_store.search(QUERY, SESSION, **_bounds(D2))
+            finally:
+                conn.set_trace_callback(None)
+            assert {hit["store_id"] for hit in hits} == {ids[SESSION, D2]}
+            ranked_sql = [sql for sql in statements if "WITH ranked_keys" in sql]
+            assert ranked_sql
+            for sql in ranked_sql:
+                details = [row[3] for row in conn.execute(f"EXPLAIN QUERY PLAN {sql}")]
+                assert any("VIRTUAL TABLE INDEX" in detail for detail in details), details
+                assert all(INDEX not in detail for detail in details), details
+
+
 def test_date_bound_schema_descriptions():
     from hermes_lcm import schemas
 

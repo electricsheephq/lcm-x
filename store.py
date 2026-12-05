@@ -3156,6 +3156,9 @@ class MessageStore:
         )
         has_observed_at = "observed_at" not in missing_time_columns
         event_time = _message_event_time_sql("m.", has_observed_at=has_observed_at)
+        # Keep the event-time range off the expression index so FTS can lead.
+        if has_observed_at:
+            event_time = f"+{event_time}"
         ingested_at, observed_at, observed_at_source = (
             "NULL" if column in missing_time_columns else f"m.{column}" for column in _MESSAGE_TIME_COLUMNS
         )
