@@ -15,7 +15,7 @@ write time. The schema stamp stays at 5.
 v0.30.0 is the oldest summary reader that opens this store with full fidelity. v0.28.1 and v0.29.0
 can open, read, write and replay it without data loss. For summary search in relevance or hybrid mode,
 these releases use the earliest event time in place of the relevance rank. Hits with populated spans
-sort by event time in relevance mode, and hybrid mode applies its usual recency weighting to that
+sort oldest event first in relevance mode, and hybrid mode applies its usual recency weighting to that
 substituted rank. Hits with NULL spans sort last in both modes.
 
 A `partial` span can have NULL bounds. A condensed node whose children are all missing is `partial`

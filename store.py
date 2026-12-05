@@ -2301,7 +2301,23 @@ class MessageStore:
 
     def backfill_observed_at(self, store_id: int, observed_at: float) -> bool:
         """R5: set a NULL ``observed_at`` from a proven later host copy; never overwrites a value."""
-        return self.backfill_observed_at_many([(store_id, observed_at)]) > 0
+        with self._write_lock:
+            cur = self._conn.execute(
+                "UPDATE messages SET observed_at = ?, observed_at_source = 'host_message_timestamp' "
+                "WHERE store_id = ? AND observed_at IS NULL",
+                (float(observed_at), int(store_id)),
+            )
+            if cur.rowcount > 0:
+                updated = self._conn.execute(
+                    "SELECT store_id, session_id, observed_at FROM messages WHERE store_id = ?",
+                    (int(store_id),),
+                ).fetchone()
+                if updated is not None:
+                    updated_id, session_id, stored_stamp = updated
+                    if stored_stamp is not None:
+                        _record_event_refresh(self._conn, session_id, updated_id)
+            self._commit()
+            return cur.rowcount > 0
 
     def backfill_observed_at_many(self, pairs) -> int:
         """R5: batch proven ``(store_id, stamp)`` backfills, never overwriting a value."""
