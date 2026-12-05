@@ -589,19 +589,28 @@ or stale, the reader can request a background build. The current response uses
 the evidence already available.
 Each newly composed section names its `source` and can report a `rollup_miss`.
 `empty_ranges` lists verified empty UTC days, with the open day checked up to now.
-The reader checks the conversation family by stored time first. Before verifying
-an empty day, it also checks the family and up to 256 recorded predecessor hops
-per family session. That check uses trusted host times for rows owned by the
-conversation or with a blank conversation ID. Other rows use stored time. Hits
-appear as uncovered handles with their stored timestamps. If the observed-time
-index is absent, the reader uses the session's stored-time index once per
-session for the whole window of otherwise empty days.
+The reader checks the conversation family by stored time first, then checks the
+family and up to 256 recorded predecessor hops per family session by event
+time. It uses trusted host times for rows owned by the conversation or with a
+blank conversation ID. Other rows use stored time. For days with content, a
+row counts as a replay of a day when its trusted host time falls in that day
+and it was stored at least five minutes (300 seconds) after the day ended.
+The reader lists these rows as uncovered handles with their stored timestamps
+unless a summary for that day already represents them.
+A replay stored less than five minutes into the next day is listed only on its
+stored day when the event day already has content. A live row seen before
+midnight and stored at least five minutes after midnight (a long turn) is
+listed on both days. Without the observed-time index, the reader uses the
+stored-time index once per session for the window.
 A `/new` carry-over without a predecessor link, raw rows absent from the store,
 and a failed write of a predecessor link can leave earlier content out of reach.
-`unknown_ranges` lists unvisited dates and unverified dates without evidence.
-An otherwise empty date has `reason: "uncertain"` if the fallback does not finish
-before the deadline or the chain has another hop beyond the cap, a cycle, or a
-read failure.
+`unknown_ranges` lists unvisited dates and dates whose event-time check could
+not verify coverage. The reader checks newest days first. A deadline cut or an
+incomplete predecessor chain leaves affected dates `uncertain`, with any
+stored-time content already found still present.
+A deadline during the stored-time pass reports `deadline` in `incomplete_reasons`,
+and dates already read but not yet event-checked read `uncertain`. A deadline
+during the event-time checks reports `uncertain` only.
 Set `LCM_EVENT_TIME_DATES=false` to check raw rows in the current conversation
 family by stored time without following predecessors.
 Range endpoints are inclusive UTC dates.

@@ -27,8 +27,8 @@ import zlib
 from . import cloud_delta
 
 DEFAULT_PART_SIZE = 33554432
-CONTRACT_VERSION = 2
-CONTRACT_DIGEST = 'sha256:3818b2f6eebec8b3d6e00707ebc2b46e70c970f039671e79c0bdfa94dc0abac0'
+CONTRACT_VERSION = 3
+CONTRACT_DIGEST = 'sha256:9a5ef73f47a8bf1c92119f3d65bd07abac674632735fd82b7f74606239d5aef8'
 SCHEMA_VERSION = 5
 OWNER_KEY = 'capture:owner'
 FORGOTTEN_PREFIX = 'capture:forgotten:'
@@ -57,7 +57,7 @@ TABLE_COLUMNS = {
     'occurrence_bindings': ['occ_id', 'lineage', 'ordinal', 'store_id', 'identity_digest', 'stamp', 'disposition', 'tag', 'key_rank', 'view_seq'],
     'session_lineage': ['child_session_id', 'parent_session_id', 'child_subagent_id', 'parent_subagent_id', 'child_role', 'source', 'created_at'],
     'stamp_observations': ['lineage', 'occ_id', 'stamp', 'kind', 'view_seq', 'source'],
-    'summary_nodes': ['node_id', 'session_id', 'depth', 'summary', 'token_count', 'source_token_count', 'source_ids', 'source_type', 'created_at', 'earliest_at', 'latest_at', 'expand_hint'],
+    'summary_nodes': ['node_id', 'session_id', 'depth', 'summary', 'token_count', 'source_token_count', 'source_ids', 'source_type', 'created_at', 'earliest_at', 'latest_at', 'expand_hint', 'event_earliest_at', 'event_latest_at', 'event_span_state'],
 }
 
 

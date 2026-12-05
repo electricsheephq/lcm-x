@@ -236,7 +236,7 @@ def test_g4_live_response_bytes(reader, shape):
     _assert_base_bytes(reader[0], shape)
 
 
-def test_g4_busy_live_month_cost_matches_base(reader):
+def test_g4_busy_live_month_uses_one_observed_index_read_per_day(reader):
     engine, _ = reader
     first = datetime(2025, 12, 1, 12, tzinfo=timezone.utc).timestamp()
     conn = engine._dag.connection
@@ -262,14 +262,18 @@ def test_g4_busy_live_month_cost_matches_base(reader):
         finally:
             for connection in connections:
                 connection.set_trace_callback(None)
-        message_queries = sum(bool(message_table.search(sql)) for sql in statements)
-        return payload, len(statements), message_queries
+        message_queries = [sql for sql in statements if message_table.search(sql)]
+        return payload, message_queries
 
-    base, base_queries, base_message_queries = read(False)
-    payload, queries, message_queries = read(True)
+    base, base_message_queries = read(False)
+    payload, message_queries = read(True)
     assert payload == base
-    assert queries == base_queries
-    assert message_queries == base_message_queries > 0
+    observed = [sql for sql in message_queries if "idx_msg_conversation_observed" in sql]
+    assert len(observed) == 31
+    for day in range(31):
+        start = first - 12 * 3600 + day * 86400
+        assert sum(f"observed_at >= {start}" in sql for sql in observed) == 1
+    assert [sql for sql in message_queries if sql not in observed] == base_message_queries
 
 
 @pytest.mark.parametrize("shape", _BASE_DIGESTS)
@@ -304,18 +308,17 @@ def test_g5_live_midnight_edge(reader):
     _handles(result, D2, row)
 
 
-def test_g9_main_content_day_is_byte_identical_on_a_chain(reader):
+def test_g9_main_content_day_also_lists_the_predecessor_replay(reader):
     engine, append = reader
     _family(engine)
     _link(engine, CURRENT, FINALIZED)
     _link(engine, FINALIZED, OLDEST)
     main_row = append(D2, D2)
-    append(D5, D2, session=OLDEST)
+    replay = append(D5, D2, session=OLDEST)
     engine._config.event_time_dates = False
-    base = _payload(engine, WINDOWS[0])
+    _handles(json.loads(_payload(engine, WINDOWS[0])), D2, main_row)
     engine._config.event_time_dates = True
-    assert _payload(engine, WINDOWS[0]) == base
-    _handles(json.loads(base), D2, main_row)
+    _handles(json.loads(_payload(engine, WINDOWS[0])), D2, replay, main_row)
 
 
 def test_g10_guard_checks_empty_days_before_fetching_handles(reader):
