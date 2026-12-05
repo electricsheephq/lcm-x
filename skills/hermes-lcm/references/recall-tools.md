@@ -152,7 +152,10 @@ interval). Calendar periods use UTC.
 
 Composed responses are newest first. A newly composed section's `source` is `rollup` for a
 ready closed period or `summaries` for summary evidence. The open day and rolling
-hour windows use summaries and uncovered message handles. Check `coverage` and
+hour windows use summaries and uncovered message handles. When a closed day has
+summaries in the active session and its rollup is missing or stale, the reader can
+request a background build; the current response uses the evidence already
+available. Check `coverage` and
 `incomplete_reasons` before making exhaustive claims. For dates with results, also
 check the section's `coverage_proof` for uncertainty. `empty_ranges` identifies
 verified empty UTC days, with the open day checked up to now. `unknown_ranges`

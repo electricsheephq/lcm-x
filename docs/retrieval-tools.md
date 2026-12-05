@@ -582,6 +582,9 @@ Omit `scope` or pass `"conversation"` to read the active conversation.
 
 Composed responses combine ready closed-day rollups with summary sections.
 The open day always uses summary evidence and any uncovered-message handles.
+When a closed day has summaries in the active session and its rollup is missing
+or stale, the reader can request a background build. The current response uses
+the evidence already available.
 Each newly composed section names its `source` and can report a `rollup_miss`.
 `empty_ranges` lists verified empty UTC days, with the open day checked up to now.
 `unknown_ranges` lists unvisited dates and unverified dates without evidence.

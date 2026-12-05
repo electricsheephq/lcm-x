@@ -296,11 +296,9 @@ and chunks are sent only by a manual apply. Restart after a model change; with
 that setting off, also run `/lcm embed warmup`. A change to
 `LCM_EMBEDDING_STORE_DIM` alone needs `/lcm embed warmup`.
 
-Temporal rollup settings do not change. When rollups are enabled, maintenance
-now runs through bounded eventual background work instead of blocking session
-start. A busy or full maintenance queue defers work to a later opportunity;
-`lcm_recent` continues to fall back to bounded leaf summaries while rollups are
-missing or stale.
+When temporal rollups are enabled, a bounded background pass can run at session
+bind, after a new leaf summary is published, or when `lcm_recent` requests a
+missing rollup. A busy or full maintenance queue defers work to a later pass.
 
 ## Verify
 
@@ -823,16 +821,23 @@ are UTC calendar periods. Enabling the feature creates its tables lazily; a
 disabled install creates no rollup tables and leaves the core schema untouched,
 so a base build still opens the database.
 
-Automatic maintenance marks a day (and its containing week and month) stale when
-a **summary node covering that day is published** — publication, not raw
-ingest, is the signal a rollup consumes — and rebuilds at most
-`LCM_ROLLUP_BUILDS_PER_PASS` rows per pass, with daily rollups ahead of
-aggregates. A week or month is only published `ready` once every day in the
-period that has content has a `ready` daily rollup; while any content day is
-missing, stale, or building the aggregate stays stale with a recorded reason and
-`lcm_recent` falls back to daily/leaf summaries for the whole window. Rebuilding
-a daily re-stales its containing week and month so aggregates never remain
-`ready` against an outdated day.
+A new leaf summary marks every day it covers stale, along with the containing
+weeks and months. A merge leaves those rollups ready. Background passes build
+closed UTC periods for the session. They try days first, then weeks and months,
+with the newest periods first in each group, up to
+`LCM_ROLLUP_BUILDS_PER_PASS` rows. A closed day is eligible once its messages
+are covered or it has been closed for 24 hours. Automatic attempts use the
+rollup spend guard and a 60-minute cooldown per row. After compaction,
+maintenance runs additional bounded passes until it finishes the eligible early
+retries or a pass starts no builds. Rows marked failed still wait for the
+cooldown, while deferred or reclaimed builds leave rows stale and may use their
+one early retry. A matching source
+fingerprint lets the worker restore the published rollup without a model call.
+
+A week or month becomes `ready` once every day with content has a `ready`
+daily rollup. If a closed content day has no row, the aggregate queues it for
+a later pass. Publishing a changed daily marks its containing week and month
+stale. An operator can rebuild a period while it is still open.
 
 **Scope and rotation boundary.** Rollups are scoped to the LCM session id.
 Summary nodes carry no conversation-family key at this layer, so a rollup does
@@ -856,11 +861,12 @@ Monday and month targets to the first day. `all` targets the containing day,
 week, and month in that order. The command first **durably seeds a `stale` row
 for every requested target** (creating one if it does not yet exist), then
 attempts no more than the configured per-pass limit and prints an outcome for
-every target. Targets beyond the bound are reported `stale (bounded; not
-attempted)` and remain as durable `stale` rows, so later automatic maintenance
-builds them. Builds run now and may invoke the summary model. They use the same
-summary circuit breaker, fallback routes, timeout, and spend guard as normal LCM
-summarization.
+every target. Targets beyond the bound are reported as `stale (bounded; not
+attempted)`. A later maintenance pass rebuilds them with the current summary
+model and prompt once the periods are closed and eligible. The command can
+build open periods that fit within its immediate limit. Rollup builds use
+the summary circuit breaker, fallback routes, and timeout, with a separate
+rollup spend guard.
 
 `lcm_inspect` always includes a `temporal_rollups` block with the enabled flag,
 ready/stale/building/failed counts for each period kind, oldest stale age,

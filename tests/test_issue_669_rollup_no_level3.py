@@ -125,6 +125,19 @@ def _status(store: RollupStore, day: date = DAY) -> str | None:
 # -- R1: an empty-output route stores no level 3 cut --------------------------------------------------------
 
 def test_r1_empty_output_route_stores_no_rollup_and_keeps_it_pending(parts, monkeypatch, caplog):
+    from datetime import timedelta
+
+    from hermes_lcm import rollup_builder, rollup_store
+
+    now = datetime(2026, 7, 17, 12, tzinfo=timezone.utc)
+
+    class FrozenDateTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return now.astimezone(tz)
+
+    monkeypatch.setattr(rollup_builder, "datetime", FrozenDateTime)
+    monkeypatch.setattr(rollup_store, "datetime", FrozenDateTime)
     store, dag, config = parts
     _add_node(dag, LONG_SOURCE)
     store.mark_stale_for_day(DAY, SCOPE)
@@ -136,9 +149,15 @@ def test_r1_empty_output_route_stores_no_rollup_and_keeps_it_pending(parts, monk
     assert row["status"] == "stale" and not row["summary"]
     assert _count(caplog, NOT_STORED, logging.WARNING) == 1
 
-    # The next scheduled build retries it.
-    _provider(monkeypatch, ACCEPTED)
-    assert run_rollup_maintenance(dag, config, SCOPE, circuit_breaker=SummaryCircuitBreaker()) >= 1
+    provider = _provider(monkeypatch, ACCEPTED)
+    now += timedelta(minutes=59, seconds=59)
+    assert run_rollup_maintenance(dag, config, SCOPE, circuit_breaker=SummaryCircuitBreaker()) == 0
+    assert provider.calls == []
+    assert store.get_rollup("day", DAY.isoformat(), SCOPE) == row
+
+    now += timedelta(seconds=1)
+    assert run_rollup_maintenance(dag, config, SCOPE, circuit_breaker=SummaryCircuitBreaker()) == 1
+    assert provider.calls == [""]
     row = store.get_rollup("day", DAY.isoformat(), SCOPE)
     assert row["status"] == "ready" and row["summary"] == ACCEPTED
 
