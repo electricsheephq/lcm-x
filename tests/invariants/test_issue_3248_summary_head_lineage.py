@@ -4,18 +4,22 @@ import logging
 from collections import Counter
 from copy import deepcopy
 
+import pytest
+
 from hermes_lcm import engine as lcm_engine
 from hermes_lcm import host_uid_emit
 from hermes_lcm.config import LCMConfig
 from hermes_lcm.dag import SummaryNode
 from hermes_lcm.emission_projection import _emission_identity
+from hermes_lcm.escalation import SweepBudgetExhausted
 from hermes_lcm.summary_prefix import _summary_part_text
 from hermes_lcm.tokens import count_message_tokens
 from tests.test_host_uid_shadow import _state_db
 from tests.test_issue_581_582_store_complete_survival import _covered, _frontier, _rows, _turn
 
 
-def test_rekeyed_summary_head_does_not_block_raw_leaf(tmp_path, monkeypatch, caplog):
+@pytest.mark.parametrize("shape", ["verified", "non-engine-uid", "past-frontier", "foreign-conversation", "no-leaf"])
+def test_rekeyed_summary_head_lineage(tmp_path, monkeypatch, caplog, shape):
     def stamped_turn(tag, stamp, *, tool=False):
         rows = _turn(tag, stamp, tool=tool)
         for i, row in enumerate(rows):
@@ -49,12 +53,17 @@ def test_rekeyed_summary_head_does_not_block_raw_leaf(tmp_path, monkeypatch, cap
         # the initial proof describes a view with only the last summary part.
         seed = [row for i in range(4) for row in stamped_turn(f"covered-{i}", 100 + i)]
         tail = [row for i in range(7) for row in stamped_turn(f"backlog-{i}", 200 + i, tool=i == 2)]
+        if shape == "foreign-conversation":
+            foreign_id = writer._store.append(
+                "S", {"role": "user", "content": "Another conversation's turn."}, conversation_id="other",
+            )
         writer.ingest(seed + tail)
         ids = [row["store_id"] for row in _rows(writer)]
+        local_ids = [row["store_id"] for row in _rows(writer) if row["conversation_id"] == "conv"]
         nodes = []
         frontier = 0
         for i in range(0, len(seed), 2):
-            pair = ids[i:i + 2]
+            pair = local_ids[i:i + 2]
             node = SummaryNode(
                 session_id="S", source_ids=pair, summary=f"Earlier turn {i}." + " alpha beta gamma delta" * 40,
                 token_count=160,
@@ -66,13 +75,31 @@ def test_rekeyed_summary_head_does_not_block_raw_leaf(tmp_path, monkeypatch, cap
             nodes.append(writer._dag.get_node(node_id))
             frontier = pair[-1]
         writer._last_compacted_store_id = frontier
-        head = {"role": "user", "content": "\n\n---\n\n".join(map(_summary_part_text, nodes))}
-        writer._mint_engine_uids([(head, "summary", None, "summary")])
-        writer._host_uid_record_engine([head])
-        bindings = {}
-        writer._host_uid_engine_uids({head["message_uid"]}, bound_uids=bindings)
-        assert bindings == {head["message_uid"]: [(0, "engine")]}
         short = {"role": "user", "content": _summary_part_text(nodes[-1])}
+        if shape == "foreign-conversation":
+            extra_node = SummaryNode(
+                session_id="S", source_ids=[foreign_id], summary="Additional summary part.", token_count=12,
+            )
+            extra_node_id = writer._dag.add_node(extra_node)
+            # The foreign row is below the local frontier and nested under
+            # a depth-one summary. All other head sources belong to conv.
+            extra_node_id = writer._dag.add_node(SummaryNode(
+                session_id="S", depth=1, source_type="nodes", source_ids=[extra_node_id],
+                summary="Condensed additional summary part.", token_count=14,
+            ))
+            nodes.append(writer._dag.get_node(extra_node_id))
+        head = {"role": "user", "content": "\n\n---\n\n".join(map(_summary_part_text, nodes))}
+        if shape == "non-engine-uid":
+            uid = head["message_uid"] = "host-head-uid"
+            lineage = writer._host_uid_lineage_key()[0]
+            writer._store.add_host_uid_bindings(lineage, [(local_ids[0], uid, "canonical", None)])
+            assert writer._store.host_uid_bindings_for(lineage, {uid}) == {uid: [(local_ids[0], "canonical")]}
+        else:
+            writer._mint_engine_uids([(head, "summary", None, "summary")])
+            writer._host_uid_record_engine([head])
+            bindings = {}
+            writer._host_uid_engine_uids({head["message_uid"]}, bound_uids=bindings)
+            assert bindings == {head["message_uid"]: [(0, "engine")]}
         assert count_message_tokens(short) < 400 < count_message_tokens(head)
         short_view = [short, *tail]
         writer._ingest_cursor = len(short_view)
@@ -97,16 +124,57 @@ def test_rekeyed_summary_head_does_not_block_raw_leaf(tmp_path, monkeypatch, cap
         replay = [head, *tail, *end_turn]
         before_end = _rows(reader)
         assert reader._last_compacted_store_id == frontier, (_frontier(reader), frontier)
-        assert reader._is_lcm_emitted_head_row(head, frontier), reader._verified_lcm_summary_prefix(head["content"])
-        assert reader._dag.coverage_end([node.node_id for node in nodes]) == frontier
+        end, node_ids = reader._verified_lcm_summary_prefix(head["content"])
+        assert end == len(head["content"]) and node_ids == [node.node_id for node in nodes]
+        assert reader._dag.coverage_end(node_ids) == frontier
         reader.on_session_end("S", deepcopy(replay))
         assert reader._last_ingest_reconciliation["reason"] == "replayed durable tail past a stale commit proof"
         assert [row["content"] for row in _rows(reader)[len(before_end):]] == [row["content"] for row in end_turn]
         assert reader._lifecycle.get_by_conversation("conv").current_session_id is None
+        if shape == "past-frontier":
+            # A stored DAG part can exist one row past the current lifecycle
+            # frontier. Add it after session-end replay, which has its own check.
+            extra_node_id = writer._dag.add_node(SummaryNode(
+                session_id="S", source_ids=[local_ids[len(seed)]],
+                summary="Additional summary part.", token_count=12,
+            ))
+            head["content"] += "\n\n---\n\n" + _summary_part_text(writer._dag.get_node(extra_node_id))
+            end, node_ids = writer._verified_lcm_summary_prefix(head["content"])
+            assert end == len(head["content"])
+            assert writer._dag.coverage_end(node_ids) == frontier + 1
         occurrences, v4 = writer._replay_occurrences(replay)
         assert v4 and occurrences[0][0].generated_span is None
 
         before = _rows(writer)
+        coverage_before = Counter(_covered(writer))
+        assert all(count == 1 for count in coverage_before.values())
+        if shape == "no-leaf":
+            def exhaust_leaf_budget(*args, **kwargs):
+                raise SweepBudgetExhausted("time_budget_exhausted")
+
+            monkeypatch.setattr(writer, "_summarize_leaf_chunk_with_rescue", exhaust_leaf_budget)
+            original = deepcopy(replay)
+            returned = writer.compress(original, current_tokens=2_000, force=True)
+            cursor = writer._ingest_cursor
+            follow = {"role": "user", "content": "Follow-up after a no-leaf pass.", "timestamp": 300}
+            writer.ingest([*deepcopy(replay), follow])
+            after = _rows(writer)
+            assert [row["content"] for row in after[len(before):]] == [follow["content"]]
+            assert after[:len(before)] == before
+            assert _frontier(writer) == frontier and Counter(_covered(writer)) == coverage_before
+            assert returned is original
+            assert cursor == len(replay)
+            return
+
+        if shape != "verified":
+            caplog.clear()
+            writer.compress(deepcopy(replay), current_tokens=2_000, force=True)
+            assert "LCM skipped a DAG-verified summary head" not in caplog.text
+            assert "reason=selected leaf chunk lacks raw store lineage leaves=0" in caplog.text
+            assert _rows(writer) == before
+            assert _frontier(writer) == frontier and Counter(_covered(writer)) == coverage_before
+            return
+
         retries = []
         for _ in range(3):
             caplog.clear()
