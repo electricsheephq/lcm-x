@@ -39,8 +39,8 @@ notes pull request before the tag:
      `closingIssuesReferences`: it is empty for pull requests into `release/*`.
    - Every issue on the release's milestone, cited or not.
 2. **Check every issue from step 1 against its own acceptance**, item by item. Use its "Done when" or acceptance list.
-   The fix must be on every release line the issue names, and on `main` unless the issue records that `main` is not
-   affected.
+   The fix must be in a published GA release on every release line the issue names (a release candidate does not
+   count), and merged on `main` unless the issue records that `main` is not affected.
    - **Met on all of those lines:** close it as completed. The comment names the tag and the pull requests. For a
      data-integrity issue, it also says what was checked.
    - **Met, but missing on a line:** keep it open. Comment which lines still need it, for example "Shipped in <GA>;

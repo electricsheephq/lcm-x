@@ -45,15 +45,16 @@ and what you already ran under Diagnostics. Maintainers filing through the CLI p
 filing authority; show the draft and obtain the reporter's approval first.
 
 File one issue per root cause. Before filing, look for an open issue with the same root cause
-(the same mechanism on the same code path), and check the named-limits register issue. If one
+(the same mechanism on the same code path), and check the named-limits register (#3367). If one
 exists, add the new trigger, its steps and its data symptoms to that issue as a new acceptance
 case instead of filing another issue; the issue's one gate then covers every known trigger. A
 review that finds several defects files one issue per root cause, not one per finding. Triage
 folds a new issue that repeats an open root cause into that issue: it copies the trigger and
 repro there and closes the new issue as a duplicate. It never folds a P0 or P1 issue, which stays
 open and links the other issue. A named limit (a loss or duplicate shape not seen in real
-sessions that needs non-default settings or a rare path) is a row in the named-limits register
-issue, not its own open issue. A real sighting reopens the limit's issue.
+sessions that needs non-default settings or a rare path) is filed as its own issue and then
+folded into the named-limits register (#3367) as a row, so every row links an issue; a real
+sighting reopens that issue.
 
 ## Bugs And Regressions
 
@@ -239,11 +240,14 @@ gh api graphql -f query='mutation($id:ID!,$h:GitObjectID!){enqueuePullRequest(in
   - a duplicate of an open issue with the same root cause, after copying the trigger and repro
     there;
   - an issue whose own acceptance is met in a published GA release (not a release candidate) on
-    every release line the issue names, and on `main` unless the issue records that `main` is
-    not affected;
-  - as not planned, a P3 or P4 issue with no comment in 30 days that no open issue, open PR,
-    release-manager decision or milestone description keeps open;
-  - a named limit, folded into the named-limits register issue as a row.
+    every release line the issue names, and merged on `main` unless the issue records that
+    `main` is not affected;
+  - as not planned, a P3 or P4 issue filed at least 30 days ago with no comment in the last 30
+    days;
+  - a named limit, folded into the named-limits register (#3367) as a row.
+
+  It does not close an issue that an open PR, an open issue's checklist, a release-manager
+  decision, a milestone description or the readiness rules keep open.
 
   It never closes a P0 or P1 issue or a tracker, for any reason, and never closes an outside
   reporter's issue as not planned. It never creates milestones. A release-manager decision on an
