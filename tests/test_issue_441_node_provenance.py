@@ -232,3 +232,17 @@ def test_t6_schema_version_unchanged_and_store_classified_v5(tmp_path):
         assert db_bootstrap.read_existing_schema_version(reopened.connection) == 5
     finally:
         reopened.close()
+
+
+def test_t6_unknown_summary_node_column_classifies_as_genuinely_newer(tmp_path, dag):
+    store = MessageStore(tmp_path / "lcm.db")
+    try:
+        conn = store._conn
+        conn.execute("ALTER TABLE summary_nodes ADD COLUMN future_span_column TEXT")
+        db_bootstrap.set_schema_version(conn, db_bootstrap.SCHEMA_VERSION + 1)
+
+        assert db_bootstrap.classify_version_mismatch(conn) == db_bootstrap.VERSION_MISMATCH_GENUINELY_NEWER
+        with pytest.raises(db_bootstrap.SchemaVersionTooNewError, match="Refusing to open"):
+            db_bootstrap.refuse_schema_version_too_new(conn)
+    finally:
+        store.close()
