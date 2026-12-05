@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 from calendar import monthrange
 from dataclasses import dataclass
-from datetime import date, datetime, time, timedelta, timezone
+from datetime import date, datetime, time, timedelta, timezone, tzinfo
 from typing import Any, Mapping, Sequence
 
 from .sqlite_util import _sqlite_savepoint
@@ -275,10 +275,6 @@ def _utc_now(now: datetime | None) -> datetime:
     return now.astimezone(timezone.utc)
 
 
-def _day_start(value: date) -> datetime:
-    return datetime.combine(value, time.min, tzinfo=timezone.utc)
-
-
 def _checked_date_add(value: date, days: int) -> date:
     try:
         return value + timedelta(days=days)
@@ -286,8 +282,19 @@ def _checked_date_add(value: date, days: int) -> date:
         raise ValueError("period is outside the supported date range") from exc
 
 
-def _exclusive_day_end(value: date) -> datetime:
-    return _day_start(_checked_date_add(value, 1))
+def period_bounds(kind: str, anchor: date, zone: tzinfo) -> tuple[datetime, datetime]:
+    """Return consecutive local midnights bounding the anchored day, ISO week or month."""
+    if kind == "day":
+        start, days = anchor, 1
+    elif kind == "week":
+        start, days = _checked_date_add(anchor, -anchor.weekday()), 7
+    elif kind == "month":
+        start = anchor.replace(day=1)
+        days = monthrange(start.year, start.month)[1]
+    else:
+        raise ValueError("period kind must be day, week or month")
+    end = _checked_date_add(start, days)
+    return datetime.combine(start, time.min, tzinfo=zone), datetime.combine(end, time.min, tzinfo=zone)
 
 
 def parse_recent_period(period: str, *, now: datetime | None = None) -> RecentPeriodWindow:
@@ -299,28 +306,16 @@ def parse_recent_period(period: str, *, now: datetime | None = None) -> RecentPe
     current = _utc_now(now)
     today = current.date()
 
+    def anchored(kind: str, anchor: date) -> RecentPeriodWindow:
+        start, end = period_bounds(kind, anchor, timezone.utc)
+        return RecentPeriodWindow(requested, start, end, kind)
+
     if requested == "today":
-        start = _day_start(today)
-        return RecentPeriodWindow(requested, start, _exclusive_day_end(today), "day")
-
+        return anchored("day", today)
     if requested == "yesterday":
-        yesterday = _checked_date_add(today, -1)
-        start = _day_start(yesterday)
-        return RecentPeriodWindow(requested, start, _exclusive_day_end(yesterday), "day")
-
-    if requested == "week":
-        week_start = _checked_date_add(today, -today.weekday())
-        start = _day_start(week_start)
-        return RecentPeriodWindow(
-            requested, start, _day_start(_checked_date_add(week_start, 7)), "week"
-        )
-
-    if requested == "month":
-        month_start = today.replace(day=1)
-        start = _day_start(month_start)
-        month_last = month_start.replace(day=monthrange(today.year, today.month)[1])
-        end = _exclusive_day_end(month_last)
-        return RecentPeriodWindow(requested, start, end, "month")
+        return anchored("day", _checked_date_add(today, -1))
+    if requested in {"week", "month"}:
+        return anchored(requested, today)
 
     date_match = re.fullmatch(r"date:(\d{4}-\d{2}-\d{2})", requested)
     if date_match:
@@ -328,18 +323,34 @@ def parse_recent_period(period: str, *, now: datetime | None = None) -> RecentPe
             parsed_date = date.fromisoformat(date_match.group(1))
         except ValueError as exc:
             raise ValueError("period date must be a valid YYYY-MM-DD") from exc
-        start = _day_start(parsed_date)
-        return RecentPeriodWindow(
-            requested, start, _exclusive_day_end(parsed_date), "day"
-        )
+        return anchored("day", parsed_date)
+
+    month_match = re.fullmatch(r"month:(\d{4}-\d{2})", requested)
+    if month_match:
+        try:
+            month = date.fromisoformat(f"{month_match.group(1)}-01")
+        except ValueError as exc:
+            raise ValueError("period month must be a valid YYYY-MM") from exc
+        return anchored("month", month)
+
+    week_match = re.fullmatch(r"week:(\d{4})-w(\d{2})", requested)
+    if week_match:
+        try:
+            monday = date.fromisocalendar(int(week_match.group(1)), int(week_match.group(2)), 1)
+        except ValueError as exc:
+            raise ValueError("period week must be a valid ISO YYYY-Www") from exc
+        start, end = period_bounds("week", monday, timezone.utc)
+        iso = monday.isocalendar()
+        return RecentPeriodWindow(f"week:{iso.year:04d}-W{iso.week:02d}", start, end, "week")
 
     days_match = re.fullmatch(r"(\d+)d", requested)
     if days_match:
         days = int(days_match.group(1))
         if days <= 0:
             raise ValueError("day period must be at least 1d")
-        start = _day_start(_checked_date_add(today, -(days - 1)))
-        return RecentPeriodWindow(requested, start, _exclusive_day_end(today), "day")
+        start, _ = period_bounds("day", _checked_date_add(today, -(days - 1)), timezone.utc)
+        _, end = period_bounds("day", today, timezone.utc)
+        return RecentPeriodWindow(requested, start, end, "day")
 
     hours_match = re.fullmatch(r"last (\d+)h", requested)
     if hours_match:
@@ -354,5 +365,5 @@ def parse_recent_period(period: str, *, now: datetime | None = None) -> RecentPe
 
     raise ValueError(
         "period must be one of: today, yesterday, Nd, week, month, "
-        "date:YYYY-MM-DD, last Nh"
+        "date:YYYY-MM-DD, month:YYYY-MM, week:YYYY-Www, last Nh"
     )
