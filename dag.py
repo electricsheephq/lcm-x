@@ -252,8 +252,10 @@ class SummaryDAG:
             CREATE INDEX IF NOT EXISTS idx_nodes_session_depth_node
                 ON summary_nodes(session_id, depth, node_id);
 
-            -- #441: a sidecar, not a summary_nodes column, because older builds
-            -- decode rows by position after a rollback.
+            -- #441 kept provenance in a sidecar for positional readers.
+            -- The appended event-span columns affect relevance and hybrid search
+            -- in v0.28.1 and v0.29.0, which decode event_earliest_at as rank.
+            -- v0.30.0 and later select summary columns by name.
             CREATE TABLE IF NOT EXISTS summary_node_provenance (
                 node_id INTEGER PRIMARY KEY,
                 escalation_level INTEGER NOT NULL,

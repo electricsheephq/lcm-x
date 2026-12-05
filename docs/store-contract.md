@@ -10,8 +10,13 @@ counts when it is on or after January 1, 2000 UTC and at most five minutes after
 use their write time when the host time is absent or untrusted. The state is `exact` for fully resolved
 lineage and `partial` for a span measured from surviving sources. NULL means the span is unavailable or
 pending, including rows written by an older reader. The existing `earliest_at` and `latest_at` still track
-write time. The schema stamp stays at 5. The rollback test covers the v0.28.1 reader opening, reading,
-writing and replaying a version 3 store.
+write time. The schema stamp stays at 5.
+
+v0.30.0 is the oldest summary reader that opens this store with full fidelity. v0.28.1 and v0.29.0
+can open, read, write and replay it without data loss. For summary search in relevance or hybrid mode,
+these releases use the earliest event time in place of the relevance rank. Hits with populated spans
+sort by event time in relevance mode, and hybrid mode applies its usual recency weighting to that
+substituted rank. Hits with NULL spans sort last in both modes.
 
 A `partial` span can have NULL bounds. A condensed node whose children are all missing is `partial`
 with NULL bounds. A leaf without any resolvable sources is pending, with NULL bounds and state.
