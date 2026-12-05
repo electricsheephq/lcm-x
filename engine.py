@@ -197,7 +197,7 @@ from .sqlite_util import (
     _sqlite_savepoint,
     _temporary_sqlite_busy_timeout,
 )
-from .head_copy import has_head_copy_shape, is_known_head_copy, known_head_copy_parts
+from .head_copy import has_head_copy_shape, known_head_copy_parts
 from .store import MessageStore, _normalize_conversation_id_value, _normalize_observed_at
 from .summary_prefix import _LCM_SUMMARY_PART_HEADER_RE, _summary_part_text, complete_summary_coverage, verify_summary_prefix
 from .tokens import _get_encoder, count_message_tokens, count_messages_tokens, count_tokens
@@ -10711,6 +10711,7 @@ class LCMEngine(
         insert_missing_tool_stubs: bool = True,
         merge_adjacent_assistants: bool = True,
         generated_rows: Optional[List[Dict[str, Any]]] = None,
+        project_head_copies: bool = True,
     ) -> List[Dict[str, Any]]:
         """Drop unsafe assistant-only noise, then repair tool sequencing.
 
@@ -10724,8 +10725,10 @@ class LCMEngine(
         ``_assemble_context``, where each turn must be weighed and kept/dropped
         on its own — merging there would force an all-or-nothing decision on a
         combined row and could drop a small tail turn glued to an oversized one.
+        Assembly also defers carrier projection until its summary and tail
+        selections are known.
         """
-        messages = self._without_known_head_copies(messages)
+        messages = self._without_known_head_copies(messages, project_carriers=project_head_copies)
         cleaned: list[Dict[str, Any]] = []
         dropped_assistant_messages = 0
         stripped_assistant_messages = 0
@@ -10746,6 +10749,7 @@ class LCMEngine(
                         paired = self._sanitize_active_context_messages(
                             messages, insert_missing_tool_stubs=insert_missing_tool_stubs,
                             merge_adjacent_assistants=False, generated_rows=generated_rows,
+                            project_head_copies=project_head_copies,
                         )
                         merged, merged_generated, start = [], [], 0
                         for index, row in enumerate([*paired, None]):
@@ -11838,12 +11842,16 @@ class LCMEngine(
         body = "\n".join([header, *lines])
         return f"<relevant-memories>\n{body}\n</relevant-memories>"
 
-    def _without_known_head_copies(self, messages, *, rebuilt_heads=None, recovered_sources=None):
-        """Filter stored copies and recover a sole carrier's constituents for compaction."""
+    def _without_known_head_copies(
+        self, messages, *, rebuilt_heads=None, recovered_sources=None,
+        project_carriers=True, summary_node_ids=(), leading_messages=(),
+    ):
+        """Filter proven copies against the active view or rebuild them for compaction."""
         kept = []
         uid_rows = None
         copy_heads = {}
         sources = {}
+        carriers = {}
         changed = False
         for index, row in enumerate(messages):
             content = row.get("content")
@@ -11852,11 +11860,12 @@ class LCMEngine(
                 kept.append(row)
                 continue
             stored = None
-            if row.get("session_id") and type(row.get("store_id")) is int:
+            addressed = row.get("session_id") and type(row.get("store_id")) is int
+            if addressed:
                 stored = self._store.get(row["store_id"])
                 if stored and stored["session_id"] != row["session_id"]:
                     stored = None
-            elif rebuilt_heads is not None:
+            elif rebuilt_heads is not None or project_carriers:
                 if uid_rows is None:
                     uid_rows = self._host_uid_resolve(messages)
                 stored = uid_rows.get(index)
@@ -11871,17 +11880,19 @@ class LCMEngine(
                 kept.append(row)
                 continue
             connection = getattr(self._store, "connection", None)
-            if rebuilt_heads is None:
-                if is_known_head_copy(connection, stored):
-                    changed = True
-                else:
-                    kept.append(row)
-                continue
             parts = known_head_copy_parts(connection, stored)
             if parts is None:
                 kept.append(row)
                 continue
             prefix_end, source_id, node_ids = parts
+            if rebuilt_heads is None:
+                if source_id is None and addressed:
+                    changed = True
+                    continue
+                if source_id is not None and project_carriers:
+                    carriers[len(kept)] = parts
+                kept.append(row)
+                continue
             if source_id is not None and source_id not in sources:
                 source = self._store.get(source_id)
                 if source is None:
@@ -11894,7 +11905,71 @@ class LCMEngine(
         if copy_heads:
             kept, heads = self._restore_head_copy_parts(kept, copy_heads, sources, messages, uid_rows, recovered_sources)
             rebuilt_heads.extend(heads)
+        if carriers:
+            return self._project_active_head_copies(kept, carriers, leading_messages, summary_node_ids)
         return kept if changed else messages
+
+    def _project_active_head_copies(self, rows, carriers, leading_messages, summary_node_ids):
+        witnesses = [*leading_messages, *(row for index, row in enumerate(rows) if index not in carriers)]
+        owners = {self._session_id, *self._rotation_predecessor_session_ids(self._session_id)}
+        visible_nodes = set(summary_node_ids)
+        for row in witnesses:
+            content = row.get("content")
+            if row.get("role") in {"user", "assistant"} and has_head_copy_shape(content):
+                _, node_ids = verify_summary_prefix(content, self._dag.get_node, owners.__contains__)
+                visible_nodes.update(node_ids)
+        needed = {node_id for _, _, node_ids in carriers.values() for node_id in node_ids}
+        available = self._head_copy_represented_nodes(visible_nodes, needed)
+        uid_rows = self._host_uid_resolve(witnesses)
+        seen_sources = set()
+        projected = []
+        for index, row in enumerate(rows):
+            if index not in carriers:
+                projected.append(row)
+                continue
+            prefix_end, source_id, node_ids = carriers[index]
+            source = self._store.get(source_id)
+            if source is None:
+                projected.append(row)
+                continue
+            source_visible = source_id in seen_sources or self._head_copy_source_is_visible(
+                source, witnesses, uid_rows,
+            )
+            missing = list(dict.fromkeys(node_id for node_id in node_ids if node_id not in available))
+            if missing == node_ids and not source_visible:
+                projected.append(row)
+            elif missing or not source_visible:
+                replacement = {"role": "user"}
+                if not source_visible:
+                    replacement = self._store.to_openai_msg(source)
+                    if source["observed_at"] is not None:
+                        replacement["timestamp"] = source["observed_at"]
+                if not missing:
+                    replacement.update(store_id=source_id, session_id=source["session_id"])
+                else:
+                    prefix = (row["content"][:prefix_end] if missing == node_ids else
+                              "\n\n---\n\n".join(_summary_part_text(self._dag.get_node(node_id)) for node_id in missing))
+                    replacement["content"] = prefix if source_visible else f"{prefix}\n\n{source['content']}"
+                projected.append(replacement)
+            seen_sources.add(source_id)
+            if missing:
+                available.update(self._head_copy_represented_nodes(missing, needed - available))
+        return projected
+
+    def _head_copy_represented_nodes(self, visible_nodes, needed):
+        available = set(visible_nodes)
+        remaining = needed - available
+        pending = list(visible_nodes)
+        while remaining and pending:
+            node = self._dag.get_node(pending.pop())
+            if node is not None and node.source_type == "nodes":
+                children = {
+                    child.node_id for child in self._dag.get_source_nodes(node) if child.node_id < node.node_id
+                } - available
+                available.update(children)
+                remaining.difference_update(children)
+                pending.extend(children)
+        return available
 
     def _restore_head_copy_parts(self, kept, copy_heads, sources, messages, uid_rows, recovered_sources):
         owners = None
@@ -11939,19 +12014,8 @@ class LCMEngine(
 
         # Reuse an identical pure head and mark it as scaffold for leaf selection.
         heads = dict(existing_heads)
-        available = set(visible_nodes)
         # A visible condensed node already represents the nodes below it.
-        needed = set().union(*copy_heads.values()) - available
-        pending = list(visible_nodes)
-        while needed and pending:
-            node = self._dag.get_node(pending.pop())
-            if node is not None and node.source_type == "nodes":
-                children = {
-                    child.node_id for child in self._dag.get_source_nodes(node) if child.node_id < node.node_id
-                } - available
-                available.update(children)
-                needed.difference_update(children)
-                pending.extend(children)
+        available = self._head_copy_represented_nodes(visible_nodes, set().union(*copy_heads.values()))
         # Prefer a complete head over its subset, then emit the selected heads in view order.
         for prefix, node_ids in sorted(copy_heads.items(), key=lambda item: -len(item[1])):
             missing = list(dict.fromkeys(node_id for node_id in node_ids if node_id not in available))
@@ -12118,7 +12182,7 @@ class LCMEngine(
           [highest-depth summary nodes first, then lower]
           [fresh tail messages]
         """
-        tail_messages = self._without_known_head_copies(tail_messages)
+        tail_messages = self._without_known_head_copies(tail_messages, project_carriers=False)
         result = []
         emission_candidates: list[dict[str, Any]] = []
         summary_candidate: Optional[dict[str, Any]] = None
@@ -12177,6 +12241,7 @@ class LCMEngine(
                 # a small tail turn glued to an oversized one gets dropped with
                 # it. The final assembled result is merged downstream.
                 merge_adjacent_assistants=False,
+                project_head_copies=False,
             )
         # Charge only the carried user row to the tail. The new summary has its own budget (#2895).
         unwrapped = None
@@ -12340,6 +12405,12 @@ class LCMEngine(
             retained_generated_context_parts, tail_selected, summary_role, result, emission_candidates,
         )
 
+        emitted_summary = summary_message is not None or generated_context_row is not None or folded_original_tail is not None
+        tail_selected = self._without_known_head_copies(
+            tail_selected,
+            summary_node_ids=active_summary_node_ids if emitted_summary else (),
+            leading_messages=result,
+        )
         carried_tail, tail_selected = self._emit_summary_carrier(
             summary_message, leading_msg, result, tail_selected, summary_candidate, carried_tail,
             source_id if tail_selected and tail_selected[0] is unwrapped else None,
@@ -12372,6 +12443,7 @@ class LCMEngine(
             unmerged_generated_rows = generated_rows.copy()
             unmerged = self._sanitize_active_context_messages(
                 result, merge_adjacent_assistants=False, generated_rows=unmerged_generated_rows,
+                project_head_copies=False,
             )
             if leading_msg is not None or not unmerged or unmerged[0].get("role") not in {"assistant", "tool"}:
                 _stamp_generated_model_only(unmerged, unmerged_generated_rows, copy_rows=True)
@@ -12385,7 +12457,9 @@ class LCMEngine(
                                              full_identity=_emission_identity(head), row=head)
                 result = stub_replay
         if stub_replay is None:
-            result = self._sanitize_active_context_messages(result, generated_rows=generated_rows)
+            result = self._sanitize_active_context_messages(
+                result, generated_rows=generated_rows, project_head_copies=False,
+            )
         if leading_msg is None:
             while result and result[0].get("role") in {"assistant", "tool"}:
                 result = result[1:]
@@ -12982,7 +13056,7 @@ class LCMEngine(
         assembly_cap_override: Optional[int] = None,
         retained_user_message: Optional[Dict[str, Any]] = None,
     ) -> List[Dict[str, Any]]:
-        tail_messages = self._without_known_head_copies(tail_messages)
+        tail_messages = self._without_known_head_copies(tail_messages, project_carriers=False)
         if tail_messages:
             first = tail_messages[0]
             content = first.get("content") or ""
