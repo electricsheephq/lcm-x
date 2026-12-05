@@ -168,6 +168,7 @@ def _engine(
     *,
     patterns: bool,
     embedding_privacy: bool | None = None,
+    manual_cloud: bool = False,
 ):
     provider = "fastembed" if posture == "local" else os.getenv(
         "LCM_GAUNTLET_CLOUD_PROVIDER", "voyage"
@@ -183,6 +184,8 @@ def _engine(
         embedding_privacy_enabled=embedding_privacy, assertions_enabled=True,
         adaptive_retrieval_enabled=True, entities_enabled=True, proactive_recall_enabled=True,
     )
+    if manual_cloud:
+        config.embedding_auto_catchup_enabled = False
     return mod["engine"].LCMEngine(config=config, hermes_home=str(state / "home"))
 def _seed(mod, engine):
     corpus = {
@@ -753,6 +756,85 @@ def _prepared_doctor(mod, engine):
         return ("local", name, "PASS", "warmup ready, backfill complete; every doctor check passed")
     except Exception as exc:
         return ("local", name, "FAIL", _safe_detail(exc))
+def _auto_catchup(mod, engine, outbound, *, expect_365_fixed):
+    # Seed existing history before the first bind starts the worker.
+    fixtures = _privacy_fixtures()
+    messages = [{"role": "user", "content": item["content"]} for item in fixtures]
+    engine._store.append_batch("gauntlet-secrets", messages, conversation_id="conversation-secrets")
+    rows = engine._store.get_session_messages("gauntlet-secrets")
+    assert len(rows) == len(fixtures), "privacy ingest did not preserve every planted turn"
+    summary = " ".join(str(row["content"]) for row in rows)
+    node = mod["dag"].SummaryNode(session_id="gauntlet-secrets", depth=0, summary=summary, token_count=60, source_token_count=120, source_ids=[row["store_id"] for row in rows], source_type="messages", created_at=time.time(), earliest_at=time.time(), latest_at=time.time(), expand_hint="Phase A privacy corpus")
+    engine._dag.add_node(node)
+    known = []
+    for index, (fixture, row) in enumerate(zip(fixtures, rows)):
+        durable = str(row["content"])
+        assert durable == fixture["content"], f"durable row {index} is not byte-identical to the ingested fixture"
+        assert "[LCM sensitive redaction:" not in durable, f"durable row {index} was redacted under the lossless default"
+    _assert_full_width_orphan_classes_blocked(mod, engine._config)
+    engine.on_session_start("gauntlet-secrets", conversation_id="conversation-secrets", platform="phase-a", context_length=200_000)
+    assert engine.drain_embedding_maintenance(120), "cloud embedding catch-up did not finish"
+    # The summary joins both fixture markers; a backfilled chunk contains only its own.
+    assert any("privacy fixture complete" in text and "Chunk safety sentence" in text
+               for text in outbound), "automatic catch-up made no summary embedding dispatch"
+    assert any("privacy fixture complete" not in text and "Chunk safety sentence" in text
+               for text in outbound), "automatic catch-up made no chunk embedding dispatch"
+    revision = mod["ingest_protection"].embedding_privacy_revision(engine._config)
+    assert revision != "privacy:off"
+    for text in outbound:
+        # Independent partial-fragment leak sweep (#391 review F5): the plain
+        # `secret in text` check only catches a WHOLE secret; a >=40-char
+        # contiguous fragment of a body would slip. `_leaks_fragment` catches
+        # both. This is engine-independent — it does NOT rely on re-running
+        # validate_embedding_privacy_dispatch, which is tautological here (the
+        # engine already invoked it pre-dispatch), so it is a real second signal.
+        assert not [secret for fixture in fixtures if fixture["kind"] != "365"
+                    for secret in fixture["secrets"] if _leaks_fragment(text, secret)], \
+            "embedding dispatch leaked a non-#365 planted secret (whole or >=40-char fragment)"
+        if any(secret in text for fixture in fixtures if fixture["kind"] == "365" for secret in fixture["secrets"]):
+            known.append("embedding-dispatch")
+        else:
+            # Secondary (non-sole) structural check; kept for defence in depth.
+            mod["ingest_protection"].validate_embedding_privacy_dispatch([text], engine._config, expected_revision=revision)
+    assert outbound
+    assert any("[LCM embedding privacy:" in text for text in outbound)
+    recall_start = len(outbound)
+    recall_query = f"privacy fixture api_key={PLANTED['api_key']}"
+    recall = engine.handle_tool_call("lcm_recall", {"query": recall_query})
+    recall_hits = json.loads(recall)["hits"]
+    assert recall_hits
+    assert any(secret in recall for fixture in fixtures for secret in fixture["secrets"]), "recall did not return raw lossless durable text"
+    skip_set = [f for f in fixtures if not f.get("probe_token")]
+    probe_refusals = 0
+    for index, fixture in enumerate(fixtures):
+        token = fixture.get("probe_token")
+        if not token:
+            continue  # honestly unretrievable: query redacts to a pure placeholder
+        try:
+            payload = engine.handle_tool_call("lcm_recall", {"query": token})
+        except mod["ingest_protection"].EmbeddingPrivacyPolicyError:
+            probe_refusals += 1
+            continue
+        assert "[LCM sensitive redaction:" not in payload, f"recall redacted fixture {index}"
+        if len(fixture["content"]) <= 512:
+            assert all(secret in payload for secret in fixture["secrets"]), f"recall lost fixture {index}'s raw secret"
+        else:
+            assert "Chunk safety sentence" in payload, f"recall did not retrieve fixture {index}'s distinctive content"
+    assert probe_refusals == 0, (
+        f"a clean non-secret probe token fail-closed-refused ({probe_refusals}) — "
+        f"query-transform over-reach regression"
+    )
+    assert skip_set, "expected the assignment-only fixtures to have no clean probe token"
+    recall_dispatches = outbound[recall_start:]
+    assert recall_dispatches, "recall made no semantic query dispatch to audit"
+    for text in recall_dispatches:
+        assert PLANTED["api_key"] not in text, "recall query dispatch leaked the planted secret"
+        mod["ingest_protection"].validate_embedding_privacy_dispatch([text], engine._config, expected_revision=revision)
+    if known and expect_365_fixed:
+        raise AssertionError("#365 defining composition leaked on: " + ", ".join(sorted(set(known))))
+    return bool(known)
+
+
 def _verdict(records, batteries, *, release, coverage_failed, preflight):
     skipped = any(row[2] == "SKIP" for row in records) or any(row[1] == "SKIP" for row in batteries)
     blocked = any(row[2] == "BLOCKED" for row in records) or any(row[1] == "BLOCKED" for row in batteries)
@@ -766,16 +848,17 @@ def _verdict(records, batteries, *, release, coverage_failed, preflight):
 def _cloud_rows(mod, state_root, registered, missing, *, expect_365_fixed):
     provider = os.getenv("LCM_GAUNTLET_CLOUD_PROVIDER", "voyage").strip().lower()
     key_name, present, gate_error = _key_gate(mod, provider)
+    battery_names = ("planted-secret", "opt-out", "durable-redaction", "misconfiguration", "auto-catchup")
     if gate_error:
         reason = f"BLOCKED: {gate_error}"
         return [
             ("cloud-default", tool, "BLOCKED", reason) for tool in registered
         ], [
-            (name, "BLOCKED", reason) for name in ("planted-secret", "opt-out", "durable-redaction", "misconfiguration")
+            (name, "BLOCKED", reason) for name in battery_names
         ]
     if not present:
         reason = f"SKIP: {key_name} is absent"
-        return [("cloud-default", tool, "SKIP", reason) for tool in registered], [(name, "SKIP", reason) for name in ("planted-secret", "opt-out", "durable-redaction", "misconfiguration")]
+        return [("cloud-default", tool, "SKIP", reason) for tool in registered], [(name, "SKIP", reason) for name in battery_names]
     outbound, original = [], mod["embedding_provider"].resolve_provider
     def resolve(config, **kwargs):
         value = original(config, **kwargs)
@@ -785,7 +868,7 @@ def _cloud_rows(mod, state_root, registered, missing, *, expect_365_fixed):
     batteries = []
     try:
         outbound = []
-        cloud = _engine(mod, Path(tempfile.mkdtemp(prefix="cloud-default-", dir=state_root)), "cloud", patterns=False)
+        cloud = _engine(mod, Path(tempfile.mkdtemp(prefix="cloud-default-", dir=state_root)), "cloud", patterns=False, manual_cloud=True)
         try:
             context = _seed(mod, cloud)
             try:
@@ -804,7 +887,7 @@ def _cloud_rows(mod, state_root, registered, missing, *, expect_365_fixed):
             cloud.shutdown()
 
         outbound = []
-        planted = _engine(mod, Path(tempfile.mkdtemp(prefix="cloud-privacy-opt-in-", dir=state_root)), "cloud", patterns=False, embedding_privacy=True)
+        planted = _engine(mod, Path(tempfile.mkdtemp(prefix="cloud-privacy-opt-in-", dir=state_root)), "cloud", patterns=False, embedding_privacy=True, manual_cloud=True)
         try:
             known = _planted_secret(mod, planted, outbound, expect_365_fixed=expect_365_fixed)
             batteries.append(("planted-secret", "KNOWN-LEAK-ON-BASE" if known else "PASS", "lossless durable rows, protected dispatch, revision, raw recall checks passed"))
@@ -814,7 +897,7 @@ def _cloud_rows(mod, state_root, registered, missing, *, expect_365_fixed):
             planted.shutdown()
 
         outbound = []
-        opt_out = _engine(mod, Path(tempfile.mkdtemp(prefix="cloud-opt-out-", dir=state_root)), "cloud", patterns=False, embedding_privacy=False)
+        opt_out = _engine(mod, Path(tempfile.mkdtemp(prefix="cloud-opt-out-", dir=state_root)), "cloud", patterns=False, embedding_privacy=False, manual_cloud=True)
         try:
             _opt_out(mod, opt_out, outbound)
             batteries.append(("opt-out", "PASS", "privacy:off revision and byte-identical raw provider input checks passed"))
@@ -824,7 +907,7 @@ def _cloud_rows(mod, state_root, registered, missing, *, expect_365_fixed):
             opt_out.shutdown()
 
         outbound = []
-        redacted = _engine(mod, Path(tempfile.mkdtemp(prefix="cloud-durable-redaction-", dir=state_root)), "cloud", patterns=True, embedding_privacy=True)
+        redacted = _engine(mod, Path(tempfile.mkdtemp(prefix="cloud-durable-redaction-", dir=state_root)), "cloud", patterns=True, embedding_privacy=True, manual_cloud=True)
         try:
             known = _durable_redaction(mod, redacted, outbound, expect_365_fixed=expect_365_fixed)
             batteries.append(("durable-redaction", "KNOWN-LEAK-ON-BASE" if known else "PASS", "opt-in durable, dispatch, revision, recall checks passed"))
@@ -840,6 +923,16 @@ def _cloud_rows(mod, state_root, registered, missing, *, expect_365_fixed):
             batteries.append(("misconfiguration", "PASS", "default recall success plus raise, counter, status, assembly checks passed"))
         except Exception as exc:
             batteries.append(("misconfiguration", "FAIL", _safe_detail(exc)))
+
+        outbound = []
+        automatic = _engine(mod, Path(tempfile.mkdtemp(prefix="cloud-auto-catchup-", dir=state_root)), "cloud", patterns=False, embedding_privacy=True)
+        try:
+            known = _auto_catchup(mod, automatic, outbound, expect_365_fixed=expect_365_fixed)
+            batteries.append(("auto-catchup", "KNOWN-LEAK-ON-BASE" if known else "PASS", "bind-time registration, protected dispatch, revision, lossless rows and raw recall checks passed"))
+        except Exception as exc:
+            batteries.append(("auto-catchup", "FAIL", _safe_detail(exc)))
+        finally:
+            automatic.shutdown()
     finally:
         mod["command"].resolve_provider = original
         mod["tools"].resolve_provider = original

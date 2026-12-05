@@ -258,6 +258,7 @@ def test_dev_posture_covers_every_tool_despite_disabled_tools_env(tmp_path):
         "opt-out",
         "durable-redaction",
         "misconfiguration",
+        "auto-catchup",
     ):
         assert f"| {battery} | SKIP | SKIP: VOYAGE_API_KEY is absent |" in receipt
     assert "rerank transform covered by product regressions, not a live battery" in receipt
@@ -456,6 +457,7 @@ def test_cloud_posture_blocks_non_product_cloud_provider(
         "opt-out",
         "durable-redaction",
         "misconfiguration",
+        "auto-catchup",
     ]
     assert f"provider {provider!r} is not in the product cloud set" in records[0][3]
     assert (
@@ -471,7 +473,10 @@ def test_cloud_posture_blocks_non_product_cloud_provider(
     request_cleanup()
 
 
-def test_cloud_default_matrix_and_privacy_batteries_use_separate_engines(tmp_path, monkeypatch):
+@pytest.mark.parametrize("manual_opt_out", [True, False], ids=["manual-opt-out", "catchup-on"])
+def test_cloud_default_matrix_and_privacy_batteries_use_separate_engines(
+    tmp_path, monkeypatch, manual_opt_out,
+):
     import json
 
     from hermes_lcm import assertion_store, command, config, dag, embedding_provider, engine
@@ -500,10 +505,12 @@ def test_cloud_default_matrix_and_privacy_batteries_use_separate_engines(tmp_pat
     )}
     matrix_calls, battery_calls = [], []
     payload, privacy_corpus = phase_a._payload, phase_a._privacy_corpus
+    make_engine, auto_catchup = phase_a._engine, phase_a._auto_catchup
 
     def posture(target):
         cfg = target._config
-        return Path(cfg.database_path), cfg.embedding_privacy_enabled, cfg.sensitive_patterns_enabled
+        return (Path(cfg.database_path), cfg.embedding_privacy_enabled, cfg.sensitive_patterns_enabled,
+                cfg.embedding_auto_catchup_enabled)
 
     def record_payload(target, tool, args):
         matrix_calls.append((tool, *posture(target)))
@@ -511,10 +518,25 @@ def test_cloud_default_matrix_and_privacy_batteries_use_separate_engines(tmp_pat
 
     def record_privacy_corpus(mod, target):
         battery_calls.append(posture(target))
-        return privacy_corpus(mod, target)
+        corpus = privacy_corpus(mod, target)
+        # Let any enabled background worker finish before the manual command.
+        target._schedule_embedding_maintenance()
+        assert target.drain_embedding_maintenance(10)
+        return corpus
+
+    def record_auto_catchup(mod, target, outbound, *, expect_365_fixed):
+        battery_calls.append(posture(target))
+        return auto_catchup(mod, target, outbound, expect_365_fixed=expect_365_fixed)
+
+    def without_manual_opt_out(*args, **kwargs):
+        kwargs.pop("manual_cloud", None)
+        return make_engine(*args, **kwargs)
 
     monkeypatch.setattr(phase_a, "_payload", record_payload)
     monkeypatch.setattr(phase_a, "_privacy_corpus", record_privacy_corpus)
+    monkeypatch.setattr(phase_a, "_auto_catchup", record_auto_catchup)
+    if not manual_opt_out:
+        monkeypatch.setattr(phase_a, "_engine", without_manual_opt_out)
     registered = ["lcm_recall", "lcm_status", "lcm_doctor"]
     records, batteries = phase_a._cloud_rows(
         modules, tmp_path, registered, [], expect_365_fixed=True,
@@ -523,20 +545,27 @@ def test_cloud_default_matrix_and_privacy_batteries_use_separate_engines(tmp_pat
     assert [row[:3] for row in records] == [
         ("cloud-default", tool, "PASS") for tool in registered
     ], records
+    expected_failures = set() if manual_opt_out else {"planted-secret", "durable-redaction"}
     assert [row[:2] for row in batteries] == [
-        (name, "PASS") for name in ("planted-secret", "opt-out", "durable-redaction", "misconfiguration")
-    ], batteries
-    (control_tool, matrix_db, setting, durable), *calls = matrix_calls
-    assert (control_tool, setting, durable) == ("lcm_recall", None, False)
+        (name, "FAIL" if name in expected_failures else "PASS")
+        for name in ("planted-secret", "opt-out", "durable-redaction", "misconfiguration", "auto-catchup")
+    ], "\n".join(map(str, batteries))
+    for name, _, detail in batteries:
+        if name in expected_failures:
+            assert detail == "AssertionError: chunk backfill made no embedding dispatch"
+    (control_tool, matrix_db, setting, durable, catchup), *calls = matrix_calls
+    assert (control_tool, setting, durable, catchup) == ("lcm_recall", None, False, not manual_opt_out)
     assert matrix_db.parent.name.startswith("cloud-default-")
-    assert calls[:len(registered)] == [(tool, matrix_db, None, False) for tool in registered]
-    [(tool, misconfigured_db, setting, durable)] = calls[len(registered):]
-    assert (tool, setting, durable) == ("lcm_status", True, False)
+    assert calls[:len(registered)] == [(tool, matrix_db, None, False, not manual_opt_out) for tool in registered]
+    [(tool, misconfigured_db, setting, durable, catchup)] = calls[len(registered):]
+    assert (tool, setting, durable, catchup) == ("lcm_status", True, False, True)
     assert misconfigured_db.parent.name.startswith("cloud-misconfiguration-")
-    assert [(setting, durable) for _, setting, durable in battery_calls] == [
-        (True, False), (False, False), (True, True),
+    assert [settings for _, *settings in battery_calls] == [
+        [True, False, not manual_opt_out], [False, False, not manual_opt_out],
+        [True, True, not manual_opt_out], [True, False, True],
     ]
-    assert len({matrix_db, misconfigured_db, *(db for db, _, _ in battery_calls)}) == 5
+    assert battery_calls[-1][0].parent.name.startswith("cloud-auto-catchup-")
+    assert len({matrix_db, misconfigured_db, *(db for db, *_ in battery_calls)}) == 6
 
 
 def test_known_leak_blocks_release_but_stays_loud_but_ok_in_dev():
