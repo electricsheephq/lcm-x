@@ -6,6 +6,36 @@ including the `v1.0.0-beta.*` prereleases, have none. GitHub Releases are publis
 
 ## Unreleased
 
+## v0.31.2 (no summary of rows still in view, and cloud providers embed message chunks by themselves)
+
+A patch release on v0.31.1. The #1162 change is on the default prompt-assembly path. Automatic chunk embedding changes
+only installs whose cloud embedding provider has both a summary and a chunk profile registered. The merge-preparation
+changes act only with background preparation on, which stays off by default.
+
+- Fix: a compaction pass no longer adds a summary whose source rows are all still in view; such a summary covered nothing
+  the prompt was missing, so the prompt grew. It is left out while every source is visible (Refs #1162; #3233).
+- Changed: with a cloud embedding provider that has a summary and a chunk profile registered, message chunks are embedded
+  automatically and catch up in bounded passes after session bind, leaf publication and turn completion
+  (`LCM_EMBEDDING_AUTO_CATCHUP_ENABLED=false` restores manual chunk indexing). An install without a registered chunk
+  profile does not change until the one-step setup registers one (Refs #2898, #2724; #3257).
+- Fix: Voyage chunk requests respect the 32,000-token document limit, and a request rejected with HTTP 400 is retried in
+  smaller pieces so the other chunks are still embedded (Refs #3232; #3235).
+- New: manual Voyage chunk backfill can fill requests fuller with `LCM_EMBEDDING_REQUEST_FILL` (default 0, off), with a
+  fall-back to default batches after a rate limit (Refs #3029; #3243).
+- New: with background preparation on, summary merges can be prepared between turns and published without a foreground
+  model call, behind `LCM_BACKGROUND_MERGE_PREP_ENABLED` (off by default); with it on, a pass publishes its prepared
+  leaves, then its prepared merges, before it chooses its order (Refs #3239, #3240; #3245, #3246, #3247).
+- Changed: a refused prepared leaf logs counts-only detail on its unmapped host rows (Refs #3241; #3244).
+- Fix: when an all-terms keyword search (`lcm_grep`, full text) finds nothing, its any-term retry now also runs for a
+  question with prose in parentheses (#3261), and ranks by relevance unless the caller asked for an order (Refs #3265;
+  #3266).
+- Fix: with `LCM_HOST_MESSAGE_UID=on`, an empty compression child keeps the parent rows its UID prefix skips, so later
+  compaction can still reach them. This applies to children created from this release on; rows of older children stay
+  stored in the parent session (Refs #3299; #3301).
+- Fix: an empty compression child never rewrites another conversation's carry proof (Refs #3325; #3326).
+- Fix: a forced pass keeps the summary head and the original user turn when the host's carrier is a known head copy
+  (Refs #3309; #3311), and a carrier is kept unless its original and its head are both represented (Refs #3328; #3329).
+
 ## v0.31.1 (no stall after a large escape, skipped rows covered before compaction moves on, a reset for a stuck window, and prepared leaves that match more often)
 
 A patch release on v0.31.0. The #2819 fix, the #1250 skipped-rows fix and the refusal record behind the stuck-window
