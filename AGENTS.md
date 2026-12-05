@@ -250,11 +250,14 @@ gh api graphql -f query='mutation($id:ID!,$h:GitObjectID!){enqueuePullRequest(in
   It does not close an issue that an open PR, an open issue (as a checklist item, dependency or
   blocker), a release-manager decision, a milestone description or the readiness rules keep open.
 
-  It never closes a P0 or P1 issue or a tracker, for any reason. It never closes a
-  `data-integrity` or `security` issue, or an outside reporter's issue, as not planned. It never
-  creates milestones, and it leaves issues under private vulnerability handling to the code owner.
-  A release-manager decision on an issue wins. Each action re-fetches live state first and reads
-  back the result; each close leaves a comment with the reason, a pointer and what would reopen it.
+  It never closes a P0 or P1 issue or a tracker, for any reason. It never closes an issue listed in
+  `ISSUES` in `bench/instruments/reliability/cells.py` on `main` or a release branch, because the
+  reliability gate (G-REL-1) counts a failing cell as covered only while one of its target issues is
+  open. It never closes a `data-integrity` or `security` issue, or an outside reporter's issue, as
+  not planned. It never creates milestones, and it leaves issues under private vulnerability
+  handling to the code owner. A release-manager decision on an issue wins. Each action re-fetches
+  live state first and reads back the result; each close leaves a comment with the reason, a pointer
+  and what would reopen it.
 
 ## Releases are rc-first (RELEASE-READINESS-V1)
 

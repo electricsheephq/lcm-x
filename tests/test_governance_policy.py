@@ -267,6 +267,9 @@ def test_triage_delegation_is_recorded_and_bounded():
     assert "Triage delegation (recorded by the code owner on 2026-12-05;" in policy
     assert "The triage agent decides and acts only for the actions in the next bullet." in policy
     assert "It never closes a P0 or P1 issue or a tracker, for any reason." in policy
+    assert ("It never closes an issue listed in `ISSUES` in `bench/instruments/reliability/cells.py` on `main` or a"
+            " release branch, because the reliability gate (G-REL-1) counts a failing cell as covered only while one of"
+            " its target issues is open.") in policy
     assert ("It never closes a `data-integrity` or `security` issue, or an outside reporter's issue,"
             " as not planned.") in policy
     assert ("It never creates milestones, and it leaves issues under private vulnerability handling to the code"
