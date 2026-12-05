@@ -214,7 +214,11 @@ def test_t6_schema_version_unchanged_and_store_classified_v5(tmp_path):
         tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         assert "summary_node_provenance" in tables
         columns = {row[1] for row in conn.execute("PRAGMA table_info(summary_nodes)")}
-        assert columns == db_bootstrap._V5_CORE_TABLE_COLUMNS["summary_nodes"]
+        assert columns == db_bootstrap._V5_CORE_TABLE_COLUMNS["summary_nodes"] | {
+            "event_earliest_at",
+            "event_latest_at",
+            "event_span_state",
+        }
         assert db_bootstrap.read_existing_schema_version(conn) == db_bootstrap.SCHEMA_VERSION
         db_bootstrap.refuse_schema_version_too_new(conn)
         assert db_bootstrap.classify_version_mismatch(conn) == db_bootstrap.VERSION_MISMATCH_INTERIM_STAMP
