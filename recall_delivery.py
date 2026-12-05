@@ -24,8 +24,10 @@ _EVENT_TIME_KEYS = ("event_time", "event_time_source", "time_uncertain",
                     "event_time_start", "event_time_end")
 
 
-def _message_event_time(row: dict[str, Any]) -> float | None:
+def _message_event_time(row: dict[str, Any], *, enabled: bool) -> float | None:
     timestamp = row.get("timestamp")
+    if not enabled:
+        return timestamp
     observed_at = row.get("observed_at")
     if (
         isinstance(observed_at, (int, float))

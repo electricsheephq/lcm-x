@@ -1366,8 +1366,9 @@ class LCMEngine(
                 db_path,
                 ingest_protection_config=self._config,
                 hermes_home=hermes_home,
+                event_time_dates=self._config.event_time_dates,
             )
-            self._dag = SummaryDAG(db_path)
+            self._dag = SummaryDAG(db_path, event_time_dates=self._config.event_time_dates)
             if self._config.temporal_rollups_enabled:
                 # Install the transaction-coupled summary mutation triggers before
                 # this engine can publish or delete a DAG node.
@@ -3347,7 +3348,7 @@ class LCMEngine(
                     catchup = pending.after_compaction
                     pending.seeds.clear()
                     pending.after_compaction = False
-                private_dag = SummaryDAG(database_path)
+                private_dag = SummaryDAG(database_path, event_time_dates=config.event_time_dates)
                 try:
                     run_rollup_maintenance(
                         private_dag,

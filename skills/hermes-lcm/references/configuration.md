@@ -231,14 +231,16 @@ names) hides any tool, including a flag-enabled one, and refuses direct calls.
 Calls through a cached dormant schema retain the existing disabled response.
 The manifest continues to declare all 16 tools.
 
-### Recent date coverage
+### Raw-message dates
 
-- `LCM_EVENT_TIME_DATES` (default `true`): `lcm_recent` checks raw messages along
-  recorded rotation predecessors. For rows with the current or a blank
-  conversation ID, it uses host time when it is on or after January 1, 2000 UTC
-  and at most five minutes after storage. Other rows use stored time. Set `false`
-  to check the current conversation family by stored time without following
-  predecessors.
+- `LCM_EVENT_TIME_DATES` (default `true`) controls raw-message date filters in
+  `lcm_grep`, `lcm_recall`, and `lcm_load_session`, as well as by-day coverage in
+  `lcm_recent`. It uses host time when it is on or after January 1, 2000 UTC and
+  at most five minutes after storage. Otherwise it uses stored time.
+  `lcm_recent` checks recorded rotation predecessors and uses stored time for
+  rows with a different, nonblank conversation ID. Set `false` to use stored
+  time for the three tools' date filters and check only the current
+  conversation family for by-day coverage.
 
 ### Recall ranking
 

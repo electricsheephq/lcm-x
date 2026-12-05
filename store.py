@@ -131,16 +131,16 @@ def _message_event_time_trusted_sql(prefix: str = "") -> str:
     )
 
 
-def _message_event_time_sql(prefix: str = "", *, has_observed_at: bool = True) -> str:
+def _message_event_time_sql(prefix: str = "", *, enabled: bool, has_observed_at: bool = True) -> str:
     timestamp = f"{prefix}timestamp"
-    if not has_observed_at:
+    if not enabled or not has_observed_at:
         return timestamp
     return f"CASE WHEN {_message_event_time_trusted_sql(prefix)} THEN {prefix}observed_at ELSE {timestamp} END"
 
 
 def ensure_event_time_index(conn: sqlite3.Connection) -> str:
     """Build or replace the optional index in the operator's write transaction."""
-    ddl = f"CREATE INDEX idx_msg_session_event ON messages(session_id, {_message_event_time_sql()})"
+    ddl = f"CREATE INDEX idx_msg_session_event ON messages(session_id, {_message_event_time_sql(enabled=True)})"
     existing = conn.execute(
         "SELECT sql FROM sqlite_master WHERE type = 'index' AND name = 'idx_msg_session_event'"
     ).fetchone()
@@ -506,7 +506,7 @@ def same_message_copy_sql(left: str, right: str) -> str:
     )
 
 
-def _hidden_copy_clause(conn, alias, time_from, time_to, *, canonical_filter="", canonical_args=(),
+def _hidden_copy_clause(conn, alias, time_from, time_to, *, event_time_dates, canonical_filter="", canonical_args=(),
                         same_observed_at=False, has_observed_at=True):
     if (same_observed_at and not has_observed_at) or not message_copy_table_exists(conn):
         return "", []
@@ -519,10 +519,10 @@ def _hidden_copy_clause(conn, alias, time_from, time_to, *, canonical_filter="",
         # Only a copy with the same known host time as its kept row (issue 1681's rule); NULL never matches.
         where.append(f"k.observed_at = {alias}.observed_at")
     if time_from is not None:
-        where.append(f"{_message_event_time_sql('k.', has_observed_at=has_observed_at)} >= ?")
+        where.append(f"{_message_event_time_sql('k.', enabled=event_time_dates, has_observed_at=has_observed_at)} >= ?")
         args.append(time_from)
     if time_to is not None:
-        where.append(f"{_message_event_time_sql('k.', has_observed_at=has_observed_at)} <= ?")
+        where.append(f"{_message_event_time_sql('k.', enabled=event_time_dates, has_observed_at=has_observed_at)} <= ?")
         args.append(time_to)
     if canonical_filter:
         where.append(canonical_filter)
@@ -537,7 +537,7 @@ def _hidden_copy_clause(conn, alias, time_from, time_to, *, canonical_filter="",
 def hidden_copy_clause(
     conn: sqlite3.Connection, alias: str = "m", time_from=None, time_to=None, *,
     canonical_filter: str = "", canonical_args=(), same_observed_at: bool = False,
-    has_observed_at: bool = True,
+    has_observed_at: bool = True, event_time_dates: bool = True,
 ) -> tuple[str, list]:
     """Keep candidate rows unless an earlier, byte-equal canonical is in scope.
 
@@ -547,7 +547,7 @@ def hidden_copy_clause(
     that turns hiding on must measure page-level reach (#3259)."""
     return _hidden_copy_clause(conn, alias, time_from, time_to, canonical_filter=canonical_filter,
                                canonical_args=canonical_args, same_observed_at=same_observed_at,
-                               has_observed_at=has_observed_at)
+                               has_observed_at=has_observed_at, event_time_dates=event_time_dates)
 
 
 def delete_ingest_ledger_rows(conn: sqlite3.Connection, rows_sql: str, args: tuple = ()) -> None:
@@ -963,13 +963,15 @@ class MessageStore:
 
     _ingest_prelock = True
 
-    def __init__(self, db_path: str | Path, *, ingest_protection_config=None, hermes_home: str = ""):
+    def __init__(self, db_path: str | Path, *, ingest_protection_config=None, hermes_home: str = "",
+                 event_time_dates: bool = True):
         self.ingest_prelock_counts = Counter()
         self._ingest_prelock_state = None
         self.db_path = Path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self.db_identity = _database_identity(self.db_path, self)  # fixed at open: a later cwd or symlink change cannot move it
         self._ingest_protection_config = ingest_protection_config or LCMConfig(database_path=str(self.db_path))
+        self._event_time_dates = event_time_dates
         self._hermes_home = hermes_home or str(self.db_path.parent)
         self._context_window_tokens: dict[str, int] = {}  # transient, session-keyed; never LCMConfig/SQLite
         self._conn: Optional[sqlite3.Connection] = None
@@ -1625,7 +1627,10 @@ class MessageStore:
             where.append(f"role IN ({placeholders})")
             args.extend(roles)
         if time_from is not None or time_to is not None:
-            event_time = _message_event_time_sql(has_observed_at="observed_at" not in self._search_missing_time_columns())
+            event_time = _message_event_time_sql(
+                enabled=self._event_time_dates,
+                has_observed_at="observed_at" not in self._search_missing_time_columns(),
+            )
         if time_from is not None:
             where.append(f"{event_time} >= ?")
             args.append(time_from)
@@ -3178,9 +3183,9 @@ class MessageStore:
             self._search_missing_time_columns() if time_from is not None or time_to is not None else set()
         )
         has_observed_at = "observed_at" not in missing_time_columns
-        event_time = _message_event_time_sql("m.", has_observed_at=has_observed_at)
+        event_time = _message_event_time_sql("m.", enabled=self._event_time_dates, has_observed_at=has_observed_at)
         # Keep the event-time range off the expression index so FTS can lead.
-        if has_observed_at:
+        if self._event_time_dates and has_observed_at:
             event_time = f"+{event_time}"
         ingested_at, observed_at, observed_at_source = (
             f"NULL AS {column}" if column in missing_time_columns else f"m.{column}"
@@ -3242,6 +3247,7 @@ class MessageStore:
                         canonical_args=[safe_query, *k_name_args],
                         same_observed_at=hide_copies_same_observed_at,
                         has_observed_at=has_observed_at,
+                        event_time_dates=self._event_time_dates,
                     )
                     if copy_clause:
                         where.append(copy_clause)
@@ -3368,7 +3374,7 @@ class MessageStore:
             self._search_missing_time_columns() if time_from is not None or time_to is not None else set()
         )
         has_observed_at = "observed_at" not in missing_time_columns
-        event_time = _message_event_time_sql(has_observed_at=has_observed_at)
+        event_time = _message_event_time_sql(enabled=self._event_time_dates, has_observed_at=has_observed_at)
         select_columns = self._message_select_columns(missing_time_columns)
         observed_at = "observed_at" if has_observed_at else "NULL"
 
@@ -3410,7 +3416,8 @@ class MessageStore:
             k_names, k_name_args = _matching_names_filter(matching_names, "k.")
             copy_clause, copy_args = hidden_copy_clause(
                 self._conn, "messages", time_from, time_to, canonical_filter=k_names, canonical_args=k_name_args,
-                same_observed_at=hide_copies_same_observed_at, has_observed_at=has_observed_at)
+                same_observed_at=hide_copies_same_observed_at, has_observed_at=has_observed_at,
+                event_time_dates=self._event_time_dates)
             if copy_clause:
                 # Qualify the outer columns without aliasing the default-off SQL.
                 where.append(copy_clause)

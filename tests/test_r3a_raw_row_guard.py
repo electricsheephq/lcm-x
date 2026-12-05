@@ -267,12 +267,12 @@ def test_g5_live_midnight_edge(reader):
 
 @pytest.mark.parametrize("prefix", ["", "m."])
 def test_r2_event_time_expression_keeps_base_sql(prefix):
-    assert store._message_event_time_sql(prefix) == (
+    assert store._message_event_time_sql(prefix, enabled=True) == (
         f"CASE WHEN {prefix}observed_at IS NOT NULL AND {prefix}observed_at >= 946684800 "
         f"AND {prefix}observed_at <= {prefix}timestamp + 300 "
         f"THEN {prefix}observed_at ELSE {prefix}timestamp END"
     )
-    assert store._message_event_time_sql(prefix, has_observed_at=False) == f"{prefix}timestamp"
+    assert store._message_event_time_sql(prefix, enabled=True, has_observed_at=False) == f"{prefix}timestamp"
 
 
 def test_g7_g8_indexed_arms_partition_rows_in_write_order(reader, monkeypatch):

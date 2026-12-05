@@ -1,0 +1,245 @@
+"""Replay/live parity for the raw-message date switch."""
+
+import ast
+from contextlib import closing, contextmanager
+from hashlib import sha256
+from itertools import count
+import json
+from pathlib import Path
+import sqlite3
+import time
+from uuid import UUID
+
+import pytest
+
+from hermes_lcm import config, message_copy, recall_delivery, retrieval_core, store, tools, vector_store
+from hermes_lcm.config import LCMConfig
+from hermes_lcm.mcp_reader import StoreReader
+from tests.harness import engine_context, pin_char_counter
+from tests.test_lcm_recall import MockProvider, _seed_summary_vectors
+from tests.test_r3a_message_event_time import D1, D2, D3, D5, NOW, OTHER, QUERY, SESSION
+from tests.test_r3a_message_event_time import _add_summary, _append, _bounds
+
+
+@contextmanager
+def _trace(engine, monkeypatch):
+    statements = []
+    connect = sqlite3.connect
+
+    def trace(statement):
+        # SQLite prefixes statements run internally by FTS with "-- ".
+        if not statement.startswith("-- "):
+            statements.append(statement)
+
+    def traced_connect(*args, **kwargs):
+        connection = connect(*args, **kwargs)
+        connection.set_trace_callback(trace)
+        return connection
+
+    connections = [engine._store.connection, engine._dag.connection]
+    for connection in connections:
+        connection.set_trace_callback(trace)
+    with monkeypatch.context() as patch:
+        patch.setattr(sqlite3, "connect", traced_connect)
+        try:
+            yield statements
+        finally:
+            for connection in connections:
+                connection.set_trace_callback(None)
+
+
+def _seed_switch_store(engine, monkeypatch, live):
+    chunks = []
+    nodes = []
+    for day in (D1, D2, D3):
+        written = day if live else D5
+        main = _append(engine, monkeypatch, SESSION, f"kiln 炉 reading {day.day}", written, day)
+        _append(engine, monkeypatch, SESSION, "calibration recorded", written, day, role="assistant")
+        _append(engine, monkeypatch, SESSION, "kiln 炉 backup", written, day)
+        _append(engine, monkeypatch, OTHER, f"kiln 炉 sample {day.day}", written, day)
+        chunk_text = f"ceramic heating {day.day}"
+        chunk = _append(engine, monkeypatch, SESSION, chunk_text, written, day)
+        chunks.append((chunk, len(chunk_text)))
+        nodes.append((_add_summary(engine, [main, chunk]), [1.0, 0.0]))
+    assert message_copy.mark_copies(engine._store)["copies_marked"] > 0
+    with closing(vector_store.VectorStore(engine._store.db_path, config=engine._config)) as vectors:
+        vectors.register_profile("mock-model", "mock", 2, task="chunk")
+        identity = vectors._identity_from_profile(vectors._current_chunk_profile())
+        for store_id, length in chunks:
+            vectors.record_chunk_embedding(
+                f"{store_id}:0", "mock-model", [1.0, 0.0], store_id=store_id, chunk_index=0,
+                char_start=0, char_end=length, token_estimate=5, identity=identity,
+            )
+    _seed_summary_vectors(engine, nodes)
+
+
+def _cases(engine, monkeypatch):
+    for query, method in ((QUERY, "fts"), ("炉", "like")):
+        for scope in ("current", "all", "session"):
+            for copy_filter in ("off", "all", "same-time"):
+                with monkeypatch.context() as patch:
+                    if copy_filter != "off":
+                        # Exercise the supported store options through the actual grep handler.
+                        search = engine._store.search
+
+                        def search_with_copies(*args, **kwargs):
+                            return search(*args, **kwargs, hide_copies=True,
+                                          hide_copies_same_observed_at=copy_filter == "same-time")
+
+                        patch.setattr(engine._store, "search", search_with_copies)
+                    args = {"query": query, "session_scope": scope, "limit": 25}
+                    if scope == "session":
+                        args["session_id"] = OTHER
+                    yield f"grep-{method}-{scope}-{copy_filter}", tools.lcm_grep, args
+    for mode in ("snippets", "fts", "adjacent", "session", "hint", "later", "exact", "binary", "summary", "copies"):
+        config = engine._config
+        config.embeddings_enabled = mode in {"exact", "binary", "summary", "copies"}
+        config.recall_scan_max_rows = 100 if mode == "exact" else 0
+        config.recall_adjacent_reply = mode == "adjacent"
+        config.recall_delivery_unit = "session" if mode == "session" else "hits"
+        config.recall_session_hints = mode == "hint"
+        config.recall_later_statements = int(mode == "later")
+        config.recall_hide_copies = "all" if mode == "copies" else "off"
+        args = {"query": QUERY, "limit": 25}
+        if mode != "snippets":
+            args["detail"] = "answer_ready"
+        if mode == "summary":
+            args["include"] = "summaries"
+        yield f"recall-{mode}", tools.lcm_recall, args
+    yield "load-page", tools.lcm_load_session, {"session_id": SESSION, "limit": 2}
+    yield "load-anchor", tools.lcm_load_session, {"session_id": SESSION, "anchor_store_id": 1}
+
+
+def _observe(tmp_path, monkeypatch, live, enabled):
+    pin_char_counter(monkeypatch)
+    monkeypatch.setattr(tools, "resolve_provider", lambda _config: MockProvider())
+    overrides = {} if enabled is None else {"event_time_dates": enabled}
+    results = {}
+    with engine_context(
+        tmp_path, window=200_000, conversation_id=SESSION, embedding_provider="mock",
+        embedding_model="mock-model", embeddings_enabled=False, embedding_binary_prescreen=True,
+        temporal_rollups_enabled=False,
+        **overrides,
+    ) as engine:
+        # A background stem rebuild may finish at different times across exports.
+        engine._store._stem_usable = False
+        with monkeypatch.context() as clock:
+            clock.setattr(time, "time", NOW.timestamp)
+            _seed_switch_store(engine, monkeypatch, live)
+            clock.setattr(time, "monotonic", lambda: 0.0)
+            clock.setattr(vector_store, "_monotonic", lambda: 0.0)
+            # Keep the text of vector temporary-table SQL reproducible.
+            ids = count(1)
+            clock.setattr(vector_store.uuid, "uuid4", lambda: UUID(int=next(ids)))
+            for case, tool, args in _cases(engine, monkeypatch):
+                for window, bounds in (("unbounded", {}), ("D2", _bounds(D2)), ("D5", _bounds(D5))):
+                    with _trace(engine, monkeypatch) as sql:
+                        raw = tool({**args, **bounds}, engine=engine)
+                    data = json.loads(raw)
+                    assert "error" not in data, (case, window, data)
+                    assert "message_search_error" not in data, (case, window, data)
+                    assert sql, (case, window)
+                    if case in {"recall-exact", "recall-binary"} and window == "unbounded":
+                        assert data["provenance"]["coverage"]["chunk"] == (
+                            "full" if case == "recall-exact" else "full_approx"
+                        ), data
+                    results[f"{case}/{window}"] = (raw, sql)
+    return results
+
+
+def _digest(value):
+    return sha256(json.dumps(value, ensure_ascii=False).encode()).hexdigest()
+
+
+@pytest.mark.parametrize("live", [False, True], ids=["replay", "live"])
+@pytest.mark.parametrize("enabled", [False, True, None], ids=["off", "on", "default"])
+def test_filter_switch_bytes(tmp_path, monkeypatch, live, enabled):
+    actual = _observe(tmp_path, monkeypatch, live, enabled)
+    for index, kind in enumerate(("response", "sql")):
+        observed = {cell: value[index] for cell, value in actual.items()}
+        key = ("off" if enabled is False else "on", "live" if live else "replay", kind)
+        assert _digest(observed) == BASELINES[key], key
+
+
+# Captured from 1eee642fb (off) and 25eccf9aa (on) using the same clock,
+# rows and calls. The response is hashed as returned, including zeroed timers.
+BASELINES = {
+    ("off", "replay", "response"): "6c128982bb07518ba23ce8180c82459c901a2b127199985eb1b8bd3f8568063d",
+    ("off", "replay", "sql"): "c25552db6aaffa5eac4368858f7a2f476bc1034be6a7d7c3e1a3fc21620bf6d5",
+    ("off", "live", "response"): "0d3c05408c04c81565171d9f918d92d91390fea156a38416c29425d7208c2d98",
+    ("off", "live", "sql"): "1452ace8cd2f4355de68225fe5016fc86cddc519b53bff48765c9a19619e17f9",
+    ("on", "replay", "response"): "cfc90e55353b4fe0097357b54bfbf02e325a50153406eb180154c24e8972a4f9",
+    ("on", "replay", "sql"): "425bc4ed0fffa5c93dbc6fed6a2f7a65ace8478f51a0f04dbf0e0195b452e3c1",
+    ("on", "live", "response"): "0d3c05408c04c81565171d9f918d92d91390fea156a38416c29425d7208c2d98",
+    ("on", "live", "sql"): "38c5d7bbeff3e31da58e94f3ab9ead6ba15ff6fab7e7e22e11778b9513279706",
+}
+
+
+def test_filter_default(monkeypatch):
+    assert LCMConfig().event_time_dates is True
+    monkeypatch.setattr(config, "lcm_env", dict)
+    assert LCMConfig.from_env().event_time_dates is True
+
+
+def test_filter_helpers_require_a_keyword():
+    with pytest.raises(TypeError):
+        store._message_event_time_sql()
+    with pytest.raises(TypeError):
+        recall_delivery._message_event_time({"timestamp": D5.timestamp()})
+    row = {"timestamp": D5.timestamp(), "observed_at": D2.timestamp()}
+    assert recall_delivery._message_event_time(row, enabled=False) == D5.timestamp()
+    assert recall_delivery._message_event_time(row, enabled=True) == D2.timestamp()
+    assert store._message_event_time_sql("m.", enabled=False) == "m.timestamp"
+
+
+def test_filter_helper_calls_are_explicit():
+    expected = {
+        "dag.py": 1, "recall_session.py": 1, "retrieval_core.py": 1,
+        "store.py": 6, "tools.py": 2, "vector_store.py": 2,
+    }
+    calls = {}
+    for path in Path(store.__file__).parent.glob("*.py"):
+        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+            if not isinstance(node, ast.Call):
+                continue
+            name = getattr(node.func, "id", None) or getattr(node.func, "attr", None)
+            if name in {"_message_event_time", "_message_event_time_sql"}:
+                assert any(keyword.arg == "enabled" for keyword in node.keywords), (
+                    path.name, node.lineno,
+                )
+                calls[path.name] = calls.get(path.name, 0) + 1
+    assert calls == expected
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_objects_hold_their_date_setting(tmp_path, monkeypatch, enabled):
+    with engine_context(
+        tmp_path, window=200_000, conversation_id=SESSION, embeddings_enabled=False,
+        event_time_dates=enabled,
+    ) as engine:
+        row = _append(engine, monkeypatch, SESSION, "kiln inspection", D5, D2)
+        ignored_env_value = "0" if enabled else "1"
+        monkeypatch.setenv("LCM_EVENT_TIME_DATES", ignored_env_value)
+        reader = StoreReader(engine._store.db_path, engine._hermes_home, config=engine._config)
+        day = D2 if enabled else D5
+        with reader._open_call() as (reader_engine, _):
+            for view in (engine, reader_engine):
+                assert view._store._event_time_dates is enabled
+                assert view._dag._event_time_dates is enabled
+                assert view._store.count_session_load_messages(SESSION, **_bounds(day)) == 1
+                assert view._store.load_session_page(SESSION, **_bounds(day))[0]["store_id"] == row
+        with closing(vector_store.VectorStore(engine._store.db_path, config=engine._config)) as vectors:
+            assert vectors._event_time_dates is enabled
+
+
+def test_pooled_vector_store_honors_each_engines_setting(tmp_path):
+    with (
+        engine_context(tmp_path, embeddings_enabled=False, event_time_dates=True) as on,
+        engine_context(tmp_path, embeddings_enabled=False, event_time_dates=False) as off,
+    ):
+        for engine, expected in ((on, True), (off, False), (on, True)):
+            actual = retrieval_core._run_pooled_knn(
+                engine, vector_store_cls=vector_store.VectorStore, scan_rows=None,
+                deadline=float("inf"), query=lambda vectors: vectors._event_time_dates,
+            )
+            assert actual is expected

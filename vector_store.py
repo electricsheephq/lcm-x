@@ -337,6 +337,7 @@ class VectorStore:
         self.db_path = Path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         resolved_config = config or LCMConfig.from_env()
+        self._event_time_dates = config.event_time_dates if config is not None else True
         self.bounded_scan_rows = (
             resolved_config.embedding_bounded_scan_rows
             if bounded_scan_rows is None
@@ -1825,13 +1826,13 @@ class VectorStore:
         """Load the FULL live sign-bit corpus for a chunk identity as a uint8 matrix.
 
         The same message-column filters the bounded chunk path applies
-        (event time/session/source) run in the WHERE clause, but WITHOUT a LIMIT —
+        (message date/session/source) run in the WHERE clause, but WITHOUT a LIMIT —
         the whole point of the two-stage path is full-corpus reach. Returns the
         parallel chunk-id list and an ``(N, nbytes)`` uint8 matrix.
         """
         where = ["cm.identity_hash = ?", "cm.archived = 0"]
         args: list[object] = [str(identity_hash)]
-        event_time = _message_event_time_sql("m.", has_observed_at=has_observed_at)
+        event_time = _message_event_time_sql("m.", enabled=self._event_time_dates, has_observed_at=has_observed_at)
         if since is not None:
             where.append(f"{event_time} >= ?")
             args.append(float(since))
@@ -2707,6 +2708,7 @@ class VectorStore:
                 "AND typeof(kb.bits) = 'blob' AND length(kb.bits) = length(b.bits)"
             )
         return _hidden_copy_clause(self._conn, "m", since, until, same_observed_at=same_observed_at,
+                                   event_time_dates=self._event_time_dates,
                                    has_observed_at=has_observed_at, canonical_filter=f"""
             EXISTS (
                 SELECT 1 FROM lcm_chunk_meta km
@@ -2737,7 +2739,7 @@ class VectorStore:
         """Enumerate at most ``limit`` live chunk ids, most-recent-message first.
 
         The candidate enumeration is bounded at the SQL layer exactly like the
-        summary path: event time, conversation (message
+        summary path: message date, conversation (message
         session_id), and source (message source) filters live in the WHERE
         clause and a hard LIMIT caps the result. Unlike the summary corpus a
         chunk maps DIRECTLY to one raw message, so the source filter is a plain
@@ -2762,7 +2764,7 @@ class VectorStore:
                 WHERE v.chunk_id = cm.chunk_id AND v.identity_hash = cm.identity_hash
             )""")
         order_sql = "ORDER BY m.timestamp DESC, cm.chunk_id DESC" if not require_vector else ""
-        event_time = _message_event_time_sql("m.", has_observed_at=has_observed_at)
+        event_time = _message_event_time_sql("m.", enabled=self._event_time_dates, has_observed_at=has_observed_at)
         if since is not None:
             where.append(f"{event_time} >= ?")
             args.append(float(since))
@@ -3019,7 +3021,7 @@ class VectorStore:
         # Two-stage full-corpus path when this chunk identity's sign-bit prescreen
         # is a COMPLETE mirror of its vectors (FIX 1 — a partial binary corpus
         # would be silently truncated by the INNER JOIN). Chunk filters are plain
-        # message predicates (event time/session_id/source), so they all apply
+        # message predicates (message date/session_id/source), so they all apply
         # in the binary load over the whole (filtered) corpus. A requested hard
         # bound routes to the exact path, which is the only one that can enforce
         # and disclose it.
