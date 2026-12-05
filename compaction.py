@@ -48,7 +48,7 @@ from .ingest_protection import redact_sensitive_value
 from . import ingest_ledger, leaf_prep
 from .lifecycle_state import LifecycleBindingChangedError, LifecyclePublicationConflictError
 from .message_analysis import _is_codex_interim
-from .message_content import text_content_for_pattern_matching
+from .message_content import normalize_content_value, text_content_for_pattern_matching
 from .reconcile import (
     _COMPACTION_COMMIT_PROOF_METADATA_PREFIX,
     _COMPACTION_COMMIT_PROOF_VERSION,
@@ -176,6 +176,8 @@ class _CompressionState:
     force_overflow: bool = False
     recovery_assembly_cap: Optional[int] = None
     working_messages: List[Dict[str, Any]] = field(default_factory=list)
+    replayed_head_parts: List[Dict[str, Any]] = field(default_factory=list)
+    synthesized_head_ids: set[int] = field(default_factory=set)
     ingest_cleanup_changed_active_context: bool = False
     fit_would_strand: bool = False
     anchor_source_messages: List[Dict[str, Any]] = field(default_factory=list)
@@ -732,7 +734,11 @@ class CompactionMixin:
         so the pressure-yield gate judges tail blockage from the numbers the
         compaction pass would actually see.
         """
-        messages = self._without_known_head_copies(messages)
+        replayed_head_parts, carrier_sources, recovered_sources = [], {}, []
+        messages = self._without_known_head_copies(
+            messages, resolve_uids=True, rebuilt_heads=replayed_head_parts,
+            carrier_sources=carrier_sources, recovered_sources=recovered_sources,
+        )
         if not messages:
             return False, "empty message list", 0
         fresh_tail_start = self._fresh_tail_start(messages)
@@ -740,7 +746,33 @@ class CompactionMixin:
         if fresh_tail_start <= leading_anchor_count:
             return False, "no eligible raw backlog outside fresh tail", 0
 
-        candidate_raw = messages[leading_anchor_count:fresh_tail_start]
+        candidate_start = leading_anchor_count
+        if carrier_sources:
+            # Compress skips only the leading scaffold before selecting a leaf.
+            head_ids = {id(head) for head in replayed_head_parts}
+            while candidate_start < fresh_tail_start:
+                row = messages[candidate_start]
+                if id(row) not in head_ids and not self._is_replayed_context_scaffold_message(row):
+                    break
+                candidate_start += 1
+        candidate_indexes = list(range(candidate_start, fresh_tail_start))
+        if carrier_sources:
+            # The carrier proves whose text to replay, but that predecessor row
+            # can enter a leaf only through the usual raw store lineage.
+            restored_ids = {id(row) for _, row in recovered_sources}
+            addresses = {
+                (source["store_id"], source["session_id"]): source["content"] for source in carrier_sources.values()
+            }
+            needs_lineage = {
+                i for i in candidate_indexes if id(messages[i]) in restored_ids
+                or (type(messages[i].get("store_id")) is int and isinstance(messages[i].get("session_id"), str)
+                    and addresses.get((messages[i]["store_id"], messages[i]["session_id"])) ==
+                    (normalize_content_value(messages[i].get("content")) or ""))
+            }
+            if needs_lineage:
+                mapped = self._get_store_id_map_for_messages([messages[i] for i in candidate_indexes])
+                candidate_indexes = [i for i in candidate_indexes if i not in needs_lineage or id(messages[i]) in mapped]
+        candidate_raw = [messages[i] for i in candidate_indexes]
         if not candidate_raw:
             return False, "no eligible raw backlog outside fresh tail", 0
         generated_placeholder_hashes = self._load_generated_ignored_placeholder_hashes()
@@ -748,7 +780,7 @@ class CompactionMixin:
             store_id_scope = self._compress_run.preserve_store_ids()
             occurrences, v4 = self._replay_occurrences(messages)  # the complete list, sliced (A2, F5)
             self._compress_run.store_ids_by_message_id = self._get_store_id_map_for_messages(
-                candidate_raw, occurrences[leading_anchor_count:fresh_tail_start] if v4 else None
+                candidate_raw, [occurrences[i] for i in candidate_indexes] if v4 else None,
             )
             with store_id_scope:
                 filtered_candidate_raw: list[Dict[str, Any]] = []
@@ -2697,6 +2729,7 @@ class CompactionMixin:
         # replay-safe view so quarantined assistant loops do not enter summaries
         # or provider context after the durable row has been written.
         span_started = time.monotonic()
+        prior_carry = self._load_compression_carry_ranges() if self._compression_boundary_ingest_pending else ()
         try:
             state.working_messages = self._ingest_messages(messages, **({"host_pairs": host_pairs} if host_pairs else {}))
             self._record_ingest_success()
@@ -2705,7 +2738,32 @@ class CompactionMixin:
         if self._compress_binding_changed():
             return "return", messages
         self._snapshot_compression_input(getattr(self._thread_context, "compress_refusal", None))
-        state.working_messages = self._without_known_head_copies(state.working_messages)
+        replay_messages = state.working_messages
+        recovered_sources = []
+        state.working_messages = self._without_known_head_copies(
+            replay_messages, resolve_uids=True, rebuilt_heads=state.replayed_head_parts,
+            recovered_sources=recovered_sources,
+        )
+        if prior_carry and recovered_sources:
+            # Empty-child ingest can trim the original from carry when the host only
+            # showed its copy. The copy proof restores that occurrence's prior coverage.
+            self._register_identity_anchor_carry(
+                source for source, _ in recovered_sources
+                if source["session_id"] != self._session_id and self._identity_anchor_owned(source, prior_carry)
+            )
+        if state.replayed_head_parts:
+            budget = getattr(self._thread_context, "foreground_budget", None)
+            if budget is not None:
+                budget.replayed_head_parts = state.replayed_head_parts
+            replay_ids = {id(row) for row in replay_messages}
+            state.synthesized_head_ids = {id(row) for row in state.replayed_head_parts} - replay_ids
+            # A cleanup-only return can emit the reconstructed head without
+            # assembly. Bind that exact occurrence for the next host replay.
+            self._pending_emission_candidates = [
+                *getattr(self, "_pending_emission_candidates", ()),
+                *({"kind": "summary", "span": row["content"], "full_identity": _emission_identity(row), "row": row}
+                  for row in state.replayed_head_parts),
+            ]
         retained_hold = (not force and not recovery_attempt and not state.force_overflow
                          and self._retained_stop_hold_active())
         if (not force and not recovery_attempt and not state.force_overflow
@@ -2868,7 +2926,10 @@ class CompactionMixin:
             and state.observed_prompt_tokens >= self.threshold_tokens
         )
         state.anchor_source_messages = list(state.working_messages)
-        state.pressure_messages = messages if len(messages) == len(state.working_messages) else state.working_messages
+        state.pressure_messages = (
+            messages if not state.replayed_head_parts and len(messages) == len(state.working_messages)
+            else state.working_messages
+        )
         state.estimated_active_tokens = (
             state.observed_prompt_tokens
             if state.observed_prompt_tokens is not None and state.observed_prompt_tokens > 0
@@ -3132,10 +3193,12 @@ class CompactionMixin:
             return "break", None
 
         leaf.candidate_start = leaf.leading_anchor_count
+        replayed_head_ids = {id(row) for row in state.replayed_head_parts}
         while leaf.candidate_start < leaf.fresh_tail_start and (
-            self._is_replayed_context_scaffold_message(state.working_messages[leaf.candidate_start])
-            if self._compress_occurrences is None  # no v4 proof in force: the rc4 contract
-            else self._compress_occurrences.get(id(state.working_messages[leaf.candidate_start]), (None, ()))[1] is None
+            id(row := state.working_messages[leaf.candidate_start]) in replayed_head_ids
+            or (self._is_replayed_context_scaffold_message(row)
+                if self._compress_occurrences is None  # no v4 proof in force: the rc4 contract
+                else self._compress_occurrences.get(id(row), (None, ()))[1] is None)
         ):
             leaf.candidate_start += 1
         # #457: a retry replays rows a cancelled attempt already committed; drop
@@ -3190,11 +3253,12 @@ class CompactionMixin:
                 return "break", None
             state.no_call_only, adopt_before_stop = True, False
         if drops:
-            leaf.publication_excluded_store_ids.extend(
-                self._get_store_ids_for_messages(
-                    state.working_messages[leaf.leading_anchor_count:leaf.candidate_start]
-                )
-            )
+            scaffold = state.working_messages[leaf.leading_anchor_count:leaf.candidate_start]
+            if state.synthesized_head_ids:
+                # Only a synthesized head has no durable row to exclude.
+                scaffold = [row for row in scaffold if id(row) not in state.synthesized_head_ids]
+            if scaffold or not replayed_head_ids:
+                leaf.publication_excluded_store_ids.extend(self._get_store_ids_for_messages(scaffold))
             state.dropped_replayed_scaffold_messages = True
             state.working_messages = [message for index, message in enumerate(state.working_messages) if index not in drops]
             state.pressure_messages = [message for index, message in enumerate(state.pressure_messages) if index not in drops]

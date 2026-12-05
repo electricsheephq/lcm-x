@@ -2,13 +2,11 @@
 
 import json
 from pathlib import Path
-from subprocess import TimeoutExpired
+from subprocess import TimeoutExpired, check_output
 
 from tests.compat.helpers import run_old
 from tests.compat.test_hotfix_head_copy_rollback import PINS
 
-
-CANDIDATE = "8ed5afc407aed67ca8527f817a69e5cc39f0d8af"
 
 SESSION_SWITCH = r'''
 from dataclasses import replace
@@ -78,17 +76,11 @@ try:
     grow_over_threshold(host)
     result, original = stub_first_result(host, capture)
     head = result[0]
-    # The archived release has a separate recognition gate. On main, both
-    # configured modes use shadow behavior and allow UID emission.
-    recognition_enabled = getattr(engine, "_uid_recognition_enabled", None)
-    if recognition_enabled is not None:
-        assert recognition_enabled() == (mode == "on")
-    else:
-        assert host_uid_emit.identity_emit_enabled()
+    assert engine._uid_recognition_enabled() == (mode == "on")
     assert len(result) == len(original), (len(result), len(original))
     assert engine._last_compress_leaves[1] == engine._compress_host_rows_consumed == 0
     if preserve_head:
-        assert head == original[0], "fix (a): the candidate preserves the host's carrier row"
+        assert head == original[0], "fix (a): row 0 equals the host's head byte for byte, timestamp included"
     else:
         assert head["role"] == "user" and "timestamp" not in head
     assert engine._verified_lcm_summary_prefix_end(head["content"])
@@ -151,7 +143,8 @@ def _ordered_rows(observation):
 def test_hotfix_session_switch(tmp_path, old_tree, host_root):
     base = old_tree("v0.30.2", PINS)
     candidate = Path(__file__).resolve().parents[2]
-    report = dict(revisions={"BASE": PINS["v0.30.2"], "CAND": CANDIDATE}, cells={}, failures=[], errors={})
+    revision = check_output(["git", "rev-parse", "HEAD"], cwd=candidate, text=True).strip()
+    report = dict(revisions={"BASE": PINS["v0.30.2"], "CAND": revision}, cells={}, failures=[], errors={})
     for shape in ("rotation", "plain"):
         report["cells"][shape] = {}
         for mode in ("unset", "on"):
