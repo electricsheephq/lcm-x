@@ -36,7 +36,8 @@ def session_schema(schema):
 
 
 def deliver_session(ordered, response, *, engine, deadline, excluded, allowed, seen_refs,
-                    delta_requested, event_time_fields, occurrence, summary_leads, summary_event_time=None):
+                    delta_requested, event_time_fields, occurrence, summary_leads, summary_event_time=None,
+                    elapsed_for_answer=None):
     encoder = tokens._get_encoder()
     count = partial(tokens.count_tokens_with_encoder, encoder=encoder)
     delivery = dict(unit="session", seed_limit=response["limit"], requested_seed_limit=response.get(
@@ -364,6 +365,10 @@ def deliver_session(ordered, response, *, engine, deadline, excluded, allowed, s
         not s["complete"] for s in delivery["sessions"])
     # Final metadata and escaped JSON count too: refit whole groups and delta.
     def refit():
+        if elapsed_for_answer is not None:
+            elapsed = elapsed_for_answer(bool(response.get("timeout")))
+            if elapsed is not None:
+                response["provenance"]["elapsed_ms"] = elapsed
         while not evidence_fits():
             if not admitted:
                 break
@@ -449,9 +454,12 @@ def deliver_session(ordered, response, *, engine, deadline, excluded, allowed, s
             # Return an explicit bounded failure, never silently overrun it.
             delivery.update(sessions=[], summary_leads=[], truncated=True, stop_reason="budget")
             delivery.pop("seed_leads", None)
+            elapsed = response["provenance"].get("elapsed_ms")
             response.clear()
             response.update(error="session_base_envelope_over_budget", query="",
                             provenance={"delivery": delivery})
+            if elapsed is not None:
+                response["provenance"]["elapsed_ms"] = elapsed
             break
     raw = encode()
     if raw is not None:
@@ -460,6 +468,9 @@ def deliver_session(ordered, response, *, engine, deadline, excluded, allowed, s
     # The last attempt retains size_nonconvergence from the failed refits.
     if len(last_encoded) <= CHAR_BUDGET and count(last_encoded) <= TOKEN_BUDGET:
         return last_encoded
+    provenance = {"delivery": dict(unit="session", estimator=delivery["estimator"],
+                                   stop_reason="size_nonconvergence", truncated=True)}
+    if "elapsed_ms" in response["provenance"]:
+        provenance["elapsed_ms"] = response["provenance"]["elapsed_ms"]
     return json.dumps(dict(error="session_size_nonconvergence", hits=[], total_results=0,
-        provenance={"delivery": dict(unit="session", estimator=delivery["estimator"],
-                                    stop_reason="size_nonconvergence", truncated=True)}))
+                           provenance=provenance))
