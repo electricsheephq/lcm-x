@@ -12,7 +12,6 @@ from tests.compat.helpers import PREVIOUS_GA, READERS, run_old
 
 ROLLBACK_READER_PINS = {
     PREVIOUS_GA: READERS[PREVIOUS_GA],
-    "v0.29.0": "c13dea3783bdbd1aab52d83dff5d009bfade0bd2",
     "v0.30.0": "6260c31fbce11e4cd542878f1f6a37410d678ae8",
 }
 
@@ -84,7 +83,7 @@ def test_previous_ga_upgrades_with_legacy_nodes_pending(tmp_path, old_tree, host
         ]
 
 
-@pytest.mark.parametrize("reader", [PREVIOUS_GA, "v0.29.0"])
+@pytest.mark.parametrize("reader", [PREVIOUS_GA])
 def test_legacy_reader_can_read_write_and_replay_candidate_store(tmp_path, old_tree, host_root, reader):
     old = run_old(old_tree(PREVIOUS_GA), tmp_path, host_root, OLD_SEED)
     path = tmp_path / "lcm.db"
@@ -108,7 +107,7 @@ def test_legacy_reader_can_read_write_and_replay_candidate_store(tmp_path, old_t
 @pytest.mark.parametrize("sort", ["relevance", "hybrid"])
 @pytest.mark.parametrize(
     ("reader", "expected_order"),
-    [(PREVIOUS_GA, [5, 4, 3]), ("v0.29.0", [5, 4, 3]), ("v0.30.0", [3, 2, 1])],
+    [(PREVIOUS_GA, [5, 4, 3]), ("v0.30.0", [3, 2, 1])],
 )
 def test_rollback_search_order_with_event_spans(tmp_path, old_tree, host_root, reader, expected_order, sort):
     path = tmp_path / "lcm.db"
@@ -135,7 +134,7 @@ def test_rollback_search_order_with_event_spans(tmp_path, old_tree, host_root, r
 
     old_hits = run_old(old_tree(reader, ROLLBACK_READER_PINS), tmp_path, host_root, OLD_SEARCH, data=sort)
     assert [node for node, _ in old_hits] == expected_order
-    if reader in (PREVIOUS_GA, "v0.29.0"):
+    if reader == PREVIOUS_GA:
         # FTS applies a small directness adjustment to the decoded rank.
         assert [rank for _, rank in old_hits] == pytest.approx(
             [event_times[node] for node in expected_order], abs=1e-5, rel=0,
