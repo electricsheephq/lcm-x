@@ -308,6 +308,63 @@ def test_frozen_route_bar_and_views_exit(
         assert result == 0
 
 
+@pytest.mark.parametrize(
+    ("content", "arguments", "payloads", "summary", "missing_marker"),
+    [
+        (
+            "[Externalized LCM ingest payload: kind=ingest_payload; field=content; ref=ingest.json]",
+            None,
+            {"ingest.json": "The operator scheduled the replay."},
+            "The operator scheduled the replay.",
+            None,
+        ),
+        (
+            "[Externalized tool output: chars=20; ref=first.json]\n"
+            "[Externalized tool output: chars=18; ref=second.json]",
+            None,
+            {"first.json": "Read evidence files.", "second.json": "Read MEMORY.md."},
+            "Read the evidence files and MEMORY.md.",
+            None,
+        ),
+        (
+            "",
+            "[Externalized tool output: chars=20; ref=arguments.json]",
+            {"arguments.json": "Read the evidence files."},
+            "Read the evidence files.",
+            None,
+        ),
+        (
+            "[Externalized tool output: chars=20; ref=first.json]",
+            "[Externalized tool output: chars=20; ref=arguments.json]",
+            {"first.json": "The replay ran.", "arguments.json": "The replay completed."},
+            "Read AGENTS.md.",
+            "AGENTS.md",
+        ),
+    ],
+    ids=("ingest-payload", "second-tool-output", "tool-calls", "absent-marker"),
+)
+def test_frozen_route_bar_covers_externalized_markers(tmp_path, content, arguments, payloads, summary, missing_marker):
+    checkpoint = tmp_path / "checkpoint"
+    store = checkpoint / "store"
+    payload_dir = store / "hermes-home" / "lcm-large-outputs"
+    payload_dir.mkdir(parents=True)
+    for ref, text in payloads.items():
+        views.write_json(payload_dir / ref, {"content": text})
+    tool_calls = json.dumps([{"function": {"arguments": json.dumps({"body": arguments})}}]) if arguments else None
+    conn = sqlite3.connect(store / "lcm.db")
+    try:
+        conn.execute("CREATE TABLE messages (store_id INTEGER, content TEXT, tool_calls TEXT)")
+        conn.execute("INSERT INTO messages VALUES (?, ?, ?)", (11, content, tool_calls))
+        conn.commit()
+    finally:
+        conn.close()
+    views.write_json(checkpoint / "coverage.json", dict(nodes=[dict(node_id=1, source_type="messages", source_ids=[11])]))
+    views.write_json(checkpoint / "frozen-summaries.json", dict(nodes=[dict(node_id=1, summary=summary)]))
+
+    hits = [dict(node_id=1, marker=missing_marker)] if missing_marker else []
+    assert views.route_bar(checkpoint, tmp_path) == dict(checked=1, hits=hits, line=f"{len(hits)} of 1")
+
+
 def test_scan_route_matches_recorded_paths_in_links_and_other_case():
     calls = [dict(cwd="/fixture/calls/one", cwd_base="/fixture/calls")]
     text = "file:///FIXTURE/CALLS/ONE/x //FIXTURE/CALLS /FIXTURE/REPLAY"

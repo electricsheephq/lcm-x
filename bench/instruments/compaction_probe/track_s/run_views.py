@@ -37,7 +37,7 @@ SMOKE_PERSONA_MARKERS = tuple(
         "working directory", "current directory", "cwd",
     )
 )
-PAYLOAD_REF = re.compile(r"\[(?:Externalized|GC'd externalized) (?:tool output|payload):.*?;\s*ref=([^;\]\s]+)\]")
+PAYLOAD_REF = re.compile(r"\[(?:(?:Externalized|GC'd externalized) (?:tool output|payload)|Externalized LCM ingest payload):.*?;\s*ref=([^;\]\s]+)\]")
 SMOKE_SEGMENT = (
     "[USER]: The fixture replay preserves the pending request.\n"
     "[ASSISTANT]: Offline fixture replay preserves the chronological session and its pending request. "
@@ -80,6 +80,7 @@ def covered_operator_markers(checkpoint, node_ids):
     """Resolve each frozen node through its children to the snapshot's original message rows."""
     nodes = {node["node_id"]: node for node in load(checkpoint / "coverage.json")["nodes"]}
     store = checkpoint / "store"
+    payload_dir = store / "hermes-home" / "lcm-large-outputs"
     db = (store / "lcm.db").resolve().as_uri() + "?mode=ro&immutable=1"
     with closing(sqlite3.connect(db, uri=True)) as conn:
         @cache
@@ -87,13 +88,17 @@ def covered_operator_markers(checkpoint, node_ids):
             row = conn.execute("SELECT content, tool_calls FROM messages WHERE store_id = ?", (store_id,)).fetchone()
             if row is None:
                 return set()
-            content, tool_calls = row
-            markers = operator_markers(content or "") | operator_markers(tool_calls or "")
-            if match := PAYLOAD_REF.search(content or ""):
-                ref = match[1]
-                payload = store / "hermes-home" / "lcm-large-outputs" / ref
-                if Path(ref).name == ref and payload.is_file():
-                    markers |= operator_markers(load(payload).get("content") or "")
+            markers = set()
+            for text in row:
+                text = text or ""
+                markers |= operator_markers(text)
+                for match in PAYLOAD_REF.finditer(text):
+                    ref = match[1]
+                    if Path(ref).name != ref:
+                        continue
+                    payload = payload_dir / ref
+                    if payload.is_file():
+                        markers |= operator_markers(load(payload).get("content") or "")
             return markers
 
         @cache
