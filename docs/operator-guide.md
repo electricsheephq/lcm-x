@@ -838,8 +838,17 @@ rows can start summarization per pass. Restores use the same time budget and
 leave those slots available. A closed day is eligible once its messages
 are covered or it has been closed for 24 hours. Automatic attempts use the
 rollup spend guard and a 60-minute cooldown per row. After compaction,
-maintenance runs additional bounded passes until it finishes the eligible early
-retries or a pass makes no progress. Rows marked failed still wait for the
+maintenance runs additional bounded passes for the remaining closed days and
+the eligible early retries. It requests another pass only while the rollup
+spend guard has more calls left than twice the larger of the calls this pass
+spent and the builds-per-pass setting; an unlimited guard always allows it. A
+positive guard budget of at most twice the builds-per-pass setting therefore
+allows no follow-up pass, and above that the number of follow-ups depends on
+the calls each pass spends. A follow-up pass makes a summary call only while the guard has more calls left than twice the builds-per-pass setting; a build it interrupts for that reason is not stored, is logged as "LCM rollup not stored: continuation spend reserve reached", and stays stale for a later pass. A first pass that runs out of time before it builds
+anything is retried once, and a follow-up pass that makes no progress ends the
+chain. A pass that stops with only weeks and months left, other than early
+retries, requests no follow-up; they wait for a later pass, such as a session
+bind, a later compaction or a reader's request. Rows marked failed still wait for the
 cooldown, while deferred or reclaimed builds leave rows stale and may use their
 one early retry. A matching source fingerprint lets the worker restore the
 published rollup without a model call if its token count fits the current hard
