@@ -8,7 +8,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from hermes_lcm import command, recall_session, tokens, tools
+from hermes_lcm import command, evidence_compiler, evidence_pack, recall_session, tokens, tools
 from hermes_lcm.__init__ import _make_wrapped_handler, _preanswer_recall
 from hermes_lcm.engine import LCMEngine
 from hermes_lcm.vector_store import KNNResult, VectorStore
@@ -115,6 +115,103 @@ def _timing_records(caplog):
     return [record for record in caplog.records
             if record.name == tools.__name__ and record.levelno == logging.INFO
             and record.message.startswith("LCM recall timing: ")]
+
+
+def test_recall_dispatch_accepts_handler_without_extra_keywords(timed_recall, monkeypatch, caplog):
+    engine, _ = timed_recall
+    args = {"query": QUERY}
+
+    def handler(tool_args, *, engine):
+        assert tool_args == args
+        assert engine is expected_engine
+        return '{"handled": true}'
+
+    expected_engine = engine
+    monkeypatch.setattr(tools, "lcm_recall", handler)
+    with caplog.at_level(logging.INFO, logger=tools.__name__):
+        assert engine.handle_tool_call("lcm_recall", args) == '{"handled": true}'
+    assert not _timing_records(caplog)
+
+
+@pytest.mark.parametrize("consumer", ["pack", "proposal", "auto"])
+def test_evidence_tool_recall_does_not_log(timed_recall, monkeypatch, caplog, consumer):
+    engine, clock = timed_recall
+    _cap_fts(monkeypatch, clock)
+
+    def consume(*args, retrieve, **kwargs):
+        return {"recall": retrieve({"query": QUERY})}
+
+    monkeypatch.setattr(evidence_pack, "build_evidence_pack", consume)
+    monkeypatch.setattr(evidence_compiler, "compile_evidence", consume)
+    monkeypatch.setattr(evidence_compiler, "compile_preanswer_evidence", consume)
+    with caplog.at_level(logging.INFO, logger=tools.__name__):
+        if consumer == "pack":
+            result = tools.lcm_evidence_pack({}, engine=engine)
+        else:
+            result = json.loads(tools.lcm_compile_evidence({"mode": consumer}, engine=engine))
+    _assert_timing(json.loads(result["recall"])["provenance"]["elapsed_ms"])
+    assert not _timing_records(caplog)
+
+
+def test_nested_direct_recall_logs_only_outer_timing(timed_recall, monkeypatch, caplog):
+    engine, _ = timed_recall
+    coerce_query = tools._coerce_query_arg
+
+    def coerce_with_nested_recall(query):
+        if query == QUERY:
+            assert tools.lcm_recall({}, engine=engine) == '{"error": "No query provided"}'
+        return coerce_query(query)
+
+    monkeypatch.setattr(tools, "_coerce_query_arg", coerce_with_nested_recall)
+    with caplog.at_level(logging.INFO, logger=tools.__name__):
+        engine.handle_tool_call("lcm_recall", {"query": QUERY})
+    timing, = _timing_records(caplog)
+    assert "fts_ms=" in timing.message
+
+
+def test_recall_dispatch_exception_logs_and_resets_context(timed_recall, monkeypatch, caplog):
+    engine, _ = timed_recall
+    failure = RuntimeError("handler failed")
+
+    def fail(kwargs):
+        raise failure
+
+    monkeypatch.setattr(tools, "_require_engine", fail)
+    with caplog.at_level(logging.INFO, logger=tools.__name__):
+        with pytest.raises(RuntimeError) as caught:
+            engine.handle_tool_call("lcm_recall", {"query": QUERY})
+    assert caught.value is failure
+    assert tools._recall_dispatch_timing.get() is None
+    assert len(_timing_records(caplog)) == 1
+
+
+@pytest.mark.parametrize("handler_raises", [False, True], ids=["answer", "exception"])
+def test_recall_timing_writer_failure_preserves_handler_outcome(
+    timed_recall, monkeypatch, caplog, handler_raises,
+):
+    engine, _ = timed_recall
+    failure = ValueError("handler failed")
+
+    def fail_handler(kwargs):
+        raise failure
+
+    def fail_writer(timing):
+        raise RuntimeError("timing writer failed")
+
+    monkeypatch.setattr(tools._RecallTiming, "log", fail_writer)
+    with caplog.at_level(logging.DEBUG, logger=tools.__name__):
+        if handler_raises:
+            monkeypatch.setattr(tools, "_require_engine", fail_handler)
+            with pytest.raises(ValueError) as caught:
+                engine.handle_tool_call("lcm_recall", {"query": QUERY})
+            assert caught.value is failure
+        else:
+            args = {"query": QUERY}
+            expected = tools.lcm_recall(args, engine=engine)
+            assert engine.handle_tool_call("lcm_recall", args) == expected
+    assert tools._recall_dispatch_timing.get() is None
+    record, = (r for r in caplog.records if r.message == "LCM recall timing log failed")
+    assert record.levelno == logging.DEBUG
 
 
 def test_rejected_recall_logs_once_without_answer_timing(timed_recall, caplog):

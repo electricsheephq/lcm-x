@@ -11,7 +11,8 @@ import re
 import sqlite3
 import threading
 import time
-from contextlib import closing, contextmanager, nullcontext
+from contextlib import closing, contextmanager, nullcontext, suppress
+from contextvars import ContextVar
 from types import SimpleNamespace
 from datetime import datetime, timezone
 from functools import partial
@@ -4493,6 +4494,28 @@ class _RecallTiming:
                     fields, self.timeout, self.fts_capped, ",".join(self.arms))
 
 
+_recall_dispatch_timing: ContextVar[list[_RecallTiming] | None] = ContextVar(
+    "recall_dispatch_timing", default=None,
+)
+
+
+@contextmanager
+def _log_dispatched_recall_timing():
+    timings: list[_RecallTiming] = []
+    token = _recall_dispatch_timing.set(timings)
+    try:
+        yield
+    finally:
+        _recall_dispatch_timing.reset(token)
+        if timings:
+            try:
+                timings[0].log()
+            except Exception:
+                # The same logging sink may also fail when reporting the error.
+                with suppress(Exception):
+                    logger.debug("LCM recall timing log failed", exc_info=True)
+
+
 def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
     """Search the agent's entire memory (all conversations, all time) by meaning.
 
@@ -4503,8 +4526,9 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
     hard filters applied before fusion.
     """
     timing = _RecallTiming()
-    if (on_recall_exit := kwargs.get("_on_recall_exit")) is not None:
-        on_recall_exit(timing.log)
+    dispatch_timings = _recall_dispatch_timing.get()
+    if dispatch_timings is not None and not dispatch_timings:
+        dispatch_timings.append(timing)
     engine = _require_engine(kwargs)
     if engine is None:
         return json.dumps({"error": "LCM engine not initialized"})

@@ -6428,13 +6428,14 @@ class LCMEngine(
             }}
             # Native and registered agent calls share this dispatch. Internal
             # recall through dispatch explicitly pins summary event time off.
-            if name == "lcm_recall" and "summary_event_time" not in tool_kwargs:
-                from contextlib import ExitStack
-
-                with ExitStack() as recall_exit:
-                    result = handler(tool_args, engine=self, _on_recall_exit=recall_exit.callback, **tool_kwargs)
-                return canonical_text(result)
-            return canonical_text(handler(tool_args, engine=self, **tool_kwargs))
+            recall_timing = (
+                lcm_tools._log_dispatched_recall_timing()
+                if name == "lcm_recall" and "summary_event_time" not in tool_kwargs
+                else contextlib.nullcontext()
+            )
+            with recall_timing:
+                result = handler(tool_args, engine=self, **tool_kwargs)
+            return canonical_text(result)
         return json.dumps({"error": f"Unknown LCM tool: {name}"})
 
     def _database_path_source(self) -> str:

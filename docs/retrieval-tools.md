@@ -404,13 +404,16 @@ success it reports full-text coverage `ok`. On failure it reports
 `provenance.fts_rerun: true` marks a response where the re-run happened; the
 key is absent otherwise.
 
-When the agent invokes `lcm_recall` as a tool, it logs one `LCM recall timing:`
-line at INFO without query text, IDs, or retrieved content. The response
-includes `provenance.elapsed_ms` only for a request timeout, a full-text time
-cap, or a vector scan deadline, including a scan stopped by
-`recall_scan_budget_s`. A vector row cap alone or a deadline confined to
-hydration, reranking, or snippet windows leaves the
-field absent. The integer milliseconds cover `total`, `scope` (session scope and
+When the agent invokes `lcm_recall` through the plugin's tool dispatch (the
+native tool or the registered tool), it logs one `LCM recall timing:` line at
+INFO without query text, IDs, or retrieved content. A recall the plugin runs
+internally writes no such line, and neither does the read-only MCP reader. The
+response includes `provenance.elapsed_ms` only for a request timeout (also one
+reached while a vector arm hydrates its hits), a full-text time cap, or a
+vector scan deadline, including a scan stopped by `recall_scan_budget_s`. A
+vector row cap alone leaves the field absent. So does a deadline confined to
+final answer hydration, reranking, or snippet windows, and a hydration read
+interrupted after its scan completed. The integer milliseconds cover `total`, `scope` (session scope and
 vector-corpus availability), `fts`, `embed_summary`, `summary`, `embed_chunk`,
 `chunk`, and `fusion` (including hydration and reranking). Stages that did not
 run have no key. The timing block counts toward the response cap, so a response
