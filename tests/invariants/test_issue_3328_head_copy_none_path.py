@@ -178,6 +178,37 @@ def test_original_visible_without_occurrence_address(rotation, merged, record_pr
     assert actual == ((1, 1), (1, 1))
 
 
+@pytest.mark.parametrize("rotation", ["address_stamped", "uid", "stamp"], indirect=True)
+@pytest.mark.parametrize("head_visible", [False, True], ids=["uncovered", "covered"])
+def test_unresolved_uid_witness_keeps_stamp_proof(rotation, uid_mode, head_visible, record_property):
+    # Review r3, R1: a stamped witness whose message_uid does not resolve is still
+    # proven by its stamp, as on the base; only its text never stands in for U.
+    engine, head, original, carrier = rotation
+    witness = {"role": "user", "content": original["content"], "timestamp": original["timestamp"],
+               "message_uid": "host-original-unbound"}
+    view = [*([head] if head_visible else []), witness, carrier, *_turn("fresh child turn", 300)]
+    actual = (_occurrences(_prompt(engine, view), head, original),
+              _occurrences(engine._assemble_context(None, deepcopy(view), persist=False), head, original))
+    record_property("head_and_user", str(actual))
+    assert actual == ((1, 1), (1, 1))
+
+
+@pytest.mark.parametrize("uid_mode", ["on"], indirect=True)
+@pytest.mark.parametrize("rotation", ["address_stamped", "stamp"], indirect=True)
+@pytest.mark.parametrize("bind_in", ["parent", "child"])
+def test_lineage_bound_uid_witness_keeps_stamp_proof(rotation, bind_in, record_property):
+    engine, head, original, carrier = rotation
+    lineage, _ = engine._host_uid_lineage_key("S" if bind_in == "parent" else None)
+    engine._store.add_host_uid_bindings(lineage, [(original["store_id"], "host-original", "canonical", "test")])
+    witness = {"role": "user", "content": original["content"], "timestamp": original["timestamp"],
+               "message_uid": "host-original"}
+    view = [witness, carrier, *_turn("fresh child turn", 300)]
+    actual = (_occurrences(_prompt(engine, view), head, original),
+              _occurrences(engine._assemble_context(None, deepcopy(view), persist=False), head, original))
+    record_property("head_and_user", str(actual))
+    assert actual == ((1, 1), (1, 1))
+
+
 @pytest.mark.parametrize("uid_mode", ["on"], indirect=True)
 @pytest.mark.parametrize("rotation", ["address", "address_stamped", "uid", "stamp"], indirect=True)
 @pytest.mark.parametrize("later_kind", ["merged", "addressed", "unstamped", "uid"])

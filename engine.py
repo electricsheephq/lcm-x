@@ -12104,11 +12104,16 @@ class LCMEngine(
                 if exact and (row["store_id"], row["session_id"]) == (source_id, session_id):
                     return True
                 continue
+            text_witness = True
             if _valid_uid(row.get("message_uid")):
                 bound = uid_rows.get(index)
-                if exact and bound and bound["store_id"] == source_id:
-                    return True
-                continue
+                if bound:
+                    if exact and bound["store_id"] == source_id:
+                        return True
+                    continue
+                # An unresolved UID still has its stamp: the stamp proof decides,
+                # as on the base, but its text never stands in for the source.
+                text_witness = False
             observed = _normalize_observed_at(row.get("timestamp"))
             if observed is None:
                 # #3328, rule 44: an unstamped exact copy is ambiguous. Base kept
@@ -12119,7 +12124,7 @@ class LCMEngine(
             if observed != stamp:
                 continue
             stamped += exact
-            if not allow_content_match or not text:
+            if not allow_content_match or not text or not text_witness:
                 continue
             if exact:
                 content_matches += 1
