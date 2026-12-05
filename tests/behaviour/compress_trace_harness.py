@@ -421,6 +421,7 @@ OBSERVED_ATTRIBUTES = (
     "_compress_lcm_bypassed_session",
     "_compress_occurrences",
     "_compress_run",
+    "_compression_boundary_ingest_pending",
     "_config",
     "_context_aware_leaf_cap",
     "_conversation_id",

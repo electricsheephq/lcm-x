@@ -220,7 +220,9 @@ def test_unbounded_sql_bytes(engine, monkeypatch):
             conn.set_trace_callback(None)
     selects = [statement for statement in trace if statement.lstrip().startswith(("SELECT", "WITH"))]
     assert len(selects) >= 5
-    assert _digest(selects) == "efe0121d66bffb4478c85603a68eaa79b1dce6b3505849afae763125b74589fd"
+    # The head-copy port (#3324) adds one bounded copy probe, the first statement (the session-load count's copy check);
+    # every other statement is unchanged.
+    assert _digest(selects) == "76e65742760718dbfcf9e233d925e49b047ef02158f16d8e3c0dfe018545a9e9"
 
 
 @pytest.mark.parametrize("mode", ("adjacent", "session", "hint"))

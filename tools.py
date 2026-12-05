@@ -18,7 +18,7 @@ import unicodedata
 from contextlib import closing, nullcontext
 from types import SimpleNamespace
 from datetime import datetime, timezone
-from functools import partial
+from functools import cache, partial
 from pathlib import Path
 from typing import Any, Dict, TYPE_CHECKING
 
@@ -45,6 +45,7 @@ from .diagnostics import (
     _has_lifecycle_fragmentation,
     _state_db_path_for_engine,
     doctor_guidance_for_checks,
+    sqlite_wal_reset_check,
     survival_fit_count,
 )
 from .dag import build_nodes_fts_spec
@@ -52,6 +53,7 @@ from .db_bootstrap import (
     check_external_content_fts_integrity,
     inspect_lcm_schema_health,
     load_integrity_failed,
+    sqlite_wal_reset_affected,
 )
 from .extraction import sanitize_pre_compaction_content
 from .inactive_record import inactive_record_notice
@@ -107,7 +109,8 @@ from .search_query import (
     normalize_search_sort, recall_content_terms,
     requires_like_fallback, agent_grep_operands,
 )
-from .store import _normalize_observed_at, build_message_fts_spec
+from .head_copy import _head_copy_candidate, exclude_head_copies, known_head_copies_in_rows, known_head_copy_ids
+from .store import _normalize_observed_at, build_message_fts_spec, get_recall_message
 from .vector_store import VectorStore, _interrupt_read_on_deadline
 from .config import effective_embedding_model, LCMConfig, embedding_provider_id, normalize_embedding_provider, profile_bound
 from .config import _recall_extra_entries, _recall_later_statements, _recall_snippet_window_hits
@@ -777,6 +780,7 @@ def _expand_message_sources(
     content_offset = max(0, content_offset)
     source_ids = node.source_ids[source_offset:source_offset + source_limit]
     stored_by_id = engine._store.get_batch(source_ids)
+    copies = known_head_copies_in_rows(getattr(engine._store, "connection", None), stored_by_id.values())
 
     messages: list[dict[str, Any]] = []
     budget_used = 0
@@ -793,7 +797,7 @@ def _expand_message_sources(
             has_more = True
             break
         stored = stored_by_id.get(store_id)
-        if not stored:
+        if not stored or store_id in copies:
             next_source_offset = source_index + 1
             next_content_offset = 0
             has_more = next_source_offset < total_sources
@@ -1094,44 +1098,52 @@ def lcm_load_session(args: Dict[str, Any], **kwargs) -> str:
         return json.dumps({"error": "include_exact_ref must be a boolean"})
     include_exact_ref = raw_include_exact_ref
 
-    total_messages = engine._store.count_session_load_messages(
-        session_id,
-        roles=roles or None,
-        time_from=time_from,
-        time_to=time_to,
-    )
+    store = engine._store
     if "anchor_store_id" in args:
         anchor, error = _parse_strict_int(args["anchor_store_id"], "anchor_store_id")
         if error:
             return json.dumps({"error": error})
-        row = engine._store.get(anchor) if anchor is not None else None
-        if not row or row.get("session_id") != session_id:
-            return json.dumps({"error": "anchor_store_id must identify a message in session_id"})
-        window = {}
-        for key, default in (("before", 6), ("after", 12)):
-            value, error = _parse_strict_int(args.get(key, default), key)
-            if error or value is None:
-                return json.dumps({"error": error or f"{key} must be an integer"})
-            window[key] = max(0, min(40, value))
-        rows = engine._store.load_session_window(
-            session_id, anchor_store_id=anchor, window_cap=40, **window)
-        window_end = rows[-1]["store_id"]
-        if roles or time_from is not None or time_to is not None:
-            rows = [r for r in engine._store.load_session_page(
-                session_id, after_store_id=rows[0]["store_id"] - 1, limit=len(rows),
-                roles=roles or None, time_from=time_from, time_to=time_to)
-                if r["store_id"] <= window_end]
-        remaining = [r for r in rows if r["store_id"] > after_store_id]
-        page_rows = remaining[:limit]
-        # Never hand back a cursor behind the caller's own exclusive cursor.
-        next_cursor = page_rows[-1]["store_id"] if len(remaining) > limit else max(window_end, after_store_id)
-        has_more = bool(next_cursor is not None and engine._store.load_session_page(
-            session_id, after_store_id=next_cursor, limit=1, roles=roles or None,
-            time_from=time_from, time_to=time_to))
-        if not has_more:
-            next_cursor = None
+        with store._read_snapshot():
+            row = get_recall_message(store, anchor) if anchor is not None else None
+            if not row or row.get("session_id") != session_id:
+                return json.dumps({"error": "anchor_store_id must identify a message in session_id"})
+            window = {}
+            for key, default in (("before", 6), ("after", 12)):
+                value, error = _parse_strict_int(args.get(key, default), key)
+                if error or value is None:
+                    return json.dumps({"error": error or f"{key} must be an integer"})
+                window[key] = max(0, min(40, value))
+            where, where_args = store._session_load_where(
+                session_id, roles=roles or None, time_from=time_from, time_to=time_to,
+            )
+
+            @cache
+            def copy_ids(sid):
+                return known_head_copy_ids(store.connection, sid)
+
+            copies = copy_ids(session_id)
+            copy_filter = {"_copy_ids": copies} if copies else {}
+            exclude_head_copies(where, where_args, copies)
+            total_messages = store._count_session_rows(where, where_args)
+            rows = store.load_session_window(
+                session_id, anchor_store_id=anchor, window_cap=40, _snapshot_copy_ids=copy_ids, **window)
+            window_end = rows[-1]["store_id"]
+            if roles or time_from is not None or time_to is not None:
+                rows = [r for r in store.load_session_page(
+                    session_id, after_store_id=rows[0]["store_id"] - 1, limit=len(rows),
+                    roles=roles or None, time_from=time_from, time_to=time_to, **copy_filter)
+                    if r["store_id"] <= window_end]
+            remaining = [r for r in rows if r["store_id"] > after_store_id]
+            page_rows = remaining[:limit]
+            # Never hand back a cursor behind the caller's own exclusive cursor.
+            next_cursor = page_rows[-1]["store_id"] if len(remaining) > limit else max(window_end, after_store_id)
+            has_more = bool(next_cursor is not None and store.load_session_page(
+                session_id, after_store_id=next_cursor, limit=1, roles=roles or None,
+                time_from=time_from, time_to=time_to, **copy_filter))
+            if not has_more:
+                next_cursor = None
     else:
-        rows = engine._store.load_session_page(
+        total_messages, rows = store.load_recall_session_page(
             session_id, after_store_id=after_store_id, limit=limit + 1,
             roles=roles or None, time_from=time_from, time_to=time_to)
         page_rows = rows[:limit]
@@ -4078,10 +4090,11 @@ def _lcm_recall_summary_source_hits(
         rows = (
             read_store.get_batch(ordered_ids[:candidate_limit]) if ordered_ids else {}
         )
+        copies = known_head_copies_in_rows(getattr(read_store, "connection", None), rows.values())
         for store_id in ordered_ids[:candidate_limit]:
             require_remaining("message shaping")
             row = rows.get(store_id)
-            if row is None:
+            if row is None or store_id in copies:
                 continue
             content = str(row.get("content") or "")
             if not content:
@@ -4666,16 +4679,26 @@ def default_semantic_cpu_limited(config) -> bool:
 
 
 _LCM_RECALL_ADJACENT_SQL = (
-    "SELECT store_id, session_id, conversation_id, role, source, tool_calls, content, "
-    "timestamp, observed_at FROM messages WHERE session_id = ? AND store_id > ? "
-    "ORDER BY store_id LIMIT 1"
+    "SELECT store_id, session_id, conversation_id, role, source, tool_calls, tool_call_id, tool_name, content, "
+    "timestamp, observed_at FROM messages WHERE {where} ORDER BY store_id LIMIT 1"
 )
 
 
 def _lcm_recall_next_row(conn, session_id: str, store_id: int) -> dict[str, Any] | None:
-    """The next stored row of ``session_id`` after ``store_id`` (one indexed read)."""
-    found = conn.execute(_LCM_RECALL_ADJACENT_SQL, (session_id, int(store_id))).fetchone()
-    return dict(found) if found is not None else None
+    """The next recallable row of ``session_id`` after ``store_id``."""
+    where, args = ["session_id = ?", "store_id > ?"], [session_id, int(store_id)]
+
+    def read():
+        row = conn.execute(_LCM_RECALL_ADJACENT_SQL.format(where=" AND ".join(where)), args).fetchone()
+        return dict(row) if row is not None else None
+
+    row = read()
+    if row is not None and _head_copy_candidate(row):
+        copies = known_head_copy_ids(conn, session_id)
+        if row["store_id"] in copies:
+            exclude_head_copies(where, args, copies)
+            return read()
+    return row
 
 
 def _lcm_recall_adjacent_reply(
@@ -4712,6 +4735,7 @@ def _lcm_recall_adjacent_reply(
                 conn.row_factory = sqlite3.Row
                 conn.execute("PRAGMA query_only=ON")
                 conn.set_progress_handler(lambda: int(time.monotonic() >= deadline), 1000)
+                conn.execute("BEGIN")
                 read_next = partial(_lcm_recall_next_row, conn)
             neighbour = read_next(session_id, int(hit["store_id"]))
             if time.monotonic() >= deadline:
@@ -6810,6 +6834,9 @@ def lcm_doctor(args: Dict[str, Any], **kwargs) -> str:
         "status": "warn" if hidden_warning or zero_leaf_warning else "pass",
         "detail": detail,
     })
+
+    if sqlite_wal_reset_affected():
+        checks.append(sqlite_wal_reset_check(sqlite3.sqlite_version))
 
     overall = "healthy"
     if any(ch["status"] == "fail" for ch in checks):

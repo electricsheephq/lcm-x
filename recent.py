@@ -5,6 +5,7 @@ from __future__ import annotations
 import inspect
 import json
 import logging
+import os
 import sqlite3
 from contextlib import nullcontext
 from dataclasses import dataclass, replace
@@ -14,6 +15,7 @@ from time import monotonic
 from typing import Any, Dict, TYPE_CHECKING
 
 # Resolve shared helpers/constants at call time: tools also imports this family.
+from . import identity_anchor
 from . import tools as _tools
 from .day_sources import (
     DayCoverage,
@@ -608,7 +610,7 @@ def _snapshot_family(store, engine, scope):
     return [scope], None
 
 
-def _snapshot_raw_sessions(conn, family):
+def _snapshot_raw_sessions(conn, family, engine):
     """Keep the family first and flag gaps while following its recorded predecessors."""
     sessions = dict.fromkeys(family)
     complete = True
@@ -633,6 +635,17 @@ def _snapshot_raw_sessions(conn, family):
             sessions[predecessor] = None
             seen.add(predecessor)
             session = predecessor
+    if complete:
+        failed = getattr(engine, "_rotation_lineage_unrecorded", ())
+        complete = sessions.keys().isdisjoint(failed)
+    if complete and identity_anchor._ROTATION_LINEAGE_UNRECORDED:
+        db_path = getattr(engine._dag, "db_path", None)
+        if db_path is not None:
+            canonical_path = os.path.realpath(str(db_path))
+            complete = not any(
+                (canonical_path, session) in identity_anchor._ROTATION_LINEAGE_UNRECORDED
+                for session in sessions
+            )
     return tuple(sessions), complete
 
 
@@ -919,7 +932,7 @@ def _read_recent_snapshot(engine, window, now, requested_limit, limit, deadline)
                         @lru_cache(maxsize=1)
                         def guard_scope():
                             indexed = has_event_time_index(queries)
-                            sessions, complete = _snapshot_raw_sessions(queries, family)
+                            sessions, complete = _snapshot_raw_sessions(queries, family, engine)
                             return indexed, sessions, complete
 
                         for offset in range(visits):
