@@ -224,6 +224,39 @@ identified by `store-manifest.json`. The exact-call view rewrites only the
 assembled view's expand lines. Both views use temporary per-probe clones
 and record their isolation from the snapshot.
 
+## Cell 3: summary prompt version 1 against 3
+
+Cell 3 compares how often the plain reader gives the right name and value
+from the row-304 compacted view when `LCMX-deep-d2` uses merge prompt version 1
+or 3. Use the same summary lane and Track S v3 material for both arms. With
+the product and material environment set as above, run one replay per arm
+for each seed (1–3). Set `SUMMARY_LANE` to the chosen summary lane.
+
+```bash
+for seed in 1 2 3; do
+  S2_DEEP_EXTRA_ENV='{"LCM_SUMMARY_PROMPT_VERSION":"1"}' \
+    S2_READER_EFFORT=low S2_SECOND_PASS_READER_EFFORT=medium \
+    python3 -B "$KIT/run_views.py" --seed "$seed" --out "$V1_OUT/seed-$seed" \
+      --arm LCMX-deep-d2 --no-controls --single-ask --lane "$SUMMARY_LANE" --reader sol-low
+  S2_DEEP_EXTRA_ENV='{"LCM_SUMMARY_PROMPT_VERSION":"3"}' \
+    S2_READER_EFFORT=low S2_SECOND_PASS_READER_EFFORT=medium \
+    python3 -B "$KIT/run_views.py" --seed "$seed" --out "$V3_OUT/seed-$seed" \
+      --arm LCMX-deep-d2 --no-controls --single-ask --lane "$SUMMARY_LANE" --reader sol-low
+done
+python3 -B "$KIT/cell3_compare.py" --v1 "$V1_OUT" --v3 "$V3_OUT" \
+  --material "$TRACK_S_MATERIAL" --out "$COMPARE_OUT"
+```
+
+The comparator accepts direct replay output directories with one `--seeds N`
+and writes `cell3.json` and `cell3.md` offline. Its exit codes are 0 for PASS,
+3 for INCONCLUSIVE, 4 for FAIL, and 2 for a usage or input error.
+
+- **One summary model per run.** The stand-in result does not transfer to Opus; the Opus run is a separate card once PR 3345 merges.
+- **Synthetic material** and one reader model, asked once; there are no repeat runs.
+- **Leaves and rollups are not tested:** version 3 changes merges only.
+- **Not prompt-cache cost or latency,** and not the open-view (tool) reading, which is reported, not barred.
+- **Not that a default change is safe on real stores.** The scope is the Track S fact classes.
+
 ## 1096-H hang cell (opt-in)
 
 `s2/run_s_lcmx.py --fault-hang T|P` injects a host-deadline `TimeoutError` before
