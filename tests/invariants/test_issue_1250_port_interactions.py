@@ -6,13 +6,18 @@ import sys
 
 import pytest
 
+from hermes_lcm import host_uid_emit
 from hermes_lcm.reconcile import _StoreCursorRun
 from hermes_lcm.tokens import count_messages_tokens
+from hermes_lcm.tools import lcm_expand, lcm_grep
 from tests.invariants.test_issue_1250_publication_paths import (
-    C, G, S, _backed_off_depth_target_writer, digests, rotate_and_bind, rows,
+    C, G, S, _backed_off_depth_target_writer, digests, rotate_and_bind, rows, turns,
 )
 from tests.invariants.test_issue_1250_publication_paths import pair  # noqa: F401
 from tests.invariants.test_issue_1250_publication_reown import open_engine  # noqa: F401
+from tests.invariants.test_issue_3299_empty_child_carry import (
+    CHILD, _carry, _compress, _empty_child, _reachability, _state_db,
+)
 
 pytestmark = pytest.mark.issue(1250)
 
@@ -68,6 +73,96 @@ def test_empty_child_cannot_rewrite_provisional_carry(pair, monkeypatch):  # noq
 
     assert engine._reconcile_empty_store_session(run, uid_prefix=uid_prefix) == 0
     assert engine._store.read_metadata_json(key) == proof
+
+
+def test_empty_child_provisional_carry_reachability(pair, tmp_path, monkeypatch):  # noqa: F811
+    with monkeypatch.context() as same_owner:
+        # A complete UID prefix replays across a restart in the owning window.
+        with _empty_child(tmp_path / "same-owner", same_owner, restart=True) as (child_engine, child_host):
+            carried = _carry(child_engine, CHILD)
+            child_engine.ingest(child_host)
+            assert child_engine._last_ingest_reconciliation["reason"] == "replayed UID-bound prefix"
+            assert _reachability(child_engine, CHILD, carried, child_host) == ([], [])
+
+    monkeypatch.setenv("LCM_HOST_MESSAGE_UID", "on")
+    monkeypatch.setattr(host_uid_emit, "_host_uid_capability", True)
+    _state_db(tmp_path / "hermes", [(S, None, "compression"), (C, S, None)])
+    build, _ = pair
+    gateway = build(S)
+    gateway._config.fresh_tail_count = 3
+    host, _ = rotate_and_bind(gateway, store_child_turn=False)
+    owner = build(C, S)
+    key = f"compaction_commit_proof:{C}"
+    proof = owner._store.read_metadata_json(key)
+    assert proof["conversation_id"] == S
+    assert proof["carry_ranges"] == [[S, 1, 4]]
+    original_carry = _carry(owner, C)
+    targets = {sid: original_carry[sid] for sid in (2, 3)}
+    target_digests = digests(targets.values())
+
+    def observe(stage, output):
+        nodes = set()
+        for message in output:
+            content = message["content"]
+            for header in owner._LCM_SUMMARY_PART_HEADER_RE.finditer(content):
+                nodes.update(owner._verified_lcm_summary_prefix(content[header.start():])[1])
+        expanded = [
+            row for node_id in sorted(nodes)
+            for row in json.loads(lcm_expand({"node_id": node_id}, engine=owner))["expanded"]
+        ]
+        carried = owner._load_compression_carry_ranges()
+        eligible, _ = owner._store_complete_owned_rows(owner._store_complete_frontier(), None, carried)
+        matches = json.loads(lcm_grep({
+            "query": "early", "session_scope": "session", "session_id": S, "conversation_id": S,
+        }, engine=owner))["results"]
+        archive_ids = {row["store_id"] for row in matches}
+        recovered = [
+            json.loads(lcm_expand({"store_id": sid}, engine=owner))
+            for sid in targets.keys() & archive_ids
+        ]
+        stored = digests(rows(owner, (S, C)))
+        missing, duplicated = _reachability(owner, C, targets, output)
+        observation = dict(
+            stage=stage, context=[(row["role"], row["content"]) for row in output], nodes=sorted(nodes),
+            carry=owner._store.read_metadata_json(key)["carry_ranges"], missing=missing, duplicated=duplicated,
+            scan=sorted(row["store_id"] for row in eligible if row["store_id"] in targets),
+            expanded=sorted(row["store_id"] for row in expanded if row["store_id"] in targets),
+            archived=sorted(row["store_id"] for row in recovered if row["conversation_id"] == S),
+            counts=[(*digest, stored[digest]) for digest in sorted(target_digests)],
+        )
+        print(json.dumps(observation, sort_keys=True))
+        assert digests(recovered) == target_digests
+        assert {row["conversation_id"] for row in recovered} == {S}
+        assert {digest: stored[digest] for digest in target_digests} == target_digests
+        return observation
+
+    before = observe("before", owner._assemble_context(None, [], persist=False))
+    incoming = [host[0], *turns("gateway", 1)]
+    assert gateway._store.get_session_count(C) == 0
+    assert gateway._rotation_predecessor_session_ids(C) == [S]
+    assert gateway._provisional_rebind_proof([S])["carry_ranges"] == proof["carry_ranges"]
+    assert gateway._load_compression_carry_ranges(with_anchor=False) == [(S, 1, 4)]
+    assert gateway._host_uid_resolve(incoming, prefix_only=True) == {0: None}
+    assert gateway._cursor_from_provisional_rebind(incoming, []) is None
+    gateway.ingest(incoming)
+    assert gateway._last_ingest_reconciliation["reason"] == "replayed UID-bound prefix"
+    assert gateway._last_ingest_reconciliation["cursor"] == 1
+
+    # Continue with the summary-only host prefix to measure durable recovery
+    # without replaying the original raw tail from a warm window's copy.
+    after = observe("after", owner._assemble_context(None, [], persist=False))
+    after_proof = owner._store.read_metadata_json(key)
+    owner_host = host[:1] + turns("owner-first", 1)
+    owner.ingest(owner_host)
+    first = observe("turn 1", owner._assemble_context(None, owner_host, persist=False))
+    owner_host += turns("owner-second", 1)
+    owner.ingest(owner_host)
+    final = observe("turn 2 compressed", _compress(owner, owner_host))
+
+    assert after_proof == proof
+    assert before["scan"] == after["scan"] == first["scan"] == [2, 3]
+    assert all(not result["missing"] and not result["duplicated"] for result in (before, after, first, final))
+    assert final["expanded"] == [2, 3]
 
 
 def test_uid_leaf_lock_returns_finalized_stub_exit(open_engine, monkeypatch):  # noqa: F811
