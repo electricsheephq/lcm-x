@@ -9,9 +9,11 @@ import pytest
 
 from hermes_lcm.config import LCMConfig
 from hermes_lcm.dag import SummaryDAG, SummaryNode
+from hermes_lcm.lifecycle_state import LifecycleStateStore
 from hermes_lcm.rollup_periods import parse_recent_period
 from hermes_lcm.rollup_store import RollupStore
 from hermes_lcm.schemas import LCM_RECENT
+from hermes_lcm.store import MessageStore
 from hermes_lcm.tokens import count_tokens
 from hermes_lcm import tools as tools_module
 from hermes_lcm import recent as recent_module
@@ -38,6 +40,8 @@ def test_lcm_recent_schema_advertises_conversation_scope_only():
         ("week", "2026-07-13T00:00:00+00:00", "2026-07-20T00:00:00+00:00", "week", False),
         ("month", "2026-07-01T00:00:00+00:00", "2026-08-01T00:00:00+00:00", "month", False),
         ("date:2026-02-28", "2026-02-28T00:00:00+00:00", "2026-03-01T00:00:00+00:00", "day", False),
+        ("month:2024-02", "2024-02-01T00:00:00+00:00", "2024-03-01T00:00:00+00:00", "month", False),
+        ("week:2020-W53", "2020-12-28T00:00:00+00:00", "2021-01-04T00:00:00+00:00", "week", False),
         ("last 6h", "2026-07-15T09:30:00+00:00", "2026-07-15T15:30:00+00:00", "day", True),
     ],
 )
@@ -58,6 +62,8 @@ def test_parse_recent_period_table(period, start, end, kind, subday):
         "0d",
         "last 0h",
         "date:2026-02-30",
+        "month:2026-13",
+        "week:2021-W53",
         "7 days",
         "tomorrow",
         f"{10**30}d",
@@ -87,21 +93,28 @@ def test_parse_recent_period_rejects_unrepresentable_lower_day_bounds():
 
 
 @pytest.fixture
-def recent_parts(tmp_path):
+def recent_parts(tmp_path, monkeypatch):
+    # These cases exercise reader semantics and SQL bounds after day probes finish.
+    monkeypatch.setattr(recent_module, "monotonic", lambda: 0.0)
     db_path = tmp_path / "recent.db"
+    messages = MessageStore(db_path)
     dag = SummaryDAG(db_path)
     store = RollupStore(db_path)
+    lifecycle = LifecycleStateStore(db_path)
     config = LCMConfig(database_path=str(db_path), temporal_rollups_enabled=True)
     engine = SimpleNamespace(
         _dag=dag,
+        _lifecycle=lifecycle,
         _config=config,
         current_session_id="conversation-a",
     )
     try:
         yield engine, store
     finally:
+        lifecycle.close()
         store.close()
         dag.close()
+        messages.close()
 
 
 def _timestamp(day: date, hour: int = 12) -> float:
@@ -110,6 +123,11 @@ def _timestamp(day: date, hour: int = 12) -> float:
 
 def _add_leaf(dag, session_id, day, summary, *, timestamp=None):
     content_time = timestamp if timestamp is not None else _timestamp(day)
+    with dag.connection:
+        source_id = dag.connection.execute(
+            "INSERT INTO messages(session_id, role, content, timestamp) VALUES (?, 'user', ?, ?)",
+            (session_id, "synthetic source", content_time),
+        ).lastrowid
     return dag.add_node(
         SummaryNode(
             session_id=session_id,
@@ -117,7 +135,7 @@ def _add_leaf(dag, session_id, day, summary, *, timestamp=None):
             summary=summary,
             token_count=count_tokens(summary),
             source_token_count=count_tokens(summary),
-            source_ids=[1],
+            source_ids=[source_id],
             source_type="messages",
             created_at=content_time,
             earliest_at=content_time,
@@ -257,8 +275,8 @@ def test_lcm_recent_fallback_includes_retained_higher_depth_summary(recent_parts
     result = json.loads(lcm_recent({"period": "date:2026-07-15"}, engine=engine))
 
     assert result["mode"] == "leaf_summary_fallback"
-    returned_ids = {section["node_id"] for section in result["sections"]}
-    assert retained_id in returned_ids
+    # The retained parent still represents its external lineage.
+    assert result["sections"][0]["node_id"] == retained_id
 
 
 def test_lcm_recent_disabled_flag_falls_back_even_when_ready(recent_parts):
@@ -321,8 +339,10 @@ def test_lcm_recent_limit_order_and_response_char_bound(recent_parts):
     result = json.loads(raw)
 
     assert len(raw) <= 20_000
-    assert result["total_sections"] == 3
-    assert [section["node_id"] for section in result["sections"]] == [newest_id]
+    # Composed sections count content days. Leads retain newest-first summary access.
+    assert result["total_sections"] == 1
+    assert result["sections"][0]["leads"][0]["node_id"] == newest_id
+    assert result["sections"][0]["omitted"] == 2
     assert result["sections"][0]["content_truncated"] is True
     assert result["truncated"] is True
 
@@ -379,12 +399,12 @@ def test_recent_rollup_falls_back_when_finalized_session_has_window_content(rece
     current = engine.current_session_id
     finalized = "conversation-a-prev"
     engine.current_conversation_id = "conv"
-    engine._lifecycle = SimpleNamespace(
-        get_by_conversation=lambda _cid: SimpleNamespace(
-            current_session_id=current,
-            last_finalized_session_id=finalized,
+    with engine._lifecycle.connection:
+        engine._lifecycle.connection.execute(
+            "INSERT INTO lcm_lifecycle_state "
+            "(conversation_id, current_session_id, last_finalized_session_id) VALUES (?, ?, ?)",
+            ("conv", current, finalized),
         )
-    )
     day = date(2026, 7, 15)
     _ready(store, "day", day.isoformat(), current)  # current fully covers window
     _add_leaf(engine._dag, finalized, day, "finalized session leaf")
@@ -560,10 +580,12 @@ def test_recent_fallback_fails_closed_on_partial_lineage_overlap(recent_parts):
     )
 
     assert result["mode"] == "leaf_summary_fallback"
-    assert result["sections"] == []
+    # The legacy frontier rejects overlap. Composition uses each proved leaf once.
+    assert [lead["node_id"] for lead in result["sections"][0]["leads"]] == leaf_ids[::-1]
 
 
-def test_recent_provenance_is_bounded_to_returned_sections(recent_parts):
+@pytest.mark.parametrize("open_day", [True, False], ids=["open-day", "closed-window"])
+def test_recent_provenance_is_bounded_to_returned_sections(recent_parts, monkeypatch, open_day):
     # Maintainer #389 C2 repro: 1,000 ready rollups + limit=1 produced a
     # 39,039-char response — all 1,000 provenance rows, zero content sections —
     # blowing the 20,000-char cap because provenance was serialized outside the
@@ -571,8 +593,10 @@ def test_recent_provenance_is_bounded_to_returned_sections(recent_parts):
     # the total response must respect the cap.
     engine, store = recent_parts
     scope = engine.current_session_id
-    today = datetime.now(timezone.utc).date()
-    days = [today - timedelta(days=offset) for offset in range(1000)]
+    now = datetime.now(timezone.utc)
+    window = parse_recent_period("1000d", now=now if open_day else now - timedelta(days=1))
+    monkeypatch.setattr(recent_module, "parse_recent_period", lambda *args, **kwargs: window)
+    days = [(window.end - timedelta(days=offset + 1)).date() for offset in range(1000)]
     with store.connection:
         store.connection.executemany(
             "INSERT INTO lcm_rollups(period_kind, period_start, scope, summary, "
@@ -588,9 +612,18 @@ def test_recent_provenance_is_bounded_to_returned_sections(recent_parts):
     assert len(raw) <= 20_000
     # Provenance references only the returned section(s), not all 1,000 rollups.
     assert len(result["provenance"]["rollups"]) == result["returned_sections"]
-    assert result["returned_sections"] <= 1
-    # The bounded aggregate still records how many rollups covered the window.
-    assert result["rollups_covered"] == 1000
+    assert result["returned_sections"] == 1
+    assert result["sections"][0]["period_start"] == days[0].isoformat()
+    if open_day:
+        # With no lead for a replacement, keep the rollup main returned.
+        assert result["rollups_covered"] == 1000
+        assert "more_days" not in result
+        return
+    # Older content keeps its period labels without counting as returned sections.
+    assert len(result["more_days"]) == result["total_sections"] - 1
+    assert result["total_sections"] <= recent_module.MAX_DAY_PROBES
+    assert result["truncated"]
+    assert "work_bound" in result["incomplete_reasons"]
 
 
 def test_recent_fallback_includes_summary_overlapping_window_edge(recent_parts):
@@ -601,6 +634,11 @@ def test_recent_fallback_includes_summary_overlapping_window_edge(recent_parts):
     engine._config.temporal_rollups_enabled = False  # force the leaf fallback
     scope = engine.current_session_id
     day = date(2026, 7, 15)
+    with engine._dag.connection:
+        source_id = engine._dag.connection.execute(
+            "INSERT INTO messages(session_id, role, timestamp) VALUES (?, 'user', ?)",
+            (scope, _timestamp(day, 23)),
+        ).lastrowid
     spanning_id = engine._dag.add_node(
         SummaryNode(
             session_id=scope,
@@ -608,7 +646,7 @@ def test_recent_fallback_includes_summary_overlapping_window_edge(recent_parts):
             summary="spanning across midnight",
             token_count=count_tokens("spanning across midnight"),
             source_token_count=5,
-            source_ids=[1],
+            source_ids=[source_id],
             source_type="messages",
             created_at=_timestamp(day, 23),
             earliest_at=_timestamp(day, 23),
@@ -681,7 +719,9 @@ def test_recent_fallback_candidate_work_is_sql_bounded(recent_parts, monkeypatch
     )
 
     assert result["mode"] == "leaf_summary_fallback"
-    assert result["sections"] == []
+    # Candidate overflow keeps a bounded day and marks source proof uncertain.
+    assert result["sections"][0]["coverage_proof"] == "uncertain"
+    assert len(result["sections"][0]["leads"]) == 1
     assert frontier_calls == []
 
 
@@ -757,18 +797,32 @@ def test_recent_fallback_releases_transaction_on_lineage_exception(
     assert connection.in_transaction is False
 
 
-def test_recent_coverage_read_failure_uses_leaf_fallback(recent_parts, monkeypatch, caplog):
+@pytest.mark.parametrize("when", ["legacy_family", "day_probe"])
+def test_recent_coverage_read_failure_uses_leaf_fallback(recent_parts, monkeypatch, caplog, when):
     engine, store = recent_parts
     current, previous = engine.current_session_id, "previous"
-    _add_leaf(engine._dag, previous, date(2026, 7, 15), "retained previous leaf")
+    retained = _add_leaf(engine._dag, previous, date(2026, 7, 15), "retained previous leaf")
     store.drain_invalidations()
     _ready(store, "day", "2026-07-15", current)
-    monkeypatch.setattr(recent_module, "_recent_conversation_scope_session_ids",
-                        lambda _engine: [current, previous])
+    engine.current_conversation_id = "conversation"
+    with engine._lifecycle.connection:
+        engine._lifecycle.connection.execute(
+            "INSERT INTO lcm_lifecycle_state "
+            "(conversation_id, current_session_id, last_finalized_session_id) VALUES (?, ?, ?)",
+            ("conversation", current, previous),
+        )
     connection = engine._dag.connection
+    args = {"period": "date:2026-07-15"}
+    expected = lcm_recent(args, engine=engine)
+    with connection:
+        connection.execute(
+            "INSERT INTO messages(session_id, role, content, timestamp) VALUES (?, 'user', ?, ?)",
+            (current, "uncovered synthetic source", _timestamp(date(2026, 7, 15))),
+        )
 
     def execute(sql, *args):
-        if "SELECT 1" in sql and "summary_nodes" in sql:
+        match = "SELECT 1" if when == "legacy_family" else "latest_at >= ?"
+        if match in sql and "summary_nodes" in sql:
             raise sqlite3.OperationalError("injected coverage read failure")
         return connection.execute(sql, *args)
 
@@ -778,9 +832,12 @@ def test_recent_coverage_read_failure_uses_leaf_fallback(recent_parts, monkeypat
 
     with monkeypatch.context() as patch:
         patch.setattr(engine._dag, "_conn", FailingCoverage())
-        result = json.loads(lcm_recent({"period": "date:2026-07-15"}, engine=engine))
+        with caplog.at_level("DEBUG", logger="hermes_lcm.tools"):
+            payload = lcm_recent(args, engine=engine)
+    result = json.loads(payload)
+    assert payload == expected
     assert result["mode"] == "leaf_summary_fallback"
     assert result["fallback_reason"] == "rollups_span_multiple_sessions"
-    assert "retained previous leaf" in {s["content"] for s in result["sections"]}
-    assert "coverage read failed" in caplog.text
-    assert any(record.levelname == "WARNING" for record in caplog.records)
+    assert [(s["node_id"], s["content"]) for s in result["sections"]] == [(retained, "retained previous leaf")]
+    if when == "legacy_family":
+        assert any("coverage read failed" in record.message and record.levelname == "WARNING" for record in caplog.records)

@@ -9684,7 +9684,8 @@ class LCMEngine(
                 if uid_recognition and anchor_plan["cursor"] < n:
                     matched = anchor_plan.setdefault("matched", {})
                     other_claims = {int(row["store_id"]) for rows in matched.values() for row in rows}
-                    for idx, row in self._host_uid_resolve(messages, reconcile_messages, fetched=uid_fetched).items():
+                    for idx, row in self._host_uid_resolve(
+                            messages, reconcile_messages, fetched=uid_fetched, avoid=other_claims).items():
                         if (idx >= anchor_plan["cursor"] and idx not in matched and idx not in anchor_plan["remainders"]
                                 and (row is None or row["store_id"] not in other_claims)):
                             if row is not None:
@@ -12545,8 +12546,11 @@ class LCMEngine(
         text = next((t for m in reversed(tail_messages) if (t := _visible_reply_text(m))), "")
         if a is None or not kept or a >= start or _visible_reply_text(selection[a]) != text:
             return kept, room, None
+        recognize = uid_recognition_enabled(self)
+        held = getattr(self._compress_run.store_ids_by_message_id, "held", {}) if recognize else {}
         ids = self._get_store_id_map_for_messages(
-            selection, **({"uid_first": False} if uid_recognition_enabled(self) else {}))
+            selection, **({"uid_first": False} if recognize else {}),
+            **({"exclude_store_ids": held} if held else {}))
         reply_id = int(ids.get(id(selection[a])) or 0)
         if reply_id <= int(self._last_compacted_store_id or 0):
             return kept, room, None

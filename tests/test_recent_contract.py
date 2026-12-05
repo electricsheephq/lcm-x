@@ -4,6 +4,7 @@ from __future__ import annotations
 import inspect
 import json
 import logging
+from datetime import datetime, timezone
 from types import SimpleNamespace
 from typing import Any, cast
 
@@ -12,39 +13,59 @@ import pytest
 from hermes_lcm import recent as recent_module
 from hermes_lcm import evidence_tools, inspect_tools, expand_query_tools, expansion_evidence
 from hermes_lcm import tools, expand_tools
+from hermes_lcm.dag import SummaryDAG, SummaryNode
 from hermes_lcm.engine import LCMEngine
 from hermes_lcm.rollup_periods import parse_recent_period
+from hermes_lcm.rollup_store import RollupStore
+from hermes_lcm.store import MessageStore
 
 
 @pytest.mark.parametrize("fallback", [False, True])
 def test_recent_facade_response_bytes(
-    monkeypatch: pytest.MonkeyPatch, fallback: bool,
+    tmp_path, monkeypatch: pytest.MonkeyPatch, fallback: bool,
 ) -> None:
-    engine = SimpleNamespace(current_session_id="current")
-    rows: list[dict[str, Any]] = [{
-        "rollup_id": 7, "period_kind": "day", "period_start": "2026-07-15",
-        "status": "ready", "token_count": 2, "summary": "remember café",
-    }]
+    path = tmp_path / "recent.db"
+    day = datetime(2026, 7, 15, tzinfo=timezone.utc)
+    timestamp = day.timestamp()
+    messages, dag, rollups = MessageStore(path), SummaryDAG(path), RollupStore(path)
+    engine = SimpleNamespace(current_session_id="current", _dag=dag,
+                             _config=SimpleNamespace(temporal_rollups_enabled=True))
+    with messages.connection:
+        source = messages.connection.execute(
+            "INSERT INTO messages(session_id, role, timestamp) VALUES ('current', 'user', ?)",
+            (timestamp,),
+        ).lastrowid
+    node = dag.add_node(SummaryNode(
+        session_id="current", depth=0, summary="remember café", token_count=2,
+        source_token_count=2, source_type="messages", source_ids=[source],
+        earliest_at=timestamp, latest_at=timestamp,
+    ))
     leaf: dict[str, Any] = {
-        "kind": "leaf_summary", "node_id": 9, "session_id": "current",
-        "token_count": 2, "earliest_at": 1.0, "latest_at": 2.0,
+        "kind": "leaf_summary", "node_id": node, "session_id": "current",
+        "token_count": 2, "earliest_at": timestamp, "latest_at": timestamp,
         "content": "remember café", "content_truncated": False,
     }
-    calls: list[str] = []
+    rollups.drain_invalidations()
+    rollup_id = 0
+    if not fallback:
+        token = rollups.upsert_building("day", "2026-07-15", "current")
+        assert rollups.mark_ready(token, "remember café", 2, [node], "fingerprint")
+        rollup_id = token.rollup_id
 
-    def ready(*args: Any) -> tuple[list[dict[str, Any]], str | None]:
-        calls.append("ready")
-        return ([], "rollups_unavailable") if fallback else (rows, None)
+    def unsnapped(*args, **kwargs):
+        pytest.fail("the facade must read the DAG snapshot without opening a rollup store")
 
-    def leaves(*args: Any) -> tuple[list[dict[str, Any]], int]:
-        calls.append("leaves")
-        return [leaf], 1
-
-    monkeypatch.setattr(recent_module, "_recent_ready_rollups", ready)
-    monkeypatch.setattr(recent_module, "_recent_leaf_sections", leaves)
-    raw = tools.lcm_recent({"period": "date:2026-07-15", "limit": 500}, engine=engine)
+    # Pin the complete-window bytes after the reader evaluates the compatibility floor.
+    monkeypatch.setattr(recent_module, "monotonic", lambda: 0.0)
+    monkeypatch.setattr(recent_module, "RollupStore", unsnapped)
+    try:
+        raw = tools.lcm_recent({"period": "date:2026-07-15", "limit": 500}, engine=engine)
+    finally:
+        rollups.close()
+        dag.close()
+        messages.close()
     section = leaf if fallback else {
-        "kind": "rollup", "rollup_id": 7, "period_kind": "day",
+        "kind": "rollup", "rollup_id": rollup_id, "period_kind": "day",
         "period_start": "2026-07-15", "status": "ready", "token_count": 2,
         "content": "Tokens: 2\nremember café", "content_truncated": False,
     }
@@ -55,7 +76,7 @@ def test_recent_facade_response_bytes(
         "mode": "leaf_summary_fallback" if fallback else "rollup",
         "provenance": {
             "fallback": fallback,
-            "rollups": [] if fallback else [{"rollup_id": 7, "status": "ready"}],
+            "rollups": [] if fallback else [{"rollup_id": rollup_id, "status": "ready"}],
         },
         "rollups_covered": 0 if fallback else 1,
     }
@@ -64,7 +85,6 @@ def test_recent_facade_response_bytes(
     expected.update(limit_clamped_from=500, sections=[section], total_sections=1,
                     returned_sections=1, truncated=False)
     assert raw == json.dumps(expected, ensure_ascii=False)
-    assert calls == (["ready", "leaves"] if fallback else ["ready"])
 
 
 def test_recent_rollup_failure_keeps_logger_and_fallback(
