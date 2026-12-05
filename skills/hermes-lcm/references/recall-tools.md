@@ -234,6 +234,7 @@ return their existing `status: disabled` responses.
 entries for active profiles. Each entry gives `provider`, `model`, `catchup`
 (`remaining` as a boolean or count, `operator_retry` count, and `updated_at` as
 ISO 8601 UTC or `null`), and the `/lcm status` backlog estimate string `behind`.
-A missing or malformed catch-up record is `null`. The estimate is `"unknown"`
-when unavailable. An unreadable profile can appear as `{"behind": "unknown"}`
-alone.
+A missing or malformed catch-up record is `null`, including records with wrong
+field types. The estimate reads `"unknown"` when it is unavailable, exceeds
+the status tool's per-profile time bound, or the in-flight count cannot be read.
+An unreadable profile can appear as `{"behind": "unknown"}` alone.

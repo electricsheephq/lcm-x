@@ -546,9 +546,11 @@ lookup, without counting corpus rows; coverage enums still describe the kNN scan
 When enabled, it includes an entry for each active `summary` or `chunk` profile,
 with `provider`, `model`, `catchup`, and `behind`. `catchup` is the recorded
 `remaining` (boolean or count), `operator_retry` count, and `updated_at` (ISO 8601
-UTC or `null`), or `null` when the record is missing or malformed. `behind` is
-the same backlog estimate string as in `/lcm status`, with `"unknown"` when
-the estimate is unavailable. An unreadable profile can appear as
+UTC or `null`), or `null` when the record is missing or malformed, including
+wrong field types. `behind` is the same backlog estimate string as in
+`/lcm status`. It reads `"unknown"` when the estimate is unavailable, the
+estimate exceeds the status tool's per-profile time bound, or the in-flight
+count cannot be read. An unreadable profile can appear as
 `{"behind": "unknown"}` alone.
 
 ### Privacy-policy errors are not a degrade
