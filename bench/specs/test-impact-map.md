@@ -23,7 +23,8 @@ The script reads `git diff --no-renames --name-only <base>..<head>` and prints a
 - `MANUAL <suite>: ...`: the suite is not decided by the map. It is never printed as skipped.
 - `UNMAPPED <path>: ...`: no row covers a changed path. The script fails closed and every mapped suite runs.
 
-The script also prints `suite <id> skipped: nothing it measures changed` for each skipped suite, in map order.
+The script also prints `suite <id> skipped: nothing it measures changed` for each skipped suite, in map order;
+for `release-yml` and `plugin-payload` the line reads `suite <id> ran at the tag; inputs unchanged`.
 Pass `--notes` to print just these lines for copying into release notes. A fail-closed decision has no skip lines.
 
 Pass `--input NAME` once for each non-path input that changed (see "Other inputs"). For example, pass
