@@ -53,7 +53,7 @@ from .lifecycle_state import (
     LifecyclePublicationConflictError,
 )
 from .message_analysis import _is_codex_interim
-from .message_content import text_content_for_pattern_matching
+from .message_content import normalize_content_value, text_content_for_pattern_matching
 from .reconcile import (
     _COMPACTION_COMMIT_PROOF_METADATA_PREFIX,
     _COMPACTION_COMMIT_PROOF_VERSION,
@@ -741,7 +741,11 @@ class CompactionMixin:
         so the pressure-yield gate judges tail blockage from the numbers the
         compaction pass would actually see.
         """
-        messages = self._without_known_head_copies(messages, resolve_uids=True)
+        replayed_head_parts, carrier_sources, recovered_sources = [], {}, []
+        messages = self._without_known_head_copies(
+            messages, resolve_uids=True, rebuilt_heads=replayed_head_parts,
+            carrier_sources=carrier_sources, recovered_sources=recovered_sources,
+        )
         if not messages:
             return False, "empty message list", 0
         fresh_tail_start = self._fresh_tail_start(messages)
@@ -749,7 +753,33 @@ class CompactionMixin:
         if fresh_tail_start <= leading_anchor_count:
             return False, "no eligible raw backlog outside fresh tail", 0
 
-        candidate_raw = messages[leading_anchor_count:fresh_tail_start]
+        candidate_start = leading_anchor_count
+        if carrier_sources:
+            # Compress skips only the leading scaffold before selecting a leaf.
+            head_ids = {id(head) for head in replayed_head_parts}
+            while candidate_start < fresh_tail_start:
+                row = messages[candidate_start]
+                if id(row) not in head_ids and not self._is_replayed_context_scaffold_message(row):
+                    break
+                candidate_start += 1
+        candidate_indexes = list(range(candidate_start, fresh_tail_start))
+        if carrier_sources:
+            # The carrier proves whose text to replay, but that predecessor row
+            # can enter a leaf only through the usual raw store lineage.
+            restored_ids = {id(row) for _, row in recovered_sources}
+            addresses = {
+                (source["store_id"], source["session_id"]): source["content"] for source in carrier_sources.values()
+            }
+            needs_lineage = {
+                i for i in candidate_indexes if id(messages[i]) in restored_ids
+                or (type(messages[i].get("store_id")) is int and isinstance(messages[i].get("session_id"), str)
+                    and addresses.get((messages[i]["store_id"], messages[i]["session_id"])) ==
+                    (normalize_content_value(messages[i].get("content")) or ""))
+            }
+            if needs_lineage:
+                mapped = self._get_store_id_map_for_messages([messages[i] for i in candidate_indexes])
+                candidate_indexes = [i for i in candidate_indexes if i not in needs_lineage or id(messages[i]) in mapped]
+        candidate_raw = [messages[i] for i in candidate_indexes]
         if not candidate_raw:
             return False, "no eligible raw backlog outside fresh tail", 0
         generated_placeholder_hashes = self._load_generated_ignored_placeholder_hashes()
@@ -757,7 +787,7 @@ class CompactionMixin:
             store_id_scope = self._compress_run.preserve_store_ids()
             occurrences, v4 = self._replay_occurrences(messages)  # the complete list, sliced (A2, F5)
             self._compress_run.store_ids_by_message_id = self._get_store_id_map_for_messages(
-                candidate_raw, occurrences[leading_anchor_count:fresh_tail_start] if v4 else None
+                candidate_raw, [occurrences[i] for i in candidate_indexes] if v4 else None,
             )
             with store_id_scope:
                 filtered_candidate_raw: list[Dict[str, Any]] = []
@@ -2859,7 +2889,7 @@ class CompactionMixin:
         replay_messages = state.working_messages
         recovered_sources = []
         state.working_messages = self._without_known_head_copies(
-            replay_messages, resolve_uids=True, replayed_head_parts=state.replayed_head_parts,
+            replay_messages, resolve_uids=True, rebuilt_heads=state.replayed_head_parts,
             recovered_sources=recovered_sources,
         )
         recovered_rows = getattr(self._thread_context, "recovered_head_copy_rows", None)
