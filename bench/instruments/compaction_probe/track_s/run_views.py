@@ -135,13 +135,8 @@ def print_route_hits(label, bar):
         print(f"{label} node {hit['node_id']}: {hit['marker']}", file=sys.stderr)
 
 
-def smoke_text_grounded(text, system, nonce):
-    """Check the smoke envelope and reject CLI persona markers absent from the inputs."""
-    lines = text.strip().splitlines()
-    if (len(lines) < 4 or lines[0] != f'<lcm-summary nonce="{nonce}">' or lines[-1] != "</lcm-summary>"
-            or not lines[-2].startswith("Expand for details about:")):
-        return False
-
+def smoke_text_grounded(text, system):
+    """Reject CLI persona markers absent from the inputs."""
     return all(
         not marker.search(text) or marker.search(system) or marker.search(SMOKE_SEGMENT)
         for marker in SMOKE_PERSONA_MARKERS
@@ -161,10 +156,11 @@ def route_smoke(lane, arm, out):
     system = messages[0]["content"]
     previous_out = os.environ.get("TRACK_S_OUT")
     os.environ["TRACK_S_OUT"] = str(out)
+    max_tokens = budget * (3 if version == 2 else 2)
     seam.take()
     try:
         seam.set_lane(lane, out / "scratch", default_effort="low")
-        response = seam.call_llm(task="compression", messages=messages, max_tokens=budget * (3 if version == 2 else 2))
+        response = seam.call_llm(task="compression", messages=messages, max_tokens=max_tokens)
     except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
         print(f"Route smoke call failed: {exc}", file=sys.stderr)
         return 1
@@ -175,11 +171,15 @@ def route_smoke(lane, arm, out):
         else:
             os.environ["TRACK_S_OUT"] = previous_out
     text = response.choices[0].message.content
+    sanitized = product.escalation._sanitize_reasoning_summary(text)
+    body, failed_check, tolerated = product.escalation._check_summary_contract(sanitized, nonce, max_tokens)
     markers = scan_route(text, operator_markers(SMOKE_SEGMENT), calls, out)
-    if not smoke_text_grounded(text, system, nonce):
-        markers.append("unexpected CLI persona or invalid summary envelope")
+    if not body:
+        markers.append(f"product contract: {failed_check or 'empty after sanitize'}")
+    if not smoke_text_grounded(text, system):
+        markers.append("unexpected CLI persona")
     bar = route_bar_result(1, [dict(node_id="smoke", marker=marker) for marker in markers])
-    print(json.dumps(calls[0], sort_keys=True))
+    print(json.dumps(dict(calls[0], failed_check=failed_check, tolerated=tolerated), sort_keys=True))
     print("----- BEGIN ROUTE SMOKE REPLY -----")
     print(text)
     print("----- END ROUTE SMOKE REPLY -----")

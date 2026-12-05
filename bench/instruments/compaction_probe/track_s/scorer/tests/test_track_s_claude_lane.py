@@ -90,7 +90,10 @@ if "--system-prompt" in args:
     system = args[args.index("--system-prompt") + 1]
     opener = re.search(r'<lcm-summary nonce="[a-f0-9]+">', system)
     if opener:
-        reply = f"{opener[0]}\n{reply}\n</lcm-summary>"
+        reply = reply.replace("{{fixture-opener}}", opener[0])
+        closer = os.environ.get("ROUTE_TEST_CLOSER", "</lcm-summary>")
+        separator = os.environ.get("ROUTE_TEST_TAG_SEPARATOR", "\n")
+        reply = f"{opener[0]}{separator}{reply}{separator}{closer}"
 print(json.dumps(dict(result=reply)))
 """)
     binary.chmod(0o700)
@@ -375,8 +378,8 @@ def test_scan_route_matches_recorded_paths_in_links_and_other_case():
 
 def test_smoke_persona_markers_must_each_appear_in_input():
     reply = '<lcm-summary nonce="fixture">\nI am Claude Code.\nExpand for details about: the request.\n</lcm-summary>'
-    assert not views.smoke_text_grounded(reply, "The transcript says I am Claude.", "fixture")
-    assert views.smoke_text_grounded(reply, "The transcript says I AM CLAUDE CODE.", "fixture")
+    assert not views.smoke_text_grounded(reply, "The transcript says I am Claude.")
+    assert views.smoke_text_grounded(reply, "The transcript says I AM CLAUDE CODE.")
 
 
 def run_route_smoke(out, monkeypatch):
@@ -406,7 +409,9 @@ def test_cli_route_smoke_checks_one_fake_reply(fake_claude, fake_signin, tmp_pat
     assert_cli_signin(call, fake_signin)
     assert_signin_lookups(fake_signin, 1)
     meta, begin, *reply, end, verdict = printed.out.splitlines()
-    assert "system_prompt_sha256" in json.loads(meta)
+    metadata = json.loads(meta)
+    assert "system_prompt_sha256" in metadata
+    assert metadata["failed_check"] == "" and metadata["tolerated"] == []
     assert begin == "----- BEGIN ROUTE SMOKE REPLY -----" and end == "----- END ROUTE SMOKE REPLY -----"
     assert reply[0].startswith('<lcm-summary nonce="') and reply[-1] == "</lcm-summary>"
     assert "\n".join(reply[1:-1]) == f"{body.replace('{{fixture-cwd}}', call['cwd'])}\n{details}"
@@ -415,6 +420,33 @@ def test_cli_route_smoke_checks_one_fake_reply(fake_claude, fake_signin, tmp_pat
         assert result == 1 and marker in printed.err
     else:
         assert result == 0
+
+
+@pytest.mark.parametrize(("extra", "closer", "separator", "failed_check", "tolerated"), [
+    ("\n{{fixture-opener}}", "</lcm-summary>", "\n", "nonce_count", []),
+    ("", "</summary>", "\n", "", ["summary_closer"]),
+    pytest.param("", "</lcm-summary>", "", "", [], id="inline-tags"),
+])
+def test_cli_route_smoke_uses_product_contract(
+    fake_claude, tmp_path, monkeypatch, capsys, extra, closer, separator, failed_check, tolerated,
+):
+    monkeypatch.setenv(
+        "ROUTE_TEST_REPLY",
+        f"After playback, the blue ledger should remain shut.{extra}\nExpand for details about: the pending request.",
+    )
+    monkeypatch.setenv("ROUTE_TEST_CLOSER", closer)
+    monkeypatch.setenv("ROUTE_TEST_TAG_SEPARATOR", separator)
+
+    result = run_route_smoke(tmp_path / "smoke", monkeypatch)
+    printed = capsys.readouterr()
+
+    lines = printed.out.splitlines()
+    meta = json.loads(lines[0])
+    assert meta["failed_check"] == failed_check and meta["tolerated"] == tolerated
+    assert result == int(bool(failed_check))
+    assert lines[-1] == ("1 of 1" if failed_check else "0 of 1")
+    if failed_check:
+        assert f"product contract: {failed_check}" in printed.err
 
 
 @pytest.mark.parametrize(("mode", "message"), [
