@@ -146,14 +146,18 @@ Use for `today`, `yesterday`, `Nd`, `week`, `month`, `date:YYYY-MM-DD`,
 `month:YYYY-MM`, `week:YYYY-Www` (ISO week), or `last Nh` (an exact rolling
 interval). Calendar periods use UTC.
 
-Composed responses are newest first. Each section's `source` is `rollup` for a
+Composed responses are newest first. A newly composed section's `source` is `rollup` for a
 ready closed period or `summaries` for summary evidence. The open day and rolling
 hour windows use summaries and uncovered message handles. Check `coverage` and
-`incomplete_reasons` before making exhaustive claims. `empty_ranges` identifies
-verified empty days. `unknown_ranges` identifies days the tool could not verify,
-including those past its work limit. A complete legacy response retains its bytes.
+`incomplete_reasons` before making exhaustive claims. For dates with results, also
+check the section's `coverage_proof` for uncertainty. `empty_ranges` identifies
+verified empty UTC days, with the open day checked up to now. `unknown_ranges`
+identifies unvisited dates and unverified dates without evidence.
+A complete legacy response retains its bytes.
 A composed response also carries the legacy rollup sections unchanged (with `kind`,
-`period_kind` and `period_start` instead of `period` and `source`).
+`period_kind` and `period_start` instead of `period` and `source`). When a
+composed section serves the same ready rollup, for example with an uncovered tail,
+it serves that rollup once.
 With more than eight runs, a range list gives their count and first and last dates.
 `limit` is the maximum number of returned sections. `more_days` lists older periods
 with content, and `total_sections` includes them.

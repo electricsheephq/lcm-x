@@ -780,8 +780,8 @@ class _RecentDayQueries:
         return self.conn.execute(sql, params)
 
 
-def _unread_recent(window, newest, count, requested_limit, limit, failure):
-    result = _composed_response(window, [], newest, count, requested_limit, limit, failure)
+def _unread_recent(window, now, newest, count, requested_limit, limit, failure):
+    result = _composed_response(window, now, [], newest, count, requested_limit, limit, failure)
     _section_metadata(result, [], 0, bool(result["unknown_ranges"]))
     return _encode_recent(result)
 
@@ -798,12 +798,12 @@ def _read_recent_snapshot(engine, window, now, requested_limit, limit, deadline)
     legacy_bytes = None
     lock = engine._dag._db_lock
     if not lock.acquire(timeout=max(0, deadline - monotonic())):
-        return _unread_recent(window, newest, count, requested_limit, limit, "contention")
+        return _unread_recent(window, now, newest, count, requested_limit, limit, "contention")
     try:
         try:
             conn = engine._dag.connection
             if conn is None:
-                return _unread_recent(window, newest, count, requested_limit, limit, "contention")
+                return _unread_recent(window, now, newest, count, requested_limit, limit, "contention")
             owns_transaction = not conn.in_transaction
             try:
                 if owns_transaction:
@@ -865,7 +865,7 @@ def _read_recent_snapshot(engine, window, now, requested_limit, limit, deadline)
         if floor:
             payload = legacy_bytes
         else:
-            result = _composed_response(window, days, newest, count, requested_limit, limit, failure)
+            result = _composed_response(window, now, days, newest, count, requested_limit, limit, failure)
             if sections is None:
                 sections = _compose_sections(days, window, scope)
             payload = _fit_recent(result, sections, now, limit, legacy_sections, scope, legacy_bytes)
@@ -875,7 +875,7 @@ def _read_recent_snapshot(engine, window, now, requested_limit, limit, deadline)
             return legacy_bytes
         code = (getattr(exc, "sqlite_errorcode", 0) or 0) & 255
         failure = "contention" if code in {sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED} else "read_error"
-        return _unread_recent(window, newest, count, requested_limit, limit, failure)
+        return _unread_recent(window, now, newest, count, requested_limit, limit, failure)
 
     _request_recent_seeds(engine, scope, days)
     return payload
@@ -897,7 +897,7 @@ def _range(start, end, reason=None):
     return value
 
 
-def _composed_response(window, days, newest, count, requested_limit, limit, failure):
+def _composed_response(window, now, days, newest, count, requested_limit, limit, failure):
     empty_ranges, unknown_ranges = [], []
     reasons = []
     unvisited = 0 if failure == "contention" else count - min(count, MAX_DAY_PROBES)
@@ -917,6 +917,8 @@ def _composed_response(window, days, newest, count, requested_limit, limit, fail
         if proof != "exact" and proof not in reasons:
             reasons.append(proof)
         if not day.has_content and proof == "exact":
+            if when != now.date() and day.end - day.start != _DAY:
+                continue
             if empty_ranges and empty_ranges[-1]["end"] == (when - _DAY).isoformat():
                 empty_ranges[-1]["end"] = when.isoformat()
                 empty_ranges[-1]["days"] += 1
@@ -1117,7 +1119,7 @@ def _coarsen_recent(conn, window, now, days, legacy_sections, scope, enabled,
                     requested_limit, limit, newest, count, deadline):
     daily = _compose_sections(days, window, scope)
     sections = daily
-    result = _composed_response(window, days, newest, count, requested_limit, limit, None)
+    result = _composed_response(window, now, days, newest, count, requested_limit, limit, None)
     _coalesce_ranges(result)
     required = _legacy_keys(legacy_sections)
 

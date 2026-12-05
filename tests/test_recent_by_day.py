@@ -583,6 +583,18 @@ def test_rolling_window_composes_one_exact_interval(reader):
     assert result["sections"][0]["uncovered"]["store_ids"] == [inside]
 
 
+def test_rolling_window_does_not_mark_partial_previous_day_empty(reader, monkeypatch):
+    engine, _ = reader
+    monkeypatch.setitem(globals(), "NOW", DAY + timedelta(minutes=30))
+    inside = _raw(engine, DAY + timedelta(minutes=15))
+    _raw(engine, DAY - timedelta(hours=2))
+
+    _, result = _read(engine, "last 1h")
+
+    assert result["sections"][0]["uncovered"]["store_ids"] == [inside]
+    assert result["empty_ranges"] == []
+
+
 def test_small_cap_coarsens_a_closed_full_week(reader, monkeypatch):
     engine, store = reader
     monday = DAY - timedelta(days=DAY.weekday() + 7)
@@ -706,7 +718,8 @@ def test_deadline_preserves_other_threads_active_statement(timed_reader, monkeyp
     worker.start()
     try:
         assert active.wait(2)
-        _read(engine, "today")
+        _, result = _read(engine, "today")
+        assert result["incomplete_reasons"] == ["deadline"]
     finally:
         resume.set()
         worker.join(timeout=2)

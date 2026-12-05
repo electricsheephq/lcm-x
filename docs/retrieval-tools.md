@@ -574,12 +574,14 @@ Omit `scope` or pass `"conversation"` to read the active conversation.
 
 Composed responses combine ready closed-day rollups with summary sections.
 The open day always uses summary evidence and any uncovered-message handles.
-Each section names its `source` and can report a `rollup_miss`.
-`empty_ranges` lists verified empty days. `unknown_ranges` lists days the reader
-could not verify or visit. Range endpoints are inclusive UTC dates.
+Each newly composed section names its `source` and can report a `rollup_miss`.
+`empty_ranges` lists verified empty UTC days, with the open day checked up to now.
+`unknown_ranges` lists unvisited dates and unverified dates without evidence.
+Range endpoints are inclusive UTC dates.
 When a range list has more than eight runs, it gives their count and the first
 and last dates.
-`coverage` and `incomplete_reasons` describe the limits of the read.
+For dates with results, check `coverage`, `incomplete_reasons`, and the section's
+`coverage_proof` for uncertainty.
 `uncovered.count_at_least` gives a sampled lower bound. An uncertain probe can
 give handles without an exact count.
 

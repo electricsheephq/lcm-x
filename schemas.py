@@ -928,9 +928,10 @@ LCM_RECENT = {
     "name": "lcm_recent",
     "description": (
         "Read recent conversation history composed by UTC day. Closed days may use ready rollups. "
-        "The open day uses summaries and uncovered message handles. In composed answers, source names "
-        "each section’s input, coverage reports probe completeness, and ranges identify verified empty "
-        "days or days without a coverage result."
+        "The open day uses summaries and uncovered message handles. Newly composed sections name their "
+        "input in source. Carried legacy rollup sections have kind, period_kind and period_start instead. "
+        "Coverage reports probe completeness, and ranges identify verified empty days or days without a "
+        "coverage result."
     ),
     "parameters": {
         "type": "object",
