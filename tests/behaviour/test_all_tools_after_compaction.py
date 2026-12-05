@@ -13,8 +13,6 @@ from time import perf_counter
 from types import SimpleNamespace
 from unittest.mock import Mock
 
-import pytest
-
 from hermes_lcm import store
 from hermes_lcm.command import _embedding_warmup_text, chunk_message
 from hermes_lcm.db_bootstrap import join_background_stem_backfills
@@ -252,10 +250,20 @@ def _reports_degradation(key, value, path):
         return True
     if key == "status":
         # Doctor statuses are validated by check name below.
-        return not path.startswith(("checks[", "guidance[")) and value in {
-            "partial", "fallback", "error", "warn", "warning", "fail", "failed", "unavailable", "invalid",
-            "truncated", "degraded", "stale", "pending", "held", "skipped", "rejected", "dropped", "limited",
-        }
+        return not path.startswith(("checks[", "guidance[")) and value not in (
+            "computed",       # lcm_compute, lcm_evidence_pack
+            "compiled",       # lcm_compile_evidence
+            "completed",      # lcm_status
+            "not_requested",  # lcm_compile_evidence, lcm_compute
+            "not_called",     # lcm_compile_evidence
+            "valid",          # lcm_compile_evidence
+            "planned",        # lcm_compute, lcm_evidence_pack
+            "validated",      # lcm_compute
+            "not_needed",     # lcm_evidence_pack
+            "compacted",      # lcm_inspect
+            "ready",          # lcm_recent
+            "pass",           # lcm_status
+        )
     if path == "temporal_rollups" and key == "oldest_stale_age_seconds":
         return False  # The rollup counts are fixed by the fixture. The age comes from the real clock.
     if path == "preset_suggestion.provenance.metric_summary":
@@ -435,10 +443,6 @@ def test_all_tools_after_compaction(tmp_path, monkeypatch):
         )
 
 
-@pytest.mark.xfail(
-    strict=True, raises=pytest.fail.Exception,
-    reason="issue 3302: lcm_grep logs a failed summary search without reporting it in the response",
-)
 def test_grep_reports_summary_search_failure(tmp_path, monkeypatch):
     failure = "synthetic summary search failure"
     with engine_context(tmp_path, session_id=SESSION, window=200_000, embeddings_enabled=False) as engine:
@@ -446,9 +450,4 @@ def test_grep_reports_summary_search_failure(tmp_path, monkeypatch):
         monkeypatch.setattr(engine._dag, "search", search)
         response = _dispatch(engine, "lcm_grep", {"query": DAY_ONE_FACTS[0]})
         search.assert_called()
-        # Any way of reporting it counts, so this flips whichever shape the fix takes.
-        reported = failure in str(response) or any(
-            response.get(key) for key in ("summary_search_error", "degraded", "degraded_reason", "notice")
-        )
-        if not reported:
-            pytest.fail("lcm_grep omitted the summary search failure from its response", pytrace=False)
+        assert response["summary_search_error"] == failure

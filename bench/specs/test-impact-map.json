@@ -680,6 +680,7 @@
     "expand_tools.py",
     "inspect_tools.py",
     "recent.py",
+    "day_sources.py",
     "memory_tools.py",
     "evidence_tools.py",
     "expand_query_tools.py",
