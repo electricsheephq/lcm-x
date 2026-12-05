@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from dataclasses import fields
 import hashlib
 import importlib.util
 import os
@@ -517,9 +518,24 @@ def test_cloud_default_matrix_and_privacy_batteries_use_separate_engines(tmp_pat
         battery_calls.append(posture(target))
         return privacy_corpus(mod, target)
 
-    def record_auto_catchup(mod, target, outbound, *, expect_365_fixed):
-        battery_calls.append(posture(target))
-        return auto_catchup(mod, target, outbound, expect_365_fixed=expect_365_fixed)
+    def record_auto_catchup(mod, target, outbound):
+        db, _, durable, catchup = posture(target)
+        actual = target._config
+        privacy = ingest_protection.embedding_privacy_revision(actual) != "privacy:off"
+        battery_calls.append((db, privacy, durable, catchup))
+        # Build the default object with only the four permitted cloud settings,
+        # so the config constructor derives the same explicit-consent marker.
+        default = config.LCMConfig(
+            database_path=str(db),
+            embeddings_enabled=True,
+            embedding_provider="voyage",
+            embedding_model="voyage-3.5-lite",
+        )
+        assert [
+            field.name for field in fields(default)
+            if getattr(actual, field.name) != getattr(default, field.name)
+        ] == []
+        return auto_catchup(mod, target, outbound)
 
     monkeypatch.setattr(phase_a, "_payload", record_payload)
     monkeypatch.setattr(phase_a, "_privacy_corpus", record_privacy_corpus)
@@ -545,7 +561,7 @@ def test_cloud_default_matrix_and_privacy_batteries_use_separate_engines(tmp_pat
     assert (tool, setting, durable, catchup) == ("lcm_status", True, False, True)
     assert misconfigured_db.parent.name.startswith("cloud-misconfiguration-")
     assert [settings for _, *settings in battery_calls] == [
-        [True, False, False], [False, False, False], [True, True, False], [True, False, True],
+        [True, False, False], [False, False, False], [True, True, False], [False, False, True],
     ]
     assert battery_calls[-1][0].parent.name.startswith("cloud-auto-catchup-")
     assert len({matrix_db, misconfigured_db, *(db for db, *_ in battery_calls)}) == 6

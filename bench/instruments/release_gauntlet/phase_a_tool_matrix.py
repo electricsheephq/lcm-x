@@ -756,83 +756,57 @@ def _prepared_doctor(mod, engine):
         return ("local", name, "PASS", "warmup ready, backfill complete; every doctor check passed")
     except Exception as exc:
         return ("local", name, "FAIL", _safe_detail(exc))
-def _auto_catchup(mod, engine, outbound, *, expect_365_fixed):
+def _auto_catchup(mod, engine, outbound):
+    from contextlib import closing
+
     # Seed existing history before the first bind starts the worker.
     fixtures = _privacy_fixtures()
     messages = [{"role": "user", "content": item["content"]} for item in fixtures]
     engine._store.append_batch("gauntlet-secrets", messages, conversation_id="conversation-secrets")
     rows = engine._store.get_session_messages("gauntlet-secrets")
-    assert len(rows) == len(fixtures), "privacy ingest did not preserve every planted turn"
     summary = " ".join(str(row["content"]) for row in rows)
     node = mod["dag"].SummaryNode(session_id="gauntlet-secrets", depth=0, summary=summary, token_count=60, source_token_count=120, source_ids=[row["store_id"] for row in rows], source_type="messages", created_at=time.time(), earliest_at=time.time(), latest_at=time.time(), expand_hint="Phase A privacy corpus")
     engine._dag.add_node(node)
-    known = []
-    for index, (fixture, row) in enumerate(zip(fixtures, rows)):
-        durable = str(row["content"])
-        assert durable == fixture["content"], f"durable row {index} is not byte-identical to the ingested fixture"
-        assert "[LCM sensitive redaction:" not in durable, f"durable row {index} was redacted under the lossless default"
-    _assert_full_width_orphan_classes_blocked(mod, engine._config)
     engine.on_session_start("gauntlet-secrets", conversation_id="conversation-secrets", platform="phase-a", context_length=200_000)
     assert engine.drain_embedding_maintenance(120), "cloud embedding catch-up did not finish"
-    # The summary joins both fixture markers; a backfilled chunk contains only its own.
-    assert any("privacy fixture complete" in text and "Chunk safety sentence" in text
-               for text in outbound), "automatic catch-up made no summary embedding dispatch"
-    assert any("privacy fixture complete" not in text and "Chunk safety sentence" in text
-               for text in outbound), "automatic catch-up made no chunk embedding dispatch"
+
+    durable_rows = engine._store.get_session_messages("gauntlet-secrets")
+    assert [row["content"] for row in durable_rows] == [message["content"] for message in messages], (
+        "durable rows are not byte-identical to the ingested fixtures"
+    )
     revision = mod["ingest_protection"].embedding_privacy_revision(engine._config)
-    assert revision != "privacy:off"
-    for text in outbound:
-        # Independent partial-fragment leak sweep (#391 review F5): the plain
-        # `secret in text` check only catches a WHOLE secret; a >=40-char
-        # contiguous fragment of a body would slip. `_leaks_fragment` catches
-        # both. This is engine-independent — it does NOT rely on re-running
-        # validate_embedding_privacy_dispatch, which is tautological here (the
-        # engine already invoked it pre-dispatch), so it is a real second signal.
-        assert not [secret for fixture in fixtures if fixture["kind"] != "365"
-                    for secret in fixture["secrets"] if _leaks_fragment(text, secret)], \
-            "embedding dispatch leaked a non-#365 planted secret (whole or >=40-char fragment)"
-        if any(secret in text for fixture in fixtures if fixture["kind"] == "365" for secret in fixture["secrets"]):
-            known.append("embedding-dispatch")
-        else:
-            # Secondary (non-sole) structural check; kept for defence in depth.
-            mod["ingest_protection"].validate_embedding_privacy_dispatch([text], engine._config, expected_revision=revision)
-    assert outbound
-    assert any("[LCM embedding privacy:" in text for text in outbound)
+    assert revision == "privacy:off", "automatic catch-up did not use the default privacy revision"
+    assert summary in outbound, "automatic catch-up did not dispatch the byte-identical summary"
+    # The summary joins all fixtures. A separate exact single-message input identifies a chunk dispatch.
+    assert any(message["content"] != summary and message["content"] in outbound for message in messages), (
+        "automatic catch-up did not dispatch a byte-identical raw message chunk"
+    )
+
+    command = mod["command"]
+    with closing(command._embedding_read_connection(engine._config.database_path)) as conn:
+        summary_profile = command._embedding_current_profile(conn)
+        chunk_profile = command._chunk_current_profile(conn)
+        assert summary_profile is not None, "automatic catch-up left no active summary profile"
+        assert chunk_profile is not None, "automatic catch-up left no active chunk profile"
+        summary_count = conn.execute(
+            "SELECT COUNT(*) FROM lcm_embedding_vectors WHERE identity_hash = ?",
+            (summary_profile["identity_hash"],),
+        ).fetchone()[0]
+        chunk_count = conn.execute(
+            "SELECT COUNT(*) FROM lcm_chunk_vectors WHERE identity_hash = ?",
+            (chunk_profile["identity_hash"],),
+        ).fetchone()[0]
+        assert summary_count == 1, "automatic catch-up did not store the seeded summary vector"
+        assert chunk_count > 0, "automatic catch-up did not store chunk vectors"
+
     recall_start = len(outbound)
     recall_query = f"privacy fixture api_key={PLANTED['api_key']}"
     recall = engine.handle_tool_call("lcm_recall", {"query": recall_query})
-    recall_hits = json.loads(recall)["hits"]
-    assert recall_hits
-    assert any(secret in recall for fixture in fixtures for secret in fixture["secrets"]), "recall did not return raw lossless durable text"
-    skip_set = [f for f in fixtures if not f.get("probe_token")]
-    probe_refusals = 0
-    for index, fixture in enumerate(fixtures):
-        token = fixture.get("probe_token")
-        if not token:
-            continue  # honestly unretrievable: query redacts to a pure placeholder
-        try:
-            payload = engine.handle_tool_call("lcm_recall", {"query": token})
-        except mod["ingest_protection"].EmbeddingPrivacyPolicyError:
-            probe_refusals += 1
-            continue
-        assert "[LCM sensitive redaction:" not in payload, f"recall redacted fixture {index}"
-        if len(fixture["content"]) <= 512:
-            assert all(secret in payload for secret in fixture["secrets"]), f"recall lost fixture {index}'s raw secret"
-        else:
-            assert "Chunk safety sentence" in payload, f"recall did not retrieve fixture {index}'s distinctive content"
-    assert probe_refusals == 0, (
-        f"a clean non-secret probe token fail-closed-refused ({probe_refusals}) — "
-        f"query-transform over-reach regression"
+    assert json.loads(recall)["hits"], "automatic catch-up recall returned no hits"
+    assert recall_query in outbound[recall_start:], "recall did not dispatch the byte-identical raw query"
+    assert not any("[LCM embedding privacy:" in text for text in outbound), (
+        "default embedding dispatch contained a privacy placeholder"
     )
-    assert skip_set, "expected the assignment-only fixtures to have no clean probe token"
-    recall_dispatches = outbound[recall_start:]
-    assert recall_dispatches, "recall made no semantic query dispatch to audit"
-    for text in recall_dispatches:
-        assert PLANTED["api_key"] not in text, "recall query dispatch leaked the planted secret"
-        mod["ingest_protection"].validate_embedding_privacy_dispatch([text], engine._config, expected_revision=revision)
-    if known and expect_365_fixed:
-        raise AssertionError("#365 defining composition leaked on: " + ", ".join(sorted(set(known))))
-    return bool(known)
 
 
 def _verdict(records, batteries, *, release, coverage_failed, preflight):
@@ -925,10 +899,17 @@ def _cloud_rows(mod, state_root, registered, missing, *, expect_365_fixed):
             batteries.append(("misconfiguration", "FAIL", _safe_detail(exc)))
 
         outbound = []
-        automatic = _engine(mod, Path(tempfile.mkdtemp(prefix="cloud-auto-catchup-", dir=state_root)), "cloud", patterns=False, embedding_privacy=True)
+        automatic_state = Path(tempfile.mkdtemp(prefix="cloud-auto-catchup-", dir=state_root))
+        automatic_config = mod["config"].LCMConfig(
+            database_path=str(automatic_state / "lcm.db"),
+            embeddings_enabled=True,
+            embedding_provider=provider,
+            embedding_model=os.getenv("LCM_GAUNTLET_CLOUD_MODEL", "voyage-3.5-lite").strip(),
+        )
+        automatic = mod["engine"].LCMEngine(config=automatic_config, hermes_home=str(automatic_state / "home"))
         try:
-            known = _auto_catchup(mod, automatic, outbound, expect_365_fixed=expect_365_fixed)
-            batteries.append(("auto-catchup", "KNOWN-LEAK-ON-BASE" if known else "PASS", "bind-time registration, protected dispatch, revision, lossless rows and raw recall checks passed"))
+            _auto_catchup(mod, automatic, outbound)
+            batteries.append(("auto-catchup", "PASS", "bind-time registration and vectors for both corpora, byte-identical raw dispatch, privacy:off revision, lossless rows and raw recall checks passed"))
         except Exception as exc:
             batteries.append(("auto-catchup", "FAIL", _safe_detail(exc)))
         finally:
