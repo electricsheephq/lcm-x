@@ -156,3 +156,53 @@ def test_drain_finishes_closed_days_after_a_pass_spends_its_time_budget(tmp_path
         assert states[newer.date().isoformat()] == "ready"
         result = json.loads(engine.handle_tool_call("lcm_recent", {"period": f"date:{older.date()}"}))
         assert result["mode"] == "rollup", (states, result.get("fallback_reason"))
+
+
+def test_post_compaction_timeout_leaves_pending_week_for_a_later_pass(tmp_path, monkeypatch):
+    session = "rollup-week-timeout"
+    closed_day = datetime.now(timezone.utc).replace(hour=12, minute=0, second=0, microsecond=0) - timedelta(weeks=2)
+    week_start = closed_day.date() - timedelta(days=closed_day.weekday())
+    budget_ms = 5_000
+    elapsed = 0.0
+    passes = 0
+    follow_ups = 0
+    run_maintenance = engine_module.run_rollup_maintenance
+
+    def observe_pass(*args, on_catchup_remaining, **kwargs):
+        nonlocal passes
+        passes += 1
+
+        def request_follow_up():
+            nonlocal follow_ups
+            follow_ups += 1
+            on_catchup_remaining()
+
+        return run_maintenance(*args, on_catchup_remaining=request_follow_up, **kwargs)
+
+    def summarize(_text, **_kwargs):
+        nonlocal elapsed
+        elapsed += budget_ms / 1000
+        return "rollup fixture", 4
+
+    pin_char_counter(monkeypatch)
+    monkeypatch.setattr(engine_module, "run_rollup_maintenance", observe_pass)
+    monkeypatch.setattr(rollup_builder, "monotonic", lambda: elapsed)
+    monkeypatch.setattr(rollup_builder, "summarize_with_escalation", summarize)
+
+    scheduler = maintenance_scheduler._ROLLUP_MAINTENANCE_SCHEDULER
+    with engine_context(tmp_path, embeddings_enabled=False, rollup_maintenance_budget_ms=budget_ms) as engine:
+        with scheduler._condition:
+            _add_leaf(engine, monkeypatch, session, closed_day, "closed day leaf")
+            engine.on_session_start(session, conversation_id=session, context_length=32_768)
+            engine._schedule_rollup_maintenance(
+                session, seed=(("week", week_start.isoformat()),), after_compaction=True,
+            )
+        assert engine.drain_rollup_maintenance(10)
+
+        states = dict(engine._dag.connection.execute(
+            "SELECT period_kind, status FROM lcm_rollups WHERE scope=? AND period_kind IN ('day', 'week')",
+            (session,),
+        ))
+        assert passes == 1
+        assert states == {"day": "ready", "week": "stale"}
+        assert follow_ups == 0

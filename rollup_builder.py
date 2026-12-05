@@ -944,10 +944,10 @@ def run_rollup_maintenance(
             if spend_guard is None or spend_guard.remaining() > 2 * limit:
                 on_catchup_remaining()
 
-        def time_budget_reached() -> bool:
+        def time_budget_reached(*, follow_up_needed: bool = True) -> bool:
             if within_budget():
                 return False
-            if made_progress or not continuation:
+            if follow_up_needed and (made_progress or not continuation):
                 request_follow_up()
             return True
 
@@ -1015,7 +1015,6 @@ def run_rollup_maintenance(
         }
         builds_started = 0
         summarization_started = False
-        daily_remaining = False
 
         def summarize(text: str, **kwargs: object) -> tuple[str, int]:
             nonlocal summarization_started
@@ -1023,16 +1022,19 @@ def run_rollup_maintenance(
             return summarize_with_escalation(text, **kwargs)
 
         for kind, start, catchup in rows:
+            # A post-compaction pass can be the only pass covering a new leaf.
+            follow_up_needed = kind == "day" or bool(catchup_remaining)
             if builds_started >= limit:
-                daily_remaining = after_compaction and kind == "day"
-                break
-            if time_budget_reached():
+                if made_progress and follow_up_needed:
+                    request_follow_up()
+                return builds_started
+            if time_budget_reached(follow_up_needed=follow_up_needed):
                 return builds_started
             if not catchup:
                 end = _period_end(kind, start)
                 if end > now or (kind == "day" and not _day_due(connection, scope, end, now)):
                     continue
-            if time_budget_reached():
+            if time_budget_reached(follow_up_needed=follow_up_needed):
                 return builds_started
             if spend_guard is not None and not spend_guard.allows():
                 break
@@ -1058,9 +1060,7 @@ def run_rollup_maintenance(
             made_progress |= result is not None or summarization_started
             if summarization_started:
                 builds_started += 1
-        # A post-compaction pass can be the only pass covering a new leaf.
-        # Carry unvisited days across pass limits along with the early retries.
-        if made_progress and (daily_remaining or catchup_remaining):
+        if made_progress and catchup_remaining:
             request_follow_up()
         return builds_started
     except Exception:
