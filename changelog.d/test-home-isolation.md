@@ -1,0 +1,1 @@
+- Tests: the shared test setup points `HOME` at a per-test folder as well as `HERMES_HOME`, so a fallback to the home inside a test never reaches the runner's own home. FastEmbed now works out its default cache folder when a provider is built rather than when the module loads; the folder itself is unchanged.

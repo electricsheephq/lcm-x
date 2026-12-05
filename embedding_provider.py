@@ -75,7 +75,6 @@ _VOYAGE_CONTEXT_REQUEST_TOKEN_BUDGET = int(
 )
 _MAX_ATTEMPTS = 3
 _RETRY_AFTER_BUDGET_S = 60.0
-_DEFAULT_FASTEMBED_CACHE = Path.home() / ".cache" / "fastembed"
 _FASTEMBED_THREADS = 2
 _FASTEMBED_MODEL_LOCK = threading.RLock()
 _FASTEMBED_MODELS: dict[tuple[str, str, int], Any] = {}
@@ -1934,7 +1933,7 @@ class FastembedProvider(_ResilientProvider):
         if not self._model_id:
             raise ValueError("FastEmbed embedding model must not be empty")
         if cache_dir is None:
-            cache_dir = os.environ.get("FASTEMBED_CACHE_PATH", "").strip() or _DEFAULT_FASTEMBED_CACHE
+            cache_dir = os.environ.get("FASTEMBED_CACHE_PATH", "").strip() or Path.home() / ".cache" / "fastembed"
         self.cache_dir = Path(cache_dir)
         self.timeout = float(timeout)
         self._model: Any = None
