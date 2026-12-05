@@ -142,22 +142,37 @@ def _digest(responses):
 
 
 @pytest.mark.parametrize("live", (False, True), ids=("replay", "live"))
-def test_recent_bytes(engine, monkeypatch, live):
+@pytest.mark.parametrize("event_time_dates", (False, True), ids=("write-time", "event-time"))
+def test_recent_bytes(engine, monkeypatch, live, event_time_dates):
     class FrozenDateTime(datetime):
         @classmethod
         def now(cls, tz=None):
             return NOW.astimezone(tz) if tz else NOW.replace(tzinfo=None)
 
-    _seed(engine, monkeypatch, live=live)
+    engine._config.event_time_dates = event_time_dates
+    ids = _seed(engine, monkeypatch, live=live)
     parse_period = recent.parse_recent_period
     monkeypatch.setattr(recent, "datetime", FrozenDateTime)
     monkeypatch.setattr(recent, "parse_recent_period", lambda period, **_: parse_period(period, now=NOW))
     monkeypatch.setattr(recent, "monotonic", lambda: 0.0)
     responses = [tools.lcm_recent({"period": period}, engine=engine) for period in PERIODS]
     assert all("error" not in json.loads(raw) for raw in responses), responses
-    assert _digest(responses) == {
+    expected = {
         False: "5b0f7b2f429a69761561729ddb213f37e2b2037aef011005fca472812f53862a", True: "9efca300f3899d11ecc3750e5ccac55de734b8cde778b6a93f4a4a35e849013d",
     }[live]
+    if event_time_dates and not live:
+        for period, raw in zip(PERIODS, responses):
+            payload = json.loads(raw)
+            assert payload["unknown_ranges"] == []
+            for entry in payload["empty_ranges"]:
+                assert all(not entry["start"] <= day.date().isoformat() <= entry["end"] for day in (D1, D2, D3))
+            sections = {section["period"]: section for section in payload["sections"]}
+            for day in (D1, D2, D3):
+                day_period = f"date:{day.date()}"
+                if period == day_period or period.startswith(("week:", "month:")):
+                    assert sections[day_period]["uncovered"]["store_ids"] == [ids[SESSION, day]]
+        expected = "8c4a679e58dede8eb40ec863ff4c2ae02b720951e417933fedd1ab18b6e26da3"
+    assert _digest(responses) == expected
 
 
 def test_live_date_tool_bytes(engine, monkeypatch):

@@ -160,8 +160,22 @@ request a background build; the current response uses the evidence already
 available. Check `coverage` and
 `incomplete_reasons` before making exhaustive claims. For dates with results, also
 check the section's `coverage_proof` for uncertainty. `empty_ranges` identifies
-verified empty UTC days, with the open day checked up to now. `unknown_ranges`
-identifies unvisited dates and unverified dates without evidence.
+verified empty UTC days, with the open day checked up to now. The reader checks
+the conversation family by stored time first. Before verifying an empty day, it
+checks the family and up to 256 recorded predecessor hops per family session.
+That check uses trusted host times for rows owned by the conversation or with a
+blank conversation ID. Other rows use stored time. Hits appear as uncovered
+handles with their stored timestamps. Without the observed-time index, the
+reader uses the session's stored-time index once per session for the window of
+otherwise empty days. With `LCM_EVENT_TIME_DATES` set to `false`, the reader
+checks the family by stored time only and skips this check, so a replayed row
+whose event time falls on a listed empty day is not reported.
+A `/new` carry-over without a predecessor link, raw rows absent from the store,
+and a failed write of a predecessor link can leave earlier content out of reach.
+`unknown_ranges` identifies unvisited dates and unverified dates without
+evidence. An otherwise empty date has `reason: "uncertain"` if the fallback does
+not finish before the deadline or the chain has another hop beyond the cap, a
+cycle, or a read failure.
 A complete legacy response retains its bytes.
 A composed response also carries the legacy rollup sections unchanged (with `kind`,
 `period_kind` and `period_start` instead of `period` and `source`). When a

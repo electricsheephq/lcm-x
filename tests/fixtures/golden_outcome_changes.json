@@ -616,22 +616,6 @@
       "outcome_sha": "3f4b9b3d5f5759b6ca30422378b09e919461652e34da89b4f3eb5250d9a43818",
       "reason": "#1894: trace config fingerprints keep only values that differ from the pinned defaults; no other outcome changed. #2126 / PR #2162: add the IPv4 Ollama default observation to the pinned trace config"
     },
-    "sequence-compaction": {
-      "outcome_sha": "ce35a87d4c61276051b759569f6f46e13b8ebb877896e3055da0564915e36516",
-      "reason": "#1894: trace config fingerprints keep only values that differ from the pinned defaults; no other outcome changed; then #2344: compress no longer leaves its id()-keyed store-id map in engine state after the pass; state-after hash only, no row or outcome change. #2126 / PR #2162: add the IPv4 Ollama default observation to the pinned trace config"
-    },
-    "sequence-host-merge": {
-      "outcome_sha": "b0d0ffe084485c617b6de1056420f7527773f5e82e35106ffce306871991eee9",
-      "reason": "#1894: trace config fingerprints keep only values that differ from the pinned defaults; no other outcome changed; then #2344: compress no longer leaves its id()-keyed store-id map in engine state after the pass; state-after hash only, no row or outcome change. #2126 / PR #2162: add the IPv4 Ollama default observation to the pinned trace config"
-    },
-    "sequence-rewrite": {
-      "outcome_sha": "b02428ecb5f5430f7a8bb3b69e6e437528d8c308b4eed67d53b9710fe1884e4d",
-      "reason": "#1894: trace config fingerprints keep only values that differ from the pinned defaults; no other outcome changed; then #2344: compress no longer leaves its id()-keyed store-id map in engine state after the pass; state-after hash only, no row or outcome change. #2126 / PR #2162: add the IPv4 Ollama default observation to the pinned trace config"
-    },
-    "sequence-rotation": {
-      "outcome_sha": "cd0cfcf5aea350c2b8fbc2f964385b6f632d6b711a910fc59bd19025e55b6d83",
-      "reason": "#1894: trace config fingerprints keep only values that differ from the pinned defaults; no other outcome changed; then #2344: compress no longer leaves its id()-keyed store-id map in engine state after the pass; state-after hash only, no row or outcome change. #2126 / PR #2162: add the IPv4 Ollama default observation to the pinned trace config"
-    },
     "sqlite-append": {
       "outcome_sha": "c7c40f1ca337b622778ef0eff6a4e13481c13a46ff2f8d9528adf265764562b7",
       "reason": "#1894: trace config fingerprints keep only values that differ from the pinned defaults; no other outcome changed; then sqlite-append: adds possible_replay_of 2->1 (#2305 P1h PR5 cursor-0 batch links). #2126 / PR #2162: add the IPv4 Ollama default observation to the pinned trace config"

@@ -10,6 +10,7 @@ from datetime import date, datetime, timedelta, timezone
 from time import monotonic
 from typing import Callable, Sequence
 
+from . import escalation
 from .config import LCMConfig
 from .dag import SummaryDAG
 from .day_sources import day_coverage, day_sources
@@ -106,18 +107,56 @@ class RollupWorkLimitExceeded(RuntimeError):
     """Raised when correctness would require more than one bounded work pass."""
 
 
-class RollupLevel3NotStored(RuntimeError):
-    """#669: the summary came back as a level 3 cut; the rollup stays pending."""
+class _ContinuationSpendGuard:
+    """A per-build view that leaves calls for the next compaction."""
 
-    def __init__(self, source_tokens: int):
-        super().__init__("summary at level 3")
+    def __init__(self, guard: SummarySpendGuard, reserve: int):
+        self._guard = guard
+        self._reserve = reserve
+        self.refused = False
+
+    def remaining(self, *, now: float | None = None) -> float:
+        remaining = self._guard.remaining(now=now)
+        return remaining if remaining > self._reserve else 0
+
+    def allows(self, *, now: float | None = None) -> bool:
+        return self.remaining(now=now) > 0 and self._guard.allows(now=now)
+
+    def try_record_call(self, *, now: float | None = None) -> bool:
+        guard = self._guard
+        if guard.max_calls <= 0:
+            return True
+        current_time = escalation.time.monotonic() if now is None else now
+        # The operator rebuild also spends on this guard. Check the reserve
+        # under the same lock as the charge so another caller cannot race it.
+        with guard._lock:
+            if current_time < guard._backoff_until:
+                return False
+            guard._prune(current_time)
+            remaining = guard.max_calls - len(guard._calls)
+            if remaining <= 0:
+                return False
+            if remaining <= self._reserve:
+                self.refused = True
+                return False
+            guard._record_call_locked(current_time)
+            return True
+
+
+class RollupLevel3NotStored(RuntimeError):
+    """#669: the summary came back as a level 3 cut; the rollup stays pending,
+    as it does when the continuation spend reserve refuses a call.
+    """
+
+    def __init__(self, source_tokens: int, *, reason: str = "summary at level 3"):
+        super().__init__(reason)
         self.source_tokens = source_tokens
 
 
 def _defer_level3(store: RollupStore, token: RollupBuildToken, kind: str, exc: RollupLevel3NotStored) -> None:
-    store.defer_incomplete(token, "incomplete: summary at level 3; not stored")
-    logger.warning("LCM rollup not stored: summary at level 3 (rollup %d %s, source_tokens=%d)",
-                   token.rollup_id, kind, exc.source_tokens)
+    store.defer_incomplete(token, f"incomplete: {exc}; not stored")
+    logger.warning("LCM rollup not stored: %s (rollup %d %s, source_tokens=%d)",
+                   exc, token.rollup_id, kind, exc.source_tokens)
 
 
 def initialize_rollup_invalidation_outbox(dag: SummaryDAG) -> None:
@@ -331,6 +370,8 @@ def _summarize_capped(
             route_key_prefix=_ROLLUP_ROUTE_KEY_PREFIX,
             **_summary_controls(config),
         )
+        if isinstance(spend_guard, _ContinuationSpendGuard) and spend_guard.refused:
+            raise RollupLevel3NotStored(max(1, previous_tokens), reason="continuation spend reserve reached")
         summary = str(summary)
         if level == 3 and summary != text:  # #669: a verbatim level 3 (#652) is still stored
             raise RollupLevel3NotStored(max(1, previous_tokens))
@@ -920,6 +961,7 @@ def run_rollup_maintenance(
     *,
     seed: Sequence[tuple[str, str]] = (),
     after_compaction: bool = False,
+    continuation: bool = False,
     circuit_breaker: object | None = None,
     spend_guard: SummarySpendGuard | None = None,
     on_catchup_remaining: Callable[[], None] | None = None,
@@ -930,24 +972,46 @@ def run_rollup_maintenance(
     try:
         limit = max(0, int(config.rollup_builds_per_pass))
         budget_ms = max(0, int(config.rollup_maintenance_budget_ms))
+        connection = dag.connection
+        if limit <= 0 or budget_ms <= 0 or connection is None:
+            return 0
+        remaining_at_start = spend_guard.remaining() if spend_guard is not None else float("inf")
+        made_progress = False
 
         def within_budget() -> bool:
             return (monotonic() - started_at) * 1000 < budget_ms
 
-        connection = dag.connection
-        if limit <= 0 or budget_ms <= 0 or connection is None:
-            return 0
+        def request_follow_up() -> None:
+            if not after_compaction or on_catchup_remaining is None:
+                return
+            if spend_guard is not None and remaining_at_start != float("inf"):
+                remaining = spend_guard.remaining()
+                if remaining != float("inf"):
+                    spent = max(0, remaining_at_start - remaining)
+                    # Allow for two passes at this call cost (at least one call
+                    # per build) and leave the final call that trips the guard.
+                    if remaining <= 2 * max(spent, limit):
+                        return
+            on_catchup_remaining()
+
+        def time_budget_reached(*, follow_up_needed: bool = True) -> bool:
+            if within_budget():
+                return False
+            if follow_up_needed and (made_progress or not continuation):
+                request_follow_up()
+            return True
+
         store = RollupStore(dag.db_path)
-        if not within_budget():
+        if time_budget_reached():
             return 0
         store.drain_invalidations(event_limit=256, day_budget=256)
-        if not within_budget():
+        if time_budget_reached():
             return 0
         # Reclaim rows whose build lease expired (a crashed builder left them
         # 'building' forever) back to 'stale' so this pass can retry them
         # (maintainer #388 blocker 2).
         store.reclaim_stale_building(limit=256)
-        if not within_budget():
+        if time_budget_reached():
             return 0
         now = datetime.now(timezone.utc)
         _seed_closed_periods(connection, store, scope, seed, now, within_budget)
@@ -965,7 +1029,7 @@ def run_rollup_maintenance(
             (_FAILED_ROLLUPS_SQL, (scope, retry_before, *bounds)),
             (_FAILED_AGGREGATES_SQL, (scope, retry_before, *bounds)),
         ):
-            if not within_budget():
+            if time_budget_reached():
                 return 0
             rows.extend((kind, start, False) for kind, start in connection.execute(query, params))
         catchup_remaining = set()
@@ -975,10 +1039,10 @@ def run_rollup_maintenance(
             # cannot leave us doing coverage reads after the deadline.
             params = (scope, today, attempt_cutoff, CATCHUP_FINGERPRINT_GLOB, candidates_per_query + 1)
             for query in (_CATCHUP_DAYS_SQL, _CATCHUP_AGGREGATES_SQL):
-                if not within_budget():
+                if time_budget_reached():
                     return 0
                 for index, (kind, start) in enumerate(connection.execute(query, params)):
-                    if not within_budget():
+                    if time_budget_reached():
                         return 0
                     end = _period_end(kind, start)
                     if end > now or (kind == "day" and not _day_due(connection, scope, end, now)):
@@ -989,13 +1053,14 @@ def run_rollup_maintenance(
         # Materialize before claiming. An open SQLite cursor on the DAG
         # connection could pin an older source snapshot across the claim.
         rows.sort(key=lambda row: (row[0] == "day", row[1]), reverse=True)
+        if time_budget_reached():
+            return 0
         builders: dict[str, Callable[..., dict[str, object] | None]] = {
             "day": build_day,
             "week": build_week,
             "month": build_month,
         }
         builds_started = 0
-        made_progress = False
         summarization_started = False
 
         def summarize(text: str, **kwargs: object) -> tuple[str, int]:
@@ -1004,13 +1069,24 @@ def run_rollup_maintenance(
             return summarize_with_escalation(text, **kwargs)
 
         for kind, start, catchup in rows:
-            if builds_started >= limit or not within_budget():
-                break
+            # A post-compaction pass can be the only pass covering a new leaf.
+            follow_up_needed = kind == "day" or bool(catchup_remaining)
+            if builds_started >= limit:
+                if made_progress and follow_up_needed:
+                    request_follow_up()
+                return builds_started
+            if time_budget_reached(follow_up_needed=follow_up_needed):
+                return builds_started
             if not catchup:
                 end = _period_end(kind, start)
                 if end > now or (kind == "day" and not _day_due(connection, scope, end, now)):
                     continue
-            if not within_budget() or (spend_guard is not None and not spend_guard.allows()):
+            if time_budget_reached(follow_up_needed=follow_up_needed):
+                return builds_started
+            build_guard: SummarySpendGuard | _ContinuationSpendGuard | None = spend_guard
+            if continuation and spend_guard is not None and remaining_at_start != float("inf"):
+                build_guard = _ContinuationSpendGuard(spend_guard, 2 * limit)
+            if build_guard is not None and not build_guard.allows():
                 break
             if not _rollup_route_available(config, circuit_breaker):  # #669: no build while refused
                 logger.info("LCM rollup maintenance skipped: summary route refused")
@@ -1026,7 +1102,7 @@ def run_rollup_maintenance(
                 start,
                 summarizer=summarize,
                 circuit_breaker=circuit_breaker,
-                spend_guard=spend_guard,
+                spend_guard=build_guard,
                 attempt_cutoff=attempt_cutoff,
                 catchup=catchup,
             )
@@ -1034,8 +1110,8 @@ def run_rollup_maintenance(
             made_progress |= result is not None or summarization_started
             if summarization_started:
                 builds_started += 1
-        if made_progress and catchup_remaining and on_catchup_remaining is not None:
-            on_catchup_remaining()
+        if made_progress and catchup_remaining:
+            request_follow_up()
         return builds_started
     except Exception:
         logger.debug("LCM temporal rollup maintenance failed", exc_info=True)

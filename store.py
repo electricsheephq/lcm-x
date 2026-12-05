@@ -132,16 +132,19 @@ _EVENT_TIME_FLOOR = 946684800
 _EVENT_TIME_LATE_TOLERANCE_S = 300
 
 
+def _message_event_time_trusted_sql(prefix: str = "") -> str:
+    observed_at = f"{prefix}observed_at"
+    return (
+        f"{observed_at} IS NOT NULL AND {observed_at} >= {_EVENT_TIME_FLOOR} "
+        f"AND {observed_at} <= {prefix}timestamp + {_EVENT_TIME_LATE_TOLERANCE_S}"
+    )
+
+
 def _message_event_time_sql(prefix: str = "", *, has_observed_at: bool = True) -> str:
     timestamp = f"{prefix}timestamp"
     if not has_observed_at:
         return timestamp
-    observed_at = f"{prefix}observed_at"
-    return (
-        f"CASE WHEN {observed_at} IS NOT NULL AND {observed_at} >= {_EVENT_TIME_FLOOR} "
-        f"AND {observed_at} <= {timestamp} + {_EVENT_TIME_LATE_TOLERANCE_S} "
-        f"THEN {observed_at} ELSE {timestamp} END"
-    )
+    return f"CASE WHEN {_message_event_time_trusted_sql(prefix)} THEN {prefix}observed_at ELSE {timestamp} END"
 
 
 def ensure_event_time_index(conn: sqlite3.Connection) -> str:

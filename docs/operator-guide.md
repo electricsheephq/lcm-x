@@ -341,7 +341,12 @@ that rc tree plus the GA release-notes file. The rollback target for this candid
 is the latest stable release (`v0.29.2`); take a SQLite-safe backup and verify ordered messages and summary
 provenance through rollback and re-upgrade. A rollback to v0.29.2 loses no rows; a tool result Hermes saved
 to a file is stored once more, with its tool call, at the first v0.29.2 replay, and the copy does not grow
-([#2552](https://github.com/electricsheephq/lcm-x/issues/2552)). The current stable release is
+([#2552](https://github.com/electricsheephq/lcm-x/issues/2552)). This tree also stores
+recall-only rows for user messages that reach it only as a sidecar ([#3089](https://github.com/electricsheephq/lcm-x/pull/3089)), in a companion
+session whose id starts with `lcm-sidecar:`. A rollback target without that support keeps them as an ordinary
+stored session: before any cleanup there, check that no ignore or stateless session pattern you set matches that id,
+and take the backup first. With proactive recall or pre-answer evidence turned on there (both off by default), its
+rows can also come back as recall hits in a prompt. The current stable release is
 [v0.29.2](https://github.com/electricsheephq/lcm-x/releases/tag/v0.29.2)
 at `261d41ea928eec3dc5b8db13c70f044392adf124` (2026-11-09); see [project status](project-status.md).
 The rollback target for v0.29.2 is `v0.29.1`; it adds no schema change. Take a
@@ -838,8 +843,17 @@ rows can start summarization per pass. Restores use the same time budget and
 leave those slots available. A closed day is eligible once its messages
 are covered or it has been closed for 24 hours. Automatic attempts use the
 rollup spend guard and a 60-minute cooldown per row. After compaction,
-maintenance runs additional bounded passes until it finishes the eligible early
-retries or a pass makes no progress. Rows marked failed still wait for the
+maintenance runs additional bounded passes for the remaining closed days and
+the eligible early retries. It requests another pass only while the rollup
+spend guard has more calls left than twice the larger of the calls this pass
+spent and the builds-per-pass setting; an unlimited guard always allows it. A
+positive guard budget of at most twice the builds-per-pass setting therefore
+allows no follow-up pass, and above that the number of follow-ups depends on
+the calls each pass spends. A follow-up pass makes a summary call only while the guard has more calls left than twice the builds-per-pass setting; a build it interrupts for that reason is not stored, is logged as "LCM rollup not stored: continuation spend reserve reached", and stays stale for a later pass. A first pass that runs out of time before it builds
+anything is retried once, and a follow-up pass that makes no progress ends the
+chain. A pass that stops with only weeks and months left, other than early
+retries, requests no follow-up; they wait for a later pass, such as a session
+bind, a later compaction or a reader's request. Rows marked failed still wait for the
 cooldown, while deferred or reclaimed builds leave rows stale and may use their
 one early retry. A matching source fingerprint lets the worker restore the
 published rollup without a model call if its token count fits the current hard
