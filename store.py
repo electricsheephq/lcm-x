@@ -2301,14 +2301,7 @@ class MessageStore:
 
     def backfill_observed_at(self, store_id: int, observed_at: float) -> bool:
         """R5: set a NULL ``observed_at`` from a proven later host copy; never overwrites a value."""
-        with self._write_lock:
-            cur = self._conn.execute(
-                "UPDATE messages SET observed_at = ?, observed_at_source = 'host_message_timestamp' "
-                "WHERE store_id = ? AND observed_at IS NULL",
-                (float(observed_at), int(store_id)),
-            )
-            self._commit()
-            return cur.rowcount > 0
+        return self.backfill_observed_at_many([(store_id, observed_at)]) > 0
 
     def backfill_observed_at_many(self, pairs) -> int:
         """R5: batch proven ``(store_id, stamp)`` backfills, never overwriting a value."""

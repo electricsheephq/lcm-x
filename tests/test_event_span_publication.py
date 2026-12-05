@@ -1,6 +1,8 @@
 """Synthetic event-span publication and rollback probes for R3a."""
 
+import json
 import sqlite3
+import subprocess
 import time
 from contextlib import closing
 from datetime import datetime, timedelta, timezone
@@ -9,7 +11,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from hermes_lcm import store
+from hermes_lcm import runtime_identity, store
 from hermes_lcm.command import chunk_message
 from hermes_lcm.dag import SummaryDAG, SummaryNode
 from hermes_lcm.level3_repair import repair_level3_fragments
@@ -179,6 +181,41 @@ def test_condensation_states(database, shape):
     assert event_span(dag, publish(dag, children, source_type="nodes")) == expected
 
 
+def test_singular_observed_at_backfill_records_refresh_without_overwriting(database):
+    messages, dag = database
+    first = append(messages)
+    highest = append(messages)
+    stamp = DAY_ONE.timestamp()
+
+    assert messages.backfill_observed_at(highest, stamp)
+    assert messages.backfill_observed_at(first, stamp)
+    assert not messages.backfill_observed_at(highest, stamp + 1)
+    assert not messages.backfill_observed_at(900, stamp)
+    assert [row["observed_at"] for row in messages.get_session_messages("old")] == [stamp, stamp]
+    assert dict(dag.connection.execute(
+        "SELECT key, value FROM metadata WHERE key LIKE 'r3a_event_refresh:%'"
+    )) == {"r3a_event_refresh:old": str(highest)}
+
+
+def test_backfill_after_rotation_marks_message_session_without_rewriting_published_span(database):
+    messages, dag = database
+    source = append(messages)
+    node_id = publish(dag, [source])
+    assert dag.reassign_session_nodes("old", "new") == 1
+    published = (WRITE, WRITE, "exact")
+    assert event_span(dag, node_id) == published
+
+    stamp = DAY_ONE.timestamp()
+    assert messages.backfill_observed_at_many([(source, stamp)]) == 1
+    assert messages.get_session_messages("old")[0]["observed_at"] == stamp
+    assert dict(dag.connection.execute(
+        "SELECT key, value FROM metadata WHERE key LIKE 'r3a_event_refresh:%'"
+    )) == {"r3a_event_refresh:old": str(source)}
+    assert dag.get_node(node_id).session_id == "new"
+    assert event_span(dag, node_id) == published
+    assert event_span(dag, publish(dag, [source], session_id="new")) == (stamp, stamp, "exact")
+
+
 def test_rebind_refresh_only_tracks_filled_rows_and_follows_carry_over(database):
     messages, dag = database
     stamp = DAY_ONE.timestamp()
@@ -270,9 +307,40 @@ def test_level3_repair_preserves_published_event_spans(tmp_path, monkeypatch):
         assert {node: event_span(dag, node) for node in before} == before
 
 
+def test_status_git_dirty_observation_changes_after_probe_timeout(tmp_path, monkeypatch):
+    pin_char_counter(monkeypatch)
+    checkout = tmp_path / "checkout"
+    checkout.mkdir()
+    (checkout / ".git").touch()
+    monkeypatch.setattr("hermes_lcm.engine._PLUGIN_ROOT", checkout)
+    timed_out = True
+
+    def git_probe(args, **kwargs):
+        if args[-2:] == ["status", "--porcelain"]:
+            if timed_out:
+                raise subprocess.TimeoutExpired(args, kwargs["timeout"])
+            return subprocess.CompletedProcess(args, 0, stdout=" M synthetic.py")
+        return subprocess.CompletedProcess(args, 0, stdout="")
+
+    monkeypatch.setattr(runtime_identity, "subprocess", SimpleNamespace(
+        run=git_probe, SubprocessError=subprocess.SubprocessError,
+    ))
+    with engine_context(tmp_path, window=200_000, embeddings_enabled=False) as engine:
+        before = json.loads(engine.handle_tool_call("lcm_status", {}))
+        timed_out = False
+        after = json.loads(engine.handle_tool_call("lcm_status", {}))
+
+    assert before["runtime_identity"].pop("plugin_git_dirty") is None
+    assert after["runtime_identity"].pop("plugin_git_dirty") is True
+    assert before == after
+
+
 @pytest.mark.parametrize("replay", [False, True], ids=["live", "replay"])
 def test_exposed_tool_bytes_are_independent_of_event_span_columns(tmp_path, monkeypatch, replay):
     pin_char_counter(monkeypatch)
+    # Use packaged-install Git metadata. A checkout probe can time out independently of the store.
+    git_identity = runtime_identity._git_runtime_identity(tmp_path)
+    monkeypatch.setattr("hermes_lcm.engine._git_runtime_identity", lambda _root: git_identity)
     ScriptedSummarizer(mode="scripted", fn=lambda *_args, **_kw: "Synthetic instrument summary.").install(monkeypatch)
     write = WRITE if replay else DAY_ONE.timestamp()
     monkeypatch.setattr(store, "time", SimpleNamespace(time=lambda: write, perf_counter=perf_counter))

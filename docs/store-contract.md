@@ -13,6 +13,14 @@ pending, including rows written by an older reader. The existing `earliest_at` a
 write time. The schema stamp stays at 5. The rollback test covers the v0.28.1 reader opening, reading,
 writing and replaying a version 3 store.
 
+A `partial` span can have NULL bounds. A condensed node whose children are all missing is `partial`
+with NULL bounds. A leaf without any resolvable sources is pending, with NULL bounds and state.
+
+An observed-time fill writes the refresh key `r3a_event_refresh:<session_id>` under the message's session.
+Compression rotation moves the nodes and leaves the messages in the predecessor session. A later fill
+can therefore write a key in a session that no longer owns the covering nodes. PR 2b's reader must check
+the current session and the predecessor sessions named by `rotation_predecessor_session:<id>`.
+
 Version 3 cloud readers accept version 1 and version 2 replicas under their original contract stamps.
 Checking a replica leaves its database, manifest and backing objects intact.
 
