@@ -126,6 +126,23 @@ def test_assembly_renders_head_and_user_once(rotation, original_visible, leading
     assert counts == (1, 1)
 
 
+@pytest.mark.parametrize("uid_mode", ["unset", "on"], indirect=True)
+@pytest.mark.parametrize("rotation", ["address", "address_stamped"], indirect=True)
+@pytest.mark.parametrize("cap", range(300, 1201, 100))
+def test_capped_addressed_carrier_preserves_older_turn(rotation, cap):
+    engine, head, original, carrier = rotation
+    older = {"role": "user", "content": "Older question zz?"}
+    fresh = {"role": "user", "content": "Fresh question?"}
+    view = [older, {"role": "assistant", "content": "Older reply."},
+            carrier, {"role": "assistant", "content": "Earlier reply."},
+            fresh, {"role": "assistant", "content": "Fresh reply."}]
+    assembled = engine._assemble_context(None, deepcopy(view), assembly_cap_override=cap, persist=False)
+
+    assert _occurrences(assembled, head, original) == (1, int(cap == 1200))
+    assert _occurrences(assembled, older, fresh) == (1, 1)
+    assert count_messages_tokens(assembled) <= cap
+
+
 def test_host_return_sanitizer_remains_replayable(rotation, tmp_path):
     engine, head, original, carrier = rotation
     carrier = {**carrier, "timestamp": original["timestamp"]}
@@ -335,7 +352,7 @@ def test_distinct_later_user_turn(rotation, later_kind, monkeypatch, record_prop
     assert counts == (expected, expected)
     for rows in (assembled, prompt):
         assert any(later["content"] in row["content"] for row in rows)
-    assert projected_carriers == [not ambiguous_address]
+    assert projected_carriers == ["store_id" not in carrier]
     assert limited_counts[0] == 1
     assert all(any(row["content"] == fresh["content"] for row in limited) for fresh in view[-2:])
 

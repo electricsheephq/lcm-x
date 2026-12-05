@@ -11849,7 +11849,7 @@ class LCMEngine(
     def _without_known_head_copies(
         self, messages, *, rebuilt_heads=None, recovered_sources=None,
         project_carriers=False, preserve_carriers=False, summary_node_ids=(), leading_messages=(),
-        oversized_carrier_budget=None, carrier_sources=None, budget_head_ids=(),
+        oversized_carrier_budget=None, carrier_sources=None, budget_head_ids=(), budget_carrier_ids=None,
         discard_leading_assistant_witnesses=False,
     ):
         """Filter proven copies against the active view or rebuild them for compaction."""
@@ -11923,13 +11923,14 @@ class LCMEngine(
         if carriers or budget_head_ids:
             return self._project_active_head_copies(
                 kept, carriers, leading_messages, summary_node_ids, oversized_carrier_budget, budget_head_ids,
+                budget_carrier_ids=budget_carrier_ids,
                 discard_leading_assistant_witnesses=discard_leading_assistant_witnesses,
             )
         return kept if changed else messages
 
     def _project_active_head_copies(
         self, rows, carriers, leading_messages, summary_node_ids, oversized_carrier_budget, budget_head_ids,
-        *, discard_leading_assistant_witnesses=False,
+        *, budget_carrier_ids=None, discard_leading_assistant_witnesses=False,
     ):
         witness_rows = enumerate(rows)
         if discard_leading_assistant_witnesses:
@@ -11988,12 +11989,14 @@ class LCMEngine(
                 )
             )
             if oversized_carrier_budget is not None:
-                # This row could never pass the selector whole. Charge its head
-                # before the raw tail so the newer exchange has priority.
-                if source_visible and count_message_tokens(row) > oversized_carrier_budget:
+                too_large = (source_visible or addressed) and count_message_tokens(row) > oversized_carrier_budget
+                if source_visible and too_large:
+                    # Charge just the head before the raw tail so the newer exchange has priority.
                     budget_heads.append({"role": "user", "content": row["content"][:prefix_end]})
-                else:
+                elif not too_large:
                     projected.append(row)
+                    if addressed and not source_visible and budget_carrier_ids is not None:
+                        budget_carrier_ids.add(id(row))
                 continue
             missing = list(dict.fromkeys(node_id for node_id in node_ids if node_id not in available))
             if missing == node_ids and not source_visible:
@@ -12374,25 +12377,24 @@ class LCMEngine(
         budget_head_ids = set()
         if assembly_cap is not None:
             used = count_messages_tokens(result)
+            budget_carrier_ids = set()
             budget_tail = self._without_known_head_copies(
                 tail_for_selection, project_carriers=True, leading_messages=result,
-                oversized_carrier_budget=assembly_cap - used,
+                oversized_carrier_budget=assembly_cap - used, budget_carrier_ids=budget_carrier_ids,
             )
             if budget_tail is not tail_for_selection:
                 budget_head_ids = {id(row) for row in budget_tail} - {id(row) for row in tail_for_selection}
                 tail_for_selection = budget_tail
-            if not stub_over_cap_tool_results:
-                selection = select_tail(
-                    tail_for_selection, assembly_cap, used, count_message_tokens,
-                    count_messages_tokens=count_messages_tokens,
-                    missing_tool_result_stub=self._missing_tool_result_stub,
-                    is_budget_droppable_tail_message=self._is_budget_droppable_tail_message,
-                )
-                tail_selected = [tail_for_selection[i] for i in selection.indexes]
-                tail_token_total = selection.charged_tokens
-            else:
-                tail_selected, tail_token_total = self._select_tail_forced_recovery(
-                    tail_for_selection, assembly_cap, used)
+            tail_selected, tail_token_total = self._select_capped_tail(
+                tail_for_selection, assembly_cap, used, stub_over_cap_tool_results)
+            if budget_carrier_ids and len(tail_selected) < len(tail_for_selection):
+                # The base dropped addressed carriers. Restore their originals only if
+                # adding the carriers leaves the base's raw selection intact.
+                base_tail = [row for row in tail_for_selection if id(row) not in budget_carrier_ids]
+                base_selected, base_tokens = self._select_capped_tail(
+                    base_tail, assembly_cap, used, stub_over_cap_tool_results)
+                if base_selected != [row for row in tail_selected if id(row) not in budget_carrier_ids]:
+                    tail_for_selection, tail_selected, tail_token_total = base_tail, base_selected, base_tokens
             summary_budget = max(0, assembly_cap - used - tail_token_total)
             tail_selected, summary_budget, kept_reply = self._keep_newest_reply(
                 tail_messages, anchor_source, tail_for_selection, tail_selected, summary_budget, _reply_rejected)
@@ -12656,6 +12658,17 @@ class LCMEngine(
         self._pending_emission_candidates = emission_candidates
         self._kept_reply_mark = (result, kept_reply["tokens"]) if kept_reply is not None else None
         return result
+
+    def _select_capped_tail(self, rows, cap, anchor_cost, stub_tool_results):
+        if stub_tool_results:
+            return self._select_tail_forced_recovery(rows, cap, anchor_cost)
+        selection = select_tail(
+            rows, cap, anchor_cost, count_message_tokens,
+            count_messages_tokens=count_messages_tokens,
+            missing_tool_result_stub=self._missing_tool_result_stub,
+            is_budget_droppable_tail_message=self._is_budget_droppable_tail_message,
+        )
+        return [rows[index] for index in selection.indexes], selection.charged_tokens
 
     def _select_tail_forced_recovery(self, tail_for_selection, assembly_cap, used) -> tuple[list[Dict[str, Any]], int]:
         """#636 forced recovery: newest-first tool rows, over-cap results stubbed, kept only with their call."""
