@@ -540,7 +540,9 @@
     "selective_recall.py",
     "rollup_periods.py",
     "ingest_policy.py",
-    "ingest_protection.py"
+    "ingest_protection.py",
+    "summary_prefix.py",
+    "head_copy.py"
    ],
    "symbols": [
     "lcm_recall",
