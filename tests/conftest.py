@@ -123,7 +123,11 @@ def _isolate_product_environment(monkeypatch, request, tmp_path_factory):
         monkeypatch.delenv(key, raising=False)
     # A unique, not-yet-created home per test; requesting tmp_path here would create ~7,600 directories.
     test_id = hashlib.sha1(request.node.nodeid.encode()).hexdigest()[:16]
-    monkeypatch.setenv("HERMES_HOME", str(tmp_path_factory.getbasetemp() / "hermes-home" / test_id))
+    base = tmp_path_factory.getbasetemp()
+    monkeypatch.setenv("HERMES_HOME", str(base / "hermes-home" / test_id))
+    # HOME as well: a fallback to ~ (Path.home(), expanduser) must never reach the runner's real home. Not created,
+    # like HERMES_HOME; a test that needs a real home directory sets its own.
+    monkeypatch.setenv("HOME", str(base / "home" / test_id))
 
 
 @pytest.fixture(autouse=True)

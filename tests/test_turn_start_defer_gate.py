@@ -450,7 +450,7 @@ def test_ceiling_field_is_appended_last_for_positional_construction():
     import dataclasses
 
     names = [f.name for f in dataclasses.fields(LCMConfig)]
-    assert names[-2:] == ["turn_start_defer_ceiling", "embedding_auto_catchup_enabled"]
+    assert names[-3:] == ["turn_start_defer_ceiling", "embedding_auto_catchup_enabled", "event_time_dates"]
     assert names[names.index("context_threshold") + 1] == "model_thresholds"
     positional = [getattr(LCMConfig(), name) for name in names[: names.index("model_thresholds")]]
     config = LCMConfig(*positional, {"glm": 0.5})
