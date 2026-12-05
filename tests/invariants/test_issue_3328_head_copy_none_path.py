@@ -199,6 +199,22 @@ def test_shared_stamp_rows_never_omit_identity_bound_source(rotation, uid_mode, 
     assert actual[0][1] >= 4 and actual[1][1] >= 4
 
 
+@pytest.mark.parametrize("rotation", ["address"], indirect=True)
+def test_addressed_verdict_does_not_remove_u_from_stamp_carrier(rotation, uid_mode, record_property):
+    # Astra final 2: an addressed carrier may judge U visible from an unstamped distinct
+    # turn (base parity: the base dropped that carrier). That verdict must not let a later
+    # stamp-bound carrier of the same source drop U, which the base kept.
+    engine, head, original, carrier = rotation
+    stamped = {key: value for key, value in carrier.items() if key not in {"store_id", "session_id"}}
+    stamped["timestamp"] = original["timestamp"]
+    child = {"role": "user", "content": original["content"]}
+    view = [carrier, {"role": "assistant", "content": "ack"}, stamped, child, *_turn("fresh child turn", 300)]
+    actual = (_occurrences(_prompt(engine, view), head, original),
+              _occurrences(engine._assemble_context(None, deepcopy(view), persist=False), head, original))
+    record_property("head_and_user", str(actual))
+    assert actual[0][1] >= 2 and actual[1][1] >= 2
+
+
 @pytest.mark.parametrize("rotation", ["address_stamped", "stamp"], indirect=True)
 @pytest.mark.parametrize("with_uid", [False, True], ids=["no-uid", "unresolved-uid"])
 def test_rebuild_path_keeps_base_stamp_proof(rotation, uid_mode, with_uid, record_property):

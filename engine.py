@@ -11952,7 +11952,12 @@ class LCMEngine(
         covered = self._head_copy_covered_sources(visible_nodes, sources)
         available = self._head_copy_represented_nodes(visible_nodes, needed)
         uid_rows = self._host_uid_resolve(witnesses)
+        # Sources definitively present (summary coverage, restored, kept in a carrier, or
+        # seen by identity), and sources an addressed carrier only judged visible from
+        # stamp or text evidence. A UID- or stamp-bound carrier trusts only the first
+        # (#3328, rule 44: the base never removed U from such a carrier).
         seen_sources = set(covered)
+        judged_sources = set()
         projected = []
         budget_heads = []
         for index, row in enumerate(rows):
@@ -11966,9 +11971,12 @@ class LCMEngine(
                 projected.append(row)
                 continue
             addressed = type(row.get("store_id")) is int and bool(row.get("session_id"))
-            source_visible = source_id in seen_sources or self._head_copy_source_is_visible(
-                source, witnesses, uid_rows, allow_content_match=source_counts[source["content"]] == 1,
-                addressed_carrier=addressed, identity_only=not addressed,
+            source_visible = (
+                source_id in seen_sources or (addressed and source_id in judged_sources)
+                or self._head_copy_source_is_visible(
+                    source, witnesses, uid_rows, allow_content_match=source_counts[source["content"]] == 1,
+                    addressed_carrier=addressed, identity_only=not addressed,
+                )
             )
             if oversized_carrier_budget is not None:
                 # This row could never pass the selector whole. Charge its head
@@ -11994,7 +12002,10 @@ class LCMEngine(
                               "\n\n---\n\n".join(_summary_part_text(self._dag.get_node(node_id)) for node_id in missing))
                     replacement["content"] = prefix if source_visible else f"{prefix}\n\n{source['content']}"
                 projected.append(replacement)
-            seen_sources.add(source_id)
+            if source_visible and addressed and source_id not in seen_sources:
+                judged_sources.add(source_id)
+            else:
+                seen_sources.add(source_id)
             if missing:
                 available.update(self._head_copy_represented_nodes(missing, needed - available))
         if budget_heads:
