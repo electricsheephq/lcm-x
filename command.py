@@ -2302,6 +2302,22 @@ def _resolve_store_dim(config, provider_dim: int, override: int | None = None) -
     return store_dim
 
 
+def _configured_cloud_embedding_profiles(config) -> tuple[dict[str, str], dict[str, str]]:
+    """Derive warmup's cloud identity fields that do not require a probe."""
+    provider = embedding_provider_id(str(config.embedding_provider or "").strip().lower())
+    model = effective_embedding_model(provider, config.embedding_model)
+    suffix = embedding_prefix_suffix(config, provider)
+    # Cloud registrations have a nonempty privacy revision, so the store's
+    # float32 prescreen tag (for empty revisions) never applies.
+    shared = dict(provider=provider, revision=embedding_privacy_revision(config) + suffix,
+                  dtype=_resolve_storage_dtype(config), byteorder="little")
+    task_suffix = "+prefix" if suffix else ""
+    return (
+        dict(shared, model_name=model, task="summary" + task_suffix),
+        dict(shared, model_name=default_chunk_model(provider, model), task="chunk" + task_suffix),
+    )
+
+
 def _embedding_register_profiles(config, db_path, *, allow_download: bool) -> str | dict[str, Any]:
     """Register both profiles; return probe metadata and the unchanged warmup text."""
     try:
