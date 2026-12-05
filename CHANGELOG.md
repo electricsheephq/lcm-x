@@ -26,6 +26,15 @@ changes act only with background preparation on, which stays off by default.
   model call, behind `LCM_BACKGROUND_MERGE_PREP_ENABLED` (off by default); with it on, a pass publishes its prepared
   leaves, then its prepared merges, before it chooses its order (Refs #3239, #3240; #3245, #3246, #3247).
 - Changed: a refused prepared leaf logs counts-only detail on its unmapped host rows (Refs #3241; #3244).
+- Fix: when an all-terms keyword search (`lcm_grep`, full text) finds nothing, its any-term retry now also runs for a
+  question with prose in parentheses (#3261), and ranks by relevance unless the caller asked for an order (Refs #3265;
+  #3266).
+- Fix: with `LCM_HOST_MESSAGE_UID=on`, an empty compression child keeps the parent rows its UID prefix skips, so later
+  compaction can still reach them. This applies to children created from this release on; rows of older children stay
+  stored in the parent session (Refs #3299; #3301).
+- Fix: an empty compression child never rewrites another conversation's carry proof (Refs #3325; #3326).
+- Fix: a forced pass keeps the summary head and the original user turn when the host's carrier is a known head copy
+  (Refs #3309; #3311), and a carrier is kept unless its original and its head are both represented (Refs #3328; #3329).
 
 ## v0.31.1 (no stall after a large escape, skipped rows covered before compaction moves on, a reset for a stuck window, and prepared leaves that match more often)
 
