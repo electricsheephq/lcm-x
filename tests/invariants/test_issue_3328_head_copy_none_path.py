@@ -166,7 +166,11 @@ def test_summary_represents_original(rotation, visible_role, record_property):
 
 
 @pytest.mark.parametrize("merged", [False, True], ids=["unaddressed", "merged"])
-def test_original_visible_without_occurrence_address(rotation, merged, record_property):
+def test_original_visible_without_occurrence_address(rotation, merged, request, record_property):
+    # A row with U's text and stamp but no identity may be U or a distinct turn.
+    # Addressed carriers (dropped on the base) take the stamp proof: U once. UID- and
+    # stamp-bound carriers keep U unless its identity is visible (rule 44): U twice,
+    # as on the base, never omitted.
     engine, head, original, carrier = rotation
     witness = {"role": "user", "content": original["content"], "timestamp": original["timestamp"]}
     if merged:
@@ -175,7 +179,41 @@ def test_original_visible_without_occurrence_address(rotation, merged, record_pr
     actual = (_occurrences(_prompt(engine, view), head, original),
               _occurrences(engine._assemble_context(None, deepcopy(view), persist=False), head, original))
     record_property("head_and_user", str(actual))
-    assert actual == ((1, 1), (1, 1))
+    expected = (1, 1) if request.node.callspec.params["rotation"] == "address" else (1, 2)
+    assert actual == (expected, expected)
+
+
+@pytest.mark.parametrize("rotation", ["stamp", "uid"], indirect=True)
+def test_shared_stamp_rows_never_omit_identity_bound_source(rotation, uid_mode, record_property):
+    # Astra final: several distinct child rows share U's stamp. Stamp and text evidence
+    # never remove U from a UID- or stamp-bound carrier.
+    engine, head, original, carrier = rotation
+    stamp = original["timestamp"]
+    rows = [{"role": "user", "content": original["content"], "timestamp": stamp, "message_uid": "child-only"},
+            {"role": "user", "content": original["content"], "timestamp": stamp},
+            {"role": "user", "content": "Earlier words.\n\n" + original["content"], "timestamp": stamp}]
+    view = [carrier, *rows, *_turn("fresh child turn", 300)]
+    actual = (_occurrences(_prompt(engine, view), head, original),
+              _occurrences(engine._assemble_context(None, deepcopy(view), persist=False), head, original))
+    record_property("head_and_user", str(actual))
+    assert actual[0][1] >= 4 and actual[1][1] >= 4
+
+
+@pytest.mark.parametrize("rotation", ["address_stamped", "stamp"], indirect=True)
+@pytest.mark.parametrize("with_uid", [False, True], ids=["no-uid", "unresolved-uid"])
+def test_rebuild_path_keeps_base_stamp_proof(rotation, uid_mode, with_uid, record_property):
+    # Review final, C1: the compaction rebuild keeps the base stamp proof; a visible
+    # U is not restored a second time.
+    engine, head, original, carrier = rotation
+    witness = {"role": "user", "content": original["content"], "timestamp": original["timestamp"]}
+    if with_uid:
+        witness["message_uid"] = "host-original-unbound"
+    view = [carrier, {"role": "assistant", "content": "ack"}, witness, *_turn("fresh child turn", 300)]
+    recovered = []
+    rows = engine._without_known_head_copies(deepcopy(view), rebuilt_heads=[], recovered_sources=recovered)
+    record_property("recovered", str(len(recovered)))
+    assert not recovered
+    assert _occurrences(rows, head, original) == (1, 1)
 
 
 @pytest.mark.parametrize("rotation", ["address_stamped", "uid", "stamp"], indirect=True)

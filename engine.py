@@ -11968,7 +11968,7 @@ class LCMEngine(
             addressed = type(row.get("store_id")) is int and bool(row.get("session_id"))
             source_visible = source_id in seen_sources or self._head_copy_source_is_visible(
                 source, witnesses, uid_rows, allow_content_match=source_counts[source["content"]] == 1,
-                addressed_carrier=addressed,
+                addressed_carrier=addressed, identity_only=not addressed,
             )
             if oversized_carrier_budget is not None:
                 # This row could never pass the selector whole. Charge its head
@@ -12088,8 +12088,16 @@ class LCMEngine(
 
     def _head_copy_source_is_visible(
         self, source, messages, uid_rows, *, allow_content_match=False, addressed_carrier=False,
+        identity_only=False,
     ):
-        """Recognize the original by occurrence proof or a timestamped text span."""
+        """Recognize the original by occurrence proof or a timestamped text span.
+
+        ``identity_only`` (prompt projection of a UID- or stamp-bound carrier, #3328,
+        rule 44): the base never removed U from such a carrier, so U counts as visible
+        only by definitive identity, its own store address or a UID bound to its row.
+        Stamp and text evidence cannot tell U from a distinct turn with its text and
+        stamp, so they apply only to addressed carriers, which the base dropped.
+        """
         source_id, session_id, stamp = source["store_id"], source["session_id"], source["observed_at"]
         text = source["content"]
         stamped = 0
@@ -12111,13 +12119,11 @@ class LCMEngine(
                     if exact and bound["store_id"] == source_id:
                         return True
                     continue
-                # #3328, rule 44: an unresolved UID cannot tell U's copy from a distinct
-                # turn with U's text and stamp. Keep the base outcome per carrier kind:
-                # the base kept UID- and stamp-bound carriers, so skip the row; it dropped
-                # addressed carriers, so the stamp proof (and the unstamped branch) decide.
-                if not addressed_carrier:
-                    continue
+                # An unresolved UID keeps the stamp proof (as on the base), but its
+                # text never stands in for the source.
                 text_witness = False
+            if identity_only:
+                continue
             observed = _normalize_observed_at(row.get("timestamp"))
             if observed is None:
                 # #3328, rule 44: an unstamped exact copy is ambiguous. Base kept
@@ -12138,6 +12144,8 @@ class LCMEngine(
                 start = haystack.find(span)
                 if start != -1:
                     content_matches += 1 if haystack.find(span, start + 1) == -1 else 2
+        if identity_only:
+            return False
         if content_matches == 1:
             return True
         if stamped != 1:
