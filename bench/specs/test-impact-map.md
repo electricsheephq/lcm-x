@@ -112,8 +112,8 @@ or more whole directories, any other `**` matches anything including `/`, and `*
   `db_bootstrap.py`, `sqlite_util.py`, `sqlite_session.py`, `reconcile.py`, `externalize.py`,
   `ingest_protection.py`, `escalation.py`), plus the content helpers
   (`message_content.py`, `message_analysis.py`, `sanitize.py`, `session_patterns.py`). A module with a hub's import
-  count stays out of this list when one mechanism row is attached to every mapped suite that loads it: M13 is, for
-  `embedding_provider.py`. Recount the importers when a
+  count stays out of this list when every mapped suite that loads it is selected through a mechanism row or the
+  `@product` or `@python` path sets, as for `embedding_provider.py`. Recount the importers when a
   module's reach grows. The map files and this script are fail-closed too: a change to the selector is itself
   unverified, so everything runs. A change to any of them runs every
   mapped suite. Each one should move into a mechanism row when someone maps it.
