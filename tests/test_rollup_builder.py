@@ -1,11 +1,14 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
+import logging
 import sqlite3
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from datetime import date, datetime, timedelta, timezone
 from types import SimpleNamespace
 
@@ -34,6 +37,7 @@ from hermes_lcm.rollup_builder import (
     run_rollup_maintenance,
 )
 from hermes_lcm.rollup_store import RollupStore
+from hermes_lcm.store import MessageStore
 from hermes_lcm.tokens import count_tokens
 
 # Bound for waits that end as soon as the work finishes; a loaded CI host can need more than 2 s (#2787's first merge run).
@@ -340,6 +344,44 @@ def _merge_weekend(dag, scope, friday, sunday, leaves):
     ))
 
 
+def test_week_defers_when_inflight_merge_adds_a_content_day(rollup_parts, rollup_clock):
+    store, dag, config = rollup_parts
+    scope = "inflight-merge"
+    monday = date(2026, 7, 13)
+    friday = monday + timedelta(days=4)
+    saturday = monday + timedelta(days=5)
+    sunday = monday + timedelta(days=6)
+    rollup_clock[0] = datetime(2026, 7, 21, 12, tzinfo=timezone.utc)
+    leaves = [_add_node(dag, scope, day, "daily facts") for day in (friday, sunday)]
+
+    def summarize(_text, **_kwargs):
+        return "summary fixture", 1
+
+    for day in (friday, sunday):
+        assert build_day(store, dag, config, scope, day, summarizer=summarize)["status"] == "ready"
+    assert store.get_rollup("day", saturday.isoformat(), scope) is None
+    parents = []
+
+    def merge_during_summary(_text, **_kwargs):
+        parents.append(_merge_weekend(dag, scope, friday, sunday, leaves))
+        return "week fixture", 1
+
+    assert build_week(store, dag, config, scope, monday, summarizer=merge_during_summary) is None
+    assert len(parents) == 1
+    deferred = store.get_rollup("week", monday.isoformat(), scope)
+    assert deferred["status"] == "stale"
+    assert store.connection.execute(
+        "SELECT failed_at FROM lcm_rollups WHERE rollup_id = ?", (deferred["rollup_id"],),
+    ).fetchone()[0] is None
+    assert saturday.isoformat() in deferred["error"]
+    assert store.get_rollup("day", saturday.isoformat(), scope)["status"] == "stale"
+
+    assert build_day(store, dag, config, scope, saturday, summarizer=summarize)["status"] == "ready"
+    week = build_week(store, dag, config, scope, monday, summarizer=summarize)
+    assert week["status"] == "ready"
+    assert week["source_node_ids"] == parents
+
+
 def test_maintenance_builds_missing_day_spanned_by_merge(rollup_parts, monkeypatch, rollup_clock):
     store, dag, config = rollup_parts
     scope = "merge-gap"
@@ -485,6 +527,59 @@ def test_automatic_pass_leaves_the_open_day_stale(tmp_path, monkeypatch, rollup_
         engine.shutdown()
 
 
+@pytest.mark.parametrize("mode", ["ordinary", "seed", "catchup"])
+def test_maintenance_takes_day_at_exclusive_end(rollup_parts, monkeypatch, rollup_clock, mode):
+    store, dag, config = rollup_parts
+    scope = "exact-end"
+    day = date(2026, 7, 16)
+    start = day.isoformat()
+    when = _timestamp(day, 9)
+    with closing(MessageStore(dag.db_path)) as messages, monkeypatch.context() as clock_patch:
+        clock_patch.setattr("hermes_lcm.store.time.time", lambda: when)
+        assert messages.append(scope, {"role": "user", "content": "fixture", "timestamp": when}) == 1
+    node_id = _add_node(dag, scope, day, "end boundary source")
+    attempts = []
+
+    def summarize(text, **_kwargs):
+        attempts.append(text)
+        return "summary fixture", 1
+
+    monkeypatch.setattr(builder_module, "summarize_with_escalation", summarize)
+    config.rollup_builds_per_pass = 1
+    rollup_clock[0] = datetime(2026, 7, 16, 23, 45, tzinfo=timezone.utc)
+    if mode == "seed":
+        store.drain_invalidations()
+        with store.connection:
+            store.connection.execute("DELETE FROM lcm_rollups WHERE scope = ?", (scope,))
+    if mode == "catchup":
+        cutoff = (rollup_clock[0] - timedelta(hours=1)).isoformat()
+        assert build_day(store, dag, config, scope, day, attempt_cutoff=cutoff)["status"] == "ready"
+        with dag.connection:
+            dag.connection.execute("UPDATE summary_nodes SET summary = 'changed source' WHERE node_id = ?", (node_id,))
+    attempts.clear()
+
+    rollup_clock[0] = datetime(2026, 7, 17, tzinfo=timezone.utc)
+    count = run_rollup_maintenance(
+        dag, config, scope, seed=(("day", start),) if mode == "seed" else (),
+        after_compaction=mode == "catchup",
+    )
+
+    assert count == len(attempts) == 1
+    assert store.get_rollup("day", start, scope)["status"] == "ready"
+
+
+def test_aggregate_seeds_gap_at_exclusive_end(rollup_parts, rollup_clock):
+    store, dag, config = rollup_parts
+    scope = "exact-end-gap"
+    friday, sunday = date(2026, 7, 17), date(2026, 7, 19)
+    leaves = [_add_node(dag, scope, day, "leaf fixture") for day in (friday, sunday)]
+    _merge_weekend(dag, scope, friday, sunday, leaves)
+    rollup_clock[0] = datetime(2026, 7, 19, tzinfo=timezone.utc)
+
+    assert build_week(store, dag, config, scope, friday, summarizer=pytest.fail) is None
+    assert store.get_rollup("day", "2026-07-18", scope)["status"] == "stale"
+
+
 def test_publication_staleness_and_bounded_bind_maintenance(tmp_path, monkeypatch, rollup_clock):
     # Raw ingest ALONE must not stale rollups (maintainer #388 P1): a period is
     # staled only when a covering summary node is PUBLISHED. Then background
@@ -609,6 +704,36 @@ def test_failed_rollup_retry_honors_backoff(rollup_parts, monkeypatch):
     assert run_rollup_maintenance(dag, config, scope) == 1
     assert store.get_rollup("day", old_day.isoformat(), scope)["status"] == "ready"
     assert store.get_rollup("day", recent_day.isoformat(), scope)["status"] == "failed"
+
+
+def test_maintenance_restores_do_not_use_summary_slots(rollup_parts, monkeypatch, rollup_clock):
+    store, dag, config = rollup_parts
+    scope = "restore-budget"
+    rollup_clock[0] = datetime(2026, 8, 10, 12, tzinfo=timezone.utc)
+    model_day = date(2026, 6, 29)
+    restorable_days = [date(2026, 7, 13) + timedelta(days=offset) for offset in range(6)]
+    attempts = []
+
+    def summarize(text, **_kwargs):
+        attempts.append(text)
+        return "summary fixture", 1
+
+    monkeypatch.setattr(builder_module, "summarize_with_escalation", summarize)
+    for day in [model_day, *restorable_days]:
+        _add_node(dag, scope, day, f"source for {day}")
+        assert build_day(store, dag, config, scope, day)["status"] == "ready"
+    rollup_clock[0] += timedelta(minutes=61)
+    for day in restorable_days:
+        store.mark_stale_for_day(day, scope)
+    _add_node(dag, scope, model_day, "older day needs a new summary")
+    attempts.clear()
+
+    count = run_rollup_maintenance(dag, config, scope)
+
+    assert store.get_rollup("day", model_day.isoformat(), scope)["status"] == "ready"
+    assert all(store.get_rollup("day", day.isoformat(), scope)["status"] == "ready" for day in restorable_days)
+    assert any("older day needs a new summary" in text for text in attempts)
+    assert 1 <= count == len(attempts) <= config.rollup_builds_per_pass
 
 
 def test_maintenance_budget_stops_before_starting_next_build(rollup_parts, monkeypatch):
@@ -1012,6 +1137,33 @@ def test_rollup_scheduler_operator_exclusion_is_bounded_and_defers_maintenance()
     assert completed == ["after-release"]
 
 
+@pytest.mark.parametrize("after_compaction, has_seed", [(False, False), (True, False), (False, True), (True, True)])
+def test_refused_rollup_request_logs_dropped_work(tmp_path, caplog, after_compaction, has_seed):
+    db_path = tmp_path / "operator-lease.db"
+    config = LCMConfig(database_path=str(db_path), temporal_rollups_enabled=True, embeddings_enabled=False)
+    engine = LCMEngine(config=config, hermes_home=str(tmp_path / "home"))
+    scope = "scope-for-operator-lease"
+    seed = (("day", "2026-07-18"),) if has_seed else ()
+    lease = engine.try_acquire_rollup_operator_lease(scope)
+    assert lease is not None
+    try:
+        with caplog.at_level(logging.INFO):
+            engine._schedule_rollup_maintenance(scope, seed=seed, after_compaction=after_compaction)
+        assert any("rebuild owns" in record.getMessage() for record in caplog.records)
+        dropped = [record for record in caplog.records if "dropped rollup request" in record.getMessage()]
+        assert len(dropped) == int(after_compaction or has_seed)
+        if dropped:
+            assert dropped[0].levelno == logging.INFO
+            message = dropped[0].getMessage()
+            assert f"catch-up={after_compaction} seeds={len(seed)}" in message
+            assert f"scope={hashlib.sha256(scope.encode()).hexdigest()[:16]}" in message
+            assert scope not in message
+            assert str(db_path) not in message
+    finally:
+        engine.release_rollup_operator_lease(lease)
+        engine.shutdown()
+
+
 def test_rollup_background_failure_is_logged_without_breaking_bind(
     tmp_path,
     monkeypatch,
@@ -1381,6 +1533,40 @@ def test_reader_seeds_merge_into_queued_pass_and_build_newest_first(
         engine.shutdown()
 
 
+def test_by_day_reader_skips_seeds_in_stateless_thread(tmp_path, monkeypatch, rollup_clock):
+    db_path = tmp_path / "stateless-seeds.db"
+    config = LCMConfig(database_path=str(db_path), temporal_rollups_enabled=True, embeddings_enabled=False)
+    engine = LCMEngine(config=config, hermes_home=str(tmp_path / "home"))
+    scope = "reader-seeds"
+    day = rollup_clock[0].date() - timedelta(days=1)
+    calls = []
+
+    def schedule(scope, *, seed=()):
+        calls.append((scope, seed))
+
+    monkeypatch.setattr(recent, "datetime", builder_module.datetime)
+    try:
+        engine.on_session_start(scope, conversation_id=scope)
+        assert engine.drain_rollup_maintenance(WAIT_SECONDS)
+        when = _timestamp(day, 9)
+        with monkeypatch.context() as clock_patch:
+            clock_patch.setattr("hermes_lcm.store.time.time", lambda: when)
+            assert engine._store.append(scope, {"role": "user", "content": "fixture", "timestamp": when}) == 1
+        _add_node(engine._dag, scope, day, "closed day facts")
+        monkeypatch.setattr(engine, "_schedule_rollup_maintenance", schedule)
+        args = {"period": f"date:{day.isoformat()}"}
+
+        engine._mark_thread_context_stateless("helper-session")
+        stateless = recent.lcm_recent(args, engine=engine)
+        assert calls == []
+
+        engine._clear_thread_context_stateless("helper-session")
+        assert recent.lcm_recent(args, engine=engine) == stateless
+        assert calls == [(scope, (("day", day.isoformat()),))]
+    finally:
+        engine.shutdown()
+
+
 def test_closed_day_with_an_uncovered_message_waits_24_hours(
     tmp_path, monkeypatch, rollup_clock,
 ):
@@ -1648,6 +1834,42 @@ def test_post_compaction_drains_early_retries(
         engine.shutdown()
 
 
+def test_catchup_callback_does_not_follow_storage_rebind(tmp_path, monkeypatch):
+    old_home = tmp_path / "old-profile"
+    new_home = tmp_path / "new-profile"
+    config = LCMConfig(temporal_rollups_enabled=True, embeddings_enabled=False)
+    engine = LCMEngine(config=config, hermes_home=str(old_home))
+    scope = "catchup-rebind"
+    entered = threading.Event()
+    resume = threading.Event()
+    completed = threading.Event()
+    calls = []
+
+    def maintain(dag, _config, _scope, *, on_catchup_remaining, **_kwargs):
+        calls.append(dag.db_path)
+        if len(calls) == 1:
+            entered.set()
+            if resume.wait(timeout=WAIT_SECONDS):
+                on_catchup_remaining()
+                completed.set()
+
+    monkeypatch.setattr(engine_module, "run_rollup_maintenance", maintain)
+    try:
+        old_db = engine._dag.db_path
+        engine._schedule_rollup_maintenance(scope, after_compaction=True)
+        assert entered.wait(timeout=WAIT_SECONDS)
+        assert engine._rebind_storage_for_home(str(new_home))
+        assert engine._dag.db_path != old_db
+        resume.set()
+        assert engine.drain_rollup_maintenance(timeout=WAIT_SECONDS)
+        assert completed.is_set()
+        assert calls == [old_db]
+    finally:
+        resume.set()
+        engine.drain_rollup_maintenance(timeout=WAIT_SECONDS)
+        engine.shutdown()
+
+
 def test_rollup_pass_checks_spend_before_claiming_the_next_row(
     rollup_parts, monkeypatch, rollup_clock,
 ):
@@ -1843,6 +2065,49 @@ def test_stale_day_reuses_published_text_without_a_provider_attempt(
     assert row["summary"] == ("concurrent daily" if concurrent_publish else "original daily")
     assert row["source_fingerprint"] == original["source_fingerprint"]
     assert row["source_node_ids"] == [node_id]
+
+
+@pytest.mark.parametrize("kind", ["day", "week"])
+@pytest.mark.parametrize("lower_ceiling", [False, True])
+def test_stale_rollup_reuse_respects_current_ceiling(rollup_parts, rollup_clock, kind, lower_ceiling):
+    store, dag, config = rollup_parts
+    scope = "restore-ceiling"
+    monday = date(2026, 7, 13)
+    _add_node(dag, scope, monday, "unchanged source")
+    original_text = "one two three four five six seven eight"
+
+    def original_summary(_text, **_kwargs):
+        return original_text, 1
+
+    original = build_day(store, dag, config, scope, monday, summarizer=original_summary)
+    if kind == "day":
+        build = build_day
+        ceiling_field = "rollup_daily_max_tokens"
+        store.mark_stale_for_day(monday, scope)
+    else:
+        build = build_week
+        ceiling_field = "rollup_aggregate_max_tokens"
+        original = build(store, dag, config, scope, monday, summarizer=original_summary)
+        store.stale_aggregates_for_day(monday, scope)
+    assert original["summary"] == original_text
+    assert original["token_count"] > 4
+    if lower_ceiling:
+        setattr(config, ceiling_field, 4)
+    attempt_cutoff = rollup_clock[0].isoformat()
+    rollup_clock[0] += timedelta(hours=1)
+    ceilings = []
+
+    def summarize(_text, **kwargs):
+        ceilings.append(kwargs["l3_truncate_tokens"])
+        return "short fixture", 1
+
+    row = build(store, dag, config, scope, monday, summarizer=summarize, attempt_cutoff=attempt_cutoff)
+
+    assert ceilings == ([4] if lower_ceiling else [])
+    assert row["status"] == "ready"
+    assert row["summary"] == ("short fixture" if lower_ceiling else original_text)
+    assert row["token_count"] <= getattr(config, ceiling_field)
+    assert row["source_fingerprint"] == original["source_fingerprint"]
 
 
 def test_build_day_supersedes_invalidation_arriving_during_summarize(rollup_parts):

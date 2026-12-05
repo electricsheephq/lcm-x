@@ -824,15 +824,17 @@ so a base build still opens the database.
 A new leaf summary marks every day it covers stale, along with the containing
 weeks and months. A merge leaves those rollups ready. Background passes build
 closed UTC periods for the session. They try days first, then weeks and months,
-with the newest periods first in each group, up to
-`LCM_ROLLUP_BUILDS_PER_PASS` rows. A closed day is eligible once its messages
+with the newest periods first in each group. Up to `LCM_ROLLUP_BUILDS_PER_PASS`
+rows can start summarization per pass. Restores use the same time budget and
+leave those slots available. A closed day is eligible once its messages
 are covered or it has been closed for 24 hours. Automatic attempts use the
 rollup spend guard and a 60-minute cooldown per row. After compaction,
 maintenance runs additional bounded passes until it finishes the eligible early
-retries or a pass starts no builds. Rows marked failed still wait for the
+retries or a pass makes no progress. Rows marked failed still wait for the
 cooldown, while deferred or reclaimed builds leave rows stale and may use their
-one early retry. A matching source
-fingerprint lets the worker restore the published rollup without a model call.
+one early retry. A matching source fingerprint lets the worker restore the
+published rollup without a model call if its token count fits the current hard
+ceiling for that period.
 
 A week or month becomes `ready` once every day with content has a `ready`
 daily rollup. If a closed content day has no row, the aggregate queues it for
@@ -863,8 +865,12 @@ for every requested target** (creating one if it does not yet exist), then
 attempts no more than the configured per-pass limit and prints an outcome for
 every target. Targets beyond the bound are reported as `stale (bounded; not
 attempted)`. A later maintenance pass rebuilds them with the current summary
-model and prompt once the periods are closed and eligible. The command can
-build open periods that fit within its immediate limit. Rollup builds use
+model and prompt once the periods are closed and eligible. To apply a changed
+summary model, prompt, or instructions to unchanged sources across all three
+periods, use `rollups rebuild all` for the date. `rollups rebuild day` rebuilds
+the day, and the containing week and month can restore their published text
+when their sources are unchanged and their token counts fit the current ceilings.
+The command can build open periods that fit within its immediate limit. Rollup builds use
 the summary circuit breaker, fallback routes, and timeout, with a separate
 rollup spend guard.
 
