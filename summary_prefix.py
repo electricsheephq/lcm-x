@@ -46,8 +46,10 @@ def verify_summary_prefix(content, get_node, owns_session, header_re=_LCM_SUMMAR
     return (pos, node_ids) if node_ids else (None, [])
 
 
-def summary_coverage_end(conn, node_ids):
+def summary_coverage_end(conn, node_ids, *, conversation_id=None):
     """The greatest store_id under node_ids, walked down to the messages leaves."""
+    if conversation_id is not None:
+        return complete_summary_coverage(conn, node_ids, [], conversation_id=conversation_id)[0]
     row = conn.execute(
         f"""WITH RECURSIVE walk(source_type, source_id) AS (
                         SELECT n.source_type, CAST(j.value AS INTEGER) FROM summary_nodes n, json_each(n.source_ids) j
@@ -61,7 +63,7 @@ def summary_coverage_end(conn, node_ids):
     return None if row is None or row[0] is None else int(row[0])
 
 
-def complete_summary_coverage(conn, node_ids, candidate_ids):
+def complete_summary_coverage(conn, node_ids, candidate_ids, *, conversation_id=None):
     """Return the coverage boundary and covered candidates if every source resolves."""
     row = conn.execute(
         """WITH RECURSIVE walk(id) AS (
@@ -87,8 +89,9 @@ def complete_summary_coverage(conn, node_ids, candidate_ids):
                WHEN s.id IS NULL OR s.id <= 0 OR s.type NOT IN ('integer', 'text')
                    OR CAST(s.id AS TEXT) != CAST(s.value AS TEXT) THEN 1
                WHEN s.source_type='messages' THEN m.store_id IS NULL
+                   OR (? IS NOT NULL AND m.conversation_id IS NOT ?)
                WHEN s.source_type='nodes' THEN s.id >= s.node_id
                ELSE 1 END)""",
-        (json.dumps(node_ids), json.dumps(candidate_ids)),
+        (json.dumps(node_ids), json.dumps(candidate_ids), conversation_id, conversation_id),
     ).fetchone()
     return (row[0], set(json.loads(row[1]))) if row and row[0] is not None else (None, set())
