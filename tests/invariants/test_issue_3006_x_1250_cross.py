@@ -46,7 +46,7 @@ def _prompt_digests(engine, prompt, source_rows, group_ids):
 
 
 @pytest.mark.issue(3006)
-def test_refused_replay_of_reowned_tool_group(pair, monkeypatch):
+def test_refused_replay_of_reowned_tool_group(pair, monkeypatch):  # noqa: F811 (the imported pytest fixture)
     build, _ = pair
     writer = build(SESSION)
     flush = _host_flush()
