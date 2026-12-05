@@ -13039,14 +13039,6 @@ class LCMEngine(
         return (generated_context_row, carried_tail, folded_source_store_id,
                 folded_result_index, folded_original_tail, tail_selected)
 
-    @staticmethod
-    def _has_independent_api_content(row):
-        api_content = row.get("api_content")
-        content = row.get("content")
-        return api_content is not None and not (
-            isinstance(api_content, str) and isinstance(content, str) and api_content.startswith(content)
-        )
-
     def _emit_summary_carrier(
         self, summary_message, leading_msg, result, tail_selected, summary_candidate, carried_tail, source_id=None,
     ) -> tuple[Optional[Dict[str, Any]], List[Dict[str, Any]]]:
