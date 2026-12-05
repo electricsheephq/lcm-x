@@ -788,6 +788,8 @@ def _auto_catchup(mod, engine, outbound):
         chunk_profile = command._chunk_current_profile(conn)
         assert summary_profile is not None, "automatic catch-up left no active summary profile"
         assert chunk_profile is not None, "automatic catch-up left no active chunk profile"
+        assert summary_profile["revision"] == "privacy:off", "automatic catch-up registered the wrong summary privacy revision"
+        assert chunk_profile["revision"] == "privacy:off", "automatic catch-up registered the wrong chunk privacy revision"
         summary_count = conn.execute(
             "SELECT COUNT(*) FROM lcm_embedding_vectors WHERE identity_hash = ?",
             (summary_profile["identity_hash"],),
