@@ -110,6 +110,52 @@ Cleanup apply is separately feature-gated. Never infer permission to enable it f
   in [Session lifecycle](session-lifecycle.md).
   The check scans at most 20,000 in-scope rows, the most recently written sessions first, and reports a partial count past that limit.
 - LOCAL catch-up: `/lcm status` exposes `embedding_incremental_last_pass`; doctor readiness includes the database's maintenance outcome. `model_preparing`, `model_unavailable`, `lease_held`, `circuit_open` and `row_backoff` describe deferred work; `no_progress`, `model_prepare_exhausted`, refusal/error or `queue_capacity_exhausted` need inspection. Summary coverage alone does not certify chunk coverage. Full-text recall remains available while semantic coverage is incomplete.
+- **A setting you added has no effect, and `ignored_config_yaml_lcm_keys` is
+  empty.** An empty ignore list only means nothing extra sits inside the top-level
+  `lcm:` section; it is not proof your key was recognized. A key nested under
+  `context:` (for example `context.lcm_context_threshold`) sits outside the section
+  the engine reads, so it is neither honored nor reported. Confirm the home and
+  spelling from `lcm_status.config_sources`, which names the exact source per field
+  (`env`, `config_yaml:lcm.context_threshold`, `config_yaml:compression.threshold`,
+  or `default`). Trust `config_sources` over `config.yaml` when the two disagree.
+- **`lifecycle_fragmentation` warns with `stale_lifecycle_current` /
+  `stale_lifecycle_finalized` counts that grow between restarts.** Expected
+  bookkeeping, not corruption: the lifecycle table keeps one row per conversation,
+  and a conversation that never ingested a message keeps a row pointing at a session
+  with no raw messages and no summary nodes. Confirm by the arithmetic —
+  `lifecycle_rows - distinct_message_sessions` approximates the stale count — and by
+  reading one sample session with `lcm_load_session`, which returns zero messages.
+  The rows are tiny and the report is read-only; leave them unless an explicit
+  backup-first cleanup flow exists. Unclean gateway shutdowns (SIGKILL, adapter
+  crash) skip the finalize step and add one row per restart, so a steadily rising
+  count points at the exit path, not at LCM. The count is self-limiting on
+  current versions: automatic GC for empty lifecycle rows is on by default
+  (`LCM_EMPTY_LIFECYCLE_GC_ENABLED=true`), firing at
+  `LCM_EMPTY_LIFECYCLE_GC_THRESHOLD` rows (default `200`) for rows at least
+  `LCM_EMPTY_LIFECYCLE_GC_MAX_AGE_HOURS` old (default `24`). A warn well under the
+  threshold is expected and needs no action; do not hand-prune ahead of it.
+- **A summary model that cannot produce valid summaries stalls compaction silently.**
+  `lcm_status` shows `last_compression_status` and `threshold_full_sweep.stop_reason`.
+  A `stop_reason` of `summary_result_rejected` means the summary route returned
+  output the engine could not use (empty, reasoning-only, integrity contract
+  violated, or not shorter than the source). The route is not retried immediately:
+  a `no_progress` hold blocks further attempts until its expiry (reported in
+  `lcm_status.no_progress_hold`), and `compression_count` stays at zero. The
+  route's circuit breaker also counts rejections against
+  `LCM_SUMMARY_CIRCUIT_BREAKER_REJECTION_THRESHOLD` (default 6). Diagnose by
+  checking `lcm_status.summary_route` (state, seconds_left, last_error_class,
+  provider, model) and the auxiliary compression model in `config.yaml`
+  (`auxiliary.compression.provider` / `auxiliary.compression.model`). The summary
+  model must be capable of producing structured output; a small free model may
+  reject every call. Fix the auxiliary model, not an LCM key.
+- **A model switch changes the window and the trigger together.** `LCM_MODEL_THRESHOLDS`
+  keys are substrings of the active route's model name, so a route that does not
+  match any key falls back to the global `lcm.context_threshold`. Switching from
+  a 1M model (keyed at 0.40, trigger ~419k) to a 262k model (unkeyed, 0.75,
+  trigger ~196k) drops the trigger by more than half. Read `lcm_status` after any
+  model change before assuming the previous pressure still applies. The configured
+  `configured_context_threshold` (the global) and the resolved `context_threshold`
+  (after model match) will differ whenever a key matched; they agree when none did.
 - Unbound status after restart: send a normal message, then check again.
 - `LCM shutdown drain timed out ... child=<12 hex> has up to N handed-over row(s) not yet stored ... (#2483)`: a delegated
   child's early store was still waiting on a busy database when the engine shut down. Those rows are lost only if
@@ -124,3 +170,17 @@ Cleanup apply is separately feature-gated. Never infer permission to enable it f
   a deterministic embedding-privacy configuration fault, not load shedding. Check the
   `LCM_SENSITIVE_PATTERNS` catalog (nonempty, recognized names) and whether the registered
   vector revision matches the current posture; re-run `/lcm embed warmup` after any change.
+- **Context-length probe failure silently quarters the trigger.** Hermes probes the
+  provider's `/v1/models` for the real window and caches it; when the entry omits
+  `context_length` the probe fails, Hermes warns once per model+endpoint and
+  assumes 256,000. LCM derives its trigger from that fallback, so a 1M route
+  compacts at roughly a quarter of the intended point (a 4x error) with no signal
+  beyond that log line. Read `lcm_status.context_length` and
+  `context_length_source` before trusting `threshold_tokens`; a value of exactly
+  256000 on a model you believe is larger is the tell. Pin `model.context_length`
+  in `config.yaml` to make it deterministic, in the same session you add any
+  provider whose model metadata is unknown. A delisted or renamed model fails this
+  probe every time, so a per-model `LCM_MODEL_THRESHOLDS` key alone does not
+  protect the trigger. Note also that `LCM_MODEL_THRESHOLDS` multiplies whatever
+  window the host resolved — the same key yields 419k on a correct 1M resolution
+  and 102k on a 256k fallback.
