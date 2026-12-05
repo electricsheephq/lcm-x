@@ -234,8 +234,9 @@ The manifest continues to declare all 16 tools.
 ### Raw-message dates
 
 - `LCM_EVENT_TIME_DATES` (default `true`) controls raw-message date filters in
-  `lcm_grep`, `lcm_recall`, and `lcm_load_session`, and the empty-day check of
-  `lcm_recent`. It uses host time when it is on or after January 1, 2000 UTC and
+  `lcm_grep`, `lcm_recall`, and `lcm_load_session`, and the by-day event-time
+  checks of `lcm_recent` (the empty-day check, and the replay check on days that
+  already have content). It uses host time when it is on or after January 1, 2000 UTC and
   at most five minutes after storage. Otherwise it uses stored time. Before
   verifying an empty day, `lcm_recent` checks raw messages in the family and
   along up to 256 recorded predecessor hops per family session; rows with a
@@ -244,6 +245,10 @@ The manifest continues to declare all 16 tools.
   out of time or an incomplete chain leaves an otherwise empty day uncertain.
   Set `false` to use stored time for the three tools' date filters and to check
   only the current conversation family, by stored time, for by-day coverage.
+  With the switch off, the opt-in summary event-time display
+  (`LCM_RECALL_SUMMARY_EVENT_TIME`) still shows event times read from host
+  observed times, while a time-bounded search uses stored time. So a summary can
+  show a day that a search bounded to that day does not return.
 
 ### Recall ranking
 
