@@ -1,0 +1,1 @@
+- Preserve sidecar-only Hermes user messages for recall and retain host user content through compaction and replay. Refs #3089, #3094.

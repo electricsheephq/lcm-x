@@ -112,6 +112,7 @@ from .ingest_protection import (
     sensitive_pattern_status,
 )
 from .plugin_identity import ENGINE_NAME, LEGACY_ENGINE_NAME, PLUGIN_NAME
+from .sidecar_ingest import SIDECAR_SESSION_PREFIX, persist_sidecar_messages
 from .tool_pairs import repair_tool_pairs
 from .runtime_identity import (
     _PLUGIN_ROOT,
@@ -156,8 +157,8 @@ from .reconcile import _COMPACTION_COMMIT_PROOF_METADATA_PREFIX, ReconcileMixin,
 from .reconcile import _HERMES_PRUNED_TOOL_PLACEHOLDER, _emission_identity, _strip_volatile_host_scaffolding
 from .reconcile import _hermes_salvage_protected_positions
 from .reconcile import (
-    _commit_proof_identity_digest, _emitted_user_replay_digest, _has_lossy_redacted_identity,
-    _merge_append_cut, _proof_user_identity,
+    _OOB_MESSAGE_BLOCK_MARKER, _commit_proof_identity_digest, _emitted_user_replay_digest,
+    _has_lossy_redacted_identity, _host_row_key, _merge_append_cut, _proof_user_identity,
 )
 from . import compaction
 from .compaction import CompactionMixin, select_oldest_leaf_chunk
@@ -1056,6 +1057,7 @@ class LCMEngine(
         # not session-scoped, so it is not cleared on session reset.
         self._ingest_failure_count = 0
         self._consecutive_ingest_failures = 0
+        self._sidecar_recovery_failures = (0, 0.0)
         # Proactive-recall injection telemetry (SPEC F). Store-scoped counters so
         # a session reset does not zero the operator's running totals; surfaced
         # through lcm_status. injected = a block was placed this assembly;
@@ -3142,6 +3144,128 @@ class LCMEngine(
         finally:
             sender_capture.retire(self, meta.get("turn_id"))
 
+    def _compress_placeholder(self, host, row):
+        """Keep protection rewrites and repair invalid Unicode before restoring host text."""
+        if self._replay_diff_requests_ingest_cleanup([host], [row]):
+            return canonical_value(row)
+        repaired = canonical_value(host)
+        if repaired is host:
+            return None
+        return self._user_replay_content(repaired, row)
+
+    @staticmethod
+    def _user_replay_content(host, occurrence):
+        """Copy the cached occurrence and replace the two host content fields."""
+        replay = dict(occurrence)
+        for key in ("content", "api_content"):
+            if key in host:
+                replay[key] = host[key]
+            else:
+                replay.pop(key, None)
+        return replay
+
+    @staticmethod
+    def _compress_generated_row(row, generated):
+        return id(row) in generated or LCMEngine._lcm_generated_marker(row)
+
+    def _keep_host_compress_rows(self, messages, result, *, no_progress=False):
+        """Restore host occurrences and retain LCM's protection rewrites."""
+        if result is messages or not isinstance(result, list):
+            return result
+
+        def address(row):
+            if row.get("role") == "tool" and row.get("tool_call_id"):
+                return ("tool", str(row["tool_call_id"]))
+            if _valid_uid(uid := row.get("message_uid")):
+                return ("uid", uid)
+            if row.get("_row_id") is not None:
+                return ("row", str(row["_row_id"]))
+            return tuple(_host_row_key(row) or ())
+
+        def compatible(host, row):
+            left, right = address(host), address(row)
+            return not left or not right or left[0] != right[0] or left == right
+
+        def positions(rows):
+            groups = defaultdict(list)
+            for index, row in enumerate(rows):
+                if isinstance(row, dict) and (no_progress or row.get("role") == "user"):
+                    groups[row.get("role")].append(index)
+            return groups
+
+        # Match surviving occurrences by object, address and content in that order.
+        # A role's remaining ordinal is usable when its aligned counts and anchors agree.
+        generated = self._generated_ignored_active_replay_placeholder_message_ids.copy()
+        generated.update(id(candidate.get("row")) for candidate in getattr(self, "_pending_emission_candidates", None) or ())
+        recovered_rows = getattr(self._thread_context, "recovered_head_copy_rows", None) or ()
+        if (fit := getattr(self, "_survival_fit_emission", None)) is not None:
+            generated.add(id(fit.get("row")))
+        replacements = {}
+        returned_roles = positions(result)
+        for role, incoming in positions(messages).items():
+            outgoing = returned_roles[role]
+            matched = {}
+            used = set()
+            for key in (id, address, _emission_identity):
+                left, right = defaultdict(list), defaultdict(list)
+                for index in incoming:
+                    if index not in used and (value := key(messages[index])):
+                        left[value].append(index)
+                for index in outgoing:
+                    if index not in matched and (value := key(result[index])):
+                        right[value].append(index)
+                for value in left.keys() & right.keys():
+                    if len(left[value]) == len(right[value]) and (key is not address or len(left[value]) == 1):
+                        for source, target in zip(left[value], right[value]):
+                            if key is id or compatible(messages[source], result[target]):
+                                matched[target] = source
+                                used.add(source)
+            if len(incoming) == len(outgoing) and all(
+                target not in matched or matched[target] == source for source, target in zip(incoming, outgoing)
+            ):
+                for source, target in zip(incoming, outgoing):
+                    if target in matched or not compatible(messages[source], result[target]):
+                        continue
+                    if role == "user" and (
+                        self._message_replay_identity(messages[source]) != self._message_replay_identity(result[target])
+                    ):
+                        continue
+                    matched[target] = source
+            for target, source in matched.items():
+                host, row = messages[source], result[target]
+                if id(row) in recovered_rows or self._compress_generated_row(row, generated):
+                    continue
+                if role != "user":
+                    cleaned_host = _clean_active_assistant_message(host) or host
+                    restored = host if self._compression_rows_equal(row, cleaned_host) else row
+                    repaired = canonical_value(restored)
+                    if repaired is not row:
+                        replacements[target] = repaired
+                    continue
+                if host is row:
+                    continue
+                content = (host.get("content"), host.get("api_content"))
+                canonical = tuple(canonical_value(value) for value in content)
+                if canonical != content and canonical == (row.get("content"), row.get("api_content")):
+                    replacements[target] = canonical_value(row)
+                    continue
+                placeholder = self._compress_placeholder(host, row)
+                if placeholder is not None:
+                    replacements[target] = placeholder
+                else:
+                    restored = self._user_replay_content(host, row)
+                    if no_progress and restored == host:
+                        replacements[target] = host
+                    elif restored != row:
+                        replacements[target] = restored
+        if replacements:
+            result = [replacements.get(index, row) for index, row in enumerate(result)]
+        if no_progress and messages and result == messages:
+            return messages  # Hermes skips the boundary on equality, even for copies.
+        if messages and len(result) == len(messages) and all(row is host for row, host in zip(result, messages)):
+            return messages
+        return result
+
     @wraps(CompactionMixin.compress)
     def compress(self, messages, *args, **kwargs):
         # All compaction routes converge here, with the original host list still available.
@@ -3149,7 +3273,17 @@ class LCMEngine(
         if outermost:
             self._rollup_compaction.scopes = set()
         try:
-            result = super().compress(messages, *args, **kwargs)
+            # Share the actual admission decision with the backstop after the pass.
+            admission = []
+            # Keep recovered originals alive through both host restoration calls.
+            previous = getattr(self._thread_context, "recovered_head_copy_rows", None)
+            self._thread_context.recovered_head_copy_rows = {}
+            try:
+                result = super().compress(messages, *args, **kwargs, _lcm_admission=admission)
+                if admission != [True]:
+                    result = self._keep_host_compress_rows(messages, result)
+            finally:
+                self._thread_context.recovered_head_copy_rows = previous
         finally:
             if outermost:
                 scopes = self._rollup_compaction.scopes
@@ -5672,6 +5806,9 @@ class LCMEngine(
                 return False
             self._queue_cold_session_tail(messages, session_id=session_id,
                 conversation_id=off_current_normal_conversation_id, source=off_current_source, error=exc)
+            self._queue_cold_session_tail(messages, session_id=session_id,
+                conversation_id=off_current_normal_conversation_id, source=off_current_source, error=exc,
+                sidecars_only=True)
             self._ledger_count("ledger.tail.busy_at_end")
             logger.warning(
                 "LCM session-end raw-message ingest skipped due to SQLite lock; retry pending at the next session start or "
@@ -5793,6 +5930,10 @@ class LCMEngine(
                         return
                     self._warn_session_end_unstored(session_id, messages, "off_current_suffix_append_failed")
                     raise
+            self._persist_ingest_sidecars(
+                session_id, off_current_normal_conversation_id, off_current_source, messages,
+                busy_timeout=_SESSION_END_BUSY_TIMEOUT_MS,
+            )
             try:
                 state = self._lifecycle.get_by_conversation(off_current_normal_conversation_id)
                 frontier_store_id = state.current_frontier_store_id if state is not None else 0
@@ -6153,6 +6294,8 @@ class LCMEngine(
                     raise
                 self._queue_cold_session_tail(messages, session_id=session_id,
                     conversation_id=self._conversation_id, source=self._session_platform, error=exc)
+                self._queue_cold_session_tail(messages, session_id=session_id,
+                    conversation_id=self._conversation_id, source=self._session_platform, error=exc, sidecars_only=True)
                 self._ledger_count("ledger.tail.busy_at_end")
                 return
         else:
@@ -6176,6 +6319,10 @@ class LCMEngine(
             # cursor indexes compress()'s output, so skip the re-ingest. Still
             # finalize: the end may be a real exit after a cancelled commit, and
             # the compression start rebinds this session's own frontier (C3).
+            self._persist_ingest_sidecars(
+                session_id, self._conversation_id, self._session_platform, messages,
+                busy_timeout=_SESSION_END_BUSY_TIMEOUT_MS,
+            )
             self._frontier_holder().mark_end_consumed(proof)  # one-shot; a second identical end re-ingests
             try:
                 with _temporary_sqlite_busy_timeout(
@@ -6259,6 +6406,9 @@ class LCMEngine(
                                      == messages[self._ingest_cursor:])
                                 for t in self._pending_session_tails):
                             self._warn_session_end_unstored(session_id, messages, "foreground_ingest_busy_unqueued")
+                        self._queue_cold_session_tail(messages, session_id=session_id,
+                            conversation_id=self._conversation_id, source=self._session_platform, error=exc,
+                            sidecars_only=True)
                         self._ledger_count("ledger.tail.busy_at_end")
                         logger.warning(
                             "LCM session-end raw-message ingest skipped due to SQLite lock after short wait; "
@@ -6319,6 +6469,10 @@ class LCMEngine(
             if _is_sqlite_locked_error(exc):
                 if not ingest_finished and not fully_stored() and len(self._pending_session_tails) == pending_before:
                     self._warn_session_end_unstored(session_id, messages, "foreground_flush_locked")
+                if not ingest_finished:
+                    self._queue_cold_session_tail(messages, session_id=session_id,
+                        conversation_id=self._conversation_id, source=self._session_platform, error=exc,
+                        sidecars_only=True)
                 logger.warning(
                     "LCM session-end ingest/finalize skipped due to SQLite lock before bounded flush: %s%s",
                     exc,
@@ -6697,6 +6851,10 @@ class LCMEngine(
 
     def get_status(self) -> Dict[str, Any]:
         status = super().get_status()
+        sidecar_failure_count, last_sidecar_failure_at = self._sidecar_recovery_failures
+        if sidecar_failure_count:
+            status["sidecar_recovery_failure_count"] = sidecar_failure_count
+            status["sidecar_recovery_last_failure_at"] = last_sidecar_failure_at
         status["ingest_ledger"] = dict(getattr(self, "_ingest_ledger_counters", {}))
         try:
             status["ingest_lock"] = self._ingest_lock_status()
@@ -7232,6 +7390,7 @@ class LCMEngine(
         host_messages: List[Dict[str, Any]],
         cached: List[Dict[str, Any]],
         fresh: List[Dict[str, Any]],
+        snapshot: Optional[List[Dict[str, Any]]] = None,
     ) -> List[Dict[str, Any]]:
         """#772: a stub and its payload share an identity, so the cache would resurrect a host-held stub.
         #773: the host's pruned-tool placeholder shares its stored row's identity too, so the host keeps it."""
@@ -7258,10 +7417,11 @@ class LCMEngine(
                 if row is host or id(row) in generated_ids:
                     continue
                 # Preflight can see a row before Hermes stamps its host fields, and the host
-                # can later drop one. The engine writes only excluded keys on a kept row.
-                for key in [key for key in row if key not in excluded and key not in host]:
+                # can later drop one. User replay also retains its ingest observation.
+                kept_keys = excluded | {"observed_at"} if row.get("role") == "user" else excluded
+                for key in row.keys() - kept_keys - host.keys():
                     del row[key]
-                row.update((key, value) for key, value in host.items() if key not in excluded)
+                row.update((key, value) for key, value in host.items() if key not in kept_keys)
                 if not normalize_content_value(host.get("content")) and not normalize_content_value(row.get("content")):
                     # The replay identity reads "", None and no content as the same: keep the host's form.
                     if "content" in host:
@@ -7275,14 +7435,25 @@ class LCMEngine(
             sync_cached_host_metadata(
                 host_messages, current, generated_ids,
             )
-        # The copy loop captured the old fields. Hash the refreshed view on this pass
-        # so the next identical replay does not appear to change.
-        for row in current:
-            self._no_progress_public_rows[id(row)] = {
-                key: value for key, value in row.items()
-                if key != "timestamp" and not str(key).startswith("_")
-            }
-        return current
+        view = current
+        compressing = getattr(self._thread_context, "foreground_budget", None) is not None
+        if len(host_messages) == len(cached) and compressing:
+            for index, (host, row) in enumerate(zip(host_messages, current)):
+                if (host is row or host.get("role") != "user" or row.get("role") != "user"
+                        or self._compress_generated_row(row, generated_ids)):
+                    continue
+                placeholder = self._compress_placeholder(host, row)
+                restored = self._user_replay_content(host, row) if placeholder is None else placeholder
+                if view is current:
+                    view = current.copy()
+                current[index] = restored
+                view[index] = dict(restored)
+        if snapshot is not None:
+            snapshot.extend(current)
+        # Hash the refreshed cache and returned view, using their own object identities.
+        for row in (*current, *view) if view is not current else current:
+            self._no_progress_public_rows[id(row)] = self._public_compression_row(row)
+        return view
 
     def _cached_active_replay_messages(
         self,
@@ -7293,17 +7464,16 @@ class LCMEngine(
         if identities == getattr(self, "_last_active_replay_source_identities", None):
             cached = getattr(self, "_last_active_replay_messages", None)
             if cached is not None:
+                snapshot = []
                 current = self._keep_host_held_stubs(
                     original_messages,
                     self._copy_active_replay_messages_preserving_generated_ids(cached),
                     original_messages if fresh_replay_messages is None else fresh_replay_messages,
+                    snapshot,
                 )
-                self._last_active_replay_messages = current
-                self._refresh_generated_active_replay_placeholder_retention(
-                    original_messages,
-                    current,
-                )
-                self._observe_no_progress_replay(original_messages, current)
+                self._last_active_replay_messages = snapshot
+                self._refresh_generated_active_replay_placeholder_retention(original_messages, snapshot)
+                self._observe_no_progress_replay(original_messages, snapshot)
                 return current
         return None
 
@@ -8257,6 +8427,23 @@ class LCMEngine(
             self._raise_ingest_busy(exc)
             logger.warning("LCM todo replay link write failed (%s)", type(exc).__name__)
 
+    def _persist_ingest_sidecars(self, session_id, conversation_id, source, messages, *args,
+                                 busy_timeout=None, retry_store=None):
+        try:
+            store = self._store if retry_store is None else retry_store
+            persist_sidecar_messages(store, session_id, conversation_id, source, messages, *args,
+                                     ignore_message=self._matches_ignore_message_patterns, busy_timeout=busy_timeout)
+        except Exception as exc:
+            count, _ = self._sidecar_recovery_failures
+            self._sidecar_recovery_failures = (count + 1, time.time())
+            if self._claim_session_diagnostic(("sidecar-ingest", session_id)):
+                logger.warning("LCM sidecar recovery failed for session=%s", session_id)
+            if retry_store is not None:
+                raise
+            if (busy_timeout is not None or self._session_end_flush_active) and _is_ingest_busy_error(exc):
+                self._queue_cold_session_tail(messages, session_id=session_id, conversation_id=conversation_id,
+                                              source=source, error=exc, sidecars_only=True)
+
     @_uid_recognition_pass
     def _ingest_messages(
         self,
@@ -8416,6 +8603,16 @@ class LCMEngine(
                                     if self._ingest_ledger_attempt is not None:
                                         self._write_ingest_ledger(self._ingest_ledger_attempt, after_commit, attribution)
                                     self._link_stored_todo_replays(messages, prepared.get("stored_at", {}))
+
+                                    @lru_cache(maxsize=1)
+                                    def replay_store_ids():
+                                        return self._get_store_id_map_for_messages(messages)
+
+                                    stored_at = prepared.get("stored_at", {})
+                                    self._persist_ingest_sidecars(
+                                        self._session_id, self._conversation_id, self._session_platform, messages,
+                                        lambda i: stored_at.get(i) or replay_store_ids().get(id(messages[i])),
+                                    )
                                     self._store._finish_ingest_prelock()
                                     break
                                 except BaseException as error:
@@ -8528,7 +8725,10 @@ class LCMEngine(
                             self._queue_cold_session_tail(messages, session_id=self._session_id,
                                 conversation_id=self._conversation_id, source=self._session_platform, error=frozen_error)
                         if frozen_replay is not None:
-                            return frozen_replay  # Classification proved there is no tail to freeze.
+                            self._queue_cold_session_tail(messages, session_id=self._session_id,
+                                conversation_id=self._conversation_id, source=self._session_platform, error=exc,
+                                sidecars_only=True)
+                            return frozen_replay  # Classification proved there are no new host rows.
                     self._frontier.needs_reconcile = True
                     raise  # The existing ingest/compress caller records the failure.
                 finally:
@@ -11898,7 +12098,7 @@ class LCMEngine(
             # Dedupe: skip anything already represented in the active context —
             # the current session (its summary prefix + recent tail window) and
             # any summary node already placed in the prefix.
-            if hit.get("from_current_session"):
+            if hit.get("from_current_session") or str(hit.get("session_id") or "").startswith(SIDECAR_SESSION_PREFIX):
                 continue
             node_id = hit.get("node_id")
             if node_id is not None and node_id in active_node_ids:
@@ -12863,6 +13063,7 @@ class LCMEngine(
             and tail_selected
             and tail_selected[0].get("role") == "user"
             and isinstance(tail_selected[0].get("content"), str)
+            and not self._has_independent_api_content(tail_selected[0])
             and any(message.get("role") == "user" for message in tail_selected[1:])
         ):
             # This shape deliberately matches Hermes _merge_consecutive_users;
@@ -12897,7 +13098,7 @@ class LCMEngine(
         survival fit's split does (site 18), the row keeps no carrier identity or address and gets back the
         single proven host uid; the carrier's API-side content is not the row's either."""
         remainder = self._carried_user_text(row, store_id)
-        if remainder is None:
+        if remainder is None or self._has_independent_api_content(row):
             return row
         unwrapped = {key: value for key, value in row.items() if key != "api_content"}
         unwrapped["content"] = remainder
@@ -13780,23 +13981,32 @@ class LCMEngine(
             message.get("observed_at") if stored else _normalize_observed_at(message.get("timestamp")),
         )
 
-    def _queue_cold_session_tail(self, view, *, session_id, conversation_id, source, error, fallback_lineage=None):
+    def _queue_cold_session_tail(self, view, *, session_id, conversation_id, source, error, fallback_lineage=None, sidecars_only=False):
+        # Preserve host-only retries when the view cannot contain a recoverable sidecar.
+        if sidecars_only and not any(
+            row.get("role") == "user" and isinstance(api := row.get("api_content"), str)
+            and _OOB_MESSAGE_BLOCK_MARKER in api and api != row.get("content") for row in view
+        ):
+            return
         tail = dict(kind="cold", store=self._store, hermes_home=str(self._hermes_home or ""), session_id=session_id,
                     conversation_id=conversation_id, source=source, view=copy.deepcopy(view),
                     context_window_tokens=self._store.get_context_window_tokens(session_id))
+        if sidecars_only:  # Absent means False, so a full cold tail keeps main's shape.
+            tail["sidecars_only"] = True
         if fallback_lineage is not None:
             tail["fallback_lineage"] = fallback_lineage
         if not any(self._tail_key(old) == self._tail_key(tail) for old in self._pending_session_tails):
             self._pending_session_tails.append(tail)
             self._ledger_count("ledger.tail.queued.cold." + type(error).__name__)
-        logger.warning("LCM session-end cold tail retry pending (%s)", type(error).__name__)
+        if not sidecars_only:
+            logger.warning("LCM session-end cold tail retry pending (%s)", type(error).__name__)
         maintenance_scheduler._PENDING_TAIL_ENGINES.add(self)
 
     @staticmethod
     def _tail_key(tail):
         if tail.get("kind") == "cold":
-            return ("cold", tail["store"].db_path, tail["hermes_home"], tail["session_id"], tail["conversation_id"],
-                    tail["view"], tail.get("fallback_lineage"))
+            return ("cold", tail.get("sidecars_only", False), tail["store"].db_path, tail["hermes_home"],
+                    tail["session_id"], tail["conversation_id"], tail["view"], tail.get("fallback_lineage"))
         return (tail.get("kind", "warm"), tail["store"].db_path, *(tail[key] for key in (
             "session_id", "conversation_id", "after_store_id", "messages", "metadata_messages")))
 
@@ -13925,6 +14135,10 @@ class LCMEngine(
                 and tail["hermes_home"] == str(self._hermes_home or ""))
 
     def _retry_cold_tail(self, tail, *, sibling, deadline=None):
+        if tail.get("sidecars_only"):
+            self._persist_ingest_sidecars(tail["session_id"], tail["conversation_id"], tail["source"], tail["view"],
+                                          retry_store=tail["store"])
+            return True
         tail.pop("kept_on_conflict", None)
         if tail["store"]._conn is None:
             self._ledger_count("ledger.tail.cold_store_unbound")
@@ -14218,6 +14432,8 @@ class LCMEngine(
                                      outcome_reason="pending_tail_dropped_at_exit") -> None:
         counts = {}
         for tail in self._pending_session_tails:
+            if tail.get("sidecars_only"):
+                continue
             why, remaining = reason, len(tail["view"] if tail.get("kind") == "cold" else tail["messages"])
             if (tail.get("kind") == "cold" and tail.get("kept_on_conflict")
                     and tail["store"]._write_lock.acquire(blocking=False)):
