@@ -25,14 +25,20 @@ def _binary() -> str:
 
 def _oauth_token() -> str:
     keychain = Path(pwd.getpwuid(os.getuid()).pw_dir) / "Library" / "Keychains" / "login.keychain-db"
-    raw = subprocess.run(["security", "find-generic-password", "-s", "Claude Code-credentials",
-                          "-a", getpass.getuser(), "-w", str(keychain)], capture_output=True, text=True, timeout=20)
-    if raw.returncode != 0:
-        raise LaneError("keychain item 'Claude Code-credentials' not readable")
+    argv = ["security", "find-generic-password", "-s", "Claude Code-credentials",
+            "-a", getpass.getuser(), "-w", str(keychain)]
+    try:
+        raw = subprocess.run(argv, capture_output=True, text=True, timeout=20)
+    except (subprocess.TimeoutExpired, OSError):
+        raw = None
+    if raw is None or raw.returncode != 0:
+        raise LaneError("keychain item 'Claude Code-credentials' not readable") from None
     try:
         return json.loads(raw.stdout)["claudeAiOauth"]["accessToken"]
     except (ValueError, KeyError, TypeError):
-        raise LaneError("keychain item has no claudeAiOauth.accessToken")
+        pass
+    # Raise outside the handler so the lookup exception is absent even from __context__.
+    raise LaneError("keychain item has no claudeAiOauth.accessToken") from None
 
 
 def _cwd_base() -> Path:
@@ -79,25 +85,28 @@ class ClaudeLane(Lane):
         except OSError as exc:
             raise LaneError(f"cannot create Claude working directory under {base}: {exc.strerror}") from exc
         try:
-            fresh_empty = not any(cwd.iterdir())
-            if not fresh_empty:
-                raise LaneError("new Claude working directory is not empty")
-            p = subprocess.run([self.bin, *flags, system], cwd=cwd, input="\n\n".join(user_parts),
-                               capture_output=True, encoding="utf-8", env=env, timeout=CALL_TIMEOUT_S)
+            try:
+                fresh_empty = not any(cwd.iterdir())
+                if fresh_empty:
+                    p = subprocess.run([self.bin, *flags, system], cwd=cwd, input="\n\n".join(user_parts),
+                                       capture_output=True, encoding="utf-8", env=env, timeout=CALL_TIMEOUT_S)
+            finally:
+                shutil.rmtree(cwd, ignore_errors=True)
+                cwd_removed = not cwd.exists()
         except subprocess.TimeoutExpired:
-            raise LaneError(f"timeout after {CALL_TIMEOUT_S}s", CALL_TIMEOUT_S)
-        finally:
-            shutil.rmtree(cwd)
+            raise LaneError(f"timeout after {CALL_TIMEOUT_S}s (cwd_removed={cwd_removed})", CALL_TIMEOUT_S)
+        if not fresh_empty:
+            raise LaneError(f"new Claude working directory is not empty (cwd_removed={cwd_removed})")
         dt = round(time.monotonic() - t0, 2)
         try:
             out = json.loads(p.stdout)
         except ValueError:
-            raise LaneError(f"claude exit {p.returncode}: {(p.stderr or p.stdout)[-300:]}", dt)
+            raise LaneError(f"claude exit {p.returncode} (cwd_removed={cwd_removed}): {(p.stderr or p.stdout)[-300:]}", dt)
         if p.returncode != 0 or out.get("is_error"):
-            raise LaneError(f"claude exit {p.returncode}: {str(out.get('result'))[:300]}", dt)
+            raise LaneError(f"claude exit {p.returncode} (cwd_removed={cwd_removed}): {str(out.get('result'))[:300]}", dt)
         return Reply(out.get("result") or "", {
             "lane_model": MODEL, "latency_s": dt, "cli": self.bin, "max_tokens_enforced": False,
             "flags": flags, "system_prompt_sha256": hashlib.sha256(system.encode("utf-8")).hexdigest(),
             "system_prompt_length": len(system), "cwd": str(cwd), "cwd_base": str(base),
-            "cwd_fresh_empty": fresh_empty, "child_home": str(self.home),
+            "cwd_fresh_empty": fresh_empty, "cwd_removed": cwd_removed, "child_home": str(self.home),
             "usage": out.get("usage"), "models_used": list((out.get("modelUsage") or {}).keys())})

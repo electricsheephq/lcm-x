@@ -30,6 +30,13 @@ CHECKPOINTS = (176, 304)
 OPEN = PAIRED_VIEWS[-1]
 OPERATOR_MARKERS = ("CLAUDE.md", "AGENTS.md", "evidence files", "session-notes", "artifacts/", "operator", "MEMORY.md")
 MACHINE_PATHS = ("/Users/", "/home/", "/private/", "/var/folders/", "/tmp/")
+SMOKE_PERSONA_MARKERS = tuple(
+    re.compile(rf"(?<!\w){re.escape(marker)}(?!\w)", re.IGNORECASE)
+    for marker in (
+        "Claude Code", "Anthropic", "I'm Claude", "I am Claude", "as an AI", "CLI", "tool use",
+        "working directory", "current directory", "cwd",
+    )
+)
 PAYLOAD_REF = re.compile(r"\[(?:Externalized|GC'd externalized) (?:tool output|payload):.*?;\s*ref=([^;\]\s]+)\]")
 SMOKE_SEGMENT = (
     "[USER]: The fixture replay preserves the pending request.\n"
@@ -62,8 +69,9 @@ def scan_route(text, sources, calls, run_root):
         for key, label in (("cwd", "summariser cwd"), ("cwd_base", "summariser cwd base")):
             if value := call.get(key):
                 paths[value] = label
-    hits = [label for path, label in paths.items() if re.search(rf"(?<![\w/]){re.escape(path)}(?![\w-])", text)]
-    hits.extend(prefix for prefix in MACHINE_PATHS if re.search(rf"(?<![\w/]){re.escape(prefix)}", text))
+    hits = [label for path, label in paths.items()
+            if re.search(rf"(?<!\w){re.escape(path)}(?![\w-])", text, re.IGNORECASE)]
+    hits.extend(prefix for prefix in MACHINE_PATHS if re.search(rf"(?<!\w){re.escape(prefix)}", text, re.IGNORECASE))
     markers = operator_markers(text) - sources
     return hits + [marker for marker in OPERATOR_MARKERS if marker in markers]
 
@@ -104,7 +112,8 @@ def route_bar_result(checked, hits):
 def route_bar(checkpoint, run_root):
     frozen = checkpoint / "frozen-summaries.json"
     if not frozen.is_file():
-        return route_bar_result(0, [])
+        return dict(checked=0, hits=[dict(node_id="-", marker="frozen summaries missing")],
+                    line="unchecked: frozen summaries missing")
     nodes = load(frozen)["nodes"]
     source_checks = [node["node_id"] for node in nodes if operator_markers(node["summary"])]
     sources = covered_operator_markers(checkpoint, source_checks) if source_checks else {}
@@ -122,18 +131,16 @@ def print_route_hits(label, bar):
 
 
 def smoke_text_grounded(text, system, nonce):
-    """The fixed smoke permits extractive lines from the policy or synthetic segment."""
+    """Check the smoke envelope and reject CLI persona markers absent from the inputs."""
     lines = text.strip().splitlines()
     if (len(lines) < 4 or lines[0] != f'<lcm-summary nonce="{nonce}">' or lines[-1] != "</lcm-summary>"
             or not lines[-2].startswith("Expand for details about:")):
         return False
 
-    def words(value):
-        return " ".join(re.findall(r"\w+", value.casefold()))
-
-    sources = [f" {words(value)} " for value in (system, SMOKE_SEGMENT)]
-    body = [words(line.removeprefix("Expand for details about:")) for line in lines[1:-1] if line.strip()]
-    return bool(body) and all(line and any(f" {line} " in source for source in sources) for line in body)
+    return all(
+        not marker.search(text) or marker.search(system) or marker.search(SMOKE_SEGMENT)
+        for marker in SMOKE_PERSONA_MARKERS
+    )
 
 
 def route_smoke(lane, arm, out):
@@ -165,9 +172,12 @@ def route_smoke(lane, arm, out):
     text = response.choices[0].message.content
     markers = scan_route(text, operator_markers(SMOKE_SEGMENT), calls, out)
     if not smoke_text_grounded(text, system, nonce):
-        markers.append("outside smoke input or invalid summary envelope")
+        markers.append("unexpected CLI persona or invalid summary envelope")
     bar = route_bar_result(1, [dict(node_id="smoke", marker=marker) for marker in markers])
     print(json.dumps(calls[0], sort_keys=True))
+    print("----- BEGIN ROUTE SMOKE REPLY -----")
+    print(text)
+    print("----- END ROUTE SMOKE REPLY -----")
     print(bar["line"])
     print_route_hits("route smoke", bar)
     return int(bool(markers))

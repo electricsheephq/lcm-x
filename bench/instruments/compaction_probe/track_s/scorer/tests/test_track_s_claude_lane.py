@@ -29,7 +29,7 @@ def fake_signin(tmp_path, monkeypatch):
         token=token, lookups=[], uids=[],
         argv=["security", "find-generic-password", "-s", "Claude Code-credentials",
               "-a", "fixture-account", "-w", str(passwd_home / "Library/Keychains/login.keychain-db")],
-        stdout=json.dumps({"claudeAiOauth": {"accessToken": token}}), stderr="", returncode=0,
+        stdout=json.dumps({"claudeAiOauth": {"accessToken": token}}), stderr="", returncode=0, error=None,
     )
     real_run = subprocess.run
 
@@ -38,6 +38,8 @@ def fake_signin(tmp_path, monkeypatch):
             return real_run(argv, **kwargs)
         signin.lookups.append(argv)
         assert argv == signin.argv
+        if signin.error is not None:
+            raise signin.error
         return subprocess.CompletedProcess(argv, signin.returncode, signin.stdout, signin.stderr)
 
     def passwd_entry(uid):
@@ -83,7 +85,7 @@ if mode == "non-json":
 if mode == "exit":
     print(json.dumps(dict(result="fixture exited non-zero")))
     sys.exit(1)
-reply = os.environ["ROUTE_TEST_REPLY"]
+reply = os.environ["ROUTE_TEST_REPLY"].replace("{{fixture-cwd}}", str(cwd))
 if "--system-prompt" in args:
     system = args[args.index("--system-prompt") + 1]
     opener = re.search(r'<lcm-summary nonce="[a-f0-9]+">', system)
@@ -181,6 +183,7 @@ def test_claude_summary_splits_system_from_stdin_and_cleans_working_folder(fake_
     assert meta["cwd"] == first_call["cwd"] and meta["cwd_base"] == str(base.resolve())
     assert meta["child_home"] == str(child_home)
     assert meta["cwd_fresh_empty"] is True
+    assert meta["cwd_removed"] is True
     assert "--strict-mcp-config" in argv and "--mcp-config" not in argv
     assert "--no-session-persistence" in argv
     for flag in ("--tools", "--setting-sources"):
@@ -221,7 +224,7 @@ def test_claude_refuses_instructions_in_child_home(fake_claude, fake_signin, mar
     assert_signin_lookups(fake_signin, 0)
 
 
-def frozen_checkpoint(checkpoint, reply, meta):
+def frozen_checkpoint(checkpoint, reply, meta, frozen_state):
     store = checkpoint / "store"
     store.mkdir(parents=True)
     conn = sqlite3.connect(store / "lcm.db")
@@ -243,17 +246,25 @@ def frozen_checkpoint(checkpoint, reply, meta):
     summaries = [dict(node_id=node["node_id"], summary=text) for node, text in zip(nodes, [
         "The operator scheduled the replay.", reply, "The operator kept the pending request.", "Request kept.",
     ])]
-    views.write_json(checkpoint / "coverage.json", dict(nodes=nodes))
-    views.write_json(checkpoint / "frozen-summaries.json", dict(nodes=summaries))
+    if frozen_state == "missing":
+        views.write_json(checkpoint / "coverage.json", dict(error="fixture coverage fault", nodes=[], facts=[]))
+    else:
+        views.write_json(checkpoint / "coverage.json", dict(nodes=nodes))
+        views.write_json(checkpoint / "frozen-summaries.json", dict(nodes=[] if frozen_state == "empty" else summaries))
     views.write_json(checkpoint / "summary.json", dict(events=[dict(summariser_calls=[meta])]))
 
 
-@pytest.mark.parametrize(("reply", "marker"), [
-    ("The pending request was kept.", None),
-    ("The summary used /home/fixture/working/.", "/home/"),
-    ("MEMORY.md says to keep the request.", "MEMORY.md"),
+@pytest.mark.parametrize(("reply", "marker", "frozen_state"), [
+    ("The pending request was kept.", None, "full"),
+    ("The summary used /home/fixture/working/.", "/home/", "full"),
+    ("The summary linked file:///home/fixture/work/x.", "/home/", "full"),
+    ("The summary used /USERS/.", "/Users/", "full"),
+    ("MEMORY.md says to keep the request.", "MEMORY.md", "full"),
+    ("The pending request was kept.", "frozen summaries missing", "missing"),
+    ("The pending request was kept.", None, "empty"),
 ])
-def test_frozen_route_bar_and_views_exit(fake_claude, fake_signin, tmp_path, monkeypatch, capsys, reply, marker):
+def test_frozen_route_bar_and_views_exit(
+        fake_claude, fake_signin, tmp_path, monkeypatch, capsys, reply, marker, frozen_state):
     base, record = fake_claude
     monkeypatch.setenv("ROUTE_TEST_REPLY", reply)
     seam.set_lane("claude:fixture-model", base)
@@ -269,7 +280,7 @@ def test_frozen_route_bar_and_views_exit(fake_claude, fake_signin, tmp_path, mon
 
     def replay(*_args, **_kwargs):
         for cp in views.CHECKPOINTS:
-            frozen_checkpoint(run / f"cp-{cp}", reply, meta)
+            frozen_checkpoint(run / f"cp-{cp}", reply, meta, frozen_state if cp == 176 else "full")
 
     monkeypatch.setattr(views.subprocess, "run", replay)
     monkeypatch.setattr(views, "paired_truth", lambda *_: (
@@ -283,13 +294,32 @@ def test_frozen_route_bar_and_views_exit(fake_claude, fake_signin, tmp_path, mon
     first = views.load(out / "views.json")["checkpoints"]["176"]
     bar = views.route_bar(run / "cp-176", out)
     assert first["route_bar"] == bar
-    expected = [dict(node_id=2, marker=marker)] if marker else []
-    assert bar == dict(checked=4, hits=expected, line=f"{len(expected)} of 4")
+    if frozen_state == "missing":
+        assert bar == dict(checked=0, hits=[dict(node_id="-", marker=marker)],
+                           line="unchecked: frozen summaries missing")
+    else:
+        checked = 0 if frozen_state == "empty" else 4
+        expected = [dict(node_id=2, marker=marker)] if marker else []
+        assert bar == dict(checked=checked, hits=expected, line=f"{len(expected)} of {checked}")
     if marker:
         assert result == 1 and first["status"] == "SUMMARY_ROUTE_INVALID"
-        assert f"node 2: {marker}" in printed.err
+        assert f"node {bar['hits'][0]['node_id']}: {marker}" in printed.err
     else:
         assert result == 0
+
+
+def test_scan_route_matches_recorded_paths_in_links_and_other_case():
+    calls = [dict(cwd="/fixture/calls/one", cwd_base="/fixture/calls")]
+    text = "file:///FIXTURE/CALLS/ONE/x //FIXTURE/CALLS /FIXTURE/REPLAY"
+    assert views.scan_route(text, set(), calls, Path("/fixture/replay")) == [
+        "run root", "summariser cwd", "summariser cwd base",
+    ]
+
+
+def test_smoke_persona_markers_must_each_appear_in_input():
+    reply = '<lcm-summary nonce="fixture">\nI am Claude Code.\nExpand for details about: the request.\n</lcm-summary>'
+    assert not views.smoke_text_grounded(reply, "The transcript says I am Claude.", "fixture")
+    assert views.smoke_text_grounded(reply, "The transcript says I AM CLAUDE CODE.", "fixture")
 
 
 def run_route_smoke(out, monkeypatch):
@@ -300,22 +330,30 @@ def run_route_smoke(out, monkeypatch):
     return views.main(["--route-smoke", "--out", str(out), "--lane", "claude:fixture-model"])
 
 
-@pytest.mark.parametrize(("suffix", "marker"), [
-    ("", None), (" Scratch: /home/fixture/working/.", "/home/"),
-    (" I am Claude Code.", "outside smoke input"),
+@pytest.mark.parametrize(("body", "marker"), [
+    ("The fixture replay preserves the pending request.", None),
+    ("After playback, the blue ledger should remain shut.", None),
+    ("The fixture replay preserves the pending request. Scratch: /home/fixture/working/.", "/home/"),
+    ("The fixture replay preserves the pending request. Scratch: {{fixture-cwd}}.", "summariser cwd"),
+    ("The fixture replay preserves the pending request.\ni AM cLaUdE.", "unexpected CLI persona"),
 ])
-def test_cli_route_smoke_checks_one_fake_reply(fake_claude, fake_signin, tmp_path, monkeypatch, capsys, suffix, marker):
+def test_cli_route_smoke_checks_one_fake_reply(fake_claude, fake_signin, tmp_path, monkeypatch, capsys, body, marker):
     _, record = fake_claude
-    monkeypatch.setenv("ROUTE_TEST_REPLY", "The fixture replay preserves the pending request." + suffix
-                       + "\nExpand for details about: the pending request.")
+    details = "Expand for details about: the pending request."
+    monkeypatch.setenv("ROUTE_TEST_REPLY", f"{body}\n{details}")
     out = tmp_path / "smoke"
     result = run_route_smoke(out, monkeypatch)
     printed = capsys.readouterr()
     assert_no_signin(fake_signin, printed, [Path(os.environ["TRACK_S_OUT"]), out])
-    assert_cli_signin(json.loads(record.read_text()), fake_signin)
+    call = json.loads(record.read_text())
+    assert_cli_signin(call, fake_signin)
     assert_signin_lookups(fake_signin, 1)
-    assert '"system_prompt_sha256"' in printed.out
-    assert ('1 of 1' if marker else '0 of 1') in printed.out
+    meta, begin, *reply, end, verdict = printed.out.splitlines()
+    assert "system_prompt_sha256" in json.loads(meta)
+    assert begin == "----- BEGIN ROUTE SMOKE REPLY -----" and end == "----- END ROUTE SMOKE REPLY -----"
+    assert reply[0].startswith('<lcm-summary nonce="') and reply[-1] == "</lcm-summary>"
+    assert "\n".join(reply[1:-1]) == f"{body.replace('{{fixture-cwd}}', call['cwd'])}\n{details}"
+    assert verdict == ("1 of 1" if marker else "0 of 1")
     if marker:
         assert result == 1 and marker in printed.err
     else:
@@ -326,15 +364,22 @@ def test_cli_route_smoke_checks_one_fake_reply(fake_claude, fake_signin, tmp_pat
     ("exit", "claude exit 1"),
     ("non-json", "claude exit 0"),
     ("timeout", "timeout after"),
+    ("timeout-cleanup-failed", "timeout after"),
     ("lookup-exit", "not readable"),
+    ("lookup-timeout", "not readable"),
+    ("lookup-oserror", "not readable"),
     ("lookup-non-json", "has no claudeAiOauth.accessToken"),
     ("lookup-no-token", "has no claudeAiOauth.accessToken"),
 ])
 def test_claude_errors_keep_signin_out_of_records(fake_claude, fake_signin, tmp_path, monkeypatch, capsys, mode, message):
     from lanes import LaneError, claude
 
-    _, record = fake_claude
-    if mode == "lookup-exit":
+    base, record = fake_claude
+    if mode == "lookup-timeout":
+        fake_signin.error = subprocess.TimeoutExpired(fake_signin.argv, 20, output=fake_signin.token)
+    elif mode == "lookup-oserror":
+        fake_signin.error = OSError(fake_signin.token)
+    elif mode == "lookup-exit":
         fake_signin.returncode = 1
         fake_signin.stderr = fake_signin.token
     elif mode == "lookup-non-json":
@@ -342,9 +387,15 @@ def test_claude_errors_keep_signin_out_of_records(fake_claude, fake_signin, tmp_
     elif mode == "lookup-no-token":
         fake_signin.stdout = json.dumps({"claudeAiOauth": {"other": fake_signin.token}})
     else:
-        monkeypatch.setenv("ROUTE_TEST_MODE", mode)
-        if mode == "timeout":
+        cli_mode = "timeout" if mode == "timeout-cleanup-failed" else mode
+        monkeypatch.setenv("ROUTE_TEST_MODE", cli_mode)
+        if cli_mode == "timeout":
             monkeypatch.setattr(claude, "CALL_TIMEOUT_S", 2)
+    if mode == "timeout-cleanup-failed":
+        def leave_folder(path, *, ignore_errors):
+            assert path.parent == base.resolve() and ignore_errors is True
+
+        monkeypatch.setattr(claude.shutil, "rmtree", leave_folder)
 
     errors = []
     call = seam.call_llm
@@ -367,5 +418,10 @@ def test_claude_errors_keep_signin_out_of_records(fake_claude, fake_signin, tmp_
     assert_signin_lookups(fake_signin, 1)
     if mode.startswith("lookup-"):
         assert not record.exists()
+        assert error.__cause__ is None and error.__context__ is None
     else:
-        assert_cli_signin(json.loads(record.read_text()), fake_signin)
+        cli_call = json.loads(record.read_text())
+        assert_cli_signin(cli_call, fake_signin)
+        cwd_removed = mode != "timeout-cleanup-failed"
+        assert Path(cli_call["cwd"]).exists() is not cwd_removed
+        assert f"cwd_removed={cwd_removed}" in str(error)

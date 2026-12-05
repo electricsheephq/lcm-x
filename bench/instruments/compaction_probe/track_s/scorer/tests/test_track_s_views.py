@@ -632,6 +632,7 @@ def test_batch_coverage_and_scorer_failures(mode, exit_code, tmp_path, monkeypat
             snapshot = run / f"cp-{cp}" / "store" / "lcm.db"
             snapshot.parent.mkdir(parents=True)
             snapshot.write_text("synthetic snapshot")
+            fx.wj(run / f"cp-{cp}" / "frozen-summaries.json", dict(nodes=[]))
             sha = views.digest(snapshot)
             for name in views.PAIRED_VIEWS:
                 root = (run if name == views.PAIRED_ARM else run / "views" / name) / f"cp-{cp}"
@@ -885,6 +886,7 @@ def checkpoint_fixture(tmp_path):
     snapshot = run / "cp-176" / "store" / "lcm.db"
     snapshot.parent.mkdir(parents=True)
     snapshot.write_text("synthetic snapshot")
+    fx.wj(run / "cp-176" / "frozen-summaries.json", dict(nodes=[]))
     sha, material_sha = views.digest(snapshot), views.digest(material / "material.manifest.json")
     directories = {}
     for name in views.PAIRED_VIEWS:
