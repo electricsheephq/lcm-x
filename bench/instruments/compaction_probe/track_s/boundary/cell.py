@@ -302,9 +302,12 @@ def score_summaries(response, tool, summaries, window, rollup_sources=None, *,
 
 
 def combine_outcomes(raw, summary):
-    """Use a tested summary unless the raw rows show a worse day error."""
+    """Combine raw evidence with tested summaries or known out-of-day hits."""
     if any(summary.get(flag) for flag in REFERENCE_GAPS):
-        return raw
+        # With extras, the summary outcome depends only on the ratio of
+        # returned out-of-day to in-day summaries, regardless of missing gold.
+        if not summary["extra"] or raw == "unusable":
+            return raw
     outcome = summary["outcome"]
     if raw in ("split", "wrong"):
         return max(raw, outcome, key=TESTED_OUTCOME_ORDER.index)
@@ -431,7 +434,7 @@ def pass_rule(cells):
         failed_rules = []
         if u in BAD and local != "exact":
             failed_rules.append("i")
-        if u == "exact" and local in BAD:
+        if u == "exact" and local not in {"exact", "NOT_EXPRESSIBLE"}:
             failed_rules.append("ii")
         if cell["store"] == "UTC" and (u != "exact" or local != "exact"):
             failed_rules.append("iii")
@@ -609,6 +612,8 @@ def main(argv=None):
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--seed", type=int, default=1)
     args = parser.parse_args(argv)
+    if args.out.resolve() == Path.cwd().resolve():
+        parser.error("--out must name an output directory other than the current working directory")
     args.out.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(prefix="stores-", dir=args.out) as temp:
         report = _offline_report(Path(temp), args.seed)

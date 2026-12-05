@@ -1,8 +1,10 @@
 # Track S day-boundary cell
 
-Run from the checkout root with the bench test dependencies:
+Run from the checkout root with the bench test dependencies. Set the output
+folder to a path outside the checkout.
 
 ```bash
+BOUNDARY_OUT=/path/to/output-dir
 python -B -m bench.instruments.compaction_probe.track_s.boundary.cell --out "$BOUNDARY_OUT"
 ```
 
@@ -44,10 +46,13 @@ that returns an in-day summary absent from the reference as
 The summary diagnostics still record out-of-day hits. For compacted cells
 with a tested summary, the summary outcome decides unless a raw `split` or
 `wrong` is worse. An empty raw result leaves the tested summary outcome in
-place. Raw rows decide when the summary check has a reference gap.
+place. With a reference gap, raw rows decide unless out-of-day summaries show
+a worse result. A majority of returned summaries outside the day scores
+`wrong`, and any other out-of-day hit scores `split`. A raw `unusable`
+result stays `unusable` in a gap cell.
 
 Each tool's local arm must repair UTC splits, wrong days and unusable results
-without making an exact UTC result bad. The UTC control must be exact under
+and must stay exact wherever UTC was exact. The UTC control must be exact under
 both arms. A tool with a reference gap in every compacted cell for an arm has
 that summary level marked UNTESTED. The CLI exit status records report
 generation and the report itself records the measured verdict.
