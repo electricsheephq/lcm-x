@@ -1512,6 +1512,7 @@ def _lcm_grep_full_text(args: Dict[str, Any], **kwargs) -> str:
     excluded_session_ids.update(sidecar_session_id(sid) for sid in tuple(excluded_session_ids))
     results: list[Dict[str, Any]] = []
     message_search_error: str | None = None
+    summary_search_error: str | None = None
 
     if content_scope in {"history", "both"}:
         try:
@@ -1598,6 +1599,7 @@ def _lcm_grep_full_text(args: Dict[str, Any], **kwargs) -> str:
                     continue
                 results.append(_shape_summary_hit(node))
         except Exception as exc:
+            summary_search_error = str(exc) or type(exc).__name__
             logger.warning("Node search failed: %s", exc)
 
     if reader_default_payloads and len(results) >= limit:
@@ -1947,6 +1949,8 @@ def _lcm_grep_full_text(args: Dict[str, Any], **kwargs) -> str:
                                "prefix_bytes": _LCM_GREP_EXTERNALIZED_CONTENT_BYTES}
     if message_search_error is not None:
         response["message_search_error"] = message_search_error
+    if summary_search_error is not None:
+        response["summary_search_error"] = summary_search_error
     if stashed_any_term:
         response["_payload_any_term"] = stashed_any_term  # private: the dispatch pops it (#2586)
     return json.dumps(response)
@@ -2852,6 +2856,8 @@ def lcm_grep(args: Dict[str, Any], **kwargs) -> str:
                 retry_args.pop("externalized_refs", None)  # payload-only: refused with content_scope=history
                 retry_args["_reader_default_payloads"] = False
             retried_payload = json.loads(_lcm_grep_full_text(retry_args, **kwargs))
+            if "summary_search_error" in payload:
+                retried_payload.setdefault("summary_search_error", payload["summary_search_error"])
             if _reader_any_session(engine):
                 for key in ("partial", "externalized_scan", "externalized_results_omitted", "content_scope", "externalized_refs"):
                     if key in payload:
@@ -4506,7 +4512,6 @@ def _lcm_recall_has_usable_vector_corpus(
     model_name: str,
     excluded_session_ids: set[str],
     deadline: float,
-    resolved_provider: Any = None,
 ) -> bool:
     """Return whether a requested semantic arm has vectors for its selected profile.
 
@@ -4539,10 +4544,7 @@ def _lcm_recall_has_usable_vector_corpus(
             privacy_revision = embedding_privacy_revision(engine._config)
         except EmbeddingPrivacyPolicyError:
             pass  # Preserve the preflight; query dispatch still raises (#367).
-    revision_suffix = (
-        embedding_prefix_suffix(engine._config, provider_name)
-        if resolved_provider is None else getattr(resolved_provider, "identity_revision_suffix", "")
-    )
+    revision_suffix = embedding_prefix_suffix(engine._config, provider_name)
     scan_deadline = _lcm_recall_preflight_scan_deadline(time.monotonic(), deadline)
 
     conn: sqlite3.Connection | None = None
@@ -4660,8 +4662,7 @@ def _lcm_recall_has_usable_vector_corpus(
                 return True
         if run_chunk and corpus_has_vectors(
             task="chunk",
-            selected_model=(default_chunk_model(provider_name, model_name)
-                            if resolved_provider is None else model_name),
+            selected_model=default_chunk_model(provider_name, model_name),
             meta_table="lcm_chunk_meta",
             vector_table="lcm_chunk_vectors",
             id_column="chunk_id",
@@ -4749,7 +4750,7 @@ def _lcm_recall_adjacent_reply(
             if neighbour is None:
                 continue
             if time_window is not None and not recall_delivery._timestamp_in_window(
-                neighbour.get("timestamp"), time_window,
+                recall_delivery._message_event_time(neighbour), time_window,
             ):
                 continue
             content = str(neighbour.get("content") or "")
@@ -4935,7 +4936,9 @@ def _lcm_recall_session_hint(
             sources = engine._dag.source_message_ids(hit["node_id"], limit=1)
             store_id = sources[0] if sources else None
         row = engine._store.get(store_id) if store_id is not None else None
-        if row and time_window is not None and not recall_delivery._timestamp_in_window(row.get("timestamp"), time_window):
+        if row and time_window is not None and not recall_delivery._timestamp_in_window(
+            recall_delivery._message_event_time(row), time_window,
+        ):
             return None
         session = row.get("session_id") if row else None
         return f"lcm_load_session(session_id={session!r}, anchor_store_id={store_id})" if session else None
@@ -5635,15 +5638,20 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
             kwargs.get("snippet_window_hits", getattr(engine._config, "recall_snippet_window_hits", 0)),
         ),
         delivery_order=delivery_order,
-        copy_filter=copy_filter if folded_copies else None,
         **({"time_window": time_window} if time_window else {}),
         **({"read_summary_event_time": read_summary_event_time} if read_summary_event_time else {}),
     )
-    if copy_filter is None or folded_copies or delivery_unit == "session":
+    if copy_filter is None or delivery_unit == "session":
         return result
     # A receipt alone must not change which hits or event fields fit the cap.
     response = json.loads(result)
-    response["provenance"]["copy_filter"] = copy_filter
+    provenance = response["provenance"]
+    provenance["copy_filter"] = copy_filter
+    if folded_copies:
+        # Preserve the grouped receipt's position immediately after ordering.
+        keys = list(provenance)
+        for key in keys[keys.index("ordering") + 1:-1]:
+            provenance[key] = provenance.pop(key)
     encoded = json.dumps(response, ensure_ascii=detail == "snippets")
     return encoded if len(encoded) <= _LCM_RECALL_RESPONSE_CHAR_CAP else result
 
@@ -5891,6 +5899,28 @@ def _embedding_provider_health_check(engine: "LCMEngine") -> dict[str, Any]:
             ) != current_revision:
                 stale_tasks.append("chunk")
             prefix_stale = any(_lcm_embedding_profile_revision(conn, provider=provider_id, model=model if task == "summary" else default_chunk_model(provider_id, model), task=task, revision_suffix=None) == current_revision for task in stale_tasks)
+            try:
+                from . import command
+                from .embedding_maintenance import (
+                    _CLOUD_SETUP_DIFFERS,
+                    _cloud_embedding_catchup_configured,
+                    cloud_embedding_status,
+                )
+
+                if _cloud_embedding_catchup_configured(config):
+                    conn.row_factory = sqlite3.Row
+                    profiles = command._embedding_current_profile(conn), command._chunk_current_profile(conn)
+                    cloud_status = cloud_embedding_status(config, db_path, conn, profiles)
+                    if cloud_status:
+                        # The slash doctor renders readiness separately from the legacy reason.
+                        detail.update(cloud_setup=cloud_status, readiness=cloud_status)
+                        if not stale_tasks and (
+                            cloud_status.startswith("registration failed: ") or cloud_status == _CLOUD_SETUP_DIFFERS
+                        ):
+                            detail["reason"] = cloud_status
+                            return {"check": "embedding_provider_health", "status": "warn", "detail": detail}
+            except Exception:
+                logger.debug("Cloud embedding doctor setup check failed", exc_info=True)
         finally:
             conn.close()
         if stale_tasks:

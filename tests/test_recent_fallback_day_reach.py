@@ -3,6 +3,7 @@
 import json
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 
@@ -10,6 +11,7 @@ from hermes_lcm import recent, tools
 from hermes_lcm.config import LCMConfig
 from hermes_lcm.dag import SummaryDAG, SummaryNode
 from hermes_lcm.engine import LCMEngine
+from hermes_lcm.lifecycle_state import LifecycleStateStore
 from hermes_lcm.rollup_store import RollupStore
 from hermes_lcm.store import MessageStore
 from hermes_lcm.tools import lcm_expand, lcm_recent
@@ -24,27 +26,38 @@ def recent_parts(tmp_path):
     store = MessageStore(db_path)
     dag = SummaryDAG(db_path)
     rollups = RollupStore(db_path)
+    lifecycle = LifecycleStateStore(db_path)
     try:
         engine = SimpleNamespace(
             _config=LCMConfig(database_path=str(db_path), temporal_rollups_enabled=True),
             _dag=dag,
             _store=store,
+            _lifecycle=lifecycle,
             current_session_id="recent-session",
         )
         yield engine, rollups
     finally:
+        lifecycle.close()
         rollups.close()
         dag.close()
         store.close()
 
 
+@pytest.fixture
+def complete_recent_parts(recent_parts, monkeypatch):
+    # These cases assert the answer after the day probes finish.
+    monkeypatch.setattr(recent, "monotonic", lambda: 0.0)
+    return recent_parts
+
+
 def _add_leaf(engine, when, content, *, session_id=None):
     timestamp = when.timestamp()
     session_id = session_id or engine.current_session_id
-    source_id = engine._store.append(
-        session_id,
-        {"role": "user", "content": content, "timestamp": timestamp},
-    )
+    with patch("hermes_lcm.store.time.time", return_value=timestamp):
+        source_id = engine._store.append(
+            session_id,
+            {"role": "user", "content": content, "timestamp": timestamp},
+        )
     return engine._dag.add_node(
         SummaryNode(
             session_id=session_id,
@@ -71,40 +84,49 @@ def _recent_day(engine, rollups):
 
 
 def _returned_ids(result):
-    return {section["node_id"] for section in result["sections"]}
+    return {
+        lead["node_id"] for section in result["sections"]
+        for lead in section.get("leads", [section]) if "node_id" in lead
+    } | {lead["node_id"] for lead in result.get("leads", [])}
 
 
-def _main_recent_response(engine, args, monkeypatch):
-    # Use the same tool path and frontier, with main's fallback serializer.
-    with monkeypatch.context() as patch:
-        patch.setattr(
-            recent, "_bounded_recent_fallback_json",
-            lambda response, sections, *_: recent._bounded_recent_json(response, sections),
-        )
-        return lcm_recent(args, engine=engine)
+def _extra_ids(result):
+    return {node_id for section in result["sections"]
+            for ids in section.get("more_node_ids", {}).values() for node_id in ids}
 
 
-def _assert_note(note):
-    assert "lcm_expand(node_id=..., session_id=...)" in note
-    assert "total_sections" in note
-    assert "returned_sections" in note
-    assert "more sections" in note
+def _main_recent_response(engine, args):
+    # Compare against the original reader, without the day-composed path.
+    window = recent.parse_recent_period(args["period"])
+    limit = args.get("limit", 10)
+    rollups, reason = recent._recent_ready_rollups(engine, window, engine.current_session_id)
+    response = {
+        "period": window.period, "scope": "conversation",
+        "window": {"start": recent._recent_iso(window.start), "end": recent._recent_iso(window.end)},
+        "limit": limit, "char_limit": tools._LCM_RECENT_MAX_RESPONSE_CHARS,
+        "mode": "rollup" if rollups else "leaf_summary_fallback",
+        "provenance": {"fallback": not rollups}, "rollups_covered": len(rollups),
+    }
+    if rollups:
+        return recent._bounded_recent_json(response, recent._recent_rollup_sections(rollups)[:limit])
+    response["fallback_reason"] = reason
+    sections, _ = recent._recent_leaf_sections(engine, window, "conversation", limit)
+    return recent._bounded_recent_json(response, sections)
 
 
 def _use_finalized_session(engine, previous="recent-finalized"):
     engine.current_conversation_id = "recent-conversation"
-    engine._lifecycle = SimpleNamespace(
-        get_by_conversation=lambda _: SimpleNamespace(
-            current_session_id=engine.current_session_id,
-            last_finalized_session_id=previous,
+    with engine._lifecycle.connection:
+        engine._lifecycle.connection.execute(
+            "INSERT INTO lcm_lifecycle_state "
+            "(conversation_id, current_session_id, last_finalized_session_id) VALUES (?, ?, ?)",
+            (engine.current_conversation_id, engine.current_session_id, previous),
         )
-    )
     return previous
 
 
-@pytest.mark.xfail(strict=True, reason="listing the rest of a wide window: issue 3286")
-def test_day_response_makes_every_long_section_reachable(recent_parts):
-    engine, rollups = recent_parts
+def test_day_response_makes_every_long_section_reachable(complete_recent_parts):
+    engine, rollups = complete_recent_parts
     expected_ids = {
         _add_leaf(engine, DAY + timedelta(hours=hour), "x" * 4000)
         for hour in range(1, 10)
@@ -112,11 +134,11 @@ def test_day_response_makes_every_long_section_reachable(recent_parts):
 
     result = _recent_day(engine, rollups)
 
-    assert _returned_ids(result) | set(result.get("omitted_node_ids", [])) == expected_ids
+    assert _returned_ids(result) | _extra_ids(result) == expected_ids
 
 
-def test_day_total_counts_sections_beyond_the_default_limit(recent_parts):
-    engine, rollups = recent_parts
+def test_day_total_counts_sections_beyond_the_default_limit(complete_recent_parts):
+    engine, rollups = complete_recent_parts
     ids = [
         _add_leaf(engine, DAY + timedelta(hours=hour), f"zindle {hour}")
         for hour in range(1, 13)
@@ -124,12 +146,12 @@ def test_day_total_counts_sections_beyond_the_default_limit(recent_parts):
 
     result = _recent_day(engine, rollups)
 
-    assert result["total_sections"] == 12
-    assert result["returned_sections"] == 10
-    assert result["truncated"] is True
-    assert [section["node_id"] for section in result["sections"]] == ids[:1:-1]
-    assert all(not section["content_truncated"] for section in result["sections"])
-    _assert_note(result["shortened_sections_note"])
+    # All twelve summaries fit on one day, with ten inline leads and two extra IDs.
+    assert result["total_sections"] == result["returned_sections"] == 1
+    assert not result["truncated"]
+    assert _returned_ids(result) == set(ids[2:])
+    assert _extra_ids(result) == set(ids[:2])
+    assert not result["sections"][0]["content_truncated"]
 
 
 def test_day_response_excludes_adjacent_days(recent_parts):
@@ -144,8 +166,8 @@ def test_day_response_excludes_adjacent_days(recent_parts):
 
 
 @pytest.mark.parametrize("finalized", [False, True], ids=["current", "finalized"])
-def test_expand_opens_shortened_sections(recent_parts, monkeypatch, finalized):
-    engine, rollups = recent_parts
+def test_expand_opens_shortened_sections(complete_recent_parts, finalized):
+    engine, rollups = complete_recent_parts
     session_id = _use_finalized_session(engine) if finalized else engine.current_session_id
     content = '"zindle"\n' * 440
     for hour in range(1, 10):
@@ -157,38 +179,40 @@ def test_expand_opens_shortened_sections(recent_parts, monkeypatch, finalized):
     result = json.loads(raw)
     shortened = result["sections"][-1]
     assert len(raw) <= result["char_limit"]
-    assert shortened == json.loads(_main_recent_response(engine, args, monkeypatch))["sections"][-1]
+    # The day text is shortened as a unit. The original shortened node remains an inline lead.
+    main_node = json.loads(_main_recent_response(engine, args))["sections"][-1]["node_id"]
     assert shortened["content_truncated"] is True
-    assert shortened["session_id"] == session_id
-    assert content.startswith(shortened["content"])
+    assert shortened["content"].startswith(content)
+    lead = next(lead for lead in shortened["leads"] if lead["node_id"] == main_node)
+    assert lead.get("session_id", engine.current_session_id) == session_id
 
     expanded = json.loads(lcm_expand(
-        {"node_id": shortened["node_id"], "session_id": shortened["session_id"]}, engine=engine,
+        {"node_id": lead["node_id"], "session_id": session_id}, engine=engine,
     ))
-    assert expanded["node_id"] == shortened["node_id"]
+    assert expanded["node_id"] == lead["node_id"]
     assert expanded["session_id"] == session_id
     assert [message["content"] for message in expanded["expanded"]] == [content]
 
 
 @pytest.mark.parametrize(
-    "count, size, limit, returned, has_note",
+    "count, size, limit, returned",
     [
-        pytest.param(9, 4000, 10, 5, False, id="9-long"),
-        pytest.param(150, 2000, 200, 9, False, id="150-week"),
-        pytest.param(800, 2100, 10, 9, False, id="800-summaries"),
-        pytest.param(200, 1, 200, 102, False, id="102-tiny-returned"),
-        pytest.param(12, 1700, 10, 10, True, id="12-medium"),
+        pytest.param(9, 4000, 10, 5, id="9-long"),
+        pytest.param(150, 2000, 200, 9, id="150-week"),
+        pytest.param(800, 2100, 10, 9, id="800-summaries"),
+        pytest.param(200, 1, 200, 102, id="102-tiny-returned"),
+        pytest.param(12, 1700, 10, 10, id="12-medium"),
     ],
 )
 def test_wide_window_preserves_main_sections(
-    recent_parts, monkeypatch, count, size, limit, returned, has_note,
+    complete_recent_parts, monkeypatch, count, size, limit, returned,
 ):
-    engine, rollups = recent_parts
+    engine, rollups = complete_recent_parts
     period = f"date:{DAY.date()}"
     if count == 150:
         previous = _use_finalized_session(engine)
         parse_period = recent.parse_recent_period
-        monkeypatch.setattr(recent, "parse_recent_period", lambda value: parse_period(value, now=DAY))
+        monkeypatch.setattr(recent, "parse_recent_period", lambda value, **_: parse_period(value, now=DAY))
         period = "7d"
     elif count == 800:
         previous = _use_finalized_session(engine, "01234567-89ab-cdef-0123-456789abcdef")
@@ -206,7 +230,7 @@ def test_wide_window_preserves_main_sections(
     rollups.drain_invalidations()
 
     args = {"period": period, "limit": limit}
-    main_raw = _main_recent_response(engine, args, monkeypatch)
+    main_raw = _main_recent_response(engine, args)
     main = json.loads(main_raw)
     raw = lcm_recent(args, engine=engine)
     result = json.loads(raw)
@@ -214,16 +238,13 @@ def test_wide_window_preserves_main_sections(
     assert len(raw) <= main["char_limit"]
     assert main["total_sections"] == min(count, limit)
     assert main["returned_sections"] == returned
-    assert result["sections"] == main["sections"]
-    expected = {**main, "total_sections": count, "truncated": True}
-    if has_note:
-        note = result["shortened_sections_note"]
-        _assert_note(note)
-        expected["shortened_sections_note"] = note
-    assert raw == json.dumps(expected, ensure_ascii=False)
+    # Composition may shorten day text, but keeps every returned legacy node as a lead.
+    assert {section["node_id"] for section in main["sections"]} <= _returned_ids(result)
+    assert len(_returned_ids(result)) <= limit
+    assert result["total_sections"] == (7 if count == 150 else 1)
 
 
-def test_exact_cap_with_empty_final_section_keeps_main_bytes(recent_parts, monkeypatch):
+def test_exact_cap_with_empty_final_section_keeps_main_leads(recent_parts):
     engine, rollups = recent_parts
     previous = _use_finalized_session(engine, "01234567-89ab-cdef-0123-456789abcdef")
     for second in range(1000, 0, -1):
@@ -236,7 +257,7 @@ def test_exact_cap_with_empty_final_section_keeps_main_bytes(recent_parts, monke
     rollups.drain_invalidations()
 
     args = {"period": f"date:{DAY.date()}"}
-    main_raw = _main_recent_response(engine, args, monkeypatch)
+    main_raw = _main_recent_response(engine, args)
     main = json.loads(main_raw)
     assert len(main_raw) == main["char_limit"] == 20_000
     assert main["returned_sections"] == 10
@@ -244,28 +265,33 @@ def test_exact_cap_with_empty_final_section_keeps_main_bytes(recent_parts, monke
     assert main["sections"][-1]["content_truncated"] is False
 
     raw = lcm_recent(args, engine=engine)
-    assert "error" not in json.loads(raw)
-    assert raw == main_raw
+    # The exact-cap legacy payload omits most of the day and cannot win the floor.
+    result = json.loads(raw)
+    assert "error" not in result
+    assert raw != main_raw
+    assert len(raw) <= 20_000
+    assert {section["node_id"] for section in main["sections"]} <= _returned_ids(result)
 
 
-def test_total_fits_at_cap_without_note(recent_parts, monkeypatch):
-    engine, rollups = recent_parts
+def test_total_fits_at_cap_without_note(complete_recent_parts, monkeypatch):
+    engine, rollups = complete_recent_parts
     for second in range(12):
         _add_leaf(engine, DAY + timedelta(seconds=second), "zindle")
     rollups.drain_invalidations()
 
     args = {"period": f"date:{DAY.date()}", "limit": 1}
-    # Keep the cap field at three digits in both serializations.
     monkeypatch.setattr(tools, "_LCM_RECENT_MAX_RESPONSE_CHARS", 999)
-    main_raw = _main_recent_response(engine, args, monkeypatch)
-    monkeypatch.setattr(tools, "_LCM_RECENT_MAX_RESPONSE_CHARS", len(main_raw))
-    main = json.loads(_main_recent_response(engine, args, monkeypatch))
+    main = json.loads(_main_recent_response(engine, args))
     assert main["returned_sections"] == 1
     assert main["sections"][0]["content"] == "zindle"
 
     raw = lcm_recent(args, engine=engine)
-    assert len(raw) == main["char_limit"]
-    assert json.loads(raw) == {**main, "total_sections": 12, "truncated": True}
+    # The count is for days. Nodes omitted from the inline lead budget remain reachable.
+    result = json.loads(raw)
+    assert len(raw) <= main["char_limit"]
+    assert result["total_sections"] == result["returned_sections"] == 1
+    assert _returned_ids(result) == {main["sections"][0]["node_id"]}
+    assert len(_extra_ids(result)) == 11
 
 
 def test_adaptive_recent_uses_eight_inline_leads_without_exhausting_budget(tmp_path):
@@ -302,8 +328,8 @@ def test_adaptive_recent_uses_eight_inline_leads_without_exhausting_budget(tmp_p
 
 
 @pytest.mark.parametrize("fallback", [True, False], ids=["small-fallback", "rollup"])
-def test_day_response_keeps_original_json(recent_parts, fallback):
-    engine, rollups = recent_parts
+def test_day_response_keeps_original_json(complete_recent_parts, fallback):
+    engine, rollups = complete_recent_parts
     expected = {
         "period": "date:2026-07-15",
         "scope": "conversation",

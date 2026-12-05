@@ -112,15 +112,17 @@ class SolLowReader(AstraLowReader):
     MODEL, EFFORT = "gpt-6.1-sol", "low"
     EFFORTS = ("low", "medium")  # S2_READER_EFFORT; the run card sets it, the read-back checks it
 
-    def __init__(self, scratch: Path):
+    def __init__(self, scratch: Path, *, second_pass=False):
         super().__init__(scratch)
-        self.EFFORT = self.requested_effort()
+        self.EFFORT = self.requested_effort(second_pass=second_pass)
 
     @classmethod
-    def requested_effort(cls):
-        effort = os.environ.get("S2_READER_EFFORT", cls.EFFORT)
+    def requested_effort(cls, *, second_pass=False):
+        key = "S2_SECOND_PASS_READER_EFFORT" if second_pass else "S2_READER_EFFORT"
+        default = cls.requested_effort() if second_pass else cls.EFFORT
+        effort = os.environ.get(key, default)
         if effort not in cls.EFFORTS:
-            raise SystemExit(f"S2_READER_EFFORT must be one of {', '.join(cls.EFFORTS)}, got {effort!r}")
+            raise SystemExit(f"{key} must be one of {', '.join(cls.EFFORTS)}, got {effort!r}")
         return effort
 
 def parse_json_obj(text: str):

@@ -239,8 +239,14 @@ def _hook_question_date(payload: dict) -> object:
     return None
 
 
+_SIDECAR_SESSION_PREFIX = "lcm-sidecar:"  # sidecar_ingest.SIDECAR_SESSION_PREFIX, pinned by test_records_sidecar
+
+
 def _preanswer_recall(active_engine, recall_args):
-    from .sidecar_ingest import SIDECAR_SESSION_PREFIX
+    if __package__ in sys.modules:
+        from .sidecar_ingest import SIDECAR_SESSION_PREFIX
+    else:  # Standalone plugin inspection has no package context.
+        SIDECAR_SESSION_PREFIX = _SIDECAR_SESSION_PREFIX
 
     raw = active_engine.handle_tool_call(
         "lcm_recall", recall_args, delivery_unit="hits", delivery_order="score", adjacent_reply=False,

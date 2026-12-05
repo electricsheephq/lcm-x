@@ -43,7 +43,7 @@ from .db_bootstrap import (
 )
 from .lifecycle_state import LifecycleStateStore
 from .sqlite_session import TransactionOwner
-from .store import MessageStore, _database_identity, build_message_fts_spec, build_message_stem_fts_spec
+from .store import MessageStore, _MESSAGE_TIME_COLUMNS, _database_identity, build_message_fts_spec, build_message_stem_fts_spec
 from .vector_store import VectorStore
 
 # Oldest stamp the read path understands (the v5 core: conversation_id/origin columns).
@@ -329,6 +329,10 @@ class ReadOnlyMessageStore(_CloseWithoutCheckpoint, MessageStore):
         self._fts_usable = bool(fts_usable)
         self._last_fts_index = "plain"
         self.ingest_prelock_counts, self._ingest_prelock_state = Counter(), None  # #2293 stock fields (never ingests)
+
+    def _search_missing_time_columns(self) -> set[str]:
+        columns = {row[1] for row in self._conn.execute("PRAGMA table_info(messages)")}
+        return set(_MESSAGE_TIME_COLUMNS) - columns
 
     def _search_fts(self, query: str, session_id: str | None = None, limit: int = 20,
                     sort: str | None = None, source: str | None = None,

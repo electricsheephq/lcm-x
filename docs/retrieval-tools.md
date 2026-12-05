@@ -44,7 +44,7 @@ tool, even when its flag is enabled. The manifest retains all 16 declarations.
 | `lcm_compile_evidence` | Turn one bounded semantic proposal into an exact-source-grounded evidence brief. The proposal may name facets and operands, but product code validates refs, quotes, spans, entities, dates, values, units, distinct keys, roles, and sources; finite coverage is never accepted from the proposal alone. |
 | `lcm_evidence_pack` | Build a bounded, same-`lcm.db` packet from baseline exact refs. It resolves only unique quote spans inside declared windows, validates facets and occurrence time, deduplicates refs, and may emit an immutable canonical computation trace. It returns no prose and never accepts caller-asserted open-cardinality completeness as proof. |
 | `lcm_retrieve` | With `LCM_ADAPTIVE_RETRIEVAL_ENABLED=true`, coordinate one bounded retrieval episode inside the existing answerer turn. Named evidence requirements close only against exact observed refs; at most three calls to `lcm_recall`, `lcm_recent`, `lcm_query_state`, `lcm_load_session`, or `lcm_expand` are allowed. Warm reuse validates exact positive dependencies and the corpus coverage watermark. Final prose is never cached. |
-| `lcm_recent` | Retrieve recent summaries with natural UTC periods. Ready temporal rollups are preferred; missing, stale, disabled, and sub-day windows transparently use leaf summaries instead. |
+| `lcm_recent` | Read recent UTC days from ready rollups, summaries, and uncovered-message handles. |
 | `lcm_load_session` | Load one ordered raw-message transcript page for an explicit `session_id`. This is not search: it returns raw rows in `store_id` order, bounded by `limit`, with per-message content bounded by `max_content_chars`, and continues with `after_store_id` from `next_cursor`. Set `include_exact_ref=true` when rows will feed exact citation or computation; the default response stays byte-compatible. |
 | `lcm_describe` | Inspect the current-session DAG by default, or pass `session_id` to inspect a known node/DAG in another LCM session; a node must belong to the requested session. Previews an `externalized_ref` without loading full content; `externalized_ref` reads a payload of the current session or of a session it replaced at a compression-boundary rotation, and cannot be combined with `session_id`. |
 | `lcm_expand` | Recover source messages, child summaries, or externalized payloads with pagination. `node_id` lookup defaults to the current session; cross-session DAG expansion requires a matching explicit `session_id` (also accepted with `externalized_ref`, rejected with `store_id`). Use `store_id` to fetch a single raw message regardless of session, suitable for drilling into a cross-session `lcm_grep` result; in `store_id` mode, `include_exact_ref=true` adds the exact returned slice without changing default bytes. `externalized_ref` reads a payload of the current or explicitly requested session, or of a session it replaced at a compression-boundary rotation. Cross-session `store_id` rows referencing a payload carry `externalized_expand_hint` with the exact call. |
@@ -74,12 +74,13 @@ delivery omits the copy-filter status receipt. Other candidate IDs appear in
 `duplicate_store_ids`. Grouping does not refill an arm's candidate slots.
 
 - A marked family hit carries `copy_occurrences` with `count` of live marked
-  copies, `latest_store_id`, and `latest_timestamp` (the storage time of that
-  copy). Ranking uses the later of this time and the candidate members' storage
-  times. The representative retains its own `timestamp` and citation.
+  copies, `latest_store_id`, and `latest_timestamp`. The pair identifies the
+  storage time used for ranking, chosen from each family's latest marked copy
+  and the candidate members, with ties going to the larger store ID.
+  The representative retains its own `timestamp` and citation.
 - `provenance.copy_filter` reports `{"mode":"all","status":"applied","grouped":N}`
-  with the number of folded candidates and is omitted if no candidates are
-  folded and the receipt would exceed the response cap. The status is `skipped_delivery_mode`
+  with the number of folded candidates and is omitted if adding the receipt
+  would exceed the response cap. The status is `skipped_delivery_mode`
   for time-ordered delivery, adjacent replies, later statements,
   a nonzero session floor, or a `seen_refs` cursor. It is
   `skipped_marker_unavailable` when a needed marker read is unavailable.
@@ -258,8 +259,10 @@ ranking. Excluding the only session selected by `session_scope='current'` or
 
 `lcm_recall` accepts either or both inclusive bounds, `time_from` and `time_to`.
 Pass Unix seconds as a number or numeric string, or an ISO 8601 timestamp with
-`Z` or an explicit offset. Keyword and chunk retrieval filter on the stored
-message timestamp. Summary retrieval matches covered spans that overlap the
+`Z` or an explicit offset. Raw-message bounds in `lcm_recall`, `lcm_grep`, and
+`lcm_load_session` use the message's own time when the host gave a trustworthy
+one (not before 2000 and not more than 5 minutes after LCM stored it), else its
+stored time. Summary retrieval matches covered spans that overlap the
 window. A missing span endpoint uses the other endpoint, then the summary's
 creation time if both are missing. A bounded response includes `time_window`
 with the applied bounds in seconds and `null` for an omitted bound.
@@ -282,6 +285,13 @@ it returns only raw message hits and reports `summary_results_omitted`.
 `full_text` uses the historical FTS path without changing its serialized result.
 The existing `sort` argument still controls ordering inside that full-text arm;
 it is separate from the retrieval `mode`.
+
+If full-text search raises while searching raw messages or summary nodes, the
+response includes `message_search_error` or `summary_search_error`, respectively.
+Each field contains the exception text, or the exception type if the text is
+empty. The response still carries available hits. An any-term retry keeps its
+message hits and still reports the summary search failure. Either error field
+indicates incomplete search coverage.
 
 `mode='semantic'` embeds the query with the configured provider's query path
 (preserving query/document input asymmetry), then searches the current embedding
@@ -567,12 +577,36 @@ even when the sources still belong to the previous session.
 ### Natural-time retrieval
 
 `lcm_recent` accepts `today`, `yesterday`, `Nd`, `week`, `month`,
-`date:YYYY-MM-DD`, and `last Nh`. All periods are normalized to UTC `[start,
-end)` windows. Results are newest-first, limited to 200 sections, and bounded to
-the same 20,000-character response ceiling used by the retrieval tools. The
-current schema supports only the active conversation: omit `scope` to use the
-default, or pass `scope: "conversation"` explicitly. Cross-session/global
-rollups remain future work.
+`date:YYYY-MM-DD`, `month:YYYY-MM`, `week:YYYY-Www` (ISO week), and
+`last Nh`. Windows use UTC and an exclusive end. `last Nh` keeps the exact
+rolling interval, with summaries and uncovered-message handles in one section.
+Omit `scope` or pass `"conversation"` to read the active conversation.
+
+Composed responses combine ready closed-day rollups with summary sections.
+The open day always uses summary evidence and any uncovered-message handles.
+When a closed day has summaries in the active session and its rollup is missing
+or stale, the reader can request a background build. The current response uses
+the evidence already available.
+Each newly composed section names its `source` and can report a `rollup_miss`.
+`empty_ranges` lists verified empty UTC days, with the open day checked up to now.
+`unknown_ranges` lists unvisited dates and unverified dates without evidence.
+Range endpoints are inclusive UTC dates.
+When a range list has more than eight runs, it gives their count and the first
+and last dates.
+For dates with results, check `coverage`, `incomplete_reasons`, and the section's
+`coverage_proof` for uncertainty.
+`uncovered.count_at_least` gives a sampled lower bound. An uncertain probe can
+give handles without an exact count.
+
+Sections are newest first and fit within 20,000 serialized characters.
+`limit` caps the number of returned sections at 200. Older periods with content
+are listed in `more_days` and counted in `total_sections`. The same limit bounds
+summary leads across the sections and the top-level `leads` list, with extra node
+IDs grouped by session when space permits. Expand a lead with `lcm_expand(node_id=..., session_id=...)`
+or an uncovered message with `lcm_expand(store_id=...)`. Complete legacy answers
+keep their original bytes. A composed answer also carries, unchanged, every rollup
+section the legacy answer returned (fields `kind`, `period_kind`, `period_start`)
+unless it serves the same rollup itself.
 
 ```json
 {"period": "today"}
