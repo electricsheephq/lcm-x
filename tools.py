@@ -11,7 +11,7 @@ import re
 import sqlite3
 import threading
 import time
-from contextlib import closing, nullcontext
+from contextlib import closing, contextmanager, nullcontext
 from types import SimpleNamespace
 from datetime import datetime, timezone
 from functools import partial
@@ -3799,6 +3799,19 @@ def _lcm_recall_catchup_reason(engine, provider, task: str) -> str | None:
     return None
 
 
+def _recall_vector_scan_cut(engine: "LCMEngine", knn_results) -> bool:
+    if knn_results.coverage != "bounded":
+        return False
+    bounds = _lcm_recall_scan_bounds(engine)
+    row_cap = bounds["scan_max_rows"]
+    if knn_results.total is None:
+        # A complete row-capped scan can lack a total if its count failed.
+        return not (row_cap > 0 and knn_results.scanned == row_cap)
+    # Only the unbounded ANN path can return a known total after interruption.
+    # Requested scan bounds select exact search, which can finish with no hits.
+    return not knn_results and not (row_cap or bounds["scan_budget_s"])
+
+
 def _lcm_recall_summary_arm(
     engine: "LCMEngine",
     *,
@@ -3809,6 +3822,7 @@ def _lcm_recall_summary_arm(
     deadline: float,
     candidate_session_ids: list[str] | None,
     reference_strict: bool = False,
+    timing: _RecallTiming | None = None,
 ) -> tuple[list[dict[str, Any]], str, int | None, int | None, list[dict[str, Any]]]:
     """Summary KNN arm: embedded summaries across all eligible sessions."""
     knn_results = _run_within_deadline(
@@ -3829,6 +3843,8 @@ def _lcm_recall_summary_arm(
         remaining_s=deadline - time.monotonic(),
         name="lcm-recall-summary-knn",
     )
+    if timing is not None:
+        timing.vector_cut |= _recall_vector_scan_cut(engine, knn_results)
     coverage = knn_results.coverage
     ranked_rows = list(knn_results)
     if coverage == "none" or not ranked_rows:
@@ -3883,6 +3899,7 @@ def _lcm_recall_chunk_arm(
     candidate_limit: int,
     deadline: float,
     candidate_session_ids: list[str] | None,
+    timing: _RecallTiming | None = None,
 ) -> tuple[list[dict[str, Any]], str, int | None, int | None]:
     """Chunk KNN arm: verbatim chunk vectors across all eligible sessions."""
     knn_results = _run_within_deadline(
@@ -3903,6 +3920,8 @@ def _lcm_recall_chunk_arm(
         remaining_s=deadline - time.monotonic(),
         name="lcm-recall-chunk-knn",
     )
+    if timing is not None:
+        timing.vector_cut |= _recall_vector_scan_cut(engine, knn_results)
     coverage = knn_results.coverage
     ranked_rows = list(knn_results)
     if coverage == "none" or not ranked_rows:
@@ -4417,6 +4436,49 @@ def _lcm_recall_adjacent_reply(
     return placed, pairs, None
 
 
+class _RecallTiming:
+    """Collect wall time without changing any retrieval budget or result."""
+
+    def __init__(self) -> None:
+        self.started = time.monotonic()
+        self.stages: dict[str, float] = {}
+        self.fusion_started: float | None = None
+        self.timeout = False
+        self.fts_capped = False
+        self.vector_cut = False
+        self.arms: list[str] = []
+
+    def record(self, stage: str, started: float) -> None:
+        self.stages[stage] = self.stages.get(stage, 0.0) + (time.monotonic() - started)
+
+    @contextmanager
+    def measure(self, stage: str):
+        started = time.monotonic()
+        try:
+            yield
+        finally:
+            self.record(stage, started)
+
+    def snapshot(self) -> dict[str, int]:
+        now = time.monotonic()
+        elapsed = {"total": int((now - self.started) * 1000)}
+        elapsed.update((stage, int(seconds * 1000)) for stage, seconds in self.stages.items())
+        if self.fusion_started is not None:
+            elapsed["fusion"] = int((now - self.fusion_started) * 1000)
+        return elapsed
+
+    def for_answer(self, timeout: bool = False) -> dict[str, int] | None:
+        self.timeout |= timeout
+        if self.timeout or self.fts_capped or self.vector_cut:
+            return self.snapshot()
+        return None
+
+    def log(self) -> None:
+        fields = " ".join(f"{key}_ms={value}" for key, value in self.snapshot().items())
+        logger.info("LCM recall timing: %s timeout=%s fts_capped=%s arms_run=%s",
+                    fields, self.timeout, self.fts_capped, ",".join(self.arms))
+
+
 def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
     """Search the agent's entire memory (all conversations, all time) by meaning.
 
@@ -4426,7 +4488,14 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
     conversation is a ranking boost by default; explicit session exclusions are
     hard filters applied before fusion.
     """
-    request_started = time.monotonic()
+    timing = _RecallTiming()
+    try:
+        return _lcm_recall(args, timing, **kwargs)
+    finally:
+        timing.log()
+
+
+def _lcm_recall(args: Dict[str, Any], timing: _RecallTiming, **kwargs) -> str:
     engine = _require_engine(kwargs)
     if engine is None:
         return json.dumps({"error": "LCM engine not initialized"})
@@ -4489,13 +4558,14 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
     # lcm_recall fans out three arms + fusion/hydration/rerank, so it uses its own
     # (larger) budget rather than lcm_grep's single-arm query deadline (sprint-opt-2).
     timeout_s = max(0.001, float(getattr(engine._config, "recall_query_timeout_s", 8.0)))
-    deadline = request_started + timeout_s
+    deadline = timing.started + timeout_s
 
     # Resolved under the deadline, not before it: this is DB work, and the
     # vector arms below consume its result as a hard scope filter.
-    candidate_session_ids, session_scope_timed_out = _retrieval_candidate_session_ids(
-        engine, excluded_session_ids, deadline=deadline
-    )
+    with timing.measure("scope"):
+        candidate_session_ids, session_scope_timed_out = _retrieval_candidate_session_ids(
+            engine, excluded_session_ids, deadline=deadline
+        )
 
     candidate_limit = min(_LCM_GREP_HYBRID_CANDIDATE_CAP, max(50, limit * 4))
     rerank_window = min(50, max(1, limit * 4))
@@ -4548,6 +4618,14 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
     fts_rerun = False
     provider: Any = None
 
+    def _has_usable_vector_corpus(provider_name: str, model_name: str) -> bool:
+        with timing.measure("scope"):
+            return _lcm_recall_has_usable_vector_corpus(
+                engine, run_summary=run_summary, run_chunk=run_chunk,
+                provider_name=provider_name, model_name=model_name,
+                excluded_session_ids=excluded_session_ids, deadline=deadline,
+            )
+
     served_fts_index = "plain"
     # -- FTS arm (the default-on value: works with embeddings disabled) --
     def _run_fts_arm(fallback: bool = False) -> None:
@@ -4571,15 +4649,7 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
             # sub-budget cap must not engage.
             and not session_scope_timed_out
             and candidate_session_ids != []
-            and _lcm_recall_has_usable_vector_corpus(
-                engine,
-                run_summary=run_summary,
-                run_chunk=run_chunk,
-                provider_name=configured_provider,
-                model_name=configured_model,
-                excluded_session_ids=excluded_session_ids,
-                deadline=deadline,
-            )
+            and _has_usable_vector_corpus(configured_provider, configured_model)
         )
         if semantic_available:
             now = time.monotonic()
@@ -4590,6 +4660,7 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
             )
             fts_deadline = now + fts_budget_s
             fts_sub_budget_applied = fts_deadline < deadline
+        fts_started = time.monotonic()
         try:
             hits, fts_error = _lcm_recall_fts_arm(
                 engine,
@@ -4600,6 +4671,8 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
             )
         except (_WorkerCapacityError, TimeoutError) as exc:
             hits, fts_error = [], {"error": str(exc)}
+        finally:
+            timing.record("fts", fts_started)
         if fts_error is not None:
             coverage["fts"] = "none"
             # The sub-budget above is a DELIBERATE cap, so its expiry is not
@@ -4626,6 +4699,7 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
             )
             if capped_expiry:
                 fts_capped_expiry = True
+                timing.fts_capped = True
                 degraded_reasons.append(_LCM_RECALL_FTS_CAPPED_REASON)
             else:
                 degraded_reasons.append("full-text arm unavailable")
@@ -4679,6 +4753,10 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
             query_vector: list[float] | None = None
             chunk_provider: Any = None
             chunk_query_vector: list[float] | None = None
+            # Shared provider resolution belongs to the first requested
+            # embedding stage, even when only chunks were requested.
+            embedding_stage = "embed_summary" if run_summary else "embed_chunk"
+            embedding_started = time.monotonic()
             try:
                 provider = _run_within_deadline(
                     lambda: _resolve_recall_provider(
@@ -4722,10 +4800,13 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
                 provider = None
                 degraded_reasons.append(f"embedding provider unavailable: {exc}")
                 summary_fts_fallback = not run_fts and run_summary
+            finally:
+                timing.record(embedding_stage, embedding_started)
             if summary_fts_fallback and "fts" not in coverage and time.monotonic() < deadline:
                 _run_fts_arm(fallback=True)
 
             if run_chunk and provider is not None:
+                embedding_started = time.monotonic()
                 try:
                     chunk_provider = _run_within_deadline(
                         lambda: _resolve_recall_chunk_provider(
@@ -4774,8 +4855,12 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
                         f"chunk embedding provider unavailable: {exc}"
                     )
 
+                finally:
+                    timing.record("embed_chunk", embedding_started)
+
             if query_vector is not None:
                 if run_summary:
+                    arm_started = time.monotonic()
                     reason = _lcm_recall_catchup_reason(engine, provider, "summary")
                     if reason:
                         degraded_reasons.append(reason)
@@ -4788,6 +4873,7 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
                             lead_limit=limit,
                             deadline=deadline,
                             candidate_session_ids=candidate_session_ids,
+                            timing=timing,
                             reference_strict=reference_strict,
                         )
                         arm_hits["summary"] = hits
@@ -4818,11 +4904,14 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
                         coverage["summary"] = "none"
                         degraded_reasons.append(f"summary arm failed: {exc}")
                         summary_fts_fallback = not run_fts and run_summary
+                    finally:
+                        timing.record("summary", arm_started)
             # Scan failures use the same fallback, without repeating an earlier FTS arm.
             if summary_fts_fallback and "fts" not in coverage and time.monotonic() < deadline:
                 _run_fts_arm(fallback=True)
             if chunk_query_vector is not None:
                 if run_chunk:
+                    arm_started = time.monotonic()
                     reason = _lcm_recall_catchup_reason(engine, chunk_provider, "chunk")
                     if reason:
                         degraded_reasons.append(reason)
@@ -4834,6 +4923,7 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
                             candidate_limit=candidate_limit,
                             deadline=deadline,
                             candidate_session_ids=candidate_session_ids,
+                            timing=timing,
                         )
                         arm_hits["chunk"] = hits
                         coverage["chunk"] = cov
@@ -4859,6 +4949,8 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
                     except Exception as exc:  # noqa: BLE001
                         coverage["chunk"] = "none"
                         degraded_reasons.append(f"chunk arm failed: {exc}")
+                    finally:
+                        timing.record("chunk", arm_started)
 
     # -- FTS re-run (#265). The sub-budget cap is a bet that the semantic arms
     # will spend the rest of the request. When the capped FTS arm expired and no
@@ -4878,9 +4970,12 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
         degraded_reasons.remove(_LCM_RECALL_FTS_CAPPED_REASON)
         _run_fts_arm(fallback=True)
 
+    timing.fusion_started = time.monotonic()
     ordered, arm_order, arm_weights = fuse_candidates(
         arm_hits, getattr(engine._config, "recall_arm_weights", None)
     )
+    timing.arms = arm_order
+    timing.timeout = timed_out
     identity_rows = duplicate_identity_rows(engine, ordered, deadline=deadline)
     ordered = collapse_duplicate_candidates(ordered, identity_rows)
     fts_arm_index = arm_order.index("fts") if "fts" in arm_order else None
@@ -4936,7 +5031,7 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
             allowed=candidate_session_ids, seen_refs=seen_refs, delta_requested=delta_requested,
             event_time_fields=_lcm_recall_event_time,
             occurrence=include_occurrence_time,
-            summary_leads=summary_leads,
+            summary_leads=summary_leads, elapsed_for_answer=timing.for_answer,
             **({"summary_event_time": read_summary_event_time} if read_summary_event_time else {}),
         )
     return recall_delivery.deliver_recall(
@@ -4963,6 +5058,7 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
         embedding_query_metrics=embedding_query_metrics,
         degraded_reasons=degraded_reasons,
         timed_out=timed_out,
+        elapsed_for_answer=timing.for_answer,
         fts_anchor_info=fts_anchor_info,
         fts_rerun=fts_rerun,
         summary_leads=summary_leads,
@@ -5534,6 +5630,69 @@ def _inspect_externalized_payload_metadata(
 lcm_inspect = _inspect_tools.lcm_inspect
 
 
+def _lcm_status_embeddings(engine) -> dict[str, Any]:
+    from . import command
+    from .command_status import _embedding_backlog_label
+
+    enabled = bool(getattr(engine._config, "embeddings_enabled", False))
+    result: dict[str, Any] = {"enabled": enabled}
+    if not enabled:
+        return result
+
+    policy = command.normalize_content_policy(getattr(
+        engine._config, "embedding_content_policy", "conversational"
+    ))
+    profiles = (("summary", command._embedding_current_profile), ("chunk", command._chunk_current_profile))
+    try:
+        conn = command._embedding_read_connection(engine._store.db_path)
+    except sqlite3.Error:
+        result.update((task, {"behind": "unknown"}) for task, _ in profiles)
+        return result
+
+    with closing(conn):
+        for task, current_profile in profiles:
+            try:
+                profile = current_profile(conn)
+            except sqlite3.Error:
+                result[task] = {"behind": "unknown"}
+                continue
+            if profile is None:
+                continue
+            identity = str(profile["identity_hash"])
+            catchup = None
+            catchup_read_failed = False
+            try:
+                row = conn.execute(
+                    "SELECT value FROM metadata WHERE key = ?", (f"embedding_catchup:{task}:{identity}",)
+                ).fetchone()
+                if row is not None:
+                    record = json.loads(row[0])
+                    updated = record.get("updated_at")
+                    catchup = {
+                        "remaining": record.get("remaining", False),
+                        "operator_retry": record.get("operator_retry", 0),
+                        "updated_at": datetime.fromtimestamp(updated, tz=timezone.utc).isoformat()
+                        if updated is not None else None,
+                    }
+            except sqlite3.Error:
+                catchup_read_failed = True
+            except (ValueError, TypeError, AttributeError, OverflowError, OSError):
+                pass
+            behind = "unknown"
+            if not catchup_read_failed:
+                try:
+                    pending = (command._chunk_backlog_estimate(conn, identity, policy) if task == "chunk"
+                               else command._embedding_pending_rows(conn, identity, 0)[0])
+                    behind = _embedding_backlog_label(conn, identity, pending, strict=True)
+                except sqlite3.Error:
+                    pass
+            result[task] = {
+                "provider": profile["provider"], "model": profile["model_name"],
+                "catchup": catchup, "behind": behind,
+            }
+    return result
+
+
 def lcm_status(args: Dict[str, Any], **kwargs) -> str:
     """Quick health overview of the LCM engine for the current session."""
     from .tokens import token_counter_status
@@ -5562,6 +5721,7 @@ def lcm_status(args: Dict[str, Any], **kwargs) -> str:
             "token_counter": token_counter_status(),
             "identity_migration": getattr(engine, "identity_migration", None),
             **inactive_payload,
+            "embeddings": _lcm_status_embeddings(engine),
         })
 
     # Store stats
@@ -5730,6 +5890,7 @@ def lcm_status(args: Dict[str, Any], **kwargs) -> str:
         "lifecycle_fragmentation": lifecycle_fragmentation,
         "summary_route": engine._summary_route_status(),
         **inactive_payload,
+        "embeddings": _lcm_status_embeddings(engine),
     })
 
 

@@ -1,0 +1,2 @@
+- New: `lcm_recall` logs per-stage timings and includes them in `provenance.elapsed_ms` when a deadline cuts the request or a search arm.
+- New: `lcm_status` reports active embedding profiles, recorded catch-up state, and the same backlog estimates as `/lcm status`.

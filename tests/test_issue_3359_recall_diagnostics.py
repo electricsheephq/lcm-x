@@ -1,0 +1,214 @@
+"""Recall and embedding-readiness receipts on synthetic stores (#3359)."""
+
+import json
+import logging
+import sqlite3
+from types import SimpleNamespace
+
+import pytest
+
+from hermes_lcm import command, recall_session, tokens, tools
+from hermes_lcm.vector_store import KNNResult, VectorStore
+from tests.harness import engine_context
+from tests.test_lcm_recall import recall_engine  # noqa: F401 - shared pytest fixture
+
+QUERY = "needle-fixture"
+STAGES = {"total", "scope", "fts", "embed_summary", "summary", "embed_chunk", "chunk", "fusion"}
+
+
+@pytest.fixture
+def timed_recall(recall_engine, monkeypatch):  # noqa: F811 - pytest fixture
+    engine = recall_engine
+    engine._config.recall_query_timeout_s = 8.0
+    clock = [100.0]
+    monkeypatch.setattr(tools.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(tools.time, "time", lambda: 1700000000)
+    monkeypatch.setattr(tools, "_lcm_recall_has_usable_vector_corpus", lambda *a, **k: True)
+    provider = SimpleNamespace(provider_id="mock", model_id="mock-model")
+    monkeypatch.setattr(tools, "_resolve_recall_provider", lambda *a, **k: provider)
+    monkeypatch.setattr(tools, "_lcm_grep_embed_query", lambda *a, **k: [1.0, 0.0])
+    store_id = engine._store.append("session-cur", {"role": "user", "content": QUERY})
+    hit = dict(kind="message_excerpt", store_id=store_id, session_id="session-cur",
+               timestamp=1700000000, snippet=QUERY, role="user", from_current_session=True)
+
+    def chunk(*args, **kwargs):
+        clock[0] += 0.125
+        return [hit], "full", None, None
+
+    monkeypatch.setattr(tools, "_lcm_recall_chunk_arm", chunk)
+    return engine, clock
+
+
+def _cap_fts(monkeypatch, clock):
+    def fts(*args, deadline, **kwargs):
+        clock[0] = deadline
+        return [], {"timeout": True}
+
+    monkeypatch.setattr(tools, "_lcm_recall_fts_arm", fts)
+
+
+def _assert_timing(elapsed, stages=STAGES):
+    assert set(elapsed) == stages
+    assert all(type(value) is int and value >= 0 for value in elapsed.values())
+    assert elapsed["total"] >= sum(value for stage, value in elapsed.items() if stage != "total") - 2
+
+
+def test_capped_fts_times_each_stage(timed_recall, monkeypatch, caplog):
+    engine, clock = timed_recall
+    _cap_fts(monkeypatch, clock)
+    with caplog.at_level(logging.INFO, logger=tools.__name__):
+        result = json.loads(tools.lcm_recall({"query": QUERY}, engine=engine))
+    elapsed = result["provenance"]["elapsed_ms"]
+    _assert_timing(elapsed)
+    assert 1999 <= elapsed["fts"] <= 2001
+    assert elapsed["chunk"] == 125
+    assert "timeout" not in result
+    timing, = _timing_records(caplog)
+    assert "fts_capped=True" in timing.message
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+def test_complete_recall_logs_timing_without_changing_answer(timed_recall, caplog, enabled):
+    engine, _ = timed_recall
+    engine._config.embeddings_enabled = enabled
+    with caplog.at_level(logging.INFO, logger=tools.__name__):
+        result = json.loads(tools.lcm_recall({"query": QUERY}, engine=engine))
+    assert "elapsed_ms" not in result["provenance"]
+    assert "timeout" not in result
+    timing, = _timing_records(caplog)
+    fields = dict(part.split("=", 1) for part in timing.message.removeprefix("LCM recall timing: ").split())
+    assert fields.pop("timeout") == fields.pop("fts_capped") == "False"
+    assert fields.pop("arms_run") == ",".join(result["provenance"]["arms_run"])
+    assert QUERY not in timing.message and "session-cur" not in timing.message
+    stages = STAGES if enabled else {"total", "scope", "fts", "fusion"}
+    assert all(key.endswith("_ms") for key in fields)
+    _assert_timing({key.removesuffix("_ms"): int(value) for key, value in fields.items()}, stages)
+
+
+def _timing_records(caplog):
+    return [record for record in caplog.records
+            if record.name == tools.__name__ and record.levelno == logging.INFO
+            and record.message.startswith("LCM recall timing: ")]
+
+
+def test_rejected_recall_logs_once_without_answer_timing(caplog):
+    with caplog.at_level(logging.INFO, logger=tools.__name__):
+        raw = tools.lcm_recall({"query": QUERY, "limit": 0}, engine=SimpleNamespace(current_session_id=""))
+    assert raw == '{"error": "limit must be a positive integer"}'
+    timing, = _timing_records(caplog)
+    assert QUERY not in timing.message
+
+
+@pytest.mark.parametrize("scan_end", ["deadline", "ann-deadline", "row-limit"])
+def test_vector_deadline_distinguished_from_row_limit(timed_recall, monkeypatch, caplog, scan_end):
+    engine, clock = timed_recall
+    if scan_end != "ann-deadline":
+        engine._config.recall_scan_budget_s = 0.5
+        engine._config.recall_scan_max_rows = 10
+
+    def scan(*args, **kwargs):
+        clock[0] += {"deadline": 0.5, "ann-deadline": 8.0, "row-limit": 0.125}[scan_end]
+        return KNNResult(coverage="bounded", scanned=10 if scan_end == "row-limit" else 5,
+                         total=None if scan_end == "deadline" else 14)
+
+    monkeypatch.setattr(tools, "run_knn", scan)
+    with caplog.at_level(logging.INFO, logger=tools.__name__):
+        result = json.loads(tools.lcm_recall({"query": QUERY}, engine=engine))
+    provenance = result["provenance"]
+    assert provenance["coverage"]["summary"] == "bounded"
+    assert "timeout" not in result
+    if scan_end == "row-limit":
+        assert "elapsed_ms" not in provenance
+    else:
+        assert provenance["elapsed_ms"]["summary"] == (500 if scan_end == "deadline" else 8000)
+    assert len(_timing_records(caplog)) == 1
+
+
+@pytest.mark.parametrize("cut", ["fts", "session"])
+def test_cut_session_timing_is_in_final_size(timed_recall, monkeypatch, cut):
+    engine, clock = timed_recall
+    engine._config.recall_delivery_unit = "session"
+    monkeypatch.setattr(tokens, "_get_encoder", lambda: None)
+    if cut == "fts":
+        _cap_fts(monkeypatch, clock)
+    else:
+        deliver = recall_session.deliver_session
+
+        def expire(*args, deadline, **kwargs):
+            clock[0] = deadline
+            return deliver(*args, deadline=deadline, **kwargs)
+
+        monkeypatch.setattr(recall_session, "deliver_session", expire)
+    raw = tools.lcm_recall({"query": QUERY}, engine=engine)
+    provenance = json.loads(raw)["provenance"]
+    _assert_timing(provenance["elapsed_ms"])
+    delivery = provenance["delivery"]
+    assert delivery["response_chars"] == len(raw) <= recall_session.CHAR_BUDGET
+    assert delivery["response_tokens"] == tokens._fallback_token_estimate(raw) <= recall_session.TOKEN_BUDGET
+
+
+@pytest.fixture
+def status_engine(tmp_path, monkeypatch):
+    monkeypatch.setattr(tools.time, "time", lambda: 1700000000)
+    with engine_context(tmp_path, window=16000, session_id="status-fixture",
+                        embeddings_enabled=False, embedding_provider="mock",
+                        embedding_model="mock-model") as engine:
+        yield engine
+
+
+def _register_profiles(engine):
+    vectors = VectorStore(engine._store.db_path, config=engine._config)
+    try:
+        return {task: vectors.register_profile(f"{task}-model", "mock", 2, task=task)
+                for task in ("summary", "chunk")}
+    finally:
+        vectors.close()
+
+
+@pytest.mark.parametrize("case", ["disabled", "caught-up", "backlog", "missing-record", "sqlite-error"])
+def test_status_embeddings(status_engine, monkeypatch, case):
+    engine = status_engine
+    identities = _register_profiles(engine)
+    expected = {"enabled": case != "disabled"}
+    pending = 3 if case == "backlog" else 0
+    for _ in range(pending):
+        engine._store.append("status-fixture", {"role": "user", "content": "pending chunk"})
+    for task, identity in identities.items():
+        remaining = (pending or False) if task == "chunk" else 0
+        if case != "missing-record":
+            command._record_embedding_catchup(engine._store.db_path, task, identity, remaining)
+        if expected["enabled"]:
+            expected[task] = {
+                "provider": "mock",
+                "model": f"{task}-model",
+                "catchup": None if case == "missing-record" else {
+                    "remaining": remaining, "operator_retry": 0, "updated_at": "2023-11-14T22:13:20+00:00",
+                },
+                "behind": str(pending if task == "chunk" else 0),
+            }
+
+    before = json.loads(tools.lcm_status({}, engine=engine))
+    before.pop("embeddings", None)
+    engine._config.embeddings_enabled = expected["enabled"]
+    if case == "sqlite-error":
+        def unavailable(*args):
+            raise sqlite3.OperationalError("synthetic read failure")
+
+        monkeypatch.setattr(command, "_chunk_backlog_estimate", unavailable)
+        expected["chunk"]["behind"] = "unknown"
+    payload = json.loads(tools.lcm_status({}, engine=engine))
+    assert payload.pop("embeddings") == expected
+    assert json.dumps(payload) == json.dumps(before)
+
+
+@pytest.mark.parametrize(("remaining", "reason"), [
+    (True, "chunk semantic index catching up"),
+    (3, "chunk semantic index catching up (3 rows not yet embedded)"),
+    (False, None),
+])
+def test_chunk_catchup_reason(timed_recall, remaining, reason):
+    engine, _ = timed_recall
+    identities = _register_profiles(engine)
+    command._record_embedding_catchup(engine._store.db_path, "chunk", identities["chunk"], remaining)
+    provider = SimpleNamespace(provider_id="mock", model_id="chunk-model")
+    assert tools._lcm_recall_catchup_reason(engine, provider, "chunk") == reason
