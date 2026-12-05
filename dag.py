@@ -20,6 +20,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence
 
+from .day_sources import missing_schema
 from .db_bootstrap import (
     ExternalContentFtsSpec,
     add_column_if_missing,
@@ -343,7 +344,13 @@ class SummaryDAG:
                 if not conn.in_transaction:
                     conn.execute("BEGIN IMMEDIATE")
                 source_ids = json.dumps(node.source_ids)
-                event_span = self._publication_event_span(conn, node, source_ids)
+                try:
+                    event_span = self._publication_event_span(conn, node, source_ids)
+                except sqlite3.OperationalError as error:
+                    if not missing_schema(error):
+                        raise
+                    # A standalone DAG can publish before MessageStore creates or upgrades its table.
+                    event_span = (None, None, None)
                 cur = conn.execute(
                     """INSERT INTO summary_nodes
                        (session_id, depth, summary, token_count, source_token_count,
@@ -407,19 +414,9 @@ class SummaryDAG:
         if node.source_type == "messages":
             sql = ("SELECT MIN({stamp}), MAX({stamp}), COUNT(*) FROM messages "
                    "WHERE store_id IN (SELECT value FROM json_each(?))")
-            try:
-                first, last, found = conn.execute(
-                    sql.format(stamp=_message_event_time_sql()), (source_ids,),
-                ).fetchone()
-            except sqlite3.OperationalError as error:
-                # A standalone DAG can be opened before MessageStore has created or upgraded its table.
-                if str(error) == "no such table: messages":
-                    return pending
-                if str(error) != "no such column: observed_at":
-                    raise
-                first, last, found = conn.execute(
-                    sql.format(stamp=_message_event_time_sql(has_observed_at=False)), (source_ids,),
-                ).fetchone()
+            first, last, found = conn.execute(
+                sql.format(stamp=_message_event_time_sql()), (source_ids,),
+            ).fetchone()
             if found:
                 return first, last, "exact" if found == expected else "partial"
         return pending
