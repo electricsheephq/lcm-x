@@ -30,6 +30,7 @@ from threading import get_ident
 from types import SimpleNamespace
 from typing import Any, Callable, Dict, List, Literal, Optional
 
+from .config import uid_recognition_enabled
 from .dag import SummaryNode
 from .config import ingest_ledger_mode
 from .escalation import (
@@ -42,6 +43,7 @@ from .escalation import (
 )
 from .externalize import ingest_payload_writes, is_externalized_placeholder, payload_lookup_scope
 from .fresh_tail import tool_group_safe_end
+from .host_uid import _uid_recognition_pass
 from .ingest_protection import redact_sensitive_value
 from . import ingest_ledger, leaf_prep
 from .lifecycle_state import LifecycleBindingChangedError, LifecyclePublicationConflictError
@@ -63,11 +65,13 @@ from .reconcile import (
 )
 from .sanitize import _contains_sensitive_redaction
 from .sqlite_util import PhaseSqlTrace, _is_sqlite_locked_error
+from .store_complete import _UID_COPY_SOURCES, _UID_DROP_INPUT, _UidDropState
 from .survival_fit import _RECOVERY_THRESHOLD_SHARE
 from .tokens import count_message_tokens, count_messages_tokens, count_tokens
 
 _UNPROVEN_FILTER_EXCLUSION = object()
 _RETAINED_NOOP_REASON = "leaf would end before an unresolved retained occurrence"  # #581; #1162 names the row
+_NO_LEAF_ASSEMBLY_SELECTION_ROOM = sys.maxsize
 
 logger = logging.getLogger(__name__)
 _compaction_binding_check = ContextVar("_compaction_binding_check", default=(None, None))
@@ -150,6 +154,12 @@ def _reports_progress(operation):
             self._last_compression_made_progress = _made_progress(before, returned)
         return returned
     return reporting
+
+
+@dataclass
+class _CompactionUidDropState(_UidDropState):
+    adopt_before_stop: bool = False
+    drop_stage_reached: bool = False
 
 
 @dataclass
@@ -910,6 +920,7 @@ class CompactionMixin:
                 self._compaction_inflight -= 1
                 self._compaction_gate.notify_all()
 
+    @_uid_recognition_pass
     def _compress_owned(self, messages, current_tokens, focus_topic, force, bypass_cooldown, *,
                         host_pairs, caller_messages):
         handle = self._emission_handle
@@ -939,7 +950,12 @@ class CompactionMixin:
         # map must too, or a later ingest can match a reused address and store a carried ignored placeholder.
         store_id_scope = self._compress_run.preserve_store_ids()
         store_id_scope.__enter__()
+        uid_binding = self._uid_recognition_binding() if uid_recognition_enabled(self) else None
         binding_scope = _compaction_binding_check.set((self, binding_changed))
+        uid_drop_scope = _UID_DROP_INPUT.set(
+            _CompactionUidDropState(self, [], uid_binding) if uid_binding is not None else None
+        )
+        copy_sources_scope = _UID_COPY_SOURCES.set({} if uid_binding is not None else None)
         try:
             budget.pre_leaf = PhaseSqlTrace()  # #1127: timed until the first leaf call, or the stop before one
             budget.pre_leaf.install([(self._store, "_conn"), (self._store, "_write_lock"), (self._dag, "_conn"),
@@ -989,13 +1005,45 @@ class CompactionMixin:
                     recovery_attempt=bypass_cooldown,
                     **({"host_pairs": host_pairs} if host_pairs else {}),
                 )
-            if binding_changed():
+            if uid_binding is None and binding_changed():  # #2851: main's place when the uid mode is not active
                 return caller_messages
             if self._compaction_is_closing():
                 self._stop_pass_for_shutdown()
                 returned = messages
                 return messages
+            occurrences = self._compress_occurrences
             self._compress_occurrences = None
+            scope = _UID_DROP_INPUT.get()
+            guarded_restore = stubbed_guard_restore = None
+            if scope is not None and scope.matches_binding():
+                restore_trimmed = False
+                if budget.leaves:
+                    guarded = self._guard_uid_covered_drop(result)
+                    restore_trimmed = scope.uid_trimmed and guarded is not result
+                    if restore_trimmed:
+                        guarded_restore = guarded
+                    result = guarded
+                    if binding_changed():
+                        return caller_messages
+                # The stub-first fallback assembles from pre-trim rows, as the ratio-0 immediate exit does.
+                elif scope.uid_trimmed and result is not messages and not self._stub_first_exit_now:
+                    restore_trimmed = True
+                if restore_trimmed:
+                    result = self._sanitize_active_context_messages(
+                        scope.before,
+                        insert_missing_tool_stubs=guarded_restore is not None or self._uid_restore_needs_tool_stubs(
+                            scope, adopt_before_stop=False, occurrences=occurrences,
+                        ),
+                    )
+                    if binding_changed():
+                        return caller_messages
+                    if guarded_restore is not None:
+                        stubbed_guard_restore = result
+                    if scope.matches_binding():
+                        self._ingest_cursor = len(result)
+                        self._compress_host_rows_consumed = 0
+            if uid_binding is not None and binding_changed():  # #2851: under the uid mode, after its block above
+                return caller_messages
             if (
                 isinstance(result, list)
                 and result is not messages
@@ -1016,9 +1064,10 @@ class CompactionMixin:
                                                                   and self._last_compression_status != "error"))
             if binding_changed():
                 return caller_messages
+            comparison = guarded_restore if guarded_restore is not None and result is stubbed_guard_restore else result
             hidden_only = (budget.leaves >= 1 and self._compress_host_rows_consumed == 0
-                           and len(result) >= len(messages)
-                           and count_messages_tokens(result) >= count_messages_tokens(messages))
+                           and len(comparison) >= len(messages)
+                           and count_messages_tokens(comparison) >= count_messages_tokens(messages))
             if hidden_only:
                 # #904: published hidden leaves advance the frontier, not the host-visible list.
                 sanitized = self._sanitize_active_context_messages(messages)
@@ -1166,6 +1215,8 @@ class CompactionMixin:
             finally:
                 if thread_context is not None:
                     thread_context.compress_refusal = outer_refusal
+                _UID_COPY_SOURCES.reset(copy_sources_scope)
+                _UID_DROP_INPUT.reset(uid_drop_scope)
                 _compaction_binding_check.reset(binding_scope)
                 store_id_scope.__exit__(None, None, None)  # #2344: last, even if the cleanup above raises
 
@@ -1400,7 +1451,11 @@ class CompactionMixin:
             self._carry_prior_emissions(messages, result, emissions, emission_binding)
             # The output's rows map through THIS proof's emissions (A3), never a DAG-shaped strip (F1).
             occurrences, _v4 = self._replay_occurrences(result, {"version": 4, **emission_binding, "emissions": emissions})
-            store_ids = self._get_store_id_map_for_messages(result, occurrences)
+            recognize = uid_recognition_enabled(self)
+            held = getattr(self._compress_run.store_ids_by_message_id, "held", {}) if recognize else {}
+            store_ids = self._get_store_id_map_for_messages(
+                result, occurrences, **({"uid_first": False} if recognize else {}),
+                **({"exclude_store_ids": held} if held else {}))
             carried_rows = self._store.get_batch(sorted({store_ids[id(m)] for m in result if id(m) in store_ids}))
             proof = {
                 "version": _COMPACTION_COMMIT_PROOF_VERSION,
@@ -1664,7 +1719,8 @@ class CompactionMixin:
         emissions: list = []
         self._carry_prior_emissions(messages, messages, emissions, emission_binding)
         occurrences, _v4 = self._replay_occurrences(messages, {"version": 4, **emission_binding, "emissions": emissions})
-        store_ids = self._get_store_id_map_for_messages(messages, occurrences)
+        store_ids = self._get_store_id_map_for_messages(
+            messages, occurrences, **({"uid_first": False} if uid_recognition_enabled(self) else {}))
         carried_rows = self._store.get_batch(sorted({store_ids[id(m)] for m in messages if id(m) in store_ids}))
         output = [self._proof_replay_identity(m, strip_carrier=False) for m in messages]
         for item in emissions:
@@ -1845,6 +1901,8 @@ class CompactionMixin:
                     filter_exclusion_proofs,
                     carried_ranges,
                     copy_exclusion_proofs=self._store_complete_copy_exclusion_proofs,
+                    **({"copy_matches": self._store_complete_uid_copy_publication_match}
+                       if uid_recognition_enabled(self) else {}),
                 )
             before_commit = stage_frontier
         self._dag.add_node(
@@ -1896,8 +1954,12 @@ class CompactionMixin:
         input row id). A carrier row is read as the real row glued behind its summary prefix."""
         summary_input_chunk, sources = [], {}
         anchor_claims: dict[int, list[int]] = {}  # #436 R4: id(input row) -> the store ids its text covers
+        substitutes = getattr(self, "_store_complete_substitutes", {}) if uid_recognition_enabled(self) else {}
         for message, claims in anchored_input or [(message, []) for message in selected_input]:
             remainder = self._generated_context_carrier_remainder(message)
+            substitute = substitutes.get(id(message))
+            if substitute is not None:
+                remainder = substitute.get("content", "")
             if remainder is not None:
                 original = message
                 message = {**message, "content": remainder}
@@ -1959,8 +2021,12 @@ class CompactionMixin:
         saved_diagnostics = (getattr(self, "_store_complete_blocked", None),
                              getattr(self, "_store_complete_empty_reason", ""), getattr(self, "_store_complete_escaped", []),
                              getattr(self, "_store_complete_order", {}), getattr(self, "_store_complete_hole", None))
+        recognize = uid_recognition_enabled(self)
+        saved_substitutes = getattr(self, "_store_complete_substitutes", {}) if recognize else None
         selected_input = [message for message in chunk if id(message) not in dependent_reply_message_ids]
         self._store_complete_excluded, self._store_complete_cut = [], False
+        if recognize:
+            self._store_complete_substitutes = {}
         try:
             anchored_input = self._identity_anchor_summary_input(
                 selected_input, self._compress_run.store_ids_by_message_id, working_messages, chunk,
@@ -1990,6 +2056,8 @@ class CompactionMixin:
             self._store_complete_excluded, self._store_complete_cut = saved
             (self._store_complete_blocked, self._store_complete_empty_reason, self._store_complete_escaped,
              self._store_complete_order, self._store_complete_hole) = saved_diagnostics
+            if recognize:
+                self._store_complete_substitutes = saved_substitutes
 
     def _reject_prepared_chain(self, leaf, reason: str) -> None:
         """#787: the first rejection ends the chain from ``leaf`` on, each leaf counted under ``reason``."""
@@ -2242,7 +2310,8 @@ class CompactionMixin:
         if (
             trial_tokens > target
             or (cap is not None and count_messages_tokens(candidate) + recall > cap)
-            or self._committed_replay_drops(working_messages, start)[0]  # #457: a resumed prefix takes today's path
+            or self._committed_replay_drops(working_messages, start, **(
+                {"uid_first": False} if uid_recognition_enabled(self) else {}))[0]  # #457
         ):
             return None
         if fallback_state is not None and depth_target_tokens < target:
@@ -2427,6 +2496,9 @@ class CompactionMixin:
         self,
         working: List[Dict[str, Any]],
         start: int,
+        *,
+        uid_first: bool = True,
+        exclude_store_ids=(),
     ) -> tuple[list[int], Optional[dict[int, int]], int, int]:
         """(#457) Positions of the replayed run at ``start`` that committed lineage accounts
         for, the store-id map of ``working[start:]`` when computed, the token cost of the
@@ -2449,7 +2521,9 @@ class CompactionMixin:
             or int(self._last_compacted_store_id or 0) != frontier
         ):
             return [], None, 0, 0
-        ids = self._get_store_id_map_for_messages(working[start:])
+        ids = (self._get_store_id_map_for_messages(
+            working[start:], uid_first=False, **({"exclude_store_ids": exclude_store_ids} if exclude_store_ids else {}))
+            if not uid_first else self._get_store_id_map_for_messages(working[start:]))
         # #524: LCM scaffold heading a superseded emission drops with the run it heads.
         scaffold, (start, carrier) = start, self._replay_head(working, start, frontier)
         end = next(
@@ -3004,6 +3078,8 @@ class CompactionMixin:
         route_stop = self._summary_route_stop_applies(state.force_overflow)
         # #640: the first pass adopts a committed summary (#457) before the route stop; adoption needs no route.
         adopt_before_stop = route_stop and leaf_passes == 0 and not state.resumed_prefix
+        if (scope := _UID_DROP_INPUT.get()) is not None and scope.owner is self:
+            scope.adopt_before_stop = adopt_before_stop
         # #628: no level 3 leaf while every route is refused; a source stored whole with no call (#605 F2)
         # needs no route, so the stop is decided at the selected source.
         state.no_call_only = route_stop and not adopt_before_stop
@@ -3026,6 +3102,8 @@ class CompactionMixin:
         if state.threshold_full_sweep_active and sweep_step_done("anchor_ids", step_started) >= state.budget.step_deadline:
             state.sweep_stop_reason = "time_budget_exhausted"
             return "break", None
+        if leaf_passes == 0 and scope is not None and scope.owner is self:
+            scope.drop_stage_reached = True
         leaf.filter_exclusion_proofs: Dict[int, Any] = {}
         leaf.hidden_backlog = False
         leaf.copy_lookup = []  # per-leaf only: backlog and input share one bounded twin read
@@ -3072,7 +3150,27 @@ class CompactionMixin:
             )
             if state.threshold_full_sweep_active and sweep_step_done("replay_drops", step_started) >= state.budget.step_deadline:
                 state.sweep_stop_reason = "time_budget_exhausted"
+                if scope is not None and scope.owner is self:
+                    scope.drop_stage_reached = False
                 return "break", None
+            if ((scope := _UID_DROP_INPUT.get()) is not None and scope.owner is self and scope.before
+                    and scope.matches_binding() and not self._compress_binding_changed()):
+                working, start = state.working_messages, leaf.candidate_start
+                scaffold = {i for i in resumed if leaf.leading_anchor_count <= i < leaf.fresh_tail_start
+                            and self._host_uid_whole_scaffold(working[i], allow_task_list=False)}
+                replay = {i: None if i in scaffold else (store_ids or {}).get(id(working[i])) for i in resumed}
+                held = getattr(store_ids, "held", {})
+                base = (self._committed_replay_drops(
+                    working, start, uid_first=False, **({"exclude_store_ids": held} if held else {}))[0]
+                        if None in replay.values() or (not scope.uid_trimmed and hasattr(store_ids, "legacy_id")) else resumed)
+                exempt = set(base) | scaffold
+                scope.removed.update((id(working[i]), (sid, False, sid is None and i in exempt)) for i, sid in replay.items())
+                if scope.uid_trimmed and scope.legacy_replay is None:
+                    scope.legacy_replay = self._uid_trimmed_base_replay(scope.before, adopt_before_stop)
+                elif not scope.uid_trimmed and base != resumed:
+                    base_drops = set() if adopt_before_stop and not base else drops.union(base)
+                    scope.legacy_replay = ([row for i, row in enumerate(working) if i not in base_drops],
+                                           bool(base_drops), bool(base), base[0] - start if base else 0)
             state.resumed_prefix = bool(resumed)
             state.resumed_ahead = resumed[0] - leaf.candidate_start if resumed else 0  # kept rows before lineage
             leaf.premapped_store_ids = None if drops or resumed else store_ids
@@ -3299,6 +3397,60 @@ class CompactionMixin:
                     self._start_sweep_budget_hold(turn_paced=first_hang)
 
 
+    def _uid_pretrim_replay_drops(
+        self, before: List[Dict[str, Any]], adopt_before_stop: bool, occurrences=None,
+    ) -> tuple[set[int], int, int, list[int]]:
+        """Return the mode-unset replay drops and the indexes used for adoption."""
+        leading, tail = self._leading_anchor_count(before), self._fresh_tail_start(before)
+        if tail <= leading:
+            return set(), leading, leading, []
+        start = leading
+        if occurrences is None:
+            occurrences = self._compress_occurrences
+        while start < tail and (
+            self._is_replayed_context_scaffold_message(before[start])
+            if occurrences is None
+            else occurrences.get(id(before[start]), (None, ()))[1] is None
+        ):
+            start += 1
+        resumed = self._committed_replay_drops(before, start, uid_first=False)[0]
+        drops = set() if adopt_before_stop and not resumed else set(range(leading, start)).union(resumed)
+        return drops, leading, start, resumed
+
+    def _uid_restore_needs_tool_stubs(
+        self, scope: _CompactionUidDropState, *, adopt_before_stop: bool, occurrences=None,
+    ) -> bool:
+        if scope.legacy_replay is not None:
+            return True
+        return scope.drop_stage_reached and bool(
+            self._uid_pretrim_replay_drops(scope.before, adopt_before_stop, occurrences=occurrences)[0]
+        )
+
+    def _uid_trimmed_base_replay(
+        self, before: List[Dict[str, Any]], adopt_before_stop: bool,
+    ) -> Optional[tuple[List[Dict[str, Any]], bool, bool, int]]:
+        """Reconstruct the mode-unset replay decision from the pre-trim view."""
+        drops, leading, start, resumed = self._uid_pretrim_replay_drops(before, adopt_before_stop)
+        if not drops:
+            return None
+        working = [row for index, row in enumerate(before) if index not in drops]
+        if leading < len(working) and (remainder := self._generated_context_carrier_remainder(working[leading])) is not None:
+            row = working[leading]
+            own = row.get("message_uid")
+            absorbed = row.get("_absorbed_message_uids", ())
+            if not isinstance(own, str) or not own or not isinstance(absorbed, (list, tuple)) or len(absorbed) > 1:
+                return None
+            if absorbed and (not isinstance(absorbed[0], str) or not absorbed[0] or absorbed[0] == own):
+                return None
+            if self._host_uid_engine_uids({own, *absorbed}) != {own}:
+                return None
+            working[leading] = {"role": "user", "content": remainder}
+            if absorbed:
+                # Deliberately differ from survival fit: the opening user's
+                # stored row can lack a UID binding until the next cold bind.
+                working[leading]["message_uid"] = absorbed[0]
+        return working, True, bool(resumed), resumed[0] - start if resumed else 0
+
     def _replayed_head_covers_frontier(self, state: _CompressionState) -> bool:
         from .engine import _summary_part_text
 
@@ -3331,6 +3483,28 @@ class CompactionMixin:
         if self._compress_binding_changed():
             return "return", messages
         if not state.leaf_compacted_this_turn:
+            uid_base = restored_uid_trim = False
+            if (scope := _UID_DROP_INPUT.get()) is not None and scope.owner is not self:
+                scope = None
+            if scope is not None and scope.uid_trimmed:
+                if scope.legacy_replay is not None and scope.matches_binding() and not state.force_overflow:
+                    (state.working_messages, state.dropped_replayed_scaffold_messages,
+                     state.resumed_prefix, state.resumed_ahead) = scope.legacy_replay
+                    state.pressure_messages = state.working_messages
+                    uid_base = True
+                else:
+                    state.working_messages = scope.before
+                    state.dropped_replayed_scaffold_messages = state.resumed_prefix = False
+                    restored_uid_trim = True
+                if scope.matches_binding():
+                    self._compress_host_rows_consumed = 0
+                    if state.sweep_stop_reason == "time_budget_exhausted":
+                        self._no_progress_candidate = False
+                if not uid_base:
+                    _UID_DROP_INPUT.set(None)
+            elif scope is not None and scope.legacy_replay is not None:
+                (state.working_messages, state.dropped_replayed_scaffold_messages,
+                 state.resumed_prefix, state.resumed_ahead) = scope.legacy_replay
             if state.pre_leaf_condensation_reason == "summary_result_rejected":
                 warn_rejected()
             if state.sweep_stop_reason == "time_budget_exhausted":
@@ -3370,8 +3544,10 @@ class CompactionMixin:
                 state.working_messages,
                 state.preexisting_dependent_reply_records,
             )
-            kept_replayed_head = (
-                state.dropped_replayed_scaffold_messages and not state.pre_leaf_condensation_passes
+            adopted_assembly_cap = None
+            kept_replayed_head = (  # #2854; under the uid mode the base's replay decision below stays
+                (not uid_recognition_enabled(self) or uid_base)
+                and state.dropped_replayed_scaffold_messages and not state.pre_leaf_condensation_passes
                 and not (state.resumed_prefix or state.ingest_cleanup_changed_active_context
                          or self._compress_dropped_ignored_rows or self._ingest_cursor_needs_reconcile)
                 and self._ingest_cursor == len(messages)
@@ -3384,19 +3560,27 @@ class CompactionMixin:
                 and (active_tail := active_context_messages[self._leading_anchor_count(active_context_messages):])
                 == self._stub_large_tool_results_for_active_replay(active_tail, write=False)
             )
+            leading_anchor_count = (
+                self._leading_anchor_count(active_context_messages)
+                if uid_base or (not kept_replayed_head and state.dropped_replayed_scaffold_messages) else 0
+            )
             if kept_replayed_head:
                 sanitized_messages = messages
             elif state.dropped_replayed_scaffold_messages:
-                leading_anchor_count = self._leading_anchor_count(active_context_messages)
                 if state.resumed_ahead == 1 and leading_anchor_count == 1 and active_context_messages[1].get("role") == "user":
                     leading_anchor_count = 2  # #457: attempt 1's retained anchor, kept, goes back ahead of its summary
                 anchor_leading_count = self._leading_anchor_count(state.anchor_source_messages)
                 self._pending_context_anchor_messages = state.anchor_source_messages[anchor_leading_count:]
                 try:
+                    if uid_base:
+                        adopted_assembly_cap = self._effective_assembly_token_cap()
                     sanitized_messages = self._assemble_context(
                         active_context_messages[0] if leading_anchor_count else None,
                         active_context_messages[leading_anchor_count:],
-                        assembly_cap_override=state.recovery_assembly_cap,
+                        assembly_cap_override=(
+                            _NO_LEAF_ASSEMBLY_SELECTION_ROOM if adopted_assembly_cap is not None
+                            else state.recovery_assembly_cap
+                        ),
                         **(
                             {"retained_user_message": active_context_messages[1]}
                             if leading_anchor_count == 2
@@ -3408,8 +3592,31 @@ class CompactionMixin:
             else:
                 sanitized_messages = self._sanitize_active_context_messages(
                     active_context_messages,
-                    insert_missing_tool_stubs=False,
+                    insert_missing_tool_stubs=restored_uid_trim and self._uid_restore_needs_tool_stubs(
+                        scope, adopt_before_stop=scope.adopt_before_stop,
+                    ),
                 )
+                if restored_uid_trim and scope.matches_binding():
+                    self._ingest_cursor = len(sanitized_messages)
+            if uid_base:
+                if not kept_replayed_head:
+                    guarded = self._guard_uid_covered_drop(sanitized_messages)
+                    # The assembly cap cannot drop uncovered tail rows in a no-leaf pass.
+                    tail_uids = {uid for row in state.working_messages[leading_anchor_count:]
+                                 if isinstance(uid := row.get("message_uid"), str) and uid}
+                    emitted_uids = {uid for row in sanitized_messages
+                                    for uid in (row.get("message_uid"), *(row.get("_absorbed_message_uids") or ()))
+                                    if isinstance(uid, str) and uid}
+                    if (guarded is not sanitized_messages or not tail_uids <= emitted_uids
+                            or (adopted_assembly_cap is not None
+                                and count_messages_tokens(sanitized_messages) > adopted_assembly_cap)):
+                        sanitized_messages = self._sanitize_active_context_messages(
+                            scope.before, insert_missing_tool_stubs=True,
+                        )
+                        self._ingest_cursor = len(sanitized_messages)
+                        state.working_messages = scope.before
+                        state.dropped_replayed_scaffold_messages = state.resumed_prefix = False
+                _UID_DROP_INPUT.set(None)
             if not kept_replayed_head and (sanitized_messages != state.working_messages
                                            or state.ingest_cleanup_changed_active_context):
                 # _ingest_messages() already advanced the cursor to the original
@@ -4155,6 +4362,8 @@ class CompactionMixin:
         self._store_complete_hole = None  # Refs #2815: this leaf's diagnostic, including nested escape walks.
         self._store_complete_escaped = []
         self._store_complete_order = {}  # #2007: also when identity anchoring is off (a stale id() could recur)
+        if uid_recognition_enabled(self):
+            self._store_complete_substitutes = {}
         step_started = time.monotonic() if state.threshold_full_sweep_active else 0.0
         leaf.anchored_input = self._identity_anchor_summary_input(
             selected_input, self._compress_run.store_ids_by_message_id, state.working_messages, leaf.selected_raw_chunk,
@@ -4273,6 +4482,14 @@ class CompactionMixin:
         estimated_active_tokens = state.estimated_active_tokens
         pre_leaf_condensation_passes = state.pre_leaf_condensation_passes
         pre_leaf_condensation_reason = state.pre_leaf_condensation_reason
+        if ((scope := _UID_DROP_INPUT.get()) is not None and scope.owner is self and scope.matches_binding()
+                and not self._compress_binding_changed() and uid_recognition_enabled(self)):
+            scope.before = working_messages
+            trimmed = self._drop_uid_covered_live_rows(working_messages)
+            if trimmed is not working_messages:
+                scope.uid_trimmed = True
+                working_messages = pressure_messages = trimmed
+                dropped_replayed_scaffold_messages = True
         max_leaf_passes = state.max_leaf_passes
 
         # #787 (amendment M-1): a leaf pass whose chunk matches a prepared leaf publishes it without the call

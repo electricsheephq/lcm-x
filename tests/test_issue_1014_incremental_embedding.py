@@ -105,7 +105,8 @@ def _make_engine(tmp_path, home, *, enabled=True, provider="ollama", register=Tr
         store = VectorStore(config.database_path, config=config)
         try:
             store.register_profile("model-a", provider, 2, revision=revision)
-            store.register_profile("model-a", provider, 2, revision=revision, task="chunk")
+            chunk_model = provider_mod.default_chunk_model(provider, config.embedding_model)
+            store.register_profile(chunk_model, provider, 2, revision=revision, task="chunk")
         finally:
             store.close()
     return engine
@@ -290,6 +291,9 @@ def test_1063_c_other_providers_still_require_warmup(
     monkeypatch.setattr(command_mod, "resolve_provider", forbidden)
     monkeypatch.setattr(provider_mod, "probe_provider_availability", forbidden)
     engine = _make_engine(tmp_path, home, provider=provider, register=False)
+    if provider == "voyage":
+        # A configured cloud install still needs warmup when auto-catch-up is off.
+        engine._config.embedding_auto_catchup_enabled = False
     try:
         # Direct worker calls bypass the scheduler's first-use storage open.
         engine._ensure_storage()
@@ -629,7 +633,7 @@ def test_c_unavailable_provider_never_raises_counts_and_recovers(
         engine.shutdown()
 
 
-def test_d_cloud_provider_embeds_summaries_but_never_chunks(
+def test_d_cloud_provider_with_catchup_disabled_embeds_summaries_but_never_chunks(
     tmp_path, home, providers, monkeypatch
 ):
     monkeypatch.setattr(
@@ -645,6 +649,7 @@ def test_d_cloud_provider_embeds_summaries_but_never_chunks(
         lambda *args, **kwargs: chunk_runs.append(kwargs) or real_chunk_run(*args, **kwargs),
     )
     engine = _make_engine(tmp_path, home, provider="voyage")
+    engine._config.embedding_auto_catchup_enabled = False
     try:
         _drive_until_leaf(engine, monkeypatch)
         _drain(engine)

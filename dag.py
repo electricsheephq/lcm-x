@@ -942,13 +942,17 @@ class SummaryDAG:
             ).fetchone()
         return None if row is None or row[0] is None else int(row[0])
 
-    def source_message_ids(self, node_id: int, *, limit: int) -> List[int]:
+    def source_message_ids(
+        self, node_id: int, *, limit: int,
+        since: float | None = None, until: float | None = None,
+    ) -> List[int]:
         """Resolve a node to the store_ids of the messages underneath it.
 
         Walks ``source_ids`` down through nested nodes to the ``messages`` leaves,
         so a derived (depth > 0) node resolves to real rows rather than to the
         child nodes it was built from. Ordered by store_id and bounded by
         ``limit`` so a node summarizing a long session cannot flood a caller.
+        Inclusive bounds filter stored message timestamps before the limit.
 
         A node's own summary text is generated prose and is never a citation for
         these rows; this is the lineage link, used to let the source MESSAGES be
@@ -956,8 +960,15 @@ class SummaryDAG:
         """
         if limit <= 0:
             return []
-        with self._db_lock:
-            rows = self._conn.execute(
+        time_filters = []
+        args = [node_id]
+        if since is not None:
+            time_filters.append("m.timestamp >= ?")
+            args.append(since)
+        if until is not None:
+            time_filters.append("m.timestamp <= ?")
+            args.append(until)
+        sql = (
                 """
                 WITH RECURSIVE source_walk(source_type, source_id) AS (
                     SELECT n.source_type, CAST(j.value AS INTEGER)
@@ -980,9 +991,16 @@ class SummaryDAG:
                  AND m.store_id = walk.source_id
                 ORDER BY m.store_id
                 LIMIT ?
-                """,
-                (node_id, limit),
-            ).fetchall()
+                """
+        )
+        if time_filters:
+            sql = sql.replace(
+                "ORDER BY m.store_id",
+                f"WHERE {' AND '.join(time_filters)}\n                ORDER BY m.store_id",
+                1,
+            )
+        with self._db_lock:
+            rows = self._conn.execute(sql, (*args, limit)).fetchall()
         return [int(row[0]) for row in rows]
 
     def _node_matches_source(

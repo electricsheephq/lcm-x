@@ -7,6 +7,11 @@ Related work: [#898](https://github.com/electricsheephq/lcm-x/issues/898),
 [#659](https://github.com/electricsheephq/lcm-x/issues/659).
 No product behavior changes. Keep this work draft until the v0.26.0 GA.
 
+## Day-boundary cell
+
+The [offline day-boundary cell](boundary/README.md) compares UTC dates with
+explicit local-day bounds through the real tools on raw and compacted stores.
+
 ## C1 deep continuity
 
 Generate each seed with `gen_material.py --seed N --out-dir DIR --deep`, then

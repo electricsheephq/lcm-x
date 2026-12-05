@@ -369,7 +369,10 @@ export VOYAGE_API_KEY=...
 export LCM_ENABLE_SLASH_COMMAND=1   # registers /lcm for the setup commands
 ```
 
-After setting these in Hermes' environment and restarting, run `/lcm embed warmup`, `/lcm embed backfill` (dry run), `/lcm embed backfill --apply`, then `/lcm status`. See [Voyage setup and key creation](docs/embeddings-setup.md#option-1--voyage-ai-free-tier) and [cloud privacy](#cloud-embedding-privacy).
+Set these in Hermes' environment and restart. On session bind the worker registers
+the configured profiles and indexes eligible history using your provider key.
+Use `/lcm status` to check progress. A change to `LCM_EMBEDDING_STORE_DIM` alone
+needs `/lcm embed warmup`. See [Voyage setup and key creation](docs/embeddings-setup.md#option-1--voyage-ai-free-tier) and [cloud privacy](#cloud-embedding-privacy).
 
 ### Verify it loaded
 
@@ -737,6 +740,7 @@ use the default with one WARNING per process. `/lcm doctor` shows the effective
 | `LCM_DATABASE_PATH` | auto | SQLite database path. Empty config resolves to `HERMES_HOME/lcm.db`; plugin installs or operators may set this env var to another profile-scoped path such as `${HOME}/.hermes/hermes-lcm.db`. |
 | `LCM_FTS_INTEGRITY_CHECK_INTERVAL_HOURS` | `24` | Minimum hours between startup FTS5 deep integrity-checks (O(index size)). `0` checks every startup; a negative value never checks on startup. Structural checks always run regardless. |
 | `LCM_ENABLE_SLASH_COMMAND` | `false` | Enable the optional `/lcm` operator command surface |
+| `LCM_EMBEDDING_AUTO_CATCHUP_ENABLED` | `true` | Register missing or changed cloud profiles and catch up in bounded background passes. When catch-up is inactive, registered summary profiles use single-pass maintenance and cloud chunks require manual backfill |
 
 When `LCM_FRESH_TAIL_MAX_TOKENS` is above `0`, the protected suffix must satisfy
 both the message-count and token bounds. While `LCM_FRESH_TAIL_COUNT` is nonzero

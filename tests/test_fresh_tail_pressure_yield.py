@@ -673,9 +673,10 @@ def test_yielded_compaction_stales_and_rebuilds_rollups_deterministically(
     # stale on publication and a synchronous maintenance pass rebuilds it. All
     # driven inline — no background scheduler, no wall-clock dependence — so the
     # validation composes with rollup-maintenance scheduling changes (#440).
-    from datetime import datetime, timezone
+    from datetime import datetime, timedelta, timezone
 
     import hermes_lcm.rollup_builder as builder_module
+    import hermes_lcm.rollup_store as store_module
     from hermes_lcm.rollup_builder import run_rollup_maintenance
     from hermes_lcm.rollup_store import RollupStore
 
@@ -686,6 +687,7 @@ def test_yielded_compaction_stales_and_rebuilds_rollups_deterministically(
         fresh_tail_pressure_yield_min_observations=1,
         temporal_rollups_enabled=True,
     )
+    monkeypatch.setattr(engine, "_schedule_rollup_maintenance", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(
         builder_module,
         "summarize_with_escalation",
@@ -709,6 +711,13 @@ def test_yielded_compaction_stales_and_rebuilds_rollups_deterministically(
             assert row is not None
             assert row["status"] == "stale"
 
+            class ClosedDayClock(datetime):
+                @classmethod
+                def now(cls, tz=None):
+                    return (datetime.fromtimestamp(latest, timezone.utc) + timedelta(days=2)).astimezone(tz)
+
+            monkeypatch.setattr(builder_module, "datetime", ClosedDayClock)
+            monkeypatch.setattr(store_module, "datetime", ClosedDayClock)
             built = run_rollup_maintenance(
                 engine._dag, engine._config, engine._session_id
             )

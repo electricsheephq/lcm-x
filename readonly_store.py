@@ -28,7 +28,7 @@ from pathlib import Path
 from typing import Any
 
 from .config import LCMConfig
-from .dag import SummaryDAG, _NODE_COLUMNS, _NODE_SELECT_WITHOUT_EVENT_SPAN, build_nodes_fts_spec
+from .dag import SummaryDAG, SummaryNode, _NODE_COLUMNS, _NODE_SELECT_WITHOUT_EVENT_SPAN, build_nodes_fts_spec
 from .db_bootstrap import (
     SCHEMA_VERSION,
     _fts_missing_triggers,
@@ -359,6 +359,8 @@ class ReadOnlyMessageStore(_CloseWithoutCheckpoint, MessageStore):
 class ReadOnlySummaryDAG(_CloseWithoutCheckpoint, SummaryDAG):
     """SummaryDAG fields over a caller-owned ``mode=ro`` connection; no constructor writes."""
 
+    _legacy_node_select: str | None = None
+
     def __init__(self, db_path: str | Path, conn: sqlite3.Connection, *, fts_usable: bool = True,
                  provenance_table: bool = True) -> None:
         self.db_path = Path(db_path)
@@ -373,16 +375,24 @@ class ReadOnlySummaryDAG(_CloseWithoutCheckpoint, SummaryDAG):
             self._search_node_select = _NODE_SELECT_WITHOUT_EVENT_SPAN
             self._search_recency_sql = "n.created_at"
             self._search_earliest_sql = self._search_latest_sql = "n.created_at"
+            self._legacy_node_select = ", ".join(
+                f"NULL AS {column}" if column in missing_span_columns else f"n.{column}"
+                for column in _NODE_COLUMNS
+            )
         if len(missing_span_columns) == 1:
             present_column = "earliest_at" if "earliest_at" in columns else "latest_at"
             endpoint_sql = f"COALESCE(n.{present_column}, n.created_at)"
             self._search_earliest_sql = self._search_latest_sql = endpoint_sql
-            node_select = ", ".join(
-                f"NULL AS {column}" if column in missing_span_columns else f"n.{column}"
-                for column in _NODE_COLUMNS
-            )
             recency_sql = endpoint_sql if present_column == "latest_at" else "n.created_at"
-            self._bounded_search_projection = node_select, recency_sql
+            self._bounded_search_projection = self._legacy_node_select, recency_sql
+
+    def get_node(self, node_id: int) -> SummaryNode | None:
+        if self._legacy_node_select is None:
+            return super().get_node(node_id)
+        row = self._conn.execute(
+            f"SELECT {self._legacy_node_select} FROM summary_nodes n WHERE n.node_id = ?", (node_id,)
+        ).fetchone()
+        return self._row_to_node(row) if row else None
 
     def search(self, query: str, session_id: str | None = None, limit: int = 20,
                sort: str | None = None, source: str | None = None, *,
