@@ -24,6 +24,11 @@ _EVENT_TIME_KEYS = ("event_time", "event_time_source", "time_uncertain",
                     "event_time_start", "event_time_end")
 
 
+def _message_event_time(row: dict[str, Any]) -> float | None:
+    observed_at = row.get("observed_at")
+    return row.get("timestamp") if observed_at is None else observed_at
+
+
 def _timestamp_in_window(timestamp: float | None, window: dict[str, float | None]) -> bool:
     since, until = window["time_from"], window["time_to"]
     return (

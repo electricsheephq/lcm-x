@@ -1,0 +1,1 @@
+- Fix: Date bounds for raw messages in `lcm_grep`, `lcm_recall`, and `lcm_load_session` use the host's recorded message time when available and fall back to the stored write time. Operators can build an optional index with `/lcm doctor repair event-index apply`.

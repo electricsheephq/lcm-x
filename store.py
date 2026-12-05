@@ -111,13 +111,36 @@ def ledger_digest(salt: bytes, *parts) -> bytes:
 
 
 _MESSAGE_ROLE_BIAS_SQL = "CASE m.role WHEN 'user' THEN 0 WHEN 'assistant' THEN 1 WHEN 'tool' THEN 2 ELSE 1 END"
+_MESSAGE_TIME_COLUMNS = ("ingested_at", "observed_at", "observed_at_source")
 _MESSAGE_SELECT_COLUMNS = (
     "store_id, session_id, source, role, content, tool_call_id, "
     "tool_calls, tool_name, timestamp, token_estimate, pinned, conversation_id, "
-    "ingested_at, observed_at, observed_at_source"
+    + ", ".join(_MESSAGE_TIME_COLUMNS)
 )
 _MESSAGE_SELECT_COLUMN_COUNT = len(_MESSAGE_SELECT_COLUMNS.split(","))
 _UNKNOWN_SOURCE = "unknown"
+
+
+def _message_event_time_sql(prefix: str = "", *, has_observed_at: bool = True) -> str:
+    if not has_observed_at:
+        return f"{prefix}timestamp"
+    return f"COALESCE({prefix}observed_at, {prefix}timestamp)"
+
+
+def event_time_index_present(conn: sqlite3.Connection) -> bool:
+    return conn.execute(
+        "SELECT 1 FROM sqlite_schema WHERE type = 'index' AND name = 'idx_msg_session_event'"
+    ).fetchone() is not None
+
+
+def ensure_event_time_index(conn: sqlite3.Connection) -> str:
+    """Build the optional index in the operator's write transaction."""
+    if event_time_index_present(conn):
+        return "present"
+    conn.execute(
+        f"CREATE INDEX IF NOT EXISTS idx_msg_session_event ON messages(session_id, {_message_event_time_sql()})"
+    )
+    return "built"
 
 
 class _ObservedAtRows(list):
@@ -475,8 +498,8 @@ def same_message_copy_sql(left: str, right: str) -> str:
 
 
 def _hidden_copy_clause(conn, alias, time_from, time_to, *, canonical_filter="", canonical_args=(),
-                        same_observed_at=False):
-    if not message_copy_table_exists(conn):
+                        same_observed_at=False, has_observed_at=True):
+    if (same_observed_at and not has_observed_at) or not message_copy_table_exists(conn):
         return "", []
     where = [
         f"c.store_id = {alias}.store_id", "c.copy_of IS NOT NULL", f"k.store_id < {alias}.store_id",
@@ -487,10 +510,10 @@ def _hidden_copy_clause(conn, alias, time_from, time_to, *, canonical_filter="",
         # Only a copy with the same known host time as its kept row (issue 1681's rule); NULL never matches.
         where.append(f"k.observed_at = {alias}.observed_at")
     if time_from is not None:
-        where.append("k.timestamp >= ?")
+        where.append(f"{_message_event_time_sql('k.', has_observed_at=has_observed_at)} >= ?")
         args.append(time_from)
     if time_to is not None:
-        where.append("k.timestamp <= ?")
+        where.append(f"{_message_event_time_sql('k.', has_observed_at=has_observed_at)} <= ?")
         args.append(time_to)
     if canonical_filter:
         where.append(canonical_filter)
@@ -505,6 +528,7 @@ def _hidden_copy_clause(conn, alias, time_from, time_to, *, canonical_filter="",
 def hidden_copy_clause(
     conn: sqlite3.Connection, alias: str = "m", time_from=None, time_to=None, *,
     canonical_filter: str = "", canonical_args=(), same_observed_at: bool = False,
+    has_observed_at: bool = True,
 ) -> tuple[str, list]:
     """Keep candidate rows unless an earlier, byte-equal canonical is in scope.
 
@@ -513,7 +537,8 @@ def hidden_copy_clause(
     under recency sorts or a limit the older canonical can still rank off the page, so an arm
     that turns hiding on must measure page-level reach (#3259)."""
     return _hidden_copy_clause(conn, alias, time_from, time_to, canonical_filter=canonical_filter,
-                               canonical_args=canonical_args, same_observed_at=same_observed_at)
+                               canonical_args=canonical_args, same_observed_at=same_observed_at,
+                               has_observed_at=has_observed_at)
 
 
 def delete_ingest_ledger_rows(conn: sqlite3.Connection, rows_sql: str, args: tuple = ()) -> None:
@@ -1590,10 +1615,10 @@ class MessageStore:
             where.append(f"role IN ({placeholders})")
             args.extend(roles)
         if time_from is not None:
-            where.append("timestamp >= ?")
+            where.append(f"{_message_event_time_sql()} >= ?")
             args.append(time_from)
         if time_to is not None:
-            where.append("timestamp <= ?")
+            where.append(f"{_message_event_time_sql()} <= ?")
             args.append(time_to)
         return where, args
 
@@ -3043,6 +3068,11 @@ class MessageStore:
 
     # -- Search -------------------------------------------------------------
 
+    def _search_missing_time_columns(self) -> set[str]:
+        # A writer has already upgraded these columns at open. Read-only views
+        # can still be on a layout that predates the observation contract.
+        return set()
+
     def _stem_state(self) -> str:
         if not getattr(self, "_stem_usable", True):
             return ""
@@ -3121,6 +3151,14 @@ class MessageStore:
                 _include_excerpt=_include_like_excerpt, _memory=_memory,
             )
 
+        missing_time_columns = (
+            self._search_missing_time_columns() if time_from is not None or time_to is not None else set()
+        )
+        has_observed_at = "observed_at" not in missing_time_columns
+        event_time = _message_event_time_sql("m.", has_observed_at=has_observed_at)
+        ingested_at, observed_at, observed_at_source = (
+            "NULL" if column in missing_time_columns else f"m.{column}" for column in _MESSAGE_TIME_COLUMNS
+        )
         order_by = _build_search_order_by(
             sort,
             "m.timestamp",
@@ -3163,10 +3201,10 @@ class MessageStore:
                     where.append("m.role = ?")
                     args.append(role)
                 if time_from is not None:
-                    where.append("m.timestamp >= ?")
+                    where.append(f"{event_time} >= ?")
                     args.append(time_from)
                 if time_to is not None:
-                    where.append("m.timestamp <= ?")
+                    where.append(f"{event_time} <= ?")
                     args.append(time_to)
                 if hide_copies:
                     k_names, k_name_args = _matching_names_filter(matching_names, "k.")
@@ -3176,6 +3214,7 @@ class MessageStore:
                             f"k.store_id IN (SELECT rowid FROM {fts_table} WHERE {fts_table} MATCH ?)", k_names))),
                         canonical_args=[safe_query, *k_name_args],
                         same_observed_at=hide_copies_same_observed_at,
+                        has_observed_at=has_observed_at,
                     )
                     if copy_clause:
                         where.append(copy_clause)
@@ -3196,7 +3235,7 @@ class MessageStore:
                        )
                        SELECT keys.ordinal, m.store_id, m.session_id, m.source, m.role, m.content, m.tool_call_id,
                               m.tool_calls, m.tool_name, m.timestamp, m.token_estimate, m.pinned, m.conversation_id,
-                              m.ingested_at, m.observed_at, m.observed_at_source,
+                              {ingested_at}, {observed_at}, {observed_at_source},
                               keys.search_rank,
                               snippet({fts_table}, 0, '>>>', '<<<', '...', 40) as snippet
                        FROM numbered_keys keys
@@ -3209,7 +3248,7 @@ class MessageStore:
                 )
                 if _memory is not None and offset == 0:
                     _memory['rows'] = [dict(zip(('store_id', 'session_id', 'timestamp', 'observed_at'), r)) for r in self._conn.execute(
-                        f"SELECT m.store_id,m.session_id,m.timestamp,m.observed_at FROM {fts_table} fts "
+                        f"SELECT m.store_id,m.session_id,m.timestamp,{observed_at} FROM {fts_table} fts "
                         f"JOIN messages m ON m.store_id=fts.rowid WHERE {' AND '.join(where)}", args[:-2])]
                 self._last_fts_index = "stem" if fts_table == "messages_fts_stem" else "plain"
                 scanned_rows += len(rows)
@@ -3298,6 +3337,18 @@ class MessageStore:
         if not terms:
             return []
 
+        missing_time_columns = (
+            self._search_missing_time_columns() if time_from is not None or time_to is not None else set()
+        )
+        has_observed_at = "observed_at" not in missing_time_columns
+        event_time = _message_event_time_sql(has_observed_at=has_observed_at)
+        select_columns = _MESSAGE_SELECT_COLUMNS
+        if missing_time_columns:
+            select_columns = ", ".join(
+                "NULL" if column in missing_time_columns else column for column in select_columns.split(", ")
+            )
+        observed_at = "observed_at" if has_observed_at else "NULL"
+
         where: list[str] = ["content IS NOT NULL"]
         args: list[Any] = []
         if session_id is not None:
@@ -3322,10 +3373,10 @@ class MessageStore:
             where.append("role = ?")
             args.append(role)
         if time_from is not None:
-            where.append("timestamp >= ?")
+            where.append(f"{event_time} >= ?")
             args.append(time_from)
         if time_to is not None:
-            where.append("timestamp <= ?")
+            where.append(f"{event_time} <= ?")
             args.append(time_to)
         like_clauses = []
         for term in terms:
@@ -3336,7 +3387,7 @@ class MessageStore:
             k_names, k_name_args = _matching_names_filter(matching_names, "k.")
             copy_clause, copy_args = hidden_copy_clause(
                 self._conn, "messages", time_from, time_to, canonical_filter=k_names, canonical_args=k_name_args,
-                same_observed_at=hide_copies_same_observed_at)
+                same_observed_at=hide_copies_same_observed_at, has_observed_at=has_observed_at)
             if copy_clause:
                 # Qualify the outer columns without aliasing the default-off SQL.
                 where.append(copy_clause)
@@ -3440,7 +3491,7 @@ class MessageStore:
         if normalized_sort == "recency":
             candidate_cap = compute_search_candidate_cap(limit)
             rows = self._conn.execute(
-                f"""SELECT {_MESSAGE_SELECT_COLUMNS}
+                f"""SELECT {select_columns}
                     FROM messages
                     WHERE {' AND '.join(where)}
                     {order_by}
@@ -3455,7 +3506,7 @@ class MessageStore:
                 # Only the boundary role-bias group can continue the window, so SQL filters on it and the
                 # rows stream; other roles sharing the timestamp are never materialized (#1047 review).
                 tie_rows = self._conn.execute(
-                    f"""SELECT {_MESSAGE_SELECT_COLUMNS}
+                    f"""SELECT {select_columns}
                         FROM messages
                         WHERE {' AND '.join(where)} AND timestamp = ? AND ({role_bias}) = ?
                         {order_by}""",
@@ -3496,13 +3547,13 @@ class MessageStore:
                 f"{role_bias} ASC, timestamp DESC, store_id DESC"
             )
             candidate_cap = compute_search_candidate_cap(limit)
-            sql = f"SELECT {_MESSAGE_SELECT_COLUMNS} FROM messages WHERE {' AND '.join(where)}"
+            sql = f"SELECT {select_columns} FROM messages WHERE {' AND '.join(where)}"
             rows = self._conn.execute(
                 f"{sql} {order_by} LIMIT ? OFFSET ?",
                 [*base_args, *order_args, *exact_args, candidate_cap, 0]).fetchall()
             if _memory is not None:
                 for r in self._conn.execute(
-                        f"SELECT store_id,session_id,timestamp,observed_at,content FROM messages WHERE {' AND '.join(where)}", base_args):
+                        f"SELECT store_id,session_id,timestamp,{observed_at},content FROM messages WHERE {' AND '.join(where)}", base_args):
                     score = sum(min(count_term_matches(r[4], t), 1) if collapse_risky_repeats else count_term_matches(r[4], t) for t in terms)
                     if score > 0:
                         _memory['rows'].append(dict(zip(('store_id', 'session_id', 'timestamp', 'observed_at'), r)))

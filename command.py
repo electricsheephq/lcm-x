@@ -27,7 +27,7 @@ from .doctor_dedupe import _doctor_dedupe_text as _doctor_dedupe_text
 from .command_doctor import (
     _doctor_text as _doctor_text,
 )
-from .command_router import route
+from .command_router import FALLBACK_HELP, route
 from .command_status import (
     _status_text as _status_text,
     _embedding_maintenance_status_lines as _embedding_maintenance_status_lines,
@@ -87,6 +87,7 @@ from .rollup_store import RollupStore
 from .session_patterns import build_session_match_keys, matches_session_pattern
 from .store import build_message_fts_spec, build_message_stem_fts_spec, delete_chunk_inflight, delete_host_uid_bindings, delete_ingest_ledger_rows, delete_message_copy_marks, delete_message_relations, delete_session_lineage, \
     run_session_purges, RecordsFormatError
+from .store import ensure_event_time_index
 from .survival_fit import SURVIVAL_FIT_COUNTER_KEY as SURVIVAL_FIT_COUNTER_KEY, survival_counter_store_key as survival_counter_store_key
 from .host_uid import host_uid_doctor_lines as host_uid_doctor_lines
 from .chunking import (
@@ -523,6 +524,7 @@ def _help_text(error: str | None = None) -> str:
         "- /lcm doctor repair level3 apply: backup-first re-summary of those nodes in place (ids and links kept)",
         "- /lcm doctor repair schema-stamp: read-only scan for an interim-build schema_version stamp ahead of the actual v5 shape",
         "- /lcm doctor repair schema-stamp apply: backup-first reset of an interim schema_version stamp back to the supported version",
+        "- /lcm doctor repair event-index [apply]: count messages or build the optional event-time index",
         "- /lcm doctor source: read-only scan for legacy blank-source rows",
         "- /lcm doctor source apply: backup-first normalization of legacy blank-source rows to unknown",
         "- /lcm doctor retention: read-only retention analysis for stored session footprint and age",
@@ -904,6 +906,28 @@ def _scan_fts_repair(engine) -> dict[str, Any]:
         "checks": checks,
         "needs_repair": any(item["needs_repair"] for item in checks.values()),
     }
+
+
+def _doctor_repair_dispatch(args: list[str], engine) -> str:
+    if not args:
+        return _doctor_repair_text(engine)
+    options = tuple(arg.lower() for arg in args)
+    if options not in (("event-index",), ("event-index", "apply")):
+        return _help_text(FALLBACK_HELP["doctor"])
+    messages = engine._store
+    title = "LCM doctor repair event-index"
+    apply = options[-1] == "apply"
+    if apply:
+        title += " apply"
+    try:
+        if not apply:
+            count = messages.connection.execute("SELECT COUNT(*) FROM messages").fetchone()[0]
+            return f"{title}\nstatus: dry-run\nmessages: {count}"
+        with messages.atomic(immediate=True):
+            status = ensure_event_time_index(messages.connection)
+    except sqlite3.Error as exc:
+        return f"{title}\nstatus: error\nerror: {exc}"
+    return f"{title}\nstatus: {status}"
 
 
 def _doctor_repair_text(engine) -> str:

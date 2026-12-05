@@ -34,6 +34,13 @@ restore both together. Recorder snapshots exclude records. See
 
 If optional slash commands are enabled, `/lcm status` and `/lcm doctor` expose the corresponding operator views.
 
+`/lcm doctor` reports `event_time_index: present` or `event_time_index: missing`.
+Raw-message date filters work in either state. Preview the number of messages
+with `/lcm doctor repair event-index`. Build the optional index explicitly with
+`/lcm doctor repair event-index apply`; it can hold the SQLite write lock while
+it scans the messages table. Repeating the apply reports `present` when the
+index already exists.
+
 When `/lcm` runs with session context, it compares the task-local session profile with the serving engine's captured home through the host profile helper. Different known profiles refuse every command, reads included: run it from a process launched for that profile. Equal known profiles keep normal output, including cold starts with no resident engine. If either profile is unknown, read commands (`status`, `help`, `doctor clean`, `doctor clean lifecycle`, `doctor dedupe`, `doctor source`, `doctor retention`, `rotate`, `rollups`, `preset show`, `preset suggest`) run, and when no session engine resolved they append `store: …` naming the opened store; inspect it before relying on the result. Write commands, including plain `doctor`, fail closed unless a resolved session engine is bound to the invoking session. Without session context (a local CLI), commands run against the process engine and append the store line.
 
 ## SQLite connections and file descriptors
