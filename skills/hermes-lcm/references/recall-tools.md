@@ -146,11 +146,32 @@ Use Hermes `session_search` for host-tracked sessions that are not present in `l
 
 ### `lcm_recent`
 
-Use for `today`, `yesterday`, `Nd`, `week`, `month`, `date:YYYY-MM-DD`, or `last Nh`. Periods are UTC. Ready rollups are used only when they cover the entire requested window; otherwise the tool falls back to bounded summaries and reports provenance.
+Use for `today`, `yesterday`, `Nd`, `week`, `month`, `date:YYYY-MM-DD`,
+`month:YYYY-MM`, `week:YYYY-Www` (ISO week), or `last Nh` (an exact rolling
+interval). Calendar periods use UTC.
 
-In fallback mode, the response shows sections newest first and marks shortened content with `content_truncated`. When the response has room, `total_sections` counts the full window and `truncated` marks a limited or shortened response. A `total_sections` greater than `returned_sections` means more sections exist in the window. When space permits, `shortened_sections_note` explains how to open a shortened section with `lcm_expand(node_id=..., session_id=...)` using the values in that section.
+Composed responses are newest first. A newly composed section's `source` is `rollup` for a
+ready closed period or `summaries` for summary evidence. The open day and rolling
+hour windows use summaries and uncovered message handles. Check `coverage` and
+`incomplete_reasons` before making exhaustive claims. For dates with results, also
+check the section's `coverage_proof` for uncertainty. `empty_ranges` identifies
+verified empty UTC days, with the open day checked up to now. `unknown_ranges`
+identifies unvisited dates and unverified dates without evidence.
+A complete legacy response retains its bytes.
+A composed response also carries the legacy rollup sections unchanged (with `kind`,
+`period_kind` and `period_start` instead of `period` and `source`). When a
+composed section serves the same ready rollup, for example with an uncovered tail,
+it serves that rollup once.
+With more than eight runs, a range list gives their count and first and last dates.
+`limit` is the maximum number of returned sections. `more_days` lists older periods
+with content, and `total_sections` includes them.
 
-For exact raw-message windows, use `lcm_grep` with explicit `time_from`/`time_to` instead.
+Open summary leads with `lcm_expand(node_id=..., session_id=...)`, using the
+lead's session when present. Leads may also appear in the top-level `leads` list.
+`more_node_ids` groups additional handles by
+session. Open uncovered messages with `lcm_expand(store_id=...)`. A sampled
+count is a lower bound. For exact raw-message windows, use `lcm_grep` with
+explicit `time_from` and `time_to`.
 
 ## Exact evidence and computation
 
