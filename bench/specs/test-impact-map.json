@@ -209,7 +209,8 @@
     "ingest_persisted.py",
     "emission_projection.py",
     "recognition_matching.py",
-    "message_patterns.py"
+    "message_patterns.py",
+    "sidecar_ingest.py"
    ],
    "symbols": [
     "ReconcileMixin",
