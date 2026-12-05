@@ -3470,7 +3470,9 @@ class ReconcileMixin:
         try:
             with self._ingest_evidence(), self._store.atomic(immediate=True):
                 payload = self._store.read_metadata_json(key)
-                if isinstance(payload, dict) and payload.get("conversation_id") == self._conversation_id:
+                # A proof another conversation wrote is never rewritten here; one without the field is this segment's own.
+                owner = payload.get("conversation_id") if isinstance(payload, dict) else None
+                if isinstance(payload, dict) and (not owner or owner == (self._conversation_id or "")):
                     snapshot_key = self._replay_snapshot_metadata_key("host_occurrence_snapshot")
                     snapshot = self._store.read_metadata_json(snapshot_key)
                     digest = hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
