@@ -848,7 +848,10 @@ def test_session_start_does_not_wait_for_slow_rollup_provider_latency(tmp_path, 
             engine.on_session_start(scope, conversation_id="slow-rollup-conversation")
             bind_elapsed = time.monotonic() - started_at
 
-            assert bind_elapsed < 0.15
+            # The provider blocks until the test releases it below, so a bind that
+            # waited for it would take WAIT_SECONDS (30 s). A 5 s bound keeps that
+            # signal; the old 0.15 s bound failed under machine load (Refs #3330).
+            assert bind_elapsed < 5.0
             assert provider_started.wait(timeout=WAIT_SECONDS)
             release_provider.set()
             assert engine.drain_rollup_maintenance(timeout=WAIT_SECONDS)
