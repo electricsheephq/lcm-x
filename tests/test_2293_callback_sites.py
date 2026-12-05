@@ -19,6 +19,7 @@ ALLOWLIST = (
     ('bench/instruments/reliability/test_reply_held_fault.py', 'test_kill_exit_checks_rollback_order', 'set_trace_callback', 'instrument, not product: held.reservation is the instrumented connection'),
     ('cloud_view.py', 'connect', 'create_function', "view builder's own private connection; lineage_hit reads no engine state"),
     ('cloud_view.py', 'connect', 'create_function', "view builder's own private connection; metadata_hit reads no engine state"),
+    ('command.py', '_embedding_pending_rows', 'create_function', 'the connection _register_summary_has_text registers on (VectorStore.connection or _embedding_read_connection, each opened independently of MessageStore); a frozenset membership test for summaries deferred in this catch-up chain'),
     ('command.py', '_register_summary_has_text', 'create_function', 'VectorStore.connection or _embedding_read_connection; each opens a connection independently of MessageStore'),
     ('docs/process/evidence/1880-persisted-hold/cost/cost_probe.py', 'main', 'set_trace_callback', 'instrument, not product: archived cost probe under docs/process/evidence; sets a trace callback on the MessageStore connection by design, to measure its statements'),
     ('docs/process/evidence/1880-persisted-hold/cost/cost_probe.py', 'main', 'set_trace_callback', 'instrument, not product: archived cost probe on held._dag._conn, the separate DAG connection'),

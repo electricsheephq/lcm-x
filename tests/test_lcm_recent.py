@@ -321,9 +321,9 @@ def test_lcm_recent_limit_order_and_response_char_bound(recent_parts):
     result = json.loads(raw)
 
     assert len(raw) <= 20_000
-    assert result["total_sections"] == 2
-    assert len(result["sections"]) <= 2
-    assert result["sections"][0]["node_id"] == newest_id
+    assert result["total_sections"] == 3
+    assert [section["node_id"] for section in result["sections"]] == [newest_id]
+    assert result["sections"][0]["content_truncated"] is True
     assert result["truncated"] is True
 
 
@@ -694,11 +694,12 @@ def test_recent_fallback_releases_snapshot_before_later_dag_write(recent_parts):
     assert connection is not None
     window = parse_recent_period("date:2026-07-15", now=NOW)
 
-    sections = recent_module._recent_leaf_sections(
+    sections, total_sections = recent_module._recent_leaf_sections(
         engine, window, "conversation", 10
     )
 
     assert [section["node_id"] for section in sections] == [first_id]
+    assert total_sections == 1
     assert connection.in_transaction is False
     with sqlite3.connect(engine._dag.db_path) as independent:
         independent.execute(
@@ -752,7 +753,7 @@ def test_recent_fallback_releases_transaction_on_lineage_exception(
     monkeypatch.setattr(recent_module, "load_source_lineage", fail_lineage)
     assert recent_module._recent_leaf_sections(
         engine, window, "conversation", 10
-    ) == []
+    ) == ([], 0)
     assert connection.in_transaction is False
 
 

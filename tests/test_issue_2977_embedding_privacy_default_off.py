@@ -213,8 +213,13 @@ def test_reopened_cloud_store_recalls_and_reembeds_under_default(tmp_path, provi
         assert "embedding_identity_stale:" in response["degraded_reason"]
         assert response["provenance"]["coverage"]["fts"] == "ok"
         assert tools._embedding_provider_health_check(engine)["detail"]["stale_tasks"] == ["summary", "chunk"]
-        assert run_incremental_embedding_pass(default.database_path, default) == "summaries=complete:1"
-        assert incremental_embedding_state(default.database_path)[1] == 0
+        assert run_incremental_embedding_pass(default.database_path, default, cloud_state={}) == (
+            "summaries=complete:1 chunks=error"
+        )
+        last_pass, failures = incremental_embedding_state(default.database_path)
+        assert failures == 1
+        assert "differs from registered vector identity" in last_pass[1]
+        assert providers["voyage-context-4"].documents == [[FILTERED]]
         assert _recall(engine)["provenance"]["coverage"]["summary"] == "full"
         assert tools._embedding_provider_health_check(engine)["detail"]["stale_tasks"] == ["chunk"]
         assert "status: ready" in command.handle_lcm_command("embed warmup", engine)
