@@ -260,16 +260,17 @@ def _carrier_output_keeps_base(base_rows, carrier_rows, base_parts) -> bool:
     """#3340 r3: the capped carrier prompt may replace the base prompt only when it keeps everything the base
     prompt shows. Content counts, not identity (a byte-equal copy is present): every base summary part the base
     prompt shows appears somewhere in the carrier prompt, and every other base row appears, in order, inside a
-    carrier row of the same role and tool shape. A row that carries summary parts (the summary row, or a user turn
+    carrier row of the same role and tool shape. A row that carries summary parts or the objective header (the summary row, or a user turn
     merged into it) must keep the rest of its text in one carrier row. Plain assistant rows compare line by line,
     because cleanup merges adjacent assistant rows differently in the two prompts."""
-    def units(rows, skip_parts=()):
+    def units(rows, skip_parts=None):
         out = []
         for row in rows:
             text = _model_text(row)
             shape = (row.get("role"), row.get("tool_calls"), row.get("tool_call_id"))
             pieces = [text]
-            for part in skip_parts:
+            # The objective header is generated text; the user turn it wraps must still survive.
+            for part in (*skip_parts, _PRESERVED_OBJECTIVE_CONTEXT_PREFIX) if skip_parts is not None else ():
                 pieces = [piece for chunk in pieces for piece in chunk.split(part)]
             if len(pieces) > 1:
                 # Summary parts are checked below; the rest of the row (a merged user turn) must survive in one row.
@@ -285,7 +286,8 @@ def _carrier_output_keeps_base(base_rows, carrier_rows, base_parts) -> bool:
     base_texts = [_model_text(row) for row in base_rows]
     carrier_texts = [_model_text(row) for row in carrier_rows]
     parts = [part for part in base_parts if any(part in text for text in base_texts)]
-    if not all(any(part in text for text in carrier_texts) for part in parts):
+    if not all(any(part.replace(_PRESERVED_OBJECTIVE_CONTEXT_PREFIX, "").strip() in text for text in carrier_texts)
+               for part in parts):
         return False
     carrier_units = units(carrier_rows)
     position = 0
@@ -12352,7 +12354,7 @@ class LCMEngine(
         _choose_stub_replay: Callable | None = None,
         _render_escape_leaves: bool = False,
         _anchor_source: Optional[List[Dict[str, Any]]] = None,
-        _carrier_choice: Optional[bool] = None,
+        _carrier_choice: bool | str | None = None,
         _prepared_unwrap: Optional[bool] = None,
     ) -> List[Dict[str, Any]]:
         """Build the active context from DAG summaries + fresh tail. ``persist=False`` (#671: the stub-first
@@ -12448,10 +12450,17 @@ class LCMEngine(
             # Stub once over the full view and filter, so both plans carry the same stub rows
             # (#3340 bot threads: per-view stub passes disagree on the fresh-tail boundary and
             # on preview references, and the row comparison then rejects the carrier plan).
-            if shared_prepared is None:
+            base_messages = [row for row in tail_messages if id(row) not in addressed_carrier_ids]
+            if shared_prepared is None and _carrier_choice == "view":
                 shared_prepared = self._stub_large_tool_results_for_active_replay(tail_messages, write=persist)
                 shared_unwrap = True
-            base_messages = [row for row in tail_messages if id(row) not in addressed_carrier_ids]
+            elif shared_prepared is None:
+                # The fresh-tail boundary comes from the base view, as before #3329 (#3340 r4 review, I1): a carrier
+                # never moves a tool result out of the fresh tail. Carriers are user rows; they are never stubbed.
+                base_stubbed = iter(self._stub_large_tool_results_for_active_replay(base_messages, write=persist))
+                shared_prepared = [row if id(row) in addressed_carrier_ids else next(base_stubbed)
+                                   for row in tail_messages]
+                shared_unwrap = True
             base_prepared = [row for row in shared_prepared if id(row) not in addressed_carrier_ids]
             baseline = select_context(base_messages, base_prepared, shared_unwrap)
 
@@ -12474,21 +12483,36 @@ class LCMEngine(
             # Match rows in order and by occurrence; forced recovery can build equal stubs in each pass.
             use_carrier = _carrier_choice
             if use_carrier is None:
-                use_carrier = parts_kept and all(
-                    any(row == base_row for row in carrier_rows) for base_row in base_plan.tail)
-                if use_carrier:
-                    # Projection and the leading-row cleanup run after the plan and can still drop what the
-                    # plan kept (#3340 review r3). Decide on both final prompts, with nothing written.
-                    def trial(choice):
-                        return self._assemble_context(
-                            system_msg, input_tail, assembly_cap_override, include_lcm_note, retained_user_message,
-                            stub_over_cap_tool_results, False, _reply_rejected, _prepared_tail=shared_prepared,
-                            _prepared_unwrap=shared_unwrap, _render_escape_leaves=_render_escape_leaves,
-                            _anchor_source=_anchor_source, _carrier_choice=choice,
-                        )
-                    use_carrier = _carrier_output_keeps_base(
-                        trial(False), trial(True), [text for text in base_plan.parts.values() if text])
-            _carrier_choice = use_carrier
+                # Projection and the leading-row cleanup run after the plan and can still drop what the plan kept
+                # (#3340 review r3), so the choice is made on final prompts built as no-write trials.
+                def trial(choice, prepared, unwrap):
+                    return self._assemble_context(
+                        system_msg, input_tail, assembly_cap_override, include_lcm_note, retained_user_message,
+                        stub_over_cap_tool_results, False, _reply_rejected, _prepared_tail=prepared,
+                        _prepared_unwrap=unwrap, _render_escape_leaves=_render_escape_leaves,
+                        _anchor_source=_anchor_source, _carrier_choice=choice,
+                    )
+
+                parts = [text for text in base_plan.parts.values() if text]
+                base_rows = trial(False, shared_prepared, shared_unwrap)
+                # Two carrier prompts: one with the base view's stubs (#3340 r4 review, I1), and one with the carrier
+                # view's own stub pass, whose fresh tail can stub an older tool result and so make room for U. Each
+                # must show everything the base prompt shows; the second wins only when it shows strictly more.
+                first = None
+                if parts_kept and all(any(row == base_row for row in carrier_rows) for base_row in base_plan.tail):
+                    first = trial(True, shared_prepared, shared_unwrap)
+                    if not _carrier_output_keeps_base(base_rows, first, parts):
+                        first = None
+                second = trial("view", _prepared_tail, _prepared_unwrap)
+                if not _carrier_output_keeps_base(base_rows, second, parts):
+                    second = None
+                use_carrier = first is not None
+                if second is not None and (first is None or (
+                        _carrier_output_keeps_base(first, second, parts)
+                        and not _carrier_output_keeps_base(second, first, parts))):
+                    use_carrier = "view"
+                if use_carrier == "view" and _prepared_tail is None:
+                    selected = select_context(tail_messages, None)
             if not use_carrier:
                 selected = baseline
         (tail_selected, selected_parts, anchor_part, anchor_candidates, omitted,

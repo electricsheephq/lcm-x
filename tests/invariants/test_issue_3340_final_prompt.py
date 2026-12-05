@@ -115,24 +115,38 @@ def test_display_text_does_not_keep_a_head_the_model_never_sees(rig):
     assert base == [1, 1, 0]
 
 
-def test_the_persisted_prompt_is_the_trial_that_won(rig, monkeypatch):
-    """The decision is made on no-write trials; the persisted assembly must emit the chosen trial's rows."""
+def test_the_persisted_prompt_is_the_trial_that_won(rig):
+    """The decision is made on no-write trials; the persisted assembly must emit what a no-write assembly of the
+    same view emits, and that prompt keeps U here."""
     engine, node, carrier, source = rig
     made, head = node("fact " * 100, source)
     copy, original = carrier(made, head)
     view = [copy, _row("assistant", "Earlier reply."), _row("user", "Fresh question?"),
             _row("assistant", "Fresh reply.")]
-    trials = []
-    keeps = lcm_engine._carrier_output_keeps_base
-
-    def record(base_rows, carrier_rows, parts):
-        kept = keeps(base_rows, carrier_rows, parts)
-        trials.append(carrier_rows if kept else base_rows)
-        return kept
-
-    monkeypatch.setattr(lcm_engine, "_carrier_output_keeps_base", record)
     cap = tokens.count_messages_tokens(view) + 200
+    trial = engine._assemble_context(None, deepcopy(view), assembly_cap_override=cap, persist=False)
     persisted = engine._assemble_context(None, deepcopy(view), assembly_cap_override=cap)
-    assert len(trials) == 1
-    assert [lcm_engine._model_text(row) for row in persisted] == [lcm_engine._model_text(row) for row in trials[0]]
+    assert [lcm_engine._model_text(row) for row in persisted] == [lcm_engine._model_text(row) for row in trial]
     assert "\n".join(lcm_engine._model_text(row) for row in persisted).count(original["content"]) == 1
+
+
+def test_a_carrier_never_moves_a_tool_result_out_of_the_fresh_tail(rig, monkeypatch):
+    """#3340 r4 review, I1: with the carrier in the view, a large tool result just outside the carrier view's fresh
+    tail is inside the base view's. Where the cap holds it in full, it stays in full (and U is kept); where it
+    does not, the carrier view's stub of it makes room for U."""
+    engine, node, carrier, source = rig
+    monkeypatch.setattr(engine._config, "fresh_tail_count", 2)
+    monkeypatch.setattr(engine, "protect_last_n", 2)
+    made, head = node("fact " * 100, source)
+    copy, original = carrier(made, head)
+    big = "toolout " * 9000
+    call = {"id": "call1", "type": "function", "function": {"name": "bash", "arguments": "{}"}}
+    view = [_row("user", "Older question zz?"), _row("assistant", "", tool_calls=[call]),
+            _row("tool", big, tool_call_id="call1"), copy, _row("assistant", "Earlier reply.")]
+    for cap, full in ((100_000, True), (2_500, False)):
+        rows = engine._assemble_context(None, deepcopy(view), assembly_cap_override=cap, persist=False)
+        text = "\n".join(lcm_engine._model_text(row) for row in rows)
+        tool = [row for row in rows if row.get("role") == "tool"]
+        assert text.count(original["content"]) == 1, cap
+        assert text.count("Older question zz?") == 1, cap
+        assert len(tool) == 1 and (big in tool[0]["content"]) is full, cap
