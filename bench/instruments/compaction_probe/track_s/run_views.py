@@ -64,18 +64,22 @@ def operator_markers(text):
 
 
 def scan_route(text, sources, calls, run_root):
-    path_text = re.sub(r"file://[^/\s?#]*/", "/", text, flags=re.IGNORECASE)
+    normalised = re.sub(r"file://[^/\s?#]*/", "/", text, flags=re.IGNORECASE)
+    # A two-slash link can put the first path segment where an authority normally goes.
+    path_texts = (text, normalised)
     paths = {str(run_root): "run root"}
     for call in calls:
         for key, label in (("cwd", "summariser cwd"), ("cwd_base", "summariser cwd base")):
             if value := call.get(key):
                 paths[value] = label
     hits = [label for path, label in paths.items()
-            if re.search(rf"(?<!\w){re.escape(path)}(?![\w-])", path_text, re.IGNORECASE)]
+            if any(re.search(rf"(?<!\w){re.escape(path)}(?![\w-])", candidate, re.IGNORECASE)
+                   for candidate in path_texts)]
     hits.extend(prefix for prefix in MACHINE_PATHS
-                if re.search(rf"(?<!\w){re.escape(prefix)}", path_text, re.IGNORECASE))
+                if any(re.search(rf"(?<!\w){re.escape(prefix)}", candidate, re.IGNORECASE)
+                       for candidate in path_texts))
     markers = operator_markers(text) - sources
-    return hits + [marker for marker in OPERATOR_MARKERS if marker in markers]
+    return list(dict.fromkeys(hits)) + [marker for marker in OPERATOR_MARKERS if marker in markers]
 
 
 def covered_operator_markers(checkpoint, node_ids):

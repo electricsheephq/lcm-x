@@ -6,6 +6,7 @@ import getpass
 import hashlib
 import json
 import os
+import plistlib
 import pwd
 import shutil
 import subprocess
@@ -29,10 +30,48 @@ def _binary() -> str:
     return os.environ.get("CLAUDE_BIN") or "claude"
 
 
-def _oauth_token() -> str:
-    keychain = Path(pwd.getpwuid(os.getuid()).pw_dir) / "Library" / "Keychains" / "login.keychain-db"
+def _keychain_search_list() -> list[str]:
+    home = Path(pwd.getpwuid(os.getuid()).pw_dir)
+    try:
+        with (home / "Library/Preferences/com.apple.security.plist").open("rb") as preferences:
+            plist = plistlib.load(preferences)
+    except Exception:
+        # Malformed XML and binary plists can fail with different parser errors.
+        return []
+
+    entries = plist.get("DLDBSearchList") if isinstance(plist, dict) else None
+    if not isinstance(entries, list):
+        return []
+    keychains = []
+    for entry in entries:
+        name = entry.get("DbName") if isinstance(entry, dict) else None
+        if not isinstance(name, str) or not name:
+            continue
+        path = Path(f"{home}{name[1:]}" if name == "~" or name.startswith("~/") else name)
+        try:
+            if not path.is_file():
+                path = Path(f"{path}-db")
+                if not path.is_file():
+                    continue
+        except OSError:
+            continue
+        keychains.append(str(path))
+    return list(dict.fromkeys(keychains))
+
+
+class _OAuthToken(str):
+    """Carry the search count while preserving the string token interface."""
+
+    def __new__(cls, token: str, search_list_length: int):
+        value = super().__new__(cls, token)
+        value.search_list_length = search_list_length
+        return value
+
+
+def _oauth_token() -> _OAuthToken:
+    keychains = _keychain_search_list()
     argv = ["security", "find-generic-password", "-s", "Claude Code-credentials",
-            "-a", getpass.getuser(), "-w", str(keychain)]
+            "-a", getpass.getuser(), "-w", *keychains]
     try:
         raw = subprocess.run(argv, capture_output=True, text=True, timeout=20)
     except (subprocess.TimeoutExpired, OSError):
@@ -40,7 +79,9 @@ def _oauth_token() -> str:
     if raw is None or raw.returncode != 0:
         raise LaneError("keychain item 'Claude Code-credentials' not readable") from None
     try:
-        return json.loads(raw.stdout)["claudeAiOauth"]["accessToken"]
+        token = json.loads(raw.stdout)["claudeAiOauth"]["accessToken"]
+        if isinstance(token, str):
+            return _OAuthToken(token, len(keychains))
     except (ValueError, KeyError, TypeError):
         pass
     # Raise outside the handler so the lookup exception is absent even from __context__.
@@ -84,7 +125,8 @@ class ClaudeLane(Lane):
         env = {k: v for k, v in os.environ.items() if not k.startswith(("CLAUDE", "ANTHROPIC"))}
         env.update(HOME=str(self.home), HERMES_HOME=str(self.home))
         env["CLAUDE_CONFIG_DIR"] = str(self.cfg)
-        env["CLAUDE_CODE_OAUTH_TOKEN"] = _oauth_token()
+        token = _oauth_token()
+        env["CLAUDE_CODE_OAUTH_TOKEN"] = token
         env["CLAUDE_CODE_DISABLE_AUTO_MEMORY"] = "1"
         flags = ["-p", "--model", MODEL, "--tools", "", "--strict-mcp-config",
                  "--no-session-persistence", "--setting-sources", "", "--safe-mode",
@@ -121,4 +163,5 @@ class ClaudeLane(Lane):
             "system_prompt_length": len(system), "cwd": str(cwd), "cwd_base": str(base),
             "cwd_fresh_empty": fresh_empty, "cwd_removed": cwd_removed, "child_home": str(self.home),
             "managed_config_checked": managed_config_checked, "managed_config_found": [],
+            "keychain_search_list_length": getattr(token, "search_list_length", 0),
             "usage": out.get("usage"), "models_used": list((out.get("modelUsage") or {}).keys())})

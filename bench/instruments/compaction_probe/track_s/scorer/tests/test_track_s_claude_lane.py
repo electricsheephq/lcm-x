@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import plistlib
 import re
 import secrets
 import sqlite3
@@ -18,6 +19,12 @@ import run_views as views
 from s2.s2lib import seam
 
 
+class FakeSignIn(SimpleNamespace):
+    def __repr__(self):
+        # Pytest includes fixture representations in assertion tracebacks.
+        return "<mocked sign-in>"
+
+
 @pytest.fixture
 def fake_signin(tmp_path, monkeypatch):
     monkeypatch.syspath_prepend(str(seam.HARNESS))
@@ -25,10 +32,11 @@ def fake_signin(tmp_path, monkeypatch):
 
     passwd_home = tmp_path / "passwd-home"
     token = "fake-signin-" + secrets.token_hex(16)
-    signin = SimpleNamespace(
-        token=token, lookups=[], uids=[],
+    signin = FakeSignIn(
+        token=token, lookups=[], uids=[], home=passwd_home,
+        preferences=passwd_home / "Library/Preferences/com.apple.security.plist",
         argv=["security", "find-generic-password", "-s", "Claude Code-credentials",
-              "-a", "fixture-account", "-w", str(passwd_home / "Library/Keychains/login.keychain-db")],
+              "-a", "fixture-account", "-w"],
         stdout=json.dumps({"claudeAiOauth": {"accessToken": token}}), stderr="", returncode=0, error=None,
     )
     real_run = subprocess.run
@@ -37,7 +45,8 @@ def fake_signin(tmp_path, monkeypatch):
         if Path(argv[0]).name != "security":
             return real_run(argv, **kwargs)
         signin.lookups.append(argv)
-        assert argv == signin.argv
+        if argv != signin.argv:
+            pytest.fail("unexpected arguments to the mocked keychain lookup", pytrace=False)
         if signin.error is not None:
             raise signin.error
         return subprocess.CompletedProcess(argv, signin.returncode, signin.stdout, signin.stderr)
@@ -68,13 +77,14 @@ def managed_config_paths(tmp_path, monkeypatch, fake_signin):
 
 
 @pytest.fixture
-def fake_claude(tmp_path, monkeypatch, managed_config_paths):
+def fake_claude(tmp_path, monkeypatch, managed_config_paths, fake_signin):
     base = tmp_path / "call-base"
     base.mkdir()
     out = tmp_path / "run"
     record = tmp_path / "cli.jsonl"
     binary = tmp_path / "claude-fixture"
     binary.write_text(f"#!{sys.executable}\n" + r"""
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -84,11 +94,13 @@ import time
 
 args = sys.argv[1:]
 cwd = Path.cwd()
+signin_digest = hashlib.sha256(os.environ["CLAUDE_CODE_OAUTH_TOKEN"].encode()).hexdigest()
 with Path(os.environ["ROUTE_TEST_RECORD"]).open("a") as out:
     out.write(json.dumps(dict(argv=args, cwd=str(cwd), entries=sorted(p.name for p in cwd.iterdir()),
                               stdin=sys.stdin.read(), env_keys=sorted(os.environ),
                               env={key: os.environ[key] for key in
-                                   ("HOME", "HERMES_HOME", "CLAUDE_CODE_OAUTH_TOKEN")},
+                                   ("HOME", "HERMES_HOME")},
+                              signin_matches=signin_digest == os.environ["ROUTE_TEST_SIGNIN_SHA256"],
                               kept=os.environ.get("ROUTE_TEST_KEPT"))) + "\n")
 mode = os.environ.get("ROUTE_TEST_MODE")
 if mode == "timeout":
@@ -117,6 +129,8 @@ print(json.dumps(dict(result=reply)))
                            TRACK_S_OUT=out, ROUTE_TEST_RECORD=record, ROUTE_TEST_KEPT="kept",
                            ROUTE_TEST_REPLY="The fixture replay preserves the pending request.").items():
         monkeypatch.setenv(key, str(value))
+
+    monkeypatch.setenv("ROUTE_TEST_SIGNIN_SHA256", hashlib.sha256(fake_signin.token.encode()).hexdigest())
 
     # Keep pytest scratch on this machine while modeling a base outside the host's .claude ancestry.
     # Instruction markers placed inside the fixture are still checked against the real filesystem.
@@ -158,15 +172,68 @@ def assert_no_signin(signin, printed, roots, **records):
 
 
 def assert_cli_signin(call, signin):
-    if call["env"]["CLAUDE_CODE_OAUTH_TOKEN"] != signin.token:
+    if not call["signin_matches"]:
         pytest.fail("fake CLI did not receive the sign-in value via its environment", pytrace=False)
     token = signin.token
     if any(token in arg for arg in call["argv"]) or token in call["stdin"]:
         pytest.fail("fake sign-in value found in CLI argv or stdin", pytrace=False)
 
 
+@pytest.mark.parametrize("with_second_keychain", [False, True])
+def test_claude_uses_passwd_keychain_search_list(
+    fake_claude, fake_signin, tmp_path, capsys, caplog, with_second_keychain,
+):
+    base, record = fake_claude
+    keychains = fake_signin.home / "Library/Keychains"
+    keychains.mkdir(parents=True)
+    first = keychains / "first.keychain-db"
+    first.touch()
+    names = ["~/Library/Keychains/first.keychain", "~/Library/Keychains/missing.keychain"]
+    expected = [str(first)]
+    if with_second_keychain:
+        second = keychains / "second.keychain"
+        second.touch()
+        second.with_name(second.name + "-db").touch()
+        names.append(str(second))
+        expected.append(str(second))
+    names.append(str(first))
+    fake_signin.preferences.parent.mkdir(parents=True)
+    fake_signin.preferences.write_bytes(plistlib.dumps({"DLDBSearchList": [{"DbName": name} for name in names]}))
+    fake_signin.argv.extend(expected)
+
+    seam.set_lane("claude:fixture-model", base)
+    _, meta = summary_call("Summarize.", ["The request is pending."])
+
+    assert_signin_lookups(fake_signin, 1)
+    assert_cli_signin(json.loads(record.read_text()), fake_signin)
+    assert type(meta["keychain_search_list_length"]) is int
+    assert meta["keychain_search_list_length"] == len(expected)
+    metadata = json.dumps(meta)
+    assert all(path not in metadata for path in expected)
+    assert_no_signin(fake_signin, capsys.readouterr(), [tmp_path], metadata=metadata, logs=caplog.text)
+
+
+@pytest.mark.parametrize("plist_bytes", [
+    pytest.param(None, id="missing"),
+    pytest.param(b"not a plist", id="invalid-header"),
+    pytest.param(b"<?xml version='1.0'?><plist><dict>", id="truncated-xml"),
+    pytest.param(plistlib.dumps({"DLDBSearchList": [{}]}, fmt=plistlib.FMT_BINARY), id="no-usable-entries"),
+])
+def test_claude_uses_no_keychain_args_without_search_list(fake_claude, fake_signin, plist_bytes):
+    base, _ = fake_claude
+    if plist_bytes is not None:
+        fake_signin.preferences.parent.mkdir(parents=True)
+        fake_signin.preferences.write_bytes(plist_bytes)
+
+    seam.set_lane("claude:fixture-model", base)
+    _, meta = summary_call("Summarize.", ["The request is pending."])
+
+    assert_signin_lookups(fake_signin, 1)
+    assert meta["keychain_search_list_length"] == 0
+
+
 def test_claude_summary_splits_system_from_stdin_and_cleans_working_folder(
-    fake_claude, fake_signin, managed_config_paths, capsys,
+    fake_claude, fake_signin, managed_config_paths, capsys, tmp_path,
 ):
     base, record = fake_claude
     seam.set_lane("claude:fixture-model", base)
@@ -178,7 +245,7 @@ def test_claude_summary_splits_system_from_stdin_and_cleans_working_folder(
     child_home = Path(os.environ["TRACK_S_OUT"]) / "scratch" / "claude-home"
     assert child_home.is_dir() and child_home != Path(os.environ["HOME"])
     assert_signin_lookups(fake_signin, 2)
-    assert_no_signin(fake_signin, capsys.readouterr(), [Path(os.environ["TRACK_S_OUT"])], metadata=json.dumps(meta))
+    assert_no_signin(fake_signin, capsys.readouterr(), [tmp_path], metadata=json.dumps([meta, second_meta]))
     argv = first_call["argv"]
     assert argv.count("--system-prompt") == 1
     assert argv[argv.index("--system-prompt") + 1] == system
@@ -427,13 +494,24 @@ def test_frozen_route_bar_covers_externalized_markers(tmp_path, content, argumen
     assert views.route_bar(checkpoint, tmp_path) == dict(checked=1, hits=hits, line=f"{len(hits)} of 1")
 
 
-@pytest.mark.parametrize("prefix", ("", "file://", "file://localhost", "FiLe://other.example"))
+@pytest.mark.parametrize("prefix", ("", "file:/", "file://", "file://localhost", "FiLe://other.example"))
 def test_scan_route_matches_recorded_paths_in_links_and_other_case(prefix):
     calls = [dict(cwd="/fixture/calls/one", cwd_base="/fixture/calls")]
     text = f"{prefix}/FIXTURE/CALLS/ONE/x {prefix}/FIXTURE/CALLS {prefix}/FIXTURE/REPLAY"
     assert views.scan_route(text, set(), calls, Path("/fixture/replay")) == [
         "run root", "summariser cwd", "summariser cwd base",
     ]
+
+
+@pytest.mark.parametrize(("text", "hits"), [
+    ("file://Users/x/y", ["/Users/"]),
+    ("file://home/u/x", ["/home/"]),
+    ("file://tmp/x", ["/tmp/"]),
+    ("file://host/README", []),
+    ("file://tmp/x file://localhost/home/u/x file:///tmp/x /Users/x/y", ["/Users/", "/home/", "/tmp/"]),
+])
+def test_scan_route_checks_raw_and_normalised_file_links(text, hits):
+    assert views.scan_route(text, set(), [], Path("/fixture/replay")) == hits
 
 
 def test_scan_route_checks_markers_in_raw_text():
@@ -518,23 +596,36 @@ def test_cli_route_smoke_uses_product_contract(
     ("non-json", "claude exit 0"),
     ("timeout", "timeout after"),
     ("timeout-cleanup-failed", "timeout after"),
-    ("lookup-exit", "not readable"),
-    ("lookup-timeout", "not readable"),
-    ("lookup-oserror", "not readable"),
-    ("lookup-non-json", "has no claudeAiOauth.accessToken"),
-    ("lookup-no-token", "has no claudeAiOauth.accessToken"),
+    ("lookup-exit", "keychain item 'Claude Code-credentials' not readable"),
+    ("lookup-timeout", "keychain item 'Claude Code-credentials' not readable"),
+    ("lookup-oserror", "keychain item 'Claude Code-credentials' not readable"),
+    ("lookup-after-plist-read-failed", "keychain item 'Claude Code-credentials' not readable"),
+    ("lookup-non-json", "keychain item has no claudeAiOauth.accessToken"),
+    ("lookup-no-token", "keychain item has no claudeAiOauth.accessToken"),
 ])
-def test_claude_errors_keep_signin_out_of_records(fake_claude, fake_signin, tmp_path, monkeypatch, capsys, mode, message):
+def test_claude_errors_keep_signin_out_of_records(
+    fake_claude, fake_signin, tmp_path, monkeypatch, capsys, caplog, mode, message,
+):
     from lanes import LaneError, claude
 
     base, record = fake_claude
+    plist_reads = []
     if mode == "lookup-timeout":
         fake_signin.error = subprocess.TimeoutExpired(fake_signin.argv, 20, output=fake_signin.token)
     elif mode == "lookup-oserror":
         fake_signin.error = OSError(fake_signin.token)
-    elif mode == "lookup-exit":
-        fake_signin.returncode = 1
+    elif mode in ("lookup-exit", "lookup-after-plist-read-failed"):
+        fake_signin.returncode = 44
         fake_signin.stderr = fake_signin.token
+        if mode == "lookup-after-plist-read-failed":
+            fake_signin.preferences.parent.mkdir(parents=True)
+            fake_signin.preferences.touch()
+
+            def unreadable_preferences(file):
+                plist_reads.append(file.name)
+                raise PermissionError(fake_signin.token)
+
+            monkeypatch.setattr(plistlib, "load", unreadable_preferences)
     elif mode == "lookup-non-json":
         fake_signin.stdout = '{"item": ' + json.dumps(fake_signin.token)
     elif mode == "lookup-no-token":
@@ -565,11 +656,14 @@ def test_claude_errors_keep_signin_out_of_records(fake_claude, fake_signin, tmp_
     result = run_route_smoke(out, monkeypatch)
     printed = capsys.readouterr()
     error, = errors
-    assert_no_signin(fake_signin, printed, [Path(os.environ["TRACK_S_OUT"]), out],
+    assert_no_signin(fake_signin, printed, [tmp_path], logs=caplog.text,
                      error=str(error), cause=repr(error.__cause__), context=repr(error.__context__))
     assert result == 1 and "Route smoke call failed:" in printed.err and message in str(error)
     assert_signin_lookups(fake_signin, 1)
+    if mode == "lookup-after-plist-read-failed":
+        assert plist_reads == [str(fake_signin.preferences)]
     if mode.startswith("lookup-"):
+        assert str(error) == message
         assert not record.exists()
         assert error.__cause__ is None and error.__context__ is None
     else:
