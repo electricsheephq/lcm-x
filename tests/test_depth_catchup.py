@@ -118,6 +118,17 @@ def test_k1_five_leaves_are_published_in_one_compress(make_engine, monkeypatch, 
     assert provider.budget.estimates.calls == {"": [25, 25]}
 
 
+def test_depth_catchup_reserves_time_before_the_hermes_idle_limit(make_engine, monkeypatch, install_provider):
+    engine, view = _case(make_engine, monkeypatch, hermes_context_timeout_seconds=180)
+    provider = install_provider(engine, *((25, SUMMARY),) * 5)
+
+    _compress(engine, view)
+
+    assert _sweep(engine)["depth_target_met"]
+    assert len(provider.calls) == 5
+    assert max(deadline for _, _, deadline, _ in provider.calls) <= 180 - 30 - 20
+
+
 def _publication_time(engine, monkeypatch, clock):
     publish = engine._publish_leaf_node
 
@@ -358,3 +369,15 @@ def test_pre_leaf_condensation_credits_its_saving_before_the_first_leaf(make_eng
     status = _sweep(engine)
     assert status["pre_leaf_condensation_passes"] == 1
     assert status["whole_prompt_tokens_after"] <= status["depth_target_tokens"]
+
+
+@pytest.mark.parametrize(("host_hard", "expected"), [(130.0, 120.0), (150.0, 130.0), (float("inf"), 190.0)])
+def test_open_catchup_never_ends_before_the_closed_budget(host_hard, expected):
+    from hermes_lcm.escalation import ForegroundBudget, ForegroundEstimates
+
+    budget = ForegroundBudget(soft=60.0, hard=120.0, configured_timeout=120.0, estimates=ForegroundEstimates(),
+                              host_hard=host_hard)
+    assert budget.step_deadline - budget.t0 == pytest.approx(120.0)
+    budget.catchup_open = True
+    assert budget.step_deadline - budget.t0 == pytest.approx(expected)
+

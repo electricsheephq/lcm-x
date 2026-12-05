@@ -208,7 +208,10 @@
     "ingest_persisted.py",
     "emission_projection.py",
     "recognition_matching.py",
-    "message_patterns.py"
+    "message_patterns.py",
+    "sidecar_ingest.py",
+    "tests/test_issue_*_anchor*.py",
+    "tests/**/test_issue_*_walk*.py"
    ],
    "symbols": [
     "ReconcileMixin",
@@ -342,7 +345,8 @@
     "leaf_prep.py",
     "engine.py",
     "fresh_tail.py",
-    "head_copy.py"
+    "head_copy.py",
+    "summary_prefix.py"
    ],
    "symbols": [
     "StoreCompleteMixin",
@@ -451,7 +455,8 @@
     "fresh_tail.py",
     "assembly_plan.py",
     "compaction.py",
-    "head_copy.py"
+    "head_copy.py",
+    "summary_prefix.py"
    ],
    "symbols": [
     "_assemble_context",
@@ -656,7 +661,8 @@
     "store.py",
     "leaf_prep.py",
     "tokens.py",
-    "config.py"
+    "config.py",
+    "tests/**/test_issue_*deadline*.py"
    ],
    "symbols": [
     "ForegroundEstimates",
