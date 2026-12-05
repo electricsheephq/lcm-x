@@ -2823,9 +2823,7 @@ def lcm_grep(args: Dict[str, Any], **kwargs) -> str:
         )
         or_query = " OR ".join(operands)
         if (
-            payload.get("total_results") == 0
-            and not payload.get("message_search_error")
-            and not payload.get("summary_search_error")
+            payload.get("total_results") == 0 and not payload.get("message_search_error")
             and payload.get("content_scope") in {"history", "both"}
             and not requires_like_fallback(query, safe)
             and not {"OR", "NOT"}.intersection(tokens)
@@ -2839,6 +2837,8 @@ def lcm_grep(args: Dict[str, Any], **kwargs) -> str:
                 retry_args.pop("externalized_refs", None)  # payload-only: refused with content_scope=history
                 retry_args["_reader_default_payloads"] = False
             retried_payload = json.loads(_lcm_grep_full_text(retry_args, **kwargs))
+            if "summary_search_error" in payload:
+                retried_payload.setdefault("summary_search_error", payload["summary_search_error"])
             if _reader_any_session(engine):
                 for key in ("partial", "externalized_scan", "externalized_results_omitted", "content_scope", "externalized_refs"):
                     if key in payload:

@@ -32,6 +32,11 @@ MESSAGE_HIT = {
     "snippet": ">>>cobalt<<< astrolabe",
     "from_current_session": True,
 }
+# Message hits recorded from 6d8124e4 with the retry fixture.
+RETRIED_MESSAGE_HITS = [
+    {**MESSAGE_HIT, "store_id": 2, "timestamp": 1100.0, "snippet": ">>>quartz<<< lantern"},
+    MESSAGE_HIT,
+]
 EMPTY_EXTERNALIZED_SCAN = {
     "candidate_files": 0,
     "discovery_files": 0,
@@ -76,6 +81,17 @@ def grep_engine(tmp_path):
             )
         )
         yield engine
+
+
+@pytest.fixture
+def grep_retry_engine(grep_engine):
+    store = grep_engine._store
+    store_id = store.append("search-session", {"role": "user", "content": "quartz lantern"})
+    store.connection.execute(
+        "UPDATE messages SET timestamp = ? WHERE store_id = ?", (1100.0, store_id)
+    )
+    store.connection.commit()
+    return grep_engine
 
 
 def test_summary_failure_reports_error_and_keeps_message_hits(grep_engine, monkeypatch, caplog):
@@ -151,3 +167,35 @@ def test_any_term_retry_cannot_hide_summary_error(grep_engine, monkeypatch):
     response = json.loads(grep_engine.handle_tool_call("lcm_grep", {"query": "zircon quartz"}))
 
     assert response["summary_search_error"] == "summary failure"
+
+
+@pytest.mark.parametrize("retry_error", [None, "retry summary failure"], ids=["recovers", "raises"])
+def test_failed_summary_search_keeps_any_term_message_hits(grep_retry_engine, monkeypatch, retry_error):
+    first_error = "first summary failure"
+    search = Mock(side_effect=[RuntimeError(first_error), RuntimeError(retry_error) if retry_error else []])
+    monkeypatch.setattr(grep_retry_engine._dag, "search", search)
+
+    response = json.loads(grep_retry_engine.handle_tool_call("lcm_grep", {"query": "cobalt quartz"}))
+
+    assert response["results"] == RETRIED_MESSAGE_HITS
+    assert response["total_results"] == len(RETRIED_MESSAGE_HITS)
+    assert response["retried"] == "any_term"
+    assert response["summary_search_error"] == (retry_error or first_error)
+
+
+def test_healthy_any_term_retry_matches_baseline(grep_retry_engine):
+    # Captured from 6d8124e4, including serialized key order.
+    expected = {
+        "query": "cobalt quartz",
+        "sort": "relevance",
+        "session_scope": "current",
+        "content_scope": "history",
+        "source": None,
+        "conversation_id": None,
+        "limit": 10,
+        "total_results": 3,
+        "results": [*RETRIED_MESSAGE_HITS, SUMMARY_HIT],
+        "retried": "any_term",
+    }
+
+    assert grep_retry_engine.handle_tool_call("lcm_grep", {"query": "cobalt quartz"}) == json.dumps(expected)

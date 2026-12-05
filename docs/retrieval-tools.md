@@ -286,8 +286,9 @@ it is separate from the retrieval `mode`.
 If full-text search raises while searching raw messages or summary nodes, the
 response includes `message_search_error` or `summary_search_error`, respectively.
 Each field contains the exception text, or the exception type if the text is
-empty. The response still carries available hits, which represent incomplete
-search coverage when either field is present.
+empty. The response still carries available hits. An any-term retry keeps its
+message hits and still reports the summary search failure. Either error field
+indicates incomplete search coverage.
 
 `mode='semantic'` embeds the query with the configured provider's query path
 (preserving query/document input asymmetry), then searches the current embedding
