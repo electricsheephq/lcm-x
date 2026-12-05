@@ -619,7 +619,7 @@ Useful environment variables:
 | `LCM_EXPANSION_MODEL` | summary model / auxiliary | Override `lcm_expand_query` synthesis model |
 | `LCM_EXPANSION_CONTEXT_TOKENS` | `32000` | Context budget used by the auxiliary LLM for `lcm_expand_query` |
 | `LCM_SUMMARY_TIMEOUT_MS` | `120000` | Timeout for one summarization call (inherits `auxiliary.compression.timeout` when that is set); the foreground time budget can cut a call shorter |
-| `LCM_SUMMARY_PROMPT_VERSION` | `1` | Summariser prompt version: `1` (original prompts) or `2` (opt-in v2 prompts); other values fall back to `1` with a config warning. See [Summary prompt version](#summary-prompt-version) |
+| `LCM_SUMMARY_PROMPT_VERSION` | `1` | Summariser prompt version: `1` (original prompts), `2` (opt-in v2 prompts), or `3` (opt-in v1 with merge pairing rules). Other values fall back to `1` with a config warning. See [Summary prompt version](#summary-prompt-version) |
 | `LCM_TEMPORAL_ROLLUPS_ENABLED` | `true` | Enable derived UTC day/week/month summary rollups and their maintenance hooks |
 | `LCM_ROLLUP_DAILY_TARGET_TOKENS` | `5000` | Target size for daily rollup summarization |
 | `LCM_ROLLUP_DAILY_MAX_TOKENS` | `15000` | Hard token ceiling for a daily rollup |
@@ -681,8 +681,17 @@ rollups. Version `1` is unchanged: the same prompts and the same output ceiling 
 Version `2` is opt-in: level 1 asks for six fixed headings and exact values, the focus directives move from the
 untrusted topical data into the trusted policy (only the topic label stays in the transcript message, tagged
 `<lcm-focus-topic>`), and the output ceiling rises to 3x the budget. The ceiling only applies on routes where the
-host forwards `max_tokens`. The integrity envelope and the `Expand for details about:` closing line are the same
-in both versions. `lcm_status` shows the active value as `summary_prompt_version` (#646).
+host forwards `max_tokens`.
+
+Version `3` is opt-in. It uses version `1` prompts and the 2x output ceiling. When summaries are merged into a
+condensed node (depth 1 and deeper), and on the tighter retry of such a merge, it adds three rules: keep each name
+with its value, keep differently named items separate and use the newer value for the same name, and omit only whole
+pairs while listing their names on the closing line if space runs out. Leaves and rollups get version `1` prompts
+unchanged: a rollup is summarised at depth 0, like a leaf, and does not get the rules. The merge prompt has been measured
+only on synthetic conversations with a stand-in model; its tighter retry has not been measured.
+
+All three versions keep the integrity envelope and the `Expand for details about:` closing line.
+`lcm_status` shows the active value as `summary_prompt_version` (#646).
 
 ### Summary circuit breaker
 
