@@ -151,27 +151,47 @@ def _digest(value):
     return sha256(json.dumps(value, ensure_ascii=False).encode()).hexdigest()
 
 
+def _assert_event_time_sql(actual, *, enabled):
+    markers = (
+        str(store._EVENT_TIME_FLOOR),
+        store._message_event_time_sql(enabled=True),
+        store._message_event_time_sql("k.", enabled=True),
+        store._message_event_time_sql("m.", enabled=True),
+    )
+    for cell, (_, statements) in actual.items():
+        uses_event_time = any(marker in statement for statement in statements for marker in markers)
+        if not enabled:
+            assert not uses_event_time, f"{cell} used event-time SQL with the switch OFF"
+        else:
+            # The D2 summary-only path filters summary-node dates without a raw-message date predicate.
+            if not cell.endswith("/unbounded") and cell != "recall-summary/D2":
+                assert uses_event_time, f"{cell} did not use event-time SQL with the switch ON"
+
+
 @pytest.mark.parametrize("live", [False, True], ids=["replay", "live"])
 @pytest.mark.parametrize("enabled", [False, True, None], ids=["off", "on", "default"])
 def test_filter_switch_bytes(tmp_path, monkeypatch, live, enabled):
     actual = _observe(tmp_path, monkeypatch, live, enabled)
+    _assert_event_time_sql(actual, enabled=enabled is not False)
     for index, kind in enumerate(("response", "sql")):
         observed = {cell: value[index] for cell, value in actual.items()}
         key = ("off" if enabled is False else "on", "live" if live else "replay", kind)
         assert _digest(observed) == BASELINES[key], key
 
 
-# Captured from 1eee642fb (off) and 25eccf9aa (on) using the same clock,
-# rows and calls. The response is hashed as returned, including zeroed timers.
+# Response pins come from 1eee642fb (OFF) and 25eccf9aa (ON), including zeroed timers.
+# ON SQL equals main f278f7e0b. OFF SQL combines 1eee642fb's date semantics with
+# main's later SQL (head-copy probes, read snapshots, adjacent-reply columns).
+# The SQL was re-pinned after main moved.
 BASELINES = {
     ("off", "replay", "response"): "6c128982bb07518ba23ce8180c82459c901a2b127199985eb1b8bd3f8568063d",
-    ("off", "replay", "sql"): "c25552db6aaffa5eac4368858f7a2f476bc1034be6a7d7c3e1a3fc21620bf6d5",
+    ("off", "replay", "sql"): "22e3c5e7eed2fbcceb3c95dbe663ef85ee22617748d9edc876c090c4cda71bf9",
     ("off", "live", "response"): "0d3c05408c04c81565171d9f918d92d91390fea156a38416c29425d7208c2d98",
-    ("off", "live", "sql"): "1452ace8cd2f4355de68225fe5016fc86cddc519b53bff48765c9a19619e17f9",
+    ("off", "live", "sql"): "6d7bd151d5672027922409fd7a34514871249919776ced28a278908b99390618",
     ("on", "replay", "response"): "cfc90e55353b4fe0097357b54bfbf02e325a50153406eb180154c24e8972a4f9",
-    ("on", "replay", "sql"): "425bc4ed0fffa5c93dbc6fed6a2f7a65ace8478f51a0f04dbf0e0195b452e3c1",
+    ("on", "replay", "sql"): "29ab22e63a048b3108a8a145d7af2fb7c039fbfdf93c7e1453421d202aa55678",
     ("on", "live", "response"): "0d3c05408c04c81565171d9f918d92d91390fea156a38416c29425d7208c2d98",
-    ("on", "live", "sql"): "38c5d7bbeff3e31da58e94f3ab9ead6ba15ff6fab7e7e22e11778b9513279706",
+    ("on", "live", "sql"): "b11098a18165165f2b02adfc5e0ca89f2948ba75c773ff319fdf604ee51174da",
 }
 
 
