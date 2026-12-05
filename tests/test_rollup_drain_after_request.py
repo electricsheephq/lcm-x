@@ -5,7 +5,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from hermes_lcm import maintenance_scheduler, recent, rollup_builder, store
+from hermes_lcm import escalation, maintenance_scheduler, recent, rollup_builder, store
 from hermes_lcm import engine as engine_module
 from hermes_lcm.dag import SummaryNode
 from tests.harness import engine_context, pin_char_counter
@@ -244,3 +244,151 @@ def test_post_compaction_timeout_leaves_pending_week_for_a_later_pass(tmp_path, 
         assert passes == 1
         assert states == {"day": "ready", "week": "stale"}
         assert follow_ups == 0
+
+
+def _daily_rollup(engine, session, when):
+    return tuple(engine._dag.connection.execute(
+        "SELECT status, summary FROM lcm_rollups WHERE scope=? AND period_kind='day' AND period_start=?",
+        (session, when.date().isoformat()),
+    ).fetchone())
+
+
+@pytest.mark.parametrize(
+    ("continuation", "content"),
+    [(True, "short leaf"), (True, "long leaf " * 90), (False, "short leaf")],
+    ids=["reserve-short", "reserve-long", "real-guard-short"],
+)
+def test_rollup_interrupted_mid_build(tmp_path, monkeypatch, continuation, content):
+    session = "rollup-interrupted"
+    day = datetime.now(timezone.utc) - timedelta(days=3)
+    calls = 0
+    attempts = 6
+
+    def summarize(text, *, spend_guard, l3_truncate_tokens, **_kwargs):
+        nonlocal calls
+        for _ in range(attempts):
+            if not spend_guard.try_record_call():
+                return escalation._deterministic_truncate(text, l3_truncate_tokens), 3
+            calls += 1
+        return "daily rollup fixture", 1
+
+    pin_char_counter(monkeypatch)
+    monkeypatch.setattr(rollup_builder, "monotonic", lambda: 0.0)
+    monkeypatch.setattr(rollup_builder, "summarize_with_escalation", summarize)
+    scheduler = maintenance_scheduler._ROLLUP_MAINTENANCE_SCHEDULER
+    with engine_context(tmp_path, embeddings_enabled=False, rollup_daily_max_tokens=120) as engine:
+        guard = engine._rollup_spend_guard
+        available = 5 if continuation else 1
+        for _ in range(guard.max_calls - available):
+            assert guard.try_record_call()
+        with scheduler._condition:
+            _add_leaf(engine, monkeypatch, session, day, content)
+            engine.on_session_start(session, conversation_id=session, context_length=32_768)
+            engine._schedule_rollup_maintenance(session, after_compaction=True, continuation=continuation)
+        assert engine.drain_rollup_maintenance(10)
+
+        if not continuation:
+            status, summary = _daily_rollup(engine, session, day)
+            assert status == "ready"
+            assert summary.split("\n", 1)[1] == content
+            assert (calls, guard.remaining(), guard.allows()) == (1, 0, False)
+            return
+
+        assert _daily_rollup(engine, session, day) == ("stale", None)
+        assert (calls, guard.remaining(), guard.allows()) == (1, 4, True)
+
+        # A regular claim leaves one early retry for a later compaction.
+        attempts = 1
+        engine._schedule_rollup_maintenance(session, after_compaction=True)
+        assert engine.drain_rollup_maintenance(10)
+        assert _daily_rollup(engine, session, day) == ("ready", "daily rollup fixture")
+        assert calls == 2
+
+
+def test_post_compaction_chain_keeps_reserve_when_build_cost_increases(tmp_path, monkeypatch):
+    session = "rollup-increasing-cost"
+    today = datetime.now(timezone.utc).replace(hour=12, minute=0, second=0, microsecond=0)
+    newly_closed = today - timedelta(days=1)
+    interrupted = today - timedelta(days=21)
+    elapsed = 0.0
+    budget_ms = 5_000
+    passes = 0
+    calls = 0
+    run_maintenance = engine_module.run_rollup_maintenance
+
+    def observe_pass(*args, **kwargs):
+        nonlocal passes
+        passes += 1
+        return run_maintenance(*args, **kwargs)
+
+    def summarize(text, *, spend_guard, **_kwargs):
+        nonlocal calls, elapsed
+        for _ in range(1 if passes <= 9 else 3):
+            if not spend_guard.try_record_call():
+                return text, 3  # Short sources fall back verbatim.
+            calls += 1
+        if text.endswith("newly closed leaf"):
+            # End this pass after serving the newly closed day.
+            elapsed += budget_ms / 1000
+        return "daily rollup fixture", 1
+
+    pin_char_counter(monkeypatch)
+    monkeypatch.setattr(engine_module, "run_rollup_maintenance", observe_pass)
+    monkeypatch.setattr(rollup_builder, "monotonic", lambda: elapsed)
+    monkeypatch.setattr(escalation, "time", SimpleNamespace(monotonic=lambda: elapsed))
+    monkeypatch.setattr(rollup_builder, "summarize_with_escalation", summarize)
+    monkeypatch.setattr(recent, "monotonic", lambda: 0.0)
+    scheduler = maintenance_scheduler._ROLLUP_MAINTENANCE_SCHEDULER
+    with engine_context(tmp_path, embeddings_enabled=False, rollup_maintenance_budget_ms=budget_ms) as engine:
+        with scheduler._condition:
+            for days_ago in range(3, 33):
+                _add_leaf(engine, monkeypatch, session, today - timedelta(days=days_ago), f"leaf {days_ago}")
+            engine.on_session_start(session, conversation_id=session, context_length=32_768)
+            engine._schedule_rollup_maintenance(session, after_compaction=True)
+        assert engine.drain_rollup_maintenance(10)
+
+        guard = engine._rollup_spend_guard
+        assert (passes, calls, guard.remaining(), guard.allows()) == (10, 20, 4, True)
+        assert _daily_rollup(engine, session, interrupted) == ("stale", None)
+
+        _add_leaf(engine, monkeypatch, session, newly_closed, "newly closed leaf")
+        engine._schedule_rollup_maintenance(session, after_compaction=True)
+        assert engine.drain_rollup_maintenance(10)
+        result = json.loads(engine.handle_tool_call("lcm_recent", {"period": f"date:{newly_closed.date()}"}))
+        assert result["mode"] == "rollup", result.get("fallback_reason")
+        assert (calls, guard.remaining(), guard.allows()) == (23, 1, True)
+
+        elapsed += guard.window_seconds + 1
+        engine._schedule_rollup_maintenance(session, after_compaction=True)
+        assert engine.drain_rollup_maintenance(10)
+        assert _daily_rollup(engine, session, interrupted) == ("ready", "daily rollup fixture")
+
+
+def test_first_post_compaction_pass_can_spend_into_reserve(tmp_path, monkeypatch):
+    session = "rollup-first-pass"
+    newer = datetime.now(timezone.utc) - timedelta(days=3)
+    days = (newer, newer - timedelta(days=1))
+    calls = 0
+
+    def summarize(_text, *, spend_guard, **_kwargs):
+        nonlocal calls
+        for _ in range(2):
+            assert spend_guard.try_record_call()
+            calls += 1
+        return "daily rollup fixture", 1
+
+    pin_char_counter(monkeypatch)
+    monkeypatch.setattr(rollup_builder, "monotonic", lambda: 0.0)
+    monkeypatch.setattr(rollup_builder, "summarize_with_escalation", summarize)
+    scheduler = maintenance_scheduler._ROLLUP_MAINTENANCE_SCHEDULER
+    with engine_context(tmp_path, embeddings_enabled=False, summary_spend_max_calls=5) as engine:
+        with scheduler._condition:
+            for when in days:
+                _add_leaf(engine, monkeypatch, session, when, "closed day leaf")
+            engine.on_session_start(session, conversation_id=session, context_length=32_768)
+            engine._schedule_rollup_maintenance(session, after_compaction=True)
+        assert engine.drain_rollup_maintenance(10)
+
+        guard = engine._rollup_spend_guard
+        assert (calls, guard.remaining(), guard.allows()) == (4, 1, True)
+        assert all(_daily_rollup(engine, session, when) == ("ready", "daily rollup fixture") for when in days)

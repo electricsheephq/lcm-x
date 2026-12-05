@@ -10,6 +10,7 @@ from datetime import date, datetime, timedelta, timezone
 from time import monotonic
 from typing import Callable, Sequence
 
+from . import escalation
 from .config import LCMConfig
 from .dag import SummaryDAG
 from .day_sources import day_coverage, day_sources
@@ -106,18 +107,52 @@ class RollupWorkLimitExceeded(RuntimeError):
     """Raised when correctness would require more than one bounded work pass."""
 
 
-class RollupLevel3NotStored(RuntimeError):
-    """#669: the summary came back as a level 3 cut; the rollup stays pending."""
+class _ContinuationSpendGuard:
+    """A per-build view that leaves calls for the next compaction."""
 
-    def __init__(self, source_tokens: int):
-        super().__init__("summary at level 3")
+    def __init__(self, guard: SummarySpendGuard, reserve: int):
+        self._guard = guard
+        self._reserve = reserve
+        self.refused = False
+
+    def remaining(self, *, now: float | None = None) -> float:
+        remaining = self._guard.remaining(now=now)
+        return remaining if remaining > self._reserve else 0
+
+    def allows(self, *, now: float | None = None) -> bool:
+        return self.remaining(now=now) > 0 and self._guard.allows(now=now)
+
+    def try_record_call(self, *, now: float | None = None) -> bool:
+        guard = self._guard
+        current_time = escalation.time.monotonic() if now is None else now
+        # The operator rebuild also spends on this guard. Check the reserve
+        # under the same lock as the charge so another caller cannot race it.
+        with guard._lock:
+            if current_time < guard._backoff_until:
+                return False
+            guard._prune(current_time)
+            remaining = guard.max_calls - len(guard._calls)
+            if remaining <= 0:
+                return False
+            if remaining <= self._reserve:
+                self.refused = True
+                return False
+            guard._record_call_locked(current_time)
+            return True
+
+
+class _RollupSummaryDeferred(RuntimeError):
+    """A claimed rollup stays stale so a later pass can build it."""
+
+    def __init__(self, reason: str, source_tokens: int):
+        super().__init__(reason)
         self.source_tokens = source_tokens
 
 
-def _defer_level3(store: RollupStore, token: RollupBuildToken, kind: str, exc: RollupLevel3NotStored) -> None:
-    store.defer_incomplete(token, "incomplete: summary at level 3; not stored")
-    logger.warning("LCM rollup not stored: summary at level 3 (rollup %d %s, source_tokens=%d)",
-                   token.rollup_id, kind, exc.source_tokens)
+def _defer_summary(store: RollupStore, token: RollupBuildToken, kind: str, exc: _RollupSummaryDeferred) -> None:
+    store.defer_incomplete(token, f"incomplete: {exc}; not stored")
+    logger.warning("LCM rollup not stored: %s (rollup %d %s, source_tokens=%d)",
+                   exc, token.rollup_id, kind, exc.source_tokens)
 
 
 def initialize_rollup_invalidation_outbox(dag: SummaryDAG) -> None:
@@ -331,9 +366,11 @@ def _summarize_capped(
             route_key_prefix=_ROLLUP_ROUTE_KEY_PREFIX,
             **_summary_controls(config),
         )
+        if isinstance(spend_guard, _ContinuationSpendGuard) and spend_guard.refused:
+            raise _RollupSummaryDeferred("continuation spend reserve reached", max(1, previous_tokens))
         summary = str(summary)
         if level == 3 and summary != text:  # #669: a verbatim level 3 (#652) is still stored
-            raise RollupLevel3NotStored(max(1, previous_tokens))
+            raise _RollupSummaryDeferred("summary at level 3", max(1, previous_tokens))
         summary_tokens = count_tokens(summary)
         if summary_tokens <= hard_max:
             return summary, summary_tokens
@@ -465,8 +502,8 @@ def build_day(
             # from the new daily (maintainer #388 blocker 5 — aggregate rebuild).
             store.stale_aggregates_for_day(day, scope)
         return store.get_rollup("day", day.isoformat(), scope)
-    except RollupLevel3NotStored as exc:
-        _defer_level3(store, token, "day", exc)
+    except _RollupSummaryDeferred as exc:
+        _defer_summary(store, token, "day", exc)
         return None
     except Exception as exc:
         _mark_failed(store, token, exc)
@@ -778,8 +815,8 @@ def _build_aggregate(
             return None
         _publish_rollup(store, token, summary, token_count, source_ids, fingerprint)
         return store.get_rollup(period_kind, start.isoformat(), scope)
-    except RollupLevel3NotStored as exc:
-        _defer_level3(store, token, period_kind, exc)
+    except _RollupSummaryDeferred as exc:
+        _defer_summary(store, token, period_kind, exc)
         return None
     except Exception as exc:
         _mark_failed(store, token, exc)
@@ -1042,7 +1079,10 @@ def run_rollup_maintenance(
                     continue
             if time_budget_reached(follow_up_needed=follow_up_needed):
                 return builds_started
-            if spend_guard is not None and not spend_guard.allows():
+            build_guard: SummarySpendGuard | _ContinuationSpendGuard | None = spend_guard
+            if continuation and spend_guard is not None and remaining_at_start != float("inf"):
+                build_guard = _ContinuationSpendGuard(spend_guard, 2 * limit)
+            if build_guard is not None and not build_guard.allows():
                 break
             if not _rollup_route_available(config, circuit_breaker):  # #669: no build while refused
                 logger.info("LCM rollup maintenance skipped: summary route refused")
@@ -1058,7 +1098,7 @@ def run_rollup_maintenance(
                 start,
                 summarizer=summarize,
                 circuit_breaker=circuit_breaker,
-                spend_guard=spend_guard,
+                spend_guard=build_guard,
                 attempt_cutoff=attempt_cutoff,
                 catchup=catchup,
             )
