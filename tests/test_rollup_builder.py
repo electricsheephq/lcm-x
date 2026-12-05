@@ -4,6 +4,7 @@ import asyncio
 import hashlib
 import json
 import logging
+import os
 import sqlite3
 import threading
 import time
@@ -20,7 +21,7 @@ import hermes_lcm.maintenance_scheduler as maintenance_scheduler
 import hermes_lcm.rollup_builder as builder_module
 import hermes_lcm.rollup_periods as periods_module
 import hermes_lcm.rollup_store as store_module
-from tests.timing_helpers import returns_while_blocked
+from tests.timing_helpers import earlier_heap_frozen, returns_while_blocked
 
 from hermes_lcm import recent
 from hermes_lcm.command import handle_lcm_command
@@ -42,6 +43,10 @@ from hermes_lcm.tokens import count_tokens
 
 # Bound for waits that end as soon as the work finishes; a loaded CI host can need more than 2 s (#2787's first merge run).
 WAIT_SECONDS = 30
+# Session start's budget while a rollup provider is slow: 150 ms, checked in the nightly latency cell. Shared runners and
+# loaded machines are slower, so the bound is multiplied by LCM_ROLLUP_TIMING_SLACK (default 4, as the #2466 presence
+# tests do); run with `-m latency` and LCM_ROLLUP_TIMING_SLACK=1 to check the budget itself.
+SESSION_START_BAR = 0.150 * float(os.environ.get("LCM_ROLLUP_TIMING_SLACK", "4"))
 
 
 @pytest.fixture
@@ -844,14 +849,13 @@ def test_session_start_does_not_wait_for_slow_rollup_provider_latency(tmp_path, 
                 slow_summarizer,
             )
 
-            started_at = time.monotonic()
-            engine.on_session_start(scope, conversation_id="slow-rollup-conversation")
-            bind_elapsed = time.monotonic() - started_at
+            # Earlier tests' heap stays out of the timed call (a full collection cost about 1 s on CI, #2573).
+            with earlier_heap_frozen():
+                started_at = time.monotonic()
+                engine.on_session_start(scope, conversation_id="slow-rollup-conversation")
+                bind_elapsed = time.monotonic() - started_at
 
-            # The provider blocks until the test releases it below, so a bind that
-            # waited for it would take WAIT_SECONDS (30 s). A 5 s bound keeps that
-            # signal; the old 0.15 s bound failed under machine load (Refs #3330).
-            assert bind_elapsed < 5.0
+            assert bind_elapsed < SESSION_START_BAR
             assert provider_started.wait(timeout=WAIT_SECONDS)
             release_provider.set()
             assert engine.drain_rollup_maintenance(timeout=WAIT_SECONDS)
