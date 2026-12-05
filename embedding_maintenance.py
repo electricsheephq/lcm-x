@@ -125,7 +125,7 @@ def _record(db_path: str | Path, outcome: str, failure: str | None, *, delayed: 
         "" if continued_summaries and not summary_failed else " skipped",
         outcome,
         failure,
-        "catch-up backs off before retrying" if delayed else
+        "catch-up backs off before retrying" if delayed or outcome == "auto_register_mismatch" else
         "it retries after the next turn end or session bind" if cloud else
         "it retries after the next summary or session bind",
     )
@@ -392,11 +392,15 @@ def _ensure_cloud_embedding_profiles(db_path, config, profiles, expected, breake
         return profiles, ("auto_register_superseded", None)
     if breaker is not None and breaker.is_open():
         return profiles, ("circuit_open", None)
+    mismatch_prefix = "registered profiles do not match configuration: "
     with _STATE_LOCK:
         retry_at, delay, reason, write_retry_used = _CLOUD_REGISTRATION_HOLDS.get(
             database, (0.0, _CLOUD_REGISTRATION_HOLD_S, "", False)
         )
         if time.monotonic() < retry_at:
+            if reason.startswith(mismatch_prefix):
+                # This hold blocks both corpora until registration can be retried.
+                return profiles, ("auto_register_mismatch_cooldown", None)
             return profiles, ("auto_register_cooldown", None)
         _CLOUD_REGISTRATION_SUMMARY_FAILED.pop(database, None)
         _CLOUD_REGISTRATION_HOLDS[database] = (float("inf"), delay, reason, write_retry_used)
@@ -414,6 +418,21 @@ def _ensure_cloud_embedding_profiles(db_path, config, profiles, expected, breake
             return profiles, ("auto_register_write_failed" if write_failed else "auto_register_unavailable", reason)
         with closing(command._embedding_read_connection(db_path)) as conn:
             active = _read_cloud_profiles(conn)
+        # This pass registered profiles. The earlier receipt check handles
+        # a setup that was already displaced before this pass registered.
+        if not _cloud_profiles_match(active, expected):
+            differences = []
+            for task, profile, setup in zip(("summary", "chunk"), active, expected):
+                for field, value in setup.items():
+                    stored = profile[field] if profile is not None else None
+                    if stored != value:
+                        differences.append(f"{task} {field} expected {value!r}, stored {stored!r}")
+            mismatch = mismatch_prefix + "; ".join(differences)
+            with _STATE_LOCK:
+                _CLOUD_REGISTRATION_HOLDS[database] = (
+                    time.monotonic() + delay, min(3600.0, 2 * delay), mismatch, write_retry_used
+                )
+            return active, ("auto_register_mismatch", mismatch)
     except Exception:
         # Leave the previous delay available to the worker's failure handler.
         with _STATE_LOCK:
@@ -424,8 +443,6 @@ def _ensure_cloud_embedding_profiles(db_path, config, profiles, expected, breake
             if _CLOUD_REGISTRATION_HOLDS.get(database, (0.0,))[0] == float("inf"):
                 _CLOUD_REGISTRATION_HOLDS.pop(database, None)
 
-    if not _cloud_profiles_match(active, expected):
-        return active, ("auto_register_superseded", None)
     with _STATE_LOCK:
         _CLOUD_REGISTRATION_SUMMARY_FAILED.pop(database, None)
         _CLOUD_ACTIVE_SETUPS[key] = _cloud_profile_receipt(active)
