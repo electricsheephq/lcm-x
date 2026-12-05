@@ -201,6 +201,10 @@ def test_superseded_engine_stands_down(fresh_store, tmp_path, caplog):
             status = "\n".join(command._embedding_maintenance_status_lines(first))
             assert all("this process's setup differs from the store's active setup" in output
                        for output in (health, guidance, status))
+            assert "Restart this process or fix its settings" in guidance
+            assert "Check the embedding settings of processes that share this store." in guidance
+            assert "The background pass handles registration." not in guidance
+            assert "The listed commands are only needed when automatic catch-up is off." not in guidance
     finally:
         second.shutdown()
 
@@ -236,6 +240,48 @@ def test_partial_registration_is_retried(fresh_store, monkeypatch):
     assert _counts(path, _active(path)) == (5, 5)
     assert _counts(path, original) == (5, 5)
     assert failures == [True]
+
+
+def test_mismatched_registration_is_held_and_reported(fresh_store, monkeypatch, caplog):
+    engine = fresh_store
+    path = engine._config.database_path
+    clock = FakeClock()
+    monkeypatch.setattr(maintenance, "time", SimpleNamespace(monotonic=clock.now, time=clock.now))
+    monkeypatch.setattr(maintenance, "_CLOUD_REGISTRATION_HOLDS", {})
+    maintenance.clear_incremental_embedding_failures(path)
+    register = VectorStore.register_profile
+
+    def write_different_revision(store, *args, **kwargs):
+        kwargs["revision"] += ":drift"
+        return register(store, *args, **kwargs)
+
+    monkeypatch.setattr(VectorStore, "register_profile", write_different_revision)
+    _seed(engine)
+    with VoyageStub(clock=clock.now).installed() as stub:
+        _bind(engine)
+        first_outcome = maintenance.incremental_embedding_state(path)[0][1]
+        for _ in range(120):
+            clock.advance(60)
+            _trigger(engine)
+        status = "\n".join(command._embedding_maintenance_status_lines(engine))
+        report = json.loads(tools.lcm_doctor({}, engine=engine))
+
+    assert [request.time for request in stub.log] == [0, 0, 600, 600, 1800, 1800, 4200, 4200]
+    assert all(request.text_hashes == ("c6cf1309cd70",) for request in stub.log)  # warmup only
+    assert _counts(path, _active(path)) == (0, 0)
+    warning, = _warnings(caplog)
+    health = next(check for check in report["checks"] if check["check"] == "embedding_provider_health")
+    assert health["status"] == "warn"
+    setup_status = health["detail"]["cloud_setup"]
+    assert first_outcome.startswith("auto_register_mismatch: ")
+    assert maintenance.incremental_embedding_state(path)[0][1] == "auto_register_mismatch_cooldown"
+    assert "registration failed" in status and setup_status.startswith("registration failed: ")
+    guidance = next(item["operator_action"] for item in report["guidance"]
+                    if item["check"] == "embedding_cloud_setup")
+    revision = command.embedding_privacy_revision(engine._config)
+    for output in (first_outcome, warning, status, setup_status, guidance):
+        for task in ("summary", "chunk"):
+            assert f"{task} revision expected {revision!r}, stored {revision + ':drift'!r}" in output
 
 
 def test_persistent_registration_write_failure_backs_off(fresh_store, monkeypatch):
@@ -716,6 +762,32 @@ def test_warmed_profiles_need_no_registration(fresh_store, monkeypatch, caplog, 
     assert not [record for record in caplog.records if record.name == maintenance.__name__]
 
 
+@pytest.mark.parametrize("shape", ["prefixes", "int8"])
+def test_automatic_registration_matches_on_next_pass(fresh_store, monkeypatch, shape):
+    engine = fresh_store
+    config = engine._config
+    if shape == "prefixes":
+        config.embedding_query_prefix = "query: "
+        config.embedding_document_prefix = "passage: "
+    else:
+        config.embedding_storage_dtype = "int8"
+    register = command._embedding_register_profiles
+    registration = Mock(wraps=register)
+    monkeypatch.setattr(command, "_embedding_register_profiles", registration)
+    _seed(engine, 0, 1)
+
+    with VoyageStub().installed() as stub:
+        _bind(engine)
+        profiles = _active(config.database_path)
+        assert maintenance._cloud_profiles_match(profiles, command._configured_cloud_embedding_profiles(config))
+        assert _counts(config.database_path, profiles) == (1, 1)
+        assert len(stub.log) == 4  # two probes and one document for each corpus
+        _trigger(engine)
+        assert len(stub.log) == 4
+    registration.assert_called_once()
+    assert _active(config.database_path) == profiles
+
+
 def test_blocked_registration_does_not_hold_a_turn(tmp_path, monkeypatch):
     _install_host(monkeypatch, tmp_path / "home")
     hermes_lcm.__spec__.loader.exec_module(hermes_lcm)
@@ -726,11 +798,13 @@ def test_blocked_registration_does_not_hold_a_turn(tmp_path, monkeypatch):
     monkeypatch.setenv("LCM_TEMPORAL_ROLLUPS_ENABLED", "false")
     scheduler = maintenance_scheduler._RollupMaintenanceScheduler(kind="incremental embedding")
     monkeypatch.setattr(maintenance_scheduler, "_EMBEDDING_MAINTENANCE_SCHEDULER", scheduler)
-    entered, release = Event(), Event()
+    entered, release, done = Event(), Event(), Event()
 
     def block(_request):
         entered.set()
-        assert release.wait(5)
+        released = release.wait(5)
+        done.set()
+        assert released
         return False
 
     ctx = _Ctx(_Manager())
@@ -744,7 +818,7 @@ def test_blocked_registration_does_not_hold_a_turn(tmp_path, monkeypatch):
                        {"role": "assistant", "content": "synthetic reply"}]
             ctx.hooks["post_llm_call"][0](session_id="bound-once", platform="cli", conversation_history=history,
                                         context_compressor=engine)
-            assert not release.is_set()
+            assert not done.is_set(), "the hook waited for the registration callback"
             assert engine._store.get_session_messages("bound-once")
             assert _active(engine._config.database_path) == (None, None)
         finally:

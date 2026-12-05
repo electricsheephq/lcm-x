@@ -139,7 +139,6 @@
   "sqlite_session.py",
   "sqlite_util.py",
   "reconcile.py",
-  "embedding_provider.py",
   "escalation.py",
   "answer_contract.py",
   "assertion_*.py",
@@ -176,7 +175,6 @@
   "access_context/**",
   "access_policy/**",
   "teams/**",
-  "skills/**",
   "bench/specs/test-impact-map.json",
   "bench/specs/test-impact-map.md",
   "scripts/release/suite_impact.py"
@@ -765,6 +763,15 @@
     "docs/**"
    ],
    "symbols": []
+  },
+  {
+   "id": "M21",
+   "name": "agent-facing skill text",
+   "behaviour": "Provides the bundled Hermes skill and its references, including the recall policy used by open readers.",
+   "paths": [
+    "skills/**"
+   ],
+   "symbols": []
   }
  ],
  "suites": [
@@ -830,7 +837,8 @@
     "M01",
     "M02",
     "M04",
-    "M14"
+    "M14",
+    "M13"
    ],
    "paths": [],
    "inputs": [
@@ -885,7 +893,8 @@
    "kind": "mapped",
    "mechanisms": [
     "M12",
-    "M10"
+    "M10",
+    "M13"
    ],
    "paths": [
     "scripts/lcm_longmemeval.py",
@@ -929,7 +938,8 @@
     "M10",
     "M11",
     "M14",
-    "M15"
+    "M15",
+    "M13"
    ],
    "paths": [
     "tests/test_issue_2482_interrupted_child.py",
@@ -979,7 +989,9 @@
     "M04",
     "M06",
     "M08",
-    "M16"
+    "M16",
+    "M13",
+    "M21"
    ],
    "paths": [],
    "inputs": [
@@ -998,7 +1010,8 @@
    "mechanisms": [
     "M01",
     "M02",
-    "M05"
+    "M05",
+    "M13"
    ],
    "paths": [
     "ingest_classifier.py"
@@ -1015,7 +1028,9 @@
    "id": "host-suite",
    "name": "L2 host-suite pair (whole tests/ on pinned host Pythons)",
    "kind": "mapped",
-   "mechanisms": [],
+   "mechanisms": [
+    "M21"
+   ],
    "paths": [
     "@product",
     "@tests_read",
@@ -1074,7 +1089,8 @@
     "M14",
     "M16",
     "M18",
-    "M19"
+    "M19",
+    "M13"
    ],
    "paths": [],
    "inputs": [
@@ -1096,7 +1112,9 @@
     "M05",
     "M06",
     "M08",
-    "M16"
+    "M16",
+    "M13",
+    "M21"
    ],
    "paths": [],
    "inputs": [
@@ -1113,7 +1131,8 @@
    "name": "L2 busy-bar (busy events and write-lock hold times)",
    "kind": "mapped",
    "mechanisms": [
-    "M15"
+    "M15",
+    "M13"
    ],
    "paths": [],
    "inputs": [
@@ -1133,7 +1152,8 @@
     "M04",
     "M05",
     "M08",
-    "M09"
+    "M09",
+    "M13"
    ],
    "paths": [
     "bench/instruments/gate_kit/**",
@@ -1159,7 +1179,8 @@
     "M07",
     "M08",
     "M09",
-    "M16"
+    "M16",
+    "M13"
    ],
    "paths": [
     "bench/instruments/gate_kit/**",
@@ -1183,7 +1204,8 @@
     "M16",
     "M01",
     "M04",
-    "M08"
+    "M08",
+    "M13"
    ],
    "paths": [],
    "inputs": [
@@ -1201,7 +1223,8 @@
    "mechanisms": [
     "M14",
     "M04",
-    "M01"
+    "M01",
+    "M13"
    ],
    "paths": [
     "bench/instruments/gate_kit/**",
@@ -1224,7 +1247,8 @@
     "M04",
     "M07",
     "M08",
-    "M16"
+    "M16",
+    "M13"
    ],
    "paths": [
     "bench/instruments/gate_kit/**",
@@ -1268,7 +1292,9 @@
    "id": "ci-tests",
    "name": "CI test shards (required)",
    "kind": "mapped",
-   "mechanisms": [],
+   "mechanisms": [
+    "M21"
+   ],
    "paths": [
     "@any",
     "tests/**",
@@ -1309,7 +1335,9 @@
    "id": "ci-bench",
    "name": "CI bench-tests (instrument self-tests)",
    "kind": "mapped",
-   "mechanisms": [],
+   "mechanisms": [
+    "M21"
+   ],
    "paths": [
     "@product",
     "bench/**",
@@ -1347,7 +1375,9 @@
    "id": "differential",
    "name": "Differential against older GA trees",
    "kind": "mapped",
-   "mechanisms": [],
+   "mechanisms": [
+    "M13"
+   ],
    "paths": [
     "@turn_path",
     "tests/differential/**",
@@ -1356,7 +1386,7 @@
    ],
    "inputs": [],
    "when": "Pull request and nightly",
-   "note": "Same file filter as the workflow's own relevance step.",
+   "note": "Uses the workflow's turn-path filter and measures an embedding-enabled engine.",
    "catch_log": []
   },
   {
@@ -1415,7 +1445,8 @@
    "name": "Reliability nightly latency tests",
    "kind": "mapped",
    "mechanisms": [
-    "M16"
+    "M16",
+    "M13"
    ],
    "paths": [
     "@tests_read",
@@ -1435,7 +1466,8 @@
    "mechanisms": [
     "M18",
     "M01",
-    "M08"
+    "M08",
+    "M21"
    ],
    "paths": [
     "@product",
@@ -1530,7 +1562,8 @@
    "name": "D1 shard identity",
    "kind": "mapped",
    "mechanisms": [
-    "M10"
+    "M10",
+    "M13"
    ],
    "paths": [
     "benchmarking/d1_cache.py",
@@ -1551,7 +1584,9 @@
    "id": "cc-smoke",
    "name": "Claude Code release smoke",
    "kind": "mapped",
-   "mechanisms": [],
+   "mechanisms": [
+    "M21"
+   ],
    "paths": [
     "@product",
     "claude_code_audit.py",
@@ -1632,7 +1667,9 @@
     "M05",
     "M06",
     "M08",
-    "M16"
+    "M16",
+    "M13",
+    "M21"
    ],
    "paths": [],
    "inputs": [
@@ -1780,7 +1817,8 @@
    "name": "plugin-payload.yml (catalog payload publish)",
    "kind": "mapped",
    "mechanisms": [
-    "M19"
+    "M19",
+    "M21"
    ],
    "paths": [
     "@product",

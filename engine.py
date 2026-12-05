@@ -3332,9 +3332,13 @@ class LCMEngine(
             scheduler = maintenance_scheduler._ROLLUP_MAINTENANCE_SCHEDULER
 
             def request_catchup() -> None:
-                with scheduler._condition:
-                    # Retirement can run while the private DAG is building.
-                    if self._rollup_maintenance_owner in scheduler._key_owners.get(key, ()):
+                # Keep the binding stable across the identity check and enqueue.
+                with self._storage_lock, scheduler._condition:
+                    if (
+                        not self._stable_use_closed
+                        and self._rollup_maintenance_owner in scheduler._key_owners.get(key, ())
+                        and self._rollup_maintenance_key(scope) == key
+                    ):
                         self._schedule_rollup_maintenance(scope, after_compaction=True)
 
             def maintain() -> None:
@@ -3378,6 +3382,11 @@ class LCMEngine(
                         if len(pending.seeds) >= 64:
                             break
                         pending.seeds.add(target)
+                elif after_compaction or seed:
+                    logger.info(
+                        "LCM temporal maintenance dropped rollup request: catch-up=%s seeds=%d scope=%s",
+                        after_compaction, len(seed), hashlib.sha256(key[1].encode()).hexdigest()[:16],
+                    )
         except Exception:
             # Maintenance is opportunistic; a scheduler/setup failure must never
             # turn a successful foreground session bind into a host failure.

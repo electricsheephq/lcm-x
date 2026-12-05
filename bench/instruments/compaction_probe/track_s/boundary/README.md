@@ -52,10 +52,12 @@ a worse result. A majority of returned summaries outside the day scores
 result stays `unusable` in a gap cell.
 
 Each tool's local arm must repair UTC splits, wrong days and unusable results
-and must stay exact wherever UTC was exact. The UTC control must be exact under
-both arms. A tool with a reference gap in every compacted cell for an arm has
-that summary level marked UNTESTED. The CLI exit status records report
-generation and the report itself records the measured verdict.
+and must stay exact wherever UTC was exact. An empty UTC answer on these
+populated fixture days counts as missing coverage, so the local arm must be
+exact. The UTC control must be exact under both arms. A tool with a reference
+gap in every compacted cell for an arm has that summary level marked UNTESTED.
+The CLI exit status records report generation and the report itself records
+the measured verdict.
 
 Replay writes all 48 Bangkok event rows on 29 November. The timed shape
 supplies host timestamps on all rows, and the untimed shape supplies them
