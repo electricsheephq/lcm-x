@@ -4,9 +4,10 @@ from copy import deepcopy
 
 import pytest
 
+from hermes_lcm import engine as lcm_engine
+from hermes_lcm.dag import SummaryNode
 from hermes_lcm.head_copy import known_head_copy_parts
 from hermes_lcm.summary_prefix import _summary_part_text
-from hermes_lcm.tokens import count_messages_tokens
 from tests.invariants.test_hotfix_stored_summary_head import (
     _append,
     _append_bound_carrier,
@@ -78,9 +79,13 @@ def rotation(tmp_path, uid_mode, request):
 
 
 def _occurrences(rows, head, original):
-    contents = [row["content"] for row in rows if row["role"] == "user"]
+    contents = [row.get("api_content", row["content"]) for row in rows if row["role"] in {"user", "assistant"}]
     return tuple(sum(content.count(text) for content in contents)
                  for text in (head["content"], original["content"]))
+
+
+def _prompt(engine, rows):
+    return engine._sanitize_active_context_messages(deepcopy(rows), project_head_copies=True)
 
 
 @pytest.mark.parametrize("original_visible", [False, True], ids=["absent", "visible"])
@@ -92,15 +97,15 @@ def test_sanitizer_and_candidate_status(rotation, original_visible, head_visible
     view = [*backlog, *fresh]
     assert engine._leaf_compaction_candidate_status_once(deepcopy(fresh))[2] == 0
 
-    expected = [head, original] if head_visible or original_visible else [carrier]
-    sanitized = engine._sanitize_active_context_messages(deepcopy(view))
+    sanitized = _prompt(engine, view)
     candidate = engine._leaf_compaction_candidate_status_once(deepcopy(view))
     actual = (_occurrences(sanitized, head, original), candidate[0], candidate[2])
-    expected_tokens = count_messages_tokens(expected)
-    target = (_occurrences(expected, head, original), expected_tokens >= 600, expected_tokens)
+    # Neither the summary head nor the predecessor-only source can form a child leaf.
+    target = ((1, 1), False, 0)
     record_property("actual", str(actual))
     record_property("expected", str(target))
     assert actual == target
+    assert _prompt(engine, sanitized) == sanitized
 
 
 @pytest.mark.parametrize("original_visible", [False, True], ids=["absent", "visible"])
@@ -115,3 +120,137 @@ def test_assembly_renders_head_and_user_once(rotation, original_visible, leading
     counts = _occurrences(assembled, head, original)
     record_property("head_and_user", str(counts))
     assert counts == (1, 1)
+
+
+def test_host_return_sanitizer_remains_replayable(rotation, tmp_path):
+    engine, head, original, carrier = rotation
+    carrier = {**carrier, "timestamp": original["timestamp"]}
+    view = [original, carrier, *_turn("fresh child turn", 300)]
+    engine.ingest(deepcopy(view))
+    adopted = engine._sanitize_active_context_messages(deepcopy(view))
+    warm = [*adopted, *_turn("next turn", 400)]
+    engine.ingest(deepcopy(warm))
+    cold = _open(tmp_path, session="child", leaf_chunk_tokens=600, fresh_tail_count=2, embeddings_enabled=False)
+    try:
+        before = cold._store.get_session_messages("child")
+        cold.ingest(deepcopy(warm) + _turn("after restart", 500))
+        after = cold._store.get_session_messages("child")
+        added = [row for row in after if row["store_id"] > before[-1]["store_id"]]
+        assert not any(row["content"] in {head["content"], original["content"], carrier["content"]} for row in added)
+    finally:
+        cold.shutdown()
+
+
+@pytest.mark.parametrize("visible_role", [None, "user", "assistant"], ids=["selected", "visible-user", "visible-assistant"])
+def test_summary_represents_original(rotation, visible_role, record_property):
+    engine, head, original, carrier = rotation
+    owner = "S" if visible_role else "child"
+    node_id = engine._dag.add_node(SummaryNode(
+        session_id=owner, summary="Summary of the predecessor-only turn",
+        token_count=1, source_token_count=1, source_ids=[original["store_id"]],
+    ))
+    covering = {"role": visible_role or "user", "content": _summary_part_text(engine._dag.get_node(node_id))}
+    view = [head, *([covering] if visible_role else []), carrier, *_turn("fresh child turn", 300)]
+    assembled = engine._assemble_context(None, deepcopy(view), persist=False)
+    actual = _occurrences(assembled, head, original), _occurrences(assembled, covering, original)
+    if visible_role:
+        sanitized = _prompt(engine, view)
+        candidate = engine._leaf_compaction_candidate_status_once(deepcopy(view))
+        actual += (_occurrences(sanitized, head, original), _occurrences(sanitized, covering, original),
+                   (candidate[0], candidate[2]))
+    record_property("summary_coverage", str(actual))
+    assert actual == (((1, 0), (1, 0), (1, 0), (1, 0), (False, 0)) if visible_role else ((1, 0), (1, 0)))
+
+
+@pytest.mark.parametrize("merged", [False, True], ids=["unaddressed", "merged"])
+def test_original_visible_without_occurrence_address(rotation, merged, record_property):
+    engine, head, original, carrier = rotation
+    witness = {"role": "user", "content": original["content"]}
+    if merged:
+        witness["content"] += "\n\nAnother user turn"
+        witness["timestamp"] = original["timestamp"]
+    view = [head, witness, carrier, *_turn("fresh child turn", 300)]
+    actual = (_occurrences(_prompt(engine, view), head, original),
+              _occurrences(engine._assemble_context(None, deepcopy(view), persist=False), head, original))
+    record_property("head_and_user", str(actual))
+    assert actual == ((1, 1), (1, 1))
+
+
+def test_provider_content_controls_head_witness(rotation, record_property):
+    engine, head, original, carrier = rotation
+    carrier = {"role": "user", "content": carrier["content"], "timestamp": original["timestamp"]}
+    view = [{**head, "api_content": "provider-visible unrelated text"}, carrier, *_turn("fresh child turn", 300)]
+    sanitized = _prompt(engine, view)
+    actual = _occurrences(sanitized, head, original)
+    record_property("head_and_user", str(actual))
+    assert actual == (1, 1)
+    assert sum(row.get("api_content") == view[0]["api_content"] for row in sanitized) == 1
+
+
+@pytest.mark.parametrize("fault", ["writer", "metadata"])
+def test_fold_lineage_write_failure_keeps_carrier(rotation, fault, monkeypatch, record_property):
+    engine, head, original, carrier = rotation
+    carrier = {"role": "user", "content": carrier["content"], "timestamp": original["timestamp"]}
+    earlier = _turn("fold lineage source", 290)[1]
+    _append(engine, earlier)
+    attempts = []
+
+    def fail_write(*args, **kwargs):
+        attempts.append(args)
+        raise OSError("injected fold lineage write failure")
+
+    if fault == "writer":
+        monkeypatch.setattr(engine, "_write_folded_tail_lineage", fail_write)
+    else:
+        write_metadata = engine._write_compaction_metadata
+
+        def fail_fold_metadata(key, value, **kwargs):
+            if key == engine._folded_tail_lineage_metadata_key() and '"source_store_id": 0' not in value:
+                fail_write(key, value)
+            return write_metadata(key, value, **kwargs)
+
+        monkeypatch.setattr(engine, "_write_compaction_metadata", fail_fold_metadata)
+    view = [earlier, carrier, *_turn("fresh child turn", 300)]
+    assembled = engine._assemble_context(
+        None, deepcopy(view), retained_user_message={"role": "user", "content": "Retained user anchor."},
+    )
+    actual = _occurrences(assembled, head, original)
+    record_property("head_and_user", str(actual))
+    assert len(attempts) == 1
+    assert actual == (1, 1)
+    assert earlier["content"] in assembled[1]["content"]
+
+
+def test_oversized_carrier_does_not_block_fresh_exchange(rotation, record_property):
+    engine, head, original, carrier = rotation
+    fresh = [{"role": "user", "content": "Fresh question?"}, {"role": "assistant", "content": "Fresh reply."}]
+    view = [original, {"role": "assistant", "content": "Earlier reply."}, *fresh, carrier]
+    assembled = engine._assemble_context(None, deepcopy(view), assembly_cap_override=300, persist=False)
+    actual = tuple(sum(row["content"].count(item["content"]) for row in assembled) for item in [head, *fresh])
+    record_property("head_and_fresh_exchange", str(actual))
+    record_property("over_cap_original", str(_occurrences(assembled, head, original)[1]))
+    assert actual == (1, 1, 1)
+
+
+def test_candidate_status_rejects_carrier_without_raw_leaf_lineage(rotation, monkeypatch, record_property):
+    engine, head, original, carrier = rotation
+    carrier = {**carrier, "timestamp": original["timestamp"]}
+    bound = engine._head_copy_at_host_stamp(carrier, [carrier])
+    assert bound is not None
+    carrier = {**carrier, "store_id": bound["store_id"], "session_id": "child", "timestamp": original["timestamp"]}
+    before = {node.node_id for node in engine._dag.get_session_nodes("child")}
+    calls = []
+
+    def summarize(**kwargs):
+        calls.append(kwargs)
+        return "Earlier turns.\nExpand for details about: turns", 1
+
+    monkeypatch.setattr(lcm_engine, "summarize_with_escalation", summarize)
+    view = [carrier, *_turn("fresh child turn", 300)]
+    candidate = engine._leaf_compaction_candidate_status_once(deepcopy(view))
+    result = engine.compress(deepcopy(view), current_tokens=150_000)
+    actual = (candidate[0], candidate[2]), _occurrences(result, head, original)
+    record_property("candidate_and_prompt", str(actual))
+    assert actual == ((False, 0), (1, 1))
+    assert not calls
+    assert {node.node_id for node in engine._dag.get_session_nodes("child")} == before
