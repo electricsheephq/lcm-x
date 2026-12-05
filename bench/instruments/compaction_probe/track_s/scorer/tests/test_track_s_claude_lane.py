@@ -54,7 +54,21 @@ def fake_signin(tmp_path, monkeypatch):
 
 
 @pytest.fixture
-def fake_claude(tmp_path, monkeypatch, fake_signin):
+def managed_config_paths(tmp_path, monkeypatch, fake_signin):
+    from lanes import claude
+
+    paths = (
+        tmp_path / "Library/Application Support/ClaudeCode",
+        tmp_path / "Library/Managed Preferences/com.anthropic.claudecode.plist",
+        tmp_path / "Library/Managed Preferences/fixture-account/com.anthropic.claudecode.plist",
+        tmp_path / "etc/claude-code",
+    )
+    monkeypatch.setattr(claude, "MANAGED_CONFIG_PATHS", paths)
+    return paths
+
+
+@pytest.fixture
+def fake_claude(tmp_path, monkeypatch, managed_config_paths):
     base = tmp_path / "call-base"
     base.mkdir()
     out = tmp_path / "run"
@@ -151,13 +165,15 @@ def assert_cli_signin(call, signin):
         pytest.fail("fake sign-in value found in CLI argv or stdin", pytrace=False)
 
 
-def test_claude_summary_splits_system_from_stdin_and_cleans_working_folder(fake_claude, fake_signin, capsys):
+def test_claude_summary_splits_system_from_stdin_and_cleans_working_folder(
+    fake_claude, fake_signin, managed_config_paths, capsys,
+):
     base, record = fake_claude
     seam.set_lane("claude:fixture-model", base)
     system = "  Summarize decisions and constraints exactly.\nRésumé policy.\n"
     parts = ["The first transcript part.\n", "The second transcript part."]
     first, meta = summary_call(system, parts)
-    summary_call(system, parts)
+    _, second_meta = summary_call(system, parts)
     first_call, second_call = map(json.loads, record.read_text().splitlines())
     child_home = Path(os.environ["TRACK_S_OUT"]) / "scratch" / "claude-home"
     assert child_home.is_dir() and child_home != Path(os.environ["HOME"])
@@ -187,6 +203,9 @@ def test_claude_summary_splits_system_from_stdin_and_cleans_working_folder(fake_
     assert meta["child_home"] == str(child_home)
     assert meta["cwd_fresh_empty"] is True
     assert meta["cwd_removed"] is True
+    for reply_meta in (meta, second_meta):
+        assert reply_meta["managed_config_checked"] == [str(path) for path in managed_config_paths]
+        assert reply_meta["managed_config_found"] == []
     assert "--strict-mcp-config" in argv and "--mcp-config" not in argv
     assert "--no-session-persistence" in argv
     for flag in ("--tools", "--setting-sources"):
@@ -227,6 +246,25 @@ def test_claude_refuses_instructions_in_child_home(fake_claude, fake_signin, mar
     assert_signin_lookups(fake_signin, 0)
 
 
+@pytest.mark.parametrize("index", range(4), ids=("mac-directory", "system-plist", "user-plist", "linux-directory"))
+def test_claude_refuses_managed_config(fake_claude, fake_signin, managed_config_paths, index):
+    from lanes import LaneError
+
+    base, record = fake_claude
+    managed = managed_config_paths[index]
+    managed.parent.mkdir(parents=True)
+    if managed.suffix == ".plist":
+        managed.touch()
+    else:
+        managed.mkdir()
+    lane = seam.set_lane("claude:fixture-model", base)
+
+    with pytest.raises(LaneError, match=rf"^managed Claude Code configuration present: {re.escape(str(managed))}$"):
+        lane.call("Summarize the transcript.", ["A decision was made."], 100)
+    assert not record.exists()
+    assert_signin_lookups(fake_signin, 0)
+
+
 def frozen_checkpoint(checkpoint, reply, meta, frozen_state):
     store = checkpoint / "store"
     store.mkdir(parents=True)
@@ -261,6 +299,7 @@ def frozen_checkpoint(checkpoint, reply, meta, frozen_state):
     ("The pending request was kept.", None, "full"),
     ("The summary used /home/fixture/working/.", "/home/", "full"),
     ("The summary linked file:///home/fixture/work/x.", "/home/", "full"),
+    ("The summary linked FILE://LOCALHOST/HOME/fixture/work/x.", "/home/", "full"),
     ("The summary used /USERS/.", "/Users/", "full"),
     ("MEMORY.md says to keep the request.", "MEMORY.md", "full"),
     ("The pending request was kept.", "frozen summaries missing", "missing"),
@@ -343,8 +382,28 @@ def test_frozen_route_bar_and_views_exit(
             "Read AGENTS.md.",
             "AGENTS.md",
         ),
+        (
+            "[Externalized tool output: chars=20; ref=outer.json]",
+            None,
+            {
+                "outer.json": "[Externalized tool output: chars=20; ref=inner.json]",
+                "inner.json": "Read evidence files.",
+            },
+            "Read the evidence files.",
+            None,
+        ),
+        (
+            "[Externalized tool output: chars=20; ref=outer.json]",
+            None,
+            {
+                "outer.json": "[Externalized tool output: chars=20; ref=inner.json]",
+                "inner.json": "[Externalized tool output: chars=20; ref=outer.json]",
+            },
+            "Read AGENTS.md.",
+            "AGENTS.md",
+        ),
     ],
-    ids=("ingest-payload", "second-tool-output", "tool-calls", "absent-marker"),
+    ids=("ingest-payload", "second-tool-output", "tool-calls", "absent-marker", "nested-payload", "payload-cycle"),
 )
 def test_frozen_route_bar_covers_externalized_markers(tmp_path, content, arguments, payloads, summary, missing_marker):
     checkpoint = tmp_path / "checkpoint"
@@ -368,12 +427,17 @@ def test_frozen_route_bar_covers_externalized_markers(tmp_path, content, argumen
     assert views.route_bar(checkpoint, tmp_path) == dict(checked=1, hits=hits, line=f"{len(hits)} of 1")
 
 
-def test_scan_route_matches_recorded_paths_in_links_and_other_case():
+@pytest.mark.parametrize("prefix", ("", "file://", "file://localhost", "FiLe://other.example"))
+def test_scan_route_matches_recorded_paths_in_links_and_other_case(prefix):
     calls = [dict(cwd="/fixture/calls/one", cwd_base="/fixture/calls")]
-    text = "file:///FIXTURE/CALLS/ONE/x //FIXTURE/CALLS /FIXTURE/REPLAY"
+    text = f"{prefix}/FIXTURE/CALLS/ONE/x {prefix}/FIXTURE/CALLS {prefix}/FIXTURE/REPLAY"
     assert views.scan_route(text, set(), calls, Path("/fixture/replay")) == [
         "run root", "summariser cwd", "summariser cwd base",
     ]
+
+
+def test_scan_route_checks_markers_in_raw_text():
+    assert views.scan_route("file://AGENTS.md/public/", set(), [], Path("/fixture/replay")) == ["AGENTS.md"]
 
 
 def test_smoke_persona_markers_must_each_appear_in_input():

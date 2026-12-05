@@ -16,6 +16,12 @@ from pathlib import Path
 from . import CALL_TIMEOUT_S, Lane, LaneError, Reply
 
 MODEL = "claude-opus-5-5"
+MANAGED_CONFIG_PATHS = (
+    Path("/Library/Application Support/ClaudeCode"),
+    Path("/Library/Managed Preferences/com.anthropic.claudecode.plist"),
+    Path("/Library/Managed Preferences") / pwd.getpwuid(os.getuid()).pw_name / "com.anthropic.claudecode.plist",
+    Path("/etc/claude-code"),
+)
 
 
 def _binary() -> str:
@@ -65,6 +71,11 @@ class ClaudeLane(Lane):
         self.bin = _binary()
 
     def _call(self, system, user_parts, max_tokens) -> Reply:
+        managed_config_checked = []
+        for path in MANAGED_CONFIG_PATHS:
+            if path.exists():
+                raise LaneError(f"managed Claude Code configuration present: {path}")
+            managed_config_checked.append(str(path))
         for marker in ("CLAUDE.md", "AGENTS.md", ".claude"):
             entry = self.home / marker
             if entry.exists() or entry.is_symlink():
@@ -109,4 +120,5 @@ class ClaudeLane(Lane):
             "flags": flags, "system_prompt_sha256": hashlib.sha256(system.encode("utf-8")).hexdigest(),
             "system_prompt_length": len(system), "cwd": str(cwd), "cwd_base": str(base),
             "cwd_fresh_empty": fresh_empty, "cwd_removed": cwd_removed, "child_home": str(self.home),
+            "managed_config_checked": managed_config_checked, "managed_config_found": [],
             "usage": out.get("usage"), "models_used": list((out.get("modelUsage") or {}).keys())})

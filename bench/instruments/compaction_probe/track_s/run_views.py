@@ -64,14 +64,16 @@ def operator_markers(text):
 
 
 def scan_route(text, sources, calls, run_root):
+    path_text = re.sub(r"file://[^/\s?#]*/", "/", text, flags=re.IGNORECASE)
     paths = {str(run_root): "run root"}
     for call in calls:
         for key, label in (("cwd", "summariser cwd"), ("cwd_base", "summariser cwd base")):
             if value := call.get(key):
                 paths[value] = label
     hits = [label for path, label in paths.items()
-            if re.search(rf"(?<!\w){re.escape(path)}(?![\w-])", text, re.IGNORECASE)]
-    hits.extend(prefix for prefix in MACHINE_PATHS if re.search(rf"(?<!\w){re.escape(prefix)}", text, re.IGNORECASE))
+            if re.search(rf"(?<!\w){re.escape(path)}(?![\w-])", path_text, re.IGNORECASE)]
+    hits.extend(prefix for prefix in MACHINE_PATHS
+                if re.search(rf"(?<!\w){re.escape(prefix)}", path_text, re.IGNORECASE))
     markers = operator_markers(text) - sources
     return hits + [marker for marker in OPERATOR_MARKERS if marker in markers]
 
@@ -88,18 +90,30 @@ def covered_operator_markers(checkpoint, node_ids):
             row = conn.execute("SELECT content, tool_calls FROM messages WHERE store_id = ?", (store_id,)).fetchone()
             if row is None:
                 return set()
-            markers = set()
-            for text in row:
-                text = text or ""
-                markers |= operator_markers(text)
-                for match in PAYLOAD_REF.finditer(text):
-                    ref = match[1]
-                    if Path(ref).name != ref:
+            visited = set()
+
+            def collect_markers(texts, depth):
+                markers = set()
+                nested = []
+                for text in texts:
+                    text = text or ""
+                    markers |= operator_markers(text)
+                    if depth == 8:
                         continue
-                    payload = payload_dir / ref
-                    if payload.is_file():
-                        markers |= operator_markers(load(payload).get("content") or "")
-            return markers
+                    for match in PAYLOAD_REF.finditer(text):
+                        ref = match[1]
+                        if ref in visited or Path(ref).name != ref:
+                            continue
+                        visited.add(ref)
+                        payload = payload_dir / ref
+                        if payload.is_file():
+                            nested.append(load(payload).get("content"))
+                if nested:
+                    markers |= collect_markers(nested, depth + 1)
+                return markers
+
+            # Scan a level at a time so a shared payload is visited at its shortest depth.
+            return collect_markers(row, 0)
 
         @cache
         def node_markers(node_id):
