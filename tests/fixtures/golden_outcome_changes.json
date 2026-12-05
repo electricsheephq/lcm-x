@@ -804,11 +804,11 @@
     },
     "leaf-phase-rescue-keeps": {
       "outcome_sha": "d7f10b5f2700d47697d5076b68477e8c1e736a67b35594f9bf49a196981929e2",
-      "reason": "#2895: head no longer nests the summary prefix: the re-assembled head carries the summary prefix once, not twice; no other outcome changed"
+      "reason": "#2895: head no longer nests the summary prefix: the re-assembled head carries the summary prefix once, not twice; no other outcome changed. R3a: event-span columns written at publication (#3333)"
     },
     "no-system-prompt": {
       "outcome_sha": "0c04f94f5af44939dade808d7f533d1adcd421c421f71b0762f40e98e36a6477",
-      "reason": "#2895: head no longer nests the summary prefix: the re-assembled head carries the summary prefix once, not twice; no other outcome changed"
+      "reason": "#2895: head no longer nests the summary prefix: the re-assembled head carries the summary prefix once, not twice; no other outcome changed. R3a: event-span columns written at publication (#3333)"
     },
     "publish-advance-gc-nonlock": {
       "outcome_sha": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
@@ -820,11 +820,11 @@
     },
     "retained-tail-occurrence-escape": {
       "outcome_sha": "ac5249e2a79396f83338a2e1aefee0308ddc3cd0eedb22ea5b402022ab8d016b",
-      "reason": "#2895: head no longer nests the summary prefix: the re-assembled head carries the summary prefix once, not twice; no other outcome changed"
+      "reason": "#2895: head no longer nests the summary prefix: the re-assembled head carries the summary prefix once, not twice; no other outcome changed. R3a: event-span columns written at publication (#3333)"
     },
     "stop-reason-retained-escape": {
       "outcome_sha": "8c120e5031d2786085658d5773f48b5bdbe7b871f0195d3805b81779c1a76dd8",
-      "reason": "#2895: head no longer nests the summary prefix: the re-assembled head carries the summary prefix once, not twice; no other outcome changed"
+      "reason": "#2895: head no longer nests the summary prefix: the re-assembled head carries the summary prefix once, not twice; no other outcome changed. R3a: event-span columns written at publication (#3333)"
     },
     "stub-first-exit": {
       "outcome_sha": "53a294c5cd980bb9f375840fbd0f627ca0ebc1608c347334088bbb5a864e6bec",
@@ -837,6 +837,374 @@
     "transcript-gc-locked": {
       "outcome_sha": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
       "reason": "#1246 v0.30.0 removes transcript GC behavior and its writer/lock scenario."
+    },
+    "budget-partial-pass": {
+      "outcome_sha": "2fe95f2489c82591d991b077baef769160f5eb85d12f351a6f3d7180e4cfe0a7",
+      "reason": "R3a: event-span columns written at publication (#3333)"
+    },
+    "condensation-levels": {
+      "outcome_sha": "3f5a0469420ee7a4610e8ac5b75517c1ce2d1d1619b28038b67785e229fcb74f",
+      "reason": "R3a: event-span columns written at publication (#3333)"
+    },
+    "condensation-publication-locked": {
+      "outcome_sha": "a93a33a9644b739148c6c61db3e7f3196d9e5f1e2689dea8d701eeff8ecd37af",
+      "reason": "R3a: event-span columns written at publication (#3333)"
+    },
+    "condensation-spends-soft-budget": {
+      "outcome_sha": "9ee2e6cab5c52edc789d660d141936c0309391d8875e260631f9e9e1350231d3",
+      "reason": "R3a: event-span columns written at publication (#3333)"
+    },
+    "context-length-rescue": {
+      "outcome_sha": "57f1a46e80277a40893230b51b10150cbad9792bed9f87aaa3ec450a0220d9bd",
+      "reason": "R3a: event-span columns written at publication (#3333)"
+    },
+    "default-sweep-target": {
+      "outcome_sha": "8fbd0f97c1b609cbf9179c73a39d8fb619b415173a3f6f5f2b1bc862960a0ab9",
+      "reason": "R3a: event-span columns written at publication (#3333)"
+    },
+    "deferred-critical-small-backlog": {
+      "outcome_sha": "55b5a5c91917dcc4fb0362ba4fe76d477726f21ec3d7f84d7a1885037d7f9957",
+      "reason": "R3a: event-span columns written at publication (#3333)"
+    },
+    "deferred-maintenance": {
+      "outcome_sha": "a1707609cf02871cfaef0afb00698151007077615adf5703a0fd8a684236221f",
+      "reason": "R3a: event-span columns written at publication (#3333)"
+    },
+    "dependent-nonreply-barrier": {
+      "outcome_sha": "a8a3290d35b009d5cb4f109c49bff03f7f4739840b32dcfd160de6a3799d4682",
+      "reason": "R3a: event-span columns written at publication (#3333)"
+    },
+    "dependent-only-leaf": {
+      "outcome_sha": "5ff208e29125b7465c931f470d245c6fcb2df4fac215746052891e8395013933",
+      "reason": "R3a: event-span columns written at publication (#3333)"
+    },
+    "dynamic-forced-overflow": {
+      "outcome_sha": "cf681755f2050ffdafee44fa07ec8212edc3b42dd140bd485fcee4415dcaa3fd",
+      "reason": "R3a: event-span columns written at publication (#3333)"
+    },
+    "dynamic-fresh-tail-yield": {
+      "outcome_sha": "51fb168979a37bc564500038a8d65d6a02bf482bc71dc0fd5fe07b151548fdfc",
+      "reason": "R3a: event-span columns written at publication (#3333)"
+    },
+    "dynamic-leaf-passes": {
+      "outcome_sha": "b60ef2ade9c621881e6b061cd347b27a14c8a8346dc4b242a4bb8033b87f531b",
+      "reason": "R3a: event-span columns written at publication (#3333)"
+    },
+    "dynamic-raw-drained": {
+      "outcome_sha": "93dae49821c93eff7cf972e37ff7d45395da4f3769e74de8d55367fea40e29aa",
+      "reason": "R3a: event-span columns written at publication (#3333)"
+    },
+    "dynamic-small-backlog-yields": {
+      "outcome_sha": "e5e4f089d7d14e08367372ecaada6148b6d617b1b99ca06d3f603d61a904c83b",
+      "reason": "R3a: event-span columns written at publication (#3333)"
+    },
+    "dynamic-threshold-reached": {
+      "outcome_sha": "4a8d35bd9eef593387eba2471aac071344409f7ea1cfdef77ae671f7160592ab",
+      "reason": "R3a: event-span columns written at publication (#3333)"
+    },
+    "escalation-level-three": {
+      "outcome_sha": "5c6e9da2dd111db400276822a07c789c6a3b30cc2348578210cf646d18c6e5a3",
+      "reason": "R3a: event-span columns written at publication (#3333)"
+    },
+    "escalation-level-two": {
+      "outcome_sha": "e85f37d5cfef584006219ceb21df78700e8f2d47a6f4770019c17f4f8c17c3bc",
+      "reason": "R3a: event-span columns written at publication (#3333)"
+    },
+    "explicit-focus": {
+      "outcome_sha": "4a8d35bd9eef593387eba2471aac071344409f7ea1cfdef77ae671f7160592ab",
+      "reason": "R3a: event-span columns written at publication (#3333)"
+    },
+    "externalized-payloads": {
+      "outcome_sha": "24f32a37d05e79177a8814d26a1cd1ff81c015477285baf3da23d394922c951d",
+      "reason": "R3a: event-span columns written at publication (#3333)"
+    },
+    "finish-callable-telemetry": {
+      "outcome_sha": "155d7fedff145a38d644b0cac8e106908aaa4ae45a4ae57c1b01c75553d58042",
+      "reason": "R3a: event-span columns written at publication (#3333)"
+    },
+    "finish-condensation-lock": {
+      "outcome_sha": "a93a33a9644b739148c6c61db3e7f3196d9e5f1e2689dea8d701eeff8ecd37af",
+      "reason": "R3a: event-span columns written at publication (#3333)"
+    },
+    "finish-condensation-nonlock-error": {
+      "outcome_sha": "90bbe3f7a45b234c47034b0d2184278ad7a75c7be5f5b5a57246635f91d19c00",
+      "reason": "R3a: event-span columns written at publication (#3333)"
+    },
+    "finish-post-drain-read-error": {
+      "outcome_sha": "db90477b7ef8a8b4b00c63423746b1c100df4b3cb7915573a9b9ecabef818bfe",
+      "reason": "R3a: event-span columns written at publication (#3333)"
+    },
+    "finish-promoted-keys": {
+      "outcome_sha": "99d959bdbbecc133a8ddfb5e0b7d2db215993f0758adb200968cbe106bc2ecbc",
+      "reason": "R3a: event-span columns written at publication (#3333)"
+    },
+    "finish-repeat-condensation-skipped": {
+      "outcome_sha": "a9c0e030a6af7776a686df3e6acaa85d61ebb39f331a83a7b9a72582567d3451",
+      "reason": "R3a: event-span columns written at publication (#3333)"
+    },
+    "forced-overflow": {
+      "outcome_sha": "cf681755f2050ffdafee44fa07ec8212edc3b42dd140bd485fcee4415dcaa3fd",
+      "reason": "R3a: event-span columns written at publication (#3333)"
+    },
+    "fresh-tail-yield": {
+      "outcome_sha": "3690526492c86674f5ce798d0c26aeb40af21eaf98e5e108f56de4aa93a984fa",
+      "reason": "R3a: event-span columns written at publication (#3333)"
+    },
+    "generated-dependent-replies": {
+      "outcome_sha": "4c34b39282cf7b0bb328e8cb33a81a0b0ef9dbfec1adea3b35c854be17f3edec",
+      "reason": "R3a: event-span columns written at publication (#3333)"
+    },
+    "hidden-owned-backlog": {
+      "outcome_sha": "4c0d2ee364931b396b596c95eb0bd1104cc2bf8f8561b3da17c4e9a40a83d9cc",
+      "reason": "R3a: event-span columns written at publication (#3333)"
+    },
+    "identity-anchor": {
+      "outcome_sha": "269a9d333f3b898da8bd8a9aea75e1fd4b3ecd1333e858d88f1faa76ea04da14",
+      "reason": "R3a: event-span columns written at publication (#3333)"
+    },
+    "identity-anchor-disabled": {
+      "outcome_sha": "4a8d35bd9eef593387eba2471aac071344409f7ea1cfdef77ae671f7160592ab",
+      "reason": "R3a: event-span columns written at publication (#3333)"
+    },
+    "ignored-message-dependents": {
+      "outcome_sha": "7ad55566eb309f063f84d0d6782c723120ad6c420e96d77fe3a35d892ae03f91",
+      "reason": "R3a: event-span columns written at publication (#3333)"
+    },
+    "ignored-tail-unknown-role": {
+      "outcome_sha": "5f67affa4ba02fe1b17d021905206e3dec2ff4412666a3083e3694baec6d5ebf",
+      "reason": "R3a: event-span columns written at publication (#3333)"
+    },
+    "ignored-unknown-role": {
+      "outcome_sha": "344633677191e31b349fff788533cd33ff1b538b1e68969c57bf79b9a9e6f5d2",
+      "reason": "R3a: event-span columns written at publication (#3333)"
+    },
+    "leaf-automatic-no-sweep": {
+      "outcome_sha": "4a8d35bd9eef593387eba2471aac071344409f7ea1cfdef77ae671f7160592ab",
+      "reason": "R3a: event-span columns written at publication (#3333)"
+    },
+    "leaf-no-host-token-count": {
+      "outcome_sha": "4a8d35bd9eef593387eba2471aac071344409f7ea1cfdef77ae671f7160592ab",
+      "reason": "R3a: event-span columns written at publication (#3333)"
+    },
+    "leaf-pass": {
+      "outcome_sha": "4a8d35bd9eef593387eba2471aac071344409f7ea1cfdef77ae671f7160592ab",
+      "reason": "R3a: event-span columns written at publication (#3333)"
+    },
+    "leaf-phase-budget-after-leaf": {
+      "outcome_sha": "3690526492c86674f5ce798d0c26aeb40af21eaf98e5e108f56de4aa93a984fa",
+      "reason": "R3a: event-span columns written at publication (#3333)"
+    },
+    "leaf-phase-data-error-after": {
+      "outcome_sha": "3690526492c86674f5ce798d0c26aeb40af21eaf98e5e108f56de4aa93a984fa",
+      "reason": "R3a: event-span columns written at publication (#3333)"
+    },
+    "leaf-phase-dependent": {
+      "outcome_sha": "b92e261d88c50de68326220ec0899717b2530687beebd387a999bed7dbc6c1cc",
+      "reason": "R3a: event-span columns written at publication (#3333)"
+    },
+    "leaf-phase-soft-extraction": {
+      "outcome_sha": "155d7fedff145a38d644b0cac8e106908aaa4ae45a4ae57c1b01c75553d58042",
+      "reason": "R3a: event-span columns written at publication (#3333)"
+    },
+    "legacy-filtered-backlog": {
+      "outcome_sha": "45a2f4035bb98a82e9fcb0a55afbca222ccd9d1ad623d89a8e0afb3506043dfc",
+      "reason": "R3a: event-span columns written at publication (#3333)"
+    },
+    "legacy-filtered-eof-dependents": {
+      "outcome_sha": "7026a0df3cfffa9628a2b8cf9e5934c75a0efd8c69d09a5bce50151e1dccc63a",
+      "reason": "R3a: event-span columns written at publication (#3333)"
+    },
+    "legacy-filtered-tail-dependents": {
+      "outcome_sha": "21cf4bd2a611cf5c4ff9f0830ff6398eac49ccceba2a07435e840a6778c3129f",
+      "reason": "R3a: event-span columns written at publication (#3333)"
+    },
+    "lifecycle-publication-conflict": {
+      "outcome_sha": "d91fdb93d224671bd25254902587d9f49592ce1898b58d9e3353e5f8c39fa449",
+      "reason": "R3a: event-span columns written at publication (#3333)"
+    },
+    "objective-cap-too-small": {
+      "outcome_sha": "131ef76cb32415b848d926c47fa783a88562dcaf94f6aafcaf0234ecc699e96e",
+      "reason": "R3a: event-span columns written at publication (#3333)"
+    },
+    "optional-extraction-host-unavailable": {
+      "outcome_sha": "69bbaa297438df668781db47d55da0bbdf3265277f9cce8cf88ba6fdfd755583",
+      "reason": "R3a: event-span columns written at publication (#3333)"
+    },
+    "persisted-volatile-no-pattern": {
+      "outcome_sha": "a7208082f643758623192443f18cb91eb9cc6089bedd7ba35a06920eecbd8268",
+      "reason": "R3a: event-span columns written at publication (#3333)"
+    },
+    "post-leaf-condensation-rejected": {
+      "outcome_sha": "155d7fedff145a38d644b0cac8e106908aaa4ae45a4ae57c1b01c75553d58042",
+      "reason": "R3a: event-span columns written at publication (#3333)"
+    },
+    "post-leaf-publication-conflict": {
+      "outcome_sha": "16ab431065495037e3acfa895d68bae86ae6c96f296a157c9cf1aee06c4e78fb",
+      "reason": "R3a: event-span columns written at publication (#3333)"
+    },
+    "pre-leaf-frontier-read-error": {
+      "outcome_sha": "c67eb158e038fc5bcfd9326739dede0b3621862ea1eadbfc1457ed7dced22864",
+      "reason": "R3a: event-span columns written at publication (#3333)"
+    },
+    "pre-leaf-publication-locked": {
+      "outcome_sha": "225ad65420d701f0f8b6879984ab107ab0437d6af38a3f5d165237b68ca91781",
+      "reason": "R3a: event-span columns written at publication (#3333)"
+    },
+    "prepared-leaf-promotion": {
+      "outcome_sha": "99d959bdbbecc133a8ddfb5e0b7d2db215993f0758adb200968cbe106bc2ecbc",
+      "reason": "R3a: event-span columns written at publication (#3333)"
+    },
+    "prepared-leaf-route-rejected": {
+      "outcome_sha": "a8a3290d35b009d5cb4f109c49bff03f7f4739840b32dcfd160de6a3799d4682",
+      "reason": "R3a: event-span columns written at publication (#3333)"
+    },
+    "publish-advance-deferred-short": {
+      "outcome_sha": "06dd3e176762c6f2066a9a3bbfd1f87586a9fa54a81e49ab416183a926136a31",
+      "reason": "R3a: event-span columns written at publication (#3333)"
+    },
+    "publish-advance-dynamic-empty": {
+      "outcome_sha": "12c96cc6768ca9e6cbb667acfba3d486855bf55f220960d98356f555536d6d16",
+      "reason": "R3a: event-span columns written at publication (#3333)"
+    },
+    "publish-advance-hidden-drain": {
+      "outcome_sha": "9f9aa8e068202f884b62bcab586549c28c936891ebcab6b8a254e9cee5dd5b75",
+      "reason": "R3a: event-span columns written at publication (#3333)"
+    },
+    "publish-advance-nonlock": {
+      "outcome_sha": "4877947742649799b4353e218ad3674f710080c82fd3cdcdade7cf4a3a6582ca",
+      "reason": "R3a: event-span columns written at publication (#3333)"
+    },
+    "publish-advance-promote-continue": {
+      "outcome_sha": "c9d21c53382b450e6f74cf7fed8e6af5fc937e9b2fcc6edef4429bdbe0cf7585",
+      "reason": "R3a: event-span columns written at publication (#3333)"
+    },
+    "publish-advance-promote-low": {
+      "outcome_sha": "6912d7d1077b4cd5c7060ff26edb9ed670e6101233718aaff494a942f8f9330f",
+      "reason": "R3a: event-span columns written at publication (#3333)"
+    },
+    "publish-advance-publish-binding": {
+      "outcome_sha": "eddb36fac9662fc3844d083ffd22775e6dccaed077be953471f17a8ba0337338",
+      "reason": "R3a: event-span columns written at publication (#3333)"
+    },
+    "publish-advance-publish-coverage": {
+      "outcome_sha": "a8a3290d35b009d5cb4f109c49bff03f7f4739840b32dcfd160de6a3799d4682",
+      "reason": "R3a: event-span columns written at publication (#3333)"
+    },
+    "publish-advance-publish-fence": {
+      "outcome_sha": "eddb36fac9662fc3844d083ffd22775e6dccaed077be953471f17a8ba0337338",
+      "reason": "R3a: event-span columns written at publication (#3333)"
+    },
+    "publish-advance-publish-frontier": {
+      "outcome_sha": "eddb36fac9662fc3844d083ffd22775e6dccaed077be953471f17a8ba0337338",
+      "reason": "R3a: event-span columns written at publication (#3333)"
+    },
+    "publish-advance-publish-retry": {
+      "outcome_sha": "c9d21c53382b450e6f74cf7fed8e6af5fc937e9b2fcc6edef4429bdbe0cf7585",
+      "reason": "R3a: event-span columns written at publication (#3333)"
+    },
+    "publish-advance-publish-route": {
+      "outcome_sha": "a8a3290d35b009d5cb4f109c49bff03f7f4739840b32dcfd160de6a3799d4682",
+      "reason": "R3a: event-span columns written at publication (#3333)"
+    },
+    "replayed-summary-scaffold": {
+      "outcome_sha": "6cff244a4f96e798b07f124dfbef0d7368d8088c3408b39620ae9c59dccb3f54",
+      "reason": "R3a: event-span columns written at publication (#3333)"
+    },
+    "resume-after-interruption": {
+      "outcome_sha": "e6cff1d5950657b5b85d1cfcf9fff440fe392b30723c8e4abc0e10ca9808f0d9",
+      "reason": "R3a: event-span columns written at publication (#3333)"
+    },
+    "resume-unadopted-commit": {
+      "outcome_sha": "6d309d6924c40b29645cd3f1d0879d195e35d44d3c7c66c22a21501b2a626ef3",
+      "reason": "R3a: event-span columns written at publication (#3333)"
+    },
+    "route-unavailable-adopt-commit": {
+      "outcome_sha": "2fd2c49ab5aa308c194b74341807d2f094558e986fd54e839fc536be1755922c",
+      "reason": "R3a: event-span columns written at publication (#3333)"
+    },
+    "selection-deferred-critical-False": {
+      "outcome_sha": "4e5a77643bd2a9327b32581670b8420e5d77f567f7c3c0ccdb8b0d9401a2c7bd",
+      "reason": "R3a: event-span columns written at publication (#3333)"
+    },
+    "selection-deferred-critical-True": {
+      "outcome_sha": "4e5a77643bd2a9327b32581670b8420e5d77f567f7c3c0ccdb8b0d9401a2c7bd",
+      "reason": "R3a: event-span columns written at publication (#3333)"
+    },
+    "selection-prepared-hidden": {
+      "outcome_sha": "4c0d2ee364931b396b596c95eb0bd1104cc2bf8f8561b3da17c4e9a40a83d9cc",
+      "reason": "R3a: event-span columns written at publication (#3333)"
+    },
+    "selection-prepared-input-price-change": {
+      "outcome_sha": "e137645aa3aae8273eee219f683f640d8dd90a40307d7cb32b5eb326e0a3176a",
+      "reason": "R3a: event-span columns written at publication (#3333)"
+    },
+    "selection-prepared-match": {
+      "outcome_sha": "c9d21c53382b450e6f74cf7fed8e6af5fc937e9b2fcc6edef4429bdbe0cf7585",
+      "reason": "R3a: event-span columns written at publication (#3333)"
+    },
+    "selection-prepared-overflow": {
+      "outcome_sha": "dd722ecaec8a92df291f78c0687e463ac64f939189730f4abbf93226b94ecb86",
+      "reason": "R3a: event-span columns written at publication (#3333)"
+    },
+    "selection-prepared-split": {
+      "outcome_sha": "6e8ab0d3dd719fd1f11b8352742f734c645cb55a0951b04189f80fa97b89f6cb",
+      "reason": "R3a: event-span columns written at publication (#3333)"
+    },
+    "selection-pressure-sweep": {
+      "outcome_sha": "91c4b92bf3ce98f3e2dbefb54d60753982f0c3ba816e1b2d4a0fa71a63bba8ba",
+      "reason": "R3a: event-span columns written at publication (#3333)"
+    },
+    "selection-unattributed": {
+      "outcome_sha": "e8ae0ec491113ba88a9e3a8d5be31daf9bb297232b6255ef6539fc4e84d807e5",
+      "reason": "R3a: event-span columns written at publication (#3333)"
+    },
+    "single-small-backlog-yields": {
+      "outcome_sha": "e5e4f089d7d14e08367372ecaada6148b6d617b1b99ca06d3f603d61a904c83b",
+      "reason": "R3a: event-span columns written at publication (#3333)"
+    },
+    "stop-reason-unattributed": {
+      "outcome_sha": "0d927b63953b37681e99b15ab9b61c80b23f6de6b3f165047fcdfd9a38e66750",
+      "reason": "R3a: event-span columns written at publication (#3333)"
+    },
+    "stop-rejection-after-leaf": {
+      "outcome_sha": "3690526492c86674f5ce798d0c26aeb40af21eaf98e5e108f56de4aa93a984fa",
+      "reason": "R3a: event-span columns written at publication (#3333)"
+    },
+    "stop-route-after-leaf": {
+      "outcome_sha": "3690526492c86674f5ce798d0c26aeb40af21eaf98e5e108f56de4aa93a984fa",
+      "reason": "R3a: event-span columns written at publication (#3333)"
+    },
+    "sweep-drain-condense": {
+      "outcome_sha": "155d7fedff145a38d644b0cac8e106908aaa4ae45a4ae57c1b01c75553d58042",
+      "reason": "R3a: event-span columns written at publication (#3333)"
+    },
+    "sweep-fresh-tail-yield": {
+      "outcome_sha": "91c4b92bf3ce98f3e2dbefb54d60753982f0c3ba816e1b2d4a0fa71a63bba8ba",
+      "reason": "R3a: event-span columns written at publication (#3333)"
+    },
+    "sweep-pass-budget": {
+      "outcome_sha": "d79f1a6f77aac32d0384e169497c2d104d8d6b07acebcf0f4cadcfdb5573d521",
+      "reason": "R3a: event-span columns written at publication (#3333)"
+    },
+    "sweep-pre-leaf-condensation": {
+      "outcome_sha": "d1f78a239dd545370a0a7df3d0e35aa5e331b039e9281e879c4f7a75c88b3e0a",
+      "reason": "R3a: event-span columns written at publication (#3333)"
+    },
+    "tool-pair-groups": {
+      "outcome_sha": "8224a31d0b44805394ad8cc69c6cbe790480db0afdf4df8e9f019f5cfec44f9b",
+      "reason": "R3a: event-span columns written at publication (#3333)"
+    },
+    "unattributed-rotated-history": {
+      "outcome_sha": "e8ae0ec491113ba88a9e3a8d5be31daf9bb297232b6255ef6539fc4e84d807e5",
+      "reason": "R3a: event-span columns written at publication (#3333)"
+    },
+    "unknown-window-default-target": {
+      "outcome_sha": "4a8d35bd9eef593387eba2471aac071344409f7ea1cfdef77ae671f7160592ab",
+      "reason": "R3a: event-span columns written at publication (#3333)"
+    },
+    "unthresholded-default-target": {
+      "outcome_sha": "4a8d35bd9eef593387eba2471aac071344409f7ea1cfdef77ae671f7160592ab",
+      "reason": "R3a: event-span columns written at publication (#3333)"
     }
   },
   "reconcile": {
@@ -847,6 +1215,12 @@
     "tools-full": {
       "outcome_sha": "cd50fafa647f27c8f5dd6f867d5e7aea1db330980ffed21fb052dbb9d5533007",
       "reason": "#2886: binds the durable tail; main stored it again (returns cursor 4, reason 'replayed durable tail', where main returned cursor 0)"
+    }
+  },
+  "assembly": {
+    "compress-scaffold": {
+      "outcome_sha": "a12c6356a5ccc7cf5cb6d27bd66f1ab4207bea1b182e7ceebcef509fc4db5ed7",
+      "reason": "R3a: event-span columns written at publication (#3333)"
     }
   }
 }

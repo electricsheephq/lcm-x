@@ -8,6 +8,7 @@ from pathlib import Path
 import pytest
 
 from tests.behaviour.reconcile_trace_harness import install_clock
+from tests.messages_snapshot import summary_nodes_snapshot_columns
 from tests.test_issue_2055_emission_writes import PATHS, prepare_path
 from tests.test_issue_2055_ingest_ledger_writes import engines as _engines
 
@@ -37,7 +38,10 @@ def snapshot(engine, before, returned, raised, trace):
     tables = [row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name")
               if row[0] not in {"ledger_meta", "occurrence_bindings", "ledger_emissions", "ingest_views", "lineage_marks",
                                 "stamp_observations", "sqlite_sequence"} and "fts" not in row[0]]
-    rows = {table: conn.execute(f'SELECT * FROM "{table}" ORDER BY rowid').fetchall() for table in tables}
+    rows = {}
+    for table in tables:
+        columns = summary_nodes_snapshot_columns(conn) if table == "summary_nodes" else "*"
+        rows[table] = conn.execute(f'SELECT {columns} FROM "{table}" ORDER BY rowid').fetchall()
     sql = [s for s in trace if not s.lstrip().startswith("--") and not re.search(r"(['\"])(main|temp)\1\s*\.", s)]
     return clean(dict(returned=returned, raised=raised, caller=before, rows=rows, sql=sql,
                       proof=engine._compress_commit_proof, descriptors=engine._last_emission_descriptors,
@@ -77,6 +81,12 @@ def observation(engines, monkeypatch, path, mode, name="case"):
             engine._continue_compression_boundary("child", "missing", dict(conversation_id="other"))
     finally:
         engine._store._conn.set_trace_callback(None)
+    if path == "rotation_drift":
+        # The source's synthetic host time predates the trust floor, so the span uses its write time.
+        spans = engine._dag.connection.execute(
+            "SELECT event_earliest_at, event_latest_at, event_span_state FROM summary_nodes"
+        ).fetchall()
+        assert spans == [(1700001000.0, 1700001000.0, "exact")]
     return snapshot(engine, before, returned, raised, trace)
 
 

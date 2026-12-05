@@ -398,9 +398,11 @@ caller's frozen `report-unit-notes.md/json` inputs. Scoring external runs uses
 
 [S1](s1/README.md) runs the actual pinned lossless-claw checkout supplied by the caller;
 [S4](s4/README.md) uses the installed CLI with caller-supplied authentication.
-External arms are reported, never used as the per-release gate. The optional harness
-Claude adapter uses a caller-selected/PATH CLI and the existing macOS Keychain login;
-its configuration and scratch directories live under `TRACK_S_OUT`.
+External arms are reported, never used as the per-release gate.
+
+The Claude lane refuses to run on a host with managed Claude Code configuration because managed hooks and instructions apply even in safe mode.
+
+The Claude summary lane uses the selected CLI (`CLAUDE_BIN` or `PATH`). Because the lane moves `HOME`, it reads the account's keychain search list from the account's own preferences and searches those keychains in order for macOS sign-in. It passes the product's exact system text with `--system-prompt` and sends the transcript on stdin. The config stays isolated under `TRACK_S_OUT`, with settings sources, memory, tools, MCP and session persistence disabled. Each call uses a fresh empty directory under `TRACK_S_CLAUDE_CWD_BASE` (default: the system temporary directory), attempts to remove it afterward, and reports whether it was removed. The lane refuses bases with `CLAUDE.md`, `AGENTS.md` or a `.claude` directory in their ancestry. On a host whose home directory contains `.claude`, set `TRACK_S_CLAUDE_CWD_BASE` to a directory outside home, such as the per-user temporary directory. The checkpoint route bar rejects missing frozen-summary artifacts and scans present summaries for working-directory paths, machine paths, and operator markers absent from the covered source rows. Run `run_views.py --route-smoke --lane claude:<model> --out <fresh-directory>` with the replay's product pin and arm to make one synthetic call and print its route metadata, full reply, and verdict. The smoke accepts paraphrases with the required nonce envelope and details line, and checks for route markers and CLI persona phrases absent from the input.
 
 ```bash
 python3 -m pytest "$KIT/scorer/tests" -q -p no:xdist

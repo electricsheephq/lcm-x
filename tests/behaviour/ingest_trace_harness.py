@@ -5,7 +5,7 @@ FTS statements use exactly the reconcile harness exclusion. Store observers
 call the real method once; failures are injected only at the SQLite boundary.
 """
 from __future__ import annotations
-from tests.messages_snapshot import messages_snapshot_columns
+from tests.messages_snapshot import messages_snapshot_columns, summary_nodes_snapshot_columns
 
 import argparse
 import ast
@@ -452,8 +452,10 @@ def snapshot(engine: Any, canonical: IngestCanonical) -> dict[str, Any]:
     from hermes_lcm.store import _INGEST_LEDGER_TABLES
     tables = [r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name")
               if r[0] not in _INGEST_LEDGER_TABLES]
+    projections = {"messages": messages_snapshot_columns(conn),
+                   "summary_nodes": summary_nodes_snapshot_columns(conn)}
     state["tables"] = {name: canonical.value([tuple(row) for row in conn.execute(
-                           f'SELECT {messages_snapshot_columns(conn) if name == "messages" else "*"} FROM "{name}" '
+                           f'SELECT {projections.get(name, "*")} FROM "{name}" '
                            + ("WHERE step_name != 'ingest_ledger_v1' " if name == "lcm_migration_state" else "") + 'ORDER BY 1')])
                        for name in tables if not name.startswith(("messages_fts", "sqlite_"))}
     return state

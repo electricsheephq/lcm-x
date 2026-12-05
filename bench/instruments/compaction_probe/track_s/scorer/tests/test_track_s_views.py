@@ -87,7 +87,11 @@ def test_fake_views_share_checkpoints_and_scorer_truth(tmp_path, seed_env, defau
     for cp in views.CHECKPOINTS:
         key = f"cp-{cp}"
         item = table["checkpoints"][str(cp)]
-        assert tuple(item) == ("snapshot_sha256", "truth_sha256", "views", "open_tools", "flips", "plain_baseline")
+        assert tuple(item) == (
+            "snapshot_sha256", "truth_sha256", "route_bar", "views", "open_tools", "flips", "plain_baseline",
+        )
+        frozen_nodes = views.load(run / key / "frozen-summaries.json")["nodes"]
+        assert item["route_bar"] == {"checked": len(frozen_nodes), "hits": [], "line": f"0 of {len(frozen_nodes)}"}
         assert tuple(item["views"]) == ("C0", "C1", "LCMX-fleet-rc3", "LCMX-fleet-rc3-open")
         assert item["snapshot_sha256"] == views.digest(run / key / "store" / "lcm.db")
         for name in views.PAIRED_VIEWS:
@@ -628,6 +632,7 @@ def test_batch_coverage_and_scorer_failures(mode, exit_code, tmp_path, monkeypat
             snapshot = run / f"cp-{cp}" / "store" / "lcm.db"
             snapshot.parent.mkdir(parents=True)
             snapshot.write_text("synthetic snapshot")
+            fx.wj(run / f"cp-{cp}" / "frozen-summaries.json", dict(nodes=[]))
             sha = views.digest(snapshot)
             for name in views.PAIRED_VIEWS:
                 root = (run if name == views.PAIRED_ARM else run / "views" / name) / f"cp-{cp}"
@@ -881,6 +886,7 @@ def checkpoint_fixture(tmp_path):
     snapshot = run / "cp-176" / "store" / "lcm.db"
     snapshot.parent.mkdir(parents=True)
     snapshot.write_text("synthetic snapshot")
+    fx.wj(run / "cp-176" / "frozen-summaries.json", dict(nodes=[]))
     sha, material_sha = views.digest(snapshot), views.digest(material / "material.manifest.json")
     directories = {}
     for name in views.PAIRED_VIEWS:
