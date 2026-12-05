@@ -15,7 +15,17 @@ from typing import Any, Dict, TYPE_CHECKING
 
 # Resolve shared helpers/constants at call time: tools also imports this family.
 from . import tools as _tools
-from .day_sources import DayCoverage, DaySources, day_coverage, day_coverage_budget, day_sources, missing_schema
+from .day_sources import (
+    DayCoverage,
+    DaySources,
+    day_coverage,
+    day_coverage_budget,
+    day_sources,
+    event_day_coverage,
+    has_event_time_index,
+    missing_schema,
+    observed_rows_by_day,
+)
 from .lifecycle_state import LifecycleStateStore
 from .rollup_periods import (
     CoverageNode,
@@ -522,7 +532,7 @@ _DAY_SAMPLE = 16
 _RAW_HANDLES = 3
 _MAX_SEEDS = 16
 _READ_SECONDS = 0.5
-_MAX_PREDECESSOR_HOPS = 32
+_MAX_PREDECESSOR_HOPS = 256
 _UTC = timezone.utc
 _DAY = timedelta(days=1)
 _ROLLUP_COLUMNS = ("rollup_id", "period_kind", "period_start", "status", "token_count", "summary")
@@ -691,18 +701,12 @@ def _rollup_for_interval(conn, scope, kind, start, end, days):
     return row, None, int(sources[0][0]) if sources else None
 
 
-def _probe_recent_day(conn, family, start, end, closed, enabled, family_known,
-                      raw_sessions, chain_complete, event_time_dates, conversation_id):
+def _probe_recent_day(conn, family, start, end, closed, enabled, family_known):
     lo, hi = start.timestamp(), end.timestamp()
     sources = day_sources(conn, family, lo, hi, cap=_tools._LCM_RECENT_FRONTIER_WORK_LIMIT)
     if not family_known:
         sources = replace(sources, uncertain=True)
-    raw = day_coverage(
-        conn, raw_sessions, lo, hi, sources, sample=_DAY_SAMPLE,
-        event_time_dates=event_time_dates, conversation_id=conversation_id,
-    )
-    # Only the original family contributes to the rollup's other-session gate.
-    raw = replace(raw, sessions_with_messages=raw.sessions_with_messages.intersection(family))
+    raw = day_coverage(conn, family, lo, hi, sources, sample=_DAY_SAMPLE)
     day = _DayRead(start, end, sources, raw)
     if closed and enabled:
         if family_known:
@@ -711,9 +715,41 @@ def _probe_recent_day(conn, family, start, end, closed, enabled, family_known,
             )
         else:
             day.miss = "family"
-    if not chain_complete and raw.proof == "exact":
-        day.raw = replace(raw, proof="uncertain")
     return day
+
+
+def _guard_recent_day(conn, day, family, sessions, chain_complete, conversation_id, observed_rows=None):
+    # Main already proved these family sessions have no writes in this interval.
+    known_no_writes = set(family) - day.raw.sessions_with_messages if observed_rows is not None else ()
+    raw = event_day_coverage(
+        conn, sessions, day.start.timestamp(), day.end.timestamp(), day.sources.covered_ids,
+        sample=_DAY_SAMPLE, conversation_id=conversation_id, observed_rows=observed_rows,
+        known_no_writes=known_no_writes,
+    )
+    if observed_rows is not None:
+        conn.check_deadline()
+    day.raw = replace(
+        raw,
+        # Only the original family contributes to the rollup's other-session gate.
+        sessions_with_messages=raw.sessions_with_messages.intersection(family),
+        proof="uncertain" if not chain_complete and raw.proof == "exact" else raw.proof,
+    )
+
+
+def _guard_days_without_observed_index(conn, days, family, sessions, chain_complete, conversation_id):
+    intervals = [(day.start.timestamp(), day.end.timestamp()) for day in days]
+    try:
+        observed = observed_rows_by_day(
+            conn, sessions, intervals, sample=_DAY_SAMPLE, conversation_id=conversation_id,
+            check_deadline=conn.check_deadline,
+        )
+    except sqlite3.OperationalError as exc:
+        if not missing_schema(exc):
+            raise
+        return  # The queued days keep their uncertain proof.
+    for day, (start, _) in zip(days, intervals):
+        _guard_recent_day(conn, day, family, sessions, chain_complete, conversation_id,
+                          observed_rows=observed.get(start, {}))
 
 
 def _rollup_interval(row):
@@ -878,17 +914,35 @@ def _read_recent_snapshot(engine, window, now, requested_limit, limit, deadline)
                         [conn], int(max(0, deadline - monotonic()) * 1000),
                     ) if owns_transaction else nullcontext()
                     with timeout, day_coverage_budget():
-                        raw_sessions, chain_complete = (
-                            _snapshot_raw_sessions(queries, family) if event_time_dates else (family, True)
-                        )
+                        fallback_days = []
+
+                        @lru_cache(maxsize=1)
+                        def guard_scope():
+                            indexed = has_event_time_index(queries)
+                            sessions, complete = _snapshot_raw_sessions(queries, family)
+                            return indexed, sessions, complete
+
                         for offset in range(visits):
                             queries.check_deadline()
                             start, end = period_bounds("day", newest - offset * _DAY, _UTC)
-                            days.append(_probe_recent_day(
+                            day = _probe_recent_day(
                                 queries, family, max(window.start, start), min(now, end),
                                 end <= now, enabled, family_known,
-                                raw_sessions, chain_complete, event_time_dates, conversation_id,
-                            ))
+                            )
+                            if event_time_dates and not day.has_content and day.raw.proof == "exact":
+                                indexed, sessions, chain_complete = guard_scope()
+                                if indexed:
+                                    _guard_recent_day(queries, day, family, sessions,
+                                                      chain_complete, conversation_id)
+                                else:
+                                    # A deadline can leave the queued days unverified.
+                                    day.raw = replace(day.raw, proof="uncertain")
+                                    fallback_days.append(day)
+                            days.append(day)
+                        if fallback_days:
+                            _guard_days_without_observed_index(
+                                queries, fallback_days, family, sessions, chain_complete, conversation_id,
+                            )
                         queries.check_deadline()
                         floor = len(legacy_bytes) <= _tools._LCM_RECENT_MAX_RESPONSE_CHARS and _use_legacy_floor(
                             queries, legacy, frontier_count, rollups, days, now, scope, enabled, count > visits,

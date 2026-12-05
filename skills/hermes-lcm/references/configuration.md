@@ -234,13 +234,16 @@ The manifest continues to declare all 16 tools.
 ### Raw-message dates
 
 - `LCM_EVENT_TIME_DATES` (default `true`) controls raw-message date filters in
-  `lcm_grep`, `lcm_recall`, and `lcm_load_session`, as well as by-day coverage in
+  `lcm_grep`, `lcm_recall`, and `lcm_load_session`, and the empty-day check of
   `lcm_recent`. It uses host time when it is on or after January 1, 2000 UTC and
-  at most five minutes after storage. Otherwise it uses stored time.
-  `lcm_recent` checks recorded rotation predecessors and uses stored time for
-  rows with a different, nonblank conversation ID. Set `false` to use stored
-  time for the three tools' date filters and check only the current
-  conversation family for by-day coverage.
+  at most five minutes after storage. Otherwise it uses stored time. Before
+  verifying an empty day, `lcm_recent` checks raw messages in the family and
+  along up to 256 recorded predecessor hops per family session; rows with a
+  different, nonblank conversation ID use stored time. Stores without the
+  observed-time index use the session's stored-time index. A fallback that runs
+  out of time or an incomplete chain leaves an otherwise empty day uncertain.
+  Set `false` to use stored time for the three tools' date filters and to check
+  only the current conversation family, by stored time, for by-day coverage.
 
 ### Recall ranking
 

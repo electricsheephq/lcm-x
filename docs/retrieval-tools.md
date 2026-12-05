@@ -589,14 +589,19 @@ or stale, the reader can request a background build. The current response uses
 the evidence already available.
 Each newly composed section names its `source` and can report a `rollup_miss`.
 `empty_ranges` lists verified empty UTC days, with the open day checked up to now.
-By default, the raw-message check follows recorded rotation predecessors and uses
-trusted host times for rows owned by the conversation or with a blank conversation
-ID. Other rows are checked by stored time. Summary and rollup dates, and the
-timestamps on raw handles, still use stored time. A `/new` carry-over without a
-predecessor link and raw rows absent from the store are outside this check.
-`unknown_ranges` lists unvisited dates and unverified dates without evidence. If
-the rotation chain cannot be read to its end, an otherwise empty date is reported
-here with `reason: "uncertain"`.
+The reader checks the conversation family by stored time first. Before verifying
+an empty day, it also checks the family and up to 256 recorded predecessor hops
+per family session. That check uses trusted host times for rows owned by the
+conversation or with a blank conversation ID. Other rows use stored time. Hits
+appear as uncovered handles with their stored timestamps. If the observed-time
+index is absent, the reader uses the session's stored-time index once per
+session for the whole window of otherwise empty days.
+A `/new` carry-over without a predecessor link, raw rows absent from the store,
+and a failed write of a predecessor link can leave earlier content out of reach.
+`unknown_ranges` lists unvisited dates and unverified dates without evidence.
+An otherwise empty date has `reason: "uncertain"` if the fallback does not finish
+before the deadline or the chain has another hop beyond the cap, a cycle, or a
+read failure.
 Set `LCM_EVENT_TIME_DATES=false` to check raw rows in the current conversation
 family by stored time without following predecessors.
 Range endpoints are inclusive UTC dates.
