@@ -215,9 +215,11 @@ def test_cloud_uncertainty_retry_cooldown_is_per_database(make_engine, monkeypat
                         embedding_model="fixture-cloud") for name in ("a", "b")]
     for engine in (a, b):
         config = engine._config
+        revision = embedding_privacy_revision(config)
+        chunk_model = providers.default_chunk_model(config.embedding_provider, config.embedding_model)
         with closing(VectorStore(config.database_path, config=config)) as store:
-            for task in ("summary", "chunk"):
-                store.register_profile("fixture-cloud", "voyage", 2, task=task)
+            store.register_profile(config.embedding_model, "voyage", 2, revision=revision)
+            store.register_profile(chunk_model, "voyage", 2, task="chunk", revision=revision)
 
     def retry(engine):
         assert engine._config.embedding_auto_catchup_enabled is True

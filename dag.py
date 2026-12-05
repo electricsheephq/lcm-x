@@ -51,7 +51,7 @@ from .search_query import (
     sanitize_like_query,
     should_apply_directness_rank_adjustment,
 )
-from .store import _normalize_source_value, _UNKNOWN_SOURCE, _legacy_blank_source_clause
+from .store import _message_event_time_sql, _normalize_source_value, _UNKNOWN_SOURCE, _legacy_blank_source_clause
 from .sqlite_session import ConnectionPolicy, open_connection
 from .sqlite_util import _run_sqlite_write_with_snapshot_retry
 from .summary_prefix import summary_coverage_end
@@ -943,7 +943,7 @@ class SummaryDAG:
         so a derived (depth > 0) node resolves to real rows rather than to the
         child nodes it was built from. Ordered by store_id and bounded by
         ``limit`` so a node summarizing a long session cannot flood a caller.
-        Inclusive bounds filter stored message timestamps before the limit.
+        Inclusive bounds filter message event time before the limit.
 
         A node's own summary text is generated prose and is never a citation for
         these rows; this is the lineage link, used to let the source MESSAGES be
@@ -953,11 +953,14 @@ class SummaryDAG:
             return []
         time_filters = []
         args = [node_id]
+        if since is not None or until is not None:
+            has_observed_at = any(row[1] == "observed_at" for row in self._conn.execute("PRAGMA table_info(messages)"))
+            event_time = _message_event_time_sql("m.", has_observed_at=has_observed_at)
         if since is not None:
-            time_filters.append("m.timestamp >= ?")
+            time_filters.append(f"{event_time} >= ?")
             args.append(since)
         if until is not None:
-            time_filters.append("m.timestamp <= ?")
+            time_filters.append(f"{event_time} <= ?")
             args.append(until)
         sql = (
                 """

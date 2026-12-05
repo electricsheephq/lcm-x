@@ -35,6 +35,9 @@ logger = logging.getLogger(__name__)
 # if the original builder returns late, so a generous lease only costs a
 # possible redundant rebuild, never a wrong publish.
 _BUILD_LEASE_SECONDS = 900
+# Store the one post-compaction retry alongside the opaque source digest.
+CATCHUP_FINGERPRINT_PREFIX = "catchup:"
+CATCHUP_FINGERPRINT_GLOB = CATCHUP_FINGERPRINT_PREFIX + "*"
 
 
 class RollupBuildToken(NamedTuple):
@@ -49,6 +52,9 @@ class RollupBuildToken(NamedTuple):
     rollup_id: int
     generation: int
     nonce: str = ""
+    summary: str | None = None
+    token_count: int | None = None
+    source_fingerprint: str | None = None
 
 
 class RollupStore:
@@ -142,7 +148,7 @@ class RollupStore:
             "token_count": row["token_count"],
             "status": row["status"],
             "built_at": row["built_at"],
-            "source_fingerprint": row["source_fingerprint"],
+            "source_fingerprint": (row["source_fingerprint"] or "").removeprefix(CATCHUP_FINGERPRINT_PREFIX) or None,
             "error": row["error"],
             "generation": int(row["generation"] or 0),
             "source_node_ids": [int(source_row["node_id"]) for source_row in source_rows],
@@ -165,8 +171,10 @@ class RollupStore:
         return self._row_to_rollup(row)
 
     def upsert_building(
-        self, period_kind: str, period_start: str, scope: str
-    ) -> RollupBuildToken:
+        self, period_kind: str, period_start: str, scope: str, *,
+        attempt_cutoff: str | None = None,
+        catchup: bool = False,
+    ) -> RollupBuildToken | None:
         """Claim a build lease, returning the row id and its NEW generation.
 
         The claim is itself a compare-and-set: re-claiming an existing row
@@ -177,8 +185,12 @@ class RollupStore:
         ``lease_expires_at`` is stamped so a crashed builder's row can later be
         reclaimed by :meth:`reclaim_stale_building`.
 
-        The claim deliberately does NOT clear ``lcm_rollup_sources``: the prior
-        last-known-good lineage stays queryable until :meth:`mark_ready` swaps it
+        Automatic claims supply a cutoff. A regular claim reserves one
+        post-compaction retry if later publication stales it inside the
+        cooldown. The operator claims without a cutoff.
+
+        The claim keeps the published text, fingerprint and lineage. The prior
+        lineage stays queryable until :meth:`mark_ready` swaps it
         (sources-replace + ``status = 'ready'`` in one transaction). Clearing at
         claim once opened a purge/deletion race: the purge-by-node path (since removed) queried
         the affected rollups, found ZERO sources (lineage already cleared) and so
@@ -186,7 +198,7 @@ class RollupStore:
         content as ``ready`` (maintainer #387 A2).
         """
         with self._write_transaction():
-            self._conn.execute(
+            claim = self._conn.execute(
                 """
                 INSERT INTO lcm_rollups(
                     period_kind, period_start, scope, status, built_at,
@@ -200,25 +212,47 @@ class RollupStore:
                     lease_expires_at = excluded.lease_expires_at,
                     lease_nonce = excluded.lease_nonce,
                     failed_at = NULL,
-                    source_fingerprint = NULL,
                     error = NULL
+                WHERE ? IS NULL OR (
+                    lcm_rollups.status IN ('stale', 'failed')
+                    AND (
+                        (? = 0 AND (lcm_rollups.built_at IS NULL OR lcm_rollups.built_at <= ?))
+                        OR (? AND lcm_rollups.status = 'stale' AND lcm_rollups.failed_at IS NULL
+                            AND lcm_rollups.built_at > ? AND lcm_rollups.source_fingerprint GLOB ?)
+                    )
+                )
                 """,
                 (
                     period_kind, period_start, scope, self._now(),
                     self._lease_deadline(), uuid.uuid4().hex,
+                    attempt_cutoff, catchup, attempt_cutoff,
+                    catchup, attempt_cutoff, CATCHUP_FINGERPRINT_GLOB,
                 ),
             )
+            if claim.rowcount == 0:
+                return None
             row = self._conn.execute(
                 """
-                SELECT rollup_id, generation, lease_nonce
+                SELECT rollup_id, generation, lease_nonce, summary, token_count,
+                       source_fingerprint
                 FROM lcm_rollups
                 WHERE period_kind = ? AND period_start = ? AND scope = ?
                 """,
                 (period_kind, period_start, scope),
             ).fetchone()
             rollup_id = int(row["rollup_id"])
+            digest = (row["source_fingerprint"] or "").removeprefix(CATCHUP_FINGERPRINT_PREFIX)
+            catchup_available = attempt_cutoff is not None and not catchup
+            fingerprint = CATCHUP_FINGERPRINT_PREFIX + digest if catchup_available else (digest or None)
+            # Consume an early retry in the transaction that takes the lease.
+            if fingerprint != row["source_fingerprint"]:
+                self._conn.execute(
+                    "UPDATE lcm_rollups SET source_fingerprint = ? WHERE rollup_id = ?",
+                    (fingerprint, rollup_id),
+                )
         return RollupBuildToken(
-            rollup_id, int(row["generation"] or 0), str(row["lease_nonce"] or "")
+            rollup_id, int(row["generation"] or 0), str(row["lease_nonce"] or ""),
+            row["summary"], row["token_count"], digest or None,
         )
 
     def mark_ready(
@@ -356,7 +390,8 @@ class RollupStore:
                 """
                 UPDATE lcm_rollups
                 SET summary = ?, token_count = ?, status = 'ready', built_at = ?,
-                    source_fingerprint = ?, error = NULL, failed_at = NULL,
+                    source_fingerprint = CASE WHEN source_fingerprint GLOB ? THEN ? ELSE ? END,
+                    error = NULL, failed_at = NULL,
                     lease_expires_at = NULL, lease_nonce = ''
                 WHERE rollup_id = ? AND generation = ? AND lease_nonce = ?
                   AND status = 'building'
@@ -365,7 +400,7 @@ class RollupStore:
                     canonical_text(summary),
                     int(token_count),
                     self._now(),
-                    fingerprint,
+                    CATCHUP_FINGERPRINT_GLOB, CATCHUP_FINGERPRINT_PREFIX + fingerprint, fingerprint,
                     int(token.rollup_id),
                     int(token.generation),
                     str(token.nonce),
@@ -506,11 +541,14 @@ class RollupStore:
         is left half-queued (maintainer #391 D2). For each target, a
         currently-``building`` row is left untouched; any other existing row is
         re-staled with ``generation`` advanced, which invalidates any older
-        build token for that row.
+        build token for that row. Explicitly requested periods also lose their
+        fingerprint so a later maintenance pass rebuilds them with the current
+        summarizer. Implicit week and month targets retain their fingerprints.
         """
         rows = self._expand_stale_targets(targets)
         if not rows:
             return 0
+        requested = set(targets)
         affected = 0
         with self._write_transaction():
             for period_kind, period_start, scope in rows:
@@ -521,14 +559,29 @@ class RollupStore:
                     ON CONFLICT(period_kind, period_start, scope) DO UPDATE SET
                         status = 'stale',
                         generation = lcm_rollups.generation + 1,
+                        source_fingerprint = CASE WHEN ? THEN NULL
+                            ELSE lcm_rollups.source_fingerprint END,
                         lease_expires_at = NULL,
                         lease_nonce = ''
                     WHERE lcm_rollups.status != 'building'
                     """,
-                    (period_kind, period_start, scope),
+                    (period_kind, period_start, scope, (period_kind, period_start, scope) in requested),
                 )
                 affected += int(cur.rowcount or 0)
         return affected
+
+    def seed_missing(self, targets: Sequence[tuple[str, str, str]]) -> None:
+        """Create only absent requested periods, preserving concurrent builds."""
+        if targets:
+            with self._write_transaction():
+                self._conn.executemany(
+                    """
+                    INSERT INTO lcm_rollups(period_kind, period_start, scope, status)
+                    VALUES(?, ?, ?, 'stale')
+                    ON CONFLICT(period_kind, period_start, scope) DO NOTHING
+                    """,
+                    targets,
+                )
 
     def defer_incomplete(self, token: RollupBuildToken, reason: str) -> bool:
         """Release a claimed aggregate build back to ``stale`` with a reason.

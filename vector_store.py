@@ -40,7 +40,7 @@ from .db_bootstrap import (
 )
 from .sqlite_session import ConnectionPolicy, open_connection
 from .sqlite_util import _is_sqlite_locked_error
-from .store import _hidden_copy_clause
+from .store import _hidden_copy_clause, _message_event_time_sql
 
 logger = logging.getLogger(__name__)
 
@@ -1820,28 +1820,31 @@ class VectorStore:
         source: str | None,
         hide_copies: bool = False,
         hide_copies_same_observed_at: bool = False,
+        has_observed_at: bool = True,
     ) -> tuple[list[str], Any]:
         """Load the FULL live sign-bit corpus for a chunk identity as a uint8 matrix.
 
         The same message-column filters the bounded chunk path applies
-        (recency/session/source) run in the WHERE clause, but WITHOUT a LIMIT —
+        (event time/session/source) run in the WHERE clause, but WITHOUT a LIMIT —
         the whole point of the two-stage path is full-corpus reach. Returns the
         parallel chunk-id list and an ``(N, nbytes)`` uint8 matrix.
         """
         where = ["cm.identity_hash = ?", "cm.archived = 0"]
         args: list[object] = [str(identity_hash)]
+        event_time = _message_event_time_sql("m.", has_observed_at=has_observed_at)
         if since is not None:
-            where.append("m.timestamp >= ?")
+            where.append(f"{event_time} >= ?")
             args.append(float(since))
         if until is not None:
-            where.append("m.timestamp <= ?")
+            where.append(f"{event_time} <= ?")
             args.append(float(until))
         if source is not None:
             where.append("m.source = ?")
             args.append(str(source))
         if hide_copies:
             clause, copy_args = self._chunk_copy_clause(
-                since, until, binary=True, same_observed_at=hide_copies_same_observed_at)
+                since, until, binary=True, same_observed_at=hide_copies_same_observed_at,
+                has_observed_at=has_observed_at)
             if clause:
                 where.append(clause)
                 args.extend(copy_args)
@@ -2693,7 +2696,8 @@ class VectorStore:
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name='lcm_chunk_meta'"
         ).fetchone() is not None
 
-    def _chunk_copy_clause(self, since, until, *, binary=False, same_observed_at=False):
+    def _chunk_copy_clause(self, since, until, *, binary=False, same_observed_at=False,
+                           has_observed_at=True):
         # A partial canonical chunk backfill must leave the copy's unmatched
         # spans reachable. The prescreen also needs a live binary entry.
         binary_join = ""
@@ -2702,7 +2706,8 @@ class VectorStore:
                 "JOIN lcm_chunk_binary kb ON kb.chunk_id = km.chunk_id AND kb.identity_hash = km.identity_hash "
                 "AND typeof(kb.bits) = 'blob' AND length(kb.bits) = length(b.bits)"
             )
-        return _hidden_copy_clause(self._conn, "m", since, until, same_observed_at=same_observed_at, canonical_filter=f"""
+        return _hidden_copy_clause(self._conn, "m", since, until, same_observed_at=same_observed_at,
+                                   has_observed_at=has_observed_at, canonical_filter=f"""
             EXISTS (
                 SELECT 1 FROM lcm_chunk_meta km
                 JOIN lcm_chunk_vectors kv ON kv.chunk_id = km.chunk_id AND kv.identity_hash = km.identity_hash
@@ -2727,11 +2732,12 @@ class VectorStore:
         hide_copies: bool = False,
         hide_copies_same_observed_at: bool = False,
         require_vector: bool = False,
+        has_observed_at: bool = True,
     ) -> list[str]:
         """Enumerate at most ``limit`` live chunk ids, most-recent-message first.
 
         The candidate enumeration is bounded at the SQL layer exactly like the
-        summary path: recency (message timestamp), conversation (message
+        summary path: event time, conversation (message
         session_id), and source (message source) filters live in the WHERE
         clause and a hard LIMIT caps the result. Unlike the summary corpus a
         chunk maps DIRECTLY to one raw message, so the source filter is a plain
@@ -2756,18 +2762,20 @@ class VectorStore:
                 WHERE v.chunk_id = cm.chunk_id AND v.identity_hash = cm.identity_hash
             )""")
         order_sql = "ORDER BY m.timestamp DESC, cm.chunk_id DESC" if not require_vector else ""
+        event_time = _message_event_time_sql("m.", has_observed_at=has_observed_at)
         if since is not None:
-            where.append("m.timestamp >= ?")
+            where.append(f"{event_time} >= ?")
             args.append(float(since))
         if until is not None:
-            where.append("m.timestamp <= ?")
+            where.append(f"{event_time} <= ?")
             args.append(float(until))
         if source is not None:
             where.append("m.source = ?")
             args.append(str(source))
         if hide_copies:
             clause, copy_args = self._chunk_copy_clause(
-                since, until, same_observed_at=hide_copies_same_observed_at)
+                since, until, same_observed_at=hide_copies_same_observed_at,
+                has_observed_at=has_observed_at)
             if clause:
                 where.append(clause)
                 args.extend(copy_args)
@@ -2972,6 +2980,7 @@ class VectorStore:
         time_filtered = since is not None or until is not None
         if time_filtered and "timestamp" not in message_columns:
             return KNNResult(coverage="none", reason="unverifiable_provenance")
+        legacy_time_filter = {"has_observed_at": False} if time_filtered and "observed_at" not in message_columns else {}
         if source is not None and "source" not in message_columns:
             return KNNResult(coverage="none", reason="unverifiable_provenance")
         profile = (
@@ -2999,7 +3008,7 @@ class VectorStore:
             return reader._bounded_chunk_candidate_ids(
                 identity, since=lower, until=upper,
                 conversation_ids=conversation_ids, source=source, limit=limit,
-                **copy_filter, **options,
+                **copy_filter, **legacy_time_filter, **options,
             )
 
         def probe_window(reader):
@@ -3010,7 +3019,7 @@ class VectorStore:
         # Two-stage full-corpus path when this chunk identity's sign-bit prescreen
         # is a COMPLETE mirror of its vectors (FIX 1 — a partial binary corpus
         # would be silently truncated by the INNER JOIN). Chunk filters are plain
-        # indexed message columns (timestamp/session_id/source), so they all apply
+        # message predicates (event time/session_id/source), so they all apply
         # in the binary load over the whole (filtered) corpus. A requested hard
         # bound routes to the exact path, which is the only one that can enforce
         # and disclose it.
@@ -3035,6 +3044,7 @@ class VectorStore:
                         conversation_ids=conversation_ids,
                         source=source,
                         **copy_filter,
+                        **legacy_time_filter,
                     ),
                     deadline,
                     chunk=True,
