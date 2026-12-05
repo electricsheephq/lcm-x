@@ -284,11 +284,16 @@ When it is enabled, configure at least one recognized name in
 durable redaction separately. Run `/lcm embed backfill` without `--apply` first.
 Manual cloud chunk backfill requires `--confirm-raw-text`. Enable embeddings,
 set the cloud provider, model and key, then restart Hermes. OpenAI-compatible
-providers also need `LCM_EMBEDDING_BASE_URL`. On session bind the worker registers
-the profiles and embeds eligible history using that key. Restart after a model
-change. A change to `LCM_EMBEDDING_STORE_DIM` alone needs `/lcm embed warmup`.
-Set `LCM_EMBEDDING_AUTO_CATCHUP_ENABLED=false` to keep manual registration and
-chunk embedding with single-pass summary maintenance.
+providers also need `LCM_EMBEDDING_BASE_URL`. From v0.32.0, on session bind the
+worker registers the profiles and embeds eligible history using that key. To
+review the estimate before any history is sent, set
+`LCM_EMBEDDING_AUTO_CATCHUP_ENABLED=false` before that restart, run
+`/lcm embed warmup` (it sends one probe word per model and registers the
+profiles), then run `/lcm embed backfill --corpus both` without `--apply`.
+With that setting, pending summaries are still embedded one batch per session
+bind or new summary, and chunks are sent only by a manual apply. Restart after
+a model change. A change to `LCM_EMBEDDING_STORE_DIM` alone needs
+`/lcm embed warmup`.
 
 Temporal rollup settings do not change. When rollups are enabled, maintenance
 now runs through bounded eventual background work instead of blocking session
