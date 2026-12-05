@@ -783,7 +783,7 @@ def _guard_recent_day(conn, day, family, sessions, chain_complete, conversation_
 
 def _mark_guard_uncertain(days):
     for day in days:
-        day.replay_uncertain = day.has_content
+        day.replay_uncertain = True
         day.raw = replace(day.raw, proof="uncertain")
 
 
@@ -1001,7 +1001,9 @@ def _read_recent_snapshot(engine, window, now, requested_limit, limit, deadline)
                     if not days and rollups:
                         return legacy_bytes
                     if event_time_dates and not write_probes_complete:
-                        _mark_guard_uncertain(day for day in days if day.has_content)
+                        _mark_guard_uncertain(
+                            day for day in days if day.has_content or day.raw.proof == "exact"
+                        )
                     failure = "deadline"
             finally:
                 if owns_transaction and conn.in_transaction:
@@ -1061,9 +1063,13 @@ def _composed_response(window, now, days, newest, count, requested_limit, limit,
     for day in reversed(days):
         when = day.start.date()
         proof = day.raw.proof
-        if proof != "exact" and proof not in reasons:
+        has_content = day.has_content
+        # An empty day whose guard did not run needs a day-level unknown range.
+        # If the deadline already explains the gap, keep the top-level reason.
+        empty_guard_cut = not has_content and day.replay_uncertain and "deadline" in reasons
+        if proof != "exact" and proof not in reasons and not empty_guard_cut:
             reasons.append(proof)
-        if not day.has_content and proof == "exact":
+        if not has_content and proof == "exact":
             if when != now.date() and day.end - day.start != _DAY:
                 continue
             if empty_ranges and empty_ranges[-1]["end"] == (when - _DAY).isoformat():
@@ -1071,7 +1077,7 @@ def _composed_response(window, now, days, newest, count, requested_limit, limit,
                 empty_ranges[-1]["days"] += 1
             else:
                 empty_ranges.append(_range(when, when))
-        elif not day.has_content or day.replay_uncertain:
+        elif not has_content or day.replay_uncertain:
             if (unknown_ranges and unknown_ranges[-1]["reason"] == proof
                     and unknown_ranges[-1]["end"] == (when - _DAY).isoformat()):
                 unknown_ranges[-1]["end"] = when.isoformat()

@@ -188,16 +188,75 @@ def test_m6_incomplete_chain_leaves_mixed_day_uncertain(reader):
     assert _section(result)["uncovered"]["store_ids"] == [live]
 
 
-def test_replay_written_just_before_midnight_is_listed_on_its_host_day(reader):
+def test_mixed_day_ignores_observations_written_before_midnight(reader):
     engine, append = reader
     live = append(D2, D2)
     start = D2.replace(hour=0)
-    replay = append(start - timedelta(seconds=1), start)
+    append(start - timedelta(seconds=1), start)
     result = json.loads(_payload(engine, DATE))
     section = _section(result)
     assert result["coverage"] == "complete"
-    assert section["uncovered"]["store_ids"] == [live, replay]
-    assert section["uncovered"]["count"] == 2
+    assert section["uncovered"]["store_ids"] == [live]
+    assert section["uncovered"]["count"] == 1
+
+
+@pytest.mark.parametrize("observed_index", [True, False], ids=["indexed", "no-index"])
+@pytest.mark.parametrize("summarized", [False, True], ids=["raw", "summarized"])
+def test_live_midnight_crossing_preserves_the_response_bytes(reader, observed_index, summarized):
+    engine, append = reader
+    if not observed_index:
+        engine._dag.connection.execute("DROP INDEX idx_msg_conversation_observed")
+    midnight = D3.replace(hour=0)
+    observed = midnight - timedelta(seconds=2)
+    written = midnight + timedelta(seconds=5)
+    live = append(D2, D2)
+    crossing = append(written, observed)
+    if summarized:
+        for row, stamp in [(live, D2), (crossing, written)]:
+            engine._dag.add_node(SummaryNode(
+                session_id=CURRENT, depth=0, summary="synthetic summary", token_count=4,
+                source_token_count=8, source_ids=[row], source_type="messages",
+                created_at=stamp.timestamp(), earliest_at=stamp.timestamp(), latest_at=stamp.timestamp(),
+            ))
+    # Pinned from 9e75981bc on the same fixtures, with event time enabled.
+    expected = (
+        "6962c6669e80beb405e0ccd28416e7b92beb9beaf5c67156f8874afcf3f5aa2a" if summarized else
+        "b33e549a21b4abfeeec09d1dd73831e75a74ba1274c7b41691376bbd12171a38"
+    )
+    payload = _payload(engine, WEEK)
+    assert hashlib.sha256(payload.encode()).hexdigest() == expected
+
+
+def test_mixed_day_replay_cutoff_includes_the_tolerance_boundary(reader):
+    engine, append = reader
+    live = append(D2, D2)
+    midnight = D3.replace(hour=0)
+    tolerance = timedelta(seconds=store._EVENT_TIME_LATE_TOLERANCE_S)
+    observed = midnight - timedelta(seconds=2)
+    append(midnight + tolerance - timedelta(seconds=1), observed)
+    replay = append(midnight + tolerance, observed)
+    _assert_exact_mixed(json.loads(_payload(engine, DATE)), live, replay)
+
+
+def test_write_probe_deadline_leaves_unchecked_empty_day_uncertain(reader, monkeypatch):
+    engine, append = reader
+    append(D5, D2, content="synthetic replay body")
+    probe_day = recent._probe_recent_day
+
+    def stop_on_d1(conn, family, start, *args):
+        if start.date() == D1.date():
+            raise recent._RecentQueryDeadline
+        return probe_day(conn, family, start, *args)
+
+    monkeypatch.setattr(recent, "_probe_recent_day", stop_on_d1)
+    result = json.loads(_payload(engine, WEEK))
+    day = str(D2.date())
+    assert result["coverage"] == "incomplete"
+    assert not any(span["start"] <= day <= span["end"] for span in result["empty_ranges"])
+    assert any(
+        span["start"] <= day <= span["end"] and span["reason"] == "uncertain"
+        for span in result["unknown_ranges"]
+    )
 
 
 def test_m8_busy_nonreplay_response_bytes(reader):
