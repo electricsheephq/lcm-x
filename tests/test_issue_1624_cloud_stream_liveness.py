@@ -1,6 +1,7 @@
 """Cloud metadata proof, interruptible discovery and arrival-every-call liveness."""
 import importlib
 import threading
+from contextlib import closing
 from types import SimpleNamespace
 
 import pytest
@@ -15,6 +16,7 @@ from tests.test_issue_1543_coverage_marker import ROWS, certify, marker, older_w
 def test_cloud_maintenance_certifies_only_contiguous_metadata(store, monkeypatch, gap):
     config, vectors, _, texts = store
     config.embedding_provider = "voyage"
+    config.embedding_auto_catchup_enabled = False
     vectors.register_profile("model-a", "voyage", 2, task="chunk")
     vectors.register_profile("model-a", "voyage", 2)
     identity = command.EmbeddingIdentity.canonical("voyage", "model-a", "", 2, "float32", "little", "chunk")
@@ -40,6 +42,15 @@ def test_cloud_maintenance_certifies_only_contiguous_metadata(store, monkeypatch
     engine = SimpleNamespace(_config=config, _store=SimpleNamespace(db_path=config.database_path))
     assert f"embedding_backlog_chunks: {1 if gap else 0}" in "\n".join(command._embedding_maintenance_status_lines(engine))
     assert list(vectors.connection.iterdump()) == snapshot
+
+
+def test_abandoned_chunk_frontier_can_close_after_its_connection(store):
+    config, _, identity, _ = store
+    add_rows(store, [(1, "user", LONG)], set())
+    with closing(command._embedding_read_connection(config.database_path)) as conn:
+        rows = command._chunk_frontier_rows(conn, identity.identity_hash)
+        assert next(rows)[0] == 1
+    rows.close()
 
 
 def test_stream_discovery_first_yield_and_cancellation(store, monkeypatch):

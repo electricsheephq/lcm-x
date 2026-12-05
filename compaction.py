@@ -176,6 +176,8 @@ class _CompressionState:
     force_overflow: bool = False
     recovery_assembly_cap: Optional[int] = None
     working_messages: List[Dict[str, Any]] = field(default_factory=list)
+    replayed_head_parts: List[Dict[str, Any]] = field(default_factory=list)
+    synthesized_head_ids: set[int] = field(default_factory=set)
     ingest_cleanup_changed_active_context: bool = False
     fit_would_strand: bool = False
     anchor_source_messages: List[Dict[str, Any]] = field(default_factory=list)
@@ -732,7 +734,7 @@ class CompactionMixin:
         so the pressure-yield gate judges tail blockage from the numbers the
         compaction pass would actually see.
         """
-        messages = self._without_known_head_copies(messages)
+        messages = self._without_known_head_copies(messages, resolve_uids=True)
         if not messages:
             return False, "empty message list", 0
         fresh_tail_start = self._fresh_tail_start(messages)
@@ -2709,6 +2711,7 @@ class CompactionMixin:
         # replay-safe view so quarantined assistant loops do not enter summaries
         # or provider context after the durable row has been written.
         span_started = time.monotonic()
+        prior_carry = self._load_compression_carry_ranges() if self._compression_boundary_ingest_pending else ()
         try:
             state.working_messages = self._ingest_messages(messages, **({"host_pairs": host_pairs} if host_pairs else {}))
             self._record_ingest_success()
@@ -2717,7 +2720,35 @@ class CompactionMixin:
         if self._compress_binding_changed():
             return "return", messages
         self._snapshot_compression_input(getattr(self._thread_context, "compress_refusal", None))
-        state.working_messages = self._without_known_head_copies(state.working_messages)
+        replay_messages = state.working_messages
+        recovered_sources = []
+        state.working_messages = self._without_known_head_copies(
+            replay_messages, resolve_uids=True, replayed_head_parts=state.replayed_head_parts,
+            recovered_sources=recovered_sources,
+        )
+        recovered_rows = getattr(self._thread_context, "recovered_head_copy_rows", None)
+        if recovered_rows is not None:
+            recovered_rows.update((id(original), original) for _, original in recovered_sources)
+        if prior_carry and recovered_sources:
+            # Empty-child ingest can trim the original from carry when the host only
+            # showed its copy. The copy proof restores that occurrence's prior coverage.
+            self._register_identity_anchor_carry(
+                source for source, _ in recovered_sources
+                if source["session_id"] != self._session_id and self._identity_anchor_owned(source, prior_carry)
+            )
+        if state.replayed_head_parts:
+            budget = getattr(self._thread_context, "foreground_budget", None)
+            if budget is not None:
+                budget.replayed_head_parts = state.replayed_head_parts
+            replay_ids = {id(row) for row in replay_messages}
+            state.synthesized_head_ids = {id(row) for row in state.replayed_head_parts} - replay_ids
+            # A cleanup-only return can emit the reconstructed head without
+            # assembly. Bind that exact occurrence for the next host replay.
+            self._pending_emission_candidates = [
+                *getattr(self, "_pending_emission_candidates", ()),
+                *({"kind": "summary", "span": row["content"], "full_identity": _emission_identity(row), "row": row}
+                  for row in state.replayed_head_parts),
+            ]
         retained_hold = (not force and not recovery_attempt and not state.force_overflow
                          and self._retained_stop_hold_active())
         if (not force and not recovery_attempt and not state.force_overflow
@@ -3144,10 +3175,12 @@ class CompactionMixin:
             return "break", None
 
         leaf.candidate_start = leaf.leading_anchor_count
+        replayed_head_ids = {id(row) for row in state.replayed_head_parts}
         while leaf.candidate_start < leaf.fresh_tail_start and (
-            self._is_replayed_context_scaffold_message(state.working_messages[leaf.candidate_start])
-            if self._compress_occurrences is None  # no v4 proof in force: the rc4 contract
-            else self._compress_occurrences.get(id(state.working_messages[leaf.candidate_start]), (None, ()))[1] is None
+            id(row := state.working_messages[leaf.candidate_start]) in replayed_head_ids
+            or (self._is_replayed_context_scaffold_message(row)
+                if self._compress_occurrences is None  # no v4 proof in force: the rc4 contract
+                else self._compress_occurrences.get(id(row), (None, ()))[1] is None)
         ):
             leaf.candidate_start += 1
         # #457: a retry replays rows a cancelled attempt already committed; drop
@@ -3202,11 +3235,12 @@ class CompactionMixin:
                 return "break", None
             state.no_call_only, adopt_before_stop = True, False
         if drops:
-            leaf.publication_excluded_store_ids.extend(
-                self._get_store_ids_for_messages(
-                    state.working_messages[leaf.leading_anchor_count:leaf.candidate_start]
-                )
-            )
+            scaffold = state.working_messages[leaf.leading_anchor_count:leaf.candidate_start]
+            if state.synthesized_head_ids:
+                # Only a synthesized head has no durable row to exclude.
+                scaffold = [row for row in scaffold if id(row) not in state.synthesized_head_ids]
+            if scaffold or not replayed_head_ids:
+                leaf.publication_excluded_store_ids.extend(self._get_store_ids_for_messages(scaffold))
             state.dropped_replayed_scaffold_messages = True
             state.working_messages = [message for index, message in enumerate(state.working_messages) if index not in drops]
             state.pressure_messages = [message for index, message in enumerate(state.pressure_messages) if index not in drops]

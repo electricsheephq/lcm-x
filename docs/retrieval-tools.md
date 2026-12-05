@@ -256,6 +256,14 @@ the tools remove matching session ids before candidate caps, fusion, and final
 ranking. Excluding the only session selected by `session_scope='current'` or
 `'session'` returns a normal bounded response with no results.
 
+`lcm_recall` accepts either or both inclusive bounds, `time_from` and `time_to`.
+Pass Unix seconds as a number or numeric string, or an ISO 8601 timestamp with
+`Z` or an explicit offset. Keyword and chunk retrieval filter on the stored
+message timestamp. Summary retrieval matches covered spans that overlap the
+window. A missing span endpoint uses the other endpoint, then the summary's
+creation time if both are missing. A bounded response includes `time_window`
+with the applied bounds in seconds and `null` for an omitted bound.
+
 Within the current session, `source` filters raw rows directly and filters
 summary nodes by descendant raw-message source lineage. `unknown` is a real
 source value, not a wildcard. Legacy blank-source rows are treated as `unknown`.
@@ -491,12 +499,16 @@ key is absent otherwise.
 
 A backlog recorded by the last embedding backfill pass also sets `degraded: true`
 with a `summary semantic index catching up` or `chunk semantic index catching up`
-reason (and remaining rows when known). The record is per corpus and embedding
-identity; completing catch-up clears it. Non-FastEmbed uncertain rows instead report
+reason. The summary reason includes `(N rows not yet embedded)` when the count is
+known. The record is per corpus and embedding identity, and completing catch-up
+clears it. Non-FastEmbed uncertain rows instead report
 `<corpus> semantic index has N rows awaiting /lcm embed backfill --apply --retry-uncertain --corpus <summary|chunks>`.
-Ingest marks an existing chunk record when automatic chunk passes cannot run;
-a manual backfill clears it. Ordinary automatic ingest lag and no recorded pass
-add no reason. Recall uses a keyed metadata
+On cloud stores with an existing chunk record, an append sets the
+`chunk semantic index catching up` marker. Active cloud catch-up clears it
+when the backlog is covered. For inactive cloud catch-up and remote Ollama,
+only manual chunk backfill clears the marker and only `--retry-uncertain` resends
+uncertain rows.
+Recall uses a keyed metadata
 lookup, without counting corpus rows; coverage enums still describe the kNN scan.
 
 ### Privacy-policy errors are not a degrade

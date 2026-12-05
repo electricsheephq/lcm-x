@@ -427,10 +427,10 @@ def test_effective_cap_math(limit, cap, count):
         reader.assert_not_called()
 
 
-def test_recall_schema_matches_origin_main():
+def test_recall_schema_matches_pinned_bytes():
     encoded = json.dumps(schemas.LCM_RECALL, sort_keys=True)
-    # Captured by executing the unchanged origin/main:schemas.py module.
-    assert hashlib.sha256(encoded.encode()).hexdigest() == "2489582d63ae6365e7814027170a946f02f72d2485bcc38584ad442a00cf6013"
+    # Pin the public schema with the explicit time bounds from #3279.
+    assert hashlib.sha256(encoded.encode()).hexdigest() == "05dea4985c2935deec3c7c1a2c260324c1adb0861e5054c52825c09588084ed7"
     assert '"extra_entries"' not in encoded
     assert '"recall_extra_entries"' not in encoded
 

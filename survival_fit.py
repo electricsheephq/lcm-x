@@ -195,29 +195,37 @@ def survival_fit_notice(engine: Any, messages, shown_node_ids, *, left=(), carri
     carried = sorted({int(store_id) for store_id in carried} - set(left))
     if store_ids is None:
         store_ids = engine._get_store_id_map_for_messages([m for m in messages if m.get("role") != "system"])
-    listed = {store_ids[id(m)] for m in messages if id(m) in store_ids}
-    # With uid recognition on, a pruned tool placeholder maps to its canonical full output and the stored placeholder
-    # version is only in ``held`` (version id -> canonical id): the list shows the version's bytes, not the output's.
+    listed_by_message = {id(m): store_ids[id(m)] for m in messages if id(m) in store_ids}
+    # A UID-bound placeholder shows the bytes of its held version, if one exists.
+    # With just the canonical binding, the mapped row may contain the full output.
     held = getattr(store_ids, "held", None)
-    shows_version = {}
-    if held:
+    if held is not None:
         version_of = {}
         for version, canonical in held.items():
             version_of.setdefault(int(canonical), int(version))
-        for m in messages:
-            target = store_ids.get(id(m))
-            if (target in version_of and m.get("role") == "tool"
-                    and m.get("content") == _HERMES_PRUNED_TOOL_PLACEHOLDER):
-                shows_version[id(m)] = version_of[target]
-        if shows_version:
-            listed = {shows_version.get(id(m), store_ids[id(m)]) for m in messages if id(m) in store_ids}
+        pruned = {id(m): listed_by_message[id(m)] for m in messages
+                  if id(m) in listed_by_message and m.get("role") == "tool"
+                  and m.get("content") == _HERMES_PRUNED_TOOL_PLACEHOLDER}
+        targets = set(pruned.values()) - version_of.keys()
+        stored_placeholders = set()
+        if targets:
+            stored_placeholders = {store_id for (store_id,) in engine._store.connection.execute(
+                "SELECT store_id FROM messages WHERE content = ? AND store_id IN (SELECT value FROM json_each(?))",
+                (_HERMES_PRUNED_TOOL_PLACEHOLDER, json.dumps(sorted(targets))),
+            )}
+        for message_id, target in pruned.items():
+            if target in version_of:
+                listed_by_message[message_id] = version_of[target]
+            elif target not in stored_placeholders:
+                del listed_by_message[message_id]
+    listed = set(listed_by_message.values())
     if (read is None or not read.kept <= shown <= read.roots_read
             or any(x not in read.position and x not in read.sessions for x in (*left, *carried))):
         read = read_out_of_view(engine._store, session, shown, also=[*left, *carried, *listed])
-    # a listed row with no store id still shows its content (Claude F8)
+    # Rows without a matching stored identity still show their actual content (Claude F8).
     in_view = {read.keys[store_id] for store_id in listed if store_id in read.keys} | {
         _copy_key(m.get("role"), normalize_content_value(m.get("content")), m.get("tool_calls"), m.get("tool_call_id"))
-        for m in messages if id(m) not in store_ids and m.get("role") != "system"}
+        for m in messages if id(m) not in listed_by_message and m.get("role") != "system"}
 
     def seen(store_id) -> bool:
         key = read.keys.get(store_id)
