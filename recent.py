@@ -745,6 +745,9 @@ def _request_recent_seeds(engine, scope, days):
     if not seed:
         return
     try:
+        is_stateless = getattr(engine, "_thread_context_stateless", None)
+        if is_stateless is not None and is_stateless():
+            return
         schedule = getattr(engine, "_schedule_rollup_maintenance", None)
         if schedule is not None and _accepts_seed(getattr(schedule, "__func__", schedule)):
             schedule(scope, seed=seed)

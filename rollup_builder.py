@@ -30,6 +30,7 @@ _FAILED_ROLLUP_BACKOFF = timedelta(seconds=30)
 _DAY_COVERAGE_GRACE = timedelta(hours=24)
 _ATTEMPT_COOLDOWN = timedelta(hours=1)
 _FRONTIER_WORK_LIMIT = 4_096
+_MAINTENANCE_CANDIDATE_WINDOW = 64
 # #669: rollups record circuit results under their own keys, never the live route's.
 _ROLLUP_ROUTE_KEY_PREFIX = "<rollup>:"
 
@@ -379,13 +380,19 @@ def _restore_unchanged_rollup(
     token: RollupBuildToken,
     source_ids: Sequence[int],
     fingerprint: str,
+    *,
+    max_tokens: int,
 ) -> bool:
-    if token.summary is None or token.source_fingerprint != fingerprint:
+    if (
+        token.summary is None
+        or token.source_fingerprint != fingerprint
+        or token.token_count is None
+        or token.token_count > max(1, int(max_tokens))
+    ):
         return False
-    # Even if another writer has superseded this lease, an unchanged
-    # snapshot never needs a provider call.
+    # A rejected publication on a superseded lease needs no provider call.
     _publish_rollup(
-        store, token, token.summary, token.token_count or 0, source_ids, fingerprint,
+        store, token, token.summary, token.token_count, source_ids, fingerprint,
     )
     return True
 
@@ -434,7 +441,9 @@ def build_day(
                 for source in sorted(sources, key=lambda source: int(source["node_id"]))
             ]
         )
-        if attempt_cutoff is not None and _restore_unchanged_rollup(store, token, source_ids, fingerprint):
+        if attempt_cutoff is not None and _restore_unchanged_rollup(
+            store, token, source_ids, fingerprint, max_tokens=config.rollup_daily_max_tokens,
+        ):
             return store.get_rollup("day", day.isoformat(), scope)
         text = "\n\n".join(
             f"[Summary node {source['node_id']}]\n{source['summary']}"
@@ -650,6 +659,29 @@ def _canonical_aggregate_sources_staged(
     ]
 
 
+def _defer_for_pending_days(
+    store: RollupStore,
+    token: RollupBuildToken,
+    scope: str,
+    content_days: set[str],
+    statuses: dict[str, dict[str, object]],
+) -> bool:
+    pending_days = sorted(
+        day_key for day_key in content_days if statuses.get(day_key, {}).get("status") != "ready"
+    )
+    if not pending_days:
+        return False
+    now = datetime.now(timezone.utc)
+    store.seed_missing([
+        ("day", day_key, scope)
+        for day_key in pending_days
+        if day_key not in statuses and _period_end("day", day_key) <= now
+    ])
+    preview = ", ".join(pending_days[:5])
+    store.defer_incomplete(token, f"incomplete: {len(pending_days)} daily rollup(s) not ready ({preview})")
+    return True
+
+
 def _build_aggregate(
     period_kind: str,
     store: RollupStore,
@@ -688,23 +720,7 @@ def _build_aggregate(
         # recorded reason so it rebuilds once the daily catches up. Days with no
         # content do not block.
         content_days = _days_with_content(dag, scope, start, end)
-        pending_days = sorted(
-            day_key
-            for day_key in content_days
-            if str((statuses.get(day_key) or {}).get("status")) != "ready"
-        )
-        if pending_days:
-            now = datetime.now(timezone.utc)
-            store.seed_missing([
-                ("day", day_key, scope)
-                for day_key in pending_days
-                if day_key not in statuses and _period_end("day", day_key) < now
-            ])
-            preview = ", ".join(pending_days[:5])
-            store.defer_incomplete(
-                token,
-                f"incomplete: {len(pending_days)} daily rollup(s) not ready ({preview})",
-            )
+        if _defer_for_pending_days(store, token, scope, content_days, statuses):
             return None
 
         days: list[dict[str, object]] = []
@@ -738,7 +754,9 @@ def _build_aggregate(
             store.defer_incomplete(token, "incomplete: no canonical aggregate sources")
             return None
         source_ids = [int(source["node_id"]) for source in frontier_sources]
-        if attempt_cutoff is not None and _restore_unchanged_rollup(store, token, source_ids, fingerprint):
+        if attempt_cutoff is not None and _restore_unchanged_rollup(
+            store, token, source_ids, fingerprint, max_tokens=config.rollup_aggregate_max_tokens,
+        ):
             return store.get_rollup(period_kind, start.isoformat(), scope)
         text = "\n\n".join(
             f"[Summary node {source['node_id']}]\n{source['summary']}"
@@ -753,6 +771,11 @@ def _build_aggregate(
             circuit_breaker=circuit_breaker,
             spend_guard=spend_guard,
         )
+        # A merge during summarization can span an idle day without a leaf
+        # invalidation. Recheck completeness before publishing the aggregate.
+        content_days = _days_with_content(dag, scope, start, end)
+        if _defer_for_pending_days(store, token, scope, content_days, _daily_statuses(store, start, end, scope)):
+            return None
         _publish_rollup(store, token, summary, token_count, source_ids, fingerprint)
         return store.get_rollup(period_kind, start.isoformat(), scope)
     except RollupLevel3NotStored as exc:
@@ -872,7 +895,7 @@ def _seed_closed_periods(connection, store, scope, seed, now, within_budget) -> 
         except (ValueError, OverflowError):
             continue
         start_key = start.isoformat()
-        if end >= now or store.get_rollup(kind, start_key, scope) is not None:
+        if end > now or store.get_rollup(kind, start_key, scope) is not None:
             continue
         start_ts = datetime.combine(start, datetime.min.time(), tzinfo=timezone.utc).timestamp()
         if day_sources(connection, (scope,), start_ts, end.timestamp(), cap=_FRONTIER_WORK_LIMIT).nodes:
@@ -901,7 +924,7 @@ def run_rollup_maintenance(
     spend_guard: SummarySpendGuard | None = None,
     on_catchup_remaining: Callable[[], None] | None = None,
 ) -> int:
-    """Run one bounded pass and report untried early retries after making progress."""
+    """Run one bounded pass and return the number of builds that began summarizing."""
     store: RollupStore | None = None
     started_at = monotonic()
     try:
@@ -931,9 +954,9 @@ def run_rollup_maintenance(
         today = now.date().isoformat()
         retry_before = (now - _FAILED_ROLLUP_BACKOFF).isoformat()
         attempt_cutoff = (now - _ATTEMPT_COOLDOWN).isoformat()
-        # At most the latest day can be waiting on coverage, and at most one
-        # week and one month can still be open. They do not use a build slot.
-        candidates_per_query = limit + 2
+        # Leave room to look past restores and periods that cannot build yet.
+        # Keep a bounded snapshot so claims never run with a read cursor open.
+        candidates_per_query = max(_MAINTENANCE_CANDIDATE_WINDOW, limit + 2)
         bounds = (today, attempt_cutoff, candidates_per_query)
         rows = []
         for query, params in (
@@ -958,7 +981,7 @@ def run_rollup_maintenance(
                     if not within_budget():
                         return 0
                     end = _period_end(kind, start)
-                    if end >= now or (kind == "day" and not _day_due(connection, scope, end, now)):
+                    if end > now or (kind == "day" and not _day_due(connection, scope, end, now)):
                         continue
                     catchup_remaining.add((kind, start))
                     if index < candidates_per_query:
@@ -972,6 +995,7 @@ def run_rollup_maintenance(
             "month": build_month,
         }
         builds_started = 0
+        made_progress = False
         summarization_started = False
 
         def summarize(text: str, **kwargs: object) -> tuple[str, int]:
@@ -984,7 +1008,7 @@ def run_rollup_maintenance(
                 break
             if not catchup:
                 end = _period_end(kind, start)
-                if end >= now or (kind == "day" and not _day_due(connection, scope, end, now)):
+                if end > now or (kind == "day" and not _day_due(connection, scope, end, now)):
                     continue
             if not within_budget() or (spend_guard is not None and not spend_guard.allows()):
                 break
@@ -1006,11 +1030,11 @@ def run_rollup_maintenance(
                 attempt_cutoff=attempt_cutoff,
                 catchup=catchup,
             )
-            # Refused claims and pre-summary deferrals did no build work.
-            # A summarization attempt still counts if it cannot publish.
-            if result is not None or summarization_started:
+            # Restores advance catch-up without using a summarization slot.
+            made_progress |= result is not None or summarization_started
+            if summarization_started:
                 builds_started += 1
-        if builds_started and catchup_remaining and on_catchup_remaining is not None:
+        if made_progress and catchup_remaining and on_catchup_remaining is not None:
             on_catchup_remaining()
         return builds_started
     except Exception:

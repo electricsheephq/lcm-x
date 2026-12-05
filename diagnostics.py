@@ -386,16 +386,17 @@ def doctor_guidance_for_checks(checks: list[dict[str, Any]]) -> list[dict[str, A
             if not command:
                 continue
             registration_failed = command.startswith("registration failed: ")
+            setup_differs = command.startswith("this process's setup differs")
             if registration_failed:
                 command = (
                     f"{command.rstrip('.')}. The background pass retries after the retry hold on a later turn "
                     "or session bind. Check the configured embedding models, provider credentials and endpoint, "
                     "and database access."
                 )
-            elif command.startswith("this process's setup differs"):
+            elif setup_differs:
                 command += (". Restart this process or fix its settings. Check the embedding settings "
                             "of processes that share this store.")
-            if detail.get("embedding_identity_stale"):
+            if detail.get("embedding_identity_stale") and not setup_differs:
                 command = f"{command.rstrip('.')}. The background pass handles registration. "
                 if registration_failed:
                     manual_summary = (", including `/lcm embed backfill --apply` for stale summaries"
