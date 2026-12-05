@@ -1,0 +1,2 @@
+- Fix: automatic cloud embedding registration backs off (10 minutes, doubling to an hour) and warns once when the profiles it has just registered do not match the configured setup. The log, the status line and the doctor name the differing fields. Before, it would have repeated the registration on every pass.
+- Fix: when another process has registered a different cloud embedding setup for a shared store, the doctor's guidance no longer says that the background pass handles registration. It says to restart this process or correct its settings.
