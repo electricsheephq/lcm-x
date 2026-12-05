@@ -995,13 +995,17 @@ class MessageStore:
     _ingest_prelock = True
 
     def __init__(self, db_path: str | Path, *, ingest_protection_config=None, hermes_home: str = "",
-                 event_time_dates: bool = True):
+                 event_time_dates: bool | None = None):
         self.ingest_prelock_counts = Counter()
         self._ingest_prelock_state = None
         self.db_path = Path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self.db_identity = _database_identity(self.db_path, self)  # fixed at open: a later cwd or symlink change cannot move it
         self._ingest_protection_config = ingest_protection_config or LCMConfig(database_path=str(self.db_path))
+        if event_time_dates is None:
+            event_time_dates = (
+                ingest_protection_config.event_time_dates if ingest_protection_config is not None else True
+            )
         self._event_time_dates = event_time_dates
         self._hermes_home = hermes_home or str(self.db_path.parent)
         self._context_window_tokens: dict[str, int] = {}  # transient, session-keyed; never LCMConfig/SQLite

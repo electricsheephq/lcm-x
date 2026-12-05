@@ -303,7 +303,7 @@ def test_detached_close_preserves_live_prepared_leaves(case, monkeypatch, fail_o
     monkeypatch.setattr(leaf_prep, "discard", lambda path: discarded.append(str(path)))
     failed_paths = []
 
-    def fail_dag(path):
+    def fail_dag(path, *, event_time_dates):
         failed_paths.append(str(path))
         raise RuntimeError("injected detached storage open failure")
 

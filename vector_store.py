@@ -337,7 +337,7 @@ class VectorStore:
         self.db_path = Path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         resolved_config = config or LCMConfig.from_env()
-        self._event_time_dates = config.event_time_dates if config is not None else True
+        self._event_time_dates = resolved_config.event_time_dates
         self.bounded_scan_rows = (
             resolved_config.embedding_bounded_scan_rows
             if bounded_scan_rows is None

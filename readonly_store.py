@@ -446,7 +446,7 @@ class ReadOnlyVectorStore(_CloseWithoutCheckpoint, VectorStore):
                  bounded_scan_rows: int | None = None) -> None:
         self.db_path = Path(db_path)
         resolved_config = config or LCMConfig.from_env()
-        self._event_time_dates = config.event_time_dates if config is not None else True
+        self._event_time_dates = resolved_config.event_time_dates
         self.bounded_scan_rows = (resolved_config.embedding_bounded_scan_rows if bounded_scan_rows is None
                                   else int(bounded_scan_rows))
         self.knn_prescreen_multiplier = max(1, int(getattr(resolved_config, "knn_prescreen_multiplier", 4) or 4))

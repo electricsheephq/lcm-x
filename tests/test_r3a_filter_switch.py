@@ -15,6 +15,7 @@ import pytest
 from hermes_lcm import config, message_copy, recall_delivery, retrieval_core, store, tools, vector_store
 from hermes_lcm.config import LCMConfig
 from hermes_lcm.mcp_reader import StoreReader
+from hermes_lcm.readonly_store import ReadOnlyVectorStore
 from tests.harness import engine_context, pin_char_counter
 from tests.test_lcm_recall import MockProvider, _seed_summary_vectors
 from tests.test_r3a_message_event_time import D1, D2, D3, D5, NOW, OTHER, QUERY, SESSION
@@ -180,18 +181,18 @@ def test_filter_switch_bytes(tmp_path, monkeypatch, live, enabled):
 
 
 # Response pins come from 1eee642fb (OFF) and 25eccf9aa (ON), including zeroed timers.
-# ON SQL equals main f278f7e0b. OFF SQL combines 1eee642fb's date semantics with
+# ON and default SQL equal main 450850841. OFF SQL combines 1eee642fb's date semantics with
 # main's later SQL (head-copy probes, read snapshots, adjacent-reply columns).
 # The SQL was re-pinned after main moved.
 BASELINES = {
     ("off", "replay", "response"): "6c128982bb07518ba23ce8180c82459c901a2b127199985eb1b8bd3f8568063d",
-    ("off", "replay", "sql"): "22e3c5e7eed2fbcceb3c95dbe663ef85ee22617748d9edc876c090c4cda71bf9",
+    ("off", "replay", "sql"): "91785dcc47f3296ef728eeaa3d3ce3b5b70c543ce423e5ad2757a3d2dbc2670a",
     ("off", "live", "response"): "0d3c05408c04c81565171d9f918d92d91390fea156a38416c29425d7208c2d98",
-    ("off", "live", "sql"): "6d7bd151d5672027922409fd7a34514871249919776ced28a278908b99390618",
+    ("off", "live", "sql"): "eef0f9d4da79fb695825961eb5daae0f20e1de0640c4820bf5e86823705129a5",
     ("on", "replay", "response"): "cfc90e55353b4fe0097357b54bfbf02e325a50153406eb180154c24e8972a4f9",
-    ("on", "replay", "sql"): "29ab22e63a048b3108a8a145d7af2fb7c039fbfdf93c7e1453421d202aa55678",
+    ("on", "replay", "sql"): "0117e720366c83b1b2e7de49902c820184b58e4cabb95ad76392b9a2fee4d9c7",
     ("on", "live", "response"): "0d3c05408c04c81565171d9f918d92d91390fea156a38416c29425d7208c2d98",
-    ("on", "live", "sql"): "b11098a18165165f2b02adfc5e0ca89f2948ba75c773ff319fdf604ee51174da",
+    ("on", "live", "sql"): "a2197ec254bcac7c2505ba314dd1a8b4a5b32a10df9cbf5e7e6dc7a2682037b9",
 }
 
 
@@ -263,3 +264,42 @@ def test_pooled_vector_store_honors_each_engines_setting(tmp_path):
                 deadline=float("inf"), query=lambda vectors: vectors._event_time_dates,
             )
             assert actual is expected
+
+
+@pytest.mark.parametrize(
+    "store_type", [vector_store.VectorStore, ReadOnlyVectorStore], ids=["writable", "read-only"],
+)
+def test_vector_store_uses_date_setting_from_environment(tmp_path, monkeypatch, store_type):
+    db_path = tmp_path / "vectors.db"
+    with closing(vector_store.VectorStore(db_path, config=LCMConfig())):
+        monkeypatch.setattr(config, "lcm_env", lambda: {"LCM_EVENT_TIME_DATES": "false"})
+        with closing(store_type(db_path)) as vectors:
+            assert vectors._event_time_dates is False
+
+
+def test_message_store_uses_date_setting_from_ingest_config(tmp_path):
+    with closing(store.MessageStore(
+        tmp_path / "messages.db", ingest_protection_config=LCMConfig(event_time_dates=False),
+    )) as messages:
+        statements = []
+        messages.connection.set_trace_callback(statements.append)
+        messages.count_session_load_messages(SESSION, **_bounds(D2))
+        assert statements
+        _assert_event_time_sql({"count-session/D2": (None, statements)}, enabled=False)
+        assert messages._event_time_dates is False
+
+
+def test_message_store_explicit_date_setting_overrides_ingest_config(tmp_path):
+    for configured in (False, True):
+        settings = LCMConfig(event_time_dates=configured)
+        with (
+            closing(store.MessageStore(
+                tmp_path / f"inherited-{configured}.db", ingest_protection_config=settings,
+            )) as inherited,
+            closing(store.MessageStore(
+                tmp_path / f"explicit-{configured}.db", ingest_protection_config=settings,
+                event_time_dates=not configured,
+            )) as explicit,
+        ):
+            assert explicit._event_time_dates is not configured
+            assert inherited._event_time_dates is configured
