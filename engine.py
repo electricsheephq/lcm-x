@@ -12111,8 +12111,12 @@ class LCMEngine(
                     if exact and bound["store_id"] == source_id:
                         return True
                     continue
-                # An unresolved UID still has its stamp: the stamp proof decides,
-                # as on the base, but its text never stands in for the source.
+                # #3328, rule 44: an unresolved UID cannot tell U's copy from a distinct
+                # turn with U's text and stamp. Keep the base outcome per carrier kind:
+                # the base kept UID- and stamp-bound carriers, so skip the row; it dropped
+                # addressed carriers, so the stamp proof (and the unstamped branch) decide.
+                if not addressed_carrier:
+                    continue
                 text_witness = False
             observed = _normalize_observed_at(row.get("timestamp"))
             if observed is None:

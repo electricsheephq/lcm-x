@@ -180,9 +180,12 @@ def test_original_visible_without_occurrence_address(rotation, merged, record_pr
 
 @pytest.mark.parametrize("rotation", ["address_stamped", "uid", "stamp"], indirect=True)
 @pytest.mark.parametrize("head_visible", [False, True], ids=["uncovered", "covered"])
-def test_unresolved_uid_witness_keeps_stamp_proof(rotation, uid_mode, head_visible, record_property):
-    # Review r3, R1: a stamped witness whose message_uid does not resolve is still
-    # proven by its stamp, as on the base; only its text never stands in for U.
+def test_unresolved_uid_witness_keeps_base_outcome(rotation, uid_mode, head_visible, request, record_property):
+    # A stamped row with U's text whose message_uid does not resolve may be U's copy
+    # (review r3, R1) or a distinct turn with U's text and stamp (Astra r4). Rule 44:
+    # keep the base outcome per carrier kind. The base dropped addressed carriers, so
+    # the stamp proof decides there (U once); it kept UID- and stamp-bound carriers,
+    # so U stays in the carrier (twice, as on the base) and is never omitted.
     engine, head, original, carrier = rotation
     witness = {"role": "user", "content": original["content"], "timestamp": original["timestamp"],
                "message_uid": "host-original-unbound"}
@@ -190,13 +193,28 @@ def test_unresolved_uid_witness_keeps_stamp_proof(rotation, uid_mode, head_visib
     actual = (_occurrences(_prompt(engine, view), head, original),
               _occurrences(engine._assemble_context(None, deepcopy(view), persist=False), head, original))
     record_property("head_and_user", str(actual))
-    assert actual == ((1, 1), (1, 1))
+    expected = (1, 1) if request.node.callspec.params["rotation"] == "address_stamped" else (1, 2)
+    assert actual == (expected, expected)
+
+
+@pytest.mark.parametrize("rotation", ["address", "address_stamped"], indirect=True)
+def test_unresolved_uid_text_needs_the_stamp(rotation, uid_mode, record_property):
+    # Astra r4 nit: an unresolved UID's text alone never proves U. With a different
+    # stamp the row is a distinct turn, so U stays in the carrier as well.
+    engine, head, original, carrier = rotation
+    witness = {"role": "user", "content": original["content"], "timestamp": original["timestamp"] + 7,
+               "message_uid": "child-only"}
+    view = [witness, carrier, *_turn("fresh child turn", 300)]
+    actual = (_occurrences(_prompt(engine, view), head, original),
+              _occurrences(engine._assemble_context(None, deepcopy(view), persist=False), head, original))
+    record_property("head_and_user", str(actual))
+    assert actual == ((1, 2), (1, 2))
 
 
 @pytest.mark.parametrize("uid_mode", ["on"], indirect=True)
 @pytest.mark.parametrize("rotation", ["address_stamped", "stamp"], indirect=True)
 @pytest.mark.parametrize("bind_in", ["parent", "child"])
-def test_lineage_bound_uid_witness_keeps_stamp_proof(rotation, bind_in, record_property):
+def test_lineage_bound_uid_witness_keeps_base_outcome(rotation, bind_in, request, record_property):
     engine, head, original, carrier = rotation
     lineage, _ = engine._host_uid_lineage_key("S" if bind_in == "parent" else None)
     engine._store.add_host_uid_bindings(lineage, [(original["store_id"], "host-original", "canonical", "test")])
@@ -206,7 +224,8 @@ def test_lineage_bound_uid_witness_keeps_stamp_proof(rotation, bind_in, record_p
     actual = (_occurrences(_prompt(engine, view), head, original),
               _occurrences(engine._assemble_context(None, deepcopy(view), persist=False), head, original))
     record_property("head_and_user", str(actual))
-    assert actual == ((1, 1), (1, 1))
+    expected = (1, 1) if request.node.callspec.params["rotation"] == "address_stamped" else (1, 2)
+    assert actual == (expected, expected)
 
 
 @pytest.mark.parametrize("uid_mode", ["on"], indirect=True)
