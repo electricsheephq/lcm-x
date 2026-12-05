@@ -273,12 +273,91 @@ def test_reference_truncation_uses_tool_counts(tool, response, limit, expected):
     assert _reference_truncated(response, tool, limit) is expected
 
 
-def test_replay_recent_raw_uses_event_time(report):
+def test_replay_recent_raw_uses_event_time(report, tmp_path, monkeypatch):
+    from time import perf_counter
+    from types import SimpleNamespace
+
+    from bench.instruments.compaction_probe.track_s.boundary import cell as boundary
+
+    boundary._load_checkout()
+    from hermes_lcm import recent, store
+
+    from tests.harness import engine_context, host_call, pin_char_counter
+
     data, markdown = report
-    cells = [cell for cell in data["cells"] if cell["shape"] and cell["level"] == "raw"
-             and cell["tool"] == "lcm_recent"]
-    assert len(cells) == 12
-    assert {cell["arms"]["U"]["raw"]["outcome"] for cell in cells} == {"unusable"}
+    cells = {
+        (cell["shape"], cell["day"], cell["rollups"]): cell["arms"]["U"]["raw"]
+        for cell in data["cells"]
+        if cell["shape"] and cell["level"] == "raw" and cell["tool"] == "lcm_recent"
+    }
+    # The tool reads UTC days and is scored against local-day gold; a local-day
+    # reading is issue #3280. Only the three newest handles are shown (issue #3269).
+    pins = {
+        ("timed", NOVEMBER[0]): (range(9, 25), "wrong", (2, 0)),
+        ("timed", NOVEMBER[1]): (range(25, 41), "wrong", (2, 0)),
+        ("timed", NOVEMBER[2]): (range(41, 49), "split", None),
+        ("untimed", NOVEMBER[0]): (range(9, 25, 4), "wrong", (2, 1)),
+        ("untimed", NOVEMBER[1]): (range(25, 41, 4), "wrong", (2, 1)),
+        ("untimed", NOVEMBER[2]): (range(41, 49, 4), "split", None),
+    }
+    assert set(cells) == {(shape, day, rollups) for shape, day in pins for rollups in (True, False)}
+    assert all(raw["outcome"] != "unusable" for raw in cells.values())
+    for key, raw in cells.items():
+        _, outcome, row_counts = pins[key[:2]]
+        assert raw["outcome"] == outcome, key
+        if row_counts is not None:
+            assert (raw["trap_rows"], raw["gold_rows"]) == row_counts, key
+
+    # The report keeps only displayed handles. Capture the guard's full
+    # selection from the same raw fixture before the response caps it.
+    selections = []
+    guard = recent._guard_recent_day
+
+    def capture_guard(conn, day, *args, **kwargs):
+        guard(conn, day, *args, **kwargs)
+        selections.append(sorted(store_id for store_id, _ in day.raw.uncovered))
+
+    clock = boundary.FixtureClock()
+    pin_char_counter(monkeypatch)
+    monkeypatch.setattr(store, "time", SimpleNamespace(time=clock.now, perf_counter=perf_counter))
+    monkeypatch.setattr(recent, "datetime", boundary.ReadDateTime)
+    monkeypatch.setattr(recent, "_guard_recent_day", capture_guard)
+    visited = set()
+    for fixture in boundary.make_material(data["seed"]):
+        shape = fixture["shape"]
+        if not shape:
+            continue
+        name = f"{fixture['store']}-{shape}-raw"
+        with engine_context(
+            tmp_path / name, session_id=name, conversation_id=name, window=200_000,
+            context_threshold=0.99, large_output_externalization_enabled=False, embeddings_enabled=False,
+        ) as engine:
+            rows, _, _ = boundary._build(engine, fixture, "raw", clock, host_call)
+            for day in fixture["days"]:
+                start = datetime.fromisoformat(day).replace(tzinfo=UTC)
+                low, high = start.timestamp(), (start + timedelta(days=1)).timestamp()
+                expected_ids = list(pins[shape, day][0])
+                utc_ids = sorted(
+                    store_id for store_id, row in rows.items()
+                    if row["observed_at"] is not None and low <= row["observed_at"] < high
+                )
+                assert utc_ids == expected_ids, (shape, day)
+                visited.add((shape, day))
+                for rollups in (True, False):
+                    key = shape, day, rollups
+                    selections.clear()
+                    with monkeypatch.context() as setting:
+                        setting.setattr(engine._config, "temporal_rollups_enabled", rollups)
+                        response = boundary._call(engine, "lcm_recent", {"period": f"date:{day}", "limit": 25})
+                    assert selections == [expected_ids], key
+                    section, = response["sections"]
+                    uncovered = section["uncovered"]
+                    handles = uncovered["store_ids"]
+                    assert handles == expected_ids[-3:][::-1], key
+                    assert cells[key]["handles"] == sorted(handles), key
+                    assert uncovered["count"] == len(expected_ids), key
+                    assert section["omitted"] == len(expected_ids) - len(handles), key
+    assert visited == set(pins)
     assert "Replay raw lcm_recent uses event time" in markdown
 
 
