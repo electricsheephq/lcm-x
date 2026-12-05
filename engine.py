@@ -13983,7 +13983,9 @@ class LCMEngine(
             return
         tail = dict(kind="cold", store=self._store, hermes_home=str(self._hermes_home or ""), session_id=session_id,
                     conversation_id=conversation_id, source=source, view=copy.deepcopy(view),
-                    context_window_tokens=self._store.get_context_window_tokens(session_id), sidecars_only=sidecars_only)
+                    context_window_tokens=self._store.get_context_window_tokens(session_id))
+        if sidecars_only:  # Absent means False, so a full cold tail keeps main's shape.
+            tail["sidecars_only"] = True
         if fallback_lineage is not None:
             tail["fallback_lineage"] = fallback_lineage
         if not any(self._tail_key(old) == self._tail_key(tail) for old in self._pending_session_tails):
