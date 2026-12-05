@@ -61,6 +61,12 @@ class Fixture:
         self.root = root
         self.facts = [canary(i) for i in range(60)]
         self.facts[9]["correction_source"] = dict(value="8765432 because 9999999", row_index=19)
+        self.facts[9]["stale_history"] = [dict(value="8765433 because 9999999", row_index=29)]
+        self.facts[9]["versions"] = [
+            dict(value="8765434 because 9999999", row_index=39),
+            dict(value="8765435 because 9999999", row_index=49),
+            dict(value=self.facts[9]["value"], row_index=self.facts[9]["row_index"]),
+        ]
         for seed in (1, 2, 3):
             material = root / "material" / f"seed-{seed}"
             write(material / "facts.json", self.facts)
@@ -81,7 +87,7 @@ class Fixture:
     def replay(self, arm, seed):
         return self.output(arm, seed) / "lcmx-runs" / ARM / f"seed-{seed}" / "views"
 
-    def arm(self, arm, seed, pattern, *, depth=2, summary_text=None, unkeyed=()):
+    def arm(self, arm, seed, pattern, *, depth=2, summary_text=None, unkeyed=(), shallow_count=0):
         out = self.output(arm, seed)
         replay = self.replay(arm, seed)
         plain, opened = replay / "cp-304", replay / "views" / OPEN / "cp-304"
@@ -99,6 +105,7 @@ class Fixture:
             material_sha256=material_sha, summary_route=ROUTE,
             checkpoints={"304": dict(
                 status="OK", snapshot_sha256=SNAPSHOT,
+                route_bar=dict(checked=1 + bool(shallow_count), hits=[]),
                 views={ARM: dict(status="OK"), OPEN: dict(status="OK", total=dict(scored=10, correct=8))},
                 store=dict(manifest=manifest, isolation={OPEN: ISOLATION}),
             )},
@@ -109,13 +116,22 @@ class Fixture:
             events=[dict(summariser_calls=[dict(output_tokens=34)])],
         ))
         write(replay / "config.json", dict(summary_prompt_version=int(arm[1])))
+        segments = [token(f) if i in unkeyed else f'{f["id"]} {token(f)}'
+                    for i, f in enumerate(self.facts)]
         if summary_text is None:
-            summary_text = "; ".join(token(f) if i in unkeyed else f'{f["id"]} {token(f)}'
-                                     for i, f in enumerate(self.facts))
-        write(plain / "frozen-summaries.json", dict(nodes=[dict(node_id=7, summary=summary_text)]))
+            summary_text = "; ".join(segments[shallow_count:])
+        summaries = [dict(node_id=7, summary=summary_text)]
+        deep = dict(node_id=7, depth=depth)
+        shallow = dict(node_id=8, depth=1)
+        nodes = [deep]
+        if shallow_count:
+            summaries.append(dict(node_id=8, summary="; ".join(segments[:shallow_count])))
+            nodes.append(shallow)
+        write(plain / "frozen-summaries.json", dict(nodes=summaries))
         write(plain / "coverage.json", dict(
-            nodes=[dict(node_id=7, depth=depth)], frontier_node_ids=[7],
-            facts=[dict(id=f["id"], frontier=dict(node_id=7, depth=depth)) for f in self.facts],
+            nodes=nodes, frontier_node_ids=[node["node_id"] for node in nodes],
+            facts=[dict(id=f["id"], frontier=shallow if i < shallow_count else deep)
+                   for i, f in enumerate(self.facts)],
         ))
         pattern = pattern.ljust(len(self.facts), "A")
         rows = [
@@ -177,9 +193,10 @@ def edit_plain_rows(runs, arm, seed, change):
     path.write_text("".join(json.dumps(row) + "\n" for row in rows))
 
 
-def test_recorded_correction_is_stale(runs):
+@pytest.mark.parametrize("old", ["8765432", "8765433", "8765434", "8765435"],
+                         ids=["correction_source", "stale_history", "first_version", "prior_version"])
+def test_recorded_correction_is_stale(runs, old):
     fact = runs.facts[9]
-    old = fact["correction_source"]["value"].split(" because ")[0]
     edit_plain_rows(runs, "v3", 1, lambda rows: rows[9].update(answer=old))
     _, report, _ = runs.compare(1, direct=True)
     (miss,) = [row for row in report["arms"]["v3"]["misses"] if row["id"] == fact["id"]]
@@ -271,6 +288,27 @@ def test_positional_exactly_half_and_above(runs, keyed_losses, code, bar):
     assert result["delta"]["total_right"] == 19 - keyed_losses
 
 
+def test_depth_one_keyed_answer_counts_even_when_seed_fails_depth(runs):
+    runs.arm("v3", 1, "V", depth=1)
+    proc, report, _ = runs.compare(1, direct=True)
+    assert (proc.returncode, report["verdict"]["bar"]) == (3, "depth")
+    assert report["per_seed"][0]["eligible"] is False
+    arm = report["arms"]["v3"]
+    assert arm["counts"]["right_and_keyed"] == 1
+    assert arm["cross_tab"]["KEYED"]["right"] == 1
+
+
+def test_depth_one_ordered_gain_trips_positional_with_deeper_keyed_gain(runs):
+    runs.arm("v3", 1, "V" * 26, shallow_count=14, unkeyed=range(14))
+    for seed in (2, 3):
+        runs.arm("v3", seed, "")
+    result = assert_verdict(runs, 3, "positional")
+    assert result["delta"]["right_and_keyed"] == 12
+    assert result["delta"]["total_right"] == 26
+    assert result["right_delta_by_state"]["ORDERED"] == 14
+    assert result["positional_right_delta"] == 14
+
+
 @pytest.mark.parametrize("loss", [1, 2])
 def test_nonpositive_total_right_never_trips_positional(runs, loss):
     runs.arm("v1", 1, "A" + "V" * loss, unkeyed=range(1, 1 + loss))
@@ -305,7 +343,13 @@ def test_precedence(runs):
     ("isolation", "views.json", lambda d: d["checkpoints"]["304"]["store"].update(error="store failure")),
     ("prompt_version", "replay/config.json", lambda d: d.update(summary_prompt_version=1)),
     ("prompt_version", "replay/config.json", lambda d: d.clear()),
-    ("summariser", "views.json", lambda d: d["checkpoints"]["304"].update(route_bar=dict(hits=["fixture fault"]))),
+    ("summariser", "views.json", lambda d: d["checkpoints"]["304"]["route_bar"].update(hits=["fixture fault"])),
+    pytest.param("summariser", "views.json", lambda d: d["checkpoints"]["304"].pop("route_bar"),
+                 id="missing-route-bar"),
+    pytest.param("summariser", "views.json", lambda d: d["checkpoints"]["304"]["route_bar"].update(checked=0),
+                 id="no-route-checks-with-frozen-nodes"),
+    pytest.param("summariser", "views.json", lambda d: d["checkpoints"]["304"].update(status="SUMMARY_ROUTE_INVALID"),
+                 id="invalid-summary-route-without-hits"),
     ("frontier_evidence", "replay/cp-304/coverage.json", lambda d: d.pop("frontier_node_ids")),
 ])
 def test_integrity_gates_fail_independently(runs, gate, file, change):
@@ -317,6 +361,19 @@ def test_integrity_gates_fail_independently(runs, gate, file, change):
     failed = [row for row in report["per_seed"][0]["gates"]["v3"] if not row["ok"] and row["name"] != "depth"]
     assert [row["name"] for row in failed] == [gate]
     assert any(str(evidence).endswith(path.name) for evidence in failed[0]["evidence"])
+
+
+def test_zero_route_checks_allowed_when_no_summaries_exist(runs):
+    checkpoint = runs.replay("v3", 1) / "cp-304"
+    edit(checkpoint / "frozen-summaries.json", lambda d: d["nodes"].clear())
+    coverage = dict(nodes=[], frontier_node_ids=[], facts=[dict(id=f["id"], frontier=None) for f in runs.facts])
+    write(checkpoint / "coverage.json", coverage)
+    edit(runs.output("v3", 1) / "views.json",
+         lambda d: d["checkpoints"]["304"]["route_bar"].update(checked=0))
+    _, report, _ = runs.compare(1, direct=True)
+    gates = {gate["name"]: gate["ok"] for gate in report["per_seed"][0]["gates"]["v3"]}
+    assert gates["summariser"]
+    assert not gates["depth"]
 
 
 @pytest.mark.parametrize("change", [

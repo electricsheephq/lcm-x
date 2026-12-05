@@ -130,8 +130,7 @@ def frontier_states(coverage, frozen, facts, own):
             depth = visible[node_id]
             if depth != ref["depth"]:
                 return None, {}
-            states[fid] = ("ABSENT" if depth < 2 else
-                           frontier_state(texts[node_id], fact, own, by_kind[fact["class"]]))
+            states[fid] = frontier_state(texts[node_id], fact, own, by_kind[fact["class"]])
     except (AttributeError, KeyError, TypeError):
         return None, {}
     return max(visible.values(), default=-1), states
@@ -242,8 +241,9 @@ def read_arm(root, seed, label, facts, material_sha):
     statuses = {name: (cell or {}).get("status") for name, cell in view_names.items()}
     route = report.get("summary_route")
     healthy, failures = summary_health(replay, route)
-    route_hits = (checkpoint.get("route_bar") or {}).get("hits")
-    healthy = healthy and checkpoint.get("status") != "SUMMARY_ROUTE_INVALID" and not route_hits
+    route_bar = checkpoint.get("route_bar") or {}
+    route_checked = route_bar.get("checked")
+    route_hits = route_bar.get("hits")
     config_path = replay_path / "config.json"
     version = load_object(root / config_path).get(VERSION)
     version_ok = type(version) is int and version == int(label[1])
@@ -256,7 +256,11 @@ def read_arm(root, seed, label, facts, material_sha):
     own = {fact["id"]: value_tokens(fact["value"]) for fact in facts}
     stale = {fact["id"]: stale_tokens(fact) - own[fact["id"]] for fact in facts}
     coverage_path, frozen_path = plain / "coverage.json", plain / "frozen-summaries.json"
-    depth, states = frontier_states(load_object(root / coverage_path), load_object(root / frozen_path), facts, own)
+    frozen = load_object(root / frozen_path)
+    minimum_checked = 1 if frozen.get("nodes") else 0
+    healthy = (healthy and checkpoint.get("status") != "SUMMARY_ROUTE_INVALID" and route_hits == []
+               and type(route_checked) is int and route_checked >= minimum_checked)
+    depth, states = frontier_states(load_object(root / coverage_path), frozen, facts, own)
     results_path = plain / "results.jsonl"
     answers, complete = load_answers(load_rows(root / results_path), own.keys())
     open_results = [view_path(replay_path, name) / "results.jsonl" for name in summaries if name != ARM]
@@ -270,8 +274,8 @@ def read_arm(root, seed, label, facts, material_sha):
         gates.append(dict(name=name, ok=bool(ok), evidence=[str(path) for path in evidence], observed=observed))
 
     gate("view_statuses", set(statuses.values()) == {"OK"} and "error" not in report, VIEWS, statuses)
-    gate("summariser", healthy, (*VIEWS, replay_receipt),
-         dict(route=route, failed_calls=failures, route_hits=route_hits))
+    gate("summariser", healthy, (*VIEWS, replay_receipt, frozen_path),
+         dict(route=route, failed_calls=failures, route_checked=route_checked, route_hits=route_hits))
     gate("reader_pin", reader_pin(report.get("reader"), readbacks), (*VIEWS, *view_receipts), readbacks)
     gate("isolation", isolation, (*VIEWS, manifest_path, *view_receipts, *open_results),
          dict(snapshot_sha256=checkpoint.get("snapshot_sha256"), clone_cleanup_faults=clone_faults,
