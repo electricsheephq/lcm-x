@@ -398,7 +398,6 @@ def test_all_tools_after_compaction(tmp_path, monkeypatch):
         leaf_chunk_tokens=400,  # Produce enough small leaves to reach the default merge fan-in.
         l3_truncate_tokens=64,  # Put each leaf above the verbatim-source shortcut.
         summary_prefix_target_tokens=75,  # Leave room for the condensed prefix to finish the sweep.
-        rollup_builds_per_pass=4,  # Build both days, the week and the month in one pass, so each kind is checked.
     ) as engine:
         leaves, merged = _compact(engine, store_clock, summary_replies)
         _assert_embedding_catchup(engine, leaves)

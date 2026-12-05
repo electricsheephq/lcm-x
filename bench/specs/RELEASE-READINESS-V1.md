@@ -398,6 +398,16 @@ and the opt-in embedding privacy filter for its redaction and placeholder checks
 invalid pattern catalog to prove lcm_recall raises, the proactive counter increments, status exposes
 privacy_policy_errors, and assembly never breaks. Its negative control checks recall on the cloud-default matrix engine.
 
+The `auto-catchup` battery exercises the default install path. Its engine sets only the database
+path, enables embeddings, and selects the provider and model. All other settings use product defaults,
+with embedding privacy off. One bind, no manual command. It checks that both profiles register with
+revision `privacy:off` and have vectors, that the summary, a raw message chunk, and the raw recall query
+are dispatched byte for byte, that stored rows are lossless, and that no privacy placeholder is dispatched.
+The result is PASS or FAIL.
+
+The cloud matrix and the three manual batteries turn automatic catch-up off because their manual
+commands would otherwise compete with the background worker for the backfill lease.
+
 On 2026-11-19 the release manager ruled that Phase A uses the shipped v0.30.1 filter-off default for
 the cloud matrix and recall control (#2977), with the filter enabled on separate engines for the planted-secret
 and durable-redaction batteries.

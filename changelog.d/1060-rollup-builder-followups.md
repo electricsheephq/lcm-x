@@ -1,0 +1,5 @@
+- Fix: Weekly and monthly rollups recheck daily coverage before publishing. A merge that adds a closed content day during summarization can defer the aggregate and seed the missing daily.
+- Fix: Restoring unchanged rollup text respects the current token ceiling for its period.
+- Fix: Rollup maintenance accepts periods at their closing instant, keeps catch-up requests tied to their originating database, and logs dropped catch-up requests and seeds.
+- Fix: Stateless `lcm_recent` reads skip background rollup requests.
+- Changed: Automatic rollup passes reserve their build slots for rows that start summarization. Restores share the pass's time budget.

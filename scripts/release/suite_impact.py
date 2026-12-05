@@ -14,6 +14,9 @@ ROOT = Path(__file__).resolve().parents[2]
 MAP = ROOT / "bench/specs/test-impact-map.json"
 KEYS = "version glob_rules inputs path_sets fail_closed_paths ignored_paths mechanisms suites".split()
 Decision = namedtuple("Decision", "changed_mechanisms fail_closed unmapped verdicts")
+# GitHub runs these at every v* tag whatever changed, so a SKIP only means their inputs did not change
+# (bench/specs/test-impact-map.md, output format).
+TAG_RUN_SUITES = frozenset({"release-yml", "plugin-payload"})
 
 
 class MapError(Exception):
@@ -125,6 +128,7 @@ def main():
     parser.add_argument("head")
     parser.add_argument("--input", action="append", default=[])
     parser.add_argument("--map", type=Path, default=MAP)
+    parser.add_argument("--notes", action="store_true", help="print only the skip lines for release notes")
     try:
         args = parser.parse_args()
         if not args.base.strip() or not args.head.strip():
@@ -143,16 +147,27 @@ def main():
         return 2
     except (subprocess.CalledProcessError, SystemExit) as exc:
         return 0 if isinstance(exc, SystemExit) and exc.code == 0 else 1
-    print(f"test-impact {revision}: {len(paths)} changed paths")
-    for path in decision.unmapped:
-        print(f"UNMAPPED {path}: no row covers it; every mapped suite runs (fail closed)")
-    for path in decision.fail_closed:
-        print(f"FAIL-CLOSED {path}: hub or unassigned product file; every mapped suite runs")
     order = ("RUN", "SKIP", "MANUAL")
-    for sid, verdict, reason in sorted(decision.verdicts, key=lambda row: order.index(row[1])):
-        print(f"{verdict} {sid}: {reason}")
-    counts = Counter(verdict for _, verdict, _ in decision.verdicts)
-    print("counts:", *(f"{status.lower()}={counts[status]}" for status in order), f"unmapped_paths={len(decision.unmapped)}")
+    if not args.notes:
+        print(f"test-impact {revision}: {len(paths)} changed paths")
+        for path in decision.unmapped:
+            print(f"UNMAPPED {path}: no row covers it; every mapped suite runs (fail closed)")
+        for path in decision.fail_closed:
+            print(f"FAIL-CLOSED {path}: hub or unassigned product file; every mapped suite runs")
+        for sid, verdict, reason in sorted(decision.verdicts, key=lambda row: order.index(row[1])):
+            print(f"{verdict} {sid}: {reason}")
+
+    for sid, verdict, _ in decision.verdicts:
+        if verdict == "SKIP":
+            if sid in TAG_RUN_SUITES:
+                print(f"suite {sid} runs at every v* tag; inputs unchanged in this range")
+            else:
+                print(f"suite {sid} skipped: nothing it measures changed")
+
+    if not args.notes:
+        counts = Counter(verdict for _, verdict, _ in decision.verdicts)
+        print("counts:", *(f"{status.lower()}={counts[status]}" for status in order),
+              f"unmapped_paths={len(decision.unmapped)}")
 
 
 if __name__ == "__main__":

@@ -81,7 +81,11 @@ def test_carrier_only_view_keeps_head_and_user(
         if node_ids:
             _, covered_ids = complete_summary_coverage(store.connection, sorted(node_ids), [source_id])
             covers_user = source_id in covered_ids
-        assert node.node_id in node_ids or covers_user, engine.last_compression_status
+        covers_old = False
+        if node_ids:
+            _, old_ids = complete_summary_coverage(store.connection, sorted(node_ids), [covered_user, covered_reply])
+            covers_old = {covered_user, covered_reply} <= set(old_ids)
+        assert node.node_id in node_ids or covers_old, engine.last_compression_status
         assert returned_user or covers_user
         assert result[0]["role"] == "user" and verify_summary_prefix(
             result[0]["content"], engine._dag.get_node, lambda owner: owner == "S"

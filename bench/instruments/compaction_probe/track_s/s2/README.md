@@ -14,7 +14,10 @@ only the abstention string the batch format offers triggers a re-ask. A plain an
 that abstains in other words is not re-asked and is counted under "wrong but not
 re-asked" in the second-pass report (the plain view's scorecard gives its class). Compare
 paired open outputs with runs using this protocol. The `sol-low` reader runs at low effort
-unless `S2_READER_EFFORT=medium` is set; the read-back must match the effort requested. A paired
+unless `S2_READER_EFFORT=medium` is set. The paired open views use a second
+reader under `second-pass-reader-scratch` whose `S2_SECOND_PASS_READER_EFFORT`
+defaults to the plain reader's effort (low or medium). Each reader checks its
+own CLI model/effort read-back and the run summary records both by checkpoint. A paired
 open view's reader calls and usage cover its second pass only; the copied answers' cost
 stays with the plain view.
 The open view offers ten tools named by the product's tool descriptions and
@@ -70,6 +73,28 @@ open arms use public tools on a fresh clone per batch. Paired open arms clone
 per re-asked probe and again on retry, with the remaining tool budget.
 `results.jsonl`, `summary.json`,
 `config.json`, assembled contexts, answers, continuity and engine logs remain run outputs.
+
+For paired v3 checkpoints the driver reads coverage from the frozen store in
+read-only mode. It maps each scheduled transcript row to its stored message by
+content, including the frozen payload for an externalized tool result. It
+follows source edges from the leaf to a node actually rendered in the view and
+writes node and per-fact coverage to `coverage.json` for each store-backed view.
+The arm checkpoint's `frozen-summaries.json` preserves the full text of every
+node, including ancestors that no longer appear in the rendered view. Gold
+matching ignores case, punctuation, and whitespace, and takes the value before
+a trailing reason.
+
+`--lane codex:<model>[:<effort>]` and `--lane claude:<model>` select the summary
+route separately from the reader. Paired runs, deep arms, and explicit CLI
+route forms record the resolved route in the summary. Per-call receipts record
+the actual effort used by Codex. With the fake lane,
+`S2_FAKE_SUMMARY_FILL=1` preserves the synthetic fact lines in the request and
+pads to about 75% of the requested summary size at four characters per token;
+a value between 0 and 1 pads to that share instead.
+`S2_FAKE_SUMMARY_RATIO=<leaf>:<merge>` sizes each summary from its input instead:
+input over the leaf ratio for a leaf, over the merge ratio for a merge (a call
+whose input holds earlier fake summaries). Set one of the two, not both.
+Their observed depth covers the offline experiment only.
 
 `prefix60k.py <material-seed-dir>` freezes the first eligible 60k-token workload row
 once and refuses to overwrite it. `--prefix60k` replays that frozen workload without

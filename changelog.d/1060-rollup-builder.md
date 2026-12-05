@@ -1,0 +1,1 @@
+- Temporal rollups build closed UTC periods in the background after session bind, new leaf summaries, or recent-history requests. Merges leave published rollups ready, and automatic builds reuse unchanged text and observe a per-period cooldown (#1060).
