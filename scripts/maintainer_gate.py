@@ -139,6 +139,7 @@ NON_TURN_PATH_FILES = {
     "recall_delivery.py",  # Explicit recall; proactive assembly defaults off.
     "recall_session.py",  # Default-off session delivery for explicit recall only.
     "recent.py",  # Explicit recent-history tool response only.
+    "day_sources.py",  # Read-only source selection for the explicit recent-history tool.
     "requirements_compiler.py",  # Default-off pre-answer compilation.
     "retrieval_context.py",  # Retrieval-reader connection bindings only.
     "retrieval_core.py",  # Explicit retrieval; proactive assembly defaults off.
