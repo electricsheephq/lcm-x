@@ -36,7 +36,8 @@ for _index in ('messages_fts', 'messages_fts_stem', 'nodes_fts'):
     for _suffix in ('data', 'idx', 'content', 'docsize', 'config'):
         TABLES[f'{_index}_{_suffix}'] = 'full-text'
 METADATA = {**dict.fromkeys(('capture:forgotten:', 'capture:compact:', 'capture:fork:',
-                            'capture:local_gc:', 'rotation_predecessor_session:'), 'session'),
+                            'capture:local_gc:', 'rotation_predecessor_session:',
+                            'r3a_event_refresh:'), 'session'),
             **dict.fromkeys(('capture:cursor:', 'capture:pending:', 'capture:ended:'), 'lineage')}
 LINEAGES = ('claude-code:',)
 # Copy markers of removed rows and, while something is being forgotten, markers whose own row is gone (an older

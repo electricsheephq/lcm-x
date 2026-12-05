@@ -212,6 +212,7 @@ def test_current_shape_round_trip_and_column_order_unchanged(tmp_path):
             "node_id", "session_id", "depth", "summary", "token_count",
             "source_token_count", "source_ids", "source_type", "created_at",
             "expand_hint", "earliest_at", "latest_at",
+            "event_earliest_at", "event_latest_at", "event_span_state",
         ]
         assert dag.connection.row_factory is None
     finally:

@@ -17,6 +17,9 @@ from tests.test_cloud_copy import (COPY, PREFIX, ROOT, capture_store, checked, e
                                   fingerprint, fixture as capture_fixture, grow, pub)
 
 
+V2_DIGEST = 'sha256:3818b2f6eebec8b3d6e00707ebc2b46e70c970f039671e79c0bdfa94dc0abac0'
+
+
 @pytest.fixture
 def fixture(tmp_path):
     return capture_fixture.__wrapped__(tmp_path)
@@ -63,6 +66,8 @@ def test_A1_rebuild(fixture, tmp_path):
 
 
 def test_v2_restores_v1_replica(fixture, tmp_path, monkeypatch):
+    monkeypatch.setattr(cp, 'CONTRACT_VERSION', 2)
+    monkeypatch.setattr(cp, 'CONTRACT_DIGEST', V2_DIGEST)
     with closing(sqlite3.connect(fixture[0] / 'lcm.db')) as conn, conn:
         conn.execute('DROP INDEX idx_msg_session_tool_call')
     with monkeypatch.context() as old:
@@ -77,6 +82,8 @@ def test_v2_restores_v1_replica(fixture, tmp_path, monkeypatch):
 
 
 def test_v1_refuses_v2_replica(fixture, tmp_path, monkeypatch):
+    monkeypatch.setattr(cp, 'CONTRACT_VERSION', 2)
+    monkeypatch.setattr(cp, 'CONTRACT_DIGEST', V2_DIGEST)
     assert pub(fixture)['stamp']['contract']['version'] == 2
     monkeypatch.setattr(cp, 'CONTRACT_VERSION', 1)
     fixture[1].calls.clear()

@@ -130,6 +130,7 @@ _MESSAGE_SELECT_COLUMN_COUNT = len(_MESSAGE_SELECT_COLUMNS.split(","))
 _UNKNOWN_SOURCE = "unknown"
 _EVENT_TIME_FLOOR = 946684800
 _EVENT_TIME_LATE_TOLERANCE_S = 300
+_EVENT_REFRESH_KEY_PREFIX = "r3a_event_refresh:"
 
 
 def _message_event_time_sql(prefix: str = "", *, has_observed_at: bool = True) -> str:
@@ -141,6 +142,16 @@ def _message_event_time_sql(prefix: str = "", *, has_observed_at: bool = True) -
         f"CASE WHEN {observed_at} IS NOT NULL AND {observed_at} >= {_EVENT_TIME_FLOOR} "
         f"AND {observed_at} <= {timestamp} + {_EVENT_TIME_LATE_TOLERANCE_S} "
         f"THEN {observed_at} ELSE {timestamp} END"
+    )
+
+
+def _record_event_refresh(conn: sqlite3.Connection, session_id: str, store_id: int) -> None:
+    conn.execute(
+        """INSERT INTO metadata (key, value) VALUES (?, ?)
+           ON CONFLICT(key) DO UPDATE SET value = MAX(
+               COALESCE(CAST(metadata.value AS INTEGER), 0), CAST(excluded.value AS INTEGER)
+           )""",
+        (_EVENT_REFRESH_KEY_PREFIX + session_id, store_id),
     )
 
 
@@ -2361,6 +2372,15 @@ class MessageStore:
                 "WHERE store_id = ? AND observed_at IS NULL",
                 (float(observed_at), int(store_id)),
             )
+            if cur.rowcount > 0:
+                updated = self._conn.execute(
+                    "SELECT store_id, session_id, observed_at FROM messages WHERE store_id = ?",
+                    (int(store_id),),
+                ).fetchone()
+                if updated is not None:
+                    updated_id, session_id, stored_stamp = updated
+                    if stored_stamp is not None:
+                        _record_event_refresh(self._conn, session_id, updated_id)
             self._commit()
             return cur.rowcount > 0
 
@@ -2369,12 +2389,25 @@ class MessageStore:
         rows = [(float(stamp), int(store_id)) for store_id, stamp in pairs]
         if not rows:  # no commit: an empty pass must not commit a caller's open transaction (the per-row loop did not)
             return 0
+
         def write():
-            return self._conn.executemany(
-                "UPDATE messages SET observed_at = ?, observed_at_source = 'host_message_timestamp' "
-                "WHERE store_id = ? AND observed_at IS NULL",
-                rows,
-            ).rowcount
+            refresh = {}
+            filled = 0
+            for row in rows:
+                updated = self._conn.execute(
+                    "UPDATE messages SET observed_at = ?, observed_at_source = 'host_message_timestamp' "
+                    "WHERE store_id = ? AND observed_at IS NULL RETURNING store_id, session_id, observed_at",
+                    row,
+                ).fetchone()
+                if updated is not None:
+                    filled += 1
+                    store_id, session_id, observed_at = updated
+                    if observed_at is not None:
+                        refresh[session_id] = max(refresh.get(session_id, store_id), store_id)
+            for session_id, store_id in refresh.items():
+                _record_event_refresh(self._conn, session_id, store_id)
+            return filled
+
         with self._write_lock:
             if self._transaction_owner.owns_connection(self._conn):
                 return write()

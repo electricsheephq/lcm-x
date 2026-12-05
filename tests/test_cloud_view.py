@@ -249,6 +249,15 @@ def test_a3_unsupported_key(world, kind):
     assert cv.build(home, COPY)['code'] == 'view_unsupported_key'
 
 
+@pytest.mark.parametrize('session, expected', [(H, []), (V, [('1',)])], ids=['forgotten', 'kept'])
+def test_event_refresh_metadata_follows_session(world, session, expected):
+    _, copy, _ = world
+    key = 'r3a_event_refresh:' + session
+    sql(copy / 'gen-1/lcm.db', 'INSERT INTO metadata VALUES (?,?)', (key, '1'))
+    folder, _ = built(world)
+    assert sql(folder / 'lcm.db', 'SELECT value FROM metadata WHERE key=?', (key,)) == expected
+
+
 def test_a3_summary_spans(world):
     home, copy, ids = world
     sql(copy / 'gen-1/lcm.db', 'UPDATE summary_nodes SET source_ids=? WHERE session_id=? AND depth=0', (json.dumps([ids[H][0]]), V))
