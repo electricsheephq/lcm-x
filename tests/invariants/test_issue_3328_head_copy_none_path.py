@@ -212,7 +212,7 @@ def test_addressed_verdict_does_not_remove_u_from_stamp_carrier(rotation, uid_mo
     actual = (_occurrences(_prompt(engine, view), head, original),
               _occurrences(engine._assemble_context(None, deepcopy(view), persist=False), head, original))
     record_property("head_and_user", str(actual))
-    assert actual[0][1] >= 2 and actual[1][1] >= 2
+    assert actual[0][1] == 2 and actual[1][1] == 2  # U and the distinct child, as on the base
 
 
 @pytest.mark.parametrize("rotation", ["address_stamped", "stamp"], indirect=True)
