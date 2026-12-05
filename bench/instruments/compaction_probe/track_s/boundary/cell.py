@@ -20,6 +20,9 @@ from .material import EVENT_ID, REPLAY_WRITE_TIME, make_material
 TOOLS = ("lcm_grep", "lcm_recall", "lcm_recent")
 LEVELS = ("raw", "compacted")
 BAD = {"split", "wrong", "unusable"}
+# Empty evidence cannot make a cell exact. Keep any observed wrong-day result.
+OUTCOME_ORDER = ("exact", "empty", "split", "wrong", "unusable")
+REFERENCE_GAPS = ("reference_vacuous", "reference_incomplete")
 QUERY = "Deployed"
 SEARCH_ARGS = {
     "lcm_grep": dict(query=QUERY, limit=100, mode="full_text", content_scope="history"),
@@ -27,7 +30,7 @@ SEARCH_ARGS = {
 }
 READ_TIME = datetime(2026, 12, 5, 12, tzinfo=UTC)
 CELL_KEYS = ("store", "shape", "level", "day", "tool", "rollups")
-PENDING_VERDICT = "PASS on lcm_grep and lcm_recall; lcm_recent PENDING the local-day setting"
+RECENT_PENDING = "lcm_recent PENDING the local-day setting"
 
 
 class FixtureClock:
@@ -267,6 +270,7 @@ def score_summaries(response, tool, summaries, window, rollup_sources=None, *, r
             else:
                 contained.update(ids)
     missing, extra = expected - returned, returned - overlapping
+    unreferenced = (returned & overlapping) - reference_ids
     covered = {key for key in missing if catalog[key].get("depth", 0) >= 1
                and _covered_by_children(catalog[key], catalog, returned, window)}
     missing -= covered
@@ -277,8 +281,12 @@ def score_summaries(response, tool, summaries, window, rollup_sources=None, *, r
         relation = "missing"
     elif extra:
         relation = "extra"
+    elif unreferenced:
+        relation = "reference_incomplete"
+    elif not expected:
+        relation = "reference_vacuous"
     if not missing and not extra:
-        outcome = "exact"
+        outcome = "exact" if relation == "equal" else relation
     elif len(extra) > len(returned & overlapping):
         outcome = "wrong"
     else:
@@ -286,7 +294,16 @@ def score_summaries(response, tool, summaries, window, rollup_sources=None, *, r
     return dict(outcome=outcome, relation=relation, gold=sorted(expected), returned=sorted(returned),
                 missing=sorted(missing), extra=sorted(extra), covered_by_children=sorted(covered),
                 carried=sorted(straddled - contained),
-                event_ids=sorted(event_ids))
+                event_ids=sorted(event_ids), reference_vacuous=not expected,
+                reference_incomplete=bool(unreferenced), unreferenced=sorted(unreferenced))
+
+
+def combine_outcomes(raw, summary):
+    """Keep raw evidence and any summary failure supported by the response."""
+    outcome = summary["outcome"]
+    if outcome in REFERENCE_GAPS:
+        return raw
+    return max(raw, outcome, key=OUTCOME_ORDER.index)
 
 
 def _call(engine, tool, args):
@@ -296,7 +313,21 @@ def _call(engine, tool, args):
     return response
 
 
+def _reference_truncated(response, tool, limit):
+    returned = len(_tool_rows(response, tool))
+    total_key = "total_sections" if tool == "lcm_recent" else "total_results"
+    return (returned >= limit or response.get(total_key, returned) > returned
+            or bool(response.get("has_more") or response.get("truncated") or response.get("response_cap_truncated")))
+
+
 def _arms(engine, fixture, level, rows, summaries, rollups_off, patch):
+    from hermes_lcm import tools
+
+    reference_limits = {
+        "lcm_grep": tools._LCM_GREP_HARD_LIMIT_CAP,
+        "lcm_recall": tools._LCM_RECALL_LIMIT_CAP,
+        "lcm_recent": tools._LCM_RECENT_HARD_LIMIT_CAP,
+    }
     rollup_sources = {}
     if level == "compacted":
         for rollup_id, node_id in engine._dag.connection.execute(
@@ -307,17 +338,20 @@ def _arms(engine, fixture, level, rows, summaries, rollups_off, patch):
     recent_responses = {}
     references = {}
     for tool, rollups in variants:
+        limit = reference_limits[tool]
         if tool == "lcm_recent":
             with patch.context() as setting:
                 setting.setattr(engine._config, "temporal_rollups_enabled", rollups or rollups_off)
                 recent_responses[rollups] = {
                     day: _call(engine, tool, {"period": f"date:{day}", "limit": 25}) for day in fixture["days"]
                 }
-            responses = recent_responses[rollups].values()
+                responses = [_call(engine, tool, {"period": f"date:{day}", "limit": limit}) for day in fixture["days"]]
         else:
-            responses = [_call(engine, tool, SEARCH_ARGS[tool].copy())]
-        references[tool, rollups] = {key for response in responses
-                                     for _, keys in _summary_hits(response, tool, rollup_sources) for key in keys}
+            responses = [_call(engine, tool, dict(SEARCH_ARGS[tool], limit=limit))]
+        reference_ids = {key for response in responses
+                         for _, keys in _summary_hits(response, tool, rollup_sources) for key in keys}
+        truncated = any(_reference_truncated(response, tool, limit) for response in responses)
+        references[tool, rollups] = reference_ids, limit, truncated
     for day in fixture["days"]:
         gold = {event["id"] for event in fixture["events"] if event["day"] == day}
         traps = {event["id"] for event in fixture["events"]} - gold
@@ -325,7 +359,7 @@ def _arms(engine, fixture, level, rows, summaries, rollups_off, patch):
         windows = {"U": tuple(value.replace("+00:00", "Z") for value in day_bounds(day, "Etc/UTC")), "L": local}
         for tool, rollups in variants:
             arms = {}
-            reference = references[tool, rollups]
+            reference_ids, limit, truncated = references[tool, rollups]
             for arm, bounds in windows.items():
                 if tool == "lcm_recent":
                     if arm == "L":
@@ -336,36 +370,59 @@ def _arms(engine, fixture, level, rows, summaries, rollups_off, patch):
                     args = dict(SEARCH_ARGS[tool], time_from=bounds[0], time_to=bounds[1])
                     response = _call(engine, tool, args)
                 low, high = _timestamps(bounds)
-                has_rows = level == "raw" and any(low <= row["timestamp"] <= high for row in rows.values())
+                row_time = "observed_at" if tool == "lcm_recent" and fixture["shape"] else "timestamp"
+                has_rows = level == "raw" and any(
+                    stamp is not None and low <= stamp <= high for stamp in (row[row_time] for row in rows.values())
+                )
                 raw = score_raw(response, tool, rows, gold, traps, day_has_rows=has_rows)
                 score = {"outcome": raw["outcome"], "raw": raw, "bounds": bounds}
                 if level == "compacted":
                     scored = score_summaries(response, tool, summaries, _timestamps(local), rollup_sources,
-                                             reference_ids=reference)
+                                             reference_ids=reference_ids)
                     scored["carried"] = sorted(set(scored["carried"]) - set(raw["returned"]))
-                    score.update(summaries=scored, outcome=scored["outcome"])
+                    score.update(summaries=scored, outcome=combine_outcomes(raw["outcome"], scored))
                 if tool == "lcm_recent":
                     score.update(served=response.get("mode", "summaries_and_messages"), reasons=_recent_reasons(response),
                                  coverage=response.get("coverage"))
                 arms[arm] = score
             arms["S"] = {"outcome": "NOT_BUILT"}
             yield dict(store=fixture["store"], shape=fixture["shape"], level=level,
-                       day=day, tool=tool, rollups=rollups, reference_ids=sorted(reference), arms=arms)
+                       day=day, tool=tool, rollups=rollups, reference_ids=sorted(reference_ids),
+                       reference_limit=limit, reference_truncated=truncated, arms=arms)
+
+
+def _local_arm(cell):
+    setting_available = cell["arms"].get("S", {}).get("outcome", "NOT_BUILT") != "NOT_BUILT"
+    return "S" if cell["tool"] == "lcm_recent" or setting_available else "L"
 
 
 def pass_rule(cells):
     """Apply the ruling by tool and level, retaining every failure and pending cell."""
     failures, pending = [], []
+    gaps = {flag: [] for flag in REFERENCE_GAPS}
+    summary_tested = {}
+    evaluated_tools = set()
     for cell in cells:
         key = {field: cell.get(field) for field in CELL_KEYS}
         arms = cell["arms"]
-        setting_available = arms.get("S", {}).get("outcome", "NOT_BUILT") != "NOT_BUILT"
-        local_arm = "S" if cell["tool"] == "lcm_recent" or setting_available else "L"
+        local_arm = _local_arm(cell)
+        for arm, score in arms.items():
+            if (summary := score.get("summaries")) is None:
+                continue
+            flags = [flag for flag in REFERENCE_GAPS if summary[flag]]
+            for flag in flags:
+                gaps[flag].append(dict(key, arm=arm))
+            if not key["shape"] and arm in {"U", local_arm}:
+                group = (cell["tool"], arm)
+                summary_tested[group] = summary_tested.get(group, False) or not flags
+        if key["shape"]:
+            continue
         u = arms["U"]["outcome"]
         local = arms[local_arm]["outcome"]
         if local == "NOT_BUILT":
             pending.append({**key, "outcome": "PENDING"})
             continue
+        evaluated_tools.add(cell["tool"])
         failed_rules = []
         if u in BAD and local != "exact":
             failed_rules.append("i")
@@ -374,8 +431,19 @@ def pass_rule(cells):
         if cell["store"] == "UTC" and (u != "exact" or local != "exact"):
             failed_rules.append("iii")
         failures.extend(dict(key, rule=rule, U=u, local_arm=local_arm, local=local) for rule in failed_rules)
-    verdict = "FAIL" if failures else PENDING_VERDICT if pending else "PASS"
-    return dict(verdict=verdict, failures=failures, pending=pending)
+    untested = [dict(tool=tool, arm=arm) for (tool, arm), tested in sorted(summary_tested.items()) if not tested]
+    untested_tools = {item["tool"] for item in untested}
+    verdict = "FAIL" if failures else "PASS"
+    if not failures and (pending or untested):
+        labels = [f"{tool} ({'rows; summaries UNTESTED' if tool in untested_tools else 'rows and summaries'})"
+                  for tool in TOOLS if tool in evaluated_tools]
+        verdict = "PASS on " + " and ".join(labels)
+        if pending:
+            verdict += "; " + RECENT_PENDING
+    summary_level = (f"summary level: {len(gaps['reference_vacuous'])} cells vacuous, "
+                     f"{len(gaps['reference_incomplete'])} incomplete (listed)")
+    return dict(verdict=verdict, failures=failures, pending=pending, summary_level=summary_level,
+                summary_untested=untested, **gaps)
 
 
 def _replay_result(cells, shape):
@@ -441,14 +509,18 @@ def _offline_report(scratch, seed):
                     builds.append(dict(store=fixture["store"], shape=fixture["shape"], level=level,
                                        roles=roles, summaries=summaries))
                     cells.extend(_arms(engine, fixture, level, rows, summaries, rollups_off, patch))
-    result = pass_rule(cell for cell in cells if cell["shape"] is None)
+    result = pass_rule(cells)
     return dict(result, seed=seed, builds=builds, cells=cells,
                 replay={shape: _replay_result(cells, shape) for shape in ("timed", "untimed")})
 
 
 def _counts(cells):
-    counts = Counter((cell["arms"]["U"]["outcome"], cell["arms"]["L"]["outcome"]) for cell in cells)
-    return ", ".join(f"U {u} → L {local}: {count}" for (u, local), count in sorted(counts.items()))
+    counts = Counter()
+    for cell in cells:
+        arm = _local_arm(cell)
+        counts[cell["arms"]["U"]["outcome"], arm, cell["arms"][arm]["outcome"]] += 1
+    return ", ".join(f"U {u} → {arm} {'PENDING' if local == 'NOT_BUILT' else local}: {count}"
+                     for (u, arm, local), count in sorted(counts.items()))
 
 
 def _level_counts(report, level):
@@ -456,10 +528,34 @@ def _level_counts(report, level):
     return {tool: _counts(cell for cell in cells if cell["tool"] == tool) for tool in TOOLS}
 
 
+def _verdict_lines(report):
+    yield report["verdict"]
+    yield report["summary_level"]
+    for item in report["summary_untested"]:
+        yield f"{item['tool']} summaries UNTESTED under {item['arm']}"
+    if report["pending"] and report["verdict"] == "FAIL":
+        yield RECENT_PENDING
+
+
+def _tool_label(cell):
+    tool = cell["tool"]
+    if cell["rollups"] is not None:
+        tool += " (on)" if cell["rollups"] else " (off)"
+    return tool
+
+
 def _markdown(report):
-    lines = ["# Track S day-boundary cell", "", f"**{report['verdict']}**", ""]
-    if report["pending"]:
-        lines += [f"**lcm_recent PENDING the local-day setting** ({len(report['pending'])} cells)", ""]
+    verdict, *details = _verdict_lines(report)
+    lines = ["# Track S day-boundary cell", "", f"**{verdict}**", "", *details, ""]
+    for flag in REFERENCE_GAPS:
+        lines += [f"**{flag}**", ""]
+        if not report[flag]:
+            lines.append("- None")
+        for cell in report[flag]:
+            store = " ".join(filter(None, (cell["store"], cell["shape"])))
+            lines.append(f"- {store} {cell['day']} {_tool_label(cell)} {cell['arm']}")
+        lines.append("")
+    lines += ["Replay raw lcm_recent uses event time to place rows in the asked UTC day.", ""]
     for shape, result in report["replay"].items():
         issue = " (issue #1978)" if shape == "untimed" else ""
         lines.append(f"- Replay {shape}: **{result['verdict']}**{issue}")
@@ -470,18 +566,21 @@ def _markdown(report):
                       for build in report["builds"] if build["level"] == level)
         lines += ["", f"## {title}", "", f"{content} stored items across {len(cells)} cells, including replay.", ""]
         lines.extend(f"- {tool}: {counts}" for tool, counts in _level_counts(report, level).items())
-        lines += ["", "| Store | Day | Tool | Arm | Outcome | Gold | Missing | Extra | Carried |",
-                  "| --- | --- | --- | --- | --- | --- | --- | --- | --- |"]
+        headings = ["Store", "Day", "Tool", "Arm", "Outcome"]
+        if level == "compacted":
+            headings.extend(["Raw outcome", "Summary outcome"])
+        headings.extend(["Gold", "Missing", "Extra", "Carried"])
+        lines += ["", "| " + " | ".join(headings) + " |", "| " + " | ".join(["---"] * len(headings)) + " |"]
         for cell in cells:
             store = " ".join(filter(None, (cell["store"], cell["shape"])))
-            tool = cell["tool"]
-            if cell["rollups"] is not None:
-                tool += " (on)" if cell["rollups"] else " (off)"
             for arm, result in cell["arms"].items():
                 score = result.get(score_key, {})
-                columns = [" ".join(map(str, score.get(field, []))) or "—"
-                           for field in ("gold", "missing", "extra", "carried")]
-                lines.append("| " + " | ".join([store, cell["day"], tool, arm, result["outcome"], *columns]) + " |")
+                columns = [store, cell["day"], _tool_label(cell), arm, result["outcome"]]
+                if level == "compacted":
+                    columns.extend(result.get(part, {}).get("outcome", "—") for part in ("raw", "summaries"))
+                columns.extend(" ".join(map(str, score.get(field, []))) or "—"
+                               for field in ("gold", "missing", "extra", "carried"))
+                lines.append("| " + " | ".join(columns) + " |")
     if report["failures"]:
         lines += ["", "## Failures", ""]
         for failure in report["failures"]:
@@ -500,9 +599,7 @@ def main(argv=None):
         report = _offline_report(Path(temp), args.seed)
     (args.out / "boundary.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
     (args.out / "boundary.md").write_text(_markdown(report), encoding="utf-8")
-    print(report["verdict"])
-    if report["pending"] and report["verdict"] == "FAIL":
-        print("lcm_recent PENDING the local-day setting")
+    print(*_verdict_lines(report), sep="\n")
     for level in LEVELS:
         for tool, counts in _level_counts(report, level).items():
             print(f"{level} {tool}: {counts}")

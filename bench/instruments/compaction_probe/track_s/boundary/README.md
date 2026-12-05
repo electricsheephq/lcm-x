@@ -29,16 +29,30 @@ spans, and replay role counts. `boundary.md` lists the misses beside the gold
 for raw rows and compacted summaries. Raw coverage uses event IDs. Summary
 coverage uses the event span of the descendant messages and records
 straddling content separately. Each cell records the reference summary IDs from
-the same query without time bounds (or the union of all asked UTC days for each
-`lcm_recent` rollup mode), and only reference summaries that overlap the asked
-local day contribute to gold. Each tool's local arm must repair UTC splits,
-wrong days and unusable results without making an exact UTC result bad. The
-UTC control must be exact under both arms. The CLI exit status records report
+the same query without time bounds, using the tool's maximum limit. Because
+`lcm_recent` requires a period, its reference is the union of calls for all
+asked UTC days in each rollup mode. The report records the limit and flags
+truncation when the tool signals it, reports more results, or returns a full
+page.
+
+Only reference summaries that overlap the asked local day contribute to gold.
+The report lists each arm with empty gold as `reference_vacuous` and each arm
+that returns an in-day summary absent from the reference as
+`reference_incomplete`. Both flags rule out an exact summary score. An
+out-of-day summary still counts against the arm. For compacted cells, the
+worse of the raw and summary outcomes decides. Raw rows decide when the
+summary check has a reference gap and finds no day error.
+
+Each tool's local arm must repair UTC splits, wrong days and unusable results
+without making an exact UTC result bad. The UTC control must be exact under
+both arms. A tool with a reference gap in every compacted cell for an arm has
+that summary level marked UNTESTED. The CLI exit status records report
 generation and the report itself records the measured verdict.
 
 Replay writes all 48 Bangkok event rows on 29 November. The timed shape
 supplies host timestamps on all rows, and the untimed shape supplies them
-only on user rows (issue #1978). Replay has a separate verdict. This cell
+only on user rows (issue #1978). Raw `lcm_recent` uses stored event time to
+decide whether the replay day has rows. Replay has a separate verdict. This cell
 exercises synthetic in-process data and scripted summaries. Live host
 timestamps, first-bind backfill, model summaries and reader guidance are
 outside its evidence.

@@ -167,36 +167,61 @@ def test_main_tool_behavior(report):
         u, local = arms["U"], arms["L"]
         if cell["tool"] == "lcm_recent":
             assert local["outcome"] == "NOT_EXPRESSIBLE"
-            assert u["raw"]["returned"] or (u["outcome"] == "unusable" and u["reason"])
+            assert u["raw"]["returned"] or (u["outcome"] == "unusable" and u["raw"]["reason"])
+            if cell["store"] != "UTC":
+                assert u["outcome"] in {"split", "wrong"}, cell
             continue
-        assert local["outcome"] == "exact", cell
         if cell["store"] == "UTC":
             assert u["outcome"] == "exact", cell
         else:
-            assert u["outcome"] in {"split", "wrong"}, cell
+            assert u["outcome"] == "split", cell
             assert u["raw"]["missing"], cell
+        start, end = [datetime.fromisoformat(value) for value in local["bounds"]]
+        assert start.date().isoformat() == end.date().isoformat() == cell["day"]
+        zone = ZoneInfo(ZONES[cell["store"]][0])
+        assert start.utcoffset() == start.astimezone(zone).utcoffset()
+        assert end.utcoffset() == end.astimezone(zone).utcoffset()
+        if cell["store"] == "LA-DST" and cell["day"] == DST[1]:
+            assert end - start + timedelta(seconds=1) == timedelta(hours=25)
     recent = [cell for cell in data["cells"] if cell["tool"] == "lcm_recent" and cell["level"] == "compacted"]
     assert any(c["rollups"] and c["arms"]["U"]["served"] == "rollup" for c in recent)
     assert all(c["arms"]["U"]["served"] != "rollup" for c in recent if not c["rollups"])
 
 
-def test_main_compacted_bangkok_boundary_outcomes(report):
-    data, _ = report
-    cases = {(NOVEMBER[0], "lcm_recall"): ([1, 2, 3, 4, 5], {13, 14, 15}),
-             (NOVEMBER[1], "lcm_recall"): ([5, 6, 7, 8, 9], {15}),
-             (NOVEMBER[2], "lcm_grep"): ([9, 10, 11, 12], {16})}
-    cells = {(cell["day"], cell["tool"]): cell for cell in data["cells"]
-             if cell["store"] == "BKK" and cell["level"] == "compacted"}
-    for key, (returned, excluded) in cases.items():
-        cell = cells[key]
-        u, local = (cell["arms"][arm] for arm in ("U", "L"))
-        assert u["outcome"] == "split"
-        assert local["outcome"] == "exact", local
-        assert excluded.isdisjoint(cell["reference_ids"])
-        assert local["summaries"]["returned"] == returned
-        assert local["summaries"]["missing"] == local["summaries"]["extra"] == []
-    assert data["failures"] == []
-    assert data["verdict"] == "PASS on lcm_grep and lcm_recall; lcm_recent PENDING the local-day setting"
+def test_main_compacted_characterization(report):
+    data, markdown = report
+    fields = ("store", "shape", "level", "day", "tool", "rollups", "arm")
+    listed = {flag: {tuple(item[field] for field in fields) for item in data[flag]}
+              for flag in ("reference_vacuous", "reference_incomplete")}
+    outcomes = ("exact", "empty", "split", "wrong", "unusable")
+    for cell in (cell for cell in data["cells"] if cell["level"] == "compacted"):
+        for arm, result in cell["arms"].items():
+            if "summaries" not in result:
+                continue
+            summary = result["summaries"]
+            key = tuple(cell[field] for field in fields[:-1]) + (arm,)
+            assert summary["reference_vacuous"] == (not summary["gold"]) == (key in listed["reference_vacuous"])
+            assert summary["reference_incomplete"] == bool(summary["unreferenced"]) == (
+                key in listed["reference_incomplete"]
+            )
+            if summary["reference_vacuous"] or summary["reference_incomplete"]:
+                assert summary["outcome"] != "exact"
+            scored = [result["raw"]["outcome"]]
+            if summary["outcome"] in outcomes:
+                scored.append(summary["outcome"])
+            assert result["outcome"] == max(scored, key=outcomes.index), key
+    summary_line = (f"summary level: {len(listed['reference_vacuous'])} cells vacuous, "
+                    f"{len(listed['reference_incomplete'])} incomplete (listed)")
+    assert data["summary_level"] == summary_line and summary_line in markdown
+    for flag in listed:
+        assert flag in markdown
+        for store, shape, _, day, tool, rollups, arm in listed[flag]:
+            name = " ".join(filter(None, (store, shape)))
+            if rollups is not None:
+                tool += " (on)" if rollups else " (off)"
+            assert f"{name} {day} {tool} {arm}" in markdown
+    assert not (data["verdict"] == "PASS" and (data["pending"] or data["summary_untested"]))
+    print(f"{data['verdict']}\n{summary_line}")
 
 
 def test_summary_references_are_shared_across_days(report):
@@ -208,10 +233,36 @@ def test_summary_references_are_shared_across_days(report):
     for (_, _, level, tool, _), cells in groups.items():
         reference = cells[0]["reference_ids"]
         assert all(cell["reference_ids"] == reference for cell in cells)
+        limit = {"lcm_grep": 200, "lcm_recall": 25, "lcm_recent": 200}[tool]
+        assert all(cell["reference_limit"] == limit for cell in cells)
+        assert all(isinstance(cell["reference_truncated"], bool) for cell in cells)
         if level == "raw":
             assert reference == []
-        elif tool == "lcm_recent":
-            assert reference == sorted({key for cell in cells for key in cell["arms"]["U"]["summaries"]["returned"]})
+
+
+@pytest.mark.parametrize(
+    ("tool", "response", "limit", "expected"),
+    [
+        ("lcm_grep", {"results": [{}], "total_results": 2}, 200, True),
+        ("lcm_recall", {"hits": [{}, {}]}, 2, True),
+        ("lcm_recall", {"hits": [{}], "response_cap_truncated": True}, 25, True),
+        ("lcm_recall", {"hits": [{}]}, 25, False),
+        ("lcm_recent", {"sections": [{}], "total_sections": 2}, 200, True),
+    ],
+)
+def test_reference_truncation_uses_tool_counts(tool, response, limit, expected):
+    from bench.instruments.compaction_probe.track_s.boundary.cell import _reference_truncated
+
+    assert _reference_truncated(response, tool, limit) is expected
+
+
+def test_replay_recent_raw_uses_event_time(report):
+    data, markdown = report
+    cells = [cell for cell in data["cells"] if cell["shape"] and cell["level"] == "raw"
+             and cell["tool"] == "lcm_recent"]
+    assert len(cells) == 12
+    assert {cell["arms"]["U"]["raw"]["outcome"] for cell in cells} == {"unusable"}
+    assert "Replay raw lcm_recent uses event time" in markdown
 
 
 def test_raw_scoring_and_recent_handles():
@@ -288,10 +339,42 @@ def test_outside_day_hit_is_extra_even_outside_reference():
     assert score["gold"] == []
     assert score["extra"] == ["outside"]
     assert score["outcome"] == "split"
+    assert score["reference_vacuous"] and score["reference_incomplete"]
     score = score_summaries({"results": [{"node_id": "outside"}]}, "lcm_grep", summaries, (10, 30),
                             reference_ids=set())
     assert score["extra"] == ["outside"]
     assert score["outcome"] == "wrong"
+
+
+@pytest.mark.parametrize("has_in_day_summary", [False, True])
+def test_vacuous_summary_does_not_hide_bad_raw_rows(has_in_day_summary):
+    from bench.instruments.compaction_probe.track_s.boundary.cell import (
+        combine_outcomes,
+        pass_rule,
+        score_summaries,
+    )
+
+    summaries = [{"id": "unmatched", "event_span": [10, 12]}] if has_in_day_summary else []
+    summary = score_summaries({"results": []}, "lcm_grep", summaries, (10, 30), reference_ids=set())
+    assert summary["outcome"] == "reference_vacuous"
+    assert summary["reference_vacuous"] and not summary["reference_incomplete"]
+    cells = _rule_table()
+    target = next(cell for cell in cells if cell["level"] == "compacted"
+                  and cell["tool"] == "lcm_grep" and cell["store"] == "LA")
+    target["arms"]["L"] = {"outcome": combine_outcomes("wrong", summary), "summaries": summary}
+    rule = pass_rule(cells)
+    assert [(failure["rule"], failure["local"]) for failure in rule["failures"]] == [("i", "wrong")]
+
+
+def test_incomplete_reference_does_not_count_as_exact():
+    from bench.instruments.compaction_probe.track_s.boundary.cell import score_summaries
+
+    summaries = [{"id": node, "event_span": [10, 12]} for node in ("known", "new")]
+    response = {"hits": [{"node_id": "known"}, {"node_id": "new"}]}
+    score = score_summaries(response, "lcm_recall", summaries, (10, 30), reference_ids={"known"})
+    assert score["outcome"] == "reference_incomplete"
+    assert score["reference_incomplete"] and not score["reference_vacuous"]
+    assert score["unreferenced"] == ["new"] and score["extra"] == []
 
 
 def _rule_table(recent="S"):
@@ -304,6 +387,10 @@ def _rule_table(recent="S"):
                     arms["S"] = {"outcome": "exact" if recent == "S" else "NOT_BUILT"}
                 else:
                     arms["L"] = {"outcome": "exact"}
+                if level == "compacted":
+                    for score in arms.values():
+                        if score["outcome"] != "NOT_BUILT":
+                            score["summaries"] = {"reference_vacuous": False, "reference_incomplete": False}
                 cells.append(dict(level=level, tool=tool, store=store, day=NOVEMBER[0], shape=None,
                                   rollups=None, arms=arms))
     return cells
@@ -334,11 +421,29 @@ def test_pass_rule_pass_and_carried_trap():
     assert pass_rule(cells)["verdict"] == "PASS"
 
 
+@pytest.mark.parametrize(("arm", "flag"), [("U", "reference_vacuous"), ("L", "reference_incomplete")])
+def test_pass_rule_names_untested_summary_arm(arm, flag):
+    from bench.instruments.compaction_probe.track_s.boundary.cell import pass_rule
+
+    cells = _rule_table()
+    for cell in cells:
+        if cell["tool"] == "lcm_recall" and cell["level"] == "compacted":
+            cell["arms"][arm]["summaries"][flag] = True
+    result = pass_rule(cells)
+    assert result["verdict"].startswith("PASS on ")
+    assert "lcm_recall (rows; summaries UNTESTED)" in result["verdict"]
+    assert result["summary_untested"] == [{"tool": "lcm_recall", "arm": arm}]
+    assert {entry["store"] for entry in result[flag]} == {"LA", "UTC"}
+
+
 def test_pass_rule_pending_and_setting_failure():
     from bench.instruments.compaction_probe.track_s.boundary.cell import pass_rule
 
     pending = pass_rule(_rule_table("pending"))
-    assert pending["verdict"] == "PASS on lcm_grep and lcm_recall; lcm_recent PENDING the local-day setting"
+    assert pending["verdict"] == (
+        "PASS on lcm_grep (rows and summaries) and lcm_recall (rows and summaries); "
+        "lcm_recent PENDING the local-day setting"
+    )
     assert {cell["tool"] for cell in pending["pending"]} == {"lcm_recent"}
     cells = _rule_table()
     target = next(c for c in cells if c["tool"] == "lcm_recent" and c["store"] == "LA")
