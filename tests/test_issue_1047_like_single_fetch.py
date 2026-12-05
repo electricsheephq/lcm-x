@@ -35,6 +35,7 @@ CASES = [
 def corpus():
     # Search-only fixture: the actual message columns, no ingestion/FTS side effects.
     store = MessageStore.__new__(MessageStore)
+    store._event_time_dates = True  # Supply the flag the skipped constructor would set.
     store._conn = sqlite3.connect(":memory:")
     store._conn.execute("""
         CREATE TABLE messages (
