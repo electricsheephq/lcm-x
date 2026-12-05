@@ -51,7 +51,14 @@ from .search_query import (
     sanitize_like_query,
     should_apply_directness_rank_adjustment,
 )
-from .store import _message_event_time_sql, _normalize_source_value, _UNKNOWN_SOURCE, _legacy_blank_source_clause
+from .store import (
+    _EVENT_REFRESH_KEY_PREFIX,
+    _UNKNOWN_SOURCE,
+    _legacy_blank_source_clause,
+    _message_event_time_sql,
+    _normalize_source_value,
+    _record_event_refresh,
+)
 from .sqlite_session import ConnectionPolicy, open_connection
 from .sqlite_util import _run_sqlite_write_with_snapshot_retry
 
@@ -332,23 +339,30 @@ class SummaryDAG:
                 raise RuntimeError("SummaryDAG connection is closed")
 
             def insert_node() -> int:
+                # Reserve the write lock before reading lineage on this connection.
+                if not conn.in_transaction:
+                    conn.execute("BEGIN IMMEDIATE")
+                source_ids = json.dumps(node.source_ids)
+                event_span = self._publication_event_span(conn, node, source_ids)
                 cur = conn.execute(
                     """INSERT INTO summary_nodes
                        (session_id, depth, summary, token_count, source_token_count,
-                        source_ids, source_type, created_at, earliest_at, latest_at, expand_hint)
-                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                        source_ids, source_type, created_at, earliest_at, latest_at, expand_hint,
+                        event_earliest_at, event_latest_at, event_span_state)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                     (
                         node.session_id,
                         node.depth,
                         canonical_text(node.summary),
                         node.token_count,
                         node.source_token_count,
-                        json.dumps(node.source_ids),
+                        source_ids,
                         node.source_type,
                         node.created_at or time.time(),
                         node.earliest_at,
                         node.latest_at,
                         canonical_text(node.expand_hint) if node.expand_hint is not None else None,
+                        *event_span,
                     ),
                 )
                 if cur.lastrowid is None:
@@ -371,6 +385,44 @@ class SummaryDAG:
                 operation_name="summary_dag.add_node",
             )
             return node.node_id
+
+    @staticmethod
+    def _publication_event_span(
+        conn: sqlite3.Connection, node: SummaryNode, source_ids: str,
+    ) -> tuple[float | None, float | None, str | None]:
+        pending = (None, None, None)
+        if not node.source_ids:
+            return pending
+        expected = len(set(node.source_ids))
+        if node.source_type == "nodes":
+            first, last, found, ready, exact = conn.execute(
+                """SELECT MIN(event_earliest_at), MAX(event_latest_at), COUNT(*),
+                          COUNT(event_span_state), COUNT(CASE WHEN event_span_state = 'exact' THEN 1 END)
+                   FROM summary_nodes WHERE node_id IN (SELECT value FROM json_each(?))""",
+                (source_ids,),
+            ).fetchone()
+            if ready != found:
+                return pending
+            return first, last, "exact" if exact == expected else "partial"
+        if node.source_type == "messages":
+            sql = ("SELECT MIN({stamp}), MAX({stamp}), COUNT(*) FROM messages "
+                   "WHERE store_id IN (SELECT value FROM json_each(?))")
+            try:
+                first, last, found = conn.execute(
+                    sql.format(stamp=_message_event_time_sql()), (source_ids,),
+                ).fetchone()
+            except sqlite3.OperationalError as error:
+                # A standalone DAG can be opened before MessageStore has created or upgraded its table.
+                if str(error) == "no such table: messages":
+                    return pending
+                if str(error) != "no such column: observed_at":
+                    raise
+                first, last, found = conn.execute(
+                    sql.format(stamp=_message_event_time_sql(has_observed_at=False)), (source_ids,),
+                ).fetchone()
+            if found:
+                return first, last, "exact" if found == expected else "partial"
+        return pending
 
     @staticmethod
     def validate_condensation_sources(conn: sqlite3.Connection, node: SummaryNode, node_id: int) -> None:
@@ -525,13 +577,17 @@ class SummaryDAG:
         Used for /new carry-over where retained summaries should become part of
         the fresh session while preserving node IDs and node-to-node links.
         """
-        with self._db_lock:
-            cur = self._conn.execute(
+        with self._db_lock, self._conn:
+            moved = self._conn.execute(
                 "UPDATE summary_nodes SET session_id = ? WHERE session_id = ?",
                 (new_session_id, old_session_id),
-            )
-            moved = cur.rowcount
-            self._conn.commit()
+            ).rowcount
+            if old_session_id != new_session_id:
+                old_key = _EVENT_REFRESH_KEY_PREFIX + old_session_id
+                row = self._conn.execute("SELECT value FROM metadata WHERE key = ?", (old_key,)).fetchone()
+                if row is not None:
+                    _record_event_refresh(self._conn, new_session_id, int(row[0]))
+                    self._conn.execute("DELETE FROM metadata WHERE key = ?", (old_key,))
         return moved
 
     # -- Read ---------------------------------------------------------------

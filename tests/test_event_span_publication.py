@@ -118,6 +118,11 @@ def test_leaf_with_missing_sources(database):
     assert event_span(dag, publish(dag, [900])) == PENDING
 
 
+def test_standalone_dag_without_message_table_publishes_pending(tmp_path):
+    with closing(SummaryDAG(tmp_path / "lcm.db")) as dag:
+        assert event_span(dag, publish(dag, [1])) == PENDING
+
+
 @pytest.mark.parametrize("shape", ["exact", "pending", "partial", "missing", "all-missing"])
 def test_condensation_states(database, shape):
     messages, dag = database
@@ -162,6 +167,34 @@ def test_rebind_refresh_only_tracks_filled_rows_and_follows_carry_over(database)
     assert refresh() == {"r3a_event_refresh:other": str(other)}
     assert dag.get_node(node_id).session_id == "other"
     assert event_span(dag, node_id) == (WRITE, WRITE, "exact")
+
+
+def test_rebind_refresh_keeps_highest_id_and_rolls_back_with_fill(database):
+    messages, dag = database
+    stamp = DAY_ONE.timestamp()
+    first, second, highest = (append(messages) for _ in range(3))
+    node_id = publish(dag, [first, second, highest])
+    assert messages.backfill_observed_at_many([(highest, stamp), (highest, stamp + 1)]) == 1
+    assert messages.backfill_observed_at_many([(first, stamp)]) == 1
+    def observed():
+        return {row["store_id"]: row["observed_at"] for row in messages.get_session_messages("old")}
+
+    assert observed()[highest] == stamp
+    assert dag.reassign_session_nodes("old", "new") == 1
+    assert dag.reassign_session_nodes("new", "new") == 1
+    assert dag.get_node(node_id).session_id == "new"
+    assert dict(dag.connection.execute(
+        "SELECT key, value FROM metadata WHERE key LIKE 'r3a_event_refresh:%'"
+    )) == {"r3a_event_refresh:new": str(highest)}
+
+    conn = messages.connection
+    with conn:
+        conn.execute("""CREATE TEMP TRIGGER fail_refresh BEFORE INSERT ON metadata
+                        WHEN NEW.key = 'r3a_event_refresh:old'
+                        BEGIN SELECT RAISE(ABORT, 'synthetic refresh failure'); END""")
+    with pytest.raises(sqlite3.IntegrityError, match="synthetic refresh failure"):
+        messages.backfill_observed_at_many([(second, stamp)])
+    assert observed()[second] is None
 
 
 def test_parent_span_and_insert_exclude_an_interleaved_child_conversion(database):
@@ -212,6 +245,7 @@ def test_exposed_tool_bytes_are_independent_of_event_span_columns(tmp_path, monk
     ScriptedSummarizer(mode="scripted", fn=lambda *_args, **_kw: "Synthetic instrument summary.").install(monkeypatch)
     write = WRITE if replay else DAY_ONE.timestamp()
     monkeypatch.setattr(store, "time", SimpleNamespace(time=lambda: write, perf_counter=perf_counter))
+    monkeypatch.setattr(time, "time", lambda: WRITE)
     clock = FakeClock()
     with VoyageStub(clock=clock.now).installed(sleeper=clock.advance), engine_context(
         tmp_path, session_id=SESSION, conversation_id=SESSION, window=200_000,
@@ -240,8 +274,6 @@ def test_exposed_tool_bytes_are_independent_of_event_span_columns(tmp_path, monk
             return answer
 
         monkeypatch.setattr(engine, "handle_tool_call", capture)
-        now = time.time()
-        monkeypatch.setattr(time, "time", lambda: now)
         monkeypatch.setattr(time, "perf_counter", lambda: 0.0)
         _run_tools(engine, leaf, parent, row, chunk)
         before = answers.copy()
