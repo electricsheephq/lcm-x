@@ -1,1 +1,1 @@
-- Fix: Continue eligible daily rollup work when a productive post-compaction pass reaches its time or build limit.
+- Fix: Continue post-compaction daily rollups within a spend reserve and retry once when the first pass runs out of time before building.

@@ -920,6 +920,7 @@ def run_rollup_maintenance(
     *,
     seed: Sequence[tuple[str, str]] = (),
     after_compaction: bool = False,
+    continuation: bool = False,
     circuit_breaker: object | None = None,
     spend_guard: SummarySpendGuard | None = None,
     on_catchup_remaining: Callable[[], None] | None = None,
@@ -930,24 +931,40 @@ def run_rollup_maintenance(
     try:
         limit = max(0, int(config.rollup_builds_per_pass))
         budget_ms = max(0, int(config.rollup_maintenance_budget_ms))
+        made_progress = False
 
         def within_budget() -> bool:
             return (monotonic() - started_at) * 1000 < budget_ms
+
+        def request_follow_up() -> None:
+            if not after_compaction or on_catchup_remaining is None:
+                return
+            # Leave room for another pass and a full pass for new work without
+            # either spending the final call that trips the guard.
+            if spend_guard is None or spend_guard.remaining() > 2 * limit:
+                on_catchup_remaining()
+
+        def time_budget_reached() -> bool:
+            if within_budget():
+                return False
+            if made_progress or not continuation:
+                request_follow_up()
+            return True
 
         connection = dag.connection
         if limit <= 0 or budget_ms <= 0 or connection is None:
             return 0
         store = RollupStore(dag.db_path)
-        if not within_budget():
+        if time_budget_reached():
             return 0
         store.drain_invalidations(event_limit=256, day_budget=256)
-        if not within_budget():
+        if time_budget_reached():
             return 0
         # Reclaim rows whose build lease expired (a crashed builder left them
         # 'building' forever) back to 'stale' so this pass can retry them
         # (maintainer #388 blocker 2).
         store.reclaim_stale_building(limit=256)
-        if not within_budget():
+        if time_budget_reached():
             return 0
         now = datetime.now(timezone.utc)
         _seed_closed_periods(connection, store, scope, seed, now, within_budget)
@@ -965,7 +982,7 @@ def run_rollup_maintenance(
             (_FAILED_ROLLUPS_SQL, (scope, retry_before, *bounds)),
             (_FAILED_AGGREGATES_SQL, (scope, retry_before, *bounds)),
         ):
-            if not within_budget():
+            if time_budget_reached():
                 return 0
             rows.extend((kind, start, False) for kind, start in connection.execute(query, params))
         catchup_remaining = set()
@@ -975,10 +992,10 @@ def run_rollup_maintenance(
             # cannot leave us doing coverage reads after the deadline.
             params = (scope, today, attempt_cutoff, CATCHUP_FINGERPRINT_GLOB, candidates_per_query + 1)
             for query in (_CATCHUP_DAYS_SQL, _CATCHUP_AGGREGATES_SQL):
-                if not within_budget():
+                if time_budget_reached():
                     return 0
                 for index, (kind, start) in enumerate(connection.execute(query, params)):
-                    if not within_budget():
+                    if time_budget_reached():
                         return 0
                     end = _period_end(kind, start)
                     if end > now or (kind == "day" and not _day_due(connection, scope, end, now)):
@@ -989,13 +1006,14 @@ def run_rollup_maintenance(
         # Materialize before claiming. An open SQLite cursor on the DAG
         # connection could pin an older source snapshot across the claim.
         rows.sort(key=lambda row: (row[0] == "day", row[1]), reverse=True)
+        if time_budget_reached():
+            return 0
         builders: dict[str, Callable[..., dict[str, object] | None]] = {
             "day": build_day,
             "week": build_week,
             "month": build_month,
         }
         builds_started = 0
-        made_progress = False
         summarization_started = False
         daily_remaining = False
 
@@ -1005,16 +1023,17 @@ def run_rollup_maintenance(
             return summarize_with_escalation(text, **kwargs)
 
         for kind, start, catchup in rows:
-            if builds_started >= limit or not within_budget():
+            if builds_started >= limit:
                 daily_remaining = after_compaction and kind == "day"
                 break
+            if time_budget_reached():
+                return builds_started
             if not catchup:
                 end = _period_end(kind, start)
                 if end > now or (kind == "day" and not _day_due(connection, scope, end, now)):
                     continue
-            if not within_budget():
-                daily_remaining = after_compaction and kind == "day"
-                break
+            if time_budget_reached():
+                return builds_started
             if spend_guard is not None and not spend_guard.allows():
                 break
             if not _rollup_route_available(config, circuit_breaker):  # #669: no build while refused
@@ -1041,8 +1060,8 @@ def run_rollup_maintenance(
                 builds_started += 1
         # A post-compaction pass can be the only pass covering a new leaf.
         # Carry unvisited days across pass limits along with the early retries.
-        if made_progress and (daily_remaining or catchup_remaining) and on_catchup_remaining is not None:
-            on_catchup_remaining()
+        if made_progress and (daily_remaining or catchup_remaining):
+            request_follow_up()
         return builds_started
     except Exception:
         logger.debug("LCM temporal rollup maintenance failed", exc_info=True)
