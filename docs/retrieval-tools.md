@@ -412,8 +412,9 @@ response includes `provenance.elapsed_ms` only for a request timeout (also one
 reached while a vector arm hydrates its hits), a full-text time cap, or a
 vector scan deadline, including a scan stopped by `recall_scan_budget_s`. A
 vector row cap alone leaves the field absent. So does a deadline confined to
-final answer hydration, reranking, or snippet windows, and a hydration read
-interrupted after its scan completed. The integer milliseconds cover `total`, `scope` (session scope and
+answer-ready hydration, reranking, or snippet windows, and a hydration read
+interrupted after its scan completed. A deadline reached while session
+delivery reads its rows is a request timeout and adds the block. The integer milliseconds cover `total`, `scope` (session scope and
 vector-corpus availability), `fts`, `embed_summary`, `summary`, `embed_chunk`,
 `chunk`, and `fusion` (including hydration and reranking). Stages that did not
 run have no key. The timing block counts toward the response cap, so a response
