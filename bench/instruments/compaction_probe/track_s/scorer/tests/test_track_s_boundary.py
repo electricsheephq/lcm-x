@@ -485,7 +485,7 @@ def _rule_table(recent="S"):
 @pytest.mark.parametrize(
     ("store", "u", "local", "rule"),
     [("LA", "split", "wrong", "i"), ("LA", "exact", "unusable", "ii"), ("LA", "exact", "empty", "ii"),
-     ("UTC", "empty", "exact", "iii"), ("LA", "unusable", "empty", "i")],
+     ("UTC", "empty", "exact", "iii"), ("LA", "unusable", "empty", "i"), ("LA", "empty", "wrong", "i")],
 )
 def test_pass_rule_failures(store, u, local, rule):
     from bench.instruments.compaction_probe.track_s.boundary.cell import pass_rule
@@ -498,11 +498,11 @@ def test_pass_rule_failures(store, u, local, rule):
     assert [(failure["tool"], failure["rule"]) for failure in result["failures"]] == [("lcm_grep", rule)]
 
 
-def test_pass_rule_allows_matching_exact_results():
+@pytest.mark.parametrize("u", ["exact", "empty"])
+def test_pass_rule_allows_exact_local_results(u):
     from bench.instruments.compaction_probe.track_s.boundary.cell import pass_rule
 
-    exact = {"outcome": "exact"}
-    cell = {"store": "LA", "tool": "lcm_grep", "arms": {"U": exact, "L": exact}}
+    cell = {"store": "LA", "tool": "lcm_grep", "arms": {"U": {"outcome": u}, "L": {"outcome": "exact"}}}
     result = pass_rule([cell])
     assert result["verdict"] == "PASS"
     assert result["failures"] == []

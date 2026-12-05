@@ -432,7 +432,7 @@ def pass_rule(cells):
             continue
         evaluated_tools.add(cell["tool"])
         failed_rules = []
-        if u in BAD and local != "exact":
+        if (u in BAD or u == "empty") and local != "exact":
             failed_rules.append("i")
         if u == "exact" and local not in {"exact", "NOT_EXPRESSIBLE"}:
             failed_rules.append("ii")
