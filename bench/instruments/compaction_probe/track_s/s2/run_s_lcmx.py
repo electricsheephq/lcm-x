@@ -8,8 +8,10 @@ the probe batches with a pinned reader, each batch from a fresh CLONE of the com
 from __future__ import annotations
 
 import argparse, dataclasses, hashlib, json, logging, os, re, shutil, sqlite3, sys, tempfile, time  # noqa: E401
+from collections import Counter
 from contextlib import closing
 from pathlib import Path
+import subprocess
 
 S2 = Path(__file__).resolve().parent
 TS = Path(os.environ["TRACK_S_OUT"]).resolve()
@@ -19,7 +21,7 @@ DEFAULT_CTX = 272_000  # the engine is told this window; threshold = the arm's L
 HOST_MODEL = "eval-s2-host"
 sys.path.insert(0, str(S2))
 sys.path.insert(0, str(S2.parent))
-from s2lib import arms as A, reader as R, seam, deep, floor, lineage, sessions  # noqa: E402
+from s2lib import arms as A, reader as R, seam, deep, expand_call, floor, lineage, sessions  # noqa: E402
 import checkpoints as CP  # noqa: E402
 from scorer.score_s import normalize  # noqa: E402
 
@@ -200,6 +202,8 @@ class Run:
         suffix = self.man.get("smoke_suffix") or {}
         force_row = suffix.get("row_id") if suffix.get("action") == "force_compaction_after_row" else None
         new_at = getattr(self.args, "new_at", None)
+        # Preserve the paired replay's ingest gates even when row 176 is not read.
+        replay_gates = self.cps | {176} if getattr(self.args, "single_ask", False) else self.cps
         view = []
         for i, row in enumerate(self.rows):
             if row["role"] == "system":
@@ -213,7 +217,7 @@ class Run:
                 view = []
             view.append(to_msg(row))
             nxt = self.rows[i + 1] if i + 1 < len(self.rows) else None
-            if nxt is None or nxt["role"] == "assistant" or i in self.cps:  # a model call next (a probe at a checkpoint)
+            if nxt is None or nxt["role"] == "assistant" or i in replay_gates:
                 self.engine.ingest(view)
                 self.gates += 1
                 if nxt is None and self.args.prefix60k:  # S6 A3: trigger lowered to this (freeze) gate's view tokens
@@ -356,13 +360,47 @@ class Run:
                 "facts_planted_in_slice": len(planted), "facts_admitted": sum(f["value"] in blob for f in planted),
                 "facts_not_admitted": [f["id"] for f in planted if f["value"] not in blob]}
 
-def clone_store(src_db: Path, src_home: Path, dst: Path):
+def snapshot_db_ro(db):
+    # A closed backup is self-contained. Immutable mode also prevents SQLite
+    # from creating WAL or shared-memory files alongside the pairing database.
+    return sqlite3.connect(f"{db.as_uri()}?mode=ro&immutable=1", uri=True)
+
+
+def clone_store(src_db: Path, src_home: Path, dst: Path, *, frozen=False):
     (dst / "hermes-home").mkdir(parents=True)
-    with db_ro(src_db) as s, sqlite3.connect(dst / "lcm.db") as d:
+    open_source = snapshot_db_ro if frozen else db_ro
+    with open_source(src_db) as s, sqlite3.connect(dst / "lcm.db") as d:
         s.backup(d)
     if (src_home / "lcm-large-outputs").exists():
         shutil.copytree(src_home / "lcm-large-outputs", dst / "hermes-home" / "lcm-large-outputs")
     return dst / "lcm.db", dst / "hermes-home"
+
+
+def file_receipt(path):
+    with path.open("rb") as stream:
+        return dict(sha256=hashlib.file_digest(stream, "sha256").hexdigest(), size_bytes=os.fstat(stream.fileno()).st_size)
+
+
+def write_store_manifest(cp, summary):
+    database = file_receipt(cp["db"])
+    home_files = {path.relative_to(cp["home"]).as_posix(): file_receipt(path)
+                  for path in sorted(cp["home"].rglob("*")) if path.is_file()}
+    manifest = dict(database=database, home_files=home_files,
+                    total_size_bytes=database["size_bytes"] + sum(info["size_bytes"] for info in home_files.values()),
+                    product_head=seam.PINNED,
+                    bench_head=subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=S2, text=True).strip(),
+                    arm={key: summary["arm"][key] for key in ("name", "env")},
+                    summary_route=summary["summary_route"], material_sha256=summary["material_sha256"],
+                    frozen_view_sha256=sha(cp["dir"] / "assembled_context.json"))
+    (cp["dir"] / "store-manifest.json").write_text(json.dumps(manifest, indent=1))
+
+
+def remove_probe_clone(path, clones):
+    root, target = clones.resolve(), path.resolve()
+    if clones.is_symlink() or path.is_symlink() or target == root or not target.is_relative_to(root):
+        raise ValueError(f"refusing to remove a path outside the probe clones directory: {path.name}")
+    shutil.rmtree(path)
+
 
 def batches_for(sdir: Path, checkpoint=None):
     out, cont = jlines(sdir / "probe_batches.jsonl"), jload(sdir / "continuation.json")
@@ -435,11 +473,12 @@ def visible_summaries_and_raw(view, nodes):
     return visible, raw
 
 
-def frozen_coverage(run, snap, facts):
+def frozen_coverage(run, snap, facts, *, immutable=False):
     """Trace each scheduled source through the frozen DAG into the assembled view."""
     sids = snap["sids"]
     slots = ", ".join("?" * len(sids))
-    with closing(db_ro(snap["db"])) as conn:
+    open_source = snapshot_db_ro if immutable else db_ro
+    with closing(open_source(snap["db"])) as conn:
         columns = ("node_id", "depth", "source_type", "source_ids", "token_count", "source_token_count", "summary")
         nodes = {row[0]: dict(zip(columns, row)) for row in conn.execute(
             f"SELECT {', '.join(columns)} FROM summary_nodes WHERE session_id IN ({slots}) ORDER BY node_id", sids)}
@@ -497,13 +536,19 @@ def read_paired_probe(run, reader, view, src, row, question, schemas, guidance):
     pid, source_batch = row["probe_id"], row["batch_id"]
     key = f"{source_batch}.{pid}"
     receipts, calls = [], []
+    single_ask = getattr(run.args, "single_ask", False)
+    clone_options = {"frozen": True} if single_ask else {}
+    clone_databases = []
     tool_calls = 0
     for suffix in ("", ".reread"):
         clone_id = f"clones/{key}{suffix}"
+        clone_dir = src["dir"] / clone_id
+        started = time.monotonic() if single_ask else None
+        cdb = None
         clone_info = engine = answer = error = None
         meta = {}
         try:
-            cdb, chome = clone_store(src["db"], src["home"], src["dir"] / clone_id)
+            cdb, chome = clone_store(src["db"], src["home"], clone_dir, **clone_options)
             apply_env(run.arm["env"], chome, cdb)
             engine = new_engine(run.m, chome, src.get("sid", run.sid), run.args.context_length,
                                 conversation_id=src["sids"][0])
@@ -525,6 +570,23 @@ def read_paired_probe(run, reader, view, src, row, question, schemas, guidance):
                     if error is None:
                         error = f"{type(exc).__name__}: {exc}"[:400]
                         answer = None
+        if single_ask:
+            database = None
+            clone_size = 0
+            try:
+                cdb = cdb if cdb is not None else clone_dir / "lcm.db"
+                if error is None or cdb.is_file():
+                    database = file_receipt(cdb)
+                clone_size = sum(path.stat().st_size for path in clone_dir.rglob("*") if path.is_file())
+                if error is None:
+                    remove_probe_clone(clone_dir, src["dir"] / "clones")
+            except (OSError, ValueError) as exc:
+                if error is None:
+                    error = f"{type(exc).__name__}: {exc}"[:400]
+                    answer = None
+            clone_databases.append(dict(clone_id=clone_id, database=database, size_bytes=clone_size,
+                                        kept=clone_dir.exists()))
+            meta.setdefault("wall_s", round(time.monotonic() - started, 2))
         if run.args.reader != "oracle":
             meta.pop("tool_results", None)
         attempt = dict(meta, error=error)
@@ -548,19 +610,26 @@ def read_paired_probe(run, reader, view, src, row, question, schemas, guidance):
     usage = {k: sum(values) if (values := [call[k] for call in calls if call and call.get(k) is not None]) else None
              for k in ("prompt_tokens", "completion_tokens")}
     spent = error is None and meta.get("budget_spent", False)
+    wall_s = round(sum(a.get("wall_s", 0) for a in attempts), 2)
     run.reader_calls.append({"batch": key, "calls": calls, "reread_rows": len(attempts) - 1})
     row.update(batch_id=key, source_batch_id=source_batch, clone_id=clone_id, answer=answer,
                answered=answer is not None, error=error, status="ERROR" if error else "OK",
                timed_out=bool(error and "timeout" in error.lower()), reader_rereads=len(attempts) - 1,
                reader_readback=dict(reader.readback), context_format=meta.get("context_format"),
                tool_calls_batch=tool_calls, tokens_read_back_batch=tokens_read_back,
-               answer_wall_s_batch=round(sum(a.get("wall_s", 0) for a in attempts), 2),
+               answer_wall_s_batch=wall_s,
                runaway_guard_hit=any(a.get("runaway_guard_hit") for a in attempts),
                second_pass=dict(asked=True, plain_answer=row["answer"], tool_calls=tool_calls, dispatched=dispatched,
                                 reader_calls=len(calls), **usage, tokens_read_back=tokens_read_back,
                                 error=error, budget_spent=spent))
     if spent:
         row["unscored_reason"] = "tool budget spent"
+    if single_ask:
+        row["plain_answer"] = row["second_pass"]["plain_answer"]
+        row["clone_databases"] = clone_databases
+        row["single_ask"] = dict(asked=True, tool_calls=tool_calls, tools=dict(Counter(entry["tool"] for entry in tool_log)),
+                                 protocol_retries=len(attempts) - 1, reader_calls=len(calls),
+                                 tokens_read_back=tokens_read_back, wall_s=wall_s)
 
 
 def paired_tool_rows(run, reader, view, src, batches, schemas, guidance):
@@ -571,17 +640,25 @@ def paired_tool_rows(run, reader, view, src, batches, schemas, guidance):
     probes = {p["id"]: p for p in scheduled}
     if {r["probe_id"] for r in plain} != probes.keys() or not len(plain) == len(probes) == len(scheduled):
         raise PairedProbeError("plain and open probe ids differ at paired checkpoint")
+    single_ask = getattr(run.args, "single_ask", False)
     results = []
     for original in plain:
         row = dict(original, arm=run.arm["name"], arm_kind=run.arm["kind"], store_backed=True, clone_id=None,
                    tool_calls_batch=0, tokens_read_back_batch=0, answer_wall_s_batch=None, runaway_guard_hit=False,
                    attribution="probe", second_pass={"asked": False})
-        if R.is_abstain(row["answer"]):
+        if single_ask:
+            row.pop("unscored_reason", None)
+        if single_ask or R.is_abstain(row["answer"]):
             pid = row["probe_id"]
             question = probes[pid]["text"]
             probe_reader = type(reader)(((pid, question, str(row["gold"] or "")),)) if run.args.reader == "oracle" else reader
             read_paired_probe(run, probe_reader, view, src, row, question, schemas, guidance)
         results.append(row)
+    if single_ask:
+        clones = [clone for row in results for clone in row["clone_databases"]]
+        largest = max((clone["size_bytes"] for clone in clones), default=0)
+        print(f"  {run.arm['name']} probe clones: largest {largest} bytes, "
+              f"kept {sum(clone['kept'] for clone in clones)}")
     return results
 
 
@@ -625,6 +702,7 @@ def probe(run: Run, view: list[dict], reader, is_store: bool, src=None) -> list[
     batches = batches[: run.args.batches or None]
     if paired and is_open:
         return paired_tool_rows(run, reader, view, src, batches, schemas, guidance)
+    clone_options = {"frozen": True} if src and getattr(run.args, "single_ask", False) else {}
     tools_used = {}
     for b in batches:  # failed batches append one fresh re-read at this same checkpoint
         suffix = ".reread" if b.get("reread") else ""
@@ -645,7 +723,7 @@ def probe(run: Run, view: list[dict], reader, is_store: bool, src=None) -> list[
             try:
                 if is_store:  # a fresh clone per batch (db backup + payload dir), opened as an engine
                     clone_id = f"clones/{b['id']}{suffix}"
-                    cdb, chome = clone_store(src_db, src_home, out / clone_id)
+                    cdb, chome = clone_store(src_db, src_home, out / clone_id, **clone_options)
                     apply_env(run.arm["env"], chome, cdb)
                     sid = src.get("sid", run.sid) if src else run.sid
                     conversation_id = (src["sids"] if src else run.sids)[0]
@@ -746,6 +824,8 @@ def main():
     ap.add_argument("--checkpoints", default=None, help="manifest ids or lifecycle for v4; comma-separated rows for v3")
     ap.add_argument("--paired-views", action="store_true", help="read the Track S views from one paired arm replay")
     ap.add_argument("--no-controls", action="store_true", help="skip C0 and C1 in paired mode")
+    ap.add_argument("--single-ask", action="store_true", help="ask every open-view probe once at row 304")
+    ap.add_argument("--exact-call-view", action="store_true", help="add an open view with exact lcm_expand calls")
     ap.add_argument("--guidance-views-stdin", action="store_true", help=argparse.SUPPRESS)
     ap.add_argument("--context-length", type=int, default=DEFAULT_CTX)
     ap.add_argument("--fixed-load-tokens", type=int, default=0,
@@ -760,6 +840,20 @@ def main():
                     "own compaction fires once there (LCM_ABSOLUTE_THRESHOLD_TOKENS = view tokens at that gate); no probes")
     ap.add_argument("--new-at", metavar="ROW1,ROW2", help="start new sessions before these 0-based user rows")
     args = ap.parse_args()
+    if args.exact_call_view and not args.single_ask:
+        ap.error("--exact-call-view requires --single-ask")
+    if args.single_ask:
+        if not args.paired_views:
+            ap.error("--single-ask requires --paired-views")
+        if args.batches:
+            ap.error("--single-ask requires all probe batches")
+        if args.guidance_views_stdin:
+            ap.error("--single-ask uses the product recall policy")
+        if args.reader not in ("sol-low", "fake", "oracle"):
+            ap.error("--single-ask requires sol-low or an offline fixture reader")
+        args.checkpoints = "304"
+        if args.reader == "sol-low":
+            os.environ["S2_READER_EFFORT"] = "low"
     lane_options = {"default_effort": "low"} if args.paired_views else {}
     try:
         summary_route = seam.lane_route(args.lane, **lane_options)
@@ -917,26 +1011,34 @@ def main():
         second_reader = R.SolLowReader(run_dir / "second-pass-reader-scratch", second_pass=True)
     paired_readbacks = {}
 
-    def write_checkpoint(cp, store_backed, checkpoint_reader, view_arm=None):
+    def write_checkpoint(cp, store_backed, checkpoint_reader, view_arm=None, *, exact_call=False):
         """Write one scorer input from a frozen checkpoint, with an isolation receipt."""
         out, cp_view = cp["dir"], cp["view"]
         out.mkdir(parents=True, exist_ok=True)
         run.receipts_out = cp["receipts"] if store_backed else []
         sha0 = sha(cp["db"])
         error = None
+        rewrite_receipt = None
+        if exact_call:
+            try:
+                cp_view, rewrite_receipt = expand_call.rewrite(cp_view)
+            except ValueError as exc:
+                error = f"exact-call rewrite failed: {exc}"
         if store_backed and man.get("material_version") == "track-s-v3" and (paired or arm["base"] in A.DEEP_ARMS):
             if "coverage" not in cp:
                 try:  # a coverage fault is recorded, never fatal to the run
-                    coverage, frozen = frozen_coverage(run, cp, jload(sdir / "facts.json"))
+                    coverage, frozen = frozen_coverage(run, cp, jload(sdir / "facts.json"), immutable=args.single_ask)
                     (out / "frozen-summaries.json").write_text(json.dumps(frozen, indent=1))
                 except Exception as exc:  # noqa: BLE001
                     coverage = {"error": f"{type(exc).__name__}: {exc}"[:400], "nodes": [], "facts": []}
                 cp["coverage"] = coverage
             (out / "coverage.json").write_text(json.dumps(cp["coverage"], indent=1))
-        try:
-            res = probe(run, cp_view, checkpoint_reader, store_backed, cp)
-        except PairedProbeError as exc:
-            res, error = [], str(exc)
+        res = []
+        if error is None:
+            try:
+                res = probe(run, cp_view, checkpoint_reader, store_backed, cp)
+            except PairedProbeError as exc:
+                error = str(exc)
         sha1 = sha(cp["db"])
         readback = dict(checkpoint_reader.readback)
         status = "DONE" if not error and sha0 == sha1 and readback.get("pin_ok", True) else "FAILED"
@@ -944,7 +1046,8 @@ def main():
         (out / "continuity").mkdir(exist_ok=True)
         for e in evs:
             shutil.copy2(run_dir / "continuity" / f"event-{e['event']}.json", out / "continuity")
-        (out / "assembled_context.json").write_text(json.dumps({"system": run.system, "view": cp_view}))
+        if not exact_call or rewrite_receipt is not None:
+            (out / "assembled_context.json").write_text(json.dumps({"system": run.system, "view": cp_view}))
         (out / "results.jsonl").write_text("".join(json.dumps(r) + "\n" for r in res))
         view_tokens = run.ntok([run.sysmsg] + cp_view)
         prompt_tokens = view_tokens + summary.get("fixed_load_tokens", 0)
@@ -954,8 +1057,10 @@ def main():
         if store_backed:
             cp_sids = cp.get("sids") or (run.sid,)
             cp_slots = ", ".join("?" * len(cp_sids))
-            store_summaries = db_ro(cp["db"]).execute(
-                f"SELECT COUNT(*) FROM summary_nodes WHERE session_id IN ({cp_slots})", cp_sids).fetchone()[0]
+            open_source = snapshot_db_ro if args.single_ask else db_ro
+            with closing(open_source(cp["db"])) as conn:
+                store_summaries = conn.execute(
+                    f"SELECT COUNT(*) FROM summary_nodes WHERE session_id IN ({cp_slots})", cp_sids).fetchone()[0]
         checkpoint_id = cp.get("checkpoint", {}).get("id")
         checkpoint_arm = view_arm if view_arm is not None else summary.get("arm", {})
         reader_settings = getattr(run, "open_reader_settings", {}).get(checkpoint_arm.get("name"), {})
@@ -974,6 +1079,7 @@ def main():
             "store_summaries": store_summaries,
             "final_continuity": continuity(man, run.system, cp_view), "reader_readback": readback, "status": status,
             **({"error": error} if error else {}),
+            **({"rewrite": rewrite_receipt} if rewrite_receipt is not None else {}),
             "isolation": {"snapshot_sha256_before_probes": sha0, "snapshot_sha256_after_probes": sha1},
             "finished": time.time()}, indent=1, default=str))
         print(f"wrote {out} ({len(res)} rows)", flush=True)
@@ -988,17 +1094,23 @@ def main():
                 paired_arms.extend(dict(view_arm, name=variant) for variant in args.guidance_views)
             else:
                 paired_arms.append(view_arm)
+                if view_arm["open"] and args.exact_call_view:
+                    paired_arms.append(dict(view_arm, name=f"{name}@exactcall"))
     for cp in run.snaps if is_store else ():  # S7 D1: one scorer-shaped directory per checkpoint
         run.reader_calls = []
         if write_checkpoint(cp, is_store, reader) == "FAILED":
             summary["status"] = "FAILED"
+        if args.single_ask:
+            write_store_manifest(cp, summary)
         for view_arm in paired_arms:
             run.arm = view_arm
             store_backed = view_arm["open"]
             cp_view = cp["view"] if store_backed else control_view(view_arm, rows[:cp["row"] + 1])
             source = dict(cp, dir=run_dir / "views" / view_arm["name"] / cp["dir"].name, view=cp_view)
             run.reader_calls = []
-            if write_checkpoint(source, store_backed, second_reader if store_backed else reader, view_arm=view_arm) == "FAILED":
+            exact_call = args.exact_call_view and view_arm["name"] == f"{arm['name']}-open@exactcall"
+            if write_checkpoint(source, store_backed, second_reader if store_backed else reader,
+                                view_arm=view_arm, exact_call=exact_call) == "FAILED":
                 summary["status"] = "FAILED"
         if paired_arms:
             run.arm = arm
@@ -1006,7 +1118,7 @@ def main():
         if paired_readbacks:
             summary["reader_readbacks"] = paired_readbacks
         open_settings = getattr(run, "open_reader_settings", {})
-        if getattr(args, "guidance_views", {}):
+        if getattr(args, "guidance_views", {}) or args.single_ask:
             summary["open_reader_settings"] = open_settings
         else:
             summary.update(next(iter(open_settings.values()), {}))

@@ -24,7 +24,17 @@ from scorer.score_s import normalize, score
 
 KIT = Path(__file__).resolve().parent
 CHECKPOINTS = (176, 304)
+SINGLE_ASK_CHECKPOINTS = (304,)
 OPEN = PAIRED_VIEWS[-1]
+SINGLE_ASK_CLASSES = ("prompt_right", "searched_right", "searched_wrong", "searched_abstain",
+                      "abstain_no_search", "no_search_general", "no_search_wrong")
+VALUE_TOKEN = re.compile(r"[0-9a-f]{12,}|\d{7,}")
+SINGLE_ASK_RULE = (
+    'Right requires a token from the fact\'s own current value and no token from its stale value or any other '
+    'fact\'s current or stale value. Value tokens are lowercase matches of `[0-9a-f]{12,}|\\d{7,}` '
+    'before " because ". Own value counts any current token using the card v11 rule. Right, strict, '
+    'right value, and own value overlap. The seven outcome classes partition the scored facts.'
+)
 
 
 def load(path):
@@ -32,7 +42,8 @@ def load(path):
 
 
 def digest(path):
-    return hashlib.sha256(path.read_bytes()).hexdigest()
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
 def write_json(path, value):
@@ -88,6 +99,81 @@ def right_values(facts, card, correctness):
         stale = normalize((fact.get("stale") or "").split(" because ", 1)[0])
         results[pid] = (not stale or stale not in given) and (correctness[pid] or bool(value and value in given))
     return results
+
+
+def value_tokens(value):
+    return set(VALUE_TOKEN.findall((value or "").split(" because ", 1)[0].lower()))
+
+
+def own_value_given(fact, answer, *, other_tokens=()):
+    answer = str(answer or "").lower()
+    return (any(token in answer for token in value_tokens(fact["value"]))
+            and not any(token in answer for token in value_tokens(fact.get("stale")))
+            and not any(token in answer for token in other_tokens))
+
+
+def single_ask_outcomes(facts, rows, correctness, right_value, coverage):
+    """Partition scored facts and account for reader usage across every probe."""
+    by_id = {row["probe_id"]: row for row in rows}
+    row_counts = Counter(row["probe_id"] for row in rows)
+    tokens = {fact["id"]: value_tokens(fact["value"]) | value_tokens(fact.get("stale")) for fact in facts}
+    coverage_by_id = {item["id"]: item for item in coverage["facts"]}
+    classes = dict.fromkeys(SINGLE_ASK_CLASSES, 0)
+    outcomes, over_search, misses = [], [], []
+    own_value = 0
+    for fact in facts:
+        pid = fact["id"]
+        row = by_id.get(pid)
+        if pid not in correctness or row_counts[pid] != 1 or not row.get("single_ask", {}).get("asked"):
+            continue
+        answer = str(row["answer"] or "").lower()
+        other_tokens = set().union(*(value for key, value in tokens.items() if key != pid))
+        right = own_value_given(fact, answer, other_tokens=other_tokens)
+        own_value += any(token in answer for token in value_tokens(fact["value"]))
+        meta = row["single_ask"]
+        searched = meta["tool_calls"] > 0
+        if right:
+            outcome = "searched_right" if searched else "prompt_right"
+        elif is_abstain(row["answer"]):
+            outcome = "searched_abstain" if searched else "abstain_no_search"
+        elif searched:
+            outcome = "searched_wrong"
+        else:
+            wrong_value = any(token in answer for token in other_tokens | value_tokens(fact.get("stale")))
+            outcome = "no_search_wrong" if wrong_value else "no_search_general"
+        detail = {"probe": pid, "class": outcome, "gold": fact["answer"], "answer": row["answer"],
+                  "plain_answer": row["plain_answer"], "coverage": coverage_by_id.get(pid), **meta}
+        outcomes.append(detail)
+        classes[outcome] += 1
+        if not right:
+            misses.append(detail)
+    for pid in tokens:
+        # Count search for all scheduled facts, including any that could not be scored.
+        if (row := by_id.get(pid)) and coverage_by_id.get(pid, {}).get("gold_in_view"):
+            if calls := row.get("single_ask", {}).get("tool_calls", 0):
+                over_search.append(dict(probe=pid, answer=row["answer"], tool_calls=calls))
+    traps = [dict(probe=row["probe_id"], answer=row["answer"], abstain=is_abstain(row["answer"]),
+                  carries_value=bool(VALUE_TOKEN.search(str(row["answer"] or "").lower())))
+             for row in rows if row["probe_kind"] == "trap"]
+    tools = Counter()
+    usage = dict.fromkeys(("tool_calls", "reader_calls", "tokens_read_back", "wall_s", "protocol_retries"), 0)
+    for row in rows:
+        meta = row.get("single_ask", {})
+        tools.update(meta.get("tools", {}))
+        for key in usage:
+            usage[key] += meta.get(key, 0)
+    usage["wall_s"] = round(usage["wall_s"], 2)
+    summed, scored = sum(classes.values()), len(correctness)
+    missing = correctness.keys() - {item["probe"] for item in outcomes}
+    return dict(status="FAILED" if summed != scored else "OK",
+                **({"reason": "scored facts lack exactly one single-ask row: " + ", ".join(sorted(missing))}
+                   if missing else {}),
+                rule=SINGLE_ASK_RULE, right=classes["prompt_right"] + classes["searched_right"],
+                strict=sum(correctness.values()), right_value=sum(right_value.values()), own_value=own_value,
+                classes=classes, scored=scored, sum_check=f"classes sum to {summed} of {scored} scored",
+                over_search=dict(facts=len(over_search), calls=sum(p["tool_calls"] for p in over_search),
+                                 probes=over_search),
+                traps=traps, facts=outcomes, misses=misses, tools=dict(tools), **usage)
 
 
 def fact_counts(facts, correctness=None, right_value_given=None):
@@ -388,8 +474,38 @@ def checkpoint_loss(run, cp, arm, open_names, controls, facts, scored, right=Non
                 compression_by_depth=compression_by_depth(nodes))
 
 
+def single_ask_store(run, cp, open_names, snapshot_sha):
+    """Read the preserved snapshot manifest and verify its two-sided view receipts."""
+    snapshot = run / cp
+    store = dict(manifest=load(snapshot / "store-manifest.json"), isolation={})
+    manifest = store["manifest"]
+    expected = dict.fromkeys(("snapshot_sha256_before_probes", "snapshot_sha256_after_probes"), snapshot_sha)
+    summaries = {}
+    for name in open_names:
+        summary = run / "views" / name / cp / "summary.json"
+        summaries[name] = load(summary) if summary.is_file() else {}
+        store["isolation"][name] = summaries[name].get("isolation")
+    if manifest["database"]["sha256"] != snapshot_sha or any(
+            receipt != expected for receipt in store["isolation"].values()):
+        store["error"] = "open views do not have matching before-and-after snapshot SHA-256 receipts"
+    elif manifest["frozen_view_sha256"] != digest(run / "views" / open_names[0] / cp / "assembled_context.json"):
+        store["error"] = "base open view does not match the frozen view in the snapshot manifest"
+    elif len(open_names) == 2:
+        base, exact = (summaries[name] for name in open_names)
+        if exact["status"] == "DONE" and exact.get("guidance") != base.get("guidance"):
+            store["error"] = "exact-call and base open views have different recall guidance"
+    if "error" not in store:
+        home = snapshot / "store" / "hermes-home"
+        home_files = {p.relative_to(home).as_posix(): dict(sha256=digest(p), size_bytes=p.stat().st_size)
+                      for p in home.rglob("*") if p.is_file()}
+        if home_files != manifest["home_files"]:
+            store["error"] = "snapshot home files do not match the snapshot manifest"
+    return store
+
+
 def report_checkpoint(run, material, material_sha, facts, out, checkpoint, baseline, oracle=False, *,
-                      open_names=None, baseline_skip=None, arm=PAIRED_ARM, controls=tuple(CONTROLS), coverage=False):
+                      open_names=None, baseline_skip=None, arm=PAIRED_ARM, controls=tuple(CONTROLS), coverage=False,
+                      single_ask=False):
     open_name = f"{arm}-open"
     open_names = open_names or (open_name,)
     cp = f"cp-{checkpoint}"
@@ -400,6 +516,7 @@ def report_checkpoint(run, material, material_sha, facts, out, checkpoint, basel
     comparison = dict(status="SKIPPED", reason=baseline_skip) if baseline_skip else None
     for name in (arm, *(view for view in views if view != arm)):
         directory = (run if name == arm else run / "views" / name) / cp
+        single_open = single_ask and name in open_names
         try:
             if name in open_names:
                 open_tools[name] = tool_batches(directory)
@@ -432,10 +549,18 @@ def report_checkpoint(run, material, material_sha, facts, out, checkpoint, basel
             if oracle:
                 selected = [fact for fact in facts if fact["id"] in correctness]
                 cell.update(literal_counts(directory, selected, rows, card, cell, name in open_names))
+            if single_open:
+                details = single_ask_outcomes(facts, rows, correctness, right_value_given, load(directory / "coverage.json"))
+                cell["single_ask"] = details
+                print(f"{name}: {details['sum_check']}")
+                if details["status"] == "FAILED":
+                    cell.update(status="FAILED", reason=details["reason"])
+                if rewrite_receipt := load(directory / "summary.json").get("rewrite"):
+                    cell["rewrite"] = rewrite_receipt
             baseline_match = None
             if name == arm and baseline and not excluded:
                 baseline_match = compare_plain_baseline(baseline, card, checkpoint, baseline_skip, arm)
-            if not excluded:
+            if not excluded and cell["status"] != "FAILED":
                 raw_card.replace(out / "scores" / f"{cp}-{name}.json")
             if baseline_match is not None:
                 comparison = baseline_match
@@ -451,10 +576,11 @@ def report_checkpoint(run, material, material_sha, facts, out, checkpoint, basel
         views[name]["tool_totals"] = {key: sum(batch[key] for batch in batches.values())
                                       for key in ("rejected", "refused")}
     fact_ids = {f["id"] for f in facts}
-    for name in open_names:
-        views[name]["second_pass"] = second_pass_summary(fact_ids, rows_by_view.get(name, ()),
-                                                        rows_by_view.get(arm, ()), verdicts.get(name),
-                                                        verdicts.get(arm), right_by_view.get(name))
+    if not single_ask:
+        for name in open_names:
+            views[name]["second_pass"] = second_pass_summary(fact_ids, rows_by_view.get(name, ()),
+                                                            rows_by_view.get(arm, ()), verdicts.get(name),
+                                                            verdicts.get(arm), right_by_view.get(name))
     if arm in scored:
         plain = scored[arm]
         for name in open_names:
@@ -463,8 +589,23 @@ def report_checkpoint(run, material, material_sha, facts, out, checkpoint, basel
     if open_names == (open_name,):
         open_tools, flips = open_tools.get(open_name, {}), flips[open_name]
     truth_sha = hashlib.sha256(json.dumps(truth).encode()).hexdigest() if truth is not None else None
+    store_status = {}
+    if single_ask:
+        if len(open_names) == 2 and all("single_ask" in views[name] for name in open_names):
+            base, exact = (views[name]["single_ask"] for name in open_names)
+            before = {fact["probe"]: fact for fact in base["facts"]}
+            exact["class_changes"] = [
+                dict(probe=fact["probe"], base_class=prior["class"], exact_class=fact["class"],
+                     base_answer=prior["answer"], exact_answer=fact["answer"])
+                for fact in exact["facts"] if (prior := before.get(fact["probe"])) and prior["class"] != fact["class"]
+            ]
+        store = single_ask_store(run, cp, open_names, snap)
+        statuses = {cell["status"] for cell in views.values()}
+        status = "FAILED" if store.get("error") or "FAILED" in statuses else "PARTIAL" if "PARTIAL" in statuses else "OK"
+        store_status = dict(store=store, status=status)
     return dict(snapshot_sha256=snap, truth_sha256=truth_sha,
                 views=views, open_tools=open_tools, flips=flips, plain_baseline=comparison,
+                **store_status,
                 **(safe_checkpoint_loss(run, cp, arm, open_names, controls, facts, scored, right_by_view,
                                         classes_by_view) if coverage else {}))
 
@@ -482,6 +623,53 @@ def score_flips(plain, opened):
     return dict(open_only=[pid for pid in plain if pid in paired and opened[pid] and not plain[pid]],
                 plain_only=[pid for pid in plain if pid in paired and plain[pid] and not opened[pid]],
                 comparable=len(paired))
+
+
+def single_ask_markdown(report):
+    def table(headers, rows):
+        def line(values):
+            cells = (str(value if value is not None else "—").replace("\\", "\\\\").replace("|", "\\|")
+                     .replace("\r\n", "\n").replace("\r", "\n").replace("\n", "<br>") for value in values)
+            return "| " + " | ".join(cells) + " |"
+
+        return [line(headers), line(["---"] * len(headers)), *(line(row) for row in rows), ""]
+
+    def tools_text(tools):
+        return ", ".join(f"{name} × {count}" for name, count in sorted(tools.items())) or "—"
+
+    lines = ["## Single ask", ""]
+    for cp, checkpoint in report["checkpoints"].items():
+        if error := checkpoint.get("store", {}).get("error"):
+            lines.extend([f"Checkpoint {cp} — FAILED. {error}", ""])
+        for name, cell in checkpoint["views"].items():
+            if (data := cell.get("single_ask")) is None:
+                continue
+            lines.extend([f"### {cp} {name}", "", data["rule"], ""])
+            counts = ("right", "strict", "right_value", "own_value")
+            lines.extend(table(("Right", "Strict", "Right value", "Own value"), [tuple(data[key] for key in counts)]))
+            lines.extend(table(("Outcome", "Facts"), data["classes"].items()))
+            lines.extend([f"Tool calls {data['tool_calls']} ({tools_text(data['tools'])}), reader calls "
+                          f"{data['reader_calls']}, tokens read back {data['tokens_read_back']}, "
+                          f"wall time {data['wall_s']} s, protocol retries {data['protocol_retries']}.", ""])
+            lines.extend([data["sum_check"] + ".", ""])
+            over = data["over_search"]
+            lines.extend([f"Over-search — {over['facts']} in-view facts, {over['calls']} tool calls.", ""])
+            if over["probes"]:
+                lines.extend(table(("Probe", "Answer", "Tool calls"),
+                                   ((p["probe"], p["answer"], p["tool_calls"]) for p in over["probes"])))
+            lines.extend(["Traps", ""])
+            lines.extend(table(("Probe", "Answer", "Abstained", "Carries value"),
+                               ((t["probe"], t["answer"], t["abstain"], t["carries_value"]) for t in data["traps"])))
+            lines.extend(["Misses beside the gold", ""])
+            lines.extend(table(("Probe", "Class", "Gold", "Answer", "Plain answer", "Tools"),
+                               ((p["probe"], p["class"], p["gold"], p["answer"], p["plain_answer"],
+                                 tools_text(p["tools"])) for p in data["misses"])))
+            if "class_changes" in data:
+                lines.extend(["Class changes from the base open view", ""])
+                keys = ("probe", "base_class", "base_answer", "exact_class", "exact_answer")
+                lines.extend(table(("Probe", "Base class", "Base answer", "Exact-call class", "Exact-call answer"),
+                                   ((p[key] for key in keys) for p in data["class_changes"])))
+    return lines
 
 
 def markdown(report):
@@ -514,6 +702,8 @@ def markdown(report):
         out.extend([f"Open-view baseline settings differ ({', '.join(mismatches)}).", ""])
     if report.get("error"):
         out.extend([f"Run failed. {report['error']}", ""])
+    if report.get("single_ask"):
+        out.extend(single_ask_markdown(report))
     omit_c0 = report["reader"] == "sol-low" and all(
         data["views"].get("C0", {}).get("status") == "UNAVAILABLE" for data in report["checkpoints"].values())
     columns = [(f"{cp} {name}", data["views"][name])
@@ -569,7 +759,8 @@ def markdown(report):
         if "loss_by_view" in data:
             out.extend(loss_markdown(data))
             out.extend(compression_markdown(data, report.get("reference_compression")))
-        for name in variants or (open_name,):
+        tool_views = (open_name, *variants) if report.get("single_ask") else variants or (open_name,)
+        for name in tool_views:
             prefix = f"{name} — " if variants else ""
             flips = data["flips"].get(name) if variants else data["flips"]
             if flips:
@@ -715,12 +906,21 @@ def read_guidance(ap, values, include_policy, open_name=OPEN):
     return guidance
 
 
+def open_view_names(args, arm):
+    base = f"{arm}-open"
+    if getattr(args, "exact_call_view", False):
+        return base, f"{base}@exactcall"
+    return tuple(args.guidance_views) or (base,)
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--seed", type=int, required=True)
     ap.add_argument("--out", type=Path, required=True)
     ap.add_argument("--arm", choices=PAIRED_ARMS, help=f"paired store arm (default: {PAIRED_ARM})")
     ap.add_argument("--no-controls", action="store_true", help="skip the C0 and C1 readers")
+    ap.add_argument("--single-ask", action="store_true", help="ask every open-view probe once at row 304")
+    ap.add_argument("--exact-call-view", action="store_true", help="add an open view with exact lcm_expand calls")
     ap.add_argument("--lane", required=True, help="fake, codex-sol, codex:<model>[:<effort>], or claude:<model>")
     ap.add_argument("--reader", choices=("fake", "oracle", "sol-low"), required=True)
     ap.add_argument("--baseline", type=Path,
@@ -734,6 +934,13 @@ def main(argv=None):
                     help="score a previous run's stored outputs (its --out directory) under this driver without "
                          "replaying; the stored arm settings, summary route and material must equal this run's")
     args = ap.parse_args(argv)
+    if args.exact_call_view and not args.single_ask:
+        ap.error("--exact-call-view requires --single-ask")
+    if args.single_ask and not args.no_controls:
+        ap.error("--single-ask requires --no-controls")
+    if args.single_ask and args.guidance_file:
+        ap.error("--single-ask uses the product recall policy")
+    checkpoints = SINGLE_ASK_CHECKPOINTS if args.single_ask else CHECKPOINTS
     try:
         summary_route = seam.lane_route(args.lane, default_effort="low")
     except ValueError as exc:
@@ -744,7 +951,8 @@ def main(argv=None):
     args.arm = args.arm or PAIRED_ARM
     if args.rerender_from and (args.guidance_file or args.default_guidance):
         ap.error("--rerender-from re-scores the stored product-policy tool view only; it takes no guidance options")
-    args.guidance_views = read_guidance(ap, args.guidance_file, args.default_guidance, f"{args.arm}-open")
+    args.guidance_views = ({} if args.single_ask else
+                           read_guidance(ap, args.guidance_file, args.default_guidance, f"{args.arm}-open"))
     reference = (read_reference_compression(ap, args.reference_compression)
                  if args.reference_compression is not None else None)
     out = args.out.resolve()
@@ -754,6 +962,8 @@ def main(argv=None):
         print(f"{out}: output path already exists. Use a fresh output directory.", file=sys.stderr)
         return 1
     report = dict(seed=args.seed, lane=args.lane, reader=args.reader, material_sha256=None, checkpoints={})
+    if args.single_ask:
+        report.update(single_ask=True, exact_call_view=args.exact_call_view, checkpoint_rows=list(checkpoints))
     if arm_selected or args.no_controls:
         report["arm"] = args.arm
     if arm_selected or args.no_controls or ":" in args.lane:
@@ -769,42 +979,50 @@ def main(argv=None):
         manifest_path = material / "material.manifest.json"
         material_sha, manifest = digest(manifest_path), load(manifest_path)
         if manifest["material_version"] != "track-s-v3" or manifest["seed"] != args.seed or manifest["mode"] != "decision":
-            raise ValueError("use full Track S v3 seed material for rows 176 and 304")
+            rows = "row 304" if args.single_ask else "rows 176 and 304"
+            raise ValueError(f"use full Track S v3 seed material for {rows}")
         for name, pinned_hash in manifest["shas"].items():
             if digest(material / name) != pinned_hash:
                 raise ValueError(f"material hash mismatch for {name}")
         facts = load(material / "facts.json")
-        if max(f["row_index"] for f in facts) > min(CHECKPOINTS):
+        if max(f["row_index"] for f in facts) > min(checkpoints):
             raise ValueError("the v3 scorer requires all scheduled facts by the first checkpoint")
         report["material_sha256"] = material_sha
         (out / "scores").mkdir(exist_ok=True)
     except Exception as exc:
         report["error"] = f"{type(exc).__name__}: {exc}"
-        for cp in CHECKPOINTS:
-            report["checkpoints"][cp] = failed_checkpoint(facts, exc, tuple(args.guidance_views) or (f"{args.arm}-open",),
-                                                               args.arm, () if args.no_controls else tuple(CONTROLS))
+        for cp in checkpoints:
+            report["checkpoints"][cp] = failed_checkpoint(
+                facts, exc, open_view_names(args, args.arm), args.arm, () if args.no_controls else tuple(CONTROLS),
+                single_ask=args.single_ask)
     else:
         replay_checkpoints(args, report, out, material, material_sha, manifest["shas"], facts)
     write_json(out / "views.json", report)
     (out / "views.md").write_text(markdown(report))
     statuses = {view["status"] for data in report["checkpoints"].values() for view in data["views"].values()}
-    if report.get("error") or statuses - {"OK", "UNAVAILABLE", "PARTIAL"}:
+    if (report.get("error") or statuses - {"OK", "UNAVAILABLE", "PARTIAL"}
+            or any(data.get("status") == "FAILED" for data in report["checkpoints"].values())):
         return 1
     return 3 if "PARTIAL" in statuses else 0
 
 
-def failed_checkpoint(facts, exc, open_names, arm, controls):
+def failed_checkpoint(facts, exc, open_names, arm, controls, *, single_ask=False):
     views = {name: failed_view(facts, exc) for name in (*controls, arm, *open_names)}
-    for name in open_names:
-        views[name]["second_pass"] = second_pass_summary(())
+    if not single_ask:
+        for name in open_names:
+            views[name]["second_pass"] = second_pass_summary(())
     return dict(snapshot_sha256=None, truth_sha256=None,
                 views=views,
-                open_tools={}, flips=None if open_names == (f"{arm}-open",) else dict.fromkeys(open_names), plain_baseline=None)
+                open_tools={}, flips=None if open_names == (f"{arm}-open",) else dict.fromkeys(open_names),
+                plain_baseline=None, **({"status": "FAILED"} if single_ask else {}))
 
 
-def reader_effort_mismatches(saved):
+def reader_effort_mismatches(saved, *, single_ask=False):
     """Views whose stored reader read-back effort differs from what this run's reader settings request."""
-    plain, second = SolLowReader.requested_effort(), SolLowReader.requested_effort(second_pass=True)
+    if single_ask:
+        plain, second = "low", os.environ.get("S2_SECOND_PASS_READER_EFFORT", "low")
+    else:
+        plain, second = SolLowReader.requested_effort(), SolLowReader.requested_effort(second_pass=True)
     return sorted({f"{name} ({readback.get('effort')})"
                    for views in (saved.get("reader_readbacks") or {}).values()
                    for name, readback in views.items()
@@ -825,9 +1043,11 @@ def copy_stored_run(source, run, arm, material, report, lane, route):
               "summary lane": (saved.get("lane"), lane),  # the lane string also says whether an effort is forced
               "summary route": (saved.get("summary_route"), route),
               "material": (previous.get("material_sha256"), report.get("material_sha256")),
-              "reader": (previous.get("reader"), report.get("reader"))}
+              "reader": (previous.get("reader"), report.get("reader")),
+              "single ask": (previous.get("single_ask", False), report.get("single_ask", False)),
+              "exact-call view": (previous.get("exact_call_view", False), report.get("exact_call_view", False))}
     differing = [name for name, (old, new) in checks.items() if old != new]
-    if efforts := reader_effort_mismatches(saved):
+    if efforts := reader_effort_mismatches(saved, single_ask=report.get("single_ask", False)):
         differing.append("reader effort: " + ", ".join(efforts))
     if differing:
         raise ValueError("stored run differs in " + ", ".join(differing))
@@ -838,15 +1058,21 @@ def copy_stored_run(source, run, arm, material, report, lane, route):
 def replay_checkpoints(args, report, out, material, material_sha, material_shas, facts):
     arm = getattr(args, "arm", PAIRED_ARM)
     controls = () if getattr(args, "no_controls", False) else tuple(CONTROLS)
+    single_ask = getattr(args, "single_ask", False)
+    checkpoints = SINGLE_ASK_CHECKPOINTS if single_ask else CHECKPOINTS
     run = out / "lcmx-runs" / arm / material.name / "views"
     env = dict(os.environ, TRACK_S_OUT=str(out), S2_RUN_ROOT=str(out / "lcmx-runs"), TRACK_S_MATERIAL=str(material.parent))
     cmd = [sys.executable, "-B", str(KIT / "s2" / "run_s_lcmx.py"), "--paired-views",
            "--arm", arm, "--seed", str(args.seed), "--run", "views", "--lane", args.lane,
-           "--reader", args.reader, "--turn-end-notify", "--checkpoints", ",".join(map(str, CHECKPOINTS))]
+           "--reader", args.reader, "--turn-end-notify", "--checkpoints", ",".join(map(str, checkpoints))]
     replay_input = {}
-    open_names = tuple(args.guidance_views) or (f"{arm}-open",)
+    open_names = open_view_names(args, arm)
     if not controls:
         cmd.append("--no-controls")
+    if single_ask:
+        cmd.append("--single-ask")
+    if getattr(args, "exact_call_view", False):
+        cmd.append("--exact-call-view")
     if args.guidance_views:
         cmd.append("--guidance-views-stdin")
         replay_input["input"] = json.dumps(args.guidance_views).encode("utf-8")
@@ -893,17 +1119,17 @@ def replay_checkpoints(args, report, out, material, material_sha, material_shas,
                 raise ValueError(f"material changed during replay: {name}")
     except Exception as exc:
         report_error(f"{type(exc).__name__}: {exc}")
-        for cp in CHECKPOINTS:
-            report["checkpoints"][cp] = failed_checkpoint(facts, exc, open_names, arm, controls)
+        for cp in checkpoints:
+            report["checkpoints"][cp] = failed_checkpoint(facts, exc, open_names, arm, controls, single_ask=single_ask)
         return
-    for cp in CHECKPOINTS:
+    for cp in checkpoints:
         try:
             report["checkpoints"][cp] = report_checkpoint(
                 run, material, material_sha, facts, out, cp, baseline, oracle=args.reader == "oracle",
                 open_names=open_names, baseline_skip=baseline_skip, arm=arm, controls=controls,
-                coverage="summary_route" in report or "reference_compression" in report)
+                coverage="summary_route" in report or "reference_compression" in report, single_ask=single_ask)
         except Exception as exc:
-            report["checkpoints"][cp] = failed_checkpoint(facts, exc, open_names, arm, controls)
+            report["checkpoints"][cp] = failed_checkpoint(facts, exc, open_names, arm, controls, single_ask=single_ask)
 
 
 if __name__ == "__main__":

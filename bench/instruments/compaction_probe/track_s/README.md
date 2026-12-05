@@ -204,6 +204,26 @@ duplicate-row and timeout rules.
 Those cases do not arise in paired mode. The plain/open comparison uses facts
 scored in both views.
 
+## Single ask (cell 1)
+
+Run `run_views.py` with `--no-controls --single-ask` to replay from the start
+and read only at row 304. The plain reader runs first at low effort. The
+open reader uses `S2_SECOND_PASS_READER_EFFORT` (low by default, medium
+for this cell's measurement) and offers recall tools from the first turn
+for every probe. An abstention is final. A protocol error or unparseable
+reply gets one counted retry.
+
+The report counts `prompt_right`, `searched_right`, `searched_wrong`,
+`searched_abstain`, `abstain_no_search`, `no_search_general`, and
+`no_search_wrong` across scored facts. It shows over-search and traps
+separately and puts each miss beside its gold and plain answer.
+
+Add `--exact-call-view` to read `<arm>-open@exactcall` after the base open
+view. Both use the product recall policy and the preserved row-304 store
+identified by `store-manifest.json`. The exact-call view rewrites only the
+assembled view's expand lines. Both views use temporary per-probe clones
+and record their isolation from the snapshot.
+
 ## 1096-H hang cell (opt-in)
 
 `s2/run_s_lcmx.py --fault-hang T|P` injects a host-deadline `TimeoutError` before

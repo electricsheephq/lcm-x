@@ -26,6 +26,14 @@ recall guidance. They are `lcm_grep`, `lcm_expand_query`, `lcm_describe`,
 `lcm_compile_evidence`, `lcm_evidence_pack`, and `lcm_compute`. The expanded
 tool list sets a new baseline for paired views and standalone `-open` arms.
 
+- `--single-ask` requires `--paired-views` and reads every scheduled probe
+  with tools at row 304 only. The plain reader stays at low.
+  `S2_SECOND_PASS_READER_EFFORT` sets the open reader's effort.
+- `--exact-call-view` requires `--single-ask` and adds
+  `<arm>-open@exactcall` after the base open view. It adds exact tool calls
+  to the rendered expand hints and shares the base view's snapshot and
+  product recall guidance.
+
 The fake-route oracle takes its search query from the question's last word and
 uses the answer key for literal matches. It follows clipped hits through
 `lcm_expand`, including externalized payload references returned when opening a
