@@ -278,6 +278,22 @@ class SummaryDAG:
             self._conn, columns, "latest_at",
             "ALTER TABLE summary_nodes ADD COLUMN latest_at REAL",
         )
+        add_column_if_missing(
+            self._conn, columns, "event_earliest_at",
+            "ALTER TABLE summary_nodes ADD COLUMN event_earliest_at REAL",
+        )
+        add_column_if_missing(
+            self._conn, columns, "event_latest_at",
+            "ALTER TABLE summary_nodes ADD COLUMN event_latest_at REAL",
+        )
+        add_column_if_missing(
+            self._conn, columns, "event_span_state",
+            "ALTER TABLE summary_nodes ADD COLUMN event_span_state TEXT",
+        )
+        self._conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_nodes_session_event_latest "
+            "ON summary_nodes(session_id, event_latest_at)"
+        )
         self._conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_nodes_session_latest ON summary_nodes(session_id, latest_at, created_at)"
         )
