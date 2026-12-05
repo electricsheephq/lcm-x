@@ -208,7 +208,9 @@
     "emission_projection.py",
     "recognition_matching.py",
     "message_patterns.py",
-    "sidecar_ingest.py"
+    "sidecar_ingest.py",
+    "tests/test_issue_*_anchor*.py",
+    "tests/**/test_issue_*_walk*.py"
    ],
    "symbols": [
     "ReconcileMixin",
@@ -662,7 +664,8 @@
     "store.py",
     "leaf_prep.py",
     "tokens.py",
-    "config.py"
+    "config.py",
+    "tests/**/test_issue_*deadline*.py"
    ],
    "symbols": [
     "ForegroundEstimates",
