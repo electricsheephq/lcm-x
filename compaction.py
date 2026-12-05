@@ -5181,7 +5181,9 @@ class CompactionMixin:
         end, nodes = self._verified_lcm_summary_prefix(content)
         if end != len(content) or not self._conversation_id or self._is_registered_folded_tail_message(head):
             return False
-        covered = self._dag.coverage_end(nodes, conversation_id=self._conversation_id)
+        covered = self._dag.coverage_end(
+            nodes, conversation_id=self._conversation_id, session_id=self._session_id,
+        )
         if not covered or covered > self._store_complete_frontier():
             return False
         bindings = {}

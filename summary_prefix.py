@@ -3,7 +3,7 @@
 import json
 import re
 
-from .db_bootstrap import conversation_owns_stored_id
+from .db_bootstrap import conversation_owns_stored_id, rotation_predecessor_session_ids
 
 
 _SUMMARY_DEPTH_LABELS = {0: "Recent", 1: "Session Arc", 2: "Durable"}
@@ -48,10 +48,12 @@ def verify_summary_prefix(content, get_node, owns_session, header_re=_LCM_SUMMAR
     return (pos, node_ids) if node_ids else (None, [])
 
 
-def summary_coverage_end(conn, node_ids, *, conversation_id=None):
+def summary_coverage_end(conn, node_ids, *, conversation_id=None, session_id=None):
     """The greatest store_id under node_ids, walked down to the messages leaves."""
     if conversation_id is not None:
-        return complete_summary_coverage(conn, node_ids, [], conversation_id=conversation_id)[0]
+        return complete_summary_coverage(
+            conn, node_ids, [], conversation_id=conversation_id, session_id=session_id,
+        )[0]
     row = conn.execute(
         f"""WITH RECURSIVE walk(source_type, source_id) AS (
                         SELECT n.source_type, CAST(j.value AS INTEGER) FROM summary_nodes n, json_each(n.source_ids) j
@@ -65,7 +67,21 @@ def summary_coverage_end(conn, node_ids, *, conversation_id=None):
     return None if row is None or row[0] is None else int(row[0])
 
 
-def complete_summary_coverage(conn, node_ids, candidate_ids, *, conversation_id=None):
+def _provisional_owner_positions(conn, conversation_id, session_id):
+    """Return chain positions under the publication re-own filter's binding rules."""
+    if not session_id or conversation_id == session_id:
+        return {}
+    binding = conn.execute(
+        "SELECT current_session_id FROM lcm_lifecycle_state WHERE conversation_id = ?",
+        (conversation_id,),
+    ).fetchone()
+    if binding is None or binding[0] != session_id:
+        return {}
+    chain = [session_id, *rotation_predecessor_session_ids(conn, session_id)]
+    return {} if conversation_id in chain else {source: index for index, source in enumerate(chain)}
+
+
+def complete_summary_coverage(conn, node_ids, candidate_ids, *, conversation_id=None, session_id=None):
     """Return the coverage boundary and covered candidates if every source resolves."""
     coverage = """WITH RECURSIVE walk(id) AS (
                SELECT value FROM json_each(?)
@@ -97,16 +113,25 @@ def complete_summary_coverage(conn, node_ids, candidate_ids, *, conversation_id=
         row = conn.execute(f"{coverage} {source_rows} HAVING NOT {invalid_source}", args).fetchone()
         return (row[0], set(json.loads(row[1]))) if row and row[0] is not None else (None, set())
 
-    # Check each distinct owner in the DAG snapshot using the publisher's rule.
+    # Check each distinct source session and owner in the DAG snapshot.
     rows = conn.execute(
-        f"{coverage}, {invalid_source}, m.conversation_id {source_rows} GROUP BY m.conversation_id COLLATE BINARY",
+        f"{coverage}, {invalid_source}, m.conversation_id, m.session_id {source_rows}"
+        " GROUP BY m.conversation_id COLLATE BINARY, m.session_id COLLATE BINARY",
         args,
     ).fetchall()
     boundary = None
     covered = set()
-    for max_id, matched_ids, invalid, owner in rows:
-        if invalid or not conversation_owns_stored_id(conversation_id, owner):
+    position = None
+    for max_id, matched_ids, invalid, owner, source_session in rows:
+        if invalid:
             return None, set()
+        if not conversation_owns_stored_id(conversation_id, owner):
+            # A boundary can already cover a provisional row. Only the new
+            # leaf's sources are subject to re-ownership at publication.
+            if position is None:
+                position = _provisional_owner_positions(conn, conversation_id, session_id)
+            if source_session not in position or owner not in position or position[source_session] > position[owner]:
+                return None, set()
         if max_id is not None:
             boundary = max(boundary or 0, max_id)
             covered.update(json.loads(matched_ids))
