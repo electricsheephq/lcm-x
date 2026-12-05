@@ -664,3 +664,13 @@ def test_rerender_copies_a_matching_stored_run_and_refuses_a_different_one(tmp_p
     summary["arm"]["env"]["LCM_SUMMARY_PREFIX_TARGET_TOKENS"] = "9999"
     (stored / "summary.json").write_text(json.dumps(summary))
     refused("arm settings", "r-settings")
+
+
+def test_rerender_refuses_guidance_options(tmp_path, capsys):
+    guidance = tmp_path / "g.md"
+    guidance.write_text("Use the fixture index.")
+    for extra in (["--guidance-file", f"trial={guidance}"], ["--default-guidance"]):
+        with pytest.raises(SystemExit):
+            views.main(["--seed", "1", "--out", str(tmp_path / "out"), "--lane", "codex-sol", "--reader", "sol-low",
+                        "--arm", "LCMX-deep-d1", "--no-controls", "--rerender-from", str(tmp_path), *extra])
+        assert "takes no guidance options" in capsys.readouterr().err

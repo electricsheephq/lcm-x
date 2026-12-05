@@ -158,7 +158,9 @@ covers it; whether it was answered; the miss kind) and
 directory, stores included) under this driver without replaying. It refuses
 unless the stored arm settings, summary route, material and reader equal this
 run's, and records the previous `views.json` hash and product head as
-`rerendered_from`.
+`rerendered_from`. It also checks the lane string and both reader efforts
+against the stored read-backs, and takes no guidance options: it re-scores the
+stored product-policy tool view only.
 
 With an explicit arm, the report includes fact loss by class, strict
 recoveries relative to the plain view, and compression by checkpoint and depth.

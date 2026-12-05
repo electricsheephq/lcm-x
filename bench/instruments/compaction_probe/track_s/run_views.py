@@ -742,6 +742,8 @@ def main(argv=None):
         ap.error("use fake, codex-sol, codex:<model>[:<effort>], or claude:<model> for paired scoring")
     arm_selected = args.arm is not None
     args.arm = args.arm or PAIRED_ARM
+    if args.rerender_from and (args.guidance_file or args.default_guidance):
+        ap.error("--rerender-from re-scores the stored product-policy tool view only; it takes no guidance options")
     args.guidance_views = read_guidance(ap, args.guidance_file, args.default_guidance, f"{args.arm}-open")
     reference = (read_reference_compression(ap, args.reference_compression)
                  if args.reference_compression is not None else None)
