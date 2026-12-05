@@ -59,16 +59,18 @@ class EngineUnloadGroup:
             self._workers.add(worker)
             return True
 
-    def schedule_rollup(self, scheduler, key, work, *, owner) -> None:
+    def schedule_rollup(self, scheduler, key, work, *, owner, admit=None) -> bool:
         with self.lock:
             if self.closing.is_set():
-                return
+                return False
             self._rollup_owners = {
                 pending for pending in self._rollup_owners
                 if not scheduler.drain_owner(pending, timeout=0)
             }
-            if scheduler.schedule(key, work, owner=owner, handoff=True):
+            scheduled = bool(admit()) if admit is not None else scheduler.schedule(key, work, owner=owner, handoff=True)
+            if scheduled:
                 self._rollup_owners.add(owner)
+            return bool(scheduled)
 
     def schedule_host_recovery(self, scheduler, key, work) -> bool:
         with self.lock:

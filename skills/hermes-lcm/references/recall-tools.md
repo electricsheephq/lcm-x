@@ -51,6 +51,10 @@ Use for discovery across current-session raw messages and summary nodes.
   stages only), never as proof of absence. Retry once, or fall back to `lcm_recall` /
   narrower filters, and disclose the gap if the answer depends on raw-message coverage.
   (`lcm_recall` already folds the same failure into `coverage.fts: 'none'`.)
+- If the payload carries `summary_search_error`, the full-text summary stage
+  failed. The field contains the exception text or type and indicates incomplete
+  summary coverage. The response retains message hits, including through an
+  any-term retry, and still reports the summary search failure.
 
 Do not treat a short search snippet as sufficient evidence for a detail-heavy answer.
 
@@ -103,13 +107,19 @@ for byte compatibility.
 Use for semantic discovery across all conversations stored in the local LCM database. It fuses raw full-text, summary-vector, and verbatim-chunk arms when available and degrades honestly when embeddings are unavailable.
 
 - `scope_bias` and recency are ranking boosts, never hard filters.
+- Pass `time_from`, `time_to`, or both to apply inclusive bounds. Use Unix
+  seconds (number or numeric string) or ISO 8601 with `Z` or an offset.
+  Keyword and chunk matches use the stored message timestamp. Summary matches
+  use overlap with the covered span, falling back from a missing endpoint to
+  the other endpoint, then to creation time. Read the applied bounds in
+  `time_window` (seconds, with `null` for an omitted bound).
 - `include` selects all, summary, or verbatim hits.
 - A recorded embedding backlog adds `degraded: true` and a `summary semantic index catching up` or `chunk semantic index catching up` reason. The summary reason includes `(N rows not yet embedded)` when the count is known. On cloud stores with an existing chunk record, an append sets the chunk catch-up marker. Active cloud catch-up clears it when the backlog is covered. For inactive cloud catch-up and remote Ollama, only manual chunk backfill clears the marker and only `--retry-uncertain` resends uncertain rows. Rows still uncertain are reported as `<corpus> semantic index has N rows awaiting /lcm embed backfill --apply --retry-uncertain --corpus <summary|chunks>`. Coverage values describe the kNN scan.
 - `detail='snippets'` is the default. Its 64,000-character `response_char_cap` covers the whole serialized JSON, including the query, envelope, provenance and escaping, with windows off or on, skipped reads and extras. Hits are dropped from the end in rank order when needed, setting `response_cap_truncated: true`. With windows off or a skipped window read, an over-cap whole response cuts a query longer than 4,096 characters to its first 4,096 characters before stripping optional event-time fields or dropping hits. After a successful window read, the query is cut only if the no-hit envelope, including every marker the fit can add, exceeds the cap. A query cut adds top-level `query_truncated: true` (absent otherwise). On the successful windows path, the envelope fit budgets the time-order marker and can evict hits to make room for it; it does not strip event-time fields first. On plain snippets and skipped window reads, optional event-time fields give way before hits and the time-order marker is included only if it fits without evicting a hit. Optional `event_time_unavailable` and `extra_entries_skipped` markers are included only when they fit. Responses that already fit stay unchanged; no stored rows change.
 - `detail='answer_ready'` adds bounded per-session diversity and exact-ref hydration.
 - Stamped message copies (same session/conversation, source, role, tool-call id, assistant tool calls and full content, with one shared recorded occurrence time) count once against delivery, per-session, expansion and response budgets. By default unstamped rows and groups with multiple recorded times remain separate. The best-ranked member represents the group at its best-ranked position with the maximum fused score and union of arms. `duplicate_store_ids` lists the sorted other IDs when non-empty. Summaries are never grouped. Raw reads and expansion can still retrieve any ID.
-- With `LCM_RECALL_HIDE_COPIES=all` (default `off`), an agent's own recall with default delivery also groups live marked message copies after fusion, including copies with different or missing host times. Only candidates can represent a family. `copy_occurrences` gives the number of live marked copies and the latest copy's `latest_store_id` and `latest_timestamp` (storage time). That time can raise the family's recency score. The hit keeps the representative's own timestamp and citation. Grouping does not refill an arm's candidate slots.
-- `provenance.copy_filter` reports `mode: "all"`, `status: "applied"`, and the number of folded candidates in `grouped`, and is omitted if no candidates are folded and the receipt would exceed the response cap. Session delivery omits the receipt entirely, while time-ordered delivery, adjacent replies, later statements, a nonzero session floor and a `seen_refs` cursor keep their hits and report `skipped_delivery_mode` when it fits. Unavailable marker reads use existing grouping and report `skipped_marker_unavailable`. The read-only reader and internal recall calls keep existing grouping.
+- With `LCM_RECALL_HIDE_COPIES=all` (default `off`), an agent's own recall with default delivery also groups live marked message copies after fusion, including copies with different or missing host times. Only candidates can represent a family. `copy_occurrences` gives the number of live marked copies and the `latest_store_id` and `latest_timestamp` of the occurrence whose storage time is used for ranking. Ranking considers each family's latest marked copy and the candidate members, with ties going to the larger store ID. The hit keeps the representative's own timestamp and citation. Grouping does not refill an arm's candidate slots.
+- `provenance.copy_filter` reports `mode: "all"`, `status: "applied"`, and the number of folded candidates in `grouped`. It is omitted if adding the receipt would exceed the response cap. Session delivery omits the receipt entirely, while time-ordered delivery, adjacent replies, later statements, a nonzero session floor and a `seen_refs` cursor keep their hits and report `skipped_delivery_mode` when it fits. Unavailable marker reads use existing grouping and report `skipped_marker_unavailable`. The read-only reader and internal recall calls keep existing grouping.
 - In both details, a verbatim message hit carries `event_time` (ISO 8601 UTC, e.g. `2024-03-20T13:45:30Z`) when the host recorded when the message happened, plus `event_time_source` when known. A hit without `event_time` has no recorded event time (for example imported history): do not read its `timestamp` as one, since that is when LCM stored the row. Summary hits carry neither field. If the response has `event_time_unavailable: true`, the event time could not be read (`event_time_unavailable_reason` is `deadline`, `read_error`, or `response_cap` when the fields were dropped to fit the response size cap), so a missing `event_time` there says nothing about the row.
 - The full-text arm matches word forms (porter stemming: `visited` finds `visit`) once the stemmed index is built; until then, or if it fails, it uses the unstemmed index. `provenance.fts_index` is `stem` or `plain` and names the index that answered. `lcm_grep`, `lcm_expand_query` and summary search stay unstemmed. `/lcm status` and `/lcm doctor` show `stem index: ready | backfilling <indexed>/<messages> | absent`.
 - With embeddings on, the full-text arm's best match is kept in the ranked window (`LCM_RECALL_FTS_ANCHOR`, default `true`). `provenance.fts_anchor = {fired, position, delivered}` reports whether it moved, its 1-based slot, and whether it is among the returned hits (`null` when it did not fire; `answer_ready` citation and per-session rules and the response cap can still drop it).
@@ -136,11 +146,35 @@ Use Hermes `session_search` for host-tracked sessions that are not present in `l
 
 ### `lcm_recent`
 
-Use for `today`, `yesterday`, `Nd`, `week`, `month`, `date:YYYY-MM-DD`, or `last Nh`. Periods are UTC. Ready rollups are used only when they cover the entire requested window; otherwise the tool falls back to bounded summaries and reports provenance.
+Use for `today`, `yesterday`, `Nd`, `week`, `month`, `date:YYYY-MM-DD`,
+`month:YYYY-MM`, `week:YYYY-Www` (ISO week), or `last Nh` (an exact rolling
+interval). Calendar periods use UTC.
 
-In fallback mode, the response shows sections newest first and marks shortened content with `content_truncated`. When the response has room, `total_sections` counts the full window and `truncated` marks a limited or shortened response. A `total_sections` greater than `returned_sections` means more sections exist in the window. When space permits, `shortened_sections_note` explains how to open a shortened section with `lcm_expand(node_id=..., session_id=...)` using the values in that section.
+Composed responses are newest first. A newly composed section's `source` is `rollup` for a
+ready closed period or `summaries` for summary evidence. The open day and rolling
+hour windows use summaries and uncovered message handles. When a closed day has
+summaries in the active session and its rollup is missing or stale, the reader can
+request a background build; the current response uses the evidence already
+available. Check `coverage` and
+`incomplete_reasons` before making exhaustive claims. For dates with results, also
+check the section's `coverage_proof` for uncertainty. `empty_ranges` identifies
+verified empty UTC days, with the open day checked up to now. `unknown_ranges`
+identifies unvisited dates and unverified dates without evidence.
+A complete legacy response retains its bytes.
+A composed response also carries the legacy rollup sections unchanged (with `kind`,
+`period_kind` and `period_start` instead of `period` and `source`). When a
+composed section serves the same ready rollup, for example with an uncovered tail,
+it serves that rollup once.
+With more than eight runs, a range list gives their count and first and last dates.
+`limit` is the maximum number of returned sections. `more_days` lists older periods
+with content, and `total_sections` includes them.
 
-For exact raw-message windows, use `lcm_grep` with explicit `time_from`/`time_to` instead.
+Open summary leads with `lcm_expand(node_id=..., session_id=...)`, using the
+lead's session when present. Leads may also appear in the top-level `leads` list.
+`more_node_ids` groups additional handles by
+session. Open uncovered messages with `lcm_expand(store_id=...)`. A sampled
+count is a lower bound. For exact raw-message windows, use `lcm_grep` with
+explicit `time_from` and `time_to`.
 
 ## Exact evidence and computation
 

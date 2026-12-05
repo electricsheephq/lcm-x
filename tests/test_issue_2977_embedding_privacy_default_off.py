@@ -213,27 +213,41 @@ def test_reopened_cloud_store_recalls_and_reembeds_under_default(tmp_path, provi
         assert "embedding_identity_stale:" in response["degraded_reason"]
         assert response["provenance"]["coverage"]["fts"] == "ok"
         assert tools._embedding_provider_health_check(engine)["detail"]["stale_tasks"] == ["summary", "chunk"]
-        assert run_incremental_embedding_pass(default.database_path, default, cloud_state={}) == (
-            "summaries=complete:1 chunks=error"
-        )
+        outcome = run_incremental_embedding_pass(default.database_path, default, cloud_state={})
+        assert outcome == "summaries=complete:1 chunks=complete:1"
         last_pass, failures = incremental_embedding_state(default.database_path)
-        assert failures == 1
-        assert "differs from registered vector identity" in last_pass[1]
-        assert providers["voyage-context-4"].documents == [[FILTERED]]
-        assert _recall(engine)["provenance"]["coverage"]["summary"] == "full"
-        assert tools._embedding_provider_health_check(engine)["detail"]["stale_tasks"] == ["chunk"]
+        assert failures == 0
+        assert last_pass is not None and last_pass[1] == outcome
+        expected_documents = {
+            "voyage-4-large": [[FILTERED], [RAW]],
+            "voyage-context-4": [[FILTERED], [RAW]],
+        }
+        assert {model: provider.documents for model, provider in providers.items()} == expected_documents
+
+        summary_response = _recall(engine)
+        assert summary_response["degraded"] is False
+        assert summary_response["provenance"]["coverage"]["summary"] == "full"
+        response = _recall(engine, "all")
+        assert response["degraded"] is False
+        coverage = response["provenance"]["coverage"]
+        assert coverage["summary"] == coverage["chunk"] == "full"
+        health = tools._embedding_provider_health_check(engine)
+        assert health["status"] == "pass"
+        assert health["detail"].get("stale_tasks", []) == []
+
+        assert _durable_rows(default.database_path) == previous_rows
+        current_vectors = _vector_rows(default.database_path)
+        for task, rows in current_vectors.items():
+            assert len(rows) == 2
+            old, new = rows
+            revision, _, *vector = previous_vectors[task][0]
+            assert old == (revision, 0, *vector)
+            assert new[:2] == ("privacy:off", 1)
+
         assert "status: ready" in command.handle_lcm_command("embed warmup", engine)
         report = command.handle_lcm_command("embed backfill --corpus chunks --apply --confirm-raw-text", engine)
-        assert "status: complete" in report
-        assert _recall(engine, "all")["provenance"]["coverage"]["chunk"] == "full"
-        assert tools._embedding_provider_health_check(engine)["status"] == "pass"
+        assert {"status: complete", "pending: 0", "embedded: 0", "remaining: 0"} <= set(report.splitlines())
+        assert {model: provider.documents for model, provider in providers.items()} == expected_documents
 
     assert _durable_rows(default.database_path) == previous_rows
-    for task, rows in _vector_rows(default.database_path).items():
-        assert len(rows) == 2
-        old, new = rows
-        revision, _, *vector = previous_vectors[task][0]
-        assert old == (revision, 0, *vector)
-        assert new[:2] == ("privacy:off", 1)
-    for provider in providers.values():
-        assert provider.documents == [[FILTERED], [RAW]]
+    assert _vector_rows(default.database_path) == current_vectors

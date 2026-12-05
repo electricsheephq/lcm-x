@@ -678,17 +678,27 @@ def collapse_duplicate_candidates(
         if member_families and copy_families is not None:
             copy_families.grouped += len(members) - 1
             occurrences = [copy_families.occurrences[family_id] for family_id in member_families]
-            _, latest_id, latest_timestamp = max(occurrences, key=lambda occurrence: occurrence[1])
+            ranking_occurrences = [(timestamp, store_id) for _, store_id, timestamp in occurrences]
+            ranking_occurrences.extend(
+                (member["hit"].get("timestamp"), member["hit"]["store_id"])
+                for member in members
+            )
+            ranked = max(
+                (pair for pair in ranking_occurrences if isinstance(pair[0], (int, float))),
+                default=None,
+            )
+            if ranked is None:
+                # With no usable time, keep the existing marked-copy receipt and prior.
+                _, latest_id, latest_timestamp = max(occurrences, key=lambda occurrence: occurrence[1])
+                entry["_prior_timestamp"] = 0
+            else:
+                latest_timestamp, latest_id = ranked
+                entry["_prior_timestamp"] = latest_timestamp
             entry["hit"]["copy_occurrences"] = {
                 "count": sum(count for count, _, _ in occurrences),
                 "latest_store_id": latest_id,
                 "latest_timestamp": latest_timestamp,
             }
-            timestamps = [timestamp for _, _, timestamp in occurrences]
-            timestamps.extend(member["hit"].get("timestamp") for member in members)
-            entry["_prior_timestamp"] = max(
-                (value for value in timestamps if isinstance(value, (int, float))), default=0,
-            )
         entry["_rank_hit"] = members[0]["hit"]
         # Full content is identical, so another copy's verified excerpt can
         # cite the representative row too, including past the hydration cap.
@@ -724,6 +734,7 @@ def collapse_duplicate_hits(hits: list[dict[str, Any]]) -> list[dict[str, Any]]:
 def duplicate_identity_rows(
     engine: "LCMEngine", entries: list[dict[str, Any]], *, deadline: float,
     copy_families: RecallCopyFamilies | None = None,
+    time_from: float | None = None, time_to: float | None = None,
 ) -> dict[int, dict[str, Any]]:
     """Read full identity and optional marker metadata in bounded batches."""
     ids = list(dict.fromkeys(
@@ -767,6 +778,7 @@ def duplicate_identity_rows(
                 read_deadline = started + busy_ms / 1000
                 _read_recall_copy_families(
                     conn, message_ids, copy_families, deadline=read_deadline, busy_ms=busy_ms,
+                    time_from=time_from, time_to=time_to,
                 )
         return identities
     except (sqlite3.Error, OSError):
@@ -780,6 +792,7 @@ def duplicate_identity_rows(
 def _read_recall_copy_families(
     conn: sqlite3.Connection, ids: list[int], families: RecallCopyFamilies,
     *, deadline: float, busy_ms: int,
+    time_from: float | None = None, time_to: float | None = None,
 ) -> None:
     from . import message_copy
     from .store import message_copy_table_exists
@@ -799,13 +812,49 @@ def _read_recall_copy_families(
         kept_ids = set(canonical.values())
         # A kept row can be the only candidate from its family.
         lookup_ids = kept_ids | (set(ids) - canonical.keys())
-        occurrences = message_copy.copy_occurrences(conn, lookup_ids) if lookup_ids else {}
+        if not lookup_ids:
+            occurrences = {}
+        elif time_from is None and time_to is None:
+            occurrences = message_copy.copy_occurrences(conn, lookup_ids)
+        else:
+            occurrences = _bounded_copy_occurrences(conn, lookup_ids, time_from, time_to)
         if time.monotonic() < deadline and kept_ids <= occurrences.keys():
             families.canonical = canonical
             families.occurrences = occurrences
     except (sqlite3.Error, OSError):
         # The ordinary duplicate stage still has its identity rows.
         return
+
+
+def _bounded_copy_occurrences(
+    conn: sqlite3.Connection, kept_ids: set[int], time_from: float | None, time_to: float | None,
+) -> dict[int, tuple[int, int, float]]:
+    from .store import MESSAGE_COPY_TABLE, same_message_copy_sql
+
+    time_filters = []
+    args = [json.dumps(sorted(kept_ids))]
+    if time_from is not None:
+        time_filters.append("m.timestamp >= ?")
+        args.append(time_from)
+    if time_to is not None:
+        time_filters.append("m.timestamp <= ?")
+        args.append(time_to)
+    # As in message_copy.copy_occurrences, SQLite takes the timestamp from
+    # the row supplying the single MAX(store_id).
+    rows = conn.execute(
+        f"""
+        SELECT c.copy_of, COUNT(*), MAX(m.store_id), m.timestamp
+        FROM json_each(?) wanted
+        JOIN {MESSAGE_COPY_TABLE} c ON c.copy_of = wanted.value
+        JOIN messages k ON k.store_id = c.copy_of
+        JOIN messages m ON m.store_id = c.store_id
+        WHERE m.store_id > k.store_id AND {same_message_copy_sql('k', 'm')}
+          AND {' AND '.join(time_filters)}
+        GROUP BY c.copy_of
+        """,
+        args,
+    )
+    return {int(kept): (int(count), int(latest), timestamp) for kept, count, latest, timestamp in rows}
 
 
 def rrf_fuse(

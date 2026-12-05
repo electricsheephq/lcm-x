@@ -24,6 +24,7 @@ from datetime import datetime
 from functools import cached_property, lru_cache, partial, wraps
 from pathlib import Path
 from time import perf_counter as _perf_counter
+from types import SimpleNamespace
 from typing import Any, Callable, Dict, List, NamedTuple, Optional, Tuple
 
 from agent.context_engine import ContextEngine
@@ -1165,6 +1166,7 @@ class LCMEngine(
         # The scheduler associates this identity only with outstanding work, so
         # diagnostic drains do not retain every historical session key forever.
         self._rollup_maintenance_owner = object()
+        self._rollup_compaction = threading.local()
         self._embedding_maintenance_owner = object()
         self._embedding_maintenance_lock = threading.Lock()
         self._embedding_maintenance_retired = False
@@ -3269,7 +3271,21 @@ class LCMEngine(
     @wraps(CompactionMixin.compress)
     def compress(self, messages, *args, **kwargs):
         # All compaction routes converge here, with the original host list still available.
-        result = super().compress(messages, *args, **kwargs)
+        outermost = not hasattr(self._rollup_compaction, "scopes")
+        if outermost:
+            self._rollup_compaction.scopes = set()
+        try:
+            result = super().compress(messages, *args, **kwargs)
+        finally:
+            if outermost:
+                scopes = self._rollup_compaction.scopes
+                del self._rollup_compaction.scopes
+                self._rollup_compaction.finishing = True
+                try:
+                    for scope in scopes:
+                        self._schedule_rollup_maintenance(scope)
+                finally:
+                    del self._rollup_compaction.finishing
         if result is messages or not isinstance(result, list):
             return result
         with_api = {id(row): row for row in result if isinstance(row, dict) and "api_content" in row}
@@ -3416,43 +3432,95 @@ class LCMEngine(
     def release_rollup_operator_lease(self, key: tuple[str, str]) -> None:
         maintenance_scheduler._ROLLUP_MAINTENANCE_SCHEDULER.release_exclusive(key)
 
-    def _schedule_rollup_maintenance(self, scope: str) -> None:
+    def _schedule_rollup_maintenance(
+        self, scope: str, seed: tuple[tuple[str, str], ...] = (), *, after_compaction: bool = False,
+        _require_active_owner: bool = False,
+    ) -> None:
         """Enqueue one best-effort rollup pass using private SQLite helpers."""
-        if self._plugin_is_unloading():
+        if (
+            self._plugin_is_unloading()
+            or not self._config.temporal_rollups_enabled
+            or self._session_ignored
+            or self._session_stateless
+        ):
             return
         try:
             raw_database_path = str(self._dag.db_path)
             if raw_database_path == ":memory:":
-                logger.warning(
-                    "LCM cannot run background temporal rollup maintenance for "
-                    "an isolated in-memory SQLite database; maintenance skipped"
-                )
                 return
             database_path = Path(raw_database_path).resolve()
             key = self._rollup_maintenance_key(scope)
             config = copy.deepcopy(self._config)
             circuit_breaker = self._summary_circuit_breaker
             spend_guard = self._rollup_spend_guard
+            after_compaction |= getattr(self._rollup_compaction, "finishing", False)
+            scheduler = maintenance_scheduler._ROLLUP_MAINTENANCE_SCHEDULER
+            pending = None
+
+            def request_catchup() -> None:
+                # Retirement can run while the private DAG is building.
+                self._schedule_rollup_maintenance(
+                    scope, after_compaction=True, _require_active_owner=True,
+                )
 
             def maintain() -> None:
+                with scheduler._condition:
+                    seeds = tuple(pending.seeds)
+                    catchup = pending.after_compaction
+                    pending.seeds.clear()
+                    pending.after_compaction = False
                 private_dag = SummaryDAG._open_existing(database_path)
                 try:
                     run_rollup_maintenance(
                         private_dag,
                         config,
                         scope,
+                        seed=seeds,
+                        after_compaction=catchup,
                         circuit_breaker=circuit_breaker,
                         spend_guard=spend_guard,
+                        on_catchup_remaining=request_catchup,
                     )
                 finally:
                     private_dag.close()
 
-            scheduler = maintenance_scheduler._ROLLUP_MAINTENANCE_SCHEDULER
-            work = profile_bound(maintain)
+            # Keep requests on the pending callback so retirement discards
+            # them. Admission and the worker share this lock.
+            def admit() -> bool:
+                nonlocal pending
+                with scheduler._condition:
+                    if (_require_active_owner
+                            and self._rollup_maintenance_owner not in scheduler._key_owners.get(key, ())):
+                        return False
+                    queued = next(
+                        (job for queued_key, job in scheduler._jobs if queued_key == key),
+                        None,
+                    )
+                    if queued is None and scheduler._follow_up_key == key:
+                        queued = scheduler._follow_up_job
+                    pending = getattr(queued, "rollup_pending", None)
+                    if pending is None:
+                        pending = SimpleNamespace(seeds=set(), after_compaction=False)
+                    job = profile_bound(maintain)
+                    job.rollup_pending = pending
+                    schedule_kwargs = {"handoff": True} if self._unload_group is not None else {}
+                    scheduled = scheduler.schedule(
+                        key, job, owner=self._rollup_maintenance_owner, **schedule_kwargs,
+                    )
+                    if scheduled:
+                        pending.after_compaction |= after_compaction
+                        for target in seed[:16]:
+                            if len(pending.seeds) >= 64:
+                                break
+                            pending.seeds.add(target)
+                    return bool(scheduled)
+
             if self._unload_group is None:
-                scheduler.schedule(key, work, owner=self._rollup_maintenance_owner)
+                admit()
             else:
-                self._unload_group.schedule_rollup(scheduler, key, work, owner=self._rollup_maintenance_owner)
+                self._unload_group.schedule_rollup(
+                    scheduler, key, None, owner=self._rollup_maintenance_owner, admit=admit,
+                )
         except Exception:
             # Maintenance is opportunistic; a scheduler/setup failure must never
             # turn a successful foreground session bind into a host failure.
@@ -3486,8 +3554,10 @@ class LCMEngine(
             from .embedding_provider import _automatic_chunks_allowed
             from .vector_store import VectorStore
 
-            cloud_active = _cloud_embedding_catchup_active(config, lambda: self._store.connection)
-            chunks_allowed = cloud_active or _automatic_chunks_allowed(config)
+            # A configured cloud install gets chunk schema and continuation
+            # state even before its first pair of profiles exists.
+            cloud_allowed = _cloud_embedding_catchup_active(config, lambda: self._store.connection)
+            chunks_allowed = cloud_allowed or _automatic_chunks_allowed(config)
             schema_key = (database_path, chunks_allowed)
             with _EMBEDDING_SCHEMA_LOCK:
                 if schema_key not in _EMBEDDING_SCHEMA_READY:
@@ -3520,7 +3590,7 @@ class LCMEngine(
             maintenance_key = self._rollup_maintenance_key("embeddings")
             owner = self._embedding_maintenance_owner
             slice_state = {} if config.embedding_provider.strip().lower() in {"fastembed", "fast-embed"} else None
-            cloud_state = {} if cloud_active else None
+            cloud_state = {} if cloud_allowed else None
             pass_state = slice_state if slice_state is not None else cloud_state
             pass_options = ({"slice_state": slice_state} if slice_state is not None else
                             {"cloud_state": cloud_state} if cloud_state is not None else {})
@@ -3644,34 +3714,42 @@ class LCMEngine(
             and not self._session_ignored
             and not self._session_stateless
         ):
-            self._schedule_rollup_maintenance(session_id)
+            if str(self._dag.db_path) == ":memory:":
+                logger.warning(
+                    "LCM cannot run background temporal rollup maintenance for "
+                    "an isolated in-memory SQLite database; maintenance skipped"
+                )
+            else:
+                self._schedule_rollup_maintenance(session_id)
         if not self._session_ignored and not self._session_stateless:
             self._schedule_embedding_maintenance()
 
     def _invalidate_rollups_for_published_node(self, node: "SummaryNode") -> None:
-        """Stale the rollups covering EVERY UTC day a just-published node spans.
+        """Drain invalidations and request a maintenance pass for published leaves.
 
-        Rollups consume published summary nodes, so publication — not raw ingest
-        — is the load-bearing staleness signal (maintainer #388 blocker 1). This
-        is called after every ``_dag.add_node`` on the engine so a later summary
-        cannot leave an older rollup ``ready`` and apparently current. The node's
-        ``earliest_at``/``latest_at`` coverage span is passed through so a summary
-        crossing midnight stales BOTH days, not only its newest (maintainer #388
-        blocker 2 / B2).
-        A leaf publication is also the trigger for incremental embedding
-        (#1014); condensed nodes are not embedding targets.
+        A new leaf invalidates every UTC day its coverage spans and also
+        triggers incremental embedding (#1014). Merges preserve the
+        published coverage and create no invalidation.
         """
         if node.depth == 0:
             self._schedule_embedding_maintenance()
         if not self._config.temporal_rollups_enabled:
             return
+        scope = str(node.session_id or "")
         mark_stale_for_published_summary(
             self._dag,
-            str(node.session_id or ""),
+            scope,
             node.latest_at,
             node.created_at,
             earliest_at=node.earliest_at,
         )
+        if node.depth == 0 and scope:
+            scopes = getattr(self._rollup_compaction, "scopes", None)
+            if scopes is None:
+                self._schedule_rollup_maintenance(scope)
+            else:
+                # The pass should see all leaves from this compaction.
+                scopes.add(scope)
 
     def _register_active_engine_binding(self) -> None:
         if self._plugin_is_unloading():
@@ -10459,7 +10537,8 @@ class LCMEngine(
                 if uid_recognition and anchor_plan["cursor"] < n:
                     matched = anchor_plan.setdefault("matched", {})
                     other_claims = {int(row["store_id"]) for rows in matched.values() for row in rows}
-                    for idx, row in self._host_uid_resolve(messages, reconcile_messages, fetched=uid_fetched).items():
+                    for idx, row in self._host_uid_resolve(
+                            messages, reconcile_messages, fetched=uid_fetched, avoid=other_claims).items():
                         if (idx >= anchor_plan["cursor"] and idx not in matched and idx not in anchor_plan["remainders"]
                                 and (row is None or row["store_id"] not in other_claims)):
                             if row is not None:
@@ -13323,8 +13402,11 @@ class LCMEngine(
         text = next((t for m in reversed(tail_messages) if (t := _visible_reply_text(m))), "")
         if a is None or not kept or a >= start or _visible_reply_text(selection[a]) != text:
             return kept, room, None
+        recognize = uid_recognition_enabled(self)
+        held = getattr(self._compress_run.store_ids_by_message_id, "held", {}) if recognize else {}
         ids = self._get_store_id_map_for_messages(
-            selection, **({"uid_first": False} if uid_recognition_enabled(self) else {}))
+            selection, **({"uid_first": False} if recognize else {}),
+            **({"exclude_store_ids": held} if held else {}))
         reply_id = int(ids.get(id(selection[a])) or 0)
         if reply_id <= int(self._last_compacted_store_id or 0):
             return kept, room, None
