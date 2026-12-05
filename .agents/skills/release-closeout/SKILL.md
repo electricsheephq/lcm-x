@@ -14,14 +14,15 @@ Without it, fixed issues stay open. On 2026-12-05, #3058 was still open, althoug
 
 The release manager runs the closeout at every plugin GA (`vX.Y.Z`). The release is not done until step 5 passes. A
 Claude Code unit release (`claude-code-v*`) has no release candidate and follows
-`docs/process/claude-code-unit-release.md`; at one, run steps 2 and 5 only for the issues its candidate pull request
-and published asset fix.
+`docs/process/claude-code-unit-release.md`. At one, find the fixes it ships by comparing its published asset with the
+previous `claude-code-v*` tag, and run step 2 for those issues only: the published unit release counts as their GA.
+Read back those closes, and post the counts on its candidate pull request.
 
 Leave every issue and pull request under private vulnerability handling out of all the steps below, including closes
 made under this skill: no rc comment, no link or Thanks entry in the notes, and no close, reopen or milestone move.
 The code owner handles them. That covers any item tied to a security advisory, a SECURITY.md contact-request issue,
-and any `security` issue the code owner has not cleared for public handling; if unsure, ask the code owner. A
-`security` entry in the notes also needs the code owner.
+and any `security` issue the code owner has not cleared for public handling in a comment on the issue; if unsure, ask
+the code owner. A `security` entry or a security reporter's name in the notes also needs the code owner.
 
 ## At an rc tag
 
@@ -56,16 +57,17 @@ notes pull request before the tag:
    investigation, a report or a document) is checked against that acceptance only. For an issue that needs a shipped
    fix, the fix must be in a published GA release on every release line the issue names (a release candidate does not
    count), and merged on `main` unless the issue records that `main` is not affected. An issue that names no release
-   line takes the line of the release whose milestone it is on or whose pull request cites it; work that ships in no
-   release (docs, bench or process) needs only `main`. If an issue from step 1 was already closed as completed (for
-   example by a `Closes` keyword on a `main` merge) but does not pass this check, reopen it first. An issue closed as
-   a duplicate stays closed, because its fix is tracked on the issue it points to; so does an issue closed as not
-   planned.
+   line takes the lines of its milestone's release and of every release whose pull request cites it, and with neither
+   it still needs the fix in a published GA; work that ships in no release (docs, bench or process) needs only `main`.
+   If an issue from step 1 was already closed as completed (for example by a `Closes` keyword on a `main` merge) but
+   does not pass this check, reopen it first. An issue closed as a duplicate stays closed, because its fix is tracked
+   on the issue it points to; so does an issue closed as not planned.
    - **Met on all of those lines:** close it as completed. The comment names the tag and the pull requests. For a
      data-integrity issue, it also says what was checked. Before closing an issue listed in `ISSUES` in
-     `bench/instruments/reliability/cells.py`, look at the latest reliability run: if a cell it targets still fails
-     and no other open target covers that failure, keep it open and say why, because the reliability gate (G-REL-1)
-     counts a failing cell as covered only while one of its target issues is open.
+     `bench/instruments/reliability/cells.py`, look at the latest reliability results recorded for the release line
+     and `main` (not a pull request run): if closing it would leave a failed bar of a cell it targets with no other
+     open target that covers that bar on that host and transport, keep it open and say why, because the reliability
+     gate (G-REL-1) counts a failed bar as covered only by an open target issue.
    - **Met, but missing on a line:** keep it open. Comment which lines still need it, for example "Shipped in <GA>;
      open for the port to `main`." Move it to the milestone of the next release that would carry the missing line.
    - **Partly met:** keep it open, and comment on what shipped and what remains. Never close a parent because a child
@@ -73,12 +75,13 @@ notes pull request before the tag:
    - **A named limit whose fix shipped:** mark its row in the register (#3367) fixed in <GA>.
 3. **Empty the release milestone.** Move every issue and pull request still open on it to the next release or theme
    milestone, with a one-line reason, except issues under private vulnerability handling, which the code owner moves.
-   Close the milestone once nothing open remains on it.
+   Close the milestone once nothing open remains on it except items left to the code owner.
 4. **Check the published notes.** If a known issue or a Thanks entry is missing, the tagged notes file cannot change.
    Edit only the GitHub release page, and carry the correction into the next release's notes.
 5. **Read back.**
    - Every issue closed in step 2 shows CLOSED with reason COMPLETED.
-   - The milestone is closed and holds no open issue or pull request.
+   - The milestone is closed and holds no open issue or pull request except items left to the code owner, and every
+     moved item shows its new milestone.
    - The release page shows the notes.
    - Post the counts as a comment on the GA notes pull request: closed, kept open with a reason, and moved.
 
