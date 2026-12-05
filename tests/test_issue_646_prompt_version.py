@@ -197,7 +197,7 @@ def test_config_env_2_selects_version_2(tmp_path, monkeypatch):
     assert config.config_sources["summary_prompt_version"] == "env:LCM_SUMMARY_PROMPT_VERSION"
 
 
-@pytest.mark.parametrize("raw", ["3", "abc"])
+@pytest.mark.parametrize("raw", ["4", "abc"])
 def test_config_unsupported_value_falls_back_to_1_with_a_warning(tmp_path, monkeypatch, raw):
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     monkeypatch.setenv("LCM_SUMMARY_PROMPT_VERSION", raw)

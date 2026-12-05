@@ -624,7 +624,7 @@ Useful environment variables:
 | `LCM_EXPANSION_MODEL` | summary model / auxiliary | Override `lcm_expand_query` synthesis model |
 | `LCM_EXPANSION_CONTEXT_TOKENS` | `32000` | Context budget used by the auxiliary LLM for `lcm_expand_query` |
 | `LCM_SUMMARY_TIMEOUT_MS` | `120000` | Timeout for one summarization call (inherits `auxiliary.compression.timeout` when that is set); the foreground time budget can cut a call shorter |
-| `LCM_SUMMARY_PROMPT_VERSION` | `1` | Summariser prompt version: `1` (original prompts) or `2` (opt-in v2 prompts); other values fall back to `1` with a config warning. See [Summary prompt version](#summary-prompt-version) |
+| `LCM_SUMMARY_PROMPT_VERSION` | `1` | Summariser prompt version: `1` (original prompts), `2` (opt-in v2 prompts), or `3` (opt-in v1 with merge pairing rules). Other values fall back to `1` with a config warning. See [Summary prompt version](#summary-prompt-version) |
 | `LCM_TEMPORAL_ROLLUPS_ENABLED` | `true` | Enable derived UTC day/week/month summary rollups and their maintenance hooks |
 | `LCM_ROLLUP_DAILY_TARGET_TOKENS` | `5000` | Target size for daily rollup summarization |
 | `LCM_ROLLUP_DAILY_MAX_TOKENS` | `15000` | Hard token ceiling for a daily rollup |
@@ -686,8 +686,17 @@ rollups. Version `1` is unchanged: the same prompts and the same output ceiling 
 Version `2` is opt-in: level 1 asks for six fixed headings and exact values, the focus directives move from the
 untrusted topical data into the trusted policy (only the topic label stays in the transcript message, tagged
 `<lcm-focus-topic>`), and the output ceiling rises to 3x the budget. The ceiling only applies on routes where the
-host forwards `max_tokens`. The integrity envelope and the `Expand for details about:` closing line are the same
-in both versions. `lcm_status` shows the active value as `summary_prompt_version` (#646).
+host forwards `max_tokens`.
+
+Version `3` is opt-in. It uses version `1` prompts and the 2x output ceiling. When summaries are merged into a
+condensed node (depth 1 and deeper), and on the tighter retry of such a merge, it adds three rules: keep each name
+with its value, keep differently named items separate and use the newer value for the same name, and omit only whole
+pairs while listing their names on the closing line if space runs out. Leaves and rollups get version `1` prompts
+unchanged: a rollup is summarised at depth 0, like a leaf, and does not get the rules. The merge prompt has been measured
+only on synthetic conversations with a stand-in model; its tighter retry has not been measured.
+
+All three versions keep the integrity envelope and the `Expand for details about:` closing line.
+`lcm_status` shows the active value as `summary_prompt_version` (#646).
 
 ### Summary circuit breaker
 
@@ -834,8 +843,17 @@ rows can start summarization per pass. Restores use the same time budget and
 leave those slots available. A closed day is eligible once its messages
 are covered or it has been closed for 24 hours. Automatic attempts use the
 rollup spend guard and a 60-minute cooldown per row. After compaction,
-maintenance runs additional bounded passes until it finishes the eligible early
-retries or a pass makes no progress. Rows marked failed still wait for the
+maintenance runs additional bounded passes for the remaining closed days and
+the eligible early retries. It requests another pass only while the rollup
+spend guard has more calls left than twice the larger of the calls this pass
+spent and the builds-per-pass setting; an unlimited guard always allows it. A
+positive guard budget of at most twice the builds-per-pass setting therefore
+allows no follow-up pass, and above that the number of follow-ups depends on
+the calls each pass spends. A follow-up pass makes a summary call only while the guard has more calls left than twice the builds-per-pass setting; a build it interrupts for that reason is not stored, is logged as "LCM rollup not stored: continuation spend reserve reached", and stays stale for a later pass. A first pass that runs out of time before it builds
+anything is retried once, and a follow-up pass that makes no progress ends the
+chain. A pass that stops with only weeks and months left, other than early
+retries, requests no follow-up; they wait for a later pass, such as a session
+bind, a later compaction or a reader's request. Rows marked failed still wait for the
 cooldown, while deferred or reclaimed builds leave rows stale and may use their
 one early retry. A matching source fingerprint lets the worker restore the
 published rollup without a model call if its token count fits the current hard
