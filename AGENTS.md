@@ -44,6 +44,13 @@ and what you already ran under Diagnostics. Maintainers filing through the CLI p
 `--label agent-drafted` when an agent wrote the report. These labels do not grant
 filing authority; show the draft and obtain the reporter's approval first.
 
+File one issue per root cause. Before filing, look for an open issue with the same root cause:
+the same mechanism on the same code path. If one exists, add the new trigger, its steps and its
+data symptoms to that issue as a new acceptance case instead of filing another issue; the issue's
+one gate then covers every known trigger. A review that finds several defects files one issue per
+root cause, not one per finding. Triage folds a new issue that repeats an open root cause into
+that issue: it copies the trigger and repro there and closes the new issue as a duplicate.
+
 ## Bugs And Regressions
 
 - Reproduce a bug on the exact current `main` SHA or identify the mandatory invariant it
@@ -132,7 +139,8 @@ Run `actionlint` when workflows change. Record exact commands and results in the
   authorization immediately before an authorized write.
 - Model output alone cannot close, label, assign, push, approve, or merge. The code owner's
   delegated release manager (Maintainer And Bot Roles) acts with maintainer authority for the
-  actions that bullet lists, so its decisions there are not model output alone.
+  actions that bullet lists, so its decisions there are not model output alone. The same holds
+  for the triage agent's delegated actions.
 - Automated repair is opt-in and limited to the exact accepted issue and current gate.
 - AI review is recorded evidence, not enforcement. The `land-pr` review obligation is a
   maintainer discipline, not a protected check: it does not authenticate review artifacts, and a
@@ -143,7 +151,7 @@ Run `actionlint` when workflows change. Record exact commands and results in the
 - Invoking a skill never creates write authority. Routine reversible issue metadata needs one
   exact maintainer authorization and live read-back; public sensitive disclosure and terminal
   lifecycle actions retain the stronger owner and lifecycle gates in `triage-backlog`, which the
-  release-manager delegation satisfies for the actions it lists.
+  release-manager and triage delegations satisfy for the actions they list.
 - Preserve open executable upstream work as an active continuation. Do not silently turn it into
   an archive-only record, supersede it, or close it while its continuation state is ambiguous.
 
@@ -185,6 +193,11 @@ gh api graphql -f query='mutation($id:ID!,$h:GitObjectID!){enqueuePullRequest(in
 - After merging, verify the merge commit, linked issue state, final `main` SHA, and required
   post-merge checks. Thank external contributors and preserve uncertain issue reports rather
   than closing them speculatively.
+- Write `Fixes #N` or `Closes #N` only when this PR alone meets issue N's own acceptance and N
+  is not a tracker; otherwise write `Refs #N`. GitHub closes an issue from a keyword only when
+  the PR merges into `main`, so a PR merged into a `release/*` branch never closes its issues.
+  The release manager closes them at the GA that ships the fix, with
+  `.agents/skills/release-closeout/SKILL.md`.
 
 ## Maintainer And Bot Roles
 
@@ -210,7 +223,20 @@ gh api graphql -f query='mutation($id:ID!,$h:GitObjectID!){enqueuePullRequest(in
   the `land-pr` review obligation) instead of skipping. It does not cover bypassing checks or
   the ruleset, force-pushes, deleting `main` or a published tag or release, repository settings,
   private vulnerability handling, or public security disclosure; those stay with the code owner.
-  Other bots and contributor agents stay proposal-only.
+  Other bots and contributor agents stay proposal-only, except the triage agent for the actions
+  in the next bullet.
+- Triage delegation (recorded by the code owner on 2026-12-05; the code owner revokes or narrows
+  it by editing this bullet; widening this bullet stays with the code owner). The code owner
+  delegates issue triage to one triage agent that acts through the code owner's own account. It
+  covers type, priority and triage labels, and placement on existing milestones, for the issues it
+  triages. It also covers three kinds of close: a duplicate of an open issue with the same root
+  cause, after copying the trigger and repro there; an issue whose own acceptance is met in a
+  published release on every line the issue names; and, as not planned, a quiet P3 or P4 issue
+  that no open issue, open PR, release-manager decision or milestone plan keeps open. It never
+  closes a P0 or P1 issue, a tracker, or an outside reporter's issue as not planned, and never
+  creates milestones. A release-manager decision on an issue wins. Each action re-fetches live
+  state first and reads back the result; each close leaves a comment with the reason, a pointer
+  and what would reopen it.
 
 ## Releases are rc-first (RELEASE-READINESS-V1)
 
