@@ -35,7 +35,7 @@ from .compaction_policy import (
     threshold_tokens,
 )
 from .config import (
-    LCMConfig, _disabled_tool_names, _parse_float_env, containment_base_dir, identity_anchor_enabled,
+    LCMConfig, _disabled_tool_names, _parse_float_env, containment_base_dir, host_message_uid_mode, identity_anchor_enabled,
     ingest_ledger_mode, lcm_env_get, profile_bound, uid_recognition_enabled,
 )
 from .dag import SummaryDAG, SummaryNode
@@ -197,9 +197,9 @@ from .sqlite_util import (
     _sqlite_savepoint,
     _temporary_sqlite_busy_timeout,
 )
-from .head_copy import has_head_copy_shape, is_known_head_copy
+from .head_copy import has_head_copy_shape, known_head_copy_parts
 from .store import MessageStore, _normalize_conversation_id_value, _normalize_observed_at
-from .summary_prefix import _LCM_SUMMARY_PART_HEADER_RE, _summary_part_text, verify_summary_prefix
+from .summary_prefix import _LCM_SUMMARY_PART_HEADER_RE, _summary_part_text, complete_summary_coverage, verify_summary_prefix
 from .tokens import _get_encoder, count_message_tokens, count_messages_tokens, count_tokens
 from .assembly_plan import PrefixBudgetFacts, default_prefix_budget, select_prefix, select_tail
 from .frontier_state import FrontierState
@@ -348,6 +348,29 @@ class SummaryResultRejected(RuntimeError):
 def _condensation_source_text(nodes) -> str:
     """The summariser source of one same-depth condensation."""
     return "\n\n---\n\n".join(node.summary for node in nodes)
+
+
+def _condensation_source(nodes) -> tuple[str, int]:
+    return _condensation_source_text(nodes), sum(node.token_count for node in nodes)
+
+
+def _condensation_summary_args(nodes, config, focus_topic, *, source=None) -> dict:
+    text, source_tokens = _condensation_source(nodes) if source is None else source
+    return dict(
+        text=text,
+        source_tokens=source_tokens,
+        token_budget=max(1000, int(source_tokens * 0.40)),
+        depth=nodes[0].depth + 1,
+        model=config.summary_model,
+        fallback_models=config.summary_fallback_models,
+        reasoning_effort=config.summary_reasoning_effort,
+        l2_budget_ratio=config.l2_budget_ratio,
+        l3_truncate_tokens=config.l3_truncate_tokens,
+        focus_topic=focus_topic or "",
+        custom_instructions=config.custom_instructions,
+        prompt_version=getattr(config, "summary_prompt_version", 1),
+        verbatim_small_source=True,  # #605 F2
+    )
 
 
 def _visible_reply_text(message: Any) -> str:
@@ -2749,7 +2772,11 @@ class LCMEngine(
             leaf_prep.discard(store.db_path)
 
     def _prepare_leaves_after_turn(self, history) -> None:
-        """#787 (default off): after a completed turn's ingest, enqueue one background leaf preparation (O(1))."""
+        """Enqueue background preparation after ingest (#787, default off).
+
+        With merge planning enabled, read the frontier once per enqueue and select only
+        when the frontier, cached leaves or sweep target changed.
+        """
         if not getattr(self._config, "background_leaf_prep_enabled", False):
             return
         try:
@@ -3206,7 +3233,15 @@ class LCMEngine(
         # Match surviving occurrences by object, address and content in that order.
         # A role's remaining ordinal is usable when its aligned counts and anchors agree.
         generated = self._generated_ignored_active_replay_placeholder_message_ids.copy()
-        generated.update(id(candidate.get("row")) for candidate in getattr(self, "_pending_emission_candidates", None) or ())
+        pending = getattr(self, "_pending_emission_candidates", None) or ()
+        generated.update(id(candidate.get("row")) for candidate in pending)
+        recovered_rows = getattr(self._thread_context, "recovered_head_copy_rows", None) or ()
+        rebuilt = [candidate for candidate in pending if candidate.get("rebuilt_head")]
+        if rebuilt:
+            returned_ids = {id(row) for row in result}
+            rebuilt_prefixes = [candidate["span"] for candidate in rebuilt if id(candidate["row"]) in returned_ids]
+        else:
+            rebuilt_prefixes = []
         if (fit := getattr(self, "_survival_fit_emission", None)) is not None:
             generated.add(id(fit.get("row")))
         replacements = {}
@@ -3242,7 +3277,7 @@ class LCMEngine(
                     matched[target] = source
             for target, source in matched.items():
                 host, row = messages[source], result[target]
-                if self._compress_generated_row(row, generated):
+                if id(row) in recovered_rows or self._compress_generated_row(row, generated):
                     continue
                 if role != "user":
                     cleaned_host = _clean_active_assistant_message(host) or host
@@ -3252,6 +3287,12 @@ class LCMEngine(
                         replacements[target] = repaired
                     continue
                 if host is row:
+                    continue
+                if rebuilt_prefixes and isinstance(raw := row.get("content"), str) and any(
+                    host.get("content") in (prefix + "\n\n" + raw, prefix + "\n\n---\n\n" + raw)
+                    for prefix in rebuilt_prefixes
+                ):
+                    # The verified head is already visible. Keep the recovered original's bytes.
                     continue
                 content = (host.get("content"), host.get("api_content"))
                 canonical = tuple(canonical_value(value) for value in content)
@@ -3280,9 +3321,15 @@ class LCMEngine(
         # Share the actual admission decision with the backstop after the pass.
         admission = []
         with leaf_prep.compress_in_flight(self._config):  # no prep call starts during a foreground pass
-            result = super().compress(messages, *args, **kwargs, _lcm_admission=admission)
-            if admission != [True]:
-                result = self._keep_host_compress_rows(messages, result)
+            # Keep recovered originals alive through both host restoration calls.
+            previous = getattr(self._thread_context, "recovered_head_copy_rows", None)
+            self._thread_context.recovered_head_copy_rows = {}
+            try:
+                result = super().compress(messages, *args, **kwargs, _lcm_admission=admission)
+                if admission != [True]:
+                    result = self._keep_host_compress_rows(messages, result)
+            finally:
+                self._thread_context.recovered_head_copy_rows = previous
             if result is messages or not isinstance(result, list):
                 return result
             with_api = {id(row): row for row in result if isinstance(row, dict) and "api_content" in row}
@@ -3482,11 +3529,12 @@ class LCMEngine(
             database_path = Path(raw_database_path).resolve()
             config = copy.deepcopy(self._config)
             from . import command
-            from .embedding_maintenance import start_local_model_prepare
+            from .embedding_maintenance import _cloud_embedding_catchup_active, start_local_model_prepare
             from .embedding_provider import _automatic_chunks_allowed
             from .vector_store import VectorStore
 
-            chunks_allowed = _automatic_chunks_allowed(config)
+            cloud_active = _cloud_embedding_catchup_active(config, lambda: self._store.connection)
+            chunks_allowed = cloud_active or _automatic_chunks_allowed(config)
             schema_key = (database_path, chunks_allowed)
             with _EMBEDDING_SCHEMA_LOCK:
                 if schema_key not in _EMBEDDING_SCHEMA_READY:
@@ -3504,27 +3552,32 @@ class LCMEngine(
             breaker = getattr(cached[1], "breaker", None) if cached else None
 
             def maintain() -> None:
-                if slice_state is not None:
+                if pass_state is not None:
                     with self._embedding_maintenance_lock:
                         if self._embedding_maintenance_retired or owner is not self._embedding_maintenance_owner:
                             maintenance_scheduler._EMBEDDING_MAINTENANCE_SCHEDULER.handoff(maintenance_key, owner)
                             return
-                        start_local_model_prepare(database_path, config, on_ready=bound_enqueue, owner=owner)
+                        if slice_state is not None:
+                            start_local_model_prepare(database_path, config, on_ready=bound_enqueue, owner=owner)
                 run_incremental_embedding_pass(database_path, config, breaker=breaker,
-                                               **({"slice_state": slice_state} if slice_state is not None else {}))
-                if slice_state is not None and slice_state.get("continue"):
-                    enqueue(delay=max(1e-9, slice_state["delay"]))
+                                               **pass_options)
+                if pass_state is not None and pass_state.get("continue"):
+                    enqueue(delay=max(1e-9, pass_state["delay"]))
 
             maintenance_key = self._rollup_maintenance_key("embeddings")
             owner = self._embedding_maintenance_owner
             slice_state = {} if config.embedding_provider.strip().lower() in {"fastembed", "fast-embed"} else None
+            cloud_state = {} if cloud_active else None
+            pass_state = slice_state if slice_state is not None else cloud_state
+            pass_options = ({"slice_state": slice_state} if slice_state is not None else
+                            {"cloud_state": cloud_state} if cloud_state is not None else {})
             bound_maintain = profile_bound(maintain)
 
             def enqueue(delay=0.0) -> None:
                 with self._embedding_maintenance_lock:
                     if not self._embedding_maintenance_retired and owner is self._embedding_maintenance_owner:
-                        maintenance_scheduler._EMBEDDING_MAINTENANCE_SCHEDULER.schedule(maintenance_key, bound_maintain, owner=owner, delay=delay, handoff=slice_state is not None)
-                    elif slice_state is not None:
+                        maintenance_scheduler._EMBEDDING_MAINTENANCE_SCHEDULER.schedule(maintenance_key, bound_maintain, owner=owner, delay=delay, handoff=pass_state is not None)
+                    elif pass_state is not None:
                         maintenance_scheduler._EMBEDDING_MAINTENANCE_SCHEDULER.handoff(maintenance_key, owner, delay=delay)
 
             bound_enqueue = profile_bound(enqueue)
@@ -10658,6 +10711,8 @@ class LCMEngine(
         insert_missing_tool_stubs: bool = True,
         merge_adjacent_assistants: bool = True,
         generated_rows: Optional[List[Dict[str, Any]]] = None,
+        project_head_copies: bool = False,
+        preserve_head_carriers: bool = False,
     ) -> List[Dict[str, Any]]:
         """Drop unsafe assistant-only noise, then repair tool sequencing.
 
@@ -10671,8 +10726,12 @@ class LCMEngine(
         ``_assemble_context``, where each turn must be weighed and kept/dropped
         on its own — merging there would force an all-or-nothing decision on a
         combined row and could drop a small tail turn glued to an oversized one.
+        Prompt callers can project proven carriers. Assembly preserves their
+        rows while it determines which summaries and tail witnesses will survive.
         """
-        messages = self._without_known_head_copies(messages)
+        messages = self._without_known_head_copies(
+            messages, project_carriers=project_head_copies, preserve_carriers=preserve_head_carriers,
+        )
         cleaned: list[Dict[str, Any]] = []
         dropped_assistant_messages = 0
         stripped_assistant_messages = 0
@@ -10693,6 +10752,8 @@ class LCMEngine(
                         paired = self._sanitize_active_context_messages(
                             messages, insert_missing_tool_stubs=insert_missing_tool_stubs,
                             merge_adjacent_assistants=False, generated_rows=generated_rows,
+                            project_head_copies=project_head_copies,
+                            preserve_head_carriers=preserve_head_carriers,
                         )
                         merged, merged_generated, start = [], [], 0
                         for index, row in enumerate([*paired, None]):
@@ -11128,6 +11189,8 @@ class LCMEngine(
         focus_topic: Optional[str] = None,
         deadline: Optional[float] = None,
         force_overflow: bool = False,
+        admit_uncached: Callable[[], str] | None = None,
+        lookup_stop_reason: str = "",
     ) -> tuple[int, int, int] | None:
         """Persist one same-depth condensation and return source/output tokens and level."""
         if not nodes:
@@ -11135,40 +11198,46 @@ class LCMEngine(
         depth = nodes[0].depth
         if any(node.depth != depth for node in nodes):
             raise ValueError("condensation requires same-depth summary nodes")
-        combined_text = _condensation_source_text(nodes)
-        source_tokens = sum(node.token_count for node in nodes)
-        token_budget = max(1000, int(source_tokens * 0.40))
-        timeout_seconds = self._config.summary_timeout_ms / 1000
-        budget = self._foreground_call_budget()
-        if budget is not None:  # #605: the chain caps each attempt; refuse here before any work
-            budget.admit(self._primary_summary_route())
-        elif deadline is not None:
-            remaining_seconds = deadline - time.monotonic()
-            if remaining_seconds < _THRESHOLD_FULL_SWEEP_MIN_CALL_SECONDS:
-                raise SweepBudgetExhausted("threshold full sweep time budget exhausted")
-            timeout_seconds = min(timeout_seconds, remaining_seconds)
+        combined_text, source_tokens = _condensation_source(nodes)
+        prepared = None
+        if self._config.background_merge_prep_enabled:
+            merge_key = (self._store.db_path, self._conversation_id)
+            if leaf_prep._LEAF_PREP.has_cached_merge(*merge_key):
+                try:
+                    prepared = leaf_prep._LEAF_PREP.matching_merge(
+                        *merge_key, nodes, self._summary_frontier_nodes(), self._config,
+                    )
+                except Exception as exc:
+                    if lookup_stop_reason and _is_sqlite_locked_error(exc):
+                        raise SweepBudgetExhausted(reason=lookup_stop_reason) from exc
+                    raise
         provenance: dict[str, str] = {}
-        summary_text, level = summarize_with_escalation(
-            text=combined_text,
-            source_tokens=source_tokens,
-            token_budget=token_budget,
-            depth=depth + 1,
-            model=self._config.summary_model,
-            fallback_models=self._config.summary_fallback_models,
-            reasoning_effort=self._config.summary_reasoning_effort,
-            circuit_breaker=self._summary_circuit_breaker,
-            spend_guard=self._summary_spend_guard,
-            timeout=timeout_seconds,
-            l2_budget_ratio=self._config.l2_budget_ratio,
-            l3_truncate_tokens=self._config.l3_truncate_tokens,
-            focus_topic=focus_topic or "",
-            custom_instructions=self._config.custom_instructions,
-            prompt_version=getattr(self._config, "summary_prompt_version", 1),
-            provenance=provenance,
-            **({"budget": budget} if budget is not None else
-               {"deadline": deadline} if deadline is not None else {}),  # #666/#605: every attempt
-            verbatim_small_source=True,  # #605 F2
-        )
+        if prepared is not None:
+            summary_text, level = prepared.summary, prepared.level
+            provenance["model"] = prepared.model
+        else:
+            if admit_uncached is not None and (reason := admit_uncached()):
+                raise SweepBudgetExhausted(reason=reason)
+            timeout_seconds = self._config.summary_timeout_ms / 1000
+            budget = self._foreground_call_budget()
+            if budget is not None:  # #605: the chain caps each attempt; refuse here before any work
+                budget.admit(self._primary_summary_route())
+            elif deadline is not None:
+                remaining_seconds = deadline - time.monotonic()
+                if remaining_seconds < _THRESHOLD_FULL_SWEEP_MIN_CALL_SECONDS:
+                    raise SweepBudgetExhausted("threshold full sweep time budget exhausted")
+                timeout_seconds = min(timeout_seconds, remaining_seconds)
+            summary_text, level = summarize_with_escalation(
+                **_condensation_summary_args(
+                    nodes, self._config, focus_topic, source=(combined_text, source_tokens),
+                ),
+                circuit_breaker=self._summary_circuit_breaker,
+                spend_guard=self._summary_spend_guard,
+                timeout=timeout_seconds,
+                provenance=provenance,
+                **({"budget": budget} if budget is not None else
+                   {"deadline": deadline} if deadline is not None else {}),  # #666/#605: every attempt
+            )
         if self._compress_binding_changed() or self._compaction_is_closing():
             return None
         # #1012 F4: a content-filtered group keeps its level 3 truncation, so condensation progresses
@@ -11198,6 +11267,8 @@ class LCMEngine(
             condensed_node, escalation_level=level, model=provenance.get("model", "")
         )
         self._invalidate_rollups_for_published_node(condensed_node)
+        if prepared is not None:
+            leaf_prep._LEAF_PREP.merge_published(*merge_key, prepared)
         return source_tokens, summary_tokens, level
 
     def _summary_frontier_nodes(self) -> List[SummaryNode]:
@@ -11220,9 +11291,12 @@ class LCMEngine(
         return count_message_tokens({"role": "user", "content": "\n\n---\n\n".join(parts)}) if parts else 0
 
     def _select_threshold_sweep_condensation_group(self) -> List[SummaryNode]:
+        return self._select_sweep_condensation_group(self._summary_frontier_nodes())
+
+    def _select_sweep_condensation_group(self, frontier: List[SummaryNode]) -> List[SummaryNode]:
         """Prefer the shallowest routine depth (heaviest under prefix pressure), then bounded pressure condensation."""
         by_depth: dict[int, list[SummaryNode]] = {}
-        for node in self._summary_frontier_nodes():
+        for node in frontier:
             by_depth.setdefault(node.depth, []).append(node)
         if not by_depth:
             return []
@@ -11256,6 +11330,18 @@ class LCMEngine(
                 return nodes[: min(fanin, len(nodes))]
         return []
 
+    def _summary_sweep_target_tokens(self) -> int:
+        target = int(self._config.summary_prefix_target_tokens)
+        if target <= 0:
+            if self._config.summary_prefix_target_ratio > 0 and self.context_length > 0:
+                target = int(self._config.summary_prefix_target_ratio * self.context_length)
+            else:
+                target = int(self._config.leaf_chunk_tokens)
+                if self.threshold_tokens > 0:
+                    # Keep a small window's summary prefix from filling the threshold (rc3).
+                    target = min(target, int(self.threshold_tokens * compaction._DEFAULT_SWEEP_TARGET_THRESHOLD_SHARE))
+        return max(1, target)
+
     def _run_threshold_sweep_condensation(
         self,
         *,
@@ -11264,28 +11350,70 @@ class LCMEngine(
         deadline: float,
         focus_topic: Optional[str] = None,
         on_stored: Callable[[int, int], None] | None = None,
+        on_cached_merge: Callable[[], None] | None = None,
+        cached_only: bool = False,
+        count_as_progress: bool = True,
     ) -> tuple[int, str]:
-        """Condense an oversized summary frontier within the remaining sweep budget."""
+        """Condense an oversized frontier, optionally publishing only prepared merges."""
         passes = 0
-        while self._summary_frontier_tokens() > target_tokens:
-            if passes >= pass_budget:
-                return passes, "pass_budget_exhausted"
+        foreground_passes = 0
+
+        def foreground_stop_reason() -> str:
+            if foreground_passes >= pass_budget:
+                return "pass_budget_exhausted"
             if time.monotonic() >= deadline:
-                return passes, "time_budget_exhausted"
+                return "time_budget_exhausted"
             if self._summary_route_stop_applies(False):
-                return passes, "summary_route_unavailable"  # #628: no level 3 node while the circuit is open
-            group = self._select_threshold_sweep_condensation_group()
-            if not group:
-                return passes, "no_same_depth_condensation_group"
+                return "summary_route_unavailable"  # #628: no level 3 node while the circuit is open
+            return ""
+
+        def admit_uncached() -> str:
+            nonlocal used_cached
+            used_cached = False
+            return "no_prepared_merge" if cached_only else foreground_stop_reason()
+
+        def stop_without_group() -> str:
+            leaf_prep._LEAF_PREP.matching_merge(
+                self._store.db_path, self._conversation_id, (), self._summary_frontier_nodes(), self._config)
+            return "" if cached_only else foreground_stop_reason()
+
+        while self._summary_frontier_tokens() > target_tokens:
+            cached = cached_only or (
+                self._config.background_merge_prep_enabled and leaf_prep._LEAF_PREP.has_cached_merge(
+                    self._store.db_path, self._conversation_id)
+            )
+            stop_at_entry = "" if cached_only else foreground_stop_reason()
+            if not cached and stop_at_entry:
+                return passes, stop_at_entry
+            try:
+                group = self._select_threshold_sweep_condensation_group()
+                if not group:
+                    reason = stop_without_group() if cached else ""
+                    return passes, reason or "no_same_depth_condensation_group"
+            except Exception as exc:
+                if cached and _is_sqlite_locked_error(exc):
+                    if stop_at_entry:
+                        return passes, stop_at_entry
+                    setattr(exc, "lcm_completed_condensation_passes", passes)
+                raise
+            used_cached = cached
+            looking_up = cached
             try:
                 with self._condensation_in_flight(group) as fresh:
                     if fresh is None:
+                        if cached_only:
+                            return passes, "no_prepared_merge"
+                        if cached and (reason := stop_without_group()):
+                            return passes, reason
                         continue  # a selected node went away before registration (#667): select again
                     before = self._summary_frontier_tokens()
+                    looking_up = False
                     condensed = self._condense_summary_nodes(
                         fresh,
                         focus_topic=focus_topic,
                         deadline=deadline,
+                        **({"admit_uncached": admit_uncached, "lookup_stop_reason": stop_at_entry}
+                           if cached else {}),
                     )
                     if condensed is None:
                         return passes, "shutdown"
@@ -11295,6 +11423,8 @@ class LCMEngine(
                 return passes, "summary_result_rejected"  # #652: no level 3 node; the group stays on the frontier
             except Exception as exc:
                 if _is_sqlite_locked_error(exc):
+                    if looking_up and stop_at_entry:
+                        return passes, stop_at_entry
                     setattr(exc, "lcm_completed_condensation_passes", passes)
                     raise
                 logger.warning(
@@ -11304,6 +11434,11 @@ class LCMEngine(
                 )
                 return passes, "condensation_error"
             passes += 1
+            if used_cached:
+                if on_cached_merge is not None:
+                    on_cached_merge()
+            else:
+                foreground_passes += 1
             self._no_progress_candidate = False  # #909/#651: a stored condensation is progress
             self._clear_persisted_no_progress_hold()
             hold = self._no_progress_hold
@@ -11311,7 +11446,7 @@ class LCMEngine(
                 self._no_progress_hold = None
                 self._no_progress_local_hold = None
                 self._no_progress_local_hold_conversation = None
-            if (budget := self._foreground_call_budget()) is not None:
+            if (budget := self._foreground_call_budget()) is not None and count_as_progress:
                 budget.progress = budget.progress or "condensation"
             try:
                 after = self._summary_frontier_tokens()
@@ -11321,9 +11456,9 @@ class LCMEngine(
                 raise
             if on_stored is not None:
                 on_stored(before, after)
-                if budget is not None:
+                if budget is not None and not cached_only:
                     deadline = budget.step_deadline
-            if after >= before:
+            if after >= before and not cached_only:
                 return passes, "condensation_no_progress"
         return passes, "summary_prefix_target_reached"
 
@@ -11711,23 +11846,433 @@ class LCMEngine(
         body = "\n".join([header, *lines])
         return f"<relevant-memories>\n{body}\n</relevant-memories>"
 
-    def _without_known_head_copies(self, messages):
-        """Filter store-backed occurrences while leaving the host's emitted head in place."""
+    def _without_known_head_copies(
+        self, messages, *, rebuilt_heads=None, recovered_sources=None,
+        project_carriers=False, preserve_carriers=False, summary_node_ids=(), leading_messages=(),
+        oversized_carrier_budget=None, carrier_sources=None, budget_head_ids=(),
+        discard_leading_assistant_witnesses=False,
+    ):
+        """Filter proven copies against the active view or rebuild them for compaction."""
         kept = []
-        for row in messages:
+        uid_rows = None
+        copy_heads = {}
+        sources = {}
+        carriers = {}
+        changed = False
+        for index, row in enumerate(messages):
             content = row.get("content")
-            if (row.get("role") == "user" and has_head_copy_shape(content) and row.get("session_id")
-                    and type(row.get("store_id")) is int
-                    and not any(row.get(key) for key in ("api_content", "tool_calls", "tool_call_id", "name"))
-                    and (stored := self._store.get(row["store_id"]))
-                    and stored["session_id"] == row["session_id"] and stored["content"] == content
-                    and stored.get("conversation_id") in ("", self._conversation_id)
-                    and (stored["session_id"] == self._session_id
-                         or self._identity_anchor_owned(stored, self._load_compression_carry_ranges()))
-                    and is_known_head_copy(getattr(self._store, "connection", None), stored)):
+            if (row.get("role") != "user" or not has_head_copy_shape(content)
+                    or any(row.get(key) for key in ("api_content", "tool_calls", "tool_call_id", "name"))):
+                kept.append(row)
                 continue
-            kept.append(row)
-        return messages if len(kept) == len(messages) else kept
+            stored = None
+            addressed = row.get("session_id") and type(row.get("store_id")) is int
+            if addressed:
+                stored = self._store.get(row["store_id"])
+                if stored and stored["session_id"] != row["session_id"]:
+                    stored = None
+            elif rebuilt_heads is not None or project_carriers:
+                if uid_rows is None:
+                    uid_rows = self._host_uid_resolve(messages)
+                stored = uid_rows.get(index)
+                if stored is None:
+                    stored = self._head_copy_at_host_stamp(row, messages)
+                if stored is None and _valid_uid(uid := row.get("message_uid")) and host_message_uid_mode() == "shadow":
+                    stored = self._head_copy_at_shadow_uid(uid, row, messages)
+            if (not stored or stored["content"] != content
+                    or stored.get("conversation_id") not in ("", self._conversation_id)
+                    or not (stored["session_id"] == self._session_id
+                            or self._identity_anchor_owned(stored, self._load_compression_carry_ranges()))):
+                kept.append(row)
+                continue
+            connection = getattr(self._store, "connection", None)
+            parts = known_head_copy_parts(connection, stored)
+            if parts is None:
+                kept.append(row)
+                continue
+            prefix_end, source_id, node_ids = parts
+            if carrier_sources is not None and source_id is None:
+                # The candidate check replans combined carriers only.
+                if addressed:
+                    changed = True
+                else:
+                    kept.append(row)
+                continue
+            if rebuilt_heads is None:
+                if addressed and (source_id is None or not (project_carriers or preserve_carriers)):
+                    changed = True
+                    continue
+                if source_id is not None and project_carriers:
+                    carriers[len(kept)] = parts
+                kept.append(row)
+                continue
+            if source_id is not None and source_id not in sources:
+                source = self._store.get(source_id)
+                if source is None:
+                    kept.append(row)
+                    continue
+                sources[source_id] = (len(kept), source)
+                if carrier_sources is not None:
+                    carrier_sources[source_id] = source
+                kept.append(None)  # Keep the first carrier's position available for its original.
+            copy_heads.setdefault(content[:prefix_end], node_ids)
+            changed = True
+        if copy_heads:
+            kept, heads = self._restore_head_copy_parts(kept, copy_heads, sources, messages, uid_rows, recovered_sources)
+            rebuilt_heads.extend(heads)
+        if carriers or budget_head_ids:
+            return self._project_active_head_copies(
+                kept, carriers, leading_messages, summary_node_ids, oversized_carrier_budget, budget_head_ids,
+                discard_leading_assistant_witnesses=discard_leading_assistant_witnesses,
+            )
+        return kept if changed else messages
+
+    def _project_active_head_copies(
+        self, rows, carriers, leading_messages, summary_node_ids, oversized_carrier_budget, budget_head_ids,
+        *, discard_leading_assistant_witnesses=False,
+    ):
+        witness_rows = enumerate(rows)
+        if discard_leading_assistant_witnesses:
+            # Gateway cleanup drops assistant/tool rows before the first user.
+            witness_rows = itertools.dropwhile(
+                lambda item: item[1].get("role") in {"assistant", "tool"}, witness_rows,
+            )
+        witnesses = [*leading_messages, *(row for index, row in witness_rows if index not in carriers)]
+        selected_nodes = set(summary_node_ids)
+        visible_nodes = selected_nodes.copy()
+        needed = {node_id for _, _, node_ids in carriers.values() for node_id in node_ids}
+        redundant_heads = set()
+        if oversized_carrier_budget is None:
+            owners = {self._session_id, *self._rotation_predecessor_session_ids(self._session_id)}
+            for row in witnesses:
+                content = row.get("api_content")
+                if content is None:
+                    content = row.get("content")
+                if row.get("role") in {"user", "assistant"} and has_head_copy_shape(content):
+                    end, node_ids = verify_summary_prefix(content, self._dag.get_node, owners.__contains__)
+                    visible_nodes.update(node_ids)
+                    if (end == len(content)
+                            and not any(row.get(key) for key in ("api_content", "tool_calls", "tool_call_id", "name"))
+                            and node_ids and (id(row) in budget_head_ids or needed.issuperset(node_ids))
+                            and selected_nodes.issuperset(node_ids)):
+                        redundant_heads.add(id(row))
+        sources = self._store.get_batch(list({source_id for _, source_id, _ in carriers.values()}))
+        source_counts = Counter(source["content"] for source in sources.values())
+        covered = self._head_copy_covered_sources(visible_nodes, sources)
+        available = self._head_copy_represented_nodes(visible_nodes, needed)
+        uid_rows = self._host_uid_resolve(witnesses)
+        # Sources definitively present (summary coverage, restored, kept in a carrier, or
+        # seen by identity), and sources an addressed carrier only judged visible from
+        # stamp or text evidence. A UID- or stamp-bound carrier trusts only the first
+        # (#3328, rule 44: the base never removed U from such a carrier).
+        seen_sources = set(covered)
+        judged_sources = set()
+        projected = []
+        budget_heads = []
+        for index, row in enumerate(rows):
+            if index not in carriers:
+                if id(row) not in redundant_heads:
+                    projected.append(row)
+                continue
+            prefix_end, source_id, node_ids = carriers[index]
+            source = sources.get(source_id)
+            if source is None:
+                projected.append(row)
+                continue
+            addressed = type(row.get("store_id")) is int and bool(row.get("session_id"))
+            source_visible = (
+                source_id in seen_sources or (addressed and source_id in judged_sources)
+                or self._head_copy_source_is_visible(
+                    source, witnesses, uid_rows, allow_content_match=source_counts[source["content"]] == 1,
+                    addressed_carrier=addressed, identity_only=not addressed,
+                )
+            )
+            if oversized_carrier_budget is not None:
+                # This row could never pass the selector whole. Charge its head
+                # before the raw tail so the newer exchange has priority.
+                if source_visible and count_message_tokens(row) > oversized_carrier_budget:
+                    budget_heads.append({"role": "user", "content": row["content"][:prefix_end]})
+                else:
+                    projected.append(row)
+                continue
+            missing = list(dict.fromkeys(node_id for node_id in node_ids if node_id not in available))
+            if missing == node_ids and not source_visible:
+                projected.append(row)
+            elif missing or not source_visible:
+                replacement = {"role": "user"}
+                if not source_visible:
+                    replacement = self._store.to_openai_msg(source)
+                    if source["observed_at"] is not None:
+                        replacement["timestamp"] = source["observed_at"]
+                if not missing:
+                    replacement.update(store_id=source_id, session_id=source["session_id"])
+                else:
+                    prefix = (row["content"][:prefix_end] if missing == node_ids else
+                              "\n\n---\n\n".join(_summary_part_text(self._dag.get_node(node_id)) for node_id in missing))
+                    replacement["content"] = prefix if source_visible else f"{prefix}\n\n{source['content']}"
+                projected.append(replacement)
+            if source_visible and addressed and source_id not in seen_sources:
+                judged_sources.add(source_id)
+            else:
+                seen_sources.add(source_id)
+            if missing:
+                available.update(self._head_copy_represented_nodes(missing, needed - available))
+        if budget_heads:
+            anchor_count = self._leading_anchor_count(projected)
+            projected[anchor_count:anchor_count] = budget_heads
+        return projected
+
+    def _head_copy_covered_sources(self, node_ids, source_ids):
+        if not node_ids or not source_ids:
+            return set()
+        connection = self._store.connection
+        boundary, covered = complete_summary_coverage(connection, sorted(node_ids), list(source_ids))
+        if boundary is None:
+            for node_id in node_ids:
+                covered.update(complete_summary_coverage(connection, [node_id], list(source_ids))[1])
+        return covered
+
+    def _head_copy_represented_nodes(self, visible_nodes, needed):
+        available = set(visible_nodes)
+        remaining = needed - available
+        pending = list(visible_nodes)
+        while remaining and pending:
+            node = self._dag.get_node(pending.pop())
+            if node is not None and node.source_type == "nodes":
+                children = {
+                    child.node_id for child in self._dag.get_source_nodes(node) if child.node_id < node.node_id
+                } - available
+                available.update(children)
+                remaining.difference_update(children)
+                pending.extend(children)
+        return available
+
+    def _restore_head_copy_parts(self, kept, copy_heads, sources, messages, uid_rows, recovered_sources):
+        owners = None
+        visible_nodes = set()
+        existing_heads = {}
+        for row in kept:
+            if row is None or row.get("role") not in {"user", "assistant"}:
+                continue
+            content = row.get("api_content")
+            if content is None:
+                content = row.get("content")
+            if not has_head_copy_shape(content):
+                continue
+            if (row["role"] == "user" and content in copy_heads
+                    and not any(row.get(key) for key in ("api_content", "tool_calls", "tool_call_id", "name"))):
+                # The stored copy already proved these identical bytes, including a carried head.
+                node_ids = copy_heads[content]
+                existing_heads.setdefault(content, row)
+            else:
+                if owners is None:
+                    owners = {self._session_id, *self._rotation_predecessor_session_ids(self._session_id)}
+                _, node_ids = verify_summary_prefix(content, self._dag.get_node, owners.__contains__)
+            visible_nodes.update(node_ids)
+
+        if sources:
+            # Every verified copy node is also represented in the repaired view.
+            covered = self._head_copy_covered_sources(visible_nodes.union(*copy_heads.values()), sources)
+            if uid_rows is None:
+                uid_rows = self._host_uid_resolve(messages)
+            for source_id, (index, source) in sources.items():
+                if source_id in covered or self._head_copy_source_is_visible(source, messages, uid_rows):
+                    continue
+                original = self._store.to_openai_msg(source)
+                if source["observed_at"] is not None:
+                    original["timestamp"] = source["observed_at"]
+                kept[index] = original
+                if recovered_sources is not None:
+                    recovered_sources.append((source, original))
+
+        # Reuse an identical pure head and mark it as scaffold for leaf selection.
+        heads = dict(existing_heads)
+        # A visible condensed node already represents the nodes below it.
+        available = self._head_copy_represented_nodes(visible_nodes, set().union(*copy_heads.values()))
+        # Prefer a complete head over its subset, then emit the selected heads in view order.
+        for prefix, node_ids in sorted(copy_heads.items(), key=lambda item: -len(item[1])):
+            missing = list(dict.fromkeys(node_id for node_id in node_ids if node_id not in available))
+            if missing:
+                content = prefix if missing == node_ids else "\n\n---\n\n".join(
+                    _summary_part_text(self._dag.get_node(node_id)) for node_id in missing
+                )
+                heads[prefix] = {"role": "user", "content": content}
+                available.update(missing)
+        restored = [heads[prefix] for prefix in copy_heads if prefix in heads]
+        moved = {id(head) for head in existing_heads.values()}
+        kept = [row for row in kept if row is not None and id(row) not in moved]
+        # A stored copy can sit deep in the backlog. Its head belongs before raw rows.
+        anchor_count = self._leading_anchor_count(kept)
+        kept[anchor_count:anchor_count] = restored
+        return kept, restored
+
+    def _head_copy_source_is_visible(
+        self, source, messages, uid_rows, *, allow_content_match=False, addressed_carrier=False,
+        identity_only=False,
+    ):
+        """Recognize the original by occurrence proof or a timestamped text span.
+
+        ``identity_only`` (prompt projection of a UID- or stamp-bound carrier, #3328,
+        rule 44): the base never removed U from such a carrier, so U counts as visible
+        only by definitive identity, its own store address or a UID bound to its row.
+        Stamp and text evidence cannot tell U from a distinct turn with its text and
+        stamp, so they apply only to addressed carriers, which the base dropped.
+        """
+        source_id, session_id, stamp = source["store_id"], source["session_id"], source["observed_at"]
+        text = source["content"]
+        stamped = 0
+        content_matches = 0
+        for index, row in enumerate(messages):
+            if row.get("role") != "user" or self._has_independent_api_content(row):
+                continue
+            content = row.get("content")
+            plain = text_content_for_pattern_matching(content)
+            exact = text in (normalize_content_value(content), plain)
+            if type(row.get("store_id")) is int and row.get("session_id"):
+                if exact and (row["store_id"], row["session_id"]) == (source_id, session_id):
+                    return True
+                continue
+            text_witness = True
+            if _valid_uid(row.get("message_uid")):
+                bound = uid_rows.get(index)
+                if bound:
+                    if exact and bound["store_id"] == source_id:
+                        return True
+                    continue
+                # An unresolved UID keeps the stamp proof (as on the base), but its
+                # text never stands in for the source.
+                text_witness = False
+            if identity_only:
+                continue
+            observed = _normalize_observed_at(row.get("timestamp"))
+            if observed is None:
+                # #3328, rule 44: an unstamped exact copy is ambiguous. Base kept
+                # UID- and stamp-bound carriers but dropped addressed carriers.
+                if addressed_carrier and exact and text:
+                    return True
+                continue
+            if observed != stamp:
+                continue
+            stamped += exact
+            if not allow_content_match or not text or not text_witness:
+                continue
+            if exact:
+                content_matches += 1
+            elif plain:
+                # Hermes joins consecutive user turns with a blank line.
+                haystack, span = f"\n\n{plain}\n\n", f"\n\n{text}\n\n"
+                start = haystack.find(span)
+                if start != -1:
+                    content_matches += 1 if haystack.find(span, start + 1) == -1 else 2
+        if identity_only:
+            return False
+        if content_matches == 1:
+            return True
+        if stamped != 1:
+            return False
+        matches = self._store.find_rows_by_observed_at(self._conversation_id, [session_id], [stamp], ensure_schema=False)
+        return {row["store_id"] for row in matches if row["role"] == "user" and row["content"] == source["content"]} == {
+            source_id,
+        }
+
+    def _head_copy_at_shadow_uid(self, uid, row, messages):
+        """Use a unique binding to look up a carrier that still needs the full copy proof."""
+        if row.get("_absorbed_message_uids") or sum(other.get("message_uid") == uid for other in messages) != 1:
+            return None
+        lineage, _ = self._host_uid_lineage_key()
+        if lineage:
+            bindings = self._store.host_uid_bindings_for(lineage, [uid], ("canonical", "version", "engine")).get(uid, ())
+            if len(bindings) == 1:
+                return self._store.get(bindings[0][0])
+        return None
+
+    def _head_copy_at_host_stamp(self, row, messages):
+        """Find one exact carrier occurrence when the host omitted its store address."""
+        stamp = _normalize_observed_at(row.get("timestamp"))
+        if stamp is None:
+            return None
+        content = row["content"]
+        if sum(other.get("role") == "user" and other.get("content") == content
+               and _normalize_observed_at(other.get("timestamp")) == stamp for other in messages) != 1:
+            return None
+        matches = [stored for stored in self._store.find_rows_by_observed_at(
+            self._conversation_id, [self._session_id], [stamp], ensure_schema=False,
+        ) if stored["role"] == "user" and stored["content"] == content]
+        # An alternate-stamp match projects its stamp onto the result. Prove the
+        # copy against the stored occurrence's own stamp.
+        return self._store.get(matches[0]["store_id"]) if len(matches) == 1 else None
+
+    def _escape_witness_key(self, row, *, stored=False):
+        content = normalize_content_value(row.get("content")) or ""
+        if (row.get("api_content") is not None or self._lcm_generated_marker(row)
+                or survival_codec.projection_mark_candidates(content, row.get("tool_calls"))
+                or content == _HERMES_PRUNED_TOOL_PLACEHOLDER or extract_externalized_ref(content)
+                or _is_hermes_persisted_output_marker(content)):
+            return None
+        return (row.get("observed_at") if stored else _normalize_observed_at(row.get("timestamp")),
+                self._retained_escape_digest(_emission_identity(row)))
+
+    def _escape_witnesses_remain(self, witnesses, rows):
+        counts = Counter(self._escape_witness_key(row) for row in rows)
+        return all(counts[key] == 1 for key in witnesses)
+
+    def _visible_escape_leaves(self, nodes, retained):
+        """Return omitted leaf ids and their unique, unmodified occurrence keys."""
+        if not nodes or not retained or not self._retained_escape_enabled:
+            return {}
+        leaves = [node for node in nodes if node.source_type == "messages"
+                  and 0 < len(node.source_ids) <= len(retained)]
+        if not leaves:
+            return {}
+
+        cache = getattr(self, "_retained_escape_memos", {})
+        sessions = [self._session_id, *self._identity_anchor_chain_cached()]
+        keys = [self._replay_snapshot_metadata_key("retained_escape", session) for session in sessions]
+        memo = {digest: sid for key in reversed(keys) for digest, sid in cache.get(key, {}).items()}
+        if (any(node.source_token_count == 0 for node in leaves)
+                and (any(key not in cache for key in keys) or not getattr(self, "_identity_anchor_chain_cache", None))):
+            memo = self._retained_escape_memo()
+        escaped_ids = set(memo.values())
+        leaves = [node for node in leaves if escaped_ids.intersection(node.source_ids)]
+        if not leaves:
+            return {}
+
+        candidates = defaultdict(list)
+        for row in retained:
+            if (key := self._escape_witness_key(row)) is None:
+                continue
+            form = self._message_replay_identity(row, strip_carrier=False, allow_pruned_tool_alias=False)
+            if (digest := self._retained_escape_digest(form)) in memo and not _has_lossy_redacted_identity(form):
+                candidates[key].append((row, memo[digest]))
+        if len(candidates) < min(len(node.source_ids) for node in leaves):
+            return {}
+        owners = {key: matches[0][1] for key, matches in candidates.items()
+                  if len(matches) == 1 and not self._identity_is_lcm_scaffold(matches[0][0])}
+        ids = sorted({sid for node in leaves for sid in node.source_ids})
+        rows = [row for start in range(0, len(ids), 500)
+                for row in self._store.get_batch(ids[start:start + 500]).values()]
+        found = {row["store_id"]: key for row in rows
+                 if (key := self._escape_witness_key(row, stored=True)) in owners
+                 and (key[0] is not None or owners[key] == row["store_id"])}
+        if not any(set(node.source_ids) <= found.keys() for node in leaves):
+            return {}
+
+        wanted = set(found.values())
+        sessions = {self._session_id, *self._identity_anchor_chain_cached(), *(row["session_id"] for row in rows)}
+        stamps = [stamp for stamp, _ in wanted if stamp is not None]
+        stamped = self._store.find_rows_by_observed_at(
+            self._conversation_id or "", sessions, stamps, ensure_schema=False)
+        pool = {row["store_id"]: row for row in stamped
+                if row["observed_at"] == stamped.canonical_stamps[row["store_id"]]}
+        if any(stamp is None for stamp, _ in wanted):
+            for session in sorted(sessions):
+                unstamped_pool = self._store.get_session_messages(session, limit=10_001)
+                if len(unstamped_pool) > 10_000:
+                    return {}  # Cannot prove uniqueness across a truncated session.
+                pool.update((row["store_id"], row) for row in unstamped_pool if row["observed_at"] is None)
+        counts = Counter(self._escape_witness_key(row, stored=True) for row in pool.values())
+        return {node.node_id: {found[sid] for sid in node.source_ids}
+                for node in leaves if all(sid in found and counts[found[sid]] == 1 for sid in node.source_ids)}
 
     @payload_lookup_scope()
     def _assemble_context(
@@ -11742,6 +12287,8 @@ class LCMEngine(
         _reply_rejected: tuple = (),
         _prepared_tail: Optional[List[Dict[str, Any]]] = None,
         _choose_stub_replay: Callable | None = None,
+        _render_escape_leaves: bool = False,
+        _anchor_source: Optional[List[Dict[str, Any]]] = None,
     ) -> List[Dict[str, Any]]:
         """Build the active context from DAG summaries + fresh tail. ``persist=False`` (#671: the stub-first
         trial) writes nothing: no payload file, fold lineage, snapshot digest or emission candidates, no recall.
@@ -11752,7 +12299,7 @@ class LCMEngine(
           [highest-depth summary nodes first, then lower]
           [fresh tail messages]
         """
-        tail_messages = self._without_known_head_copies(tail_messages)
+        tail_messages = self._without_known_head_copies(tail_messages, preserve_carriers=True)
         result = []
         emission_candidates: list[dict[str, Any]] = []
         summary_candidate: Optional[dict[str, Any]] = None
@@ -11794,7 +12341,8 @@ class LCMEngine(
         assembly_tail_messages = (_prepared_tail if _prepared_tail is not None else
                                   self._stub_large_tool_results_for_active_replay(tail_messages, write=persist))
         tail_for_selection = assembly_tail_messages
-        anchor_source = getattr(self, "_pending_context_anchor_messages", None)
+        anchor_source = (_anchor_source if _anchor_source is not None else
+                         getattr(self, "_pending_context_anchor_messages", None))
         if anchor_source is None:
             anchor_source = tail_messages
         anchor_part: Optional[str] = None
@@ -11810,6 +12358,7 @@ class LCMEngine(
                 # a small tail turn glued to an oversized one gets dropped with
                 # it. The final assembled result is merged downstream.
                 merge_adjacent_assistants=False,
+                preserve_head_carriers=True,
             )
         # Charge only the carried user row to the tail. The new summary has its own budget (#2895).
         unwrapped = None
@@ -11822,8 +12371,16 @@ class LCMEngine(
                 unwrapped = first
                 tail_for_selection = [first, *tail_for_selection[1:]]
         tail_selected = tail_for_selection
+        budget_head_ids = set()
         if assembly_cap is not None:
             used = count_messages_tokens(result)
+            budget_tail = self._without_known_head_copies(
+                tail_for_selection, project_carriers=True, leading_messages=result,
+                oversized_carrier_budget=assembly_cap - used,
+            )
+            if budget_tail is not tail_for_selection:
+                budget_head_ids = {id(row) for row in budget_tail} - {id(row) for row in tail_for_selection}
+                tail_for_selection = budget_tail
             if not stub_over_cap_tool_results:
                 selection = select_tail(
                     tail_for_selection, assembly_cap, used, count_message_tokens,
@@ -11880,13 +12437,21 @@ class LCMEngine(
         active_summary_node_ids: set = set()
         # #750: every depth in the session, deepest first; get_session_nodes() stops at 1000 rows.
         depths = self._dag.get_session_depths(self._session_id)[::-1]
+        omitted = {}
         if depths:
             # Group by depth, take the most recent uncondensed at each level
             # For active context, we want the highest-level summaries
             # that haven't been condensed into even higher levels
             for group, d in enumerate(depths):
                 uncondensed = self._dag.get_uncondensed_at_depth(self._session_id, d, newest=True)
+                if d == 0 and not _render_escape_leaves:
+                    try:
+                        omitted = self._visible_escape_leaves(uncondensed, [*result, *tail_selected])
+                    except Exception:
+                        logger.debug("LCM could not prove retained escape witnesses", exc_info=True)
                 for node in uncondensed:
+                    if node.node_id in omitted:
+                        continue
                     part_keys.append((group, node.node_id))
                     summary_parts.append(_summary_part_text(node))
 
@@ -11924,6 +12489,7 @@ class LCMEngine(
             return self._assemble_context(
                 system_msg, tail_messages, assembly_cap_override, include_lcm_note, retained_user_message,
                 stub_over_cap_tool_results, persist, _reply_rejected, _prepared_tail=assembly_tail_messages,
+                _render_escape_leaves=_render_escape_leaves, _anchor_source=anchor_source,
                 **({"_choose_stub_replay": _choose_stub_replay} if _choose_stub_replay is not None else {}))
 
         # Proactive memory injection (SPEC F, default-off). One bounded block is
@@ -11949,17 +12515,46 @@ class LCMEngine(
             else:
                 result.append(proactive_msg)
 
+        if summary_message is not None and compaction._compaction_binding_check.get()[0] is self:
+            rebuilt_heads = getattr(self._thread_context.foreground_budget, "rebuilt_heads", ())
+            redundant_heads = {
+                id(head) for head in rebuilt_heads
+                if (nodes := self._verified_lcm_summary_prefix(head["content"])[1])
+                and active_summary_node_ids.issuperset(nodes)
+            }
+            if redundant_heads:
+                tail_selected = [row for row in tail_selected if id(row) not in redundant_heads]
+
         (generated_context_row, carried_tail, folded_source_store_id,
          folded_result_index, folded_original_tail, tail_selected) = self._fold_generated_context(
             retained_generated_context_parts, tail_selected, summary_role, result, emission_candidates,
         )
 
+        if folded_original_tail is None:
+            tail_selected = self._without_known_head_copies(
+                tail_selected, project_carriers=True, leading_messages=result,
+                summary_node_ids=active_summary_node_ids if summary_message or generated_context_row else (),
+                budget_head_ids=budget_head_ids,
+                discard_leading_assistant_witnesses=leading_msg is None and not result,
+            )
         carried_tail, tail_selected = self._emit_summary_carrier(
             summary_message, leading_msg, result, tail_selected, summary_candidate, carried_tail,
             source_id if tail_selected and tail_selected[0] is unwrapped else None,
         )
         self._mint_assembled_engine_uids(result, emission_candidates, summary_message, carried_tail,
                                          proactive_msg, generated_context_row, tail_selected)
+        if omitted:
+            witnesses = set().union(*omitted.values())
+
+            def render_escape_leaves():
+                return self._assemble_context(
+                    leading_msg, tail_messages, assembly_cap_override, False, retained_user_message,
+                    stub_over_cap_tool_results, persist, _reply_rejected, _prepared_tail=_prepared_tail,
+                    _choose_stub_replay=_choose_stub_replay, _render_escape_leaves=True, _anchor_source=anchor_source,
+                )
+
+            if not result and tail_selected and tail_selected[0].get("role") in {"assistant", "tool"}:
+                return render_escape_leaves()
         result.extend(tail_selected)
 
         generated_rows = [row for row in result if any(row is source for source in
@@ -11974,6 +12569,7 @@ class LCMEngine(
             unmerged_generated_rows = generated_rows.copy()
             unmerged = self._sanitize_active_context_messages(
                 result, merge_adjacent_assistants=False, generated_rows=unmerged_generated_rows,
+                preserve_head_carriers=True,
             )
             if leading_msg is not None or not unmerged or unmerged[0].get("role") not in {"assistant", "tool"}:
                 _stamp_generated_model_only(unmerged, unmerged_generated_rows, copy_rows=True)
@@ -11987,7 +12583,9 @@ class LCMEngine(
                                              full_identity=_emission_identity(head), row=head)
                 result = stub_replay
         if stub_replay is None:
-            result = self._sanitize_active_context_messages(result, generated_rows=generated_rows)
+            result = self._sanitize_active_context_messages(
+                result, generated_rows=generated_rows, preserve_head_carriers=True,
+            )
         if leading_msg is None:
             while result and result[0].get("role") in {"assistant", "tool"}:
                 result = result[1:]
@@ -12006,18 +12604,48 @@ class LCMEngine(
             return self._assemble_context(  # #1162 E: the next step, or the base output with the residual log
                 system_msg, tail_messages, assembly_cap_override, include_lcm_note, retained_user_message,
                 stub_over_cap_tool_results, persist, (*kept_reply["rejected"], f"step{kept_reply['step']}={why}"),
-                _prepared_tail=_prepared_tail,
+                _prepared_tail=_prepared_tail, _render_escape_leaves=_render_escape_leaves,
+                _anchor_source=anchor_source,
                 **({"_choose_stub_replay": _choose_stub_replay} if _choose_stub_replay is not None else {}))
 
+        if omitted and not self._escape_witnesses_remain(witnesses, result):
+            return render_escape_leaves()
+        fold_persisted = False
+        if persist:
+            result, fold_persisted = self._persist_folded_lineage(
+                result, folded_result_index, folded_original_tail, folded_source_store_id, generated_rows,
+            )
+        if folded_original_tail is not None:
+            # Only the surviving fold can replace a carrier's verified prefix.
+            projected = self._without_known_head_copies(
+                result, project_carriers=True,
+                summary_node_ids=active_summary_node_ids if fold_persisted or not persist else (),
+                budget_head_ids=budget_head_ids,
+            )
+            if projected != result and (
+                not fold_persisted or (
+                    len(projected) > folded_result_index
+                    and projected[folded_result_index] is result[folded_result_index]
+                )
+            ):
+                projected_generated_rows = generated_rows.copy()
+                projected = self._sanitize_active_context_messages(
+                    projected, generated_rows=projected_generated_rows, preserve_head_carriers=True,
+                )
+                if not fold_persisted or self._refresh_projected_fold_lineage(
+                    result, projected, folded_result_index, folded_source_store_id, emission_candidates,
+                ):
+                    result, generated_rows = projected, projected_generated_rows
         if not persist:
             if stub_replay is None:
                 _stamp_generated_model_only(result, generated_rows)
             return result
 
-        result = self._persist_folded_lineage(
-            result, folded_result_index, folded_original_tail, folded_source_store_id, generated_rows,
-        )
-
+        if omitted and not self._escape_witnesses_remain(witnesses, result):
+            return render_escape_leaves()
+        if compaction._compaction_binding_check.get()[0] is self:
+            self._thread_context.foreground_budget.escape_omission = (
+                (witnesses, render_escape_leaves) if omitted else None)
         # Decide only after the final cleanup, including fold recovery. Trial
         # assemblies above use the same decision without publishing proof.
         if stub_replay is None or result is not stub_replay:
@@ -12293,28 +12921,55 @@ class LCMEngine(
                 trimmed_result.append(trimmed)
                 generated_rows = [trimmed if row is msg else row
                                   for row in generated_rows]
-        result = self._sanitize_active_context_messages(trimmed_result, generated_rows=generated_rows)
+        result = self._sanitize_active_context_messages(
+            trimmed_result, generated_rows=generated_rows, preserve_head_carriers=True,
+        )
         return result, generated_rows
 
     def _persist_folded_lineage(
         self, result, folded_result_index, folded_original_tail, folded_source_store_id, generated_rows,
-    ) -> List[Dict[str, Any]]:
+    ) -> tuple[List[Dict[str, Any]], bool]:
         existing_folded_lineage = self._load_folded_tail_lineage(result)
+        persisted = False
         if (
             folded_result_index is not None
             and folded_original_tail is not None
             and folded_result_index < len(result)
         ):
-            if not self._write_folded_tail_lineage(
-                result[folded_result_index],
-                folded_source_store_id,
-            ):
+            try:
+                persisted = self._write_folded_tail_lineage(result[folded_result_index], folded_source_store_id)
+            except Exception:
+                logger.debug("LCM folded-tail lineage metadata write failed", exc_info=True)
+            if not persisted:
                 result[folded_result_index] = folded_original_tail
-                result = self._sanitize_active_context_messages(result, generated_rows=generated_rows)
+                result = self._sanitize_active_context_messages(
+                    result, generated_rows=generated_rows, preserve_head_carriers=True,
+                )
                 self._clear_folded_tail_lineage()
         elif existing_folded_lineage is None:
             self._clear_folded_tail_lineage()
-        return result
+        return result, persisted
+
+    def _refresh_projected_fold_lineage(
+        self, result, projected, folded_index, source_store_id, emission_candidates,
+    ) -> bool:
+        # A retained user anchor precedes the fold. If that prefix shifted,
+        # keep the original result and its exact lineage.
+        if len(projected) <= folded_index or projected[:folded_index] != result[:folded_index]:
+            return False
+        previous, folded = result[folded_index], projected[folded_index]
+        if folded is previous:
+            return True
+        try:
+            if not self._write_folded_tail_lineage(folded, source_store_id):
+                return False
+        except Exception:
+            logger.debug("LCM projected fold lineage metadata write failed", exc_info=True)
+            return False
+        for candidate in emission_candidates:
+            if candidate.get("row") is previous:
+                candidate.update(row=folded, full_identity=_emission_identity(folded))
+        return True
 
     def _mint_assembled_engine_uids(self, result, candidates, summary_message, carried_tail, recall_row,
                                     context_row, tail_selected) -> None:
@@ -12576,7 +13231,7 @@ class LCMEngine(
         assembly_cap_override: Optional[int] = None,
         retained_user_message: Optional[Dict[str, Any]] = None,
     ) -> List[Dict[str, Any]]:
-        tail_messages = self._without_known_head_copies(tail_messages)
+        tail_messages = self._without_known_head_copies(tail_messages, preserve_carriers=True)
         if tail_messages:
             first = tail_messages[0]
             content = first.get("content") or ""

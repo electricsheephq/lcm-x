@@ -96,7 +96,7 @@ from .chunking import (
     group_by_store_id,
     normalize_content_policy,
 )
-from .embedding_maintenance import clear_incremental_embedding_failures
+from .embedding_maintenance import clear_incremental_embedding_failures, cloud_bad_requests
 from .embedding_maintenance import incremental_embedding_state as incremental_embedding_state
 from .engine_registry import live_bound_session_ids
 from .embedding_provider import (
@@ -105,6 +105,7 @@ from .embedding_provider import (
     FastembedProvider,
     ProviderPreDispatchError,
     VoyageError,
+    _VOYAGE_BATCH_TOKEN_BUDGET,
     _VOYAGE_CONTEXT_DOCUMENT_TOKEN_BUDGET,
     _VOYAGE_CONTEXT_MAX_CHUNK_TOKENS,
     _VOYAGE_CONTEXT_MAX_REQUEST_CHUNKS,
@@ -2519,6 +2520,7 @@ def _embedding_pending_rows(
     conn: sqlite3.Connection,
     identity_hash: str,
     limit: int,
+    *, deferred: frozenset[str] = frozenset(),
 ) -> tuple[int, list[sqlite3.Row]]:
     # Discovery excludes both recorded rows and every durable in-flight state.
     # A dispatched/uncertain row may already have been accepted remotely, so it
@@ -2558,6 +2560,9 @@ def _embedding_pending_rows(
         f"SELECT COUNT(*) FROM summary_nodes AS n WHERE {where}",
         args,
     ).fetchone()[0])
+    if deferred:
+        conn.create_function("lcm_summary_deferred", 1, deferred.__contains__, deterministic=True)
+        where += " AND NOT lcm_summary_deferred(CAST(n.node_id AS TEXT))"
     rows = conn.execute(
         f"""
         SELECT n.node_id, n.summary
@@ -2885,8 +2890,8 @@ def _prepare_inflight_for_lease(
     conn: sqlite3.Connection,
     identity_hash: str,
     lease: "_BackfillLease",
-) -> None:
-    """Recover predecessor rows atomically under the exact current lease CAS."""
+) -> bool:
+    """Recover one page under the current lease CAS and report if it filled."""
     # ``claimed`` is written before dispatch. If an older lease died in that
     # state, no provider call had begun and retry is safe. ``dispatched`` is the
     # opposite: remote acceptance is unknowable after a crash, so convert it to
@@ -2925,11 +2930,12 @@ def _prepare_inflight_for_lease(
             ("claimed", maintenance_limit),
             ("dispatched", maintenance_limit),
         ]
+        page_full = False
         for state, state_limit in state_limits:
             # idx_lcm_embedding_inflight_maintenance serves the complete
             # identity/state/order prefix, so each predecessor class is both
             # SQL-limited and index-bounded rather than corpus-sorted.
-            conn.execute(
+            staged = conn.execute(
                 "INSERT INTO lcm_embedding_backfill_predecessor_batch("
                 "source_rowid, embedded_id, identity_hash, lease_id, generation, "
                 "state, request_id, sort_updated_at) "
@@ -2947,6 +2953,7 @@ def _prepare_inflight_for_lease(
                     state_limit,
                 ),
             )
+            page_full |= staged.rowcount == state_limit
         conn.execute(
             "DELETE FROM lcm_embedding_backfill_inflight "
             "WHERE rowid IN (SELECT source_rowid "
@@ -2979,6 +2986,7 @@ def _prepare_inflight_for_lease(
             (time.time(),),
         )
         conn.commit()
+        return page_full
     except Exception:
         conn.rollback()
         raise
@@ -3689,7 +3697,7 @@ def _summary_backfill_privacy_migration(
 def _embedding_backfill_summary_run(
     config, db_path, *, apply: bool, limit: int, retry_uncertain: bool,
     include_next_hint: bool = True, expected_dtype: str | None = None, stop_event=None,
-    maintenance_slice: float = 0.0,
+    maintenance_slice: float = 0.0, cloud_catchup: bool = False, retry_before=None,
 ) -> str | dict[str, Any]:
     """Summary backfill core: refusal text, or the report fields (#1014).
 
@@ -3828,6 +3836,7 @@ def _embedding_backfill_summary_run(
     consumed_tokens = 0
     error: str | None = None
     stop_reason: str | None = None
+    retry_after_s, request_by_index = None, {}
     lease_lost = False
     identity_superseded = False
     budget_exhausted = False
@@ -3874,15 +3883,18 @@ def _embedding_backfill_summary_run(
         # the bounded uncertain rows selected here. Ordinary pending work is
         # deliberately left for a normal invocation, so a newer ordinary row
         # can never displace an older authorized row under --limit.
+        deferred = cloud_bad_requests(db_path, identity) if cloud_catchup else frozenset()
         if retry_uncertain:
+            cutoff = time.time() - 600.0 if maintenance_slice else retry_before
             pending, rows = _embedding_authorized_uncertain_rows(
-                conn, identity, limit, **({"retry_before": time.time() - 600.0} if maintenance_slice else {}),
+                conn, identity, limit, **({"retry_before": cutoff} if cutoff is not None else {}),
             )
+            rows = [row for row in rows if str(row["node_id"]) not in deferred]
             authorized_uncertain_ids = {
                 str(row["node_id"]) for row in rows
             }
         else:
-            pending, rows = _embedding_pending_rows(conn, identity, limit)
+            pending, rows = _embedding_pending_rows(conn, identity, limit, **({"deferred": deferred} if deferred else {}))
             authorized_uncertain_ids = set()
         raw_documents = [
             (str(row["node_id"]), str(row["summary"]), count_tokens(row["summary"]))
@@ -4160,8 +4172,11 @@ def _embedding_backfill_summary_run(
                         reason = f"provider_{exc.kind}:{exc}"
                     else:
                         reason = f"provider_error:{exc}"
+                    status_code = getattr(exc, "status_code", None)
+                    cloud_rejection = cloud_catchup and status_code in (400, 401, 403, 429)
                     definitive_rejection = (
                         isinstance(exc, ProviderPreDispatchError)
+                        or cloud_rejection
                         or (
                             isinstance(exc, VoyageError)
                             and exc.kind in {"auth", "bad_request", "rate_limit"}
@@ -4170,6 +4185,8 @@ def _embedding_backfill_summary_run(
                     if latest_request_id is not None:
                         failed_indexes = indexes_by_request[latest_request_id] - accepted_indexes
                         failed.extend((batch[index][0], reason) for index in failed_indexes)
+                        if cloud_rejection and status_code == 400:
+                            cloud_bad_requests(db_path, identity, (batch[index][0] for index in failed_indexes))
                         if (
                             not lease_lost
                             and latest_request_id not in transitioned_requests
@@ -4203,8 +4220,11 @@ def _embedding_backfill_summary_run(
                                 lease_lost = True
                                 stop_reason = "lease_lost"
                                 break
-                    if isinstance(exc, VoyageError) and exc.kind == "auth":
+                    if (cloud_rejection and status_code in (401, 403)) or isinstance(exc, VoyageError) and exc.kind == "auth":
                         error = f"provider authentication failed; {exc}"
+                        break
+                    if cloud_rejection and not lease_lost and status_code == 429:
+                        stop_reason, retry_after_s = "rate_limit", getattr(exc, "retry_after_s", None)
                         break
                     if (
                         isinstance(exc, ProviderPreDispatchError)
@@ -4271,6 +4291,7 @@ def _embedding_backfill_summary_run(
         in_flight=in_flight_count,
         uncertain=uncertain_count,
         stop_reason=stop_reason,
+        **({"retry_after_s": retry_after_s, "dispatched": bool(request_by_index or failed)} if cloud_catchup else {}),
         privacy_revision=privacy_revision,
         privacy_transformed=privacy_transformed,
         privacy_blocked=privacy_blocked,
@@ -4528,9 +4549,10 @@ def _chunk_pending_rows(
     limit: int,
     *,
     incremental: bool = False,
+    whole_messages: bool = False,
     record_progress: bool = False,
     include_boundaries: bool = True, include_partials: bool = True, chunk_cache=None,
-    partial_window=None, partial_turn=0, gap_scan_state=None,
+    partial_window=None, partial_turn=0, gap_scan_state=None, deferred=frozenset(),
 ) -> tuple[int, list[tuple[str, str, int]], dict[str, tuple[int, int, int, int]]]:
     """Discover policy-chunked messages whose chunks are not yet embedded.
 
@@ -4539,6 +4561,7 @@ def _chunk_pending_rows(
     active policy, and excludes chunk ids already embedded under the identity or
     held in-flight. Returns the total pending count, up to ``limit`` documents
     as ``(chunk_id, text, tokens)``, and a metadata map for the selected chunks.
+    ``whole_messages`` lets manual selection finish the last selected message.
 
     ``incremental`` (the #1014 automatic pass) reads the frontier of
     ``_chunk_frontier_rows``: new messages first, then revision gaps and history
@@ -4603,12 +4626,15 @@ def _chunk_pending_rows(
             # persist an empty snippet + bogus lcm_expand offset (F3).
             if chunk.char_end <= chunk.char_start:
                 continue
+            if chunk_id in deferred:
+                total += 1
+                continue
             if incremental and row[0] in partial_ids:
                 if partial_selected >= partial_limit:
                     break
                 partial_selected += 1
             total += 1
-            if len(documents) < limit or incremental:
+            if len(documents) < limit or incremental or (whole_messages and selected_before < limit):
                 documents.append((chunk_id, chunk.text, chunk.token_estimate))
                 meta[chunk_id] = (
                     chunk.store_id,
@@ -5060,11 +5086,16 @@ def _chunk_frontier_rows(
     covers recent messages before old history; `/lcm embed backfill` reaches the rest in one go. Under the
     conversational policy only non-empty user and assistant rows can chunk, so the bound counts only those: a long
     run of tool rows cannot hold the walk in place."""
+    def query(sql, params):
+        # An abandoned frontier can outlive its connection. Closing this iterator
+        # must not delegate to SQLite's cursor.close() on a closed database.
+        return (row for row in conn.execute(sql, params))
+
     history_limit = _CHUNK_HISTORY_SCAN_MESSAGES if history_limit is None else history_limit
     policy = normalize_content_policy(policy)
     if partial_limit:
         # Uncertain-only rows must not consume slots before selection's quota.
-        yield from conn.execute(
+        yield from query(
             "SELECT store_id, role, content FROM messages WHERE store_id IN "
             "(SELECT value FROM json_each(?)) ORDER BY store_id DESC",
             (json.dumps(sorted(partial_window) if partial_window is not None else
@@ -5079,7 +5110,7 @@ def _chunk_frontier_rows(
     if bounds is None:
         if record_progress and identity_hash and revision >= CHUNK_POLICY_REVISION and policy != "full":
             _record_chunk_policy_revision(conn, identity_hash, (0, 0), policy)
-        yield from conn.execute(
+        yield from query(
             f"SELECT store_id, role, content FROM messages WHERE 1{eligible} ORDER BY store_id DESC LIMIT ?",
             (history_limit,),
         )
@@ -5088,10 +5119,10 @@ def _chunk_frontier_rows(
     # A stop at a provider boundary can leave either frontier message partial.
     # The caller filters its already-published/in-flight chunks by exact id.
     if include_boundaries:
-        yield from conn.execute(
+        yield from query(
             f"SELECT store_id, role, content FROM messages WHERE store_id = ?{eligible}", (high,)
         )
-    yield from conn.execute(
+    yield from query(
         f"SELECT store_id, role, content FROM messages WHERE store_id > ?{eligible} ORDER BY store_id", (high,)
     )
     coverage = _chunk_coverage(conn, identity_hash, low) if policy != "full" else None
@@ -5123,10 +5154,10 @@ def _chunk_frontier_rows(
     if unproven:
         gap_scan_state["unproven"] = True
     if include_boundaries and low != high:
-        yield from conn.execute(
+        yield from query(
             f"SELECT store_id, role, content FROM messages WHERE store_id = ?{eligible}", (low,)
         )
-    yield from conn.execute(
+    yield from query(
         f"SELECT store_id, role, content FROM messages WHERE store_id < ?{eligible} ORDER BY store_id DESC LIMIT ?",
         (low, history_limit),
     )
@@ -5406,13 +5437,58 @@ def _chunk_backfill_estimates(
     return est_tokens, est_cost_tokens, est_batches
 
 
+def _chunk_request_fill_batches(documents, chunk_meta, *, fill, contextualized, max_items):
+    """Pack consecutive messages against the runner's Voyage request targets."""
+    token_budget = (
+        _VOYAGE_CONTEXT_REQUEST_TOKEN_BUDGET if contextualized else _VOYAGE_BATCH_TOKEN_BUDGET
+    )
+    token_target = fill * token_budget
+    item_target = fill * max_items
+    chunk_cap = 1000  # Hard outer-batch cap, independent of the endpoint's input limit.
+    groups = group_by_store_id(chunk_meta[item[0]][0] for item in documents)
+    batch = []
+    batch_tokens = batch_items = 0
+    for group in groups:
+        message_end = group[-1] + 1
+        # A message can exceed even the hard outer chunk ceiling. Keep its
+        # chunks contiguous and let the provider apply its document cap to each piece.
+        for offset in range(group[0], message_end, chunk_cap):
+            message = documents[offset:min(offset + chunk_cap, message_end)]
+            counts = [count_tokens(item[1]) for item in message]
+            tokens = sum(counts)
+            if contextualized and tokens > _VOYAGE_CONTEXT_DOCUMENT_TOKEN_BUDGET:
+                plan = _plan_contextualized_requests(
+                    [counts],
+                    doc_token_budget=_VOYAGE_CONTEXT_DOCUMENT_TOKEN_BUDGET,
+                    request_token_budget=token_budget,
+                    request_chunk_budget=_VOYAGE_CONTEXT_MAX_REQUEST_CHUNKS,
+                    max_inputs=max_items,
+                )
+                items = sum(map(len, plan))
+            else:
+                items = 1 if contextualized else len(message)
+            if batch and (
+                batch_tokens + tokens > token_target
+                or batch_items + items > item_target
+                or len(batch) + len(message) > chunk_cap
+            ):
+                yield batch
+                batch = []
+                batch_tokens = batch_items = 0
+            batch.extend(message)
+            batch_tokens += tokens
+            batch_items += items
+    if batch:
+        yield batch
+
+
 def _chunk_backfill_run(
     config, db_path, *, apply: bool, limit: int, retry_uncertain: bool, policy: str,
     confirm_raw_text: bool = False, include_next_hint: bool = True,
     expected_dtype: str | None = None, incremental: bool = False, stop_event=None,
-    maintenance_slice: float = 0.0,
+    maintenance_slice: float = 0.0, cloud_catchup: bool = False, retry_before=None,
 ) -> str | dict[str, Any]:
-    """Chunk backfill core: refusal text, or the report fields (#1014).
+    """Chunk backfill core: report fields (#1014), or rendered refusal/backoff text.
 
     ``incremental`` selects bounded cursor discovery for the automatic pass.
     """
@@ -5551,13 +5627,17 @@ def _chunk_backfill_run(
             "`--corpus chunks --apply`"
         )
 
+    request_fill = 0.0
+    if not (retry_uncertain or incremental or maintenance_slice) and embedding_provider_id(provider_name) == "voyage":
+        request_fill = getattr(config, "embedding_request_fill", 0.0)
+
     # Consent gate: unlike the summary corpus (which sends only generated
     # summaries), the chunk corpus sends RAW, VERBATIM message text — including
     # tool-result and error/traceback content, exactly the content most likely to
     # carry secrets — to the embedding provider. Require an explicit
-    # acknowledgment before sending that to a CLOUD provider; local providers
-    # (fastembed/ollama) keep the text on this machine and are exempt (F1).
-    if not _is_local_embedding_provider(provider_name) and not confirm_raw_text:
+    # acknowledgment for manual cloud runs. Automatic cloud runs use the
+    # configured provider and catch-up switch instead.
+    if not _is_local_embedding_provider(provider_name) and not (confirm_raw_text or cloud_catchup):
         try:
             consent_privacy_revision = embedding_privacy_revision(config)
         except EmbeddingPrivacyPolicyError as exc:
@@ -5600,6 +5680,10 @@ def _chunk_backfill_run(
     consumed_tokens = 0
     error: str | None = None
     stop_reason: str | None = None
+    retry_after_s, request_by_index = None, {}
+    backoff_lines: list[str] = []
+    fallback_failures: dict[str, str] = {}
+    built_batches = 0
     lease_lost = False
     identity_superseded = False
     budget_exhausted = False
@@ -5621,7 +5705,18 @@ def _chunk_backfill_run(
                 "another embedding backfill holds the lease; retry after it exits "
                 "or after the lease TTL expires"
             ), reason="lease_held")
-        _prepare_inflight_for_lease(conn, identity, lease)
+        # A full recovery page can hide more predecessor work from selection.
+        while (
+            _prepare_inflight_for_lease(conn, identity, lease)
+            and not (incremental or maintenance_slice or retry_uncertain)
+            and conn.execute(
+                "SELECT 1 FROM lcm_embedding_backfill_inflight "
+                "WHERE identity_hash = ? AND state IN ('claimed', 'dispatched') "
+                "AND (lease_id IS NOT ? OR generation IS NOT ?) LIMIT 1",
+                (identity, lease.lease_id, lease.generation),
+            ).fetchone() is not None
+        ):
+            pass
         if not incremental and not retry_uncertain:
             _repair_chunk_partial_messages(conn, identity, lease)
         _prune_chunk_partial_messages(conn, identity, lease, chunk_cache, policy=policy)
@@ -5640,11 +5735,14 @@ def _chunk_backfill_run(
             raise ValueError(
                 "active chunk embedding identity changed before backfill dispatch"
             )
+        deferred = cloud_bad_requests(db_path, identity) if cloud_catchup else frozenset()
         if retry_uncertain:
+            cutoff = time.time() - 600.0 if maintenance_slice else retry_before
             pending, rows, chunk_meta = _chunk_authorized_uncertain_rows(
                 conn, identity, policy, limit, chunk_cache=chunk_cache,
-                **({"retry_before": time.time() - 600.0} if maintenance_slice else {}),
+                **({"retry_before": cutoff} if cutoff is not None else {}),
             )
+            rows = [row for row in rows if row[0] not in deferred]
             authorized_uncertain_ids = {row[0] for row in rows}
         else:
             def discovery_stopped():
@@ -5659,9 +5757,10 @@ def _chunk_backfill_run(
             gap_scan_state = {"stop": discovery_stopped}
             pending, rows, chunk_meta = _chunk_pending_rows(
                 conn, identity, policy, limit, incremental=incremental,
+                whole_messages=request_fill > 0,
                 record_progress=incremental, chunk_cache=chunk_cache,
                 partial_window=partial_window, partial_turn=partial_turn,
-                gap_scan_state=gap_scan_state,
+                gap_scan_state=gap_scan_state, **({"deferred": deferred} if cloud_catchup else {}),
             )
             if incremental:
                 _record_chunk_gapfill_walk(conn, identity, gap_scan_state)
@@ -5721,22 +5820,34 @@ def _chunk_backfill_run(
         ):
             error = "configured provider does not match the chunk profile; run `/lcm embed warmup`"
         else:
-            batch_size = _embedding_backfill_batch_size(
-                getattr(config, "embedding_max_batch_items", None)
-            )
-            batches = []
-            offset = 0
-            while offset < len(documents):
-                end = min(offset + batch_size, len(documents))
-                if maintenance_slice:
-                    while offset < end < len(documents) and chunk_meta[documents[end - 1][0]][0] == chunk_meta[documents[end][0]][0]:
-                        end -= 1
-                    if end == offset:  # A single message needs several bounded batches.
-                        end = min(offset + batch_size, len(documents))
-                batches.append(documents[offset:end])
-                offset = end
+            if request_fill > 0:
+                batches = _chunk_request_fill_batches(
+                    documents, chunk_meta, fill=request_fill,
+                    contextualized=_is_voyage_context_model(model),
+                    max_items=provider.max_batch_items,
+                )
+            else:
+                batch_size = _embedding_backfill_batch_size(
+                    getattr(config, "embedding_max_batch_items", None)
+                )
+                batches = []
+                offset = 0
+                while offset < len(documents):
+                    end = min(offset + batch_size, len(documents))
+                    if maintenance_slice:
+                        while offset < end < len(documents) and chunk_meta[documents[end - 1][0]][0] == chunk_meta[documents[end][0]][0]:
+                            end -= 1
+                        if end == offset:  # A single message needs several bounded batches.
+                            end = min(offset + batch_size, len(documents))
+                    batches.append(documents[offset:end])
+                    offset = end
             previous_message = None
-            for batch in batches:
+            batch_iterator = iter(batches)
+            next_offset = 0
+            while (batch := next(batch_iterator, None)) is not None:
+                if request_fill > 0:
+                    built_batches += 1
+                next_offset += len(batch)
                 if stop_event is not None and stop_event.is_set():
                     stop_reason = "process_exit"
                     break
@@ -5762,6 +5873,7 @@ def _chunk_backfill_run(
                 indexes_by_request: dict[str, set[int]] = {}
                 transitioned_requests: set[str] = set()
                 latest_request_id: str | None = None
+                published_ids: set[str] = set()
 
                 def before_dispatch(indexes: tuple[int, ...]) -> None:
                     nonlocal latest_request_id
@@ -5799,11 +5911,51 @@ def _chunk_backfill_run(
                     )
                     latest_request_id = request_id
 
+                def after_rejection(exc: VoyageError, will_retry: bool) -> None:
+                    nonlocal latest_request_id
+                    request_id = latest_request_id
+                    if request_id is None:
+                        raise EmbeddingProviderError("provider rejected a request before dispatch")
+                    indexes = sorted(indexes_by_request[request_id])
+                    ids = [batch[index][0] for index in indexes]
+                    reason = f"provider_{exc.kind}:{exc}"
+                    if not _owned_inflight_transition(
+                        conn, identity, lease, request_id,
+                        error=reason, retryable=True,
+                        authorized_uncertain_ids=batch_authorized_ids,
+                    ):
+                        raise _BackfillLeaseLost("embedding lease lost after provider rejection")
+                    del indexes_by_request[request_id]
+                    latest_request_id = None
+                    for index in indexes:
+                        del request_by_index[index]
+                    if will_retry:
+                        _mark_inflight(
+                            conn, identity, lease, ids,
+                            authorized_uncertain_ids=batch_authorized_ids,
+                        )
+                    else:
+                        if cloud_catchup:
+                            cloud_bad_requests(db_path, identity, ids)
+                        rejected_indexes.update(indexes)
+                        failed.extend((embedded_id, reason) for embedded_id in ids)
+
                 try:
+                    from .embedding_provider import (
+                        ChunkDispatchCallbacks,
+                        VoyageChunkRejectionBudgetExhausted,
+                    )
+
                     accepted_indexes: set[int] = set()
+                    rejected_indexes: set[int] = set()
+                    dispatch_hook = (
+                        ChunkDispatchCallbacks(before_dispatch, after_rejection)
+                        if getattr(provider, "supports_contextualized_grouping", False)
+                        else before_dispatch
+                    )
                     for accepted_batch in _provider_chunk_document_batches(
                         provider, batch, chunk_meta,
-                        before_dispatch=before_dispatch, stop_event=stop_event,
+                        before_dispatch=dispatch_hook, stop_event=stop_event,
                     ):
                         if len(accepted_batch.indexes) != len(accepted_batch.vectors):
                             raise EmbeddingProviderError(
@@ -5892,6 +6044,9 @@ def _chunk_backfill_run(
                                 break
                             embedded += 1
                             consumed_tokens += item[2]
+                            published_ids.add(item[0])
+                            if fallback_failures:
+                                fallback_failures.pop(item[0], None)
                         if lease_lost or identity_superseded:
                             break
                     if lease_lost or identity_superseded:
@@ -5926,11 +6081,15 @@ def _chunk_backfill_run(
                             lease_lost = True
                             stop_reason = "lease_lost"
                             break
-                    unresolved = set(range(len(batch))) - accepted_indexes - skipped_indexes
+                    unresolved = (
+                        set(range(len(batch))) - accepted_indexes - skipped_indexes - rejected_indexes
+                    )
                     if unresolved:
                         raise EmbeddingProviderError(
                             "provider did not resolve every dispatched document"
                         )
+                except _BackfillLeaseLost:
+                    raise
                 except Exception as exc:
                     if isinstance(exc, _LocalPublishError):
                         # Local storage/lock failure of the batch publish call:
@@ -5940,8 +6099,11 @@ def _chunk_backfill_run(
                         reason = f"provider_{exc.kind}:{exc}"
                     else:
                         reason = f"provider_error:{exc}"
+                    status_code = getattr(exc, "status_code", None)
+                    cloud_rejection = cloud_catchup and status_code in (400, 401, 403, 429)
                     definitive_rejection = (
                         isinstance(exc, ProviderPreDispatchError)
+                        or cloud_rejection
                         or (
                             isinstance(exc, VoyageError)
                             and exc.kind in {"auth", "bad_request", "rate_limit"}
@@ -5950,6 +6112,8 @@ def _chunk_backfill_run(
                     if latest_request_id is not None:
                         failed_indexes = indexes_by_request[latest_request_id] - accepted_indexes
                         failed.extend((batch[index][0], reason) for index in failed_indexes)
+                        if cloud_rejection and status_code == 400:
+                            cloud_bad_requests(db_path, identity, (batch[index][0] for index in failed_indexes))
                         if (
                             not lease_lost
                             and latest_request_id not in transitioned_requests
@@ -5962,6 +6126,8 @@ def _chunk_backfill_run(
                             lease_lost = True
                             stop_reason = "lease_lost"
                     if not lease_lost:
+                        if isinstance(exc, VoyageChunkRejectionBudgetExhausted):
+                            failed.extend((batch[index][0], reason) for index in exc.pending_indexes)
                         for index, item in enumerate(batch):
                             if index in request_by_index:
                                 continue
@@ -5973,8 +6139,11 @@ def _chunk_backfill_run(
                                 lease_lost = True
                                 stop_reason = "lease_lost"
                                 break
-                    if isinstance(exc, VoyageError) and exc.kind == "auth":
+                    if (cloud_rejection and status_code in (401, 403)) or isinstance(exc, VoyageError) and exc.kind == "auth":
                         error = f"provider authentication failed; {exc}"
+                        break
+                    if cloud_rejection and not lease_lost and status_code == 429:
+                        stop_reason, retry_after_s = "rate_limit", getattr(exc, "retry_after_s", None)
                         break
                     if (
                         isinstance(exc, ProviderPreDispatchError)
@@ -5983,6 +6152,44 @@ def _chunk_backfill_run(
                         error = str(exc)
                         stop_reason = "privacy_refused"
                         break
+                    if (
+                        request_fill > 0 and not backoff_lines
+                        and isinstance(exc, VoyageError)
+                        and (
+                            exc.kind == "rate_limit"
+                            or (
+                                exc.kind == "bad_request" and exc.status_code == 400
+                                and latest_request_id is not None
+                                and len(indexes_by_request[latest_request_id]) > 1
+                                and not getattr(provider, "supports_contextualized_grouping", False)
+                            )
+                        )
+                    ):
+                        if lease_lost:
+                            break
+                        backoff_lines.append(f"request_fill_backed_off: {exc.kind}")
+                        if exc.kind == "rate_limit":
+                            retry_after_s = getattr(exc, "retry_after_s", None)
+                            if retry_after_s is not None and 0 < retry_after_s <= 86_400:
+                                backoff_lines.append(f"retry_after_s: {math.ceil(retry_after_s)}")
+                        batch_size = _embedding_backfill_batch_size(
+                            getattr(config, "embedding_max_batch_items", None)
+                        )
+                        unpublished = [
+                            item for index, item in enumerate(batch)
+                            if item[0] not in published_ids and index not in rejected_indexes
+                        ]
+                        retry_ids = {item[0] for item in unpublished}
+                        # The old reason applies only until a fallback outcome replaces it.
+                        fallback_failures = {
+                            row_id: reason for row_id, reason in failed if row_id in retry_ids
+                        }
+                        failed = [failure for failure in failed if failure[0] not in retry_ids]
+                        fallback_documents = unpublished + documents[next_offset:]
+                        batch_iterator = (
+                            fallback_documents[start:start + batch_size]
+                            for start in range(0, len(fallback_documents), batch_size)
+                        )
         if incremental and not retry_uncertain and pending == embedded and not (error or failed or skipped or stop_reason):
             bounds = _chunk_cursor(conn, identity)
             coverage = _chunk_coverage(conn, identity, bounds[0]) if bounds else None
@@ -5995,7 +6202,7 @@ def _chunk_backfill_run(
                 _record_chunk_gapfill_walk(conn, identity, state)
         if (
             not incremental and not retry_uncertain and pending == embedded
-            and not error and not failed and not skipped and not stop_reason
+            and not error and not failed and not fallback_failures and not skipped and not stop_reason
             and not _chunk_inflight_ids(conn, identity)
         ):
             _record_chunk_policy_revision(conn, identity, _chunk_cursor(conn, identity) or (0, 0), policy)
@@ -6031,6 +6238,11 @@ def _chunk_backfill_run(
                     )
             store.close()
 
+    if fallback_failures:
+        for row_id, _ in failed:
+            fallback_failures.pop(row_id, None)
+        failed[:0] = fallback_failures.items()
+
     scan_state = {}
     configured_policy = normalize_content_policy(getattr(config, "embedding_content_policy", "conversational"))
     remaining, in_flight_count, uncertain_count = _chunk_backfill_remaining(
@@ -6057,7 +6269,9 @@ def _chunk_backfill_run(
     estimated_tokens, estimated_cost_tokens, estimated_batches = _chunk_backfill_estimates(
         documents=documents, provider_name=provider_name, model=model, config=config,
     )
-    return dict(
+    if request_fill > 0:
+        estimated_batches = built_batches
+    report = dict(
         mode=mode, status=status, provider=provider_name, model=model,
         pending=pending, selected=len(documents) + privacy_withheld,
         estimated_tokens=estimated_tokens, estimated_cost_tokens=estimated_cost_tokens,
@@ -6071,6 +6285,12 @@ def _chunk_backfill_run(
         privacy_blocked=privacy_blocked,
         privacy_withheld=privacy_withheld,
     )
+    if cloud_catchup:
+        report.update(retry_after_s=retry_after_s, dispatched=bool(request_by_index or failed))
+        report["held_only"] = bool(not retry_uncertain and pending and not documents and not privacy_withheld)
+    if backoff_lines:
+        return "\n".join([_embedding_backfill_report(**report), *backoff_lines])
+    return report
 
 
 def _embedding_backfill_status(

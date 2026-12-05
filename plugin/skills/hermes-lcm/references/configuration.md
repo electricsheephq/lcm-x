@@ -113,6 +113,17 @@ Restart Hermes, then run `/lcm embed warmup`, `/lcm embed backfill` (dry run),
 unfiltered copies by default (the `privacy:off` revision); durable storage stays raw. See
 [Voyage setup, key creation and current limits](https://github.com/electricsheephq/lcm-x/blob/main/docs/embeddings-setup.md#option-1--voyage-ai-free-tier).
 
+`LCM_EMBEDDING_AUTO_CATCHUP_ENABLED` defaults to `true`. Cloud catch-up requires
+both a summary and a chunk profile registered for the configured provider.
+When cloud catch-up is inactive, registered summary profiles use single-pass
+maintenance and cloud chunks require manual backfill.
+
+`LCM_EMBEDDING_REQUEST_FILL` accepts `0` through `1` and defaults to `0` (off).
+For example, `LCM_EMBEDDING_REQUEST_FILL=0.5` targets half of Voyage's request
+token and input limits during manual chunk backfill with `--apply`. Both Voyage
+embedding endpoints support the setting. Other providers ignore it. The last
+selected message can take the run past `--limit` by its remaining chunks.
+
 Use [docs/operator-guide.md](https://github.com/electricsheephq/lcm-x/blob/main/docs/operator-guide.md) as the complete current source. Start with:
 
 - `LCM_CONTEXT_THRESHOLD` (default `0.75`): when normal context pressure triggers compaction;
@@ -153,6 +164,7 @@ Use [docs/operator-guide.md](https://github.com/electricsheephq/lcm-x/blob/main/
 - `LCM_BACKGROUND_LEAF_PREP_ENABLED` (default `false`, #787 slice 1): prepare leaf summaries off-turn above P = threshold − 0.15 × window and publish matching leaves at the threshold crossing with no model call. Stored preserved objectives and task lists can appear inside a prepared leaf. Preparation stops when one would start the next leaf. If the host view implies different coverage, the mismatch ends promotion and foreground compaction resumes. The default low water is L = threshold − max(2 × chunk, 0.1 × window). During automatic threshold sweeps, preparation aims at a positive depth target below L. Promotion uses the active depth target when set and L otherwise. `LCM_BACKGROUND_LEAF_PREP_MAX_CALLS` (default `8`) and `LCM_BACKGROUND_LEAF_PREP_WINDOW_S` (default `600`) bound its own spend guard;
   Preparation yields during marked turns and `compress()`. A call already admitted keeps its normal timeout. Turn completion or session end clears the mark, with a one-hour fallback. Each prep call logs estimated input, source and summary tokens, elapsed seconds and outcome at INFO. Provider usage is unavailable on this path.
   Quota or billing refusals pause prep for the profile for `LCM_SUMMARY_SPEND_BACKOFF_SECONDS` (default `1800`). The failed call records `outcome=quota_stop` and emits a WARNING with IDs and the backoff duration.
+- `LCM_BACKGROUND_MERGE_PREP_ENABLED` (default `false`): with leaf preparation enabled, prepare merges after the leaf step, even when the leaf level rule prepares no leaves. Merges use at most half the shared call window, a merge call needs more than half of the limit left and at least two calls, so a limit of 1 allows none. A last-resort merge result is retried only after the sources or summary route change. Turn ends plan merges only when they already enqueue a preparation job. Compaction can publish matching merges from memory without a model call. `/lcm status` reports `prepared_merges`, `cached_merges`, `published_merges` and `dropped_merges` under `background_leaf_prep`.
 - `LCM_TEMPORAL_ROLLUPS_ENABLED` (default `true` from v0.27.0): background day/week rollup summaries; the first session bind creates the rollup tables and schedules maintenance; `false` opts out;
 - `LCM_LEAF_TARGET_RATIO` (default `0.20`), `LCM_LEAF_TARGET_MIN_TOKENS` (default `2000`) and `LCM_LEAF_TARGET_MAX_TOKENS` (default `2000`): leaf summary target `min(MAX, max(MIN, int(source_tokens * RATIO)))`; the first summary call gets twice the target as `max_tokens`. Defaults give a fixed 2,000-token target. Setting only RATIO has no effect while MIN equals MAX and warns; set `LCM_LEAF_TARGET_MAX_TOKENS` above MIN to enable the ratio. A MIN above the default cap also needs MAX, otherwise MIN resets with a warning naming that key (#614, #1138);
 - `LCM_DATABASE_PATH`: profile-local SQLite path when the default is unsuitable;
@@ -388,6 +400,8 @@ without changing its behavior until removal.
 | `LCM_RECALL_QUERY_TIMEOUT_S` | `float` | `8.0` | — | — |
 | `LCM_EMBEDDING_BACKFILL_TIMEOUT_S` | `float` | `120.0` | — | — |
 | `LCM_EMBEDDING_MAX_BATCH_ITEMS` | `int` | `1000` | — | — |
+| `LCM_EMBEDDING_REQUEST_FILL` | `float` | `0.0` | — | — |
+| `LCM_EMBEDDING_AUTO_CATCHUP_ENABLED` | `bool` | `true` | — | — |
 | `LCM_EMBEDDING_QUERY_SPEND_MAX_CALLS` | `int` | `600` | — | — |
 | `LCM_EMBEDDING_QUERY_SPEND_WINDOW_SECONDS` | `float` | `60.0` | — | — |
 | `LCM_EMBEDDING_QUERY_SPEND_BACKOFF_SECONDS` | `float` | `60.0` | — | — |
@@ -404,6 +418,7 @@ without changing its behavior until removal.
 | `LCM_BACKGROUND_LEAF_PREP_ENABLED` | `bool` | `false` | — | — |
 | `LCM_BACKGROUND_LEAF_PREP_MAX_CALLS` | `int` | `8` | — | — |
 | `LCM_BACKGROUND_LEAF_PREP_WINDOW_S` | `float` | `600.0` | — | — |
+| `LCM_BACKGROUND_MERGE_PREP_ENABLED` | `bool` | `false` | — | — |
 <!-- END GENERATED CONFIG REFERENCE -->
 
 ## Hand-written reference: explicit configuration readers
