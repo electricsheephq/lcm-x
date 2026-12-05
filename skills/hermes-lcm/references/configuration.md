@@ -105,17 +105,19 @@ export LCM_EMBEDDINGS_ENABLED=true
 export LCM_EMBEDDING_PROVIDER=voyage
 export LCM_EMBEDDING_MODEL=voyage-4-lite
 export VOYAGE_API_KEY=...
-export LCM_ENABLE_SLASH_COMMAND=1   # registers /lcm for the setup commands
+export LCM_ENABLE_SLASH_COMMAND=1   # optional, for /lcm status and /lcm doctor
 ```
 
-Restart Hermes, then run `/lcm embed warmup`, `/lcm embed backfill` (dry run),
-`/lcm embed backfill --apply`, then `/lcm status`. Cloud privacy filtering is off
+Restart Hermes. The worker registers and indexes eligible history on session
+bind. OpenAI-compatible providers also need `LCM_EMBEDDING_BASE_URL`. Check
+progress with `/lcm status`. A change to `LCM_EMBEDDING_STORE_DIM` alone needs
+`/lcm embed warmup`. Cloud privacy filtering is off
 by default for provider-bound copies (opt in with `LCM_EMBEDDING_PRIVACY_ENABLED=true`);
 durable storage stays raw. See
 [Voyage setup, key creation and current limits](https://github.com/electricsheephq/lcm-x/blob/main/docs/embeddings-setup.md#option-1--voyage-ai-free-tier).
 
-`LCM_EMBEDDING_AUTO_CATCHUP_ENABLED` defaults to `true`. Cloud catch-up requires
-both a summary and a chunk profile registered for the configured provider.
+`LCM_EMBEDDING_AUTO_CATCHUP_ENABLED` defaults to `true`. The worker registers
+missing or changed cloud profiles, then continues catch-up in bounded passes.
 When cloud catch-up is inactive, registered summary profiles use single-pass
 maintenance and cloud chunks require manual backfill.
 
@@ -163,7 +165,7 @@ Use [docs/operator-guide.md](https://github.com/electricsheephq/lcm-x/blob/main/
 - `LCM_SUMMARY_PREFIX_TARGET_RATIO` (default `0`, env only) sets the summary-frontier budget as a share of the model window when the tokens setting is not positive.
 - `LCM_DEPTH_TARGET_RATIO` (default `0`, env only) lets an automatic threshold sweep stop its leaf passes at a whole-prompt estimate expressed as a share of the model window. It is off at `0` and requires a target below the trigger. While the target is active, freed tokens are scaled by the host figure minus the booked fixed load over LCM-X's count (clamped 1-4), and, with the foreground settings at their defaults, a bounded catch-up may admit further summary calls once the pass has stored progress, up to about 210 s from `compress()` entry minus the finalization reserve (each extension call capped at 85% of the summary timeout); forced, overflow and recovery passes keep the base budget. Both window ratios accept values from `0` up to but excluding `1`. Known issue with a target set: a pass can make more leaf calls, so each pass has more chances to meet [#2869](https://github.com/electricsheephq/lcm-x/issues/2869) (see the v0.31.0 release notes).
 - `LCM_BACKGROUND_LEAF_PREP_ENABLED` (default `false`, #787 slice 1): prepare leaf summaries off-turn above P = threshold − 0.15 × window and publish them at the threshold crossing with no model call, down to L = threshold − max(2 × chunk, 0.1 × window); `LCM_BACKGROUND_LEAF_PREP_MAX_CALLS` (default `8`) and `LCM_BACKGROUND_LEAF_PREP_WINDOW_S` (default `600`) bound its own spend guard;
-- `LCM_TEMPORAL_ROLLUPS_ENABLED` (default `true` from v0.27.0): background day/week rollup summaries; the first session bind creates the rollup tables and schedules maintenance; `false` opts out;
+- `LCM_TEMPORAL_ROLLUPS_ENABLED` (default `true` from v0.27.0): background day, week and month rollup summaries. The first session bind creates the rollup tables. Set `false` to opt out. Background passes build closed UTC periods only. A pass is requested at session bind, at the end of a compaction (with follow-up passes while progress leaves eligible early retries untried), when a leaf summary is published outside a compaction, after a level 3 repair, and when a stateful thread uses `lcm_recent` to read a closed day of the active session whose rollup is missing, stale or failed. Automatic attempts use the rollup spend guard and a 60-minute cooldown per row. A row whose last automatic attempt was a regular build and that becomes stale again inside the cooldown gets one early retry from the pass at the end of the next compaction. Failed rows wait for the cooldown.
 - `LCM_LEAF_TARGET_RATIO` (default `0.20`), `LCM_LEAF_TARGET_MIN_TOKENS` (default `2000`) and `LCM_LEAF_TARGET_MAX_TOKENS` (default `2000`): leaf summary target `min(MAX, max(MIN, int(source_tokens * RATIO)))`; the first summary call gets twice the target as `max_tokens`. Defaults give a fixed 2,000-token target. Setting only RATIO has no effect while MIN equals MAX and warns; set `LCM_LEAF_TARGET_MAX_TOKENS` above MIN to enable the ratio. A MIN above the default cap also needs MAX, otherwise MIN resets with a warning naming that key (#614, #1138);
 - `LCM_DATABASE_PATH`: profile-local SQLite path when the default is unsuitable;
 - `LCM_RECORDER_ENABLED` (default `false`, needs Python 3.12 or newer, #2243): opt-in event recorder that writes the engine calls Hermes makes, the message views and the state they read to local files under the profile, for offline replay; `LCM_RECORDER_DIR` (default `$HERMES_HOME/lcm-recorder/`) sets where and `LCM_RECORDER_MAX_BYTES` (default 20 GiB) caps all recorder writes (events, blobs, snapshots, payload copies, manifests, checkpoints and status) across every recording under `LCM_RECORDER_DIR`. Recording preserves what LCM stores and returns during ordinary calls; KeyboardInterrupt propagates and the recorder logs its own diagnostics. With the flag off nothing is imported or created. The files hold message content. See [docs/recorder.md](https://github.com/electricsheephq/lcm-x/blob/main/docs/recorder.md);
@@ -178,7 +180,10 @@ Use [docs/operator-guide.md](https://github.com/electricsheephq/lcm-x/blob/main/
 `LCM_EMBEDDING_QUERY_PREFIX` / `LCM_EMBEDDING_DOCUMENT_PREFIX` default to `""` and apply only to Ollama and OpenAI-compatible embeddings.
 Environment values override `lcm.embedding_query_prefix` and `lcm.embedding_document_prefix` in YAML; quote values such as `"search_query: "` to keep whitespace.
 The provider announces a 12-hex SHA-256 digest of the JSON pair as an identity suffix; status and doctor show active sides and the digest only.
-After a change or removal, restart Hermes, run `/lcm embed warmup`, then `/lcm embed backfill --apply`; include chunk corpus/consent options as needed.
+After a change or removal, restart Hermes. OpenAI-compatible providers with cloud
+catch-up enabled register and rebuild automatically. For Ollama or with catch-up
+off, run `/lcm embed warmup` and `/lcm embed backfill --apply` with chunk corpus
+and consent options as needed.
 
 Optional slash commands are disabled by default with `LCM_ENABLE_SLASH_COMMAND=false`. Destructive cleanup apply is separately guarded. Do not enable mutation surfaces merely to diagnose a problem.
 

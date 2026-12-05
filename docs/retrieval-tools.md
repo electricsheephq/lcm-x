@@ -74,12 +74,13 @@ delivery omits the copy-filter status receipt. Other candidate IDs appear in
 `duplicate_store_ids`. Grouping does not refill an arm's candidate slots.
 
 - A marked family hit carries `copy_occurrences` with `count` of live marked
-  copies, `latest_store_id`, and `latest_timestamp` (the storage time of that
-  copy). Ranking uses the later of this time and the candidate members' storage
-  times. The representative retains its own `timestamp` and citation.
+  copies, `latest_store_id`, and `latest_timestamp`. The pair identifies the
+  storage time used for ranking, chosen from each family's latest marked copy
+  and the candidate members, with ties going to the larger store ID.
+  The representative retains its own `timestamp` and citation.
 - `provenance.copy_filter` reports `{"mode":"all","status":"applied","grouped":N}`
-  with the number of folded candidates and is omitted if no candidates are
-  folded and the receipt would exceed the response cap. The status is `skipped_delivery_mode`
+  with the number of folded candidates and is omitted if adding the receipt
+  would exceed the response cap. The status is `skipped_delivery_mode`
   for time-ordered delivery, adjacent replies, later statements,
   a nonzero session floor, or a `seen_refs` cursor. It is
   `skipped_marker_unavailable` when a needed marker read is unavailable.
@@ -258,8 +259,10 @@ ranking. Excluding the only session selected by `session_scope='current'` or
 
 `lcm_recall` accepts either or both inclusive bounds, `time_from` and `time_to`.
 Pass Unix seconds as a number or numeric string, or an ISO 8601 timestamp with
-`Z` or an explicit offset. Keyword and chunk retrieval filter on the stored
-message timestamp. Summary retrieval matches covered spans that overlap the
+`Z` or an explicit offset. Raw-message bounds in `lcm_recall`, `lcm_grep`, and
+`lcm_load_session` use the message's own time when the host gave a trustworthy
+one (not before 2000 and not more than 5 minutes after LCM stored it), else its
+stored time. Summary retrieval matches covered spans that overlap the
 window. A missing span endpoint uses the other endpoint, then the summary's
 creation time if both are missing. A bounded response includes `time_window`
 with the applied bounds in seconds and `null` for an omitted bound.
@@ -581,6 +584,9 @@ Omit `scope` or pass `"conversation"` to read the active conversation.
 
 Composed responses combine ready closed-day rollups with summary sections.
 The open day always uses summary evidence and any uncovered-message handles.
+When a closed day has summaries in the active session and its rollup is missing
+or stale, the reader can request a background build. The current response uses
+the evidence already available.
 Each newly composed section names its `source` and can report a `rollup_miss`.
 `empty_ranges` lists verified empty UTC days, with the open day checked up to now.
 `unknown_ranges` lists unvisited dates and unverified dates without evidence.

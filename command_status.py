@@ -4,11 +4,15 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime, timezone
+import logging
 from pathlib import Path
 import sqlite3
 from typing import Any
 
 from .db_bootstrap import SQLITE_WAL_RESET_ACTION, sqlite_wal_reset_affected, sqlite_wal_reset_warning
+
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -239,6 +243,7 @@ def _embedding_maintenance_status_lines(engine: Any) -> list[str]:
 
     db_path = engine._store.db_path
     backlog = {"summaries": "(no profile)", "chunks": "(no profile)"}
+    cloud_lines = []
 
     def _count(conn: sqlite3.Connection, identity: str, pending: int | str) -> str:
         # In-flight rows are not pending; a provider failure after dispatch
@@ -266,6 +271,14 @@ def _embedding_maintenance_status_lines(engine: Any) -> list[str]:
                 ))
                 identity = str(chunk_profile["identity_hash"])
                 backlog["chunks"] = _count(conn, identity, command._chunk_backlog_estimate(conn, identity, policy))
+            try:
+                from .embedding_maintenance import cloud_embedding_status
+
+                cloud_status = cloud_embedding_status(engine._config, db_path, conn, (profile, chunk_profile))
+                if cloud_status:
+                    cloud_lines.append(f"embedding_cloud_setup: {cloud_status}")
+            except Exception:
+                logger.debug("Cloud embedding status check failed", exc_info=True)
         finally:
             conn.close()
     except sqlite3.Error as exc:
@@ -280,4 +293,5 @@ def _embedding_maintenance_status_lines(engine: Any) -> list[str]:
         f"embedding_backlog_chunks: {backlog['chunks']}",
         f"embedding_incremental_last_pass: {last_text}",
         f"embedding_incremental_failures: {failures}",
+        *cloud_lines,
     ]

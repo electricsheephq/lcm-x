@@ -21,6 +21,7 @@ HELP = """LCM command help
 - /lcm doctor repair level3 apply: backup-first re-summary of those nodes in place (ids and links kept)
 - /lcm doctor repair schema-stamp: read-only scan for an interim-build schema_version stamp ahead of the actual v5 shape
 - /lcm doctor repair schema-stamp apply: backup-first reset of an interim schema_version stamp back to the supported version
+- /lcm doctor repair event-index [apply]: count messages or build the optional event-time index
 - /lcm doctor source: read-only scan for legacy blank-source rows
 - /lcm doctor source apply: backup-first normalization of legacy blank-source rows to unknown
 - /lcm doctor retention: read-only retention analysis for stored session footprint and age
@@ -40,7 +41,8 @@ DOCTOR_ERROR = (
     "`/lcm doctor` currently supports `clean`, `clean apply`, `clean lifecycle`, "
     "`clean lifecycle apply`, `repair`, `repair apply`, `repair schema-stamp`, "
     "`repair schema-stamp apply`, `source`, `source apply`, and `retention` as "
-    "extra subcommands, plus `repair level3`, `repair level3 apply`, `dedupe`, and `dedupe mark`."
+    "extra subcommands, plus `repair level3`, `repair level3 apply`, `dedupe`, and `dedupe mark`. "
+    "Use `repair event-index` to preview or `repair event-index apply` to build the event-time index."
 )
 ERRORS = {
     "status": "`/lcm status` does not accept extra arguments.",
