@@ -160,7 +160,7 @@ def main():
     for sid, verdict, _ in decision.verdicts:
         if verdict == "SKIP":
             if sid in TAG_RUN_SUITES:
-                print(f"suite {sid} ran at the tag; inputs unchanged")
+                print(f"suite {sid} runs at every v* tag; inputs unchanged in this range")
             else:
                 print(f"suite {sid} skipped: nothing it measures changed")
 

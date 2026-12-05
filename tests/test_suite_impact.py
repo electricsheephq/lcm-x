@@ -188,7 +188,7 @@ def test_cli_skip_lines(monkeypatch, capsys, flags):
     main()
     lines = capsys.readouterr().out.splitlines()
     expected = [
-        f"suite {suite['id']} ran at the tag; inputs unchanged"
+        f"suite {suite['id']} runs at every v* tag; inputs unchanged in this range"
         if suite["id"] in {"release-yml", "plugin-payload"}
         else f"suite {suite['id']} skipped: nothing it measures changed"
         for suite in REAL["suites"]

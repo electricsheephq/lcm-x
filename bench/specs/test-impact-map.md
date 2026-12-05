@@ -19,12 +19,12 @@ The script reads `git diff --no-renames --name-only <base>..<head>` and prints a
 - `RUN <suite>: <reason>`: a mechanism, own path or other input of the suite changed. The reason names it.
 - `SKIP <suite>: suite <name> skipped: nothing it measures changed`.
   For `release-yml` and `plugin-payload` a SKIP means only that their inputs did not change: GitHub still runs
-  both at every `v*` tag. Write them as "ran at the tag; inputs unchanged".
+  both at every `v*` tag. Write them as "runs at every v* tag; inputs unchanged in this range".
 - `MANUAL <suite>: ...`: the suite is not decided by the map. It is never printed as skipped.
 - `UNMAPPED <path>: ...`: no row covers a changed path. The script fails closed and every mapped suite runs.
 
 The script also prints `suite <id> skipped: nothing it measures changed` for each skipped suite, in map order;
-for `release-yml` and `plugin-payload` the line reads `suite <id> ran at the tag; inputs unchanged`.
+for `release-yml` and `plugin-payload` the line reads `suite <id> runs at every v* tag; inputs unchanged in this range`.
 Pass `--notes` to print just these lines for copying into release notes. A fail-closed decision has no skip lines.
 
 Pass `--input NAME` once for each non-path input that changed (see "Other inputs"). For example, pass
