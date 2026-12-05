@@ -11,7 +11,7 @@ import time
 from . import tokens
 from .message_analysis import _tool_call_id
 from .reasoning import resolve_occurrence_time
-from .recall_delivery import _timestamp_in_window, _without_event_time
+from .recall_delivery import _message_event_time, _timestamp_in_window, _without_event_time
 from .retrieval_context import RetrievalContext
 
 TOKEN_BUDGET, CHAR_BUDGET = 16_000, 64_000
@@ -68,7 +68,7 @@ def deliver_session(ordered, response, *, engine, deadline, excluded, allowed, s
             raise TimeoutError
 
     def matches_time_window(row):
-        return time_window is None or _timestamp_in_window(row.get("timestamp"), time_window)
+        return time_window is None or _timestamp_in_window(_message_event_time(row), time_window)
 
     def encode():
         nonlocal last_encoded

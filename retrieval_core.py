@@ -790,15 +790,17 @@ def _read_recall_copy_families(
 def _bounded_copy_occurrences(
     conn: sqlite3.Connection, kept_ids: set[int], time_from: float | None, time_to: float | None,
 ) -> dict[int, tuple[int, int, float]]:
-    from .store import MESSAGE_COPY_TABLE, same_message_copy_sql
+    from .store import MESSAGE_COPY_TABLE, _message_event_time_sql, same_message_copy_sql
 
     time_filters = []
     args = [json.dumps(sorted(kept_ids))]
+    has_observed_at = any(row[1] == "observed_at" for row in conn.execute("PRAGMA table_info(messages)"))
+    event_time = _message_event_time_sql("m.", has_observed_at=has_observed_at)
     if time_from is not None:
-        time_filters.append("m.timestamp >= ?")
+        time_filters.append(f"{event_time} >= ?")
         args.append(time_from)
     if time_to is not None:
-        time_filters.append("m.timestamp <= ?")
+        time_filters.append(f"{event_time} <= ?")
         args.append(time_to)
     # As in message_copy.copy_occurrences, SQLite takes the timestamp from
     # the row supplying the single MAX(store_id).
