@@ -123,14 +123,24 @@ def test_standalone_dag_without_message_table_publishes_pending(tmp_path):
         assert event_span(dag, publish(dag, [1])) == PENDING
 
 
-@pytest.mark.parametrize("remaining_column", ["observed_at", "timestamp"])
-def test_standalone_dag_with_missing_message_column_publishes_pending(tmp_path, remaining_column):
+@pytest.mark.parametrize(
+    ("remaining_column", "source_ids", "expected"),
+    [
+        ("observed_at", [1], PENDING),
+        ("timestamp", [1, 2], (WRITE, WRITE + 1, "exact")),
+        ("timestamp", [1, 900], (WRITE, WRITE, "partial")),
+    ],
+)
+def test_standalone_dag_with_missing_message_column(tmp_path, remaining_column, source_ids, expected):
     with closing(SummaryDAG(tmp_path / "lcm.db")) as dag:
         with dag.connection:
             dag.connection.execute(f"CREATE TABLE messages (store_id INTEGER PRIMARY KEY, {remaining_column} REAL)")
-            dag.connection.execute(f"INSERT INTO messages (store_id, {remaining_column}) VALUES (?, ?)", (1, WRITE))
+            dag.connection.executemany(
+                f"INSERT INTO messages (store_id, {remaining_column}) VALUES (?, ?)",
+                [(1, WRITE), (2, WRITE + 1)],
+            )
 
-        assert event_span(dag, publish(dag, [1])) == PENDING
+        assert event_span(dag, publish(dag, source_ids)) == expected
 
 
 def test_span_read_propagates_other_operational_errors(database, monkeypatch):
