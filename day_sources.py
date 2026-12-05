@@ -7,6 +7,7 @@ import sqlite3
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
+from heapq import heappush, heappushpop
 from typing import Sequence
 
 from .store import _EVENT_TIME_LATE_TOLERANCE_S, _message_event_time_trusted_sql
@@ -33,6 +34,7 @@ class DaySources:
     nodes: tuple[DayNode, ...]
     covered_ids: frozenset[int]
     uncertain: bool = False
+    other_source_ids: frozenset[int] = frozenset()
 
 
 @dataclass(frozen=True)
@@ -134,7 +136,7 @@ def _leaf_messages(conn, nodes, start, end):
     return found, in_day
 
 
-def _finest_sources(nodes, roots, sessions, found, in_day, start, end):
+def _finest_sources(nodes, roots, sessions, found, in_day, start, end, include_other_sources):
     # For each subtree keep its finest nodes, all its day messages, and every
     # descendant so that a retained parent can suppress its children as a group.
     result = {}
@@ -192,7 +194,15 @@ def _finest_sources(nodes, roots, sessions, found, in_day, start, end):
             suppressed.update(result[node_id][2])
     selected.difference_update(suppressed)
     covered = {message for node_id in selected for message in result[node_id][1]}
-    return selected, covered, uncertain
+    other_sources = set()
+    if include_other_sources:
+        represented = selected.union(*(result[node_id][2] for node_id in selected))
+        other_sources = {
+            source for node_id in represented if node_id in nodes
+            and nodes[node_id].source_type == "messages"
+            for source in nodes[node_id].source_ids or () if source in found and source not in in_day
+        }
+    return selected, covered, uncertain, other_sources
 
 
 def _legacy_span_sources(conn, sessions, start, end, cap):
@@ -214,7 +224,7 @@ def _legacy_span_sources(conn, sessions, start, end, cap):
     return DaySources(tuple(nodes), frozenset(), uncertain=True)
 
 
-def day_sources(conn, session_ids, day_start, day_end, *, cap) -> DaySources:
+def day_sources(conn, session_ids, day_start, day_end, *, cap, include_other_sources=False) -> DaySources:
     """Return finest surviving sources and proved message IDs in a UTC interval.
 
     Bounds are Unix timestamps, start inclusive and end exclusive. The cap
@@ -245,11 +255,11 @@ def day_sources(conn, session_ids, day_start, day_end, *, cap) -> DaySources:
             raise
         found, in_day, uncertain = set(), set(), True
     try:
-        selected, covered, unresolved = _finest_sources(
-            nodes, roots, set(session_ids), found, in_day, day_start, day_end,
+        selected, covered, unresolved, other_sources = _finest_sources(
+            nodes, roots, set(session_ids), found, in_day, day_start, day_end, include_other_sources,
         )
     except RecursionError:
-        selected, covered, unresolved = set(roots), set(), True
+        selected, covered, unresolved, other_sources = set(roots), set(), True, set()
     if uncertain:  # Keep the bounded frontier and disclose the incomplete proof.
         selected = set(roots)
         selected.difference_update(
@@ -258,7 +268,8 @@ def day_sources(conn, session_ids, day_start, day_end, *, cap) -> DaySources:
         )
     ordered = sorted((nodes[node_id] for node_id in selected),
                      key=lambda node: (node.latest_at or 0, node.node_id), reverse=True)
-    return DaySources(tuple(ordered), frozenset(covered), uncertain or unresolved)
+    return DaySources(tuple(ordered), frozenset(covered), uncertain or unresolved,
+                      frozenset(other_sources) if not uncertain else frozenset())
 
 
 def _session_coverage(conn, session, start, end, covered, sample):
@@ -318,7 +329,8 @@ def has_event_time_index(conn):
     ).fetchone() is not None
 
 
-def observed_rows_by_day(conn, sessions, intervals, *, sample, conversation_id, check_deadline):
+def observed_rows_by_day(conn, sessions, intervals, *, sample, conversation_id, check_deadline,
+                         mixed_starts=()):
     """Read trusted observations for all candidate UTC days in one seek per session."""
     starts = {int(start // 86_400): (start, end) for start, end in intervals}
     lo, hi = intervals[-1][0], intervals[0][1]
@@ -327,22 +339,96 @@ def observed_rows_by_day(conn, sessions, intervals, *, sample, conversation_id, 
     for session in sessions:
         # A trusted observation can lead the write by at most the tolerance.
         # Later writes can replay any earlier day, so there is no upper write bound.
-        cursor = conn.execute(
-            "SELECT store_id, timestamp, observed_at FROM messages INDEXED BY idx_msg_session_ts "
-            "WHERE session_id = ? AND timestamp >= ? AND observed_at >= ? AND observed_at < ? "
-            f"AND {_TRUSTED_OWNED} ORDER BY timestamp DESC, store_id DESC",
-            (session, lo - _EVENT_TIME_LATE_TOLERANCE_S, lo, hi, conversation_id),
-        )
-        while rows := cursor.fetchmany(256):
-            check_deadline()
-            for store_id, timestamp, observed_at in rows:
+        if mixed_starts:
+            # Yield a checkpoint even if none of the next entries matches.
+            cursor = conn.execute(
+                f"""
+                SELECT store_id, timestamp, observed_at, trusted FROM (
+                    SELECT store_id, timestamp, observed_at,
+                        observed_at >= ? AND observed_at < ? AND {_TRUSTED_OWNED} AS trusted,
+                        ROW_NUMBER() OVER (ORDER BY timestamp DESC, store_id DESC) AS position
+                    FROM messages INDEXED BY idx_msg_session_ts
+                    WHERE session_id = ? AND timestamp >= ?
+                ) WHERE trusted OR position % 256 = 0
+                """,
+                (lo, hi, conversation_id, session, lo - _EVENT_TIME_LATE_TOLERANCE_S),
+            )
+        else:
+            cursor = conn.execute(
+                "SELECT store_id, timestamp, observed_at, 1 FROM messages INDEXED BY idx_msg_session_ts "
+                "WHERE session_id = ? AND timestamp >= ? AND observed_at >= ? AND observed_at < ? "
+                f"AND {_TRUSTED_OWNED} ORDER BY timestamp DESC, store_id DESC",
+                (session, lo - _EVENT_TIME_LATE_TOLERANCE_S, lo, hi, conversation_id),
+            )
+        try:
+            for store_id, timestamp, observed_at, trusted in cursor:
+                check_deadline()
+                if not trusted:
+                    continue
                 interval = starts.get(int(observed_at // 86_400))
-                if interval is not None and interval[0] <= observed_at < interval[1]:
-                    bucket = grouped.setdefault(interval[0], {}).setdefault(session, [])
-                    if len(bucket) < bound:
-                        bucket.append((store_id, timestamp))
-        check_deadline()
+                if interval is None or not interval[0] <= observed_at < interval[1]:
+                    continue
+                if interval[0] in mixed_starts and interval[0] <= timestamp < interval[1]:
+                    continue
+                bucket = grouped.setdefault(interval[0], {}).setdefault(session, [])
+                if len(bucket) < bound:
+                    bucket.append((store_id, timestamp))
+            check_deadline()
+        finally:
+            cursor.close()
     return grouped
+
+
+def mixed_day_replays(conn, sessions, start, end, covered, *, sample, conversation_id,
+                      check_deadline, observed_rows=None) -> DayCoverage:
+    """Add trusted observations written outside an already-answered interval."""
+    remaining = _remaining_event_messages.get()
+    bound = _EXACT_MESSAGES_PER_SESSION if remaining is None else min(remaining, _EXACT_MESSAGES_PER_SESSION)
+    if observed_rows is None:
+        try:
+            observed_rows = _indexed_replays(
+                conn, sessions, start, end, max(bound + 1, sample), conversation_id, check_deadline,
+            )
+        except sqlite3.OperationalError as exc:
+            if not missing_schema(exc) and str(exc) != "no such index: idx_msg_conversation_observed":
+                raise
+            return DayCoverage(frozenset(), (), "uncertain")
+    return _finish_event_coverage(sessions, covered, sample, observed_rows, remaining, check_deadline)
+
+
+def _indexed_replays(conn, sessions, start, end, limit, conversation_id, check_deadline):
+    placeholders = ",".join("?" for _ in sessions)
+    # Stream a checkpoint even when a run of index entries has no replays.
+    # This leaves caller-owned SQLite callbacks and transactions untouched.
+    cursor = conn.execute(
+        f"""
+        SELECT session_id, store_id, timestamp, replay FROM (
+            SELECT session_id, store_id, timestamp,
+                CASE WHEN timestamp >= ? OR timestamp < ? THEN
+                    EXISTS (SELECT 1 WHERE {_TRUSTED} AND session_id IN ({placeholders}))
+                ELSE 0 END AS replay,
+                ROW_NUMBER() OVER () AS position
+            FROM messages INDEXED BY idx_msg_conversation_observed
+            WHERE conversation_id IN (?, '') AND observed_at >= ? AND observed_at < ?
+        ) WHERE replay OR position % 256 = 0
+        """,
+        (end, start, *sessions, conversation_id, start, end),
+    )
+    grouped = {}
+    try:
+        for session, store_id, timestamp, replay in cursor:
+            check_deadline()
+            if replay:
+                bucket = grouped.setdefault(session, [])
+                if len(bucket) < limit:
+                    heappush(bucket, (timestamp, store_id))
+                else:
+                    heappushpop(bucket, (timestamp, store_id))
+        check_deadline()
+    finally:
+        cursor.close()
+    return {session: [(store_id, stamp) for stamp, store_id in rows]
+            for session, rows in grouped.items()}
 
 
 def event_day_coverage(conn, sessions, start, end, covered, *, sample, conversation_id,
@@ -378,6 +464,10 @@ def event_day_coverage(conn, sessions, start, end, covered, *, sample, conversat
             if not missing_schema(exc) and str(exc) != "no such index: idx_msg_conversation_observed":
                 raise
             return DayCoverage(frozenset(), (), "uncertain")
+    return _finish_event_coverage(sessions, covered, sample, grouped, remaining)
+
+
+def _finish_event_coverage(sessions, covered, sample, grouped, remaining, check_deadline=None):
     if not grouped:
         return DayCoverage(frozenset(), (), "exact")
 
@@ -386,6 +476,8 @@ def event_day_coverage(conn, sessions, start, end, covered, *, sample, conversat
         rows = grouped.get(session)
         if not rows:
             continue
+        if check_deadline is not None:
+            check_deadline()
         present.add(session)
         bound = _EXACT_MESSAGES_PER_SESSION if remaining is None else min(remaining, _EXACT_MESSAGES_PER_SESSION)
         if remaining is not None:

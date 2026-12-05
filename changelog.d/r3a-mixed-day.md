@@ -1,0 +1,1 @@
+- Fix: `lcm_recent` includes replayed messages on their trusted host day even when that day already has content. Days whose replay check reaches the deadline retain the content found and report uncertain coverage.
