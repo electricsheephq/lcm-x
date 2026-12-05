@@ -18,6 +18,13 @@ pytest_plugins = ["tests.diag_1753_capture"]
 # Allow that missing host dependency, never arbitrary errors in engine itself.
 _OPTIONAL_HOST_IMPORTS = {"hermes_lcm.engine": {"agent", "agent.context_engine"}}
 
+# POSIX-only stdlib modules: on Windows, importing any of these raises
+# ModuleNotFoundError before any plugin logic runs (#3178). The session-start
+# gate below tolerates these misses on nt so Windows contributors can still
+# collect the suite; on POSIX these modules import cleanly and the gate keeps
+# treating everything else as fatal.
+_POSIX_ONLY_STDLIB = {"fcntl", "termios", "resource", "pwd", "grp", "pty", "curses"}
+
 # Make the repo root importable (for agent.context_engine etc.)
 repo_root = str(Path(__file__).resolve().parent.parent.parent.parent)
 if repo_root not in sys.path:
@@ -110,7 +117,8 @@ def pytest_sessionstart(session):
         name for name, exc in _IMPORT_FAILURES.items()
         if not (
             isinstance(exc, ModuleNotFoundError)
-            and exc.name in _OPTIONAL_HOST_IMPORTS.get(name, ())
+            and (exc.name in _OPTIONAL_HOST_IMPORTS.get(name, ())
+                 or (os.name == "nt" and exc.name in _POSIX_ONLY_STDLIB))
         )
     ]
     if unexpected:

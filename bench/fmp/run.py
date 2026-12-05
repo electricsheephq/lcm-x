@@ -2,7 +2,10 @@
 import argparse
 import contextlib
 import copy
-import fcntl
+try:  # Windows: fcntl is POSIX-only; guarded so import succeeds there (#3178).
+    import fcntl
+except ModuleNotFoundError:
+    fcntl = None
 import json
 import math
 import os

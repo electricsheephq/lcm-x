@@ -9,7 +9,10 @@ rows, inside one ``ingest_atomic()`` transaction per batch. One worker per store
 """
 from __future__ import annotations
 
-import fcntl
+try:  # Windows: fcntl is POSIX-only; guarded so import succeeds there (#3178).
+    import fcntl
+except ModuleNotFoundError:
+    fcntl = None
 import gc
 import hashlib
 import json

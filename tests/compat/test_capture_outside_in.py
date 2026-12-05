@@ -1,7 +1,10 @@
 """Synthetic outside-in capture proofs: hook -> worker CLI -> contract SQL checker."""
 import ast
 from contextlib import closing
-import fcntl
+try:
+    import fcntl
+except ModuleNotFoundError:  # Windows: fcntl is POSIX-only (#3178)
+    fcntl = None
 import json
 import os
 from pathlib import Path
@@ -12,6 +15,9 @@ import sys
 import time
 
 import pytest
+
+if fcntl is None:  # Windows: cross-process locking under fcntl is POSIX-only (#3178).
+    pytest.skip("fcntl is POSIX-only; this whole module's tests need it (#3178)", allow_module_level=True)
 
 from tests.test_claude_code_store import _KILLED_DRIVER
 
