@@ -292,6 +292,34 @@ def test_summary_only_store_keeps_summary_and_drains_chunks_on_bind(fresh_store)
     assert sum(request.model == MODEL_A for request in stub.log) == 1  # only the warmup probe
 
 
+def test_bad_key_holds_failed_summary_continuation(fresh_store, monkeypatch, caplog):
+    engine = fresh_store
+    config = engine._config
+    path = config.database_path
+    clock = FakeClock()
+    monkeypatch.setattr(maintenance, "time", SimpleNamespace(monotonic=clock.now, time=clock.now))
+    maintenance.clear_incremental_embedding_failures(path)
+    with closing(VectorStore(path, config=config)) as store:
+        store.register_profile(MODEL_A, "voyage", 1024, revision=command.embedding_privacy_revision(config))
+    _seed(engine)
+    with VoyageStub(clock=clock.now, failures=[
+        FailureRule(401, predicate=lambda _: True, once=False),
+    ]).installed() as stub:
+        _bind(engine)
+        for _ in range(120):
+            clock.advance(60)
+            _trigger(engine)
+    assert len(stub.log) == 8
+    assert [(request.time, request.chunks) for request in stub.log] == [
+        (time, chunks) for time in (0, 600, 1800, 4200) for chunks in (1, 2)
+    ]
+    assert all(request.model == MODEL_A and request.status == 401 for request in stub.log)
+    assert maintenance.incremental_embedding_state(path)[0][1] == "auto_register_cooldown"
+    warning, = _warnings(caplog)
+    assert "pass skipped" in warning and "summaries=error" in warning
+    assert warning.count("Voyage embedding request failed (401)") == 1
+
+
 @pytest.mark.parametrize("failure", ["probe", "write"])
 def test_summary_maintenance_survives_chunk_registration_failure(fresh_store, monkeypatch, caplog, failure):
     engine = fresh_store
@@ -343,6 +371,7 @@ def test_summary_maintenance_survives_chunk_registration_failure(fresh_store, mo
         status = command._embedding_maintenance_status_lines(engine)
     assert _active(path) == (summary, None)
     assert [request.time for request in stub.log if request.model == "voyage-context-4"] == attempts
+    assert [request.time for request in stub.log if request.model == MODEL_A] == sorted([*attempts, 0, 60, 120])
     assert len(stub.log) == 2 * len(attempts) + 3  # both probes per attempt, and three summary writes
     assert any(line.startswith(f"embedding_cloud_setup: registration failed: {reason}") for line in status)
     warnings = _warnings(caplog)
@@ -410,6 +439,66 @@ def test_doctor_warns_about_cloud_setup_with_current_summary(fresh_store, setup)
         assert "check" in action.lower()
     else:
         assert "Restart this process or fix its settings" in action
+
+
+@pytest.mark.parametrize("registration_fails", [True, False], ids=["failed", "healthy"])
+def test_doctor_names_manual_commands_for_stale_summary(fresh_store, registration_fails):
+    engine = fresh_store
+    config = engine._config
+    path = config.database_path
+    old_revision = command.embedding_privacy_revision(replace(config, embedding_privacy_enabled=True))
+    assert old_revision != command.embedding_privacy_revision(config)
+    with closing(VectorStore(path, config=config)) as store:
+        store.register_profile(MODEL_A, "voyage", 1024, revision=old_revision)
+    _seed(engine, 0, 1)
+    failures = [
+        FailureRule(401, predicate=lambda request: request.payload["model"] == "voyage-context-4", once=False),
+    ] if registration_fails else []
+    with VoyageStub(failures=failures).installed():
+        if registration_fails:
+            assert maintenance.run_incremental_embedding_pass(path, config) == "auto_register_unavailable"
+        report = json.loads(tools.lcm_doctor({}, engine=engine))
+    health = next(check for check in report["checks"] if check["check"] == "embedding_provider_health")
+    assert health["detail"]["stale_tasks"] == ["summary"]
+    assert health["detail"]["remedy"] == "/lcm embed warmup, then /lcm embed backfill --apply"
+    setup = next(item["operator_action"] for item in report["guidance"] if item["check"] == "embedding_cloud_setup")
+    old_sentence = "The listed commands are only needed when automatic catch-up is off."
+    if registration_fails:
+        assert setup.startswith("registration failed: ")
+        assert old_sentence not in setup
+        assert setup.endswith(
+            "The listed commands also work while registration keeps failing, including "
+            "`/lcm embed backfill --apply` for stale summaries."
+        )
+    else:
+        assert setup.startswith("catching up")
+        assert setup.endswith(old_sentence)
+
+
+def test_summary_continuation_refuses_dtype_swap_inside_backfill(fresh_store, monkeypatch):
+    config = fresh_store._config
+    path = config.database_path
+    revision = command.embedding_privacy_revision(config)
+    with closing(VectorStore(path, config=config)) as store:
+        store.register_profile(MODEL_A, "voyage", 1024, revision=revision)
+    _seed(fresh_store, 0, 3)
+    backfill = command._embedding_backfill_summary_run
+
+    def swap_then_backfill(*args, **kwargs):
+        with closing(VectorStore(path, config=config)) as store:
+            store.register_profile(MODEL_A, "voyage", 1024, revision=revision, dtype="int8")
+        return backfill(*args, **kwargs)
+
+    monkeypatch.setattr(command, "_embedding_backfill_summary_run", swap_then_backfill)
+    with VoyageStub(failures=[
+        FailureRule(401, predicate=lambda request: request.payload["model"] == "voyage-context-4", once=False),
+    ]).installed() as stub:
+        outcome = maintenance.run_incremental_embedding_pass(path, config, cloud_state={})
+    summary, chunk = _active(path)
+    assert summary["dtype"] == "int8" and chunk is None
+    assert [(request.model, request.chunks) for request in stub.log] == [(MODEL_A, 1), ("voyage-context-4", 1)]
+    assert _counts(path, (summary,)) == (0,)
+    assert outcome == "auto_register_unavailable summaries=refused"
 
 
 def test_recall_reports_only_catchup_after_registration(fresh_store):

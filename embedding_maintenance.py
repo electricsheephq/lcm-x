@@ -48,6 +48,7 @@ _RegistrationDatabase = tuple[str, int, int, float | None]
 # Database -> (retry time, next delay, most recent failure, free write retry used).
 # An infinite retry time reserves the attempt while the worker probes outside the lock.
 _CLOUD_REGISTRATION_HOLDS: dict[_RegistrationDatabase, tuple[float, float, str, bool]] = {}
+_CLOUD_REGISTRATION_SUMMARY_FAILED: dict[_RegistrationDatabase, bool] = {}
 _CLOUD_ACTIVE_SETUPS: dict[tuple[_RegistrationDatabase, tuple[str, ...]], tuple] = {}
 _CLOUD_SETUP_CHANGE_WARNED: set[_RegistrationDatabase] = set()
 _CLOUD_SETUP_DIFFERS = "this process's setup differs from the store's active setup"
@@ -95,6 +96,13 @@ def clear_incremental_embedding_failures(db_path: str | Path) -> None:
 
 
 def _record(db_path: str | Path, outcome: str, failure: str | None, *, delayed: bool = False, cloud: bool = False) -> None:
+    continued_summaries = outcome.startswith("auto_register_") and " summaries=" in outcome
+    summary_failed = False
+    if continued_summaries and failure:
+        registration_error, separator, summary_error = failure.partition("; summaries: ")
+        summary_failed = bool(separator) or failure.startswith("summaries: ")
+        if separator:
+            failure = registration_error + separator + summary_error.removesuffix(f"; {registration_error}")
     with _STATE_LOCK:
         identity = database_identity(db_path)
         _LAST_PASS[identity] = (time.time(), f"{outcome}: {failure}" if failure else outcome)
@@ -114,7 +122,7 @@ def _record(db_path: str | Path, outcome: str, failure: str | None, *, delayed: 
         _FAILURE_WARNED[identity] = True
     (logger.warning if first else logger.debug)(
         "LCM incremental embedding pass%s (%s): %s; %s",
-        "" if outcome.startswith("auto_register_") and " summaries=" in outcome else " skipped",
+        "" if continued_summaries and not summary_failed else " skipped",
         outcome,
         failure,
         "catch-up backs off before retrying" if delayed else
@@ -367,6 +375,7 @@ def _ensure_cloud_embedding_profiles(db_path, config, profiles, expected, breake
     with _STATE_LOCK:
         if _cloud_profiles_match(profiles, expected):
             _CLOUD_ACTIVE_SETUPS[key] = _cloud_profile_receipt(profiles)
+            _CLOUD_REGISTRATION_SUMMARY_FAILED.pop(database, None)
             return profiles, None
         receipt = _CLOUD_ACTIVE_SETUPS.get(key)
     superseded = False
@@ -389,6 +398,7 @@ def _ensure_cloud_embedding_profiles(db_path, config, profiles, expected, breake
         )
         if time.monotonic() < retry_at:
             return profiles, ("auto_register_cooldown", None)
+        _CLOUD_REGISTRATION_SUMMARY_FAILED.pop(database, None)
         _CLOUD_REGISTRATION_HOLDS[database] = (float("inf"), delay, reason, write_retry_used)
 
     try:
@@ -417,6 +427,7 @@ def _ensure_cloud_embedding_profiles(db_path, config, profiles, expected, breake
     if not _cloud_profiles_match(active, expected):
         return active, ("auto_register_superseded", None)
     with _STATE_LOCK:
+        _CLOUD_REGISTRATION_SUMMARY_FAILED.pop(database, None)
         _CLOUD_ACTIVE_SETUPS[key] = _cloud_profile_receipt(active)
         # A previous identity's no-progress hold must not sideline the new one.
         if any(before is None or before["identity_hash"] != after["identity_hash"]
@@ -569,6 +580,7 @@ def _run_pass(
                              if profile is not None and (local or cloud) else None)
     if pass_state is not None:
         pass_state["cloud_active"] = cloud
+    continuation_hold = None
     if terminal is not None:
         if terminal[0] not in {
             "auto_register_unavailable", "auto_register_write_failed", "auto_register_cooldown",
@@ -578,6 +590,11 @@ def _run_pass(
             # Keep the pre-registration summary-only path during the hold.
             chunk_profile = None
             cloud = False
+            database = _cloud_registration_database(db_path)
+            with _STATE_LOCK:
+                if _CLOUD_REGISTRATION_SUMMARY_FAILED.get(database):
+                    return terminal
+                continuation_hold = _CLOUD_REGISTRATION_HOLDS.get(database)
     cloud_state = pass_state if cloud and continue_cloud else None
     identity = database_identity(db_path) if cloud_state is not None else ""
     held_corpora = set()
@@ -691,7 +708,19 @@ def _run_pass(
                     logger.debug("Cloud embedding profile recheck failed", exc_info=True)
                     if terminal is not None:
                         return terminal
-            result = run(retry)
+            result = None
+            try:
+                result = run(retry)
+            finally:
+                if continuation_hold is not None and (
+                    result is None
+                    or (isinstance(result, str) and "\nstatus: error\n" in result)
+                    or (isinstance(result, dict) and _corpus_failure(result) is not None)
+                ):
+                    with _STATE_LOCK:
+                        # A late result must not close a newer registration hold.
+                        if _CLOUD_REGISTRATION_HOLDS.get(database) is continuation_hold:
+                            _CLOUD_REGISTRATION_SUMMARY_FAILED[database] = True
             if isinstance(result, str) or _corpus_failure(result) is not None:
                 break
             embedded += result["embedded"]
