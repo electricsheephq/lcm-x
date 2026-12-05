@@ -1,0 +1,2 @@
+- Fix: Include the recall copy-filter receipt only when it fits alongside the delivered hits and event times.
+- Fix: Report the store ID and storage time used to rank each marked-copy hit.

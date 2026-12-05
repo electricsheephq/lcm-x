@@ -1,5 +1,6 @@
 """Marked-copy recall through the normal tool, using only synthetic stores."""
 
+import hashlib
 import json
 import sqlite3
 import time
@@ -144,6 +145,40 @@ def test_marked_families_of_two_senders_stay_separate_in_mixed_time_group(engine
     }
 
 
+def test_joined_marked_families_report_the_occurrence_with_the_latest_time(engine):
+    observed_at = NOW - DAY
+    first = append(engine, stored_at=observed_at, observed_at=observed_at, sender="A")
+    second = append(engine, stored_at=observed_at, observed_at=observed_at, sender="B")
+    first_copy = append(engine, observed_at=observed_at, sender="A")
+    second_copy = append(engine, stored_at=NOW - 60, observed_at=observed_at, sender="B")
+    assert message_copy.mark_copies(engine._store)["copies_marked"] == 2
+
+    result = recall(engine, "all")
+    assert groups(result) == {frozenset({first, first_copy, second, second_copy})}
+    hit, = result["hits"]
+    assert hit["copy_occurrences"] == {**occurrences(first_copy), "count": 2}
+
+
+@pytest.mark.parametrize("replay_at", [NOW, NOW - 60], ids=["later", "tied-larger-id"])
+def test_marked_family_reports_the_member_occurrence_that_ranked_it(engine, replay_at):
+    observed_at = NOW - DAY
+    kept = append(engine, stored_at=observed_at, observed_at=observed_at)
+    append(engine, stored_at=NOW - 60, observed_at=observed_at)
+    assert message_copy.mark_copies(engine._store)["copies_marked"] == 1
+    replay = append(engine, stored_at=replay_at, observed_at=observed_at)
+    engine._config.embeddings_enabled = True
+    _seed_chunk_vectors(engine, [
+        (kept, 0, 0, len(TEXT), [1.0, 0.0]),
+        (replay, 0, 0, len(TEXT), [1.0, 0.2]),
+    ])
+
+    hit, = recall(engine, "all", query="concept", include="verbatim")["hits"]
+    assert hit["store_id"] == kept
+    assert hit["timestamp"] == observed_at
+    assert hit["duplicate_store_ids"] == [replay]
+    assert hit["copy_occurrences"] == occurrences(replay, replay_at)
+
+
 @pytest.mark.parametrize("suffix", ["", " 🧪"], ids=["fts", "like"])
 def test_t1_equal_relevance_keeps_the_only_candidate_from_a_family(engine, suffix):
     query = "kiln batch" + suffix
@@ -213,7 +248,7 @@ def test_marked_family_includes_unmarked_same_host_time_replay(engine, limit):
     hit = family[0]
     assert hit["store_id"] == replay
     assert set(hit["duplicate_store_ids"]) == {kept, copy}
-    assert hit["copy_occurrences"] == occurrences(copy, copy_stored_at)
+    assert hit["copy_occurrences"] == occurrences(replay)
     assert distinct <= set(ids(result))
 
 
@@ -399,6 +434,41 @@ def test_lone_copy_receipt_does_not_consume_hit_budget(engine, monkeypatch):
     result = recall_raw(engine, "all", **args)
     assert len(result) <= cap
     assert json.loads(result) == base
+
+
+@pytest.mark.parametrize(("detail", "roomy_digest"), [
+    ("snippets", "9122f0e64e20162830c4def9126ad69ed180b7f61197512c0214388443c3c69c"),
+    ("answer_ready", "84e10dc23a1f9622b80b5d5cff068c0adbcdd5d0116672fd9391e8f12729ba41"),
+], ids=["snippets", "answer_ready"])
+def test_grouped_copy_receipt_preserves_fitted_hits_and_event_time(engine, monkeypatch, detail, roomy_digest):
+    _, copy = repeated(engine, text=TEXT + " 🧪")
+    append(engine, TEXT + " shelf", session="other", observed_at=NOW - DAY)
+    roomy = recall_raw(engine, "all", detail=detail)
+    # Pin the complete pre-fix bytes for an ordinary family with room to spare.
+    assert hashlib.sha256(roomy.encode()).hexdigest() == roomy_digest
+    expected = assert_succeeded(roomy)
+    assert len(expected["hits"]) == 2
+    assert all("event_time" in hit for hit in expected["hits"])
+    assert [hit["copy_occurrences"] for hit in expected["hits"] if "copy_occurrences" in hit] == [
+        occurrences(copy),
+    ]
+    assert expected["provenance"]["copy_filter"] == {"mode": "all", "status": "applied", "grouped": 1}
+    without_receipt = json.loads(roomy)
+    without_receipt["provenance"].pop("copy_filter")
+    ensure_ascii = detail == "snippets"
+
+    for response, spare in ((expected, 1), (without_receipt, 0)):
+        # answer_ready reports its cap. Match its digit width before measuring.
+        if detail == "answer_ready":
+            response["provenance"]["answer_ready"]["response_char_cap"] = 1000
+        encoded = json.dumps(response, ensure_ascii=ensure_ascii)
+        cap = len(encoded) + spare
+        if detail == "answer_ready":
+            response["provenance"]["answer_ready"]["response_char_cap"] = cap
+            encoded = json.dumps(response, ensure_ascii=ensure_ascii)
+            assert len(encoded) + spare == cap
+        monkeypatch.setattr(tools, "_LCM_RECALL_RESPONSE_CHAR_CAP", cap)
+        assert recall_raw(engine, "all", detail=detail) == encoded
 
 
 def test_t6_marker_deadline_leaves_time_for_normal_delivery(engine, monkeypatch):

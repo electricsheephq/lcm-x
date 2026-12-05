@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from contextlib import closing
+import logging
 from sqlite3 import connect
 from pathlib import Path
 from typing import Any
@@ -10,6 +11,9 @@ from typing import Any
 from .runtime_identity import _plugin_metadata, plugin_docs_url
 from .config import companion_enable_command, containment_base_dir
 from .db_bootstrap import SQLITE_WAL_RESET_ACTION, sqlite_wal_reset_warning
+
+
+logger = logging.getLogger(__name__)
 
 
 DOCTOR_ACTION_SAFE_IGNORE = "safe/ignore"
@@ -257,6 +261,9 @@ def doctor_guidance_for_check(check: dict[str, Any]) -> dict[str, Any] | None:
                 action = DOCTOR_ACTION_INSPECT
                 command = "inspect background model preparation; run `/lcm embed warmup` if preparation fails, then re-run `/lcm doctor`"
                 rationale = "local model preparation is in progress; full-text recall is active"
+        elif isinstance(detail, dict) and detail.get("cloud_setup") and detail["cloud_setup"] == detail.get("reason"):
+            # The cloud setup item below supplies the action for this warning.
+            return None
         elif status == "warn":
             action = DOCTOR_ACTION_INSPECT
             command = (
@@ -374,12 +381,48 @@ def doctor_guidance_for_check(check: dict[str, Any]) -> dict[str, Any] | None:
 
 
 def doctor_guidance_for_checks(checks: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Return actionable guidance for warning/failing lcm_doctor checks."""
+    """Return check guidance and any additional cloud setup guidance."""
     guidance = []
     for check in checks:
         item = doctor_guidance_for_check(check)
         if item is not None:
             guidance.append(item)
+        try:
+            if check.get("check") != "embedding_provider_health" or check.get("status") == "pass":
+                continue
+            detail = check.get("detail")
+            command = detail.get("cloud_setup") if isinstance(detail, dict) else None
+            if not command:
+                continue
+            registration_failed = command.startswith("registration failed: ")
+            setup_differs = command.startswith("this process's setup differs")
+            if registration_failed:
+                command = (
+                    f"{command.rstrip('.')}. The background pass retries after the retry hold on a later turn "
+                    "or session bind. Check the configured embedding models, provider credentials and endpoint, "
+                    "and database access."
+                )
+            elif setup_differs:
+                command += (". Restart this process or fix its settings. Check the embedding settings "
+                            "of processes that share this store.")
+            if detail.get("embedding_identity_stale") and not setup_differs:
+                command = f"{command.rstrip('.')}. The background pass handles registration. "
+                if registration_failed:
+                    manual_summary = (", including `/lcm embed backfill --apply` for stale summaries"
+                                      if "summary" in detail.get("stale_tasks", ()) else "")
+                    command += f"The listed commands also work while registration keeps failing{manual_summary}."
+                else:
+                    command += "The listed commands are only needed when automatic catch-up is off."
+            guidance.append({
+                "check": "embedding_cloud_setup",
+                "status": check["status"],
+                "action": DOCTOR_ACTION_INSPECT,
+                "operator_action": command,
+                "warning_only": True,
+                "rationale": "cloud embedding setup affects semantic recall only",
+            })
+        except Exception:
+            logger.debug("Cloud embedding doctor guidance failed", exc_info=True)
     return guidance
 
 

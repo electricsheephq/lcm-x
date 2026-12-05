@@ -646,17 +646,27 @@ def collapse_duplicate_candidates(
         if member_families and copy_families is not None:
             copy_families.grouped += len(members) - 1
             occurrences = [copy_families.occurrences[family_id] for family_id in member_families]
-            _, latest_id, latest_timestamp = max(occurrences, key=lambda occurrence: occurrence[1])
+            ranking_occurrences = [(timestamp, store_id) for _, store_id, timestamp in occurrences]
+            ranking_occurrences.extend(
+                (member["hit"].get("timestamp"), member["hit"]["store_id"])
+                for member in members
+            )
+            ranked = max(
+                (pair for pair in ranking_occurrences if isinstance(pair[0], (int, float))),
+                default=None,
+            )
+            if ranked is None:
+                # With no usable time, keep the existing marked-copy receipt and prior.
+                _, latest_id, latest_timestamp = max(occurrences, key=lambda occurrence: occurrence[1])
+                entry["_prior_timestamp"] = 0
+            else:
+                latest_timestamp, latest_id = ranked
+                entry["_prior_timestamp"] = latest_timestamp
             entry["hit"]["copy_occurrences"] = {
                 "count": sum(count for count, _, _ in occurrences),
                 "latest_store_id": latest_id,
                 "latest_timestamp": latest_timestamp,
             }
-            timestamps = [timestamp for _, _, timestamp in occurrences]
-            timestamps.extend(member["hit"].get("timestamp") for member in members)
-            entry["_prior_timestamp"] = max(
-                (value for value in timestamps if isinstance(value, (int, float))), default=0,
-            )
         entry["_rank_hit"] = members[0]["hit"]
         # Full content is identical, so another copy's verified excerpt can
         # cite the representative row too, including past the hydration cap.

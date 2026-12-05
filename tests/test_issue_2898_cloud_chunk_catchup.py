@@ -911,7 +911,10 @@ def test_manual_cloud_chunks_still_require_raw_text_confirmation(cloud_store):
     assert not stub.log and not _chunk_ids(engine)
 
 
-@pytest.mark.parametrize("enabled", [True, False], ids=["default-on", "off"])
+# With the automatic catch-up on, a missing chunk profile is now registered and
+# embedded (issue 3270; see tests/test_issue_3270_auto_register.py). This test
+# keeps the off case: summary maintenance alone, as before.
+@pytest.mark.parametrize("enabled", [False], ids=["off"])
 def test_missing_chunk_profile_preserves_summary_maintenance(cloud_store, monkeypatch, enabled):
     engine, _ = cloud_store
     config = engine._config

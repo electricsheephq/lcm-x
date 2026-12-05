@@ -356,10 +356,10 @@ def test_install_shape(cell, tmp_path, monkeypatch, base_records):
     actual = observe(cell, tmp_path, monkeypatch)
     base = base_records[cell_id(cell)]
     cloud_on = provider in CLOUD_PROVIDERS and setting == "on"
-    if cloud_on and profiles in {"both", "stale-chunk"} and event == "turn-empty":
-        assert actual["event_enqueues"] == actual["continuations"] == 0
-        assert actual["passes"] == []
-    if not cloud_on or profiles not in {"both", "stale-chunk"} or event == "turn-empty":
+    if not cloud_on or event == "turn-empty":
+        if cloud_on:
+            assert actual["event_enqueues"] == actual["continuations"] == 0
+            assert actual["passes"] == []
         assert actual == base
         return
 
@@ -369,17 +369,14 @@ def test_install_shape(cell, tmp_path, monkeypatch, base_records):
     assert actual["requests"]["summary"] == 1
     assert actual["passes"][0]["corpora"] == [["summary", False], ["chunk", False]]
 
-    if profiles == "stale-chunk":
-        assert actual["chunk_vectors"] == []
-        assert actual["requests"]["chunk"] == 0
-        assert actual["continuations"] == 0
-        assert len(actual["passes"]) == 1
-        last = actual["passes"][0]
-        assert last["outcome"] == "summaries=complete:1 chunks=error"
-        assert last["failures"] == 1
-        assert "differs from registered vector identity" in last["recorded_outcome"]
+    if profiles != "both":
+        assert actual["requests"]["probe"] == (2 if provider == "voyage" else 1)
+        assert actual["chunk_vectors"] == actual["expected_chunks"]
+        assert actual["continuations"] == len(actual["passes"]) - 1 > 0
+        assert all(not observed["failures"] for observed in actual["passes"])
         return
 
+    assert actual["requests"]["probe"] == 0
     assert actual["seed_append_backlog"] is True
     assert actual["event_backlog"] is True
     assert actual["drained_backlog"] is False
