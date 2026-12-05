@@ -1,0 +1,1 @@
+- Fix: Replaying a host view with already stored sidecar messages skips the SQLite write lock for sidecar recovery. Refs #3307.
