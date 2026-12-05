@@ -18,7 +18,6 @@ chunk indexing. Remote Ollama chunk indexing stays operator-initiated.
 from __future__ import annotations
 
 import logging
-import sqlite3
 import threading
 import time
 from collections.abc import Callable
@@ -31,7 +30,6 @@ from .embedding_provider import (
     FastembedProvider,
     _automatic_chunks_allowed,
 )
-from .ingest_policy import EmbeddingPrivacyPolicyError
 
 logger = logging.getLogger(__name__)
 
@@ -47,9 +45,9 @@ _CLOUD_UNCERTAIN_RETRY_AT: dict[str, float] = {}
 _CLOUD_REJECTED_UNTIL: dict[tuple[str, str], dict[str, float]] = {}
 _CLOUD_REGISTRATION_HOLD_S = 600.0
 _RegistrationDatabase = tuple[str, int, int, float | None]
-# Database -> (retry time, next delay, most recent failure). An infinite retry
-# time reserves the attempt while the worker is outside the lock probing.
-_CLOUD_REGISTRATION_HOLDS: dict[_RegistrationDatabase, tuple[float, float, str]] = {}
+# Database -> (retry time, next delay, most recent failure, free write retry used).
+# An infinite retry time reserves the attempt while the worker probes outside the lock.
+_CLOUD_REGISTRATION_HOLDS: dict[_RegistrationDatabase, tuple[float, float, str, bool]] = {}
 _CLOUD_ACTIVE_SETUPS: dict[tuple[_RegistrationDatabase, tuple[str, ...]], tuple] = {}
 _CLOUD_SETUP_CHANGE_WARNED: set[_RegistrationDatabase] = set()
 _CLOUD_SETUP_DIFFERS = "this process's setup differs from the store's active setup"
@@ -250,22 +248,25 @@ def _cloud_embedding_catchup_configured(config: Any) -> bool:
     from .embedding_provider import probe_provider_availability
 
     provider = embedding_provider_id(str(getattr(config, "embedding_provider", "") or "").strip().lower())
-    # The install loader records provenance. Callers constructing a config
-    # directly can still control registration and dispatch with manual warmup.
     return (
         provider in {"voyage", "openai-compatible"}
         and bool(getattr(config, "embeddings_enabled", False))
         and bool(getattr(config, "embedding_auto_catchup_enabled", True))
-        and bool(getattr(config, "config_sources", {}))
         and probe_provider_availability(config)["available"]
     )
 
 
 def _cloud_embedding_catchup_active(config: Any, get_connection) -> bool:
-    if _cloud_embedding_catchup_configured(config):
-        return True
-    # Keep the existing path for a previously registered install whose
-    # credentials or other prerequisites are temporarily unavailable.
+    try:
+        if _cloud_embedding_catchup_configured(config):
+            return True
+    except Exception:
+        logger.debug("Cloud embedding catch-up configuration check failed", exc_info=True)
+    return _registered_cloud_embedding_catchup_active(config, get_connection)
+
+
+def _registered_cloud_embedding_catchup_active(config: Any, get_connection) -> bool:
+    """Use the registered profiles when automatic setup is unavailable."""
     provider = embedding_provider_id(str(getattr(config, "embedding_provider", "") or "").strip().lower())
     if not (provider in {"voyage", "openai-compatible"} and getattr(config, "embeddings_enabled", False)
             and getattr(config, "embedding_auto_catchup_enabled", True)):
@@ -333,7 +334,8 @@ def _cloud_registration_write_failed(db_path, profiles, expected, reason) -> boo
     try:
         with closing(command._embedding_read_connection(db_path)) as conn:
             active = _read_cloud_profiles(conn)
-    except (OSError, sqlite3.Error):
+    except Exception:
+        logger.debug("Cloud embedding registration write check failed", exc_info=True)
         return False
     # Warmup probes both models before either write. A newly active matching
     # profile is evidence the probes completed before the registration failed.
@@ -378,10 +380,12 @@ def _ensure_cloud_embedding_profiles(db_path, config, profiles, expected, breake
     if breaker is not None and breaker.is_open():
         return profiles, ("circuit_open", None)
     with _STATE_LOCK:
-        retry_at, delay, reason = _CLOUD_REGISTRATION_HOLDS.get(database, (0.0, _CLOUD_REGISTRATION_HOLD_S, ""))
+        retry_at, delay, reason, write_retry_used = _CLOUD_REGISTRATION_HOLDS.get(
+            database, (0.0, _CLOUD_REGISTRATION_HOLD_S, "", False)
+        )
         if time.monotonic() < retry_at:
             return profiles, ("auto_register_cooldown", None)
-        _CLOUD_REGISTRATION_HOLDS[database] = (float("inf"), delay, reason)
+        _CLOUD_REGISTRATION_HOLDS[database] = (float("inf"), delay, reason, write_retry_used)
 
     try:
         result = command._embedding_register_profiles(config, db_path, allow_download=False)
@@ -390,8 +394,8 @@ def _ensure_cloud_embedding_profiles(db_path, config, profiles, expected, breake
             write_failed = _cloud_registration_write_failed(db_path, profiles, expected, reason)
             with _STATE_LOCK:
                 _CLOUD_REGISTRATION_HOLDS[database] = (
-                    (0.0, _CLOUD_REGISTRATION_HOLD_S, reason) if write_failed else
-                    (time.monotonic() + delay, min(3600.0, 2 * delay), reason)
+                    (0.0, delay, reason, True) if write_failed and not write_retry_used else
+                    (time.monotonic() + delay, min(3600.0, 2 * delay), reason, write_retry_used)
                 )
             return profiles, ("auto_register_write_failed" if write_failed else "auto_register_unavailable", reason)
     finally:
@@ -425,15 +429,12 @@ def cloud_embedding_status(config, db_path, conn, profiles) -> str | None:
 
     if not _cloud_embedding_catchup_configured(config):
         return None
-    try:
-        expected = command._configured_cloud_embedding_profiles(config)
-    except EmbeddingPrivacyPolicyError as exc:
-        return f"registration failed: {exc}"
+    expected = command._configured_cloud_embedding_profiles(config)
     if not _cloud_profiles_match(profiles, expected):
         database = _cloud_registration_database(db_path)
         with _STATE_LOCK:
             receipt = _CLOUD_ACTIVE_SETUPS.get(_cloud_setup_key(database, expected))
-            _, _, reason = _CLOUD_REGISTRATION_HOLDS.get(database, (0.0, 0.0, ""))
+            _, _, reason, _ = _CLOUD_REGISTRATION_HOLDS.get(database, (0.0, 0.0, "", False))
         if receipt is not None and _cloud_setup_was_active(conn, receipt):
             return _CLOUD_SETUP_DIFFERS
         return f"registration failed: {reason}" if reason else "catching up (waiting for profile registration)"
@@ -517,35 +518,34 @@ def _run_pass(
     provider = str(getattr(config, "embedding_provider", "") or "").strip().lower()
     local = embedding_provider_id(provider) == "fastembed"
     sliced = local and slice_state is not None
-    configured_cloud = _cloud_embedding_catchup_configured(config)
-    read_conn = command._embedding_read_connection(db_path)
+    configured_cloud = False
+    terminal = None
     try:
-        cloud = pass_state is not None and _cloud_embedding_catchup_active(config, lambda: read_conn)
-        if configured_cloud:
-            profile, chunk_profile = _read_cloud_profiles(read_conn)
-        else:
+        if _cloud_embedding_catchup_configured(config):
+            with closing(command._embedding_read_connection(db_path)) as conn:
+                profiles = _read_cloud_profiles(conn)
+            expected = command._configured_cloud_embedding_profiles(config)
+            already_matched = _cloud_profiles_match(profiles, expected)
+            (profile, chunk_profile), terminal = _ensure_cloud_embedding_profiles(
+                db_path, config, profiles, expected, breaker,
+            )
+            configured_cloud = True
+            cloud = pass_state is not None or not already_matched
+    except Exception:
+        logger.debug("Cloud embedding automatic setup failed", exc_info=True)
+    if not configured_cloud:
+        with closing(command._embedding_read_connection(db_path)) as read_conn:
+            cloud = pass_state is not None and _registered_cloud_embedding_catchup_active(config, lambda: read_conn)
             profile = command._embedding_current_profile(read_conn)
             if (local and not getattr(config, "embeddings_enabled_explicit", True) and profile is not None
                     and embedding_provider_id(str(profile["provider"])) != "fastembed"):
                 return f"profile_held:{profile['provider']}", None
             chunk_profile = (command._chunk_current_profile(read_conn)
                              if profile is not None and (local or cloud) else None)
-    finally:
-        read_conn.close()
     if pass_state is not None:
         pass_state["cloud_active"] = cloud
-    if configured_cloud:
-        try:
-            expected = command._configured_cloud_embedding_profiles(config)
-        except EmbeddingPrivacyPolicyError as exc:
-            return "auto_register_unavailable", str(exc)
-        already_matched = _cloud_profiles_match((profile, chunk_profile), expected)
-        (profile, chunk_profile), terminal = _ensure_cloud_embedding_profiles(
-            db_path, config, (profile, chunk_profile), expected, breaker,
-        )
-        if terminal is not None:
-            return terminal
-        cloud = cloud or not already_matched
+    if terminal is not None:
+        return terminal
     cloud_state = pass_state if cloud and continue_cloud else None
     identity = database_identity(db_path) if cloud_state is not None else ""
     held_corpora = set()
@@ -644,11 +644,14 @@ def _run_pass(
                 # Either profile can be superseded after registration or
                 # between corpora. The backfill core fences captured identities
                 # again at dispatch and publication.
-                with closing(command._embedding_read_connection(db_path)) as conn:
-                    active = _read_cloud_profiles(conn)
-                if any(current is None or current["identity_hash"] != intended["identity_hash"]
-                       for current, intended in zip(active, (profile, chunk_profile))):
-                    return "auto_register_superseded", None
+                try:
+                    with closing(command._embedding_read_connection(db_path)) as conn:
+                        active = _read_cloud_profiles(conn)
+                    if any(current is None or current["identity_hash"] != intended["identity_hash"]
+                           for current, intended in zip(active, (profile, chunk_profile))):
+                        return "auto_register_superseded", None
+                except Exception:
+                    logger.debug("Cloud embedding profile recheck failed", exc_info=True)
             result = run(retry)
             if isinstance(result, str) or _corpus_failure(result) is not None:
                 break

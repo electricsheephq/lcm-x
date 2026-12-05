@@ -7,11 +7,12 @@ from contextlib import closing
 from dataclasses import replace
 from threading import Event
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
 import hermes_lcm
-from hermes_lcm import command, diagnostics, embedding_maintenance as maintenance, maintenance_scheduler, tools
+from hermes_lcm import command, diagnostics, embedding_maintenance as maintenance, embedding_provider, maintenance_scheduler, tools
 from hermes_lcm.config import LCMConfig
 from hermes_lcm.dag import SummaryNode
 from hermes_lcm.engine import LCMEngine
@@ -29,14 +30,19 @@ def maintenance_stop_event(monkeypatch):
 
 
 @pytest.fixture
-def fresh_store(tmp_path, monkeypatch):
+def fresh_store(tmp_path, monkeypatch, request):
     monkeypatch.setenv("LCM_DATABASE_PATH", str(tmp_path / "embedding.db"))
     monkeypatch.setenv("LCM_EMBEDDINGS_ENABLED", "true")
     monkeypatch.setenv("LCM_EMBEDDING_PROVIDER", "voyage")
     monkeypatch.setenv("LCM_EMBEDDING_MODEL", MODEL_A)
     monkeypatch.setenv("LCM_EMBEDDING_MAX_BATCH_ITEMS", "2")
     monkeypatch.setenv("LCM_TEMPORAL_ROLLUPS_ENABLED", "false")
-    config = LCMConfig.from_env()
+    if getattr(request, "param", None) == "direct":
+        config = LCMConfig(database_path=str(tmp_path / "embedding.db"), embeddings_enabled=True,
+                           embedding_provider="voyage", embedding_model=MODEL_A,
+                           embedding_max_batch_items=2, temporal_rollups_enabled=False)
+    else:
+        config = LCMConfig.from_env()
     scheduler = maintenance_scheduler._RollupMaintenanceScheduler(kind="incremental embedding")
     monkeypatch.setattr(maintenance_scheduler, "_EMBEDDING_MAINTENANCE_SCHEDULER", scheduler)
     monkeypatch.setattr(maintenance_scheduler, "_EMBEDDING_EXIT_QUIESCE_REGISTERED", True)
@@ -88,6 +94,7 @@ def _health_and_guidance(engine):
     return detail.get("cloud_setup") or detail["reason"], str(diagnostics.doctor_guidance_for_checks([health]))
 
 
+@pytest.mark.parametrize("fresh_store", ["loaded", "direct"], indirect=True)
 def test_fresh_bind_drains_both_corpora(fresh_store, caplog):
     engine = fresh_store
     _seed(engine)
@@ -103,6 +110,8 @@ def test_fresh_bind_drains_both_corpora(fresh_store, caplog):
     assert sum(request.model == MODEL_A for request in stub.log) == 4
     assert sum(request.model == "voyage-context-4" for request in stub.log) == 4
     assert all("catching up" in output for output in (health, guidance, status))
+    assert "The background pass handles registration." in guidance
+    assert "The listed commands are only needed when automatic catch-up is off." in guidance
     assert len(_warnings(caplog)) == 1
 
 
@@ -226,6 +235,40 @@ def test_partial_registration_is_retried(fresh_store, monkeypatch):
     assert failures == [True]
 
 
+def test_persistent_registration_write_failure_backs_off(fresh_store, monkeypatch):
+    config = fresh_store._config
+    path = config.database_path
+    clock = FakeClock()
+    monkeypatch.setattr(maintenance, "time", SimpleNamespace(monotonic=clock.now, time=clock.now))
+    register = VectorStore.register_profile
+
+    def always_locked(*args, **kwargs):
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(VectorStore, "register_profile", always_locked)
+    with VoyageStub(clock=clock.now).installed() as stub:
+        for minute in range(121):
+            if minute:
+                clock.advance(60)
+            maintenance.run_incremental_embedding_pass(path, config)
+        request_times = [request.time for request in stub.log]
+        attempts = [0, 60, 660, 1860, 4260]
+        assert request_times == [time for attempt in attempts for time in (attempt, attempt)]
+
+        clock.advance(660)
+        monkeypatch.setattr(VectorStore, "register_profile", register)
+        maintenance.run_incremental_embedding_pass(path, config)
+        assert all(_active(path))
+
+        config.embedding_model = MODEL_B
+        monkeypatch.setattr(VectorStore, "register_profile", always_locked)
+        stub.log.clear()
+        assert maintenance.run_incremental_embedding_pass(path, config) == "auto_register_write_failed"
+        assert maintenance.run_incremental_embedding_pass(path, config) == "auto_register_write_failed"
+        assert maintenance.run_incremental_embedding_pass(path, config) == "auto_register_cooldown"
+        assert len(stub.log) == 2
+
+
 def test_summary_only_store_keeps_summary_and_drains_chunks_on_bind(fresh_store):
     engine = fresh_store
     config = engine._config
@@ -327,6 +370,95 @@ def test_catchup_off_preserves_no_profile(fresh_store):
     assert maintenance.incremental_embedding_state(engine._config.database_path)[0][1] == "no_profile"
 
 
+def _fail_setup_read(*args):
+    raise RuntimeError("synthetic cloud setup read failure")
+
+
+def test_doctor_preserves_legacy_output_when_setup_profile_read_fails(fresh_store, monkeypatch, caplog):
+    engine = fresh_store
+    caplog.set_level(logging.DEBUG, logger=tools.__name__)
+    with VoyageStub().installed() as stub:
+        with monkeypatch.context() as legacy:
+            legacy.setattr(engine._config, "embedding_auto_catchup_enabled", False)
+            expected = tools._embedding_provider_health_check(engine)
+        assert "cloud_setup" in tools._embedding_provider_health_check(engine)["detail"]
+        monkeypatch.setattr(command, "_embedding_current_profile", _fail_setup_read)
+        assert tools._embedding_provider_health_check(engine) == expected
+    assert not stub.log
+    assert "Cloud embedding doctor setup check failed" in caplog.text
+
+
+def test_doctor_guidance_preserves_legacy_item_when_setup_formatting_fails(fresh_store, caplog):
+    caplog.set_level(logging.DEBUG, logger=diagnostics.__name__)
+    with VoyageStub().installed():
+        check = tools._embedding_provider_health_check(fresh_store)
+    expected = diagnostics.doctor_guidance_for_check(check)
+    assert expected is not None
+    check["detail"]["cloud_setup"] = 1  # An invalid status must not hide the legacy item.
+    assert diagnostics.doctor_guidance_for_checks([check]) == [expected]
+    assert "Cloud embedding doctor guidance failed" in caplog.text
+
+
+def test_status_preserves_legacy_lines_when_setup_profile_receipt_read_fails(fresh_store, monkeypatch, caplog):
+    engine = fresh_store
+    caplog.set_level(logging.DEBUG, logger="hermes_lcm.command_status")
+    with VoyageStub().installed() as stub:
+        assert "status: ready" in command._embedding_warmup_text(engine)
+        stub.log.clear()
+        with monkeypatch.context() as legacy:
+            legacy.setattr(engine._config, "embedding_auto_catchup_enabled", False)
+            expected = command._embedding_maintenance_status_lines(engine)
+        assert command._embedding_maintenance_status_lines(engine) == [
+            *expected, "embedding_cloud_setup: catching up",
+        ]
+        original_read = command._embedding_read_connection
+
+        def connection(path):
+            conn = original_read(path)
+
+            def execute(sql, *args):
+                if "SELECT json_type(value, '$.remaining')" in sql:
+                    raise sqlite3.OperationalError("synthetic cloud setup receipt read failure")
+                return conn.execute(sql, *args)
+
+            failing = Mock(wraps=conn)
+            failing.execute.side_effect = execute
+            return failing
+
+        monkeypatch.setattr(command, "_embedding_read_connection", connection)
+        assert command._embedding_maintenance_status_lines(engine) == expected
+    assert not stub.log
+    assert "Cloud embedding status check failed" in caplog.text
+
+
+def test_scheduler_preserves_legacy_job_when_setup_and_profile_checks_fail(fresh_store, monkeypatch, caplog):
+    engine = fresh_store
+    jobs = []
+    scheduler = maintenance_scheduler._EMBEDDING_MAINTENANCE_SCHEDULER
+    monkeypatch.setattr(scheduler, "schedule", lambda key, job, **options: jobs.append(options))
+    monkeypatch.setattr(embedding_provider, "probe_provider_availability", _fail_setup_read)
+    monkeypatch.setattr(command, "_embedding_current_profile", _fail_setup_read)
+    caplog.set_level(logging.DEBUG, logger=maintenance.__name__)
+    engine._schedule_embedding_maintenance()
+    assert len(jobs) == 1
+    assert jobs[0]["handoff"] is False
+    assert "Cloud embedding catch-up configuration check failed" in caplog.text
+    assert "Cloud embedding catch-up profile check failed" in caplog.text
+    assert "could not schedule background incremental embedding" not in caplog.text
+
+
+def test_worker_preserves_no_profile_when_setup_snapshot_fails(fresh_store, monkeypatch, caplog):
+    engine = fresh_store
+    caplog.set_level(logging.DEBUG, logger=maintenance.__name__)
+    monkeypatch.setattr(maintenance, "_read_cloud_profiles", _fail_setup_read)
+    with VoyageStub().installed() as stub:
+        _bind(engine)
+    assert not stub.log
+    assert _active(engine._config.database_path) == (None, None)
+    assert maintenance.incremental_embedding_state(engine._config.database_path)[0][1] == "no_profile"
+    assert "Cloud embedding automatic setup failed" in caplog.text
+
+
 @pytest.mark.parametrize("dimension", [0, 128], ids=["warmed", "dimension-only"])
 def test_warmed_profiles_need_no_registration(fresh_store, monkeypatch, caplog, dimension):
     engine = fresh_store
@@ -335,6 +467,10 @@ def test_warmed_profiles_need_no_registration(fresh_store, monkeypatch, caplog, 
         assert "status: ready" in command._embedding_warmup_text(engine)
         before = _active(path)
         engine._config.embedding_store_dim = dimension
+        health = tools._embedding_provider_health_check(engine)
+        assert health["status"] == "pass"
+        assert health["detail"]["cloud_setup"] == "catching up"
+        assert diagnostics.doctor_guidance_for_checks([health]) == []
         stub.log.clear()
         caplog.clear()
 
@@ -344,6 +480,7 @@ def test_warmed_profiles_need_no_registration(fresh_store, monkeypatch, caplog, 
         monkeypatch.setattr(VectorStore, "register_profile", unexpected_write)
         _bind(engine)
         assert _active(path) == before
+        assert diagnostics.doctor_guidance_for_checks([tools._embedding_provider_health_check(engine)]) == []
     assert not stub.log
     assert not [record for record in caplog.records if record.name == maintenance.__name__]
 

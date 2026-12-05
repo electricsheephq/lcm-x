@@ -5756,9 +5756,6 @@ def _embedding_provider_health_check(engine: "LCMEngine") -> dict[str, Any]:
         }
     provider_id = str(probe.get("provider") or "")
     if embedding_provider_requires_privacy(provider_id):
-        from . import command
-        from .embedding_maintenance import _cloud_embedding_catchup_configured, cloud_embedding_status
-
         provider_id = embedding_provider_id(provider_id)
         try:
             current_revision = embedding_privacy_revision(config)
@@ -5787,16 +5784,19 @@ def _embedding_provider_health_check(engine: "LCMEngine") -> dict[str, Any]:
             ) != current_revision:
                 stale_tasks.append("chunk")
             prefix_stale = any(_lcm_embedding_profile_revision(conn, provider=provider_id, model=model if task == "summary" else default_chunk_model(provider_id, model), task=task, revision_suffix=None) == current_revision for task in stale_tasks)
-            if _cloud_embedding_catchup_configured(config):
-                conn.row_factory = sqlite3.Row
-                try:
+            try:
+                from . import command
+                from .embedding_maintenance import _cloud_embedding_catchup_configured, cloud_embedding_status
+
+                if _cloud_embedding_catchup_configured(config):
+                    conn.row_factory = sqlite3.Row
                     profiles = command._embedding_current_profile(conn), command._chunk_current_profile(conn)
                     cloud_status = cloud_embedding_status(config, db_path, conn, profiles)
-                except (OSError, sqlite3.Error):
-                    cloud_status = None
-                if cloud_status:
-                    # The slash doctor renders readiness separately from the legacy reason.
-                    detail.update(cloud_setup=cloud_status, readiness=cloud_status)
+                    if cloud_status:
+                        # The slash doctor renders readiness separately from the legacy reason.
+                        detail.update(cloud_setup=cloud_status, readiness=cloud_status)
+            except Exception:
+                logger.debug("Cloud embedding doctor setup check failed", exc_info=True)
         finally:
             conn.close()
         if stale_tasks:

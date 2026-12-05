@@ -3,12 +3,16 @@
 from __future__ import annotations
 
 from contextlib import closing
+import logging
 from sqlite3 import connect
 from pathlib import Path
 from typing import Any
 
 from .runtime_identity import _plugin_metadata, plugin_docs_url
 from .config import companion_enable_command, containment_base_dir
+
+
+logger = logging.getLogger(__name__)
 
 
 DOCTOR_ACTION_SAFE_IGNORE = "safe/ignore"
@@ -371,24 +375,30 @@ def doctor_guidance_for_checks(checks: list[dict[str, Any]]) -> list[dict[str, A
         item = doctor_guidance_for_check(check)
         if item is not None:
             guidance.append(item)
-        if check.get("check") != "embedding_provider_health":
-            continue
-        detail = check.get("detail")
-        command = detail.get("cloud_setup") if isinstance(detail, dict) else None
-        if not command:
-            continue
-        if command.startswith("registration failed"):
-            command += ". A later turn or session bind retries. Provider failures have a retry hold."
-        elif command.startswith("this process's setup differs"):
-            command += ". Restart this process or fix its settings."
-        guidance.append({
-            "check": "embedding_cloud_setup",
-            "status": check["status"],
-            "action": DOCTOR_ACTION_INSPECT,
-            "operator_action": command,
-            "warning_only": True,
-            "rationale": "cloud embedding setup affects semantic recall only",
-        })
+        try:
+            if check.get("check") != "embedding_provider_health" or check.get("status") == "pass":
+                continue
+            detail = check.get("detail")
+            command = detail.get("cloud_setup") if isinstance(detail, dict) else None
+            if not command:
+                continue
+            if command.startswith("registration failed"):
+                command += ". A later turn or session bind retries. Provider failures have a retry hold."
+            elif command.startswith("this process's setup differs"):
+                command += ". Restart this process or fix its settings."
+            if detail.get("embedding_identity_stale"):
+                command = (f"{command.rstrip('.')}. The background pass handles registration. "
+                           "The listed commands are only needed when automatic catch-up is off.")
+            guidance.append({
+                "check": "embedding_cloud_setup",
+                "status": check["status"],
+                "action": DOCTOR_ACTION_INSPECT,
+                "operator_action": command,
+                "warning_only": True,
+                "rationale": "cloud embedding setup affects semantic recall only",
+            })
+        except Exception:
+            logger.debug("Cloud embedding doctor guidance failed", exc_info=True)
     return guidance
 
 
