@@ -46,7 +46,7 @@ def _head_copy_candidate(row) -> bool:
     )
 
 
-def _verify_marked_head_copy(conn, row) -> bool:
+def _verify_marked_head_copy(conn, row) -> tuple[int, int | None, list[int]] | None:
     content = row["content"]
     session_id = row["session_id"]
 
@@ -77,21 +77,24 @@ def _verify_marked_head_copy(conn, row) -> bool:
         return owner == session_id or owner in predecessors()
 
     end, node_ids = verify_summary_prefix(content, get_node, owns_node)
-    if end is None or end == len(content):
-        return end is not None
+    if end is None:
+        return None
+    if end == len(content):
+        return end, None, node_ids
     suffix = content[end:]
     for separator in ("\n\n---\n\n", "\n\n"):
         if suffix.startswith(separator):
             remainder = suffix[len(separator):]
-            return bool(remainder.strip() and _carrier_remainder_is_replay(
-                conn, row, remainder, node_ids, predecessors,
-            ))
-    return False
+            if not remainder.strip():
+                return None
+            source_id = _carrier_remainder_source(conn, row, remainder, node_ids, predecessors)
+            return (end, source_id, node_ids) if source_id is not None else None
+    return None
 
 
-def _carrier_remainder_is_replay(conn, row, remainder, node_ids, predecessors):
+def _carrier_remainder_source(conn, row, remainder, node_ids, predecessors) -> int | None:
     if not {"observed_at", "conversation_id", "tool_call_id", "tool_calls", "tool_name"} <= row.keys():
-        return False
+        return None
     stamp = row["observed_at"]
     conversation = (row["conversation_id"] or "").strip()
     sessions = [row["session_id"], *predecessors()]
@@ -101,18 +104,20 @@ def _carrier_remainder_is_replay(conn, row, remainder, node_ids, predecessors):
         (stamp, *sessions, row["store_id"], remainder),
     ) if (prior_conv or "").strip() in ("", conversation)]
     if not matches:
-        return False
+        return None
     covered_through, covered_matches = complete_summary_coverage(
         conn, node_ids, [store_id for store_id, _, _ in matches],
     )
     if covered_through is None:
-        return False
+        return None
     stamped = [store_id for store_id, _, same_stamp in matches if same_stamp]
     if stamped:
-        return len(stamped) == 1 and stamped[0] > covered_through
+        return stamped[0] if len(stamped) == 1 and stamped[0] > covered_through else None
     uncovered = [(store_id, session_id) for store_id, session_id, _ in matches if store_id not in covered_matches]
-    return (len(uncovered) == 1 and uncovered[0][0] > covered_through and uncovered[0][1] == row["session_id"]
-            and _recorded_carrier_emission(conn, row))
+    if (len(uncovered) == 1 and uncovered[0][0] > covered_through and uncovered[0][1] == row["session_id"]
+            and _recorded_carrier_emission(conn, row)):
+        return uncovered[0][0]
+    return None
 
 
 def _recorded_carrier_emission(conn, row):
@@ -147,14 +152,21 @@ def _recorded_carrier_emission(conn, row):
         return False
 
 
-def is_known_head_copy(conn, row) -> bool:
-    """Prove this stored user occurrence is fully represented by earlier LCM context."""
+def known_head_copy_parts(conn, row) -> tuple[int, int | None, list[int]] | None:
+    """Prove a stored copy and return its prefix end, optional original row id and node ids."""
     if conn is None or not _head_copy_candidate(row):
-        return False
+        return None
     relation = _read_head_copy_candidates(
         conn, "SELECT 1 FROM message_relations WHERE store_id=? AND kind='generated_unproven'", (row["store_id"],)
     )
-    return relation is not None and relation.fetchone() is not None and _verify_marked_head_copy(conn, row)
+    if relation is None or relation.fetchone() is None:
+        return None
+    return _verify_marked_head_copy(conn, row)
+
+
+def is_known_head_copy(conn, row) -> bool:
+    """Prove this stored user occurrence is fully represented by earlier LCM context."""
+    return known_head_copy_parts(conn, row) is not None
 
 
 def known_head_copies_in_rows(conn, rows) -> set[int]:
@@ -168,7 +180,7 @@ def known_head_copies_in_rows(conn, rows) -> set[int]:
         conn, "SELECT DISTINCT store_id FROM message_relations WHERE kind='generated_unproven' "
         "AND store_id IN (SELECT value FROM json_each(?))", (json.dumps(list(candidates)),)
     )
-    return ({store_id for (store_id,) in marked if _verify_marked_head_copy(conn, candidates[store_id])}
+    return ({store_id for (store_id,) in marked if _verify_marked_head_copy(conn, candidates[store_id]) is not None}
             if marked is not None else set())
 
 
@@ -189,7 +201,7 @@ def known_head_copy_ids(conn, session_id=None, *, store_ids=None) -> set[int]:
         return set()
     columns = [column[0] for column in candidates.description]
     return {row["store_id"] for raw in candidates if _head_copy_candidate(row := dict(zip(columns, raw)))
-            and _verify_marked_head_copy(conn, row)}
+            and _verify_marked_head_copy(conn, row) is not None}
 
 
 def exclude_head_copies(where, args, copies, column="store_id"):

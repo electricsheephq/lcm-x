@@ -2487,6 +2487,11 @@ def lcm_grep(args: Dict[str, Any], **kwargs) -> str:
         payload = json.loads(_lcm_grep_full_text(parsed_args, **kwargs))
         query = _coerce_query_arg(args.get("query"))
         safe = sanitize_fts5_query(query, agent_operators=True)
+        # Sanitization already removes unquoted parentheses from retry operands.
+        unquoted_query = re.sub(r'"[^"]*"', " ", query)
+        has_operator_with_parentheses = re.search(r"[()]", unquoted_query) and re.search(
+            r"\b(?:OR|NOT|AND|NEAR)\b", unquoted_query
+        )
         tokens = re.findall(r'"[^"]*"|[^\s"]+', safe)
         operands = list(dict.fromkeys(
             token for token in tokens
@@ -2498,11 +2503,14 @@ def lcm_grep(args: Dict[str, Any], **kwargs) -> str:
             and payload.get("content_scope") in {"history", "both"}
             and not requires_like_fallback(query, safe)
             and not {"OR", "NOT"}.intersection(tokens)
-            and not re.search(r"[()]", re.sub(r'"[^"]*"', "", query))
+            and not has_operator_with_parentheses
             and len(operands) >= 2
         ):
             retry_args = {**parsed_args, "query": or_query,
                           "_agent_operators": True, "_allow_operators": True, "_grep_any_term": True}
+            if not str(retry_args.get("sort") or "").strip():
+                # No order was asked for (absent, null or blank): rank the wider retry by relevance.
+                retry_args["sort"] = "relevance"
             payload = json.loads(_lcm_grep_full_text(retry_args, **kwargs))
             payload["query"] = query
             payload["retried"] = "any_term"
