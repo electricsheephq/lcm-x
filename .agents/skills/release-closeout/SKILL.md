@@ -14,6 +14,10 @@ Without it, fixed issues stay open. On 2026-12-05, #3058 was still open, althoug
 
 The release manager runs the closeout at every GA. The release is not done until step 5 passes.
 
+Leave every issue and pull request under private vulnerability handling out of all the steps below, including closes
+made under this skill: no rc comment, no link or Thanks entry in the notes, and no close, reopen or milestone move. The
+code owner handles them.
+
 ## At an rc tag
 
 On each issue whose fix the rc carries, comment: "In <rc tag> (PR #N). The release closeout checks it after the GA that
@@ -25,8 +29,8 @@ The GA commit may differ from the passing rc only by its release notes, so every
 notes pull request before the tag:
 
 - Each user-visible fix links its issue and pull request.
-- The known issues and the open P0s are listed and linked. Leave out any issue under private vulnerability handling;
-  that stays with the code owner.
+- The known issues and the open P0s are listed and linked, except issues under private vulnerability handling (see
+  above).
 - A **Thanks** line names, by GitHub handle, each outside contributor whose pull request is in the release and each
   outside reporter whose issue it fixes. Keep upstream credit and links, as AGENTS.md requires.
 
@@ -34,13 +38,16 @@ notes pull request before the tag:
 
 1. **List what shipped.**
    - The pull requests merged between the previous GA tag and this one on the release line:
-     `git log --first-parent --format='%H %s' <previous GA>..<GA>`.
+     `git log --first-parent --format='%H %s' <previous GA>..<GA>`. A pull request merged into another pull request's
+     branch is not on that list, so also read the `Merge pull request #N` subjects in
+     `git log --merges --format='%s' <previous GA>..<GA>`.
    - The issues each one cites, from its body and commit messages (`Fixes`, `Closes` and `Refs`). Do not rely on
      `closingIssuesReferences`: it is empty for pull requests into `release/*`.
    - Every issue on the release's milestone, cited or not.
 2. **Check every issue from step 1 against its own acceptance**, item by item. Use its "Done when" or acceptance list.
    The fix must be in a published GA release on every release line the issue names (a release candidate does not
-   count), and merged on `main` unless the issue records that `main` is not affected.
+   count), and merged on `main` unless the issue records that `main` is not affected. If an issue from step 1 is already
+   closed (for example by a `Closes` keyword on a `main` merge) but does not pass this check, reopen it first.
    - **Met on all of those lines:** close it as completed. The comment names the tag and the pull requests. For a
      data-integrity issue, it also says what was checked.
    - **Met, but missing on a line:** keep it open. Comment which lines still need it, for example "Shipped in <GA>;

@@ -44,18 +44,18 @@ and what you already ran under Diagnostics. Maintainers filing through the CLI p
 `--label agent-drafted` when an agent wrote the report. These labels do not grant
 filing authority; show the draft and obtain the reporter's approval first.
 
-File one issue per root cause. Before filing, look for an open issue with the same root cause
-(the same mechanism on the same code path), and check the named-limits register (#3367). If one
-exists, add the new trigger, its steps and its data symptoms to that issue as a new acceptance
-case instead of filing another issue; the issue's one gate then covers every known trigger. A
-review that finds several defects files one issue per root cause, not one per finding. Triage
-folds a new issue into an open issue only when the shared root cause is traced and the fold
-comment cites the shared code path: it copies the trigger and repro there and closes the new
-issue as a duplicate. Otherwise it links the two issues and keeps the new one open. It never
-folds a P0 or P1 issue, which stays open and links the other issue. A named limit (a loss or duplicate shape not seen in real
-sessions that needs non-default settings or a rare path) is filed as its own issue and then
-folded into the named-limits register (#3367) as a row, so every row links an issue; a real
-sighting reopens that issue.
+File one issue per root cause. Before filing, look for an open issue with the same root cause (the
+same mechanism on the same code path), and check the named-limits register (#3367). If one exists,
+add the new trigger, its steps and its data symptoms to that issue as a new acceptance case instead
+of filing another issue; the issue's one gate then covers every known trigger. A review that finds
+several defects files one issue per root cause, not one per finding. Triage folds a new issue into
+an open issue only when the shared root cause is traced and the fold comment cites the shared code
+path: it copies the trigger and repro there and closes the new issue as a duplicate. Otherwise it
+links the two issues and keeps the new one open. It never folds a P0 or P1 issue, which stays open
+and links the other issue. A named limit (a loss or duplicate shape not seen in real sessions that
+needs non-default settings or a rare path) is filed as its own issue and then folded into the
+named-limits register (#3367) as a row, so every row links an issue; a real sighting reopens that
+issue.
 
 ## Bugs And Regressions
 
@@ -252,9 +252,9 @@ gh api graphql -f query='mutation($id:ID!,$h:GitObjectID!){enqueuePullRequest(in
 
   It never closes a P0 or P1 issue or a tracker, for any reason. It never closes a
   `data-integrity` or `security` issue, or an outside reporter's issue, as not planned. It never
-  creates milestones. A release-manager decision on an
-  issue wins. Each action re-fetches live state first and reads back the result; each close leaves
-  a comment with the reason, a pointer and what would reopen it.
+  creates milestones, and it leaves issues under private vulnerability handling to the code owner.
+  A release-manager decision on an issue wins. Each action re-fetches live state first and reads
+  back the result; each close leaves a comment with the reason, a pointer and what would reopen it.
 
 ## Releases are rc-first (RELEASE-READINESS-V1)
 
