@@ -15,8 +15,8 @@ Without it, fixed issues stay open. On 2026-12-05, #3058 was still open, althoug
 The release manager runs the closeout at every plugin GA (`vX.Y.Z`). The release is not done until step 5 passes. A
 Claude Code unit release (`claude-code-v*`) has no release candidate and follows
 `docs/process/claude-code-unit-release.md`. At one, find the fixes it ships by comparing its published asset with the
-previous `claude-code-v*` tag, and run step 2 for those issues only: the published unit release counts as their GA.
-Read back those closes, and post the counts on its candidate pull request.
+last published `claude-code-v*` release, and run step 2 for those issues only: the published unit release counts as
+their GA for the Claude Code line only. Read back those closes, and post the counts on its candidate pull request.
 
 Leave every issue and pull request under private vulnerability handling out of all the steps below, including closes
 made under this skill: no rc comment, no link or Thanks entry in the notes, and no close, reopen or milestone move.
@@ -64,10 +64,10 @@ notes pull request before the tag:
    on the issue it points to; so does an issue closed as not planned.
    - **Met on all of those lines:** close it as completed. The comment names the tag and the pull requests. For a
      data-integrity issue, it also says what was checked. Before closing an issue listed in `ISSUES` in
-     `bench/instruments/reliability/cells.py`, look at the latest reliability results recorded for the release line
-     and `main` (not a pull request run): if closing it would leave a failed bar of a cell it targets with no other
-     open target that covers that bar on that host and transport, keep it open and say why, because the reliability
-     gate (G-REL-1) counts a failed bar as covered only by an open target issue.
+     `bench/instruments/reliability/cells.py`, look at the latest reliability results recorded for every release line
+     it needs and for `main` (not a pull request run): if closing it would leave a failed bar of a cell it targets
+     with no other open target that covers that bar on that host and transport, keep it open and say why, because the
+     reliability gate (G-REL-1) counts a failed bar as covered only by an open target issue.
    - **Met, but missing on a line:** keep it open. Comment which lines still need it, for example "Shipped in <GA>;
      open for the port to `main`." Move it to the milestone of the next release that would carry the missing line.
    - **Partly met:** keep it open, and comment on what shipped and what remains. Never close a parent because a child

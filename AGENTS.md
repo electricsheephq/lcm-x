@@ -58,8 +58,9 @@ priority of the two and keeps any `data-integrity` or `security` label the new i
 it links the two issues and keeps the new one open. It never folds a P0 or P1 issue, which stays
 open and links the other issue. A named limit (a loss or duplicate shape not seen in real sessions
 that needs non-default settings or a rare path) is filed as its own issue and gets a row in the
-named-limits register (#3367). Its issue is then closed as a duplicate of the register, unless the
-triage delegation's limits keep it open (for example a P0, a P1 or an issue listed in `ISSUES` in
+named-limits register (#3367); for an item left to the code owner, the row waits until the code
+owner clears publication. Its issue is then closed as a duplicate of the register, unless the triage
+delegation's limits keep it open (for example a P0, a P1 or an issue listed in `ISSUES` in
 `bench/instruments/reliability/cells.py`); the register lists those among the limits kept open.
 Every row links an issue, and a real sighting reopens that issue.
 
@@ -206,13 +207,13 @@ gh api graphql -f query='mutation($id:ID!,$h:GitObjectID!){enqueuePullRequest(in
 - After merging, verify the merge commit, linked issue state, final `main` SHA, and required
   post-merge checks. Thank external contributors and preserve uncertain issue reports rather
   than closing them speculatively.
-- Write `Fixes #N` or `Closes #N` only when this PR alone meets issue N's own acceptance and N
-  is not a tracker (an issue that lists other issues as its work); otherwise write `Refs #N`.
-  A PR into `main`, and each commit message it brings, writes `Refs #N` when issue N also needs its
-  fix on a release line or in a GA that is not yet published; the release closeout closes it.
-  GitHub acts on a closing keyword only when the PR merges into `main`, so a PR merged into a
-  `release/*` branch does not close its issues on merge. The release manager closes them after
-  the GA that ships the fix, with `.agents/skills/release-closeout/SKILL.md`.
+- Write `Fixes #N` or `Closes #N` only when this PR alone meets issue N's own acceptance and N is
+  not a tracker (an issue that lists other issues as its work); otherwise write `Refs #N`. A PR into
+  `main`, and each commit message it adds, writes `Refs #N` when issue N also needs its fix on a
+  release line or in a GA that is not yet published; the release closeout closes it. GitHub acts on
+  a closing keyword only when the PR merges into `main`, so a PR merged into a `release/*` branch
+  does not close its issues on merge. The release manager closes them after the GA that ships the
+  fix, with `.agents/skills/release-closeout/SKILL.md`.
 
 ## Maintainer And Bot Roles
 
@@ -254,7 +255,8 @@ gh api graphql -f query='mutation($id:ID!,$h:GitObjectID!){enqueuePullRequest(in
   - an issue whose own acceptance is met in a published GA release (not a release candidate) on
     every release line the issue names, and merged on `main` unless the issue records that `main` is
     not affected (an issue that names no line takes the lines of its milestone's release and of
-    every release whose pull request cites it);
+    every release whose pull request cites it, and with neither it still needs the fix in a
+    published GA);
   - as not planned, a P3 or P4 issue triaged at least 30 days ago with no comment, body edit, reopen
     or label change in the last 30 days;
   - a named limit, folded into the named-limits register (#3367) as a row and closed as a duplicate

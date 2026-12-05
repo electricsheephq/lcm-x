@@ -289,7 +289,7 @@ def test_triage_delegation_is_recorded_and_bounded():
         "an issue whose own acceptance is met in a published GA release (not a release candidate) on every release"
         " line the issue names, and merged on `main` unless the issue records that `main` is not affected (an issue"
         " that names no line takes the lines of its milestone's release and of every release whose pull request"
-        " cites it);",
+        " cites it, and with neither it still needs the fix in a published GA);",
         "as not planned, a P3 or P4 issue triaged at least 30 days ago with no comment, body edit, reopen or label"
         " change in the last 30 days;",
         "a named limit, folded into the named-limits register (#3367) as a row and closed as a duplicate of #3367"
@@ -321,6 +321,7 @@ def test_triage_delegation_is_recorded_and_bounded():
         assert limit in triage, limit
     assert "only when the shared root cause is traced and the fold comment cites the shared code path" in policy
     assert "It never folds a P0 or P1 issue" in policy
+    assert "for an item left to the code owner, the row waits until the code owner clears publication." in policy
     for bound in (
         "a release candidate does not count",
         "Leave every issue and pull request under private vulnerability handling out of all the steps below",
@@ -330,7 +331,8 @@ def test_triage_delegation_is_recorded_and_bounded():
         "Close the milestone once nothing open remains on it except items left to the code owner.",
         "The milestone is closed and holds no open issue or pull request except items left to the code owner, and"
         " every moved item shows its new milestone.",
-        "the published unit release counts as their GA.",
+        "the published unit release counts as their GA for the Claude Code line only.",
+        "comparing its published asset with the last published `claude-code-v*` release",
     ):
         assert bound in closeout, bound
     assert ("The triage agent's delegated actions (AGENTS.md, Maintainer And Bot Roles) are outside this"
