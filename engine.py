@@ -12368,17 +12368,19 @@ class LCMEngine(
         pending_anchor = (_anchor_source if _anchor_source is not None else
                           getattr(self, "_pending_context_anchor_messages", None))
 
-        def select_context(messages, prepared):
+        def select_context(messages, prepared, unwrap_incoming=None):
             # Charge durable replay stubs before budgeting, using this view's fresh tail.
             prepared_rows = (prepared if prepared is not None else
                              self._stub_large_tool_results_for_active_replay(messages, write=persist))
+            if unwrap_incoming is None:
+                unwrap_incoming = prepared is None
             anchors = messages if pending_anchor is None else pending_anchor
             selection_args = (
                 system_msg, retained_user_msg, result, summary_role, assembly_cap,
                 stub_over_cap_tool_results, _reply_rejected, _render_escape_leaves,
             )
             plan = self._select_assembly_context(
-                messages, prepared_rows, anchors, *selection_args, unwrap_incoming=prepared is None,
+                messages, prepared_rows, anchors, *selection_args, unwrap_incoming=unwrap_incoming,
             )
             if addressed_carrier_ids and assembly_cap is not None and plan.unwrapped is not None and not plan.parts:
                 # The leading carrier stays whole when no prefix replaces it.
@@ -12388,14 +12390,20 @@ class LCMEngine(
             return plan, prepared_rows, anchors
 
         baseline = None
+        shared_prepared, shared_unwrap = _prepared_tail, None
         if assembly_cap is not None and addressed_carrier_ids:
             # The pre-#3329 assembly dropped these carriers before preparing the tail.
+            # Stub once over the full view and filter, so both plans carry the same stub rows
+            # (#3340 bot threads: per-view stub passes disagree on the fresh-tail boundary and
+            # on preview references, and the row comparison then rejects the carrier plan).
+            if shared_prepared is None:
+                shared_prepared = self._stub_large_tool_results_for_active_replay(tail_messages, write=persist)
+                shared_unwrap = True
             base_messages = [row for row in tail_messages if id(row) not in addressed_carrier_ids]
-            base_prepared = (None if _prepared_tail is None else
-                             [row for row in _prepared_tail if id(row) not in addressed_carrier_ids])
-            baseline = select_context(base_messages, base_prepared)
+            base_prepared = [row for row in shared_prepared if id(row) not in addressed_carrier_ids]
+            baseline = select_context(base_messages, base_prepared, shared_unwrap)
 
-        selected = select_context(tail_messages, _prepared_tail)
+        selected = select_context(tail_messages, shared_prepared, shared_unwrap)
         if baseline is not None:
             base_plan = baseline[0]
             carrier_plan = selected[0]

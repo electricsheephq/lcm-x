@@ -558,3 +558,30 @@ def test_candidate_status_keeps_mid_backlog_scaffold_shape(rotation, monkeypatch
     record_property("candidate_and_mid_backlog_tokens", str((candidate[2], tokens)))
     assert [row["content"] for row in raw_backlog] == [raw["content"], shaped["content"]]
     assert (candidate[0], candidate[2]) == (True, tokens)
+
+
+@pytest.mark.parametrize("uid_mode", ["unset", "on"], indirect=True)
+@pytest.mark.parametrize("rotation", ["address", "address_stamped"], indirect=True)
+@pytest.mark.parametrize("persist", [True, False], ids=["persist", "preview"])
+def test_capped_carrier_plan_shares_the_stub_pass(rotation, persist, monkeypatch, record_property):
+    # #3340 bot threads: each plan ran its own stub pass, so a large tool result at the
+    # fresh-tail edge was stubbed in one plan and kept inline in the other (or got a new
+    # preview reference). The row comparison then rejected the carrier plan and U left a
+    # roomy prompt. Both plans now share one stub pass over the full view.
+    from tests.test_issue_680_636_tool_output_stubs import _tool_pair
+
+    engine, head, original, carrier = rotation
+    for name, value in {
+        "fresh_tail_count": 3,
+        "large_output_externalization_enabled": True,
+        "large_output_externalization_threshold_chars": 1_000_000,
+        "large_output_active_replay_stubbing_enabled": True,
+        "large_output_active_replay_stub_threshold_tokens": 50,
+    }.items():
+        monkeypatch.setattr(engine._config, name, value)
+    view = [{"role": "user", "content": "Run the suite."}, *_tool_pair("big-call", "BIG " * 400, "run_tests"),
+            {"role": "assistant", "content": "Done."}, carrier, {"role": "assistant", "content": "Noted."}]
+    rows = engine._assemble_context(None, deepcopy(view), assembly_cap_override=100_000, persist=persist)
+    actual = _occurrences(rows, head, original)
+    record_property("head_and_user", str(actual))
+    assert actual == (1, 1)
