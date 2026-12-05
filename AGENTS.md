@@ -44,12 +44,16 @@ and what you already ran under Diagnostics. Maintainers filing through the CLI p
 `--label agent-drafted` when an agent wrote the report. These labels do not grant
 filing authority; show the draft and obtain the reporter's approval first.
 
-File one issue per root cause. Before filing, look for an open issue with the same root cause:
-the same mechanism on the same code path. If one exists, add the new trigger, its steps and its
-data symptoms to that issue as a new acceptance case instead of filing another issue; the issue's
-one gate then covers every known trigger. A review that finds several defects files one issue per
-root cause, not one per finding. Triage folds a new issue that repeats an open root cause into
-that issue: it copies the trigger and repro there and closes the new issue as a duplicate.
+File one issue per root cause. Before filing, look for an open issue with the same root cause
+(the same mechanism on the same code path), and check the named-limits register issue. If one
+exists, add the new trigger, its steps and its data symptoms to that issue as a new acceptance
+case instead of filing another issue; the issue's one gate then covers every known trigger. A
+review that finds several defects files one issue per root cause, not one per finding. Triage
+folds a new issue that repeats an open root cause into that issue: it copies the trigger and
+repro there and closes the new issue as a duplicate. It never folds a P0 or P1 issue, which stays
+open and links the other issue. A named limit (a loss or duplicate shape not seen in real
+sessions that needs non-default settings or a rare path) is a row in the named-limits register
+issue, not its own open issue. A real sighting reopens the limit's issue.
 
 ## Bugs And Regressions
 
@@ -147,7 +151,8 @@ Run `actionlint` when workflows change. Record exact commands and results in the
   maintainer who records a false pointer can pass it (#474, #369). Public disclosure still requires an explicit
   maintainer decision. Classification alone does not elevate routine reversible issue metadata.
 - Use `.agents/skills/triage-backlog/SKILL.md` read-only unless a maintainer explicitly
-  authorizes one exact mutation; never use it for an automatic backlog sweep.
+  authorizes one exact mutation; never use it for an automatic backlog sweep. The triage
+  delegation's actions (Maintainer And Bot Roles) are separate from this skill.
 - Invoking a skill never creates write authority. Routine reversible issue metadata needs one
   exact maintainer authorization and live read-back; public sensitive disclosure and terminal
   lifecycle actions retain the stronger owner and lifecycle gates in `triage-backlog`, which the
@@ -194,10 +199,10 @@ gh api graphql -f query='mutation($id:ID!,$h:GitObjectID!){enqueuePullRequest(in
   post-merge checks. Thank external contributors and preserve uncertain issue reports rather
   than closing them speculatively.
 - Write `Fixes #N` or `Closes #N` only when this PR alone meets issue N's own acceptance and N
-  is not a tracker; otherwise write `Refs #N`. GitHub closes an issue from a keyword only when
-  the PR merges into `main`, so a PR merged into a `release/*` branch never closes its issues.
-  The release manager closes them at the GA that ships the fix, with
-  `.agents/skills/release-closeout/SKILL.md`.
+  is not a tracker (an issue that lists other issues as its work); otherwise write `Refs #N`.
+  GitHub acts on a closing keyword only when the PR merges into `main`, so a PR merged into a
+  `release/*` branch does not close its issues on merge. The release manager closes them after
+  the GA that ships the fix, with `.agents/skills/release-closeout/SKILL.md`.
 
 ## Maintainer And Bot Roles
 
@@ -227,16 +232,23 @@ gh api graphql -f query='mutation($id:ID!,$h:GitObjectID!){enqueuePullRequest(in
   in the next bullet.
 - Triage delegation (recorded by the code owner on 2026-12-05; the code owner revokes or narrows
   it by editing this bullet; widening this bullet stays with the code owner). The code owner
-  delegates issue triage to one triage agent that acts through the code owner's own account. It
-  covers type, priority and triage labels, and placement on existing milestones, for the issues it
-  triages. It also covers three kinds of close: a duplicate of an open issue with the same root
-  cause, after copying the trigger and repro there; an issue whose own acceptance is met in a
-  published release on every line the issue names; and, as not planned, a quiet P3 or P4 issue
-  that no open issue, open PR, release-manager decision or milestone plan keeps open. It never
-  closes a P0 or P1 issue, a tracker, or an outside reporter's issue as not planned, and never
-  creates milestones. A release-manager decision on an issue wins. Each action re-fetches live
-  state first and reads back the result; each close leaves a comment with the reason, a pointer
-  and what would reopen it.
+  delegates issue triage to one triage agent that acts through the code owner's own account. For
+  the actions below, its decision is the maintainer authorization that this file, CONTRIBUTING.md
+  and `triage-backlog` require. It covers type, priority and triage labels, and placement on
+  existing milestones, for the issues it triages. It also covers four kinds of close:
+  - a duplicate of an open issue with the same root cause, after copying the trigger and repro
+    there;
+  - an issue whose own acceptance is met in a published GA release (not a release candidate) on
+    every release line the issue names, and on `main` unless the issue records that `main` is
+    not affected;
+  - as not planned, a P3 or P4 issue with no comment in 30 days that no open issue, open PR,
+    release-manager decision or milestone description keeps open;
+  - a named limit, folded into the named-limits register issue as a row.
+
+  It never closes a P0 or P1 issue or a tracker, for any reason, and never closes an outside
+  reporter's issue as not planned. It never creates milestones. A release-manager decision on an
+  issue wins. Each action re-fetches live state first and reads back the result; each close leaves
+  a comment with the reason, a pointer and what would reopen it.
 
 ## Releases are rc-first (RELEASE-READINESS-V1)
 

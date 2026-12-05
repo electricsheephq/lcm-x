@@ -5,7 +5,7 @@
 ## Linked work and change class
 
 - Accepted issue: Closes/Refs # (required for bugs, features, design changes, and concrete follow-ups; use N/A only for other change classes)
-  - `Closes` only when this PR alone meets the issue's acceptance. A PR into a `release/*` branch never closes its issue on merge; the release closeout does.
+  - `Closes` only when this PR alone meets the issue's acceptance. A PR into a `release/*` branch does not close its issue on merge; the release closeout does.
 - Combined scope: authorized by the linked issue / N/A
 - Change class: bug fix / feature / design / docs / test / maintenance
 - Base SHA:

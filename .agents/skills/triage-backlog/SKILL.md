@@ -37,7 +37,8 @@ For a duplicate cluster:
 - select the earliest or best-evidenced active item as canonical;
 - preserve every original URL, author, and upstream link;
 - distinguish the same root cause from merely similar symptoms;
-- do not close or comment on any item.
+- do not close or comment on any item. The triage agent's delegated closes (AGENTS.md,
+  Maintainer And Bot Roles) are separate from this skill.
 
 ## 3. Verify Current Applicability
 
@@ -120,7 +121,8 @@ whether a failure is reproduced, inferred, or still hypothetical.
 ## Write Boundary
 
 Remain read-only by default. Do not comment, label, assign, close, reopen, create issues, edit
-milestones, approve, push, or merge.
+milestones, approve, push, or merge. The triage agent's delegated actions (AGENTS.md, Maintainer
+And Bot Roles) are outside this skill and follow that bullet.
 
 Invoking this skill never authorizes a mutation. Approval and source pushes are outside this
 skill and require separately authorized workflows. Use `land-pr` only for a separately requested
@@ -138,7 +140,8 @@ lifecycle transition, and stop if an active continuation would be archived or cl
 private vulnerability handling outside this public triage workflow. For close and reopen, the
 release manager's decision under the code owner's recorded delegation (AGENTS.md, Maintainer And
 Bot Roles) is that approval, and the same holds for public data-integrity disclosure; public
-security disclosure still needs the code owner.
+security disclosure still needs the code owner. For the closes the triage delegation lists, the
+triage agent's decision is that approval.
 
 If a maintainer explicitly authorizes one of the remaining GitHub metadata mutations:
 
