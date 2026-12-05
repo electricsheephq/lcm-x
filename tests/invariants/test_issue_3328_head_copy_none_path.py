@@ -400,8 +400,12 @@ def test_distinct_later_user_turn(rotation, later_kind, monkeypatch, record_prop
     assert counts == (expected, expected)
     for rows in (assembled, prompt):
         assert any(later["content"] in row["content"] for row in rows)
-    # Addressed carriers get a carrier-free pass first and are too large in the second pass.
-    assert projected_carriers == ([False, False] if "store_id" in carrier else [True])
+    # Addressed carriers get a carrier-free pass first and are too large in the second pass. #3340 r3: when the
+    # carrier plan passes the plan check, both final prompts are also built once as no-write trials.
+    if "store_id" in carrier:
+        assert projected_carriers and not any(projected_carriers)
+    else:
+        assert projected_carriers == [True]
     assert limited_counts[0] == 1
     assert all(any(row["content"] == fresh["content"] for row in limited) for fresh in view[-2:])
 

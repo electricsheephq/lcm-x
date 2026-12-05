@@ -8,6 +8,7 @@ from copy import deepcopy
 import pytest
 
 from hermes_lcm import engine as lcm_engine
+from hermes_lcm import tokens
 from hermes_lcm.dag import SummaryNode
 from hermes_lcm.head_copy import known_head_copy_parts
 from hermes_lcm.summary_prefix import _summary_part_text
@@ -28,6 +29,9 @@ def _counts(rows, head, original):
 @pytest.mark.parametrize("cap", [700, 760, 860, 960, 1200])
 def test_leading_addressed_carrier_keeps_u_when_it_fits(tmp_path, monkeypatch, ident, cap):
     monkeypatch.setenv("LCM_HOST_MESSAGE_UID", "on")
+    # The caps below are character-estimator caps (CI has no tiktoken); pin it (#3340 r3 nit).
+    monkeypatch.setattr(tokens, "_encoder", None)
+    monkeypatch.setattr(tokens, "_encoder_ready", True)
     monkeypatch.setattr(lcm_engine, "summarize_with_escalation",
                         lambda **kwargs: ("Earlier turns.\nExpand for details about: turns", 1))
     _state_db(tmp_path, [("S", None, "compression"), ("child", "S", None)])

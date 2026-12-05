@@ -250,6 +250,55 @@ def _host_will_merge_user_rows(previous: Dict[str, Any], following: Any) -> bool
     )
 
 
+def _model_text(row) -> str:
+    """The text a provider sees for ``row``: ``api_content`` when the host set one."""
+    value = row.get("api_content", row.get("content"))
+    return value if isinstance(value, str) else (normalize_content_value(value) or "")
+
+
+def _carrier_output_keeps_base(base_rows, carrier_rows, base_parts) -> bool:
+    """#3340 r3: the capped carrier prompt may replace the base prompt only when it keeps everything the base
+    prompt shows. Content counts, not identity (a byte-equal copy is present): every base summary part the base
+    prompt shows appears somewhere in the carrier prompt, and every other base row appears, in order, inside a
+    carrier row of the same role and tool shape. A row that carries summary parts (the summary row, or a user turn
+    merged into it) must keep the rest of its text in one carrier row. Plain assistant rows compare line by line,
+    because cleanup merges adjacent assistant rows differently in the two prompts."""
+    def units(rows, skip_parts=()):
+        out = []
+        for row in rows:
+            text = _model_text(row)
+            shape = (row.get("role"), row.get("tool_calls"), row.get("tool_call_id"))
+            pieces = [text]
+            for part in skip_parts:
+                pieces = [piece for chunk in pieces for piece in chunk.split(part)]
+            if len(pieces) > 1:
+                # Summary parts are checked below; the rest of the row (a merged user turn) must survive in one row.
+                pieces = [piece.strip().strip("-").strip() for piece in pieces]
+                if any(pieces):
+                    out.append((shape, [piece for piece in pieces if piece]))
+            elif shape[0] == "assistant" and not shape[1] and "\n" in text:
+                out.extend((shape, [line]) for line in text.split("\n") if line.strip())
+            else:
+                out.append((shape, [text]))
+        return out
+
+    base_texts = [_model_text(row) for row in base_rows]
+    carrier_texts = [_model_text(row) for row in carrier_rows]
+    parts = [part for part in base_parts if any(part in text for text in base_texts)]
+    if not all(any(part in text for text in carrier_texts) for part in parts):
+        return False
+    carrier_units = units(carrier_rows)
+    position = 0
+    for shape, pieces in units(base_rows, parts):
+        match = next((index for index in range(position, len(carrier_units))
+                      if carrier_units[index][0] == shape
+                      and all(piece in carrier_units[index][1][0] for piece in pieces)), None)
+        if match is None:
+            return False
+        position = match + 1
+    return True
+
+
 def _stamp_generated_model_only(messages, generated_rows, *, copy_rows: bool = False) -> None:
     """Decide display visibility per final Hermes merge group, using occurrence provenance.
 
@@ -12303,6 +12352,8 @@ class LCMEngine(
         _choose_stub_replay: Callable | None = None,
         _render_escape_leaves: bool = False,
         _anchor_source: Optional[List[Dict[str, Any]]] = None,
+        _carrier_choice: Optional[bool] = None,
+        _prepared_unwrap: Optional[bool] = None,
     ) -> List[Dict[str, Any]]:
         """Build the active context from DAG summaries + fresh tail. ``persist=False`` (#671: the stub-first
         trial) writes nothing: no payload file, fold lineage, snapshot digest or emission candidates, no recall.
@@ -12314,6 +12365,7 @@ class LCMEngine(
           [fresh tail messages]
         """
         addressed_carrier_ids = set()
+        input_tail = tail_messages
         tail_messages = self._without_known_head_copies(
             tail_messages, preserve_carriers=True, addressed_carrier_ids=addressed_carrier_ids,
         )
@@ -12390,7 +12442,7 @@ class LCMEngine(
             return plan, prepared_rows, anchors
 
         baseline = None
-        shared_prepared, shared_unwrap = _prepared_tail, None
+        shared_prepared, shared_unwrap = _prepared_tail, _prepared_unwrap
         if assembly_cap is not None and addressed_carrier_ids:
             # The pre-#3329 assembly dropped these carriers before preparing the tail.
             # Stub once over the full view and filter, so both plans carry the same stub rows
@@ -12420,7 +12472,24 @@ class LCMEngine(
                 for node_id, text in base_plan.parts.items()
             )
             # Match rows in order and by occurrence; forced recovery can build equal stubs in each pass.
-            if not parts_kept or not all(any(row == base_row for row in carrier_rows) for base_row in base_plan.tail):
+            use_carrier = _carrier_choice
+            if use_carrier is None:
+                use_carrier = parts_kept and all(
+                    any(row == base_row for row in carrier_rows) for base_row in base_plan.tail)
+                if use_carrier:
+                    # Projection and the leading-row cleanup run after the plan and can still drop what the
+                    # plan kept (#3340 review r3). Decide on both final prompts, with nothing written.
+                    def trial(choice):
+                        return self._assemble_context(
+                            system_msg, input_tail, assembly_cap_override, include_lcm_note, retained_user_message,
+                            stub_over_cap_tool_results, False, _reply_rejected, _prepared_tail=shared_prepared,
+                            _prepared_unwrap=shared_unwrap, _render_escape_leaves=_render_escape_leaves,
+                            _anchor_source=_anchor_source, _carrier_choice=choice,
+                        )
+                    use_carrier = _carrier_output_keeps_base(
+                        trial(False), trial(True), [text for text in base_plan.parts.values() if text])
+            _carrier_choice = use_carrier
+            if not use_carrier:
                 selected = baseline
         (tail_selected, selected_parts, anchor_part, anchor_candidates, omitted,
          budget_head_ids, kept_reply, unwrapped, source_id), assembly_tail_messages, anchor_source = selected
@@ -12448,7 +12517,7 @@ class LCMEngine(
             return self._assemble_context(
                 system_msg, tail_messages, assembly_cap_override, include_lcm_note, retained_user_message,
                 stub_over_cap_tool_results, persist, _reply_rejected, _prepared_tail=assembly_tail_messages,
-                _render_escape_leaves=_render_escape_leaves, _anchor_source=anchor_source,
+                _render_escape_leaves=_render_escape_leaves, _anchor_source=anchor_source, _carrier_choice=_carrier_choice,
                 **({"_choose_stub_replay": _choose_stub_replay} if _choose_stub_replay is not None else {}))
 
         # Proactive memory injection (SPEC F, default-off). One bounded block is
@@ -12510,6 +12579,7 @@ class LCMEngine(
                     leading_msg, tail_messages, assembly_cap_override, False, retained_user_message,
                     stub_over_cap_tool_results, persist, _reply_rejected, _prepared_tail=_prepared_tail,
                     _choose_stub_replay=_choose_stub_replay, _render_escape_leaves=True, _anchor_source=anchor_source,
+                    _carrier_choice=_carrier_choice,
                 )
 
             if not result and tail_selected and tail_selected[0].get("role") in {"assistant", "tool"}:
@@ -12564,7 +12634,7 @@ class LCMEngine(
                 system_msg, tail_messages, assembly_cap_override, include_lcm_note, retained_user_message,
                 stub_over_cap_tool_results, persist, (*kept_reply["rejected"], f"step{kept_reply['step']}={why}"),
                 _prepared_tail=_prepared_tail, _render_escape_leaves=_render_escape_leaves,
-                _anchor_source=anchor_source,
+                _anchor_source=anchor_source, _carrier_choice=_carrier_choice,
                 **({"_choose_stub_replay": _choose_stub_replay} if _choose_stub_replay is not None else {}))
 
         if omitted and not self._escape_witnesses_remain(witnesses, result):
