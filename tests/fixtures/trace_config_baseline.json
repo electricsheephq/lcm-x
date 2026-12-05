@@ -67,6 +67,7 @@
     "fresh_tail_max_tokens": 24000,
     "fresh_tail_pressure_yield_enabled": true,
     "fresh_tail_pressure_yield_min_observations": 3,
+    "hermes_context_timeout_seconds": 0.0,
     "ignore_message_patterns": [],
     "ignore_message_patterns_source": "default",
     "ignore_session_patterns": [],
