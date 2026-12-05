@@ -213,9 +213,26 @@ def test_filter_helpers_require_a_keyword():
     assert store._message_event_time_sql("m.", enabled=False) == "m.timestamp"
 
 
+def test_summary_publication_keeps_event_span_with_date_switch_off(tmp_path, monkeypatch):
+    with engine_context(
+        tmp_path, conversation_id=SESSION, embeddings_enabled=False, event_time_dates=False,
+    ) as engine:
+        assert engine._dag._event_time_dates is False
+        sources = [
+            _append(engine, monkeypatch, SESSION, "kiln inspection", D5, day)
+            for day in (D2, D3)
+        ]
+        node_id = _add_summary(engine, sources)
+        span = engine._dag.connection.execute(
+            "SELECT event_earliest_at, event_latest_at FROM summary_nodes WHERE node_id = ?",
+            (node_id,),
+        ).fetchone()
+        assert span == (D2.timestamp(), D3.timestamp())
+
+
 def test_filter_helper_calls_are_explicit():
     expected = {
-        "dag.py": 1, "recall_session.py": 1, "retrieval_core.py": 1,
+        "dag.py": 3, "recall_session.py": 1, "retrieval_core.py": 1,
         "store.py": 6, "tools.py": 2, "vector_store.py": 2,
     }
     calls = {}

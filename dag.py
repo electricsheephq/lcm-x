@@ -418,15 +418,16 @@ class SummaryDAG:
         if node.source_type == "messages":
             sql = ("SELECT MIN({stamp}), MAX({stamp}), COUNT(*) FROM messages "
                    "WHERE store_id IN (SELECT value FROM json_each(?))")
+            # Summary event spans are computed regardless of the date switch (#3333).
             try:
                 first, last, found = conn.execute(
-                    sql.format(stamp=_message_event_time_sql()), (source_ids,),
+                    sql.format(stamp=_message_event_time_sql(enabled=True)), (source_ids,),
                 ).fetchone()
             except sqlite3.OperationalError as error:
                 if str(error) != "no such column: observed_at":
                     raise
                 first, last, found = conn.execute(
-                    sql.format(stamp=_message_event_time_sql(has_observed_at=False)), (source_ids,),
+                    sql.format(stamp=_message_event_time_sql(enabled=True, has_observed_at=False)), (source_ids,),
                 ).fetchone()
             if found:
                 return first, last, "exact" if found == expected else "partial"
