@@ -546,10 +546,13 @@ def read_paired_probe(run, reader, view, src, row, question, schemas, guidance):
         started = time.monotonic() if single_ask else None
         cdb = None
         clone_info = engine = answer = error = None
+        engine_attempted = False
+        cleanup_errors = []
         meta = {}
         try:
             cdb, chome = clone_store(src["db"], src["home"], clone_dir, **clone_options)
             apply_env(run.arm["env"], chome, cdb)
+            engine_attempted = True
             engine = new_engine(run.m, chome, src.get("sid", run.sid), run.args.context_length,
                                 conversation_id=src["sids"][0])
             status = engine.get_status()
@@ -567,7 +570,9 @@ def read_paired_probe(run, reader, view, src, row, question, schemas, guidance):
                 try:
                     engine.shutdown()
                 except Exception as exc:
-                    if error is None:
+                    if single_ask:
+                        cleanup_errors.append(f"engine shutdown: {type(exc).__name__}: {exc}"[:400])
+                    elif error is None:
                         error = f"{type(exc).__name__}: {exc}"[:400]
                         answer = None
         if single_ask:
@@ -578,14 +583,14 @@ def read_paired_probe(run, reader, view, src, row, question, schemas, guidance):
                 if error is None or cdb.is_file():
                     database = file_receipt(cdb)
                 clone_size = sum(path.stat().st_size for path in clone_dir.rglob("*") if path.is_file())
-                if error is None:
+                if error is None and not cleanup_errors:
                     remove_probe_clone(clone_dir, src["dir"] / "clones")
             except (OSError, ValueError) as exc:
-                if error is None:
-                    error = f"{type(exc).__name__}: {exc}"[:400]
-                    answer = None
-            clone_databases.append(dict(clone_id=clone_id, database=database, size_bytes=clone_size,
-                                        kept=clone_dir.exists()))
+                cleanup_errors.append(f"{type(exc).__name__}: {exc}"[:400])
+            clone_receipt = dict(clone_id=clone_id, database=database, size_bytes=clone_size, kept=clone_dir.exists())
+            if cleanup_errors:
+                clone_receipt["cleanup_error"] = "; ".join(cleanup_errors)
+            clone_databases.append(clone_receipt)
             meta.setdefault("wall_s", round(time.monotonic() - started, 2))
         if run.args.reader != "oracle":
             meta.pop("tool_results", None)
@@ -595,7 +600,7 @@ def read_paired_probe(run, reader, view, src, row, question, schemas, guidance):
         calls.extend(attempt.get("reader_calls", []))
         print(f"  probe {key}{suffix}: {'ERROR ' + error if error else 'read'} "
               f"wall {attempt.get('wall_s')}s calls {attempt.get('tool_calls', 0)}", flush=True)
-        if error is None:
+        if error is None or (single_ask and not engine_attempted):
             break
 
     attempts = [attempt for _, _, attempt in receipts]
@@ -627,6 +632,8 @@ def read_paired_probe(run, reader, view, src, row, question, schemas, guidance):
     if single_ask:
         row["plain_answer"] = row["second_pass"]["plain_answer"]
         row["clone_databases"] = clone_databases
+        if cleanup_errors := [clone["cleanup_error"] for clone in clone_databases if "cleanup_error" in clone]:
+            row["clone_cleanup_error"] = "; ".join(cleanup_errors)
         row["single_ask"] = dict(asked=True, tool_calls=tool_calls, tools=dict(Counter(entry["tool"] for entry in tool_log)),
                                  protocol_retries=len(attempts) - 1, reader_calls=len(calls),
                                  tokens_read_back=tokens_read_back, wall_s=wall_s)
@@ -658,7 +665,8 @@ def paired_tool_rows(run, reader, view, src, batches, schemas, guidance):
         clones = [clone for row in results for clone in row["clone_databases"]]
         largest = max((clone["size_bytes"] for clone in clones), default=0)
         print(f"  {run.arm['name']} probe clones: largest {largest} bytes, "
-              f"kept {sum(clone['kept'] for clone in clones)}")
+              f"kept {sum(clone['kept'] for clone in clones)}, "
+              f"cleanup failures {sum('cleanup_error' in clone for clone in clones)}")
     return results
 
 

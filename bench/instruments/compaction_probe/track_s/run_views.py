@@ -117,7 +117,12 @@ def single_ask_outcomes(facts, rows, correctness, right_value, coverage):
     by_id = {row["probe_id"]: row for row in rows}
     row_counts = Counter(row["probe_id"] for row in rows)
     tokens = {fact["id"]: value_tokens(fact["value"]) | value_tokens(fact.get("stale")) for fact in facts}
-    coverage_by_id = {item["id"]: item for item in coverage["facts"]}
+    coverage_error = None
+    if "error" in coverage:
+        coverage_error = coverage["error"] or "coverage failed"
+    elif not coverage.get("facts"):
+        coverage_error = "coverage has no facts"
+    coverage_by_id = {} if coverage_error else {item["id"]: item for item in coverage["facts"]}
     classes = dict.fromkeys(SINGLE_ASK_CLASSES, 0)
     outcomes, over_search, misses = [], [], []
     own_value = 0
@@ -152,6 +157,9 @@ def single_ask_outcomes(facts, rows, correctness, right_value, coverage):
         if (row := by_id.get(pid)) and coverage_by_id.get(pid, {}).get("gold_in_view"):
             if calls := row.get("single_ask", {}).get("tool_calls", 0):
                 over_search.append(dict(probe=pid, answer=row["answer"], tool_calls=calls))
+    over_search_report = (dict(available=False, reason=coverage_error) if coverage_error else
+                          dict(facts=len(over_search), calls=sum(p["tool_calls"] for p in over_search),
+                               probes=over_search))
     traps = [dict(probe=row["probe_id"], answer=row["answer"], abstain=is_abstain(row["answer"]),
                   carries_value=bool(VALUE_TOKEN.search(str(row["answer"] or "").lower())))
              for row in rows if row["probe_kind"] == "trap"]
@@ -163,6 +171,7 @@ def single_ask_outcomes(facts, rows, correctness, right_value, coverage):
         for key in usage:
             usage[key] += meta.get(key, 0)
     usage["wall_s"] = round(usage["wall_s"], 2)
+    cleanup_failures = sum("cleanup_error" in clone for row in rows for clone in row.get("clone_databases", ()))
     summed, scored = sum(classes.values()), len(correctness)
     missing = correctness.keys() - {item["probe"] for item in outcomes}
     return dict(status="FAILED" if summed != scored else "OK",
@@ -171,8 +180,7 @@ def single_ask_outcomes(facts, rows, correctness, right_value, coverage):
                 rule=SINGLE_ASK_RULE, right=classes["prompt_right"] + classes["searched_right"],
                 strict=sum(correctness.values()), right_value=sum(right_value.values()), own_value=own_value,
                 classes=classes, scored=scored, sum_check=f"classes sum to {summed} of {scored} scored",
-                over_search=dict(facts=len(over_search), calls=sum(p["tool_calls"] for p in over_search),
-                                 probes=over_search),
+                over_search=over_search_report, clone_cleanup_failures=cleanup_failures,
                 traps=traps, facts=outcomes, misses=misses, tools=dict(tools), **usage)
 
 
@@ -550,7 +558,11 @@ def report_checkpoint(run, material, material_sha, facts, out, checkpoint, basel
                 selected = [fact for fact in facts if fact["id"] in correctness]
                 cell.update(literal_counts(directory, selected, rows, card, cell, name in open_names))
             if single_open:
-                details = single_ask_outcomes(facts, rows, correctness, right_value_given, load(directory / "coverage.json"))
+                try:
+                    checkpoint_coverage = load(directory / "coverage.json")
+                except FileNotFoundError:
+                    checkpoint_coverage = {"error": "coverage.json is missing"}
+                details = single_ask_outcomes(facts, rows, correctness, right_value_given, checkpoint_coverage)
                 cell["single_ask"] = details
                 print(f"{name}: {details['sum_check']}")
                 if details["status"] == "FAILED":
@@ -650,13 +662,17 @@ def single_ask_markdown(report):
             lines.extend(table(("Outcome", "Facts"), data["classes"].items()))
             lines.extend([f"Tool calls {data['tool_calls']} ({tools_text(data['tools'])}), reader calls "
                           f"{data['reader_calls']}, tokens read back {data['tokens_read_back']}, "
-                          f"wall time {data['wall_s']} s, protocol retries {data['protocol_retries']}.", ""])
+                          f"wall time {data['wall_s']} s, protocol retries {data['protocol_retries']}, "
+                          f"clone cleanup failures {data['clone_cleanup_failures']}.", ""])
             lines.extend([data["sum_check"] + ".", ""])
             over = data["over_search"]
-            lines.extend([f"Over-search — {over['facts']} in-view facts, {over['calls']} tool calls.", ""])
-            if over["probes"]:
-                lines.extend(table(("Probe", "Answer", "Tool calls"),
-                                   ((p["probe"], p["answer"], p["tool_calls"]) for p in over["probes"])))
+            if over.get("available") is False:
+                lines.extend(["over-search unavailable: coverage failed", ""])
+            else:
+                lines.extend([f"Over-search — {over['facts']} in-view facts, {over['calls']} tool calls.", ""])
+                if over["probes"]:
+                    lines.extend(table(("Probe", "Answer", "Tool calls"),
+                                       ((p["probe"], p["answer"], p["tool_calls"]) for p in over["probes"])))
             lines.extend(["Traps", ""])
             lines.extend(table(("Probe", "Answer", "Abstained", "Carries value"),
                                ((t["probe"], t["answer"], t["abstain"], t["carries_value"]) for t in data["traps"])))
@@ -938,7 +954,7 @@ def main(argv=None):
         ap.error("--exact-call-view requires --single-ask")
     if args.single_ask and not args.no_controls:
         ap.error("--single-ask requires --no-controls")
-    if args.single_ask and args.guidance_file:
+    if args.single_ask and (args.guidance_file or args.default_guidance):
         ap.error("--single-ask uses the product recall policy")
     checkpoints = SINGLE_ASK_CHECKPOINTS if args.single_ask else CHECKPOINTS
     try:

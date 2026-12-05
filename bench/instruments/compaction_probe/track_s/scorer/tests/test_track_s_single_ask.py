@@ -106,11 +106,31 @@ def test_missing_scored_fact_fails_view(outcome_inputs):
     assert "F0" in report["reason"]
 
 
+@pytest.mark.parametrize("coverage", [
+    {"error": "fixture coverage failure", "facts": [{"id": "F1", "gold_in_view": True}]},
+    {"facts": []},
+    {},
+])
+def test_over_search_is_unavailable_without_coverage(outcome_inputs, coverage):
+    facts, rows, strict, right_value, _ = outcome_inputs
+    details = views.single_ask_outcomes(facts, rows, strict, right_value, coverage)
+    over = details["over_search"]
+    assert set(over) == {"available", "reason"}
+    assert over["available"] is False
+    assert over["reason"]
+    report = {"checkpoints": {304: {"views": {views.OPEN: {"single_ask": details}}}}}
+    markdown = "\n".join(views.single_ask_markdown(report))
+    assert "over-search unavailable: coverage failed" in markdown
+    assert "in-view facts" not in markdown
+
+
 @pytest.mark.parametrize(("flags", "message"), [
     (["--single-ask"], "--single-ask requires --no-controls"),
     (["--no-controls", "--exact-call-view"], "--exact-call-view requires --single-ask"),
+    (["--no-controls", "--single-ask", "--default-guidance"], "--single-ask uses the product recall policy"),
 ])
-def test_views_refuse_flags(tmp_path, capsys, flags, message):
+def test_views_refuse_flags(tmp_path, monkeypatch, capsys, flags, message):
+    monkeypatch.setenv("TRACK_S_MATERIAL", str(tmp_path))
     out = tmp_path / "out"
     with pytest.raises(SystemExit) as exc:
         views.main(["--seed", "1", "--out", str(out), "--lane", "fake", "--reader", "fake", *flags])
@@ -196,6 +216,75 @@ def test_clone_removal_refuses_outside_path(tmp_path, monkeypatch):
     assert (store / "lcm.db").read_bytes() == b"fixture"
 
 
+@pytest.mark.parametrize("fault", ["removal", "receipt", "shutdown"])
+def test_clone_cleanup_fault_keeps_the_answer_without_retry(tmp_path, monkeypatch, capsys, probe_fixture, fault):
+    driver, run = probe_fixture
+    run.args.paired_views = run.args.single_ask = True
+    run.plain_results = {304: [dict(probe_id="P", batch_id="B", answer="plain", gold="yes", probe_kind="canary")]}
+    reader_calls = []
+
+    def clone(_, __, path, *, frozen):
+        assert frozen
+        path.mkdir(parents=True)
+        db = path / "lcm.db"
+        db.write_bytes(b"fixture database")
+        return db, path
+
+    def fail(*_):
+        raise OSError("fixture cleanup failure")
+
+    def ask(*_):
+        reader_calls.append("asked")
+        return '{"answer": "new"}', {}
+
+    monkeypatch.setattr(driver, "clone_store", clone)
+    if fault == "removal":
+        monkeypatch.setattr(driver, "remove_probe_clone", fail)
+    elif fault == "receipt":
+        monkeypatch.setattr(driver, "file_receipt", fail)
+    else:
+        monkeypatch.setattr(driver, "new_engine", lambda *_, **__: SimpleNamespace(get_status=dict, shutdown=fail))
+    source = dict(db=None, home=None, sids=["s"], dir=tmp_path, row=304)
+    rows = driver.probe(run, [], SimpleNamespace(ask=ask, readback={}), True, source)
+    row, = rows
+    assert reader_calls == ["asked"]
+    assert row["single_ask"]["protocol_retries"] == 0
+    assert row["answer"] == "new" and row["status"] == "OK"
+    assert "fixture cleanup failure" in row["clone_cleanup_error"]
+    assert [path.name for path in (tmp_path / "clones").iterdir()] == ["B.P"]
+    assert "cleanup failures 1" in capsys.readouterr().out
+    details = views.single_ask_outcomes([], rows, {}, {}, {})
+    assert details["clone_cleanup_failures"] == 1
+    report = {"checkpoints": {304: {"views": {views.OPEN: {"single_ask": details}}}}}
+    assert "clone cleanup failures 1" in "\n".join(views.single_ask_markdown(report))
+
+
+def test_single_ask_preserves_paired_ingest_gates(tmp_path, monkeypatch, seed_env):
+    driver = module(TRACK / "s2/run_s_lcmx.py", monkeypatch, tmp_path)
+    material = Path(seed_env["TRACK_S_MATERIAL"]) / "seed-1"
+    rows = [json.loads(line) for line in (material / "transcript.jsonl").read_text().splitlines()][:305]
+    monkeypatch.setattr(driver, "to_msg", lambda row: row)
+
+    def replay(checkpoints, *, single_ask):
+        args = SimpleNamespace(run=1, checkpoints=checkpoints, slice=None, prefix60k=False,
+                               turn_end_notify=False, single_ask=single_ask)
+        product = SimpleNamespace(tokens=SimpleNamespace(count_messages_tokens=len))
+        run = driver.Run(product, {"name": views.PAIRED_ARM}, 1, args, material, rows, {}, tmp_path)
+        ingested, snapshots = [], []
+        run.engine = SimpleNamespace(ingest=lambda view: ingested.append(view[-1]["id"]),
+                                     should_compress_preflight=lambda _: False)
+        run.snapshot = lambda cp, _: snapshots.append(cp["row_index"])
+        run.replay()
+        return ingested, snapshots
+
+    paired_gates, paired_snapshots = replay("176,304", single_ask=False)
+    single_ask_gates, single_ask_snapshots = replay("304", single_ask=True)
+    assert paired_snapshots == [176, 304]
+    assert single_ask_snapshots == [304]
+    assert rows[176]["id"] in single_ask_gates
+    assert single_ask_gates == paired_gates
+
+
 def test_frozen_clone_opens_wal_snapshot_without_sidecars(tmp_path, monkeypatch):
     driver = module(TRACK / "s2/run_s_lcmx.py", monkeypatch, tmp_path)
     store = tmp_path / "store"
@@ -240,6 +329,27 @@ def test_rewrite_three_parts_and_preserve_unrelated_message(rewrite):
     assert transformed == [dict(role="assistant", content=expected[0] + "\n\n---\n\n" + expected[1]),
                            dict(role="assistant", content=expected[2]), normal]
     assert view[0]["content"] == first + "\n\n---\n\n" + second
+
+
+@pytest.mark.parametrize("class_pattern", [True, False], ids=["class-fallback", "missing-pattern"])
+def test_rewrite_supports_older_pattern_locations(rewrite, monkeypatch, class_pattern):
+    from hermes_lcm import engine
+
+    name = "_LCM_SUMMARY_PART_HEADER_RE"
+    pattern = getattr(engine, name)
+    monkeypatch.delattr(engine, name)
+    if class_pattern:
+        monkeypatch.setattr(engine.LCMEngine, name, pattern, raising=False)
+    else:
+        monkeypatch.delattr(engine.LCMEngine, name, raising=False)
+    view = [dict(role="assistant", content=summary_part())]
+    if class_pattern:
+        transformed, receipt = rewrite(view)
+        assert 'call lcm_expand {"node_id": 17}' in transformed[0]["content"]
+        assert receipt == dict(parts=1, rewritten=1, node_ids=[17])
+    else:
+        with pytest.raises(ValueError, match="summary part header pattern"):
+            rewrite(view)
 
 
 @pytest.mark.parametrize("messages", [

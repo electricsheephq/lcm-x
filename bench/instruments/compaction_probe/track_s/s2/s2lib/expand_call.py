@@ -9,7 +9,13 @@ _CALL = 'call lcm_expand {"node_id"'
 
 def rewrite(view):
     # The driver registers its pinned product checkout before calling this.
-    from hermes_lcm.engine import _LCM_SUMMARY_PART_HEADER_RE as header_re
+    from hermes_lcm import engine
+
+    header_re = getattr(engine, "_LCM_SUMMARY_PART_HEADER_RE", None)
+    if header_re is None:
+        header_re = getattr(engine.LCMEngine, "_LCM_SUMMARY_PART_HEADER_RE", None)
+    if header_re is None:
+        raise ValueError("the pinned product has no summary part header pattern")
 
     nodes, rewritten, transformed = [], 0, []
     for message in view:
