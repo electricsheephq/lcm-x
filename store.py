@@ -139,7 +139,7 @@ def ensure_event_time_index(conn: sqlite3.Connection) -> str:
     """Build or replace the optional index in the operator's write transaction."""
     ddl = f"CREATE INDEX idx_msg_session_event ON messages(session_id, {_message_event_time_sql()})"
     existing = conn.execute(
-        "SELECT sql FROM sqlite_schema WHERE type = 'index' AND name = 'idx_msg_session_event'"
+        "SELECT sql FROM sqlite_master WHERE type = 'index' AND name = 'idx_msg_session_event'"
     ).fetchone()
     if existing is not None:
         if existing[0] == ddl:
@@ -3089,7 +3089,8 @@ class MessageStore:
         if not missing_time_columns:
             return _MESSAGE_SELECT_COLUMNS
         return ", ".join(
-            "NULL" if column in missing_time_columns else column for column in _MESSAGE_SELECT_COLUMNS.split(", ")
+            f"NULL AS {column}" if column in missing_time_columns else column
+            for column in _MESSAGE_SELECT_COLUMNS.split(", ")
         )
 
     def _stem_state(self) -> str:
@@ -3179,7 +3180,8 @@ class MessageStore:
         if has_observed_at:
             event_time = f"+{event_time}"
         ingested_at, observed_at, observed_at_source = (
-            "NULL" if column in missing_time_columns else f"m.{column}" for column in _MESSAGE_TIME_COLUMNS
+            f"NULL AS {column}" if column in missing_time_columns else f"m.{column}"
+            for column in _MESSAGE_TIME_COLUMNS
         )
         order_by = _build_search_order_by(
             sort,

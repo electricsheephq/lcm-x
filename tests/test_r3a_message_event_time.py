@@ -293,6 +293,40 @@ def test_readonly_search(engine, monkeypatch, legacy, fts):
         assert {r["store_id"] for r in reader.search(QUERY, SESSION, **_bounds(day))} == expected
 
 
+def test_legacy_readonly_bounded_fulltext_grep(engine, monkeypatch):
+    fire_id = _append(engine, monkeypatch, SESSION, "kiln fire", D1, D1)
+    _append(engine, monkeypatch, SESSION, "kiln water", D2, D1)
+    conn = engine._store.connection
+    _make_legacy(conn)
+    with conn:
+        conn.execute("ALTER TABLE messages DROP COLUMN ingested_at")
+        conn.execute("ALTER TABLE messages DROP COLUMN observed_at_source")
+    path = engine._store.db_path
+    reader = ReadOnlyMessageStore(
+        path, sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True), config=LCMConfig(),
+        hermes_home=engine._hermes_home, stem_usable=False,
+    )
+    with closing(reader), monkeypatch.context() as patch:
+        assert reader.count_session_load_messages(SESSION, time_from=D2.timestamp()) == 1
+        assert reader.count_session_load_messages(SESSION, time_to=D1.timestamp()) == 1
+
+        like_calls = []
+        search_like = reader._search_like
+
+        def track_like(*args, **kwargs):
+            like_calls.append(True)
+            return search_like(*args, **kwargs)
+
+        patch.setattr(engine, "_store", reader)
+        patch.setattr(reader, "_search_like", track_like)
+        result = tools.lcm_grep({
+            "query": "kiln fire", "mode": "full_text", "session_scope": "current",
+            "time_from": D1.timestamp(), "time_to": D2.timestamp(),
+        }, engine=engine)
+        assert _ids(result, "grep-current") == {fire_id}
+        assert not like_calls
+
+
 @pytest.mark.parametrize("legacy", (False, True), ids=("current", "legacy"))
 @pytest.mark.parametrize("binary", (False, True), ids=("exact", "binary"))
 def test_chunk_knn_event_window(engine, monkeypatch, legacy, binary):
