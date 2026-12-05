@@ -193,7 +193,8 @@ class SummaryDAG:
     _search_latest_sql = "COALESCE(n.latest_at, n.earliest_at, n.created_at)"
     _bounded_search_projection: tuple[str, str] | None = None
 
-    def __init__(self, db_path: str | Path):
+    def __init__(self, db_path: str | Path, *, event_time_dates: bool = True):
+        self._event_time_dates = event_time_dates
         self.db_path = Path(db_path)
         self._conn: Optional[sqlite3.Connection] = None
         self._db_lock = threading.RLock()
@@ -943,7 +944,7 @@ class SummaryDAG:
         so a derived (depth > 0) node resolves to real rows rather than to the
         child nodes it was built from. Ordered by store_id and bounded by
         ``limit`` so a node summarizing a long session cannot flood a caller.
-        Inclusive bounds filter message event time before the limit.
+        Inclusive bounds filter message dates before the limit.
 
         A node's own summary text is generated prose and is never a citation for
         these rows; this is the lineage link, used to let the source MESSAGES be
@@ -954,8 +955,12 @@ class SummaryDAG:
         time_filters = []
         args = [node_id]
         if since is not None or until is not None:
-            has_observed_at = any(row[1] == "observed_at" for row in self._conn.execute("PRAGMA table_info(messages)"))
-            event_time = _message_event_time_sql("m.", has_observed_at=has_observed_at)
+            has_observed_at = self._event_time_dates and any(
+                row[1] == "observed_at" for row in self._conn.execute("PRAGMA table_info(messages)")
+            )
+            event_time = _message_event_time_sql(
+                "m.", enabled=self._event_time_dates, has_observed_at=has_observed_at,
+            )
         if since is not None:
             time_filters.append(f"{event_time} >= ?")
             args.append(since)

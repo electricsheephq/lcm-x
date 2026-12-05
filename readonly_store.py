@@ -318,6 +318,7 @@ class ReadOnlyMessageStore(_CloseWithoutCheckpoint, MessageStore):
         self.db_path = Path(db_path)
         self.db_identity = _database_identity(self.db_path, self)
         self._ingest_protection_config = config
+        self._event_time_dates = config.event_time_dates
         self._hermes_home = hermes_home
         self._context_window_tokens = {}
         self._conn = conn
@@ -366,8 +367,9 @@ class ReadOnlySummaryDAG(_CloseWithoutCheckpoint, SummaryDAG):
     _legacy_node_select: str | None = None
 
     def __init__(self, db_path: str | Path, conn: sqlite3.Connection, *, fts_usable: bool = True,
-                 provenance_table: bool = True) -> None:
+                 provenance_table: bool = True, event_time_dates: bool = True) -> None:
         self.db_path = Path(db_path)
+        self._event_time_dates = event_time_dates
         self._conn = conn
         self._db_lock = threading.RLock()
         self._fts_usable = bool(fts_usable)
@@ -444,6 +446,7 @@ class ReadOnlyVectorStore(_CloseWithoutCheckpoint, VectorStore):
                  bounded_scan_rows: int | None = None) -> None:
         self.db_path = Path(db_path)
         resolved_config = config or LCMConfig.from_env()
+        self._event_time_dates = resolved_config.event_time_dates
         self.bounded_scan_rows = (resolved_config.embedding_bounded_scan_rows if bounded_scan_rows is None
                                   else int(bounded_scan_rows))
         self.knn_prescreen_multiplier = max(1, int(getattr(resolved_config, "knn_prescreen_multiplier", 4) or 4))

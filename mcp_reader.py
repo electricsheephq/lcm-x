@@ -379,7 +379,8 @@ class StoreReader:
                 store=ReadOnlyMessageStore(self.store_path, store_conn, config=config, hermes_home=self.hermes_home,
                                            stem_usable=caps.stem, fts_usable=caps.fts_messages),
                 dag=ReadOnlySummaryDAG(self.store_path, dag_conn, fts_usable=caps.fts_nodes,
-                                       provenance_table=caps.summary_node_provenance),
+                                       provenance_table=caps.summary_node_provenance,
+                                       event_time_dates=config.event_time_dates),
                 hermes_home=self.hermes_home, lifecycle=lifecycle, provider_caches=self._provider_caches,
             )
             if vectors_on:  # the cache key _lcm_grep_resolve_provider computes from this config
