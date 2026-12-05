@@ -2,11 +2,10 @@
 
 import hashlib
 import json
+import re
 import sqlite3
 from contextlib import ExitStack, closing
 from datetime import datetime, timedelta, timezone
-from statistics import median
-from time import perf_counter
 from types import SimpleNamespace
 
 import pytest
@@ -237,32 +236,40 @@ def test_g4_live_response_bytes(reader, shape):
     _assert_base_bytes(reader[0], shape)
 
 
-def test_g4_busy_live_month_cost_matches_base(reader, monkeypatch):
+def test_g4_busy_live_month_cost_matches_base(reader):
     engine, _ = reader
-    monkeypatch.setattr(recent, "monotonic", perf_counter)
     first = datetime(2025, 12, 1, 12, tzinfo=timezone.utc).timestamp()
     conn = engine._dag.connection
+    # Fill every day past the reader's raw-row sample size.
     with conn:
         conn.executemany(
             "INSERT INTO messages (session_id, conversation_id, role, content, timestamp, observed_at) "
             "VALUES (?, ?, 'user', 'synthetic message', ?, ?)",
             ((CURRENT, CONVERSATION, stamp, stamp - 2)
-             for stamp in (first + day * 86400 + row for day in range(31) for row in range(10_000))),
+             for stamp in (first + day * 86400 + row for day in range(31) for row in range(32))),
         )
     period = "month:2025-12"
-    engine._config.event_time_dates = False
-    base = _payload(engine, period)
-    _payload(engine, period)
-    elapsed = {False: [], True: []}
-    for _ in range(5):
-        for enabled in (False, True):
-            engine._config.event_time_dates = enabled
-            start = perf_counter()
+    connections = (conn, engine._store.connection, engine._lifecycle.connection)
+    message_table = re.compile(r"\b(?:FROM|JOIN|INTO|UPDATE)\s+messages\b", re.IGNORECASE)
+
+    def read(event_time_dates):
+        engine._config.event_time_dates = event_time_dates
+        statements = []
+        for connection in connections:
+            connection.set_trace_callback(statements.append)
+        try:
             payload = _payload(engine, period)
-            elapsed[enabled].append(perf_counter() - start)
-            assert payload == base
-    # Allow for local scheduler and cache variation around a millisecond-scale read.
-    assert median(elapsed[True]) <= median(elapsed[False]) * 1.2 + 0.001, elapsed
+        finally:
+            for connection in connections:
+                connection.set_trace_callback(None)
+        message_queries = sum(bool(message_table.search(sql)) for sql in statements)
+        return payload, len(statements), message_queries
+
+    base, base_queries, base_message_queries = read(False)
+    payload, queries, message_queries = read(True)
+    assert payload == base
+    assert queries == base_queries
+    assert message_queries == base_message_queries > 0
 
 
 @pytest.mark.parametrize("shape", _BASE_DIGESTS)
