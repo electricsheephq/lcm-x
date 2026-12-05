@@ -1,6 +1,7 @@
 """I2/I14: compress preserves a head carrier's user turn until it is covered."""
 
 import json
+from collections import Counter
 from copy import deepcopy
 
 import pytest
@@ -15,6 +16,7 @@ from tests.invariants.test_hotfix_stored_summary_head import (
     _append,
     _append_bound_carrier,
     _head_with_remainder,
+    _summary_node,
 )
 from tests.invariants.test_issue_2815_uid_restart import _open
 from tests.test_host_uid_shadow import _state_db
@@ -22,6 +24,145 @@ from tests.test_issue_581_582_store_complete_survival import _rows, _stage, _tur
 
 
 TAG = "one distinct carrier remainder"
+
+
+def _returned_occurrences(engine, result, turns, *, carrier_source=None):
+    """Count verified nodes and raw or summarized occurrences in the returned list."""
+    nodes, users = Counter(), Counter()
+    store = engine._store
+    for row in result:
+        if row["role"] != "user":
+            continue
+        content = text_content_for_pattern_matching(row["content"]) or ""
+        end, node_ids = verify_summary_prefix(content, engine._dag.get_node, lambda owner: owner == "S")
+        nodes.update(node_ids)
+        if node_ids:
+            _, covered = complete_summary_coverage(store.connection, node_ids, list(turns))
+            users.update(covered)
+        remainder = content[end or 0:].removeprefix("\n\n---\n\n").lstrip("\n")
+        if end and carrier_source and row.get("message_uid") == "host-head-copy" and remainder:
+            assert remainder == turns[carrier_source]["content"]
+            users[carrier_source] += 1
+            continue
+        for store_id, occurrence in turns.items():
+            if (remainder == occurrence["content"] and row.get("timestamp") == occurrence.get("timestamp")
+                    and (not row.get("message_uid") or row["message_uid"] == occurrence.get("message_uid"))):
+                users[store_id] += 1
+    return nodes, users
+
+
+@pytest.mark.parametrize("mode", ["unset", "on"])
+@pytest.mark.parametrize("force", [False, True], ids=["unforced", "forced"])
+@pytest.mark.parametrize("carrier_key", ["uid-only", "address", "stamp"])
+@pytest.mark.parametrize("later_stamp", [True, False], ids=["stamped", "unstamped"])
+def test_byte_equal_later_turn_is_a_distinct_occurrence(
+    tmp_path, monkeypatch, mode, force, carrier_key, later_stamp, record_property,
+):
+    if mode == "unset":
+        monkeypatch.delenv("LCM_HOST_MESSAGE_UID", raising=False)
+    else:
+        monkeypatch.setenv("LCM_HOST_MESSAGE_UID", mode)
+    monkeypatch.setattr(host_uid_emit, "_host_uid_capability", False)
+    _state_db(tmp_path, [("S", None, None)])
+    engine = _open(tmp_path, fresh_tail_count=10, embeddings_enabled=False, temporal_rollups_enabled=False)
+    try:
+        first_id = _append(engine, _turn("covered", 100)[0])
+        original = {"role": "user", "content": "continue", "timestamp": 200, "message_uid": "earlier-user"}
+        source_id = _append(engine, original)
+        _stage(engine, 0, [first_id])
+        engine._last_compacted_store_id = first_id
+        node, = engine._dag.get_session_nodes("S")
+        carrier = _head_with_remainder(original["content"], node)
+        copy_id = _append_bound_carrier(engine, carrier, source_id=source_id)
+        later = {**original, "timestamp": 300, "message_uid": "later-user"}
+        later_id = _append(engine, later)
+        store = engine._store
+        assert is_known_head_copy(store.connection, store.get(copy_id))
+        assert store.get(source_id)["observed_at"] != store.get(later_id)["observed_at"]
+        lineage, error = engine._host_uid_lineage_key()
+        assert lineage and error is None
+        store.add_host_uid_bindings(lineage, [
+            (source_id, original["message_uid"], "canonical", "test"),
+            (copy_id, "host-head-copy", "canonical", "test"),
+            (later_id, later["message_uid"], "canonical", "test"),
+        ])
+        if carrier_key == "uid-only":
+            carrier["message_uid"] = "host-head-copy"
+        elif carrier_key == "address":
+            carrier.update(store_id=copy_id, session_id="S", timestamp=original["timestamp"])
+        else:
+            carrier["timestamp"] = original["timestamp"]
+        if not later_stamp:
+            later.pop("timestamp")  # Keep the durable row and UID when the host omits the stamp.
+            if mode == "unset":
+                later.update(store_id=later_id, session_id="S")
+        result = engine.compress([carrier, {"role": "assistant", "content": "first reply"}, later],
+                                 current_tokens=150_000, force=force)
+        nodes, users = _returned_occurrences(engine, result, {source_id: original, later_id: later},
+                                             carrier_source=source_id)
+        counts = (nodes[node.node_id], users[source_id], users[later_id])
+        record_property("counts", str(counts))
+        assert counts == (1, 1, 1), engine.last_compression_status
+    finally:
+        engine.shutdown()
+
+
+@pytest.mark.parametrize("mode", ["unset", "on"])
+@pytest.mark.parametrize("force", [False, True], ids=["unforced", "forced"])
+@pytest.mark.parametrize("shape", [
+    "visible-superset", "stored-subset-first", "stored-superset-first", "stored-partial-overlap",
+    "covered-source", "covered-source-in-copy",
+])
+def test_overlapping_heads_keep_each_node_and_user_once(tmp_path, monkeypatch, mode, force, shape, record_property):
+    if mode == "unset":
+        monkeypatch.delenv("LCM_HOST_MESSAGE_UID", raising=False)
+    else:
+        monkeypatch.setenv("LCM_HOST_MESSAGE_UID", mode)
+    monkeypatch.setattr(host_uid_emit, "_host_uid_capability", False)
+    _state_db(tmp_path, [("S", None, None)])
+    engine = _open(tmp_path, fresh_tail_count=10, embeddings_enabled=False, temporal_rollups_enabled=False)
+    try:
+        first = _turn("covered", 100)[0]
+        first_id = _append(engine, first)
+        node_a = _summary_node(engine, [first_id])
+        later = _turn(TAG, 200)[0]
+        later_id = _append(engine, later)
+        node_b = _summary_node(engine, [later_id])
+        turns = {first_id: first, later_id: later}
+        expected_nodes = [node_a.node_id, node_b.node_id]
+        old_nodes, new_nodes = (node_a,), (node_a, node_b)
+        if shape == "stored-partial-overlap":
+            newest = _turn("newest", 300)[0]
+            newest_id = _append(engine, newest)
+            node_c = _summary_node(engine, [newest_id])
+            turns[newest_id] = newest
+            expected_nodes.append(node_c.node_id)
+            old_nodes, new_nodes = (node_a, node_b), (node_b, node_c)
+        existing_head = _head_with_remainder("", *new_nodes)
+        existing_head["content"] = existing_head["content"][:-2]
+        if shape.startswith("covered-source"):
+            # The new node covers the real turn behind an older carrier's head.
+            copy = _head_with_remainder(later["content"], *old_nodes)
+            copy_id = _append_bound_carrier(engine, copy, source_id=later_id)
+            copy["timestamp"] = later["timestamp"]
+        else:
+            copy = _head_with_remainder("", *old_nodes)
+            copy["content"] = copy["content"][:-2]
+            copy_id = _append(engine, copy, RELATION)
+        copy.update(store_id=copy_id, session_id="S")
+        assert is_known_head_copy(engine._store.connection, engine._store.get(copy_id))
+        if shape.startswith("stored-") or shape == "covered-source-in-copy":
+            existing_id = _append(engine, existing_head, RELATION)
+            existing_head.update(store_id=existing_id, session_id="S")
+            assert is_known_head_copy(engine._store.connection, engine._store.get(existing_id))
+        live = [existing_head, copy] if shape == "stored-superset-first" else [copy, existing_head]
+        result = engine.compress(live, current_tokens=150_000, force=force)
+        nodes, users = _returned_occurrences(engine, result, turns)
+        counts = tuple(nodes[node_id] for node_id in expected_nodes) + tuple(users[store_id] for store_id in turns)
+        record_property("counts", str(counts))
+        assert counts == (1,) * (len(expected_nodes) + len(turns)), engine.last_compression_status
+    finally:
+        engine.shutdown()
 
 
 @pytest.mark.parametrize("mode", ["unset", "shadow", "off", "on"])

@@ -199,7 +199,7 @@ from .sqlite_util import (
 )
 from .head_copy import has_head_copy_shape, is_known_head_copy, known_head_copy_parts
 from .store import MessageStore, _normalize_conversation_id_value, _normalize_observed_at
-from .summary_prefix import _LCM_SUMMARY_PART_HEADER_RE, _summary_part_text, verify_summary_prefix
+from .summary_prefix import _LCM_SUMMARY_PART_HEADER_RE, _summary_part_text, complete_summary_coverage, verify_summary_prefix
 from .tokens import _get_encoder, count_message_tokens, count_messages_tokens, count_tokens
 from .assembly_plan import PrefixBudgetFacts, default_prefix_budget, select_prefix, select_tail
 from .frontier_state import FrontierState
@@ -11835,8 +11835,8 @@ class LCMEngine(
         """Filter stored copies and recover a sole carrier's constituents for compaction."""
         kept = []
         uid_rows = None
-        heads_by_content = {}
-        replayed_sources = set()
+        copy_heads = {}
+        sources = {}
         changed = False
         for index, row in enumerate(messages):
             content = row.get("content")
@@ -11872,49 +11872,106 @@ class LCMEngine(
             if parts is None:
                 kept.append(row)
                 continue
-            prefix_end, source_id = parts
-            original = None
-            if source_id is not None and source_id not in replayed_sources:
+            prefix_end, source_id, node_ids = parts
+            if source_id is not None and source_id not in sources:
                 source = self._store.get(source_id)
                 if source is None:
                     kept.append(row)
                     continue
-                replayed_sources.add(source_id)
-                if not any(other.get("role") == "user"
-                           and (source["observed_at"] is None
-                                or _normalize_observed_at(other.get("timestamp")) in (None, source["observed_at"]))
-                           and source["content"] in (normalize_content_value(other.get("content")),
-                                                     text_content_for_pattern_matching(other.get("content")))
-                           for other in messages):
-                    original = self._store.to_openai_msg(source)
-                    if source["observed_at"] is not None:
-                        original["timestamp"] = source["observed_at"]
-                    if recovered_sources is not None and source["session_id"] != self._session_id:
-                        recovered_sources.append(source)
-            prefix = content[:prefix_end]
-            if prefix not in heads_by_content:
-                heads_by_content[prefix] = {"role": "user", "content": prefix}
-            if original is not None:
-                kept.append(original)
+                sources[source_id] = (len(kept), source)
+                kept.append(None)  # Keep the first carrier's position available for its original.
+            copy_heads.setdefault(content[:prefix_end], node_ids)
             changed = True
-        if heads_by_content:
-            # Prefer a pure head already in the view to the identical rebuilt row.
-            existing_heads = {}
-            for row in kept:
-                content = row.get("content")
-                if (row.get("role") == "user" and isinstance(content, str)
-                        and content in heads_by_content
-                        and not any(row.get(key) for key in ("api_content", "tool_calls", "tool_call_id", "name"))):
-                    existing_heads.setdefault(content, row)
-            heads = [existing_heads.get(content, head) for content, head in heads_by_content.items()]
-            if existing_heads:
-                existing_ids = {id(head) for head in existing_heads.values()}
-                kept = [row for row in kept if id(row) not in existing_ids]
-            # A stored copy can sit deep in the backlog. Its head belongs before raw rows.
-            anchor_count = self._leading_anchor_count(kept)
-            kept[anchor_count:anchor_count] = heads
+        if copy_heads:
+            kept, heads = self._restore_head_copy_parts(kept, copy_heads, sources, messages, uid_rows, recovered_sources)
             rebuilt_heads.extend(heads)
         return kept if changed else messages
+
+    def _restore_head_copy_parts(self, kept, copy_heads, sources, messages, uid_rows, recovered_sources):
+        owners = None
+        visible_nodes = set()
+        existing_heads = {}
+        for row in kept:
+            if (row is None or row.get("role") != "user" or not has_head_copy_shape(row.get("content"))
+                    or any(row.get(key) for key in ("api_content", "tool_calls", "tool_call_id", "name"))):
+                continue
+            content = row["content"]
+            if content in copy_heads:
+                # The stored copy already proved these identical bytes, including a carried head.
+                node_ids = copy_heads[content]
+                existing_heads.setdefault(content, row)
+            else:
+                if owners is None:
+                    owners = {self._session_id, *self._rotation_predecessor_session_ids(self._session_id)}
+                _, node_ids = verify_summary_prefix(content, self._dag.get_node, owners.__contains__)
+            visible_nodes.update(node_ids)
+
+        if sources:
+            covered = set()
+            # Every verified copy node is also represented in the repaired view.
+            coverage_nodes = visible_nodes.union(*copy_heads.values())
+            if coverage_nodes:
+                conn = self._store.connection
+                boundary, covered = complete_summary_coverage(conn, sorted(coverage_nodes), list(sources))
+                if boundary is None:
+                    for node_id in coverage_nodes:
+                        covered.update(complete_summary_coverage(conn, [node_id], list(sources))[1])
+            if uid_rows is None:
+                uid_rows = self._host_uid_resolve(messages)
+            for source_id, (index, source) in sources.items():
+                if source_id in covered or self._head_copy_source_is_visible(source, messages, uid_rows):
+                    continue
+                original = self._store.to_openai_msg(source)
+                if source["observed_at"] is not None:
+                    original["timestamp"] = source["observed_at"]
+                kept[index] = original
+                if recovered_sources is not None and source["session_id"] != self._session_id:
+                    recovered_sources.append(source)
+
+        # Reuse an identical pure head and mark it as scaffold for leaf selection.
+        heads = dict(existing_heads)
+        available = set(visible_nodes)
+        # Prefer a complete head over its subset, then emit the selected heads in view order.
+        for prefix, node_ids in sorted(copy_heads.items(), key=lambda item: -len(item[1])):
+            missing = list(dict.fromkeys(node_id for node_id in node_ids if node_id not in available))
+            if missing:
+                content = prefix if missing == node_ids else "\n\n---\n\n".join(
+                    _summary_part_text(self._dag.get_node(node_id)) for node_id in missing
+                )
+                heads[prefix] = {"role": "user", "content": content}
+                available.update(missing)
+        restored = [heads[prefix] for prefix in copy_heads if prefix in heads]
+        moved = {id(head) for head in existing_heads.values()}
+        kept = [row for row in kept if row is not None and id(row) not in moved]
+        # A stored copy can sit deep in the backlog. Its head belongs before raw rows.
+        anchor_count = self._leading_anchor_count(kept)
+        kept[anchor_count:anchor_count] = restored
+        return kept, restored
+
+    def _head_copy_source_is_visible(self, source, messages, uid_rows):
+        """Require an address, UID binding or unambiguous stamp for an already visible original."""
+        source_id, session_id, stamp = source["store_id"], source["session_id"], source["observed_at"]
+        stamped = 0
+        for index, row in enumerate(messages):
+            if (row.get("role") != "user"
+                    or source["content"] not in (normalize_content_value(row.get("content")),
+                                                 text_content_for_pattern_matching(row.get("content")))):
+                continue
+            if type(row.get("store_id")) is int and row.get("session_id"):
+                if (row["store_id"], row["session_id"]) == (source_id, session_id):
+                    return True
+                continue
+            if bound := uid_rows.get(index):
+                if bound["store_id"] == source_id:
+                    return True
+                continue
+            stamped += stamp is not None and _normalize_observed_at(row.get("timestamp")) == stamp
+        if stamped != 1:
+            return False
+        matches = self._store.find_rows_by_observed_at(self._conversation_id, [session_id], [stamp], ensure_schema=False)
+        return {row["store_id"] for row in matches if row["role"] == "user" and row["content"] == source["content"]} == {
+            source_id,
+        }
 
     def _head_copy_at_host_stamp(self, row, messages):
         """Find one exact carrier occurrence when the host omitted its store address."""

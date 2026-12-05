@@ -46,7 +46,7 @@ def _head_copy_candidate(row) -> bool:
     )
 
 
-def _verify_marked_head_copy(conn, row) -> tuple[int, int | None] | None:
+def _verify_marked_head_copy(conn, row) -> tuple[int, int | None, list[int]] | None:
     content = row["content"]
     session_id = row["session_id"]
 
@@ -80,7 +80,7 @@ def _verify_marked_head_copy(conn, row) -> tuple[int, int | None] | None:
     if end is None:
         return None
     if end == len(content):
-        return end, None
+        return end, None, node_ids
     suffix = content[end:]
     for separator in ("\n\n---\n\n", "\n\n"):
         if suffix.startswith(separator):
@@ -88,7 +88,7 @@ def _verify_marked_head_copy(conn, row) -> tuple[int, int | None] | None:
             if not remainder.strip():
                 return None
             source_id = _carrier_remainder_source(conn, row, remainder, node_ids, predecessors)
-            return (end, source_id) if source_id is not None else None
+            return (end, source_id, node_ids) if source_id is not None else None
     return None
 
 
@@ -152,8 +152,8 @@ def _recorded_carrier_emission(conn, row):
         return False
 
 
-def known_head_copy_parts(conn, row) -> tuple[int, int | None] | None:
-    """Prove a stored copy and return its verified prefix end and optional original user row."""
+def known_head_copy_parts(conn, row) -> tuple[int, int | None, list[int]] | None:
+    """Prove a stored copy and return its prefix end, optional original row id and node ids."""
     if conn is None or not _head_copy_candidate(row):
         return None
     relation = _read_head_copy_candidates(
