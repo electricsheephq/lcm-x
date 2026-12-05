@@ -4190,18 +4190,13 @@ def _lcm_recall_catchup_reason(engine, provider, task: str) -> str | None:
                 try:
                     session = engine.current_session_id
                     if session and not _reader_any_session(engine):
-                        # Check the frontier and the suffix in one read snapshot.
-                        # CASE bounds the range before the outside-turn check.
+                        # Count and classify only the first 65 rows beyond the scan.
                         current_turn_only = conn.execute(
-                            "SELECT CASE WHEN (SELECT count(*) FROM ("
-                            "SELECT 1 FROM messages WHERE store_id > :scan_max LIMIT :probe_limit"
-                            ")) >= :probe_limit THEN 0 ELSE NOT EXISTS ("
-                            "SELECT 1 FROM messages WHERE store_id > :scan_max "
-                            "AND (session_id != :session OR store_id < turn_first)"
-                            ") END FROM ("
-                            "SELECT store_id AS turn_first FROM messages INDEXED BY idx_msg_session "
-                            "WHERE session_id = :session AND role = 'user' ORDER BY store_id DESC LIMIT 1"
-                            ")",
+                            "SELECT count(*) < :probe_limit "
+                            "AND count(CASE WHEN session_id != :session THEN 1 END) = 0 "
+                            "AND coalesce(max(CASE WHEN role = 'user' THEN store_id END) = min(store_id), 1) "
+                            "FROM (SELECT store_id, session_id, role FROM messages "
+                            "WHERE store_id > :scan_max ORDER BY store_id LIMIT :probe_limit) AS suffix",
                             {"scan_max": scan_max, "session": session,
                              "probe_limit": _LCM_RECALL_CATCHUP_MAX_SUFFIX_ROWS + 1},
                         ).fetchone()
