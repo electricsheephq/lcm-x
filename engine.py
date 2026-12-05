@@ -3194,6 +3194,7 @@ class LCMEngine(
         # A role's remaining ordinal is usable when its aligned counts and anchors agree.
         generated = self._generated_ignored_active_replay_placeholder_message_ids.copy()
         generated.update(id(candidate.get("row")) for candidate in getattr(self, "_pending_emission_candidates", None) or ())
+        recovered_rows = getattr(self._thread_context, "recovered_head_copy_rows", None) or ()
         if (fit := getattr(self, "_survival_fit_emission", None)) is not None:
             generated.add(id(fit.get("row")))
         replacements = {}
@@ -3229,7 +3230,7 @@ class LCMEngine(
                     matched[target] = source
             for target, source in matched.items():
                 host, row = messages[source], result[target]
-                if self._compress_generated_row(row, generated):
+                if id(row) in recovered_rows or self._compress_generated_row(row, generated):
                     continue
                 if role != "user":
                     cleaned_host = _clean_active_assistant_message(host) or host
@@ -3266,9 +3267,15 @@ class LCMEngine(
     def compress(self, messages, *args, **kwargs):
         # Share the actual admission decision with the backstop after the pass.
         admission = []
-        result = super().compress(messages, *args, **kwargs, _lcm_admission=admission)
-        if admission != [True]:
-            result = self._keep_host_compress_rows(messages, result)
+        # Keep recovered originals alive through both host restoration calls.
+        previous = getattr(self._thread_context, "recovered_head_copy_rows", None)
+        self._thread_context.recovered_head_copy_rows = {}
+        try:
+            result = super().compress(messages, *args, **kwargs, _lcm_admission=admission)
+            if admission != [True]:
+                result = self._keep_host_compress_rows(messages, result)
+        finally:
+            self._thread_context.recovered_head_copy_rows = previous
         if result is messages or not isinstance(result, list):
             return result
         with_api = {id(row): row for row in result if isinstance(row, dict) and "api_content" in row}

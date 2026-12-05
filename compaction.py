@@ -2726,6 +2726,9 @@ class CompactionMixin:
             replay_messages, resolve_uids=True, replayed_head_parts=state.replayed_head_parts,
             recovered_sources=recovered_sources,
         )
+        recovered_rows = getattr(self._thread_context, "recovered_head_copy_rows", None)
+        if recovered_rows is not None:
+            recovered_rows.update((id(original), original) for _, original in recovered_sources)
         if prior_carry and recovered_sources:
             # Empty-child ingest can trim the original from carry when the host only
             # showed its copy. The copy proof restores that occurrence's prior coverage.
