@@ -3443,7 +3443,8 @@ class LCMEngine(
         maintenance_scheduler._ROLLUP_MAINTENANCE_SCHEDULER.release_exclusive(key)
 
     def _schedule_rollup_maintenance(
-        self, scope: str, seed: tuple[tuple[str, str], ...] = (), *, after_compaction: bool = False,
+        self, scope: str, seed: tuple[tuple[str, str], ...] = (), *,
+        after_compaction: bool = False, continuation: bool = False,
     ) -> None:
         """Enqueue one best-effort rollup pass using private SQLite helpers."""
         if (
@@ -3472,14 +3473,16 @@ class LCMEngine(
                         and self._rollup_maintenance_owner in scheduler._key_owners.get(key, ())
                         and self._rollup_maintenance_key(scope) == key
                     ):
-                        self._schedule_rollup_maintenance(scope, after_compaction=True)
+                        self._schedule_rollup_maintenance(scope, after_compaction=True, continuation=True)
 
             def maintain() -> None:
                 with scheduler._condition:
                     seeds = tuple(pending.seeds)
                     catchup = pending.after_compaction
+                    is_continuation = catchup and not pending.initial_catchup
                     pending.seeds.clear()
                     pending.after_compaction = False
+                    pending.initial_catchup = False
                 private_dag = SummaryDAG(database_path)
                 try:
                     run_rollup_maintenance(
@@ -3488,6 +3491,7 @@ class LCMEngine(
                         scope,
                         seed=seeds,
                         after_compaction=catchup,
+                        continuation=is_continuation,
                         circuit_breaker=circuit_breaker,
                         spend_guard=spend_guard,
                         on_catchup_remaining=request_catchup,
@@ -3506,11 +3510,13 @@ class LCMEngine(
                     queued = scheduler._follow_up_job
                 pending = getattr(queued, "rollup_pending", None)
                 if pending is None:
-                    pending = SimpleNamespace(seeds=set(), after_compaction=False)
+                    pending = SimpleNamespace(seeds=set(), after_compaction=False, initial_catchup=False)
                 job = profile_bound(maintain)
                 job.rollup_pending = pending
                 if scheduler.schedule(key, job, owner=self._rollup_maintenance_owner):
                     pending.after_compaction |= after_compaction
+                    # A fresh compaction coalesced with a continuation still gets its initial retry.
+                    pending.initial_catchup |= after_compaction and not continuation
                     for target in seed[:16]:
                         if len(pending.seeds) >= 64:
                             break
