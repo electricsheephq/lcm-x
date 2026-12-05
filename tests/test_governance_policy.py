@@ -269,7 +269,8 @@ def test_triage_delegation_is_recorded_and_bounded():
     assert "It never closes a P0 or P1 issue or a tracker, for any reason." in policy
     assert ("It never closes a `data-integrity` or `security` issue, or an outside reporter's issue,"
             " as not planned.") in policy
-    assert "creates milestones, and it leaves issues under private vulnerability handling to the code owner." in policy
+    assert ("It never creates milestones, and it leaves issues under private vulnerability handling to the code"
+            " owner.") in policy
     assert "A release-manager decision on an issue wins." in policy
     assert "Each action re-fetches live state first and reads back the result" in policy
     assert "only when the shared root cause is traced and the fold comment cites the shared code path" in policy

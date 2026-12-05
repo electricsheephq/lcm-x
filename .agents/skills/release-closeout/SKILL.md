@@ -46,8 +46,10 @@ notes pull request before the tag:
    - Every issue on the release's milestone, cited or not.
 2. **Check every issue from step 1 against its own acceptance**, item by item. Use its "Done when" or acceptance list.
    The fix must be in a published GA release on every release line the issue names (a release candidate does not
-   count), and merged on `main` unless the issue records that `main` is not affected. If an issue from step 1 is already
-   closed (for example by a `Closes` keyword on a `main` merge) but does not pass this check, reopen it first.
+   count), and merged on `main` unless the issue records that `main` is not affected. If an issue from step 1 was already
+   closed as completed (for example by a `Closes` keyword on a `main` merge) but does not pass this check, reopen it
+   first. An issue closed as a duplicate stays closed, because its fix is tracked on the issue it points to; so does an
+   issue closed as not planned.
    - **Met on all of those lines:** close it as completed. The comment names the tag and the pull requests. For a
      data-integrity issue, it also says what was checked.
    - **Met, but missing on a line:** keep it open. Comment which lines still need it, for example "Shipped in <GA>;
@@ -55,7 +57,8 @@ notes pull request before the tag:
    - **Partly met:** keep it open, and comment on what shipped and what remains. Never close a parent because a child
      is done.
 3. **Empty the release milestone.** Move every issue still open on it to the next release or theme milestone, with a
-   one-line reason. Then close the milestone.
+   one-line reason, except issues under private vulnerability handling, which the code owner moves. Then close the
+   milestone.
 4. **Check the published notes.** If a known issue or a Thanks entry is missing, the tagged notes file cannot change.
    Edit only the GitHub release page, and carry the correction into the next release's notes.
 5. **Read back.**
