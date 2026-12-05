@@ -87,7 +87,11 @@ def test_fake_views_share_checkpoints_and_scorer_truth(tmp_path, seed_env, defau
     for cp in views.CHECKPOINTS:
         key = f"cp-{cp}"
         item = table["checkpoints"][str(cp)]
-        assert tuple(item) == ("snapshot_sha256", "truth_sha256", "views", "open_tools", "flips", "plain_baseline")
+        assert tuple(item) == (
+            "snapshot_sha256", "truth_sha256", "route_bar", "views", "open_tools", "flips", "plain_baseline",
+        )
+        frozen_nodes = views.load(run / key / "frozen-summaries.json")["nodes"]
+        assert item["route_bar"] == {"checked": len(frozen_nodes), "hits": [], "line": f"0 of {len(frozen_nodes)}"}
         assert tuple(item["views"]) == ("C0", "C1", "LCMX-fleet-rc3", "LCMX-fleet-rc3-open")
         assert item["snapshot_sha256"] == views.digest(run / key / "store" / "lcm.db")
         for name in views.PAIRED_VIEWS:

@@ -1,0 +1,371 @@
+"""Exercise the Claude summary route with a local stand-in for the CLI."""
+
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import sqlite3
+import subprocess
+import sys
+from types import SimpleNamespace
+
+import pytest
+from test_eval2_harness import TRACK
+
+import run_views as views
+from s2.s2lib import seam
+
+
+@pytest.fixture
+def fake_signin(tmp_path, monkeypatch):
+    monkeypatch.syspath_prepend(str(seam.HARNESS))
+    from lanes import claude
+
+    passwd_home = tmp_path / "passwd-home"
+    token = "fake-signin-" + secrets.token_hex(16)
+    signin = SimpleNamespace(
+        token=token, lookups=[], uids=[],
+        argv=["security", "find-generic-password", "-s", "Claude Code-credentials",
+              "-a", "fixture-account", "-w", str(passwd_home / "Library/Keychains/login.keychain-db")],
+        stdout=json.dumps({"claudeAiOauth": {"accessToken": token}}), stderr="", returncode=0,
+    )
+    real_run = subprocess.run
+
+    def stub_security(argv, **kwargs):
+        if Path(argv[0]).name != "security":
+            return real_run(argv, **kwargs)
+        signin.lookups.append(argv)
+        assert argv == signin.argv
+        return subprocess.CompletedProcess(argv, signin.returncode, signin.stdout, signin.stderr)
+
+    def passwd_entry(uid):
+        signin.uids.append(uid)
+        return SimpleNamespace(pw_dir=str(passwd_home))
+
+    assert str(passwd_home) != os.environ["HOME"]
+    monkeypatch.setattr(claude.getpass, "getuser", lambda: "fixture-account")
+    monkeypatch.setattr(claude.pwd, "getpwuid", passwd_entry)
+    monkeypatch.setattr(claude.subprocess, "run", stub_security)
+    return signin
+
+
+@pytest.fixture
+def fake_claude(tmp_path, monkeypatch, fake_signin):
+    base = tmp_path / "call-base"
+    base.mkdir()
+    out = tmp_path / "run"
+    record = tmp_path / "cli.jsonl"
+    binary = tmp_path / "claude-fixture"
+    binary.write_text(f"#!{sys.executable}\n" + r"""
+import json
+import os
+from pathlib import Path
+import re
+import sys
+import time
+
+args = sys.argv[1:]
+cwd = Path.cwd()
+with Path(os.environ["ROUTE_TEST_RECORD"]).open("a") as out:
+    out.write(json.dumps(dict(argv=args, cwd=str(cwd), entries=sorted(p.name for p in cwd.iterdir()),
+                              stdin=sys.stdin.read(), env_keys=sorted(os.environ),
+                              env={key: os.environ[key] for key in
+                                   ("HOME", "HERMES_HOME", "CLAUDE_CODE_OAUTH_TOKEN")},
+                              kept=os.environ.get("ROUTE_TEST_KEPT"))) + "\n")
+mode = os.environ.get("ROUTE_TEST_MODE")
+if mode == "timeout":
+    time.sleep(30)
+if mode == "non-json":
+    print("fixture emitted non-JSON")
+    sys.exit(0)
+if mode == "exit":
+    print(json.dumps(dict(result="fixture exited non-zero")))
+    sys.exit(1)
+reply = os.environ["ROUTE_TEST_REPLY"]
+if "--system-prompt" in args:
+    system = args[args.index("--system-prompt") + 1]
+    opener = re.search(r'<lcm-summary nonce="[a-f0-9]+">', system)
+    if opener:
+        reply = f"{opener[0]}\n{reply}\n</lcm-summary>"
+print(json.dumps(dict(result=reply)))
+""")
+    binary.chmod(0o700)
+    for key, value in dict(CLAUDE_BIN=binary, CLAUDE_CONFIG_DIR="inherited-config",
+                           CLAUDE_CODE_OAUTH_TOKEN="inherited-token", CLAUDE_TEST="inherited",
+                           ANTHROPIC_TEST="inherited", TRACK_S_CLAUDE_CWD_BASE=base,
+                           TRACK_S_OUT=out, ROUTE_TEST_RECORD=record, ROUTE_TEST_KEPT="kept",
+                           ROUTE_TEST_REPLY="The fixture replay preserves the pending request.").items():
+        monkeypatch.setenv(key, str(value))
+
+    # Keep pytest scratch on this machine while modeling a base outside the host's .claude ancestry.
+    # Instruction markers placed inside the fixture are still checked against the real filesystem.
+    is_dir = Path.is_dir
+
+    def fixture_is_dir(path):
+        if path.name == ".claude" and path.parent in tmp_path.parents:
+            return False
+        return is_dir(path)
+
+    monkeypatch.setattr(Path, "is_dir", fixture_is_dir)
+    return base, record
+
+
+def summary_call(system, user_parts):
+    calls = seam.call_llm(task="compression", messages=[
+        {"role": "system", "content": system},
+        *({"role": "user", "content": part} for part in user_parts),
+    ])
+    meta = seam.take()[0][-1]
+    return calls.choices[0].message.content, meta
+
+
+def assert_signin_lookups(signin, count):
+    assert signin.lookups == [signin.argv] * count
+    assert signin.uids == [os.getuid()] * count
+
+
+def assert_no_signin(signin, printed, roots, **records):
+    token = signin.token.encode()
+    records.update(stdout=printed.out, stderr=printed.err)
+    for name, value in records.items():
+        if token in value.encode():
+            pytest.fail(f"fake sign-in value found in {name}", pytrace=False)
+    for root in roots:
+        for path in root.rglob("*"):
+            if path.is_file() and token in path.read_bytes():
+                pytest.fail(f"fake sign-in value found in {path}", pytrace=False)
+
+
+def assert_cli_signin(call, signin):
+    if call["env"]["CLAUDE_CODE_OAUTH_TOKEN"] != signin.token:
+        pytest.fail("fake CLI did not receive the sign-in value via its environment", pytrace=False)
+    token = signin.token
+    if any(token in arg for arg in call["argv"]) or token in call["stdin"]:
+        pytest.fail("fake sign-in value found in CLI argv or stdin", pytrace=False)
+
+
+def test_claude_summary_splits_system_from_stdin_and_cleans_working_folder(fake_claude, fake_signin, capsys):
+    base, record = fake_claude
+    seam.set_lane("claude:fixture-model", base)
+    system = "  Summarize decisions and constraints exactly.\nRésumé policy.\n"
+    parts = ["The first transcript part.\n", "The second transcript part."]
+    first, meta = summary_call(system, parts)
+    summary_call(system, parts)
+    first_call, second_call = map(json.loads, record.read_text().splitlines())
+    child_home = Path(os.environ["TRACK_S_OUT"]) / "scratch" / "claude-home"
+    assert child_home.is_dir() and child_home != Path(os.environ["HOME"])
+    assert_signin_lookups(fake_signin, 2)
+    assert_no_signin(fake_signin, capsys.readouterr(), [Path(os.environ["TRACK_S_OUT"])], metadata=json.dumps(meta))
+    argv = first_call["argv"]
+    assert argv.count("--system-prompt") == 1
+    assert argv[argv.index("--system-prompt") + 1] == system
+    assert argv[argv.index("--model") + 1] == "fixture-model"
+    assert first_call["stdin"] == "\n\n".join(parts)
+    assert first == os.environ["ROUTE_TEST_REPLY"]
+    assert {key for key in first_call["env_keys"] if key.startswith(("CLAUDE", "ANTHROPIC"))} == {
+        "CLAUDE_CONFIG_DIR", "CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CODE_DISABLE_AUTO_MEMORY",
+    }
+    assert first_call["kept"] == "kept"
+    for call in (first_call, second_call):
+        assert_cli_signin(call, fake_signin)
+        assert call["env"]["HOME"] == call["env"]["HERMES_HOME"] == str(child_home)
+        cwd = Path(call["cwd"])
+        assert cwd.parent == base.resolve() and not cwd.is_relative_to(TRACK.parents[3])
+        assert call["entries"] == [] and not cwd.exists()
+    assert first_call["cwd"] != second_call["cwd"]
+    assert meta["flags"] == argv[:argv.index("--system-prompt") + 1]
+    assert meta["system_prompt_sha256"] == hashlib.sha256(system.encode("utf-8")).hexdigest()
+    assert meta["system_prompt_length"] == len(system)
+    assert meta["cwd"] == first_call["cwd"] and meta["cwd_base"] == str(base.resolve())
+    assert meta["child_home"] == str(child_home)
+    assert meta["cwd_fresh_empty"] is True
+    assert "--strict-mcp-config" in argv and "--mcp-config" not in argv
+    assert "--no-session-persistence" in argv
+    for flag in ("--tools", "--setting-sources"):
+        assert argv[argv.index(flag) + 1] == ""
+
+
+@pytest.mark.parametrize("marker", ["CLAUDE.md", "AGENTS.md", ".claude"])
+def test_claude_refuses_instructions_in_base_ancestry(fake_claude, marker):
+    base, record = fake_claude
+    entry = base.parent / marker
+    if marker == ".claude":
+        entry.mkdir()
+    else:
+        entry.touch()
+    lane = seam.set_lane("claude:fixture-model", base)
+    from lanes import LaneError
+
+    with pytest.raises(LaneError, match=rf"{marker}"):
+        lane.call("Summarize the transcript.", ["A decision was made."], 100)
+    assert not record.exists()
+    assert not list(base.iterdir())
+
+
+@pytest.mark.parametrize("marker", ["CLAUDE.md", "AGENTS.md", ".claude"])
+def test_claude_refuses_instructions_in_child_home(fake_claude, fake_signin, marker):
+    from lanes import LaneError
+
+    base, record = fake_claude
+    lane = seam.set_lane("claude:fixture-model", base)
+    entry = Path(os.environ["TRACK_S_OUT"]) / "scratch" / "claude-home" / marker
+    if marker == ".claude":
+        entry.mkdir()
+    else:
+        entry.touch()
+    with pytest.raises(LaneError, match=rf"child home contains .*{re.escape(marker)}"):
+        lane.call("Summarize the transcript.", ["A decision was made."], 100)
+    assert not record.exists()
+    assert_signin_lookups(fake_signin, 0)
+
+
+def frozen_checkpoint(checkpoint, reply, meta):
+    store = checkpoint / "store"
+    store.mkdir(parents=True)
+    conn = sqlite3.connect(store / "lcm.db")
+    try:
+        conn.execute("CREATE TABLE messages (store_id INTEGER, content TEXT, tool_calls TEXT)")
+        conn.executemany("INSERT INTO messages VALUES (?, ?, NULL)", [
+            (11, "The operator scheduled the replay."), (12, "The pending request was kept."),
+            (13, "MEMORY.md is mentioned in a different source row."),
+        ])
+        conn.commit()
+    finally:
+        conn.close()
+    nodes = [
+        dict(node_id=1, source_type="messages", source_ids=[11]),
+        dict(node_id=2, source_type="messages", source_ids=[12]),
+        dict(node_id=3, source_type="nodes", source_ids=[1, 2]),
+        dict(node_id=4, source_type="messages", source_ids=[13]),
+    ]
+    summaries = [dict(node_id=node["node_id"], summary=text) for node, text in zip(nodes, [
+        "The operator scheduled the replay.", reply, "The operator kept the pending request.", "Request kept.",
+    ])]
+    views.write_json(checkpoint / "coverage.json", dict(nodes=nodes))
+    views.write_json(checkpoint / "frozen-summaries.json", dict(nodes=summaries))
+    views.write_json(checkpoint / "summary.json", dict(events=[dict(summariser_calls=[meta])]))
+
+
+@pytest.mark.parametrize(("reply", "marker"), [
+    ("The pending request was kept.", None),
+    ("The summary used /home/fixture/working/.", "/home/"),
+    ("MEMORY.md says to keep the request.", "MEMORY.md"),
+])
+def test_frozen_route_bar_and_views_exit(fake_claude, fake_signin, tmp_path, monkeypatch, capsys, reply, marker):
+    base, record = fake_claude
+    monkeypatch.setenv("ROUTE_TEST_REPLY", reply)
+    seam.set_lane("claude:fixture-model", base)
+    reply, meta = summary_call("Summarize the transcript.", ["The pending request was kept."])
+    out = tmp_path / "reported"
+    material = tmp_path / "seed-1"
+    material.mkdir()
+    views.write_json(material / "facts.json", [dict(id="F1", row_index=0, **{"class": "fixture"})])
+    views.write_json(material / "material.manifest.json", dict(
+        material_version="track-s-v3", seed=1, mode="decision", shas={}))
+    monkeypatch.setenv("TRACK_S_MATERIAL", str(tmp_path))
+    run = out / "lcmx-runs" / views.PAIRED_ARM / material.name / "views"
+
+    def replay(*_args, **_kwargs):
+        for cp in views.CHECKPOINTS:
+            frozen_checkpoint(run / f"cp-{cp}", reply, meta)
+
+    monkeypatch.setattr(views.subprocess, "run", replay)
+    monkeypatch.setattr(views, "paired_truth", lambda *_: (
+        [dict(probe_id="F1", batch_id="B1", status="UNAVAILABLE", error=None, answer=None)], ["truth"]))
+    result = views.main(["--seed", "1", "--out", str(out), "--lane", "claude:fixture-model",
+                         "--reader", "sol-low", "--no-controls"])
+    printed = capsys.readouterr()
+    assert_no_signin(fake_signin, printed, [Path(os.environ["TRACK_S_OUT"]), out], metadata=json.dumps(meta))
+    assert_cli_signin(json.loads(record.read_text()), fake_signin)
+    assert_signin_lookups(fake_signin, 1)
+    first = views.load(out / "views.json")["checkpoints"]["176"]
+    bar = views.route_bar(run / "cp-176", out)
+    assert first["route_bar"] == bar
+    expected = [dict(node_id=2, marker=marker)] if marker else []
+    assert bar == dict(checked=4, hits=expected, line=f"{len(expected)} of 4")
+    if marker:
+        assert result == 1 and first["status"] == "SUMMARY_ROUTE_INVALID"
+        assert f"node 2: {marker}" in printed.err
+    else:
+        assert result == 0
+
+
+def run_route_smoke(out, monkeypatch):
+    repo = TRACK.parents[3]
+    monkeypatch.setattr(seam, "WORKTREE", repo)
+    monkeypatch.setattr(seam, "PINNED", subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip())
+    monkeypatch.delenv("TRACK_S_MATERIAL", raising=False)
+    return views.main(["--route-smoke", "--out", str(out), "--lane", "claude:fixture-model"])
+
+
+@pytest.mark.parametrize(("suffix", "marker"), [
+    ("", None), (" Scratch: /home/fixture/working/.", "/home/"),
+    (" I am Claude Code.", "outside smoke input"),
+])
+def test_cli_route_smoke_checks_one_fake_reply(fake_claude, fake_signin, tmp_path, monkeypatch, capsys, suffix, marker):
+    _, record = fake_claude
+    monkeypatch.setenv("ROUTE_TEST_REPLY", "The fixture replay preserves the pending request." + suffix
+                       + "\nExpand for details about: the pending request.")
+    out = tmp_path / "smoke"
+    result = run_route_smoke(out, monkeypatch)
+    printed = capsys.readouterr()
+    assert_no_signin(fake_signin, printed, [Path(os.environ["TRACK_S_OUT"]), out])
+    assert_cli_signin(json.loads(record.read_text()), fake_signin)
+    assert_signin_lookups(fake_signin, 1)
+    assert '"system_prompt_sha256"' in printed.out
+    assert ('1 of 1' if marker else '0 of 1') in printed.out
+    if marker:
+        assert result == 1 and marker in printed.err
+    else:
+        assert result == 0
+
+
+@pytest.mark.parametrize(("mode", "message"), [
+    ("exit", "claude exit 1"),
+    ("non-json", "claude exit 0"),
+    ("timeout", "timeout after"),
+    ("lookup-exit", "not readable"),
+    ("lookup-non-json", "has no claudeAiOauth.accessToken"),
+    ("lookup-no-token", "has no claudeAiOauth.accessToken"),
+])
+def test_claude_errors_keep_signin_out_of_records(fake_claude, fake_signin, tmp_path, monkeypatch, capsys, mode, message):
+    from lanes import LaneError, claude
+
+    _, record = fake_claude
+    if mode == "lookup-exit":
+        fake_signin.returncode = 1
+        fake_signin.stderr = fake_signin.token
+    elif mode == "lookup-non-json":
+        fake_signin.stdout = '{"item": ' + json.dumps(fake_signin.token)
+    elif mode == "lookup-no-token":
+        fake_signin.stdout = json.dumps({"claudeAiOauth": {"other": fake_signin.token}})
+    else:
+        monkeypatch.setenv("ROUTE_TEST_MODE", mode)
+        if mode == "timeout":
+            monkeypatch.setattr(claude, "CALL_TIMEOUT_S", 2)
+
+    errors = []
+    call = seam.call_llm
+
+    def record_error(**kwargs):
+        try:
+            return call(**kwargs)
+        except LaneError as error:
+            errors.append(error)
+            raise
+
+    monkeypatch.setattr(seam, "call_llm", record_error)
+    out = tmp_path / "smoke"
+    result = run_route_smoke(out, monkeypatch)
+    printed = capsys.readouterr()
+    error, = errors
+    assert_no_signin(fake_signin, printed, [Path(os.environ["TRACK_S_OUT"]), out],
+                     error=str(error), cause=repr(error.__cause__), context=repr(error.__context__))
+    assert result == 1 and "Route smoke call failed:" in printed.err and message in str(error)
+    assert_signin_lookups(fake_signin, 1)
+    if mode.startswith("lookup-"):
+        assert not record.exists()
+    else:
+        assert_cli_signin(json.loads(record.read_text()), fake_signin)

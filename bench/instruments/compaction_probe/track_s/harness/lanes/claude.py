@@ -3,23 +3,30 @@ passed only in the child's env (never printed/logged/written) — the `reference
 from __future__ import annotations
 
 import getpass
+import hashlib
 import json
 import os
+import pwd
+import shutil
 import subprocess
+import tempfile
 import time
 from pathlib import Path
 
-from . import CALL_TIMEOUT_S, Lane, LaneError, Reply, flat_prompt, scratch_dir
+from . import CALL_TIMEOUT_S, Lane, LaneError, Reply
 
 MODEL = "claude-opus-5-5"
+
+
 def _binary() -> str:
     """Use the caller's CLI selection or its PATH executable."""
     return os.environ.get("CLAUDE_BIN") or "claude"
 
 
 def _oauth_token() -> str:
+    keychain = Path(pwd.getpwuid(os.getuid()).pw_dir) / "Library" / "Keychains" / "login.keychain-db"
     raw = subprocess.run(["security", "find-generic-password", "-s", "Claude Code-credentials",
-                          "-a", getpass.getuser(), "-w"], capture_output=True, text=True, timeout=20)
+                          "-a", getpass.getuser(), "-w", str(keychain)], capture_output=True, text=True, timeout=20)
     if raw.returncode != 0:
         raise LaneError("keychain item 'Claude Code-credentials' not readable")
     try:
@@ -28,27 +35,59 @@ def _oauth_token() -> str:
         raise LaneError("keychain item has no claudeAiOauth.accessToken")
 
 
+def _cwd_base() -> Path:
+    base = Path(os.environ.get("TRACK_S_CLAUDE_CWD_BASE") or tempfile.gettempdir()).resolve()
+    for folder in (base, *base.parents):
+        for marker in ("CLAUDE.md", "AGENTS.md"):
+            if (folder / marker).exists():
+                raise LaneError(f"Claude working directory would inherit {folder / marker}")
+        if (folder / ".claude").is_dir():
+            raise LaneError(f"Claude working directory would inherit {folder / '.claude'}")
+    return base
+
+
 class ClaudeLane(Lane):
     name = "claude"
 
     def __init__(self):
-        self.cfg = Path(os.environ["TRACK_S_OUT"]).resolve() / "scratch" / "claude-config"
+        scratch = Path(os.environ["TRACK_S_OUT"]).resolve() / "scratch"
+        self.cfg = scratch / "claude-config"
         self.cfg.mkdir(parents=True, exist_ok=True)
         (self.cfg / "settings.json").write_text("{}\n")
+        self.home = scratch / "claude-home"
+        self.home.mkdir(exist_ok=True)
         self.bin = _binary()
 
     def _call(self, system, user_parts, max_tokens) -> Reply:
+        for marker in ("CLAUDE.md", "AGENTS.md", ".claude"):
+            entry = self.home / marker
+            if entry.exists() or entry.is_symlink():
+                raise LaneError(f"Claude child home contains {entry}")
+        base = _cwd_base()
         env = {k: v for k, v in os.environ.items() if not k.startswith(("CLAUDE", "ANTHROPIC"))}
+        env.update(HOME=str(self.home), HERMES_HOME=str(self.home))
         env["CLAUDE_CONFIG_DIR"] = str(self.cfg)
         env["CLAUDE_CODE_OAUTH_TOKEN"] = _oauth_token()
-        cmd = [self.bin, "-p", "--model", MODEL, "--tools", "", "--strict-mcp-config",
-               "--no-session-persistence", "--output-format", "json"]
+        env["CLAUDE_CODE_DISABLE_AUTO_MEMORY"] = "1"
+        flags = ["-p", "--model", MODEL, "--tools", "", "--strict-mcp-config",
+                 "--no-session-persistence", "--setting-sources", "", "--safe-mode",
+                 "--output-format", "json", "--system-prompt"]
+        system = system if system is not None else ""
         t0 = time.monotonic()
         try:
-            p = subprocess.run(cmd, cwd=scratch_dir(self.name), input=flat_prompt(system, user_parts),
-                               capture_output=True, text=True, env=env, timeout=CALL_TIMEOUT_S)
+            cwd = Path(tempfile.mkdtemp(prefix="track-s-claude-", dir=base))
+        except OSError as exc:
+            raise LaneError(f"cannot create Claude working directory under {base}: {exc.strerror}") from exc
+        try:
+            fresh_empty = not any(cwd.iterdir())
+            if not fresh_empty:
+                raise LaneError("new Claude working directory is not empty")
+            p = subprocess.run([self.bin, *flags, system], cwd=cwd, input="\n\n".join(user_parts),
+                               capture_output=True, encoding="utf-8", env=env, timeout=CALL_TIMEOUT_S)
         except subprocess.TimeoutExpired:
             raise LaneError(f"timeout after {CALL_TIMEOUT_S}s", CALL_TIMEOUT_S)
+        finally:
+            shutil.rmtree(cwd)
         dt = round(time.monotonic() - t0, 2)
         try:
             out = json.loads(p.stdout)
@@ -58,4 +97,7 @@ class ClaudeLane(Lane):
             raise LaneError(f"claude exit {p.returncode}: {str(out.get('result'))[:300]}", dt)
         return Reply(out.get("result") or "", {
             "lane_model": MODEL, "latency_s": dt, "cli": self.bin, "max_tokens_enforced": False,
+            "flags": flags, "system_prompt_sha256": hashlib.sha256(system.encode("utf-8")).hexdigest(),
+            "system_prompt_length": len(system), "cwd": str(cwd), "cwd_base": str(base),
+            "cwd_fresh_empty": fresh_empty, "child_home": str(self.home),
             "usage": out.get("usage"), "models_used": list((out.get("modelUsage") or {}).keys())})

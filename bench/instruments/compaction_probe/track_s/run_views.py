@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter
+from contextlib import closing
+from functools import cache
 import hashlib
 import json
 from math import isfinite
@@ -11,6 +13,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import sqlite3
 from statistics import median
 import subprocess
 import sys
@@ -25,6 +28,15 @@ from scorer.score_s import normalize, score
 KIT = Path(__file__).resolve().parent
 CHECKPOINTS = (176, 304)
 OPEN = PAIRED_VIEWS[-1]
+OPERATOR_MARKERS = ("CLAUDE.md", "AGENTS.md", "evidence files", "session-notes", "artifacts/", "operator", "MEMORY.md")
+MACHINE_PATHS = ("/Users/", "/home/", "/private/", "/var/folders/", "/tmp/")
+PAYLOAD_REF = re.compile(r"\[(?:Externalized|GC'd externalized) (?:tool output|payload):.*?;\s*ref=([^;\]\s]+)\]")
+SMOKE_SEGMENT = (
+    "[USER]: The fixture replay preserves the pending request.\n"
+    "[ASSISTANT]: Offline fixture replay preserves the chronological session and its pending request. "
+    "This is a model-free wiring summary.\n"
+    "[USER]: The pending request is to keep the blue ledger closed."
+)
 
 
 def load(path):
@@ -37,6 +49,128 @@ def digest(path):
 
 def write_json(path, value):
     path.write_text(json.dumps(value, indent=2, ensure_ascii=False) + "\n")
+
+
+def operator_markers(text):
+    text = text.casefold()
+    return {marker for marker in OPERATOR_MARKERS if marker.casefold() in text}
+
+
+def scan_route(text, sources, calls, run_root):
+    paths = {str(run_root): "run root"}
+    for call in calls:
+        for key, label in (("cwd", "summariser cwd"), ("cwd_base", "summariser cwd base")):
+            if value := call.get(key):
+                paths[value] = label
+    hits = [label for path, label in paths.items() if re.search(rf"(?<![\w/]){re.escape(path)}(?![\w-])", text)]
+    hits.extend(prefix for prefix in MACHINE_PATHS if re.search(rf"(?<![\w/]){re.escape(prefix)}", text))
+    markers = operator_markers(text) - sources
+    return hits + [marker for marker in OPERATOR_MARKERS if marker in markers]
+
+
+def covered_operator_markers(checkpoint, node_ids):
+    """Resolve each frozen node through its children to the snapshot's original message rows."""
+    nodes = {node["node_id"]: node for node in load(checkpoint / "coverage.json")["nodes"]}
+    store = checkpoint / "store"
+    db = (store / "lcm.db").resolve().as_uri() + "?mode=ro&immutable=1"
+    with closing(sqlite3.connect(db, uri=True)) as conn:
+        @cache
+        def message_markers(store_id):
+            row = conn.execute("SELECT content, tool_calls FROM messages WHERE store_id = ?", (store_id,)).fetchone()
+            if row is None:
+                return set()
+            content, tool_calls = row
+            markers = operator_markers(content or "") | operator_markers(tool_calls or "")
+            if match := PAYLOAD_REF.search(content or ""):
+                ref = match[1]
+                payload = store / "hermes-home" / "lcm-large-outputs" / ref
+                if Path(ref).name == ref and payload.is_file():
+                    markers |= operator_markers(load(payload).get("content") or "")
+            return markers
+
+        @cache
+        def node_markers(node_id):
+            node = nodes[node_id]
+            resolve = node_markers if node["source_type"] == "nodes" else message_markers
+            return set().union(*(resolve(source) for source in node["source_ids"]))
+
+        return {node_id: node_markers(node_id) for node_id in node_ids}
+
+
+def route_bar_result(checked, hits):
+    return dict(checked=checked, hits=hits, line=f"{len({hit['node_id'] for hit in hits})} of {checked}")
+
+
+def route_bar(checkpoint, run_root):
+    frozen = checkpoint / "frozen-summaries.json"
+    if not frozen.is_file():
+        return route_bar_result(0, [])
+    nodes = load(frozen)["nodes"]
+    source_checks = [node["node_id"] for node in nodes if operator_markers(node["summary"])]
+    sources = covered_operator_markers(checkpoint, source_checks) if source_checks else {}
+    summary = checkpoint / "summary.json"
+    calls = [call for event in load(summary).get("events", []) for call in event.get("summariser_calls", [])] if summary.is_file() else []
+    hits = [dict(node_id=node["node_id"], marker=marker)
+            for node in nodes
+            for marker in scan_route(node["summary"], sources.get(node["node_id"], set()), calls, run_root)]
+    return route_bar_result(len(nodes), hits)
+
+
+def print_route_hits(label, bar):
+    for hit in bar["hits"]:
+        print(f"{label} node {hit['node_id']}: {hit['marker']}", file=sys.stderr)
+
+
+def smoke_text_grounded(text, system, nonce):
+    """The fixed smoke permits extractive lines from the policy or synthetic segment."""
+    lines = text.strip().splitlines()
+    if (len(lines) < 4 or lines[0] != f'<lcm-summary nonce="{nonce}">' or lines[-1] != "</lcm-summary>"
+            or not lines[-2].startswith("Expand for details about:")):
+        return False
+
+    def words(value):
+        return " ".join(re.findall(r"\w+", value.casefold()))
+
+    sources = [f" {words(value)} " for value in (system, SMOKE_SEGMENT)]
+    body = [words(line.removeprefix("Expand for details about:")) for line in lines[1:-1] if line.strip()]
+    return bool(body) and all(line and any(f" {line} " in source for source in sources) for line in body)
+
+
+def route_smoke(lane, arm, out):
+    product = seam.load_engine(arm, allow_bench_edits=True)
+    config = product.config.LCMConfig()
+    env = arm["env"] or {}
+    budget = int(env.get("LCM_LEAF_TARGET_MAX_TOKENS", config.leaf_target_max_tokens))
+    version = int(env.get("LCM_SUMMARY_PROMPT_VERSION", config.summary_prompt_version))
+    prompt = product.escalation._build_l1_prompt(
+        SMOKE_SEGMENT, budget, depth=0, prompt_version=version,
+        custom_instructions=env.get("LCM_CUSTOM_INSTRUCTIONS", config.custom_instructions))
+    messages, nonce = product.escalation._summary_contract_messages(prompt)
+    system = messages[0]["content"]
+    previous_out = os.environ.get("TRACK_S_OUT")
+    os.environ["TRACK_S_OUT"] = str(out)
+    seam.take()
+    try:
+        seam.set_lane(lane, out / "scratch", default_effort="low")
+        response = seam.call_llm(task="compression", messages=messages, max_tokens=budget * (3 if version == 2 else 2))
+    except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
+        print(f"Route smoke call failed: {exc}", file=sys.stderr)
+        return 1
+    finally:
+        calls, _ = seam.take()
+        if previous_out is None:
+            del os.environ["TRACK_S_OUT"]
+        else:
+            os.environ["TRACK_S_OUT"] = previous_out
+    text = response.choices[0].message.content
+    markers = scan_route(text, operator_markers(SMOKE_SEGMENT), calls, out)
+    if not smoke_text_grounded(text, system, nonce):
+        markers.append("outside smoke input or invalid summary envelope")
+    bar = route_bar_result(1, [dict(node_id="smoke", marker=marker) for marker in markers])
+    print(json.dumps(calls[0], sort_keys=True))
+    print(bar["line"])
+    print_route_hits("route smoke", bar)
+    return int(bool(markers))
 
 
 def paired_truth(directory, checkpoint, material_sha, snapshot_sha):
@@ -393,6 +527,11 @@ def report_checkpoint(run, material, material_sha, facts, out, checkpoint, basel
     open_name = f"{arm}-open"
     open_names = open_names or (open_name,)
     cp = f"cp-{checkpoint}"
+    bar = route_bar(run / cp, out)
+    print_route_hits(cp, bar)
+    if bar["hits"]:
+        failed = failed_checkpoint(facts, ValueError("SUMMARY_ROUTE_INVALID"), open_names, arm, controls)
+        return dict(failed, status="SUMMARY_ROUTE_INVALID", route_bar=bar)
     snap = digest(run / cp / "store" / "lcm.db")
     views = dict.fromkeys((*controls, arm, *open_names))
     scored, truth, open_tools = {}, None, {}
@@ -463,7 +602,7 @@ def report_checkpoint(run, material, material_sha, facts, out, checkpoint, basel
     if open_names == (open_name,):
         open_tools, flips = open_tools.get(open_name, {}), flips[open_name]
     truth_sha = hashlib.sha256(json.dumps(truth).encode()).hexdigest() if truth is not None else None
-    return dict(snapshot_sha256=snap, truth_sha256=truth_sha,
+    return dict(snapshot_sha256=snap, truth_sha256=truth_sha, route_bar=bar,
                 views=views, open_tools=open_tools, flips=flips, plain_baseline=comparison,
                 **(safe_checkpoint_loss(run, cp, arm, open_names, controls, facts, scored, right_by_view,
                                         classes_by_view) if coverage else {}))
@@ -539,6 +678,9 @@ def markdown(report):
         out.append("| Facts not scored | " + " | ".join(unscored) + " |")
     for cp, data in report["checkpoints"].items():
         out.extend(["", f"## Checkpoint {cp}", ""])
+        if bar := data.get("route_bar"):
+            out.append(f"- Summary route bar: {bar['line']}.")
+            out.extend(f"  - Node {hit['node_id']}: {hit['marker']}" for hit in bar["hits"])
         baseline = data["plain_baseline"]
         if baseline and baseline.get("status") == "SKIPPED":
             out.append(f"- Plain baseline comparison skipped. {baseline['reason']}")
@@ -717,12 +859,13 @@ def read_guidance(ap, values, include_policy, open_name=OPEN):
 
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--seed", type=int, required=True)
+    ap.add_argument("--seed", type=int)
     ap.add_argument("--out", type=Path, required=True)
+    ap.add_argument("--route-smoke", action="store_true", help="send one fixed summary request without replay or readers")
     ap.add_argument("--arm", choices=PAIRED_ARMS, help=f"paired store arm (default: {PAIRED_ARM})")
     ap.add_argument("--no-controls", action="store_true", help="skip the C0 and C1 readers")
     ap.add_argument("--lane", required=True, help="fake, codex-sol, codex:<model>[:<effort>], or claude:<model>")
-    ap.add_argument("--reader", choices=("fake", "oracle", "sol-low"), required=True)
+    ap.add_argument("--reader", choices=("fake", "oracle", "sol-low"))
     ap.add_argument("--baseline", type=Path,
                     help="standalone directory with score-176.json and score-304.json, or paired output with views.json")
     ap.add_argument("--reference-compression", type=Path, metavar="PATH",
@@ -734,6 +877,8 @@ def main(argv=None):
                     help="score a previous run's stored outputs (its --out directory) under this driver without "
                          "replaying; the stored arm settings, summary route and material must equal this run's")
     args = ap.parse_args(argv)
+    if not args.route_smoke and (args.seed is None or args.reader is None):
+        ap.error("--seed and --reader are required for replay")
     try:
         summary_route = seam.lane_route(args.lane, default_effort="low")
     except ValueError as exc:
@@ -753,6 +898,8 @@ def main(argv=None):
     except FileExistsError:
         print(f"{out}: output path already exists. Use a fresh output directory.", file=sys.stderr)
         return 1
+    if args.route_smoke:
+        return route_smoke(args.lane, resolve_arm(args.arm), out)
     report = dict(seed=args.seed, lane=args.lane, reader=args.reader, material_sha256=None, checkpoints={})
     if arm_selected or args.no_controls:
         report["arm"] = args.arm
@@ -788,7 +935,8 @@ def main(argv=None):
     write_json(out / "views.json", report)
     (out / "views.md").write_text(markdown(report))
     statuses = {view["status"] for data in report["checkpoints"].values() for view in data["views"].values()}
-    if report.get("error") or statuses - {"OK", "UNAVAILABLE", "PARTIAL"}:
+    invalid_route = any(data.get("status") == "SUMMARY_ROUTE_INVALID" for data in report["checkpoints"].values())
+    if invalid_route or report.get("error") or statuses - {"OK", "UNAVAILABLE", "PARTIAL"}:
         return 1
     return 3 if "PARTIAL" in statuses else 0
 
@@ -797,7 +945,7 @@ def failed_checkpoint(facts, exc, open_names, arm, controls):
     views = {name: failed_view(facts, exc) for name in (*controls, arm, *open_names)}
     for name in open_names:
         views[name]["second_pass"] = second_pass_summary(())
-    return dict(snapshot_sha256=None, truth_sha256=None,
+    return dict(snapshot_sha256=None, truth_sha256=None, route_bar=route_bar_result(0, []),
                 views=views,
                 open_tools={}, flips=None if open_names == (f"{arm}-open",) else dict.fromkeys(open_names), plain_baseline=None)
 
