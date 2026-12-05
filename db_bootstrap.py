@@ -367,6 +367,7 @@ _V5_CORE_TABLE_COLUMNS: dict[str, frozenset[str]] = {
 _V5_CORE_TOLERATED_COLUMNS = {"messages": frozenset({"sender_id", "sender_source"})}
 _V5_CORE_OPTIONAL_COLUMNS: dict[str, frozenset[str]] = {
     "messages": frozenset({"ingested_at", "observed_at", "observed_at_source"}),
+    "summary_nodes": frozenset({"event_earliest_at", "event_latest_at", "event_span_state"}),
 }
 
 # Core FTS5 virtual tables: presence is enough — their column layout is owned by
