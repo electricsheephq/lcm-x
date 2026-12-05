@@ -29,7 +29,10 @@ _LEGACY_OWNERS = {
 
 
 @pytest.mark.parametrize(
-    "shape", ["verified", "non-engine-uid", "past-frontier", "foreign-conversation", "no-leaf", *_LEGACY_OWNERS],
+    "shape", [
+        "verified", "non-engine-uid", "past-frontier", "foreign-conversation", "no-leaf",
+        *_LEGACY_OWNERS, "provisional-session-owner", "provisional-predecessor-owner",
+    ],
 )
 def test_rekeyed_summary_head_lineage(tmp_path, monkeypatch, caplog, shape):
     def stamped_turn(tag, stamp, *, tool=False):
@@ -88,6 +91,13 @@ def test_rekeyed_summary_head_lineage(tmp_path, monkeypatch, caplog, shape):
             frontier = pair[-1]
         writer._last_compacted_store_id = frontier
         short = {"role": "user", "content": _summary_part_text(nodes[-1])}
+        if shape == "verified":
+            first = nodes[0]
+            nested_id = writer._dag.add_node(SummaryNode(
+                session_id="S", depth=1, source_type="nodes", source_ids=[first.node_id],
+                summary=first.summary, token_count=first.token_count,
+            ))
+            nodes[0] = writer._dag.get_node(nested_id)
         if shape == "foreign-conversation":
             extra_node = SummaryNode(
                 session_id="S", source_ids=[foreign_id], summary="Additional summary part.", token_count=12,
@@ -157,9 +167,9 @@ def test_rekeyed_summary_head_lineage(tmp_path, monkeypatch, caplog, shape):
         occurrences, v4 = writer._replay_occurrences(replay)
         assert v4 and occurrences[0][0].generated_span is None
 
+        conn = writer._store.connection
         if shape in _LEGACY_OWNERS:
             legacy_owner = _LEGACY_OWNERS[shape]
-            conn = writer._store.connection
             try:
                 conn.execute("UPDATE messages SET conversation_id = ? WHERE store_id = ?", (legacy_owner, local_ids[0]))
                 conn.commit()
@@ -167,6 +177,17 @@ def test_rekeyed_summary_head_lineage(tmp_path, monkeypatch, caplog, shape):
                 if legacy_owner is not None:
                     raise
                 pytest.skip("this schema refuses a NULL conversation id")
+        elif shape in {"provisional-session-owner", "provisional-predecessor-owner"}:
+            owner = "S"
+            if shape == "provisional-predecessor-owner":
+                owner = "prior-S"
+                writer._record_rotation_predecessor("S", owner)
+                assert writer._rotation_predecessor_session_ids("S") == [owner]
+            conn.execute(
+                "UPDATE messages SET conversation_id = ?, session_id = ? WHERE store_id = ?",
+                (owner, owner, local_ids[0]),
+            )
+            conn.commit()
 
         before = _rows(writer)
         coverage_before = Counter(_covered(writer))
@@ -198,6 +219,8 @@ def test_rekeyed_summary_head_lineage(tmp_path, monkeypatch, caplog, shape):
             assert _frontier(writer) == frontier and Counter(_covered(writer)) == coverage_before
             return
 
+        stored_rows_sql = "SELECT store_id, * FROM messages ORDER BY store_id"
+        stored_before = conn.execute(stored_rows_sql).fetchall()
         retries = []
         skipped_head = False
         for _ in range(3):
@@ -206,17 +229,20 @@ def test_rekeyed_summary_head_lineage(tmp_path, monkeypatch, caplog, shape):
             writer.compress(deepcopy(replay), current_tokens=2_000, force=True)
             skipped_head |= "LCM skipped a DAG-verified summary head" in caplog.text
             retries.append(next(line for line in caplog.messages if line.startswith("LCM compaction stop:")))
-            assert _rows(writer) == before
+            assert conn.execute(stored_rows_sql).fetchall() == stored_before
             if len(retries) == 1:
                 assert "after an unadopted compaction commit or another engine's end" in caplog.text
-                assert any(node.depth == 1 for node in writer._dag.get_session_nodes("S"))
+                assert any(
+                    node.depth == 1 and node.node_id not in node_ids
+                    for node in writer._dag.get_session_nodes("S")
+                )
                 end, node_ids = writer._verified_lcm_summary_prefix(head["content"])
                 assert end == len(head["content"]) and node_ids == [node.node_id for node in nodes]
             if _frontier(writer) > frontier:
                 break
 
         assert Counter(_covered(writer)) == Counter(
-            row["store_id"] for row in before if row["store_id"] <= _frontier(writer)
+            store_id for store_id, *_ in stored_before if store_id <= _frontier(writer)
         )
         assert _frontier(writer) > frontier, f"frontier stayed at {frontier}: {retries}"
         assert skipped_head
