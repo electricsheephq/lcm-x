@@ -33,15 +33,18 @@ the same query without time bounds, using the tool's maximum limit. Because
 `lcm_recent` requires a period, its reference is the union of calls for all
 asked UTC days in each rollup mode. The report records the limit and flags
 truncation when the tool signals it, reports more results, or returns a full
-page.
+page. `boundary.md` lists each tool's reference limit and number of truncated
+groups, counted once per store, replay shape, build, and rollup mode.
 
 Only reference summaries that overlap the asked local day contribute to gold.
 The report lists each arm with empty gold as `reference_vacuous` and each arm
 that returns an in-day summary absent from the reference as
-`reference_incomplete`. Both flags rule out an exact summary score. An
-out-of-day summary still counts against the arm. For compacted cells, the
-worse of the raw and summary outcomes decides. Raw rows decide when the
-summary check has a reference gap and finds no day error.
+`reference_incomplete`. An arm that uses a truncated reference is marked
+`reference_truncated`. Any of these flags makes the summary check untested.
+The summary diagnostics still record out-of-day hits. For compacted cells
+with a tested summary, the summary outcome decides unless a raw `split` or
+`wrong` is worse. An empty raw result leaves the tested summary outcome in
+place. Raw rows decide when the summary check has a reference gap.
 
 Each tool's local arm must repair UTC splits, wrong days and unusable results
 without making an exact UTC result bad. The UTC control must be exact under

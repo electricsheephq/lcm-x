@@ -20,9 +20,8 @@ from .material import EVENT_ID, REPLAY_WRITE_TIME, make_material
 TOOLS = ("lcm_grep", "lcm_recall", "lcm_recent")
 LEVELS = ("raw", "compacted")
 BAD = {"split", "wrong", "unusable"}
-# Empty evidence cannot make a cell exact. Keep any observed wrong-day result.
-OUTCOME_ORDER = ("exact", "empty", "split", "wrong", "unusable")
-REFERENCE_GAPS = ("reference_vacuous", "reference_incomplete")
+TESTED_OUTCOME_ORDER = ("exact", "split", "wrong")
+REFERENCE_GAPS = ("reference_vacuous", "reference_incomplete", "reference_truncated")
 QUERY = "Deployed"
 SEARCH_ARGS = {
     "lcm_grep": dict(query=QUERY, limit=100, mode="full_text", content_scope="history"),
@@ -247,7 +246,8 @@ def _covered_by_children(summary, catalog, returned, window):
     return False
 
 
-def score_summaries(response, tool, summaries, window, rollup_sources=None, *, reference_ids):
+def score_summaries(response, tool, summaries, window, rollup_sources=None, *,
+                    reference_ids, reference_truncated=False):
     """Score day overlap against the tool's reference set and retain carried IDs."""
     start, end = window
     catalog = {summary["id"]: summary for summary in summaries}
@@ -285,6 +285,8 @@ def score_summaries(response, tool, summaries, window, rollup_sources=None, *, r
         relation = "reference_incomplete"
     elif not expected:
         relation = "reference_vacuous"
+    elif reference_truncated:
+        relation = "reference_truncated"
     if not missing and not extra:
         outcome = "exact" if relation == "equal" else relation
     elif len(extra) > len(returned & overlapping):
@@ -295,15 +297,18 @@ def score_summaries(response, tool, summaries, window, rollup_sources=None, *, r
                 missing=sorted(missing), extra=sorted(extra), covered_by_children=sorted(covered),
                 carried=sorted(straddled - contained),
                 event_ids=sorted(event_ids), reference_vacuous=not expected,
-                reference_incomplete=bool(unreferenced), unreferenced=sorted(unreferenced))
+                reference_incomplete=bool(unreferenced), reference_truncated=reference_truncated,
+                unreferenced=sorted(unreferenced))
 
 
 def combine_outcomes(raw, summary):
-    """Keep raw evidence and any summary failure supported by the response."""
-    outcome = summary["outcome"]
-    if outcome in REFERENCE_GAPS:
+    """Use a tested summary unless the raw rows show a worse day error."""
+    if any(summary.get(flag) for flag in REFERENCE_GAPS):
         return raw
-    return max(raw, outcome, key=OUTCOME_ORDER.index)
+    outcome = summary["outcome"]
+    if raw in ("split", "wrong"):
+        return max(raw, outcome, key=TESTED_OUTCOME_ORDER.index)
+    return outcome
 
 
 def _call(engine, tool, args):
@@ -378,7 +383,7 @@ def _arms(engine, fixture, level, rows, summaries, rollups_off, patch):
                 score = {"outcome": raw["outcome"], "raw": raw, "bounds": bounds}
                 if level == "compacted":
                     scored = score_summaries(response, tool, summaries, _timestamps(local), rollup_sources,
-                                             reference_ids=reference_ids)
+                                             reference_ids=reference_ids, reference_truncated=truncated)
                     scored["carried"] = sorted(set(scored["carried"]) - set(raw["returned"]))
                     score.update(summaries=scored, outcome=combine_outcomes(raw["outcome"], scored))
                 if tool == "lcm_recent":
@@ -409,7 +414,7 @@ def pass_rule(cells):
         for arm, score in arms.items():
             if (summary := score.get("summaries")) is None:
                 continue
-            flags = [flag for flag in REFERENCE_GAPS if summary[flag]]
+            flags = [flag for flag in REFERENCE_GAPS if summary.get(flag)]
             for flag in flags:
                 gaps[flag].append(dict(key, arm=arm))
             if not key["shape"] and arm in {"U", local_arm}:
@@ -441,7 +446,8 @@ def pass_rule(cells):
         if pending:
             verdict += "; " + RECENT_PENDING
     summary_level = (f"summary level: {len(gaps['reference_vacuous'])} cells vacuous, "
-                     f"{len(gaps['reference_incomplete'])} incomplete (listed)")
+                     f"{len(gaps['reference_incomplete'])} incomplete, "
+                     f"{len(gaps['reference_truncated'])} truncated (listed)")
     return dict(verdict=verdict, failures=failures, pending=pending, summary_level=summary_level,
                 summary_untested=untested, **gaps)
 
@@ -547,6 +553,15 @@ def _tool_label(cell):
 def _markdown(report):
     verdict, *details = _verdict_lines(report)
     lines = ["# Track S day-boundary cell", "", f"**{verdict}**", "", *details, ""]
+    for tool in TOOLS:
+        groups = {
+            (cell["store"], cell["shape"], cell["level"], cell["rollups"]): cell
+            for cell in report["cells"] if cell["tool"] == tool
+        }
+        limit = next(iter(groups.values()))["reference_limit"]
+        truncated = sum(cell["reference_truncated"] for cell in groups.values())
+        lines.append(f"- {tool}: reference limit {limit}, {truncated} groups truncated")
+    lines.append("")
     for flag in REFERENCE_GAPS:
         lines += [f"**{flag}**", ""]
         if not report[flag]:

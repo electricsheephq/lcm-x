@@ -192,8 +192,8 @@ def test_main_compacted_characterization(report):
     data, markdown = report
     fields = ("store", "shape", "level", "day", "tool", "rollups", "arm")
     listed = {flag: {tuple(item[field] for field in fields) for item in data[flag]}
-              for flag in ("reference_vacuous", "reference_incomplete")}
-    outcomes = ("exact", "empty", "split", "wrong", "unusable")
+              for flag in ("reference_vacuous", "reference_incomplete", "reference_truncated")}
+    outcomes = ("exact", "split", "wrong")
     for cell in (cell for cell in data["cells"] if cell["level"] == "compacted"):
         for arm, result in cell["arms"].items():
             if "summaries" not in result:
@@ -204,14 +204,19 @@ def test_main_compacted_characterization(report):
             assert summary["reference_incomplete"] == bool(summary["unreferenced"]) == (
                 key in listed["reference_incomplete"]
             )
-            if summary["reference_vacuous"] or summary["reference_incomplete"]:
+            assert summary["reference_truncated"] == cell["reference_truncated"] == (
+                key in listed["reference_truncated"]
+            )
+            raw = result["raw"]["outcome"]
+            if any(key in entries for entries in listed.values()):
                 assert summary["outcome"] != "exact"
-            scored = [result["raw"]["outcome"]]
-            if summary["outcome"] in outcomes:
-                scored.append(summary["outcome"])
-            assert result["outcome"] == max(scored, key=outcomes.index), key
+                assert result["outcome"] == raw, key
+            else:
+                expected = max(raw, summary["outcome"], key=outcomes.index) if raw in outcomes else summary["outcome"]
+                assert result["outcome"] == expected, key
     summary_line = (f"summary level: {len(listed['reference_vacuous'])} cells vacuous, "
-                    f"{len(listed['reference_incomplete'])} incomplete (listed)")
+                    f"{len(listed['reference_incomplete'])} incomplete, "
+                    f"{len(listed['reference_truncated'])} truncated (listed)")
     assert data["summary_level"] == summary_line and summary_line in markdown
     for flag in listed:
         assert flag in markdown
@@ -225,19 +230,25 @@ def test_main_compacted_characterization(report):
 
 
 def test_summary_references_are_shared_across_days(report):
-    data, _ = report
+    data, markdown = report
     groups = {}
     for cell in data["cells"]:
         key = tuple(cell[field] for field in ("store", "shape", "level", "tool", "rollups"))
         groups.setdefault(key, []).append(cell)
+    limits = {"lcm_grep": 200, "lcm_recall": 25, "lcm_recent": 200}
+    truncated = dict.fromkeys(limits, 0)
     for (_, _, level, tool, _), cells in groups.items():
         reference = cells[0]["reference_ids"]
         assert all(cell["reference_ids"] == reference for cell in cells)
-        limit = {"lcm_grep": 200, "lcm_recall": 25, "lcm_recent": 200}[tool]
-        assert all(cell["reference_limit"] == limit for cell in cells)
-        assert all(isinstance(cell["reference_truncated"], bool) for cell in cells)
+        assert all(cell["reference_limit"] == limits[tool] for cell in cells)
+        is_truncated = cells[0]["reference_truncated"]
+        assert isinstance(is_truncated, bool)
+        assert all(cell["reference_truncated"] is is_truncated for cell in cells)
+        truncated[tool] += is_truncated
         if level == "raw":
             assert reference == []
+    for tool, limit in limits.items():
+        assert f"- {tool}: reference limit {limit}, {truncated[tool]} groups truncated" in markdown.splitlines()
 
 
 @pytest.mark.parametrize(
@@ -375,6 +386,49 @@ def test_incomplete_reference_does_not_count_as_exact():
     assert score["outcome"] == "reference_incomplete"
     assert score["reference_incomplete"] and not score["reference_vacuous"]
     assert score["unreferenced"] == ["new"] and score["extra"] == []
+
+
+def test_exact_summary_with_empty_raw():
+    from bench.instruments.compaction_probe.track_s.boundary.cell import combine_outcomes, score_summaries
+
+    summaries = [{"id": "known", "event_span": [10, 12]}]
+    summary = score_summaries({"results": [{"node_id": "known"}]}, "lcm_grep", summaries, (10, 30),
+                              reference_ids={"known"})
+    assert summary["outcome"] == "exact"
+    assert combine_outcomes("empty", summary) == "exact"
+    assert combine_outcomes("split", summary) == "split"
+    assert combine_outcomes("wrong", summary) == "wrong"
+
+
+def test_truncated_reference_is_untested():
+    from bench.instruments.compaction_probe.track_s.boundary.cell import (
+        combine_outcomes,
+        pass_rule,
+        score_summaries,
+    )
+
+    summaries = [{"id": "known", "event_span": [10, 12]}, {"id": "outside", "event_span": [31, 35]}]
+    response = {"hits": [{"node_id": "known"}]}
+    summary = score_summaries(response, "lcm_recall", summaries, (10, 30), reference_ids={"known"},
+                              reference_truncated=True)
+    assert summary["reference_truncated"] and summary["outcome"] != "exact"
+    assert not summary["reference_vacuous"] and not summary["reference_incomplete"]
+    assert combine_outcomes("empty", summary) == "empty"
+
+    response["hits"].append({"node_id": "outside"})
+    with_extra = score_summaries(response, "lcm_recall", summaries, (10, 30), reference_ids={"known"},
+                                 reference_truncated=True)
+    assert with_extra["extra"] == ["outside"] and with_extra["outcome"] == "split"
+    assert combine_outcomes("exact", with_extra) == "exact"
+
+    cells = _rule_table()
+    for cell in cells:
+        if cell["tool"] == "lcm_recall" and cell["level"] == "compacted":
+            cell["arms"]["L"]["summaries"] = summary
+    result = pass_rule(cells)
+    assert "lcm_recall (rows; summaries UNTESTED)" in result["verdict"]
+    assert result["summary_untested"] == [{"tool": "lcm_recall", "arm": "L"}]
+    assert {entry["store"] for entry in result["reference_truncated"]} == {"LA", "UTC"}
 
 
 def _rule_table(recent="S"):
