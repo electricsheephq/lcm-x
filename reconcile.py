@@ -3237,6 +3237,7 @@ class ReconcileMixin:
 
     def _load_compression_carry_ranges(
         self, session_id: str | None = None, with_anchor: bool = True,
+        *, own_only: bool = False,
     ) -> list[tuple[str, int, int]]:
         """Load proof-backed parent ranges still visible in this segment, plus (#436 R7) the verified
         ancestors' rows this segment's ingest recognised as replays."""
@@ -3249,7 +3250,7 @@ class ReconcileMixin:
                     predecessors = self._rotation_predecessor_session_ids(self._session_id)
                     if predecessors and self._conversation_id not in predecessors:
                         proof = self._provisional_rebind_proof(predecessors)
-                        if proof:
+                        if proof and not own_only:
                             provisional = [
                                 (source, start, end) for source, start, end in proof.get("carry_ranges") or ()
                                 if source in predecessors
@@ -3469,7 +3470,7 @@ class ReconcileMixin:
         try:
             with self._ingest_evidence(), self._store.atomic(immediate=True):
                 payload = self._store.read_metadata_json(key)
-                if isinstance(payload, dict):
+                if isinstance(payload, dict) and payload.get("conversation_id") == self._conversation_id:
                     snapshot_key = self._replay_snapshot_metadata_key("host_occurrence_snapshot")
                     snapshot = self._store.read_metadata_json(snapshot_key)
                     digest = hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
@@ -3710,7 +3711,8 @@ class ReconcileMixin:
                     effective_incoming=cursor,
                 )
                 return cursor
-        stale = self._load_compression_carry_ranges(with_anchor=False)
+        # A provisional proof can establish coverage without authorizing the empty child to rewrite it.
+        stale = self._load_compression_carry_ranges(with_anchor=False, own_only=True)
         if stale:
             if uid_prefix:
                 # The UID cursor wins over this fallback's zero. Keep the parent
@@ -3718,7 +3720,10 @@ class ReconcileMixin:
                 kept = self._coalesce_compression_carry_ranges(
                     (row["session_id"], row["store_id"] - 1, row["store_id"])
                     for row in uid_prefix
-                    if row is not None and self._identity_anchor_owned(row, stale)
+                    if row is not None and any(
+                        row["session_id"] == source and start < row["store_id"] <= end
+                        for source, start, end in stale
+                    )
                 )
                 if kept != stale:
                     self._rewrite_own_carry_ranges(kept, "empty child replays UID-bound carry", kept)
