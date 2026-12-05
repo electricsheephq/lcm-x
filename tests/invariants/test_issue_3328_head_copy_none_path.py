@@ -6,6 +6,7 @@ import pytest
 
 from hermes_lcm import engine as lcm_engine
 from hermes_lcm.dag import SummaryNode
+from hermes_lcm.emission_projection import _finalize_emission_descriptors
 from hermes_lcm.head_copy import known_head_copy_parts
 from hermes_lcm.summary_prefix import _summary_part_text
 from hermes_lcm.tokens import count_message_tokens, count_messages_tokens
@@ -348,6 +349,49 @@ def test_provider_content_controls_head_witness(rotation, record_property):
     record_property("head_and_user", str(actual))
     assert actual == (1, 1)
     assert sum(row.get("api_content") == view[0]["api_content"] for row in sanitized) == 1
+
+
+@pytest.mark.parametrize("rotation", ["stamp"], indirect=True)
+def test_gateway_cleanup_keeps_head_in_carrier(rotation):
+    engine, head, original, carrier = rotation
+    view = [{**head, "role": "assistant"}, carrier]
+    assembled = engine._assemble_context(
+        None, deepcopy(view), assembly_cap_override=count_messages_tokens(view), persist=False,
+    )
+    assert [row["role"] for row in assembled] == ["user"]
+    assert _occurrences(assembled, head, original) == (1, 1)
+
+
+@pytest.mark.parametrize("rotation", ["stamp"], indirect=True)
+def test_projected_fold_keeps_lineage_after_merging_assistants(rotation, tmp_path, monkeypatch):
+    engine, head, original, carrier = rotation
+    monkeypatch.setattr(engine._config, "temporal_rollups_enabled", False)
+    earlier = _turn("fold lineage source A", 290)[1]
+    later = _turn("next assistant B", 300)[1]
+    fresh = _turn("fresh child turn", 310)
+    source_id = _append(engine, earlier)
+    for row in [later, *fresh]:
+        _append(engine, row)
+
+    view = [earlier, carrier, later, *fresh]
+    assembled = engine._assemble_context(None, deepcopy(view), retained_user_message=original)
+    folded = assembled[1]
+    lineage = engine._load_folded_tail_lineage(assembled)
+    assert lineage is not None
+    assert lineage[0] is folded
+    assert lineage[1]["store_id"] == source_id
+    assert earlier["content"] in folded["content"] and later["content"] in folded["content"]
+    assert _occurrences(assembled, head, original) == (1, 1)
+    descriptors = _finalize_emission_descriptors(assembled, engine._pending_emission_candidates, {})
+    assert [item["retained_source"] for item in descriptors] == [{"store_id": source_id}]
+
+    cold = _open(tmp_path, session="child", embeddings_enabled=False, temporal_rollups_enabled=False)
+    try:
+        lineage = cold._load_folded_tail_lineage(assembled)
+        assert lineage is not None and lineage[1]["store_id"] == source_id
+        assert cold._get_store_id_map_for_messages(assembled)[id(folded)] == source_id
+    finally:
+        cold.shutdown()
 
 
 @pytest.mark.parametrize("fault", ["writer", "metadata"])

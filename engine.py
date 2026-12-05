@@ -11850,6 +11850,7 @@ class LCMEngine(
         self, messages, *, rebuilt_heads=None, recovered_sources=None,
         project_carriers=False, preserve_carriers=False, summary_node_ids=(), leading_messages=(),
         oversized_carrier_budget=None, carrier_sources=None, budget_head_ids=(),
+        discard_leading_assistant_witnesses=False,
     ):
         """Filter proven copies against the active view or rebuild them for compaction."""
         kept = []
@@ -11922,13 +11923,21 @@ class LCMEngine(
         if carriers or budget_head_ids:
             return self._project_active_head_copies(
                 kept, carriers, leading_messages, summary_node_ids, oversized_carrier_budget, budget_head_ids,
+                discard_leading_assistant_witnesses=discard_leading_assistant_witnesses,
             )
         return kept if changed else messages
 
     def _project_active_head_copies(
         self, rows, carriers, leading_messages, summary_node_ids, oversized_carrier_budget, budget_head_ids,
+        *, discard_leading_assistant_witnesses=False,
     ):
-        witnesses = [*leading_messages, *(row for index, row in enumerate(rows) if index not in carriers)]
+        witness_rows = enumerate(rows)
+        if discard_leading_assistant_witnesses:
+            # Gateway cleanup drops assistant/tool rows before the first user.
+            witness_rows = itertools.dropwhile(
+                lambda item: item[1].get("role") in {"assistant", "tool"}, witness_rows,
+            )
+        witnesses = [*leading_messages, *(row for index, row in witness_rows if index not in carriers)]
         selected_nodes = set(summary_node_ids)
         visible_nodes = selected_nodes.copy()
         needed = {node_id for _, _, node_ids in carriers.values() for node_id in node_ids}
@@ -12526,6 +12535,7 @@ class LCMEngine(
                 tail_selected, project_carriers=True, leading_messages=result,
                 summary_node_ids=active_summary_node_ids if summary_message or generated_context_row else (),
                 budget_head_ids=budget_head_ids,
+                discard_leading_assistant_witnesses=leading_msg is None and not result,
             )
         carried_tail, tail_selected = self._emit_summary_carrier(
             summary_message, leading_msg, result, tail_selected, summary_candidate, carried_tail,
@@ -12612,10 +12622,20 @@ class LCMEngine(
                 summary_node_ids=active_summary_node_ids if fold_persisted or not persist else (),
                 budget_head_ids=budget_head_ids,
             )
-            if projected != result:
-                result = self._sanitize_active_context_messages(
-                    projected, generated_rows=generated_rows, preserve_head_carriers=True,
+            if projected != result and (
+                not fold_persisted or (
+                    len(projected) > folded_result_index
+                    and projected[folded_result_index] is result[folded_result_index]
                 )
+            ):
+                projected_generated_rows = generated_rows.copy()
+                projected = self._sanitize_active_context_messages(
+                    projected, generated_rows=projected_generated_rows, preserve_head_carriers=True,
+                )
+                if not fold_persisted or self._refresh_projected_fold_lineage(
+                    result, projected, folded_result_index, folded_source_store_id, emission_candidates,
+                ):
+                    result, generated_rows = projected, projected_generated_rows
         if not persist:
             if stub_replay is None:
                 _stamp_generated_model_only(result, generated_rows)
@@ -12929,6 +12949,27 @@ class LCMEngine(
         elif existing_folded_lineage is None:
             self._clear_folded_tail_lineage()
         return result, persisted
+
+    def _refresh_projected_fold_lineage(
+        self, result, projected, folded_index, source_store_id, emission_candidates,
+    ) -> bool:
+        # A retained user anchor precedes the fold. If that prefix shifted,
+        # keep the original result and its exact lineage.
+        if len(projected) <= folded_index or projected[:folded_index] != result[:folded_index]:
+            return False
+        previous, folded = result[folded_index], projected[folded_index]
+        if folded is previous:
+            return True
+        try:
+            if not self._write_folded_tail_lineage(folded, source_store_id):
+                return False
+        except Exception:
+            logger.debug("LCM projected fold lineage metadata write failed", exc_info=True)
+            return False
+        for candidate in emission_candidates:
+            if candidate.get("row") is previous:
+                candidate.update(row=folded, full_identity=_emission_identity(folded))
+        return True
 
     def _mint_assembled_engine_uids(self, result, candidates, summary_message, carried_tail, recall_row,
                                     context_row, tail_selected) -> None:
