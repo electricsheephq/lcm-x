@@ -3233,7 +3233,14 @@ class LCMEngine(
         # Match surviving occurrences by object, address and content in that order.
         # A role's remaining ordinal is usable when its aligned counts and anchors agree.
         generated = self._generated_ignored_active_replay_placeholder_message_ids.copy()
-        generated.update(id(candidate.get("row")) for candidate in getattr(self, "_pending_emission_candidates", None) or ())
+        pending = getattr(self, "_pending_emission_candidates", None) or ()
+        generated.update(id(candidate.get("row")) for candidate in pending)
+        rebuilt = [candidate for candidate in pending if candidate.get("rebuilt_head")]
+        if rebuilt:
+            returned_ids = {id(row) for row in result}
+            rebuilt_prefixes = [candidate["span"] for candidate in rebuilt if id(candidate["row"]) in returned_ids]
+        else:
+            rebuilt_prefixes = []
         if (fit := getattr(self, "_survival_fit_emission", None)) is not None:
             generated.add(id(fit.get("row")))
         replacements = {}
@@ -3279,6 +3286,12 @@ class LCMEngine(
                         replacements[target] = repaired
                     continue
                 if host is row:
+                    continue
+                if rebuilt_prefixes and isinstance(raw := row.get("content"), str) and any(
+                    host.get("content") in (prefix + "\n\n" + raw, prefix + "\n\n---\n\n" + raw)
+                    for prefix in rebuilt_prefixes
+                ):
+                    # The verified head is already visible. Keep the recovered original's bytes.
                     continue
                 content = (host.get("content"), host.get("api_content"))
                 canonical = tuple(canonical_value(value) for value in content)
@@ -11818,10 +11831,11 @@ class LCMEngine(
         body = "\n".join([header, *lines])
         return f"<relevant-memories>\n{body}\n</relevant-memories>"
 
-    def _without_known_head_copies(self, messages, *, rebuilt_heads=None):
+    def _without_known_head_copies(self, messages, *, rebuilt_heads=None, recovered_sources=None):
         """Filter stored copies and recover a sole carrier's constituents for compaction."""
         kept = []
         uid_rows = None
+        heads_by_content = {}
         replayed_sources = set()
         changed = False
         for index, row in enumerate(messages):
@@ -11859,21 +11873,47 @@ class LCMEngine(
                 kept.append(row)
                 continue
             prefix_end, source_id = parts
+            original = None
             if source_id is not None and source_id not in replayed_sources:
                 source = self._store.get(source_id)
                 if source is None:
                     kept.append(row)
                     continue
                 replayed_sources.add(source_id)
-                if not any(other.get("role") == "user" and other.get("content") == source["content"]
+                if recovered_sources is not None and source["session_id"] != self._session_id:
+                    recovered_sources.append(source)
+                if not any(other.get("role") == "user"
+                           and (source["observed_at"] is None
+                                or _normalize_observed_at(other.get("timestamp")) in (None, source["observed_at"]))
+                           and source["content"] in (normalize_content_value(other.get("content")),
+                                                     text_content_for_pattern_matching(other.get("content")))
                            for other in messages):
-                    head = {"role": "user", "content": content[:prefix_end]}
                     original = self._store.to_openai_msg(source)
                     if source["observed_at"] is not None:
                         original["timestamp"] = source["observed_at"]
-                    kept.extend((head, original))
-                    rebuilt_heads.append(head)
+            prefix = content[:prefix_end]
+            if prefix not in heads_by_content:
+                heads_by_content[prefix] = {"role": "user", "content": prefix}
+            if original is not None:
+                kept.append(original)
             changed = True
+        if heads_by_content:
+            # Prefer a pure head already in the view to the identical rebuilt row.
+            existing_heads = {}
+            for row in kept:
+                content = row.get("content")
+                if (row.get("role") == "user" and isinstance(content, str)
+                        and content in heads_by_content
+                        and not any(row.get(key) for key in ("api_content", "tool_calls", "tool_call_id", "name"))):
+                    existing_heads.setdefault(content, row)
+            heads = [existing_heads.get(content, head) for content, head in heads_by_content.items()]
+            if existing_heads:
+                existing_ids = {id(head) for head in existing_heads.values()}
+                kept = [row for row in kept if id(row) not in existing_ids]
+            # A stored copy can sit deep in the backlog. Its head belongs before raw rows.
+            anchor_count = self._leading_anchor_count(kept)
+            kept[anchor_count:anchor_count] = heads
+            rebuilt_heads.extend(heads)
         return kept if changed else messages
 
     def _head_copy_at_host_stamp(self, row, messages):
@@ -11888,7 +11928,9 @@ class LCMEngine(
         matches = [stored for stored in self._store.find_rows_by_observed_at(
             self._conversation_id, [self._session_id], [stamp], ensure_schema=False,
         ) if stored["role"] == "user" and stored["content"] == content]
-        return matches[0] if len(matches) == 1 else None
+        # An alternate-stamp match projects its stamp onto the result. Prove the
+        # copy against the stored occurrence's own stamp.
+        return self._store.get(matches[0]["store_id"]) if len(matches) == 1 else None
 
     def _escape_witness_key(self, row, *, stored=False):
         content = normalize_content_value(row.get("content")) or ""
@@ -12193,6 +12235,16 @@ class LCMEngine(
                     retained_generated_context_parts.append(proactive_content)
             else:
                 result.append(proactive_msg)
+
+        if summary_message is not None and compaction._compaction_binding_check.get()[0] is self:
+            rebuilt_heads = getattr(self._thread_context.foreground_budget, "rebuilt_heads", ())
+            redundant_heads = {
+                id(head) for head in rebuilt_heads
+                if (nodes := self._verified_lcm_summary_prefix(head["content"])[1])
+                and active_summary_node_ids.issuperset(nodes)
+            }
+            if redundant_heads:
+                tail_selected = [row for row in tail_selected if id(row) not in redundant_heads]
 
         (generated_context_row, carried_tail, folded_source_store_id,
          folded_result_index, folded_original_tail, tail_selected) = self._fold_generated_context(

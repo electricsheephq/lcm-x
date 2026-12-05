@@ -3309,6 +3309,7 @@ class CompactionMixin:
         # replay-safe view so quarantined assistant loops do not enter summaries
         # or provider context after the durable row has been written.
         span_started = time.monotonic()
+        prior_carry = self._load_compression_carry_ranges() if self._compression_boundary_ingest_pending else ()
         try:
             state.working_messages = self._ingest_messages(messages, **({"host_pairs": host_pairs} if host_pairs else {}))
             state.replay_messages = state.working_messages
@@ -3322,13 +3323,24 @@ class CompactionMixin:
             return "return", messages
         self._snapshot_compression_input(getattr(self._thread_context, "compress_refusal", None))
         self._note_deadline_after_ingest(state)
+        recovered_sources = []
         state.working_messages = self._without_known_head_copies(
             state.working_messages, rebuilt_heads=state.rebuilt_heads,
+            recovered_sources=recovered_sources if prior_carry else None,
         )
+        if recovered_sources:
+            # Empty-child ingest can trim the original from carry when the host only
+            # showed its copy. The copy proof restores that occurrence's prior coverage.
+            self._register_identity_anchor_carry(
+                row for row in recovered_sources if self._identity_anchor_owned(row, prior_carry)
+            )
+        if state.rebuilt_heads:
+            state.budget.rebuilt_heads = state.rebuilt_heads
         # A cleanup-only return can emit the rebuilt head without assembly.
         for head in state.rebuilt_heads:
             self._pending_emission_candidates.append({
-                "kind": "summary", "span": head["content"], "full_identity": _emission_identity(head), "row": head,
+                "kind": "summary", "span": head["content"], "full_identity": _emission_identity(head),
+                "row": head, "rebuilt_head": True,
             })
         if self._stuck_window_reset_enabled:
             state.window_reset_input = (state.working_messages, messages, host_pairs)
