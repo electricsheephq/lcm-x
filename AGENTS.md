@@ -44,6 +44,26 @@ and what you already ran under Diagnostics. Maintainers filing through the CLI p
 `--label agent-drafted` when an agent wrote the report. These labels do not grant
 filing authority; show the draft and obtain the reporter's approval first.
 
+File one issue per root cause. Before filing, look for an open issue with the same root cause (the
+same mechanism on the same code path), and check the named-limits register (#3367). If one exists,
+add the new trigger, its steps and its data symptoms to that issue as a new acceptance case instead
+of filing another issue; the issue's one gate then covers every known trigger. If the match is a
+register row whose issue is closed and the new report comes from a real session, that issue is
+reopened first (see the triage delegation below). A review that finds several defects files one
+issue per root cause, not one per finding. Triage folds a new issue into an open issue only when the
+shared root cause is traced and the fold comment cites the shared code path: it copies to the open
+issue, as new acceptance items, the trigger, the repro and every acceptance item and release line
+the new issue still needs, and closes the new issue as a duplicate. The open issue takes the higher
+priority of the two and keeps any `data-integrity` or `security` label the new issue had. Otherwise
+it links the two issues and keeps the new one open. It never folds a P0 or P1 issue, which stays
+open and links the other issue. A named limit (a loss or duplicate shape not seen in real sessions
+that needs non-default settings or a rare path) is filed as its own issue and gets a row in the
+named-limits register (#3367); for an item left to the code owner, the row waits until the code
+owner clears publication. Its issue is then closed as a duplicate of the register, unless the triage
+delegation's limits keep it open (for example a P0, a P1 or an issue listed in `ISSUES` in
+`bench/instruments/reliability/cells.py`); the register lists those among the limits kept open.
+Every row links an issue, and a real sighting reopens that issue.
+
 ## Bugs And Regressions
 
 - Reproduce a bug on the exact current `main` SHA or identify the mandatory invariant it
@@ -132,18 +152,20 @@ Run `actionlint` when workflows change. Record exact commands and results in the
   authorization immediately before an authorized write.
 - Model output alone cannot close, label, assign, push, approve, or merge. The code owner's
   delegated release manager (Maintainer And Bot Roles) acts with maintainer authority for the
-  actions that bullet lists, so its decisions there are not model output alone.
+  actions that bullet lists, so its decisions there are not model output alone. The same holds
+  for the triage agent's delegated actions.
 - Automated repair is opt-in and limited to the exact accepted issue and current gate.
 - AI review is recorded evidence, not enforcement. The `land-pr` review obligation is a
   maintainer discipline, not a protected check: it does not authenticate review artifacts, and a
   maintainer who records a false pointer can pass it (#474, #369). Public disclosure still requires an explicit
   maintainer decision. Classification alone does not elevate routine reversible issue metadata.
 - Use `.agents/skills/triage-backlog/SKILL.md` read-only unless a maintainer explicitly
-  authorizes one exact mutation; never use it for an automatic backlog sweep.
+  authorizes one exact mutation; never use it for an automatic backlog sweep. The triage
+  delegation's actions (Maintainer And Bot Roles) are separate from this skill.
 - Invoking a skill never creates write authority. Routine reversible issue metadata needs one
   exact maintainer authorization and live read-back; public sensitive disclosure and terminal
   lifecycle actions retain the stronger owner and lifecycle gates in `triage-backlog`, which the
-  release-manager delegation satisfies for the actions it lists.
+  release-manager and triage delegations satisfy for the actions they list.
 - Preserve open executable upstream work as an active continuation. Do not silently turn it into
   an archive-only record, supersede it, or close it while its continuation state is ambiguous.
 
@@ -185,6 +207,13 @@ gh api graphql -f query='mutation($id:ID!,$h:GitObjectID!){enqueuePullRequest(in
 - After merging, verify the merge commit, linked issue state, final `main` SHA, and required
   post-merge checks. Thank external contributors and preserve uncertain issue reports rather
   than closing them speculatively.
+- Write `Fixes #N` or `Closes #N` only when this PR alone meets issue N's own acceptance and N is
+  not a tracker (an issue that lists other issues as its work); otherwise write `Refs #N`. A PR into
+  `main`, and each commit message it adds, writes `Refs #N` when issue N also needs its fix on a
+  release line or in a GA that is not yet published; the release closeout closes it. GitHub acts on
+  a closing keyword only when the PR merges into `main`, so a PR merged into a `release/*` branch
+  does not close its issues on merge. The release manager closes them after the GA that ships the
+  fix, with `.agents/skills/release-closeout/SKILL.md`.
 
 ## Maintainer And Bot Roles
 
@@ -211,6 +240,46 @@ gh api graphql -f query='mutation($id:ID!,$h:GitObjectID!){enqueuePullRequest(in
   the ruleset, force-pushes, deleting `main` or a published tag or release, repository settings,
   private vulnerability handling, or public security disclosure; those stay with the code owner.
   Other bots and contributor agents stay proposal-only.
+- Triage delegation (recorded by the code owner on 2026-12-05; the code owner revokes or narrows it
+  by editing this bullet; widening this bullet stays with the code owner). As the one exception to
+  the proposal-only rule above, the code owner delegates issue triage to one triage agent that acts
+  through the code owner's own account. For the actions below, its decision is the maintainer
+  authorization that this file, CONTRIBUTING.md and `triage-backlog` require. It covers type,
+  priority and triage labels, and placement on existing milestones, for the issues it triages, and
+  the comments and register rows those actions need. It may reopen an issue it closed, when that
+  close proves wrong or a real session shows a named limit it folded; other reopens are the release
+  manager's. It also covers four kinds of close:
+  - a duplicate of an open issue with the same root cause, traced as the filing rule above requires,
+    after copying to the open issue, as new acceptance items, its trigger, repro and every
+    acceptance item and release line it still needs;
+  - an issue whose own acceptance is met in a published GA release (not a release candidate) on
+    every release line the issue names, and merged on `main` unless the issue records that `main` is
+    not affected (an issue that names no line takes the lines of its milestone's release and of
+    every release whose pull request cites it, and with neither it still needs the fix in a
+    published GA);
+  - as not planned, a P3 or P4 issue triaged at least 30 days ago with no comment, body edit, reopen
+    or label change in the last 30 days;
+  - a named limit, folded into the named-limits register (#3367) as a row and closed as a duplicate
+    of #3367 once its row reads back.
+
+  It does not close an issue that an open PR, an open issue (as a checklist item, dependency or
+  blocker), a release-manager decision, a milestone description or the readiness rules keep open.
+
+  It never closes a P0 or P1 issue or a tracker, for any reason. It never closes an issue listed in
+  `ISSUES` in `bench/instruments/reliability/cells.py` on `main` or a release branch, because the
+  reliability gate (G-REL-1) counts a failing cell as covered only while one of its target issues is
+  open. It never closes an issue whose `P0`, `P1`, `data-integrity` or `security` label, or "Nothing
+  lost" milestone, it removed; the release manager closes those, and each such removal leaves a
+  comment that names the triage delegation. It never closes a `data-integrity` or `security` issue,
+  an issue on a "Nothing lost" milestone, an outside reporter's issue, or an issue an outside
+  reporter's issue was folded into, as not planned. It never creates milestones. It leaves to the
+  code owner every issue under private vulnerability handling and every `security` issue the code
+  owner has not cleared in a comment on the issue. A release-manager decision on an issue wins.
+  Where it may not act on a public item, it comments with the evidence and the release manager acts;
+  an item it leaves to the code owner goes to the code owner privately, with no public comment. Each
+  action re-fetches live state first and reads back the result; each close leaves a comment with the
+  reason, a pointer and what would reopen it, names the triage delegation and the kind of close, and
+  for a `data-integrity` issue closed as fixed says what was checked.
 
 ## Releases are rc-first (RELEASE-READINESS-V1)
 

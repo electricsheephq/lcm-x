@@ -233,25 +233,108 @@ def test_release_manager_delegation_is_recorded_and_bounded():
         REPO_ROOT / ".agents" / "skills" / "triage-backlog" / "SKILL.md"
     ).read_text(encoding="utf-8").split())
     guide = " ".join((REPO_ROOT / "CONTRIBUTING.md").read_text(encoding="utf-8").split())
+    # The grant is pinned inside its own bullet, so a sentence elsewhere in AGENTS.md cannot stand in for it.
+    rm_block = policy[policy.index("Release-manager delegation (recorded"):policy.index("- Triage delegation (recorded")]
 
-    assert "Release-manager delegation (recorded by the code owner on 2026-10-29;" in policy
-    assert "Each action still re-fetches live state first, leaves an evidence comment, and reads back the result." in policy
+    assert "Release-manager delegation (recorded by the code owner on 2026-10-29;" in rm_block
+    assert "Each action still re-fetches live state first, leaves an evidence comment, and reads back the result." in rm_block
     for excluded in ("bypassing checks or the ruleset", "force-pushes", "deleting `main` or a published tag or release",
                      "repository settings", "private vulnerability handling", "public security disclosure"):
-        assert excluded in policy, excluded
-    assert "Other bots and contributor agents stay proposal-only." in policy
+        assert excluded in rm_block, excluded
+    assert "Other bots and contributor agents stay proposal-only." in rm_block
     assert ("The code owner delegates maintainer authority to one release-manager agent that acts through the"
-            " code owner's own account and decides from data.") in policy
+            " code owner's own account and decides from data.") in rm_block
     assert ("It does not cover bypassing checks or the ruleset, force-pushes, deleting `main` or a published tag"
             " or release, repository settings, private vulnerability handling, or public security disclosure;"
-            " those stay with the code owner.") in policy
-    assert "widening this bullet stays with the code owner" in policy
-    assert "It covers: issue and feature acceptance, priority and compatibility decisions; triage metadata and milestones; public data-integrity disclosure; issue lifecycle (close as fixed once the issue's own acceptance is met, as duplicate, or as not planned with the reason; reopen); merges through the `land-pr` barrier; rc tags; and GA cuts after the release gate passes." in policy
-    assert "a lane from a model other than the author's that meets the `land-pr` review obligation" in policy
+            " those stay with the code owner.") in rm_block
+    assert "widening this bullet stays with the code owner" in rm_block
+    assert "It covers: issue and feature acceptance, priority and compatibility decisions; triage metadata and milestones; public data-integrity disclosure; issue lifecycle (close as fixed once the issue's own acceptance is met, as duplicate, or as not planned with the reason; reopen); merges through the `land-pr` barrier; rc tags; and GA cuts after the release gate passes." in rm_block
+    assert "a lane from a model other than the author's that meets the `land-pr` review obligation" in rm_block
     assert ("on a PR it authored it uses the fallback reviewer (a lane from a model other than the author's that"
-            " meets the `land-pr` review obligation) instead of skipping") in policy
+            " meets the `land-pr` review obligation) instead of skipping") in rm_block
     assert "For close and reopen, the release manager's decision under the code owner's recorded delegation" in skill
     assert "release-manager delegation that stands for it" in skill
     assert "public security disclosure still needs the code owner" in skill
     assert "stands for the code-owner approval for the actions listed there" in guide
     assert "other bots and contributor agents stay proposal-only" in guide
+
+
+def test_triage_delegation_is_recorded_and_bounded():
+    policy = " ".join((REPO_ROOT / "AGENTS.md").read_text(encoding="utf-8").split())
+    skill = " ".join((
+        REPO_ROOT / ".agents" / "skills" / "triage-backlog" / "SKILL.md"
+    ).read_text(encoding="utf-8").split())
+    closeout = " ".join((
+        REPO_ROOT / ".agents" / "skills" / "release-closeout" / "SKILL.md"
+    ).read_text(encoding="utf-8").split())
+    guide = " ".join((REPO_ROOT / "CONTRIBUTING.md").read_text(encoding="utf-8").split())
+    # Each delegation is pinned inside its own bullet, so a sentence in one cannot stand in for the other.
+    rm_block = policy[policy.index("Release-manager delegation (recorded"):policy.index("- Triage delegation (recorded")]
+    triage = policy[policy.index("- Triage delegation (recorded"):policy.index("## Releases are rc-first")]
+
+    assert "widening this bullet stays with the code owner" in rm_block
+    assert rm_block.rstrip().endswith("Other bots and contributor agents stay proposal-only.")
+    for granted in (
+        "Triage delegation (recorded by the code owner on 2026-12-05;",
+        "widening this bullet stays with the code owner",
+        "As the one exception to the proposal-only rule above, the code owner delegates issue triage to one triage agent",
+        "It covers type, priority and triage labels, and placement on existing milestones, for the issues it triages,"
+        " and the comments and register rows those actions need.",
+        "It may reopen an issue it closed, when that close proves wrong or a real session shows a named limit it"
+        " folded; other reopens are the release manager's.",
+        "It also covers four kinds of close:",
+        "a duplicate of an open issue with the same root cause, traced as the filing rule above requires, after"
+        " copying to the open issue, as new acceptance items, its trigger, repro and every acceptance item and"
+        " release line it still needs;",
+        "an issue whose own acceptance is met in a published GA release (not a release candidate) on every release"
+        " line the issue names, and merged on `main` unless the issue records that `main` is not affected (an issue"
+        " that names no line takes the lines of its milestone's release and of every release whose pull request"
+        " cites it, and with neither it still needs the fix in a published GA);",
+        "as not planned, a P3 or P4 issue triaged at least 30 days ago with no comment, body edit, reopen or label"
+        " change in the last 30 days;",
+        "a named limit, folded into the named-limits register (#3367) as a row and closed as a duplicate of #3367"
+        " once its row reads back.",
+    ):
+        assert granted in triage, granted
+    for limit in (
+        "It does not close an issue that an open PR, an open issue (as a checklist item, dependency or blocker), a"
+        " release-manager decision, a milestone description or the readiness rules keep open.",
+        "It never closes a P0 or P1 issue or a tracker, for any reason.",
+        "It never closes an issue listed in `ISSUES` in `bench/instruments/reliability/cells.py` on `main` or a"
+        " release branch, because the reliability gate (G-REL-1) counts a failing cell as covered only while one of"
+        " its target issues is open.",
+        "It never closes an issue whose `P0`, `P1`, `data-integrity` or `security` label, or \"Nothing lost\""
+        " milestone, it removed; the release manager closes those, and each such removal leaves a comment that"
+        " names the triage delegation.",
+        "It never closes a `data-integrity` or `security` issue, an issue on a \"Nothing lost\" milestone, an outside"
+        " reporter's issue, or an issue an outside reporter's issue was folded into, as not planned.",
+        "It never creates milestones.",
+        "It leaves to the code owner every issue under private vulnerability handling and every `security` issue the"
+        " code owner has not cleared in a comment on the issue.",
+        "A release-manager decision on an issue wins.",
+        "Where it may not act on a public item, it comments with the evidence and the release manager acts; an item"
+        " it leaves to the code owner goes to the code owner privately, with no public comment.",
+        "Each action re-fetches live state first and reads back the result; each close leaves a comment with the"
+        " reason, a pointer and what would reopen it, names the triage delegation and the kind of close, and for a"
+        " `data-integrity` issue closed as fixed says what was checked.",
+    ):
+        assert limit in triage, limit
+    assert "only when the shared root cause is traced and the fold comment cites the shared code path" in policy
+    assert "It never folds a P0 or P1 issue" in policy
+    assert "for an item left to the code owner, the row waits until the code owner clears publication." in policy
+    for bound in (
+        "a release candidate does not count",
+        "Leave every issue and pull request under private vulnerability handling out of all the steps below",
+        "if closing it would leave a failed bar of a cell it targets with no other open target that covers that bar"
+        " on that host and transport, keep it open",
+        "An issue closed as a duplicate stays closed",
+        "Close the milestone once nothing open remains on it except items left to the code owner.",
+        "The milestone is closed and holds no open issue or pull request except items left to the code owner, and"
+        " every moved item shows its new milestone.",
+        "the published unit release counts as their GA for the Claude Code line only.",
+        "comparing its published asset with the last published `claude-code-v*` release",
+    ):
+        assert bound in closeout, bound
+    assert ("The triage agent's delegated actions (AGENTS.md, Maintainer And Bot Roles) are outside this"
+            " skill and follow that bullet.") in skill
+    assert "The triage agent holds the narrower triage delegation listed there" in guide
