@@ -99,6 +99,9 @@ def _record(db_path: str | Path, outcome: str, failure: str | None, *, delayed: 
         identity = database_identity(db_path)
         _LAST_PASS[identity] = (time.time(), f"{outcome}: {failure}" if failure else outcome)
         if failure is None:
+            if outcome.startswith("auto_register_cooldown "):
+                # Corpus progress during the hold does not resolve the registration failure.
+                return
             parts = [part.split("=", 1)[-1].split(":") for part in outcome.split()]
             wrote = any(len(part) == 2 and part[1].isdigit() and int(part[1]) > 0 for part in parts)
             completed = parts and all(part[0] in _SUCCESS_OUTCOMES for part in parts)
@@ -110,7 +113,8 @@ def _record(db_path: str | Path, outcome: str, failure: str | None, *, delayed: 
         first = not _FAILURE_WARNED.get(identity, False)
         _FAILURE_WARNED[identity] = True
     (logger.warning if first else logger.debug)(
-        "LCM incremental embedding pass skipped (%s): %s; %s",
+        "LCM incremental embedding pass%s (%s): %s; %s",
+        "" if outcome.startswith("auto_register_") and " summaries=" in outcome else " skipped",
         outcome,
         failure,
         "catch-up backs off before retrying" if delayed else
@@ -566,7 +570,14 @@ def _run_pass(
     if pass_state is not None:
         pass_state["cloud_active"] = cloud
     if terminal is not None:
-        return terminal
+        if terminal[0] not in {
+            "auto_register_unavailable", "auto_register_write_failed", "auto_register_cooldown",
+        } or not _cloud_profile_matches(profile, expected[0]):
+            return terminal
+        if not _cloud_profile_matches(chunk_profile, expected[1]):
+            # Keep the pre-registration summary-only path during the hold.
+            chunk_profile = None
+            cloud = False
     cloud_state = pass_state if cloud and continue_cloud else None
     identity = database_identity(db_path) if cloud_state is not None else ""
     held_corpora = set()
@@ -626,6 +637,7 @@ def _run_pass(
         config, db_path, apply=True, limit=limit, retry_uncertain=retry,
         stop_event=_STOP_EMBEDDING_MAINTENANCE, **({"maintenance_slice": max(0.001, slice_state["deadline"] - time.monotonic())} if sliced else {}),
         **({"cloud_catchup": True, "retry_before": retry_before} if cloud else {}),
+        **({"expected_dtype": expected[0]["dtype"]} if terminal is not None else {}),
     ))]
     if chunks_allowed:
         corpora.append(("chunks", lambda retry: command._chunk_backfill_run(
@@ -668,11 +680,17 @@ def _run_pass(
                 try:
                     with closing(command._embedding_read_connection(db_path)) as conn:
                         active = _read_cloud_profiles(conn)
-                    if any(current is None or current["identity_hash"] != intended["identity_hash"]
-                           for current, intended in zip(active, (profile, chunk_profile))):
+                    if terminal is not None:
+                        index = 0 if name == "summaries" else 1
+                        if not _cloud_profile_matches(active[index], expected[index]):
+                            return "auto_register_superseded", None
+                    elif any(current is None or current["identity_hash"] != intended["identity_hash"]
+                             for current, intended in zip(active, (profile, chunk_profile))):
                         return "auto_register_superseded", None
                 except Exception:
                     logger.debug("Cloud embedding profile recheck failed", exc_info=True)
+                    if terminal is not None:
+                        return terminal
             result = run(retry)
             if isinstance(result, str) or _corpus_failure(result) is not None:
                 break
@@ -683,7 +701,7 @@ def _run_pass(
         if isinstance(result, str):
             if getattr(result, "reason", "") == "lease_held":
                 if not outcomes:
-                    return "lease_held", None  # a manual backfill or another process
+                    return terminal or ("lease_held", None)  # a manual backfill or another process
                 outcomes.append(f"{name}=lease_held")
                 break
             outcomes.append(f"{name}=refused")
@@ -763,6 +781,11 @@ def _run_pass(
             if last.get("held_only") and not progress:
                 remaining = any(r.get("remaining") or r.get("in_flight") for r in results[:-1])
             _continue_cloud_catchup(identity, cloud_state, results, progress, remaining)
+    if terminal is not None:
+        registration_outcome, registration_failure = terminal
+        outcomes.insert(0, registration_outcome)
+        if registration_failure:
+            failures.insert(0, registration_failure)
     return " ".join(outcomes), "; ".join(failures) or None
 
 

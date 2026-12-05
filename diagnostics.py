@@ -252,6 +252,9 @@ def doctor_guidance_for_check(check: dict[str, Any]) -> dict[str, Any] | None:
                 action = DOCTOR_ACTION_INSPECT
                 command = "inspect background model preparation; run `/lcm embed warmup` if preparation fails, then re-run `/lcm doctor`"
                 rationale = "local model preparation is in progress; full-text recall is active"
+        elif isinstance(detail, dict) and detail.get("cloud_setup") and detail["cloud_setup"] == detail.get("reason"):
+            # The cloud setup item below supplies the action for this warning.
+            return None
         elif status == "warn":
             action = DOCTOR_ACTION_INSPECT
             command = (
@@ -382,10 +385,15 @@ def doctor_guidance_for_checks(checks: list[dict[str, Any]]) -> list[dict[str, A
             command = detail.get("cloud_setup") if isinstance(detail, dict) else None
             if not command:
                 continue
-            if command.startswith("registration failed"):
-                command += ". A later turn or session bind retries. Provider failures have a retry hold."
+            if command.startswith("registration failed: "):
+                command = (
+                    f"{command.rstrip('.')}. The background pass retries after the retry hold on a later turn "
+                    "or session bind. Check the configured embedding models, provider credentials and endpoint, "
+                    "and database access."
+                )
             elif command.startswith("this process's setup differs"):
-                command += ". Restart this process or fix its settings."
+                command += (". Restart this process or fix its settings. Check the embedding settings "
+                            "of processes that share this store.")
             if detail.get("embedding_identity_stale"):
                 command = (f"{command.rstrip('.')}. The background pass handles registration. "
                            "The listed commands are only needed when automatic catch-up is off.")

@@ -67,6 +67,8 @@ export LCM_ENABLE_SLASH_COMMAND=1   # optional, for /lcm status and /lcm doctor
 On the next session bind, the background worker registers the configured setup
 and catches up on eligible summaries and message chunks using your key. Check
 progress with `/lcm status` or `/lcm doctor`.
+If chunk registration fails, summary embedding continues while the active
+summary profile matches your configuration.
 
 Known cloud providers receive unfiltered embedding documents, queries, and
 rerank inputs by default under the `privacy:off` vector revision. Set

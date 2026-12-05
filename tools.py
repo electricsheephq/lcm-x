@@ -5786,7 +5786,11 @@ def _embedding_provider_health_check(engine: "LCMEngine") -> dict[str, Any]:
             prefix_stale = any(_lcm_embedding_profile_revision(conn, provider=provider_id, model=model if task == "summary" else default_chunk_model(provider_id, model), task=task, revision_suffix=None) == current_revision for task in stale_tasks)
             try:
                 from . import command
-                from .embedding_maintenance import _cloud_embedding_catchup_configured, cloud_embedding_status
+                from .embedding_maintenance import (
+                    _CLOUD_SETUP_DIFFERS,
+                    _cloud_embedding_catchup_configured,
+                    cloud_embedding_status,
+                )
 
                 if _cloud_embedding_catchup_configured(config):
                     conn.row_factory = sqlite3.Row
@@ -5795,6 +5799,11 @@ def _embedding_provider_health_check(engine: "LCMEngine") -> dict[str, Any]:
                     if cloud_status:
                         # The slash doctor renders readiness separately from the legacy reason.
                         detail.update(cloud_setup=cloud_status, readiness=cloud_status)
+                        if not stale_tasks and (
+                            cloud_status.startswith("registration failed: ") or cloud_status == _CLOUD_SETUP_DIFFERS
+                        ):
+                            detail["reason"] = cloud_status
+                            return {"check": "embedding_provider_health", "status": "warn", "detail": detail}
             except Exception:
                 logger.debug("Cloud embedding doctor setup check failed", exc_info=True)
         finally:
