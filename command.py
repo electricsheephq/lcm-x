@@ -442,6 +442,7 @@ _VOYAGE_USD_PER_MILLION_TOKENS = {
     "voyage-4-large": 0.12,
     "voyage-4": 0.06,
     "voyage-4-lite": 0.02,
+    "voyage-context-4": 0.12,
     "voyage-context-3": 0.18,
     "voyage-3-lite": 0.02,
     "voyage-3.5-lite": 0.02,

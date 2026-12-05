@@ -1,0 +1,1 @@
+- Fix: the cost estimate for `voyage-context-4`, the default Voyage chunk model, uses its listed price ($0.12 per million tokens) instead of the $0.18 fallback for unknown models.
