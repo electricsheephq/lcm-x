@@ -11,7 +11,7 @@ store = store_mod.MessageStore(db)
 try:
     before = store.get_session_messages("S")
     assert [row["content"] for row in before] == json.loads(data)
-    store.append("S", {"role": "assistant", "content": "older reader wrote this", "timestamp": 120.0})
+    store.append("S", {"role": "assistant", "content": "older reader wrote this", "timestamp": 1_577_836_800.0})
     assert store.connection.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
     print(json.dumps(store.get_session_messages("S")))
 finally:
@@ -23,17 +23,18 @@ finally:
 def test_event_time_index_compat(tmp_path, old_tree, host_root, direction):
     from hermes_lcm import store
 
+    older_event, candidate_event = 1_577_836_800.0, 1_577_836_860.0
     old = old_tree(PREVIOUS_GA)
     if direction == "forward":
         run_old(old, tmp_path, host_root, OLD_APPEND, data="[]")
     engine = open_engine(tmp_path)
     try:
         messages = engine._store
-        messages.append("S", {"role": "user", "content": "candidate wrote this", "timestamp": 180.0})
+        messages.append("S", {"role": "user", "content": "candidate wrote this", "timestamp": candidate_event})
         before = messages.get_session_messages("S")
         assert store.ensure_event_time_index(messages.connection) == "built"
         assert messages.get_session_messages("S") == before
-        assert messages.count_session_load_messages("S", time_from=180, time_to=180) == 1
+        assert messages.count_session_load_messages("S", time_from=candidate_event, time_to=candidate_event) == 1
     finally:
         engine.shutdown()
 
@@ -46,7 +47,7 @@ def test_event_time_index_compat(tmp_path, old_tree, host_root, direction):
     try:
         messages = engine._store
         assert messages.get_session_messages("S") == after
-        assert messages.count_session_load_messages("S", time_from=120, time_to=180) == len(after)
+        assert messages.count_session_load_messages("S", time_from=older_event, time_to=candidate_event) == len(after)
         assert store.ensure_event_time_index(messages.connection) == "present"
     finally:
         engine.shutdown()

@@ -260,8 +260,9 @@ ranking. Excluding the only session selected by `session_scope='current'` or
 `lcm_recall` accepts either or both inclusive bounds, `time_from` and `time_to`.
 Pass Unix seconds as a number or numeric string, or an ISO 8601 timestamp with
 `Z` or an explicit offset. Raw-message bounds in `lcm_recall`, `lcm_grep`, and
-`lcm_load_session` use the message's own time when the host supplied it, otherwise
-the time LCM wrote the row. Summary retrieval matches covered spans that overlap the
+`lcm_load_session` use the message's own time when the host gave a trustworthy
+one (not before 2000 and not more than 5 minutes after LCM stored it), else its
+stored time. Summary retrieval matches covered spans that overlap the
 window. A missing span endpoint uses the other endpoint, then the summary's
 creation time if both are missing. A bounded response includes `time_window`
 with the applied bounds in seconds and `null` for an omitted bound.

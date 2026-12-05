@@ -16,7 +16,7 @@ from typing import Any
 
 from .reasoning import resolve_occurrence_time
 from .retrieval_core import _hit_identity
-from .store import _normalize_observed_at
+from .store import _EVENT_TIME_FLOOR, _EVENT_TIME_LATE_TOLERANCE_S, _normalize_observed_at
 
 # Optional time fields the response cap strips before it drops a hit. The
 # summary span keys appear only with ``read_summary_event_time`` (opt-in).
@@ -25,8 +25,15 @@ _EVENT_TIME_KEYS = ("event_time", "event_time_source", "time_uncertain",
 
 
 def _message_event_time(row: dict[str, Any]) -> float | None:
+    timestamp = row.get("timestamp")
     observed_at = row.get("observed_at")
-    return row.get("timestamp") if observed_at is None else observed_at
+    if (
+        isinstance(observed_at, (int, float))
+        and isinstance(timestamp, (int, float))
+        and _EVENT_TIME_FLOOR <= observed_at <= timestamp + _EVENT_TIME_LATE_TOLERANCE_S
+    ):
+        return observed_at
+    return timestamp
 
 
 def _timestamp_in_window(timestamp: float | None, window: dict[str, float | None]) -> bool:

@@ -95,6 +95,38 @@ def test_replayed_date_tools(engine, monkeypatch, day, name):
 
 
 @pytest.mark.parametrize("name", DATE_TOOLS)
+@pytest.mark.parametrize(("observed", "trustworthy"), (
+    pytest.param(D5 + timedelta(seconds=301), False, id="late"),
+    pytest.param(D5 + timedelta(seconds=300), True, id="tolerance-inclusive"),
+    pytest.param(datetime.fromtimestamp(86400, timezone.utc), False, id="placeholder"),
+    pytest.param(datetime(2000, 1, 1, tzinfo=timezone.utc), True, id="floor-inclusive"),
+    pytest.param(D1, True, id="replay"),
+))
+def test_date_tools_use_trustworthy_event_time(engine, monkeypatch, name, observed, trustworthy):
+    row_id = _append(engine, monkeypatch, SESSION, "kiln report", D5, observed)
+    included, excluded = (observed, D5) if trustworthy else (D5, observed)
+    assert _ids(_date_tool(engine, name, _bounds(included)), name) == {row_id}
+    assert _ids(_date_tool(engine, name, _bounds(excluded)), name) == set()
+    row = engine._store.get(row_id)
+    assert (row["timestamp"], row["observed_at"]) == (D5.timestamp(), observed.timestamp())
+
+
+@pytest.mark.parametrize("name", DATE_TOOLS)
+def test_legacy_date_tools_use_write_time(engine, monkeypatch, name):
+    row_id = _append(engine, monkeypatch, SESSION, "kiln report", D5, D1)
+    _make_legacy(engine._store.connection)
+    path = engine._store.db_path
+    reader = ReadOnlyMessageStore(
+        path, sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True), config=LCMConfig(),
+        hermes_home=engine._hermes_home, stem_usable=False,
+    )
+    with closing(reader), monkeypatch.context() as patch:
+        patch.setattr(engine, "_store", reader)
+        assert _ids(_date_tool(engine, name, _bounds(D5)), name) == {row_id}
+        assert _ids(_date_tool(engine, name, _bounds(D1)), name) == set()
+
+
+@pytest.mark.parametrize("name", DATE_TOOLS)
 def test_untimed_rows_use_write_time(engine, monkeypatch, name):
     ids = _seed(engine, monkeypatch, untimed=True)
     expected = {ids[SESSION, D2]}
@@ -184,9 +216,24 @@ def test_recall_delivery_event_window(engine, monkeypatch, mode):
     _append(engine, monkeypatch, SESSION, "earlier note", D2, D1)
     seed = _append(engine, monkeypatch, SESSION, "kiln inspection", D5, D2)
     neighbor = _append(engine, monkeypatch, SESSION, "completed inspection", D5, D2, role="assistant")
-    _append(engine, monkeypatch, SESSION, "later note", D2, D3)
+    _append(engine, monkeypatch, SESSION, "later note", D5, D3)
     raw = _date_tool(engine, "recall", _bounds(D2), detail="answer_ready")
     assert _ids(raw, "recall") == ({seed} if mode == "hint" else {seed, neighbor})
+    if mode == "hint":
+        hit, = json.loads(raw)["hits"]
+        assert hit["session_hint"] == f"lcm_load_session(session_id={SESSION!r}, anchor_store_id={seed})"
+
+
+@pytest.mark.parametrize("mode", ("adjacent", "session", "hint"))
+def test_recall_delivery_uses_write_time_for_late_observation(engine, monkeypatch, mode):
+    engine._config.recall_adjacent_reply = mode == "adjacent"
+    engine._config.recall_delivery_unit = "session" if mode == "session" else "hits"
+    engine._config.recall_session_hints = mode == "hint"
+    late = D5 + timedelta(seconds=301)
+    seed = _append(engine, monkeypatch, SESSION, "kiln inspection", D5, late if mode == "hint" else D5)
+    reply = _append(engine, monkeypatch, SESSION, "completed inspection", D5, late, role="assistant")
+    raw = _date_tool(engine, "recall", _bounds(D5), detail="answer_ready")
+    assert _ids(raw, "recall") == ({seed} if mode == "hint" else {seed, reply})
     if mode == "hint":
         hit, = json.loads(raw)["hits"]
         assert hit["session_hint"] == f"lcm_load_session(session_id={SESSION!r}, anchor_store_id={seed})"
@@ -315,6 +362,24 @@ def test_session_count_plan_uses_event_index(engine, monkeypatch):
     assert any(INDEX in row[3] and "<expr>>?" in row[3] for row in plan)
 
 
+def test_apply_rebuilds_old_event_index(engine, monkeypatch):
+    row_id = _append(engine, monkeypatch, SESSION, "kiln report", D5, D5 + timedelta(seconds=301))
+    messages = engine._store
+    conn = messages.connection
+    before = messages.get(row_id)
+    conn.execute(f"CREATE INDEX {INDEX} ON messages(session_id, COALESCE(observed_at, timestamp))")
+
+    assert "status: built" in handle_lcm_command("doctor repair event-index apply", engine)
+    sql, = conn.execute("SELECT sql FROM sqlite_schema WHERE name = ?", (INDEX,)).fetchone()
+    assert sql.endswith(f"ON messages(session_id, {store._message_event_time_sql()})")
+    where, args = messages._session_load_where(SESSION, **_bounds(D5))
+    plan = conn.execute(f"EXPLAIN QUERY PLAN SELECT COUNT(*) FROM messages WHERE {' AND '.join(where)}", args)
+    assert any(INDEX in row[3] and "<expr>>?" in row[3] for row in plan)
+    assert messages.count_session_load_messages(SESSION, **_bounds(D5)) == 1
+    assert messages.get(row_id) == before
+    assert "status: present" in handle_lcm_command("doctor repair event-index apply", engine)
+
+
 def test_bounded_fulltext_plan_skips_event_index(engine, monkeypatch):
     ids = _seed(engine, monkeypatch)
     messages = engine._store
@@ -348,4 +413,5 @@ def test_date_bound_schema_descriptions():
     for schema in (schemas.LCM_GREP, schemas.LCM_RECALL, schemas.LCM_LOAD_SESSION):
         for bound in ("time_from", "time_to"):
             desc = schema["parameters"]["properties"][bound]["description"]
-            assert "host supplied it" in desc and "stored write time" in desc
+            assert "trustworthy one (not before 2000 and not more than 5 minutes after LCM stored it)" in desc
+            assert "else its stored time" in desc

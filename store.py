@@ -119,27 +119,33 @@ _MESSAGE_SELECT_COLUMNS = (
 )
 _MESSAGE_SELECT_COLUMN_COUNT = len(_MESSAGE_SELECT_COLUMNS.split(","))
 _UNKNOWN_SOURCE = "unknown"
+_EVENT_TIME_FLOOR = 946684800
+_EVENT_TIME_LATE_TOLERANCE_S = 300
 
 
 def _message_event_time_sql(prefix: str = "", *, has_observed_at: bool = True) -> str:
+    timestamp = f"{prefix}timestamp"
     if not has_observed_at:
-        return f"{prefix}timestamp"
-    return f"COALESCE({prefix}observed_at, {prefix}timestamp)"
-
-
-def event_time_index_present(conn: sqlite3.Connection) -> bool:
-    return conn.execute(
-        "SELECT 1 FROM sqlite_schema WHERE type = 'index' AND name = 'idx_msg_session_event'"
-    ).fetchone() is not None
+        return timestamp
+    observed_at = f"{prefix}observed_at"
+    return (
+        f"CASE WHEN {observed_at} IS NOT NULL AND {observed_at} >= {_EVENT_TIME_FLOOR} "
+        f"AND {observed_at} <= {timestamp} + {_EVENT_TIME_LATE_TOLERANCE_S} "
+        f"THEN {observed_at} ELSE {timestamp} END"
+    )
 
 
 def ensure_event_time_index(conn: sqlite3.Connection) -> str:
-    """Build the optional index in the operator's write transaction."""
-    if event_time_index_present(conn):
-        return "present"
-    conn.execute(
-        f"CREATE INDEX IF NOT EXISTS idx_msg_session_event ON messages(session_id, {_message_event_time_sql()})"
-    )
+    """Build or replace the optional index in the operator's write transaction."""
+    ddl = f"CREATE INDEX idx_msg_session_event ON messages(session_id, {_message_event_time_sql()})"
+    existing = conn.execute(
+        "SELECT sql FROM sqlite_schema WHERE type = 'index' AND name = 'idx_msg_session_event'"
+    ).fetchone()
+    if existing is not None:
+        if existing[0] == ddl:
+            return "present"
+        conn.execute("DROP INDEX idx_msg_session_event")
+    conn.execute(ddl)
     return "built"
 
 
@@ -1479,8 +1485,9 @@ class MessageStore:
 
     def get(self, store_id: int) -> Optional[Dict[str, Any]]:
         """Retrieve a single message by store_id."""
+        columns = self._message_select_columns(self._search_missing_time_columns())
         row = self._conn.execute(
-            f"SELECT {_MESSAGE_SELECT_COLUMNS} FROM messages WHERE store_id = ?", (store_id,)
+            f"SELECT {columns} FROM messages WHERE store_id = ?", (store_id,)
         ).fetchone()
         return self._row_to_dict(row) if row else None
 
@@ -1614,11 +1621,13 @@ class MessageStore:
             placeholders = ",".join("?" for _ in roles)
             where.append(f"role IN ({placeholders})")
             args.extend(roles)
+        if time_from is not None or time_to is not None:
+            event_time = _message_event_time_sql(has_observed_at="observed_at" not in self._search_missing_time_columns())
         if time_from is not None:
-            where.append(f"{_message_event_time_sql()} >= ?")
+            where.append(f"{event_time} >= ?")
             args.append(time_from)
         if time_to is not None:
-            where.append(f"{_message_event_time_sql()} <= ?")
+            where.append(f"{event_time} <= ?")
             args.append(time_to)
         return where, args
 
@@ -1667,8 +1676,9 @@ class MessageStore:
         )
         where.append("store_id > ?")
         args.extend([after_store_id, limit])
+        columns = self._message_select_columns(self._search_missing_time_columns())
         rows = self._conn.execute(
-            f"""SELECT {_MESSAGE_SELECT_COLUMNS} FROM messages
+            f"""SELECT {columns} FROM messages
                WHERE {' AND '.join(where)}
                ORDER BY store_id LIMIT ?""",
             args,
@@ -1687,15 +1697,16 @@ class MessageStore:
         """Load one bounded ordered window around an exact message anchor."""
         before = min(window_cap, max(0, int(before)))
         after = min(window_cap, max(0, int(after)))
+        columns = self._message_select_columns(self._search_missing_time_columns())
         prior = self._conn.execute(
-            f"""SELECT {_MESSAGE_SELECT_COLUMNS}
+            f"""SELECT {columns}
                 FROM messages
                 WHERE session_id = ? AND store_id < ?
                 ORDER BY store_id DESC LIMIT ?""",
             (session_id, anchor_store_id, before),
         ).fetchall()
         following = self._conn.execute(
-            f"""SELECT {_MESSAGE_SELECT_COLUMNS}
+            f"""SELECT {columns}
                 FROM messages
                 WHERE session_id = ? AND store_id >= ?
                 ORDER BY store_id LIMIT ?""",
@@ -3073,6 +3084,14 @@ class MessageStore:
         # can still be on a layout that predates the observation contract.
         return set()
 
+    @staticmethod
+    def _message_select_columns(missing_time_columns: set[str]) -> str:
+        if not missing_time_columns:
+            return _MESSAGE_SELECT_COLUMNS
+        return ", ".join(
+            "NULL" if column in missing_time_columns else column for column in _MESSAGE_SELECT_COLUMNS.split(", ")
+        )
+
     def _stem_state(self) -> str:
         if not getattr(self, "_stem_usable", True):
             return ""
@@ -3345,11 +3364,7 @@ class MessageStore:
         )
         has_observed_at = "observed_at" not in missing_time_columns
         event_time = _message_event_time_sql(has_observed_at=has_observed_at)
-        select_columns = _MESSAGE_SELECT_COLUMNS
-        if missing_time_columns:
-            select_columns = ", ".join(
-                "NULL" if column in missing_time_columns else column for column in select_columns.split(", ")
-            )
+        select_columns = self._message_select_columns(missing_time_columns)
         observed_at = "observed_at" if has_observed_at else "NULL"
 
         where: list[str] = ["content IS NOT NULL"]

@@ -1,5 +1,10 @@
 """Tool schemas for LCM — what the LLM sees."""
 
+_MESSAGE_TIME_BOUNDS_DESCRIPTION = (
+    "Uses the message's own time when the host gave a trustworthy one "
+    "(not before 2000 and not more than 5 minutes after LCM stored it), else its stored time."
+)
+
 LCM_GREP = {
     "name": "lcm_grep",
     "description": (
@@ -125,8 +130,8 @@ LCM_GREP = {
             "time_from": {
                 "anyOf": [{"type": "number"}, {"type": "string"}],
                 "description": (
-                    "Optional inclusive minimum message time. Uses the message's own time when the host supplied it, "
-                    "otherwise its stored write time. Accepts Unix seconds (number or numeric "
+                    f"Optional inclusive minimum message time. {_MESSAGE_TIME_BOUNDS_DESCRIPTION} "
+                    "Accepts Unix seconds (number or numeric "
                     "string) or timezone-aware ISO 8601 (Z or offset). Current-scope full-text search also returns "
                     "summaries whose covered span overlaps the window. Role or conversation filters return raw "
                     "message hits only."
@@ -135,8 +140,8 @@ LCM_GREP = {
             "time_to": {
                 "anyOf": [{"type": "number"}, {"type": "string"}],
                 "description": (
-                    "Optional inclusive maximum message time. Uses the message's own time when the host supplied it, "
-                    "otherwise its stored write time. Accepts Unix seconds (number or numeric "
+                    f"Optional inclusive maximum message time. {_MESSAGE_TIME_BOUNDS_DESCRIPTION} "
+                    "Accepts Unix seconds (number or numeric "
                     "string) or timezone-aware ISO 8601 (Z or offset). Current-scope full-text search also returns "
                     "summaries whose covered span overlaps the window. Role or conversation filters return raw "
                     "message hits only."
@@ -245,8 +250,7 @@ LCM_RECALL = {
                 "anyOf": [{"type": "number"}, {"type": "string"}],
                 "description": (
                     "Optional inclusive lower bound in Unix seconds (number or numeric string) or timezone-aware "
-                    "ISO 8601 (Z or offset). Uses the message's own time when the host supplied it, otherwise its "
-                    "stored write time. Matches summaries whose covered span "
+                    f"ISO 8601 (Z or offset). {_MESSAGE_TIME_BOUNDS_DESCRIPTION} Matches summaries whose covered span "
                     "reaches this bound."
                 ),
             },
@@ -254,8 +258,7 @@ LCM_RECALL = {
                 "anyOf": [{"type": "number"}, {"type": "string"}],
                 "description": (
                     "Optional inclusive upper bound in Unix seconds (number or numeric string) or timezone-aware "
-                    "ISO 8601 (Z or offset). Uses the message's own time when the host supplied it, otherwise its "
-                    "stored write time. Matches summaries whose covered span "
+                    f"ISO 8601 (Z or offset). {_MESSAGE_TIME_BOUNDS_DESCRIPTION} Matches summaries whose covered span "
                     "starts by this bound."
                 ),
             },
@@ -1016,15 +1019,13 @@ LCM_LOAD_SESSION = {
             "time_from": {
                 "type": "number",
                 "description": (
-                    "Optional inclusive minimum message time (Unix seconds). Uses the message's own time when the "
-                    "host supplied it, otherwise its stored write time."
+                    f"Optional inclusive minimum message time (Unix seconds). {_MESSAGE_TIME_BOUNDS_DESCRIPTION}"
                 ),
             },
             "time_to": {
                 "type": "number",
                 "description": (
-                    "Optional inclusive maximum message time (Unix seconds). Uses the message's own time when the "
-                    "host supplied it, otherwise its stored write time."
+                    f"Optional inclusive maximum message time (Unix seconds). {_MESSAGE_TIME_BOUNDS_DESCRIPTION}"
                 ),
             },
             "include_exact_ref": {

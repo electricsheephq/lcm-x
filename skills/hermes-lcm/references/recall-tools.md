@@ -110,8 +110,8 @@ Use for semantic discovery across all conversations stored in the local LCM data
 - Pass `time_from`, `time_to`, or both to apply inclusive bounds. Use Unix
   seconds (number or numeric string) or ISO 8601 with `Z` or an offset.
   Raw-message bounds in `lcm_recall`, `lcm_grep`, and `lcm_load_session` use the
-  message's own time when the host supplied it, otherwise the time LCM wrote
-  the row. Summary matches
+  message's own time when the host gave a trustworthy one (not before 2000 and
+  not more than 5 minutes after LCM stored it), else its stored time. Summary matches
   use overlap with the covered span, falling back from a missing endpoint to
   the other endpoint, then to creation time. Read the applied bounds in
   `time_window` (seconds, with `null` for an omitted bound).
