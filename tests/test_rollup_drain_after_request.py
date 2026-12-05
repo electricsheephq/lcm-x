@@ -11,6 +11,44 @@ from hermes_lcm.dag import SummaryNode
 from tests.harness import engine_context, pin_char_counter
 
 
+def test_continuation_spend_guard_with_zero_reserve_matches_real_guard():
+    real = escalation.SummarySpendGuard(max_calls=5, window_seconds=10, backoff_seconds=20)
+    wrapped = escalation.SummarySpendGuard(max_calls=5, window_seconds=10, backoff_seconds=20)
+    view = rollup_builder._ContinuationSpendGuard(wrapped, reserve=0)
+
+    # Reach the limit, try during backoff, then resume and cross the new window.
+    for now in (0, 1, 2, 3, 4, 5, 23, 24, 25, 34, 36):
+        assert view.try_record_call(now=now) == real.try_record_call(now=now)
+        assert view.remaining(now=now) == real.remaining(now=now)
+        assert view.allows(now=now) == real.allows(now=now)
+        assert not view.refused
+
+
+def test_continuation_spend_guard_with_unlimited_budget():
+    guard = escalation.SummarySpendGuard(max_calls=0)
+    view = rollup_builder._ContinuationSpendGuard(guard, reserve=4)
+
+    assert view.try_record_call(now=1)
+    assert view.remaining(now=1) == float("inf")
+    assert view.allows(now=1)
+    assert not view.refused
+    assert guard._calls == []
+    assert guard._backoff_until == 0
+
+
+def test_continuation_spend_guard_leaves_four_calls_in_reserve():
+    guard = escalation.SummarySpendGuard(max_calls=6)
+    view = rollup_builder._ContinuationSpendGuard(guard, reserve=4)
+
+    assert view.try_record_call(now=1)
+    assert view.try_record_call(now=2)
+    assert not view.refused
+    assert not view.try_record_call(now=3)
+    assert view.refused
+    assert guard.remaining(now=3) == 4
+    assert guard.allows(now=3)
+
+
 def _add_leaf(engine, monkeypatch, session, when, content):
     timestamp = when.timestamp()
     with monkeypatch.context() as patch:
