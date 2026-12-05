@@ -62,5 +62,6 @@ notes pull request before the tag:
 - The release manager runs this closeout.
 - The triage agent closes under its own delegation in AGENTS.md (Maintainer And Bot Roles), with that bullet's limits.
   It may close duplicates, quiet items that are not planned, named limits folded into the register, and issues a
-  closeout missed whose fix is in a published GA. It never closes a P0 or P1 issue or a tracker.
+  closeout missed whose fix is in a published GA. It never closes a P0 or P1 issue or a tracker, and
+  never closes a `data-integrity` or `security` issue as not planned.
 - Every close leaves a comment with the reason, a pointer, and what would reopen it. Every close is read back.

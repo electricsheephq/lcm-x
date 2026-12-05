@@ -255,3 +255,25 @@ def test_release_manager_delegation_is_recorded_and_bounded():
     assert "public security disclosure still needs the code owner" in skill
     assert "stands for the code-owner approval for the actions listed there" in guide
     assert "other bots and contributor agents stay proposal-only" in guide
+
+
+def test_triage_delegation_is_recorded_and_bounded():
+    policy = " ".join((REPO_ROOT / "AGENTS.md").read_text(encoding="utf-8").split())
+    skill = " ".join((
+        REPO_ROOT / ".agents" / "skills" / "triage-backlog" / "SKILL.md"
+    ).read_text(encoding="utf-8").split())
+    guide = " ".join((REPO_ROOT / "CONTRIBUTING.md").read_text(encoding="utf-8").split())
+
+    assert "Triage delegation (recorded by the code owner on 2026-12-05;" in policy
+    assert "The triage agent decides and acts only for the actions in the next bullet." in policy
+    assert "It never closes a P0 or P1 issue or a tracker, for any reason." in policy
+    assert ("It never closes a `data-integrity` or `security` issue, or an outside reporter's issue,"
+            " as not planned.") in policy
+    assert "It never creates milestones." in policy
+    assert "A release-manager decision on an issue wins." in policy
+    assert "Each action re-fetches live state first and reads back the result" in policy
+    assert "only when the shared root cause is traced and the fold comment cites the shared code path" in policy
+    assert "It never folds a P0 or P1 issue" in policy
+    assert ("The triage agent's delegated actions (AGENTS.md, Maintainer And Bot Roles) are outside this"
+            " skill and follow that bullet.") in skill
+    assert "The triage agent holds the narrower triage delegation listed there" in guide

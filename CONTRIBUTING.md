@@ -147,7 +147,7 @@ public sensitive disclosure and close/reopen actions retain stronger owner and l
 The code owner's delegated release manager (AGENTS.md, Maintainer And Bot Roles) holds maintainer
 authority and stands for the code-owner approval for the actions listed there. The triage agent
 holds the narrower triage delegation listed there, and its decision is the maintainer
-authorization for the labels, placements and closes that delegation lists. Other bots and
+authorization for the labels, placements and closes that delegation lists; other bots and
 contributor agents stay proposal-only.
 Open executable upstream work remains an active continuation instead of silently becoming an
 archive-only or closed record.

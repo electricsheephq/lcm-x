@@ -49,9 +49,10 @@ File one issue per root cause. Before filing, look for an open issue with the sa
 exists, add the new trigger, its steps and its data symptoms to that issue as a new acceptance
 case instead of filing another issue; the issue's one gate then covers every known trigger. A
 review that finds several defects files one issue per root cause, not one per finding. Triage
-folds a new issue that repeats an open root cause into that issue: it copies the trigger and
-repro there and closes the new issue as a duplicate. It never folds a P0 or P1 issue, which stays
-open and links the other issue. A named limit (a loss or duplicate shape not seen in real
+folds a new issue into an open issue only when the shared root cause is traced and the fold
+comment cites the shared code path: it copies the trigger and repro there and closes the new
+issue as a duplicate. Otherwise it links the two issues and keeps the new one open. It never
+folds a P0 or P1 issue, which stays open and links the other issue. A named limit (a loss or duplicate shape not seen in real
 sessions that needs non-default settings or a rare path) is filed as its own issue and then
 folded into the named-limits register (#3367) as a row, so every row links an issue; a real
 sighting reopens that issue.
@@ -229,16 +230,16 @@ gh api graphql -f query='mutation($id:ID!,$h:GitObjectID!){enqueuePullRequest(in
   the `land-pr` review obligation) instead of skipping. It does not cover bypassing checks or
   the ruleset, force-pushes, deleting `main` or a published tag or release, repository settings,
   private vulnerability handling, or public security disclosure; those stay with the code owner.
-  Other bots and contributor agents stay proposal-only, except the triage agent for the actions
-  in the next bullet.
+  The triage agent decides and acts only for the actions in the next bullet. Other bots and
+  contributor agents stay proposal-only.
 - Triage delegation (recorded by the code owner on 2026-12-05; the code owner revokes or narrows
   it by editing this bullet; widening this bullet stays with the code owner). The code owner
   delegates issue triage to one triage agent that acts through the code owner's own account. For
   the actions below, its decision is the maintainer authorization that this file, CONTRIBUTING.md
   and `triage-backlog` require. It covers type, priority and triage labels, and placement on
   existing milestones, for the issues it triages. It also covers four kinds of close:
-  - a duplicate of an open issue with the same root cause, after copying the trigger and repro
-    there;
+  - a duplicate of an open issue with the same root cause, traced as the filing rule above
+    requires, after copying the trigger and repro there;
   - an issue whose own acceptance is met in a published GA release (not a release candidate) on
     every release line the issue names, and merged on `main` unless the issue records that
     `main` is not affected;
@@ -249,8 +250,9 @@ gh api graphql -f query='mutation($id:ID!,$h:GitObjectID!){enqueuePullRequest(in
   It does not close an issue that an open PR, an open issue (as a checklist item, dependency or
   blocker), a release-manager decision, a milestone description or the readiness rules keep open.
 
-  It never closes a P0 or P1 issue or a tracker, for any reason, and never closes an outside
-  reporter's issue as not planned. It never creates milestones. A release-manager decision on an
+  It never closes a P0 or P1 issue or a tracker, for any reason. It never closes a
+  `data-integrity` or `security` issue, or an outside reporter's issue, as not planned. It never
+  creates milestones. A release-manager decision on an
   issue wins. Each action re-fetches live state first and reads back the result; each close leaves
   a comment with the reason, a pointer and what would reopen it.
 
