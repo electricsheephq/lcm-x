@@ -12400,9 +12400,19 @@ class LCMEngine(
             base_plan = baseline[0]
             carrier_plan = selected[0]
             carrier_rows = iter(carrier_plan.tail)
+            # A base summary part also survives when a kept whole carrier renders its text
+            # (#3340 review r2, R2-1: the carrier's head is the part).
+            carrier_texts = [
+                row["content"] for row in carrier_plan.tail
+                if row.get("role") == "user" and isinstance(row.get("content"), str)
+            ]
+            parts_kept = all(
+                carrier_plan.parts.get(node_id) == text
+                or (text and any(text in content for content in carrier_texts))
+                for node_id, text in base_plan.parts.items()
+            )
             # Match rows in order and by occurrence; forced recovery can build equal stubs in each pass.
-            if (not base_plan.parts.items() <= carrier_plan.parts.items()
-                    or not all(any(row == base_row for row in carrier_rows) for base_row in base_plan.tail)):
+            if not parts_kept or not all(any(row == base_row for row in carrier_rows) for base_row in base_plan.tail):
                 selected = baseline
         (tail_selected, selected_parts, anchor_part, anchor_candidates, omitted,
          budget_head_ids, kept_reply, unwrapped, source_id), assembly_tail_messages, anchor_source = selected
