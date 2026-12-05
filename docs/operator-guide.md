@@ -819,9 +819,11 @@ closed UTC periods for the session. They try days first, then weeks and months,
 with the newest periods first in each group, up to
 `LCM_ROLLUP_BUILDS_PER_PASS` rows. A closed day is eligible once its messages
 are covered or it has been closed for 24 hours. Automatic attempts use the
-rollup spend guard and a 60-minute cooldown per row. A pass at the end of
-compaction can retry a stale row once within that cooldown. Failed attempts
-still wait for the cooldown. A matching source
+rollup spend guard and a 60-minute cooldown per row. After compaction,
+maintenance runs additional bounded passes until it finishes the eligible early
+retries or a pass starts no builds. Rows marked failed still wait for the
+cooldown, while deferred or reclaimed builds leave rows stale and may use their
+one early retry. A matching source
 fingerprint lets the worker restore the published rollup without a model call.
 
 A week or month becomes `ready` once every day with content has a `ready`

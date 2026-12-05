@@ -1565,6 +1565,89 @@ def test_closed_day_can_retry_once_after_compaction_within_cooldown(
         engine.shutdown()
 
 
+@pytest.mark.parametrize(
+    ("limit", "expected_builds"), [(None, [2, 2]), (1, [1, 1, 1, 1]), (None, [0])],
+    ids=["default-limit", "one-per-pass", "closed-spend-guard"],
+)
+def test_post_compaction_drains_early_retries(
+    tmp_path, monkeypatch, rollup_clock, limit, expected_builds,
+):
+    db_path = tmp_path / "catchup.db"
+    config = LCMConfig(
+        database_path=str(db_path), temporal_rollups_enabled=True, embeddings_enabled=False,
+    )
+    if limit is not None:
+        config.rollup_builds_per_pass = limit
+    rollup_clock[0] = datetime(2026, 8, 10, 12, tzinfo=timezone.utc)
+    scope = "catchup"
+    monday, tuesday = date(2026, 7, 13), date(2026, 7, 14)
+    days = (monday, tuesday)
+    periods = (
+        ("day", monday.isoformat()), ("day", tuesday.isoformat()),
+        ("week", monday.isoformat()), ("month", "2026-07-01"),
+    )
+    passes = []
+    claims = []
+    real_claim = RollupStore.upsert_building
+
+    def observe_claim(store, kind, start, scope, **kwargs):
+        token = real_claim(store, kind, start, scope, **kwargs)
+        if token is not None:
+            claims.append((kind, start, kwargs["catchup"]))
+        return token
+
+    def observe_pass(*args, **kwargs):
+        count = run_rollup_maintenance(*args, **kwargs)
+        passes.append((kwargs["after_compaction"], count))
+        return count
+
+    def publish_in_compaction(engine, messages, *_args, **_kwargs):
+        for day in days:
+            node_id = _add_node(engine._dag, scope, day, "another source")
+            engine._invalidate_rollups_for_published_node(engine._dag.get_node(node_id))
+        return messages
+
+    monkeypatch.setattr(
+        builder_module, "summarize_with_escalation", lambda *_args, **_kwargs: ("rollup", 1),
+    )
+    engine = LCMEngine(config=config)
+    store = RollupStore(db_path)
+    try:
+        for day in days:
+            _add_node(engine._dag, scope, day, "initial source")
+        for (_, start), build in zip(periods, (build_day, build_day, build_week, build_month)):
+            build(
+                store, engine._dag, config, scope, start,
+                attempt_cutoff=(rollup_clock[0] - timedelta(hours=1)).isoformat(),
+            )
+        assert all(store.get_rollup(kind, start, scope)["status"] == "ready" for kind, start in periods)
+        if expected_builds == [0]:
+            engine._rollup_spend_guard = SummarySpendGuard(max_calls=1)
+            engine._rollup_spend_guard.record_call()
+        monkeypatch.setattr(RollupStore, "upsert_building", observe_claim)
+        monkeypatch.setattr(engine_module, "run_rollup_maintenance", observe_pass)
+        monkeypatch.setattr(engine_module.CompactionMixin, "compress", publish_in_compaction)
+
+        engine.compress([])
+        assert engine.drain_rollup_maintenance(timeout=WAIT_SECONDS)
+        assert passes == [(True, count) for count in expected_builds]
+        if expected_builds == [0]:
+            assert claims == []
+            assert all(store.get_rollup(kind, start, scope)["status"] == "stale" for kind, start in periods)
+        else:
+            assert sorted(claims) == sorted((kind, start, True) for kind, start in periods)
+            assert all(store.get_rollup(kind, start, scope)["status"] == "ready" for kind, start in periods)
+
+            engine.compress([])
+            assert engine.drain_rollup_maintenance(timeout=WAIT_SECONDS)
+            assert passes == [(True, count) for count in [*expected_builds, 0]]
+            assert len(claims) == len(periods)
+            assert all(store.get_rollup(kind, start, scope)["status"] == "stale" for kind, start in periods)
+    finally:
+        store.close()
+        engine.shutdown()
+
+
 def test_rollup_pass_checks_spend_before_claiming_the_next_row(
     rollup_parts, monkeypatch, rollup_clock,
 ):

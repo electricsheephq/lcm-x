@@ -3310,7 +3310,7 @@ class LCMEngine(
         maintenance_scheduler._ROLLUP_MAINTENANCE_SCHEDULER.release_exclusive(key)
 
     def _schedule_rollup_maintenance(
-        self, scope: str, seed: tuple[tuple[str, str], ...] = (),
+        self, scope: str, seed: tuple[tuple[str, str], ...] = (), *, after_compaction: bool = False,
     ) -> None:
         """Enqueue one best-effort rollup pass using private SQLite helpers."""
         if (
@@ -3328,8 +3328,14 @@ class LCMEngine(
             config = copy.deepcopy(self._config)
             circuit_breaker = self._summary_circuit_breaker
             spend_guard = self._rollup_spend_guard
-            after_compaction = getattr(self._rollup_compaction, "finishing", False)
+            after_compaction |= getattr(self._rollup_compaction, "finishing", False)
             scheduler = maintenance_scheduler._ROLLUP_MAINTENANCE_SCHEDULER
+
+            def request_catchup() -> None:
+                with scheduler._condition:
+                    # Retirement can run while the private DAG is building.
+                    if self._rollup_maintenance_owner in scheduler._key_owners.get(key, ()):
+                        self._schedule_rollup_maintenance(scope, after_compaction=True)
 
             def maintain() -> None:
                 with scheduler._condition:
@@ -3347,6 +3353,7 @@ class LCMEngine(
                         after_compaction=catchup,
                         circuit_breaker=circuit_breaker,
                         spend_guard=spend_guard,
+                        on_catchup_remaining=request_catchup,
                     )
                 finally:
                     private_dag.close()

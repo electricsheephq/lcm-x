@@ -899,8 +899,9 @@ def run_rollup_maintenance(
     after_compaction: bool = False,
     circuit_breaker: object | None = None,
     spend_guard: SummarySpendGuard | None = None,
+    on_catchup_remaining: Callable[[], None] | None = None,
 ) -> int:
-    """Best-effort bounded maintenance; slow summarizers may leave rollups lagging."""
+    """Run one bounded pass and report untried early retries after making progress."""
     store: RollupStore | None = None
     started_at = monotonic()
     try:
@@ -944,12 +945,24 @@ def run_rollup_maintenance(
             if not within_budget():
                 return 0
             rows.extend((kind, start, False) for kind, start in connection.execute(query, params))
+        catchup_remaining = set()
         if after_compaction:
-            params = (scope, today, attempt_cutoff, CATCHUP_FINGERPRINT_GLOB, candidates_per_query)
+            # Check one extra row per query for work beyond this pass's candidate
+            # window. Determine eligibility before building so a slow summary
+            # cannot leave us doing coverage reads after the deadline.
+            params = (scope, today, attempt_cutoff, CATCHUP_FINGERPRINT_GLOB, candidates_per_query + 1)
             for query in (_CATCHUP_DAYS_SQL, _CATCHUP_AGGREGATES_SQL):
                 if not within_budget():
                     return 0
-                rows.extend((kind, start, True) for kind, start in connection.execute(query, params))
+                for index, (kind, start) in enumerate(connection.execute(query, params)):
+                    if not within_budget():
+                        return 0
+                    end = _period_end(kind, start)
+                    if end >= now or (kind == "day" and not _day_due(connection, scope, end, now)):
+                        continue
+                    catchup_remaining.add((kind, start))
+                    if index < candidates_per_query:
+                        rows.append((kind, start, True))
         # Materialize before claiming. An open SQLite cursor on the DAG
         # connection could pin an older source snapshot across the claim.
         rows.sort(key=lambda row: (row[0] == "day", row[1]), reverse=True)
@@ -969,14 +982,17 @@ def run_rollup_maintenance(
         for kind, start, catchup in rows:
             if builds_started >= limit or not within_budget():
                 break
-            end = _period_end(kind, start)
-            if end >= now or (kind == "day" and not _day_due(connection, scope, end, now)):
-                continue
+            if not catchup:
+                end = _period_end(kind, start)
+                if end >= now or (kind == "day" and not _day_due(connection, scope, end, now)):
+                    continue
             if not within_budget() or (spend_guard is not None and not spend_guard.allows()):
                 break
             if not _rollup_route_available(config, circuit_breaker):  # #669: no build while refused
                 logger.info("LCM rollup maintenance skipped: summary route refused")
                 break
+            if catchup:
+                catchup_remaining.remove((kind, start))
             summarization_started = False
             result = builders[kind](
                 store,
@@ -994,6 +1010,8 @@ def run_rollup_maintenance(
             # A summarization attempt still counts if it cannot publish.
             if result is not None or summarization_started:
                 builds_started += 1
+        if builds_started and catchup_remaining and on_catchup_remaining is not None:
+            on_catchup_remaining()
         return builds_started
     except Exception:
         logger.debug("LCM temporal rollup maintenance failed", exc_info=True)
