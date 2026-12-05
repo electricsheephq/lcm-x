@@ -256,6 +256,14 @@ the tools remove matching session ids before candidate caps, fusion, and final
 ranking. Excluding the only session selected by `session_scope='current'` or
 `'session'` returns a normal bounded response with no results.
 
+`lcm_recall` accepts either or both inclusive bounds, `time_from` and `time_to`.
+Pass Unix seconds as a number or numeric string, or an ISO 8601 timestamp with
+`Z` or an explicit offset. Keyword and chunk retrieval filter on the stored
+message timestamp. Summary retrieval matches covered spans that overlap the
+window. A missing span endpoint uses the other endpoint, then the summary's
+creation time if both are missing. A bounded response includes `time_window`
+with the applied bounds in seconds and `null` for an omitted bound.
+
 Within the current session, `source` filters raw rows directly and filters
 summary nodes by descendant raw-message source lineage. `unknown` is a real
 source value, not a wildcard. Legacy blank-source rows are treated as `unknown`.
@@ -274,6 +282,13 @@ it returns only raw message hits and reports `summary_results_omitted`.
 `full_text` uses the historical FTS path without changing its serialized result.
 The existing `sort` argument still controls ordering inside that full-text arm;
 it is separate from the retrieval `mode`.
+
+If full-text search raises while searching raw messages or summary nodes, the
+response includes `message_search_error` or `summary_search_error`, respectively.
+Each field contains the exception text, or the exception type if the text is
+empty. The response still carries available hits. An any-term retry keeps its
+message hits and still reports the summary search failure. Either error field
+indicates incomplete search coverage.
 
 `mode='semantic'` embeds the query with the configured provider's query path
 (preserving query/document input asymmetry), then searches the current embedding
@@ -569,12 +584,14 @@ The open day always uses summary evidence and any uncovered-message handles.
 When a closed day has summaries in the active session and its rollup is missing
 or stale, the reader can request a background build. The current response uses
 the evidence already available.
-Each section names its `source` and can report a `rollup_miss`.
-`empty_ranges` lists verified empty days. `unknown_ranges` lists days the reader
-could not verify or visit. Range endpoints are inclusive UTC dates.
+Each newly composed section names its `source` and can report a `rollup_miss`.
+`empty_ranges` lists verified empty UTC days, with the open day checked up to now.
+`unknown_ranges` lists unvisited dates and unverified dates without evidence.
+Range endpoints are inclusive UTC dates.
 When a range list has more than eight runs, it gives their count and the first
 and last dates.
-`coverage` and `incomplete_reasons` describe the limits of the read.
+For dates with results, check `coverage`, `incomplete_reasons`, and the section's
+`coverage_proof` for uncertainty.
 `uncovered.count_at_least` gives a sampled lower bound. An uncertain probe can
 give handles without an exact count.
 

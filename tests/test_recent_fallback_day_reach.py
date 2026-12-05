@@ -43,6 +43,13 @@ def recent_parts(tmp_path):
         store.close()
 
 
+@pytest.fixture
+def complete_recent_parts(recent_parts, monkeypatch):
+    # These cases assert the answer after the day probes finish.
+    monkeypatch.setattr(recent, "monotonic", lambda: 0.0)
+    return recent_parts
+
+
 def _add_leaf(engine, when, content, *, session_id=None):
     timestamp = when.timestamp()
     session_id = session_id or engine.current_session_id
@@ -80,7 +87,7 @@ def _returned_ids(result):
     return {
         lead["node_id"] for section in result["sections"]
         for lead in section.get("leads", [section]) if "node_id" in lead
-    }
+    } | {lead["node_id"] for lead in result.get("leads", [])}
 
 
 def _extra_ids(result):
@@ -118,8 +125,8 @@ def _use_finalized_session(engine, previous="recent-finalized"):
     return previous
 
 
-def test_day_response_makes_every_long_section_reachable(recent_parts):
-    engine, rollups = recent_parts
+def test_day_response_makes_every_long_section_reachable(complete_recent_parts):
+    engine, rollups = complete_recent_parts
     expected_ids = {
         _add_leaf(engine, DAY + timedelta(hours=hour), "x" * 4000)
         for hour in range(1, 10)
@@ -130,8 +137,8 @@ def test_day_response_makes_every_long_section_reachable(recent_parts):
     assert _returned_ids(result) | _extra_ids(result) == expected_ids
 
 
-def test_day_total_counts_sections_beyond_the_default_limit(recent_parts):
-    engine, rollups = recent_parts
+def test_day_total_counts_sections_beyond_the_default_limit(complete_recent_parts):
+    engine, rollups = complete_recent_parts
     ids = [
         _add_leaf(engine, DAY + timedelta(hours=hour), f"zindle {hour}")
         for hour in range(1, 13)
@@ -159,8 +166,8 @@ def test_day_response_excludes_adjacent_days(recent_parts):
 
 
 @pytest.mark.parametrize("finalized", [False, True], ids=["current", "finalized"])
-def test_expand_opens_shortened_sections(recent_parts, finalized):
-    engine, rollups = recent_parts
+def test_expand_opens_shortened_sections(complete_recent_parts, finalized):
+    engine, rollups = complete_recent_parts
     session_id = _use_finalized_session(engine) if finalized else engine.current_session_id
     content = '"zindle"\n' * 440
     for hour in range(1, 10):
@@ -198,9 +205,9 @@ def test_expand_opens_shortened_sections(recent_parts, finalized):
     ],
 )
 def test_wide_window_preserves_main_sections(
-    recent_parts, monkeypatch, count, size, limit, returned,
+    complete_recent_parts, monkeypatch, count, size, limit, returned,
 ):
-    engine, rollups = recent_parts
+    engine, rollups = complete_recent_parts
     period = f"date:{DAY.date()}"
     if count == 150:
         previous = _use_finalized_session(engine)
@@ -266,8 +273,8 @@ def test_exact_cap_with_empty_final_section_keeps_main_leads(recent_parts):
     assert {section["node_id"] for section in main["sections"]} <= _returned_ids(result)
 
 
-def test_total_fits_at_cap_without_note(recent_parts, monkeypatch):
-    engine, rollups = recent_parts
+def test_total_fits_at_cap_without_note(complete_recent_parts, monkeypatch):
+    engine, rollups = complete_recent_parts
     for second in range(12):
         _add_leaf(engine, DAY + timedelta(seconds=second), "zindle")
     rollups.drain_invalidations()
@@ -321,8 +328,8 @@ def test_adaptive_recent_uses_eight_inline_leads_without_exhausting_budget(tmp_p
 
 
 @pytest.mark.parametrize("fallback", [True, False], ids=["small-fallback", "rollup"])
-def test_day_response_keeps_original_json(recent_parts, fallback):
-    engine, rollups = recent_parts
+def test_day_response_keeps_original_json(complete_recent_parts, fallback):
+    engine, rollups = complete_recent_parts
     expected = {
         "period": "date:2026-07-15",
         "scope": "conversation",

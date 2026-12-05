@@ -125,15 +125,19 @@ LCM_GREP = {
             "time_from": {
                 "anyOf": [{"type": "number"}, {"type": "string"}],
                 "description": (
-                    "Optional inclusive minimum raw-message timestamp. Accepts Unix seconds or timezone-aware ISO 8601; "
-                    "naive ISO timestamps are rejected. When supplied, lcm_grep returns raw message hits only."
+                    "Optional inclusive minimum stored message timestamp. Accepts Unix seconds (number or numeric "
+                    "string) or timezone-aware ISO 8601 (Z or offset). Current-scope full-text search also returns "
+                    "summaries whose covered span overlaps the window. Role or conversation filters return raw "
+                    "message hits only."
                 ),
             },
             "time_to": {
                 "anyOf": [{"type": "number"}, {"type": "string"}],
                 "description": (
-                    "Optional inclusive maximum raw-message timestamp. Accepts Unix seconds or timezone-aware ISO 8601; "
-                    "naive ISO timestamps are rejected. When supplied, lcm_grep returns raw message hits only."
+                    "Optional inclusive maximum stored message timestamp. Accepts Unix seconds (number or numeric "
+                    "string) or timezone-aware ISO 8601 (Z or offset). Current-scope full-text search also returns "
+                    "summaries whose covered span overlaps the window. Role or conversation filters return raw "
+                    "message hits only."
                 ),
             },
         },
@@ -153,8 +157,9 @@ LCM_RECALL = {
         "Not for retrieving exact/verbatim text within a known time range — "
         "use lcm_grep(mode='full_text') for that. Not for full transcripts — after locating the right "
         "conversation, use lcm_load_session(session_id). Recency and current-conversation preference are soft "
-        "ranking boosts, not filters; explicit session exclusions are hard filters. For hard time bounds "
-        "use lcm_grep time_from/time_to. "
+        "ranking boosts, not filters; explicit session exclusions are hard filters. "
+        "Optional time_from/time_to are inclusive bounds in Unix seconds (number or numeric string) or "
+        "timezone-aware ISO 8601 (Z or offset). Summaries match when their covered span overlaps the window. "
         "Set detail='answer_ready' to apply bounded per-session diversity and hydrate exact "
         "refs into answer-ready evidence windows without running another search."
     ),
@@ -232,6 +237,22 @@ LCM_RECALL = {
                     "Opt in to source-backed occurrence-time fields on exact message "
                     "evidence. Unknown remains valid and observation time is never "
                     "silently used as event time."
+                ),
+            },
+            "time_from": {
+                "anyOf": [{"type": "number"}, {"type": "string"}],
+                "description": (
+                    "Optional inclusive lower bound in Unix seconds (number or numeric string) or timezone-aware "
+                    "ISO 8601 (Z or offset). Matches stored message timestamps and summaries whose covered span "
+                    "reaches this bound."
+                ),
+            },
+            "time_to": {
+                "anyOf": [{"type": "number"}, {"type": "string"}],
+                "description": (
+                    "Optional inclusive upper bound in Unix seconds (number or numeric string) or timezone-aware "
+                    "ISO 8601 (Z or offset). Matches stored message timestamps and summaries whose covered span "
+                    "starts by this bound."
                 ),
             },
         },
@@ -907,9 +928,10 @@ LCM_RECENT = {
     "name": "lcm_recent",
     "description": (
         "Read recent conversation history composed by UTC day. Closed days may use ready rollups. "
-        "The open day uses summaries and uncovered message handles. In composed answers, source names "
-        "each section’s input, coverage reports probe completeness, and ranges identify verified empty "
-        "days or days without a coverage result."
+        "The open day uses summaries and uncovered message handles. Newly composed sections name their "
+        "input in source. Carried legacy rollup sections have kind, period_kind and period_start instead. "
+        "Coverage reports probe completeness, and ranges identify verified empty days or days without a "
+        "coverage result."
     ),
     "parameters": {
         "type": "object",
