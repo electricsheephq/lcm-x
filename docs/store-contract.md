@@ -1,7 +1,20 @@
 # Store contract
 
-Contract version: 2
-Digest: sha256:3818b2f6eebec8b3d6e00707ebc2b46e70c970f039671e79c0bdfa94dc0abac0
+Contract version: 3
+Digest: sha256:9a5ef73f47a8bf1c92119f3d65bd07abac674632735fd82b7f74606239d5aef8
+
+Version 3 adds permanent, nullable `summary_nodes.event_earliest_at`, `event_latest_at` and
+`event_span_state` columns, plus the `idx_nodes_session_event_latest` index on `(session_id, event_latest_at)`.
+New summaries record Unix-second event bounds from their source lineage at publication. A message's host time
+counts when it is on or after January 1, 2000 UTC and at most five minutes after the write time. Other sources
+use their write time when the host time is absent or untrusted. The state is `exact` for fully resolved
+lineage and `partial` for a span measured from surviving sources. NULL means the span is unavailable or
+pending, including rows written by an older reader. The existing `earliest_at` and `latest_at` still track
+write time. The schema stamp stays at 5. The rollback test covers the v0.28.1 reader opening, reading,
+writing and replaying a version 3 store.
+
+Version 3 cloud readers accept version 1 and version 2 replicas under their original contract stamps.
+Checking a replica leaves its database, manifest and backing objects intact.
 
 Version 2 adds the partial `idx_msg_session_tool_call` index for tool-row lookups by call ID (#2975).
 Version 2 code can use a store before the index exists, and the first writable open that can take the write lock creates it. The SQLite schema stamp stays at 5.
@@ -29,7 +42,7 @@ Column entries below give name, declared type, nullability, default SQL and prim
 | `occurrence_bindings` | occ_id: INTEGER; nullable; no default; pk=1; lineage: TEXT; NOT NULL; no default; pk=0; ordinal: INTEGER; nullable; no default; pk=0; store_id: INTEGER; nullable; no default; pk=0; identity_digest: BLOB; NOT NULL; no default; pk=0; stamp: TEXT; nullable; no default; pk=0; disposition: TEXT; NOT NULL; no default; pk=0; tag: TEXT; nullable; no default; pk=0; key_rank: INTEGER; nullable; no default; pk=0; view_seq: INTEGER; NOT NULL; no default; pk=0 | idx_occ_lineage_digest, idx_occ_lineage_ordinal, idx_occ_lineage_stamp_digest, idx_occ_store |
 | `session_lineage` | child_session_id: TEXT; nullable; no default; pk=1; parent_session_id: TEXT; NOT NULL; no default; pk=0; child_subagent_id: TEXT; nullable; no default; pk=0; parent_subagent_id: TEXT; nullable; no default; pk=0; child_role: TEXT; nullable; no default; pk=0; source: TEXT; NOT NULL; no default; pk=0; created_at: REAL; nullable; no default; pk=0 | idx_session_lineage_parent, sqlite_autoindex_session_lineage_1 |
 | `stamp_observations` | lineage: TEXT; NOT NULL; no default; pk=0; occ_id: INTEGER; NOT NULL; no default; pk=0; stamp: TEXT; NOT NULL; no default; pk=0; kind: TEXT; NOT NULL; no default; pk=0; view_seq: INTEGER; NOT NULL; no default; pk=0; source: TEXT; NOT NULL; 'ledger'; pk=0 | idx_stamp_obs_lineage_stamp, sqlite_autoindex_stamp_observations_1 |
-| `summary_nodes` | node_id: INTEGER; nullable; no default; pk=1; session_id: TEXT; NOT NULL; no default; pk=0; depth: INTEGER; NOT NULL; 0; pk=0; summary: TEXT; NOT NULL; no default; pk=0; token_count: INTEGER; nullable; 0; pk=0; source_token_count: INTEGER; nullable; 0; pk=0; source_ids: TEXT; NOT NULL; '[]'; pk=0; source_type: TEXT; NOT NULL; 'messages'; pk=0; created_at: REAL; NOT NULL; no default; pk=0; earliest_at: REAL; nullable; no default; pk=0; latest_at: REAL; nullable; no default; pk=0; expand_hint: TEXT; nullable; ''; pk=0 | idx_nodes_session_depth, idx_nodes_session_depth_node, idx_nodes_session_latest, idx_nodes_session_node |
+| `summary_nodes` | node_id: INTEGER; nullable; no default; pk=1; session_id: TEXT; NOT NULL; no default; pk=0; depth: INTEGER; NOT NULL; 0; pk=0; summary: TEXT; NOT NULL; no default; pk=0; token_count: INTEGER; nullable; 0; pk=0; source_token_count: INTEGER; nullable; 0; pk=0; source_ids: TEXT; NOT NULL; '[]'; pk=0; source_type: TEXT; NOT NULL; 'messages'; pk=0; created_at: REAL; NOT NULL; no default; pk=0; earliest_at: REAL; nullable; no default; pk=0; latest_at: REAL; nullable; no default; pk=0; expand_hint: TEXT; nullable; ''; pk=0; event_earliest_at: REAL; nullable; no default; pk=0; event_latest_at: REAL; nullable; no default; pk=0; event_span_state: TEXT; nullable; no default; pk=0 | idx_nodes_session_depth, idx_nodes_session_depth_node, idx_nodes_session_event_latest, idx_nodes_session_latest, idx_nodes_session_node |
 <!-- End generated table. -->
 
 ## How a consumer may write
@@ -98,3 +111,4 @@ Run `tests/compat/test_store_contract.py`. For a surface change, raise the contr
 | --- | --- | --- | --- |
 | 1 | sha256:76644a990e50b9613697704dcb05b349a952d44ea22187bd768b0eab9a9badc9 | 2026-11-16 | Record the shared store, capture ledger and reader surface. |
 | 2 | sha256:3818b2f6eebec8b3d6e00707ebc2b46e70c970f039671e79c0bdfa94dc0abac0 | 2026-11-19 | Index tool-row lookups by call ID (#2975). |
+| 3 | sha256:9a5ef73f47a8bf1c92119f3d65bd07abac674632735fd82b7f74606239d5aef8 | 2026-12-05 | Record event spans on newly published summaries and index them by session (#3333). |

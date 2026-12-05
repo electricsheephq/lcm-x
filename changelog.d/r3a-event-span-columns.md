@@ -1,0 +1,1 @@
+- Newly published summaries store their sources' event-time range alongside the existing write-time range. Store contract version 3 adds these fields and keeps earlier cloud replicas readable.
