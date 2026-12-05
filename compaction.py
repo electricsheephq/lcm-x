@@ -4609,6 +4609,32 @@ class CompactionMixin:
         return "next", None
 
 
+    def _skip_unprojected_summary_head(self, head: dict) -> bool:
+        """Recognize a durable engine summary for this pass's candidate selection."""
+        registry = self._compress_occurrences
+        entry, identity = (registry or {}).get(id(head), (None, None))
+        uid, content = head.get("message_uid"), head.get("content")
+        if (entry is None or entry.generated_span is not None or identity is None
+                or not isinstance(uid, str) or not uid or not isinstance(content, str)
+                or head.get("role") != "user"
+                or any(head.get(key) for key in (
+                    "api_content", "name", "tool_calls", "tool_call_id", "store_id", "_absorbed_message_uids",
+                ))):
+            return False
+        end, nodes = self._verified_lcm_summary_prefix(content)
+        if end != len(content) or self._is_registered_folded_tail_message(head):
+            return False
+        covered = self._dag.coverage_end(nodes)
+        if not covered or covered > self._store_complete_frontier():
+            return False
+        bindings = {}
+        self._host_uid_engine_uids({uid}, bound_uids=bindings)
+        if bindings.get(uid) != [(0, "engine")]:
+            return False
+        registry[id(head)] = (entry, None)
+        logger.info("LCM skipped a DAG-verified summary head without an emission descriptor")
+        return True
+
     def _prepare_leaf_input(
         self, state: _CompressionState, leaf: _LeafState,
         dependent_reply_message_ids: set[int], sweep_step_done: Callable[[str, float], float],
@@ -4644,6 +4670,12 @@ class CompactionMixin:
         if not any(claims for _message, claims in leaf.anchored_input or ()) and not any(
             id(message) in leaf_map for message in leaf.selected_raw_chunk
         ) and not self._get_store_ids_for_messages(leaf.selected_raw_chunk, leaf_map):
+            # #3248: retry selection only when the old head fills a leaf by itself.
+            if (len(leaf.selected_raw_chunk) == 1
+                    and leaf.leading_anchor_count + 1 < leaf.fresh_tail_start
+                    and (head := leaf.selected_raw_chunk[0]) is state.working_messages[leaf.leading_anchor_count]
+                    and self._skip_unprojected_summary_head(head)):
+                return "continue", None
             self._warn_unattributed_leaf(leaf.selected_raw_chunk)  # #1147 r1: refuse before the first call.
             state.noop_reason, state.unattributed_leaf_refused = "selected leaf chunk lacks raw store lineage", True
             return "break", None
