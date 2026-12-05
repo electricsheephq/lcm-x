@@ -3047,7 +3047,10 @@ class CompactionMixin:
             and state.observed_prompt_tokens >= self.threshold_tokens
         )
         state.anchor_source_messages = list(state.working_messages)
-        state.pressure_messages = messages if len(messages) == len(state.working_messages) else state.working_messages
+        state.pressure_messages = (
+            messages if not state.replayed_head_parts and len(messages) == len(state.working_messages)
+            else state.working_messages
+        )
         state.estimated_active_tokens = (
             state.observed_prompt_tokens
             if state.observed_prompt_tokens is not None and state.observed_prompt_tokens > 0

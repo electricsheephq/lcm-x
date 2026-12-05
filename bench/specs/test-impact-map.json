@@ -117,6 +117,7 @@
    "summary_attempt.py",
    "summary_input_clip.py",
    "summary_outcome.py",
+   "summary_prefix.py",
    "survival_codec.py",
    "survival_fit.py",
    "tokens.py",
@@ -377,7 +378,8 @@
     "extraction.py",
     "config.py",
     "fresh_tail.py",
-    "head_copy.py"
+    "head_copy.py",
+    "summary_prefix.py"
    ],
    "symbols": [
     "summarize_leaf_chunk_with_rescue",
@@ -405,7 +407,8 @@
     "rollup_builder.py",
     "rollup_store.py",
     "lifecycle_state.py",
-    "head_copy.py"
+    "head_copy.py",
+    "summary_prefix.py"
    ],
    "symbols": [
     "_maybe_condense",
@@ -686,6 +689,7 @@
     "expand_tools.py",
     "inspect_tools.py",
     "recent.py",
+    "day_sources.py",
     "memory_tools.py",
     "evidence_tools.py",
     "expand_query_tools.py",
