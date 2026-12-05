@@ -64,7 +64,7 @@ def test_anchor_window_clamps_ownership_and_cursor(orchard, monkeypatch):
     assert row_ids(load(anchor_store_id=ids[50], before=99, after=99)) == ids[10:91]
     assert row_ids(load(anchor_store_id=ids[50], before=-1, after=0)) == ids[50:51]
     assert row_ids(load(anchor_store_id=ids[50], before=2, after=2,
-                        roles=['user'], time_from=50, time_to=51)) == ids[50:52]
+                        roles=['user'], time_from=1050, time_to=1051)) == ids[50:52]
     assert row_ids(load(anchor_store_id=ids[50], before=2, after=2, limit=2)) == ids[48:50]
     for bad in (1, 99999, True, 'bad', None):
         rejected = load(anchor_store_id=bad)
