@@ -2987,11 +2987,13 @@ def _run_background_integrity_scan(
         scan_conn = sqlite3.connect(db_path, timeout=timeout, check_same_thread=False)
         try:
             scan_conn.execute(f"PRAGMA busy_timeout={SQLITE_BUSY_TIMEOUT_MS}")
-            # Dispatch committed the claim before starting this thread. A reused
-            # path can now lead to a different database, including an empty one.
-            if not get_existing_table_names(scan_conn, ("metadata",)) or not scan_conn.execute(
-                "SELECT 1 FROM metadata WHERE key = ? AND value = ?", claim_args
-            ).fetchone():
+            # Dispatch committed the claim in this database before starting the
+            # thread, so a missing metadata table means the path now leads to a
+            # different database (#3330): leave it to its initializer and create
+            # nothing. A missing claim alone is no reason to skip: a repair right
+            # after dispatch clears it, and drift evidence must still publish.
+            # The fence below keeps a stale 'pass' out.
+            if not get_existing_table_names(scan_conn, ("metadata",)):
                 return
             result = check_external_content_fts_integrity(scan_conn, spec)
         finally:
