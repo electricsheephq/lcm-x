@@ -2955,8 +2955,8 @@ def _clear_scan_started(
     *,
     expected: float | None = None,
 ) -> None:
-    ensure_metadata_table(conn)
     if expected is None:
+        ensure_metadata_table(conn)
         conn.execute(
             "DELETE FROM metadata WHERE key = ?", (_integrity_scan_started_key(spec),)
         )
@@ -2980,14 +2980,19 @@ def _run_background_integrity_scan(
     """
     key = (db_path, spec.table_name)
     timeout = SQLITE_BUSY_TIMEOUT_MS / 1000.0
+    claim_args = (_integrity_scan_started_key(spec), str(started_at))
     try:
+        if not os.path.exists(db_path):
+            return
         scan_conn = sqlite3.connect(db_path, timeout=timeout, check_same_thread=False)
         try:
             scan_conn.execute(f"PRAGMA busy_timeout={SQLITE_BUSY_TIMEOUT_MS}")
-            # Persist the scan-started stamp on this DB so a crash mid-scan is
-            # detectable cross-process via the staleness window above.
-            _record_scan_started(scan_conn, spec, now=started_at)
-            scan_conn.commit()
+            # Dispatch committed the claim before starting this thread. A reused
+            # path can now lead to a different database, including an empty one.
+            if not get_existing_table_names(scan_conn, ("metadata",)) or not scan_conn.execute(
+                "SELECT 1 FROM metadata WHERE key = ? AND value = ?", claim_args
+            ).fetchone():
+                return
             result = check_external_content_fts_integrity(scan_conn, spec)
         finally:
             scan_conn.close()
@@ -3006,7 +3011,7 @@ def _run_background_integrity_scan(
             meta_conn.execute("BEGIN IMMEDIATE")
             claim = meta_conn.execute(
                 "DELETE FROM metadata WHERE key = ? AND value = ?",
-                (_integrity_scan_started_key(spec), str(started_at)),
+                claim_args,
             )
             claimed = claim.rowcount == 1
             if status == "pass":
@@ -3084,11 +3089,9 @@ def _dispatch_background_integrity_scan(
             # stamp the marker. The bind returns fast without a duplicate scan.
             return True
         # Durably claim the scan cross-process BEFORE starting the thread. The
-        # spawned thread stamps ``scan_started_at`` on its own connection, but
-        # ``thread.start()`` returns before that stamp is committed — a second
-        # process racing ``ensure_external_content_fts`` in that window would read
-        # no stamp and dispatch a duplicate deep scan (F6). Writing the stamp here
-        # under BEGIN IMMEDIATE closes that window. The claim waits only
+        # worker verifies this stamp on its own connection. A second process
+        # racing ``ensure_external_content_fts`` sees the committed stamp and
+        # skips the duplicate deep scan (F6). The claim waits only
         # briefly: this runs inside plugin register(), which Hermes abandons
         # after plugins.load_timeout_seconds (#622). When another writer (often
         # a running deep scan) holds the lock, skip the check for this open; the
