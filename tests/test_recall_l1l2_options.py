@@ -101,6 +101,14 @@ BASELINE = {
 }
 
 
+def _stub_loader(cfg):
+    """Stand in for config._load_hermes_config_yaml_for_env, including the #2924 with_presence form.
+
+    The presence form reports no readable profile file, so the host idle limit keeps LCM-X's own default.
+    """
+    return lambda env=None, *, with_presence=False: (cfg, False) if with_presence else cfg
+
+
 @pytest.fixture
 def engine(tmp_path, monkeypatch):
     monkeypatch.setattr(boot, "dispatch_background_stem_backfill", lambda *a: None)
@@ -167,7 +175,7 @@ def test_3_recency_floor_validation(monkeypatch, source, value):
     env = {"LCM_RECALL_RECENCY_FLOOR": str(value)} if source == "environment" else {}
     yaml = {"lcm": {"recall_recency_floor": value}} if source == "config" else {}
     monkeypatch.setattr(config_module, "lcm_env", lambda: env)
-    monkeypatch.setattr(config_module, "_load_hermes_config_yaml_for_env", lambda _env: yaml)
+    monkeypatch.setattr(config_module, "_load_hermes_config_yaml_for_env", _stub_loader(yaml))
     config = LCMConfig.from_env()
     label = "env LCM_RECALL_RECENCY_FLOOR" if source == "environment" else "config.yaml lcm.recall_recency_floor"
     assert config.config_source_warnings == [
@@ -261,9 +269,9 @@ def test_6_fmp_options_reach_engine(tmp_path, monkeypatch):
             f"recall_recency_floor={floor}", f"recall_grep_stemmed={stemmed}",
         ]) == {"recall_recency_floor": floor, "recall_grep_stemmed": stemmed}
         monkeypatch.setattr(config_module, "lcm_env", lambda: {})
-        monkeypatch.setattr(config_module, "_load_hermes_config_yaml_for_env", lambda _env: {
+        monkeypatch.setattr(config_module, "_load_hermes_config_yaml_for_env", _stub_loader({
             "lcm": {"recall_recency_floor": floor, "recall_grep_stemmed": stemmed},
-        })
+        }))
         config = LCMConfig.from_env()
         assert (config.recall_recency_floor, config.recall_grep_stemmed) == (floor, stemmed)
         assert config.config_sources["recall_recency_floor"] == "config_yaml:lcm.recall_recency_floor"
@@ -282,9 +290,9 @@ def test_6_fmp_options_reach_engine(tmp_path, monkeypatch):
 @pytest.mark.parametrize("raw", ["", "   ", "maybe"])
 def test_r2_stemmed_env_source(monkeypatch, raw):
     monkeypatch.setattr(config_module, "lcm_env", lambda: {"LCM_RECALL_GREP_STEMMED": raw})
-    monkeypatch.setattr(config_module, "_load_hermes_config_yaml_for_env", lambda _env: {
+    monkeypatch.setattr(config_module, "_load_hermes_config_yaml_for_env", _stub_loader({
         "lcm": {"recall_grep_stemmed": True},
-    })
+    }))
     config = LCMConfig.from_env()
     assert config.recall_grep_stemmed is (raw != "maybe")
     assert config.config_sources["recall_grep_stemmed"] == (

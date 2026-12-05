@@ -1,6 +1,7 @@
 """Cursor and row preservation with the #2924 walk memo enabled and bypassed."""
 
 from copy import deepcopy
+from types import SimpleNamespace
 import subprocess
 import sys
 
@@ -11,6 +12,13 @@ from tests.test_issue_10_persisted_output_spillover import (
 )
 from tests.test_issue_1090_replay_prefix_scaling import NOTE
 from tests.test_issue_772_replay_keeps_host_stubs import CLEARED
+
+
+def _per_candidate_loop(reader, patch):
+    """These cells assert the per-candidate loop's own revalidation (its state on candidates before and after a
+    hook rewrites a row). On the default path the T1-657 re-read reruns the walk on this loop, so the final
+    cursor is the same; test_issue_2924_walk_projection pins that rerun on the default path."""
+    patch.setattr(reader, "_build_walk_projection", lambda run: False)
 
 
 class NoMemo(dict):
@@ -58,14 +66,26 @@ def _compare(
                         run.cleanup_identities = NoMemo()
                         if hasattr(run, "projection_rows"):
                             run.projection_rows = NoMemo()
+                        if hasattr(run, "walk_projection"):
+                            run.walk_projection = False  # #2924 2b: the oracle bypasses the whole-list facts too
+
+                projections, passes = [], [1]
 
                 def visit(run, candidate):
+                    # T1-657: a walk that read whole-list facts runs again on the per-candidate loop when a
+                    # row changed during it, so candidates are visited twice; the cells assert on the final pass.
+                    if visits and candidate.cursor >= visits[-1]:
+                        passes[0] += 1
+                        for record in (visits, recovery, cleanup, projections):
+                            record.clear()
                     visits.append(candidate.cursor)
                     if project is not None:
                         project(candidate, recovery, patch)
                     project_candidate(run, candidate)
                     if observe_projection is not None:
-                        observe_projection(candidate)
+                        projections.append(SimpleNamespace(**{
+                            key: list(value) if isinstance(value, list) else value
+                            for key, value in vars(candidate).items()}))
 
                 def observe_recovery(run, candidate):
                     collect(run, candidate)
@@ -81,6 +101,10 @@ def _compare(
                 cursor = reader._find_reconciled_cursor_for_store_tail(
                     incoming, tail, stored_tail_rows=rows, allow_empty_prefix=True,
                     session_count=len(rows), raw_session_count=len(rows))
+                for projection in projections:
+                    observe_projection(projection)
+                if project is None:
+                    assert passes[0] == 1, "a walk with no row change must not run again"
             observations.append((cursor, visits, recovery, cleanup))
             literal_counts.append(literals)
             assert visits
@@ -150,7 +174,8 @@ def test_reconcile_marker_between_candidates(tmp_path, monkeypatch, change):
             moved.rename(spill)
 
     try:
-        cursor, visits, recovery, _ = _compare(tmp_path, monkeypatch, stored, incoming, project, reset)
+        cursor, visits, recovery, _ = _compare(tmp_path, monkeypatch, stored, incoming, project, reset,
+                                               configure=_per_candidate_loop if change == "rewrite" else None)
     finally:
         sys.set_int_max_str_digits(original_limit)
     assert visits[:2] == [3, 2]
@@ -247,6 +272,7 @@ def test_projection_revalidates_rewritten_placeholder(tmp_path, monkeypatch, cha
 
     cursor, visits, _, _ = _compare(
         tmp_path, monkeypatch, stored, incoming, project, observe_projection=observe,
+        configure=_per_candidate_loop,
     )
     assert cursor == 2
     assert visits == [4, 3, 2]
@@ -418,6 +444,7 @@ def test_projection_build_work_is_linear(tmp_path, monkeypatch):
         run.scaffold_ids = set()
         run.scaffold_positions = []
         run.active_identity = identity
+        run.walk_projection = False  # #2924 2b: this cell pins the per-candidate loop's build (the fallback path)
         for run_field, _ in fields:
             setattr(run, run_field, CountedList())
         monkeypatch.setattr(reconcile, "text_content_for_pattern_matching", count_text)

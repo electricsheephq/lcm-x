@@ -10,6 +10,14 @@ recall_engine = test_lcm_recall.recall_engine
 orchard = test_recall_session_anchor.orchard
 
 
+def _stub_loader(cfg):
+    """Stand in for config._load_hermes_config_yaml_for_env, including the #2924 with_presence form.
+
+    The presence form reports no readable profile file, so the host idle limit keeps LCM-X's own default.
+    """
+    return lambda env=None, *, with_presence=False: (cfg, False) if with_presence else cfg
+
+
 def test_default_bytes(orchard):
     assert config.LCMConfig().recall_min_sessions == 0
     golden = json.loads(test_recall_session_anchor.GOLDEN.read_text())
@@ -94,8 +102,8 @@ def test_config_env(monkeypatch, value, expected):
 
 
 def test_config_yaml_and_environment_precedence(monkeypatch):
-    monkeypatch.setattr(config, '_load_hermes_config_yaml_for_env', lambda env: {
-        'lcm': {'recall_min_sessions': 7}})
+    monkeypatch.setattr(config, '_load_hermes_config_yaml_for_env', _stub_loader({
+        'lcm': {'recall_min_sessions': 7}}))
     cfg = config.LCMConfig.from_env()
     assert cfg.recall_min_sessions == 7
     assert 'recall_min_sessions' not in cfg.ignored_config_yaml_lcm_keys
@@ -194,8 +202,8 @@ def test_invalid_override_falls_back_to_key(ranked, value, via_keyword):
 @pytest.mark.parametrize('value', [True, False, 3.9, float('nan')])
 def test_config_yaml_boolean_or_fraction_rejected_with_warning(monkeypatch, value):
     monkeypatch.delenv('LCM_RECALL_MIN_SESSIONS', raising=False)
-    monkeypatch.setattr(config, '_load_hermes_config_yaml_for_env', lambda env: {
-        'lcm': {'recall_min_sessions': value}})
+    monkeypatch.setattr(config, '_load_hermes_config_yaml_for_env', _stub_loader({
+        'lcm': {'recall_min_sessions': value}}))
     cfg = config.LCMConfig.from_env()
     assert cfg.recall_min_sessions == 0
     assert cfg.config_sources['recall_min_sessions'] == 'default'
@@ -205,8 +213,8 @@ def test_config_yaml_boolean_or_fraction_rejected_with_warning(monkeypatch, valu
 @pytest.mark.parametrize('value', ['true', 'false', 'yes', 'no', 'on', 'off'])
 def test_config_boolean_env_rejected_with_warning(monkeypatch, value):
     monkeypatch.setenv('LCM_RECALL_MIN_SESSIONS', value)
-    monkeypatch.setattr(config, '_load_hermes_config_yaml_for_env', lambda env: {
-        'lcm': {'recall_min_sessions': 7}})
+    monkeypatch.setattr(config, '_load_hermes_config_yaml_for_env', _stub_loader({
+        'lcm': {'recall_min_sessions': 7}}))
     cfg = config.LCMConfig.from_env()
     assert cfg.recall_min_sessions == 0
     assert cfg.config_sources['recall_min_sessions'] == 'default'
@@ -215,8 +223,8 @@ def test_config_boolean_env_rejected_with_warning(monkeypatch, value):
 
 def test_config_negative_yaml_still_clamps(monkeypatch):
     monkeypatch.delenv('LCM_RECALL_MIN_SESSIONS', raising=False)
-    monkeypatch.setattr(config, '_load_hermes_config_yaml_for_env', lambda env: {
-        'lcm': {'recall_min_sessions': -7}})
+    monkeypatch.setattr(config, '_load_hermes_config_yaml_for_env', _stub_loader({
+        'lcm': {'recall_min_sessions': -7}}))
     cfg = config.LCMConfig.from_env()
     assert cfg.recall_min_sessions == 0
     assert cfg.config_sources['recall_min_sessions'] == 'config_yaml:lcm.recall_min_sessions'
@@ -282,8 +290,8 @@ def test_real_anchor_receipt_after_floor(recall_engine, monkeypatch, delivery_un
 
 def test_config_yaml_integral_float_accepted(monkeypatch):
     monkeypatch.delenv('LCM_RECALL_MIN_SESSIONS', raising=False)
-    monkeypatch.setattr(config, '_load_hermes_config_yaml_for_env', lambda env: {
-        'lcm': {'recall_min_sessions': 4.0}})
+    monkeypatch.setattr(config, '_load_hermes_config_yaml_for_env', _stub_loader({
+        'lcm': {'recall_min_sessions': 4.0}}))
     cfg = config.LCMConfig.from_env()
     assert cfg.recall_min_sessions == 4
     assert cfg.config_sources['recall_min_sessions'] == 'config_yaml:lcm.recall_min_sessions'
