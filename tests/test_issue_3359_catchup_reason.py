@@ -274,6 +274,24 @@ def test_outside_turn_preserves_base_answer(indexed_store, case):
 
 
 @pytest.mark.parametrize("indexed_store", ["fastembed"], indirect=True)
+@pytest.mark.parametrize("pending", [1, None], ids=["pending", "unknown"])
+def test_pending_at_scan_skips_both_local_vector_arms(indexed_store, monkeypatch, pending):
+    _backfill(indexed_store)
+    engine = indexed_store.engine
+    _append(engine, "history")  # This row has no vector when the scan record is set.
+    _scan_record(indexed_store, pending=pending)
+    _append_turn(engine, "current-turn")
+    monkeypatch.setattr(tools, "_lcm_grep_embed_query",
+                        lambda *a, **k: pytest.fail("partial index semantic query"))
+
+    payload = json.loads(_recall(indexed_store))
+    assert payload["degraded_reason"] == REASON
+    coverage = payload["provenance"]["coverage"]
+    assert coverage["summary"] == "none"
+    assert coverage["chunk"] == "none"
+
+
+@pytest.mark.parametrize("indexed_store", ["fastembed"], indirect=True)
 def test_doctor_and_health_keep_the_chunk_reason(indexed_store):
     _backfill(indexed_store)
     _scan_record(indexed_store)

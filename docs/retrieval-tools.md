@@ -516,7 +516,8 @@ reached while a vector arm hydrates its hits), a full-text time cap, or a
 vector scan deadline, including a scan stopped by `recall_scan_budget_s`. A
 vector row cap alone leaves the field absent. So does a deadline confined to
 answer-ready hydration, reranking, or reads for snippet windows, adjacent
-replies, later statements, duplicate and copy-family markers, or event times.
+replies, later statements, duplicate and copy-family markers, event times, or
+extra entries.
 A hydration read interrupted after its scan completed also leaves it absent.
 A deadline reached while session delivery reads its rows is a request timeout
 and adds the block. The integer milliseconds cover `total`, `scope` (session
@@ -534,9 +535,10 @@ catch-up is active. The summary reason includes `(N rows not yet embedded)`
 when the count is known. The record is per corpus and embedding identity, and
 completing catch-up clears it. Non-FastEmbed uncertain rows instead report
 `<corpus> semantic index has N rows awaiting /lcm embed backfill --apply --retry-uncertain --corpus <summary|chunks>`.
-On cloud stores with an existing chunk record, an append sets the backlog
-marker. For inactive cloud catch-up and remote Ollama, manual chunk backfill
-clears the marker and `--retry-uncertain` resends uncertain rows.
+On cloud stores with an existing chunk record, an append sets the chunk
+catch-up marker. Active cloud catch-up clears it when the backlog is covered.
+For inactive cloud catch-up and remote Ollama, only manual chunk backfill
+clears the marker and only `--retry-uncertain` resends uncertain rows.
 Recall uses a keyed metadata
 lookup, without counting corpus rows; coverage enums still describe the kNN scan.
 
