@@ -148,7 +148,7 @@ def test_standalone_dag_with_missing_message_column(tmp_path, remaining_column, 
 def test_span_read_propagates_other_operational_errors(database, monkeypatch):
     messages, dag = database
     source = append(messages, WRITE)
-    monkeypatch.setattr("hermes_lcm.dag._message_event_time_sql", lambda: "abs(-9223372036854775808)")
+    monkeypatch.setattr("hermes_lcm.dag._message_event_time_sql", lambda **_: "abs(-9223372036854775808)")
 
     with pytest.raises(sqlite3.OperationalError, match="integer overflow"):
         publish(dag, [source])
