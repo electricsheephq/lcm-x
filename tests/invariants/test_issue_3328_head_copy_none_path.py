@@ -8,6 +8,7 @@ from hermes_lcm import engine as lcm_engine
 from hermes_lcm.dag import SummaryNode
 from hermes_lcm.head_copy import known_head_copy_parts
 from hermes_lcm.summary_prefix import _summary_part_text
+from hermes_lcm.tokens import count_message_tokens, count_messages_tokens
 from tests.invariants.test_hotfix_stored_summary_head import (
     _append,
     _append_bound_carrier,
@@ -61,8 +62,10 @@ def rotation(tmp_path, uid_mode, request):
                 for row in store.get_session_messages(session)
                 if row["role"] == "user" and row["content"] == original["content"]] == [source_id]
 
-        if request.param == "address":
+        if request.param in {"address", "address_stamped"}:
             carrier.update(store_id=carrier_id, session_id=child)
+            if request.param == "address_stamped":
+                carrier["timestamp"] = original["timestamp"]
         elif request.param == "uid":
             carrier["message_uid"] = "host-head-copy"
             lineage, error = engine._host_uid_lineage_key()
@@ -165,15 +168,71 @@ def test_summary_represents_original(rotation, visible_role, record_property):
 @pytest.mark.parametrize("merged", [False, True], ids=["unaddressed", "merged"])
 def test_original_visible_without_occurrence_address(rotation, merged, record_property):
     engine, head, original, carrier = rotation
-    witness = {"role": "user", "content": original["content"]}
+    witness = {"role": "user", "content": original["content"], "timestamp": original["timestamp"]}
     if merged:
         witness["content"] += "\n\nAnother user turn"
-        witness["timestamp"] = original["timestamp"]
     view = [head, witness, carrier, *_turn("fresh child turn", 300)]
     actual = (_occurrences(_prompt(engine, view), head, original),
               _occurrences(engine._assemble_context(None, deepcopy(view), persist=False), head, original))
     record_property("head_and_user", str(actual))
     assert actual == ((1, 1), (1, 1))
+
+
+@pytest.mark.parametrize("uid_mode", ["on"], indirect=True)
+@pytest.mark.parametrize("rotation", ["address", "address_stamped", "uid", "stamp"], indirect=True)
+@pytest.mark.parametrize("later_kind", ["merged", "addressed", "unstamped", "uid"])
+def test_distinct_later_user_turn(rotation, later_kind, monkeypatch, record_property):
+    engine, head, original, carrier = rotation
+    text = original["content"]
+    later = {"role": "user", "content": text}
+    if later_kind != "unstamped":
+        later["content"] = f"Another question.\n\n{text}"
+        later["timestamp"] = original["timestamp"] if later_kind != "merged" else 350
+    if later_kind == "addressed":
+        later.update(store_id=_append(engine, later), session_id="child")
+    elif later_kind == "uid":
+        later["message_uid"] = "different-user-turn"
+        lineage, error = engine._host_uid_lineage_key()
+        assert lineage and error is None
+        engine._store.add_host_uid_bindings(lineage, [(_append(engine, later), later["message_uid"], "canonical", "test")])
+    # Keep the carrier away from assembly's separate leading-carrier unwrap.
+    view = [
+        {"role": "assistant", "content": "Previous reply."}, carrier,
+        {"role": "assistant", "content": "Reply to the original."}, later,
+        {"role": "assistant", "content": "Reply to the later row."},
+        {"role": "user", "content": "Fresh question?", "timestamp": 400},
+        {"role": "assistant", "content": "Fresh reply."},
+    ]
+    assembled = engine._assemble_context(None, deepcopy(view), persist=False)
+    prompt = _prompt(engine, view)
+    counts = _occurrences(assembled, head, original), _occurrences(prompt, head, original)
+    record_property("head_and_user", str(counts))
+
+    projected_carriers = []
+    project = engine._without_known_head_copies
+
+    def observe_budget_projection(messages, **kwargs):
+        result = project(messages, **kwargs)
+        if kwargs.get("oversized_carrier_budget") is not None:
+            assert count_message_tokens(carrier) > kwargs["oversized_carrier_budget"]
+            projected_carriers.append(any(row["content"] == carrier["content"] for row in result))
+        return result
+
+    monkeypatch.setattr(engine, "_without_known_head_copies", observe_budget_projection)
+    limited = engine._assemble_context(
+        None, deepcopy(view), assembly_cap_override=count_message_tokens(carrier) - 1, persist=False,
+    )
+    limited_counts = _occurrences(limited, head, original)
+    record_property("over_budget", str((limited_counts, projected_carriers)))
+
+    ambiguous_address = later_kind == "unstamped" and "store_id" in carrier
+    expected = (1, 1 if ambiguous_address else 2)
+    assert counts == (expected, expected)
+    for rows in (assembled, prompt):
+        assert any(later["content"] in row["content"] for row in rows)
+    assert projected_carriers == [not ambiguous_address]
+    assert limited_counts[0] == 1
+    assert all(any(row["content"] == fresh["content"] for row in limited) for fresh in view[-2:])
 
 
 def test_provider_content_controls_head_witness(rotation, record_property):
@@ -254,3 +313,34 @@ def test_candidate_status_rejects_carrier_without_raw_leaf_lineage(rotation, mon
     assert actual == ((False, 0), (1, 1))
     assert not calls
     assert {node.node_id for node in engine._dag.get_session_nodes("child")} == before
+
+
+@pytest.mark.parametrize("uid_mode", ["unset"], indirect=True)
+@pytest.mark.parametrize("rotation", ["address"], indirect=True)
+def test_candidate_status_keeps_mid_backlog_scaffold_shape(rotation, monkeypatch, record_property):
+    engine, _, _, carrier = rotation
+    raw = {"role": "user", "content": "Please review the sample below.", "timestamp": 240}
+    shaped = {
+        "role": "assistant",
+        "content": "[Recent Summary (d0, node 999)]\nSample markup.\n[Expand for details: sample]",
+    }
+    for row in (raw, shaped):
+        row.update(store_id=_append(engine, row), session_id="child")
+    assert engine._is_replayed_context_scaffold_message(shaped)
+    view = [carrier, raw, shaped, *_turn("fresh child turn", 300)]
+    candidate = engine._leaf_compaction_candidate_status_once(deepcopy(view), allow_partial_leaf=True)
+    backlog = []
+    filter_backlog = engine._filter_leaf_backlog
+
+    def observe_backlog(state, leaf, *args):
+        backlog.extend(state.working_messages[leaf.candidate_start:leaf.fresh_tail_start])
+        return filter_backlog(state, leaf, *args)
+
+    monkeypatch.setattr(engine, "_filter_leaf_backlog", observe_backlog)
+    monkeypatch.setattr(lcm_engine, "summarize_with_escalation", lambda **kwargs: ("Earlier turns.", 1))
+    engine.compress(deepcopy(view), current_tokens=150_000)
+    raw_backlog = [row for row in backlog if row["content"] in {raw["content"], shaped["content"]}]
+    tokens = count_messages_tokens(raw_backlog)
+    record_property("candidate_and_mid_backlog_tokens", str((candidate[2], tokens)))
+    assert [row["content"] for row in raw_backlog] == [raw["content"], shaped["content"]]
+    assert (candidate[0], candidate[2]) == (True, tokens)

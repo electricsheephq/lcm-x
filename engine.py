@@ -11965,8 +11965,10 @@ class LCMEngine(
             if source is None:
                 projected.append(row)
                 continue
+            addressed = type(row.get("store_id")) is int and bool(row.get("session_id"))
             source_visible = source_id in seen_sources or self._head_copy_source_is_visible(
                 source, witnesses, uid_rows, allow_content_match=source_counts[source["content"]] == 1,
+                addressed_carrier=addressed,
             )
             if oversized_carrier_budget is not None:
                 # This row could never pass the selector whole. Charge its head
@@ -12084,8 +12086,10 @@ class LCMEngine(
         kept[anchor_count:anchor_count] = restored
         return kept, restored
 
-    def _head_copy_source_is_visible(self, source, messages, uid_rows, *, allow_content_match=False):
-        """Recognize the original by occurrence proof or an unambiguous visible text span."""
+    def _head_copy_source_is_visible(
+        self, source, messages, uid_rows, *, allow_content_match=False, addressed_carrier=False,
+    ):
+        """Recognize the original by occurrence proof or a timestamped text span."""
         source_id, session_id, stamp = source["store_id"], source["session_id"], source["observed_at"]
         text = source["content"]
         stamped = 0
@@ -12096,26 +12100,35 @@ class LCMEngine(
             content = row.get("content")
             plain = text_content_for_pattern_matching(content)
             exact = text in (normalize_content_value(content), plain)
-            if not exact:
-                if allow_content_match and text and plain:
-                    # Hermes joins consecutive user turns with a blank line.
-                    haystack, span = f"\n\n{plain}\n\n", f"\n\n{text}\n\n"
-                    start = haystack.find(span)
-                    if start != -1:
-                        content_matches += 1 if haystack.find(span, start + 1) == -1 else 2
-                continue
             if type(row.get("store_id")) is int and row.get("session_id"):
-                if (row["store_id"], row["session_id"]) == (source_id, session_id):
+                if exact and (row["store_id"], row["session_id"]) == (source_id, session_id):
                     return True
                 continue
-            if bound := uid_rows.get(index):
-                if bound["store_id"] == source_id:
+            if _valid_uid(row.get("message_uid")):
+                bound = uid_rows.get(index)
+                if exact and bound and bound["store_id"] == source_id:
                     return True
                 continue
             observed = _normalize_observed_at(row.get("timestamp"))
-            stamped += stamp is not None and observed == stamp
-            if allow_content_match and text and observed in (None, stamp) and not _valid_uid(row.get("message_uid")):
+            if observed is None:
+                # #3328, rule 44: an unstamped exact copy is ambiguous. Base kept
+                # UID- and stamp-bound carriers but dropped addressed carriers.
+                if addressed_carrier and exact and text:
+                    return True
+                continue
+            if observed != stamp:
+                continue
+            stamped += exact
+            if not allow_content_match or not text:
+                continue
+            if exact:
                 content_matches += 1
+            elif plain:
+                # Hermes joins consecutive user turns with a blank line.
+                haystack, span = f"\n\n{plain}\n\n", f"\n\n{text}\n\n"
+                start = haystack.find(span)
+                if start != -1:
+                    content_matches += 1 if haystack.find(span, start + 1) == -1 else 2
         if content_matches == 1:
             return True
         if stamped != 1:

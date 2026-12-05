@@ -870,14 +870,17 @@ class CompactionMixin:
         if fresh_tail_start <= leading_anchor_count:
             return False, "no eligible raw backlog outside fresh tail", 0
 
-        candidate_indexes = list(range(leading_anchor_count, fresh_tail_start))
+        candidate_start = leading_anchor_count
         if carrier_sources:
-            # Compress discards the rebuilt scaffold before selecting a leaf.
+            # Compress skips only the leading scaffold before selecting a leaf.
             head_ids = {id(head) for head in rebuilt_heads}
-            candidate_indexes = [
-                i for i in candidate_indexes
-                if id(messages[i]) not in head_ids and not self._is_replayed_context_scaffold_message(messages[i])
-            ]
+            while candidate_start < fresh_tail_start:
+                row = messages[candidate_start]
+                if id(row) not in head_ids and not self._is_replayed_context_scaffold_message(row):
+                    break
+                candidate_start += 1
+        candidate_indexes = list(range(candidate_start, fresh_tail_start))
+        if carrier_sources:
             # The carrier proves whose text to replay, but that predecessor row
             # can enter a leaf only through the usual raw store lineage.
             restored_ids = {id(row) for _, row in recovered_sources}
