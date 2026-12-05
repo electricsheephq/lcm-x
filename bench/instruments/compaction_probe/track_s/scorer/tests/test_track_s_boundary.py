@@ -210,7 +210,13 @@ def test_main_compacted_characterization(report):
             raw = result["raw"]["outcome"]
             if any(key in entries for entries in listed.values()):
                 assert summary["outcome"] != "exact"
-                assert result["outcome"] == raw, key
+                expected = raw
+                if summary["extra"] and raw != "unusable":
+                    extra = set(summary["extra"])
+                    in_day = set(summary["returned"]) - extra
+                    summary_outcome = "wrong" if len(extra) > len(in_day) else "split"
+                    expected = max(raw, summary_outcome, key=outcomes.index) if raw in outcomes else summary_outcome
+                assert result["outcome"] == expected, key
             else:
                 expected = max(raw, summary["outcome"], key=outcomes.index) if raw in outcomes else summary["outcome"]
                 assert result["outcome"] == expected, key
@@ -400,6 +406,32 @@ def test_exact_summary_with_empty_raw():
     assert combine_outcomes("wrong", summary) == "wrong"
 
 
+@pytest.mark.parametrize(
+    ("returned", "raw", "expected"),
+    [
+        (["in_day", "outside"], "empty", "split"),
+        (["in_day"], "empty", "empty"),
+        (["outside"], "split", "wrong"),
+        (["in_day", "outside"], "wrong", "wrong"),
+        (["in_day", "outside"], "unusable", "unusable"),
+    ],
+)
+def test_reference_gap_combines_raw_with_only_out_of_day_evidence(returned, raw, expected):
+    from bench.instruments.compaction_probe.track_s.boundary.cell import combine_outcomes, score_summaries
+
+    summaries = [
+        {"id": "in_day", "event_span": [10, 12]},
+        {"id": "missing", "event_span": [20, 25]},
+        {"id": "outside", "event_span": [31, 35]},
+    ]
+    response = {"hits": [{"node_id": node} for node in returned]}
+    summary = score_summaries(response, "lcm_recall", summaries, (10, 30), reference_ids={"missing"},
+                              reference_truncated=True)
+    assert summary["reference_truncated"]
+    assert summary["missing"] == ["missing"]
+    assert combine_outcomes(raw, summary) == expected
+
+
 def test_truncated_reference_is_untested():
     from bench.instruments.compaction_probe.track_s.boundary.cell import (
         combine_outcomes,
@@ -419,7 +451,7 @@ def test_truncated_reference_is_untested():
     with_extra = score_summaries(response, "lcm_recall", summaries, (10, 30), reference_ids={"known"},
                                  reference_truncated=True)
     assert with_extra["extra"] == ["outside"] and with_extra["outcome"] == "split"
-    assert combine_outcomes("exact", with_extra) == "exact"
+    assert combine_outcomes("exact", with_extra) == "split"
 
     cells = _rule_table()
     for cell in cells:
@@ -452,7 +484,7 @@ def _rule_table(recent="S"):
 
 @pytest.mark.parametrize(
     ("store", "u", "local", "rule"),
-    [("LA", "split", "wrong", "i"), ("LA", "exact", "unusable", "ii"),
+    [("LA", "split", "wrong", "i"), ("LA", "exact", "unusable", "ii"), ("LA", "exact", "empty", "ii"),
      ("UTC", "empty", "exact", "iii"), ("LA", "unusable", "empty", "i")],
 )
 def test_pass_rule_failures(store, u, local, rule):
@@ -464,6 +496,16 @@ def test_pass_rule_failures(store, u, local, rule):
     result = pass_rule(cells)
     assert result["verdict"] == "FAIL"
     assert [(failure["tool"], failure["rule"]) for failure in result["failures"]] == [("lcm_grep", rule)]
+
+
+def test_pass_rule_allows_matching_exact_results():
+    from bench.instruments.compaction_probe.track_s.boundary.cell import pass_rule
+
+    exact = {"outcome": "exact"}
+    cell = {"store": "LA", "tool": "lcm_grep", "arms": {"U": exact, "L": exact}}
+    result = pass_rule([cell])
+    assert result["verdict"] == "PASS"
+    assert result["failures"] == []
 
 
 def test_pass_rule_pass_and_carried_trap():
@@ -509,6 +551,22 @@ def test_pass_rule_pending_and_setting_failure():
     cells[0]["arms"]["L"]["outcome"] = "split"
     result = pass_rule(cells)
     assert result["verdict"] == "FAIL" and result["pending"]
+
+
+@pytest.mark.parametrize("output", ["", ".", "absolute"], ids=["empty", "dot", "absolute"])
+def test_cli_rejects_output_to_working_directory(output, tmp_path, monkeypatch, capsys):
+    from bench.instruments.compaction_probe.track_s.boundary import cell
+
+    monkeypatch.chdir(tmp_path)
+
+    def unexpected_build(*_args):
+        pytest.fail("CLI started building stores in the current directory")
+
+    monkeypatch.setattr(cell, "_offline_report", unexpected_build)
+    with pytest.raises(SystemExit) as error:
+        cell.main(["--out", str(tmp_path) if output == "absolute" else output])
+    assert error.value.code == 2
+    assert "--out must name an output directory other than the current working directory" in capsys.readouterr().err
 
 
 def test_cli_writes_both_reports(report):
