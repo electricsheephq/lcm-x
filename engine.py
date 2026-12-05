@@ -35,7 +35,7 @@ from .compaction_policy import (
     threshold_tokens,
 )
 from .config import (
-    LCMConfig, _disabled_tool_names, _parse_float_env, containment_base_dir, identity_anchor_enabled,
+    LCMConfig, _disabled_tool_names, _parse_float_env, containment_base_dir, host_message_uid_mode, identity_anchor_enabled,
     ingest_ledger_mode, lcm_env_get, profile_bound, uid_recognition_enabled,
 )
 from .dag import SummaryDAG, SummaryNode
@@ -3235,6 +3235,7 @@ class LCMEngine(
         generated = self._generated_ignored_active_replay_placeholder_message_ids.copy()
         pending = getattr(self, "_pending_emission_candidates", None) or ()
         generated.update(id(candidate.get("row")) for candidate in pending)
+        recovered_rows = getattr(self._thread_context, "recovered_head_copy_rows", None) or ()
         rebuilt = [candidate for candidate in pending if candidate.get("rebuilt_head")]
         if rebuilt:
             returned_ids = {id(row) for row in result}
@@ -3276,7 +3277,7 @@ class LCMEngine(
                     matched[target] = source
             for target, source in matched.items():
                 host, row = messages[source], result[target]
-                if self._compress_generated_row(row, generated):
+                if id(row) in recovered_rows or self._compress_generated_row(row, generated):
                     continue
                 if role != "user":
                     cleaned_host = _clean_active_assistant_message(host) or host
@@ -3320,9 +3321,15 @@ class LCMEngine(
         # Share the actual admission decision with the backstop after the pass.
         admission = []
         with leaf_prep.compress_in_flight(self._config):  # no prep call starts during a foreground pass
-            result = super().compress(messages, *args, **kwargs, _lcm_admission=admission)
-            if admission != [True]:
-                result = self._keep_host_compress_rows(messages, result)
+            # Keep recovered originals alive through both host restoration calls.
+            previous = getattr(self._thread_context, "recovered_head_copy_rows", None)
+            self._thread_context.recovered_head_copy_rows = {}
+            try:
+                result = super().compress(messages, *args, **kwargs, _lcm_admission=admission)
+                if admission != [True]:
+                    result = self._keep_host_compress_rows(messages, result)
+            finally:
+                self._thread_context.recovered_head_copy_rows = previous
             if result is messages or not isinstance(result, list):
                 return result
             with_api = {id(row): row for row in result if isinstance(row, dict) and "api_content" in row}
@@ -11855,6 +11862,8 @@ class LCMEngine(
                 stored = uid_rows.get(index)
                 if stored is None:
                     stored = self._head_copy_at_host_stamp(row, messages)
+                if stored is None and _valid_uid(uid := row.get("message_uid")) and host_message_uid_mode() == "shadow":
+                    stored = self._head_copy_at_shadow_uid(uid, row, messages)
             if (not stored or stored["content"] != content
                     or stored.get("conversation_id") not in ("", self._conversation_id)
                     or not (stored["session_id"] == self._session_id
@@ -11925,12 +11934,24 @@ class LCMEngine(
                 if source["observed_at"] is not None:
                     original["timestamp"] = source["observed_at"]
                 kept[index] = original
-                if recovered_sources is not None and source["session_id"] != self._session_id:
-                    recovered_sources.append(source)
+                if recovered_sources is not None:
+                    recovered_sources.append((source, original))
 
         # Reuse an identical pure head and mark it as scaffold for leaf selection.
         heads = dict(existing_heads)
         available = set(visible_nodes)
+        # A visible condensed node already represents the nodes below it.
+        needed = set().union(*copy_heads.values()) - available
+        pending = list(visible_nodes)
+        while needed and pending:
+            node = self._dag.get_node(pending.pop())
+            if node is not None and node.source_type == "nodes":
+                children = {
+                    child.node_id for child in self._dag.get_source_nodes(node) if child.node_id < node.node_id
+                } - available
+                available.update(children)
+                needed.difference_update(children)
+                pending.extend(children)
         # Prefer a complete head over its subset, then emit the selected heads in view order.
         for prefix, node_ids in sorted(copy_heads.items(), key=lambda item: -len(item[1])):
             missing = list(dict.fromkeys(node_id for node_id in node_ids if node_id not in available))
@@ -11972,6 +11993,17 @@ class LCMEngine(
         return {row["store_id"] for row in matches if row["role"] == "user" and row["content"] == source["content"]} == {
             source_id,
         }
+
+    def _head_copy_at_shadow_uid(self, uid, row, messages):
+        """Use a unique binding to look up a carrier that still needs the full copy proof."""
+        if row.get("_absorbed_message_uids") or sum(other.get("message_uid") == uid for other in messages) != 1:
+            return None
+        lineage, _ = self._host_uid_lineage_key()
+        if lineage:
+            bindings = self._store.host_uid_bindings_for(lineage, [uid], ("canonical", "version", "engine")).get(uid, ())
+            if len(bindings) == 1:
+                return self._store.get(bindings[0][0])
+        return None
 
     def _head_copy_at_host_stamp(self, row, messages):
         """Find one exact carrier occurrence when the host omitted its store address."""

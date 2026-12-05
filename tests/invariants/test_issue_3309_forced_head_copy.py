@@ -165,6 +165,85 @@ def test_overlapping_heads_keep_each_node_and_user_once(tmp_path, monkeypatch, m
         engine.shutdown()
 
 
+@pytest.mark.parametrize("mode", ["unset", "on"])
+@pytest.mark.parametrize("force", [False, True], ids=["cleanup-only", "forced-protected"])
+@pytest.mark.parametrize("carrier_key", ["address", "uid-only", "stamp"])
+@pytest.mark.parametrize("shape", ["superset", "condensed"])
+def test_visible_head_keeps_recovered_user_without_duplicate_prefix(
+    tmp_path, monkeypatch, shape, carrier_key, force, mode, record_property,
+):
+    if mode == "unset":
+        monkeypatch.delenv("LCM_HOST_MESSAGE_UID", raising=False)
+    else:
+        monkeypatch.setenv("LCM_HOST_MESSAGE_UID", mode)
+    monkeypatch.setattr(host_uid_emit, "_host_uid_capability", False)
+    _state_db(tmp_path, [("S", None, None)])
+    engine = _open(tmp_path, fresh_tail_count=10, embeddings_enabled=False, temporal_rollups_enabled=False)
+    try:
+        first_id = _append(engine, _turn("first covered turn", 100)[0])
+        second_id = _append(engine, _turn("second covered turn", 200)[0])
+        _stage(engine, 0, [first_id])
+        _stage(engine, first_id, [second_id])
+        engine._last_compacted_store_id = second_id
+        node_a, node_b = sorted(engine._dag.get_session_nodes("S"), key=lambda node: node.node_id)
+        expected_nodes = [node_a.node_id, node_b.node_id]
+        visible_nodes = (node_a, node_b)
+        if shape == "condensed":
+            arc = _summary_node(engine, expected_nodes.copy(), depth=1)
+            parent = _summary_node(engine, [arc.node_id], depth=2)
+            expected_nodes.extend([arc.node_id, parent.node_id])
+            visible_nodes = (parent,)
+        head = _head_with_remainder("", *visible_nodes)
+        head["content"] = head["content"][:-2]
+        _append(engine, head)
+
+        original, reply = _turn(TAG, 300)
+        source_id = _append(engine, original)
+        carrier = _head_with_remainder(original["content"], node_a)
+        copy_id = _append_bound_carrier(engine, carrier, source_id=source_id)
+        store = engine._store
+        assert is_known_head_copy(store.connection, store.get(copy_id))
+        if carrier_key == "address":
+            carrier.update(store_id=copy_id, session_id="S")
+        elif carrier_key == "uid-only":
+            lineage, error = engine._host_uid_lineage_key()
+            assert lineage and error is None
+            carrier["message_uid"] = "host-head-copy"
+            store.add_host_uid_bindings(lineage, [(copy_id, carrier["message_uid"], "canonical", "test")])
+        else:
+            carrier["timestamp"] = original["timestamp"]
+
+        if not force:
+            engine.threshold_tokens = 20_000
+            engine._compaction_request.below_threshold_cleanup_only = True
+        result = engine.compress([head, carrier, reply], current_tokens=150_000 if force else 1, force=force)
+
+        nodes = Counter()
+        user_count = head_count = 0
+        for row in result:
+            if row["role"] != "user":
+                continue
+            content = text_content_for_pattern_matching(row["content"]) or ""
+            end, node_ids = verify_summary_prefix(content, engine._dag.get_node, lambda owner: owner == "S")
+            while node_ids:
+                node_id = node_ids.pop()
+                nodes[node_id] += 1
+                node = engine._dag.get_node(node_id)
+                if node.source_type == "nodes":
+                    node_ids.extend(node.source_ids)
+            remainder = content[end or 0:].removeprefix("\n\n---\n\n").lstrip("\n")
+            user_count += remainder == original["content"]
+            head_count += content == head["content"]
+        counts = tuple(nodes[node_id] for node_id in expected_nodes) + (user_count, head_count)
+        record_property("counts", str(counts))
+        assert {node.node_id for node in engine._dag.get_session_nodes("S")} == set(expected_nodes)
+        assert (nodes, user_count, head_count) == (Counter(expected_nodes), 1, 1), (
+            counts, engine.last_compression_status,
+        )
+    finally:
+        engine.shutdown()
+
+
 @pytest.mark.parametrize("mode", ["unset", "shadow", "off", "on"])
 @pytest.mark.parametrize(
     "address, dispatch",

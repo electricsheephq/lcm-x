@@ -3326,13 +3326,17 @@ class CompactionMixin:
         recovered_sources = []
         state.working_messages = self._without_known_head_copies(
             state.working_messages, rebuilt_heads=state.rebuilt_heads,
-            recovered_sources=recovered_sources if prior_carry else None,
+            recovered_sources=recovered_sources,
         )
-        if recovered_sources:
+        recovered_rows = getattr(self._thread_context, "recovered_head_copy_rows", None)
+        if recovered_rows is not None:
+            recovered_rows.update((id(original), original) for _, original in recovered_sources)
+        if prior_carry and recovered_sources:
             # Empty-child ingest can trim the original from carry when the host only
             # showed its copy. The copy proof restores that occurrence's prior coverage.
             self._register_identity_anchor_carry(
-                row for row in recovered_sources if self._identity_anchor_owned(row, prior_carry)
+                source for source, _ in recovered_sources
+                if source["session_id"] != self._session_id and self._identity_anchor_owned(source, prior_carry)
             )
         if state.rebuilt_heads:
             state.budget.rebuilt_heads = state.rebuilt_heads
