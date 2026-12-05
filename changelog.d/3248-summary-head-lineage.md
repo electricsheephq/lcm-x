@@ -1,0 +1,1 @@
+- Fix: compaction no longer stops for good when the host's view opens with a one-row summary head that the store holds as a byte-verified summary but that no emission descriptor describes. Such a head, owned by the session and covered up to the frontier, is treated as scaffold and selection restarts past it; every other no-lineage chunk is still refused. Refs #3248.
