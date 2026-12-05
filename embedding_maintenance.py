@@ -398,13 +398,18 @@ def _ensure_cloud_embedding_profiles(db_path, config, profiles, expected, breake
                     (time.monotonic() + delay, min(3600.0, 2 * delay), reason, write_retry_used)
                 )
             return profiles, ("auto_register_write_failed" if write_failed else "auto_register_unavailable", reason)
+        with closing(command._embedding_read_connection(db_path)) as conn:
+            active = _read_cloud_profiles(conn)
+    except Exception:
+        # Leave the previous delay available to the worker's failure handler.
+        with _STATE_LOCK:
+            _CLOUD_REGISTRATION_HOLDS[database] = (retry_at, delay, reason, write_retry_used)
+        raise
     finally:
         with _STATE_LOCK:
             if _CLOUD_REGISTRATION_HOLDS.get(database, (0.0,))[0] == float("inf"):
                 _CLOUD_REGISTRATION_HOLDS.pop(database, None)
 
-    with closing(command._embedding_read_connection(db_path)) as conn:
-        active = _read_cloud_profiles(conn)
     if not _cloud_profiles_match(active, expected):
         return active, ("auto_register_superseded", None)
     with _STATE_LOCK:
@@ -531,8 +536,24 @@ def _run_pass(
             )
             configured_cloud = True
             cloud = pass_state is not None or not already_matched
-    except Exception:
-        logger.debug("Cloud embedding automatic setup failed", exc_info=True)
+    except Exception as exc:
+        reason = str(exc) or type(exc).__name__
+        try:
+            database = _cloud_registration_database(db_path)
+        except OSError:
+            # There is no stable file identity to hold when stat itself fails.
+            return "auto_register_unavailable", reason
+        with _STATE_LOCK:
+            retry_at, delay, _, write_retry_used = _CLOUD_REGISTRATION_HOLDS.get(
+                database, (0.0, _CLOUD_REGISTRATION_HOLD_S, "", False)
+            )
+            now = time.monotonic()
+            if now < retry_at:
+                return "auto_register_cooldown", None
+            _CLOUD_REGISTRATION_HOLDS[database] = (
+                now + delay, min(3600.0, 2 * delay), reason, write_retry_used
+            )
+        return "auto_register_unavailable", reason
     if not configured_cloud:
         with closing(command._embedding_read_connection(db_path)) as read_conn:
             cloud = pass_state is not None and _registered_cloud_embedding_catchup_active(config, lambda: read_conn)

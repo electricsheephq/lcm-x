@@ -26,7 +26,10 @@ MODEL_B = "voyage-context-3"
 
 @pytest.fixture(autouse=True)
 def maintenance_stop_event(monkeypatch):
-    monkeypatch.setattr(maintenance, "_STOP_EMBEDDING_MAINTENANCE", Event())
+    stop = Event()
+    monkeypatch.setattr(maintenance, "_STOP_EMBEDDING_MAINTENANCE", stop)
+    # Quiesce sets the scheduler's imported reference to the worker's stop event.
+    monkeypatch.setattr(maintenance_scheduler, "_STOP_EMBEDDING_MAINTENANCE", stop)
 
 
 @pytest.fixture
@@ -447,16 +450,35 @@ def test_scheduler_preserves_legacy_job_when_setup_and_profile_checks_fail(fresh
     assert "could not schedule background incremental embedding" not in caplog.text
 
 
-def test_worker_preserves_no_profile_when_setup_snapshot_fails(fresh_store, monkeypatch, caplog):
+@pytest.mark.parametrize("error_type", [sqlite3.OperationalError, RuntimeError])
+def test_setup_read_failure(fresh_store, monkeypatch, caplog, error_type):
     engine = fresh_store
-    caplog.set_level(logging.DEBUG, logger=maintenance.__name__)
-    monkeypatch.setattr(maintenance, "_read_cloud_profiles", _fail_setup_read)
+    config = engine._config
+    path = config.database_path
+    clock = FakeClock()
+    monkeypatch.setattr(maintenance, "time", SimpleNamespace(monotonic=clock.now, time=clock.now))
+    reason = "synthetic cloud setup read failure"
+    monkeypatch.setattr(maintenance, "_read_cloud_profiles", Mock(side_effect=error_type(reason)))
     with VoyageStub().installed() as stub:
         _bind(engine)
+        last, failures = maintenance.incremental_embedding_state(path)
+        assert last[1] == f"auto_register_unavailable: {reason}"
+        assert failures == 1
+        status = command._embedding_maintenance_status_lines(engine)
+        assert f"embedding_cloud_setup: registration failed: {reason}" in status
+        assert not any("catching up" in line for line in status)
+        assert maintenance.run_incremental_embedding_pass(path, config) == "auto_register_cooldown"
+        clock.advance(599)
+        assert maintenance.run_incremental_embedding_pass(path, config) == "auto_register_cooldown"
+        clock.advance(1)
+        assert maintenance.run_incremental_embedding_pass(path, config) == "auto_register_unavailable"
+        clock.advance(1199)
+        assert maintenance.run_incremental_embedding_pass(path, config) == "auto_register_cooldown"
+        assert maintenance.incremental_embedding_state(path)[1] == 2
     assert not stub.log
-    assert _active(engine._config.database_path) == (None, None)
-    assert maintenance.incremental_embedding_state(engine._config.database_path)[0][1] == "no_profile"
-    assert "Cloud embedding automatic setup failed" in caplog.text
+    assert _active(path) == (None, None)
+    warnings = _warnings(caplog)
+    assert len(warnings) == 1 and reason in warnings[0]
 
 
 @pytest.mark.parametrize("dimension", [0, 128], ids=["warmed", "dimension-only"])

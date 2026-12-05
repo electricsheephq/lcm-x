@@ -105,7 +105,8 @@ def _make_engine(tmp_path, home, *, enabled=True, provider="ollama", register=Tr
         store = VectorStore(config.database_path, config=config)
         try:
             store.register_profile("model-a", provider, 2, revision=revision)
-            store.register_profile("model-a", provider, 2, revision=revision, task="chunk")
+            chunk_model = provider_mod.default_chunk_model(provider, config.embedding_model)
+            store.register_profile(chunk_model, provider, 2, revision=revision, task="chunk")
         finally:
             store.close()
     return engine
