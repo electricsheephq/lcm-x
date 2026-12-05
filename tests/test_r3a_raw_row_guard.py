@@ -378,12 +378,16 @@ def test_g12_failed_predecessor_write_leaves_chain_ending_at_missing_key(reader,
     assert not _contains(result["unknown_ranges"], D2)
 
 
-def test_g13_missing_observed_index_leaves_only_guard_days_uncertain(reader):
+def _drop_observed_index(engine):
+    with engine._dag.connection as conn:
+        conn.execute("DROP INDEX idx_msg_conversation_observed")
+
+
+def test_g13_missing_observed_index_checks_guard_days_exactly(reader):
     engine, append = reader
     row = append(D5, D2)
+    _drop_observed_index(engine)
     conn = engine._dag.connection
-    with conn:
-        conn.execute("DROP INDEX idx_msg_conversation_observed")
     engine._config.event_time_dates = False
     base = json.loads(_payload(engine, WINDOWS[0]))
     assert _contains(base["empty_ranges"], D2)
@@ -396,12 +400,98 @@ def test_g13_missing_observed_index_leaves_only_guard_days_uncertain(reader):
         conn.set_trace_callback(None)
     _handles(result, D5, row)
     assert _section(result, D5) == _section(base, D5)
+    _handles(result, D2, row)
+    assert _contains(result["empty_ranges"], D3)
+    assert result["unknown_ranges"] == []
+    assert sum("sqlite_master" in sql and "idx_msg_conversation_observed" in sql
+               for sql in statements) == 1
+    assert not day_sources.has_event_time_index(conn)
+
+
+@pytest.mark.parametrize("period", WINDOWS)
+def test_g14_replay_without_observed_index_returns_all_three_days(reader, period):
+    ids = _replay(reader)
+    engine, _ = reader
+    _drop_observed_index(engine)
+    result = json.loads(_payload(engine, period))
+    for day, store_id in ids.items():
+        _handles(result, day, store_id)
+        assert _section(result, day)["uncovered"]["newest_timestamp"] == D5.timestamp()
+    assert result["unknown_ranges"] == []
+
+
+@pytest.mark.parametrize("shape", _LIVE_SHAPES)
+def test_g15_live_without_observed_index_keeps_base_bytes(reader, shape):
+    _live(reader, _LIVE_SHAPES[shape])
+    engine, _ = reader
+    _drop_observed_index(engine)
+    _assert_base_bytes(engine, shape)
+    if shape != "covered-chain":
+        assert _contains(json.loads(_payload(engine, WINDOWS[0]))["empty_ranges"],
+                         D3 + timedelta(days=1))
+
+
+def _fallback_scans(statements):
+    return [sql for sql in statements if "SELECT" in sql and "FROM messages" in sql
+            and "observed_at" in sql and "timestamp >=" in sql and "timestamp <" not in sql]
+
+
+def test_g16_missing_index_scans_each_session_once_for_the_window(reader):
+    engine, _ = reader
+    row = _rotation(reader)
+    _drop_observed_index(engine)
+    statements = []
+    conn = engine._dag.connection
+    conn.set_trace_callback(statements.append)
+    try:
+        result = json.loads(_payload(engine, WINDOWS[1]))
+    finally:
+        conn.set_trace_callback(None)
+    scans = _fallback_scans(statements)
+    assert len(scans) == 3, scans
+    for session in (CURRENT, FINALIZED, OLDEST):
+        assert sum(f"session_id = '{session}'" in sql for sql in scans) == 1, scans
+    for sql in scans:
+        plan = [step[3] for step in conn.execute("EXPLAIN QUERY PLAN " + sql)]
+        assert any("SEARCH" in step and "idx_msg_session_ts" in step for step in plan), plan
+        assert not any("SCAN" in step and "messages" in step for step in plan), plan
+    _handles(result, D2, row)
+    assert _contains(result["empty_ranges"], D3)
+
+
+def test_fallback_keeps_the_first_days_exact_300_second_boundary(reader):
+    engine, append = reader
+    midnight = D1.replace(hour=0)
+    row = append(midnight - timedelta(seconds=300), midnight)
+    append(midnight - timedelta(seconds=301), midnight)
+    append(D5, D5)
+    _drop_observed_index(engine)
+    result = json.loads(_payload(engine, WINDOWS[0]))
+    _handles(result, D1, row)
+
+
+def test_fallback_day_is_uncertain_if_the_scan_spends_the_deadline(reader, monkeypatch):
+    engine, append = reader
+    row = append(D5, D2)
+    _drop_observed_index(engine)
+    execute = recent._RecentDayQueries.execute
+    clock = 0.0
+    monkeypatch.setattr(recent, "monotonic", lambda: clock)
+
+    def expire_after_scan(self, sql, params=()):
+        nonlocal clock
+        cursor = execute(self, sql, params)
+        if _fallback_scans([sql]):
+            clock = 1.0
+        return cursor
+
+    monkeypatch.setattr(recent._RecentDayQueries, "execute", expire_after_scan)
+    result = json.loads(_payload(engine, WINDOWS[0]))
+    assert clock == 1.0
+    _handles(result, D5, row)
     assert not _contains(result["empty_ranges"], D2)
     assert any(_contains([entry], D2) and entry["reason"] == "uncertain"
                for entry in result["unknown_ranges"])
-    assert sum("sqlite_master" in sql and "idx_msg_conversation_observed" in sql
-               for sql in statements) == 1
-    assert not any("observed_at" in sql and "FROM messages" in sql for sql in statements)
 
 
 @pytest.mark.parametrize("prefix", ["", "m."])

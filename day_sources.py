@@ -9,7 +9,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Sequence
 
-from .store import _message_event_time_trusted_sql
+from .store import _EVENT_TIME_LATE_TOLERANCE_S, _message_event_time_trusted_sql
 
 
 @dataclass(frozen=True)
@@ -318,52 +318,72 @@ def has_event_time_index(conn):
     ).fetchone() is not None
 
 
-def event_day_coverage(conn, sessions, start, end, covered, *, sample, conversation_id) -> DayCoverage:
+def observed_rows_by_day(conn, sessions, intervals, *, sample, conversation_id, check_deadline):
+    """Read trusted observations for all candidate UTC days in one seek per session."""
+    starts = {int(start // 86_400): (start, end) for start, end in intervals}
+    lo, hi = intervals[-1][0], intervals[0][1]
+    bound = max(_EXACT_MESSAGES_PER_SESSION + 1, sample)
+    grouped = {}
+    for session in sessions:
+        # A trusted observation can lead the write by at most the tolerance.
+        # Later writes can replay any earlier day, so there is no upper write bound.
+        cursor = conn.execute(
+            "SELECT store_id, timestamp, observed_at FROM messages INDEXED BY idx_msg_session_ts "
+            "WHERE session_id = ? AND timestamp >= ? AND observed_at >= ? AND observed_at < ? "
+            f"AND {_TRUSTED_OWNED} ORDER BY timestamp DESC, store_id DESC",
+            (session, lo - _EVENT_TIME_LATE_TOLERANCE_S, lo, hi, conversation_id),
+        )
+        while rows := cursor.fetchmany(256):
+            check_deadline()
+            for store_id, timestamp, observed_at in rows:
+                interval = starts.get(int(observed_at // 86_400))
+                if interval is not None and interval[0] <= observed_at < interval[1]:
+                    bucket = grouped.setdefault(interval[0], {}).setdefault(session, [])
+                    if len(bucket) < bound:
+                        bucket.append((store_id, timestamp))
+        check_deadline()
+    return grouped
+
+
+def event_day_coverage(conn, sessions, start, end, covered, *, sample, conversation_id,
+                       observed_rows=None, known_no_writes=()) -> DayCoverage:
     """Look for rows on a would-be-empty day, then fetch handles only on a hit."""
-    placeholders = ",".join("?" for _ in sessions)
-    observed = (
-        "FROM messages INDEXED BY idx_msg_conversation_observed "
-        "WHERE conversation_id IN (?, '') AND observed_at >= ? AND observed_at < ? "
-        f"AND {_TRUSTED} AND session_id IN ({placeholders})"
-    )
-    written = (
-        "FROM messages INDEXED BY idx_msg_session_ts "
-        f"WHERE session_id IN ({placeholders}) AND timestamp >= ? AND timestamp < ? "
-        f"AND {_TRUSTED_OWNED} IS NOT TRUE"
-    )
-    params = (conversation_id, start, end, *sessions, *sessions, start, end, conversation_id)
-    try:
-        if not conn.execute(
-            f"SELECT EXISTS(SELECT 1 {observed} UNION ALL SELECT 1 {written})", params,
-        ).fetchone()[0]:
-            return DayCoverage(frozenset(), (), "exact")
-        # Keep one overflow sentinel and enough rows for sampling. This budget
-        # is independent of the write-time coverage of later days.
-        remaining = _remaining_event_messages.get()
-        bound = _EXACT_MESSAGES_PER_SESSION if remaining is None else min(remaining, _EXACT_MESSAGES_PER_SESSION)
-        grouped = {session: [] for session in sessions}
-        for session, store_id, timestamp in conn.execute(
-            f"""
-            SELECT session_id, store_id, timestamp FROM (
-                SELECT session_id, store_id, timestamp, ROW_NUMBER() OVER (
-                    PARTITION BY session_id ORDER BY timestamp DESC, store_id DESC
-                ) AS position FROM (
-                    SELECT session_id, store_id, timestamp {observed}
-                    UNION ALL
-                    SELECT session_id, store_id, timestamp {written}
-                )
-            ) WHERE position <= ?
-            """,
-            (*params, max(bound + 1, sample)),
-        ):
-            grouped[session].append((store_id, timestamp))
-    except sqlite3.OperationalError as exc:
-        if not missing_schema(exc) and str(exc) != "no such index: idx_msg_conversation_observed":
-            raise
-        return DayCoverage(frozenset(), (), "uncertain")
+    arms, params = [], []
+    if observed_rows is None:
+        placeholders = ",".join("?" for _ in sessions)
+        arms.append(
+            "FROM messages INDEXED BY idx_msg_conversation_observed "
+            "WHERE conversation_id IN (?, '') AND observed_at >= ? AND observed_at < ? "
+            f"AND {_TRUSTED} AND session_id IN ({placeholders})"
+        )
+        params.extend((conversation_id, start, end, *sessions))
+    written_sessions = tuple(session for session in sessions if session not in known_no_writes)
+    if written_sessions:
+        placeholders = ",".join("?" for _ in written_sessions)
+        arms.append(
+            "FROM messages INDEXED BY idx_msg_session_ts "
+            f"WHERE session_id IN ({placeholders}) AND timestamp >= ? AND timestamp < ? "
+            f"AND {_TRUSTED_OWNED} IS NOT TRUE"
+        )
+        params.extend((*written_sessions, start, end, conversation_id))
+
+    grouped = {session: list(rows) for session, rows in (observed_rows or {}).items()}
+    remaining = _remaining_event_messages.get()
+    bound = _EXACT_MESSAGES_PER_SESSION if remaining is None else min(remaining, _EXACT_MESSAGES_PER_SESSION)
+    if arms:
+        try:
+            _read_event_arms(conn, arms, params, grouped, max(bound + 1, sample),
+                             has_observations=bool(observed_rows))
+        except sqlite3.OperationalError as exc:
+            if not missing_schema(exc) and str(exc) != "no such index: idx_msg_conversation_observed":
+                raise
+            return DayCoverage(frozenset(), (), "uncertain")
+    if not grouped:
+        return DayCoverage(frozenset(), (), "exact")
 
     present, uncovered, proof = set(), [], "exact"
-    for session, rows in grouped.items():
+    for session in sessions:
+        rows = grouped.get(session)
         if not rows:
             continue
         present.add(session)
@@ -378,3 +398,23 @@ def event_day_coverage(conn, sessions, start, end, covered, *, sample, conversat
     _remaining_event_messages.set(remaining)
     uncovered.sort(key=lambda pair: (pair[1], pair[0]), reverse=True)
     return DayCoverage(frozenset(present), tuple(uncovered), proof)
+
+
+def _read_event_arms(conn, arms, params, grouped, limit, *, has_observations):
+    exists = " UNION ALL ".join(f"SELECT 1 {arm}" for arm in arms)
+    if not has_observations and not conn.execute(f"SELECT EXISTS({exists})", params).fetchone()[0]:
+        return
+    selects = " UNION ALL ".join(f"SELECT session_id, store_id, timestamp {arm}" for arm in arms)
+    # Keep one overflow sentinel and enough rows for sampling. This budget is
+    # independent of the write-time coverage of later days.
+    for session, store_id, timestamp in conn.execute(
+        f"""
+        SELECT session_id, store_id, timestamp FROM (
+            SELECT session_id, store_id, timestamp, ROW_NUMBER() OVER (
+                PARTITION BY session_id ORDER BY timestamp DESC, store_id DESC
+            ) AS position FROM ({selects})
+        ) WHERE position <= ?
+        """,
+        (*params, limit),
+    ):
+        grouped.setdefault(session, []).append((store_id, timestamp))

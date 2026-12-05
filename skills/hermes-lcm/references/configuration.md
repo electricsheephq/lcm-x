@@ -237,8 +237,9 @@ The manifest continues to declare all 16 tools.
   `lcm_recent` checks raw messages in the family and along up to 256 recorded
   predecessor hops per family session. For rows with the current or a blank
   conversation ID, it uses host time when it is on or after January 1, 2000 UTC
-  and at most five minutes after storage. Other rows use stored time. A missing
-  observed-time index or incomplete chain leaves an otherwise empty day
+  and at most five minutes after storage. Other rows use stored time. Stores
+  without the observed-time index use the session's stored-time index. A fallback
+  that runs out of time or an incomplete chain leaves an otherwise empty day
   uncertain. Set `false`
   to check the current conversation family by stored time without following
   predecessors.
