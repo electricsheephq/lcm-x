@@ -75,7 +75,7 @@ stem and must be unique, using only letters, digits, dashes and underscores.
 `policy`. With no files, the product policy is used under the original open
 view name, with or without the flag.
 
-Each file adds an `LCMX-fleet-rc3-open@<label>` view in `views.json`,
+Each file adds an `<arm>-open@<label>` view in `views.json`,
 `views.md` and the scorecard filenames. The label also applies when using a
 single file, which changes the name used by the earlier single-file driver.
 One replay freezes each checkpoint. Each re-asked probe gets a fresh clone
@@ -94,6 +94,91 @@ python3 -B "$KIT/run_views.py" --seed 1 --out "$VIEWS_GUIDANCE_OUT" --lane fake 
   --guidance-file "$GUIDANCE_DIR/short.txt" --guidance-file detailed="$GUIDANCE_DIR/long.txt" \
   --default-guidance
 ```
+
+### Deep-compaction arms on v3 material
+
+Choose an arm with `--arm` and give each arm a fresh `--out` directory. The
+default is `LCMX-fleet-rc3`. Run C0 and C1 with one arm per seed, then pass
+`--no-controls` for the other arms. All arms use v3 rows 176 and 304.
+
+| Arm | Preferred max depth | Fan-in | Prefix target (tokens) |
+| --- | ---: | ---: | ---: |
+| `LCMX-deep-d0` | 0 | 4 | 50,000 |
+| `LCMX-deep-d1` | 1 | 4 | 11,000 |
+| `LCMX-deep-d2` (pressure arm) | 2 (not a cap) | 4 | 2,500 |
+
+These arms inherit fleet-rc3 and use a 900-second foreground soft budget. The
+shared leaf chunk is 12,000 tokens and both leaf targets are 1,000 tokens,
+for a configured ratio of 12:1. The depth setting caps the incremental path,
+but the threshold sweep's fallback merges any depth that holds two or more
+nodes while the frontier stays above the prefix target (system map S2-D05).
+d0 and d1 keep the frontier below that point, so their merges are groups of
+four and they stop at their depth. `LCMX-deep-d2` is the pressure arm: under
+its 2,500-token target the sweep merges leftover groups of two or three and can
+pass depth 2, so read it by the depth it reached. A d3 arm with fan-in 2 was
+dropped after the first bench smoke.
+
+The product asks each merge for `max(1000, 40% of its input)` tokens. A
+summariser that writes to that budget compresses about 2.5 to 1 per merge,
+where production stores show about 4 to 1, so these arms keep more per merge:
+read what survives in them as an upper bound. Each merge row reports its
+children, the budget, and output over budget (`budget_fill`); each depth
+reports `children_counts` and `budget_fill_median`.
+The depth contrast is at row 304 only: in the deep arms the product's first
+event before row 176 only stubs large outputs, so row 176 is uncompacted (no
+summary node). Each checkpoint reports the facts by the depth of the node that
+covers them (`facts_by_frontier_depth`; a covered fact counts under its node's
+depth, `raw` when no node covers it and its value is still in a raw row, `none`
+when neither). A coverage or loss-map fault is recorded (`coverage.json`
+`error`, `loss_error` in `views.json`) and never discards the scored views.
+Use the same non-secret summary settings across arms by passing a JSON object
+in `S2_DEEP_EXTRA_ENV`.
+The engine receives only `LCM_*` entries from this object, and the run summary
+records the selected values.
+
+Use `--lane codex:<model>[:<effort>]` or `--lane claude:<model>` with
+`--reader sol-low`. Codex effort defaults to low and accepts low, medium, or
+high. An effort written in the route (`codex:<model>:<effort>`) is used for every
+summary call; without one, a compression request's own effort takes precedence
+over the low default. Set `S2_READER_EFFORT` for the plain reader and
+`S2_SECOND_PASS_READER_EFFORT` for re-asks. Both accept low or medium, and re-asks
+inherit the plain effort by default.
+
+```bash
+S2_FAKE_SUMMARY_FILL=1 python3 -B "$KIT/run_views.py" --seed 1 --out "$VIEWS_DEEP_OUT" \
+  --arm LCMX-deep-d2 --no-controls --lane fake --reader oracle
+```
+
+Each checkpoint also reports, per store-backed view, `fact_outcomes` (one row
+per planted fact: its covering depth, the depth of the deepest summary that
+covers it; whether it was answered; the miss kind) and
+`loss_by_covering_depth` (the loss columns grouped by that depth).
+
+`--rerender-from OUT` scores a previous run's stored outputs (its `--out`
+directory, stores included) under this driver without replaying. It refuses
+unless the stored arm settings, summary route, material and reader equal this
+run's, and records the previous `views.json` hash and product head as
+`rerendered_from`. It also checks the lane string and both reader efforts
+against the stored read-backs, and takes no guidance options: it re-scores the
+stored product-policy tool view only.
+
+With an explicit arm, the report includes fact loss by class, strict
+recoveries relative to the plain view, and compression by checkpoint and depth.
+Ratios use each leaf's source tokens or the sum of each merge's child tokens
+divided by its stored summary size. The report shows the ratio median, range,
+count, and median node size, alongside per-merge token counts.
+Pass `--reference-compression PATH` to add "reference store" medians to the
+Markdown table. The JSON file has a `leaf` object and a `merge` object keyed by
+positive depth strings. Each stats object accepts finite numeric `ratio_median`
+and `node_tokens_median` fields. The flag also enables compression reporting
+for the default fleet-rc3 arm.
+
+An answered fact goes in the answered column even when a tool recovered
+it from outside the assembled context. The absent column counts unanswered
+facts whose current value is in no visible summary and whose source is
+outside the raw view. Keep the per-view `coverage.json` files and the arm's
+`frozen-summaries.json` at each checkpoint alongside the scorecards. These
+preserve the coverage inputs for inspection after the store is gone.
 
 At seed 1's checkpoints, C0 is about 281,000 and 622,000 tokens by the character
 estimate. Both exceed the pinned reader's 272,000-token window minus its
