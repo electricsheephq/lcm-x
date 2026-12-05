@@ -613,29 +613,54 @@ def test_fake_summary_ratio_writes_leaf_and_merge_sizes(monkeypatch):
     monkeypatch.setenv("S2_FAKE_SUMMARY_FILL", "1")
     with pytest.raises(SystemExit):
         lane.call("", [raw], 4_000)
+    monkeypatch.delenv("S2_FAKE_SUMMARY_FILL")
+    for bad in ("nan:4", "4:nan", "inf:4", "0.5:4"):
+        monkeypatch.setenv("S2_FAKE_SUMMARY_RATIO", bad)
+        with pytest.raises(SystemExit):
+            fakes.ratio_target()
+    monkeypatch.setenv("S2_FAKE_SUMMARY_RATIO", "12:4")
+    assert fakes.ratio_target() == (12.0, 4.0)
 
 
-def test_rerender_copies_a_matching_stored_run_and_refuses_a_different_one(tmp_path):
+def test_rerender_copies_a_matching_stored_run_and_refuses_a_different_one(tmp_path, monkeypatch):
+    monkeypatch.delenv("S2_DEEP_EXTRA_ENV", raising=False)
+    monkeypatch.setenv("S2_READER_EFFORT", "low")
+    monkeypatch.setenv("S2_SECOND_PASS_READER_EFFORT", "medium")
     arm, material = "LCMX-deep-d2", tmp_path / "material" / "seed-1"
     source = tmp_path / "previous"
     stored = source / "lcmx-runs" / arm / "seed-1" / "views"
     (stored / "cp-304").mkdir(parents=True)
     (stored / "cp-304" / "coverage.json").write_text("{}")
     route = dict(kind="codex", model="gpt-6.1-sol", effort="low")
+    readbacks = {"304": {arm: dict(model="gpt-6.1-sol", effort="low"),
+                         f"{arm}-open": dict(model="gpt-6.1-sol", effort="medium")}}
     (stored / "summary.json").write_text(json.dumps(dict(arm=dict(env=arms.resolve(arm)["env"]), summary_route=route,
+                                                         lane="codex-sol", reader_readbacks=readbacks,
                                                          worktree_head="a" * 40)))
     (source / "views.json").write_text(json.dumps(dict(arm=arm, material_sha256="m", reader="sol-low")))
-    report = dict(summary_route=route, material_sha256="m", reader="sol-low")
+    report = dict(material_sha256="m", reader="sol-low")  # the default report may omit summary_route
     run = tmp_path / "out" / "lcmx-runs" / arm / "seed-1" / "views"
-    receipt = views.copy_stored_run(source, run, arm, material, report)
+    receipt = views.copy_stored_run(source, run, arm, material, report, "codex-sol", route)
     assert (run / "cp-304" / "coverage.json").is_file() and receipt["product_sha"] == "a" * 40
-    for key, value in (("material_sha256", "other"), ("reader", "fake")):
-        with pytest.raises(ValueError, match="stored run differs"):
-            views.copy_stored_run(source, tmp_path / f"refused-{key}", arm, material, dict(report, **{key: value}))
-    with pytest.raises(ValueError, match="stored run differs in arm"):
-        views.copy_stored_run(source, tmp_path / "refused-arm", "LCMX-deep-d1", material, report)
+
+    def refused(match, target, **changes):
+        args = {**dict(arm=arm, report=report, lane="codex-sol", route=route), **changes}
+        with pytest.raises(ValueError, match=match):
+            views.copy_stored_run(source, tmp_path / target, args["arm"], material, args["report"], args["lane"],
+                                  args["route"])
+
+    refused("material", "r-material", report=dict(report, material_sha256="other"))
+    refused("reader", "r-reader", report=dict(report, reader="fake"))
+    refused("summary lane", "r-lane", lane="codex:gpt-6.1-sol:low")  # same route dict, forced effort
+    refused("summary route", "r-route", route=dict(route, effort="medium"))
+    refused("stored run differs in arm", "r-arm", arm="LCMX-deep-d1")
+    monkeypatch.setenv("S2_SECOND_PASS_READER_EFFORT", "low")
+    refused("reader effort: LCMX-deep-d2-open", "r-reader2")
+    monkeypatch.setenv("S2_SECOND_PASS_READER_EFFORT", "medium")
+    monkeypatch.setenv("S2_READER_EFFORT", "medium")
+    refused("reader effort: LCMX-deep-d2 ", "r-reader1")
+    monkeypatch.setenv("S2_READER_EFFORT", "low")
     summary = json.loads((stored / "summary.json").read_text())
     summary["arm"]["env"]["LCM_SUMMARY_PREFIX_TARGET_TOKENS"] = "9999"
     (stored / "summary.json").write_text(json.dumps(summary))
-    with pytest.raises(ValueError, match="arm settings"):
-        views.copy_stored_run(source, tmp_path / "refused-settings", arm, material, report)
+    refused("arm settings", "r-settings")

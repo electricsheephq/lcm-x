@@ -19,7 +19,7 @@ from compare_release_row import reader_setting_diffs
 from s2.s2lib import seam
 from s2.s2lib.arms import CONTROLS, PAIRED_ARM, PAIRED_ARMS, PAIRED_VIEWS, PRESSURE_ARMS
 from s2.s2lib.arms import resolve as resolve_arm
-from s2.s2lib.reader import RUNAWAY_GUARD, flatten, is_abstain
+from s2.s2lib.reader import RUNAWAY_GUARD, SolLowReader, flatten, is_abstain
 from scorer.score_s import normalize, score
 
 KIT = Path(__file__).resolve().parent
@@ -800,7 +800,16 @@ def failed_checkpoint(facts, exc, open_names, arm, controls):
                 open_tools={}, flips=None if open_names == (f"{arm}-open",) else dict.fromkeys(open_names), plain_baseline=None)
 
 
-def copy_stored_run(source, run, arm, material, report):
+def reader_effort_mismatches(saved):
+    """Views whose stored reader read-back effort differs from what this run's reader settings request."""
+    plain, second = SolLowReader.requested_effort(), SolLowReader.requested_effort(second_pass=True)
+    return sorted({f"{name} ({readback.get('effort')})"
+                   for views in (saved.get("reader_readbacks") or {}).values()
+                   for name, readback in views.items()
+                   if readback.get("effort") not in (None, second if "-open" in name else plain)})
+
+
+def copy_stored_run(source, run, arm, material, report, lane, route):
     """Copy a previous run's stored views directory for re-scoring, after checking it is the same instrument."""
     source = Path(source).resolve()
     stored_run = source / "lcmx-runs" / arm / material.name / "views"
@@ -811,10 +820,13 @@ def copy_stored_run(source, run, arm, material, report):
     expected = resolve_arm(arm)["env"]
     checks = {"arm": (previous.get("arm", PAIRED_ARM), arm),
               "arm settings": (saved.get("arm", {}).get("env"), expected),
-              "summary route": (saved.get("summary_route"), report.get("summary_route")),
+              "summary lane": (saved.get("lane"), lane),  # the lane string also says whether an effort is forced
+              "summary route": (saved.get("summary_route"), route),
               "material": (previous.get("material_sha256"), report.get("material_sha256")),
               "reader": (previous.get("reader"), report.get("reader"))}
     differing = [name for name, (old, new) in checks.items() if old != new]
+    if efforts := reader_effort_mismatches(saved):
+        differing.append("reader effort: " + ", ".join(efforts))
     if differing:
         raise ValueError("stored run differs in " + ", ".join(differing))
     shutil.copytree(stored_run, run, symlinks=True)
@@ -842,7 +854,8 @@ def replay_checkpoints(args, report, out, material, material_sha, material_shas,
 
     try:
         if getattr(args, "rerender_from", None):
-            report["rerendered_from"] = copy_stored_run(args.rerender_from, run, arm, material, report)
+            report["rerendered_from"] = copy_stored_run(args.rerender_from, run, arm, material, report, args.lane,
+                                                        seam.lane_route(args.lane, default_effort="low"))
         else:
             subprocess.run(cmd, env=env, check=True, **replay_input)
     except ValueError as exc:

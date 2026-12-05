@@ -1,5 +1,6 @@
 """Explicit model-free wiring lane; deliberately says nothing about retention quality."""
 import json
+import math
 import os
 import re
 from types import SimpleNamespace
@@ -36,7 +37,7 @@ def ratio_target():
         leaf, merge = (float(part) for part in value.split(":"))
     except ValueError:
         leaf = merge = 0.0
-    if leaf < 1 or merge < 1:
+    if not (math.isfinite(leaf) and math.isfinite(merge)) or leaf < 1 or merge < 1:
         raise SystemExit("S2_FAKE_SUMMARY_RATIO must be <leaf>:<merge>, each at least 1")
     return leaf, merge
 
