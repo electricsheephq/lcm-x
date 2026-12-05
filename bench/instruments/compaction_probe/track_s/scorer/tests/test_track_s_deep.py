@@ -121,6 +121,19 @@ def test_summary_route_runs_stubbed_subprocess(tmp_path, monkeypatch, spec, mode
 
         saved_model, saved_timeout = claude.MODEL, claude.CALL_TIMEOUT_S
         monkeypatch.setattr(claude, "_oauth_token", lambda: "fixture")
+        base = tmp_path / "call-base"
+        base.mkdir()
+        monkeypatch.setenv("TRACK_S_CLAUDE_CWD_BASE", str(base))
+
+        # Model a base outside the host's .claude ancestry while keeping the fixture in pytest scratch.
+        is_dir = Path.is_dir
+
+        def fixture_is_dir(path):
+            if path.name == ".claude" and path.parent in tmp_path.parents:
+                return False
+            return is_dir(path)
+
+        monkeypatch.setattr(Path, "is_dir", fixture_is_dir)
     kind = spec.split(":")[0]
     assert seam.lane_route(spec) == dict(kind=kind, model=model, effort=effort)
     seam.set_lane(spec, tmp_path / "lane")
