@@ -423,6 +423,7 @@ OBSERVED_ATTRIBUTES = (
     "_compress_owner_depth",
     "_compress_run",
     "_compression_attempt_generation",
+    "_compression_boundary_ingest_pending",
     "_compression_cancelled_check_owner",
     "_compression_telemetry_seed",
     "_compression_working_attempt_generation",

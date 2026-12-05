@@ -62,6 +62,7 @@ PAD = " alpha beta gamma delta epsilon" * 40
 # Independent frozen data inventory, including external reconciliation side effects.
 OBSERVED_ATTRIBUTES = frozenset({
     '_LCM_SUMMARY_PART_HEADER_RE', '_compiled_ignore_message_patterns', '_compress_run',
+    '_prepared_retained_user_anchor',
     '_config', '_conversation_id', '_current_compress_placeholder_identity_counts',
     '_dag', '_hermes_home', '_kept_reply_mark', '_last_compacted_store_id', '_last_gate_tokens',
     '_pending_context_anchor_messages', '_pending_emission_candidates', '_pressure_yield_tail_token_limit',
