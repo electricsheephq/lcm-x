@@ -121,7 +121,7 @@ dropped after the first bench smoke.
 The product asks each merge for `max(1000, 40% of its input)` tokens. A
 summariser that writes to that budget compresses about 2.5 to 1 per merge,
 where production stores show about 4 to 1, so these arms keep more per merge:
-read their loss as an upper bound on what survives. Each merge row reports its
+read what survives in them as an upper bound. Each merge row reports its
 children, the budget, and output over budget (`budget_fill`); each depth
 reports `children_counts` and `budget_fill_median`.
 The depth contrast is at row 304 only: in the deep arms the product's first

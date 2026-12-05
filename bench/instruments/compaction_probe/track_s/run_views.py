@@ -310,8 +310,8 @@ def loss_table(facts, scored, plain=None, right=None, classes=None, key=lambda f
 MERGE_BUDGET_FLOOR, MERGE_BUDGET_SHARE = 1000, 0.40
 DEEP_ARM_NOTE = ("Deep arm: the product asks each merge for max(1000, 40% of its input) tokens. A summariser that "
                  "writes to that budget compresses about 2.5 to 1 per merge, where production compresses about 4 to 1, "
-                 "so these arms keep more per merge than production: read their loss as an upper bound on what "
-                 "survives. Output / budget per merge is in the compression table.")
+                 "so these arms keep more per merge than production: read what survives in them as an upper "
+                 "bound. Output / budget per merge is in the compression table.")
 PRESSURE_ARM_NOTE = ("Pressure arm: its depth setting is a preference, not a cap. Under prefix pressure the product's "
                      "threshold sweep merges leftover groups of two or three and can go past the setting (system map "
                      "S2-D05, issue 3162), so this arm is read by the depth it reached and its merges are mixed groups "
