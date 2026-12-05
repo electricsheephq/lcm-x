@@ -298,12 +298,10 @@ def test_only_apply_builds_index(engine, monkeypatch):
     count = engine._store.connection.execute("SELECT COUNT(*) FROM messages").fetchone()[0]
     dry_run = handle_lcm_command("doctor repair event-index", engine)
     assert f"messages: {count}" in dry_run and "dry-run" in dry_run
-    assert "event_time_index: missing" in handle_lcm_command("doctor", engine)
     assert not _has_index(engine)
     assert "status: built" in handle_lcm_command("doctor repair event-index apply", engine)
     assert _has_index(engine)
     assert "status: present" in handle_lcm_command("doctor repair event-index apply", engine)
-    assert "event_time_index: present" in handle_lcm_command("doctor", engine)
     assert {name: _ids(_date_tool(engine, name, bounds), name) for name in DATE_TOOLS} == before
     assert ids[SESSION, D2] in before["load"]
 

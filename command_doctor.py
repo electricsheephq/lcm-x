@@ -62,7 +62,6 @@ class DoctorFacts:
     wal_reset_affected: bool
     sqlite_version: str
     stem_index: str
-    event_time_index_present: bool
     host_uid_lines: tuple[str, ...]
     token_counter: dict[str, str]
     # Exception text remains in the corresponding result; flags preserve branch identity.
@@ -72,7 +71,6 @@ class DoctorFacts:
 def collect_doctor(engine: Any) -> DoctorFacts:
     """Read through the original patchable helpers; keep probe and guidance order."""
     from . import command
-    from .store import event_time_index_present
 
     db_path = command.Path(engine._store.db_path)
     runtime_identity = engine.get_runtime_identity()
@@ -405,7 +403,6 @@ def collect_doctor(engine: Any) -> DoctorFacts:
         wal_reset_affected=wal_reset_affected,
         sqlite_version=sqlite_version,
         stem_index=stem_index,
-        event_time_index_present=event_time_index_present(store_conn),
         host_uid_lines=host_uid_lines,
         token_counter=token_counter,
         probe_errors=probe_errors,
@@ -692,8 +689,6 @@ def render_doctor(facts: DoctorFacts) -> str:
         f"summary_node_sessions_total: {facts.total_node_sessions}",
         f"messages_fts: {facts.store_fts}",
         f"stem index: {facts.stem_index}",
-        ("event_time_index: present" if facts.event_time_index_present
-         else "event_time_index: missing (build with `/lcm doctor repair event-index apply`)"),
         f"messages_fts_rows: {facts.store_fts_count}",
         f"nodes_fts: {facts.node_fts}",
         f"nodes_fts_rows: {facts.node_fts_count}",

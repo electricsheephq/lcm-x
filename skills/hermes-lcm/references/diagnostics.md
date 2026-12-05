@@ -34,9 +34,8 @@ restore both together. Recorder snapshots exclude records. See
 
 If optional slash commands are enabled, `/lcm status` and `/lcm doctor` expose the corresponding operator views.
 
-`/lcm doctor` reports `event_time_index: present` or `event_time_index: missing`.
-Raw-message date filters work in either state. Preview the number of messages
-with `/lcm doctor repair event-index`. Build the optional index explicitly with
+Raw-message date filters work with or without the event-time index. Preview the
+number of messages with `/lcm doctor repair event-index`. Build the index with
 `/lcm doctor repair event-index apply`; it can hold the SQLite write lock while
 it scans the messages table. Repeating the apply reports `present` when the
 index already exists.
