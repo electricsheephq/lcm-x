@@ -10,7 +10,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from hermes_lcm import day_sources, recent, store
+from hermes_lcm import day_sources, identity_anchor, recent, store
 from hermes_lcm.config import LCMConfig
 from hermes_lcm.dag import SummaryDAG, SummaryNode
 from hermes_lcm.engine import LCMEngine
@@ -360,7 +360,8 @@ def test_g11_predecessor_hop_cap(reader, hops):
                    for entry in result["unknown_ranges"])
 
 
-def test_g12_failed_predecessor_write_leaves_chain_ending_at_missing_key(reader, monkeypatch):
+@pytest.fixture
+def failed_predecessor_write(reader, monkeypatch):
     engine, append = reader
     _family(engine)
     _link(engine, CURRENT, FINALIZED)
@@ -369,8 +370,10 @@ def test_g12_failed_predecessor_write_leaves_chain_ending_at_missing_key(reader,
     append(D5, D5)
     engine._db_path = engine._config.database_path
     engine._rotation_predecessor_metadata_key = LCMEngine._rotation_predecessor_metadata_key
+    process_failures = set()
+    monkeypatch.setattr(identity_anchor, "_ROTATION_LINEAGE_UNRECORDED", process_failures)
     monkeypatch.setitem(LCMEngine._record_rotation_predecessor.__globals__,
-                        "_ROTATION_LINEAGE_UNRECORDED", set())
+                        "_ROTATION_LINEAGE_UNRECORDED", process_failures)
 
     def fail_write(*args, **kwargs):
         raise sqlite3.OperationalError("synthetic write failure")
@@ -379,7 +382,41 @@ def test_g12_failed_predecessor_write_leaves_chain_ending_at_missing_key(reader,
         patch.setattr(engine._store, "write_metadata_json", fail_write)
         LCMEngine._record_rotation_predecessor(engine, FINALIZED, OLDEST)
     assert engine._rotation_lineage_unrecorded == {FINALIZED}
+    assert process_failures == {(str(engine._store.db_path.resolve()), FINALIZED)}
     assert engine._store.read_metadata_json(LCMEngine._rotation_predecessor_metadata_key(FINALIZED)) is None
+    return engine, process_failures
+
+
+@pytest.mark.parametrize("markers", ["both", "engine", "process"])
+def test_g12_known_failed_predecessor_write_makes_day_uncertain(failed_predecessor_write, markers):
+    engine, process_failures = failed_predecessor_write
+    if markers == "engine":
+        process_failures.clear()
+    if markers == "process":
+        engine._rotation_lineage_unrecorded.clear()
+
+    result = json.loads(_payload(engine, WINDOWS[0]))
+    assert any(_contains([entry], D2) and entry["reason"] == "uncertain"
+               for entry in result["unknown_ranges"])
+    assert not _contains(result["empty_ranges"], D2)
+
+
+def test_g12b_missing_predecessor_after_restart_ends_chain(failed_predecessor_write):
+    engine, process_failures = failed_predecessor_write
+    engine._rotation_lineage_unrecorded.clear()
+    process_failures.clear()
+
+    result = json.loads(_payload(engine, WINDOWS[0]))
+    assert _contains(result["empty_ranges"], D2)
+    assert not _contains(result["unknown_ranges"], D2)
+
+
+def test_g12_process_marker_for_another_store_does_not_make_day_uncertain(failed_predecessor_write):
+    engine, process_failures = failed_predecessor_write
+    engine._rotation_lineage_unrecorded.clear()
+    process_failures.clear()
+    process_failures.add((str(engine._store.db_path.resolve().with_name("other.db")), FINALIZED))
+
     result = json.loads(_payload(engine, WINDOWS[0]))
     assert _contains(result["empty_ranges"], D2)
     assert not _contains(result["unknown_ranges"], D2)
