@@ -1,0 +1,1 @@
+- New: Opt-in `LCM_SUMMARY_PROMPT_VERSION=3` asks merge summaries and their tighter retries to keep each name with its value, keep different names separate and prefer newer values, and list the names of whole pairs omitted for length. Version `1` remains the default.
