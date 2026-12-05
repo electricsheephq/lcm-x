@@ -4133,8 +4133,21 @@ def _lcm_recall_summary_source_hits(
             conn.close()
 
 
+_recall_catchup_context: ContextVar[bool] = ContextVar("recall_catchup_context", default=False)
+_LCM_RECALL_CATCHUP_MAX_SUFFIX_ROWS = 64
+
+
+def _recall_catchup_reason(engine, provider, task: str) -> str | None:
+    token = _recall_catchup_context.set(True)
+    try:
+        return _lcm_recall_catchup_reason(engine, provider, task)
+    finally:
+        _recall_catchup_context.reset(token)
+
+
 def _lcm_recall_catchup_reason(engine, provider, task: str) -> str | None:
-    """One keyed advisory read per requested identity, never a corpus count."""
+    """One keyed advisory read per identity, plus a bounded suffix check during recall."""
+    suppress_catchup = False
     try:
         db_path = Path(engine._store.db_path).resolve()
         conn = sqlite3.connect(f"{db_path.as_uri()}?mode=ro", uri=True, timeout=0.05)
@@ -4167,11 +4180,46 @@ def _lcm_recall_catchup_reason(engine, provider, task: str) -> str | None:
                 if embedding_provider_id(provider.provider_id) != "fastembed":
                     from .command import _embedding_inflight_counts
                     _, record["operator_retry"] = _embedding_inflight_counts(conn, row[1].split(":", 2)[2])
+            remaining = record.get("remaining", 0)
+            scan_max = record.get("scan_max_store_id")
+            pending = record.get("pending_at_scan")
+            if (
+                task == "chunk" and _recall_catchup_context.get() and remaining > 0
+                and type(scan_max) is int and type(pending) is int and pending == 0
+            ):
+                try:
+                    session = engine.current_session_id
+                    if session and not _reader_any_session(engine):
+                        # Check the frontier and the suffix in one read snapshot.
+                        # CASE bounds the range before the outside-turn check.
+                        current_turn_only = conn.execute(
+                            "SELECT CASE WHEN (SELECT count(*) FROM ("
+                            "SELECT 1 FROM messages WHERE store_id > :scan_max LIMIT :probe_limit"
+                            ")) >= :probe_limit THEN 0 ELSE NOT EXISTS ("
+                            "SELECT 1 FROM messages WHERE store_id > :scan_max "
+                            "AND (session_id != :session OR store_id < turn_first)"
+                            ") END FROM ("
+                            "SELECT store_id AS turn_first FROM messages INDEXED BY idx_msg_session "
+                            "WHERE session_id = :session AND role = 'user' ORDER BY store_id DESC LIMIT 1"
+                            ")",
+                            {"scan_max": scan_max, "session": session,
+                             "probe_limit": _LCM_RECALL_CATCHUP_MAX_SUFFIX_ROWS + 1},
+                        ).fetchone()
+                        if current_turn_only == (1,):
+                            from .embedding_maintenance import _cloud_embedding_catchup_active
+                            from .embedding_provider import _automatic_chunks_allowed
+
+                            config = engine._config
+                            suppress_catchup = (
+                                _cloud_embedding_catchup_active(config, lambda: conn)
+                                or _automatic_chunks_allowed(config)
+                            )
+                except Exception:
+                    logger.debug("Could not check the current turn for embedding catch-up", exc_info=True)
         finally:
             conn.close()
-        remaining = record.get("remaining", 0)
         reasons = []
-        if remaining > 0:
+        if remaining > 0 and not suppress_catchup:
             detail = "" if isinstance(remaining, bool) else f" ({remaining} rows not yet embedded)"
             reasons.append(f"{task} semantic index catching up{detail}")
         if (operator_retry := record.get("operator_retry", 0)) > 0:
@@ -5211,23 +5259,26 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
     selected_provider = provider_override or getattr(engine._config, "embedding_provider", "")
     local_fallback_reasons = []
     if embeddings_enabled and embedding_provider_id(normalize_embedding_provider(selected_provider)) == "fastembed":
-        from .embedding_maintenance import local_model_state, start_local_model_prepare
-        selected_config = copy.copy(engine._config)
-        selected_config.embedding_provider = selected_provider
-        selected = SimpleNamespace(provider_id="fastembed", model_id=effective_embedding_model(selected_provider, getattr(engine._config, "embedding_model", "")))
-        local_fallback_reasons = [reason for task, active in (("summary", run_summary), ("chunk", run_chunk))
-                         if active and (reason := _lcm_recall_catchup_reason(engine, selected, task))]
-        probe, state = probe_provider_availability(selected_config), local_model_state(selected_config)
-        if any(reason.startswith("store's profile belongs to ") for reason in local_fallback_reasons):
-            pass  # Preserve the held-provider disclosure without an operator remedy.
-        elif not probe.get("available"):
-            local_fallback_reasons = ["local semantic recall unavailable; using full-text recall"]
-        elif state is None:
-            start_local_model_prepare(engine._store.db_path, selected_config)
-            local_fallback_reasons = ["local semantic recall preparing; using full-text recall"]
-        elif state and state[0] != "present":
-            local_fallback_reasons = [f"local semantic recall {state[0]}; using full-text recall"]
-        run_fts = run_fts or bool(local_fallback_reasons)
+        with timing.measure("provider"):
+            from .embedding_maintenance import local_model_state, start_local_model_prepare
+            selected_config = copy.copy(engine._config)
+            selected_config.embedding_provider = selected_provider
+            selected = SimpleNamespace(provider_id="fastembed", model_id=effective_embedding_model(selected_provider, getattr(engine._config, "embedding_model", "")))
+            local_fallback_reasons = [
+                reason for task, active in (("summary", run_summary), ("chunk", run_chunk))
+                if active and (reason := _recall_catchup_reason(engine, selected, task))
+            ]
+            probe, state = probe_provider_availability(selected_config), local_model_state(selected_config)
+            if any(reason.startswith("store's profile belongs to ") for reason in local_fallback_reasons):
+                pass  # Preserve the held-provider disclosure without an operator remedy.
+            elif not probe.get("available"):
+                local_fallback_reasons = ["local semantic recall unavailable; using full-text recall"]
+            elif state is None:
+                start_local_model_prepare(engine._store.db_path, selected_config)
+                local_fallback_reasons = ["local semantic recall preparing; using full-text recall"]
+            elif state and state[0] != "present":
+                local_fallback_reasons = [f"local semantic recall {state[0]}; using full-text recall"]
+            run_fts = run_fts or bool(local_fallback_reasons)
 
     arm_hits: dict[str, list[dict[str, Any]]] = {}
     # Node handles from the summary arm. Reference-strict delivery routes summary
@@ -5486,7 +5537,7 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
             if query_vector is not None:
                 if run_summary:
                     arm_started = time.monotonic()
-                    reason = _lcm_recall_catchup_reason(engine, provider, "summary")
+                    reason = _recall_catchup_reason(engine, provider, "summary")
                     if reason:
                         degraded_reasons.append(reason)
                     try:
@@ -5539,7 +5590,7 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
             if chunk_query_vector is not None:
                 if run_chunk:
                     arm_started = time.monotonic()
-                    reason = _lcm_recall_catchup_reason(engine, chunk_provider, "chunk")
+                    reason = _recall_catchup_reason(engine, chunk_provider, "chunk")
                     if reason:
                         degraded_reasons.append(reason)
                     try:
