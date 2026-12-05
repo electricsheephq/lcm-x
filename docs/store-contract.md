@@ -1,7 +1,7 @@
 # Store contract
 
-Contract version: 3
-Digest: sha256:9a5ef73f47a8bf1c92119f3d65bd07abac674632735fd82b7f74606239d5aef8
+Contract version: 4
+Digest: sha256:724e48af0d67a66ce2c8ab04d6bb8215e7ecfe86554751ca48ed4f03c1b6e44e
 
 Version 3 adds permanent, nullable `summary_nodes.event_earliest_at`, `event_latest_at` and
 `event_span_state` columns, plus the `idx_nodes_session_event_latest` index on `(session_id, event_latest_at)`.
@@ -68,14 +68,14 @@ Write core rows only through the contracted `MessageStore` methods below. `Messa
 <!-- Generated signatures; annotations omitted by inspect.Signature.replace. -->
 | Callable | Signature |
 | --- | --- |
-| `dag.SummaryDAG` | `(db_path)` |
+| `dag.SummaryDAG` | `(db_path, *, event_time_dates=True)` |
 | `db_bootstrap.mark_migration_step_complete` | `(conn, step_name)` |
 | `mcp_reader.StoreReader` | `(store_path, hermes_home, *, config, environ=None)` |
 | `mcp_reader.StoreReader.call` | `(self, name, arguments)` |
 | `mcp_reader.StoreReader.envelope` | `(self, raw, context)` |
 | `mcp_reader.StoreReader.prepare` | `(self, *, tokenizer_wait_s=30.0)` |
 | `mcp_reader.handle` | `(reader, request)` |
-| `store.MessageStore` | `(db_path, *, ingest_protection_config=None, hermes_home='')` |
+| `store.MessageStore` | `(db_path, *, ingest_protection_config=None, hermes_home='', event_time_dates=None)` |
 | `store.MessageStore.add_host_uid_bindings` | `(self, lineage_key, rows)` |
 | `store.MessageStore.add_message_relations` | `(self, groups)` |
 | `store.MessageStore.append_batch` | `(self, session_id, messages, token_estimates=None, source='', conversation_id='')` |
@@ -126,3 +126,4 @@ Run `tests/compat/test_store_contract.py`. For a surface change, raise the contr
 | 1 | sha256:76644a990e50b9613697704dcb05b349a952d44ea22187bd768b0eab9a9badc9 | 2026-11-16 | Record the shared store, capture ledger and reader surface. |
 | 2 | sha256:3818b2f6eebec8b3d6e00707ebc2b46e70c970f039671e79c0bdfa94dc0abac0 | 2026-11-19 | Index tool-row lookups by call ID (#2975). |
 | 3 | sha256:9a5ef73f47a8bf1c92119f3d65bd07abac674632735fd82b7f74606239d5aef8 | 2026-12-05 | Record event spans on newly published summaries and index them by session (#3333). |
+| 4 | sha256:724e48af0d67a66ce2c8ab04d6bb8215e7ecfe86554751ca48ed4f03c1b6e44e | 2026-12-05 | Store and DAG constructors take the event-time date setting. |

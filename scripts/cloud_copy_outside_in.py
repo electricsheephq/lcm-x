@@ -26,11 +26,12 @@ import struct
 import sys
 import zlib
 
-CONTRACT_VERSION = 3  # docs/store-contract.md
-CONTRACT_DIGEST = "sha256:9a5ef73f47a8bf1c92119f3d65bd07abac674632735fd82b7f74606239d5aef8"
+CONTRACT_VERSION = 4  # docs/store-contract.md
+CONTRACT_DIGEST = "sha256:724e48af0d67a66ce2c8ab04d6bb8215e7ecfe86554751ca48ed4f03c1b6e44e"
 CONTRACT_DIGESTS = {
     1: "sha256:76644a990e50b9613697704dcb05b349a952d44ea22187bd768b0eab9a9badc9",
     2: "sha256:3818b2f6eebec8b3d6e00707ebc2b46e70c970f039671e79c0bdfa94dc0abac0",
+    3: "sha256:9a5ef73f47a8bf1c92119f3d65bd07abac674632735fd82b7f74606239d5aef8",
     CONTRACT_VERSION: CONTRACT_DIGEST,
 }
 LAYOUT, OWNER_KEY, STAMP_KEY = 1, "capture:owner", "import:origin"  # claude_code_store.OWNER_KEY
