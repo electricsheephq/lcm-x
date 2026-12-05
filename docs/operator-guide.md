@@ -683,10 +683,12 @@ untrusted topical data into the trusted policy (only the topic label stays in th
 `<lcm-focus-topic>`), and the output ceiling rises to 3x the budget. The ceiling only applies on routes where the
 host forwards `max_tokens`.
 
-Version `3` is opt-in. It uses version `1` prompts and the 2x output ceiling. At merge depths, including the tighter
-retry, it adds three rules: keep each name with its value, keep differently named items separate and use the newer
-value for the same name, and omit only whole pairs while listing their names on the closing line if space runs out.
-Version `3` has been measured only on synthetic conversations with a stand-in model.
+Version `3` is opt-in. It uses version `1` prompts and the 2x output ceiling. When summaries are merged into a
+condensed node (depth 1 and deeper), and on the tighter retry of such a merge, it adds three rules: keep each name
+with its value, keep differently named items separate and use the newer value for the same name, and omit only whole
+pairs while listing their names on the closing line if space runs out. Leaves and rollups get version `1` prompts
+unchanged: a rollup is summarised at depth 0, like a leaf, and does not get the rules. The merge prompt has been measured
+only on synthetic conversations with a stand-in model; its tighter retry has not been measured.
 
 All three versions keep the integrity envelope and the `Expand for details about:` closing line.
 `lcm_status` shows the active value as `summary_prompt_version` (#646).
