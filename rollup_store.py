@@ -35,6 +35,9 @@ logger = logging.getLogger(__name__)
 # if the original builder returns late, so a generous lease only costs a
 # possible redundant rebuild, never a wrong publish.
 _BUILD_LEASE_SECONDS = 900
+# Store the one post-compaction retry alongside the opaque source digest.
+CATCHUP_FINGERPRINT_PREFIX = "catchup:"
+CATCHUP_FINGERPRINT_GLOB = CATCHUP_FINGERPRINT_PREFIX + "*"
 
 
 class RollupBuildToken(NamedTuple):
@@ -145,7 +148,7 @@ class RollupStore:
             "token_count": row["token_count"],
             "status": row["status"],
             "built_at": row["built_at"],
-            "source_fingerprint": row["source_fingerprint"],
+            "source_fingerprint": (row["source_fingerprint"] or "").removeprefix(CATCHUP_FINGERPRINT_PREFIX) or None,
             "error": row["error"],
             "generation": int(row["generation"] or 0),
             "source_node_ids": [int(source_row["node_id"]) for source_row in source_rows],
@@ -170,6 +173,7 @@ class RollupStore:
     def upsert_building(
         self, period_kind: str, period_start: str, scope: str, *,
         attempt_cutoff: str | None = None,
+        catchup: bool = False,
     ) -> RollupBuildToken | None:
         """Claim a build lease, returning the row id and its NEW generation.
 
@@ -181,8 +185,9 @@ class RollupStore:
         ``lease_expires_at`` is stamped so a crashed builder's row can later be
         reclaimed by :meth:`reclaim_stale_building`.
 
-        Automatic claims supply a cutoff and may only take stale or failed
-        rows whose last attempt predates it. The operator claims without it.
+        Automatic claims supply a cutoff. A regular claim reserves one
+        post-compaction retry if later publication stales it inside the
+        cooldown. The operator claims without a cutoff.
 
         The claim keeps the published text, fingerprint and lineage. The prior
         lineage stays queryable until :meth:`mark_ready` swaps it
@@ -210,13 +215,18 @@ class RollupStore:
                     error = NULL
                 WHERE ? IS NULL OR (
                     lcm_rollups.status IN ('stale', 'failed')
-                    AND (lcm_rollups.built_at IS NULL OR lcm_rollups.built_at <= ?)
+                    AND (
+                        (? = 0 AND (lcm_rollups.built_at IS NULL OR lcm_rollups.built_at <= ?))
+                        OR (? AND lcm_rollups.status = 'stale' AND lcm_rollups.failed_at IS NULL
+                            AND lcm_rollups.built_at > ? AND lcm_rollups.source_fingerprint GLOB ?)
+                    )
                 )
                 """,
                 (
                     period_kind, period_start, scope, self._now(),
                     self._lease_deadline(), uuid.uuid4().hex,
-                    attempt_cutoff, attempt_cutoff,
+                    attempt_cutoff, catchup, attempt_cutoff,
+                    catchup, attempt_cutoff, CATCHUP_FINGERPRINT_GLOB,
                 ),
             )
             if claim.rowcount == 0:
@@ -231,9 +241,18 @@ class RollupStore:
                 (period_kind, period_start, scope),
             ).fetchone()
             rollup_id = int(row["rollup_id"])
+            digest = (row["source_fingerprint"] or "").removeprefix(CATCHUP_FINGERPRINT_PREFIX)
+            catchup_available = attempt_cutoff is not None and not catchup
+            fingerprint = CATCHUP_FINGERPRINT_PREFIX + digest if catchup_available else (digest or None)
+            # Consume an early retry in the transaction that takes the lease.
+            if fingerprint != row["source_fingerprint"]:
+                self._conn.execute(
+                    "UPDATE lcm_rollups SET source_fingerprint = ? WHERE rollup_id = ?",
+                    (fingerprint, rollup_id),
+                )
         return RollupBuildToken(
             rollup_id, int(row["generation"] or 0), str(row["lease_nonce"] or ""),
-            row["summary"], row["token_count"], row["source_fingerprint"],
+            row["summary"], row["token_count"], digest or None,
         )
 
     def mark_ready(
@@ -371,7 +390,8 @@ class RollupStore:
                 """
                 UPDATE lcm_rollups
                 SET summary = ?, token_count = ?, status = 'ready', built_at = ?,
-                    source_fingerprint = ?, error = NULL, failed_at = NULL,
+                    source_fingerprint = CASE WHEN source_fingerprint GLOB ? THEN ? ELSE ? END,
+                    error = NULL, failed_at = NULL,
                     lease_expires_at = NULL, lease_nonce = ''
                 WHERE rollup_id = ? AND generation = ? AND lease_nonce = ?
                   AND status = 'building'
@@ -380,7 +400,7 @@ class RollupStore:
                     canonical_text(summary),
                     int(token_count),
                     self._now(),
-                    fingerprint,
+                    CATCHUP_FINGERPRINT_GLOB, CATCHUP_FINGERPRINT_PREFIX + fingerprint, fingerprint,
                     int(token.rollup_id),
                     int(token.generation),
                     str(token.nonce),

@@ -1496,6 +1496,75 @@ def test_automatic_claim_cooldown_survives_two_engines_and_restart(
         store.close()
 
 
+@pytest.mark.parametrize("publish_during_attempt", [False, True])
+def test_closed_day_can_retry_once_after_compaction_within_cooldown(
+    tmp_path, monkeypatch, rollup_clock, publish_during_attempt,
+):
+    db_path = tmp_path / "complete-day.db"
+    config = LCMConfig(
+        database_path=str(db_path), temporal_rollups_enabled=True,
+        embeddings_enabled=False, rollup_builds_per_pass=1,
+    )
+    engine = LCMEngine(config=config)
+    store = RollupStore(db_path)
+    scope = "complete-day"
+    day = rollup_clock[0].date() - timedelta(days=3)
+    attempts = []
+    second_node = None
+
+    def add_message(content):
+        store_id = engine._store.append(scope, {"role": "user", "content": content})
+        with store.connection:
+            store.connection.execute(
+                "UPDATE messages SET timestamp = ? WHERE store_id = ?", (_timestamp(day), store_id),
+            )
+        return store_id
+
+    def publish(store_id, text):
+        return engine._dag.add_node(SummaryNode(
+            session_id=scope, depth=0, summary=text, token_count=4,
+            source_token_count=8, source_ids=[store_id], source_type="messages",
+            created_at=_timestamp(day), earliest_at=_timestamp(day), latest_at=_timestamp(day),
+        ))
+
+    def summarize(text, **_kwargs):
+        nonlocal second_node
+        attempts.append(text)
+        if publish_during_attempt and len(attempts) == 1:
+            second_node = publish(second, "second source")
+        return "daily rollup", 1
+
+    def finish_compaction(published_node):
+        def compact(_engine, messages, *_args, **_kwargs):
+            engine._invalidate_rollups_for_published_node(engine._dag.get_node(published_node()))
+            return messages
+
+        monkeypatch.setattr(engine_module.CompactionMixin, "compress", compact)
+        engine.compress([])
+        assert engine.drain_rollup_maintenance(timeout=WAIT_SECONDS)
+
+    monkeypatch.setattr(builder_module, "summarize_with_escalation", summarize)
+    try:
+        first = add_message("first fixture")
+        second = add_message("second fixture")
+        publish(first, "first source")
+        assert run_rollup_maintenance(engine._dag, config, scope) == 1
+        assert len(attempts) == 1
+        if not publish_during_attempt:
+            assert store.get_rollup("day", day.isoformat(), scope)["status"] == "ready"
+
+        finish_compaction(lambda: second_node or publish(second, "second source"))
+        assert store.get_rollup("day", day.isoformat(), scope)["status"] == "ready"
+        assert "first source" in attempts[1] and "second source" in attempts[1]
+
+        finish_compaction(lambda: publish(add_message("late fixture"), "late source"))
+        assert len(attempts) == 2
+        assert store.get_rollup("day", day.isoformat(), scope)["status"] == "stale"
+    finally:
+        store.close()
+        engine.shutdown()
+
+
 def test_rollup_pass_checks_spend_before_claiming_the_next_row(
     rollup_parts, monkeypatch, rollup_clock,
 ):

@@ -24,6 +24,7 @@ from datetime import datetime
 from functools import cached_property, lru_cache, wraps
 from pathlib import Path
 from time import perf_counter as _perf_counter
+from types import SimpleNamespace
 from typing import Any, Callable, Dict, List, NamedTuple, Optional, Tuple
 
 from agent.context_engine import ContextEngine
@@ -1155,6 +1156,7 @@ class LCMEngine(
         # The scheduler associates this identity only with outstanding work, so
         # diagnostic drains do not retain every historical session key forever.
         self._rollup_maintenance_owner = object()
+        self._rollup_compaction = threading.local()
         self._embedding_maintenance_owner = object()
         self._embedding_maintenance_lock = threading.Lock()
         self._embedding_maintenance_retired = False
@@ -3155,7 +3157,21 @@ class LCMEngine(
     @wraps(CompactionMixin.compress)
     def compress(self, messages, *args, **kwargs):
         # All compaction routes converge here, with the original host list still available.
-        result = super().compress(messages, *args, **kwargs)
+        outermost = not hasattr(self._rollup_compaction, "scopes")
+        if outermost:
+            self._rollup_compaction.scopes = set()
+        try:
+            result = super().compress(messages, *args, **kwargs)
+        finally:
+            if outermost:
+                scopes = self._rollup_compaction.scopes
+                del self._rollup_compaction.scopes
+                self._rollup_compaction.finishing = True
+                try:
+                    for scope in scopes:
+                        self._schedule_rollup_maintenance(scope)
+                finally:
+                    del self._rollup_compaction.finishing
         if result is messages or not isinstance(result, list):
             return result
         with_api = {id(row): row for row in result if isinstance(row, dict) and "api_content" in row}
@@ -3312,12 +3328,15 @@ class LCMEngine(
             config = copy.deepcopy(self._config)
             circuit_breaker = self._summary_circuit_breaker
             spend_guard = self._rollup_spend_guard
+            after_compaction = getattr(self._rollup_compaction, "finishing", False)
             scheduler = maintenance_scheduler._ROLLUP_MAINTENANCE_SCHEDULER
 
             def maintain() -> None:
                 with scheduler._condition:
-                    seeds = tuple(pending_seeds)
-                    pending_seeds.clear()
+                    seeds = tuple(pending.seeds)
+                    catchup = pending.after_compaction
+                    pending.seeds.clear()
+                    pending.after_compaction = False
                 private_dag = SummaryDAG(database_path)
                 try:
                     run_rollup_maintenance(
@@ -3325,14 +3344,15 @@ class LCMEngine(
                         config,
                         scope,
                         seed=seeds,
+                        after_compaction=catchup,
                         circuit_breaker=circuit_breaker,
                         spend_guard=spend_guard,
                     )
                 finally:
                     private_dag.close()
 
-            # Keep seeds on the pending callback so its retirement also
-            # discards the seeds. Admission and the worker share this lock.
+            # Keep requests on the pending callback so retirement discards
+            # them. Admission and the worker share this lock.
             with scheduler._condition:
                 queued = next(
                     (job for queued_key, job in scheduler._jobs if queued_key == key),
@@ -3340,14 +3360,17 @@ class LCMEngine(
                 )
                 if queued is None and scheduler._follow_up_key == key:
                     queued = scheduler._follow_up_job
-                pending_seeds = getattr(queued, "rollup_seeds", set())
+                pending = getattr(queued, "rollup_pending", None)
+                if pending is None:
+                    pending = SimpleNamespace(seeds=set(), after_compaction=False)
                 job = profile_bound(maintain)
-                job.rollup_seeds = pending_seeds
+                job.rollup_pending = pending
                 if scheduler.schedule(key, job, owner=self._rollup_maintenance_owner):
+                    pending.after_compaction |= after_compaction
                     for target in seed[:16]:
-                        if len(pending_seeds) >= 64:
+                        if len(pending.seeds) >= 64:
                             break
-                        pending_seeds.add(target)
+                        pending.seeds.add(target)
         except Exception:
             # Maintenance is opportunistic; a scheduler/setup failure must never
             # turn a successful foreground session bind into a host failure.
@@ -3544,7 +3567,7 @@ class LCMEngine(
             self._schedule_embedding_maintenance()
 
     def _invalidate_rollups_for_published_node(self, node: "SummaryNode") -> None:
-        """Drain publication invalidations and schedule maintenance after a leaf.
+        """Drain invalidations and request a maintenance pass for published leaves.
 
         A new leaf invalidates every UTC day its coverage spans and also
         triggers incremental embedding (#1014). Merges preserve the
@@ -3563,7 +3586,12 @@ class LCMEngine(
             earliest_at=node.earliest_at,
         )
         if node.depth == 0 and scope:
-            self._schedule_rollup_maintenance(scope)
+            scopes = getattr(self._rollup_compaction, "scopes", None)
+            if scopes is None:
+                self._schedule_rollup_maintenance(scope)
+            else:
+                # The pass should see all leaves from this compaction.
+                scopes.add(scope)
 
     def _register_active_engine_binding(self) -> None:
         session_id = str(self._session_id or "")

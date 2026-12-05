@@ -17,7 +17,9 @@ from .escalation import (
     SummarySpendGuard, _deterministic_truncate, summarize_with_escalation, summary_route_available,
 )
 from .rollup_periods import CoverageNode, canonical_frontier, load_source_lineage
-from .rollup_store import RollupBuildToken, RollupStore
+from .rollup_store import (
+    CATCHUP_FINGERPRINT_GLOB, CATCHUP_FINGERPRINT_PREFIX, RollupBuildToken, RollupStore,
+)
 from .sqlite_util import _sqlite_savepoint
 from .tokens import count_tokens
 
@@ -42,6 +44,23 @@ _PENDING_ROLLUPS_SQL = """
     ORDER BY period_start DESC
     LIMIT ?
 """
+
+_CATCHUP_ROLLUPS_SQL = """
+    SELECT period_kind, period_start
+    FROM lcm_rollups
+    WHERE scope = ?
+      AND status = 'stale'
+      AND {period_filter}
+      AND period_start < ?
+      AND built_at > ?
+      AND failed_at IS NULL
+      AND source_fingerprint GLOB ?
+    ORDER BY period_start DESC
+    LIMIT ?
+"""
+
+_CATCHUP_DAYS_SQL = _CATCHUP_ROLLUPS_SQL.format(period_filter="period_kind = 'day'")
+_CATCHUP_AGGREGATES_SQL = _CATCHUP_ROLLUPS_SQL.format(period_filter="period_kind IN ('week', 'month')")
 
 _PENDING_AGGREGATES_SQL = """
     SELECT period_kind, period_start
@@ -382,6 +401,7 @@ def build_day(
     circuit_breaker: object | None = None,
     spend_guard: object | None = None,
     attempt_cutoff: str | None = None,
+    catchup: bool = False,
 ) -> dict[str, object] | None:
     """Build one UTC daily rollup without allowing failures into the caller."""
     token: RollupBuildToken | None = None
@@ -394,7 +414,9 @@ def build_day(
         # guaranteed to supersede this token's mark_ready — a snapshot read
         # before the claim could otherwise be published stale (maintainer #388
         # blocker: capture-token-first).
-        token = store.upsert_building("day", day.isoformat(), scope, attempt_cutoff=attempt_cutoff)
+        token = store.upsert_building(
+            "day", day.isoformat(), scope, attempt_cutoff=attempt_cutoff, catchup=catchup,
+        )
         if token is None:
             return None
         sources = _daily_sources(dag, scope, day)
@@ -486,7 +508,7 @@ def _daily_statuses(
     return {
         str(row["period_start"]): {
             "status": str(row["status"]),
-            "source_fingerprint": row["source_fingerprint"],
+            "source_fingerprint": (row["source_fingerprint"] or "").removeprefix(CATCHUP_FINGERPRINT_PREFIX) or None,
             "summary": row["summary"],
             "token_count": row["token_count"],
             "rollup_id": int(row["rollup_id"]),
@@ -640,6 +662,7 @@ def _build_aggregate(
     circuit_breaker: object | None,
     spend_guard: object | None,
     attempt_cutoff: str | None,
+    catchup: bool,
 ) -> dict[str, object] | None:
     token: RollupBuildToken | None = None
     try:
@@ -652,7 +675,7 @@ def _build_aggregate(
         # before the claim could otherwise publish an aggregate that omits a
         # just-rebuilt daily (maintainer #388 blocker: capture-token-first).
         token = store.upsert_building(
-            period_kind, start.isoformat(), scope, attempt_cutoff=attempt_cutoff,
+            period_kind, start.isoformat(), scope, attempt_cutoff=attempt_cutoff, catchup=catchup,
         )
         if token is None:
             return None
@@ -751,6 +774,7 @@ def build_week(
     circuit_breaker: object | None = None,
     spend_guard: object | None = None,
     attempt_cutoff: str | None = None,
+    catchup: bool = False,
 ) -> dict[str, object] | None:
     return _build_aggregate(
         "week", store, dag, config, scope, period_start,
@@ -758,6 +782,7 @@ def build_week(
         circuit_breaker=circuit_breaker,
         spend_guard=spend_guard,
         attempt_cutoff=attempt_cutoff,
+        catchup=catchup,
     )
 
 
@@ -772,6 +797,7 @@ def build_month(
     circuit_breaker: object | None = None,
     spend_guard: object | None = None,
     attempt_cutoff: str | None = None,
+    catchup: bool = False,
 ) -> dict[str, object] | None:
     return _build_aggregate(
         "month", store, dag, config, scope, period_start,
@@ -779,6 +805,7 @@ def build_month(
         circuit_breaker=circuit_breaker,
         spend_guard=spend_guard,
         attempt_cutoff=attempt_cutoff,
+        catchup=catchup,
     )
 
 
@@ -869,6 +896,7 @@ def run_rollup_maintenance(
     scope: str,
     *,
     seed: Sequence[tuple[str, str]] = (),
+    after_compaction: bool = False,
     circuit_breaker: object | None = None,
     spend_guard: SummarySpendGuard | None = None,
 ) -> int:
@@ -915,7 +943,13 @@ def run_rollup_maintenance(
         ):
             if not within_budget():
                 return 0
-            rows.extend(connection.execute(query, params).fetchall())
+            rows.extend((kind, start, False) for kind, start in connection.execute(query, params))
+        if after_compaction:
+            params = (scope, today, attempt_cutoff, CATCHUP_FINGERPRINT_GLOB, candidates_per_query)
+            for query in (_CATCHUP_DAYS_SQL, _CATCHUP_AGGREGATES_SQL):
+                if not within_budget():
+                    return 0
+                rows.extend((kind, start, True) for kind, start in connection.execute(query, params))
         # Materialize before claiming. An open SQLite cursor on the DAG
         # connection could pin an older source snapshot across the claim.
         rows.sort(key=lambda row: (row[0] == "day", row[1]), reverse=True)
@@ -932,7 +966,7 @@ def run_rollup_maintenance(
             summarization_started = True
             return summarize_with_escalation(text, **kwargs)
 
-        for kind, start in rows:
+        for kind, start, catchup in rows:
             if builds_started >= limit or not within_budget():
                 break
             end = _period_end(kind, start)
@@ -954,6 +988,7 @@ def run_rollup_maintenance(
                 circuit_breaker=circuit_breaker,
                 spend_guard=spend_guard,
                 attempt_cutoff=attempt_cutoff,
+                catchup=catchup,
             )
             # Refused claims and pre-summary deferrals did no build work.
             # A summarization attempt still counts if it cannot publish.
