@@ -46,6 +46,7 @@ dag: Any = importlib.import_module("hermes_lcm.dag")
 tokens: Any = importlib.import_module("hermes_lcm.tokens")
 leaf_prep: Any = importlib.import_module("hermes_lcm.leaf_prep")
 host_uid_emit: Any = importlib.import_module("hermes_lcm.host_uid_emit")
+config: Any = importlib.import_module("hermes_lcm.config")
 harness: Any = importlib.import_module("tests.harness")
 GOLDEN = Path(__file__).parents[1] / "fixtures" / "compress_trace.json"
 Trace = list[str]
@@ -528,6 +529,7 @@ OBSERVED_ATTRIBUTES = (
     "_store_complete_excluded",
     "_store_complete_hole",
     "_store_complete_order",
+    "_store_complete_substitutes",
     "_stored_publication_filter_exclusions",
     "_stub_first_exit",
     "_stub_first_exit_now",
@@ -596,7 +598,8 @@ class Canonical:
             return self.value(vars(value), path)
         if isinstance(value, dict):
             # These keys are Python object identities, not durable store IDs.
-            identity_keys = path.endswith(("store_ids_by_message_id", "_compress_occurrences", "_no_progress_public_rows"))
+            identity_keys = path.endswith(("store_ids_by_message_id", "_compress_occurrences", "_no_progress_public_rows",
+                                           "_store_complete_substitutes"))
             return {(f"<message-{i}>" if identity_keys else str(k)): self.value(v, f"{path}.{k}")
                     for i, (k, v) in enumerate(value.items(), 1)}
         if isinstance(value, (list, tuple)):
@@ -865,6 +868,8 @@ def prepared_state(engine: Any, canonical: Canonical) -> Any:
 def state(engine: Any, canonical: Canonical) -> dict[str, Any]:
     result: dict[str, Any] = {}
     for name in OBSERVED_ATTRIBUTES:
+        if name == "_store_complete_substitutes" and not config.host_uid_recognition_enabled():
+            continue  # Only UID-recognition passes can populate this scratch map.
         if name in THREAD_LOCAL_ATTRIBUTES:
             continue
         value = observed_attribute(engine, name)

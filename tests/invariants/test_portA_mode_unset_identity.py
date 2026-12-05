@@ -1,8 +1,8 @@
 """Two-tree UID differential. Set PORTA_MAIN_REF to a detached checkout of main at MAIN.
 
 The lane checkout is discovered automatically. PORTA_UID_ON_REF optionally supplies a detached
-checkout of the release line at one of RELEASES (round c10, or just before round c15) for the same
-workload in mode on.
+checkout of the release line's tip at RELEASE (all uid rounds, steps A to C) for the same workload
+in mode on.
 """
 
 import hashlib
@@ -22,10 +22,10 @@ import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
 REFS = ROOT.parent / "refs"
-# The comparators step A was measured against: main at its last merge, and the release line at round c10
-# and just before round c15. A later main merge sets PORTA_MAIN_SHA to the new main commit.
+# The comparators: main at the port's last main merge (a later merge sets PORTA_MAIN_SHA to the new
+# main commit), and the release line's tip with every uid round in.
 MAIN = os.environ.get("PORTA_MAIN_SHA", "6e4cbadd6b56db0c9afaee43eee51cdcd6335735")
-RELEASES = ("8f8c881f0670be3caec7ce98184dfdf3b0ac0aa7", "32270043062f179eacbfcb51deb359b359c97d40")
+RELEASE = "cf36ccb79adbac1c2cbcbe94b371de4260ae9a5d"
 SEED = 2815005
 ORIGINAL_CASE_COUNT = 208
 NO_LEAF_SEED = 2815020
@@ -357,6 +357,18 @@ def _run(tree, home, mode, output):
     return [json.loads(line) for line in output.read_text().splitlines()]
 
 
+def _known_main_storage_difference(change, before, after):
+    """#3013 (7bcaa80d3) stores the otherwise unproven stub-first caller on main."""
+    cases = {(212, "stub-first-head"), (213, "stub-first-carrier")}
+    if (change["case"], change["at"]) not in cases or change["fields"] != ["bindings", "rows"]:
+        return False
+    store_id = before["rows"][-1][0] + 1
+    lineage = before["bindings"][-1][2]
+    row = [store_id, "S", "assistant", _digest(""), None]
+    binding = [store_id, "port-b-unanswered", lineage, "canonical", 1, "stored_new", 1_700_001_000.0, None, 0]
+    return after["rows"] == [*before["rows"], row] and after["bindings"] == [*before["bindings"], binding]
+
+
 def _compare(tmp_path, mode, variable, name, sha):
     explicit = os.environ.get(variable)
     ref = Path(explicit).resolve() if explicit else REFS / name
@@ -379,7 +391,12 @@ def _compare(tmp_path, mode, variable, name, sha):
                              if before.get(stage, {}).get(k) != after.get(stage, {}).get(k)))
     ]
     (tmp_path / "differences.json").write_text(json.dumps(differences, indent=2) + "\n")
-    assert not differences, f"{mode}: {len(differences)} differing checkpoints; see {tmp_path}/differences.json"
+    unexplained = [
+        change for change in differences
+        if mode != "on" or not _known_main_storage_difference(
+            change, expected[change["case"]].get(change["at"], {}), actual[change["case"]].get(change["at"], {}))
+    ]
+    assert not unexplained, f"{mode}: {len(unexplained)} unexplained checkpoints; see {tmp_path}/differences.json"
 
 
 @pytest.mark.parametrize("mode", ("unset", "shadow"))
@@ -388,7 +405,7 @@ def test_mode_unset_identity(tmp_path, mode):
 
 
 def test_mode_on_release_identity(tmp_path):
-    _compare(tmp_path, "on", "PORTA_UID_ON_REF", "portA-release", RELEASES)
+    _compare(tmp_path, "on", "PORTA_UID_ON_REF", "portA-release", RELEASE)
 
 
 if __name__ == "__main__":
