@@ -3,11 +3,14 @@
 import json
 import logging
 import sqlite3
+from contextlib import closing
 from types import SimpleNamespace
 
 import pytest
 
 from hermes_lcm import command, recall_session, tokens, tools
+from hermes_lcm.__init__ import _make_wrapped_handler, _preanswer_recall
+from hermes_lcm.engine import LCMEngine
 from hermes_lcm.vector_store import KNNResult, VectorStore
 from tests.harness import engine_context
 from tests.test_lcm_recall import recall_engine  # noqa: F401 - shared pytest fixture
@@ -19,6 +22,8 @@ STAGES = {"total", "scope", "fts", "embed_summary", "summary", "embed_chunk", "c
 @pytest.fixture
 def timed_recall(recall_engine, monkeypatch):  # noqa: F811 - pytest fixture
     engine = recall_engine
+    engine._disabled_tool_names = lambda: set()
+    engine.handle_tool_call = LCMEngine.handle_tool_call.__get__(engine)
     engine._config.recall_query_timeout_s = 8.0
     clock = [100.0]
     monkeypatch.setattr(tools.time, "monotonic", lambda: clock[0])
@@ -57,7 +62,7 @@ def test_capped_fts_times_each_stage(timed_recall, monkeypatch, caplog):
     engine, clock = timed_recall
     _cap_fts(monkeypatch, clock)
     with caplog.at_level(logging.INFO, logger=tools.__name__):
-        result = json.loads(tools.lcm_recall({"query": QUERY}, engine=engine))
+        result = json.loads(engine.handle_tool_call("lcm_recall", {"query": QUERY}))
     elapsed = result["provenance"]["elapsed_ms"]
     _assert_timing(elapsed)
     assert 1999 <= elapsed["fts"] <= 2001
@@ -68,11 +73,17 @@ def test_capped_fts_times_each_stage(timed_recall, monkeypatch, caplog):
 
 
 @pytest.mark.parametrize("enabled", [True, False])
-def test_complete_recall_logs_timing_without_changing_answer(timed_recall, caplog, enabled):
+@pytest.mark.parametrize("registered", [False, True], ids=["native", "registered"])
+def test_complete_recall_logs_timing_without_changing_answer(timed_recall, caplog, enabled, registered):
     engine, _ = timed_recall
     engine._config.embeddings_enabled = enabled
+    args = {"query": QUERY}
     with caplog.at_level(logging.INFO, logger=tools.__name__):
-        result = json.loads(tools.lcm_recall({"query": QUERY}, engine=engine))
+        if registered:
+            raw = _make_wrapped_handler("lcm_recall", engine)(args)
+        else:
+            raw = engine.handle_tool_call("lcm_recall", args)
+    result = json.loads(raw)
     assert "elapsed_ms" not in result["provenance"]
     assert "timeout" not in result
     timing, = _timing_records(caplog)
@@ -85,15 +96,31 @@ def test_complete_recall_logs_timing_without_changing_answer(timed_recall, caplo
     _assert_timing({key.removesuffix("_ms"): int(value) for key, value in fields.items()}, stages)
 
 
+@pytest.mark.parametrize("preanswer", [False, True], ids=["direct", "preanswer-dispatch"])
+def test_internal_recall_keeps_cut_timing_without_info_log(timed_recall, monkeypatch, caplog, preanswer):
+    engine, clock = timed_recall
+    _cap_fts(monkeypatch, clock)
+    args = {"query": QUERY}
+    with caplog.at_level(logging.INFO, logger=tools.__name__):
+        if preanswer:
+            raw = _preanswer_recall(engine, args)
+        else:
+            raw = tools.lcm_recall(args, engine=engine)
+    result = json.loads(raw)
+    _assert_timing(result["provenance"]["elapsed_ms"])
+    assert not _timing_records(caplog)
+
+
 def _timing_records(caplog):
     return [record for record in caplog.records
             if record.name == tools.__name__ and record.levelno == logging.INFO
             and record.message.startswith("LCM recall timing: ")]
 
 
-def test_rejected_recall_logs_once_without_answer_timing(caplog):
+def test_rejected_recall_logs_once_without_answer_timing(timed_recall, caplog):
+    engine, _ = timed_recall
     with caplog.at_level(logging.INFO, logger=tools.__name__):
-        raw = tools.lcm_recall({"query": QUERY, "limit": 0}, engine=SimpleNamespace(current_session_id=""))
+        raw = engine.handle_tool_call("lcm_recall", {"query": QUERY, "limit": 0})
     assert raw == '{"error": "limit must be a positive integer"}'
     timing, = _timing_records(caplog)
     assert QUERY not in timing.message
@@ -113,7 +140,7 @@ def test_vector_deadline_distinguished_from_row_limit(timed_recall, monkeypatch,
 
     monkeypatch.setattr(tools, "run_knn", scan)
     with caplog.at_level(logging.INFO, logger=tools.__name__):
-        result = json.loads(tools.lcm_recall({"query": QUERY}, engine=engine))
+        result = json.loads(engine.handle_tool_call("lcm_recall", {"query": QUERY}))
     provenance = result["provenance"]
     assert provenance["coverage"]["summary"] == "bounded"
     assert "timeout" not in result
@@ -122,6 +149,53 @@ def test_vector_deadline_distinguished_from_row_limit(timed_recall, monkeypatch,
     else:
         assert provenance["elapsed_ms"]["summary"] == (500 if scan_end == "deadline" else 8000)
     assert len(_timing_records(caplog)) == 1
+
+
+@pytest.mark.parametrize(("arm", "include"), [("summary", "summaries"), ("chunk", "verbatim")])
+@pytest.mark.parametrize(("error_type", "message", "offset", "cut"), [
+    pytest.param(sqlite3.OperationalError, "interrupted", 0.125, True, id="deadline"),
+    pytest.param(sqlite3.OperationalError, "interrupted", -0.125, False, id="early"),
+    pytest.param(sqlite3.OperationalError, "disk I/O error", 0.125, False, id="other-sqlite"),
+    pytest.param(ValueError, "interrupted", 0.125, False, id="non-sqlite"),
+])
+def test_vector_interruption_only_counts_at_deadline(
+    timed_recall, monkeypatch, arm, include, error_type, message, offset, cut,
+):
+    engine, clock = timed_recall
+
+    def fail(*args, deadline, **kwargs):
+        clock[0] = deadline + offset
+        raise error_type(message)
+
+    monkeypatch.setattr(tools, f"_lcm_recall_{arm}_arm", fail)
+    result = json.loads(tools.lcm_recall({"query": QUERY, "include": include}, engine=engine))
+    provenance = result["provenance"]
+    assert provenance["coverage"][arm] == "none"
+    assert f"{arm} arm failed: {message}" in result["degraded_reason"]
+    assert "timeout" not in result
+    if cut:
+        assert provenance["elapsed_ms"][arm] == 8125
+    else:
+        assert "elapsed_ms" not in provenance
+
+
+def test_vector_hydration_interruption_does_not_count_as_scan_cut(timed_recall, monkeypatch):
+    engine, clock = timed_recall
+
+    def scan(*args, **kwargs):
+        return KNNResult([("1", 1.0, "summary")], coverage="full")
+
+    def hydrate(*args, deadline, **kwargs):
+        clock[0] = deadline
+        raise sqlite3.OperationalError("interrupted")
+
+    monkeypatch.setattr(tools, "run_knn", scan)
+    monkeypatch.setattr(tools, "hydrate_semantic_nodes", hydrate)
+    result = json.loads(tools.lcm_recall({"query": QUERY, "include": "summaries"}, engine=engine))
+    assert "summary arm failed: interrupted" in result["degraded_reason"]
+    assert result["provenance"]["coverage"]["summary"] == "none"
+    assert "timeout" not in result
+    assert "elapsed_ms" not in result["provenance"]
 
 
 @pytest.mark.parametrize("cut", ["fts", "session"])
@@ -199,6 +273,32 @@ def test_status_embeddings(status_engine, monkeypatch, case):
     payload = json.loads(tools.lcm_status({}, engine=engine))
     assert payload.pop("embeddings") == expected
     assert json.dumps(payload) == json.dumps(before)
+
+
+@pytest.mark.parametrize("failure", ["bad-policy-revision", "profile-read"])
+def test_status_isolates_non_sqlite_embedding_errors(status_engine, monkeypatch, failure):
+    engine = status_engine
+    identities = _register_profiles(engine)
+    engine._config.embeddings_enabled = True
+    healthy = tools.lcm_status({}, engine=engine)
+    expected = json.loads(healthy)["embeddings"]
+    if failure == "bad-policy-revision":
+        with closing(sqlite3.connect(engine._store.db_path)) as conn, conn:
+            conn.execute(
+                "INSERT INTO metadata (key, value) VALUES (?, ?)",
+                (f"chunk_policy_revision:{identities['chunk']}", "garbage"),
+            )
+        expected["chunk"]["behind"] = "unknown"
+    else:
+        def unreadable_profile(_conn):
+            raise ValueError("synthetic profile read failure")
+
+        monkeypatch.setattr(command, "_chunk_current_profile", unreadable_profile)
+        expected["chunk"] = {"behind": "unknown"}
+
+    raw = tools.lcm_status({}, engine=engine)
+    assert json.loads(raw)["embeddings"] == expected
+    assert raw.rsplit(', "embeddings": ', 1)[0] == healthy.rsplit(', "embeddings": ', 1)[0]
 
 
 @pytest.mark.parametrize(("remaining", "reason"), [

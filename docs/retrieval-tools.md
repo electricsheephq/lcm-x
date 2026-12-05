@@ -404,11 +404,13 @@ success it reports full-text coverage `ok`. On failure it reports
 `provenance.fts_rerun: true` marks a response where the re-run happened; the
 key is absent otherwise.
 
-Every `lcm_recall` call logs one `LCM recall timing:` line at INFO without query
-text, IDs, or retrieved content. The response includes `provenance.elapsed_ms`
-when the request times out, the full-text arm hits its time cap, or a vector
-scan stops at a deadline. An ordinary vector row cap alone leaves the field
-absent. The integer milliseconds cover `total`, `scope` (session scope and
+When the agent invokes `lcm_recall` as a tool, it logs one `LCM recall timing:`
+line at INFO without query text, IDs, or retrieved content. The response
+includes `provenance.elapsed_ms` only for a request timeout, a full-text time
+cap, or a vector scan deadline, including a scan stopped by
+`recall_scan_budget_s`. A vector row cap alone or a deadline confined to
+hydration, reranking, or snippet windows leaves the
+field absent. The integer milliseconds cover `total`, `scope` (session scope and
 vector-corpus availability), `fts`, `embed_summary`, `summary`, `embed_chunk`,
 `chunk`, and `fusion` (including hydration and reranking). Stages that did not
 run have no key. The timing block counts toward the response cap, so a response
@@ -432,8 +434,10 @@ lookup, without counting corpus rows; coverage enums still describe the kNN scan
 When enabled, it includes an entry for each active `summary` or `chunk` profile,
 with `provider`, `model`, `catchup`, and `behind`. `catchup` is the recorded
 `remaining` (boolean or count), `operator_retry` count, and `updated_at` (ISO 8601
-UTC or `null`), or `null` when the record is absent. `behind` is the same backlog
-estimate string as in `/lcm status` and is `"unknown"` on a SQLite read error.
+UTC or `null`), or `null` when the record is missing or malformed. `behind` is
+the same backlog estimate string as in `/lcm status`, with `"unknown"` when
+the estimate is unavailable. An unreadable profile can appear as
+`{"behind": "unknown"}` alone.
 
 ### Privacy-policy errors are not a degrade
 

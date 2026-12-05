@@ -3844,6 +3844,7 @@ def _lcm_recall_summary_arm(
         name="lcm-recall-summary-knn",
     )
     if timing is not None:
+        timing.completed_vector_scans.add("summary")
         timing.vector_cut |= _recall_vector_scan_cut(engine, knn_results)
     coverage = knn_results.coverage
     ranked_rows = list(knn_results)
@@ -3921,6 +3922,7 @@ def _lcm_recall_chunk_arm(
         name="lcm-recall-chunk-knn",
     )
     if timing is not None:
+        timing.completed_vector_scans.add("chunk")
         timing.vector_cut |= _recall_vector_scan_cut(engine, knn_results)
     coverage = knn_results.coverage
     ranked_rows = list(knn_results)
@@ -4446,7 +4448,19 @@ class _RecallTiming:
         self.timeout = False
         self.fts_capped = False
         self.vector_cut = False
+        self.completed_vector_scans: set[str] = set()
         self.arms: list[str] = []
+
+    def record_vector_interrupt(self, arm: str, exc: Exception, deadline: float) -> None:
+        # The batch-read progress handler uses the request deadline. A shorter
+        # scan budget is reported by the bounded KNN result instead.
+        if (
+            arm not in self.completed_vector_scans
+            and isinstance(exc, sqlite3.OperationalError)
+            and "interrupted" in str(exc).lower()
+            and time.monotonic() >= deadline
+        ):
+            self.vector_cut = True
 
     def record(self, stage: str, started: float) -> None:
         self.stages[stage] = self.stages.get(stage, 0.0) + (time.monotonic() - started)
@@ -4489,13 +4503,8 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
     hard filters applied before fusion.
     """
     timing = _RecallTiming()
-    try:
-        return _lcm_recall(args, timing, **kwargs)
-    finally:
-        timing.log()
-
-
-def _lcm_recall(args: Dict[str, Any], timing: _RecallTiming, **kwargs) -> str:
+    if (on_recall_exit := kwargs.get("_on_recall_exit")) is not None:
+        on_recall_exit(timing.log)
     engine = _require_engine(kwargs)
     if engine is None:
         return json.dumps({"error": "LCM engine not initialized"})
@@ -4902,6 +4911,7 @@ def _lcm_recall(args: Dict[str, Any], timing: _RecallTiming, **kwargs) -> str:
                         raise
                     except Exception as exc:  # noqa: BLE001
                         coverage["summary"] = "none"
+                        timing.record_vector_interrupt("summary", exc, deadline)
                         degraded_reasons.append(f"summary arm failed: {exc}")
                         summary_fts_fallback = not run_fts and run_summary
                     finally:
@@ -4948,6 +4958,7 @@ def _lcm_recall(args: Dict[str, Any], timing: _RecallTiming, **kwargs) -> str:
                         raise
                     except Exception as exc:  # noqa: BLE001
                         coverage["chunk"] = "none"
+                        timing.record_vector_interrupt("chunk", exc, deadline)
                         degraded_reasons.append(f"chunk arm failed: {exc}")
                     finally:
                         timing.record("chunk", arm_started)
@@ -5653,7 +5664,7 @@ def _lcm_status_embeddings(engine) -> dict[str, Any]:
         for task, current_profile in profiles:
             try:
                 profile = current_profile(conn)
-            except sqlite3.Error:
+            except Exception:  # noqa: BLE001 - isolate an unreadable profile
                 result[task] = {"behind": "unknown"}
                 continue
             if profile is None:
@@ -5684,7 +5695,7 @@ def _lcm_status_embeddings(engine) -> dict[str, Any]:
                     pending = (command._chunk_backlog_estimate(conn, identity, policy) if task == "chunk"
                                else command._embedding_pending_rows(conn, identity, 0)[0])
                     behind = _embedding_backlog_label(conn, identity, pending, strict=True)
-                except sqlite3.Error:
+                except Exception:  # noqa: BLE001 - the estimate is advisory
                     pass
             result[task] = {
                 "provider": profile["provider"], "model": profile["model_name"],
