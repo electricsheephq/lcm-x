@@ -1,6 +1,7 @@
 """#2539: saved-output markers compare as storage wrote them (I1, I6)."""
 
 import json
+import sys
 import tempfile
 import time
 from collections import Counter
@@ -33,8 +34,24 @@ def _view(content):
             {"role": "tool", "tool_call_id": "c1", "content": content}]
 
 
+_STORE_WAIT_S = 30.0  # a bound only: with no store in flight the drain returns at once
+
+
+def _landed_rows(parent, session_id):
+    """The child's stored rows, read once every live-child store has finished.
+
+    A live-child store may finish after its host hook returns (#2482: the hook waits a bounded time for
+    the store, then lets the host go on). The product's own drain waits for the in-flight and the queued
+    stores, so the rows are read when the stores are done: neither at the instant the hook returns
+    (rows missing on a stalled runner) nor before a late store could still add a copy.
+    """
+    owner = next(cls for cls in type(parent).__mro__ if cls.__name__ == "DelegateChildMixin")
+    sys.modules[owner.__module__].drain_live_child_stores(_STORE_WAIT_S)  # this plugin copy's own module
+    return child_rows(parent, session_id)
+
+
 def _assert_once(parent, handed, session_id="child"):
-    rows = child_rows(parent, session_id)
+    rows = _landed_rows(parent, session_id)
     assert len(rows) == len(handed)
     assert [(r["role"], r.get("tool_call_id")) for r in rows] == [
         (m["role"], m.get("tool_call_id")) for m in handed]
