@@ -171,7 +171,7 @@ The reader lists these rows as handles with their stored timestamps unless a
 summary for that day already represents them.
 A replay stored less than five minutes into the next day is listed only on its
 stored day when the event day already has content. A live row seen before
-midnight and stored more than five minutes after midnight (a long turn) is
+midnight and stored at least five minutes after midnight (a long turn) is
 listed on both days. Without the observed-time index, the reader uses the
 stored-time index once per session for the window. Setting `LCM_EVENT_TIME_DATES`
 to `false` limits the reader to stored-time checks in the conversation family.
@@ -181,8 +181,9 @@ and a failed write of a predecessor link can leave earlier content out of reach.
 could not verify coverage. The reader checks newest days first. An incomplete
 chain or a deadline cut leaves the affected dates `uncertain` and preserves
 stored-time content already found.
-If the reader runs out of time with only empty days left to check, those days are
-marked `uncertain` in `unknown_ranges` and `incomplete_reasons` reports `deadline`.
+A deadline during the stored-time pass reports `deadline` in `incomplete_reasons`,
+and dates already read but not yet event-checked read `uncertain`. A deadline
+during the event-time checks reports `uncertain` only.
 A complete legacy response retains its bytes.
 A composed response also carries the legacy rollup sections unchanged (with `kind`,
 `period_kind` and `period_start` instead of `period` and `source`). When a

@@ -599,7 +599,7 @@ The reader lists these rows as uncovered handles with their stored timestamps
 unless a summary for that day already represents them.
 A replay stored less than five minutes into the next day is listed only on its
 stored day when the event day already has content. A live row seen before
-midnight and stored more than five minutes after midnight (a long turn) is
+midnight and stored at least five minutes after midnight (a long turn) is
 listed on both days. Without the observed-time index, the reader uses the
 stored-time index once per session for the window.
 A `/new` carry-over without a predecessor link, raw rows absent from the store,
@@ -608,8 +608,9 @@ and a failed write of a predecessor link can leave earlier content out of reach.
 not verify coverage. The reader checks newest days first. A deadline cut or an
 incomplete predecessor chain leaves affected dates `uncertain`, with any
 stored-time content already found still present.
-If the reader runs out of time with only empty days left to check, those days are
-marked `uncertain` in `unknown_ranges` and `incomplete_reasons` reports `deadline`.
+A deadline during the stored-time pass reports `deadline` in `incomplete_reasons`,
+and dates already read but not yet event-checked read `uncertain`. A deadline
+during the event-time checks reports `uncertain` only.
 Set `LCM_EVENT_TIME_DATES=false` to check raw rows in the current conversation
 family by stored time without following predecessors.
 Range endpoints are inclusive UTC dates.
