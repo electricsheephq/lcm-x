@@ -2503,9 +2503,7 @@ def lcm_grep(args: Dict[str, Any], **kwargs) -> str:
         ))
         or_query = " OR ".join(operands)
         if (
-            payload.get("total_results") == 0
-            and not payload.get("message_search_error")
-            and not payload.get("summary_search_error")
+            payload.get("total_results") == 0 and not payload.get("message_search_error")
             and payload.get("content_scope") in {"history", "both"}
             and not requires_like_fallback(query, safe)
             and not {"OR", "NOT"}.intersection(tokens)
@@ -2517,7 +2515,10 @@ def lcm_grep(args: Dict[str, Any], **kwargs) -> str:
             if not str(retry_args.get("sort") or "").strip():
                 # No order was asked for (absent, null or blank): rank the wider retry by relevance.
                 retry_args["sort"] = "relevance"
-            payload = json.loads(_lcm_grep_full_text(retry_args, **kwargs))
+            retried_payload = json.loads(_lcm_grep_full_text(retry_args, **kwargs))
+            if "summary_search_error" in payload:
+                retried_payload.setdefault("summary_search_error", payload["summary_search_error"])
+            payload = retried_payload
             payload["query"] = query
             payload["retried"] = "any_term"
         return json.dumps(payload)

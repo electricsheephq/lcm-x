@@ -49,8 +49,9 @@ Use for discovery across current-session raw messages and summary nodes.
   narrower filters, and disclose the gap if the answer depends on raw-message coverage.
   (`lcm_recall` already folds the same failure into `coverage.fts: 'none'`.)
 - If the payload carries `summary_search_error`, the full-text summary stage
-  failed. The field contains the exception text or type. The response retains
-  any message hits and indicates incomplete summary coverage.
+  failed. The field contains the exception text or type and indicates incomplete
+  summary coverage. The response retains message hits, including through an
+  any-term retry, and still reports the summary search failure.
 
 Do not treat a short search snippet as sufficient evidence for a detail-heavy answer.
 
