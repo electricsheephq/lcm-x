@@ -2,11 +2,13 @@
 
 `lcm_recall` reports `degraded: true` with a `summary semantic index catching up`
 or `chunk semantic index catching up` reason while the last backfill pass recorded
-a backlog for that identity. A count is included when known; bounded chunk passes
-record only whether work remains. Successful catch-up clears the reason. Ordinary
-automatic ingest lag and identities with no recorded pass do not add this reason.
+a backlog for that identity. The summary reason includes `(N rows not yet embedded)`
+when the count is known. Bounded chunk passes record whether work remains.
+On cloud stores with an existing chunk record, recall reports
+`chunk semantic index catching up` from append until catch-up embeds the new rows.
 Non-FastEmbed uncertain rows report `<corpus> semantic index has N rows awaiting /lcm embed backfill --apply --retry-uncertain --corpus <summary|chunks>`.
-Ingest marks an existing chunk backlog when automatic chunk passes cannot run; manual backfill clears it.
+For inactive cloud catch-up and remote Ollama, only manual chunk backfill
+clears the append marker and only `--retry-uncertain` resends uncertain rows.
 
 Use read-only product tools before changing configuration or running an apply path.
 
