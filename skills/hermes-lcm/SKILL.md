@@ -26,6 +26,7 @@ Reference map:
 - Recall tools and routing: `references/recall-tools.md`
 - `/new`, session continuity, and `/lcm rotate`: `references/session-lifecycle.md`
 - Canonical runtime recall policy: `references/recall-policy.md`
+- Embedded Hindsight daemon uv environment ownership: `references/embedded-daemon.md`
 
 Working rules:
 
