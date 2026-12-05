@@ -1,5 +1,4 @@
-Installs with cloud embeddings enabled and a configured model and key start embedding eligible history without warmup. A store with only a summary profile also gets a chunk profile, so the cloud provider automatically embeds raw message text.
-
-Changing the model, a supported prefix, the privacy revision, or the storage dtype registers the new setup and re-embeds the store on your configured key. If stored profiles carry an older privacy revision that differs from your current settings, including settings that resolve to `privacy:off`, upgrading re-embeds both summaries and chunks. Previously, that upgrade re-embedded only summaries.
-
-A dimension-only change still requires `/lcm embed warmup`. Set `LCM_EMBEDDING_AUTO_CATCHUP_ENABLED=false` to keep manual cloud registration and chunk indexing.
+- Changed: with a cloud embedding provider, a configured model and a key, a store is now registered and embedded in the background without `/lcm embed warmup` (#3270). A store that has only a summary profile also gets its chunk profile, so raw message text is sent to the configured provider automatically.
+- Changed: a changed model, supported prefix, privacy revision or storage dtype registers the new setup and embeds the store again on your configured key; the earlier vectors are kept and reused if you change back. A dry run of the manual backfill prints the estimated cost. A changed dimension alone still needs `/lcm embed warmup`.
+- Changed: installs that earlier ran with the old privacy transform and now have it off (the default) send their raw chunk text to the configured cloud provider automatically at the upgrade, where before it waited for a manual warmup with raw-text confirmation.
+- Changed: `LCM_EMBEDDING_AUTO_CATCHUP_ENABLED=false` keeps manual cloud registration and chunk indexing, as before this release. A failed automatic registration is reported in status and the doctor with its reason and retried after a hold.
