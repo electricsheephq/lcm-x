@@ -14,6 +14,9 @@ ROOT = Path(__file__).resolve().parents[2]
 MAP = ROOT / "bench/specs/test-impact-map.json"
 KEYS = "version glob_rules inputs path_sets fail_closed_paths ignored_paths mechanisms suites".split()
 Decision = namedtuple("Decision", "changed_mechanisms fail_closed unmapped verdicts")
+# GitHub runs these at every v* tag whatever changed, so a SKIP only means their inputs did not change
+# (bench/specs/test-impact-map.md, output format).
+TAG_RUN_SUITES = frozenset({"release-yml", "plugin-payload"})
 
 
 class MapError(Exception):
@@ -156,7 +159,10 @@ def main():
 
     for sid, verdict, _ in decision.verdicts:
         if verdict == "SKIP":
-            print(f"suite {sid} skipped: nothing it measures changed")
+            if sid in TAG_RUN_SUITES:
+                print(f"suite {sid} ran at the tag; inputs unchanged")
+            else:
+                print(f"suite {sid} skipped: nothing it measures changed")
 
     if not args.notes:
         counts = Counter(verdict for _, verdict, _ in decision.verdicts)

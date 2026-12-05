@@ -64,6 +64,8 @@ def test_embedding_provider_impact():
         "nightly-compare", "nightly-latency", "real-host", "long-soak", "invariants",
         "floor-1586", "d1-identity", "cc-smoke", "d4-d8", "d1-flips", "track-s", "boards",
         "aml", "fmp", "plugin-payload", "maintainability",
+        # the gate driver runs a real host with the default local embeddings on
+        "gate-copy", "gate-walks", "gate-timing", "gate-reversibility", "gate-crossing",
     }
 
 
@@ -186,7 +188,9 @@ def test_cli_skip_lines(monkeypatch, capsys, flags):
     main()
     lines = capsys.readouterr().out.splitlines()
     expected = [
-        f"suite {suite['id']} skipped: nothing it measures changed"
+        f"suite {suite['id']} ran at the tag; inputs unchanged"
+        if suite["id"] in {"release-yml", "plugin-payload"}
+        else f"suite {suite['id']} skipped: nothing it measures changed"
         for suite in REAL["suites"]
         if suite["id"] in MAPPED - SKILL_RUN
     ]

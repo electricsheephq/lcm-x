@@ -1152,7 +1152,8 @@
     "M04",
     "M05",
     "M08",
-    "M09"
+    "M09",
+    "M13"
    ],
    "paths": [
     "bench/instruments/gate_kit/**",
@@ -1178,7 +1179,8 @@
     "M07",
     "M08",
     "M09",
-    "M16"
+    "M16",
+    "M13"
    ],
    "paths": [
     "bench/instruments/gate_kit/**",
@@ -1202,7 +1204,8 @@
     "M16",
     "M01",
     "M04",
-    "M08"
+    "M08",
+    "M13"
    ],
    "paths": [],
    "inputs": [
@@ -1220,7 +1223,8 @@
    "mechanisms": [
     "M14",
     "M04",
-    "M01"
+    "M01",
+    "M13"
    ],
    "paths": [
     "bench/instruments/gate_kit/**",
@@ -1243,7 +1247,8 @@
     "M04",
     "M07",
     "M08",
-    "M16"
+    "M16",
+    "M13"
    ],
    "paths": [
     "bench/instruments/gate_kit/**",
