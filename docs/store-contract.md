@@ -25,6 +25,7 @@ An observed-time fill writes the refresh key `r3a_event_refresh:<session_id>` un
 Compression rotation moves the nodes and leaves the messages in the predecessor session. A later fill
 can therefore write a key in a session that no longer owns the covering nodes. PR 2b's reader must check
 the current session and the predecessor sessions named by `rotation_predecessor_session:<id>`.
+A non-compression carry-over (`rollover_session` with `carry_over_context=True`) also moves every node of the old session to the new one through `reassign_session_nodes`, but it writes no `rotation_predecessor_session:<id>` link. A reader cannot rely on the predecessor link there: a later fill keys the old session, whose nodes now live in another session. Part 3's re-check must therefore also cover nodes that moved to another session, not only sessions reached through predecessor links.
 
 Version 3 cloud readers accept version 1 and version 2 replicas under their original contract stamps.
 Checking a replica leaves its database, manifest and backing objects intact.
