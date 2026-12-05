@@ -89,6 +89,7 @@ def deliver_recall(
     guidance_v2: bool = False,
     session_floor_info: dict[str, Any] | None = None,
     session_delivery: Callable[..., str] | None = None,
+    elapsed_for_answer: Callable[[bool], dict[str, int] | None] | None = None,
     delivery_order: str = "score",
     read_summary_event_time: Callable[..., tuple[dict[int, dict[str, str]], str | None]] | None = None,
     adjacent_reply: list[dict[str, int]] | None = None,
@@ -507,6 +508,8 @@ def deliver_recall(
         response["provenance"]["summary_event_time_unavailable"] = summary_event_time_unavailable
     if snippet_window_skipped is not None:
         response["snippet_window_skipped"] = snippet_window_skipped
+    if elapsed_for_answer is not None and (elapsed := elapsed_for_answer(timed_out)) is not None:
+        response["provenance"]["elapsed_ms"] = elapsed
     if detail == "snippets" and _fit_snippets and response_cap_truncated:
         response["response_cap_truncated"] = True
     if detail == "snippets" and _fit_snippets and (

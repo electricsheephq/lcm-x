@@ -6785,8 +6785,22 @@ class LCMEngine(
         }
         handler = handlers.get(name)
         if handler:
-            return canonical_text(handler(canonical_value(args), engine=self,
-                           **{k: v for k, v in kwargs.items() if k in {"delivery_unit", "delivery_order", "adjacent_reply", "summary_event_time", "snippet_window_hits", "extra_entries", "later_statements", "min_sessions", "session_hints", "recall_guidance", "recency_floor"}}))
+            tool_args = canonical_value(args)
+            tool_kwargs = {k: v for k, v in kwargs.items() if k in {
+                "delivery_unit", "delivery_order", "adjacent_reply", "summary_event_time",
+                "snippet_window_hits", "extra_entries",
+                "later_statements", "min_sessions", "session_hints", "recall_guidance", "recency_floor",
+            }}
+            # Native and registered agent calls share this dispatch. Internal
+            # recall through dispatch explicitly pins summary event time off.
+            recall_timing = (
+                lcm_tools._log_dispatched_recall_timing()
+                if name == "lcm_recall" and "summary_event_time" not in tool_kwargs
+                else contextlib.nullcontext()
+            )
+            with recall_timing:
+                result = handler(tool_args, engine=self, **tool_kwargs)
+            return canonical_text(result)
         return json.dumps({"error": f"Unknown LCM tool: {name}"})
 
     def _database_path_source(self) -> str:
