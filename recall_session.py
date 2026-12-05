@@ -70,7 +70,9 @@ def deliver_session(ordered, response, *, engine, deadline, excluded, allowed, s
             raise TimeoutError
 
     def matches_time_window(row):
-        return time_window is None or _timestamp_in_window(_message_event_time(row), time_window)
+        return time_window is None or _timestamp_in_window(
+            _message_event_time(row, enabled=engine._config.event_time_dates), time_window,
+        )
 
     def encode():
         nonlocal last_encoded

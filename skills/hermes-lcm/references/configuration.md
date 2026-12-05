@@ -231,18 +231,24 @@ names) hides any tool, including a flag-enabled one, and refuses direct calls.
 Calls through a cached dormant schema retain the existing disabled response.
 The manifest continues to declare all 16 tools.
 
-### Recent date coverage
+### Raw-message dates
 
-- `LCM_EVENT_TIME_DATES` (default `true`): before verifying an empty day,
-  `lcm_recent` checks raw messages in the family and along up to 256 recorded
-  predecessor hops per family session. For rows with the current or a blank
-  conversation ID, it uses host time when it is on or after January 1, 2000 UTC
-  and at most five minutes after storage. Other rows use stored time. Stores
-  without the observed-time index use the session's stored-time index. A fallback
-  that runs out of time or an incomplete chain leaves an otherwise empty day
-  uncertain. Set `false`
-  to check the current conversation family by stored time without following
-  predecessors.
+- `LCM_EVENT_TIME_DATES` (default `true`) controls raw-message date filters in
+  `lcm_grep`, `lcm_recall`, and `lcm_load_session`, and the by-day event-time
+  checks of `lcm_recent` (the empty-day check, and the replay check on days that
+  already have content). It uses host time when it is on or after January 1, 2000 UTC and
+  at most five minutes after storage. Otherwise it uses stored time. Before
+  verifying an empty day, `lcm_recent` checks raw messages in the family and
+  along up to 256 recorded predecessor hops per family session; rows with a
+  different, nonblank conversation ID use stored time. Stores without the
+  observed-time index use the session's stored-time index. A fallback that runs
+  out of time or an incomplete chain leaves an otherwise empty day uncertain.
+  Set `false` to use stored time for the three tools' date filters and to check
+  only the current conversation family, by stored time, for by-day coverage.
+  With the switch off, the opt-in summary event-time display
+  (`LCM_RECALL_SUMMARY_EVENT_TIME`) still shows event times read from host
+  observed times, while a time-bounded search uses stored time. So a summary can
+  show a day that a search bounded to that day does not return.
 
 ### Recall ranking
 
@@ -264,6 +270,10 @@ The manifest continues to declare all 16 tools.
 ### Summary circuit
 
 Each summary route (the summary model and each fallback model) has its own circuit. A route whose circuit is open is skipped until its cooldown ends. While every route is refused, a compaction that is not a forced overflow recovery writes no further leaf and no condensed node and keeps the remaining rows for a later pass (#628); a leaf whose own level 1 and level 2 results were rejected is not stored either while the survival fit can rescue the request, unless its level 3 cut is the whole source (#652); a forced overflow recovery, and a host whose model window is unknown or whose survival fit is off, still fall back to deterministic truncation. An accepted summary resets the route's counts.
+
+For this ownership refusal, `/lcm status` shows `last_compression_failure_reason: session_owned_by_other_window`
+and the reason text. `/lcm doctor` shows that text as a `compaction:` observation. The warning carries
+`failure=publication_invariant_conflict`. Keep only one window compacting a session until #2938 is fixed (#1250).
 
 A 400 or 404 saying the route cannot serve its model (unknown model, model not found, does not exist, not supported) is a configuration error (#682): it opens the route on the first failure and logs one WARNING per episode naming the provider and model the host used and whether LCM-X sent a model; a successful summary ends the episode. The fix is in the profile's `config.yaml`, not an LCM key: set `auxiliary.compression.provider` and `auxiliary.compression.model` together, or a consistent `model.provider` / `model.default` pair. `lcm_status.summary_route` shows `state` (`open`/`closed`), `seconds_left`, `last_error_class`, `provider` and `model`.
 

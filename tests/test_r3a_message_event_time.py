@@ -282,7 +282,7 @@ def test_copy_suppression_event_window(engine, monkeypatch, method):
     assert message_copy.mark_copies(messages)["copies_marked"] == 1
     assert search_ids(D2, same_time=True) == {second, third, kept_in_window}
     lo, hi = _bounds(D2).values()
-    assert _bounded_copy_occurrences(messages.connection, {first}, lo, hi) == {
+    assert _bounded_copy_occurrences(messages.connection, {first}, lo, hi, event_time_dates=True) == {
         first: (2, third, D3.timestamp()),
     }
 
@@ -422,7 +422,7 @@ def test_apply_rebuilds_old_event_index(engine, monkeypatch):
 
     assert "status: built" in handle_lcm_command("doctor repair event-index apply", engine)
     sql, = conn.execute("SELECT sql FROM sqlite_schema WHERE name = ?", (INDEX,)).fetchone()
-    assert sql.endswith(f"ON messages(session_id, {store._message_event_time_sql()})")
+    assert sql.endswith(f"ON messages(session_id, {store._message_event_time_sql(enabled=True)})")
     where, args = messages._session_load_where(SESSION, **_bounds(D5))
     plan = conn.execute(f"EXPLAIN QUERY PLAN SELECT COUNT(*) FROM messages WHERE {' AND '.join(where)}", args)
     assert any(INDEX in row[3] and "<expr>>?" in row[3] for row in plan)
