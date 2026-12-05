@@ -60,6 +60,44 @@ def test_post_compaction_chain_reserves_rollup_spend_for_a_newly_closed_day(tmp_
         assert result["mode"] == "rollup", result.get("fallback_reason")
 
 
+def test_post_compaction_chain_reserves_calls_when_builds_use_multiple_attempts(tmp_path, monkeypatch):
+    session = "rollup-multiple-attempts"
+    today = datetime.now(timezone.utc).replace(hour=12, minute=0, second=0, microsecond=0)
+    calls = 0
+
+    def summarize(_text, *, spend_guard, **_kwargs):
+        nonlocal calls
+        for _ in range(3):
+            assert spend_guard.try_record_call()
+            calls += 1
+        return "daily rollup fixture", 4
+
+    pin_char_counter(monkeypatch)
+    monkeypatch.setattr(rollup_builder, "monotonic", lambda: 0.0)
+    monkeypatch.setattr(rollup_builder, "summarize_with_escalation", summarize)
+    monkeypatch.setattr(recent, "monotonic", lambda: 0.0)
+
+    scheduler = maintenance_scheduler._ROLLUP_MAINTENANCE_SCHEDULER
+    with engine_context(tmp_path, embeddings_enabled=False) as engine:
+        with scheduler._condition:
+            for days_ago in range(3, 33):
+                _add_leaf(engine, monkeypatch, session, today - timedelta(days=days_ago), f"leaf {days_ago}")
+            engine.on_session_start(session, conversation_id=session, context_length=32_768)
+            engine._schedule_rollup_maintenance(session, after_compaction=True)
+        assert engine.drain_rollup_maintenance(10)
+
+        guard = engine._rollup_spend_guard
+        assert (calls, guard.remaining(), guard.allows()) == (12, 12, True)
+
+        newly_closed = today - timedelta(days=1)
+        _add_leaf(engine, monkeypatch, session, newly_closed, "newly closed leaf")
+        engine._schedule_rollup_maintenance(session, after_compaction=True)
+        assert engine.drain_rollup_maintenance(10)
+
+        result = json.loads(engine.handle_tool_call("lcm_recent", {"period": f"date:{newly_closed.date()}"}))
+        assert result["mode"] == "rollup", result.get("fallback_reason")
+
+
 @pytest.mark.parametrize("expire_every_pass", [False, True], ids=["first-pass-only", "every-pass"])
 def test_post_compaction_retries_one_pass_that_times_out_before_building(
     tmp_path, monkeypatch, expire_every_pass,

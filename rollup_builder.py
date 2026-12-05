@@ -931,6 +931,10 @@ def run_rollup_maintenance(
     try:
         limit = max(0, int(config.rollup_builds_per_pass))
         budget_ms = max(0, int(config.rollup_maintenance_budget_ms))
+        connection = dag.connection
+        if limit <= 0 or budget_ms <= 0 or connection is None:
+            return 0
+        remaining_at_start = spend_guard.remaining() if spend_guard is not None else float("inf")
         made_progress = False
 
         def within_budget() -> bool:
@@ -939,10 +943,15 @@ def run_rollup_maintenance(
         def request_follow_up() -> None:
             if not after_compaction or on_catchup_remaining is None:
                 return
-            # Leave room for another pass and a full pass for new work without
-            # either spending the final call that trips the guard.
-            if spend_guard is None or spend_guard.remaining() > 2 * limit:
-                on_catchup_remaining()
+            if spend_guard is not None and remaining_at_start != float("inf"):
+                remaining = spend_guard.remaining()
+                if remaining != float("inf"):
+                    spent = max(0, remaining_at_start - remaining)
+                    # Allow for two passes at this call cost (at least one call
+                    # per build) and leave the final call that trips the guard.
+                    if remaining <= 2 * max(spent, limit):
+                        return
+            on_catchup_remaining()
 
         def time_budget_reached(*, follow_up_needed: bool = True) -> bool:
             if within_budget():
@@ -951,9 +960,6 @@ def run_rollup_maintenance(
                 request_follow_up()
             return True
 
-        connection = dag.connection
-        if limit <= 0 or budget_ms <= 0 or connection is None:
-            return 0
         store = RollupStore(dag.db_path)
         if time_budget_reached():
             return 0
