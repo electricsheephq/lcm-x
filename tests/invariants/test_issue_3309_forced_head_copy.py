@@ -235,8 +235,21 @@ def test_ambiguous_stamp_keeps_carrier(tmp_path, monkeypatch, ambiguity):
         engine.shutdown()
 
 
-def test_child_rebuild_claims_parent_source_once(tmp_path, monkeypatch, summaries):  # noqa: F811
-    monkeypatch.setenv("LCM_HOST_MESSAGE_UID", "on")
+@pytest.mark.parametrize(
+    "shape, force, mode",
+    [pytest.param("absent", True, "on", id="absent-forced-on")]
+    + [
+        pytest.param(shape, force, mode, id=f"{shape}-{'forced' if force else 'unforced'}-{mode}")
+        for shape in ("string-before", "string-after", "list-before", "list-after")
+        for force in (False, True)
+        for mode in ("unset", "on")
+    ],
+)
+def test_child_rebuild_claims_source_once(tmp_path, monkeypatch, summaries, shape, force, mode):  # noqa: F811
+    if mode == "unset":
+        monkeypatch.delenv("LCM_HOST_MESSAGE_UID", raising=False)
+    else:
+        monkeypatch.setenv("LCM_HOST_MESSAGE_UID", mode)
     monkeypatch.setattr(host_uid_emit, "_host_uid_capability", False)
     _state_db(tmp_path, [("S", None, "compression"), ("child", "S", None)])
     engine = _open(tmp_path, leaf_chunk_tokens=600, embeddings_enabled=False)
@@ -263,8 +276,20 @@ def test_child_rebuild_claims_parent_source_once(tmp_path, monkeypatch, summarie
         assert engine._load_compression_carry_ranges(with_anchor=False) == [("S", frontier, copy_id)]
         assert store.get_session_count("child") == 0
         carrier = {**head, "session_id": "S", "store_id": copy_id, "timestamp": original["timestamp"]}
-        live = deepcopy([carrier, reply, *_turn("later", 300), *_turn("fresh", 400)])
-        result = engine.compress(live, current_tokens=150_000, force=True)
+        visible_original = original
+        if shape.startswith("list-"):
+            visible_original = {**original, "content": [{"type": "text", "text": original["content"]}]}
+        view = [carrier]
+        if shape.endswith("-before"):
+            view.insert(0, visible_original)
+        elif shape.endswith("-after"):
+            view.append(visible_original)
+        live = deepcopy([*view, reply, *_turn("later", 300), *_turn("fresh", 400)])
+        result = engine.compress(live, current_tokens=150_000, force=force)
+        status = engine.last_compression_status
+        has_head = any(verify_summary_prefix(
+            row["content"], engine._dag.get_node, lambda owner: owner in {"S", "child"}
+        )[1] for row in result if row["role"] == "user")
         engine.compress(deepcopy(result) + [{"role": "user", "content": "next turn", "timestamp": 500}],
                         current_tokens=150_000)
 
@@ -272,7 +297,13 @@ def test_child_rebuild_claims_parent_source_once(tmp_path, monkeypatch, summarie
                   for store_id in leaf.source_ids]
         stored = [row["store_id"] for sid in ("S", "child") for row in store.get_session_messages(sid)
                   if f"[{TAG}]" in row["content"]]
-        assert (sum(text.count(f"[{TAG}]") for text in summaries), claims.count(source_id), claims.count(copy_id),
-                stored) == (1, 1, 0, [source_id, copy_id])
+        assert (
+            has_head,
+            sum(text.count(f"[{TAG}]") for text in summaries),
+            sum(claims.count(store_id) for store_id in stored if store_id != copy_id),
+            claims.count(copy_id),
+        ) == (True, 1, 1, 0), (status, stored, claims)
+        if shape == "absent":
+            assert stored == [source_id, copy_id]
     finally:
         engine.shutdown()

@@ -3902,7 +3902,10 @@ class CompactionMixin:
         if drops:
             scaffold = state.working_messages[leaf.leading_anchor_count:leaf.candidate_start]
             if rebuilt_head_ids:
-                scaffold = [row for row in scaffold if id(row) not in rebuilt_head_ids]
+                # An in-view head reused during rebuilding can still have a durable row.
+                replay_ids = {id(row) for row in state.replay_messages}
+                synthesized_head_ids = rebuilt_head_ids - replay_ids
+                scaffold = [row for row in scaffold if id(row) not in synthesized_head_ids]
             if scaffold or not rebuilt_head_ids:
                 leaf.publication_excluded_store_ids.extend(self._get_store_ids_for_messages(scaffold))
             state.dropped_replayed_scaffold_messages = True

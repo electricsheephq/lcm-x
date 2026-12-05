@@ -11880,8 +11880,6 @@ class LCMEngine(
                     kept.append(row)
                     continue
                 replayed_sources.add(source_id)
-                if recovered_sources is not None and source["session_id"] != self._session_id:
-                    recovered_sources.append(source)
                 if not any(other.get("role") == "user"
                            and (source["observed_at"] is None
                                 or _normalize_observed_at(other.get("timestamp")) in (None, source["observed_at"]))
@@ -11891,6 +11889,8 @@ class LCMEngine(
                     original = self._store.to_openai_msg(source)
                     if source["observed_at"] is not None:
                         original["timestamp"] = source["observed_at"]
+                    if recovered_sources is not None and source["session_id"] != self._session_id:
+                        recovered_sources.append(source)
             prefix = content[:prefix_end]
             if prefix not in heads_by_content:
                 heads_by_content[prefix] = {"role": "user", "content": prefix}
