@@ -7,7 +7,7 @@ import re
 
 from hermes_lcm import engine as engine_module
 from hermes_lcm import survival_fit
-from tests.invariants.test_issue_2781_placeholder_walk import PAD, PRUNED, _far_store, _mode, _open
+from tests.invariants.test_issue_2781_placeholder_walk import PAD, PRUNED, _far_store, _group, _mode, _open
 from tests.test_issue_581_582_store_complete_survival import _covered, summaries  # noqa: F401
 
 
@@ -55,6 +55,26 @@ def test_a_carrier_split_copy_keeps_the_held_versions(tmp_path, monkeypatch, sum
         for version, canonical in held.items():
             if canonical in kept and canonical not in covered:
                 assert canonical in named and version not in named, (named, held, kept)
+
+
+def test_notice_names_the_full_output_with_only_a_canonical_binding(tmp_path, monkeypatch):
+    _mode(monkeypatch, "on")
+    with _open(tmp_path / "store") as engine:
+        caller, result = _group("canonical-only", 1)
+        engine.ingest([caller, result])
+        bindings = engine._store.host_uid_bindings_for(
+            engine._host_uid_lineage_key()[0], {result["message_uid"]})
+        (canonical, kind), = bindings[result["message_uid"]]
+        assert kind == "canonical"
+
+        placeholder = dict(result, content=PRUNED)
+        view = [caller, placeholder]
+        ids = engine._get_store_id_map_for_messages(view)
+        assert ids[id(placeholder)] == canonical and ids.held == {}
+        assert survival_fit.survival_fit_notice(engine, view, (), store_ids=dict(ids)) is None
+
+        notice = survival_fit.survival_fit_notice(engine, view, (), store_ids=ids)
+        assert _named(notice) == {canonical}
 
 
 def test_survival_cut_with_a_carrier_head_names_the_full_output(tmp_path, monkeypatch, summaries):  # noqa: F811
