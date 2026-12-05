@@ -1612,7 +1612,8 @@ class LCMConfig:
     leaf_target_min_tokens: int = 2_000
     leaf_target_max_tokens: int = 2_000
     # Summariser prompt version (#646): 1 = original prompts and 2x output
-    # ceiling; 2 = v2 prompts, focus directives in the policy, 3x ceiling.
+    # ceiling; 2 = v2 prompts, focus directives in the policy, 3x ceiling;
+    # 3 = version 1 with name/value pairing rules at merge depths.
     summary_prompt_version: int = 1
     # #787 slice 1: prepare leaf summaries off-turn and publish them at the threshold crossing (default off).
     background_leaf_prep_enabled: bool = False
@@ -1925,7 +1926,7 @@ class LCMConfig:
         c.summary_prompt_version, source, warning = _parse_int_env_with_source(
             "LCM_SUMMARY_PROMPT_VERSION", c.summary_prompt_version
         )
-        if c.summary_prompt_version not in (1, 2):
+        if c.summary_prompt_version not in (1, 2, 3):
             warning = f"unsupported env LCM_SUMMARY_PROMPT_VERSION={c.summary_prompt_version!r} ignored; using 1"
             c.summary_prompt_version, source = 1, "default"
         _record("summary_prompt_version", source, warning)
