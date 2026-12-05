@@ -4492,7 +4492,6 @@ def _lcm_recall_has_usable_vector_corpus(
     model_name: str,
     excluded_session_ids: set[str],
     deadline: float,
-    resolved_provider: Any = None,
 ) -> bool:
     """Return whether a requested semantic arm has vectors for its selected profile.
 
@@ -4525,10 +4524,7 @@ def _lcm_recall_has_usable_vector_corpus(
             privacy_revision = embedding_privacy_revision(engine._config)
         except EmbeddingPrivacyPolicyError:
             pass  # Preserve the preflight; query dispatch still raises (#367).
-    revision_suffix = (
-        embedding_prefix_suffix(engine._config, provider_name)
-        if resolved_provider is None else getattr(resolved_provider, "identity_revision_suffix", "")
-    )
+    revision_suffix = embedding_prefix_suffix(engine._config, provider_name)
     scan_deadline = _lcm_recall_preflight_scan_deadline(time.monotonic(), deadline)
 
     conn: sqlite3.Connection | None = None
@@ -4646,8 +4642,7 @@ def _lcm_recall_has_usable_vector_corpus(
                 return True
         if run_chunk and corpus_has_vectors(
             task="chunk",
-            selected_model=(default_chunk_model(provider_name, model_name)
-                            if resolved_provider is None else model_name),
+            selected_model=default_chunk_model(provider_name, model_name),
             meta_table="lcm_chunk_meta",
             vector_table="lcm_chunk_vectors",
             id_column="chunk_id",
@@ -5610,15 +5605,20 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
             kwargs.get("snippet_window_hits", getattr(engine._config, "recall_snippet_window_hits", 0)),
         ),
         delivery_order=delivery_order,
-        copy_filter=copy_filter if folded_copies else None,
         **({"time_window": time_window} if time_window else {}),
         **({"read_summary_event_time": read_summary_event_time} if read_summary_event_time else {}),
     )
-    if copy_filter is None or folded_copies or delivery_unit == "session":
+    if copy_filter is None or delivery_unit == "session":
         return result
     # A receipt alone must not change which hits or event fields fit the cap.
     response = json.loads(result)
-    response["provenance"]["copy_filter"] = copy_filter
+    provenance = response["provenance"]
+    provenance["copy_filter"] = copy_filter
+    if folded_copies:
+        # Preserve the grouped receipt's position immediately after ordering.
+        keys = list(provenance)
+        for key in keys[keys.index("ordering") + 1:-1]:
+            provenance[key] = provenance.pop(key)
     encoded = json.dumps(response, ensure_ascii=detail == "snippets")
     return encoded if len(encoded) <= _LCM_RECALL_RESPONSE_CHAR_CAP else result
 

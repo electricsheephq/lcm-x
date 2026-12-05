@@ -86,7 +86,6 @@ def deliver_recall(
     read_snippet_windows: Callable[..., tuple[dict, str | None]] | None = None,
     extra_entries: int = 0,
     read_extra_entries: Callable[..., tuple[dict, str | None]] | None = None,
-    copy_filter: dict[str, Any] | None = None,
     time_window: dict[str, float | None] | None = None,
     _fit_snippets: bool = True,
 ) -> str:
@@ -454,8 +453,6 @@ def deliver_recall(
     }
     if time_window is not None:
         response["time_window"] = time_window
-    if copy_filter is not None:
-        response["provenance"]["copy_filter"] = copy_filter
     if session_floor_info is not None:
         response["provenance"]["session_floor"] = {**session_floor_info, "delivered": _sessions(hits_out)}
     if later_statements is not None:
