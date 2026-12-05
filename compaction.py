@@ -1025,7 +1025,8 @@ class CompactionMixin:
                     result = guarded
                     if binding_changed():
                         return caller_messages
-                elif scope.uid_trimmed and result is not messages:
+                # The stub-first fallback assembles from pre-trim rows, as the ratio-0 immediate exit does.
+                elif scope.uid_trimmed and result is not messages and not self._stub_first_exit_now:
                     restore_trimmed = True
                 if restore_trimmed:
                     result = self._sanitize_active_context_messages(
