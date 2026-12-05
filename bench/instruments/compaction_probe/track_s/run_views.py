@@ -10,13 +10,15 @@ from math import isfinite
 import os
 from pathlib import Path
 import re
+import shutil
 from statistics import median
 import subprocess
 import sys
 
 from compare_release_row import reader_setting_diffs
 from s2.s2lib import seam
-from s2.s2lib.arms import CONTROLS, PAIRED_ARM, PAIRED_ARMS, PAIRED_VIEWS
+from s2.s2lib.arms import CONTROLS, PAIRED_ARM, PAIRED_ARMS, PAIRED_VIEWS, PRESSURE_ARMS
+from s2.s2lib.arms import resolve as resolve_arm
 from s2.s2lib.reader import RUNAWAY_GUARD, flatten, is_abstain
 from scorer.score_s import normalize, score
 
@@ -266,10 +268,27 @@ def miss_kind(pid, right=None, classes=None):
     return "right_value_incomplete" if (right or {}).get(pid) else "wrong_value"
 
 
-def loss_table(facts, scored, plain=None, right=None, classes=None):
+def covering_depth(fact):
+    """The depth of the deepest summary covering the fact (its frontier node), `raw` if no node covers it, else `none`."""
+    return str(fact["frontier"]["depth"]) if fact.get("frontier") else "raw" if fact.get("raw") else "none"
+
+
+def fact_outcomes(facts, scored, plain=None, right=None, classes=None):
+    """One row per planted fact: covering depth, and answered (None when the fact was not scored) with its miss kind."""
+    rows = []
+    for fact in facts:
+        pid = fact["id"]
+        answered = scored.get(pid)
+        rows.append(dict(id=pid, fact_class=fact["class"], covering_depth=covering_depth(fact), answered=answered,
+                         miss=None if answered is not False else miss_kind(pid, right, classes),
+                         recovered_by_tool_view=bool(answered and plain is not None and plain.get(pid) is False)))
+    return rows
+
+
+def loss_table(facts, scored, plain=None, right=None, classes=None, key=lambda fact: fact["class"]):
     counts = {}
     for fact in facts:
-        cell = counts.setdefault(fact["class"], dict(absent=0, present_not_answered=0, answered=0,
+        cell = counts.setdefault(key(fact), dict(absent=0, present_not_answered=0, answered=0,
                                                      recovered_by_tool_view=0, wrong_value=0, abstained=0,
                                                      right_value_incomplete=0))
         pid = fact["id"]
@@ -286,6 +305,17 @@ def loss_table(facts, scored, plain=None, right=None, classes=None):
         else:
             cell["absent"] += 1
     return counts
+
+
+MERGE_BUDGET_FLOOR, MERGE_BUDGET_SHARE = 1000, 0.40
+DEEP_ARM_NOTE = ("Deep arm: the product asks each merge for max(1000, 40% of its input) tokens. A summariser that "
+                 "writes to that budget compresses about 2.5 to 1 per merge, where production compresses about 4 to 1, "
+                 "so these arms keep more per merge than production: read their loss as an upper bound on what "
+                 "survives. Output / budget per merge is in the compression table.")
+PRESSURE_ARM_NOTE = ("Pressure arm: its depth setting is a preference, not a cap. Under prefix pressure the product's "
+                     "threshold sweep merges leftover groups of two or three and can go past the setting (system map "
+                     "S2-D05, issue 3162), so this arm is read by the depth it reached and its merges are mixed groups "
+                     "of two to four.")
 
 
 def compression_stats(pairs):
@@ -307,13 +337,18 @@ def compression_by_depth(nodes):
         if input_tokens is None or (sources and all(sid in token_counts for sid in sources)):
             input_tokens = sum(token_counts[sid] for sid in sources)
         output_tokens = node["token_count"]
+        # The product asks a merge for max(1000, 40% of its input) tokens (engine.py _condense_summary_nodes).
+        budget = max(MERGE_BUDGET_FLOOR, int(input_tokens * MERGE_BUDGET_SHARE))
         group = groups.setdefault(str(node["depth"]), dict(merges=[], input_tokens=0, output_tokens=0))
-        group["merges"].append(dict(node_id=node["node_id"], input_tokens=input_tokens, output_tokens=output_tokens))
+        group["merges"].append(dict(node_id=node["node_id"], input_tokens=input_tokens, output_tokens=output_tokens,
+                                    children=len(sources), budget_tokens=budget, budget_fill=output_tokens / budget))
         group["input_tokens"] += input_tokens
         group["output_tokens"] += output_tokens
     for group in groups.values():
         group["ratio"] = group["input_tokens"] / group["output_tokens"] if group["output_tokens"] else None
         group.update(compression_stats([(merge["input_tokens"], merge["output_tokens"]) for merge in group["merges"]]))
+        group["children_counts"] = sorted({merge["children"] for merge in group["merges"]})
+        group["budget_fill_median"] = median([merge["budget_fill"] for merge in group["merges"]])
     return groups
 
 
@@ -337,10 +372,15 @@ def checkpoint_loss(run, cp, arm, open_names, controls, facts, scored, right=Non
             raise ValueError(f"coverage of {name}: {opened['error']}")
         loss[name] = loss_table(opened["facts"], scored.get(name, {}), plain=scored.get(arm, {}),
                                 right=right.get(name), classes=classes.get(name))
-    depth_of = {fact["id"]: (str(fact["frontier"]["depth"]) if fact.get("frontier") else
-                             "raw" if fact.get("raw") else "none")
-                for fact in coverage["facts"]}
-    return dict(loss_by_view=loss, max_depth=max((node["depth"] for node in nodes), default=None),
+    depth_of = {fact["id"]: covering_depth(fact) for fact in coverage["facts"]}
+    by_depth, outcomes = {}, {}
+    for name, view_facts, plain in ((arm, coverage["facts"], None),
+                                    *((name, load(run / "views" / name / cp / "coverage.json")["facts"], scored.get(arm, {}))
+                                      for name in open_names)):
+        args = (view_facts, scored.get(name, {}), plain, right.get(name), classes.get(name))
+        by_depth[name] = loss_table(*args, key=covering_depth)
+        outcomes[name] = fact_outcomes(*args)
+    return dict(loss_by_view=loss, loss_by_covering_depth=by_depth, fact_outcomes=outcomes, max_depth=max((node["depth"] for node in nodes), default=None),
                 facts_by_frontier_depth=dict(Counter(depth_of.values())),
                 node_count_by_depth=dict(Counter(str(node["depth"]) for node in nodes)),
                 leaf_compression=compression_stats([(n["source_token_count"], n["token_count"])
@@ -458,6 +498,10 @@ def markdown(report):
                 "names the stale value.", ""])
     if oracle:
         out.extend(["Oracle cells also show the literal count.", ""])
+    if arm.startswith("LCMX-deep-"):
+        out.extend([DEEP_ARM_NOTE, ""])
+    if arm in PRESSURE_ARMS:
+        out.extend([PRESSURE_ARM_NOTE, ""])
     if "offered_tools" in report:
         out.extend(["Open-view tools offered — " + ", ".join(report["offered_tools"]), ""])
         guidance = report["guidance"]
@@ -569,6 +613,18 @@ def loss_markdown(data):
             lines.append(f"| {name} | {cls} | {counts['absent']} | {counts['present_not_answered']} | "
                          f"{counts['answered']} | {counts['recovered_by_tool_view']} | {counts['wrong_value']} | "
                          f"{counts['abstained']} | {counts['right_value_incomplete']} |")
+    if data.get("loss_by_covering_depth"):
+        lines.extend(["", "### Survival by covering depth", "",
+                      "The covering depth is the depth of the deepest summary that covers the fact (`raw`: no summary "
+                      "covers it; `none`: not in the view).", "",
+                      "| View | Covering depth | Answered | Recovered by the tool view | Miss: wrong value | "
+                      "Miss: abstained | Miss: right value incomplete | Absent from summaries and raw |",
+                      "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |"])
+        for name, depths in data["loss_by_covering_depth"].items():
+            for key in sorted(depths, key=lambda k: (not k.isdigit(), int(k) if k.isdigit() else 0, k)):
+                c = depths[key]
+                lines.append(f"| {name} | {key} | {c['answered']} | {c['recovered_by_tool_view']} | {c['wrong_value']} | "
+                             f"{c['abstained']} | {c['right_value_incomplete']} | {c['absent']} |")
     depth = data["max_depth"]
     by_depth = ", ".join(f"{k}: {v}" for k, v in sorted(data.get("facts_by_frontier_depth", {}).items()))
     lines.extend(["", "### Nodes by depth", "", f"Maximum depth reached: {depth if depth is not None else '—'}."
@@ -578,15 +634,18 @@ def loss_markdown(data):
     for depth, count in data["node_count_by_depth"].items():
         lines.append(f"| {depth} | {count} |")
     lines.extend(["", "### Compression per merge", "",
-                  "| Depth | Node | Input tokens | Output tokens | Input / output |",
-                  "| ---: | --- | ---: | ---: | ---: |"])
+                  "| Depth | Node | Children | Input tokens | Output tokens | Input / output | Budget | Output / budget |",
+                  "| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: |"])
     for depth, group in data["compression_by_depth"].items():
         for merge in group["merges"]:
             source, result = merge["input_tokens"], merge["output_tokens"]
             ratio = f"{source / result:.2f}" if result else "—"
-            lines.append(f"| {depth} | {merge['node_id']} | {source} | {result} | {ratio} |")
+            lines.append(f"| {depth} | {merge['node_id']} | {merge.get('children', '—')} | {source} | {result} | {ratio} "
+                         f"| {merge.get('budget_tokens', '—')} | {merge.get('budget_fill', 0):.2f} |")
         ratio = f"{group['ratio']:.2f}" if group["ratio"] is not None else "—"
-        lines.append(f"| {depth} | Total | {group['input_tokens']} | {group['output_tokens']} | {ratio} |")
+        fill = group.get("budget_fill_median")
+        lines.append(f"| {depth} | Total | — | {group['input_tokens']} | {group['output_tokens']} | {ratio} | — "
+                     f"| {'median ' + format(fill, '.2f') if fill is not None else '—'} |")
     lines.append("")
     return lines
 
@@ -671,6 +730,9 @@ def main(argv=None):
     ap.add_argument("--guidance-file", action="append", default=[], metavar="[LABEL=]PATH",
                     help="UTF-8 recall guidance (up to 16,000 characters each); repeat for more open views")
     ap.add_argument("--default-guidance", action="store_true", help="include the product policy alongside guidance files")
+    ap.add_argument("--rerender-from", type=Path, metavar="OUT",
+                    help="score a previous run's stored outputs (its --out directory) under this driver without "
+                         "replaying; the stored arm settings, summary route and material must equal this run's")
     args = ap.parse_args(argv)
     try:
         summary_route = seam.lane_route(args.lane, default_effort="low")
@@ -738,6 +800,27 @@ def failed_checkpoint(facts, exc, open_names, arm, controls):
                 open_tools={}, flips=None if open_names == (f"{arm}-open",) else dict.fromkeys(open_names), plain_baseline=None)
 
 
+def copy_stored_run(source, run, arm, material, report):
+    """Copy a previous run's stored views directory for re-scoring, after checking it is the same instrument."""
+    source = Path(source).resolve()
+    stored_run = source / "lcmx-runs" / arm / material.name / "views"
+    if not (source / "views.json").is_file() or not (stored_run / "summary.json").is_file():
+        raise ValueError(f"stored run differs in arm: no stored {arm} run under {source.name}")
+    previous = load(source / "views.json")
+    saved = load(stored_run / "summary.json")
+    expected = resolve_arm(arm)["env"]
+    checks = {"arm": (previous.get("arm", PAIRED_ARM), arm),
+              "arm settings": (saved.get("arm", {}).get("env"), expected),
+              "summary route": (saved.get("summary_route"), report.get("summary_route")),
+              "material": (previous.get("material_sha256"), report.get("material_sha256")),
+              "reader": (previous.get("reader"), report.get("reader"))}
+    differing = [name for name, (old, new) in checks.items() if old != new]
+    if differing:
+        raise ValueError("stored run differs in " + ", ".join(differing))
+    shutil.copytree(stored_run, run, symlinks=True)
+    return dict(views_sha256=digest(source / "views.json"), product_sha=saved.get("worktree_head"))
+
+
 def replay_checkpoints(args, report, out, material, material_sha, material_shas, facts):
     arm = getattr(args, "arm", PAIRED_ARM)
     controls = () if getattr(args, "no_controls", False) else tuple(CONTROLS)
@@ -758,7 +841,12 @@ def replay_checkpoints(args, report, out, material, material_sha, material_shas,
         report["error"] = "\n".join(filter(None, (report.get("error"), message)))
 
     try:
-        subprocess.run(cmd, env=env, check=True, **replay_input)
+        if getattr(args, "rerender_from", None):
+            report["rerendered_from"] = copy_stored_run(args.rerender_from, run, arm, material, report)
+        else:
+            subprocess.run(cmd, env=env, check=True, **replay_input)
+    except ValueError as exc:
+        report["error"] = f"Re-render refused: {exc}"
     except subprocess.CalledProcessError as exc:
         report["error"] = f"Paired replay exited {exc.returncode}. See the runner output."
     except OSError as exc:

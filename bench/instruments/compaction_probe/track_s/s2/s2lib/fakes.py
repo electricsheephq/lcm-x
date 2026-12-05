@@ -11,11 +11,42 @@ FACT_LINE = re.compile(r"\[S\d+-F\d+-\d+(?:-OLD)?(?:; fixture [^\]\n]+)?\](?: [^
 FILL_LINE = "The fixture replay preserves chronological ordering and its pending audit request. "
 
 
-def filled_summary(body, user, max_tokens):
+def fill_fraction():
+    """S2_FAKE_SUMMARY_FILL: "1" fills 75% of the requested max_tokens (as before); a number in (0, 1) fills that share."""
+    value = os.environ.get("S2_FAKE_SUMMARY_FILL", "")
+    if value in ("", "0"):
+        return None
+    if value == "1":
+        return 0.75
+    try:
+        share = float(value)
+    except ValueError:
+        share = 0.0
+    if not 0 < share < 1:
+        raise SystemExit("S2_FAKE_SUMMARY_FILL must be 1 or a share of max_tokens between 0 and 1")
+    return share
+
+
+def ratio_target():
+    """S2_FAKE_SUMMARY_RATIO=<leaf>:<merge>: write input/leaf tokens for a leaf and input/merge tokens for a merge."""
+    value = os.environ.get("S2_FAKE_SUMMARY_RATIO", "")
+    if not value:
+        return None
+    try:
+        leaf, merge = (float(part) for part in value.split(":"))
+    except ValueError:
+        leaf = merge = 0.0
+    if leaf < 1 or merge < 1:
+        raise SystemExit("S2_FAKE_SUMMARY_RATIO must be <leaf>:<merge>, each at least 1")
+    return leaf, merge
+
+
+def filled_summary(body, user, max_tokens, share=0.75, chars=None):
     intro, hint = body.split("\n", 1)
     facts = list(dict.fromkeys(match.group().rstrip() for part in user for match in FACT_LINE.finditer(part)))
     fixed = "\n".join([intro, *facts, "", hint])
-    chars = max(0, 3 * max_tokens - len(fixed))  # 75% of the requested budget at four chars per token.
+    # The share of the requested budget at four chars per token, or an explicit size in chars.
+    chars = max(0, (int(4 * share * max_tokens) if chars is None else min(chars, 4 * max_tokens)) - len(fixed))
     fill = (FILL_LINE * (chars // len(FILL_LINE) + 1))[:chars]
     return "\n".join([intro, *facts, fill, hint])
 
@@ -25,8 +56,15 @@ class SummaryLane:
 
     def call(self, system, user, max_tokens):
         body = "Offline fixture replay preserves the chronological session and its pending request. This is a model-free wiring summary.\nExpand for details about: the fixture replay."
-        if os.environ.get("S2_FAKE_SUMMARY_FILL") == "1" and max_tokens:
-            body = filled_summary(body, user, max_tokens)
+        share, ratios = fill_fraction(), ratio_target()
+        if share and ratios:
+            raise SystemExit("set S2_FAKE_SUMMARY_FILL or S2_FAKE_SUMMARY_RATIO, not both")
+        if share and max_tokens:
+            body = filled_summary(body, user, max_tokens, share)
+        elif ratios and max_tokens:
+            source = "".join(user)
+            merge = "This is a model-free wiring summary." in source  # merges summarise earlier fake summaries
+            body = filled_summary(body, user, max_tokens, chars=int(len(source) / ratios[merge]))
         tag = re.search(r'<lcm-summary nonce="[a-f0-9]+">', system or "")
         text = tag[0] + "\n" + body + "\n</lcm-summary>" if tag else body
         return SimpleNamespace(text=text, meta=dict(prompt_tokens=(len(system or "") + sum(len(x) for x in user)) // 4,

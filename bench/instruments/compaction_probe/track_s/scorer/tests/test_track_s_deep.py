@@ -21,7 +21,6 @@ ARMS = {
     "d0": (0, 4, 50000),
     "d1": (1, 4, 11000),
     "d2": (2, 4, 2500),
-    "d3": (3, 2, 1000),
 }
 LEAF_CHUNK = 12_000
 LEAF_TARGET = LEAF_CHUNK // 12
@@ -44,6 +43,11 @@ def test_deep_arm(suffix):
     }
     assert opened["base"] == name and opened["open"] and opened["env"] == plain["env"]
     assert all(text in plain["note"] for text in ("12:1", f"fan-in {fanin}", "test-design"))
+    assert ("pressure arm" in plain["note"]) == (name in arms.PRESSURE_ARMS)
+
+
+def test_d3_is_dropped_and_d2_is_the_pressure_arm():
+    assert "LCMX-deep-d3" not in arms.PAIRED_ARMS and arms.PRESSURE_ARMS == ("LCMX-deep-d2",)
 
 
 def test_obsolete_d1f4_arm_is_removed():
@@ -304,11 +308,27 @@ def test_compression_statistics_use_individual_node_ratios():
         dict(node_id=4, depth=0, token_count=10, source_token_count=100, source_ids=[14]),
         dict(node_id=5, depth=0, token_count=5, source_token_count=110, source_ids=[15]),
         dict(node_id=6, depth=1, token_count=8, source_token_count=None, source_ids=[4, 5]),
-    ]) == {"1": dict(merges=[dict(node_id=3, input_tokens=28, output_tokens=10),
-                            dict(node_id=6, input_tokens=15, output_tokens=8)],
+    ]) == {"1": dict(merges=[dict(node_id=3, input_tokens=28, output_tokens=10, children=2,
+                                  budget_tokens=1000, budget_fill=10 / 1000),
+                            dict(node_id=6, input_tokens=15, output_tokens=8, children=2,
+                                 budget_tokens=1000, budget_fill=8 / 1000)],
                     input_tokens=43, output_tokens=18, ratio=43 / 18,
                     count=2, ratio_median=(2.8 + 1.875) / 2, ratio_min=1.875,
-                    ratio_max=2.8, node_tokens_median=9)}
+                    ratio_max=2.8, node_tokens_median=9, children_counts=[2],
+                    budget_fill_median=pytest.approx(9 / 1000))}
+
+
+def test_merge_budget_fill_follows_the_product_budget():
+    groups = views.compression_by_depth([
+        dict(node_id=1, depth=0, token_count=1500, source_token_count=12000, source_ids=[1]),
+        dict(node_id=2, depth=0, token_count=1500, source_token_count=12000, source_ids=[2]),
+        dict(node_id=3, depth=0, token_count=1500, source_token_count=12000, source_ids=[3]),
+        dict(node_id=4, depth=0, token_count=1500, source_token_count=12000, source_ids=[4]),
+        dict(node_id=5, depth=1, token_count=2640, source_token_count=6000, source_ids=[1, 2, 3, 4]),
+    ])
+    merge = groups["1"]["merges"][0]
+    assert (merge["children"], merge["budget_tokens"]) == (4, 2400)
+    assert merge["budget_fill"] == pytest.approx(1.1) and groups["1"]["children_counts"] == [4]
 
 
 @pytest.mark.parametrize("contents", [
@@ -443,9 +463,20 @@ def test_deep_paired_oracle_replay(tmp_path, seed_env, suffix):
             assert sum(c["answered"] for c in classes.values()) == checkpoint["views"][name]["total"]["correct"]
         assert sum(c["absent"] for c in checkpoint["loss_by_view"][arm].values()) == sum(
             not rec["gold_in_summary_view"] and not rec["raw"] for rec in records)
+        assert set(checkpoint["loss_by_covering_depth"]) == set(checkpoint["fact_outcomes"]) == {arm, open_name}
+        for name, depths in checkpoint["loss_by_covering_depth"].items():
+            outcomes = checkpoint["fact_outcomes"][name]
+            assert Counter(row["id"] for row in outcomes) == dict.fromkeys(facts, 1)
+            assert sum(c["answered"] for c in depths.values()) == sum(row["answered"] is True for row in outcomes)
+            assert sum(c["answered"] for c in depths.values()) == checkpoint["views"][name]["total"]["correct"]
+            assert Counter(row["covering_depth"] for row in outcomes) == Counter(
+                views.covering_depth(rec) for rec in records)
+            assert all((row["miss"] is None) == (row["answered"] is not False) for row in outcomes)
     markdown = (out / "views.md").read_text()
     assert "Recovered by the tool view" in markdown and "Compression per merge" in markdown and "Nodes by depth" in markdown
     assert markdown.count("### Leaf and merge compression") == 2
+    assert markdown.count("### Survival by covering depth") == 2 and views.DEEP_ARM_NOTE in markdown
+    assert (views.PRESSURE_ARM_NOTE in markdown) == (suffix == "d2")
     if suffix == "d2":
         assert report["reference_compression"] == reference
         assert markdown.count("Ratio median (reference store)") == 2
@@ -550,3 +581,61 @@ def test_loss_map_fault_is_recorded_not_fatal(tmp_path):
     data = views.safe_checkpoint_loss(run, "cp-304", "ARM", (), (), [], {})
     assert data == {"loss_error": "ValueError: coverage of ARM: ValueError: fixture"}
     assert views.safe_checkpoint_loss(tmp_path / "missing", "cp-304", "ARM", (), (), [], {})["loss_error"]
+
+
+def test_fake_summary_fill_share(monkeypatch):
+    from s2.s2lib import fakes
+
+    monkeypatch.setenv("S2_FAKE_SUMMARY_FILL", "1")
+    assert fakes.fill_fraction() == 0.75
+    legacy = fakes.SummaryLane().call("", ["[S1-F00-2] Current path: a."], 400).text
+    monkeypatch.setenv("S2_FAKE_SUMMARY_FILL", "0.5")
+    assert fakes.fill_fraction() == 0.5
+    half = fakes.SummaryLane().call("", ["[S1-F00-2] Current path: a."], 400).text
+    assert len(half) < len(legacy) and "[S1-F00-2] Current path: a." in half
+    for bad in ("1.5", "x", "-0.2"):
+        monkeypatch.setenv("S2_FAKE_SUMMARY_FILL", bad)
+        with pytest.raises(SystemExit):
+            fakes.fill_fraction()
+
+
+def test_fake_summary_ratio_writes_leaf_and_merge_sizes(monkeypatch):
+    from s2.s2lib import fakes
+
+    monkeypatch.delenv("S2_FAKE_SUMMARY_FILL", raising=False)
+    monkeypatch.setenv("S2_FAKE_SUMMARY_RATIO", "12:4")
+    lane = fakes.SummaryLane()
+    raw = "[S1-F00-2] Current path: a.\n" + "x" * 48_000
+    leaf = lane.call("", [raw], 4_000).text
+    assert abs(len(leaf) - len(raw) / 12) < 400 and "[S1-F00-2] Current path: a." in leaf
+    merge = lane.call("", [leaf * 4], 4_000).text
+    assert abs(len(merge) - len(leaf)) < 400  # four leaves in, one leaf's size out: 4 to 1
+    monkeypatch.setenv("S2_FAKE_SUMMARY_FILL", "1")
+    with pytest.raises(SystemExit):
+        lane.call("", [raw], 4_000)
+
+
+def test_rerender_copies_a_matching_stored_run_and_refuses_a_different_one(tmp_path):
+    arm, material = "LCMX-deep-d2", tmp_path / "material" / "seed-1"
+    source = tmp_path / "previous"
+    stored = source / "lcmx-runs" / arm / "seed-1" / "views"
+    (stored / "cp-304").mkdir(parents=True)
+    (stored / "cp-304" / "coverage.json").write_text("{}")
+    route = dict(kind="codex", model="gpt-6.1-sol", effort="low")
+    (stored / "summary.json").write_text(json.dumps(dict(arm=dict(env=arms.resolve(arm)["env"]), summary_route=route,
+                                                         worktree_head="a" * 40)))
+    (source / "views.json").write_text(json.dumps(dict(arm=arm, material_sha256="m", reader="sol-low")))
+    report = dict(summary_route=route, material_sha256="m", reader="sol-low")
+    run = tmp_path / "out" / "lcmx-runs" / arm / "seed-1" / "views"
+    receipt = views.copy_stored_run(source, run, arm, material, report)
+    assert (run / "cp-304" / "coverage.json").is_file() and receipt["product_sha"] == "a" * 40
+    for key, value in (("material_sha256", "other"), ("reader", "fake")):
+        with pytest.raises(ValueError, match="stored run differs"):
+            views.copy_stored_run(source, tmp_path / f"refused-{key}", arm, material, dict(report, **{key: value}))
+    with pytest.raises(ValueError, match="stored run differs in arm"):
+        views.copy_stored_run(source, tmp_path / "refused-arm", "LCMX-deep-d1", material, report)
+    summary = json.loads((stored / "summary.json").read_text())
+    summary["arm"]["env"]["LCM_SUMMARY_PREFIX_TARGET_TOKENS"] = "9999"
+    (stored / "summary.json").write_text(json.dumps(summary))
+    with pytest.raises(ValueError, match="arm settings"):
+        views.copy_stored_run(source, tmp_path / "refused-settings", arm, material, report)

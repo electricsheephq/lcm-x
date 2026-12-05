@@ -89,8 +89,12 @@ route separately from the reader. Paired runs, deep arms, and explicit CLI
 route forms record the resolved route in the summary. Per-call receipts record
 the actual effort used by Codex. With the fake lane,
 `S2_FAKE_SUMMARY_FILL=1` preserves the synthetic fact lines in the request and
-pads to about 75% of the requested summary size at four characters per token.
-Its observed depth covers the offline fill experiment.
+pads to about 75% of the requested summary size at four characters per token;
+a value between 0 and 1 pads to that share instead.
+`S2_FAKE_SUMMARY_RATIO=<leaf>:<merge>` sizes each summary from its input instead:
+input over the leaf ratio for a leaf, over the merge ratio for a merge (a call
+whose input holds earlier fake summaries). Set one of the two, not both.
+Their observed depth covers the offline experiment only.
 
 `prefix60k.py <material-seed-dir>` freezes the first eligible 60k-token workload row
 once and refuses to overwrite it. `--prefix60k` replays that frozen workload without

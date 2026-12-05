@@ -105,15 +105,25 @@ default is `LCMX-fleet-rc3`. Run C0 and C1 with one arm per seed, then pass
 | --- | ---: | ---: | ---: |
 | `LCMX-deep-d0` | 0 | 4 | 50,000 |
 | `LCMX-deep-d1` | 1 | 4 | 11,000 |
-| `LCMX-deep-d2` | 2 | 4 | 2,500 |
-| `LCMX-deep-d3` | 3 | 2 | 1,000 |
+| `LCMX-deep-d2` (pressure arm) | 2 (not a cap) | 4 | 2,500 |
 
 These arms inherit fleet-rc3 and use a 900-second foreground soft budget. The
 shared leaf chunk is 12,000 tokens and both leaf targets are 1,000 tokens,
-for a configured ratio of 12:1. Fan-in 3 stopped at depth 2 in the seed-1 fake
-fill replay, so d3 uses fan-in 2. A sweep can merge beyond its preferred depth
-if the frontier stays above target. The prefix targets calibrate the offline
-experiment, and each report shows the depth and node counts it observed.
+for a configured ratio of 12:1. The depth setting caps the incremental path,
+but the threshold sweep's fallback merges any depth that holds two or more
+nodes while the frontier stays above the prefix target (system map S2-D05).
+d0 and d1 keep the frontier below that point, so their merges are groups of
+four and they stop at their depth. `LCMX-deep-d2` is the pressure arm: under
+its 2,500-token target the sweep merges leftover groups of two or three and can
+pass depth 2, so read it by the depth it reached. A d3 arm with fan-in 2 was
+dropped after the first bench smoke.
+
+The product asks each merge for `max(1000, 40% of its input)` tokens. A
+summariser that writes to that budget compresses about 2.5 to 1 per merge,
+where production stores show about 4 to 1, so these arms keep more per merge:
+read their loss as an upper bound on what survives. Each merge row reports its
+children, the budget, and output over budget (`budget_fill`); each depth
+reports `children_counts` and `budget_fill_median`.
 The depth contrast is at row 304 only: in the deep arms the product's first
 event before row 176 only stubs large outputs, so row 176 is uncompacted (no
 summary node). Each checkpoint reports the facts by the depth of the node that
@@ -136,8 +146,19 @@ inherit the plain effort by default.
 
 ```bash
 S2_FAKE_SUMMARY_FILL=1 python3 -B "$KIT/run_views.py" --seed 1 --out "$VIEWS_DEEP_OUT" \
-  --arm LCMX-deep-d3 --no-controls --lane fake --reader oracle
+  --arm LCMX-deep-d2 --no-controls --lane fake --reader oracle
 ```
+
+Each checkpoint also reports, per store-backed view, `fact_outcomes` (one row
+per planted fact: its covering depth, the depth of the deepest summary that
+covers it; whether it was answered; the miss kind) and
+`loss_by_covering_depth` (the loss columns grouped by that depth).
+
+`--rerender-from OUT` scores a previous run's stored outputs (its `--out`
+directory, stores included) under this driver without replaying. It refuses
+unless the stored arm settings, summary route, material and reader equal this
+run's, and records the previous `views.json` hash and product head as
+`rerendered_from`.
 
 With an explicit arm, the report includes fact loss by class, strict
 recoveries relative to the plain view, and compression by checkpoint and depth.
