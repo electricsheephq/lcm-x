@@ -4743,7 +4743,7 @@ def _lcm_recall_adjacent_reply(
             if neighbour is None:
                 continue
             if time_window is not None and not recall_delivery._timestamp_in_window(
-                neighbour.get("timestamp"), time_window,
+                recall_delivery._message_event_time(neighbour), time_window,
             ):
                 continue
             content = str(neighbour.get("content") or "")
@@ -4929,7 +4929,9 @@ def _lcm_recall_session_hint(
             sources = engine._dag.source_message_ids(hit["node_id"], limit=1)
             store_id = sources[0] if sources else None
         row = engine._store.get(store_id) if store_id is not None else None
-        if row and time_window is not None and not recall_delivery._timestamp_in_window(row.get("timestamp"), time_window):
+        if row and time_window is not None and not recall_delivery._timestamp_in_window(
+            recall_delivery._message_event_time(row), time_window,
+        ):
             return None
         session = row.get("session_id") if row else None
         return f"lcm_load_session(session_id={session!r}, anchor_store_id={store_id})" if session else None

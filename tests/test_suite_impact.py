@@ -39,10 +39,40 @@ def test_unmapped_and_rename(paths):
     assert (selected(result, "RUN"), selected(result, "MANUAL")) == (MAPPED, MANUAL)
 
 
-def test_fail_closed_path():
-    result = decide(REAL, ["sanitize.py"])
-    assert result.fail_closed == ["sanitize.py"] and not result.unmapped
-    assert selected(result, "RUN") == MAPPED
+@pytest.mark.parametrize("path", ["sanitize.py", "store.py"])
+def test_fail_closed_path(path):
+    result = decide(REAL, [path])
+    assert result.fail_closed == [path] and not result.unmapped
+    assert selected(result, "RUN") == MAPPED and not selected(result, "SKIP")
+
+
+SKILL_REFERENCE = "skills/hermes-lcm/references/recall-tools.md"
+SKILL_RUN = {
+    "c1a", "respin", "c5", "m3", "host-suite", "d7", "gate-live", "ci-tests",
+    "ci-bench", "ci-session-cost", "nightly-matrix", "nightly-compare", "nightly-latency",
+    "real-host", "long-soak", "invariants", "cc-smoke", "track-s", "plugin-payload",
+}
+
+
+def test_embedding_provider_impact():
+    result = decide(REAL, ["embedding_provider.py"])
+    assert not result.fail_closed and not result.unmapped
+    assert selected(result, "RUN") == {
+        "c1a", "respin", "c1b", "c2", "c3", "c4", "c5", "probes", "m2", "m3",
+        "probe-matrix", "host-suite", "phase-c", "d5b", "d7", "busy-bar", "gate-live",
+        "ci-tests", "ci-lint", "ci-bench", "ci-session-cost", "differential", "nightly-matrix",
+        "nightly-compare", "nightly-latency", "real-host", "long-soak", "invariants",
+        "floor-1586", "d1-identity", "cc-smoke", "d4-d8", "d1-flips", "track-s", "boards",
+        "aml", "fmp", "plugin-payload", "maintainability",
+        # the gate driver runs a real host with the default local embeddings on
+        "gate-copy", "gate-walks", "gate-timing", "gate-reversibility", "gate-crossing",
+    }
+
+
+def test_skill_reference_impact():
+    result = decide(REAL, [SKILL_REFERENCE])
+    assert not result.fail_closed and not result.unmapped
+    assert selected(result, "RUN") == SKILL_RUN
 
 
 def test_notes_only():
@@ -149,6 +179,37 @@ def test_cli(tmp_path):
     bad.write_text("{")
     result = subprocess.run([*command, "--map", str(bad)], cwd=ROOT, capture_output=True, text=True)
     assert result.returncode == 2 and "BAD MAP" in result.stderr
+
+
+@pytest.mark.parametrize("flags", [[], ["--notes"]])
+def test_cli_skip_lines(monkeypatch, capsys, flags):
+    monkeypatch.setattr(sys, "argv", [CLI[1], "HEAD", "HEAD", *flags])
+    monkeypatch.setattr(subprocess, "check_output", lambda *a, **kw: f"{SKILL_REFERENCE}\0".encode())
+    main()
+    lines = capsys.readouterr().out.splitlines()
+    expected = [
+        f"suite {suite['id']} runs at every v* tag; inputs unchanged in this range"
+        if suite["id"] in {"release-yml", "plugin-payload"}
+        else f"suite {suite['id']} skipped: nothing it measures changed"
+        for suite in REAL["suites"]
+        if suite["id"] in MAPPED - SKILL_RUN
+    ]
+    if flags:
+        assert lines == expected
+    else:
+        assert [line for line in lines if line.startswith("suite ")] == expected
+        assert {line.split(":")[0] for line in lines if line.startswith("MANUAL ")} == {
+            f"MANUAL {suite_id}" for suite_id in MANUAL
+        }
+
+
+@pytest.mark.parametrize("path", ["store.py", "newmod.py"])
+def test_cli_notes_empty_when_fail_closed(monkeypatch, capsys, path):
+    monkeypatch.setattr(sys, "argv", [CLI[1], "HEAD", "HEAD", "--notes"])
+    monkeypatch.setattr(subprocess, "check_output", lambda *a, **kw: f"{path}\0".encode())
+    main()
+    output = capsys.readouterr()
+    assert not output.out and not output.err
 
 
 @pytest.mark.parametrize("revisions", [("", "HEAD"), ("HEAD", ""), ("  ", "HEAD"), ("HEAD", " \t")])
