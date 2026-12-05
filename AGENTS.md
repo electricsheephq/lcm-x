@@ -246,8 +246,8 @@ gh api graphql -f query='mutation($id:ID!,$h:GitObjectID!){enqueuePullRequest(in
     days;
   - a named limit, folded into the named-limits register (#3367) as a row.
 
-  It does not close an issue that an open PR, an open issue's checklist, a release-manager
-  decision, a milestone description or the readiness rules keep open.
+  It does not close an issue that an open PR, an open issue (as a checklist item, dependency or
+  blocker), a release-manager decision, a milestone description or the readiness rules keep open.
 
   It never closes a P0 or P1 issue or a tracker, for any reason, and never closes an outside
   reporter's issue as not planned. It never creates milestones. A release-manager decision on an
