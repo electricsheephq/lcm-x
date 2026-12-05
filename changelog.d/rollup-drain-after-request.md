@@ -1,0 +1,1 @@
+- Fix: Continue eligible daily rollup work when a productive post-compaction pass reaches its time or build limit.

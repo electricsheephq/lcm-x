@@ -997,6 +997,7 @@ def run_rollup_maintenance(
         builds_started = 0
         made_progress = False
         summarization_started = False
+        daily_remaining = False
 
         def summarize(text: str, **kwargs: object) -> tuple[str, int]:
             nonlocal summarization_started
@@ -1005,12 +1006,16 @@ def run_rollup_maintenance(
 
         for kind, start, catchup in rows:
             if builds_started >= limit or not within_budget():
+                daily_remaining = after_compaction and kind == "day"
                 break
             if not catchup:
                 end = _period_end(kind, start)
                 if end > now or (kind == "day" and not _day_due(connection, scope, end, now)):
                     continue
-            if not within_budget() or (spend_guard is not None and not spend_guard.allows()):
+            if not within_budget():
+                daily_remaining = after_compaction and kind == "day"
+                break
+            if spend_guard is not None and not spend_guard.allows():
                 break
             if not _rollup_route_available(config, circuit_breaker):  # #669: no build while refused
                 logger.info("LCM rollup maintenance skipped: summary route refused")
@@ -1034,7 +1039,9 @@ def run_rollup_maintenance(
             made_progress |= result is not None or summarization_started
             if summarization_started:
                 builds_started += 1
-        if made_progress and catchup_remaining and on_catchup_remaining is not None:
+        # A post-compaction pass can be the only pass covering a new leaf.
+        # Carry unvisited days across pass limits along with the early retries.
+        if made_progress and (daily_remaining or catchup_remaining) and on_catchup_remaining is not None:
             on_catchup_remaining()
         return builds_started
     except Exception:
