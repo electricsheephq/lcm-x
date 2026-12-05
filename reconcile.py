@@ -553,13 +553,6 @@ class _TailReplayRun:
     projection_visible_prefix: list[tuple[str, str, str, str, str]] = field(default_factory=list, init=False)
     projection_prefix: list[tuple[str, str, str, str, str]] = field(default_factory=list, init=False)
 
-    scaffold_positions: list[int] = field(init=False)
-    projection_rows: dict[int, _ReplayProjectionRow] = field(default_factory=dict, init=False)
-    projection_visible: list[Dict[str, Any]] = field(default_factory=list, init=False)
-    projection_identity_messages: list[Dict[str, Any]] = field(default_factory=list, init=False)
-    projection_visible_prefix: list[tuple[str, str, str, str, str]] = field(default_factory=list, init=False)
-    projection_prefix: list[tuple[str, str, str, str, str]] = field(default_factory=list, init=False)
-
     def persisted_marker_text(self, msg: Dict[str, Any]) -> str:
         role = msg.get("role")
         if str(role or "") != "tool":
