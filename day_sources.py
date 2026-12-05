@@ -9,6 +9,8 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Sequence
 
+from .store import _message_event_time_trusted_sql
+
 
 @dataclass(frozen=True)
 class DayNode:
@@ -52,6 +54,33 @@ _COLUMNS = (
 _EXACT_MESSAGES_PER_SESSION = 2000
 _EXACT_MESSAGES_PER_CALL = 50_000
 _remaining_exact_messages: ContextVar[int | None] = ContextVar("remaining_exact_messages", default=None)
+_TRUSTED = _message_event_time_trusted_sql()
+_OBSERVED_INDEX = " INDEXED BY idx_msg_conversation_observed"
+_TRUSTED_OWNED = f"({_TRUSTED} AND conversation_id IN (?, ''))"
+_EVENT_WINDOW = (
+    f"FROM (SELECT store_id, timestamp FROM messages{_OBSERVED_INDEX} "
+    "WHERE conversation_id IN (?, '') AND observed_at >= ? AND observed_at < ? "
+    f"AND {_TRUSTED} AND session_id = ? "
+    "UNION ALL SELECT store_id, timestamp FROM messages INDEXED BY idx_msg_session_ts "
+    "WHERE session_id = ? AND timestamp >= ? AND timestamp < ? "
+    f"AND {_TRUSTED_OWNED} IS NOT TRUE) "
+    "ORDER BY timestamp DESC, store_id DESC LIMIT ?"
+)
+_BATCH_EVENT_ROWS = """
+    SELECT session_id, store_id, timestamp FROM (
+        SELECT session_id, store_id, timestamp, ROW_NUMBER() OVER (
+            PARTITION BY session_id ORDER BY timestamp DESC, store_id DESC
+        ) AS position FROM (
+            SELECT session_id, store_id, timestamp FROM messages{observed_index}
+            WHERE conversation_id IN (?, '') AND observed_at >= ? AND observed_at < ?
+            AND {trusted} AND session_id IN ({sessions})
+            UNION ALL
+            SELECT session_id, store_id, timestamp FROM messages INDEXED BY idx_msg_session_ts
+            WHERE session_id IN ({sessions}) AND timestamp >= ? AND timestamp < ?
+            AND {trusted_owned} IS NOT TRUE
+        )
+    ) WHERE position <= ?
+"""
 
 
 @contextmanager
@@ -254,15 +283,25 @@ def day_sources(conn, session_ids, day_start, day_end, *, cap) -> DaySources:
     return DaySources(tuple(ordered), frozenset(covered), uncertain or unresolved)
 
 
-def _session_coverage(conn, session, start, end, covered, sample):
+def _session_coverage(conn, session, start, end, covered, sample, event_time_dates, conversation_id):
     params = (session, start, end)
     window = (
         "FROM messages WHERE session_id = ? AND timestamp >= ? AND timestamp < ? "
         "ORDER BY timestamp DESC, store_id DESC LIMIT ?"
     )
+    if event_time_dates:
+        params = (conversation_id, start, end, session, session, start, end, conversation_id)
+        window = _EVENT_WINDOW
     remaining = _remaining_exact_messages.get()
     bound = _EXACT_MESSAGES_PER_SESSION if remaining is None else min(remaining, _EXACT_MESSAGES_PER_SESSION)
-    ids = conn.execute(f"SELECT store_id {window}", (*params, bound + 1)).fetchall()
+    try:
+        ids = conn.execute(f"SELECT store_id {window}", (*params, bound + 1)).fetchall()
+    except sqlite3.OperationalError as exc:
+        if not event_time_dates or str(exc) != "no such index: idx_msg_conversation_observed":
+            raise
+        # Host identity anchoring may be disabled, so the existing index can be absent.
+        window = window.replace(_OBSERVED_INDEX, "")
+        ids = conn.execute(f"SELECT store_id {window}", (*params, bound + 1)).fetchall()
     if remaining is not None:
         _remaining_exact_messages.set(remaining - min(len(ids), bound))
     if len(ids) > bound:
@@ -278,7 +317,36 @@ def _session_coverage(conn, session, start, end, covered, sample):
     return bool(ids), [(row[0], row[1]) for row in uncovered], True
 
 
-def day_coverage(conn, session_ids, day_start, day_end, nodes, *, sample) -> DayCoverage:
+def _batch_event_rows(conn, sessions, start, end, sample, conversation_id):
+    remaining = _remaining_exact_messages.get()
+    bound = _EXACT_MESSAGES_PER_SESSION if remaining is None else min(remaining, _EXACT_MESSAGES_PER_SESSION)
+    # Keep one overflow sentinel and enough rows for sampling. The remaining
+    # budget can only shrink while the grouped rows are consumed in family order.
+    query = _BATCH_EVENT_ROWS.format(
+        observed_index=_OBSERVED_INDEX, trusted=_TRUSTED, trusted_owned=_TRUSTED_OWNED,
+        sessions=",".join("?" for _ in sessions),
+    )
+    params = (conversation_id, start, end, *sessions, *sessions, start, end,
+              conversation_id, max(bound + 1, sample))
+    grouped = {session: [] for session in sessions}
+    for session, store_id, timestamp in conn.execute(query, params):
+        grouped[session].append((store_id, timestamp))
+    return grouped
+
+
+def _batch_session_coverage(rows, covered, sample):
+    remaining = _remaining_exact_messages.get()
+    bound = _EXACT_MESSAGES_PER_SESSION if remaining is None else min(remaining, _EXACT_MESSAGES_PER_SESSION)
+    if remaining is not None:
+        _remaining_exact_messages.set(remaining - min(len(rows), bound))
+    exact = len(rows) <= bound
+    rows.sort(key=lambda pair: (pair[1], pair[0]), reverse=True)
+    selected = rows if exact else rows[:sample]
+    return bool(rows), [row for row in selected if row[0] not in covered], exact
+
+
+def day_coverage(conn, session_ids, day_start, day_end, nodes, *, sample,
+                 event_time_dates=False, conversation_id=None) -> DayCoverage:
     """Check all bounded messages per session, or sample the newest on overflow.
 
     Bounds use the same Unix timestamps as day_sources. Uncovered pairs are
@@ -286,11 +354,23 @@ def day_coverage(conn, session_ids, day_start, day_end, nodes, *, sample) -> Day
     """
     sessions, uncovered = set(), []
     proof = "uncertain" if nodes.uncertain else "exact"
+    session_ids = tuple(session_ids)
+    batch = None
+    if event_time_dates and len(session_ids) > 1:
+        try:
+            batch = _batch_event_rows(conn, session_ids, day_start, day_end, sample, conversation_id)
+        except sqlite3.OperationalError as exc:
+            if not missing_schema(exc) and str(exc) != "no such index: idx_msg_conversation_observed":
+                raise
     for session in session_ids:
         try:
-            present, missing, exact = _session_coverage(
-                conn, session, day_start, day_end, nodes.covered_ids, sample,
-            )
+            if batch is None:
+                present, missing, exact = _session_coverage(
+                    conn, session, day_start, day_end, nodes.covered_ids, sample,
+                    event_time_dates, conversation_id,
+                )
+            else:
+                present, missing, exact = _batch_session_coverage(batch[session], nodes.covered_ids, sample)
         except sqlite3.OperationalError as exc:
             if not missing_schema(exc):
                 raise

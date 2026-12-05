@@ -1,0 +1,1 @@
+- Fix: `lcm_recent` checks replayed raw messages on their trusted host day and follows recorded rotation predecessors. Empty days whose rotation chain is incomplete are reported as uncertain. Set `LCM_EVENT_TIME_DATES=false` to restore write-time coverage of the current conversation family.

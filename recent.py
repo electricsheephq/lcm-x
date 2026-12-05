@@ -522,6 +522,7 @@ _DAY_SAMPLE = 16
 _RAW_HANDLES = 3
 _MAX_SEEDS = 16
 _READ_SECONDS = 0.5
+_MAX_PREDECESSOR_HOPS = 32
 _UTC = timezone.utc
 _DAY = timedelta(days=1)
 _ROLLUP_COLUMNS = ("rollup_id", "period_kind", "period_start", "status", "token_count", "summary")
@@ -597,6 +598,34 @@ def _snapshot_family(store, engine, scope):
     return [scope], None
 
 
+def _snapshot_raw_sessions(conn, family):
+    """Keep the family first and flag gaps while following its recorded predecessors."""
+    sessions = dict.fromkeys(family)
+    complete = True
+    for session in family:
+        seen = {session}
+        for hop in range(_MAX_PREDECESSOR_HOPS + 1):
+            try:
+                row = conn.execute(
+                    "SELECT value FROM metadata WHERE key = ?",
+                    (f"rotation_predecessor_session:{session}",),
+                ).fetchone()
+                if row is None:
+                    break
+                predecessor = json.loads(row[0])
+            except (sqlite3.Error, ValueError, TypeError, RecursionError):
+                complete = False
+                break
+            if (hop == _MAX_PREDECESSOR_HOPS or not isinstance(predecessor, str)
+                    or not predecessor or predecessor in seen):
+                complete = False
+                break
+            sessions[predecessor] = None
+            seen.add(predecessor)
+            session = predecessor
+    return tuple(sessions), complete
+
+
 def _missing_recent_schema(exc):
     return isinstance(exc, sqlite3.OperationalError) and missing_schema(exc)
 
@@ -662,12 +691,18 @@ def _rollup_for_interval(conn, scope, kind, start, end, days):
     return row, None, int(sources[0][0]) if sources else None
 
 
-def _probe_recent_day(conn, family, start, end, closed, enabled, family_known):
+def _probe_recent_day(conn, family, start, end, closed, enabled, family_known,
+                      raw_sessions, chain_complete, event_time_dates, conversation_id):
     lo, hi = start.timestamp(), end.timestamp()
     sources = day_sources(conn, family, lo, hi, cap=_tools._LCM_RECENT_FRONTIER_WORK_LIMIT)
     if not family_known:
         sources = replace(sources, uncertain=True)
-    raw = day_coverage(conn, family, lo, hi, sources, sample=_DAY_SAMPLE)
+    raw = day_coverage(
+        conn, raw_sessions, lo, hi, sources, sample=_DAY_SAMPLE,
+        event_time_dates=event_time_dates, conversation_id=conversation_id,
+    )
+    # Only the original family contributes to the rollup's other-session gate.
+    raw = replace(raw, sessions_with_messages=raw.sessions_with_messages.intersection(family))
     day = _DayRead(start, end, sources, raw)
     if closed and enabled:
         if family_known:
@@ -676,6 +711,8 @@ def _probe_recent_day(conn, family, start, end, closed, enabled, family_known):
             )
         else:
             day.miss = "family"
+    if not chain_complete and raw.proof == "exact":
+        day.raw = replace(raw, proof="uncertain")
     return day
 
 
@@ -792,6 +829,8 @@ def _unread_recent(window, now, newest, count, requested_limit, limit, failure):
 def _read_recent_snapshot(engine, window, now, requested_limit, limit, deadline):
     scope = str(engine.current_session_id or "")
     enabled = engine._config.temporal_rollups_enabled and not window.subday
+    event_time_dates = getattr(engine._config, "event_time_dates", True)
+    conversation_id = getattr(engine, "current_conversation_id", None)
     newest, count = _recent_day_bounds(window, now)
     visits = min(count, MAX_DAY_PROBES)
     days = []
@@ -839,12 +878,16 @@ def _read_recent_snapshot(engine, window, now, requested_limit, limit, deadline)
                         [conn], int(max(0, deadline - monotonic()) * 1000),
                     ) if owns_transaction else nullcontext()
                     with timeout, day_coverage_budget():
+                        raw_sessions, chain_complete = (
+                            _snapshot_raw_sessions(queries, family) if event_time_dates else (family, True)
+                        )
                         for offset in range(visits):
                             queries.check_deadline()
                             start, end = period_bounds("day", newest - offset * _DAY, _UTC)
                             days.append(_probe_recent_day(
                                 queries, family, max(window.start, start), min(now, end),
                                 end <= now, enabled, family_known,
+                                raw_sessions, chain_complete, event_time_dates, conversation_id,
                             ))
                         queries.check_deadline()
                         floor = len(legacy_bytes) <= _tools._LCM_RECENT_MAX_RESPONSE_CHARS and _use_legacy_floor(

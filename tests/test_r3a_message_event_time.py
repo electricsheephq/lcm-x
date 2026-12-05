@@ -142,12 +142,14 @@ def _digest(responses):
 
 
 @pytest.mark.parametrize("live", (False, True), ids=("replay", "live"))
-def test_recent_bytes(engine, monkeypatch, live):
+@pytest.mark.parametrize("event_time_dates", (False, True), ids=("write-time", "event-time"))
+def test_recent_bytes(engine, monkeypatch, live, event_time_dates):
     class FrozenDateTime(datetime):
         @classmethod
         def now(cls, tz=None):
             return NOW.astimezone(tz) if tz else NOW.replace(tzinfo=None)
 
+    engine._config.event_time_dates = event_time_dates
     _seed(engine, monkeypatch, live=live)
     parse_period = recent.parse_recent_period
     monkeypatch.setattr(recent, "datetime", FrozenDateTime)
@@ -155,9 +157,15 @@ def test_recent_bytes(engine, monkeypatch, live):
     monkeypatch.setattr(recent, "monotonic", lambda: 0.0)
     responses = [tools.lcm_recent({"period": period}, engine=engine) for period in PERIODS]
     assert all("error" not in json.loads(raw) for raw in responses), responses
-    assert _digest(responses) == {
+    expected = {
         False: "5b0f7b2f429a69761561729ddb213f37e2b2037aef011005fca472812f53862a", True: "9efca300f3899d11ecc3750e5ccac55de734b8cde778b6a93f4a4a35e849013d",
     }[live]
+    if event_time_dates and not live:
+        for raw in responses:
+            for entry in json.loads(raw).get("empty_ranges", ()):
+                assert all(not entry["start"] <= day.date().isoformat() <= entry["end"] for day in (D1, D2, D3))
+        expected = "5f33adaae267e3ec088b1cf2f3c715b6a2e0cd06ce87ce7fa3ab34270aca3eb8"
+    assert _digest(responses) == expected
 
 
 def test_live_date_tool_bytes(engine, monkeypatch):

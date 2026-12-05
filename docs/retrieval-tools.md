@@ -589,7 +589,16 @@ or stale, the reader can request a background build. The current response uses
 the evidence already available.
 Each newly composed section names its `source` and can report a `rollup_miss`.
 `empty_ranges` lists verified empty UTC days, with the open day checked up to now.
-`unknown_ranges` lists unvisited dates and unverified dates without evidence.
+By default, the raw-message check follows recorded rotation predecessors and uses
+trusted host times for rows owned by the conversation or with a blank conversation
+ID. Other rows are checked by stored time. Summary and rollup dates, and the
+timestamps on raw handles, still use stored time. A `/new` carry-over without a
+predecessor link and raw rows absent from the store are outside this check.
+`unknown_ranges` lists unvisited dates and unverified dates without evidence. If
+the rotation chain cannot be read to its end, an otherwise empty date is reported
+here with `reason: "uncertain"`.
+Set `LCM_EVENT_TIME_DATES=false` to check raw rows in the current conversation
+family by stored time without following predecessors.
 Range endpoints are inclusive UTC dates.
 When a range list has more than eight runs, it gives their count and the first
 and last dates.

@@ -160,8 +160,14 @@ request a background build; the current response uses the evidence already
 available. Check `coverage` and
 `incomplete_reasons` before making exhaustive claims. For dates with results, also
 check the section's `coverage_proof` for uncertainty. `empty_ranges` identifies
-verified empty UTC days, with the open day checked up to now. `unknown_ranges`
-identifies unvisited dates and unverified dates without evidence.
+verified empty UTC days, with the open day checked up to now. By default, the
+raw-message check follows recorded rotation predecessors and uses trusted host
+times for rows owned by the conversation or with a blank conversation ID. Other
+rows use stored time. Summary and rollup dates, and displayed handle timestamps,
+stay on stored time. A `/new` carry-over without a predecessor link and raw rows
+absent from the store are outside this check. `unknown_ranges` identifies
+unvisited dates and unverified dates without evidence. An otherwise empty date
+behind an incomplete rotation chain has `reason: "uncertain"`.
 A complete legacy response retains its bytes.
 A composed response also carries the legacy rollup sections unchanged (with `kind`,
 `period_kind` and `period_start` instead of `period` and `source`). When a

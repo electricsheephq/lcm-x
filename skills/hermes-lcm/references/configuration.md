@@ -231,6 +231,15 @@ names) hides any tool, including a flag-enabled one, and refuses direct calls.
 Calls through a cached dormant schema retain the existing disabled response.
 The manifest continues to declare all 16 tools.
 
+### Recent date coverage
+
+- `LCM_EVENT_TIME_DATES` (default `true`): `lcm_recent` checks raw messages along
+  recorded rotation predecessors. For rows with the current or a blank
+  conversation ID, it uses host time when it is on or after January 1, 2000 UTC
+  and at most five minutes after storage. Other rows use stored time. Set `false`
+  to check the current conversation family by stored time without following
+  predecessors.
+
 ### Recall ranking
 
 - `LCM_RECALL_HIDE_COPIES` (default `off`): set `all` to group live marked copies in the agent's own `lcm_recall` under default hits delivery. Populate markers with `/lcm doctor dedupe mark`. Grouping happens after fusion and does not refill an arm's candidate slots. Unknown values use `off`.
@@ -425,6 +434,7 @@ without changing its behavior until removal.
 | `LCM_EMPTY_LIFECYCLE_GC_ENABLED` | `bool` | `true` | — | — |
 | `LCM_EMPTY_LIFECYCLE_GC_THRESHOLD` | `int` | `200` | — | — |
 | `LCM_TEMPORAL_ROLLUPS_ENABLED` | `bool` | `true` | — | — |
+| `LCM_EVENT_TIME_DATES` | `bool` | `true` | — | — |
 | `LCM_ROLLUP_DAILY_TARGET_TOKENS` | `int` | `5000` | — | — |
 | `LCM_ROLLUP_DAILY_MAX_TOKENS` | `int` | `15000` | — | — |
 | `LCM_ROLLUP_AGGREGATE_MAX_TOKENS` | `int` | `20000` | — | — |

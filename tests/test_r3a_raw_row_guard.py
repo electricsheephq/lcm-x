@@ -277,12 +277,16 @@ def test_r2_event_time_expression_keeps_base_sql(prefix):
 
 def test_g7_g8_indexed_arms_partition_rows_in_write_order(reader, monkeypatch):
     engine, append = reader
+    engine._store._ensure_identity_anchor_schema()
     own = append(D5, D2)
     blank = append(D5, D2, conversation="")
     foreign = append(D5, D2, conversation="foreign")
     late = append(D5, D5 + timedelta(seconds=301))
     untimed = append(D5, None)
+    unbound = append(D5, D2)
     conn = engine._dag.connection
+    with conn:
+        conn.execute("UPDATE messages SET conversation_id = NULL WHERE store_id = ?", (unbound,))
 
     def probe(day):
         lo = day.replace(hour=0).timestamp()
@@ -301,7 +305,8 @@ def test_g7_g8_indexed_arms_partition_rows_in_write_order(reader, monkeypatch):
         conn.set_trace_callback(None)
     assert [day.uncovered for day in by_day] == [
         (), ((blank, D5.timestamp()), (own, D5.timestamp())), (), (),
-        ((untimed, D5.timestamp()), (late, D5.timestamp()), (foreign, D5.timestamp())),
+        ((unbound, D5.timestamp()), (untimed, D5.timestamp()),
+         (late, D5.timestamp()), (foreign, D5.timestamp())),
     ]
     assert all(day.proof == "exact" for day in by_day)
     plans = {
@@ -317,3 +322,58 @@ def test_g7_g8_indexed_arms_partition_rows_in_write_order(reader, monkeypatch):
     sampled = probe(D5)
     assert sampled.proof == "sampled"
     assert sampled.uncovered == by_day[-1].uncovered
+
+    # Stores that have never used identity anchoring can lack its index.
+    with conn:
+        conn.execute("DROP INDEX idx_msg_conversation_observed")
+    assert probe(D5) == sampled
+
+
+@pytest.mark.parametrize("exact_budget", [50_000, 3])
+def test_g7_g8_batch_matches_per_session_coverage(reader, monkeypatch, exact_budget):
+    engine, append = reader
+    engine._store._ensure_identity_anchor_schema()
+    for session in (CURRENT, FINALIZED):
+        append(D5, D2, session=session)
+        append(D5, D2, session=session, conversation="")
+        append(D5, D2, session=session, conversation="foreign")
+        append(D5, None, session=session)
+        append(D5 + timedelta(seconds=1), D5, session=session)
+    append(D5, D2, session=OLDEST)
+    conn = engine._dag.connection
+    sessions = (CURRENT, FINALIZED)
+    monkeypatch.setattr(day_sources, "_EXACT_MESSAGES_PER_SESSION", 2)
+    monkeypatch.setattr(day_sources, "_EXACT_MESSAGES_PER_CALL", exact_budget)
+
+    def cover(sessions, day):
+        lo = day.replace(hour=0).timestamp()
+        return day_sources.day_coverage(
+            conn, sessions, lo, lo + 86_400, day_sources.DaySources((), frozenset({1, 5})),
+            sample=1, event_time_dates=True, conversation_id=CONVERSATION,
+        )
+
+    with day_sources.day_coverage_budget():
+        per_session = [[cover([session], day) for session in sessions] for day in (D2, D5)]
+        remaining = day_sources._remaining_exact_messages.get()
+    statements = []
+    conn.set_trace_callback(statements.append)
+    try:
+        with day_sources.day_coverage_budget():
+            batched = [cover(sessions, day) for day in (D2, D5)]
+            assert day_sources._remaining_exact_messages.get() == remaining
+    finally:
+        conn.set_trace_callback(None)
+    for combined, individual in zip(batched, per_session):
+        assert combined.sessions_with_messages == set().union(*(row.sessions_with_messages for row in individual))
+        assert combined.uncovered == tuple(sorted(
+            (pair for row in individual for pair in row.uncovered),
+            key=lambda pair: (pair[1], pair[0]), reverse=True,
+        ))
+        assert combined.proof == ("sampled" if any(row.proof == "sampled" for row in individual) else "exact")
+
+    selects = [sql for sql in statements if "observed_at" in sql and "FROM messages" in sql]
+    assert len(selects) == 2  # One query with two index searches per day.
+    plan = [step[3] for step in conn.execute("EXPLAIN QUERY PLAN " + selects[0])]
+    assert any("SEARCH" in step and "idx_msg_conversation_observed" in step for step in plan), plan
+    assert any("SEARCH" in step and "idx_msg_session_ts" in step for step in plan), plan
+    assert not any("SCAN" in step and "messages" in step for step in plan), plan
