@@ -46,7 +46,7 @@ def _head_copy_candidate(row) -> bool:
     )
 
 
-def _verify_marked_head_copy(conn, row) -> tuple[int, int | None] | None:
+def _verify_marked_head_copy(conn, row) -> tuple[int, int | None, list[int]] | None:
     content = row["content"]
     session_id = row["session_id"]
 
@@ -80,16 +80,15 @@ def _verify_marked_head_copy(conn, row) -> tuple[int, int | None] | None:
     if end is None:
         return None
     if end == len(content):
-        return end, None
+        return end, None, node_ids
     suffix = content[end:]
     for separator in ("\n\n---\n\n", "\n\n"):
         if suffix.startswith(separator):
             remainder = suffix[len(separator):]
-            if remainder.strip() and (source_id := _carrier_remainder_source(
-                conn, row, remainder, node_ids, predecessors,
-            )) is not None:
-                return end, source_id
-            break
+            if not remainder.strip():
+                return None
+            source_id = _carrier_remainder_source(conn, row, remainder, node_ids, predecessors)
+            return (end, source_id, node_ids) if source_id is not None else None
     return None
 
 
@@ -153,16 +152,16 @@ def _recorded_carrier_emission(conn, row):
         return False
 
 
-def known_head_copy_parts(conn, row) -> tuple[int, int | None] | None:
-    """Return the verified prefix end and the original user row ID, if carried."""
+def known_head_copy_parts(conn, row) -> tuple[int, int | None, list[int]] | None:
+    """Prove a stored copy and return its prefix end, optional original row id and node ids."""
     if conn is None or not _head_copy_candidate(row):
         return None
     relation = _read_head_copy_candidates(
         conn, "SELECT 1 FROM message_relations WHERE store_id=? AND kind='generated_unproven'", (row["store_id"],)
     )
-    if relation is not None and relation.fetchone() is not None:
-        return _verify_marked_head_copy(conn, row)
-    return None
+    if relation is None or relation.fetchone() is None:
+        return None
+    return _verify_marked_head_copy(conn, row)
 
 
 def is_known_head_copy(conn, row) -> bool:

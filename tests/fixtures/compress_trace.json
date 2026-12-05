@@ -138,7 +138,7 @@
 "attr _pending_emission_candidates=[]",
 "attr _store=sha12/len=f8618c558404/25548",
 "attr _survival_pass_observed=true",
-"attrs count=146 sha256=ef618497e02332106fa4451f8ca3640379684af60ecc7e692cedcd16505ce8ef"
+"attrs count=147 sha256=16eaff2badc65c1271faed1f937b88068ddaee6a1ff47e62f5c8e4f1b8b56259"
 ],
 "below-threshold-cleanup-only": [
 "compress attempt=1",
@@ -274,7 +274,7 @@
 "attr _pending_emission_candidates=[]",
 "attr _store=sha12/len=f8618c558404/25548",
 "attr _survival_pass_observed=true",
-"attrs count=146 sha256=396a2fa74af4a8c686f06def7cea22fc3b9a82ae20605fc979288c6d991d6af5"
+"attrs count=147 sha256=d5159fe042988c4e33be0576e60b0280f5df782b31f3bce9bf9b77c7b8cdbe53"
 ],
 "boundary-cleanup-only": [
 "compress attempt=1",
@@ -410,7 +410,7 @@
 "attr _pending_emission_candidates=[]",
 "attr _store=sha12/len=f8618c558404/25548",
 "attr _survival_pass_observed=true",
-"attrs count=146 sha256=891822562a8e35e488e978f537fb6f55eddf4562054449e8b866e6133475b90a"
+"attrs count=147 sha256=64b3ca41943f26e04054b1133dfa1a4dad478722254065f89e736c51a1ef3cf9"
 ],
 "budget-exhausted-before-leaf": [
 "compress attempt=1",
@@ -570,7 +570,7 @@
 "attr _survival_pass_observed=true",
 "attr _sweep_budget_hold_turn_paced=true",
 "attr _sweep_budget_hold_until=1715.0",
-"attrs count=146 sha256=dc8461c41594ae46a0b4ee5fee416c6799028eed1a8266b0e5c67ea8a9639eae"
+"attrs count=147 sha256=c3f92d4e3afb0f5ab05926be877dbd70f7a119491f1b0a9f8c53b8f79104fd85"
 ],
 "budget-partial-pass": [
 "compress attempt=1",
@@ -751,7 +751,7 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr compression_count=1",
-"attrs count=146 sha256=8da030f151c8fe5ec13fdc066f6688da636cb4e8163a6e2dca79fe08a1c45f14"
+"attrs count=147 sha256=c1c8de2bb366b195b851efafef4eb74e8991ece8988fe1daf5014df49d76b2eb"
 ],
 "child-session-bypass": [
 "compress attempt=1",
@@ -774,7 +774,7 @@
 "attr _last_compression_status=\"running\"",
 "attr _pending_emission_candidates=[]",
 "attr compression_count=1",
-"attrs count=146 sha256=8ed7599e21250316490a96f4acd7ac82432ec75b77493109e74c0a39dbf54ea1"
+"attrs count=147 sha256=877c5b9e2f13d0c75daf792a66a47634cbda5a892d60631e2d336e7cf6d07c9b"
 ],
 "child-session-forced": [
 "compress attempt=1",
@@ -797,7 +797,7 @@
 "attr _last_compression_status=\"running\"",
 "attr _pending_emission_candidates=[]",
 "attr compression_count=1",
-"attrs count=146 sha256=8ed7599e21250316490a96f4acd7ac82432ec75b77493109e74c0a39dbf54ea1"
+"attrs count=147 sha256=877c5b9e2f13d0c75daf792a66a47634cbda5a892d60631e2d336e7cf6d07c9b"
 ],
 "child-with-cached-usage": [
 "compress attempt=1",
@@ -820,7 +820,7 @@
 "attr _last_compression_status=\"running\"",
 "attr _pending_emission_candidates=[]",
 "attr compression_count=1",
-"attrs count=146 sha256=8ed7599e21250316490a96f4acd7ac82432ec75b77493109e74c0a39dbf54ea1"
+"attrs count=147 sha256=877c5b9e2f13d0c75daf792a66a47634cbda5a892d60631e2d336e7cf6d07c9b"
 ],
 "child-without-usage": [
 "compress attempt=1",
@@ -843,7 +843,7 @@
 "attr _last_compression_status=\"running\"",
 "attr _pending_emission_candidates=[]",
 "attr compression_count=1",
-"attrs count=146 sha256=8ed7599e21250316490a96f4acd7ac82432ec75b77493109e74c0a39dbf54ea1"
+"attrs count=147 sha256=877c5b9e2f13d0c75daf792a66a47634cbda5a892d60631e2d336e7cf6d07c9b"
 ],
 "condensation-levels": [
 "compress attempt=1",
@@ -1031,7 +1031,7 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr compression_count=1",
-"attrs count=146 sha256=6af8ce414f8747a660061234be2d9eb4fa5c06c899e142d56fa29200b6059702"
+"attrs count=147 sha256=f7c1e43689b14c06c34b06ec07c068f6adbd4abda68b10212b72dad9ae1a78d9"
 ],
 "condensation-publication-locked": [
 "compress attempt=1",
@@ -1207,7 +1207,7 @@
 "attr _store_complete_order={}",
 "attr _survival_fit_reason=\"sqlite_publication_locked\"",
 "attr _survival_pass_observed=true",
-"attrs count=146 sha256=8b076fc3c803cca9d3735a65f8971b65889602e0cf41169ae98936859658d2d1"
+"attrs count=147 sha256=8c214ace028a2757fc95109c6b3518f7b2f4bfc00178d35fd52c8c5d5d21ffd1"
 ],
 "condensation-spends-soft-budget": [
 "compress attempt=1",
@@ -1361,7 +1361,7 @@
 "attr _pending_emission_candidates=sha12/len=fc146730afef/464",
 "attr _store=sha12/len=f8618c558404/25548",
 "attr _survival_pass_observed=true",
-"attrs count=146 sha256=945b38325057576887367da856299dd64e5fa09a4e2d592624423cf12dec8366"
+"attrs count=147 sha256=6592e49d818d0fcc369312fb748f4f43bb8fdb818f711b3cc5bba5b8864a553d"
 ],
 "context-length-rescue": [
 "compress attempt=1",
@@ -1540,7 +1540,7 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr compression_count=1",
-"attrs count=146 sha256=8f9f11a01a91599bd3567eca4f3e1fff2aa25c3785caff6240a4e094c4afd28f"
+"attrs count=147 sha256=0608e0c1d73623d3b20ceab5bd8b16472d5cddc08655d43bcb47d9b06aae8054"
 ],
 "deadline-checkpoint-10": [
 "compress attempt=1",
@@ -1692,7 +1692,7 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr _sweep_budget_hold_until=1721.0",
-"attrs count=146 sha256=24a8c8d660f5b381ba19720985f7df9e89270706624acc0e38525bdb4a3ec8b2"
+"attrs count=147 sha256=1b852fe3665cee26029cb61a50f6b5d822511961c62e46d0cfd079171d2fec87"
 ],
 "deadline-checkpoint-4": [
 "compress attempt=1",
@@ -1835,7 +1835,7 @@
 "attr _store=sha12/len=f8618c558404/25548",
 "attr _survival_pass_observed=true",
 "attr _sweep_budget_hold_until=1721.0",
-"attrs count=146 sha256=24718a03a656d4f683025dc1b4bde9b4703b25678a4448d3fa92cb508c3c2bda"
+"attrs count=147 sha256=72e745423b935aca13721c192bf9d77d6ce9023db39fb11ada92fb4ef0739d06"
 ],
 "deadline-checkpoint-6": [
 "compress attempt=1",
@@ -1978,7 +1978,7 @@
 "attr _store=sha12/len=f8618c558404/25548",
 "attr _survival_pass_observed=true",
 "attr _sweep_budget_hold_until=1721.0",
-"attrs count=146 sha256=24718a03a656d4f683025dc1b4bde9b4703b25678a4448d3fa92cb508c3c2bda"
+"attrs count=147 sha256=72e745423b935aca13721c192bf9d77d6ce9023db39fb11ada92fb4ef0739d06"
 ],
 "deadline-checkpoint-8": [
 "compress attempt=1",
@@ -2122,7 +2122,7 @@
 "attr _store=sha12/len=f8618c558404/25548",
 "attr _survival_pass_observed=true",
 "attr _sweep_budget_hold_until=1721.0",
-"attrs count=146 sha256=f662469dac3d8b9888337dbc7fcedad1e4d33c86f75564c190ab5be46944f586"
+"attrs count=147 sha256=d64fa847940a3947c1a7466095aaae005fb5d870b7d52d9ea43a633acad53faa"
 ],
 "deadline-hidden-backlog-read": [
 "compress attempt=1",
@@ -2175,7 +2175,7 @@
 "attr _pending_emission_candidates=[]",
 "attr _survival_pass_observed=true",
 "attr _sweep_budget_hold_until=1721.0",
-"attrs count=146 sha256=707640f5d82daf95612391c31f96b0d543e66fc0161cfc648c54537557ae080d"
+"attrs count=147 sha256=78ccd609aa46cba4b3479b6aaaa89ebcbbc7d62400ecd2a95cecd2607cbd0a6d"
 ],
 "default-sweep-target": [
 "compress attempt=1",
@@ -2401,7 +2401,7 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr compression_count=1",
-"attrs count=146 sha256=39a22261dd6f409fd2bade861ce9dcbdec5b8dee5ac54bcd1d925e097f2a6b95"
+"attrs count=147 sha256=97a8fc093f5234e5995e683fd3f7d3f817d8ea639404886847cd9f0f95bc798f"
 ],
 "deferred-critical-small-backlog": [
 "compress attempt=1",
@@ -2562,7 +2562,7 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr compression_count=1",
-"attrs count=146 sha256=acaee78ceaad9b1462c722c422dea972391852c942462d98e388e5d4098881e7"
+"attrs count=147 sha256=d855d12ba70b0145a2606dcd7392a1e8ac821f215ab33978546d79428ecdc700"
 ],
 "deferred-maintenance": [
 "compress attempt=1",
@@ -2737,7 +2737,7 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr compression_count=1",
-"attrs count=146 sha256=8b86de829eacbdefcb415eed85d262fb578067165536482a68e288c5bba64ff6"
+"attrs count=147 sha256=d7957deb88950d5a23237563cea953d8a594d5a03b2adbab6defbd3980c6d299"
 ],
 "dependent-nonreply-barrier": [
 "non-reply role: both fingerprints absent despite persisted ledger; generated=False",
@@ -2819,7 +2819,7 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr compression_count=1",
-"attrs count=146 sha256=feb16dff363475eb9def86ef4a9d4cf47066ad1654096b617d660f9df6a0a6b6"
+"attrs count=147 sha256=3390fe0419a842b42c850e01ceac54ebd76546a7466d3ad6021aba3ab59ef9d8"
 ],
 "dependent-only-leaf": [
 "compress attempt=1",
@@ -2896,7 +2896,7 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr compression_count=1",
-"attrs count=146 sha256=25e8030f696d64d603194a4e8669acc2eb82a747d6113fe02293d4ca401bfb53"
+"attrs count=147 sha256=6ce2f6579d19a3f06c47e3bf1e3a85af4938dd7a269e05e137f9d389cacd8c82"
 ],
 "dynamic-below-minimum": [
 "compress attempt=1",
@@ -3037,7 +3037,7 @@
 "attr _pending_emission_candidates=[]",
 "attr _store=sha12/len=f8618c558404/25548",
 "attr _survival_pass_observed=true",
-"attrs count=146 sha256=a5d68a3da3d2c9a5140e457445649438ab77fe001c11e25e1f8591dcd73ae2bd"
+"attrs count=147 sha256=05333c35dc4228853b450989a34ff50bf49d5c8b4f04427647cb9214a9db42a9"
 ],
 "dynamic-below-minimum-no-fit": [
 "compress attempt=1",
@@ -3179,7 +3179,7 @@
 "attr _pending_emission_candidates=[]",
 "attr _store=sha12/len=f8618c558404/25548",
 "attr _survival_pass_observed=true",
-"attrs count=146 sha256=2aa4a552204b97ac51c6172ded901cd184cb750e972c5f8c49084713f69d045e"
+"attrs count=147 sha256=a68f3b737b66ef92e376143168e017ed9f3fc34a9e1cf2385d880c3e290bdc9d"
 ],
 "dynamic-forced-overflow": [
 "compress attempt=1",
@@ -3338,7 +3338,7 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr compression_count=1",
-"attrs count=146 sha256=e1b0200b20b83242d3a971d010d04fdb2461778aa03c946aba87758ea774cea6"
+"attrs count=147 sha256=ec675111242de37e98144218343f34e24409f10abbb0cdf2f9b23270cd454c95"
 ],
 "dynamic-fresh-tail-yield": [
 "compress attempt=1",
@@ -3520,7 +3520,7 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr compression_count=1",
-"attrs count=146 sha256=b3854520ec9ca7a17812b4d2bf602cb1435d60e5fed8c660e703a8e2746ea235"
+"attrs count=147 sha256=781ae27c61aa89cd10f46c25d2fe4c72da2f00868384df29eb469b13a15b8ad6"
 ],
 "dynamic-leaf-passes": [
 "compress attempt=1",
@@ -3721,7 +3721,7 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr compression_count=1",
-"attrs count=146 sha256=7385f4b64e05c8688a4019d349d7431e59e45151ac2a1e9443586feb0d80a618"
+"attrs count=147 sha256=34c468ec1070eea5688959c1423b84ba6fc596cd16a96a7f639d0200278cfc56"
 ],
 "dynamic-raw-drained": [
 "compress attempt=1",
@@ -3864,7 +3864,7 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr compression_count=1",
-"attrs count=146 sha256=d56b16a766a65c58e2d9c7d2edcdb837870b42883b12f159c75402d1c0670c9f"
+"attrs count=147 sha256=961de85b3a69133b9d9ab532cbb5eee73813a6bea3cc05c2e7274cb5779dc912"
 ],
 "dynamic-small-backlog-yields": [
 "compress attempt=1",
@@ -4025,7 +4025,7 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr compression_count=1",
-"attrs count=146 sha256=4f30b4f220f7d38831de9a7e628e3500586de2b8cf27cca1971502877ecae116"
+"attrs count=147 sha256=539ca9212a0e6457358bf4f7bcb0bc165191cc3276d5076bbd5a6e15abb6d86a"
 ],
 "dynamic-threshold-reached": [
 "compress attempt=1",
@@ -4196,7 +4196,7 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr compression_count=1",
-"attrs count=146 sha256=9ebdee5e95d77492baa0157669bf0fade5d9f502f3ec64e848db6f78fd9f4f83"
+"attrs count=147 sha256=ecb07393e7bde283f5fede915c38a24f3c3473a993f661080199fba160813f09"
 ],
 "empty": [
 "compress attempt=1",
@@ -4215,7 +4215,7 @@
 "attr _last_compression_noop_reason=\"empty message list\"",
 "attr _last_compression_status=\"noop\"",
 "attr _pending_emission_candidates=[]",
-"attrs count=146 sha256=e2dccafd3b63e78f64a639de90ab4ccf5eeb8118eac8be86cb3b0246544ce534"
+"attrs count=147 sha256=ebe7a10a3738a87c18a3ac95de2e2a5811957a2e7e5c60e8211e2aba53d4d1c5"
 ],
 "escalation-level-three": [
 "compress attempt=1",
@@ -4388,7 +4388,7 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr compression_count=1",
-"attrs count=146 sha256=b07006538a297868b5e9fb672cba21e666a6b147fae96f37a82f63fc80663f0e"
+"attrs count=147 sha256=7d8df12e98f4787b28a9d16bfb4a5ac7060dbdc0f8bd861cdf72094696f1e38f"
 ],
 "escalation-level-two": [
 "compress attempt=1",
@@ -4561,7 +4561,7 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr compression_count=1",
-"attrs count=146 sha256=e63a9e5cdef28639fe062a0c14a17fee348c3abf83290fd82d914bcb3f7b2ac7"
+"attrs count=147 sha256=cac709e6af2a4f524564d99d0ed2a467ba9e4867f9bd7c27add8fa96c415762a"
 ],
 "escalation-rejected-keeps-backlog": [
 "compress attempt=1",
@@ -4718,7 +4718,7 @@
 "attr _store_complete_hole=null",
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
-"attrs count=146 sha256=ffe5db0827c8aaa60306164940a8ee54ae91ec47957be1ac096c4194ece4f39b"
+"attrs count=147 sha256=f64e996df5307aa25eaa1310f8326efc1079ed92b656b05252cad2dbe3ca75cc"
 ],
 "explicit-focus": [
 "compress attempt=1",
@@ -4889,7 +4889,7 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr compression_count=1",
-"attrs count=146 sha256=feb16dff363475eb9def86ef4a9d4cf47066ad1654096b617d660f9df6a0a6b6"
+"attrs count=147 sha256=3390fe0419a842b42c850e01ceac54ebd76546a7466d3ad6021aba3ab59ef9d8"
 ],
 "externalized-payloads": [
 "compress attempt=1",
@@ -5085,7 +5085,7 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr compression_count=1",
-"attrs count=146 sha256=76d45be2a89ebda0483ec55cc3b64029d9176749a6bad1b466f4fded4406a0f0"
+"attrs count=147 sha256=c9341be6e36a08894cbbbd7a98577768ff43fe81c1bb863b7311319baeb4aaa4"
 ],
 "finish-callable-telemetry": [
 "compress attempt=1",
@@ -5299,7 +5299,7 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr compression_count=1",
-"attrs count=146 sha256=9a612c0b478e3196a08e6f33f041ea432079e90d43ef4e9d83096ecb3b19451d"
+"attrs count=147 sha256=3cd545d18afe48e3137ca0b793499b0216e35fe4368d0af037f8ad7041bf36fd"
 ],
 "finish-condensation-lock": [
 "compress attempt=1",
@@ -5477,7 +5477,7 @@
 "attr _store_complete_order={}",
 "attr _survival_fit_reason=\"sqlite_publication_locked\"",
 "attr _survival_pass_observed=true",
-"attrs count=146 sha256=8b076fc3c803cca9d3735a65f8971b65889602e0cf41169ae98936859658d2d1"
+"attrs count=147 sha256=8c214ace028a2757fc95109c6b3518f7b2f4bfc00178d35fd52c8c5d5d21ffd1"
 ],
 "finish-condensation-nonlock-error": [
 "compress attempt=1",
@@ -5654,7 +5654,7 @@
 "attr _store_complete_hole=null",
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
-"attrs count=146 sha256=9341309000b1409a2e7525c3ed132b16bf32f814c819880ac1acf33f40f6053c"
+"attrs count=147 sha256=7395e685fb26c4f872a6f9e1932b3249b520dd9e8929ef79dd5091ea647c9937"
 ],
 "finish-post-drain-read-error": [
 "compress attempt=1",
@@ -5881,7 +5881,7 @@
 "attr _store_complete_hole=null",
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
-"attrs count=146 sha256=26b8eba881c54db58af4cb2f6eb5b479c343f42d7ee0636fd604bccf250551f1"
+"attrs count=147 sha256=aa8f215ef306a0c7f4f2c2448cfd7fa2ea8f86d23d4b579d37f524f6ea767004"
 ],
 "finish-promoted-keys": [
 "compress attempt=1",
@@ -5988,7 +5988,7 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr compression_count=1",
-"attrs count=146 sha256=d0fa1d138ba3a026dbf8d363cfd8fe08b618daf70e406604412d094379d7abf7"
+"attrs count=147 sha256=8702ecb297257cd94f8293cce5494ac5a3022a605ce89e32b967a1aeace9d8b5"
 ],
 "finish-repeat-condensation-skipped": [
 "compress attempt=1",
@@ -6207,7 +6207,7 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr compression_count=1",
-"attrs count=146 sha256=43da2148f533260797da8a8e33d4a75449a0f44fd5e8a410c42ca1370043ebd5"
+"attrs count=147 sha256=5070c2e55507ceed774729cc50c714e2eb2b1677a2253880cc07441b2282b87b"
 ],
 "forced-overflow": [
 "compress attempt=1",
@@ -6364,7 +6364,7 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr compression_count=1",
-"attrs count=146 sha256=39f8ebb93f748cc3059180462b1d093c80e78a69a52abcaf990f5017727f338e"
+"attrs count=147 sha256=1918c479ba8248e9affa4e3d0ac95410f72e75875c4c02d8286a7104d5997124"
 ],
 "fresh-tail-protected": [
 "compress attempt=1",
@@ -6464,7 +6464,7 @@
 "attr _pending_emission_candidates=[]",
 "attr _store=sha12/len=ea1402633a11/3476",
 "attr _survival_pass_observed=true",
-"attrs count=146 sha256=e26ece5b323a56ede26adee8e0b83704be84883747765065922a9d08eeff2f07"
+"attrs count=147 sha256=21df1f724d6b4beb16016f9cf046f0cdec01080f61cfa78dca4662512d0ab305"
 ],
 "fresh-tail-yield": [
 "compress attempt=1",
@@ -6638,7 +6638,7 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr compression_count=1",
-"attrs count=146 sha256=714492cc2e6d4b1db07755e561c4b1727989652195b006bd132b2d61b563c34c"
+"attrs count=147 sha256=543c247335322bdd390a866c31c08756794c9e5455c8aea589695fc21aabcf23"
 ],
 "generated-dependent-replies": [
 "compress attempt=1",
@@ -6740,7 +6740,7 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr compression_count=1",
-"attrs count=146 sha256=d234fe4966aeb404daa8d826d0f0e64e169dcd36dc84ad0810ef308757a76a16"
+"attrs count=147 sha256=a767dd692e1403b2ad7fe2803eb836dd97e2983278da7804581b7ebc28312a17"
 ],
 "hidden-owned-backlog": [
 "compress attempt=1",
@@ -6819,7 +6819,7 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr compression_count=1",
-"attrs count=146 sha256=f5531e57da1366d8a0895e32e7d7076eeec18537d25865843b842ae0ca8dd3ab"
+"attrs count=147 sha256=301201ea5596ced8f1b8f6263b3bbc68795bfa81621c278235fda73865125373"
 ],
 "hold-fit-only": [
 "compress attempt=1",
@@ -6957,7 +6957,7 @@
 "attr _pending_emission_candidates=[]",
 "attr _store=sha12/len=f8618c558404/25548",
 "attr _survival_pass_observed=true",
-"attrs count=146 sha256=ea6356aec69a9535ebf3dfce5cdfc2a0974f0b7dbcc0d39d1c16960109ce58da"
+"attrs count=147 sha256=7e54333b8d05ef0e2101532fdaf3338e446e3ad533dce9399af257b318050263"
 ],
 "hung-primary-leaves-fallback": [
 "compress attempt=1",
@@ -7115,7 +7115,7 @@
 "attr _store_complete_hole=null",
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
-"attrs count=146 sha256=e0127a6c912470575bfa14b6c8f9890558045df883f1cdcfd377dd03d8e5cc83"
+"attrs count=147 sha256=2885357782f8cc4d0954366ad32f52cfa64c8992cad1c8e951b40c95a13434f8"
 ],
 "identity-anchor": [
 "compress attempt=1",
@@ -7286,7 +7286,7 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr compression_count=1",
-"attrs count=146 sha256=2b2571fc1ab1e70f8efa0b3846cb1b96fa5d1c617f272bfc5da5b60546dec793"
+"attrs count=147 sha256=57260ef7b28ac8317dceafb16ea1571620e2cfcf9a3efbb668529eb29427c82e"
 ],
 "identity-anchor-disabled": [
 "compress attempt=1",
@@ -7437,7 +7437,7 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr compression_count=1",
-"attrs count=146 sha256=feb16dff363475eb9def86ef4a9d4cf47066ad1654096b617d660f9df6a0a6b6"
+"attrs count=147 sha256=3390fe0419a842b42c850e01ceac54ebd76546a7466d3ad6021aba3ab59ef9d8"
 ],
 "ignored-bypass-missing": [
 "compress attempt=1",
@@ -7500,7 +7500,7 @@
 "attr _last_compression_noop_reason=\"LCM bypassed below threshold: ignored session\"",
 "attr _last_compression_status=\"noop\"",
 "attr _pending_emission_candidates=[]",
-"attrs count=146 sha256=823a017f593b540df6489cd8b273d72e3b308c765551bb2c883d6fc9dc8f8239"
+"attrs count=147 sha256=3e2400941b8b7fa54c5b4e3c9f51e72210a10d82dc06ca131598e5c5d91b7cf6"
 ],
 "ignored-bypass-negative": [
 "compress attempt=1",
@@ -7563,7 +7563,7 @@
 "attr _last_compression_noop_reason=\"LCM bypassed below threshold: ignored session\"",
 "attr _last_compression_status=\"noop\"",
 "attr _pending_emission_candidates=[]",
-"attrs count=146 sha256=823a017f593b540df6489cd8b273d72e3b308c765551bb2c883d6fc9dc8f8239"
+"attrs count=147 sha256=3e2400941b8b7fa54c5b4e3c9f51e72210a10d82dc06ca131598e5c5d91b7cf6"
 ],
 "ignored-bypass-zero": [
 "compress attempt=1",
@@ -7626,7 +7626,7 @@
 "attr _last_compression_noop_reason=\"LCM bypassed below threshold: ignored session\"",
 "attr _last_compression_status=\"noop\"",
 "attr _pending_emission_candidates=[]",
-"attrs count=146 sha256=823a017f593b540df6489cd8b273d72e3b308c765551bb2c883d6fc9dc8f8239"
+"attrs count=147 sha256=3e2400941b8b7fa54c5b4e3c9f51e72210a10d82dc06ca131598e5c5d91b7cf6"
 ],
 "ignored-dependent-tail-eof": [
 "compress attempt=1",
@@ -7692,7 +7692,7 @@
 "attr _no_progress_public_rows=sha12/len=a1311241116e/3987",
 "attr _pending_emission_candidates=[]",
 "attr _survival_pass_observed=true",
-"attrs count=146 sha256=18b662f56dad952d80bb303eb4467e70da9468e88e40ec9770c2e4170be1cbea"
+"attrs count=147 sha256=ec62d907f5e1ae56d61fa1e277f6e627518e303e5c6bf1487c4c421971492fd9"
 ],
 "ignored-message-dependents": [
 "compress attempt=1",
@@ -7872,7 +7872,7 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr compression_count=1",
-"attrs count=146 sha256=19db7bbbb3d222a23b664ef8ff26444c52ea0e3bbb8d2c79429ac33235a0a855"
+"attrs count=147 sha256=9921457c16f9f8f826bed19116a55e67c03d7977ac706ed842aa9e280fe118c7"
 ],
 "ignored-tail-nondict-barrier": [
 "compress attempt=1",
@@ -7887,7 +7887,7 @@
 "attr _foreground_budget=sha12/len=a4ce1981038b/351",
 "attr _last_compression_status=\"running\"",
 "attr _survival_pass_observed=true",
-"attrs count=146 sha256=28276cdd21ddf590ed48c30ea95ad721f9f07584cec9a05f4d711f7e8547e8a3"
+"attrs count=147 sha256=02cd3fff7f3e4eba01ae9908f65d2bc6e7b92138c620d2337c1048da21e8b5aa"
 ],
 "ignored-tail-unanchored-eof": [
 "compress attempt=1",
@@ -7951,7 +7951,7 @@
 "attr _no_progress_public_rows=sha12/len=919971a2eae2/3917",
 "attr _pending_emission_candidates=[]",
 "attr _survival_pass_observed=true",
-"attrs count=146 sha256=fa306f59bab45d415727c7e1162cfa1efe1f31292dac4043773c462152ab1d80"
+"attrs count=147 sha256=d099a636231486f8da8e352ea5b77f696b1cbda37fd5d4f6df53bbbfaff5fce2"
 ],
 "ignored-tail-unknown-role": [
 "compress attempt=1",
@@ -8081,7 +8081,7 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr compression_count=1",
-"attrs count=146 sha256=3b85abbb5edfe077e27580fa2386e18b3f94901b1cb204f88a5d392b9d41b114"
+"attrs count=147 sha256=dc5a2ea3c179c957ebd562b58162293a46fa643da20be88e9e6bec1fabcc8b05"
 ],
 "ignored-unknown-role": [
 "compress attempt=1",
@@ -8206,7 +8206,7 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr compression_count=1",
-"attrs count=146 sha256=fe82433d571b07925d209597c7b34194c01e2b661fee424b07361729a563ad39"
+"attrs count=147 sha256=ea915861e62c86d0f576d6b17f86ec300900bbdebf24515d3757fabfaf8406f2"
 ],
 "leaf-automatic-no-sweep": [
 "compress attempt=1",
@@ -8377,7 +8377,7 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr compression_count=1",
-"attrs count=146 sha256=5790aea109c7fc68d74189a1794ebc8cbb0b2e24c0ed7274c8caf30d19fbaf3f"
+"attrs count=147 sha256=f50245a1ded109b75862acf00f5622d0e52423eb8e5f97efe5f1f6d0e465ee18"
 ],
 "leaf-no-host-token-count": [
 "compress attempt=1",
@@ -8547,7 +8547,7 @@
 "attr _store_complete_hole=null",
 "attr _store_complete_order={}",
 "attr compression_count=1",
-"attrs count=146 sha256=8f957974139cbf40796813a309fd38689c79176b3eb2cbdad962113826330747"
+"attrs count=147 sha256=eef8361ab949c7e667801ed010cd6d4650ab567630f58ee2712a2d9eb61a598f"
 ],
 "leaf-pass": [
 "compress attempt=1",
@@ -8718,7 +8718,7 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr compression_count=1",
-"attrs count=146 sha256=feb16dff363475eb9def86ef4a9d4cf47066ad1654096b617d660f9df6a0a6b6"
+"attrs count=147 sha256=3390fe0419a842b42c850e01ceac54ebd76546a7466d3ad6021aba3ab59ef9d8"
 ],
 "leaf-phase-budget-after-leaf": [
 "compress attempt=1",
@@ -8902,7 +8902,7 @@
 "attr _sweep_budget_hold_turn_paced=true",
 "attr _sweep_budget_hold_until=1715.0",
 "attr compression_count=1",
-"attrs count=146 sha256=4369488234aa2d4444950020457885a42072e38c6f0ee9242b8929eadfed0430"
+"attrs count=147 sha256=0882784697c762749470fd0aa518559fbbfc377906bbece6d4626ebccfbb880a"
 ],
 "leaf-phase-data-error-after": [
 "compress attempt=1",
@@ -9084,7 +9084,7 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr compression_count=1",
-"attrs count=146 sha256=d641df403eddbc7984fb0210f201305df83575dc4ac965e3477b2318d05697cb"
+"attrs count=147 sha256=7f4dd5f6d0ef39680268fd6bda9e60152e094bba508cbfb01cce17110041188f"
 ],
 "leaf-phase-data-error-before": [
 "compress attempt=1",
@@ -9237,7 +9237,7 @@
 "attr _store_complete_hole=null",
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
-"attrs count=146 sha256=f843d62da8781cbdc7152b6088ecc3f21d1e05a1e967430158f57ef99f55ab69"
+"attrs count=147 sha256=cee87ceccc0c16c3cfd7127ca1a8408c7b498975515b12ce63225e0f254df9fb"
 ],
 "leaf-phase-dependent": [
 "compress attempt=1",
@@ -9321,7 +9321,7 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr compression_count=1",
-"attrs count=146 sha256=2c116dbc841a4b1ba9dd67c06ee68d6f9ec107d57dae86fef6adf6513766be2c"
+"attrs count=147 sha256=ea253f8fb405ac3215af6571cb927de67ed7b8cfe9247218f844bb9bc71db4bc"
 ],
 "leaf-phase-lineage-moved": [
 "compress attempt=1",
@@ -9482,7 +9482,7 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr _unattributed_leaf_warned=[[\"trace-conversation\",0]]",
-"attrs count=146 sha256=cd7d37354f3e9c4382d3c10f6617416b32be173d7858b107c9f8edf111981ba3"
+"attrs count=147 sha256=0d0c0a1c138ecd7a900e9d9e9d3c5b262a7f36f08546bec8c27788e5148531a0"
 ],
 "leaf-phase-no-call-stop": [
 "compress attempt=1",
@@ -9633,7 +9633,7 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr _sweep_budget_hold_until=1300.0",
-"attrs count=146 sha256=e6c2debd65227114929cbda2fe6e5e1a1f64d47fdc30aebcd0f248023423edc3"
+"attrs count=147 sha256=c203860456c00182b9e2d0143cb69a5901898ee83ade648cd60415e0a275f700"
 ],
 "leaf-phase-raise-cleanup": [
 "compress attempt=1",
@@ -9782,7 +9782,7 @@
 "attr _store_complete_hole=null",
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
-"attrs count=146 sha256=d66252189987322ff91e38b732d114c5687cd71732ee150da21b48e109e08bbf"
+"attrs count=147 sha256=ba88845e9ac4b24d05d5230689594ad00b177f9dcebdf64f0deb86ce8d80653c"
 ],
 "leaf-phase-rescue-keeps": [
 "compress attempt=1",
@@ -9885,7 +9885,7 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr compression_count=1",
-"attrs count=146 sha256=43f89cd039eb2f2ea098a5fa2ea0cfedf35f1d6dd365af3ebb3012fa3e8f3ed2"
+"attrs count=147 sha256=391256e3c5153ab71fa144086b8055a4d9474d6de1ef7836f9e0f64e2857afc1"
 ],
 "leaf-phase-rescue-loses": [
 "compress attempt=1",
@@ -10008,7 +10008,7 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr _unattributed_leaf_warned=[[\"trace-conversation\",52]]",
-"attrs count=146 sha256=f89dea799fdfde85cd44c54403e465cca70489c685e25ee4191355bdf9380ed7"
+"attrs count=147 sha256=f071a33eb84e1ca8cb50d6373c31d66786dce051f43b4d04f73b8468b1afe144"
 ],
 "leaf-phase-soft-extraction": [
 "compress attempt=1",
@@ -10241,7 +10241,7 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr compression_count=1",
-"attrs count=146 sha256=d7a45098aa821d5966876cfd653742d244d910d7be6d66500468971056d15bdd"
+"attrs count=147 sha256=5bc390e3ef58d5a2019df0783799eef499560ffd3a5b7f60a61fae67e69d19e2"
 ],
 "legacy-filtered-backlog": [
 "compress attempt=1",
@@ -10370,7 +10370,7 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr compression_count=1",
-"attrs count=146 sha256=e5c3e656e45f05375858a7e8449902e75e4264f7255c6492b682644677638860"
+"attrs count=147 sha256=ca01ad9680debc53bf94643dd358eb69dbbeae44b84181ef7dfbf23299b20607"
 ],
 "legacy-filtered-eof-dependents": [
 "compress attempt=1",
@@ -10496,7 +10496,7 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr compression_count=1",
-"attrs count=146 sha256=b1d53a7aa6512260a694e58c77cb469f28013c5e1fac6ce4d080a328f4636530"
+"attrs count=147 sha256=55b063ad9f6dae5341d6c94acefb9d90301a5caf55127dcab42b30fc9ce5e5dc"
 ],
 "legacy-filtered-tail-dependents": [
 "compress attempt=1",
@@ -10622,7 +10622,7 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr compression_count=1",
-"attrs count=146 sha256=1b1dae9f8ff6ca70d097a8b9a9c09fd12d820919edf79ff9dca2c73dac4fabcb"
+"attrs count=147 sha256=caac2d303d8b6915f77b62b62ecf6d8a44adf58ba42c9e503d46d40b56725cb6"
 ],
 "lifecycle-publication-conflict": [
 "compress attempt=1",
@@ -10785,7 +10785,7 @@
 "attr _store_complete_order={}",
 "attr _survival_fit_reason=\"publication_invariant_conflict\"",
 "attr _survival_pass_observed=true",
-"attrs count=146 sha256=6b8ecca062881eb9056d826a0c10c74e0da7c25a16359cdad4d55497b400ade1"
+"attrs count=147 sha256=e3daba2d07df66d064d67feba1172dbd2a231a6a20051e9e0a54e306d9543224"
 ],
 "no-system-prompt": [
 "compress attempt=1",
@@ -10945,7 +10945,7 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr compression_count=1",
-"attrs count=146 sha256=3846063ba60a1ca690c83f01db0ba2ff2ca86a38ea8aa07aac5b1a6cc0a6ce7d"
+"attrs count=147 sha256=f17f74200b31555277d03dedd3f05c16d7234b07f5c2c95949ff992359175fcd"
 ],
 "objective-anchor": [
 "compress attempt=1",
@@ -11048,7 +11048,7 @@
 "attr _pending_emission_candidates=[]",
 "attr _store=sha12/len=25ee3a20c4e0/15841",
 "attr _survival_pass_observed=true",
-"attrs count=146 sha256=a634984a855ab2a8dc96de83e76254ea5269dd982c41ea9303060ec1701d750e"
+"attrs count=147 sha256=f3a58a3b06b3b7a179321e7ff29c9ff3fe6c4e5a032a34bffca2ce8738313d86"
 ],
 "objective-cap-too-small": [
 "compress attempt=1",
@@ -11167,7 +11167,7 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr compression_count=1",
-"attrs count=146 sha256=2eb372de1fdbe865761ba9cea1c4a49fb260dc4638491e907286d35f1c1c3582"
+"attrs count=147 sha256=694b2fca198ebb88b279dd2139b50c2d983ee64a483f2cfb0d9514cf6fb4a05a"
 ],
 "objective-without-cap": [
 "compress attempt=1",
@@ -11270,7 +11270,7 @@
 "attr _pending_emission_candidates=[]",
 "attr _store=sha12/len=25ee3a20c4e0/15841",
 "attr _survival_pass_observed=true",
-"attrs count=146 sha256=323b86e13298b08a75c02f01c51feb9844feb39e51e3963c7285bca22cf772ad"
+"attrs count=147 sha256=76120c2b44272900e0130d5f359a84ec3dc8989d2ea51ef601a175eab444875a"
 ],
 "optional-extraction-host-unavailable": [
 "compress attempt=1",
@@ -11455,7 +11455,7 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr compression_count=1",
-"attrs count=146 sha256=315d45cd54ab26ffb1800b5b6db002acdd82e226b5dbcb34b2eb15a6aceeb686"
+"attrs count=147 sha256=5cce47ae9e4ee00f09698400ba5611eb951933d665ff5e7eeaa7f27fb7165b13"
 ],
 "persisted-volatile-no-pattern": [
 "compress attempt=1",
@@ -11581,7 +11581,7 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr compression_count=1",
-"attrs count=146 sha256=37c76388c9f03ac4cdf09b0c6af1723379819a88b1b45ee124ef805f13c6079d"
+"attrs count=147 sha256=30df80071af7e793c70380cea1ed97a0aa9d01fd2aa045b67ecd7d5df203e4f4"
 ],
 "post-leaf-condensation-rejected": [
 "compress attempt=1",
@@ -11797,7 +11797,7 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr compression_count=1",
-"attrs count=146 sha256=3e5225bba6cc65842c7c6efaed7446f53465c4bfe61230a28d9ba619f13d99c9"
+"attrs count=147 sha256=7221e4ccceb9ebd6cd8afe651f216ca294befc8cfa3ee27688d8636bb16e5ad0"
 ],
 "post-leaf-publication-conflict": [
 "compress attempt=1",
@@ -11985,7 +11985,7 @@
 "attr _store_complete_order={}",
 "attr _survival_fit_reason=\"publication_invariant_conflict\"",
 "attr _survival_pass_observed=true",
-"attrs count=146 sha256=42b1bcd92f18b65fbea103332af32b376ba41afa3bb9c600651df54b9e8f69db"
+"attrs count=147 sha256=d27d720b20841271ce98cb27b89b9ce8b3e594d2415b9371fcca43017dabb3ce"
 ],
 "pre-leaf-condensation-rejected": [
 "compress attempt=1",
@@ -12145,7 +12145,7 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr _sweep_budget_hold_until=1300.0",
-"attrs count=146 sha256=0c433ccf099345fbbfc3e9e78f61412d261a00d521848cbb613744c278ebc9eb"
+"attrs count=147 sha256=4f21cbcb6fe3ae3004d2f801a06937bcbba8eaa3df6b0abf5a4c4630110fa0c7"
 ],
 "pre-leaf-frontier-read-error": [
 "compress attempt=1",
@@ -12296,7 +12296,7 @@
 "attr _pending_emission_candidates=sha12/len=fc146730afef/464",
 "attr _store=sha12/len=f8618c558404/25548",
 "attr _survival_pass_observed=true",
-"attrs count=146 sha256=f169cd91dc3239d62d364383d1d80f39e73964ecbebcff9fae707719991a4fe9"
+"attrs count=147 sha256=d8c4ed6253838fe2459909977f4e6a4ae6142c929ec0c3243f801ffec2a4d3ba"
 ],
 "pre-leaf-publication-locked": [
 "compress attempt=1",
@@ -12448,7 +12448,7 @@
 "attr _store=sha12/len=f8618c558404/25548",
 "attr _survival_fit_reason=\"sqlite_publication_locked\"",
 "attr _survival_pass_observed=true",
-"attrs count=146 sha256=87afc0c4a0a6d506c6814cddc6e4ac1353adfc2f442dd525d6c2a2e6dd542df2"
+"attrs count=147 sha256=021dab82e8099840b97fe9c9dde4b9a84cb2f2c4253b3a8a752a4ca978757a71"
 ],
 "prepared-leaf-promotion": [
 "compress attempt=1",
@@ -12552,7 +12552,7 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr compression_count=1",
-"attrs count=146 sha256=d0fa1d138ba3a026dbf8d363cfd8fe08b618daf70e406604412d094379d7abf7"
+"attrs count=147 sha256=8702ecb297257cd94f8293cce5494ac5a3022a605ce89e32b967a1aeace9d8b5"
 ],
 "prepared-leaf-route-rejected": [
 "compress attempt=1",
@@ -12634,7 +12634,7 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr compression_count=1",
-"attrs count=146 sha256=bd9a42db40bbb1a62d2529d9115a870a4023dbc0893d0ea5300516893bf7c114"
+"attrs count=147 sha256=1528d1c72ee17bcd57658b6323698a326e93b7514065094861bc926ab9e4ee18"
 ],
 "provider-aborted": [
 "compress attempt=1",
@@ -12782,7 +12782,7 @@
 "attr _store_complete_hole=null",
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
-"attrs count=146 sha256=d66252189987322ff91e38b732d114c5687cd71732ee150da21b48e109e08bbf"
+"attrs count=147 sha256=ba88845e9ac4b24d05d5230689594ad00b177f9dcebdf64f0deb86ce8d80653c"
 ],
 "publish-advance-deferred-short": [
 "compress attempt=1",
@@ -12867,7 +12867,7 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr compression_count=1",
-"attrs count=146 sha256=b06f6677faff3e2504b02e0f0e332c3506abb2643adca9b2f615e4516142d79d"
+"attrs count=147 sha256=58225db88ea397b48da75e726ddf9968da542b78e3fb3d850582484a9e21862d"
 ],
 "publish-advance-dynamic-empty": [
 "compress attempt=1",
@@ -13014,7 +13014,7 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr compression_count=1",
-"attrs count=146 sha256=798b5f5728651d490537c878af5851a1a46dfc0029f03704073be14541fd8a95"
+"attrs count=147 sha256=a6db4de6430f6a7654602bd3e4c9f3ea1b3cf8a98ad2ce74e069187a909924b3"
 ],
 "publish-advance-hidden-drain": [
 "compress attempt=1",
@@ -13156,7 +13156,7 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr compression_count=1",
-"attrs count=146 sha256=9ed67c36fe2fb45aa60ffa2df4f69d4585c4601f272477d6e2dd593df5348ed8"
+"attrs count=147 sha256=792ddd585f6b8e7655c2d065b9f44fab5ecc7606f57169b859a2a6a28753553b"
 ],
 "publish-advance-nonlock": [
 "compress attempt=1",
@@ -13314,7 +13314,7 @@
 "attr _store_complete_hole=null",
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
-"attrs count=146 sha256=072b040d963ce6acbcf1e98171d203334277e15e2bbbdcf6078c300699c7531e"
+"attrs count=147 sha256=999b24208b615656a071110f60003a13ca06c094bac68972eff82d2396d79d3c"
 ],
 "publish-advance-promote-continue": [
 "compress attempt=1",
@@ -13428,7 +13428,7 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr compression_count=1",
-"attrs count=146 sha256=e04ca8abd0bcd29d8f280d0736b2ea4d36c57f28c9d56404ec76eaab79e61fa6"
+"attrs count=147 sha256=bc2bed9a07c608de992e21d920bde1a11eefdd50609cbdae53d775b757888d89"
 ],
 "publish-advance-promote-low": [
 "compress attempt=1",
@@ -13511,7 +13511,7 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr compression_count=1",
-"attrs count=146 sha256=8ec67120f9a00814581bfab0119829d68398f85b104224293f10e02a5cf8dcc9"
+"attrs count=147 sha256=066458ef7292480b1f5b919e75b261b4825e8619d1d385370fe1951923f5ab36"
 ],
 "publish-advance-publish-binding": [
 "compress attempt=1",
@@ -13580,7 +13580,7 @@
 "attr _store_complete_order={}",
 "attr _survival_fit_reason=\"lifecycle_binding_changed\"",
 "attr _survival_pass_observed=true",
-"attrs count=146 sha256=b5a82d308035b203eadb0f9419fec9d7d568a3ce427688e9db29596bf2b4336c"
+"attrs count=147 sha256=90da7afb3406afaf57c9392a66ec9579a2545fa25e8ef3473610de38e25318d3"
 ],
 "publish-advance-publish-coverage": [
 "compress attempt=1",
@@ -13668,7 +13668,7 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr compression_count=1",
-"attrs count=146 sha256=4df8c71a9eb9b131fe4efe59d94b3ef6865b0be73d2d54a2d1dfb9aaa7e994c8"
+"attrs count=147 sha256=b1222a489e733bfa754e484b4a3b9be88319f935f3d656e6bc386eb101bbb4de"
 ],
 "publish-advance-publish-fence": [
 "compress attempt=1",
@@ -13737,7 +13737,7 @@
 "attr _store_complete_order={}",
 "attr _survival_fit_reason=\"publication_invariant_conflict\"",
 "attr _survival_pass_observed=true",
-"attrs count=146 sha256=27d2efd63a3f7a819ac9c91df3d39d5a996ca20dd7b4dc30e1abbad020a20fbf"
+"attrs count=147 sha256=9b6d3a0b339688df2e8db2051c2f51e854d2b657911f5fb24acefac561c93c7d"
 ],
 "publish-advance-publish-frontier": [
 "compress attempt=1",
@@ -13806,7 +13806,7 @@
 "attr _store_complete_order={}",
 "attr _survival_fit_reason=\"publication_invariant_conflict\"",
 "attr _survival_pass_observed=true",
-"attrs count=146 sha256=27d2efd63a3f7a819ac9c91df3d39d5a996ca20dd7b4dc30e1abbad020a20fbf"
+"attrs count=147 sha256=9b6d3a0b339688df2e8db2051c2f51e854d2b657911f5fb24acefac561c93c7d"
 ],
 "publish-advance-publish-retry": [
 "compress attempt=1",
@@ -13927,7 +13927,7 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr compression_count=1",
-"attrs count=146 sha256=e04ca8abd0bcd29d8f280d0736b2ea4d36c57f28c9d56404ec76eaab79e61fa6"
+"attrs count=147 sha256=bc2bed9a07c608de992e21d920bde1a11eefdd50609cbdae53d775b757888d89"
 ],
 "publish-advance-publish-route": [
 "compress attempt=1",
@@ -14016,7 +14016,7 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr compression_count=1",
-"attrs count=146 sha256=bd9a42db40bbb1a62d2529d9115a870a4023dbc0893d0ea5300516893bf7c114"
+"attrs count=147 sha256=1528d1c72ee17bcd57658b6323698a326e93b7514065094861bc926ab9e4ee18"
 ],
 "replayed-summary-scaffold": [
 "compress attempt=1",
@@ -14231,7 +14231,7 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr compression_count=2",
-"attrs count=146 sha256=89bf73ca0683cb58be2cc778f6ea5e29de38633fa9263c988f71b09866b596aa"
+"attrs count=147 sha256=7cda11e9a45b840715535bcdbc4f250cefee891c2786070f89ff71cb436731d9"
 ],
 "resume-after-interruption": [
 "compress attempt=1",
@@ -14472,7 +14472,7 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr compression_count=1",
-"attrs count=146 sha256=7b6f966e9caded7a4257b18cc592b6b0626c66f778ba2adf1bf2efadae6e7926"
+"attrs count=147 sha256=c21d48329a228059111a8e01040d375089f321293d1bcf009f588a19032d5480"
 ],
 "resume-commit-wide-tail": [
 "compress attempt=1",
@@ -14515,7 +14515,7 @@
 "attr _no_progress_proof_fingerprint=null",
 "attr _pending_emission_candidates=sha12/len=5e3b75194375/2995",
 "attr _survival_pass_observed=true",
-"attrs count=146 sha256=36ffcb9b219476a71b159cc262621180c89eed353c6ad5c9e5a417fa2fbf027a"
+"attrs count=147 sha256=b47a1ed7807b0662bb08c126dcab0a35c0865f8c58cd62ec3d4372188c2a70cf"
 ],
 "resume-unadopted-commit": [
 "compress attempt=1",
@@ -14746,7 +14746,7 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr compression_count=2",
-"attrs count=146 sha256=3c1eea12bd4679b994a291f660edd201893346a28982731fdcee44d734b1a0b4"
+"attrs count=147 sha256=f2682f9b063b879f7da13a0337e605b915492750b48dc32d52c8ebf1d919ce71"
 ],
 "retained-tail-occurrence": [
 "compress attempt=1",
@@ -14839,7 +14839,7 @@
 "attr _store_complete_hole=null",
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
-"attrs count=146 sha256=d328a03613244b7d1108f2a1c54596b8158edbc1cdd7e82063a70aba77375233"
+"attrs count=147 sha256=2112bec6f40c3398624fb69183c161eedba2b6502b08ecef5da6b1f807d67815"
 ],
 "retained-tail-occurrence-escape": [
 "compress attempt=1",
@@ -14994,7 +14994,7 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr compression_count=2",
-"attrs count=146 sha256=d371dcccb949c9de5d48483d7e2e859ccb2e8bed883c223f8062374ed0240362"
+"attrs count=147 sha256=cd92318a6e36e04bfe2919dd8983aebbb51574636be9a6af4181d285b1486e73"
 ],
 "route-unavailable": [
 "compress attempt=1",
@@ -15144,7 +15144,7 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr _sweep_budget_hold_until=1300.0",
-"attrs count=146 sha256=e6c2debd65227114929cbda2fe6e5e1a1f64d47fdc30aebcd0f248023423edc3"
+"attrs count=147 sha256=c203860456c00182b9e2d0143cb69a5901898ee83ade648cd60415e0a275f700"
 ],
 "route-unavailable-adopt-commit": [
 "compress attempt=1",
@@ -15372,7 +15372,7 @@
 "attr _survival_pass_observed=true",
 "attr _sweep_budget_hold_until=1300.0",
 "attr compression_count=1",
-"attrs count=146 sha256=bfd5ce78fb2391ec2bd2263975c87d6de300e938a0d88cedb5b0ca04a6318770"
+"attrs count=147 sha256=edfefaa541df3bbd02341757c97dd2bbeaee6be2e9c7e24524725ebf4aafeaca"
 ],
 "route-unavailable-full-tail": [
 "compress attempt=1",
@@ -15471,7 +15471,7 @@
 "attr _store=sha12/len=ea1402633a11/3476",
 "attr _survival_pass_observed=true",
 "attr _sweep_budget_hold_until=1300.0",
-"attrs count=146 sha256=ef903d77582909fd6a62a30eeb5b07d54d5f230065b777dc7b66af7b53a6c9ba"
+"attrs count=147 sha256=c006e30c0a5f36bec6c19ab844efd4d20c0ec45f9cc73bdc0476e337b8809d62"
 ],
 "selection-deferred-critical-False": [
 "compress attempt=1",
@@ -15637,7 +15637,7 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr compression_count=1",
-"attrs count=146 sha256=12ce9e1797ca77f2887266c6ea9c9b595f9af7312c6a18f8a745492c97a8522c"
+"attrs count=147 sha256=cd92e93b2b7b8fdcf92fc8eb6b708b83fd524c8473e13f1e7af5248402158cca"
 ],
 "selection-deferred-critical-True": [
 "compress attempt=1",
@@ -15803,7 +15803,7 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr compression_count=1",
-"attrs count=146 sha256=75facf4c3c2c4d13c04082374bbc0062817ae9f61afacb6fd1b78b8410d17d1e"
+"attrs count=147 sha256=6e03483fb830cd9c491307dacb9c546b0b350c36c2306f7508f9b55f0dde89dd"
 ],
 "selection-empty-filtered": [
 "compress attempt=1",
@@ -15866,7 +15866,7 @@
 "attr _no_progress_public_rows=sha12/len=d6453683c669/1491",
 "attr _pending_emission_candidates=[]",
 "attr _survival_pass_observed=true",
-"attrs count=146 sha256=30c814e8953edc275c61ffe993f022f85391ba5340fa021a8b2ddacafacd7ef3"
+"attrs count=147 sha256=3b6107cb68d81d00d34aab7babd3bb940aa4be7eb38031b6ea3cbee6b65e809c"
 ],
 "selection-objective-sweep": [
 "compress attempt=1",
@@ -15972,7 +15972,7 @@
 "attr _pending_emission_candidates=[]",
 "attr _store=sha12/len=25ee3a20c4e0/15841",
 "attr _survival_pass_observed=true",
-"attrs count=146 sha256=d3dbb4e878e21875af004a04d3f1e4a4090ce87180f10cfda73e0166b5b4811a"
+"attrs count=147 sha256=463f6254a0e3e6fdcce85d18d56c6902282cfec666b5fc6b23de80dad3621762"
 ],
 "selection-prepared-hidden": [
 "compress attempt=1",
@@ -16052,7 +16052,7 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr compression_count=1",
-"attrs count=146 sha256=45aab5d05e7bace6fd9a6bc336074fc8db56d28875ee757d5c2302469618bc50"
+"attrs count=147 sha256=67e8b2e76da6fad375b32d0366cf489d2feaad3274a49d185c4d89e5a7c92823"
 ],
 "selection-prepared-input-price-change": [
 "compress attempt=1",
@@ -16139,7 +16139,7 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr compression_count=1",
-"attrs count=146 sha256=dc5329abdf2db6114b8c4102a768cdc65cec1479b1bddbb0220246a056792be5"
+"attrs count=147 sha256=2ec93648b8b12f1e0ac0fbbe51730c30e1cc327f1c909f3a034522b51086cf20"
 ],
 "selection-prepared-match": [
 "compress attempt=1",
@@ -16252,7 +16252,7 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr compression_count=1",
-"attrs count=146 sha256=e04ca8abd0bcd29d8f280d0736b2ea4d36c57f28c9d56404ec76eaab79e61fa6"
+"attrs count=147 sha256=bc2bed9a07c608de992e21d920bde1a11eefdd50609cbdae53d775b757888d89"
 ],
 "selection-prepared-no-call": [
 "compress attempt=1",
@@ -16313,7 +16313,7 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr _sweep_budget_hold_until=1300.0",
-"attrs count=146 sha256=808eb0530b356d0da36bc9638ad4afcdf33b5be5682b563d249f43a10acc32ce"
+"attrs count=147 sha256=cf5690c0e0b1a4ff9e7c79c4cacd9d3aef11d00dfbed8a29a2a9fe28296c5491"
 ],
 "selection-prepared-overflow": [
 "compress attempt=1",
@@ -16381,7 +16381,7 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr compression_count=1",
-"attrs count=146 sha256=e73b0d604618a832da5a091f25634af1d98fe944c4ce35fc674ab0e4e0cd2169"
+"attrs count=147 sha256=a77686a8a998958219cef1652b817e279ea8a4e30c431b27919c5e204d56afa4"
 ],
 "selection-prepared-split": [
 "compress attempt=1",
@@ -16467,7 +16467,7 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr compression_count=1",
-"attrs count=146 sha256=8d6e87cbf31c1580c36e277090fe324169df1b5a78647d18ef2556d330de154c"
+"attrs count=147 sha256=895d2e33fa67837eba7765ac2bfe45126bb6bac6bfd38543f7e83825ce271275"
 ],
 "selection-pressure-sweep": [
 "compress attempt=1",
@@ -16674,7 +16674,7 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr compression_count=1",
-"attrs count=146 sha256=2231186ea9bd5b54945a19e9c2552d5e8dc891added1fdee48cfbbc3b071eca4"
+"attrs count=147 sha256=1c750b2f806a1fb906d381e72df2225918e1a7322bb73cb7d81050bae752da46"
 ],
 "selection-unattributed": [
 "compress attempt=1",
@@ -16828,7 +16828,7 @@
 "attr _survival_pass_observed=true",
 "attr _unattributed_leaf_warned=[[\"trace-conversation\",15]]",
 "attr compression_count=1",
-"attrs count=146 sha256=a89f1c6194531dcf85b64cfa3c7b546101538b95d11a4812259e0cb54a7bfcec"
+"attrs count=147 sha256=39d4dcd4b420eea8f1f86ad0bb2effba71c19eaefba487788378468905dbd323"
 ],
 "single-below-minimum-no-fit": [
 "compress attempt=1",
@@ -16970,7 +16970,7 @@
 "attr _pending_emission_candidates=[]",
 "attr _store=sha12/len=f8618c558404/25548",
 "attr _survival_pass_observed=true",
-"attrs count=146 sha256=dad2d6c276b7def3cb6c95c22881d345c4b8e50560acf59040a65d1116ef4b43"
+"attrs count=147 sha256=0400b06021b26b558efb3957dbe00c87d5aa6eb2f3de3a0d48c92e8b881b7d83"
 ],
 "single-small-backlog-yields": [
 "compress attempt=1",
@@ -17131,7 +17131,7 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr compression_count=1",
-"attrs count=146 sha256=12308c7736518a886b56e21fa3e2a5ad9d459cbf7ac6b49ddd1971a8c8a44956"
+"attrs count=147 sha256=7b8bcf63b6e6c7346c799bc0b3f3e205d2342374c10bba7a173bb8c33b07f4db"
 ],
 "stateless-bypass-missing": [
 "compress attempt=1",
@@ -17194,7 +17194,7 @@
 "attr _last_compression_noop_reason=\"LCM bypassed below threshold: stateless session\"",
 "attr _last_compression_status=\"noop\"",
 "attr _pending_emission_candidates=[]",
-"attrs count=146 sha256=772cfa782da1551c258dddf309c75bde87bf3eddef7f96839edf54b4c2e8a6af"
+"attrs count=147 sha256=b6f41815eaeb41ff7f29ec00cf731506a82f6826387155a4d5624856bbe6a013"
 ],
 "stateless-bypass-negative": [
 "compress attempt=1",
@@ -17257,7 +17257,7 @@
 "attr _last_compression_noop_reason=\"LCM bypassed below threshold: stateless session\"",
 "attr _last_compression_status=\"noop\"",
 "attr _pending_emission_candidates=[]",
-"attrs count=146 sha256=772cfa782da1551c258dddf309c75bde87bf3eddef7f96839edf54b4c2e8a6af"
+"attrs count=147 sha256=b6f41815eaeb41ff7f29ec00cf731506a82f6826387155a4d5624856bbe6a013"
 ],
 "stateless-bypass-zero": [
 "compress attempt=1",
@@ -17320,7 +17320,7 @@
 "attr _last_compression_noop_reason=\"LCM bypassed below threshold: stateless session\"",
 "attr _last_compression_status=\"noop\"",
 "attr _pending_emission_candidates=[]",
-"attrs count=146 sha256=772cfa782da1551c258dddf309c75bde87bf3eddef7f96839edf54b4c2e8a6af"
+"attrs count=147 sha256=b6f41815eaeb41ff7f29ec00cf731506a82f6826387155a4d5624856bbe6a013"
 ],
 "stop-hang-False-False-False": [
 "compress attempt=1",
@@ -17481,7 +17481,7 @@
 "attr _survival_pass_observed=true",
 "attr _sweep_budget_hold_turn_paced=true",
 "attr _sweep_budget_hold_until=1715.0",
-"attrs count=146 sha256=dc8461c41594ae46a0b4ee5fee416c6799028eed1a8266b0e5c67ea8a9639eae"
+"attrs count=147 sha256=c3f92d4e3afb0f5ab05926be877dbd70f7a119491f1b0a9f8c53b8f79104fd85"
 ],
 "stop-hang-False-False-True": [
 "compress attempt=1",
@@ -17640,7 +17640,7 @@
 "attr _store_complete_hole=null",
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
-"attrs count=146 sha256=e0127a6c912470575bfa14b6c8f9890558045df883f1cdcfd377dd03d8e5cc83"
+"attrs count=147 sha256=2885357782f8cc4d0954366ad32f52cfa64c8992cad1c8e951b40c95a13434f8"
 ],
 "stop-hang-False-True-False": [
 "compress attempt=1",
@@ -17780,7 +17780,7 @@
 "attr _store_complete_hole=null",
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
-"attrs count=146 sha256=17e69eb7b3d7ec5001b048a8bec066b37d706aaefcd1fcaf8d483a308ca441cd"
+"attrs count=147 sha256=4ab10025578c1a0ec0be144216ea6f3e48ffce975688dd2dae649d1af397e328"
 ],
 "stop-hang-False-True-True": [
 "compress attempt=1",
@@ -17920,7 +17920,7 @@
 "attr _store_complete_hole=null",
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
-"attrs count=146 sha256=6a9f2ec92df398d6a1f65c56be29729e95b3312c0946c20a596ec3f0779d5a1e"
+"attrs count=147 sha256=26e4efcfa9969510078f97514ad76fdc8aced8c92dfb25c6318cb7e4e41cfdf1"
 ],
 "stop-hang-True-False-False": [
 "compress attempt=1",
@@ -17963,7 +17963,7 @@
 "attr _pending_emission_candidates=[]",
 "attr _sweep_budget_hold_turn_paced=false",
 "attr _sweep_budget_hold_until=2131.0",
-"attrs count=146 sha256=9be201ebbc9a71d6ba7808c12340057734f965cbf5133be358211b19c802920d"
+"attrs count=147 sha256=5ada6f846c7f7c3cb751c3cb64461046be368bb16000c27b01b557647d8d6e82"
 ],
 "stop-hang-True-False-True": [
 "compress attempt=1",
@@ -18004,7 +18004,7 @@
 "message assistant 5af94fa49bf3/1266",
 "attr _foreground_budget=sha12/len=958f78f7b178/442",
 "attr _pending_emission_candidates=[]",
-"attrs count=146 sha256=33988ea5605124c9a568e2e613e78a93cd5b703b75bc51ac51378cc9c9ad079f"
+"attrs count=147 sha256=8904de151dde1e5f3d03785894234f0f53f3e31dd25231f7c8f859f4676f52e3"
 ],
 "stop-hang-True-True-False": [
 "compress attempt=1",
@@ -18037,7 +18037,7 @@
 "attr _no_progress_observed_tokens=250000",
 "attr _pending_emission_candidates=[]",
 "attr _sweep_budget_hold_turn_paced=false",
-"attrs count=146 sha256=d4e721303399e6606c07b122f5eb0b5d2528f28bc5a773b2321e0c0391fe8935"
+"attrs count=147 sha256=1477c2510eb4541b1a375ca5a42f084f2003caea4929bdb0b13a5c586e790204"
 ],
 "stop-hang-True-True-True": [
 "compress attempt=1",
@@ -18069,7 +18069,7 @@
 "attr _last_overflow_recovery_failed=true",
 "attr _no_progress_observed_tokens=250000",
 "attr _pending_emission_candidates=[]",
-"attrs count=146 sha256=572b63b58e58015bc0da2b6dde5f9dc56275e6413b770c3bf0bd8f6bf19bc378"
+"attrs count=147 sha256=9bfa4c1f43f72a6e1af640f6e556890e87466d0cd10ab725733bac64474dfbaa"
 ],
 "stop-overflow-no-leaf": [
 "compress attempt=1",
@@ -18165,7 +18165,7 @@
 "attr _pending_emission_candidates=[]",
 "attr _store=sha12/len=ea1402633a11/3476",
 "attr _survival_pass_observed=true",
-"attrs count=146 sha256=2584ee3029b2ce4bc54307ddfe8757fc1a8584b82c3f1b2694fcc07fa3fe828c"
+"attrs count=147 sha256=2c1c043e5d4ede7d2a9346212a2bec4d218a0f9d3b4ae011584d7583a064ec99"
 ],
 "stop-reason-cleared": [
 "compress attempt=1",
@@ -18262,7 +18262,7 @@
 "attr _no_progress_public_rows=sha12/len=3dace5636f07/21060",
 "attr _pending_emission_candidates=[]",
 "attr _survival_pass_observed=true",
-"attrs count=146 sha256=7809c59dd5b8f63b249a74cb19cf63e7a5f3d1772fc3bab161df0f476544b4ac"
+"attrs count=147 sha256=be85fca9972199909d23ed3f1302a7e8cae962f0eab98a4bffd0bd1f9a274385"
 ],
 "stop-reason-retained": [
 "compress attempt=1",
@@ -18410,7 +18410,7 @@
 "attr _store_complete_hole=null",
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
-"attrs count=146 sha256=149d5b2c36f7d57858d306adeba8051e44907e8767bd802136ec3545d35a5e9c"
+"attrs count=147 sha256=b76088fb0ed809ec8e38fdb342a1d81df3e8b14cdab0bb58ce20cf3823ac55f3"
 ],
 "stop-reason-retained-escape": [
 "compress attempt=1",
@@ -18603,7 +18603,7 @@
 "attr _survival_pass_observed=true",
 "attr _unattributed_leaf_warned=[[\"trace-conversation\",4]]",
 "attr compression_count=1",
-"attrs count=146 sha256=d55ba286df8d8b0f2f791b790cd0747c3770201038df0345b4017c3f0cc9697a"
+"attrs count=147 sha256=eeccaca2175806135595e65bde81f5a1f3332ff575a2483a2d1a1e29bb24e1fb"
 ],
 "stop-reason-unattributed": [
 "compress attempt=1",
@@ -18758,7 +18758,7 @@
 "attr _survival_pass_observed=true",
 "attr _unattributed_leaf_warned=[[\"trace-conversation\",15]]",
 "attr compression_count=1",
-"attrs count=146 sha256=ad2c1a135eb56f80a802fa9c56387899d35653f27109430133ad7226e867e6bf"
+"attrs count=147 sha256=522a2b51fbe326f962999165c7e03f3c393c8721e867a9e09422c53dc31298c3"
 ],
 "stop-refused-restore": [
 "compress attempt=1",
@@ -18867,7 +18867,7 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr _sweep_budget_hold_until=1300.0",
-"attrs count=146 sha256=43ef90d298cd3f020bbd8fc6253782934514bb38ea5382f58bbfeb49aa94e7bc"
+"attrs count=147 sha256=0e36aa0a4785e20fb8247f4712c3f7ae4b0b4702b94e143b2da340ffc76e9d0a"
 ],
 "stop-rejection-after-leaf": [
 "compress attempt=1",
@@ -19049,7 +19049,7 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr compression_count=1",
-"attrs count=146 sha256=68ff7936daaec1e37e2e10564a69001695b3813703d6a4e2595a2d2d5701169b"
+"attrs count=147 sha256=288f09b543f809435db0cf0b61f58035d57bbd4f5af7525442749407f65c3a7a"
 ],
 "stop-resumed-anchor": [
 "compress attempt=1",
@@ -19102,7 +19102,7 @@
 "attr _no_progress_proof_fingerprint=null",
 "attr _pending_emission_candidates=sha12/len=7d75449c34c6/416",
 "attr _survival_pass_observed=true",
-"attrs count=146 sha256=ccb48ea1289c3f08ec95cceb230ab60b265c007a6dbf90b27aceecdc543797cc"
+"attrs count=147 sha256=f97e72671b97dd8e192c97d35e77585c9c6b9211b76c7c65bab1e09efb35f7a8"
 ],
 "stop-route-after-leaf": [
 "compress attempt=1",
@@ -19280,7 +19280,7 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr compression_count=1",
-"attrs count=146 sha256=5ce3d40fbf905075e8c73a5116639f466e040a3e91192201088359d718e135aa"
+"attrs count=147 sha256=09b14175481814d2e2b6ec5a08cc2ba875388684a5892dd80f9321d7c30e00d1"
 ],
 "stop-scaffold-equal": [
 "compress attempt=1",
@@ -19375,7 +19375,7 @@
 "attr _no_progress_public_rows=sha12/len=cfd1777acbed/20979",
 "attr _pending_emission_candidates=[]",
 "attr _survival_pass_observed=true",
-"attrs count=146 sha256=7c23096d24a65badabb59e7afd0fafd6ae167277c9678fd9f9eda54e0dd38d89"
+"attrs count=147 sha256=70fd60fb43bd0e2106f04244a87b2134db5d0d9a6b4df495215a38f9afb1aba8"
 ],
 "stub-first-exit": [
 "compress attempt=1",
@@ -19538,7 +19538,7 @@
 "attr _store=sha12/len=acd66f87830b/35604",
 "attr _stub_first_exit_now=sha12/len=7733f420c79b/84",
 "attr _survival_pass_observed=true",
-"attrs count=146 sha256=92ab72fdf2d2496674d2b4e286ae64e7aa6e56f92783471b03bdcb1e81f6adc7"
+"attrs count=147 sha256=d6a9e2abf33d77c67840535daaa13fc476c6a8491d4fe351199039c3887a8319"
 ],
 "sweep-budget-entry": [
 "compress attempt=1",
@@ -19681,7 +19681,7 @@
 "attr _store=sha12/len=78abcdec3f42/25548",
 "attr _survival_pass_observed=true",
 "attr _sweep_budget_hold_until=1721.0",
-"attrs count=146 sha256=d6347cf411f849b50703754fe39bb3e200131fba7af71d75c1703af149ac5f8d"
+"attrs count=147 sha256=71463c04a79a3bcb2a81dddfc75ed00acd58ff3fe5152d0307e1ff6b81272fda"
 ],
 "sweep-drain-condense": [
 "compress attempt=1",
@@ -19892,7 +19892,7 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr compression_count=1",
-"attrs count=146 sha256=dd8b440b11037eed0a5a4fc9afef8ca96e9f9a2dbf08268bf3fe58a6741d03a4"
+"attrs count=147 sha256=8588aa909e4cd8097ec26c39e29961b088b3bfb7aa1d64d2831402da530265c4"
 ],
 "sweep-fresh-tail-yield": [
 "compress attempt=1",
@@ -20098,7 +20098,7 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr compression_count=1",
-"attrs count=146 sha256=2231186ea9bd5b54945a19e9c2552d5e8dc891added1fdee48cfbbc3b071eca4"
+"attrs count=147 sha256=1c750b2f806a1fb906d381e72df2225918e1a7322bb73cb7d81050bae752da46"
 ],
 "sweep-pass-budget": [
 "compress attempt=1",
@@ -20542,7 +20542,7 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr compression_count=1",
-"attrs count=146 sha256=dab950e8cb8fe89515e9a705e00416a240325d7edd51e9548ceee82aaddd4afc"
+"attrs count=147 sha256=c1a303cdaedcc2e8f52af7b5e034b267ce06fdfae2ae2ba4751c18da95043560"
 ],
 "sweep-pre-leaf-condensation": [
 "compress attempt=1",
@@ -20768,7 +20768,7 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr compression_count=1",
-"attrs count=146 sha256=a3ebba975b3c7df0c1de97ea778f62b6155063a4d927b152eee6e168f92d158b"
+"attrs count=147 sha256=7231f4eb745f76ebcd5a424da65f653dda5d97be4cce6f418550aee45ef28637"
 ],
 "sweep-stub-first-exit": [
 "compress attempt=1",
@@ -20932,7 +20932,7 @@
 "attr _store=sha12/len=acd66f87830b/35604",
 "attr _stub_first_exit_now=sha12/len=7733f420c79b/84",
 "attr _survival_pass_observed=true",
-"attrs count=146 sha256=b18a7ecffe1c0bc05a6b1a781d1edd7548e1e4a2243d5468c22429e73c59376f"
+"attrs count=147 sha256=25bbfcca0402a3324cea6c7fec7fe570b748336c8f177e4e3d9590be28942152"
 ],
 "sweep-tail-drained": [
 "compress attempt=1",
@@ -21033,7 +21033,7 @@
 "attr _pending_emission_candidates=[]",
 "attr _store=sha12/len=ea1402633a11/3476",
 "attr _survival_pass_observed=true",
-"attrs count=146 sha256=09c691eb634a7f8ea05fa5845c0534595c7883d40027052ac5461e3417d1d994"
+"attrs count=147 sha256=ab80326418385b46f0fe41bcc8562a2943ae6addbfb622bc9663d9061ea5d4f5"
 ],
 "tool-pair-groups": [
 "compress attempt=1",
@@ -21229,7 +21229,7 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr compression_count=1",
-"attrs count=146 sha256=4eb9d2e9beeb387a69901c013cb27ae6152a3329d562d6c4f2e3d42e425094a6"
+"attrs count=147 sha256=ceac809fd6baf0a7b26031dbbbae37a347d2e32df71dcd5ce0a4fb16293b35de"
 ],
 "unattributed-rotated-history": [
 "compress attempt=1",
@@ -21379,7 +21379,7 @@
 "attr _survival_pass_observed=true",
 "attr _unattributed_leaf_warned=[[\"trace-conversation\",15]]",
 "attr compression_count=1",
-"attrs count=146 sha256=e2cc232e122db1457b5ce2fb196f8fae2f388f531a450ef3490262e256b9252c"
+"attrs count=147 sha256=648bbe93e0c2561469ff4cf99f4f23bc87a40486ce55005208aac50bbdcc70d8"
 ],
 "unknown-window-default-target": [
 "compress attempt=1",
@@ -21551,7 +21551,7 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr compression_count=1",
-"attrs count=146 sha256=c49eac4cc74291d6b9b77b2f312b58411beac5ab298f3d844127ab9a3c00dba3"
+"attrs count=147 sha256=e903a1e0889a521612e72c8ef65bdfc324cde8ad273518d1296460df549969b2"
 ],
 "unthresholded-default-target": [
 "compress attempt=1",
@@ -21722,6 +21722,6 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr compression_count=1",
-"attrs count=146 sha256=a57d4186ce03bed13322bf54528c5432aa59852a7e9d4388150cbbc136a9e88e"
+"attrs count=147 sha256=f2a4da3875bc07148a8e20dc1318464f95d9510e037c3fa328b4db7453352b70"
 ]
 }

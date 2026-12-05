@@ -177,6 +177,7 @@ class _CompressionState:
     recovery_assembly_cap: Optional[int] = None
     working_messages: List[Dict[str, Any]] = field(default_factory=list)
     replayed_head_parts: List[Dict[str, Any]] = field(default_factory=list)
+    synthesized_head_ids: set[int] = field(default_factory=set)
     ingest_cleanup_changed_active_context: bool = False
     fit_would_strand: bool = False
     anchor_source_messages: List[Dict[str, Any]] = field(default_factory=list)
@@ -2698,6 +2699,7 @@ class CompactionMixin:
         # replay-safe view so quarantined assistant loops do not enter summaries
         # or provider context after the durable row has been written.
         span_started = time.monotonic()
+        prior_carry = self._load_compression_carry_ranges() if self._compression_boundary_ingest_pending else ()
         try:
             state.working_messages = self._ingest_messages(messages, **({"host_pairs": host_pairs} if host_pairs else {}))
             self._record_ingest_success()
@@ -2706,10 +2708,25 @@ class CompactionMixin:
         if self._compress_binding_changed():
             return "return", messages
         self._snapshot_compression_input(getattr(self._thread_context, "compress_refusal", None))
+        replay_messages = state.working_messages
+        recovered_sources = []
         state.working_messages = self._without_known_head_copies(
-            state.working_messages, resolve_uids=True, replayed_head_parts=state.replayed_head_parts,
+            replay_messages, resolve_uids=True, replayed_head_parts=state.replayed_head_parts,
+            recovered_sources=recovered_sources,
         )
+        if prior_carry and recovered_sources:
+            # Empty-child ingest can trim the original from carry when the host only
+            # showed its copy. The copy proof restores that occurrence's prior coverage.
+            self._register_identity_anchor_carry(
+                source for source, _ in recovered_sources
+                if source["session_id"] != self._session_id and self._identity_anchor_owned(source, prior_carry)
+            )
         if state.replayed_head_parts:
+            budget = getattr(self._thread_context, "foreground_budget", None)
+            if budget is not None:
+                budget.replayed_head_parts = state.replayed_head_parts
+            replay_ids = {id(row) for row in replay_messages}
+            state.synthesized_head_ids = {id(row) for row in state.replayed_head_parts} - replay_ids
             # A cleanup-only return can emit the reconstructed head without
             # assembly. Bind that exact occurrence for the next host replay.
             self._pending_emission_candidates = [
@@ -3204,9 +3221,9 @@ class CompactionMixin:
             state.no_call_only, adopt_before_stop = True, False
         if drops:
             scaffold = state.working_messages[leaf.leading_anchor_count:leaf.candidate_start]
-            if replayed_head_ids:
-                # The reconstructed heads have no raw source to exclude.
-                scaffold = [row for row in scaffold if id(row) not in replayed_head_ids]
+            if state.synthesized_head_ids:
+                # Only a synthesized head has no durable row to exclude.
+                scaffold = [row for row in scaffold if id(row) not in state.synthesized_head_ids]
             if scaffold or not replayed_head_ids:
                 leaf.publication_excluded_store_ids.extend(self._get_store_ids_for_messages(scaffold))
             state.dropped_replayed_scaffold_messages = True
