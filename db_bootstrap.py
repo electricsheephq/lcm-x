@@ -2990,11 +2990,25 @@ def _run_background_integrity_scan(
             # Dispatch committed the claim in this database before starting the
             # thread, so a missing metadata table means the path now leads to a
             # different database (#3330): leave it to its initializer and create
-            # nothing. A missing claim alone is no reason to skip: a repair right
-            # after dispatch clears it, and drift evidence must still publish.
-            # The fence below keeps a stale 'pass' out.
+            # nothing.
             if not get_existing_table_names(scan_conn, ("metadata",)):
                 return
+            # Record the claim again before scanning, without creating the
+            # table. A repair that ran after dispatch (the throttled startup
+            # trigger repair) cleared it; claiming again orders this scan after
+            # that repair, so its pass may publish. A repair during the scan
+            # clears the claim again, and the fence below keeps that pass out.
+            # The value is the dispatch's, so the staleness window still counts
+            # from dispatch and a crash mid-scan stays detectable cross-process.
+            scan_conn.execute(
+                """
+                INSERT INTO metadata(key, value)
+                VALUES(?, ?)
+                ON CONFLICT(key) DO UPDATE SET value = excluded.value
+                """,
+                claim_args,
+            )
+            scan_conn.commit()
             result = check_external_content_fts_integrity(scan_conn, spec)
         finally:
             scan_conn.close()
@@ -3091,9 +3105,11 @@ def _dispatch_background_integrity_scan(
             # stamp the marker. The bind returns fast without a duplicate scan.
             return True
         # Durably claim the scan cross-process BEFORE starting the thread. The
-        # worker verifies this stamp on its own connection. A second process
-        # racing ``ensure_external_content_fts`` sees the committed stamp and
-        # skips the duplicate deep scan (F6). The claim waits only
+        # spawned thread stamps ``scan_started_at`` on its own connection, but
+        # ``thread.start()`` returns before that stamp is committed — a second
+        # process racing ``ensure_external_content_fts`` in that window would read
+        # no stamp and dispatch a duplicate deep scan (F6). Writing the stamp here
+        # under BEGIN IMMEDIATE closes that window. The claim waits only
         # briefly: this runs inside plugin register(), which Hermes abandons
         # after plugins.load_timeout_seconds (#622). When another writer (often
         # a running deep scan) holds the lock, skip the check for this open; the
