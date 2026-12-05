@@ -141,14 +141,13 @@ copy-paste setups per agent type. Externalization and temporal rollups are on by
 ## Project status
 
 This tree is
-[`v0.31.1`](https://github.com/electricsheephq/lcm-x/releases/tag/v0.31.1)
-(plugin `hermes-lcm-x`, engine `lcm-x`), a patch release on [`v0.31.0`](https://github.com/electricsheephq/lcm-x/releases/tag/v0.31.0),
-first tagged as the `v0.31.1-rc1` release candidate. The [releases page](https://github.com/electricsheephq/lcm-x/releases) marks the latest stable release.
-Compaction no longer stalls after a pass escapes more retained rows than its memo keeps (#2819), and with background
-leaf preparation on (off by default), prepared leaves match more often, and the rare row orders of #3191 no longer leave a user's message out of both the summary and the view.
-From `v0.31.1-rc2`, rows a summary skipped are covered before the gateway frontier passes them (#1250; one #1250 shape
-remains; see the notes), and a user can reset a window an earlier build left stuck with `/lcm doctor repair stuck-window`:
-a dry run, then apply (#3211).
+[`v0.31.2`](https://github.com/electricsheephq/lcm-x/releases/tag/v0.31.2)
+(plugin `hermes-lcm-x`, engine `lcm-x`), a patch release on [`v0.31.1`](https://github.com/electricsheephq/lcm-x/releases/tag/v0.31.1),
+first tagged as the `v0.31.2-rc1` release candidate. The [releases page](https://github.com/electricsheephq/lcm-x/releases) marks the latest stable release.
+A compaction pass no longer adds a summary whose source rows are all still in view, which made the prompt grow (#1162),
+and an install whose cloud embedding provider has a registered chunk profile embeds message chunks automatically and
+catches up by itself (#2898). Voyage chunk requests respect the 32,000-token document limit (#3232), and with background
+preparation on (off by default), summary merges can be prepared between turns.
 See [project status](docs/project-status.md) for the release summary,
 the disclosed qualification decisions and current work.
 It requires Hermes 0.21.3 or newer (#1080). It carries
@@ -346,11 +345,11 @@ Expected signals:
 - the normal available-skills index includes `hermes-lcm`; current hosts can
   also resolve the explicit plugin-qualified skill `hermes-lcm-x:hermes-lcm`
 
-Example output for v0.31.1 from a host that registers all 16 tools and lists only LCM-X, with all three opt-in flags enabled:
+Example output for v0.31.2 from a host that registers all 16 tools and lists only LCM-X, with all three opt-in flags enabled:
 
 ```text
 Plugins (1):
-  ✓ hermes-lcm-x v0.31.1 (16 tools)
+  ✓ hermes-lcm-x v0.31.2 (16 tools)
 
 Provider Plugins:
   Context Engine: lcm-x
