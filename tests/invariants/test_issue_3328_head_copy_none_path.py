@@ -143,6 +143,54 @@ def test_capped_addressed_carrier_preserves_older_turn(rotation, cap):
     assert count_messages_tokens(assembled) <= cap
 
 
+@pytest.mark.parametrize("uid_mode", ["on"], indirect=True)
+@pytest.mark.parametrize("rotation", ["address", "address_stamped"], indirect=True)
+@pytest.mark.parametrize("forced", [False, True], ids=["ordinary", "forced"])
+@pytest.mark.parametrize("original_first", [True, False], ids=["original-before", "original-after"])
+def test_capped_visible_original_preserves_older_exchange(rotation, forced, original_first):
+    engine, head, original, carrier = rotation
+    older = [{"role": "user", "content": "Older question zz?"},
+             {"role": "assistant", "content": "Previous reply."}]
+    original_row = original if original_first else {"role": "user", "content": original["content"]}
+    pair = [original_row, carrier] if original_first else [carrier, original_row]
+    view = [*older, pair[0], {"role": "assistant", "content": "Reply to the first row."}, pair[1],
+            {"role": "assistant", "content": "Reply to the later row."},
+            {"role": "user", "content": "Fresh question?", "timestamp": 400},
+            {"role": "assistant", "content": "Fresh reply."}]
+    cap = count_message_tokens(carrier) + 120
+    assembled = engine._assemble_context(
+        None, deepcopy(view), assembly_cap_override=cap, stub_over_cap_tool_results=forced, persist=False,
+    )
+
+    assert _occurrences(assembled, *older) == (1, 1)
+    assert _occurrences(assembled, head, original) == (1, 1)
+    assert count_messages_tokens(assembled) <= cap
+
+
+@pytest.mark.parametrize("uid_mode", ["unset", "on"], indirect=True)
+@pytest.mark.parametrize("rotation", ["address"], indirect=True)
+@pytest.mark.parametrize("forced", [False, True], ids=["ordinary", "forced"])
+@pytest.mark.parametrize("cap", [1200, 1300])
+def test_capped_addressed_carrier_preserves_both_summary_parts(rotation, forced, cap):
+    engine, head, original, carrier = rotation
+    covered = [_append(engine, row) for row in _turn("Other covered span", 250)]
+    node_id = engine._dag.add_node(SummaryNode(
+        session_id="child", summary="Other summary part qq " + "lorem ipsum " * 60,
+        token_count=1, source_token_count=1, source_ids=covered,
+    ))
+    second_part = {"content": _summary_part_text(engine._dag.get_node(node_id))}
+    view = [{"role": "user", "content": "Older question zz?"}, {"role": "assistant", "content": "Older reply."},
+            carrier, {"role": "assistant", "content": "Earlier reply."},
+            {"role": "user", "content": "Fresh question?"}, {"role": "assistant", "content": "Fresh reply."}]
+    assembled = engine._assemble_context(
+        None, deepcopy(view), assembly_cap_override=cap, stub_over_cap_tool_results=forced, persist=False,
+    )
+
+    assert _occurrences(assembled, head, second_part) == (1, 1)
+    assert _occurrences(assembled, view[0], view[-2]) == (1, 1)
+    assert count_messages_tokens(assembled) <= cap
+
+
 def test_host_return_sanitizer_remains_replayable(rotation, tmp_path):
     engine, head, original, carrier = rotation
     carrier = {**carrier, "timestamp": original["timestamp"]}
@@ -352,7 +400,8 @@ def test_distinct_later_user_turn(rotation, later_kind, monkeypatch, record_prop
     assert counts == (expected, expected)
     for rows in (assembled, prompt):
         assert any(later["content"] in row["content"] for row in rows)
-    assert projected_carriers == ["store_id" not in carrier]
+    # Addressed carriers get a carrier-free pass first and are too large in the second pass.
+    assert projected_carriers == ([False, False] if "store_id" in carrier else [True])
     assert limited_counts[0] == 1
     assert all(any(row["content"] == fresh["content"] for row in limited) for fresh in view[-2:])
 
