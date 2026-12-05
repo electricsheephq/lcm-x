@@ -420,8 +420,13 @@ OBSERVED_ATTRIBUTES = (
     "_compress_host_rows_consumed",
     "_compress_lcm_bypassed_session",
     "_compress_occurrences",
+    "_compress_owner_depth",
     "_compress_run",
+    "_compression_attempt_generation",
     "_compression_boundary_ingest_pending",
+    "_compression_cancelled_check_owner",
+    "_compression_telemetry_seed",
+    "_compression_working_attempt_generation",
     "_config",
     "_context_aware_leaf_cap",
     "_conversation_id",
@@ -464,6 +469,7 @@ OBSERVED_ATTRIBUTES = (
     "_last_compression_noop_reason",
     "_last_compression_status",
     "_last_condensation_suppressed_reason",
+    "_last_deadline_yield",
     "_last_gate_tokens",
     "_last_hidden_backlog",
     "_last_leaf_content_filter_error",
@@ -517,6 +523,8 @@ OBSERVED_ATTRIBUTES = (
     "_select_oldest_leaf_chunk",
     "_serialize_messages_with_clip",
     "_session_id",
+    "_session_owner_backoff",
+    "_session_owner_warning_keys",
     "_should_force_overflow_recovery",
     "_should_run_deferred_maintenance",
     "_start_sweep_budget_hold",
@@ -549,6 +557,8 @@ OBSERVED_ATTRIBUTES = (
     "_thread_context",
     "_thread_context_session_id",
     "_unattributed_leaf_warned",
+    "_walk_reruns",
+    "_walk_seconds",
     "_working_leaf_chunk_tokens",
     "_write_generated_ignored_placeholder_hash_counts",
     "_write_generated_ignored_placeholder_hash_ordinals",
@@ -874,6 +884,8 @@ def state(engine: Any, canonical: Canonical) -> dict[str, Any]:
         if name in THREAD_LOCAL_ATTRIBUTES:
             continue
         value = observed_attribute(engine, name)
+        if name in {"_session_owner_backoff", "_session_owner_warning_keys"} and not value:
+            continue  # No competing-window state before an ownership refusal.
         if name == REFUSED_INPUT and value is None:
             continue
         if name == "_store":

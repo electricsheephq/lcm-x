@@ -22,14 +22,18 @@ import copy
 import hashlib
 import json
 import re
+import sqlite3
 import sys
 import threading
+import time
+from bisect import bisect_left
 from collections import Counter
 from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Mapping, Optional
 
+from .aux_session import _DELEGATE_SOURCE
 from .config import host_message_uid_mode, identity_anchor_enabled, uid_recognition_enabled
 # Keep this facade: runtime callers and patch seams resolve projection here.
 from .emission_projection import (
@@ -64,6 +68,10 @@ from .ingest_protection import (
     recover_hermes_persisted_output_with_file_stat,
     redact_sensitive_value,
 )
+from .lifecycle_state import (
+    COMPACTION_COMMIT_PROOF_METADATA_PREFIX as _COMPACTION_COMMIT_PROOF_METADATA_PREFIX,
+)
+from .lifecycle_state import reowned_emission_prefix, reowned_session_rows_key
 from .message_content import canonical_value, normalize_content_value, text_content_for_pattern_matching
 from .sanitize import _clean_active_assistant_message
 from .store import _normalize_observed_at
@@ -182,7 +190,6 @@ _OOB_DURABILITY_SCAN_LIMIT = 512
 _COMPACTED_ACTIVE_REPLAY_METADATA_PREFIX = "compacted_active_replay_snapshot_digests"
 _SESSION_END_REPLAY_METADATA_PREFIX = "session_end_replay_snapshot_digests"
 _NATIVE_RECOVERY_REPLAY_METADATA_PREFIX = "native_recovery_replay_snapshot_digests"
-_COMPACTION_COMMIT_PROOF_METADATA_PREFIX = "compaction_commit_proof"
 # Version 3 hashes proof identities (_proof_user_identity). A version-2 (rc3)
 # proof hashed exact identities and is still verified with them. Version 4 adds
 # descriptors; legacy versions never authorize generated-span removal.
@@ -284,6 +291,55 @@ def _contains_identity_window(
     )
 
 
+def _identity_window_positions(
+    haystack: list[tuple[str, str, str, str, str]],
+) -> dict[str, list[int]]:
+    """Positions of each ``tool_call_id`` (identity field 2) in ``haystack``, ascending."""
+    positions: dict[str, list[int]] = {}
+    for index, identity in enumerate(haystack):
+        positions.setdefault(identity[2], []).append(index)
+    return positions
+
+
+def _contains_anchored_identity_window(
+    haystack: list[tuple[str, str, str, str, str]],
+    needle: list[tuple[str, str, str, str, str]],
+    literal_prefix: list[tuple[str, str, str, str, str]] | None,
+    anchor: int,
+    positions: dict[str, list[int]],
+) -> bool:
+    """``_contains_identity_window`` restricted to the starts aligned on ``needle[anchor]`` (#2924).
+
+    Any matching window has, at ``anchor``, a row equal to the anchor's literal or admissible form,
+    so its ``tool_call_id`` is one of those two forms' ids. ``positions`` (from
+    ``_identity_window_positions(haystack)``) yields exactly those starts, and each one runs the
+    same comparison as the full scan, so the answer is the full scan's.
+    """
+    if not needle or len(needle) > len(haystack):
+        return False
+    width = len(needle)
+    if not 0 <= anchor < width or (literal_prefix and len(literal_prefix) != width):
+        return _contains_identity_window(haystack, needle, literal_prefix)
+    last_start = len(haystack) - width
+    keys = {needle[anchor][2]}
+    if literal_prefix:
+        keys.add(literal_prefix[anchor][2])
+    starts = sorted({
+        position - anchor
+        for key in keys
+        for position in positions.get(key, ())
+        if 0 <= position - anchor <= last_start
+    })
+    if not literal_prefix or literal_prefix == needle:
+        return any(haystack[start : start + width] == needle for start in starts)
+    return any(
+        ReconcileMixin._matches_store_tail_suffix(
+            haystack[start : start + width], needle, literal_prefix,
+        )
+        for start in starts
+    )
+
+
 def _has_lossy_redacted_identity(identity: tuple[str, str, str, str, str]) -> bool:
     """True when redaction collapsed any matched half of a replay identity.
 
@@ -353,6 +409,88 @@ class _ReplayProjectionRow:
     quarantined_identity: bool
 
 
+def _walk_snapshot_fields(msg: Dict[str, Any]) -> tuple:
+    """A row's replay-identity fields for the walk facts' re-read (#2924 T1-657). A list (structured parts,
+    tool calls) is kept as canonical JSON, so an in-place change, including a type change such as 1 to true,
+    is seen; a scalar is kept with its type. Raises when a list cannot be encoded."""
+    return tuple(
+        ("json", json.dumps(value, sort_keys=True, ensure_ascii=False, separators=(",", ":")))
+        if type(value) is list else (type(value), value)
+        for value in map(msg.get, _REPLAY_IDENTITY_FIELDS)
+    )
+
+
+@dataclass(eq=False, repr=False)
+class _WalkProjection:
+    """Whole-list projection facts for one restart walk (#2924 part 2b).
+
+    Built once when no ignore pattern is configured and no row can be a ledger-checked ignored
+    placeholder, so each row's projection depends on the row alone. Candidate ``k`` is the prefix
+    ``messages[:k]``; its lists are the leading entries below ``k`` (positions ascending), handed out
+    as buffers truncated in place because the walk's cursor only descends.
+    """
+
+    digit_limit: int
+    vis_pos: list[int]
+    vis_msgs: list[Dict[str, Any]]
+    vis_ids: list[tuple[str, str, str, str, str]]
+    lit_vis: list[tuple[str, str, str, str, str]]
+    np_pos: list[int]
+    np_msgs: list[Dict[str, Any]]
+    np_ids: list[tuple[str, str, str, str, str]]
+    lit_np: list[tuple[str, str, str, str, str]]
+    first_quarantined: int
+    np_marker_idx: list[int]
+    np_marker_text: list[str]
+    np_first_lossy: int
+    np_anchor_idx: list[int]
+    np_user_idx: list[int]
+    buffers: list[list] = field(default_factory=list)
+    buffer_counts: tuple[int, int] = (-1, -1)
+    # T1-657: each row's replay-identity fields as the facts read them (identity first, then equality).
+    snapshot: list[tuple[Dict[str, Any], tuple]] = field(default_factory=list)
+
+    def rows_same(self) -> bool:
+        """True when every row the facts read still has the fields they read (one O(n) pass)."""
+        try:
+            return all(_walk_snapshot_fields(msg) == fields for msg, fields in self.snapshot)
+        except Exception:  # a field that cannot be encoded now (or changed while read): treat it as changed
+            return False
+
+    def rows_unchanged(self) -> bool:
+        """``rows_same`` under the digit limit the facts were built with (the check after a walk)."""
+        return sys.get_int_max_str_digits() == self.digit_limit and self.rows_same()
+
+    def counts(self, cursor: int) -> tuple[int, int]:
+        return bisect_left(self.vis_pos, cursor), bisect_left(self.np_pos, cursor)
+
+    def lists(self, vc: int, nc: int) -> list[list]:
+        """[visible, visible ids, literal visible, identity msgs, identity ids, literal identity]."""
+        if not self.buffers or vc > self.buffer_counts[0] or nc > self.buffer_counts[1]:
+            self.buffers = [list(self.vis_msgs), list(self.vis_ids), list(self.lit_vis),
+                            list(self.np_msgs), list(self.np_ids), list(self.lit_np)]
+        for index, buffer in enumerate(self.buffers):
+            del buffer[(vc if index < 3 else nc):]
+        self.buffer_counts = (vc, nc)
+        return self.buffers
+
+    def anchor_indexes(self, nc: int) -> list[int]:
+        return self.np_anchor_idx[: bisect_left(self.np_anchor_idx, nc)]
+
+    def has_user_between(self, after: int, nc: int) -> bool:
+        index = bisect_left(self.np_user_idx, after + 1)
+        return index < len(self.np_user_idx) and self.np_user_idx[index] < nc
+
+    def has_marker(self, nc: int) -> bool:
+        return bool(self.np_marker_idx) and self.np_marker_idx[0] < nc
+
+    def marker_texts(self, nc: int):
+        for index, text in zip(self.np_marker_idx, self.np_marker_text):
+            if index >= nc:
+                return
+            yield text
+
+
 @dataclass(eq=False, repr=False)
 class _TailReplayRun:
     """Stack-local inputs and prepared identities for one tail replay scan."""
@@ -394,9 +532,22 @@ class _TailReplayRun:
         tuple[str, str, str, str, str], tuple[str, str, str, str, str]
     ] = field(default_factory=dict, init=False)
     generationless_sanitized_tail: list[tuple[str, str, str, str, str]] | None = field(default=None, init=False)
+    # #2924: tool_call_id -> positions, built once per walk for each tail the window search reads.
+    window_positions: dict[int, tuple[list, int, dict[str, list[int]]]] = field(default_factory=dict, init=False)
+
+    def tail_window_positions(self, haystack: list[tuple[str, str, str, str, str]]) -> dict[str, list[int]]:
+        entry = self.window_positions.get(id(haystack))
+        if entry is None or entry[0] is not haystack or entry[1] != len(haystack):
+            entry = (haystack, len(haystack), _identity_window_positions(haystack))
+            self.window_positions[id(haystack)] = entry
+        return entry[2]
 
     scaffold_positions: list[int] = field(init=False)
     projection_rows: dict[int, _ReplayProjectionRow] = field(default_factory=dict, init=False)
+    # #2924 2b: None until built; False when a row's projection may read live state (2959's loop runs).
+    walk_projection: Any = field(default=None, init=False)
+    walk_facts: Any = field(default=None, init=False)  # the facts once built, kept if the walk switches to the loop
+    walk_facts_stale: bool = field(default=False, init=False)  # a row the facts read had changed by that switch
     projection_visible: list[Dict[str, Any]] = field(default_factory=list, init=False)
     projection_identity_messages: list[Dict[str, Any]] = field(default_factory=list, init=False)
     projection_visible_prefix: list[tuple[str, str, str, str, str]] = field(default_factory=list, init=False)
@@ -435,6 +586,7 @@ class _TailReplayCandidate:
     candidate_visible_prefix: list[tuple[str, str, str, str, str]] = field(init=False)
     candidate_prefix: list[tuple[str, str, str, str, str]] = field(init=False)
     literal_prefix: list[tuple[str, str, str, str, str]] = field(init=False)
+    walk_counts: tuple[int, int] | None = None  # #2924 2b: (visible, identity) counts on the walk projection
     matches_sanitized_tail: bool = field(init=False)
     matches_raw_tail: bool = field(init=False)
     has_durable_compacted_snapshot_replay: bool = field(init=False)
@@ -469,6 +621,8 @@ class _StoreCursorRun:
     messages: List[Dict[str, Any]]
     session_count: int
     allow_session_end_replay_proof: bool
+    ingest_drop_decisions: Callable[[], list[bool]] | None = None
+    original_messages: List[Dict[str, Any]] | None = None
     tail_limit: int = field(init=False)
     stored_tail: List[tuple[str, str, str, str, str]] = field(init=False)
 
@@ -2139,9 +2293,101 @@ class ReconcileMixin:
         run.session_end_prefix_digests = session_end_prefix_digests
 
 
+    def _build_walk_projection(self, run: _TailReplayRun) -> _WalkProjection | bool:
+        """Whole-list projection facts, or False when a row's projection can read live state (#2924 2b)."""
+        if self._compiled_ignore_message_patterns:
+            return False
+        limit = sys.get_int_max_str_digits()
+        facts = _WalkProjection(limit, [], [], [], [], [], [], [], [], len(run.messages), [], [], 0, [], [])
+        for index, msg in enumerate(run.messages):
+            if id(msg) in run.scaffold_ids:
+                continue
+            if type(msg) is not dict:
+                return False
+            fields = tuple(map(msg.get, _REPLAY_IDENTITY_FIELDS))
+            role, content = fields[0], fields[1]
+            if type(role) is not str or not (content is None or type(content) in (str, list)):
+                return False
+            try:
+                facts.snapshot.append((msg, _walk_snapshot_fields(msg)))
+            except Exception:  # a list that cannot be encoded (or changed while read): the loop runs
+                return False
+            text = text_content_for_pattern_matching(content) or ""
+            if _IGNORED_REPLAY_PLACEHOLDER_RE.fullmatch(text.strip()):
+                return False  # the ignored-placeholder check reads the live ledger per candidate
+            identity = run.active_identity(msg)
+            if id(msg) in run.pruned_source_ids:
+                calls, *labels = fields[2], *fields[3:]
+                if (role != "tool" or content != _HERMES_PRUNED_TOOL_PLACEHOLDER
+                        or (calls is not None and not (type(calls) is list and not calls))
+                        or any(label is not None and type(label) is not str for label in labels)):
+                    # Outside _literal_pruned_replay_identity's memo rule its literal identity is computed live
+                    # (with calls it can read the store's survival projection), so the loop runs.
+                    return False
+                literal = self._literal_pruned_replay_identity(run, msg)
+            else:
+                literal = identity
+            if facts.first_quarantined == len(run.messages) and self._is_quarantined_assistant_replay_identity(identity):
+                facts.first_quarantined = index
+            facts.vis_pos.append(index)
+            facts.vis_msgs.append(msg)
+            facts.vis_ids.append(identity)
+            facts.lit_vis.append(literal)
+            if self._is_volatile_ignored_quarantine_placeholder({"role": role}, text):
+                continue
+            position = len(facts.np_pos)
+            facts.np_pos.append(index)
+            facts.np_msgs.append(msg)
+            facts.np_ids.append(identity)
+            facts.lit_np.append(literal)
+            if marker := run.persisted_marker_text(msg):
+                facts.np_marker_idx.append(position)
+                facts.np_marker_text.append(marker)
+            if facts.np_first_lossy == position and not _has_lossy_redacted_identity(identity):
+                facts.np_first_lossy = position + 1
+            if identity[0] == "tool" and identity[2] and id(msg) not in run.pruned_source_ids:
+                facts.np_anchor_idx.append(position)
+            if identity[0] == "user":
+                facts.np_user_idx.append(position)
+        if sys.get_int_max_str_digits() != limit:
+            return False
+        return facts
+
     def _project_replay_candidate(
         self, run: _TailReplayRun, candidate: _TailReplayCandidate,
     ) -> None:
+        facts = run.walk_projection
+        if facts is None:
+            facts = run.walk_projection = self._build_walk_projection(run)
+            if facts:
+                run.walk_facts = facts
+        if facts and facts.digit_limit != sys.get_int_max_str_digits():
+            # The candidates so far read the facts; they stand only if no row had changed by now.
+            run.walk_facts_stale = run.walk_facts_stale or not facts.rows_same()
+            facts = run.walk_projection = False
+        if facts:
+            # #2924 2b: the same lists 2959's loop builds, read from whole-list facts.
+            vc, nc = facts.counts(candidate.cursor)
+            visible, visible_prefix, _literal_visible, identity_messages, prefix, _literal = facts.lists(vc, nc)
+            first_quarantined = min(facts.first_quarantined, candidate.cursor)
+            has_quarantined = first_quarantined < candidate.cursor
+            for index in run.scaffold_positions:
+                if index >= first_quarantined:
+                    break
+                if self._is_quarantined_assistant_replay_identity(run.active_identity(run.messages[index])):
+                    has_quarantined = True
+                    break
+            candidate.walk_counts = (vc, nc)
+            candidate.candidate_visible_messages = visible
+            candidate.filtered_candidate_placeholders = nc < vc
+            candidate.candidate_has_scaffold_evidence = (
+                bool(run.scaffold_positions) and run.scaffold_positions[0] < candidate.cursor
+            )
+            candidate.candidate_has_quarantined_replay_evidence = has_quarantined
+            candidate.candidate_identity_messages = identity_messages
+            candidate.candidate_visible_prefix = visible_prefix
+            candidate.candidate_prefix = prefix
+            return
         visible = run.projection_visible
         identity_messages = run.projection_identity_messages
         visible_prefix = run.projection_visible_prefix
@@ -2306,11 +2552,12 @@ class ReconcileMixin:
         # #773: a host-pruned tool row that took its stored row's identity matches that row by
         # construction, not by content, so it is never an anchor: a genuinely new call that reuses
         # an id and whose result is literally the placeholder text is persisted, not advanced over.
+        facts = run.walk_projection if candidate.walk_counts is not None else None
         candidate_tool_anchor_indexes = [
             index
             for index, (msg, identity) in enumerate(zip(candidate_identity_messages, candidate_prefix))
             if identity[0] == "tool" and identity[2] and id(msg) not in pruned_source_ids
-        ]
+        ] if facts is None else facts.anchor_indexes(candidate.walk_counts[1])
         candidate_has_tool_anchor = bool(candidate_tool_anchor_indexes)
         # ...and that exact-identity match is only evidence when EVERY
         # identity the terms below advance over is lossless. A lossy
@@ -2327,7 +2574,7 @@ class ReconcileMixin:
         # ``replayed_tool_result`` advance over the second real call.
         candidate_has_lossy_redacted_replay_identity = any(
             _has_lossy_redacted_identity(identity) for identity in candidate_prefix
-        )
+        ) if facts is None else facts.np_first_lossy < candidate.walk_counts[1]
         candidate_tool_identities = {
             candidate_prefix[index] for index in candidate_tool_anchor_indexes
         }
@@ -2355,16 +2602,20 @@ class ReconcileMixin:
         # boundary at which a repeated window stops being provably replay
         # and becomes an ambiguous delta, which main persists by design
         # (#259 -- visible duplication is preferred over silent loss).
-        candidate_has_user_after_tool_anchor = candidate_has_tool_anchor and any(
+        candidate_has_user_after_tool_anchor = candidate_has_tool_anchor and (any(
             identity[0] == "user"
             for identity in candidate_prefix[candidate_tool_anchor_indexes[-1] + 1 :]
-        )
+        ) if facts is None else facts.has_user_between(candidate_tool_anchor_indexes[-1], candidate.walk_counts[1]))
         matches_tool_anchored_stale_window = (
             candidate_has_tool_anchor
             and not candidate_has_user_after_tool_anchor
-            and (
-                _contains_identity_window(sanitized_replay_tail, candidate_prefix, literal_prefix)
-                or _contains_identity_window(stored_tail, candidate_prefix, literal_prefix)
+            and any(
+                # #2924: only starts aligned on the last tool anchor can match; same answer as a full scan.
+                _contains_anchored_identity_window(
+                    tail, candidate_prefix, literal_prefix,
+                    candidate_tool_anchor_indexes[-1], run.tail_window_positions(tail),
+                )
+                for tail in (sanitized_replay_tail, stored_tail)
             )
         )
 
@@ -2387,7 +2638,9 @@ class ReconcileMixin:
         candidate_prefix = candidate.candidate_prefix
         matches_raw_tail = candidate.matches_raw_tail
 
-        candidate_has_persisted_marker = any(map(run.persisted_marker_text, candidate_identity_messages))
+        facts = run.walk_projection if candidate.walk_counts is not None else None
+        candidate_has_persisted_marker = (any(map(run.persisted_marker_text, candidate_identity_messages))
+                                          if facts is None else facts.has_marker(candidate.walk_counts[1]))
         matches_durable_persisted_output_full_replay = self._matches_persisted_output_durable_full_replay(
             candidate_identity_messages,
             candidate_prefix,
@@ -2402,6 +2655,9 @@ class ReconcileMixin:
             )
             is None
             for msg in candidate_identity_messages
+        ) if facts is None else any(
+            recover_hermes_persisted_output_with_file_stat(text, hermes_home=self._hermes_home) is None
+            for text in facts.marker_texts(candidate.walk_counts[1])
         )
         matches_inline_generation_cleanup_tail = False
         if candidate_has_unrecoverable_persisted_marker:
@@ -2732,6 +2988,26 @@ class ReconcileMixin:
         return identity
 
     def _find_reconciled_cursor_for_store_tail(
+        self, messages: List[Dict[str, Any]], stored_tail: list[tuple[str, str, str, str, str]], **kwargs,
+    ) -> int | None:
+        """The restart cursor walk. T1-657: a walk that read whole-list facts re-reads, once, the fields of
+        every row those facts read; if a row changed during the walk, the walk runs again on the
+        per-candidate loop (#2959), which reads each row on every candidate."""
+        runs: list[_TailReplayRun] = []
+        started = time.perf_counter()
+        cursor = self._walk_store_tail(messages, stored_tail, runs=runs, **kwargs)
+        run = runs[0] if runs else None
+        facts = run.walk_facts if run else None
+        # A walk that switched to the loop part-way (a digit-limit change) was checked at the switch.
+        if facts and (run.walk_facts_stale if run.walk_projection is not facts else not facts.rows_unchanged()):
+            self._walk_reruns = getattr(self, "_walk_reruns", 0) + 1
+            logger.info("LCM restart walk ran again on the per-candidate loop: a row changed during the walk "
+                        "(session=%s incoming=%d cursor=%s)", self._session_id, len(messages), cursor)
+            cursor = self._walk_store_tail(messages, stored_tail, per_candidate_loop=True, **kwargs)
+        self._walk_seconds = getattr(self, "_walk_seconds", 0.0) + time.perf_counter() - started  # #2924 status
+        return cursor
+
+    def _walk_store_tail(
         self,
         messages: List[Dict[str, Any]],
         stored_tail: list[tuple[str, str, str, str, str]],
@@ -2744,6 +3020,8 @@ class ReconcileMixin:
         content_cut: int | None = None,
         cut_budget: int | None = None,
         uid_cursor: int = 0,
+        per_candidate_loop: bool = False,
+        runs: list | None = None,
     ) -> int | None:
         run = _TailReplayRun(
             messages=messages,
@@ -2753,6 +3031,10 @@ class ReconcileMixin:
             raw_session_count=raw_session_count,
         )
         self._prepare_tail_replay_run(run)
+        if per_candidate_loop:
+            run.walk_projection = False
+        if runs is not None:
+            runs.append(run)
         messages = run.messages
         active_identity = run.active_identity
         pruned_source_ids = run.pruned_source_ids
@@ -2780,6 +3062,9 @@ class ReconcileMixin:
             cuts_left -= 1
             candidate_messages = messages[:cursor]
             candidate = _TailReplayCandidate(cursor=cursor, candidate_messages=candidate_messages)
+            if run.walk_projection and run.walk_projection.digit_limit != sys.get_int_max_str_digits():
+                # The limit changed while the previous candidate read the facts: that answer may be stale.
+                run.walk_facts_stale = True
             self._project_replay_candidate(run, candidate)
             candidate_visible_messages = candidate.candidate_visible_messages
             filtered_candidate_placeholders = candidate.filtered_candidate_placeholders
@@ -2798,13 +3083,16 @@ class ReconcileMixin:
                     return cursor
                 continue
 
-            literal_visible_prefix = [
-                self._literal_pruned_replay_identity(run, msg)
-                if id(msg) in pruned_source_ids else active_identity(msg)
-                for msg in candidate_visible_messages
-            ]
-            literal_by_id = {id(msg): identity for msg, identity in zip(candidate_visible_messages, literal_visible_prefix)}
-            literal_prefix = [literal_by_id[id(msg)] for msg in candidate_identity_messages]
+            if candidate.walk_counts is not None:  # #2924 2b: the walk projection's literal lists
+                literal_visible_prefix, literal_prefix = run.walk_projection.buffers[2], run.walk_projection.buffers[5]
+            else:
+                literal_visible_prefix = [
+                    self._literal_pruned_replay_identity(run, msg)
+                    if id(msg) in pruned_source_ids else active_identity(msg)
+                    for msg in candidate_visible_messages
+                ]
+                literal_by_id = {id(msg): identity for msg, identity in zip(candidate_visible_messages, literal_visible_prefix)}
+                literal_prefix = [literal_by_id[id(msg)] for msg in candidate_identity_messages]
             candidate.literal_prefix = literal_prefix
             self._collect_replay_anchors(run, candidate)
             matches_sanitized_tail = candidate.matches_sanitized_tail
@@ -2831,6 +3119,10 @@ class ReconcileMixin:
                 )
                 is None
                 for msg in candidate_identity_messages
+            ) if candidate.walk_counts is None else any(
+                # #2924 2b: only marker rows, in order; each file stat still runs live.
+                recover_hermes_persisted_output_with_file_stat(text, hermes_home=self._hermes_home) is None
+                for text in run.walk_projection.marker_texts(candidate.walk_counts[1])
             )
             if (matches_visible_sanitized_tail or matches_visible_raw_tail) and not early_candidate_has_unrecoverable_persisted_marker:
                 return cursor
@@ -2951,23 +3243,25 @@ class ReconcileMixin:
         return stored_head[: len(incoming_identities)] == incoming_identities
 
     def _durable_commit_proof_payload(
-        self, session_id: str | None = None
+        self, session_id: str | None = None, *, binding: dict | None = None, reowned: bool = False,
     ) -> Optional[Dict[str, Any]]:
         """The bound session's own durable compaction-commit proof, else None."""
         effective_session_id = session_id or self._session_id
-        payload = self._store.read_metadata_json(
-            self._replay_snapshot_metadata_key(
-                _COMPACTION_COMMIT_PROOF_METADATA_PREFIX, effective_session_id
-            )
-        )
+        prefix = _COMPACTION_COMMIT_PROOF_METADATA_PREFIX
+        if reowned:
+            prefix = reowned_emission_prefix(prefix)
+        payload = self._store.read_metadata_json(self._replay_snapshot_metadata_key(prefix, effective_session_id))
         if not isinstance(payload, dict) or payload.get("version") not in (2, 3, _COMPACTION_COMMIT_PROOF_VERSION):
             return None
         if payload.get("hermes_home") != str(getattr(self, "_hermes_home", "") or ""):
             return None
-        conversation_id = getattr(self, "_conversation_id", "")
-        if payload.get("conversation_id") != (conversation_id or ""):
+        conversation_id = (
+            binding["conversation_id"] if binding is not None else getattr(self, "_conversation_id", "") or ""
+        )
+        if payload.get("conversation_id") != conversation_id:
             return None
-        binding = self._emission_binding(effective_session_id)
+        if binding is None:
+            binding = self._emission_binding(effective_session_id)
         reset_epoch = binding["reset_epoch"]
         # Same rule as bind_session's frontier resume: nothing from before a
         # lifecycle reset of this conversation proves the current list.
@@ -3001,12 +3295,27 @@ class ReconcileMixin:
 
     def _load_compression_carry_ranges(
         self, session_id: str | None = None, with_anchor: bool = True,
+        *, own_only: bool = False,
     ) -> list[tuple[str, int, int]]:
         """Load proof-backed parent ranges still visible in this segment, plus (#436 R7) the verified
         ancestors' rows this segment's ingest recognised as replays."""
         try:
             payload = self._durable_commit_proof_payload(session_id) or {}
             anchored = self._identity_anchor_carry_ranges() if with_anchor and session_id in (None, self._session_id) else []
+            if (not payload and session_id in (None, self._session_id)
+                    and self._session_id and self._conversation_id != self._session_id):
+                try:
+                    predecessors = self._rotation_predecessor_session_ids(self._session_id)
+                    if predecessors and self._conversation_id not in predecessors:
+                        proof = self._provisional_rebind_proof(predecessors)
+                        if proof and not own_only:
+                            provisional = [
+                                (source, start, end) for source, start, end in proof.get("carry_ranges") or ()
+                                if source in predecessors
+                            ]
+                            payload = {"carry_ranges": self._coalesce_compression_carry_ranges(provisional)}
+                except Exception:
+                    logger.debug("LCM provisional carry-range load failed", exc_info=True)
             return self._coalesce_compression_carry_ranges(
                 list(payload.get("carry_ranges") or []) + anchored
             )
@@ -3037,7 +3346,10 @@ class ReconcileMixin:
                 coalesced.append((source, start, end))
         return coalesced
 
-    def _cursor_from_durable_commit_proof(self, messages, allow_replaced_tail: Optional[list] = None) -> Optional[int]:
+    def _cursor_from_durable_commit_proof(
+        self, messages, allow_replaced_tail: Optional[list] = None, *, payload=None, provisional_owners=(),
+        emitted_only: bool = False,
+    ) -> Optional[int]:
         """Cursor proven by the last compaction's durable output proof, else None.
 
         The host prefix must carry exactly the compress() output's non-scaffold
@@ -3048,7 +3360,8 @@ class ReconcileMixin:
         the accepted carry range is appended to it.
         """
         try:
-            payload = self._durable_commit_proof_payload()
+            if payload is None:
+                payload = self._durable_commit_proof_payload()
             if payload is None:
                 return None
 
@@ -3157,6 +3470,8 @@ class ReconcileMixin:
             )
             if matched != len(target) and not safe_trailing_skip:
                 return None
+            if emitted_only:
+                return index
             while index < n and occurrences[index] is None and projection.entries[index].kind == "recovery":
                 index += 1
             after_store_id = int(payload.get("last_store_id") or 0)
@@ -3169,6 +3484,10 @@ class ReconcileMixin:
                     break
                 self._load_host_rewrite_overrides(page)
                 for row in page:
+                    # Only the provisional-tail extension excludes delegate writes. The
+                    # regular proof walk continues to account for all stored rows.
+                    if row["conversation_id"] in provisional_owners and row["source"] == _DELEGATE_SOURCE:
+                        continue
                     if index >= n:
                         return None
                     identity = proof_identity(
@@ -3209,7 +3528,9 @@ class ReconcileMixin:
         try:
             with self._ingest_evidence(), self._store.atomic(immediate=True):
                 payload = self._store.read_metadata_json(key)
-                if isinstance(payload, dict):
+                # A proof another conversation wrote is never rewritten here; one without the field is this segment's own.
+                owner = payload.get("conversation_id") if isinstance(payload, dict) else None
+                if isinstance(payload, dict) and (not owner or owner == (self._conversation_id or "")):
                     snapshot_key = self._replay_snapshot_metadata_key("host_occurrence_snapshot")
                     snapshot = self._store.read_metadata_json(snapshot_key)
                     digest = hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
@@ -3450,7 +3771,8 @@ class ReconcileMixin:
                     effective_incoming=cursor,
                 )
                 return cursor
-        stale = self._load_compression_carry_ranges(with_anchor=False)
+        # A provisional proof can establish coverage without authorizing the empty child to rewrite it.
+        stale = self._load_compression_carry_ranges(with_anchor=False, own_only=True)
         if stale:
             if uid_prefix:
                 # The UID cursor wins over this fallback's zero. Keep the parent
@@ -3458,7 +3780,10 @@ class ReconcileMixin:
                 kept = self._coalesce_compression_carry_ranges(
                     (row["session_id"], row["store_id"] - 1, row["store_id"])
                     for row in uid_prefix
-                    if row is not None and self._identity_anchor_owned(row, stale)
+                    if row is not None and any(
+                        row["session_id"] == source and start < row["store_id"] <= end
+                        for source, start, end in stale
+                    )
                 )
                 if kept != stale:
                     self._rewrite_own_carry_ranges(kept, "empty child replays UID-bound carry", kept)
@@ -3535,7 +3860,9 @@ class ReconcileMixin:
             # #671: reconcile again as a store with no proof does. Only a replay of stored rows confirms the
             # retirement; any other outcome (a skipped batch, a scaffold-only prefix) is today's decision below.
             cursor = self._reconcile_ingest_cursor_from_store(
-                messages, allow_session_end_replay_proof=allow_session_end_replay_proof)
+                messages, allow_session_end_replay_proof=allow_session_end_replay_proof,
+                ingest_drop_decisions=run.ingest_drop_decisions, original_messages=run.original_messages,
+            )
             recon = self._last_ingest_reconciliation
             if cursor > 0 and recon.get("action") == "advanced cursor" and str(recon.get("reason") or "").startswith("replayed "):
                 recon["reason"] += " past a stale commit proof"
@@ -3553,6 +3880,191 @@ class ReconcileMixin:
         )
         return 0
 
+    def _reowned_receipt_store_ids(self) -> frozenset[int]:
+        """Validate the session-id window's receipt once per ingest attempt."""
+        session_id = self._session_id
+        if not session_id or self._conversation_id != session_id:
+            return frozenset()
+        if (cached := getattr(self, "_reowned_receipt_ids", None)) is not None:
+            return cached
+        self._reowned_receipt_ids = frozenset()
+        try:
+            ids = self._store.read_metadata_json(reowned_session_rows_key(session_id))
+            if not isinstance(ids, list) or not ids or any(type(sid) is not int or sid <= 0 for sid in ids):
+                return self._reowned_receipt_ids
+            distinct = frozenset(ids)
+            if len(distinct) != len(ids):
+                return self._reowned_receipt_ids
+            count, = self._store.connection.execute(
+                "SELECT COUNT(*) FROM json_each(?) j JOIN messages m ON m.store_id = j.value WHERE m.session_id = ?",
+                (json.dumps(ids), session_id),
+            ).fetchone()
+        except ValueError:
+            return self._reowned_receipt_ids
+        except sqlite3.Error as exc:
+            self._raise_ingest_busy(exc)
+            return self._reowned_receipt_ids
+        if count == len(ids):
+            self._reowned_receipt_ids = distinct
+        return self._reowned_receipt_ids
+
+    def _cursor_from_reowned_session_rows(
+        self, messages, stored_rows, session_count: int, *,
+        ingest_drop_decisions: Callable[[], list[bool]] | None = None,
+        original_messages: List[Dict[str, Any]] | None = None,
+    ) -> tuple[int, dict[int, int]]:
+        """Recognize the occurrence-proven prefix of a returning session-id window's raw history."""
+        session_id = self._session_id
+        if self._conversation_id != session_id or (
+            len(stored_rows) == session_count
+            and not any(row["conversation_id"] not in ("", session_id) for row in stored_rows)
+        ):
+            return 0, {}
+        reowned = self._reowned_receipt_store_ids()
+        if not reowned or len(messages) < len(reowned):
+            return 0, {}
+        if len(stored_rows) < session_count:
+            stored_rows = self._store.get_session_messages(session_id, limit=session_count)
+        if not reowned <= {row["store_id"] for row in stored_rows}:
+            return 0, {}
+        rows = [
+            row for row in stored_rows
+            if (row["store_id"] in reowned or row["conversation_id"] in ("", session_id))
+            and not self._matches_ignore_message_patterns(row, stored_row=True)
+        ]
+        positions = {row["store_id"]: index for index, row in enumerate(rows)}
+        last_receipt_pos = max((positions[sid] for sid in reowned if sid in positions), default=-1)
+        if last_receipt_pos < 0:
+            return 0, {}
+        drops = (ingest_drop_decisions() if ingest_drop_decisions is not None else
+                 [self._matches_ignore_message_patterns(message) for message in messages])
+        host_messages = messages if original_messages is None else original_messages
+        host_uids, uid_bindings, stored_uids, resolved_uids = [], {}, {}, {}
+        recognition = uid_recognition_enabled(self)
+        if host_message_uid_mode() != "off":
+            host_uids = [self._host_occurrence_metadata(message)["message_uid"] for message in host_messages]
+            wanted = {uid for uid in host_uids if uid is not None}
+            if wanted and (lineage := self._host_uid_lineage_key()[0]) is not None:
+                try:
+                    uid_bindings = self._store.host_uid_bindings_for(lineage, wanted, ("canonical",))
+                    stored_uids = self._store.host_uid_uids_of_stores(lineage, [row["store_id"] for row in rows])
+                except sqlite3.Error:
+                    logger.debug("LCM could not check UIDs for re-owned session rows", exc_info=True)
+                    return 0, {}
+                if recognition:
+                    resolved_uids = self._host_uid_resolve(
+                        [message for message, drop in zip(host_messages, drops) if not drop],
+                        identities=[message for message, drop in zip(messages, drops) if not drop],
+                        reowned=reowned,
+                        defer_tool_segments=True,
+                    )
+        next_pos, paired_rows, stamp_claimed = 0, {}, set()
+        visible = (index for index, drop in enumerate(drops) if not drop)
+        for pair, index in enumerate(visible):
+            message = messages[index]
+            ident = self._message_replay_identity(message, strip_carrier=False, allow_pruned_tool_alias=False)
+            if _has_lossy_redacted_identity(ident):
+                break
+            stamp = _normalize_observed_at(message.get("timestamp"))
+            uid = host_uids[index] if host_uids else None
+            stamped = rows[next_pos] if stamp is not None and next_pos <= last_receipt_pos else None
+            uid_row = resolved_uids.get(pair)
+            prior = None
+            if uid_row is not None and uid_row["store_id"] in stamp_claimed:
+                prior = self._receipt_prior_ingest_row(index, host_messages[index], uid_row["store_id"])
+            for row in (stamped, uid_row, prior):
+                if row is None:
+                    continue
+                sid, observed = row["store_id"], row["observed_at"]
+                position = positions.get(sid, -1)
+                if position < next_pos or (stamp is not None and observed is not None and stamp != observed):
+                    continue
+                if row is not prior and uid is not None:
+                    row_uids = stored_uids.get(sid, ())
+                    if (any(bound_id != sid for bound_id, _ in uid_bindings.get(uid, ()))
+                            or row_uids and uid not in row_uids):
+                        continue
+                if row is not uid_row and row is not prior and stamp != observed:
+                    continue
+                if ident != self._message_replay_identity(
+                        row, stored_row=True, strip_carrier=False, allow_pruned_tool_alias=False):
+                    continue
+                paired_rows[index] = [row]
+                next_pos = position + 1
+                if uid is None and stamp is not None and sid in reowned:
+                    stamp_claimed.add(sid)
+                break
+            else:
+                break
+        if paired_rows:
+            # Check the combined stamp and UID matches before advancing past
+            # the opening assistant of an unproven tool segment.
+            hits = set(paired_rows)
+            self._identity_anchor_tool_segments(messages, 0, hits, paired_rows)
+            stop = min(paired_rows.keys() - hits, default=len(messages))
+            paired_rows = {index: rows for index, rows in paired_rows.items() if index < stop}
+        pairs = {index: matched[0]["store_id"] for index, matched in paired_rows.items()}
+        return max(pairs, default=-1) + 1, pairs
+
+    def _cursor_from_reowned_emission(self, messages, host_messages, tail_rows, session_count) -> int:
+        """Replay an own-window emission backed by the receipt and its ordered own continuation."""
+        receipt = self._reowned_receipt_store_ids()
+        if not receipt:
+            return 0
+        try:
+            proof = self._durable_commit_proof_payload(reowned=True)
+            if not proof or proof["version"] != 4 or proof.get("native") or not proof.get("emissions"):
+                return 0
+            cursor = self._cursor_from_durable_commit_proof(messages, payload=proof, emitted_only=True)
+            snapshot = proof.get("output_metadata", ())
+            if not cursor or cursor != len(snapshot):
+                return 0
+            projection, identities = self._occurrence_replay_identities(messages[:cursor], proof, restore_objective=True)
+            if not any(entry.generated_span is not None for entry in projection.entries):
+                return 0
+            ranges = self._coalesce_compression_carry_ranges(proof.get("carry_ranges") or ())
+            if (any(session != self._session_id for session, _, _ in ranges)
+                    or sum(end - start for _, start, end in ranges) != sum(i is not None for i in identities)):
+                return 0
+            ids = [sid for _, start, end in ranges for sid in range(start + 1, end + 1)]
+            if not receipt.intersection(ids):
+                return 0
+            rows = self._store.get_batch(ids)
+            positions = (i for i, identity in enumerate(identities) if identity is not None)
+            for index, sid in zip(positions, ids):
+                row = rows.get(sid)
+                if (row is None or row["session_id"] != self._session_id
+                        or row["conversation_id"] != self._conversation_id and sid not in receipt
+                        or identities[index] != self._message_replay_identity(row, stored_row=True)
+                        or self._host_occurrence_changed(host_messages[index], snapshot[index])):
+                    return 0
+            last_emitted = int(proof.get("last_store_id") or 0)
+            if not ids or max(ids) > last_emitted or (
+                len(tail_rows) < session_count and tail_rows[0]["store_id"] > last_emitted
+            ):
+                return cursor
+            # As in the ordinary own-emission walk, every durable row after the
+            # emitted positions must fit. A gateway append is outside this binding.
+            continuation = [
+                row for row in tail_rows if row["store_id"] > last_emitted
+                and row["conversation_id"] == self._conversation_id
+            ]
+            if len(continuation) > len(messages) - cursor:
+                return cursor
+            for index, row in enumerate(continuation, cursor):
+                occurrence = self._host_occurrence_metadata(host_messages[index])
+                identity = self._message_replay_identity(messages[index], strip_carrier=False)
+                if (occurrence["message_uid"] is not None
+                        or (occurrence["timestamp"] is not None and occurrence["timestamp"] != row["observed_at"])
+                        or _has_lossy_redacted_identity(identity)
+                        or identity != self._message_replay_identity(row, stored_row=True, strip_carrier=False)):
+                    return cursor
+            return cursor + len(continuation)
+        except Exception as exc:
+            self._raise_ingest_busy(exc)
+            logger.debug("LCM re-owned emission proof load failed", exc_info=True)
+            return 0
+
     def _reconcile_ingest_cursor_from_store(
         self,
         messages: List[Dict[str, Any]],
@@ -3560,11 +4072,15 @@ class ReconcileMixin:
         allow_session_end_replay_proof: bool = False,
         session_counts: Optional[list] = None,
         uid_fetched=None,
+        ingest_drop_decisions: Callable[[], list[bool]] | None = None,
+        original_messages: List[Dict[str, Any]] | None = None,
+        provisional_tool_rewind: set[int] | None = None,
     ) -> int:
         """Infer the in-memory cursor for an existing session after process restart.
 
         ``session_counts`` (#1286), when given, receives the session's stored row count at this bind.
         """
+        self._reowned_receipt_pairs = {}
         if not self._session_id or not messages:
             return 0
 
@@ -3574,16 +4090,28 @@ class ReconcileMixin:
         recognition = uid_recognition_enabled(self)
         uid_cursor = 0
         if recognition:
+            receipt_ids = self._reowned_receipt_store_ids()
             bound_uids = set()
-            uid_matches = self._host_uid_resolve(messages, prefix_only=True, fetched=uid_fetched, bound_uids=bound_uids)
+            uid_matches = self._host_uid_resolve(
+                messages, prefix_only=True, fetched=uid_fetched, bound_uids=bound_uids, reowned=receipt_ids,
+            )
             uid_cursor = next((i for i in range(len(messages)) if i not in uid_matches), len(messages))
             if uid_cursor == len(messages):
                 return self._record_uid_cursor(messages, uid_cursor, session_count, 0)
         run = _StoreCursorRun(
             messages=messages, session_count=session_count,
             allow_session_end_replay_proof=allow_session_end_replay_proof,
+            ingest_drop_decisions=ingest_drop_decisions, original_messages=original_messages,
         )
         if session_count <= 0:
+            provisional_cursor = self._cursor_from_provisional_rebind(messages, [], original_messages=original_messages)
+            if provisional_cursor is not None and provisional_cursor > uid_cursor:
+                self._record_ingest_reconciliation(
+                    action="advanced cursor", reason="replayed proven provisional session tail",
+                    cursor=provisional_cursor, incoming=len(messages), session_count=0,
+                    stored_tail_count=0, effective_incoming=provisional_cursor,
+                )
+                return provisional_cursor
             uid_prefix = [uid_matches[i] for i in range(uid_cursor)] if uid_cursor else ()
             cursor = self._reconcile_empty_store_session(run, uid_prefix=uid_prefix)
             return self._record_uid_cursor(messages, uid_cursor, session_count, 0) if uid_cursor > cursor else cursor
@@ -3613,7 +4141,8 @@ class ReconcileMixin:
             logger.info("LCM UID cut budget disabled: unbound_host_rows=%d", unbound)
             budgeted = False
         # Later cuts can mistake new rows for older equal content (#1511). Earlier ones keep their own proof.
-        content_cut = self._host_uid_tail_cut(messages, stored_tail_rows[-1]) if budgeted and stored_tail_rows else None
+        content_cut = (self._host_uid_tail_cut(messages, stored_tail_rows[-1], reowned=receipt_ids)
+                       if budgeted and stored_tail_rows else None)
         cursor = self._find_reconciled_cursor_for_store_tail(
             messages,
             stored_tail,
@@ -3643,6 +4172,20 @@ class ReconcileMixin:
                 effective_incoming=proof_cursor,
             )
             return proof_cursor
+        if self._conversation_id != self._session_id:
+            tool_rewind = []
+            provisional_cursor = self._cursor_from_provisional_rebind(
+                messages, stored_tail_rows, original_messages=original_messages, tool_rewind=tool_rewind,
+            )
+            if provisional_cursor is not None and provisional_cursor > max(cursor or 0, uid_cursor):
+                if provisional_tool_rewind is not None:
+                    provisional_tool_rewind.update(tool_rewind)
+                self._record_ingest_reconciliation(
+                    action="advanced cursor", reason="replayed proven provisional session tail",
+                    cursor=provisional_cursor, incoming=len(messages), session_count=session_count,
+                    stored_tail_count=len(stored_tail), effective_incoming=provisional_cursor,
+                )
+                return provisional_cursor
         replay_cursor = self._cursor_from_frontier_bound_replay(messages, stored_rows)
         if replay_cursor is not None and replay_cursor > max(cursor or 0, uid_cursor):
             self._record_ingest_reconciliation(
@@ -3651,6 +4194,39 @@ class ReconcileMixin:
                 stored_tail_count=len(stored_tail), effective_incoming=replay_cursor,
             )
             return replay_cursor
+        reowned_emission_cursor = (
+            self._cursor_from_reowned_emission(
+                messages, messages if original_messages is None else original_messages, stored_rows, session_count,
+            )
+            if max(cursor or 0, uid_cursor) < len(messages) and (
+                len(stored_rows) < session_count
+                or any(row["conversation_id"] not in ("", self._session_id) for row in stored_rows)
+            ) else 0
+        )
+        if reowned_emission_cursor > max(cursor or 0, uid_cursor):
+            self._record_ingest_reconciliation(
+                action="advanced cursor", reason="replayed own emission backed by re-owned session rows",
+                cursor=reowned_emission_cursor, incoming=len(messages), session_count=session_count,
+                stored_tail_count=len(stored_tail), effective_incoming=reowned_emission_cursor,
+            )
+            return reowned_emission_cursor
+        if max(cursor or 0, uid_cursor) < len(messages):
+            reowned_cursor, pairs = self._cursor_from_reowned_session_rows(
+                messages, stored_rows, session_count, ingest_drop_decisions=ingest_drop_decisions,
+                original_messages=original_messages,
+            )
+            if reowned_cursor > max(cursor or 0, uid_cursor):
+                self._reowned_receipt_pairs = pairs
+                effective_incoming = (
+                    len(messages) - sum(ingest_drop_decisions()) if ingest_drop_decisions is not None
+                    else sum(not self._matches_ignore_message_patterns(message) for message in messages)
+                )
+                self._record_ingest_reconciliation(
+                    action="advanced cursor", reason="replayed re-owned session rows",
+                    cursor=reowned_cursor, incoming=len(messages), session_count=session_count,
+                    stored_tail_count=len(stored_tail), effective_incoming=effective_incoming,
+                )
+                return reowned_cursor
         lossy_at = next(
             (
                 index
@@ -3735,6 +4311,146 @@ class ReconcileMixin:
             return cursor
 
         return self._reconcile_unmatched_store_history(run)
+
+    def _provisional_rebind_proof(self, provisional_owners):
+        session_id = self._session_id
+        current_binding = self._emission_binding()
+        for owner in provisional_owners:
+            previous = self._lifecycle.get_by_conversation(owner)
+            if previous is None or not (
+                previous.current_session_id == session_id
+                or previous.current_session_id is None and previous.last_finalized_session_id == session_id
+            ):
+                continue
+            proof = self._durable_commit_proof_payload(binding={
+                **current_binding, "conversation_id": owner, "reset_epoch": previous.last_reset_at,
+            })
+            if proof and proof["version"] == 4 and not proof.get("native") and (
+                current_binding["reset_epoch"] is None
+                or float(proof.get("created_at") or 0) > current_binding["reset_epoch"]
+            ):
+                return proof
+        return None
+
+    def _cursor_from_provisional_rebind(
+        self, messages, stored_rows, *, original_messages=None, tool_rewind=None,
+    ) -> Optional[int]:
+        """Use the old provisional binding's emitted head and ordered rows to prove replay."""
+        session_id = self._session_id
+        if not self._conversation_id or self._conversation_id == session_id:
+            return None
+        try:
+            predecessors = self._rotation_predecessor_session_ids(session_id)
+            owners = {session_id, *predecessors}
+            if self._conversation_id in owners:
+                return None
+            stored_rows = [
+                row for row in stored_rows
+                if not (row["conversation_id"] in owners and row["source"] == _DELEGATE_SOURCE)
+            ]
+            if not predecessors and not any(row["conversation_id"] == session_id for row in stored_rows):
+                return None
+            proof = self._provisional_rebind_proof([session_id, *predecessors])
+            if not proof:
+                return None
+            cursor = self._cursor_from_durable_commit_proof(messages, payload=proof, provisional_owners=owners)
+            if not cursor:
+                return None
+            # The normal matcher falls back to a scaffold-only prefix without S's descriptors.
+            # The emitted head must bind as a scaffold or a carrier backed by a store id.
+            # Every projected raw occurrence must still match its row in the ordered tail.
+            projection, identities = self._occurrence_replay_identities(messages, proof)
+            matched = [(index, identity) for index, identity in enumerate(identities[:cursor]) if identity is not None]
+            if not matched or not any(
+                entry.generated_span is not None and (
+                    identity is None or entry.kind == "carrier" and (entry.retained_source or {}).get("store_id")
+                )
+                for entry, identity in zip(projection.entries[:cursor], identities[:cursor])
+            ):
+                return None
+            if proof["conversation_id"] in predecessors:
+                carried = {}
+                for source, start, end in self._coalesce_compression_carry_ranges(proof.get("carry_ranges") or ()):
+                    if source not in predecessors:
+                        continue
+                    page = self._store.get_range(source, start + 1, end, limit=len(matched) + 1)
+                    if len(page) > len(matched):
+                        return None
+                    carried.update(
+                        (row["store_id"], row) for row in page
+                        if row["conversation_id"] in owners and row["source"] != _DELEGATE_SOURCE
+                    )
+                stored_rows = sorted([*stored_rows, *carried.values()], key=lambda row: row["store_id"])
+            if len(matched) > len(stored_rows):
+                return None
+            suffix = stored_rows[-len(matched):]
+            if not any(row["conversation_id"] in owners for row in suffix):
+                return None
+            metadata = self._remapped_output_metadata(messages, proof, cursor)
+            # The emission proves its own positions. Later rows need an independent
+            # witness: the provisional proof only matched their content and order.
+            last_store_id = int(proof.get("last_store_id") or 0)
+            tail = {
+                index: row for (index, _), row in zip(matched, suffix)
+                if index not in metadata and row["store_id"] > last_store_id
+            }
+            host_messages = messages if original_messages is None else original_messages
+            occurrences = {index: self._host_occurrence_metadata(host_messages[index]) for index in tail}
+            bindings, row_uids, resolved_uids = {}, {}, {}
+            if tail and host_message_uid_mode() != "off":
+                wanted = {item["message_uid"] for item in occurrences.values()} - {None}
+                if wanted and (lineage := self._host_uid_lineage_key()[0]) is not None:
+                    tail_ids = {row["store_id"] for row in tail.values()}
+                    bindings = self._store.host_uid_bindings_for(lineage, wanted, ("canonical",))
+                    row_uids = self._store.host_uid_uids_of_stores(lineage, tail_ids)
+                    if uid_recognition_enabled(self):
+                        tail_indexes = list(tail)
+                        resolved = self._host_uid_resolve(
+                            [host_messages[index] for index in tail_indexes],
+                            [messages[index] for index in tail_indexes],
+                            reowned=tail_ids,
+                        )
+                        resolved_uids = {tail_indexes[i]: row for i, row in resolved.items()}
+            for (index, identity), row in zip(matched, suffix):
+                retained_id = (projection.entries[index].retained_source or {}).get("store_id")
+                if row["conversation_id"] not in {"", self._conversation_id, *owners} or (
+                    (retained_id is not None and retained_id != row["store_id"])
+                    or _has_lossy_redacted_identity(identity)
+                    or identity != self._message_replay_identity(row, stored_row=True, allow_pruned_tool_alias=False)
+                    or (index not in tail and self._host_occurrence_changed(
+                        messages[index], metadata.get(index, {"timestamp": row["observed_at"]})
+                    ))
+                ):
+                    return None
+                if index in tail:
+                    stamp, uid = occurrences[index]["timestamp"], occurrences[index]["message_uid"]
+                    observed = row["observed_at"]
+                    store_id = row["store_id"]
+                    durable_uids = row_uids.get(store_id, ())
+                    uid_conflict = uid is not None and (
+                        any(bound != store_id for bound, _ in bindings.get(uid, ()))
+                        or durable_uids and uid not in durable_uids
+                    )
+                    uid_row = resolved_uids.get(index)
+                    same_uid = uid_row is not None and uid_row["store_id"] == store_id
+                    same_stamp = stamp is not None and stamp == observed
+                    if (uid_conflict or (stamp is not None and observed is not None and not same_stamp)
+                            or not (same_stamp or same_uid)):
+                        cursor = index
+                        break
+            hits = set(range(cursor))
+            matched_rows = {index: [row] for (index, _), row in zip(matched, suffix) if index < cursor}
+            self._identity_anchor_tool_segments(messages, 0, hits, matched_rows, proven=range(min(tail, default=cursor)))
+            cut = min((index for index in range(cursor) if index not in hits), default=cursor)
+            if tool_rewind is not None and cut < cursor:
+                end = cut + 1
+                while end < len(messages) and messages[end].get("role") == "tool":
+                    end += 1
+                tool_rewind.extend(range(cut, end))
+            return cut
+        except Exception:
+            logger.debug("LCM provisional rebind proof load failed", exc_info=True)
+            return None
 
     @staticmethod
     def _missing_tool_name_matches(rows, index, call_id, name):

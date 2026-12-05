@@ -450,9 +450,23 @@ def test_ceiling_field_is_appended_last_for_positional_construction():
     import dataclasses
 
     names = [f.name for f in dataclasses.fields(LCMConfig)]
-    assert names[-2:] == ["turn_start_defer_ceiling", "embedding_auto_catchup_enabled"]
+    assert names[-3:] == [
+        "turn_start_defer_ceiling", "embedding_auto_catchup_enabled", "hermes_context_timeout_seconds",
+    ]
     assert names[names.index("context_threshold") + 1] == "model_thresholds"
     positional = [getattr(LCMConfig(), name) for name in names[: names.index("model_thresholds")]]
     config = LCMConfig(*positional, {"glm": 0.5})
     assert config.model_thresholds == {"glm": 0.5}
     assert config.turn_start_defer_ceiling == 0.0
+
+
+def test_idle_limit_field_keeps_earlier_positions():
+    # #2924: hermes_context_timeout_seconds is appended last, so a positional argument for any earlier field
+    # (database_path here) still lands on that field.
+    import dataclasses
+
+    names = [f.name for f in dataclasses.fields(LCMConfig)]
+    positional = [getattr(LCMConfig(), name) for name in names[: names.index("database_path")]]
+    config = LCMConfig(*positional, "/tmp/lcm-positional.db")
+    assert config.database_path == "/tmp/lcm-positional.db"
+    assert config.hermes_context_timeout_seconds == 0.0

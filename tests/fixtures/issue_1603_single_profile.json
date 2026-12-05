@@ -185,6 +185,7 @@
       "summary_spend_max_calls": "env:LCM_SUMMARY_SPEND_MAX_CALLS",
       "summary_spend_window_seconds": "env:LCM_SUMMARY_SPEND_WINDOW_SECONDS",
       "summary_timeout_ms": "env:LCM_SUMMARY_TIMEOUT_MS",
+      "hermes_context_timeout_seconds": "default",
       "large_output_active_replay_stub_threshold_tokens": "env:LCM_LARGE_OUTPUT_ACTIVE_REPLAY_STUB_THRESHOLD_TOKENS",
       "large_output_active_replay_stub_aged_threshold_tokens": "env:LCM_LARGE_OUTPUT_ACTIVE_REPLAY_STUB_AGED_THRESHOLD_TOKENS"
     },
@@ -237,6 +238,7 @@
     "fresh_tail_max_tokens": 24000,
     "fresh_tail_pressure_yield_enabled": true,
     "fresh_tail_pressure_yield_min_observations": 3,
+    "hermes_context_timeout_seconds": 0.0,
     "ignore_message_patterns": [
       "noise-*"
     ],

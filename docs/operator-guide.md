@@ -603,7 +603,7 @@ Useful environment variables:
 | `LCM_LARGE_OUTPUT_ACTIVE_REPLAY_STUB_THRESHOLD_TOKENS` | `10000` | First-sight threshold: a new tool result over this many tokens is stubbed at ingest |
 | `LCM_LARGE_OUTPUT_ACTIVE_REPLAY_STUB_AGED_THRESHOLD_TOKENS` | `2000` | Aged tier: at a compaction, a tool result outside the fresh tail is stubbed from this many tokens (`0` = the first-sight threshold; never above it) |
 | `LCM_STUB_FIRST_EXIT_TARGET_RATIO` | `0` | Lowers the stub-first exit's target (#671) to min(built-in, int(ratio x threshold)); `0` keeps the built-in min(threshold - `LCM_LEAF_CHUNK_TOKENS`, 0.95 x threshold); `>= 0` and `<= 1`, else the built-in target with a config warning |
-| `LCM_DEPTH_TARGET_RATIO` | `0` | Whole-prompt target as a share of the model window for automatic threshold sweeps. Env only, off at `0`, and active only below the compaction trigger. While active (with the foreground settings at their defaults), it also enables a bounded catch-up: once the pass has stored progress, it may keep admitting summary calls up to about 210 s from `compress()` entry, minus the finalization reserve (at least 20 s); forced, overflow and recovery passes are not lengthened. Known issue with a target set: a pass can make more leaf calls, so each pass has more chances to meet [#2869](https://github.com/electricsheephq/lcm-x/issues/2869) (see the v0.31.0 release notes). |
+| `LCM_DEPTH_TARGET_RATIO` | `0` | Whole-prompt target as a share of the model window for automatic threshold sweeps. Env only, off at `0`, and active only below the compaction trigger. While active (with the foreground settings at their defaults), it also enables a bounded catch-up: once the pass has stored progress, it may keep admitting summary calls up to about 210 s from `compress()` entry, minus the finalization reserve (at least 20 s); an enabled Hermes idle limit caps that window, and turns catch-up off when it leaves less than the 120 s hard bound; forced, overflow and recovery passes are not lengthened. Known issue with a target set: a pass can make more leaf calls, so each pass has more chances to meet [#2869](https://github.com/electricsheephq/lcm-x/issues/2869) (see the v0.31.0 release notes). |
 | `LCM_LARGE_OUTPUT_TRANSCRIPT_GC_ENABLED` | `false` | Removed in v0.30.0; parsed and ignored (#1246). Setting it true logs one warning per process; summarized tool rows are no longer rewritten |
 | `LCM_CRITICAL_BUDGET_PRESSURE_RATIO` | `0.0` | Disabled at `0.0`; when set, permits critical-pressure bypasses for bounded deferred catch-up only |
 | `LCM_SURVIVAL_FIT` | `true` | When compaction cannot bring the returned list under the model window (a publication failure, a sweep deadline, a lock), drop the oldest whole user turns from live context until it fits; an oversized newest turn gets a bounded projection. Nothing is deleted: the rows stay stored and reachable with `lcm_grep` / `lcm_load_session`. Logs `LCM survival fit applied`, warns the user once, and `/lcm doctor` reports `survival_fit` |
@@ -1167,7 +1167,26 @@ What the main knobs do:
   The same budget covers a compaction with the sweep off, a manual `/compress`, a
   forced overflow recovery and a host recovery attempt, and their condensation
   passes; a manual `/compress` and a forced overflow recovery use the hard bound
-  only. When no call fits, a forced overflow recovery assembles to its cap with
+  only. When the profile has a Hermes `config.yaml`, LCM-X reads the host idle limit the way Hermes resolves it, and
+  caps the budget at that limit minus the greater of 30 seconds and 10% of the limit, but never below half the
+  limit. The cap also applies to the depth-target catch-up budget. A missing or unreadable
+  `compression.context_timeout_seconds` keeps the Hermes default, which is enabled. An enabled limit is raised to at
+  least the greater of `auxiliary.compression.timeout` and 300 seconds (a NaN auxiliary value raises nothing). A zero
+  or negative value disables the limit, and LCM-X then uses its own hard bound, as it does when the profile's
+  `config.yaml` is missing or cannot be read, when the limit is infinite, or when it is NaN (Hermes then times out at once, whatever LCM-X does).
+  An auxiliary timeout written as an environment reference uses the 300-second floor. When ingest reaches the
+  deadline on an identified automatic pre-API pass, the pass reports `deadline_yield`, keeps the committed ingest and
+  takes the ordinary no-leaf exit: no summary call starts, and it returns the list an ordinary pass returns. It adds
+  nothing to the zero-leaf streak and arms neither time-budget hold, so the next pass continues from the ingest. Post-tool passes, calls without an identifiable trigger, manual compression,
+  forced overflow recovery, and host recovery attempts continue through their normal paths. So do automatic passes
+  held for a fit, and passes whose host estimate or measured list is at an enabled survival fit ceiling.
+  The yield needs a Hermes that tags pre-API compression dispatches (`trigger_source` `pre_api`), as upstream Hermes
+  does from `63f68522` (2026-11-07). On a host with those dispatch tags,
+  a yield spends that compression attempt, and Hermes's preflight gate then sees the same request pressure and stops
+  further pre-API passes for the turn, so the request goes to the provider with the list that pass returned. Every pass that ingests logs `walk=<s> reruns=<n>` on its
+  `LCM compaction stop:` line: the restart walk's seconds and reruns for that pass.
+  On older hosts, the idle cap and walk timing still apply, and no pass is eligible to yield.
+  When no call fits, a forced overflow recovery assembles to its cap with
   no call, and a recovery attempt is fitted under the threshold; time never makes
   a level 3 cut.
 - With the full sweep off, a leaf is sized to at most max(`LCM_LEAF_CHUNK_TOKENS`,
@@ -1391,6 +1410,9 @@ The `embedding_provider_health` check warns when the configured provider cannot 
 
 `lcm_status` reports `hidden_only_streak`, which counts passes that publish summaries but free no host row. It clears on a session reset, a conversation change, a pass that consumes a host row, or when pressure falls under the trigger. While the streak is positive, `hidden_only_last_pass` gives the latest `frontier_store_id`, `leaves`, and `hidden_rows`.
 The `lcm_doctor` check `compaction_progress` warns at three hidden-only passes and shows the streak and latest pass. Compaction is summarising stored rows the host no longer shows, so this work cannot shrink host context until it reaches rows the host still holds.
+
+The `two_window_replay_copies` check counts unstamped repeats and exact stamped copies in sessions shared by multiple windows. The JSON detail includes `unstamped`, `stamped_exact`, total row and session counts, and samples of session and store IDs. A genuine new message with the same replay identity and no stamp or host UID can count as well. See the v0.30.5 known issue in [Exactly-once ingest](exactly-once-ingest.md#38-lineage-a8).
+The check scans at most 20,000 in-scope rows, the most recently written sessions first, and reports a partial count past that limit.
 
 `lcm_doctor` JSON includes a top-level `guidance` array for every warning or
 failure. The slash-command text also reports `triage_guidance` for the warning

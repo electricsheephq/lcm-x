@@ -18,6 +18,7 @@ from __future__ import annotations
 import copy
 import json
 import logging
+import sqlite3
 import sys
 import time
 from collections import Counter
@@ -46,7 +47,11 @@ from .fresh_tail import tool_group_safe_end
 from .host_uid import _uid_recognition_pass
 from .ingest_protection import redact_sensitive_value
 from . import ingest_ledger, leaf_prep
-from .lifecycle_state import LifecycleBindingChangedError, LifecyclePublicationConflictError
+from .lifecycle_state import (
+    LifecycleBindingChangedError,
+    LifecycleOtherWindowConflictError,
+    LifecyclePublicationConflictError,
+)
 from .message_analysis import _is_codex_interim, _tool_call_id
 from .message_content import text_content_for_pattern_matching
 from .reconcile import (
@@ -186,6 +191,8 @@ class _CompressionState:
     threshold_full_sweep_active: bool = False
     budget: Optional[ForegroundBudget] = None
     sweep_deadline: float = 0.0
+    deadline_eligible: bool = False  # #2924: an automatic pre-API pass may yield at the ingest deadline
+    walk_before: tuple = (0.0, 0)  # #2924: restart-walk seconds and reruns before this pass's ingest
     sweep_target_tokens: int = 0
     sweep_summary_prefix_before: int = 0
     depth_target_tokens: int = 0
@@ -1091,7 +1098,9 @@ class CompactionMixin:
             result = self._keep_host_compress_rows(messages, result, no_progress=restore_no_progress_host_rows)
             if restore_no_progress_host_rows:
                 self._ingest_cursor = len(result)
+            # #2924 (T1-674): a deadline yield arms no hold; the host's next attempt resumes from committed ingest.
             pending_no_progress = (self._no_progress_candidate and not bypass_cooldown
+                    and not getattr(budget, "deadline_yield", False)
                     and self._last_compression_status != "error" and len(result) >= len(messages)) and (
                     count_messages_tokens(result) >= count_messages_tokens(messages))
             if binding_changed():
@@ -1329,13 +1338,19 @@ class CompactionMixin:
 
     def _new_foreground_budget(self) -> ForegroundBudget:
         soft, hard = self._foreground_budget_seconds()
-        return ForegroundBudget(soft=soft, hard=hard, configured_timeout=self._config.summary_timeout_ms / 1000,
-                                estimates=self.__dict__.setdefault("_foreground_estimates", ForegroundEstimates()))
+        idle = self._config.hermes_context_timeout_seconds
+        host_hard = float("inf")
+        if idle > 0:  # a short host limit keeps half of itself rather than a non-positive bound (#2924 review)
+            host_hard = max(idle - max(30.0, 0.1 * idle), 0.5 * idle)
+            hard = min(hard, host_hard)
+        return ForegroundBudget(soft=min(soft, hard), hard=hard, configured_timeout=self._config.summary_timeout_ms / 1000,
+                                estimates=self.__dict__.setdefault("_foreground_estimates", ForegroundEstimates()),
+                                host_hard=host_hard)
 
     def _finish_foreground_budget(self, budget: ForegroundBudget, result, observed=None, *, automatic=False) -> None:
         """#605 K8: one INFO stop line per compaction, its seconds adding up to the elapsed time; a compaction
         that made a summariser call records its finalize wall (last call end to return) for the next reserve."""
-        reason = ""
+        reason, yielded = "", False
         try:
             ended = time.monotonic()
             elapsed = ended - budget.t0
@@ -1377,20 +1392,26 @@ class CompactionMixin:
             escaped = getattr(self, "_compress_escaped", []) if not bypassed else []
             if exited:  # #671: the free cuts reached the target before any model call
                 reason = "stub_first_exit"
+            # #2924 (T1-674): the pass reached its deadline after ingest and took the ordinary no-leaf exit.
+            yielded = bool(getattr(budget, "deadline_yield", False)) and not budget.leaves and reason != "error"
+            if yielded:
+                reason = self._last_compression_status = "deadline_yield"
             logger.info("LCM compaction stop: reason=%s leaves=%d progress=%s elapsed=%.1fs pre=%.1fs calls=%.1fs "
-                        "finalize=%.1fs backlog_tokens=%d%s%s%s%s%s", reason, budget.leaves, budget.progress or "none", elapsed,
+                        "finalize=%.1fs backlog_tokens=%d%s%s%s%s%s%s", reason, budget.leaves, budget.progress or "none", elapsed,
                         pre, calls, finalize,
                         self._raw_backlog_tokens(result) if isinstance(result, list) and not bypassed else 0,
                         f" host={budget.host:.1f}s" if budget.host > 0 else "",
                         " tokens_before={tokens_before} tokens_after={tokens_after} target={target_tokens} "
                         "backlog_rows={backlog_rows}".format(**exited) if exited else "",
+                        # T1-671: the walk sits before the #1162 tail fields, which readers take as the line's end.
+                        " walk=%.2fs reruns=%d" % walk if (walk := getattr(budget, "walk", None)) else "",
                         " blocked=store_id:%d,role:%s,kind:%s" % blocked[:3] if blocked else empty_input,  # #1162
                         f" failure={self._survival_fit_reason}" if reason == "error" and self._survival_fit_reason else "",
                         " escaped=store_id:%d,role:%s,kind:%s,n:%d" % (*escaped[0], len(escaped)) if escaped else "")
         except Exception:
             logger.debug("LCM compaction stop line failed", exc_info=True)
-        if self._bypasses_lcm_context_management():
-            return  # B5: a bypassed pass owns a local budget; the bound conversation's zero-leaf streak is never its own
+        if yielded or self._bypasses_lcm_context_management():
+            return  # A yield or a bypass adds no observation to the conversation's zero-leaf streak.
         try:  # #1162: consecutive over-threshold passes that ran a leaf selection and stored no leaf (in memory)
             streaks, key = self.__dict__.setdefault("_zero_leaf_streaks", {}), self._hold_conversation_key()
             if budget.leaves or (observed if isinstance(observed, (int, float)) else count_messages_tokens(
@@ -1898,6 +1919,7 @@ class CompactionMixin:
         ``stage_compaction_publication``). ``before_publication(conn)`` (#787 promotion) re-validates first, in
         that transaction; it raises to reject."""
         before_commit = None
+        reowned_store_ids: list[int] = []
         if self._session_id and self._conversation_id:
             publication_session_id = self._session_id
             publication_conversation_id = self._conversation_id
@@ -1915,6 +1937,8 @@ class CompactionMixin:
                     filter_exclusion_proofs,
                     carried_ranges,
                     copy_exclusion_proofs=self._store_complete_copy_exclusion_proofs,
+                    reowned_store_ids=reowned_store_ids,
+                    publisher_is_delegate=self._current_binding_is_delegate,
                     **({"copy_matches": self._store_complete_uid_copy_publication_match}
                        if uid_recognition_enabled(self) else {}),
                 )
@@ -1925,6 +1949,14 @@ class CompactionMixin:
             escalation_level=level or None,  # #441; 0 = placeholder, no model call
             model=model,
         )
+        self._session_owner_backoff = None
+        self._session_owner_warning_keys.clear()
+        if reowned_store_ids:
+            logger.info(
+                "LCM publication re-owned provisional rows: conversation=%s session=%s count=%d store_ids=%d-%d",
+                publication_conversation_id, publication_session_id, len(reowned_store_ids),
+                reowned_store_ids[0], reowned_store_ids[-1],
+            )
 
     def _leaf_consumption(self, selected_raw_chunk, compacted_chunk, sources, anchored_input, anchor_claims,
                           dependent_reply_message_ids):
@@ -2097,6 +2129,33 @@ class CompactionMixin:
                 raise leaf_prep.PromotionRejected("coverage_digest_mismatch")
         return revalidate
 
+    def _other_window_publication_backoff(
+        self, working_messages: List[Dict[str, Any]],
+    ) -> LifecycleOtherWindowConflictError | None:
+        """Skip only while the current view still maps to rows from the ownership refusal."""
+        if self._session_owner_backoff is None:
+            return None
+        session, conversation, other_conversation, store_ids = self._session_owner_backoff
+        if (session, conversation) == (self._session_id, self._conversation_id):
+            try:
+                provisional_sessions = [session, *self._rotation_predecessor_session_ids(session)]
+                conflict_sessions = provisional_sessions if conversation in provisional_sessions else [session]
+                if not self._current_binding_is_delegate():
+                    mapped = store_ids.intersection(self._get_store_id_map_for_messages(working_messages).values())
+                    if mapped and self._store.connection.execute(
+                        "SELECT 1 FROM json_each(?) AS source CROSS JOIN messages AS m "
+                        "WHERE m.store_id = source.value AND m.session_id IN (SELECT value FROM json_each(?)) "
+                        "AND m.conversation_id = ? "
+                        "AND EXISTS (SELECT 1 FROM lcm_lifecycle_state WHERE conversation_id = m.conversation_id) "
+                        "LIMIT 1",
+                        (json.dumps(sorted(mapped)), json.dumps(conflict_sessions), other_conversation),
+                    ).fetchone():
+                        return LifecycleOtherWindowConflictError(other_conversation, store_ids)
+            except sqlite3.Error:
+                logger.debug("LCM could not recheck the competing conversation's publication conflict", exc_info=True)
+        self._session_owner_backoff = None
+        return None
+
     def _fail_open_after_publication_failure(
         self,
         active_context: List[Dict[str, Any]],
@@ -2128,12 +2187,36 @@ class CompactionMixin:
                 ),
             )
         self._last_compression_status = "error"
+        warn = True
         binding_changed = isinstance(exc, LifecycleBindingChangedError)
         if binding_changed:
             failure_reason, noop_reason = (
                 "lifecycle_binding_changed",
                 "summary publication lost its lifecycle binding"
             )
+        elif isinstance(exc, LifecycleOtherWindowConflictError):
+            failure_reason = exc.reason
+            noop_reason = (
+                "Rows of this session are owned by another conversation. "
+                "This window cannot summarize those rows. "
+                "Only one window should compact a session (issue 1250)."
+            )
+            other = exc.other_conversation_id
+            backoff = (self._session_id, self._conversation_id, other, exc.store_ids)
+            if backoff != self._session_owner_backoff:
+                try:
+                    if not self._current_binding_is_delegate():
+                        self._session_owner_backoff = backoff
+                except sqlite3.Error:
+                    logger.debug("LCM could not check delegate identity for publication back-off", exc_info=True)
+            warning_key = (self._session_id, other)
+            if warning_key not in self._session_owner_warning_keys:
+                self._session_owner_warning_keys.add(warning_key)
+                logger.warning("LCM summary publication refused (failure=publication_invariant_conflict "
+                               "reason=%s, session=%s, "
+                               "other_conversation=%s, rows=%d). %s",
+                               failure_reason, self._session_id, other, exc.row_count, noop_reason)
+            warn = False
         elif isinstance(exc, LifecyclePublicationConflictError):
             failure_reason, noop_reason = (
                 "publication_invariant_conflict",
@@ -2165,14 +2248,15 @@ class CompactionMixin:
                 "duration_ms": round(self._last_compaction_duration_ms, 3),
                 "stop_reason": failure_reason,
             }
-        logger.warning(
-            "LCM summary publication could not finish; preserving replay-safe "
-            "context (reason=%s, code=%s, name=%s, detail=%s)",
-            failure_reason,
-            getattr(exc, "sqlite_errorcode", None),
-            getattr(exc, "sqlite_errorname", None),
-            str(exc)[:500],  # #519: the raise site's ids (never message content)
-        )
+        if warn:
+            logger.warning(
+                "LCM summary publication could not finish; preserving replay-safe "
+                "context (reason=%s, code=%s, name=%s, detail=%s)",
+                failure_reason,
+                getattr(exc, "sqlite_errorcode", None),
+                getattr(exc, "sqlite_errorname", None),
+                str(exc)[:500],  # #519: the raise site's ids (never message content)
+            )
         return fallback
 
     def _assemble_committed_compaction_context(
@@ -2397,8 +2481,11 @@ class CompactionMixin:
             stub_first_sweep.update(
                 status="partial", stop_reason="stub_first_exit", tokens_after=count_messages_tokens(exited),
                 duration_ms=round((time.perf_counter() - state._compress_started) * 1000.0, 3),
-                summary_prefix_tokens_after=self._summary_frontier_tokens(),
             )
+            try:  # the exit is committed: a failed status read must not turn it into a fail-open
+                stub_first_sweep["summary_prefix_tokens_after"] = self._summary_frontier_tokens()
+            except Exception:
+                logger.debug("LCM stub-first exit: summary prefix read failed", exc_info=True)
             self._last_threshold_full_sweep = stub_first_sweep
         return exited
 
@@ -2742,8 +2829,48 @@ class CompactionMixin:
             if state.force_overflow
             else None
         )
-
         return "next", None
+
+    def _is_host_pre_api_compression(self) -> bool:
+        # Hermes sets the seed under its compression lease, then sets the dispatch generation
+        # for the worker's call to compress(). A seed can outlive its attempt or be replaced
+        # by a retry, so require the active dispatch and its generation on this engine.
+        seed = getattr(self, "_compression_telemetry_seed", None)
+        if self._compress_owner_depth != 1 or not isinstance(seed, dict) or seed.get("trigger_source") != "pre_api":
+            return False
+        host = sys.modules.get("agent.conversation_compression")
+        dispatch = getattr(host, "_COMPRESSOR_ATTEMPT_GENERATION", None)
+        if not isinstance(dispatch, ContextVar):
+            return False
+        generation = dispatch.get(None)
+        return bool(generation and generation == getattr(self, "_compression_cancelled_check_owner", None)
+                    == getattr(self, "_compression_working_attempt_generation", None)
+                    == getattr(self, "_compression_attempt_generation", None))
+
+    def _deadline_yield_eligible(self, state: _CompressionState, messages, force: bool, recovery_attempt: bool) -> bool:
+        """#2924: decided before ingest from what _begin_compression set. A held or over-window request keeps the
+        ordinary exit fit; post-tool unchanged output spends a host attempt, so only automatic pre-API passes yield."""
+        if force or recovery_attempt or state.force_overflow or state.hold_fit_only_requested:
+            return False
+        if not self._is_host_pre_api_compression():
+            return False
+        if self._config.survival_fit and (ceiling := self._survival_ceiling()) is not None and (
+                (state.observed_prompt_tokens or 0) >= ceiling or self._survival_measure(messages) >= ceiling):
+            return False  # the host's estimate or the list itself is at the ceiling: the exit fit runs
+        return True
+
+    def _note_deadline_after_ingest(self, state: _CompressionState) -> None:
+        """#2924 (T1-674): an eligible pass past its deadline after ingest takes the ordinary no-leaf exit (the budget
+        admits no summary call); the finish reports it as a deadline yield and adds nothing to the zero-leaf streak."""
+        now = time.monotonic()
+        if not state.deadline_eligible or now < state.sweep_deadline:
+            return
+        state.budget.deadline_yield = True
+        self._pressure_yield_invocation_verdict = "neutral"  # unless the rest of the pass observes the tail
+        walk_seconds, walk_reruns = getattr(state.budget, "walk", (0.0, 0))
+        self._last_deadline_yield = {"walk_seconds": walk_seconds, "walk_reruns": walk_reruns}
+        logger.info("LCM compaction deadline yield: check=after_ingest elapsed=%.1fs walk=%.2fs reruns=%d",
+                    now - state.budget.t0, walk_seconds, walk_reruns)
 
     def _ingest_compression_view(self, state: _CompressionState,
                                  messages: List[Dict[str, Any]],
@@ -2753,6 +2880,11 @@ class CompactionMixin:
         """Ingest the replay view and honor cleanup-only or held requests."""
         if self._compaction_is_closing():
             return "return", messages
+        # #2924: the same clock governs the post-ingest check and summary admission.
+        state.budget = self._foreground_budget or self._new_foreground_budget()
+        state.sweep_deadline = state.budget.t0 + state.budget.hard
+        state.deadline_eligible = self._deadline_yield_eligible(state, messages, force, recovery_attempt)
+        state.walk_before = (getattr(self, "_walk_seconds", 0.0), getattr(self, "_walk_reruns", 0))
         # Step 1: Ingest new messages into the immutable store. Work from a
         # replay-safe view so quarantined assistant loops do not enter summaries
         # or provider context after the durable row has been written.
@@ -2763,9 +2895,13 @@ class CompactionMixin:
             self._record_ingest_success()
         finally:  # #1127: ingest and reconcile, untimed by the sweep steps; a raised lock wait is theirs too
             self._pre_leaf_span("ingest", span_started)
+            # T1-671: this pass's restart-walk cost, for the stop line of every pass that ingested.
+            state.budget.walk = (getattr(self, "_walk_seconds", 0.0) - state.walk_before[0],
+                                 getattr(self, "_walk_reruns", 0) - state.walk_before[1])
         if self._compress_binding_changed():
             return "return", messages
         self._snapshot_compression_input(getattr(self._thread_context, "compress_refusal", None))
+        self._note_deadline_after_ingest(state)
         replay_messages = state.working_messages
         recovered_sources = []
         state.working_messages = self._without_known_head_copies(
@@ -2988,13 +3124,11 @@ class CompactionMixin:
                 "depth_target_met": False,
                 "depth_token_scale": round(state.depth_token_scale, 4),
             }
-        # #605: one clock from compress() entry; the hard bound keeps today's step checks.
-        state.budget = self._foreground_budget or self._new_foreground_budget()
+        # #605: one clock from compress() entry (set before ingest, #2924); the hard bound keeps today's step checks.
         state.budget.sweep_active = state.threshold_full_sweep_active
         if force or state.force_overflow:  # #605: the soft target is for automatic compactions; these keep the hard bound
             state.budget.soft = 0.0
         self._update_depth_catchup(state)
-        state.sweep_deadline = state.budget.t0 + state.budget.hard
         configured_sweep_target = int(self._config.summary_prefix_target_tokens)
         if configured_sweep_target > 0:
             state.sweep_target_tokens = configured_sweep_target
@@ -3608,7 +3742,8 @@ class CompactionMixin:
                     ", ".join(f"{step}={seconds:.1f}s" for step, seconds in state.sweep_step_seconds.items()),
                 )
                 if (not state.force_overflow and state.pre_leaf_condensation_passes == 0
-                        and state.budget.hung_route is None):  # #909: stored condensation is progress
+                        and state.budget.hung_route is None  # #909: stored condensation is progress
+                        and not getattr(state.budget, "deadline_yield", False)):  # #2924: a yield arms no hold
                     self._start_sweep_budget_hold()
             self._refresh_raw_backlog_debt(
                 state.working_messages,
@@ -4518,6 +4653,11 @@ class CompactionMixin:
             return result
         working_messages = state.working_messages
         ingest_cleanup_changed_active_context = state.ingest_cleanup_changed_active_context
+        # Recheck on the ingested view even if the stub-first exit takes the pass.
+        other_window_conflict = (
+            self._other_window_publication_backoff(working_messages)
+            if recovery_assembly_cap is None else None
+        )
         action, result = self._prepare_compression_sweep(state, messages, force, recovery_attempt)
         if action == "return":
             return result
@@ -4571,6 +4711,28 @@ class CompactionMixin:
         action, result = self._condense_before_leaves(state, focus_topic)
         if action == "return":
             return result
+        # Back off the conflicting leaf after the independent stub and condensation work.
+        if other_window_conflict is not None:
+            # A depth target staged the validated free cuts instead of exiting; apply them before backing off.
+            if state.stub_first_fallback:
+                try:
+                    exited = self._use_stub_first_fallback(state)
+                except Exception as fallback_exc:
+                    logger.warning("LCM stub-first fallback failed before the other-window back-off (%s)",
+                                   type(fallback_exc).__name__)
+                    self._store.rollback_pending_write()
+                else:
+                    if exited is not None:
+                        return exited
+            return self._fail_open_after_publication_failure(
+                working_messages,
+                other_window_conflict,
+                compress_started=_compress_started,
+                threshold_full_sweep_active=threshold_full_sweep_active,
+                recovery_assembly_cap=recovery_assembly_cap,
+                leaf_passes=0,
+                condensation_passes=state.pre_leaf_condensation_passes,
+            )
         estimated_active_tokens = state.estimated_active_tokens
         pre_leaf_condensation_passes = state.pre_leaf_condensation_passes
         pre_leaf_condensation_reason = state.pre_leaf_condensation_reason
