@@ -1135,8 +1135,8 @@
       "reason": "R3a: event-span columns written at publication (#3333)"
     },
     "selection-prepared-input-price-change": {
-      "outcome_sha": "e137645aa3aae8273eee219f683f640d8dd90a40307d7cb32b5eb326e0a3176a",
-      "reason": "R3a: event-span columns written at publication (#3333)"
+      "outcome_sha": "ec9476a1ad9cec99be3ff28e1943bff3fef36c18d2c629e34fc672aa1beaa60d",
+      "reason": "#3191: Image repricing between matching and recheck no longer cuts a prepared slice, so the existing summary publishes without a rerun."
     },
     "selection-prepared-match": {
       "outcome_sha": "c9d21c53382b450e6f74cf7fed8e6af5fc937e9b2fcc6edef4429bdbe0cf7585",

@@ -1720,7 +1720,8 @@ class IdentityAnchorMixin:
     # -- R4: coverage bound to the summarizer input ----------------------------
 
     def _identity_anchor_summary_input(self, chunk, full_map, view=(), raw_chunk=(), budget=None,
-                                       accounted_ids=(), copy_lookup=None) -> Optional[list]:
+                                       accounted_ids=(), copy_lookup=None, prepared_witnesses=None, *,
+                                       prepared_end=None, fresh_tail_start=None) -> Optional[list]:
         """The summarizer input for ``chunk`` built TOGETHER with what each input row may claim:
         ``[(input_row, [store_id, ...]), ...]``, ``[]`` (no leaf can start), or None (today's input).
         - A live composite LCM recorded (R2 witness) claims its constituents: their text is in it.
@@ -1743,14 +1744,41 @@ class IdentityAnchorMixin:
         in_view: set[int] = set()  # id() of the view objects, built with ``shown``
         self._identity_anchor_text_memo = {}
         scope = [str(self._session_id), *self._identity_anchor_chain()]
+
+        def outstanding_witness(message, group):
+            ids = [int(row["store_id"]) for row in group if owned(row) and int(row["store_id"]) > frontier]
+            if prepared_witnesses is not None:
+                prepared_witnesses[id(message)] = ids
+            return [sid for sid in ids if sid not in mapped and sid not in claimed]
+
+        def user_donors(stamp):
+            return [row for row in self._store.find_rows_by_observed_at(str(self._conversation_id or ""), scope, [stamp])
+                    if row.get("role") == "user"]
+
+        def composite_groups(content, donors, stamp):
+            return [group for group in self._identity_anchor_witnesses(donors, stamp)
+                    if self._identity_anchor_group_matches(content, group)] if donors else []
+
         for message in chunk:
             stamp = _normalize_observed_at(message.get("timestamp"))
             if id(message) in full_map:
+                if prepared_witnesses is not None and message.get("role") == "user":
+                    content = self._message_replay_identity(message, strip_carrier=False)[1]
+                    if "\n\n" in content:
+                        if self._generated_context_carrier_remainder(message) is not None:
+                            group = self._identity_anchor_carrier_group(message, set())
+                            if group:
+                                outstanding_witness(message, group)
+                        elif stamp is not None:
+                            groups = composite_groups(content, user_donors(stamp), stamp)
+                            if len(groups) == 1:
+                                outstanding_witness(message, groups[0])
+                            elif groups:
+                                prepared_witnesses[id(message)] = None
                 continue
             if stamp is None:  # D-D plan (ii): LCM's carrier merged with stored rows claims them (text in it)
                 group = self._identity_anchor_carrier_group(message, set()) or ()
-                ids = [int(row["store_id"]) for row in group if owned(row) and int(row["store_id"]) > frontier
-                       and int(row["store_id"]) not in mapped | claimed]
+                ids = outstanding_witness(message, group)
                 if ids:
                     claimed.update(ids)
                     claims[id(message)] = ids
@@ -1764,11 +1792,9 @@ class IdentityAnchorMixin:
                 continue
             if message.get("role") != "user":
                 continue
-            donors = [row for row in self._store.find_rows_by_observed_at(str(self._conversation_id or ""), scope, [stamp])
-                      if row.get("role") == "user"]
+            donors = user_donors(stamp)
             content = self._message_replay_identity(message, strip_carrier=False)[1]
-            groups = [group for group in self._identity_anchor_witnesses(donors, stamp)
-                      if self._identity_anchor_group_matches(content, group)] if donors else []
+            groups = composite_groups(content, donors, stamp)
             if not groups and donors and "\n\n" in content:  # LCM observes the exact composite here (form i)
                 # B-ID-1 (PR #590 r2): a row a live view row maps, or that the view's unmapped occurrences hold
                 # as their own (the ingest site's reservation), is never a constituent. Over-reservation only
@@ -1793,10 +1819,11 @@ class IdentityAnchorMixin:
                     self._store.add_message_relations([_composite_relation(group, stamp)])
                     groups = [group]
             if len(groups) == 1:
-                ids = [int(row["store_id"]) for row in groups[0]
-                       if owned(row) and int(row["store_id"]) > frontier and int(row["store_id"]) not in mapped | claimed]
+                ids = outstanding_witness(message, groups[0])
                 claimed.update(ids)
                 claims[id(message)] = ids
+            elif groups and prepared_witnesses is not None:
+                prepared_witnesses[id(message)] = None
         # #563: a claim never jumps a row a live row after this chunk maps (a later pass publishes that
         # row; the claim would leave a hole below it). The claim stays pending: gap-fill rehydrates it.
         inside = {id(message) for message in [*chunk, *raw_chunk]}
@@ -1812,7 +1839,8 @@ class IdentityAnchorMixin:
         floor = count_messages_tokens(charged_chunk)
         return self._store_complete_input(chunk, claims, full_map, view, raw_chunk, frontier, carry,
                                           floor if budget is None else max(budget, floor), accounted_ids,
-                                          copy_lookup=copy_lookup, allow_retained_escape=self._retained_escape_enabled)
+                                          copy_lookup=copy_lookup, allow_retained_escape=self._retained_escape_enabled,
+                                          prepared_end=prepared_end, fresh_tail_start=fresh_tail_start)
 
     def _retained_escape_memo(self) -> dict:
         """Escape-covered identities for the session and its compression ancestors; never a source claim."""
