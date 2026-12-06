@@ -5,6 +5,7 @@ import json
 from collections import Counter
 from contextlib import nullcontext
 
+from .db_bootstrap import rotation_predecessor_session_ids
 from .message_content import normalize_content_value
 from .sqlite_util import _sqlite_savepoint, _temporary_sqlite_busy_timeout
 from .tokens import count_message_tokens
@@ -34,6 +35,40 @@ def _gateway_block_identity(block):
 def _receipt_key(scope, identity):
     digest = hashlib.sha256(json.dumps((scope, identity), ensure_ascii=True).encode()).hexdigest()
     return "sidecar-message:v1:" + digest
+
+
+def _read_lineage_carrier_receipt(store, conversation_id, session_id, carrier, ordinal, block):
+    """Find a live prior-session receipt when the carrier text is unique in scope."""
+    carrier_row = store.get(carrier)
+    if not carrier_row or carrier_row["role"] != "user":
+        return
+    owner_session = carrier_row["session_id"]
+    predecessors = rotation_predecessor_session_ids(store.connection, session_id)
+    if conversation_id:
+        rows = store.connection.execute(
+            "SELECT content FROM messages WHERE conversation_id = ? AND role = 'user' AND session_id NOT GLOB ?",
+            (conversation_id, f"{SIDECAR_SESSION_PREFIX}*"),
+        )
+    else:
+        sessions = tuple(dict.fromkeys([session_id, owner_session, *predecessors]))
+        placeholders = ", ".join("?" for _ in sessions)
+        rows = store.connection.execute(
+            f"SELECT content FROM messages WHERE session_id IN ({placeholders}) AND role = 'user'",
+            sessions,
+        )
+    # Foreground reconciliation can bind an exchanged twin to this carrier id.
+    content = normalize_content_value(carrier_row["content"])
+    if sum(normalize_content_value(raw) == content for (raw,) in rows) != 1:
+        return
+
+    scope = conversation_id or session_id
+    for candidate in dict.fromkeys([owner_session, *predecessors]):
+        if not candidate or candidate == session_id:
+            continue
+        key = _receipt_key(scope, ("steer", candidate, carrier, ordinal, block))
+        receipt = store.read_metadata_json(key)
+        if receipt and store.get(receipt["store_id"]):
+            return receipt
 
 
 def persist_sidecar_messages(store, session_id, conversation_id, source, messages,
@@ -116,12 +151,19 @@ def _persist_blocks(store, session_id, conversation_id, source, messages, blocks
                 fallback = _receipt_key(scope, ("steer", session_id, origin, j, block))
                 keys = [_receipt_key(scope, ("steer", session_id, carrier, j, block)), fallback] if carrier else [fallback]
                 receipt = store.read_metadata_json(keys[0])
-                if not receipt and carrier:
-                    old = store.read_metadata_json(fallback)
-                    if old and old["carrier_store_id"] in (None, carrier):
-                        receipt = old
-                if not receipt or not store.get(receipt["store_id"]):
-                    _append_block(store, session_id, conversation_id, source, keys, message, carrier)
+                if receipt and store.get(receipt["store_id"]):
+                    continue
+                if carrier:
+                    inherited = _read_lineage_carrier_receipt(store, conversation_id, session_id, carrier, j, block)
+                    if inherited:
+                        # The fallback key uses a view ordinal that a new delivery can reuse.
+                        store.write_metadata_json([keys[0]], json.dumps(inherited))
+                        continue
+                    if not receipt:
+                        old = store.read_metadata_json(fallback)
+                        if old and old["carrier_store_id"] in (None, carrier) and store.get(old["store_id"]):
+                            continue
+                _append_block(store, session_id, conversation_id, source, keys, message, carrier)
 
 
 def _append_block(store, session_id, conversation_id, source, keys, message, carrier):
