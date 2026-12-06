@@ -1,0 +1,1 @@
+- Fix: Report malformed embedding catch-up records as null and unreadable or timed-out backlog estimates as unknown in `lcm_status`.
