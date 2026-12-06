@@ -116,18 +116,25 @@ def test_complete_scan_records_no_pending_or_newer_rows(indexed_store):
 
 
 def _append_turn(engine, case):
+    if case in {"no-user-own-rows-only", "no-user-other-session"}:
+        _append(engine, role="assistant")
+        if case == "no-user-other-session":
+            _append(engine, "other")
+        return
     if case == "other-session":
         _append(engine, "other")
-    if case in {"before-last-user", "no-user"}:
+    if case == "before-last-user":
         _append(engine, role="assistant")
-    if case != "no-user":
-        _append(engine)
-        _append(engine, role="assistant")
+    _append(engine)
+    _append(engine, role="assistant")
     if case == "no-session":
         engine.current_session_id = ""
 
 
-@pytest.mark.parametrize("case", ["current-turn", "other-session", "before-last-user", "no-user", "no-session"])
+@pytest.mark.parametrize("case", [
+    "current-turn", "other-session", "before-last-user",
+    "no-user-own-rows-only", "no-user-other-session", "no-session",
+])
 def test_rows_arriving_between_scan_and_write(indexed_store, monkeypatch, case):
     engine = indexed_store.engine
     engine._session_id = "side-channel"
@@ -136,7 +143,7 @@ def test_rows_arriving_between_scan_and_write(indexed_store, monkeypatch, case):
     record = _record(indexed_store)
     assert record["remaining"] is True
     payload = json.loads(_recall(indexed_store))
-    if case == "current-turn":
+    if case in {"current-turn", "no-user-own-rows-only"}:
         assert payload["degraded"] is False
         assert "degraded_reason" not in payload
     else:
@@ -358,6 +365,64 @@ def test_manual_only_catchup_keeps_the_reason(indexed_store):
     assert json.loads(_recall(indexed_store))["degraded_reason"] == REASON
 
 
+@pytest.mark.parametrize("use_override", [False, True], ids=["active-control", "inactive-override"])
+def test_chunk_catchup_reason_uses_current_profile(indexed_store, monkeypatch, use_override):
+    engine = indexed_store.engine
+    _backfill(indexed_store)
+    model = indexed_store.probe["model"]
+    override = FakeProvider("ollama", model)
+    configured = FakeProvider(indexed_store.probe["provider"], model)
+    revision = embedding_privacy_revision(engine._config)
+    with closing(VectorStore(engine._store.db_path, config=engine._config)) as store:
+        override_id = store.register_profile(model, override.provider_id, 2, revision=revision, task="chunk")
+        assert store.register_profile(model, configured.provider_id, 2, revision=revision,
+                                      task="chunk") == indexed_store.identity
+        assert command._chunk_current_profile(store.connection)["identity_hash"] == indexed_store.identity
+    override_store = SimpleNamespace(engine=engine, key=f"embedding_catchup:chunk:{override_id}")
+    _scan_record(override_store)
+    _scan_record(indexed_store)
+    _append_turn(engine, "current-turn")
+    monkeypatch.setattr(tools, "_resolve_recall_provider",
+                        lambda *a, provider_override, **k: override if provider_override else configured)
+
+    answer = json.loads(tools.lcm_recall(
+        {"query": "cobalt", "scope_bias": 0.0, "include": "verbatim"},
+        engine=engine, provider_override=override.provider_id if use_override else "",
+    ))
+    reasons = answer.get("degraded_reason", "").split("; ")
+    assert (REASON in reasons) == use_override, answer
+
+
+def test_older_chunk_profile_keeps_catchup_reason(indexed_store):
+    engine = indexed_store.engine
+    _backfill(indexed_store)
+    _scan_record(indexed_store)
+    _append_turn(engine, "current-turn")
+    provider = FakeProvider(indexed_store.probe["provider"], indexed_store.probe["model"])
+    with closing(VectorStore(engine._store.db_path, config=engine._config)) as store:
+        newer_id = store.register_profile(
+            "newer-model", provider.provider_id, 2,
+            revision=embedding_privacy_revision(engine._config), task="chunk",
+        )
+        assert newer_id != indexed_store.identity
+        assert command._chunk_current_profile(store.connection)["identity_hash"] == newer_id
+
+    assert tools._recall_catchup_reason(engine, provider, "chunk") == REASON
+
+
+def test_recall_before_next_user_row_uses_latest_stored_turn(indexed_store):
+    _backfill(indexed_store)
+    _scan_record(indexed_store)
+    engine = indexed_store.engine
+    # Until the next user row is stored, the latest stored turn is still in the prompt.
+    # After that row arrives, the suffix spans two turns and the reason returns.
+    _append(engine)
+    _append(engine, role="assistant")
+    assert "degraded_reason" not in json.loads(_recall(indexed_store))
+    _append(engine)
+    assert json.loads(_recall(indexed_store))["degraded_reason"] == REASON
+
+
 def test_suffix_row_bound(indexed_store):
     _backfill(indexed_store)
     _scan_record(indexed_store)
@@ -367,6 +432,52 @@ def test_suffix_row_bound(indexed_store):
     assert "degraded_reason" not in json.loads(_recall(indexed_store))
     _append(indexed_store.engine, role="assistant")
     assert json.loads(_recall(indexed_store))["degraded_reason"] == REASON
+
+
+@pytest.mark.parametrize(("roles", "reason"), [
+    (("assistant", "user", "tool"), REASON),
+    (("user", "assistant", "tool"), None),
+], ids=["user-after-first", "user-first"])
+def test_suffix_user_row_must_be_first(indexed_store, roles, reason):
+    _backfill(indexed_store)
+    _scan_record(indexed_store)
+    for role in roles:
+        _append(indexed_store.engine, role=role)
+    assert json.loads(_recall(indexed_store)).get("degraded_reason") == reason
+
+
+def test_catchup_check_reads_only_the_bounded_suffix(indexed_store, monkeypatch):
+    engine = indexed_store.engine
+    with closing(sqlite3.connect(engine._store.db_path)) as conn, conn:
+        conn.executemany(
+            "INSERT INTO messages (session_id, role, content, timestamp) VALUES (?, ?, ?, ?)",
+            [(CURRENT, "assistant", "cobalt fixture history", TIMESTAMP)] * 3000,
+        )
+    _scan_record(indexed_store)
+    for role in ("assistant", "tool"):
+        _append(engine, role=role)
+
+    statements = []
+    connect = sqlite3.connect
+
+    def traced(*args, **kwargs):
+        conn = connect(*args, **kwargs)
+        conn.set_trace_callback(statements.append)
+        return conn
+
+    monkeypatch.setattr(sqlite3, "connect", traced)
+    provider = FakeProvider(indexed_store.probe["provider"], indexed_store.probe["model"])
+    reason = tools._recall_catchup_reason(engine, provider, "chunk")
+
+    message_reads = [statement for statement in statements if "FROM MESSAGES" in statement.upper()]
+    statement, = message_reads
+    assert "LIMIT" in statement.upper()
+    with closing(connect(engine._store.db_path)) as conn:
+        plan = conn.execute("EXPLAIN QUERY PLAN " + statement).fetchall()
+    assert any("SEARCH messages USING INTEGER PRIMARY KEY (rowid>?)" in row[3] for row in plan)
+    assert not any("idx_msg_session" in row[3] or "SCAN messages" in row[3] for row in plan), plan
+    assert statement.upper().count("FROM MESSAGES") == 1
+    assert reason is None
 
 
 def test_status_does_not_expose_scan_keys(indexed_store, tmp_path, monkeypatch):
