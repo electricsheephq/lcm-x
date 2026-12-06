@@ -134,7 +134,10 @@ def _persist_blocks(store, session_id, conversation_id, source, messages, blocks
                 if receipt and store.get(receipt["store_id"]):
                     continue
                 if carrier:
-                    if _read_lineage_carrier_receipt(store, scope, session_id, carrier, j, block):
+                    inherited = _read_lineage_carrier_receipt(store, scope, session_id, carrier, j, block)
+                    if inherited:
+                        # The fallback key uses a view ordinal that a new delivery can reuse.
+                        store.write_metadata_json([keys[0]], json.dumps(inherited))
                         continue
                     if not receipt:
                         old = store.read_metadata_json(fallback)
