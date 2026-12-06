@@ -772,6 +772,11 @@ def refresh_legacy_conversation_ids(conn: sqlite3.Connection) -> dict[str, list]
     return legacy
 
 
+def conversation_owns_stored_id(conversation_id: str, stored_id: str | None) -> bool:
+    """Test a raw owner in the current snapshot, including legacy blank values."""
+    return str(stored_id or "").strip() in {"", conversation_id}
+
+
 def owned_conversation_values(conn: sqlite3.Connection, conversation_id: str) -> list:
     """The stored ``conversation_id`` values owned by ``conversation_id``: it and '' (blank), plus any
     legacy value that normalizes (strip, NULL -> '') to either. None stands for NULL."""
