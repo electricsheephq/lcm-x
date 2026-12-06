@@ -22,8 +22,9 @@ import sqlite3
 import threading
 import time
 import weakref
-from pathlib import Path
 from collections import Counter
+from contextlib import nullcontext
+from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from .message_content import canonical_value
@@ -841,7 +842,7 @@ _LIVE_CHILD_STORE_WAIT_S = 1.0
 # #2482: live delegated children, by session id -> the root child id that subagent_start named. Filled when a child
 # binds its own engine on its own thread as a delegate (its frames are visible there, not on the host's hook worker
 # thread) and carried across its compression handoff; a root's subagent_stop ends its entries.
-_LIVE_CHILD_LOCK = threading.Lock()
+_LIVE_CHILD_LOCK = threading.Condition()
 _LIVE_DELEGATE_CHILD_ROOTS: dict[str, str] = {}
 # The engine the child bound and the storage it served then, by session id (weak reference, identity): the early
 # store writes only through that engine and only while it still serves that storage, so a child's rows never land in
@@ -849,6 +850,7 @@ _LIVE_DELEGATE_CHILD_ROOTS: dict[str, str] = {}
 _LIVE_DELEGATE_CHILD_ENGINES: dict[str, tuple] = {}
 _LIVE_CHILD_MOVED_WARNED: set[str] = set()
 _LIVE_CHILD_STORES_IN_FLIGHT: set[str] = set()
+_LIVE_CHILD_STORE_OWNERS: dict[str, Any] = {}
 _LIVE_CHILD_PENDING: dict[str, Any] = {}  # the newest store handed over while one was in flight, per child
 _LIVE_CHILD_HANDED_ROWS: dict[str, int] = {}  # rows in the newest list handed over, per child with a store in flight
 _LIVE_CHILD_STORED_ROWS: dict[str, int] = {}  # rows in the newest list whose store succeeded, per such child
@@ -858,6 +860,7 @@ _LIVE_CHILD_SHUTDOWN_DRAIN_S = 5.0  # the most an engine shutdown waits for in-f
 LIVE_STORE_RETRY = "retry"  # a live-child store that found the database busy: its worker tries the same list again
 _LIVE_CHILD_STORE_RETRIES = 3  # retries per list, unless a newer list is handed over first
 _LIVE_CHILD_RETRY_DELAY_S = 0.25  # times the retry number
+_LIVE_CHILD_UNLOAD_RETRY_S = 30.0  # grace for admitted busy writes after plugin unload starts
 _DELEGATE_AUXILIARY_IDS: set[tuple[str, str]] = set()
 _DELEGATE_RESUME_BOUNDARIES: dict[tuple[str, str], list[bytes]] = {}
 _DELEGATE_COMPRESSION_PARENTS: dict[tuple[str, str], str] = {}
@@ -898,7 +901,7 @@ def warn_live_child_moved(session_id: str) -> None:
     )
 
 
-def run_live_child_store(session_id: str, operation, rows: int = 0) -> None:
+def run_live_child_store(session_id: str, operation, rows: int = 0, *, owner=None, retired_operation=None) -> None:
     """Run ``operation`` on a worker thread and wait at most ``_LIVE_CHILD_STORE_JOIN_S`` (#2482); never raises.
 
     A host hook must stay far below its own timeout, and a store can wait on SQLite past the lock bounds. One store
@@ -906,25 +909,36 @@ def run_live_child_store(session_id: str, operation, rows: int = 0) -> None:
     (each list holds every earlier row, and the store appends only what is not stored yet).
     """
     with _LIVE_CHILD_LOCK:
+        if owner is not None and owner.closing.is_set():
+            if retired_operation is None:
+                _warn_live_child_unstored(session_id, rows, "refused during plugin unload")
+                return
+            operation = retired_operation
         _LIVE_CHILD_HANDED_ROWS[session_id] = rows
         if session_id in _LIVE_CHILD_STORES_IN_FLIGHT:
-            _LIVE_CHILD_PENDING[session_id] = (operation, rows)
+            _LIVE_CHILD_PENDING[session_id] = (operation, rows, owner)
+            _LIVE_CHILD_LOCK.notify_all()
             _count("live_store_queued")
             return
         _LIVE_CHILD_STORES_IN_FLIGHT.add(session_id)
+        _LIVE_CHILD_STORE_OWNERS[session_id] = owner
 
     def finish():  # under _LIVE_CHILD_LOCK
         _LIVE_CHILD_STORES_IN_FLIGHT.discard(session_id)
+        _LIVE_CHILD_STORE_OWNERS.pop(session_id, None)
         _LIVE_CHILD_PENDING.pop(session_id, None)
         _LIVE_CHILD_HANDED_ROWS.pop(session_id, None)
         _LIVE_CHILD_STORED_ROWS.pop(session_id, None)
         _LIVE_CHILD_WARNED.discard(session_id)
+        _LIVE_CHILD_LOCK.notify_all()
 
     def runner():
-        current = (operation, rows)
+        current = (operation, rows, owner)
         try:
             while current is not None:
-                for attempt in range(_LIVE_CHILD_STORE_RETRIES + 1):
+                attempt = 0
+                unload_retry_deadline = None
+                while True:
                     try:
                         stored = current[0]()
                     except Exception as exc:
@@ -936,13 +950,42 @@ def run_live_child_store(session_id: str, operation, rows: int = 0) -> None:
                         break
                     with _LIVE_CHILD_LOCK:
                         superseded = session_id in _LIVE_CHILD_PENDING
-                    if stored != LIVE_STORE_RETRY or superseded or attempt == _LIVE_CHILD_STORE_RETRIES:
+                    closing = current[2] is not None and current[2].closing.is_set()
+                    if stored != LIVE_STORE_RETRY or superseded:
+                        if closing and not superseded:
+                            with _LIVE_CHILD_LOCK:
+                                _warn_live_child_unstored(session_id, current[1], "failed during plugin unload")
                         break
-                    time.sleep(_LIVE_CHILD_RETRY_DELAY_S * (attempt + 1))  # busy: the same list again, shortly
+                    if not closing and attempt >= _LIVE_CHILD_STORE_RETRIES:
+                        break
+                    attempt += 1
+                    delay_step = min(attempt, max(1, _LIVE_CHILD_STORE_RETRIES))
+                    delay = _LIVE_CHILD_RETRY_DELAY_S * delay_step
+                    if closing:
+                        # Give admitted writes time to finish after unload returns,
+                        # then release the old engine even if SQLite stays busy.
+                        now = time.monotonic()
+                        if unload_retry_deadline is None:
+                            unload_retry_deadline = now + _LIVE_CHILD_UNLOAD_RETRY_S
+                        remaining = unload_retry_deadline - now
+                        if remaining <= 0:
+                            with _LIVE_CHILD_LOCK:
+                                unstored = max(0, current[1] - _LIVE_CHILD_STORED_ROWS.get(session_id, 0))
+                            logger.warning(
+                                "LCM delegated-child store unload retry expired: child=%s has up to %d "
+                                "handed-over row(s) not stored",
+                                hashlib.sha256(session_id.encode("utf-8")).hexdigest()[:12], unstored,
+                            )
+                            break
+                        delay = min(delay, remaining)
+                    time.sleep(delay)
                 with _LIVE_CHILD_LOCK:
                     current = _LIVE_CHILD_PENDING.pop(session_id, None)
                     if current is None:
                         finish()
+                    else:
+                        _LIVE_CHILD_STORE_OWNERS[session_id] = current[2]
+                        _LIVE_CHILD_LOCK.notify_all()
         finally:
             if current is not None:  # something beyond Exception escaped: never leave the child marked in flight
                 with _LIVE_CHILD_LOCK:
@@ -959,28 +1002,45 @@ def run_live_child_store(session_id: str, operation, rows: int = 0) -> None:
     worker.join(_LIVE_CHILD_STORE_JOIN_S)
 
 
-def drain_live_child_stores(timeout: float) -> None:
-    """Wait at most ``timeout`` seconds for in-flight live-child stores, queued ones included (engine shutdown)."""
-    deadline = time.monotonic() + max(0.0, timeout)
-    while True:
-        with _LIVE_CHILD_LOCK:
-            if not _LIVE_CHILD_STORES_IN_FLIGHT - _LIVE_CHILD_WARNED:
-                return  # a child an earlier drain already reported stuck is not waited for again
-        if time.monotonic() >= deadline:
-            with _LIVE_CHILD_LOCK:
+def _warn_live_child_unstored(session_id, rows, reason):
+    logger.warning(
+        "LCM delegated-child store %s: child=%s has up to %d handed-over row(s) not stored",
+        reason, hashlib.sha256(session_id.encode("utf-8")).hexdigest()[:12],
+        max(0, rows - _LIVE_CHILD_STORED_ROWS.get(session_id, 0)),
+    )
+
+
+def drain_live_child_stores(timeout: float | None, *, owner=None) -> bool:
+    """Wait for in-flight and queued child stores. Return false if the wait expires."""
+    deadline = None if timeout is None else time.monotonic() + max(0.0, timeout)
+    with _LIVE_CHILD_LOCK:
+        while True:
+            active = _LIVE_CHILD_STORES_IN_FLIGHT - _LIVE_CHILD_WARNED
+            if owner is not None:
+                active = {
+                    sid for sid in _LIVE_CHILD_STORES_IN_FLIGHT
+                    if _LIVE_CHILD_STORE_OWNERS.get(sid) is owner
+                    or _LIVE_CHILD_PENDING.get(sid, (None, None, None))[2] is owner
+                }
+            if not active:
+                return True  # an ordinary shutdown does not wait twice for a reported child
+            remaining = None if deadline is None else deadline - time.monotonic()
+            if remaining is not None and remaining <= 0:
                 waiting = {sid: max(0, _LIVE_CHILD_HANDED_ROWS.get(sid, 0) - _LIVE_CHILD_STORED_ROWS.get(sid, 0))
-                           for sid in _LIVE_CHILD_STORES_IN_FLIGHT if sid not in _LIVE_CHILD_WARNED}
-                _LIVE_CHILD_WARNED.update(waiting)
-            for sid, unstored in sorted(waiting.items()):
-                # NOT SILENT (#2482): this child's newest rows are lost if the process ends before the store lands.
-                logger.warning(
-                    "LCM shutdown drain timed out after %.1fs: a live delegated-child store is still waiting "
-                    "(likely a busy database); child=%s has up to %d handed-over row(s) not yet stored, lost if "
-                    "the process ends first (#2483)",
-                    timeout, hashlib.sha256(sid.encode("utf-8")).hexdigest()[:12], unstored,
-                )
-            return
-        time.sleep(0.01)
+                           for sid in active}
+                if owner is None:
+                    _LIVE_CHILD_WARNED.update(waiting)
+                break
+            _LIVE_CHILD_LOCK.wait(remaining)
+    for sid, unstored in sorted(waiting.items()):
+        # NOT SILENT (#2482): this child's newest rows are lost if the process ends before the store lands.
+        logger.warning(
+            "LCM shutdown drain timed out after %.1fs: a live delegated-child store is still waiting "
+            "(likely a busy database); child=%s has up to %d handed-over row(s) not yet stored, lost if "
+            "the process ends first (#2483)",
+            timeout, hashlib.sha256(sid.encode("utf-8")).hexdigest()[:12], unstored,
+        )
+    return False
 
 
 def delegate_child_store_counts() -> Dict[str, int]:
@@ -1128,6 +1188,8 @@ class DelegateChildMixin:
             return messages
         try:
             with _DELEGATE_STORE_LOCK:
+                if self._compaction_is_closing():
+                    return messages
                 # An earlier compaction's outputs never exempt a row once this one has replaced the view.
                 _DELEGATE_COMPACTION_OUTPUTS.pop(self._delegate_child_key(session_id), None)
                 if self._delegate_child_link(session_id, platform=_DELEGATE_SOURCE, require_agent=True):
@@ -1330,6 +1392,9 @@ class DelegateChildMixin:
         except Exception as exc:
             if isinstance(outcome, dict):
                 outcome["error"] = exc
+                if lock_wait is not None and self._plugin_is_unloading() and _is_ingest_busy_error(exc):
+                    outcome["skipped"] = True
+                    return None
             self._note_delegate_child_fallback(session_id, f"rows not stored: {type(exc).__name__}: {exc}")
             return None
 
@@ -1353,76 +1418,84 @@ class DelegateChildMixin:
                     self._delegate_child_bind_parent_ids.pop(session_id, None)
         except Exception as exc:  # the rows still go in; they stay reachable by session id
             self._note_delegate_child_fallback(session_id, f"parent link not recorded: {type(exc).__name__}: {exc}")
-        key = self._delegate_child_key(session_id)
-        boundary = _DELEGATE_RESUME_BOUNDARIES.get(key)
-        identities = [self._session_end_prefix_compare_identity(msg, session_id=session_id, recover_markers=False) for msg in view]
-        start = self._delegate_child_unique_end(
-            [self._delegate_child_boundary_digest(identity) for identity in identities], boundary) if boundary else None
-        anchored, rejected = start is not None, []
-        if start is not None:
-            logger.debug("LCM delegated child %s: resuming after compression boundary", session_id)
-        else:
-            start = self._session_end_store_prefix_count(session_id, view)
-            if start == 0 and len(self._delegate_child_store_sessions(session_id)) > 1:
-                start = None  # an empty continuation is not an empty logical child history
-        if start is None:
-            sessions = self._delegate_child_store_sessions(session_id)
-            stored_tail = []
-            for sid in sessions:
-                stored_tail = [(sid, row) for row in self._store.get_session_tail(
-                    sid, limit=_ANCHOR_ROWS - len(stored_tail))] + stored_tail
-                if len(stored_tail) == _ANCHOR_ROWS:
-                    break
-            outputs = Counter(_DELEGATE_COMPACTION_OUTPUTS.get(key) or ())
-            lineage = []
-
-            def counted():
-                if not lineage:
-                    lineage.append(Counter(self._session_end_prefix_compare_identity(row, session_id=sid, recover_markers=False)
-                                           for sid in sessions for row in self._store.get_session_messages(sid, limit=-1)))
-                return lineage[0]
-
-            def unaccounted(front: list, end: int) -> list[int]:
-                # #2071: each row in front of the match must be stored in the lineage (apart from the anchor rows,
-                # the lineage's last stored rows) or be one of the last compaction's outputs, one occurrence each.
-                if not front:
-                    return []
-                stored_ids = counted().copy()
-                counted_view = [self._session_end_counted_identity(msg, stored_ids, session_id=session_id) for msg in view[:end]]
-                stored_ids.subtract(counted_view[len(front):end])
-                return self._delegate_child_unaccounted(counted_view[:len(front)], stored_ids, outputs)
-
-            start = self._delegate_child_anchor_end(session_id, view, stored_tail, unaccounted, rejected)
-            anchored = start is not None or bool(rejected)
-            if rejected:
-                end, missing = rejected[0]
-                self._note_delegate_child_fallback(
-                    session_id, f"{len(missing)} row(s) in front of the stored-tail anchor are neither stored nor "
-                    "compaction outputs; storing them with the rows after the anchor")
-                suffix = [view[index] for index in missing] + view[end:]
-            elif start is None:
-                self._note_delegate_child_fallback(
-                    session_id, "stored rows no longer match the child's view; resuming with counted identities")
-                remaining = counted().copy()
-                identities = [self._session_end_counted_identity(msg, remaining, session_id=session_id) for msg in view]
-                suffix = []
-                for msg, identity in zip(view, identities):
-                    if remaining[identity] > 0:
-                        remaining[identity] -= 1
-                    elif outputs[self._delegate_child_boundary_digest(identity)] > 0:  # a compacted head
-                        outputs[self._delegate_child_boundary_digest(identity)] -= 1
-                    else:
-                        suffix.append(msg)
+        transaction = (
+            self._store.atomic(immediate=True)
+            if getattr(self, "_unload_group", None) is not None else nullcontext()
+        )
+        with transaction:
+            key = self._delegate_child_key(session_id)
+            boundary = _DELEGATE_RESUME_BOUNDARIES.get(key)
+            identities = [self._session_end_prefix_compare_identity(msg, session_id=session_id, recover_markers=False) for msg in view]
+            start = self._delegate_child_unique_end(
+                [self._delegate_child_boundary_digest(identity) for identity in identities], boundary) if boundary else None
+            anchored, rejected = start is not None, []
+            if start is not None:
+                logger.debug("LCM delegated child %s: resuming after compression boundary", session_id)
             else:
-                logger.debug("LCM delegated child %s: resuming after stored tail anchor", session_id)
+                start = self._session_end_store_prefix_count(session_id, view)
+                if start == 0 and (len(self._delegate_child_store_sessions(session_id)) > 1
+                                   or _DELEGATE_COMPACTION_OUTPUTS.get(key)):
+                    start = None  # an empty continuation or proven projection is not a first raw view
+            if start is None:
+                sessions = self._delegate_child_store_sessions(session_id)
+                stored_tail = []
+                for sid in sessions:
+                    stored_tail = [(sid, row) for row in self._store.get_session_tail(
+                        sid, limit=_ANCHOR_ROWS - len(stored_tail))] + stored_tail
+                    if len(stored_tail) == _ANCHOR_ROWS:
+                        break
+                outputs = Counter(_DELEGATE_COMPACTION_OUTPUTS.get(key) or ())
+                lineage = []
+
+                def counted():
+                    if not lineage:
+                        lineage.append(Counter(self._session_end_prefix_compare_identity(row, session_id=sid, recover_markers=False)
+                                               for sid in sessions for row in self._store.get_session_messages(sid, limit=-1)))
+                    return lineage[0]
+
+                def unaccounted(front: list, end: int) -> list[int]:
+                    # #2071: each row in front of the match must be stored in the lineage (apart from the anchor rows,
+                    # the lineage's last stored rows) or be one of the last compaction's outputs, one occurrence each.
+                    if not front:
+                        return []
+                    stored_ids = counted().copy()
+                    counted_view = [self._session_end_counted_identity(msg, stored_ids, session_id=session_id) for msg in view[:end]]
+                    stored_ids.subtract(counted_view[len(front):end])
+                    return self._delegate_child_unaccounted(counted_view[:len(front)], stored_ids, outputs)
+
+                start = self._delegate_child_anchor_end(session_id, view, stored_tail, unaccounted, rejected)
+                anchored = start is not None or bool(rejected)
+                if rejected:
+                    end, missing = rejected[0]
+                    self._note_delegate_child_fallback(
+                        session_id, f"{len(missing)} row(s) in front of the stored-tail anchor are neither stored nor "
+                        "compaction outputs; storing them with the rows after the anchor")
+                    suffix = [view[index] for index in missing] + view[end:]
+                elif start is None:
+                    self._note_delegate_child_fallback(
+                        session_id, "stored rows no longer match the child's view; resuming with counted identities")
+                    remaining = counted().copy()
+                    identities = [self._session_end_counted_identity(msg, remaining, session_id=session_id) for msg in view]
+                    suffix = []
+                    for msg, identity in zip(view, identities):
+                        if remaining[identity] > 0:
+                            remaining[identity] -= 1
+                        elif outputs[self._delegate_child_boundary_digest(identity)] > 0:  # a compacted head
+                            outputs[self._delegate_child_boundary_digest(identity)] -= 1
+                        else:
+                            suffix.append(msg)
+                else:
+                    logger.debug("LCM delegated child %s: resuming after stored tail anchor", session_id)
+                    suffix = view[start:]
+            else:
                 suffix = view[start:]
-        else:
-            suffix = view[start:]
-        if not suffix:
-            return 0
-        stored = self._append_off_current_session_end_suffix(
-            session_id, suffix, source=_DELEGATE_SOURCE, conversation_id=session_id)
-        if (boundary and anchored) or rejected:  # a rejection stores rows out of view order: always mark the end
+            if not suffix:
+                return 0
+            stored = self._append_off_current_session_end_suffix(
+                session_id, suffix, source=_DELEGATE_SOURCE, conversation_id=session_id)
+        if stored and getattr(self, "_dormant_active_count", 0) > 0:
+            _DELEGATE_RESUME_BOUNDARIES.pop(key, None)
+        elif (boundary and anchored) or rejected:  # a rejection stores rows out of view order: always mark the end
             self._remember_delegate_child_boundary(session_id, view)
         _count("rows_stored", len(stored))
         logger.debug("LCM stored %d delegated-child rows: session=%s parent=%s",

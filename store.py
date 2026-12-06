@@ -1000,6 +1000,9 @@ class _IngestAttempt:
     thread: int = field(default_factory=threading.get_ident)
 
 
+_EXISTING_OPEN_OPTIONS = threading.local()
+
+
 class MessageStore:
     """SQLite-backed immutable message store."""
 
@@ -1007,10 +1010,16 @@ class MessageStore:
 
     def __init__(self, db_path: str | Path, *, ingest_protection_config=None, hermes_home: str = "",
                  event_time_dates: bool | None = None):
+        pending = getattr(_EXISTING_OPEN_OPTIONS, "pending", None)
+        existing_cls, write_timeout_ms = pending if pending is not None else (None, 5000)
+        existing_only = existing_cls is not None and isinstance(self, existing_cls)
+        if existing_only:
+            _EXISTING_OPEN_OPTIONS.pending = None
         self.ingest_prelock_counts = Counter()
         self._ingest_prelock_state = None
         self.db_path = Path(db_path)
-        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        if not existing_only:
+            self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self.db_identity = _database_identity(self.db_path, self)  # fixed at open: a later cwd or symlink change cannot move it
         self._ingest_protection_config = ingest_protection_config or LCMConfig(database_path=str(self.db_path))
         if event_time_dates is None:
@@ -1041,7 +1050,48 @@ class MessageStore:
         self._write_lock = threading.RLock()
         self._transaction_owner = TransactionOwner(self._write_lock)
         self._manual_chunk_backlog_pending = False
-        self._init_db()
+        if existing_only:
+            self._open_existing_db(write_timeout_ms=write_timeout_ms)
+        else:
+            self._init_db()
+
+    @classmethod
+    def _open_existing(
+        cls,
+        db_path: str | Path,
+        *,
+        ingest_protection_config=None,
+        hermes_home: str = "",
+        event_time_dates: bool | None = None,
+        write_timeout_ms: int = 5000,
+    ) -> "MessageStore":
+        """Open an established store without creating files or running schema bootstrap."""
+        previous = getattr(_EXISTING_OPEN_OPTIONS, "pending", None)
+        _EXISTING_OPEN_OPTIONS.pending = (cls, write_timeout_ms)
+        try:
+            return cls(
+                db_path,
+                ingest_protection_config=ingest_protection_config,
+                hermes_home=hermes_home,
+                event_time_dates=event_time_dates,
+            )
+        finally:
+            _EXISTING_OPEN_OPTIONS.pending = previous
+
+    def _open_existing_db(self, *, write_timeout_ms: int = 5000) -> None:
+        self._conn = sqlite3.connect(
+            self.db_path.resolve().as_uri() + "?mode=rw",
+            uri=True,
+            timeout=write_timeout_ms / 1000,
+            check_same_thread=False,
+            isolation_level="IMMEDIATE",
+        )
+        try:
+            refuse_schema_version_too_new(self._conn)
+            self._conn.execute("PRAGMA synchronous=FULL")
+        except BaseException:
+            self.close()
+            raise
 
     def _init_db(self):
         # #1159: reserve the write lock before FTS5 can read during re-prepare.
