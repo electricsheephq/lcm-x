@@ -37,11 +37,31 @@ def _receipt_key(scope, identity):
     return "sidecar-message:v1:" + digest
 
 
-def _read_lineage_carrier_receipt(store, scope, session_id, carrier, ordinal, block):
-    """Find a live receipt for the same carrier under a prior session key."""
+def _read_lineage_carrier_receipt(store, conversation_id, session_id, carrier, ordinal, block):
+    """Find a live prior-session receipt when the carrier text is unique in scope."""
     carrier_row = store.get(carrier)
-    owner_session = carrier_row["session_id"] if carrier_row else None
+    if not carrier_row or carrier_row["role"] != "user":
+        return
+    owner_session = carrier_row["session_id"]
     predecessors = rotation_predecessor_session_ids(store.connection, session_id)
+    if conversation_id:
+        rows = store.connection.execute(
+            "SELECT content FROM messages WHERE conversation_id = ? AND role = 'user' AND session_id NOT GLOB ?",
+            (conversation_id, f"{SIDECAR_SESSION_PREFIX}*"),
+        )
+    else:
+        sessions = tuple(dict.fromkeys([session_id, owner_session, *predecessors]))
+        placeholders = ", ".join("?" for _ in sessions)
+        rows = store.connection.execute(
+            f"SELECT content FROM messages WHERE session_id IN ({placeholders}) AND role = 'user'",
+            sessions,
+        )
+    # Foreground reconciliation can bind an exchanged twin to this carrier id.
+    content = normalize_content_value(carrier_row["content"])
+    if sum(normalize_content_value(raw) == content for (raw,) in rows) != 1:
+        return
+
+    scope = conversation_id or session_id
     for candidate in dict.fromkeys([owner_session, *predecessors]):
         if not candidate or candidate == session_id:
             continue
@@ -134,7 +154,7 @@ def _persist_blocks(store, session_id, conversation_id, source, messages, blocks
                 if receipt and store.get(receipt["store_id"]):
                     continue
                 if carrier:
-                    inherited = _read_lineage_carrier_receipt(store, scope, session_id, carrier, j, block)
+                    inherited = _read_lineage_carrier_receipt(store, conversation_id, session_id, carrier, j, block)
                     if inherited:
                         # The fallback key uses a view ordinal that a new delivery can reuse.
                         store.write_metadata_json([keys[0]], json.dumps(inherited))

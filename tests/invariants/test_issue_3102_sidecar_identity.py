@@ -512,7 +512,7 @@ def cell_f3(tmp_path, monkeypatch, where):
 
 
 # F4a: rollback after a P3 hit; child L4-shaped control
-def _rotate_carrier_to_child(engine):
+def _rotate_carrier_to_child(engine, *, twin_session=None):
     host = _history(engine)
     u = dict(_turn(13)[0])
     u["api_content"] = BLOCK + "\n\n" + u["content"]
@@ -526,6 +526,13 @@ def _rotate_carrier_to_child(engine):
     engine.on_session_start(
         "S1", boundary_reason="compression", old_session_id="S0", platform="acp"
     )
+    if twin_session is not None:
+        # A stored twin outside the replay view still makes the carrier ambiguous.
+        engine._store.append(
+            twin_session,
+            _user(u["content"]),
+            conversation_id=engine._conversation_id,
+        )
     host = [dict(r) for r in out] + [_turn(13)[1]]
     engine.ingest(deepcopy(host))
     trace.append(_copies(engine))
@@ -723,3 +730,49 @@ def cell_three_session(tmp_path, monkeypatch):
 )
 def test_sidecar_identity_after(tmp_path, monkeypatch, run_cell, args, after):
     assert run_cell(tmp_path, monkeypatch, *args) == after
+
+
+@pytest.mark.parametrize(
+    "stamp_b", [1_700_000_002, 1_700_000_001, None],
+    ids=["distinct-stamps", "same-stamp", "unstamped"],
+)
+def test_unique_carrier_guard_swapped_twins(tmp_path, monkeypatch, stamp_b):
+    with _compression_engine(tmp_path, monkeypatch) as engine:
+        host = _history(engine)
+        a = {"role": "user", "content": "go", "api_content": BLOCK + "\n\ngo"}
+        b = {"role": "user", "content": "go"}
+        if stamp_b is not None:
+            a["timestamp"], b["timestamp"] = 1_700_000_001, stamp_b
+        host += [a, _assistant("reply A"), b, _assistant("reply B")]
+        engine.ingest(deepcopy(host))
+        trace = [_copies(engine)]
+        child = deepcopy(engine.compress(deepcopy(host), force=True))
+        engine.on_session_end("S0", deepcopy(host))
+        trace.append(_copies(engine))
+        engine.on_session_start(
+            "S1", boundary_reason="compression", old_session_id="S0", platform="acp"
+        )
+        first, second = [i for i, row in enumerate(child) if row.get("content") == "go"]
+        child[first] = dict(b, api_content=a["api_content"])
+        child[second] = {key: value for key, value in a.items() if key != "api_content"}
+        child.append(_assistant("after rotation"))
+        engine.ingest(child)
+        trace.append(_copies(engine))
+        assert trace == [1, 1, 2]
+
+
+@pytest.mark.parametrize(
+    ("twin_session", "after"),
+    [
+        pytest.param("S1", [1, 1, 2, 2], id="active-session-twin"),
+        pytest.param("unrelated", [1, 1, 2, 2], id="same-conversation-twin"),
+        pytest.param(None, [1, 1, 1, 1], id="unique-carrier"),
+    ],
+)
+def test_unique_carrier_guard_scope(tmp_path, monkeypatch, twin_session, after):
+    with _compression_engine(tmp_path, monkeypatch) as engine:
+        host, _, trace = _rotate_carrier_to_child(engine, twin_session=twin_session)
+        host.extend(_turn(14))
+        engine.ingest(deepcopy(host))
+        trace.append(_copies(engine))
+        assert trace == after
