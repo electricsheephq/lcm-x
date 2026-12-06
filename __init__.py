@@ -13,6 +13,7 @@ import logging
 import os
 import sys
 import time
+from weakref import WeakSet
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -201,14 +202,21 @@ def _make_command_handler(handle_lcm_command, engine, resolve_active_lcm_engine)
         active_engine, resolved, context_present = _command_engine_for_current_session(
             engine, resolve_active_lcm_engine, with_resolution=True,
         )
-        return handle_lcm_command(
-            raw_args, active_engine,
-            session_engine_resolved=resolved, session_context_present=context_present,
-            session_profile=_session_context_value("HERMES_SESSION_PROFILE"),
-            engine_profile=_command_engine_profile(active_engine),
-            context_session_id=_session_context_value("HERMES_SESSION_ID"),
-            context_conversation_id=_session_context_value("HERMES_SESSION_KEY"),
-        )
+
+        def run(selected):
+            return handle_lcm_command(
+                raw_args, selected,
+                session_engine_resolved=resolved, session_context_present=context_present,
+                session_profile=_session_context_value("HERMES_SESSION_PROFILE"),
+                engine_profile=_command_engine_profile(selected),
+                context_session_id=_session_context_value("HERMES_SESSION_ID"),
+                context_conversation_id=_session_context_value("HERMES_SESSION_KEY"),
+            )
+
+        if getattr(active_engine, "_unload_group", None) is None:
+            return run(active_engine)
+        with active_engine._admit_plugin_operation() as admitted:
+            return run(active_engine) if admitted else "LCM plugin is unloading."
 
     return _handler
 def _hook_question_date(payload: dict) -> object:
@@ -562,9 +570,10 @@ def _engine_took_slot(ctx, engine, hermes_home: str) -> bool:
 def register(ctx):
     """Plugin entry point — register the LCM context engine and tools."""
     from . import engine_registry, leaf_prep
-    from .config import LCMConfig
+    from .config import LCMConfig, _callback_profile_home, _resolved_profile_home
     from .engine import LCMEngine
     from .engine_registry import (
+        ActiveEngineUseResult,
         ActiveEngineUseStatus,
         resolve_active_lcm_engine,
         use_active_lcm_engine,
@@ -619,7 +628,30 @@ def register(ctx):
     engine.apply_identity_migration(identity_notice)
     _identity.warn_identity_migration_once(identity_notice)
 
-    # Register as the context engine (replaces ContextCompressor)
+    # Establish unload ownership before publishing a cloneable prototype.
+    on_unload = getattr(ctx, "on_unload", None)
+    if callable(on_unload):
+        shutdown = engine._enable_plugin_unload()
+        manager = getattr(ctx, "_manager", None)
+        if manager is not None:
+            if not hasattr(manager, "_lcm_x_retained_engines"):
+                manager._lcm_x_retained_engines = WeakSet()
+            if not hasattr(manager, "_lcm_x_known_sessions"):
+                manager._lcm_x_known_sessions = set()
+            engine._unload_group.retained_engines = manager._lcm_x_retained_engines
+            engine._unload_group.retained_engines.add(engine)
+            engine._unload_group.bound_sessions = manager._lcm_x_known_sessions
+
+        def retire_registration():
+            if manager is not None:
+                manager._lcm_x_has_unloaded = True
+            shutdown()
+
+        try:
+            on_unload(retire_registration)
+        except Exception:
+            engine._unload_group = None
+            logger.info("LCM unload callback registration failed; stop Hermes to release lcm.db", exc_info=True)
     ctx.register_context_engine(engine)
     active = _engine_took_slot(ctx, engine, hermes_home)
 
@@ -709,8 +741,20 @@ def register(ctx):
                 history = list(history)
                 platform = str(payload.get("platform") or "")
                 wait = aux_session._LIVE_CHILD_STORE_WAIT_S
-
+                owner = getattr(child_engine, "_unload_group", None)
                 outcome: dict = {}
+                if (owner is not None and owner.closing.is_set() and owner is not engine._unload_group
+                        and storage == aux_session.live_child_storage_identity(engine)):
+                    with engine._admit_plugin_operation() as admitted:
+                        if admitted:
+                            ok, stored = child_engine._run_dormant_as_main(
+                                lambda ae: ae._store_delegate_child_turn(
+                                    session_id, history, platform=platform, outcome=outcome,
+                                ),
+                                allow_unbound=True,
+                            )
+                            if ok and isinstance(stored, int):
+                                return None
 
                 def store_child(active_engine):
                     if aux_session.live_child_storage_identity(active_engine) != storage:
@@ -725,7 +769,7 @@ def register(ctx):
                     # Only the child's own engine: it serves the child's profile, as main's end store does. Never the
                     # plugin prototype, which may serve another profile. It never binds and never ingests.
                     outcome.clear()
-                    result = use_lcm_engine(child_engine, store_child, timeout=wait)
+                    result = use_lcm_engine(child_engine, store_child, timeout=wait, allow_unloading=owner is not None)
                     if outcome.get("moved"):
                         aux_session.warn_live_child_moved(session_id)
                         return False
@@ -734,7 +778,27 @@ def register(ctx):
                     return bool(result.used and isinstance(result.value, int) and outcome.get("linked")
                                 and "error" not in outcome)
 
-                aux_session.run_live_child_store(session_id, store, rows=len(history))
+                def store_retired():
+                    with child_engine._storage_lock:
+                        if storage != aux_session.live_child_storage_identity(child_engine):
+                            aux_session.warn_live_child_moved(session_id)
+                            return False
+                    outcome.clear()
+
+                    def dormant_store(ae):
+                        return ae._store_delegate_child_turn(
+                            session_id, history, platform=platform, outcome=outcome, lock_wait=0.0,
+                        )
+
+                    ok, stored = child_engine._run_dormant_as_main(dormant_store, allow_unbound=True)
+                    if outcome.get("skipped"):
+                        return aux_session.LIVE_STORE_RETRY
+                    return bool(ok and isinstance(stored, int) and outcome.get("linked") and "error" not in outcome)
+
+                aux_session.run_live_child_store(
+                    session_id, store, rows=len(history),
+                    **({"owner": owner, "retired_operation": store_retired} if owner is not None else {}),
+                )
             except Exception as exc:
                 logger.debug("LCM live delegated-child store error: %s", exc)
             return None
@@ -865,12 +929,17 @@ def register(ctx):
         from .embedding_maintenance import _cloud_embedding_catchup_active
 
         def _cloud_turn_catchup_ready(active_engine):
+            if (getattr(active_engine, "_embedding_maintenance_retired", False)
+                    or (getattr(active_engine, "_plugin_is_unloading", lambda: False)()
+                        and not getattr(active_engine, "_is_dormant_active", lambda: False)())
+                    or not getattr(active_engine, "_storage_ready", True)):
+                return False
             try:
                 return _cloud_embedding_catchup_active(active_engine._config, lambda: active_engine._store.connection)
             except Exception:
                 return False
 
-        def _on_post_llm_call(**kwargs):
+        def _on_post_llm_call(*, _retained_dispatch=False, **kwargs):
             if not active:
                 return
             session_id = str(kwargs.get("session_id") or "")
@@ -879,6 +948,15 @@ def register(ctx):
             history = kwargs.get("conversation_history")
             if not history:
                 return
+            if getattr(engine, "_unload_group", None) is not None and engine._plugin_is_unloading():
+                replacement = getattr(getattr(ctx, "_manager", None), "_context_engine", None)
+                callback = getattr(replacement, "_lcm_registered_post_llm_call", None)
+                if (replacement is not engine and callable(callback)
+                        and not replacement._plugin_is_unloading()
+                        and _resolved_profile_home(replacement._hermes_home) == _resolved_profile_home(engine._hermes_home)
+                        and replacement._db_path == engine._db_path):
+                    callback(_retained_dispatch=True, **kwargs)
+                    return
             host_engine = kwargs.get("context_compressor")
             if not _identity.is_lcm_engine_name(getattr(host_engine, "name", None)):
                 host_engine = None
@@ -941,37 +1019,142 @@ def register(ctx):
                     )
                 _ingest_and_note(active_engine)
 
+            def _invoke_retained(candidate, operation):
+                if candidate._plugin_is_unloading():
+                    ok, _ = candidate._run_dormant_as_main(operation)
+                    return ok
+                return use_lcm_engine(candidate, operation, timeout=None).used
+
             try:
                 if host_engine is not None:
-                    result = use_lcm_engine(
-                        host_engine,
-                        _bind_and_ingest,
-                        timeout=None,
-                    )
+                    result = use_lcm_engine(host_engine, _bind_and_ingest, timeout=None)
+                    if (result.status == ActiveEngineUseStatus.CLOSED_ENGINE
+                            and getattr(host_engine, "_plugin_is_unloading", lambda: False)()
+                            and session_id
+                            and _resolved_profile_home(host_engine._hermes_home) == _resolved_profile_home(engine._hermes_home)
+                            and host_engine._db_path.resolve() == engine._db_path.resolve()):
+                        if (hasattr(host_engine, "_run_dormant_as_main")
+                                and host_engine._run_dormant_as_main(
+                                    lambda active_engine: (_bind_and_ingest(active_engine), True)[1],
+                                )[0]):
+                            return
                 else:
+                    unload_capable = engine._unload_group is not None
+                    manager = getattr(ctx, "_manager", None) if unload_capable else None
+                    if unload_capable:
+                        dispatch_home = _callback_profile_home(manager)
+                        if dispatch_home != _resolved_profile_home(engine._hermes_home):
+                            logger.warning(
+                                "LCM post_llm_call could not establish the session's storage binding; "
+                                "completed messages may be absent from the plugin-local store",
+                            )
+                            return
+
+                    def _ingest_bound_engine(selected):
+                        if unload_capable and (
+                            _resolved_profile_home(selected._hermes_home) != _resolved_profile_home(engine._hermes_home)
+                            or selected._db_path.resolve() != engine._db_path.resolve()
+                        ):
+                            return False
+                        if (getattr(selected, "_fresh_reload_hook_binding", None)
+                                == (session_id, selected._conversation_id)
+                                and not selected._proves_local_hook_turn(session_id, history)):
+                            return False
+                        _ingest_and_note(selected)
+                        return True
+
                     result = use_active_lcm_engine(
-                        _ingest_and_note,
+                        _ingest_bound_engine,
                         session_id=session_id,
                         conversation_id=conversation_id,
                         timeout=None,
                     )
-                    if (
-                        result.status is ActiveEngineUseStatus.ENGINE_NOT_RESIDENT
-                    ):
+                    if result.used and not result.value:
+                        result = ActiveEngineUseResult(ActiveEngineUseStatus.RESIDENT_ENGINE_CONFLICT)
+                    reloaded = unload_capable and getattr(manager, "_lcm_x_has_unloaded", False)
+                    if (result.status is ActiveEngineUseStatus.ENGINE_NOT_RESIDENT and not _retained_dispatch
+                            and not reloaded):
                         result = use_cold_lcm_engine(
                             engine,
                             _bind_and_ingest,
                             timeout=None,
                         )
-                        if result.status is ActiveEngineUseStatus.RESIDENT_ENGINE_CONFLICT:
-                            # No engine of the child's own: store its rows without binding one.
-                            stored = use_lcm_engine(engine, _store_delegate_child, timeout=None)
-                            if stored.used and stored.value:
-                                logger.debug(
-                                    "LCM post_llm_call delegated child %s: rows stored without binding an engine",
-                                    session_id,
-                                )
+                    if (result.status in (ActiveEngineUseStatus.RESIDENT_ENGINE_CONFLICT,
+                                          ActiveEngineUseStatus.CLOSED_ENGINE,
+                                          ActiveEngineUseStatus.ENGINE_NOT_RESIDENT)
+                            and unload_capable and session_id):
+                        owner = engine._unload_group
+                        retained_pool = list(owner.retained_engines or ()) if owner is not None else ()
+                        matched = None
+                        for candidate in retained_pool:
+                            if (candidate._session_id == session_id
+                                    and (not conversation_id or candidate._conversation_id == conversation_id)
+                                    and _resolved_profile_home(candidate._hermes_home) == _resolved_profile_home(engine._hermes_home)
+                                    and candidate._db_path.resolve() == engine._db_path.resolve()):
+                                matched = candidate
+                                if conversation_id and candidate._conversation_id == conversation_id:
+                                    break
+                        if matched is not None:
+                            if (getattr(matched, "_fresh_reload_hook_binding", None)
+                                    == (session_id, matched._conversation_id)
+                                    and not matched._proves_local_hook_turn(session_id, history)):
+                                matched = None
+                        if matched is not None:
+                            if _invoke_retained(matched, lambda ae: (_ingest_and_note(ae), True)[1]):
                                 return
+                        if result.status is ActiveEngineUseStatus.ENGINE_NOT_RESIDENT or (
+                            matched is None and result.status in (
+                                ActiveEngineUseStatus.RESIDENT_ENGINE_CONFLICT,
+                                ActiveEngineUseStatus.CLOSED_ENGINE,
+                            )
+                        ):
+                            has_same_module_retained = any(
+                                type(r) is type(engine)
+                                and r._session_id
+                                and _resolved_profile_home(r._hermes_home)
+                                == _resolved_profile_home(engine._hermes_home)
+                                and r._db_path.resolve() == engine._db_path.resolve()
+                                for r in retained_pool
+                            )
+                            if (result.status is ActiveEngineUseStatus.ENGINE_NOT_RESIDENT
+                                    and reloaded and not has_same_module_retained
+                                    and session_id not in owner.bound_sessions
+                                    and engine._proves_local_hook_turn(session_id, history)):
+                                # Require local Hermes ownership when the
+                                # current registration sees a previously
+                                # unattached session. Older hosts emit the
+                                # same post payload for another profile.
+                                def _ingest_fresh_lane(selected):
+                                    if str(getattr(selected, "_session_id", "") or ""):
+                                        return False
+                                    if not selected._start_fresh_reload_lane(session_id, conversation_id, platform):
+                                        return False
+                                    _ingest_and_note(selected)
+                                    return True
+
+                                cold = use_lcm_engine(engine, _ingest_fresh_lane, timeout=None)
+                                if cold.used and cold.value:
+                                    return
+                    child_fallback = (
+                        (not unload_capable and result.status is ActiveEngineUseStatus.RESIDENT_ENGINE_CONFLICT)
+                        or (
+                            unload_capable
+                            and result.status in (
+                                ActiveEngineUseStatus.RESIDENT_ENGINE_CONFLICT,
+                                ActiveEngineUseStatus.ENGINE_NOT_RESIDENT,
+                            )
+                            and (engine._storage_ready or engine._db_path.is_file())
+                        )
+                    )
+                    if child_fallback:
+                        # No engine of the child's own: store its rows without binding one.
+                        stored = use_lcm_engine(engine, _store_delegate_child, timeout=None)
+                        if stored.used and stored.value:
+                            logger.debug(
+                                "LCM post_llm_call delegated child %s: rows stored without binding an engine",
+                                session_id,
+                            )
+                            return
 
                 if not result.used:
                     if result.status is ActiveEngineUseStatus.RESIDENT_ENGINE_CONFLICT:
@@ -985,6 +1168,8 @@ def register(ctx):
 
         register_hook = getattr(ctx, "register_hook", None)
         if callable(register_hook):
+            if engine._unload_group is not None and active:
+                engine._lcm_registered_post_llm_call = _on_post_llm_call
             register_hook("post_llm_call", _on_post_llm_call)
             logger.debug("LCM registered post_llm_call hook for per-turn ingest")
             try:
