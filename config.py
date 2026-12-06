@@ -424,6 +424,20 @@ def _hermes_config_path() -> Path:
 
 
 _YAML_QUOTED_SCALAR = r""""(?:\\.|[^"\\])*"|'(?:''|[^'])*'"""
+_YAML_SPECIAL_FLOATS = {
+    ".inf": math.inf,
+    ".Inf": math.inf,
+    ".INF": math.inf,
+    "+.inf": math.inf,
+    "+.Inf": math.inf,
+    "+.INF": math.inf,
+    "-.inf": -math.inf,
+    "-.Inf": -math.inf,
+    "-.INF": -math.inf,
+    ".nan": math.nan,
+    ".NaN": math.nan,
+    ".NAN": math.nan,
+}
 
 
 def _plain_yaml_value(value, memo=None):
@@ -477,7 +491,10 @@ def _parse_yaml_fallback_scalar(value: str):
         if match.group() == "#":
             value = value[:match.start()]
             break
-    value = value.rstrip().strip("'\"")
+    value = value.rstrip()
+    if not quoted and value in _YAML_SPECIAL_FLOATS:
+        return _YAML_SPECIAL_FLOATS[value]
+    value = value.strip("'\"")
     lowered = value.lower()
     if lowered in {"true", "yes", "on"}:
         return True
