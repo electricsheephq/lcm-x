@@ -1,6 +1,9 @@
 """Run-owned subscription cache; append-only send receipts, no uncertain replay."""
 import copy
-import fcntl
+try:  # Windows: fcntl is POSIX-only; guarded so import succeeds there (#3178).
+    import fcntl
+except ModuleNotFoundError:
+    fcntl = None
 import json
 import os
 import re

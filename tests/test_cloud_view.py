@@ -1,7 +1,10 @@
 """Replica views remove ownership, independently checked through rows and readers."""
 import ast
 from contextlib import closing, ExitStack
-import fcntl
+try:
+    import fcntl
+except ModuleNotFoundError:  # Windows: fcntl is POSIX-only (#3178)
+    fcntl = None
 import hashlib
 import json
 import os
@@ -14,6 +17,9 @@ import sys
 import threading
 
 import pytest
+
+if fcntl is None:  # Windows: cross-process locking under fcntl is POSIX-only (#3178).
+    pytest.skip("fcntl is POSIX-only; this whole module's tests need it (#3178)", allow_module_level=True)
 
 from hermes_lcm import claude_code_store as cc, cloud_copy as cp, cloud_view as cv
 from hermes_lcm.config import LCMConfig

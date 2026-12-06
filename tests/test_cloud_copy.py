@@ -2,7 +2,10 @@
 import ast
 import base64
 from contextlib import closing, contextmanager
-import fcntl
+try:
+    import fcntl
+except ModuleNotFoundError:  # Windows: fcntl is POSIX-only (#3178)
+    fcntl = None
 import hashlib
 import json
 import os
@@ -15,6 +18,9 @@ import time
 import zlib
 
 import pytest
+
+if fcntl is None:  # Windows: cross-process locking under fcntl is POSIX-only (#3178).
+    pytest.skip("fcntl is POSIX-only; this whole module's tests need it (#3178)", allow_module_level=True)
 
 from hermes_lcm import claude_code_store as cc, cloud_copy as cp, cloud_delta as cd
 from hermes_lcm.config import LCMConfig

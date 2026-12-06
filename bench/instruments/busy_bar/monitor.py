@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import ctypes
-import fcntl
+try:  # Windows: fcntl is POSIX-only; guarded so import succeeds there (#3178).
+    import fcntl
+except ModuleNotFoundError:
+    fcntl = None
 import json
 import os
 import platform
