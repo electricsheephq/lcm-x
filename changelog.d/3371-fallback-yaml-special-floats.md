@@ -1,0 +1,1 @@
+- Fix: parse unquoted YAML special floats (`.inf`, `-.inf`, `+.inf`, `.nan`, and their `.Inf`/`.INF`/`.NaN`/`.NAN` variants) in the fallback YAML loader when neither PyYAML nor `ruamel.yaml` is installed (#3371).
