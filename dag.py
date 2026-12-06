@@ -20,6 +20,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence
 
+from .day_sources import missing_schema
 from .db_bootstrap import (
     ExternalContentFtsSpec,
     add_column_if_missing,
@@ -51,7 +52,14 @@ from .search_query import (
     sanitize_like_query,
     should_apply_directness_rank_adjustment,
 )
-from .store import _normalize_source_value, _UNKNOWN_SOURCE, _legacy_blank_source_clause
+from .store import (
+    _EVENT_REFRESH_KEY_PREFIX,
+    _UNKNOWN_SOURCE,
+    _legacy_blank_source_clause,
+    _message_event_time_sql,
+    _normalize_source_value,
+    _record_event_refresh,
+)
 from .sqlite_session import ConnectionPolicy, open_connection
 from .sqlite_util import _run_sqlite_write_with_snapshot_retry
 from .summary_prefix import summary_coverage_end
@@ -193,7 +201,8 @@ class SummaryDAG:
     _search_latest_sql = "COALESCE(n.latest_at, n.earliest_at, n.created_at)"
     _bounded_search_projection: tuple[str, str] | None = None
 
-    def __init__(self, db_path: str | Path):
+    def __init__(self, db_path: str | Path, *, event_time_dates: bool = True):
+        self._event_time_dates = event_time_dates
         self.db_path = Path(db_path)
         self._conn: Optional[sqlite3.Connection] = None
         self._db_lock = threading.RLock()
@@ -245,8 +254,10 @@ class SummaryDAG:
             CREATE INDEX IF NOT EXISTS idx_nodes_session_depth_node
                 ON summary_nodes(session_id, depth, node_id);
 
-            -- #441: a sidecar, not a summary_nodes column, because older builds
-            -- decode rows by position after a rollback.
+            -- #441 kept provenance in a sidecar for positional readers.
+            -- The appended event-span columns affect relevance and hybrid search
+            -- in v0.28.1 and v0.29.0, which decode event_earliest_at as rank.
+            -- v0.30.0 and later select summary columns by name.
             CREATE TABLE IF NOT EXISTS summary_node_provenance (
                 node_id INTEGER PRIMARY KEY,
                 escalation_level INTEGER NOT NULL,
@@ -278,6 +289,22 @@ class SummaryDAG:
         add_column_if_missing(
             self._conn, columns, "latest_at",
             "ALTER TABLE summary_nodes ADD COLUMN latest_at REAL",
+        )
+        add_column_if_missing(
+            self._conn, columns, "event_earliest_at",
+            "ALTER TABLE summary_nodes ADD COLUMN event_earliest_at REAL",
+        )
+        add_column_if_missing(
+            self._conn, columns, "event_latest_at",
+            "ALTER TABLE summary_nodes ADD COLUMN event_latest_at REAL",
+        )
+        add_column_if_missing(
+            self._conn, columns, "event_span_state",
+            "ALTER TABLE summary_nodes ADD COLUMN event_span_state TEXT",
+        )
+        self._conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_nodes_session_event_latest "
+            "ON summary_nodes(session_id, event_latest_at)"
         )
         self._conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_nodes_session_latest ON summary_nodes(session_id, latest_at, created_at)"
@@ -317,23 +344,36 @@ class SummaryDAG:
                 raise RuntimeError("SummaryDAG connection is closed")
 
             def insert_node() -> int:
+                # Reserve the write lock before reading lineage on this connection.
+                if not conn.in_transaction:
+                    conn.execute("BEGIN IMMEDIATE")
+                source_ids = json.dumps(node.source_ids)
+                try:
+                    event_span = self._publication_event_span(conn, node, source_ids)
+                except sqlite3.OperationalError as error:
+                    if not missing_schema(error):
+                        raise
+                    # A standalone DAG can publish before MessageStore creates or upgrades its table.
+                    event_span = (None, None, None)
                 cur = conn.execute(
                     """INSERT INTO summary_nodes
                        (session_id, depth, summary, token_count, source_token_count,
-                        source_ids, source_type, created_at, earliest_at, latest_at, expand_hint)
-                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                        source_ids, source_type, created_at, earliest_at, latest_at, expand_hint,
+                        event_earliest_at, event_latest_at, event_span_state)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                     (
                         node.session_id,
                         node.depth,
                         canonical_text(node.summary),
                         node.token_count,
                         node.source_token_count,
-                        json.dumps(node.source_ids),
+                        source_ids,
                         node.source_type,
                         node.created_at or time.time(),
                         node.earliest_at,
                         node.latest_at,
                         canonical_text(node.expand_hint) if node.expand_hint is not None else None,
+                        *event_span,
                     ),
                 )
                 if cur.lastrowid is None:
@@ -356,6 +396,42 @@ class SummaryDAG:
                 operation_name="summary_dag.add_node",
             )
             return node.node_id
+
+    @staticmethod
+    def _publication_event_span(
+        conn: sqlite3.Connection, node: SummaryNode, source_ids: str,
+    ) -> tuple[float | None, float | None, str | None]:
+        pending = (None, None, None)
+        if not node.source_ids:
+            return pending
+        expected = len(set(node.source_ids))
+        if node.source_type == "nodes":
+            first, last, found, ready, exact = conn.execute(
+                """SELECT MIN(event_earliest_at), MAX(event_latest_at), COUNT(*),
+                          COUNT(event_span_state), COUNT(CASE WHEN event_span_state = 'exact' THEN 1 END)
+                   FROM summary_nodes WHERE node_id IN (SELECT value FROM json_each(?))""",
+                (source_ids,),
+            ).fetchone()
+            if ready != found:
+                return pending
+            return first, last, "exact" if exact == expected else "partial"
+        if node.source_type == "messages":
+            sql = ("SELECT MIN({stamp}), MAX({stamp}), COUNT(*) FROM messages "
+                   "WHERE store_id IN (SELECT value FROM json_each(?))")
+            # Summary event spans are computed regardless of the date switch (#3333).
+            try:
+                first, last, found = conn.execute(
+                    sql.format(stamp=_message_event_time_sql(enabled=True)), (source_ids,),
+                ).fetchone()
+            except sqlite3.OperationalError as error:
+                if str(error) != "no such column: observed_at":
+                    raise
+                first, last, found = conn.execute(
+                    sql.format(stamp=_message_event_time_sql(enabled=True, has_observed_at=False)), (source_ids,),
+                ).fetchone()
+            if found:
+                return first, last, "exact" if found == expected else "partial"
+        return pending
 
     @staticmethod
     def validate_condensation_sources(conn: sqlite3.Connection, node: SummaryNode, node_id: int) -> None:
@@ -510,13 +586,17 @@ class SummaryDAG:
         Used for /new carry-over where retained summaries should become part of
         the fresh session while preserving node IDs and node-to-node links.
         """
-        with self._db_lock:
-            cur = self._conn.execute(
+        with self._db_lock, self._conn:
+            moved = self._conn.execute(
                 "UPDATE summary_nodes SET session_id = ? WHERE session_id = ?",
                 (new_session_id, old_session_id),
-            )
-            moved = cur.rowcount
-            self._conn.commit()
+            ).rowcount
+            if old_session_id != new_session_id:
+                old_key = _EVENT_REFRESH_KEY_PREFIX + old_session_id
+                row = self._conn.execute("SELECT value FROM metadata WHERE key = ?", (old_key,)).fetchone()
+                if row is not None:
+                    _record_event_refresh(self._conn, new_session_id, int(row[0]))
+                    self._conn.execute("DELETE FROM metadata WHERE key = ?", (old_key,))
         return moved
 
     # -- Read ---------------------------------------------------------------
@@ -943,7 +1023,7 @@ class SummaryDAG:
         so a derived (depth > 0) node resolves to real rows rather than to the
         child nodes it was built from. Ordered by store_id and bounded by
         ``limit`` so a node summarizing a long session cannot flood a caller.
-        Inclusive bounds filter stored message timestamps before the limit.
+        Inclusive bounds filter message dates before the limit.
 
         A node's own summary text is generated prose and is never a citation for
         these rows; this is the lineage link, used to let the source MESSAGES be
@@ -953,11 +1033,18 @@ class SummaryDAG:
             return []
         time_filters = []
         args = [node_id]
+        if since is not None or until is not None:
+            has_observed_at = self._event_time_dates and any(
+                row[1] == "observed_at" for row in self._conn.execute("PRAGMA table_info(messages)")
+            )
+            event_time = _message_event_time_sql(
+                "m.", enabled=self._event_time_dates, has_observed_at=has_observed_at,
+            )
         if since is not None:
-            time_filters.append("m.timestamp >= ?")
+            time_filters.append(f"{event_time} >= ?")
             args.append(since)
         if until is not None:
-            time_filters.append("m.timestamp <= ?")
+            time_filters.append(f"{event_time} <= ?")
             args.append(until)
         sql = (
                 """

@@ -1,1 +1,0 @@
-- After Hermes refuses compaction, reuse saved summaries only for rows covered by those summaries, including merged assistant replies separated by tool results. Retry recording the refusal within the same session if the first write fails. Refs #3052, #3006.

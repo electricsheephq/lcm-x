@@ -282,17 +282,23 @@ Set `LCM_EMBEDDING_PRIVACY_ENABLED=true` to opt in to the experimental filter.
 When it is enabled, configure at least one recognized name in
 `LCM_SENSITIVE_PATTERNS`. `LCM_SENSITIVE_PATTERNS_ENABLED` controls irreversible
 durable redaction separately. Run `/lcm embed backfill` without `--apply` first.
-Manual cloud chunk backfill requires `--confirm-raw-text`. After upgrading, an
-install with a summary and a chunk profile for the configured cloud provider
-embeds its message history on its own provider key. Set
-`LCM_EMBEDDING_AUTO_CATCHUP_ENABLED=false` to restore manual cloud chunk
-embedding and single-pass summary maintenance.
+Manual cloud chunk backfill requires `--confirm-raw-text`. Enable embeddings,
+set the cloud provider, model and key, then restart Hermes. OpenAI-compatible
+providers also need `LCM_EMBEDDING_BASE_URL`. From v0.32.0, on session bind the
+worker registers the profiles and embeds eligible history using that key. On a
+store with no registered profile, to review the estimate before any history is
+sent, set `LCM_EMBEDDING_AUTO_CATCHUP_ENABLED=false` before that restart, run
+`/lcm embed warmup` (it sends one probe word per model and registers the
+profiles), then run `/lcm embed backfill --corpus both` without `--apply`.
+With that setting, pending summaries are still embedded one batch per session
+bind or new summary, also on a store whose summary profile is already current,
+and chunks are sent only by a manual apply. Restart after a model change; with
+that setting off, also run `/lcm embed warmup`. A change to
+`LCM_EMBEDDING_STORE_DIM` alone needs `/lcm embed warmup`.
 
-Temporal rollup settings do not change. When rollups are enabled, maintenance
-now runs through bounded eventual background work instead of blocking session
-start. A busy or full maintenance queue defers work to a later opportunity;
-`lcm_recent` continues to fall back to bounded leaf summaries while rollups are
-missing or stale.
+When temporal rollups are enabled, a bounded background pass can run at session
+bind, after a new leaf summary is published, or when `lcm_recent` requests a
+missing rollup. A busy or full maintenance queue defers work to a later pass.
 
 ## Verify
 
@@ -618,7 +624,7 @@ Useful environment variables:
 | `LCM_EXPANSION_MODEL` | summary model / auxiliary | Override `lcm_expand_query` synthesis model |
 | `LCM_EXPANSION_CONTEXT_TOKENS` | `32000` | Context budget used by the auxiliary LLM for `lcm_expand_query` |
 | `LCM_SUMMARY_TIMEOUT_MS` | `120000` | Timeout for one summarization call (inherits `auxiliary.compression.timeout` when that is set); the foreground time budget can cut a call shorter |
-| `LCM_SUMMARY_PROMPT_VERSION` | `1` | Summariser prompt version: `1` (original prompts) or `2` (opt-in v2 prompts); other values fall back to `1` with a config warning. See [Summary prompt version](#summary-prompt-version) |
+| `LCM_SUMMARY_PROMPT_VERSION` | `1` | Summariser prompt version: `1` (original prompts), `2` (opt-in v2 prompts), or `3` (opt-in v1 with merge pairing rules). Other values fall back to `1` with a config warning. See [Summary prompt version](#summary-prompt-version) |
 | `LCM_TEMPORAL_ROLLUPS_ENABLED` | `true` | Enable derived UTC day/week/month summary rollups and their maintenance hooks |
 | `LCM_ROLLUP_DAILY_TARGET_TOKENS` | `5000` | Target size for daily rollup summarization |
 | `LCM_ROLLUP_DAILY_MAX_TOKENS` | `15000` | Hard token ceiling for a daily rollup |
@@ -634,7 +640,7 @@ Useful environment variables:
 | `LCM_RERANK_WINDOW_LIMIT` | `0` | Optional positive cap on the `lcm_recall` rerank delivery window; `0` keeps the historical window unchanged, while a bound can stabilize the delivery set at `k ≤ limit` |
 | `LCM_RERANK_MARGIN` | `0.0` | Optional positive relevance-gap gate that holds the incoming rank-1 `lcm_recall` candidate unless the rerank challenger clears the margin |
 | `LCM_EMBEDDING_PROVIDER` | empty (`fastembed`) | Embedding provider: `voyage`, `ollama`, `fastembed`, or `openai-compatible` (`openai`/`siliconflow` aliases resolve to that provider identity) |
-| `LCM_EMBEDDING_MODEL` | empty | Provider model identifier registered by `/lcm embed warmup` |
+| `LCM_EMBEDDING_MODEL` | empty | Provider model identifier. Configured cloud providers register it on session bind by default |
 | `LCM_EMBEDDING_BASE_URL` | empty | Required API root for `openai-compatible`; `/embeddings` is appended after trailing-slash normalization |
 | `LCM_EMBEDDING_API_KEY_ENV` | `LCM_EMBEDDING_API_KEY` | Name of the environment variable holding the OpenAI-compatible endpoint key; store the value in an operator secret manager, never in config/docs |
 | `LCM_EMBEDDING_STORAGE_DTYPE` | `float32` | Vector storage dtype for newly-registered embedding profiles: `float32` (byte-identical legacy path) or `int8` (per-vector quantization plus a sign-bit prescreen, a distinct profile identity). See [Vector storage scale options (v3)](#vector-storage-scale-options-v3) |
@@ -649,6 +655,7 @@ Useful environment variables:
 | `LCM_RECALL_MIN_SESSIONS` | `0` | Int `recall_min_sessions` (YAML `lcm.recall_min_sessions`; environment wins), clamped 0..10. Opt-in session breadth for model-called recall; per-call `min_sessions` overrides it in either guidance mode. See [retrieval tools](retrieval-tools.md). |
 | `LCM_RECALL_SESSION_HINTS` | `false` | Bool `recall_session_hints` (YAML `lcm.recall_session_hints`; environment wins). Adds a callable `session_hint` to answer-ready hits and summary leads, using the anchor row's own session ID so it survives summary rollover. Independent of guidance version; internal recall is unchanged. See [retrieval tools](retrieval-tools.md). |
 | `LCM_RECALL_SUMMARY_EVENT_TIME` | `false` | Config field `recall_summary_event_time` (also `lcm.recall_summary_event_time` in config.yaml; the environment wins). `true` gives model-called `lcm_recall` summary hits and session-delivery summary leads `event_time_start`/`event_time_end`: the earliest and latest host `observed_at` over all their source messages, never LCM's write time, omitted when no source has one. A late or failed read omits them for every summary and sets `provenance.summary_event_time_unavailable` (`deadline` or `read_error`). Internal recall keeps its existing output. |
+| `LCM_EVENT_TIME_DATES` | `true` | Config field `event_time_dates`. On: the raw-message date filters of `lcm_grep`, `lcm_recall` and `lcm_load_session`, and `lcm_recent`'s by-day event-time checks (the empty-day check, and the replay check on days that already have content), use a message's host time when it is on or after January 1, 2000 UTC and at most five minutes after storage, else its stored time; before verifying an empty day, `lcm_recent` also checks the family's recorded predecessor sessions; in this check a row's host time counts only if its conversation ID is the current one or blank. `false` returns all of these to stored time, and by-day coverage checks only the current conversation family. With the switch off, the opt-in summary event-time display (`LCM_RECALL_SUMMARY_EVENT_TIME`) still shows event times read from host observed times, while a time-bounded search uses stored time. So a summary can show a day that a search bounded to that day does not return. |
 | `LCM_RECALL_ADJACENT_REPLY` | `false` | Bool config field `recall_adjacent_reply` (also `lcm.recall_adjacent_reply` in YAML; environment overrides YAML). In hits delivery, place the next stored same-session, same-conversation reply from the other role (user ↔ assistant, not older than its source) after the rank-1 raw message and any question among the top three. At most three single-row reads, under the recall deadline; tool/empty/subagent replies are skipped without walking further. Keeps the candidate pool and hit limit; existing citation, session-density and character caps still apply. Session delivery and internal recall skip it. Not a tool argument. |
 | `LCM_RECALL_SNIPPET_WINDOW_HITS` | `0` | `recall_snippet_window_hits` (env `LCM_RECALL_SNIPPET_WINDOW_HITS`, YAML `lcm.recall_snippet_window_hits`) is off by default (`0`). Set N (clamped to 25) to give the first N selected message-excerpt hits in `detail="snippets"`, from chunk (vector) or keyword search, windows of up to 2,400 characters centred on the matched chunk, else the keyword match, else the query match; shorter messages come back whole. Each window carries `snippet_window` offsets, lengths and truncation metadata. Summary hits, adjacent replies and hits without hydrated content keep their existing snippets. Ranking and selection are unchanged. Larger snippets can mean fewer hits fit under `response_char_cap`; the response then sets `response_cap_truncated: true`. A skipped window read keeps the original snippets and reports `snippet_window_skipped` (`deadline` or `read_error`). Proactive recall ignores this setting. `answer_ready` and `delivery_unit="session"` are unchanged. Invalid values (including bools and negatives) warn and use `0`; environment overrides YAML. |
 | `LCM_RECALL_LATER_STATEMENTS` | `0` | Integer `recall_later_statements` (YAML `lcm.recall_later_statements`; environment overrides YAML), clamped to 5; invalid/negative values warn and use 0. After final selection, place one later lexical match after each of the first N eligible message hits (chronological with time ordering), within scope and deadline, never after the call’s wall clock. Children need an exact ref unseen by the caller in delta mode and a citable ref in reference-strict mode. They bypass the per-session limit; a full window loses its last plain hit to the undelivered tail, never a linked source, another child, or the FTS-anchored hit. Children hydrate around their own match with their own allowance; expanded counts can exceed the expanded-hit limit. `response_char_cap` still applies. Read-only; source/child store-ID links and requested/searched/found/delivered/displaced/ms provenance, plus deadline/read errors. Internal recall and session delivery skip it. Default output and schemas stay unchanged. See [retrieval tools](retrieval-tools.md). |
@@ -656,7 +663,7 @@ Useful environment variables:
 | `LCM_RECALL_FTS_ANCHOR` | `true` | With two or more `lcm_recall` arms, keep the full-text arm's best match in the ranked window when fusion pushed it out (at most one session displaced; the hit keeps its own score). Reported under `provenance.fts_anchor` (`fired`, `position`, `delivered`). Embeddings-off output is unchanged; an `fts` weight of `0` turns it off; `false` restores the previous order. Managed (evaOS fleet) profiles can set it only after a provisioning release adds it to the environment allowlist. See [retrieval tools](retrieval-tools.md#fts-anchor-slot-lcm_recall_fts_anchor) |
 | `LCM_EMBEDDING_BACKFILL_BATCH_SIZE` | `32` | Documents claimed per backfill batch (`/lcm embed backfill` and state/chunk backfill). Non-positive or non-integer values fall back to the default. The effective value also clamps to the provider request-item ceiling — the lower of `LCM_EMBEDDING_MAX_BATCH_ITEMS` (normalized like the provider: non-positive means 1) and 1000 — so the dry-run estimate always matches real request splits |
 | `LCM_EMBEDDING_REQUEST_FILL` | `0` | Share of Voyage's request limits (0 to 1) to target with whole messages in a manual chunk backfill. At 0, use default batches. If a filled request is rate-limited, use default batches for its unpublished documents and the remaining selection |
-| `LCM_EMBEDDING_AUTO_CATCHUP_ENABLED` | `true` | Enable continued cloud catch-up across background passes when both profiles are registered for the configured provider. When catch-up is inactive, registered summary profiles use single-pass maintenance and cloud chunks require manual backfill |
+| `LCM_EMBEDDING_AUTO_CATCHUP_ENABLED` | `true` | Register missing or changed cloud profiles and catch up in bounded background passes. When catch-up is inactive, registered summary profiles use single-pass maintenance and cloud chunks require manual backfill |
 | `LCM_PROACTIVE_RECALL_ENABLED` | `false` | Opt in to proactive memory injection: at assembly, embed the newest user message and inject one budget-capped "relevant memories" block (needs `LCM_EMBEDDINGS_ENABLED`). Dates use the host's event time, or are marked `stored` when only LCM's write time is known. Default-off keeps assembly byte-identical |
 | `LCM_PROACTIVE_RECALL_MIN_SCORE` | `0.01` | Relevance floor for an injected memory on the RRF/composite scale (a top-of-arm hit is ~0.016). Reranking changes candidate order only and does not replace this score with Voyage's incompatible `0..1` relevance score |
 | `LCM_PROACTIVE_RECALL_BUDGET_TOKENS` | `500` | Hard token budget for the single injected block (1-3 items) |
@@ -680,8 +687,17 @@ rollups. Version `1` is unchanged: the same prompts and the same output ceiling 
 Version `2` is opt-in: level 1 asks for six fixed headings and exact values, the focus directives move from the
 untrusted topical data into the trusted policy (only the topic label stays in the transcript message, tagged
 `<lcm-focus-topic>`), and the output ceiling rises to 3x the budget. The ceiling only applies on routes where the
-host forwards `max_tokens`. The integrity envelope and the `Expand for details about:` closing line are the same
-in both versions. `lcm_status` shows the active value as `summary_prompt_version` (#646).
+host forwards `max_tokens`.
+
+Version `3` is opt-in. It uses version `1` prompts and the 2x output ceiling. When summaries are merged into a
+condensed node (depth 1 and deeper), and on the tighter retry of such a merge, it adds three rules: keep each name
+with its value, keep differently named items separate and use the newer value for the same name, and omit only whole
+pairs while listing their names on the closing line if space runs out. Leaves and rollups get version `1` prompts
+unchanged: a rollup is summarised at depth 0, like a leaf, and does not get the rules. The merge prompt has been measured
+only on synthetic conversations with a stand-in model; its tighter retry has not been measured.
+
+All three versions keep the integrity envelope and the `Expand for details about:` closing line.
+`lcm_status` shows the active value as `summary_prompt_version` (#646).
 
 ### Summary circuit breaker
 
@@ -820,16 +836,34 @@ are UTC calendar periods. Enabling the feature creates its tables lazily; a
 disabled install creates no rollup tables and leaves the core schema untouched,
 so a base build still opens the database.
 
-Automatic maintenance marks a day (and its containing week and month) stale when
-a **summary node covering that day is published** — publication, not raw
-ingest, is the signal a rollup consumes — and rebuilds at most
-`LCM_ROLLUP_BUILDS_PER_PASS` rows per pass, with daily rollups ahead of
-aggregates. A week or month is only published `ready` once every day in the
-period that has content has a `ready` daily rollup; while any content day is
-missing, stale, or building the aggregate stays stale with a recorded reason and
-`lcm_recent` falls back to daily/leaf summaries for the whole window. Rebuilding
-a daily re-stales its containing week and month so aggregates never remain
-`ready` against an outdated day.
+A new leaf summary marks every day it covers stale, along with the containing
+weeks and months. A merge leaves those rollups ready. Background passes build
+closed UTC periods for the session. They try days first, then weeks and months,
+with the newest periods first in each group. Up to `LCM_ROLLUP_BUILDS_PER_PASS`
+rows can start summarization per pass. Restores use the same time budget and
+leave those slots available. A closed day is eligible once its messages
+are covered or it has been closed for 24 hours. Automatic attempts use the
+rollup spend guard and a 60-minute cooldown per row. After compaction,
+maintenance runs additional bounded passes for the remaining closed days and
+the eligible early retries. It requests another pass only while the rollup
+spend guard has more calls left than twice the larger of the calls this pass
+spent and the builds-per-pass setting; an unlimited guard always allows it. A
+positive guard budget of at most twice the builds-per-pass setting therefore
+allows no follow-up pass, and above that the number of follow-ups depends on
+the calls each pass spends. A follow-up pass makes a summary call only while the guard has more calls left than twice the builds-per-pass setting; a build it interrupts for that reason is not stored, is logged as "LCM rollup not stored: continuation spend reserve reached", and stays stale for a later pass. A first pass that runs out of time before it builds
+anything is retried once, and a follow-up pass that makes no progress ends the
+chain. A pass that stops with only weeks and months left, other than early
+retries, requests no follow-up; they wait for a later pass, such as a session
+bind, a later compaction or a reader's request. Rows marked failed still wait for the
+cooldown, while deferred or reclaimed builds leave rows stale and may use their
+one early retry. A matching source fingerprint lets the worker restore the
+published rollup without a model call if its token count fits the current hard
+ceiling for that period.
+
+A week or month becomes `ready` once every day with content has a `ready`
+daily rollup. If a closed content day has no row, the aggregate queues it for
+a later pass. Publishing a changed daily marks its containing week and month
+stale. An operator can rebuild a period while it is still open.
 
 **Scope and rotation boundary.** Rollups are scoped to the LCM session id.
 Summary nodes carry no conversation-family key at this layer, so a rollup does
@@ -853,11 +887,16 @@ Monday and month targets to the first day. `all` targets the containing day,
 week, and month in that order. The command first **durably seeds a `stale` row
 for every requested target** (creating one if it does not yet exist), then
 attempts no more than the configured per-pass limit and prints an outcome for
-every target. Targets beyond the bound are reported `stale (bounded; not
-attempted)` and remain as durable `stale` rows, so later automatic maintenance
-builds them. Builds run now and may invoke the summary model. They use the same
-summary circuit breaker, fallback routes, timeout, and spend guard as normal LCM
-summarization.
+every target. Targets beyond the bound are reported as `stale (bounded; not
+attempted)`. A later maintenance pass rebuilds them with the current summary
+model and prompt once the periods are closed and eligible. To apply a changed
+summary model, prompt, or instructions to unchanged sources across all three
+periods, use `rollups rebuild all` for the date. `rollups rebuild day` rebuilds
+the day, and the containing week and month can restore their published text
+when their sources are unchanged and their token counts fit the current ceilings.
+The command can build open periods that fit within its immediate limit. Rollup builds use
+the summary circuit breaker, fallback routes, and timeout, with a separate
+rollup spend guard.
 
 `lcm_inspect` always includes a `temporal_rollups` block with the enabled flag,
 ready/stale/building/failed counts for each period kind, oldest stale age,

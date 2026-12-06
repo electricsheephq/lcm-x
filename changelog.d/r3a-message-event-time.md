@@ -1,0 +1,1 @@
+- Fix: Date bounds for raw messages in `lcm_grep`, `lcm_recall`, and `lcm_load_session` use the host's recorded message time when it is on or after January 1, 2000 UTC and at most five minutes after LCM stored the message. Other rows use their stored time. Operators can build or refresh the optional index with `/lcm doctor repair event-index apply`.

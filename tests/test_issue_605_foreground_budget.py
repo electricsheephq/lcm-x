@@ -662,6 +662,7 @@ def test_one_spend_slot_per_foreground_compaction_and_rollups_have_their_own_gua
         guards = []
         monkeypatch.setattr(lcm_engine, "run_rollup_maintenance",
                             lambda dag, config, scope, **kwargs: guards.append(kwargs["spend_guard"]))
+        engine._config.temporal_rollups_enabled = True
         engine._schedule_rollup_maintenance("profile")
         engine.drain_rollup_maintenance(timeout=10.0)
         assert guards == [engine._rollup_spend_guard]

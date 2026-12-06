@@ -50,7 +50,8 @@ def parse_recall_options(raw):
     if not all(hasattr(module, name) for name in ("lcm_env", "_load_hermes_config_yaml_for_env")):
         raise RecallOptionError("--recall-option unsupported by the selected checkout")
     with patch.object(module, "lcm_env", return_value=env), \
-            patch.object(module, "_load_hermes_config_yaml_for_env", return_value={}):
+            patch.object(module, "_load_hermes_config_yaml_for_env",
+                         side_effect=lambda env=None, *, with_presence=False: ({}, False) if with_presence else {}):
         config = module.LCMConfig.from_env()
     if config.config_source_warnings:
         raise RecallOptionError("invalid --recall-option value")

@@ -4,11 +4,15 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime, timezone
+import logging
 from pathlib import Path
 import sqlite3
 from typing import Any
 
 from .db_bootstrap import SQLITE_WAL_RESET_ACTION, sqlite_wal_reset_affected, sqlite_wal_reset_warning
+
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -235,22 +239,30 @@ def _status_text(engine: Any) -> str:
         f"\nembedding_prefix_{key}: {value}" for key, value in prefix.get("embedding_prefix", {}).items())
 
 
+def _embedding_backlog_label(
+    conn: sqlite3.Connection, identity: str, pending: int | str, *, strict: bool = False,
+) -> str:
+    from . import command
+
+    # In-flight rows are not pending; a provider failure after dispatch
+    # leaves them uncertain until an operator `--retry-uncertain` run.
+    try:
+        counts = command._embedding_inflight_counts(conn, identity)
+    except sqlite3.OperationalError:
+        if strict:
+            raise
+        counts = (0, 0)
+    parts = [f"{label} {count}" for label, count in zip(("in flight", "uncertain"), counts) if count]
+    return f"{pending} ({', '.join(parts)})" if parts else str(pending)
+
+
 def _embedding_maintenance_status_lines(engine: Any) -> list[str]:
     """Unembedded backlog per corpus and the last incremental pass (#1014)."""
     from . import command
 
     db_path = engine._store.db_path
     backlog = {"summaries": "(no profile)", "chunks": "(no profile)"}
-
-    def _count(conn: sqlite3.Connection, identity: str, pending: int | str) -> str:
-        # In-flight rows are not pending; a provider failure after dispatch
-        # leaves them uncertain until an operator `--retry-uncertain` run.
-        try:
-            counts = command._embedding_inflight_counts(conn, identity)
-        except sqlite3.OperationalError:
-            counts = (0, 0)
-        parts = [f"{label} {count}" for label, count in zip(("in flight", "uncertain"), counts) if count]
-        return f"{pending} ({', '.join(parts)})" if parts else str(pending)
+    cloud_lines = []
 
     try:
         conn = command._embedding_read_connection(db_path)
@@ -258,7 +270,7 @@ def _embedding_maintenance_status_lines(engine: Any) -> list[str]:
             profile = command._embedding_current_profile(conn)
             if profile is not None:
                 identity = str(profile["identity_hash"])
-                backlog["summaries"] = _count(
+                backlog["summaries"] = _embedding_backlog_label(
                     conn, identity, command._embedding_pending_rows(conn, identity, 0)[0]
                 )
             chunk_profile = command._chunk_current_profile(conn)
@@ -267,7 +279,15 @@ def _embedding_maintenance_status_lines(engine: Any) -> list[str]:
                     engine._config, "embedding_content_policy", "conversational"
                 ))
                 identity = str(chunk_profile["identity_hash"])
-                backlog["chunks"] = _count(conn, identity, command._chunk_backlog_estimate(conn, identity, policy))
+                backlog["chunks"] = _embedding_backlog_label(conn, identity, command._chunk_backlog_estimate(conn, identity, policy))
+            try:
+                from .embedding_maintenance import cloud_embedding_status
+
+                cloud_status = cloud_embedding_status(engine._config, db_path, conn, (profile, chunk_profile))
+                if cloud_status:
+                    cloud_lines.append(f"embedding_cloud_setup: {cloud_status}")
+            except Exception:
+                logger.debug("Cloud embedding status check failed", exc_info=True)
         finally:
             conn.close()
     except sqlite3.Error as exc:
@@ -282,4 +302,5 @@ def _embedding_maintenance_status_lines(engine: Any) -> list[str]:
         f"embedding_backlog_chunks: {backlog['chunks']}",
         f"embedding_incremental_last_pass: {last_text}",
         f"embedding_incremental_failures: {failures}",
+        *cloud_lines,
     ]

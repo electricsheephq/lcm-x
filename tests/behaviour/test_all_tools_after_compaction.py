@@ -13,7 +13,7 @@ from time import perf_counter
 from types import SimpleNamespace
 from unittest.mock import Mock
 
-from hermes_lcm import store
+from hermes_lcm import recent, rollup_builder, store
 from hermes_lcm.command import _embedding_warmup_text, chunk_message
 from hermes_lcm.db_bootstrap import join_background_stem_backfills
 from hermes_lcm.embedding_maintenance import incremental_embedding_state
@@ -116,9 +116,11 @@ def _compact(engine, clock, summary_replies):
 
     first_turn = host_call(engine, first)
     assert first_turn.compressed
+    assert engine.drain_rollup_maintenance(10)
     clock.advance((DAY_TWO - DAY_ONE).total_seconds())
     second_turn = host_call(engine, first_turn.view + second)
     assert second_turn.compressed
+    assert engine.drain_rollup_maintenance(10)
 
     nodes = engine._dag.get_session_nodes(SESSION, limit=100)
     leaves = [node for node in nodes if node.depth == 0]
@@ -279,7 +281,21 @@ def _reports_degradation(key, value, path):
     )
 
 
-def _assert_diagnostics(responses):
+def _recent_failure_details(tool_name, response, engine):
+    if tool_name != "lcm_recent":
+        return ""
+    day_rollups = [tuple(row) for row in engine._dag.connection.execute(
+        "SELECT rollup_id, period_start, status, error FROM lcm_rollups "
+        "WHERE scope = ? AND period_kind = 'day' ORDER BY period_start", (SESSION,),
+    )]
+    return (
+        f" fallback_reason={response.get('fallback_reason')!r}"
+        f" incomplete_reasons={response.get('incomplete_reasons')!r}"
+        f" day_rollups={day_rollups!r}"
+    )
+
+
+def _assert_diagnostics(responses, engine):
     assert responses.keys() == EXPECTED_DIAGNOSTICS.keys()
     unexpected = []
     for tool_name, response in responses.items():
@@ -292,9 +308,13 @@ def _assert_diagnostics(responses):
             wanted, reason = expected[field]
             assert type(value) is type(wanted) and value == wanted, (
                 f"{tool_name}.{field} reported {value!r}; expected {wanted!r}. {reason}"
+                + _recent_failure_details(tool_name, response, engine)
             )
             seen.add(field)
-        assert seen == expected.keys(), f"{tool_name} omitted expected fields {expected.keys() - seen}"
+        assert seen == expected.keys(), (
+            f"{tool_name} omitted expected fields {expected.keys() - seen}."
+            + _recent_failure_details(tool_name, response, engine)
+        )
     assert not unexpected, "\n".join(unexpected)
 
 
@@ -367,6 +387,8 @@ def _assert_health(responses, rows, nodes):
 
 def test_all_tools_after_compaction(tmp_path, monkeypatch):
     pin_char_counter(monkeypatch)
+    monkeypatch.setattr(rollup_builder, "monotonic", lambda: 0.0)
+    monkeypatch.setattr(recent, "monotonic", lambda: 0.0)
     summary_replies = {"leaf": [], "condensation": [], "daily rollup": []}
 
     def summarize(prompt, _max_tokens, **_kwargs):
@@ -398,8 +420,10 @@ def test_all_tools_after_compaction(tmp_path, monkeypatch):
         leaf_chunk_tokens=400,  # Produce enough small leaves to reach the default merge fan-in.
         l3_truncate_tokens=64,  # Put each leaf above the verbatim-source shortcut.
         summary_prefix_target_tokens=75,  # Leave room for the condensed prefix to finish the sweep.
-        rollup_builds_per_pass=4,  # Build both days, the week and the month in one pass, so each kind is checked.
     ) as engine:
+        # Finish the bind pass before any leaves are published. Each compaction
+        # then gets its own maintenance pass before more leaves can stale a day.
+        assert engine.drain_rollup_maintenance(10)
         leaves, merged = _compact(engine, store_clock, summary_replies)
         _assert_embedding_catchup(engine, leaves)
         assert engine.drain_rollup_maintenance(10)
@@ -422,7 +446,7 @@ def test_all_tools_after_compaction(tmp_path, monkeypatch):
                   if fact in chunk.text]
         assert chunk.text == chunk.text.strip()
         responses = _run_tools(engine, leaf, parent, original, chunk)
-        _assert_diagnostics(responses)
+        _assert_diagnostics(responses, engine)
         _assert_retrieval(responses, parent, leaf, original, tool_result, chunk)
         _assert_health(responses, rows, leaves + merged)
 

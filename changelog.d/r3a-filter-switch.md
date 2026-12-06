@@ -1,0 +1,1 @@
+- Fix: `LCM_EVENT_TIME_DATES=false` restores stored-time date filters for raw messages in `lcm_grep`, `lcm_recall`, and `lcm_load_session`. The default uses trusted host time.

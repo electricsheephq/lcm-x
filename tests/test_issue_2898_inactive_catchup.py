@@ -73,6 +73,8 @@ def test_schedule_treats_cloud_profile_read_failure_as_inactive(
 ):
     instance, jobs = scheduled_engine
     instance._config.embedding_provider = "voyage"
+    monkeypatch.setattr(embedding_provider, "probe_provider_availability",
+                        lambda config: {"available": False, "detail": "synthetic missing key"})
     reads = []
 
     def execute(sql):

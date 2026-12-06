@@ -1,7 +1,34 @@
 # Store contract
 
-Contract version: 2
-Digest: sha256:3818b2f6eebec8b3d6e00707ebc2b46e70c970f039671e79c0bdfa94dc0abac0
+Contract version: 4
+Digest: sha256:724e48af0d67a66ce2c8ab04d6bb8215e7ecfe86554751ca48ed4f03c1b6e44e
+
+Version 3 adds permanent, nullable `summary_nodes.event_earliest_at`, `event_latest_at` and
+`event_span_state` columns, plus the `idx_nodes_session_event_latest` index on `(session_id, event_latest_at)`.
+New summaries record Unix-second event bounds from their source lineage at publication. A message's host time
+counts when it is on or after January 1, 2000 UTC and at most five minutes after the write time. Other sources
+use their write time when the host time is absent or untrusted. The state is `exact` for fully resolved
+lineage and `partial` for a span measured from surviving sources. NULL means the span is unavailable or
+pending, including rows written by an older reader. The existing `earliest_at` and `latest_at` still track
+write time. The schema stamp stays at 5.
+
+v0.30.0 is the oldest summary reader that opens this store with full fidelity. v0.28.1 and v0.29.0
+can open, read, write and replay it without data loss. For summary search in relevance or hybrid mode,
+these releases use the earliest event time in place of the relevance rank. Hits with populated spans
+sort oldest event first in relevance mode, and hybrid mode applies its usual recency weighting to that
+substituted rank. Hits with NULL spans sort last in both modes.
+
+A `partial` span can have NULL bounds. A condensed node whose children are all missing is `partial`
+with NULL bounds. A leaf without any resolvable sources is pending, with NULL bounds and state.
+
+An observed-time fill writes the refresh key `r3a_event_refresh:<session_id>` under the message's session.
+Compression rotation moves the nodes and leaves the messages in the predecessor session. A later fill
+can therefore write a key in a session that no longer owns the covering nodes. PR 2b's reader must check
+the current session and the predecessor sessions named by `rotation_predecessor_session:<id>`.
+A non-compression carry-over (`rollover_session` with `carry_over_context=True`) also moves every node of the old session to the new one through `reassign_session_nodes`, but it writes no `rotation_predecessor_session:<id>` link. A reader cannot rely on the predecessor link there: a later fill keys the old session, whose nodes now live in another session. Part 3's re-check must therefore also cover nodes that moved to another session, not only sessions reached through predecessor links.
+
+Version 3 cloud readers accept version 1 and version 2 replicas under their original contract stamps.
+Checking a replica leaves its database, manifest and backing objects intact.
 
 Version 2 adds the partial `idx_msg_session_tool_call` index for tool-row lookups by call ID (#2975).
 Version 2 code can use a store before the index exists, and the first writable open that can take the write lock creates it. The SQLite schema stamp stays at 5.
@@ -29,7 +56,7 @@ Column entries below give name, declared type, nullability, default SQL and prim
 | `occurrence_bindings` | occ_id: INTEGER; nullable; no default; pk=1; lineage: TEXT; NOT NULL; no default; pk=0; ordinal: INTEGER; nullable; no default; pk=0; store_id: INTEGER; nullable; no default; pk=0; identity_digest: BLOB; NOT NULL; no default; pk=0; stamp: TEXT; nullable; no default; pk=0; disposition: TEXT; NOT NULL; no default; pk=0; tag: TEXT; nullable; no default; pk=0; key_rank: INTEGER; nullable; no default; pk=0; view_seq: INTEGER; NOT NULL; no default; pk=0 | idx_occ_lineage_digest, idx_occ_lineage_ordinal, idx_occ_lineage_stamp_digest, idx_occ_store |
 | `session_lineage` | child_session_id: TEXT; nullable; no default; pk=1; parent_session_id: TEXT; NOT NULL; no default; pk=0; child_subagent_id: TEXT; nullable; no default; pk=0; parent_subagent_id: TEXT; nullable; no default; pk=0; child_role: TEXT; nullable; no default; pk=0; source: TEXT; NOT NULL; no default; pk=0; created_at: REAL; nullable; no default; pk=0 | idx_session_lineage_parent, sqlite_autoindex_session_lineage_1 |
 | `stamp_observations` | lineage: TEXT; NOT NULL; no default; pk=0; occ_id: INTEGER; NOT NULL; no default; pk=0; stamp: TEXT; NOT NULL; no default; pk=0; kind: TEXT; NOT NULL; no default; pk=0; view_seq: INTEGER; NOT NULL; no default; pk=0; source: TEXT; NOT NULL; 'ledger'; pk=0 | idx_stamp_obs_lineage_stamp, sqlite_autoindex_stamp_observations_1 |
-| `summary_nodes` | node_id: INTEGER; nullable; no default; pk=1; session_id: TEXT; NOT NULL; no default; pk=0; depth: INTEGER; NOT NULL; 0; pk=0; summary: TEXT; NOT NULL; no default; pk=0; token_count: INTEGER; nullable; 0; pk=0; source_token_count: INTEGER; nullable; 0; pk=0; source_ids: TEXT; NOT NULL; '[]'; pk=0; source_type: TEXT; NOT NULL; 'messages'; pk=0; created_at: REAL; NOT NULL; no default; pk=0; earliest_at: REAL; nullable; no default; pk=0; latest_at: REAL; nullable; no default; pk=0; expand_hint: TEXT; nullable; ''; pk=0 | idx_nodes_session_depth, idx_nodes_session_depth_node, idx_nodes_session_latest, idx_nodes_session_node |
+| `summary_nodes` | node_id: INTEGER; nullable; no default; pk=1; session_id: TEXT; NOT NULL; no default; pk=0; depth: INTEGER; NOT NULL; 0; pk=0; summary: TEXT; NOT NULL; no default; pk=0; token_count: INTEGER; nullable; 0; pk=0; source_token_count: INTEGER; nullable; 0; pk=0; source_ids: TEXT; NOT NULL; '[]'; pk=0; source_type: TEXT; NOT NULL; 'messages'; pk=0; created_at: REAL; NOT NULL; no default; pk=0; earliest_at: REAL; nullable; no default; pk=0; latest_at: REAL; nullable; no default; pk=0; expand_hint: TEXT; nullable; ''; pk=0; event_earliest_at: REAL; nullable; no default; pk=0; event_latest_at: REAL; nullable; no default; pk=0; event_span_state: TEXT; nullable; no default; pk=0 | idx_nodes_session_depth, idx_nodes_session_depth_node, idx_nodes_session_event_latest, idx_nodes_session_latest, idx_nodes_session_node |
 <!-- End generated table. -->
 
 ## How a consumer may write
@@ -41,14 +68,14 @@ Write core rows only through the contracted `MessageStore` methods below. `Messa
 <!-- Generated signatures; annotations omitted by inspect.Signature.replace. -->
 | Callable | Signature |
 | --- | --- |
-| `dag.SummaryDAG` | `(db_path)` |
+| `dag.SummaryDAG` | `(db_path, *, event_time_dates=True)` |
 | `db_bootstrap.mark_migration_step_complete` | `(conn, step_name)` |
 | `mcp_reader.StoreReader` | `(store_path, hermes_home, *, config, environ=None)` |
 | `mcp_reader.StoreReader.call` | `(self, name, arguments)` |
 | `mcp_reader.StoreReader.envelope` | `(self, raw, context)` |
 | `mcp_reader.StoreReader.prepare` | `(self, *, tokenizer_wait_s=30.0)` |
 | `mcp_reader.handle` | `(reader, request)` |
-| `store.MessageStore` | `(db_path, *, ingest_protection_config=None, hermes_home='')` |
+| `store.MessageStore` | `(db_path, *, ingest_protection_config=None, hermes_home='', event_time_dates=None)` |
 | `store.MessageStore.add_host_uid_bindings` | `(self, lineage_key, rows)` |
 | `store.MessageStore.add_message_relations` | `(self, groups)` |
 | `store.MessageStore.append_batch` | `(self, session_id, messages, token_estimates=None, source='', conversation_id='')` |
@@ -98,3 +125,5 @@ Run `tests/compat/test_store_contract.py`. For a surface change, raise the contr
 | --- | --- | --- | --- |
 | 1 | sha256:76644a990e50b9613697704dcb05b349a952d44ea22187bd768b0eab9a9badc9 | 2026-11-16 | Record the shared store, capture ledger and reader surface. |
 | 2 | sha256:3818b2f6eebec8b3d6e00707ebc2b46e70c970f039671e79c0bdfa94dc0abac0 | 2026-11-19 | Index tool-row lookups by call ID (#2975). |
+| 3 | sha256:9a5ef73f47a8bf1c92119f3d65bd07abac674632735fd82b7f74606239d5aef8 | 2026-12-05 | Record event spans on newly published summaries and index them by session (#3333). |
+| 4 | sha256:724e48af0d67a66ce2c8ab04d6bb8215e7ecfe86554751ca48ed4f03c1b6e44e | 2026-12-05 | Store and DAG constructors take the event-time date setting. |

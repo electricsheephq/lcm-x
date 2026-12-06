@@ -49,7 +49,7 @@ tool, even when its flag is enabled. The manifest retains all 16 declarations.
 | `lcm_describe` | Inspect the current-session DAG by default, or pass `session_id` to inspect a known node/DAG in another LCM session; a node must belong to the requested session. Previews an `externalized_ref` without loading full content; `externalized_ref` reads a payload of the current session or of a session it replaced at a compression-boundary rotation, and cannot be combined with `session_id`. |
 | `lcm_expand` | Recover source messages, child summaries, or externalized payloads with pagination. `node_id` lookup defaults to the current session; cross-session DAG expansion requires a matching explicit `session_id` (also accepted with `externalized_ref`, rejected with `store_id`). Use `store_id` to fetch a single raw message regardless of session, suitable for drilling into a cross-session `lcm_grep` result; in `store_id` mode, `include_exact_ref=true` adds the exact returned slice without changing default bytes. `externalized_ref` reads a payload of the current or explicitly requested session, or of a session it replaced at a compression-boundary rotation. Cross-session `store_id` rows referencing a payload carry `externalized_expand_hint` with the exact call. |
 | `lcm_expand_query` | Retrieve from the active session by default or up to 20 explicit `session_ids`. `output='answer'` runs bounded synthesis; `output='evidence'` returns bounded serialized context without an LLM call. Responses include bounded, tool-extracted `evidence_provenance` for the context supplied to synthesis. |
-| `lcm_status` | Show runtime health, context pressure, config, source lineage, and lifecycle stats. |
+| `lcm_status` | Show runtime health, context pressure, config, source lineage, lifecycle stats, and embedding catch-up. |
 | `lcm_inspect` | Read-only operator inventory for current-session lineage, message/frontier metadata, fresh tail, externalized refs/readability, compaction skip/no-op reasons, and matched ignore/stateless patterns. It returns metadata only; use `lcm_load_session`/`lcm_expand` when you need content. |
 | `lcm_doctor` | Run database, FTS, lifecycle, config, and context-pressure diagnostics. |
 | `lcm_memory` | Default-off read-only `lookup`/`list` over this profile. Lookup accepts a name and up to 8 aliases, each at most 256 characters; returns mention counts, event/write-labelled first/last times (carried times marked `time_uncertain: carried`) and sessions over all matching rows, plus capped cited snippets and compatible assertion facts. Optional question ranks up to 5 mentions across all entity matches, independently of the card limit. List groups assertion subjects by namespace; without assertions there is no registry until E2. No writes or model calls. |
@@ -74,12 +74,13 @@ delivery omits the copy-filter status receipt. Other candidate IDs appear in
 `duplicate_store_ids`. Grouping does not refill an arm's candidate slots.
 
 - A marked family hit carries `copy_occurrences` with `count` of live marked
-  copies, `latest_store_id`, and `latest_timestamp` (the storage time of that
-  copy). Ranking uses the later of this time and the candidate members' storage
-  times. The representative retains its own `timestamp` and citation.
+  copies, `latest_store_id`, and `latest_timestamp`. The pair identifies the
+  storage time used for ranking, chosen from each family's latest marked copy
+  and the candidate members, with ties going to the larger store ID.
+  The representative retains its own `timestamp` and citation.
 - `provenance.copy_filter` reports `{"mode":"all","status":"applied","grouped":N}`
-  with the number of folded candidates and is omitted if no candidates are
-  folded and the receipt would exceed the response cap. The status is `skipped_delivery_mode`
+  with the number of folded candidates and is omitted if adding the receipt
+  would exceed the response cap. The status is `skipped_delivery_mode`
   for time-ordered delivery, adjacent replies, later statements,
   a nonzero session floor, or a `seen_refs` cursor. It is
   `skipped_marker_unavailable` when a needed marker read is unavailable.
@@ -258,8 +259,10 @@ ranking. Excluding the only session selected by `session_scope='current'` or
 
 `lcm_recall` accepts either or both inclusive bounds, `time_from` and `time_to`.
 Pass Unix seconds as a number or numeric string, or an ISO 8601 timestamp with
-`Z` or an explicit offset. Keyword and chunk retrieval filter on the stored
-message timestamp. Summary retrieval matches covered spans that overlap the
+`Z` or an explicit offset. Raw-message bounds in `lcm_recall`, `lcm_grep`, and
+`lcm_load_session` use the message's own time when the host gave a trustworthy
+one (not before 2000 and not more than 5 minutes after LCM stored it), else its
+stored time. Summary retrieval matches covered spans that overlap the
 window. A missing span endpoint uses the other endpoint, then the summary's
 creation time if both are missing. A bounded response includes `time_window`
 with the applied bounds in seconds and `null` for an omitted bound.
@@ -504,6 +507,22 @@ success it reports full-text coverage `ok`. On failure it reports
 `provenance.fts_rerun: true` marks a response where the re-run happened; the
 key is absent otherwise.
 
+When the agent invokes `lcm_recall` through the plugin's tool dispatch (the
+native tool or the registered tool), it logs one `LCM recall timing:` line at
+INFO without query text, IDs, or retrieved content. A recall the plugin runs
+internally writes no such line, and neither does the read-only MCP reader. The
+response includes `provenance.elapsed_ms` only for a request timeout (also one
+reached while a vector arm hydrates its hits), a full-text time cap, or a
+vector scan deadline, including a scan stopped by `recall_scan_budget_s`. A
+vector row cap alone leaves the field absent. So does a deadline confined to
+answer-ready hydration, reranking, or snippet windows, and a hydration read
+interrupted after its scan completed. A deadline reached while session
+delivery reads its rows is a request timeout and adds the block. The integer milliseconds cover `total`, `scope` (session scope and
+vector-corpus availability), `fts`, `embed_summary`, `summary`, `embed_chunk`,
+`chunk`, and `fusion` (including hydration and reranking). Stages that did not
+run have no key. The timing block counts toward the response cap, so a response
+near the cap may carry less evidence.
+
 A backlog recorded by the last embedding backfill pass also sets `degraded: true`
 with a `summary semantic index catching up` or `chunk semantic index catching up`
 reason. The summary reason includes `(N rows not yet embedded)` when the count is
@@ -517,6 +536,15 @@ only manual chunk backfill clears the marker and only `--retry-uncertain` resend
 uncertain rows.
 Recall uses a keyed metadata
 lookup, without counting corpus rows; coverage enums still describe the kNN scan.
+
+`lcm_status.embeddings` is `{"enabled": false}` when embeddings are off.
+When enabled, it includes an entry for each active `summary` or `chunk` profile,
+with `provider`, `model`, `catchup`, and `behind`. `catchup` is the recorded
+`remaining` (boolean or count), `operator_retry` count, and `updated_at` (ISO 8601
+UTC or `null`), or `null` when the record is missing or malformed. `behind` is
+the same backlog estimate string as in `/lcm status`, with `"unknown"` when
+the estimate is unavailable. An unreadable profile can appear as
+`{"behind": "unknown"}` alone.
 
 ### Privacy-policy errors are not a degrade
 
@@ -581,9 +609,35 @@ Omit `scope` or pass `"conversation"` to read the active conversation.
 
 Composed responses combine ready closed-day rollups with summary sections.
 The open day always uses summary evidence and any uncovered-message handles.
+When a closed day has summaries in the active session and its rollup is missing
+or stale, the reader can request a background build. The current response uses
+the evidence already available.
 Each newly composed section names its `source` and can report a `rollup_miss`.
 `empty_ranges` lists verified empty UTC days, with the open day checked up to now.
-`unknown_ranges` lists unvisited dates and unverified dates without evidence.
+The reader checks the conversation family by stored time first, then checks the
+family and up to 256 recorded predecessor hops per family session by event
+time. It uses trusted host times for rows owned by the conversation or with a
+blank conversation ID. Other rows use stored time. For days with content, a
+row counts as a replay of a day when its trusted host time falls in that day
+and it was stored at least five minutes (300 seconds) after the day ended.
+The reader lists these rows as uncovered handles with their stored timestamps
+unless a summary for that day already represents them.
+A replay stored less than five minutes into the next day is listed only on its
+stored day when the event day already has content. A live row seen before
+midnight and stored at least five minutes after midnight (a long turn) is
+listed on both days. Without the observed-time index, the reader uses the
+stored-time index once per session for the window.
+A `/new` carry-over without a predecessor link, raw rows absent from the store,
+and a failed write of a predecessor link can leave earlier content out of reach.
+`unknown_ranges` lists unvisited dates and dates whose event-time check could
+not verify coverage. The reader checks newest days first. A deadline cut or an
+incomplete predecessor chain leaves affected dates `uncertain`, with any
+stored-time content already found still present.
+A deadline during the stored-time pass reports `deadline` in `incomplete_reasons`,
+and dates already read but not yet event-checked read `uncertain`. A deadline
+during the event-time checks reports `uncertain` only.
+Set `LCM_EVENT_TIME_DATES=false` to check raw rows in the current conversation
+family by stored time without following predecessors.
 Range endpoints are inclusive UTC dates.
 When a range list has more than eight runs, it gives their count and the first
 and last dates.

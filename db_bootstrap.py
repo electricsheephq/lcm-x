@@ -367,6 +367,7 @@ _V5_CORE_TABLE_COLUMNS: dict[str, frozenset[str]] = {
 _V5_CORE_TOLERATED_COLUMNS = {"messages": frozenset({"sender_id", "sender_source"})}
 _V5_CORE_OPTIONAL_COLUMNS: dict[str, frozenset[str]] = {
     "messages": frozenset({"ingested_at", "observed_at", "observed_at_source"}),
+    "summary_nodes": frozenset({"event_earliest_at", "event_latest_at", "event_span_state"}),
 }
 
 # Core FTS5 virtual tables: presence is enough — their column layout is owned by
@@ -1142,7 +1143,7 @@ def ensure_temporal_rollup_invalidation_triggers(conn: sqlite3.Connection) -> No
     trigger_sql = {
         "lcm_rollup_node_insert": """
             CREATE TRIGGER lcm_rollup_node_insert
-            AFTER INSERT ON summary_nodes BEGIN
+            AFTER INSERT ON summary_nodes WHEN new.depth = 0 BEGIN
                 INSERT INTO lcm_rollup_invalidations(
                     node_id, scope, covered_start, covered_end, operation
                 ) VALUES(
@@ -2996,8 +2997,8 @@ def _clear_scan_started(
     *,
     expected: float | None = None,
 ) -> None:
-    ensure_metadata_table(conn)
     if expected is None:
+        ensure_metadata_table(conn)
         conn.execute(
             "DELETE FROM metadata WHERE key = ?", (_integrity_scan_started_key(spec),)
         )
@@ -3021,13 +3022,34 @@ def _run_background_integrity_scan(
     """
     key = (db_path, spec.table_name)
     timeout = SQLITE_BUSY_TIMEOUT_MS / 1000.0
+    claim_args = (_integrity_scan_started_key(spec), str(started_at))
     try:
+        if not os.path.exists(db_path):
+            return
         scan_conn = sqlite3.connect(db_path, timeout=timeout, check_same_thread=False)
         try:
             scan_conn.execute(f"PRAGMA busy_timeout={SQLITE_BUSY_TIMEOUT_MS}")
-            # Persist the scan-started stamp on this DB so a crash mid-scan is
-            # detectable cross-process via the staleness window above.
-            _record_scan_started(scan_conn, spec, now=started_at)
+            # Dispatch committed the claim in this database before starting the
+            # thread, so a missing metadata table means the path now leads to a
+            # different database (#3330): leave it to its initializer and create
+            # nothing.
+            if not get_existing_table_names(scan_conn, ("metadata",)):
+                return
+            # Record the claim again before scanning, without creating the
+            # table. A repair that ran after dispatch (the throttled startup
+            # trigger repair) cleared it; claiming again orders this scan after
+            # that repair, so its pass may publish. A repair during the scan
+            # clears the claim again, and the fence below keeps that pass out.
+            # The value is the dispatch's, so the staleness window still counts
+            # from dispatch and a crash mid-scan stays detectable cross-process.
+            scan_conn.execute(
+                """
+                INSERT INTO metadata(key, value)
+                VALUES(?, ?)
+                ON CONFLICT(key) DO UPDATE SET value = excluded.value
+                """,
+                claim_args,
+            )
             scan_conn.commit()
             result = check_external_content_fts_integrity(scan_conn, spec)
         finally:
@@ -3047,7 +3069,7 @@ def _run_background_integrity_scan(
             meta_conn.execute("BEGIN IMMEDIATE")
             claim = meta_conn.execute(
                 "DELETE FROM metadata WHERE key = ? AND value = ?",
-                (_integrity_scan_started_key(spec), str(started_at)),
+                claim_args,
             )
             claimed = claim.rowcount == 1
             if status == "pass":

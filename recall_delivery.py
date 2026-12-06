@@ -16,12 +16,26 @@ from typing import Any
 
 from .reasoning import resolve_occurrence_time
 from .retrieval_core import _hit_identity
-from .store import _normalize_observed_at
+from .store import _EVENT_TIME_FLOOR, _EVENT_TIME_LATE_TOLERANCE_S, _normalize_observed_at
 
 # Optional time fields the response cap strips before it drops a hit. The
 # summary span keys appear only with ``read_summary_event_time`` (opt-in).
 _EVENT_TIME_KEYS = ("event_time", "event_time_source", "time_uncertain",
                     "event_time_start", "event_time_end")
+
+
+def _message_event_time(row: dict[str, Any], *, enabled: bool) -> float | None:
+    timestamp = row.get("timestamp")
+    if not enabled:
+        return timestamp
+    observed_at = row.get("observed_at")
+    if (
+        isinstance(observed_at, (int, float))
+        and isinstance(timestamp, (int, float))
+        and _EVENT_TIME_FLOOR <= observed_at <= timestamp + _EVENT_TIME_LATE_TOLERANCE_S
+    ):
+        return observed_at
+    return timestamp
 
 
 def _timestamp_in_window(timestamp: float | None, window: dict[str, float | None]) -> bool:
@@ -77,6 +91,7 @@ def deliver_recall(
     guidance_v2: bool = False,
     session_floor_info: dict[str, Any] | None = None,
     session_delivery: Callable[..., str] | None = None,
+    elapsed_for_answer: Callable[[bool], dict[str, int] | None] | None = None,
     delivery_order: str = "score",
     read_summary_event_time: Callable[..., tuple[dict[int, dict[str, str]], str | None]] | None = None,
     adjacent_reply: list[dict[str, int]] | None = None,
@@ -86,7 +101,6 @@ def deliver_recall(
     read_snippet_windows: Callable[..., tuple[dict, str | None]] | None = None,
     extra_entries: int = 0,
     read_extra_entries: Callable[..., tuple[dict, str | None]] | None = None,
-    copy_filter: dict[str, Any] | None = None,
     time_window: dict[str, float | None] | None = None,
     _fit_snippets: bool = True,
 ) -> str:
@@ -454,8 +468,6 @@ def deliver_recall(
     }
     if time_window is not None:
         response["time_window"] = time_window
-    if copy_filter is not None:
-        response["provenance"]["copy_filter"] = copy_filter
     if session_floor_info is not None:
         response["provenance"]["session_floor"] = {**session_floor_info, "delivered": _sessions(hits_out)}
     if later_statements is not None:
@@ -498,6 +510,8 @@ def deliver_recall(
         response["provenance"]["summary_event_time_unavailable"] = summary_event_time_unavailable
     if snippet_window_skipped is not None:
         response["snippet_window_skipped"] = snippet_window_skipped
+    if elapsed_for_answer is not None and (elapsed := elapsed_for_answer(timed_out)) is not None:
+        response["provenance"]["elapsed_ms"] = elapsed
     if detail == "snippets" and _fit_snippets and response_cap_truncated:
         response["response_cap_truncated"] = True
     if detail == "snippets" and _fit_snippets and (

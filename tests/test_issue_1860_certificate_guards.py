@@ -146,6 +146,7 @@ def test_low_walk_without_captured_parent_is_unproven(store):
 def test_cloud_validation_exception_still_runs_summary_maintenance(store, monkeypatch, caplog):
     config, vectors, fixture_chunk, _ = store
     config.embedding_provider = "voyage"
+    config.embedding_auto_catchup_enabled = False
     # The shared store starts with an Ollama chunk profile. This case is summary-only.
     vectors.connection.execute("DELETE FROM lcm_embedding_profile WHERE identity_hash=?", (fixture_chunk.identity_hash,))
     vectors.register_profile("model-a", "voyage", 2)
@@ -176,10 +177,12 @@ def test_cloud_incremental_chunk_failure_follows_summary_maintenance(store, monk
     config, vectors, _, _ = store
     config.embedding_provider = "voyage"
     assert config.embedding_auto_catchup_enabled
-    vectors.register_profile("model-a", "voyage", 2)
-    vectors.register_profile("model-a", "voyage", 2, task="chunk")
     maintenance = importlib.import_module("hermes_lcm.embedding_maintenance")
     providers = importlib.import_module("hermes_lcm.embedding_provider")
+    revision = command.embedding_privacy_revision(config)
+    chunk_model = providers.default_chunk_model(config.embedding_provider, config.embedding_model)
+    vectors.register_profile(config.embedding_model, "voyage", 2, revision=revision)
+    vectors.register_profile(chunk_model, "voyage", 2, task="chunk", revision=revision)
     monkeypatch.setattr(providers, "probe_provider_availability", lambda _: {"available": True})
     calls = []
 

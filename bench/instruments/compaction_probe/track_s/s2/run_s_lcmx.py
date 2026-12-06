@@ -8,6 +8,7 @@ the probe batches with a pinned reader, each batch from a fresh CLONE of the com
 from __future__ import annotations
 
 import argparse, dataclasses, hashlib, json, logging, os, re, shutil, sqlite3, sys, tempfile, time  # noqa: E401
+from contextlib import closing
 from pathlib import Path
 
 S2 = Path(__file__).resolve().parent
@@ -20,11 +21,13 @@ sys.path.insert(0, str(S2))
 sys.path.insert(0, str(S2.parent))
 from s2lib import arms as A, reader as R, seam, deep, floor, lineage, sessions  # noqa: E402
 import checkpoints as CP  # noqa: E402
+from scorer.score_s import normalize  # noqa: E402
 
 SUMMARY_RE = re.compile(r"\[[^\[\]\n]*Summary \(d\d+, node \d+\)\]")  # engine.py:5189/7394 summary part header (S7 D7)
 SUMMARY_BLOCK_RE = re.compile(
     rf"(?:\A|\n\n---\n\n)({SUMMARY_RE.pattern}\n.*?\n\[Expand for details:[^\n]*\])(?=\n\n|\Z)", re.DOTALL
 )
+SUMMARY_NODE_RE = re.compile(r"Summary \(d(\d+), node (\d+)\)\]$")
 CFG_SKIP = {"config_sources", "config_source_warnings", "ignored_config_yaml_lcm_keys"}
 
 jload = lambda p: json.loads(p.read_text())  # noqa: E731
@@ -378,21 +381,105 @@ def batches_for(sdir: Path, checkpoint=None):
                     for k in cont if k not in ("id", "row_id", "row_index", "row_role")]})
     return CP.augment(sdir, out, checkpoint)
 
+def content_texts(message):
+    content = message.get("content")
+    if isinstance(content, str):
+        return [content]
+    if isinstance(content, list):
+        return [part["text"] for part in content if isinstance(part, dict) and isinstance(part.get("text"), str)]
+    return []
+
+
 def summary_tokens(run: Run, view: list[dict]) -> int:
     """Count the rendered blocks without the tail text sharing a summary carrier."""
-    total = 0
+    return sum(run.m.tokens.count_tokens(block) for message in view for text in content_texts(message)
+               for block in SUMMARY_BLOCK_RE.findall(text))
+
+
+def frozen_source_id(run, snap, fact, messages):
+    row = run.rows[fact["row_index"]]
+    if (row["id"] != fact["row_id"] or row["role"] != fact["row_role"]
+            or fact["value"] not in row["content"]):
+        raise ValueError(f"{fact['id']}: fact does not match its transcript row")
+
+    def matches(content):
+        if content == row["content"]:
+            return True
+        extract_ref = getattr(run.m.engine, "extract_externalized_ref", None) if hasattr(run, "m") else None
+        ref = extract_ref(content) if extract_ref else None
+        if not ref:
+            return False
+        path = snap["home"] / "lcm-large-outputs" / ref
+        payload = jload(path) if path.is_file() else {}
+        return payload.get("content") == row["content"] and payload.get("tool_call_id") == row["tool_call_id"]
+
+    ids = [sid for sid, role, content, call_id in messages
+           if role == row["role"] and call_id == row["tool_call_id"] and matches(content)]
+    if len(ids) != 1:
+        raise ValueError(f"{fact['id']}: expected one content-verified source for transcript row {row['id']}; got {ids}")
+    return ids[0], row
+
+
+def visible_summaries_and_raw(view, nodes):
+    visible, raw = {}, []
     for message in view:
-        content = message.get("content")
-        if isinstance(content, str):
-            texts = [content]
-        elif isinstance(content, list):
-            texts = [part["text"] for part in content
-                     if isinstance(part, dict) and isinstance(part.get("text"), str)]
-        else:
+        for text in content_texts(message):
+            for block in SUMMARY_BLOCK_RE.findall(text):
+                header, _, body = block.partition("\n")
+                depth, node_id = map(int, SUMMARY_NODE_RE.search(header).groups())
+                summary = body.rsplit("\n[Expand for details:", 1)[0]
+                if node_id in nodes and depth == nodes[node_id]["depth"] and summary == nodes[node_id]["summary"]:
+                    visible[node_id] = normalize(summary)
+                    text = text.replace(block, "", 1)
+            raw.append((message["role"], message.get("tool_call_id"), text))
+    return visible, raw
+
+
+def frozen_coverage(run, snap, facts):
+    """Trace each scheduled source through the frozen DAG into the assembled view."""
+    sids = snap["sids"]
+    slots = ", ".join("?" * len(sids))
+    with closing(db_ro(snap["db"])) as conn:
+        columns = ("node_id", "depth", "source_type", "source_ids", "token_count", "source_token_count", "summary")
+        nodes = {row[0]: dict(zip(columns, row)) for row in conn.execute(
+            f"SELECT {', '.join(columns)} FROM summary_nodes WHERE session_id IN ({slots}) ORDER BY node_id", sids)}
+        messages = conn.execute(f"SELECT store_id, role, content, tool_call_id FROM messages "
+                                f"WHERE session_id IN ({slots})", sids).fetchall()
+    parents, leaves = {}, {}
+    for node_id, node in nodes.items():
+        node["source_ids"] = json.loads(node["source_ids"] or "[]")
+        target = parents if node["source_type"] == "nodes" else leaves
+        target.update((source, node_id) for source in node["source_ids"])
+
+    visible, raw = visible_summaries_and_raw(snap["view"], nodes)
+    view_text = normalize(R.flatten(run.system, snap["view"]))
+    summaries = {node_id: normalize(node["summary"]) for node_id, node in nodes.items()}
+
+    def node_ref(node_id):
+        return dict(node_id=node_id, depth=nodes[node_id]["depth"]) if node_id is not None else None
+
+    details = []
+    for fact in facts:
+        if fact["row_index"] > snap["row"]:
             continue
-        for text in texts:
-            total += sum(run.m.tokens.count_tokens(block) for block in SUMMARY_BLOCK_RE.findall(text))
-    return total
+        store_id, row = frozen_source_id(run, snap, fact, messages)
+        leaf = leaves.get(store_id)
+        frontier = leaf
+        while frontier is not None and frontier not in visible:
+            frontier = parents.get(frontier)
+        gold = normalize(fact["value"].split(" because ", 1)[0])
+        # The value must be visible in a raw row of the view (the same normalisation as the summary half).
+        present_raw = bool(gold) and any(gold in normalize(text) for _role, _call_id, text in raw)
+        details.append(dict(id=fact["id"], **{"class": fact["class"]}, source_store_id=store_id,
+                            leaf=node_ref(leaf), frontier=node_ref(frontier),
+                            gold_in_leaf=bool(gold and gold in summaries.get(leaf, "")),
+                            gold_in_frontier=bool(gold and gold in visible.get(frontier, "")),
+                            gold_in_summary_view=bool(gold and any(gold in text for text in visible.values())),
+                            gold_in_view=bool(gold and gold in view_text), raw=present_raw))
+    coverage_nodes = [{**{key: value for key, value in node.items() if key != "summary"},
+                       "parent": parents.get(node_id)} for node_id, node in nodes.items()]
+    return (dict(nodes=coverage_nodes, facts=details, frontier_node_ids=list(visible)),
+            dict(nodes=[dict(node_id=node_id, summary=node["summary"]) for node_id, node in nodes.items()]))
 
 def schema_engine(m):
     """A closed engine shell for the tool-schema lookup. Engines from 6a848776 (v0.27.0) on read their config there, so
@@ -640,7 +727,7 @@ def probe(run: Run, view: list[dict], reader, is_store: bool, src=None) -> list[
                 "attribution": "batch" if is_open else None, "context_format": meta.get("context_format"),
                 "checkpoint_row": src["row"] if src else None, "summary_blocks": blocks,
                 "timing_label": run.timing_label})
-    if paired and src and run.arm["name"] == A.PAIRED_ARM:
+    if paired and src and is_store:
         run.plain_results[src["row"]] = results
     return results
 
@@ -649,7 +736,7 @@ def main():
     ap.add_argument("--arm", required=True, help="arm name ('ALL' with --dry-run)")
     ap.add_argument("--seed", required=True, help="1|2|3|smoke-1")
     ap.add_argument("--run", default="1", help="run id (1|2, or a labelled id such as smoke-m-1)")
-    ap.add_argument("--lane", choices=("glm", "codex-sol", "codex-astra", "fake"), default="glm")
+    ap.add_argument("--lane", default="glm", help=seam.SUMMARY_LANES)
     ap.add_argument("--reader", choices=("astra-low", "sol-low", "glm", "fake", "oracle"), default="glm")
     ap.add_argument("--slice", type=int, default=None, help="stop after this turn (smoke: 10)")
     ap.add_argument("--checkpoint", default="auto", help="auto (r4 F1 decision checkpoint) | <tokens>")
@@ -657,7 +744,8 @@ def main():
                     help="call engine.note_turn_complete() at each user-turn end (live-host hold semantics; P0 cell)")
     ap.add_argument("--fault-hang", choices=("T", "P"), help="1096-H: one hang (T) or two-turn hang episode (P)")
     ap.add_argument("--checkpoints", default=None, help="manifest ids or lifecycle for v4; comma-separated rows for v3")
-    ap.add_argument("--paired-views", action="store_true", help="read the Track S views from one fleet-rc3 replay")
+    ap.add_argument("--paired-views", action="store_true", help="read the Track S views from one paired arm replay")
+    ap.add_argument("--no-controls", action="store_true", help="skip C0 and C1 in paired mode")
     ap.add_argument("--guidance-views-stdin", action="store_true", help=argparse.SUPPRESS)
     ap.add_argument("--context-length", type=int, default=DEFAULT_CTX)
     ap.add_argument("--fixed-load-tokens", type=int, default=0,
@@ -672,13 +760,22 @@ def main():
                     "own compaction fires once there (LCM_ABSOLUTE_THRESHOLD_TOKENS = view tokens at that gate); no probes")
     ap.add_argument("--new-at", metavar="ROW1,ROW2", help="start new sessions before these 0-based user rows")
     args = ap.parse_args()
+    lane_options = {"default_effort": "low"} if args.paired_views else {}
+    try:
+        summary_route = seam.lane_route(args.lane, **lane_options)
+    except ValueError as exc:
+        ap.error(str(exc))
     if args.reader == "sol-low":
-        R.SolLowReader.requested_effort()  # refuse a bad S2_READER_EFFORT before any paid replay
+        R.SolLowReader.requested_effort()  # refuse invalid reader effort before any replay
+        if args.paired_views:
+            R.SolLowReader.requested_effort(second_pass=True)
     if args.reader == "oracle" and (args.lane != "fake" or not args.paired_views):
         ap.error("the oracle is for --paired-views with --lane fake only")
-    if args.paired_views and (args.arm != A.PAIRED_ARM or not args.checkpoints or
+    if args.no_controls and not args.paired_views:
+        ap.error("--no-controls requires --paired-views")
+    if args.paired_views and (args.arm not in A.PAIRED_ARMS or not args.checkpoints or
                               any((args.new_at, args.dry_run, args.prefix60k, args.full_stream))):
-        ap.error(f"--paired-views requires {A.PAIRED_ARM}, checkpoints, and a single-session replay")
+        ap.error("--paired-views requires a fleet-rc3 or deep arm, checkpoints, and a single-session replay")
     args.guidance_views = {}
     if args.guidance_views_stdin:
         if not args.paired_views:
@@ -687,7 +784,7 @@ def main():
             args.guidance_views = json.load(sys.stdin.buffer)
         except (ValueError, UnicodeError) as exc:
             ap.error(f"invalid guidance views: {exc}")
-        name_pattern = re.escape(A.PAIRED_VIEWS[-1]) + r"@[A-Za-z0-9_-]+"
+        name_pattern = re.escape(f"{args.arm}-open") + r"@[A-Za-z0-9_-]+"
         if not isinstance(args.guidance_views, dict) or any(
                 not re.fullmatch(name_pattern, name)
                 or not (text is None or isinstance(text, str) and len(text) <= 16_000)
@@ -740,6 +837,8 @@ def main():
                   {"fleet_keys_excluded": A.FLEET_EXCLUDED, "harness_overrides": A.HARNESS_OVERRIDES}), "started": time.time(),
                "material_sha256": hashlib.sha256((sdir / "material.manifest.json").read_bytes()).hexdigest(),
                "population": "prefix60k" if args.prefix60k else "full-stream"}
+    if args.paired_views or ":" in args.lane or args.arm.removesuffix("-open") in A.DEEP_ARMS:
+        summary["summary_route"] = summary_route
     if args.fixed_load_tokens:
         summary["fixed_load_tokens"] = args.fixed_load_tokens
     if args.new_at:
@@ -774,7 +873,6 @@ def main():
     summary["tokenizer"] = "tiktoken" if m.tokens._get_encoder() is not None else "char-estimate"
     isolation = {}
     if is_store:
-        lane_options = {"default_effort": "low"} if args.paired_views else {}
         seam.set_lane(args.lane, run_dir / "lane-scratch", **lane_options)
         run.engine = new_engine(m, run.home, run.sid, args.context_length)
         summary.update(threshold_tokens=run.engine.threshold_tokens, threshold_percent=run.engine.threshold_tokens / args.context_length,
@@ -813,19 +911,35 @@ def main():
     elif reader is None:
         reader = (R.SolLowReader if args.reader == "sol-low" else R.AstraLowReader)(run_dir / "reader-scratch")
 
-    def write_checkpoint(cp, store_backed, view_arm=None):
+    second_reader = reader
+    paired = getattr(args, "paired_views", False)  # callers that build args by hand may omit it
+    if paired and args.reader == "sol-low":
+        second_reader = R.SolLowReader(run_dir / "second-pass-reader-scratch", second_pass=True)
+    paired_readbacks = {}
+
+    def write_checkpoint(cp, store_backed, checkpoint_reader, view_arm=None):
         """Write one scorer input from a frozen checkpoint, with an isolation receipt."""
         out, cp_view = cp["dir"], cp["view"]
         out.mkdir(parents=True, exist_ok=True)
         run.receipts_out = cp["receipts"] if store_backed else []
         sha0 = sha(cp["db"])
         error = None
+        if store_backed and man.get("material_version") == "track-s-v3" and (paired or arm["base"] in A.DEEP_ARMS):
+            if "coverage" not in cp:
+                try:  # a coverage fault is recorded, never fatal to the run
+                    coverage, frozen = frozen_coverage(run, cp, jload(sdir / "facts.json"))
+                    (out / "frozen-summaries.json").write_text(json.dumps(frozen, indent=1))
+                except Exception as exc:  # noqa: BLE001
+                    coverage = {"error": f"{type(exc).__name__}: {exc}"[:400], "nodes": [], "facts": []}
+                cp["coverage"] = coverage
+            (out / "coverage.json").write_text(json.dumps(cp["coverage"], indent=1))
         try:
-            res = probe(run, cp_view, reader, store_backed, cp)
+            res = probe(run, cp_view, checkpoint_reader, store_backed, cp)
         except PairedProbeError as exc:
             res, error = [], str(exc)
         sha1 = sha(cp["db"])
-        status = "DONE" if not error and sha0 == sha1 and reader.readback.get("pin_ok", True) else "FAILED"
+        readback = dict(checkpoint_reader.readback)
+        status = "DONE" if not error and sha0 == sha1 and readback.get("pin_ok", True) else "FAILED"
         evs = run.events[:cp["n_events"]] if store_backed else []
         (out / "continuity").mkdir(exist_ok=True)
         for e in evs:
@@ -845,6 +959,8 @@ def main():
         checkpoint_id = cp.get("checkpoint", {}).get("id")
         checkpoint_arm = view_arm if view_arm is not None else summary.get("arm", {})
         reader_settings = getattr(run, "open_reader_settings", {}).get(checkpoint_arm.get("name"), {})
+        if second_reader is not reader and store_backed:
+            paired_readbacks.setdefault(cp["row"], {})[checkpoint_arm["name"]] = readback
         (out / "summary.json").write_text(json.dumps({**summary, "stop_row_index": cp["row"], "checkpoint": cp["row"],
             **({"arm": view_arm} if view_arm is not None else {}),
             **reader_settings,
@@ -856,7 +972,7 @@ def main():
             **({"summary_tokens": cp["summary_tokens"] if store_backed else 0, "prompt_tokens": prompt_tokens}
                if "summary_tokens" in cp else {}),
             "store_summaries": store_summaries,
-            "final_continuity": continuity(man, run.system, cp_view), "reader_readback": reader.readback, "status": status,
+            "final_continuity": continuity(man, run.system, cp_view), "reader_readback": readback, "status": status,
             **({"error": error} if error else {}),
             "isolation": {"snapshot_sha256_before_probes": sha0, "snapshot_sha256_after_probes": sha1},
             "finished": time.time()}, indent=1, default=str))
@@ -865,9 +981,8 @@ def main():
 
     paired_arms = []
     if getattr(args, "paired_views", False):
-        for name in A.PAIRED_VIEWS:
-            if name == arm["name"]:
-                continue
+        controls = () if args.no_controls else tuple(A.CONTROLS)
+        for name in (*controls, f"{arm['name']}-open"):
             view_arm = A.resolve(name)
             if view_arm["open"] and args.guidance_views:
                 paired_arms.extend(dict(view_arm, name=variant) for variant in args.guidance_views)
@@ -875,7 +990,7 @@ def main():
                 paired_arms.append(view_arm)
     for cp in run.snaps if is_store else ():  # S7 D1: one scorer-shaped directory per checkpoint
         run.reader_calls = []
-        if write_checkpoint(cp, is_store) == "FAILED":
+        if write_checkpoint(cp, is_store, reader) == "FAILED":
             summary["status"] = "FAILED"
         for view_arm in paired_arms:
             run.arm = view_arm
@@ -883,11 +998,13 @@ def main():
             cp_view = cp["view"] if store_backed else control_view(view_arm, rows[:cp["row"] + 1])
             source = dict(cp, dir=run_dir / "views" / view_arm["name"] / cp["dir"].name, view=cp_view)
             run.reader_calls = []
-            if write_checkpoint(source, store_backed, view_arm=view_arm) == "FAILED":
+            if write_checkpoint(source, store_backed, second_reader if store_backed else reader, view_arm=view_arm) == "FAILED":
                 summary["status"] = "FAILED"
         if paired_arms:
             run.arm = arm
     if run.snaps:
+        if paired_readbacks:
+            summary["reader_readbacks"] = paired_readbacks
         open_settings = getattr(run, "open_reader_settings", {})
         if getattr(args, "guidance_views", {}):
             summary["open_reader_settings"] = open_settings

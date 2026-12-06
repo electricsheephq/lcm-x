@@ -26,13 +26,16 @@ import struct
 import sys
 import zlib
 
-CONTRACT_VERSION = 2  # docs/store-contract.md
-CONTRACT_DIGEST = "sha256:3818b2f6eebec8b3d6e00707ebc2b46e70c970f039671e79c0bdfa94dc0abac0"
+CONTRACT_VERSION = 4  # docs/store-contract.md
+CONTRACT_DIGEST = "sha256:724e48af0d67a66ce2c8ab04d6bb8215e7ecfe86554751ca48ed4f03c1b6e44e"
 CONTRACT_DIGESTS = {
     1: "sha256:76644a990e50b9613697704dcb05b349a952d44ea22187bd768b0eab9a9badc9",
+    2: "sha256:3818b2f6eebec8b3d6e00707ebc2b46e70c970f039671e79c0bdfa94dc0abac0",
+    3: "sha256:9a5ef73f47a8bf1c92119f3d65bd07abac674632735fd82b7f74606239d5aef8",
     CONTRACT_VERSION: CONTRACT_DIGEST,
 }
 LAYOUT, OWNER_KEY, STAMP_KEY = 1, "capture:owner", "import:origin"  # claude_code_store.OWNER_KEY
+EVENT_SPAN_COLUMNS = "event_earliest_at event_latest_at event_span_state"
 # The contract's generated table: each table's columns in a fresh store's order; ":N" is the primary-key position.
 _TABLES = {
     "capture_events": "event_id:1 session_id lineage_key source_kind generation position uid entry_type entry_class "
@@ -57,7 +60,7 @@ _TABLES = {
                        "created_at",
     "stamp_observations": "lineage occ_id stamp kind view_seq source",
     "summary_nodes": "node_id:1 session_id depth summary token_count source_token_count source_ids source_type "
-                     "created_at earliest_at latest_at expand_hint",
+                     "created_at earliest_at latest_at expand_hint " + EVENT_SPAN_COLUMNS,
 }
 COLUMNS = {t: [c.split(":")[0] for c in spec.split()] for t, spec in _TABLES.items()}
 PRIMARY = {t: [c.split(":")[0] for c in sorted((c for c in spec.split() if ":" in c), key=lambda c: int(c.split(":")[1]))]
@@ -619,14 +622,19 @@ def ledger(conn):
     return failures, {"counts": {"rows": 0, **tally}}
 
 
-def tables(conn, origin):
+def tables(conn, origin, manifest):
     """F6 by key and every contracted column, read by name; the one exemption is the copy's import:origin row."""
+    stamp = manifest.get("stamp")
+    contract = stamp.get("contract") if isinstance(stamp, dict) else None
+    version = contract.get("version") if isinstance(contract, dict) else None
     mine, theirs, failures, detail = tables_in(conn), tables_in(origin), [], {}
     for table, columns in COLUMNS.items():
         if (table in mine) != (table in theirs):
             failures.append({"code": "table_presence", "table": table})
         if table not in mine or table not in theirs:
             continue
+        if table == "summary_nodes" and version in (1, 2):
+            columns = [column for column in columns if column not in EVENT_SPAN_COLUMNS.split()]
         have = [{r[1].decode() for r in c.execute(f"PRAGMA table_info(\"{table}\")")} & set(columns) for c in (conn, origin)]
         common = [c for c in columns if c in have[0] & have[1]]
         short = table == "capture_events" and not {"source_kind", "event_id"} <= set(common)
@@ -694,7 +702,7 @@ def check(args, manifest):
         checks["counts"] = run(counts, conn, manifest)
         checks["ledger"] = run(ledger, conn)
         if args.origin is not None:
-            checks["tables"] = run(tables, conn, origin)
+            checks["tables"] = run(tables, conn, origin, manifest)
             checks["payloads"] = run(lambda: payloads(refs("copy"), refs("origin")))
     finally:
         for opened in (conn, origin):

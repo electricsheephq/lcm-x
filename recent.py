@@ -5,6 +5,7 @@ from __future__ import annotations
 import inspect
 import json
 import logging
+import os
 import sqlite3
 from contextlib import nullcontext
 from dataclasses import dataclass, replace
@@ -14,8 +15,20 @@ from time import monotonic
 from typing import Any, Dict, TYPE_CHECKING
 
 # Resolve shared helpers/constants at call time: tools also imports this family.
+from . import identity_anchor
 from . import tools as _tools
-from .day_sources import DayCoverage, DaySources, day_coverage, day_coverage_budget, day_sources, missing_schema
+from .day_sources import (
+    DayCoverage,
+    DaySources,
+    day_coverage,
+    day_coverage_budget,
+    day_sources,
+    event_day_coverage,
+    has_event_time_index,
+    missing_schema,
+    mixed_day_replays,
+    observed_rows_by_day,
+)
 from .lifecycle_state import LifecycleStateStore
 from .rollup_periods import (
     CoverageNode,
@@ -522,6 +535,7 @@ _DAY_SAMPLE = 16
 _RAW_HANDLES = 3
 _MAX_SEEDS = 16
 _READ_SECONDS = 0.5
+_MAX_PREDECESSOR_HOPS = 256
 _UTC = timezone.utc
 _DAY = timedelta(days=1)
 _ROLLUP_COLUMNS = ("rollup_id", "period_kind", "period_start", "status", "token_count", "summary")
@@ -536,6 +550,7 @@ class _DayRead:
     rollup: dict | None = None
     miss: str | None = None
     lead: int | None = None
+    replay_uncertain: bool = False
 
     @property
     def has_content(self) -> bool:
@@ -595,6 +610,45 @@ def _snapshot_family(store, engine, scope):
                                              state.last_finalized_session_id) if session
             )) or [scope], None
     return [scope], None
+
+
+def _snapshot_raw_sessions(conn, family, engine):
+    """Keep the family first and flag gaps while following its recorded predecessors."""
+    sessions = dict.fromkeys(family)
+    complete = True
+    for session in family:
+        seen = {session}
+        for hop in range(_MAX_PREDECESSOR_HOPS + 1):
+            try:
+                row = conn.execute(
+                    "SELECT value FROM metadata WHERE key = ?",
+                    (f"rotation_predecessor_session:{session}",),
+                ).fetchone()
+                if row is None:
+                    break
+                predecessor = json.loads(row[0])
+            except (sqlite3.Error, ValueError, TypeError, RecursionError):
+                complete = False
+                break
+            if (hop == _MAX_PREDECESSOR_HOPS or not isinstance(predecessor, str)
+                    or not predecessor or predecessor in seen):
+                complete = False
+                break
+            sessions[predecessor] = None
+            seen.add(predecessor)
+            session = predecessor
+    if complete:
+        failed = getattr(engine, "_rotation_lineage_unrecorded", ())
+        complete = sessions.keys().isdisjoint(failed)
+    if complete and identity_anchor._ROTATION_LINEAGE_UNRECORDED:
+        db_path = getattr(engine._dag, "db_path", None)
+        if db_path is not None:
+            canonical_path = os.path.realpath(str(db_path))
+            complete = not any(
+                (canonical_path, session) in identity_anchor._ROTATION_LINEAGE_UNRECORDED
+                for session in sessions
+            )
+    return tuple(sessions), complete
 
 
 def _missing_recent_schema(exc):
@@ -662,9 +716,12 @@ def _rollup_for_interval(conn, scope, kind, start, end, days):
     return row, None, int(sources[0][0]) if sources else None
 
 
-def _probe_recent_day(conn, family, start, end, closed, enabled, family_known):
+def _probe_recent_day(conn, family, start, end, closed, enabled, family_known, event_time_dates):
     lo, hi = start.timestamp(), end.timestamp()
-    sources = day_sources(conn, family, lo, hi, cap=_tools._LCM_RECENT_FRONTIER_WORK_LIMIT)
+    sources = day_sources(
+        conn, family, lo, hi, cap=_tools._LCM_RECENT_FRONTIER_WORK_LIMIT,
+        include_other_sources=event_time_dates,
+    )
     if not family_known:
         sources = replace(sources, uncertain=True)
     raw = day_coverage(conn, family, lo, hi, sources, sample=_DAY_SAMPLE)
@@ -677,6 +734,84 @@ def _probe_recent_day(conn, family, start, end, closed, enabled, family_known):
         else:
             day.miss = "family"
     return day
+
+
+def _guard_recent_day(conn, day, family, sessions, chain_complete, conversation_id, observed_rows=None):
+    if day.has_content:
+        replay = mixed_day_replays(
+            conn, sessions, day.start.timestamp(), day.end.timestamp(), day.sources.other_source_ids,
+            sample=_DAY_SAMPLE, conversation_id=conversation_id, check_deadline=conn.check_deadline,
+            observed_rows=observed_rows,
+        )
+        conn.check_deadline()
+        replay_uncertain = not chain_complete or replay.proof == "uncertain"
+        proof = day.raw.proof
+        if replay_uncertain:
+            proof = "uncertain"
+        elif proof == "exact":
+            proof = replay.proof
+        uncovered = day.raw.uncovered
+        if replay.uncovered:
+            uncovered = tuple(sorted(
+                (*uncovered, *replay.uncovered),
+                key=lambda pair: (pair[1], pair[0]), reverse=True,
+            ))
+            conn.check_deadline()
+        day.raw = DayCoverage(
+            day.raw.sessions_with_messages | replay.sessions_with_messages.intersection(family),
+            uncovered, proof,
+        )
+        day.replay_uncertain = replay_uncertain
+        return
+
+    # Main already proved these family sessions have no writes in this interval.
+    known_no_writes = set(family) - day.raw.sessions_with_messages if observed_rows is not None else ()
+    raw = event_day_coverage(
+        conn, sessions, day.start.timestamp(), day.end.timestamp(), day.sources.covered_ids,
+        sample=_DAY_SAMPLE, conversation_id=conversation_id, observed_rows=observed_rows,
+        known_no_writes=known_no_writes,
+    )
+    if observed_rows is not None:
+        conn.check_deadline()
+    day.raw = replace(
+        raw,
+        # Only the original family contributes to the rollup's other-session gate.
+        sessions_with_messages=raw.sessions_with_messages.intersection(family),
+        proof="uncertain" if not chain_complete and raw.proof == "exact" else raw.proof,
+    )
+
+
+def _mark_guard_uncertain(days):
+    for day in days:
+        day.replay_uncertain = True
+        day.raw = replace(day.raw, proof="uncertain")
+
+
+def _guard_recent_days(conn, days, family, engine, conversation_id):
+    days = [day for day in days if day.has_content or day.raw.proof == "exact"]
+    if not days:
+        return
+    next_day = 0
+    try:
+        indexed = has_event_time_index(conn)
+        sessions, chain_complete = _snapshot_raw_sessions(conn, family, engine)
+        observed = None
+        if not indexed:
+            observed = observed_rows_by_day(
+                conn, sessions, [(day.start.timestamp(), day.end.timestamp()) for day in days],
+                sample=_DAY_SAMPLE, conversation_id=conversation_id, check_deadline=conn.check_deadline,
+                mixed_starts={day.start.timestamp() for day in days if day.has_content},
+            )
+        for next_day, day in enumerate(days):
+            rows = None if observed is None else observed.get(day.start.timestamp(), {})
+            _guard_recent_day(conn, day, family, sessions, chain_complete, conversation_id, rows)
+    except _RecentQueryDeadline:
+        _mark_guard_uncertain(days[next_day:])
+    except sqlite3.OperationalError as exc:
+        code = (getattr(exc, "sqlite_errorcode", 0) or 0) & 255
+        if not missing_schema(exc) and code not in {sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED}:
+            raise
+        _mark_guard_uncertain(days[next_day:])
 
 
 def _rollup_interval(row):
@@ -745,6 +880,9 @@ def _request_recent_seeds(engine, scope, days):
     if not seed:
         return
     try:
+        is_stateless = getattr(engine, "_thread_context_stateless", None)
+        if is_stateless is not None and is_stateless():
+            return
         schedule = getattr(engine, "_schedule_rollup_maintenance", None)
         if schedule is not None and _accepts_seed(getattr(schedule, "__func__", schedule)):
             schedule(scope, seed=seed)
@@ -789,6 +927,8 @@ def _unread_recent(window, now, newest, count, requested_limit, limit, failure):
 def _read_recent_snapshot(engine, window, now, requested_limit, limit, deadline):
     scope = str(engine.current_session_id or "")
     enabled = engine._config.temporal_rollups_enabled and not window.subday
+    event_time_dates = getattr(engine._config, "event_time_dates", True)
+    conversation_id = getattr(engine, "current_conversation_id", None)
     newest, count = _recent_day_bounds(window, now)
     visits = min(count, MAX_DAY_PROBES)
     days = []
@@ -830,6 +970,7 @@ def _read_recent_snapshot(engine, window, now, requested_limit, limit, deadline)
                 legacy = json.loads(legacy_bytes)
                 legacy_sections = legacy["sections"]
                 queries = _RecentDayQueries(conn, deadline)
+                write_probes_complete = False
                 try:
                     queries.check_deadline()
                     timeout = _temporary_sqlite_busy_timeout(
@@ -839,10 +980,14 @@ def _read_recent_snapshot(engine, window, now, requested_limit, limit, deadline)
                         for offset in range(visits):
                             queries.check_deadline()
                             start, end = period_bounds("day", newest - offset * _DAY, _UTC)
-                            days.append(_probe_recent_day(
+                            day = _probe_recent_day(
                                 queries, family, max(window.start, start), min(now, end),
-                                end <= now, enabled, family_known,
-                            ))
+                                end <= now, enabled, family_known, event_time_dates,
+                            )
+                            days.append(day)
+                        write_probes_complete = True
+                        if event_time_dates:
+                            _guard_recent_days(queries, days, family, engine, conversation_id)
                         queries.check_deadline()
                         floor = len(legacy_bytes) <= _tools._LCM_RECENT_MAX_RESPONSE_CHARS and _use_legacy_floor(
                             queries, legacy, frontier_count, rollups, days, now, scope, enabled, count > visits,
@@ -855,6 +1000,10 @@ def _read_recent_snapshot(engine, window, now, requested_limit, limit, deadline)
                 except _RecentQueryDeadline:
                     if not days and rollups:
                         return legacy_bytes
+                    if event_time_dates and not write_probes_complete:
+                        _mark_guard_uncertain(
+                            day for day in days if day.has_content or day.raw.proof == "exact"
+                        )
                     failure = "deadline"
             finally:
                 if owns_transaction and conn.in_transaction:
@@ -914,9 +1063,13 @@ def _composed_response(window, now, days, newest, count, requested_limit, limit,
     for day in reversed(days):
         when = day.start.date()
         proof = day.raw.proof
-        if proof != "exact" and proof not in reasons:
+        has_content = day.has_content
+        # An empty day whose guard did not run needs a day-level unknown range.
+        # If the deadline already explains the gap, keep the top-level reason.
+        empty_guard_cut = not has_content and day.replay_uncertain and "deadline" in reasons
+        if proof != "exact" and proof not in reasons and not empty_guard_cut:
             reasons.append(proof)
-        if not day.has_content and proof == "exact":
+        if not has_content and proof == "exact":
             if when != now.date() and day.end - day.start != _DAY:
                 continue
             if empty_ranges and empty_ranges[-1]["end"] == (when - _DAY).isoformat():
@@ -924,7 +1077,7 @@ def _composed_response(window, now, days, newest, count, requested_limit, limit,
                 empty_ranges[-1]["days"] += 1
             else:
                 empty_ranges.append(_range(when, when))
-        elif not day.has_content:
+        elif not has_content or day.replay_uncertain:
             if (unknown_ranges and unknown_ranges[-1]["reason"] == proof
                     and unknown_ranges[-1]["end"] == (when - _DAY).isoformat()):
                 unknown_ranges[-1]["end"] = when.isoformat()
@@ -1009,6 +1162,8 @@ def _rollup_section(day, scope, label):
     fields = _recent_rollup_sections([day.rollup])[0]
     content = fields.pop("content")
     fields.update(period=label, source="rollup", omitted=max(0, len(day.raw.uncovered) - _RAW_HANDLES))
+    if day.raw.proof != "exact":
+        fields["coverage_proof"] = day.raw.proof
     if day.raw.uncovered:
         fields["uncovered"] = _format_uncovered(day.raw)
     nodes = [(scope, day.lead)] if day.lead is not None else []

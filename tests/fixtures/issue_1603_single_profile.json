@@ -225,6 +225,7 @@
     "empty_lifecycle_gc_max_age_hours": 12.5,
     "empty_lifecycle_gc_threshold": 200,
     "entities_enabled": false,
+    "event_time_dates": true,
     "expansion_context_tokens": 32000,
     "expansion_model": "",
     "expansion_reasoning_effort": "",

@@ -95,9 +95,10 @@ def _acquire_vector_store(
     """
     resolved_scan = int(scan_rows) if scan_rows is not None else -1
     key = (str(engine._store.db_path), resolved_scan)
+    event_time_dates = engine._config.event_time_dates
     with _pool_lock:
         entry = _vector_store_pool.get(key)
-        if entry is not None:
+        if entry is not None and entry["event_time_dates"] == event_time_dates:
             _vector_store_pool.move_to_end(key)
             entry["users"] += 1
             return entry["store"], _vector_store_lease(entry), False
@@ -106,7 +107,11 @@ def _acquire_vector_store(
         )
         if not getattr(vector_store_cls, "_supports_pooling", False):
             return store, None, True  # transient: caller closes it
-        entry = {"store": store, "lock": threading.RLock(), "users": 1, "retired": False}
+        if entry is not None:
+            _vector_store_pool.pop(key)
+            _retire_vector_store(entry)
+        entry = {"store": store, "lock": threading.RLock(), "users": 1, "retired": False,
+                 "event_time_dates": event_time_dates}
         _vector_store_pool[key] = entry
         while len(_vector_store_pool) > _POOL_MAX_PATHS:
             _, evicted = _vector_store_pool.popitem(last=False)
@@ -646,17 +651,27 @@ def collapse_duplicate_candidates(
         if member_families and copy_families is not None:
             copy_families.grouped += len(members) - 1
             occurrences = [copy_families.occurrences[family_id] for family_id in member_families]
-            _, latest_id, latest_timestamp = max(occurrences, key=lambda occurrence: occurrence[1])
+            ranking_occurrences = [(timestamp, store_id) for _, store_id, timestamp in occurrences]
+            ranking_occurrences.extend(
+                (member["hit"].get("timestamp"), member["hit"]["store_id"])
+                for member in members
+            )
+            ranked = max(
+                (pair for pair in ranking_occurrences if isinstance(pair[0], (int, float))),
+                default=None,
+            )
+            if ranked is None:
+                # With no usable time, keep the existing marked-copy receipt and prior.
+                _, latest_id, latest_timestamp = max(occurrences, key=lambda occurrence: occurrence[1])
+                entry["_prior_timestamp"] = 0
+            else:
+                latest_timestamp, latest_id = ranked
+                entry["_prior_timestamp"] = latest_timestamp
             entry["hit"]["copy_occurrences"] = {
                 "count": sum(count for count, _, _ in occurrences),
                 "latest_store_id": latest_id,
                 "latest_timestamp": latest_timestamp,
             }
-            timestamps = [timestamp for _, _, timestamp in occurrences]
-            timestamps.extend(member["hit"].get("timestamp") for member in members)
-            entry["_prior_timestamp"] = max(
-                (value for value in timestamps if isinstance(value, (int, float))), default=0,
-            )
         entry["_rank_hit"] = members[0]["hit"]
         # Full content is identical, so another copy's verified excerpt can
         # cite the representative row too, including past the hydration cap.
@@ -737,6 +752,7 @@ def duplicate_identity_rows(
                 _read_recall_copy_families(
                     conn, message_ids, copy_families, deadline=read_deadline, busy_ms=busy_ms,
                     time_from=time_from, time_to=time_to,
+                    event_time_dates=engine._config.event_time_dates,
                 )
         return identities
     except (sqlite3.Error, OSError):
@@ -749,7 +765,7 @@ def duplicate_identity_rows(
 
 def _read_recall_copy_families(
     conn: sqlite3.Connection, ids: list[int], families: RecallCopyFamilies,
-    *, deadline: float, busy_ms: int,
+    *, deadline: float, busy_ms: int, event_time_dates: bool,
     time_from: float | None = None, time_to: float | None = None,
 ) -> None:
     from . import message_copy
@@ -775,7 +791,9 @@ def _read_recall_copy_families(
         elif time_from is None and time_to is None:
             occurrences = message_copy.copy_occurrences(conn, lookup_ids)
         else:
-            occurrences = _bounded_copy_occurrences(conn, lookup_ids, time_from, time_to)
+            occurrences = _bounded_copy_occurrences(
+                conn, lookup_ids, time_from, time_to, event_time_dates=event_time_dates,
+            )
         if time.monotonic() < deadline and kept_ids <= occurrences.keys():
             families.canonical = canonical
             families.occurrences = occurrences
@@ -786,16 +804,21 @@ def _read_recall_copy_families(
 
 def _bounded_copy_occurrences(
     conn: sqlite3.Connection, kept_ids: set[int], time_from: float | None, time_to: float | None,
+    *, event_time_dates: bool,
 ) -> dict[int, tuple[int, int, float]]:
-    from .store import MESSAGE_COPY_TABLE, same_message_copy_sql
+    from .store import MESSAGE_COPY_TABLE, _message_event_time_sql, same_message_copy_sql
 
     time_filters = []
     args = [json.dumps(sorted(kept_ids))]
+    has_observed_at = event_time_dates and any(
+        row[1] == "observed_at" for row in conn.execute("PRAGMA table_info(messages)")
+    )
+    event_time = _message_event_time_sql("m.", enabled=event_time_dates, has_observed_at=has_observed_at)
     if time_from is not None:
-        time_filters.append("m.timestamp >= ?")
+        time_filters.append(f"{event_time} >= ?")
         args.append(time_from)
     if time_to is not None:
-        time_filters.append("m.timestamp <= ?")
+        time_filters.append(f"{event_time} <= ?")
         args.append(time_to)
     # As in message_copy.copy_occurrences, SQLite takes the timestamp from
     # the row supplying the single MAX(store_id).
