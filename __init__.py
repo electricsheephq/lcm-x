@@ -561,7 +561,7 @@ def _engine_took_slot(ctx, engine, hermes_home: str) -> bool:
 
 def register(ctx):
     """Plugin entry point — register the LCM context engine and tools."""
-    from . import engine_registry
+    from . import engine_registry, leaf_prep
     from .config import LCMConfig
     from .engine import LCMEngine
     from .engine_registry import (
@@ -749,8 +749,10 @@ def register(ctx):
             def _on_pre_llm_call(**payload):
                 from .sender_capture import create_pending
 
-                _on_live_delegate_child_list(**payload)  # #2482; returns None, never raises
                 session_id = str(payload.get("session_id") or "")
+                if active and config.background_leaf_prep_enabled and session_id:
+                    leaf_prep._LEAF_PREP.mark_turn(session_id, str(payload.get("turn_id") or ""), active=True)
+                _on_live_delegate_child_list(**payload)  # #2482; returns None, never raises
                 conversation_id = str(
                     payload.get("conversation_id")
                     or payload.get("gateway_session_key")
@@ -871,6 +873,9 @@ def register(ctx):
         def _on_post_llm_call(**kwargs):
             if not active:
                 return
+            session_id = str(kwargs.get("session_id") or "")
+            if config.background_leaf_prep_enabled and session_id:
+                leaf_prep._LEAF_PREP.mark_turn(session_id, str(kwargs.get("turn_id") or ""))
             history = kwargs.get("conversation_history")
             if not history:
                 return
@@ -878,7 +883,6 @@ def register(ctx):
             if not _identity.is_lcm_engine_name(getattr(host_engine, "name", None)):
                 host_engine = None
 
-            session_id = str(kwargs.get("session_id") or "")
             conversation_id = str(
                 kwargs.get("conversation_id")
                 or kwargs.get("gateway_session_key")
