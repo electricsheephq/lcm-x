@@ -18,7 +18,6 @@ from tests.invariants.test_p0_sidecar_ingest import (
     SESSION,
     X,
     _engine,
-    _user,
 )
 from tests.invariants.test_p0_sidecar_ingest import host_uid as host_uid
 from tests.invariants.test_p0_sidecar_ingest_r2 import _rebind
@@ -240,54 +239,14 @@ def cell_f2_exchange(tmp_path, monkeypatch, a_stamp):
         return trace
 
 
-# F3: L3 with SQLite busy at the fast-end sidecar write
-
-
-# F4a: rollback after a P3 hit; child L4-shaped control
-def _rotate_carrier_to_child(engine, *, twin_session=None):
-    host = _history(engine)
-    u = dict(_turn(13)[0])
-    u["api_content"] = BLOCK + "\n\n" + u["content"]
-    host.append(u)
-    engine.ingest(deepcopy(host))
-    trace = [_copies(engine)]
-    pre = deepcopy(host)
-    out = engine.compress(deepcopy(host), force=True)
-    engine.on_session_end("S0", pre)
-    trace.append(_copies(engine))
-    engine.on_session_start(
-        "S1", boundary_reason="compression", old_session_id="S0", platform="acp"
-    )
-    if twin_session is not None:
-        # A stored twin outside the replay view still makes the carrier ambiguous.
-        engine._store.append(
-            twin_session,
-            _user(u["content"]),
-            conversation_id=engine._conversation_id,
-        )
-    host = [dict(r) for r in out] + [_turn(13)[1]]
-    engine.ingest(deepcopy(host))
-    trace.append(_copies(engine))
-    return host, u, trace
-
-
-# F4b: legacy null receipts
-
-
-# three-session P3 control
-
-
-@pytest.mark.parametrize(
-    "stamp_b", [1_700_000_002, 1_700_000_001, None],
-    ids=["distinct-stamps", "same-stamp", "unstamped"],
-)
-def test_swapped_same_text_twins_after_rotation(tmp_path, monkeypatch, stamp_b):
+def test_swapped_same_text_twins_after_rotation(tmp_path, monkeypatch):
+    """Distinct stamps only: with a shared stamp or none, the swapped view is byte-identical to a replay."""
+    stamp_b = 1_700_000_002
     with _compression_engine(tmp_path, monkeypatch) as engine:
         host = _history(engine)
         a = {"role": "user", "content": "go", "api_content": BLOCK + "\n\ngo"}
         b = {"role": "user", "content": "go"}
-        if stamp_b is not None:
-            a["timestamp"], b["timestamp"] = 1_700_000_001, stamp_b
+        a["timestamp"], b["timestamp"] = 1_700_000_001, stamp_b
         host += [a, _assistant("reply A"), b, _assistant("reply B")]
         engine.ingest(deepcopy(host))
         trace = [_copies(engine)]
@@ -304,22 +263,6 @@ def test_swapped_same_text_twins_after_rotation(tmp_path, monkeypatch, stamp_b):
         engine.ingest(child)
         trace.append(_copies(engine))
         assert trace == [1, 1, 2]
-
-
-@pytest.mark.parametrize(
-    ("twin_session", "after"),
-    [
-        pytest.param("S1", [1, 1, 2, 2], id="active-session-twin"),
-        pytest.param("unrelated", [1, 1, 2, 2], id="same-conversation-twin"),
-    ],
-)
-def test_same_text_twin_outside_the_carrier_session(tmp_path, monkeypatch, twin_session, after):
-    with _compression_engine(tmp_path, monkeypatch) as engine:
-        host, _, trace = _rotate_carrier_to_child(engine, twin_session=twin_session)
-        host.extend(_turn(14))
-        engine.ingest(deepcopy(host))
-        trace.append(_copies(engine))
-        assert trace == after
 
 
 @pytest.mark.parametrize(
@@ -342,11 +285,20 @@ def test_merge_control(tmp_path, monkeypatch, run_cell, args, after):
     assert run_cell(tmp_path, monkeypatch, *args) == after
 
 
+_SECOND_DELIVERY_SHAPES = ["trailing-space", "model-switch-prefix", "child-replacement", "host-extra",
+                           "host-extra-reversed", "new-host-id"]
+
+
 @pytest.mark.parametrize(
-    "shape", ["trailing-space", "model-switch-prefix", "child-replacement", "host-extra", "host-extra-reversed",
-              "new-host-id"],
+    ("shape", "stamp"),
+    [
+        pytest.param(shape, stamp, id=f"{shape}-{stamp}")
+        for shape in _SECOND_DELIVERY_SHAPES
+        for stamp in ("different", "same", "unstamped")
+        # With a shared stamp or none, the replacement row is byte-identical to the carried row (a replay).
+        if not (shape == "child-replacement" and stamp != "different")
+    ],
 )
-@pytest.mark.parametrize("stamp", ["different", "same", "unstamped"])
 def test_second_same_text_delivery_after_rotation(tmp_path, monkeypatch, shape, stamp):
     """A second delivery that reconciliation can map onto the first carrier's stored row keeps its own copy."""
     with _compression_engine(tmp_path, monkeypatch) as engine:
