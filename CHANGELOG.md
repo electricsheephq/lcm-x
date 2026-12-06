@@ -6,6 +6,16 @@ including the `v1.0.0-beta.*` prereleases, have none. GitHub Releases are publis
 
 ## Unreleased
 
+## v0.31.3 (a session stalled after a re-bind compacts again)
+
+A patch release on v0.31.2 with one fix, on the default compaction path.
+
+- Fix: a session whose view starts with a one-row summary head that the store verifies but cannot trace to raw rows no
+  longer stops compacting for good after a re-bind. A pass refused with `selected leaf chunk lacks raw store lineage`
+  steps past such a head, only when its stored bytes verify, its sources belong to this conversation (or to the session
+  before its bind) and lie behind the compaction frontier, and its binding is durable; it builds its leaf from the rows
+  behind it. Nothing stored changes, and each step is logged at INFO (Refs #3248; #3355).
+
 ## v0.31.2 (no summary of rows still in view, and cloud providers embed message chunks by themselves)
 
 A patch release on v0.31.1. The #1162 change is on the default prompt-assembly path. Automatic chunk embedding changes
