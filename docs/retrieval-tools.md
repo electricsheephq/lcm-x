@@ -515,25 +515,31 @@ response includes `provenance.elapsed_ms` only for a request timeout (also one
 reached while a vector arm hydrates its hits), a full-text time cap, or a
 vector scan deadline, including a scan stopped by `recall_scan_budget_s`. A
 vector row cap alone leaves the field absent. So does a deadline confined to
-answer-ready hydration, reranking, or snippet windows, and a hydration read
-interrupted after its scan completed. A deadline reached while session
-delivery reads its rows is a request timeout and adds the block. The integer milliseconds cover `total`, `scope` (session scope and
-vector-corpus availability), `fts`, `embed_summary`, `summary`, `embed_chunk`,
-`chunk`, and `fusion` (including hydration and reranking). Stages that did not
+answer-ready hydration, reranking, or reads for snippet windows, adjacent
+replies, later statements, duplicate and copy-family markers, event times, or
+extra entries.
+A hydration read interrupted after its scan completed also leaves it absent.
+A deadline reached while session delivery reads its rows is a request timeout
+and adds the block. The integer milliseconds cover `total`, `scope` (session
+scope and vector-corpus availability), `provider` (local provider fallback),
+`fts`, `embed_summary`, `summary`, `embed_chunk`, `chunk`, and `fusion`
+(including hydration and reranking). Stages that did not
 run have no key. The timing block counts toward the response cap, so a response
 near the cap may carry less evidence.
 
-A backlog recorded by the last embedding backfill pass also sets `degraded: true`
-with a `summary semantic index catching up` or `chunk semantic index catching up`
-reason. The summary reason includes `(N rows not yet embedded)` when the count is
-known. The record is per corpus and embedding identity, and completing catch-up
-clears it. Non-FastEmbed uncertain rows instead report
+A recorded summary or chunk backlog sets `degraded: true` and reports
+`summary semantic index catching up` or `chunk semantic index catching up`.
+Rows from the current turn alone do not raise the chunk reason when the last
+scan found no backlog, at most 64 rows arrived after it, and automatic chunk
+catch-up is active. A recall made before the next turn's first message is stored
+treats the latest stored turn as the current one. The summary reason includes `(N rows not yet embedded)`
+when the count is known. The record is per corpus and embedding identity, and
+completing catch-up clears it. Non-FastEmbed uncertain rows instead report
 `<corpus> semantic index has N rows awaiting /lcm embed backfill --apply --retry-uncertain --corpus <summary|chunks>`.
-On cloud stores with an existing chunk record, an append sets the
-`chunk semantic index catching up` marker. Active cloud catch-up clears it
-when the backlog is covered. For inactive cloud catch-up and remote Ollama,
-only manual chunk backfill clears the marker and only `--retry-uncertain` resends
-uncertain rows.
+On cloud stores with an existing chunk record, an append sets the chunk
+catch-up marker. Active cloud catch-up clears it when the backlog is covered.
+For inactive cloud catch-up and remote Ollama, only manual chunk backfill
+clears the marker and only `--retry-uncertain` resends uncertain rows.
 Recall uses a keyed metadata
 lookup, without counting corpus rows; coverage enums still describe the kNN scan.
 

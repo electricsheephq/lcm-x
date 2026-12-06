@@ -3678,11 +3678,15 @@ def _record_embedding_catchup(db_path, task: str, identity: str, remaining: int 
                     )
                     return
                 state = scan_state or {}
-                value = json.dumps({"remaining": remaining, "operator_retry": operator_retry,
-                                    "updated_at": time.time(), "inflight_cursor": state.get("inflight_cursor", ""),
-                                    "inflight_actionable_seen": state.get("inflight_actionable_seen", False),
-                                    "inflight_uncertain_count": state.get("inflight_uncertain_count", 0),
-                                    "inflight_cycle_started_at": state.get("inflight_cycle_started_at", 0)})
+                record = {"remaining": remaining, "operator_retry": operator_retry,
+                          "updated_at": time.time(), "inflight_cursor": state.get("inflight_cursor", ""),
+                          "inflight_actionable_seen": state.get("inflight_actionable_seen", False),
+                          "inflight_uncertain_count": state.get("inflight_uncertain_count", 0),
+                          "inflight_cycle_started_at": state.get("inflight_cycle_started_at", 0)}
+                if task == "chunk":
+                    record["scan_max_store_id"] = state.get("max_store_id")
+                    record["pending_at_scan"] = state.get("pending_at_scan")
+                value = json.dumps(record)
                 conn.execute(
                     "INSERT INTO metadata(key, value) SELECT ?, CASE WHEN ? IS NOT NULL AND "
                     "EXISTS (SELECT 1 FROM messages WHERE store_id > ?) "
@@ -6287,6 +6291,10 @@ def _chunk_backfill_run(
     backlog = True if scan_state.get("inflight_incomplete") else remaining + in_flight_count + uncertain_count - operator_retry
     if incremental and policy != configured_policy:
         backlog = True  # Override coverage cannot certify configured coverage; avoid a fresh full-history walk.
+    # The in-flight scan sets its cycle state only after a successful read.
+    # A boolean backlog (incomplete or override-policy) cannot certify coverage.
+    if type(backlog) is int and "inflight_cycle_started_at" in scan_state:
+        scan_state["pending_at_scan"] = backlog
     _record_embedding_catchup(db_path, "chunk", identity, bool(backlog) if incremental else backlog,
                               operator_retry=operator_retry, scan_state=scan_state)
     selected_embeddable = len(documents) - len(skipped)
