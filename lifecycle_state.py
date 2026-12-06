@@ -23,6 +23,7 @@ from typing import Any, Optional
 from .aux_session import _DELEGATE_SOURCE
 from .db_bootstrap import (
     configure_connection,
+    conversation_owns_stored_id,
     owned_conversation_clause,
     refuse_schema_version_too_new,
     rotation_predecessor_session_ids,
@@ -1086,7 +1087,7 @@ class LifecycleStateStore:
         reowned_from = set()
         predecessors = None
         if conversation_id != session_id and any(
-            str(row[2] or "").strip() not in {"", conversation_id} for row in snapshot_rows
+            not conversation_owns_stored_id(conversation_id, row[2]) for row in snapshot_rows
         ):
             binding = conn.execute(
                 "SELECT current_session_id FROM lcm_lifecycle_state WHERE conversation_id = ?",
@@ -1167,7 +1168,7 @@ class LifecycleStateStore:
                             (proof_key, snapshot_key, proof_key, source_session),
                         )
                     snapshot_rows = conn.execute(snapshot_sql, (str(snapshot_ids),)).fetchall()
-        offending = [row for row in snapshot_rows if str(row[2] or "").strip() not in {"", conversation_id}]
+        offending = [row for row in snapshot_rows if not conversation_owns_stored_id(conversation_id, row[2])]
         if offending:
             if predecessors is None:
                 predecessors = rotation_predecessor_session_ids(conn, session_id)
