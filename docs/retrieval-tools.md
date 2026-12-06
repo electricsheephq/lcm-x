@@ -531,7 +531,8 @@ A recorded summary or chunk backlog sets `degraded: true` and reports
 `summary semantic index catching up` or `chunk semantic index catching up`.
 Rows from the current turn alone do not raise the chunk reason when the last
 scan found no backlog, at most 64 rows arrived after it, and automatic chunk
-catch-up is active. The summary reason includes `(N rows not yet embedded)`
+catch-up is active. A recall made before the next turn's first message is stored
+treats the latest stored turn as the current one. The summary reason includes `(N rows not yet embedded)`
 when the count is known. The record is per corpus and embedding identity, and
 completing catch-up clears it. Non-FastEmbed uncertain rows instead report
 `<corpus> semantic index has N rows awaiting /lcm embed backfill --apply --retry-uncertain --corpus <summary|chunks>`.

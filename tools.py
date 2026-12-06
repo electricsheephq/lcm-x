@@ -4201,14 +4201,18 @@ def _lcm_recall_catchup_reason(engine, provider, task: str) -> str | None:
                              "probe_limit": _LCM_RECALL_CATCHUP_MAX_SUFFIX_ROWS + 1},
                         ).fetchone()
                         if current_turn_only == (1,):
-                            from .embedding_maintenance import _cloud_embedding_catchup_active
-                            from .embedding_provider import _automatic_chunks_allowed
+                            from .command import _chunk_current_profile
 
-                            config = engine._config
-                            suppress_catchup = (
-                                _cloud_embedding_catchup_active(config, lambda: conn)
-                                or _automatic_chunks_allowed(config)
-                            )
+                            profile = _chunk_current_profile(conn)
+                            if profile is not None and profile[0] == row[1].split(":", 2)[2]:
+                                from .embedding_maintenance import _cloud_embedding_catchup_active
+                                from .embedding_provider import _automatic_chunks_allowed
+
+                                config = engine._config
+                                suppress_catchup = (
+                                    _cloud_embedding_catchup_active(config, lambda: conn)
+                                    or _automatic_chunks_allowed(config)
+                                )
                 except Exception:
                     logger.debug("Could not check the current turn for embedding catch-up", exc_info=True)
         finally:
