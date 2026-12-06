@@ -530,8 +530,10 @@ near the cap may carry less evidence.
 A recorded summary or chunk backlog sets `degraded: true` and reports
 `summary semantic index catching up` or `chunk semantic index catching up`.
 Rows from the current turn alone do not raise the chunk reason when the last
-scan found no backlog, at most 64 rows arrived after it, and automatic chunk
-catch-up is active. A recall made before the next turn's first message is stored
+scan found no backlog, at most 64 rows arrived after it, the caller is the
+foreground session, the record belongs to the store's current chunk profile,
+and automatic chunk catch-up is active. A reader that spans sessions always
+keeps the reason. A recall made before the next turn's first message is stored
 treats the latest stored turn as the current one. The summary reason includes `(N rows not yet embedded)`
 when the count is known. The record is per corpus and embedding identity, and
 completing catch-up clears it. Non-FastEmbed uncertain rows instead report
