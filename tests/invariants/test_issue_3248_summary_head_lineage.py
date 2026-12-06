@@ -1,5 +1,7 @@
 """I1/I2/I11/I14: an old DAG-verified summary must not block a later raw leaf."""
 
+import hashlib
+import json
 import logging
 import sqlite3
 from collections import Counter
@@ -14,7 +16,7 @@ from hermes_lcm.dag import SummaryNode
 from hermes_lcm.emission_projection import _emission_identity
 from hermes_lcm.escalation import SweepBudgetExhausted
 from hermes_lcm.summary_prefix import _summary_part_text
-from hermes_lcm.tokens import count_message_tokens
+from hermes_lcm.tokens import count_message_tokens, count_messages_tokens
 from tests.test_host_uid_shadow import _state_db
 from tests.test_issue_581_582_store_complete_survival import _covered, _frontier, _rows, _turn
 
@@ -31,10 +33,13 @@ _LEGACY_OWNERS = {
 @pytest.mark.parametrize(
     "shape", [
         "verified", "non-engine-uid", "past-frontier", "foreign-conversation", "no-leaf",
+        "no-leaf-overflow", "no-leaf-overflow-control", "verified-overflow",
         *_LEGACY_OWNERS, "provisional-session-owner", "provisional-predecessor-owner",
     ],
 )
-def test_rekeyed_summary_head_lineage(tmp_path, monkeypatch, caplog, shape):
+def test_rekeyed_summary_head_lineage(tmp_path, monkeypatch, caplog, record_property, shape):
+    overflow = shape in {"no-leaf-overflow", "no-leaf-overflow-control", "verified-overflow"}
+
     def stamped_turn(tag, stamp, *, tool=False):
         rows = _turn(tag, stamp, tool=tool)
         for i, row in enumerate(rows):
@@ -49,6 +54,7 @@ def test_rekeyed_summary_head_lineage(tmp_path, monkeypatch, caplog, shape):
             condensation_fanin=4, dynamic_leaf_chunk_enabled=False,
             large_output_active_replay_stubbing_enabled=False,
             temporal_rollups_enabled=False,
+            **({"max_assembly_tokens": 1_000} if overflow else {}),
         )
         engine = lcm_engine.LCMEngine(config=config, hermes_home=str(tmp_path))
         engine.on_session_start("S", platform="telegram", context_length=200_000, conversation_id="conv")
@@ -91,7 +97,7 @@ def test_rekeyed_summary_head_lineage(tmp_path, monkeypatch, caplog, shape):
             frontier = pair[-1]
         writer._last_compacted_store_id = frontier
         short = {"role": "user", "content": _summary_part_text(nodes[-1])}
-        if shape == "verified":
+        if shape in {"verified", "verified-overflow"}:
             first = nodes[0]
             nested_id = writer._dag.add_node(SummaryNode(
                 session_id="S", depth=1, source_type="nodes", source_ids=[first.node_id],
@@ -192,22 +198,75 @@ def test_rekeyed_summary_head_lineage(tmp_path, monkeypatch, caplog, shape):
         before = _rows(writer)
         coverage_before = Counter(_covered(writer))
         assert all(count == 1 for count in coverage_before.values())
-        if shape == "no-leaf":
+        if overflow:
+            prepared_chunks = []
+            prepare_leaf_input = writer._prepare_leaf_input
+
+            def observe_leaf_input(state, leaf, *args):
+                # compress clears this per-pass flag when it returns to the host.
+                assert writer._compress_forced_overflow is True
+                assert not state.threshold_full_sweep_active
+                candidate = state.working_messages[leaf.leading_anchor_count:leaf.fresh_tail_start]
+                assert len(candidate) > 1 and leaf.to_compact == candidate
+                assert candidate[0]["content"] == head["content"]
+                prepared_chunks.append(len(candidate))
+                return prepare_leaf_input(state, leaf, *args)
+
+            monkeypatch.setattr(writer, "_prepare_leaf_input", observe_leaf_input)
+        if shape == "verified-overflow":
+            caplog.clear()
+            writer.compress(deepcopy(replay), current_tokens=count_messages_tokens(replay), force=True)
+            assert prepared_chunks
+            assert "LCM skipped a DAG-verified summary head" not in caplog.text
+            assert _rows(writer) == before
+            frontier_after = _frontier(writer)
+            assert frontier_after > frontier
+            assert Counter(_covered(writer)) == Counter(
+                row["store_id"] for row in before if row["store_id"] <= frontier_after
+            )
+            record_property("frontier_before", frontier)
+            record_property("frontier_after", frontier_after)
+            return
+        if shape in {"no-leaf", "no-leaf-overflow", "no-leaf-overflow-control"}:
             def exhaust_leaf_budget(*args, **kwargs):
                 raise SweepBudgetExhausted("time_budget_exhausted")
 
             monkeypatch.setattr(writer, "_summarize_leaf_chunk_with_rescue", exhaust_leaf_budget)
             original = deepcopy(replay)
-            returned = writer.compress(original, current_tokens=2_000, force=True)
+            observed_tokens = count_messages_tokens(original) if overflow else 2_000
+            if shape == "no-leaf-overflow-control":
+                # Disable skip recognition to compare with the original selector.
+                monkeypatch.setattr(writer, "_skip_unprojected_summary_head", lambda _head: False, raising=False)
+            caplog.clear()
+            returned = writer.compress(original, current_tokens=observed_tokens, force=True)
             cursor = writer._ingest_cursor
+            if overflow:
+                assert prepared_chunks
+                # Forced overflow selects all eligible raw rows as one chunk.
+                assert "LCM skipped a DAG-verified summary head" not in caplog.text
+                assert returned is not original
+                assert "LCM assembly guardrail recovery" in caplog.text
+                recovery_cap = writer._overflow_recovery_assembly_cap(observed_tokens, original)
+                assert recovery_cap is not None
+                token_bound = recovery_cap + writer._kept_reply_tokens(returned)
+                assert count_messages_tokens(returned) <= token_bound < observed_tokens
+                assert _rows(writer) == before
+                assert _frontier(writer) == frontier and Counter(_covered(writer)) == coverage_before
+                encoded = json.dumps(returned, sort_keys=True, separators=(",", ":")).encode()
+                record_property("context_sha256", hashlib.sha256(encoded).hexdigest())
+                record_property("context_tokens", count_messages_tokens(returned))
+                record_property("token_bound", token_bound)
+                record_property("input_tokens", observed_tokens)
+                record_property("selected_rows", prepared_chunks[0])
             follow = {"role": "user", "content": "Follow-up after a no-leaf pass.", "timestamp": 300}
-            writer.ingest([*deepcopy(replay), follow])
+            writer.ingest([*deepcopy(returned if overflow else replay), follow])
             after = _rows(writer)
             assert [row["content"] for row in after[len(before):]] == [follow["content"]]
             assert after[:len(before)] == before
             assert _frontier(writer) == frontier and Counter(_covered(writer)) == coverage_before
-            assert returned is original
-            assert cursor == len(replay)
+            if not overflow:
+                assert returned is original
+                assert cursor == len(replay)
             return
 
         if shape in {"non-engine-uid", "past-frontier", "foreign-conversation"}:
