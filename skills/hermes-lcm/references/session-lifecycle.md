@@ -20,6 +20,11 @@ Errors log only their class and do not escape host finalization; no leaves are
 prepared here. A host failed-turn boundary appended after the callback is stored
 once by the next completed turn or a session-end flush supplied that final history.
 
+During an unload gap or after plugin reload, a hibernating clone preserves its
+in-memory binding and cursor state across clean handle closure, opens the existing
+database transiently via main's exact paths (reconciling cursor if another writer
+advanced the session on disk), and closes all handles before returning.
+
 ## Interrupted delegated children
 
 A delegated child (sub-agent) is stored at its turn end, its session end, and
@@ -64,6 +69,11 @@ lifecycle activity. Live foregrounds, auxiliary sessions and duplicate binds
 cannot use this path to replace the foreground or reset its ingest position.
 Initially ignored or stateless sessions can pass the same empty-reset proof;
 the target session filters are applied at the new bind.
+
+When unload occurs before CLI `/new`, `/branch`, or `/resume` hooks complete, the
+hibernating clone executes `on_session_reset`, `bind_session_state`, and
+compression-boundary `on_session_start` transiently against the existing database
+and preserves its updated binding in memory for subsequent turns.
 
 An empty, missing or `None` id is a detach request and raises
 `NotImplementedError` without changing the binding. Hosts with
