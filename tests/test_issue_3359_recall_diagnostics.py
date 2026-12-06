@@ -58,6 +58,36 @@ def _assert_timing(elapsed, stages=STAGES):
     assert elapsed["total"] >= sum(value for stage, value in elapsed.items() if stage != "total") - 2
 
 
+@pytest.mark.parametrize("cut", [False, True])
+def test_fastembed_provider_stage_is_logged_and_included_only_in_cut_answer(timed_recall, monkeypatch, caplog, cut):
+    from hermes_lcm import embedding_maintenance
+
+    engine, clock = timed_recall
+    engine._config.embedding_provider = "fastembed"
+    engine._config.embedding_model = "fixture-model"
+    monkeypatch.setattr(tools, "default_semantic_cpu_limited", lambda config: False)
+    monkeypatch.setattr(tools, "_lcm_recall_catchup_reason", lambda *a: None)
+    monkeypatch.setattr(embedding_maintenance, "local_model_state", lambda config: ("present", ""))
+
+    def probe(config):
+        clock[0] += 0.25
+        return {"available": True}
+
+    monkeypatch.setattr(tools, "probe_provider_availability", probe)
+    if cut:
+        _cap_fts(monkeypatch, clock)
+    with caplog.at_level(logging.INFO, logger=tools.__name__):
+        result = json.loads(engine.handle_tool_call("lcm_recall", {"query": QUERY}))
+    timing, = _timing_records(caplog)
+    assert "provider_ms=250" in timing.message
+    elapsed = result["provenance"].get("elapsed_ms")
+    if cut:
+        _assert_timing(elapsed, STAGES | {"provider"})
+        assert elapsed["provider"] == 250
+    else:
+        assert elapsed is None
+
+
 def test_capped_fts_times_each_stage(timed_recall, monkeypatch, caplog):
     engine, clock = timed_recall
     _cap_fts(monkeypatch, clock)
