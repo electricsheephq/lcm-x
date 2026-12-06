@@ -5,6 +5,7 @@ import json
 from collections import Counter
 from contextlib import nullcontext
 
+from .db_bootstrap import rotation_predecessor_session_ids
 from .message_content import normalize_content_value
 from .sqlite_util import _sqlite_savepoint, _temporary_sqlite_busy_timeout
 from .tokens import count_message_tokens
@@ -34,6 +35,20 @@ def _gateway_block_identity(block):
 def _receipt_key(scope, identity):
     digest = hashlib.sha256(json.dumps((scope, identity), ensure_ascii=True).encode()).hexdigest()
     return "sidecar-message:v1:" + digest
+
+
+def _read_lineage_carrier_receipt(store, scope, session_id, carrier, ordinal, block):
+    """Find a live receipt for the same carrier under a prior session key."""
+    carrier_row = store.get(carrier)
+    owner_session = carrier_row["session_id"] if carrier_row else None
+    predecessors = rotation_predecessor_session_ids(store.connection, session_id)
+    for candidate in dict.fromkeys([owner_session, *predecessors]):
+        if not candidate or candidate == session_id:
+            continue
+        key = _receipt_key(scope, ("steer", candidate, carrier, ordinal, block))
+        receipt = store.read_metadata_json(key)
+        if receipt and store.get(receipt["store_id"]):
+            return receipt
 
 
 def persist_sidecar_messages(store, session_id, conversation_id, source, messages,
@@ -116,12 +131,16 @@ def _persist_blocks(store, session_id, conversation_id, source, messages, blocks
                 fallback = _receipt_key(scope, ("steer", session_id, origin, j, block))
                 keys = [_receipt_key(scope, ("steer", session_id, carrier, j, block)), fallback] if carrier else [fallback]
                 receipt = store.read_metadata_json(keys[0])
-                if not receipt and carrier:
-                    old = store.read_metadata_json(fallback)
-                    if old and old["carrier_store_id"] in (None, carrier):
-                        receipt = old
-                if not receipt or not store.get(receipt["store_id"]):
-                    _append_block(store, session_id, conversation_id, source, keys, message, carrier)
+                if receipt and store.get(receipt["store_id"]):
+                    continue
+                if carrier:
+                    if _read_lineage_carrier_receipt(store, scope, session_id, carrier, j, block):
+                        continue
+                    if not receipt:
+                        old = store.read_metadata_json(fallback)
+                        if old and old["carrier_store_id"] in (None, carrier) and store.get(old["store_id"]):
+                            continue
+                _append_block(store, session_id, conversation_id, source, keys, message, carrier)
 
 
 def _append_block(store, session_id, conversation_id, source, keys, message, carrier):
