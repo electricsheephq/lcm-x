@@ -410,6 +410,28 @@ prepends the policy. The canonical file and digest source is
 
 ## Troubleshooting
 
+### Unloading LCM-X in a running Hermes process
+
+When Hermes exposes `PluginContext.on_unload`, LCM-X closes the registered
+context engine and its per-agent clones, and drains SQLite work owned by that
+registration. An idle `lcm.db` can be moved or removed after unload on Windows.
+LCM-X uses `LCM_SHUTDOWN_COMPACTION_WAIT_S` as the wait budget for active work.
+If the deadline expires, the logs report which cleanup is still pending. An
+engine still in use is closed after its active operation finishes.
+Queued host recovery and rollup jobs from the retired registration are
+discarded. Active index maintenance opens only an existing database.
+An admitted delegated-child store retries SQLite contention for up to 30
+seconds before logging how many rows may be missing and letting cleanup finish
+(the busy-store limit tracked in #2482).
+Once unloaded, clones hibernate in place with their in-memory binding and cursor
+state preserved: late host calls reopen the existing database transiently using
+normal ingest/compaction paths without recreating a removed database, then close
+all SQLite and vector handles before returning.
+After reload, the current registration can forward or match a retained agent's
+completed-turn callback.
+If the host lacks the unload callback or rejects registration, stop Hermes to
+release the files.
+
 ### SQLite connection and descriptor counts
 
 Storage opens lazily on first real use. Once bound, an engine holds three core

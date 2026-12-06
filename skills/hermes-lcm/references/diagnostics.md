@@ -48,6 +48,10 @@ When `/lcm` runs with session context, it compares the task-local session profil
 
 ## SQLite connections and file descriptors
 
+After a plugin reload, a completed-turn callback without a compressor uses profile-scoped Hermes dispatch: matching the bound agent hibernating on the manager's retained pool, or claiming a newly opened local session after a fresh module reload when `state.db` proves local ownership. If LCM cannot establish profile ownership, it warns and skips ingest rather than writing into the wrong profile.
+
+Hibernating engines open an existing `lcm.db` only for the duration of a late call and close all SQLite and vector handles before returning. A removed database is never recreated by late callbacks.
+
 In `engine.py`, `_ensure_storage` opens storage lazily;
 `_bind_storage` creates the message, DAG and lifecycle stores (three core
 connections per bound engine). `clone_for_agent` creates a separate runtime engine,
