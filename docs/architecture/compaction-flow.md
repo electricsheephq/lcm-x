@@ -75,6 +75,15 @@ would have built the same leaf itself. Otherwise the whole prepared chain is
 dropped and the pass summarises that range in the foreground, as it does with
 preparation off.
 
+When both `LCM_BACKGROUND_LEAF_PREP_ENABLED` and
+`LCM_BACKGROUND_MERGE_PREP_ENABLED` are on, turn ends that already enqueue a
+preparation job also plan summary merges. The worker runs the leaf step first.
+Merges use at most half the shared background call window, a merge call needs more than half of the limit left and at least two calls, so a limit of 1 allows none. The worker can prepare merges even when the leaf level rule prepares no
+leaves. A merge that returns a last-resort result is eligible again when its
+sources or summary route change. A threshold sweep can publish matching
+in-memory merges without a model call. A cached merge keeps its original focus
+hint.
+
 ### Between turns
 
 ```mermaid
@@ -101,10 +110,11 @@ flowchart TD
 - **Covered:** down to the low-water mark plus one chunk. While threshold
   sweeps are on (`threshold_full_sweep_enabled`) and a depth target is set
   below the low-water mark, the depth target takes its place.
-- **Never prepared:** nothing is prepared when the host allows a single
+- **Both steps pause** when the host allows a single
   auxiliary compression call (`auxiliary.compression.max_concurrency: 1`),
-  while a provider quota stop is in force for the profile, when the low-water
-  mark is not positive, or when 2,000 or more rows wait above the frontier.
+  or while a provider quota stop is in force for the profile. Leaves also wait
+  when the low-water mark is not positive or when 2,000 or more rows wait
+  above the frontier.
 
 ### At a compaction pass
 
@@ -151,21 +161,31 @@ The checks, in the order the pass makes them:
   is looked up, before any check: they are counted under `frontier_moved` in
   the status counters and no log line is written.
 
-When decision extraction is off and a threshold sweep is active, a ready chain
-is published before the summary block is condensed. Otherwise prepared leaves
-are matched in the ordinary leaf loop, after that condensation. They live in
-memory only, so a restart discards the chain and the next turn above the
-preparation line prepares it again. Preparation does not run for a window
-whose preparation line is at or below 30% of the window.
+With both preparation switches on, a threshold sweep promotes ready leaves and
+publishes matching prepared merges first. It then runs foreground merges before
+foreground leaves, reserving time for one leaf, if the prefix started over the
+cap and remains over it. Otherwise it writes foreground leaves first and uses
+the remaining budget for foreground merges.
+In a pass that starts under the cap, prepared merges published before the leaves
+do not use up the first summary call, which starts without the time estimate check.
+
+With merge preparation off, an oversized prefix still gets foreground
+condensation before foreground leaves, after any ready chain promoted by the
+sweep. Prepared leaves live in memory only. When the cache is empty, the next
+turn above the preparation line prepares the chain again. Preparation does not
+run for a window whose preparation line is at or below 30% of the window.
 
 | Log line | Meaning |
 | --- | --- |
 | `LCM background leaf preparation call: ... leaf=N ... outcome=...` | One preparation call finished; `leaf` is its place in the chain; the outcome is `accepted`, `failed` or `quota_stop` |
+| `LCM background merge preparation call: ... group=N sources=N ... outcome=...` | One merge model attempt finished. The line includes its plan position, source count, token counts, elapsed seconds and outcome |
 | `LCM background leaf preparation quota stop: ... leaf=N backoff_seconds=...` | The provider refused the call for quota or billing. Preparation pauses for the whole profile for `summary_spend_backoff_seconds` |
 | `LCM summary spend guard tripped: N calls within ...` | A spend guard reached its limit. The foreground guard and preparation's own guard write the same line. With N equal to `background_leaf_prep_max_calls` (8 by default, against 24 for the foreground's `summary_spend_max_calls`) it is preparation's guard: preparation stops for `summary_spend_backoff_seconds` and foreground summaries are not affected. If the two limits are set to the same number, the line alone does not say which guard it was |
 | `LCM promoted N prepared leaves: tokens_freed=...` | The pass published N prepared leaves |
 | `LCM prepared leaf promotion rejected: reason=... leaves=N` | A chain of N prepared leaves was dropped |
 | `LCM prepared leaf refusal detail: site=... slice=... tried=... first_diff=...` | The row at which the chain was refused and, where the line can tell, the check that failed (`site=match` for the probe, `site=input` for the real leaf input). For `site=match`, `tried` names the check. For `site=input`, `tried` is `na` and `empty_reason` names only the tool-group check (`removed_tool_group`) or an empty summary input (`empty_summary_input`); for the other two checks it is `none`, and `first_diff` gives the first row that differs, if one does |
+
+The detail line is followed by up to eight unmapped host-row diagnostics with metadata and hidden store-row match counts, plus an omission count when more rows qualify.
 
 | Refusal reason | What it means |
 | --- | --- |

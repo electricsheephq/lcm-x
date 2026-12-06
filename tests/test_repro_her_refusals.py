@@ -4,11 +4,11 @@ import logging
 
 import pytest
 
-from hermes_lcm import host_uid_emit, leaf_prep, tokens
+from hermes_lcm import compaction, host_uid_emit, leaf_prep, tokens
 from hermes_lcm.reconcile import _HERMES_PRUNED_TOOL_PLACEHOLDER
 from tests.test_787_slice1_background_leaf_prep import _engine, _isolated, _turn_end, _view, provider
 from tests.test_host_uid_shadow import _state_db
-from tests.test_prepared_refusal_detail import _DETAIL, _match
+from tests.test_prepared_refusal_detail import _DETAIL, _detail, _match
 
 __all__ = ["_isolated", "provider"]
 
@@ -45,15 +45,28 @@ def _row(tag, role, repeat=0, **extra):
     }
 
 
-def _prepare(engine, rows):
+def _prepare(engine, rows, *, prior=()):
     rest = _view(10)[1:]
     view = [_view(0)[0], *rows, *rest]
+    history = [*prior, *view[1:]]
+    frontier = 0
+    if prior:
+        # Stage a prior compaction boundary before the worker reads the slice.
+        engine.ingest(history)
+        initial_map = engine._get_store_id_map_for_messages(history)
+        prior_ids = [initial_map[id(row)] for row in prior]
+        frontier = prior_ids[-1]
+        assert prior_ids == list(range(frontier - len(prior) + 1, frontier + 1))
+        engine._lifecycle.advance_frontier("conv", "S", frontier)
+        engine._last_compacted_store_id = frontier
     # _match skips the host's system anchor; it need not occupy a durable row.
-    _turn_end(engine, view[1:], tokens_now=engine.threshold_tokens + 1)
+    _turn_end(engine, history, tokens_now=engine.threshold_tokens + 1)
     mapped = engine._get_store_id_map_for_messages(view)
     ids = tuple(mapped[id(row)] for row in rows)
     assert ids == tuple(range(ids[0], ids[0] + len(ids)))
-    chain = leaf_prep.ready_chain(engine._store.db_path, "conv", 0)
+    if prior:
+        assert ids[0] == frontier + 1
+    chain = leaf_prep.ready_chain(engine._store.db_path, "conv", frontier)
     assert len(chain) > 1
     return view, mapped, chain
 
@@ -417,3 +430,110 @@ def test_oversized_prepared_slice_preserves_rows_through_next_pass(engine, _isol
     covered = {sid for node in engine._dag.get_session_nodes("S", limit=100_000) for sid in node.source_ids}
     listed = {(row["role"], row["content"]) for row in output}
     assert all(mapped[id(row)] in covered or (row["role"], row["content"]) in listed for row in view[1:])
+
+
+_D_BEFORE = "T U Ac2 T T A"
+_D_SLICE = (
+    "U Ac2 T T A U Ac1 T Ac1 T Ac1 T A U Ac1 T Ac2 T T Ac1 T A U Ac2 "
+    "T T Ac1 T A U Ac1 T Ac1 T Ac1 T Ac1 T Ac3 T T T Ac1 T A U Ac1 T "
+    "A U Ac2 T T A U Ac1 T A U Ac1 T A U Ac2 T T A U Ac1 T Ac1 T "
+    "Ac1 T Ac1 T Ac1 T Ac1 T Ac1 T Ac1 T Ac2 T T Ac2 T T A U Ac1 T"
+)
+_D_AFTER = "A U Ac1 T Ac1"
+
+
+def _d_rows():
+    before, leaf, after = (_D_BEFORE.split(), _D_SLICE.split(), _D_AFTER.split())
+    start, stop = len(before), len(before) + len(leaf)
+    rows = []
+    pending = ["prior-call"]
+    for index, code in enumerate([*before, *leaf, *after]):
+        tag = f"row-{index + 1}"
+        # Size the final pair so the foreground drops it when hidden rows
+        # enter the budget. The long reply keeps selection from going farther.
+        pair_padding = 20 if stop - 2 <= index < stop else 0
+        if code.startswith("Ac"):
+            assert not pending
+            pending = [f"{tag}-call-{i}" for i in range(int(code[2:]))]
+            row = _call(tag, pair_padding)
+            row["tool_calls"] = [dict(row["tool_calls"][0], id=call_id) for call_id in pending]
+        elif code == "T":
+            row = _row(tag, "tool", pair_padding, tool_call_id=pending.pop(0))
+        elif code == "U":
+            row = _row(tag, "user", 40)
+            row.pop("message_uid")
+        else:
+            row = _row(tag, "assistant", 150 if index == stop else 0)
+        rows.append(row)
+    return rows[:start], rows[start:stop], rows[stop:]
+
+
+def test_d_today_refuses_prepared_leaf_with_four_unmatched_users(engine, _isolated, caplog, monkeypatch):
+    # Characterize today's refusal and fallback. A later change may alter both.
+    before, stored, after = _d_rows()
+    assert (len(before), len(stored), len(after)) == (6, 94, 5)
+    monkeypatch.setattr(engine._config, "leaf_chunk_tokens", tokens.count_messages_tokens(stored))
+    view, mapped, chain = _prepare(engine, [*stored, *after], prior=before)
+    leaf = chain[0]
+    covered = list(leaf.covered_store_ids)
+    assert covered == [mapped[id(row)] for row in stored]
+    end = covered[-1]
+    host = list(view)
+    user_positions = [i for i, row in enumerate(stored, start=1) if row["role"] == "user"]
+    changed = user_positions[2:6]
+    for position in changed:
+        host[position] = dict(host[position], content=f"host payload {position - 1}")
+    host_map = engine._get_store_id_map_for_messages(host)
+    assert [host_map.get(id(host[i])) for i in range(1, 95)] == [
+        None if i in changed else mapped[id(view[i])] for i in range(1, 95)
+    ]
+    engine._current_compress_store_ids_by_message_id = host_map
+
+    # Probe raw prefixes directly even when promotion would skip a split tool group.
+    expected_reasons = {
+        88: "removed_tool_group",
+        89: "removed_tool_group",
+        90: "row_unrepresented",
+        91: "row_unrepresented",
+        92: "row_unrepresented",
+        93: "removed_tool_group",
+        94: "row_unrepresented",
+    }
+    with caplog.at_level(logging.INFO):
+        for k, reason in expected_reasons.items():
+            detail = compaction._PreparedLeafRefusal()
+            assert engine._prepared_chunk_consumption(
+                host[1:k + 1], host, [], set(), prepared_end=end,
+                fresh_tail_start=len(host) - 2, detail=detail, k=k,
+            ) is None, k
+            assert detail.tried == [(k, f"none:{reason}")]
+
+    caplog.clear()
+    with caplog.at_level(logging.INFO):
+        engine.compress(host, current_tokens=engine.threshold_tokens + 1)
+
+    assert _isolated.counters["rejected_host_unit_split"] == len(chain)
+    assert _isolated.counters["promoted"] == 0
+    expected_detail = {
+        "site": "match",
+        "slice": f"{covered[0]}..{end}/94",
+        "k_high": "94",
+        "k_low": "94",
+        "k_high_mapped_id": str(end + 1),
+        "k_high_has_uid": "1",
+        "tried": "94:none:row_unrepresented",
+        "unmapped_in_prefix": "4",
+        "mapped_above_slice_in_prefix": "1",
+        "hidden_in_slice": "4",
+        "blocked": "0",
+        "excluded": "0",
+        "hole": "none",
+    }
+    refusal = _detail(caplog, chain)
+    assert {key: refusal[key] for key in expected_detail} == expected_detail
+    walks = [walk for walk in _walks(caplog) if int(walk["frontier"]) == leaf.start_frontier]
+    assert [(walk["last"], walk["rows"], walk["host_rows"], walk["hidden"], walk["cut"]) for walk in walks] == [
+        (str(end), "98", "94/94", "4", "False"),
+        (str(end - 2), "96", "92/94", "4", "True"),
+    ]
+    assert any(node.source_ids == covered[:-2] for node in engine._dag.get_session_nodes("S", limit=100_000))
