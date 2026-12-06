@@ -267,6 +267,7 @@ class _CompressionState:
     pre_leaf_cached_condensation_passes: int = 0
     pre_leaf_condensation_reason: str = ""
     dropped_replayed_scaffold_messages: bool = False
+    skipped_unprojected_summary_head: bool = False
     resumed_prefix: bool = False
     resumed_ahead: int = 0
     noop_reason: str = ""
@@ -4240,6 +4241,7 @@ class CompactionMixin:
         if self._compress_binding_changed():
             return "return", messages
         if not state.leaf_compacted_this_turn:
+            keep_host_view = state.skipped_unprojected_summary_head
             if state.window_reset is not None and state.window_reset.masked:
                 state.working_messages = state.window_reset.view
                 state.pressure_messages = messages
@@ -4247,7 +4249,12 @@ class CompactionMixin:
             uid_base = restored_uid_trim = False
             if (scope := _UID_DROP_INPUT.get()) is not None and scope.owner is not self:
                 scope = None
-            if scope is not None and scope.uid_trimmed:
+            if keep_host_view:
+                # The selection retry never published a leaf. Keep the host's
+                # head and the cursor established for the original input.
+                state.working_messages = state.pressure_messages = messages
+                state.dropped_replayed_scaffold_messages = state.resumed_prefix = False
+            elif scope is not None and scope.uid_trimmed:
                 if scope.legacy_replay is not None and scope.matches_binding() and not state.force_overflow:
                     (state.working_messages, state.dropped_replayed_scaffold_messages,
                      state.resumed_prefix, state.resumed_ahead) = scope.legacy_replay
@@ -4284,7 +4291,7 @@ class CompactionMixin:
                 state.working_messages,
                 observed_tokens=state.observed_prompt_tokens,
             )
-            if state.force_overflow and len(messages) >= 1:
+            if not keep_host_view and state.force_overflow and len(messages) >= 1:
                 leading_anchor_count = self._leading_anchor_count(state.working_messages)
                 compressed = self._assemble_overflow_recovery_context(
                     state.working_messages[0] if leading_anchor_count else None,
@@ -4307,7 +4314,7 @@ class CompactionMixin:
                 state.preexisting_dependent_reply_records,
             )
             adopted_assembly_cap = None
-            kept_replayed_head = (  # #2854; under the uid mode the base's replay decision below stays
+            kept_host_view = keep_host_view or (  # #2854; under the uid mode the base's replay decision below stays
                 (not uid_recognition_enabled(self) or uid_base)
                 and state.dropped_replayed_scaffold_messages and not state.pre_leaf_condensation_passes
                 and not (state.resumed_prefix or state.ingest_cleanup_changed_active_context
@@ -4324,9 +4331,9 @@ class CompactionMixin:
             )
             leading_anchor_count = (
                 self._leading_anchor_count(active_context_messages)
-                if uid_base or (not kept_replayed_head and state.dropped_replayed_scaffold_messages) else 0
+                if uid_base or (not kept_host_view and state.dropped_replayed_scaffold_messages) else 0
             )
-            if kept_replayed_head:
+            if kept_host_view:
                 sanitized_messages = messages
             elif state.dropped_replayed_scaffold_messages:
                 if state.resumed_ahead == 1 and leading_anchor_count == 1 and active_context_messages[1].get("role") == "user":
@@ -4361,7 +4368,7 @@ class CompactionMixin:
                 if restored_uid_trim and scope.matches_binding():
                     self._ingest_cursor = len(sanitized_messages)
             if uid_base:
-                if not kept_replayed_head:
+                if not kept_host_view:
                     guarded = self._guard_uid_covered_drop(sanitized_messages)
                     # The assembly cap cannot drop uncovered tail rows in a no-leaf pass.
                     tail_uids = {uid for row in state.working_messages[leading_anchor_count:]
@@ -4379,8 +4386,8 @@ class CompactionMixin:
                         state.working_messages = scope.before
                         state.dropped_replayed_scaffold_messages = state.resumed_prefix = False
                 _UID_DROP_INPUT.set(None)
-            if not kept_replayed_head and (sanitized_messages != state.working_messages
-                                           or state.ingest_cleanup_changed_active_context):
+            if not kept_host_view and (sanitized_messages != state.working_messages
+                                       or state.ingest_cleanup_changed_active_context):
                 # _ingest_messages() already advanced the cursor to the original
                 # active-context length. If the host continues from a sanitized
                 # or reassembled context, keeping the old cursor could make the
@@ -5159,6 +5166,34 @@ class CompactionMixin:
         return "next", None
 
 
+    def _skip_unprojected_summary_head(self, head: dict) -> bool:
+        """Recognize a durable engine summary for this pass's candidate selection."""
+        registry = self._compress_occurrences
+        entry, identity = (registry or {}).get(id(head), (None, None))
+        uid, content = head.get("message_uid"), head.get("content")
+        if (entry is None or entry.generated_span is not None or identity is None
+                or not isinstance(uid, str) or not uid or not isinstance(content, str)
+                or head.get("role") != "user"
+                or any(head.get(key) for key in (
+                    "api_content", "name", "tool_calls", "tool_call_id", "store_id", "_absorbed_message_uids",
+                ))):
+            return False
+        end, nodes = self._verified_lcm_summary_prefix(content)
+        if end != len(content) or not self._conversation_id or self._is_registered_folded_tail_message(head):
+            return False
+        covered = self._dag.coverage_end(
+            nodes, conversation_id=self._conversation_id, session_id=self._session_id,
+        )
+        if not covered or covered > self._store_complete_frontier():
+            return False
+        bindings = {}
+        self._host_uid_engine_uids({uid}, bound_uids=bindings)
+        if bindings.get(uid) != [(0, "engine")]:
+            return False
+        registry[id(head)] = (entry, None)
+        logger.info("LCM skipped a DAG-verified summary head without an emission descriptor")
+        return True
+
     def _prepare_leaf_input(
         self, state: _CompressionState, leaf: _LeafState,
         dependent_reply_message_ids: set[int], sweep_step_done: Callable[[str, float], float],
@@ -5197,6 +5232,13 @@ class CompactionMixin:
         if not any(claims for _message, claims in leaf.anchored_input or ()) and not any(
             id(message) in leaf_map for message in leaf.selected_raw_chunk
         ) and not self._get_store_ids_for_messages(leaf.selected_raw_chunk, leaf_map):
+            # #3248: retry selection only when the old head fills a leaf by itself.
+            if (len(leaf.selected_raw_chunk) == 1
+                    and leaf.leading_anchor_count + 1 < leaf.fresh_tail_start
+                    and (head := leaf.selected_raw_chunk[0]) is state.working_messages[leaf.leading_anchor_count]
+                    and self._skip_unprojected_summary_head(head)):
+                state.skipped_unprojected_summary_head = True
+                return "continue", None
             self._warn_unattributed_leaf(leaf.selected_raw_chunk)  # #1147 r1: refuse before the first call.
             state.noop_reason, state.unattributed_leaf_refused = "selected leaf chunk lacks raw store lineage", True
             self._remember_stuck_window_refusal(state)

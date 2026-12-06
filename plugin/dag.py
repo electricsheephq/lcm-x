@@ -868,10 +868,12 @@ class SummaryDAG:
             ).fetchall()
         return [int(row[0]) for row in rows]
 
-    def coverage_end(self, node_ids: List[int]) -> Optional[int]:
-        """The greatest store_id under ``node_ids``, walked down to the ``messages`` leaves."""
+    def coverage_end(
+        self, node_ids: List[int], *, conversation_id: str | None = None, session_id: str | None = None,
+    ) -> Optional[int]:
+        """Find the greatest source store_id, optionally requiring all sources to belong to one conversation."""
         with self._db_lock:
-            return summary_coverage_end(self._conn, node_ids)
+            return summary_coverage_end(self._conn, node_ids, conversation_id=conversation_id, session_id=session_id)
 
     def source_message_ids(self, node_id: int, *, limit: int) -> List[int]:
         """Resolve a node to the store_ids of the messages underneath it.

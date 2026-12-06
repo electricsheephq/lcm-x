@@ -1,12 +1,12 @@
 {
-  "source_sha": "2a72f7392a64e21e3e8a4ecb614338287f1fa475",
-  "tooling_sha": "2a72f7392a64e21e3e8a4ecb614338287f1fa475",
+  "source_sha": "6bdb96445cc76a96a051ef40b7ecb25eb141dbab",
+  "tooling_sha": "6bdb96445cc76a96a051ef40b7ecb25eb141dbab",
   "allowlist_sha256": "83b8bf2418d229639abd5bd72bae468b6263549fa601bb763943864add830f07",
   "builder_version": 2,
   "tooling_dirty": false,
   "readme_omitted_links": [],
   "file_count": 128,
-  "total_bytes": 5413373,
+  "total_bytes": 5418538,
   "files": [
     {
       "path": "LICENSE",
@@ -16,7 +16,7 @@
     {
       "path": "README.md",
       "bytes": 1094,
-      "sha256": "094a02a2ae96d0e5428afc74f5a7d6823e014f5b1930001e5d59441d5fb61813"
+      "sha256": "3d464263e820b654ce267f929c1bc34052367072223c0e2fe6986d67cbdd0c60"
     },
     {
       "path": "__init__.py",
@@ -105,8 +105,8 @@
     },
     {
       "path": "compaction.py",
-      "bytes": 334850,
-      "sha256": "cd95f0ed59687d71cd173bf7a236634623722f25c0eebecf19e69999341660db"
+      "bytes": 337339,
+      "sha256": "70331bce79c467f50d56359d9b387269dd14694f61907555ab4c89c8f6b3d57c"
     },
     {
       "path": "compaction_policy.py",
@@ -135,13 +135,13 @@
     },
     {
       "path": "dag.py",
-      "bytes": 43808,
-      "sha256": "f180b3973386b7248e57a7f6cad5bcb7e7abf89eeb7963a2a70fdcabdc21e816"
+      "bytes": 43966,
+      "sha256": "83137da0220fb11b88db2b83eff81a5efd3d54f61e654e06c8e9f9d498498771"
     },
     {
       "path": "db_bootstrap.py",
-      "bytes": 169098,
-      "sha256": "a186fa72bd78800682c5e95c959df5f8f549d7257d054ce02fd97ee6e3e8e2c7"
+      "bytes": 169334,
+      "sha256": "c2423c4e9e3bbf66fabdb166167951201502bb8e8d66d16c8e4fa55a67d5a5de"
     },
     {
       "path": "diagnostics.py",
@@ -330,8 +330,8 @@
     },
     {
       "path": "lifecycle_state.py",
-      "bytes": 61583,
-      "sha256": "34ebffa723f67dea7ede24079e3ed8620014e79189711149a522015cdc81d8bc"
+      "bytes": 61620,
+      "sha256": "31a980a7962289b36d2b3ff9abc38ad4bce6d33128780ef4b211e8aa73983c8c"
     },
     {
       "path": "maintenance.py",
@@ -381,7 +381,7 @@
     {
       "path": "plugin.yaml",
       "bytes": 887,
-      "sha256": "90c60b423491577f59ddf74b8b3f3132de133fc2ba308dcf472e9919e99ead5b"
+      "sha256": "c396e0c3874c77bfd127e4dcfebb26d15ea5a8bd69bd853bba977daf7af417f0"
     },
     {
       "path": "plugin_identity.py",
@@ -600,8 +600,8 @@
     },
     {
       "path": "summary_prefix.py",
-      "bytes": 4374,
-      "sha256": "82b2d9fc0e53255f824e5812c57418298cf5c17489ab2a4dc4a37c4465e32c0b"
+      "bytes": 6619,
+      "sha256": "4a7f3cc2061a22e6f966f21d4e7e3637643812dc5e8f0c996e45967758ec7d42"
     },
     {
       "path": "survival_codec.py",
