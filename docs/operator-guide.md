@@ -58,6 +58,69 @@ The installer accepts only canonical lowercase, unpadded ASCII profile names
 `HERMES_PROFILE=work ./scripts/install.sh` for padded `Work`; aliases are refused
 before links or host calls and remain available through the native Hermes CLI.
 
+### Windows installer
+
+On Windows, run the PowerShell 7.2+ workalike from the checkout. Hermes' home is
+`%LOCALAPPDATA%\hermes` unless `HERMES_HOME` is set:
+
+```powershell
+.\scripts\install.ps1
+# Optional profile-aware install:
+.\scripts\install.ps1 -HermesProfile myprofile
+# Preview: run the preflight and list what would be created, creating nothing:
+.\scripts\install.ps1 -HermesProfile myprofile -WhatIf
+```
+
+`install.ps1` links with symbolic links and falls back to directory junctions when
+symbolic links are not permitted (Windows Developer Mode allows them); Hermes follows
+both. It has the same preflight, refusals, profile rules, activation/migration output and
+host step as `install.sh`: with the Hermes CLI on PATH it runs
+`hermes -p <profile> plugins enable hermes-lcm-x` and installs the local-embeddings
+companion pinned to the checkout's commit; it never deletes anything.
+`tests/test_install_parity.py` runs both scripts on the same scenarios and checks that,
+including the exact Hermes CLI calls, against a logging stub: the tests strip every real
+`hermes` from `PATH`, so they never reach your installed CLI or its homes. It and the
+behavior tests in `tests/test_install_ps1.py` need Windows, `pwsh` and Git for Windows'
+bash, so they run locally; CI runs on Linux and only checks that `install.ps1` parses and
+that its help renders.
+To link several profiles to one checkout, run it once per profile; one `git pull` then
+updates every profile.
+
+Hermes loads plugins only from the active profile's own `plugins` directory, and
+`hermes profile create --clone` copies `config.yaml` and skills (links included) but not
+`plugins`. A clone of a profile that uses LCM-X therefore has `context.engine: lcm-x` without
+the plugin, and Hermes falls back to its built-in compressor. Link the plugin into every new
+profile right after creating it:
+
+```powershell
+hermes profile create work --clone
+.\scripts\install.ps1 -HermesProfile work
+```
+
+The same applies on POSIX (`HERMES_PROFILE=work ./scripts/install.sh`). A profile created
+without `--clone` also needs `context.engine: lcm-x` in its `config.yaml`; the installer
+enables `hermes-lcm-x` through the Hermes CLI when one is on `PATH` (otherwise it prints the
+command), but context-engine selection stays manual.
+
+Intentional differences from `install.sh`:
+
+| Area | `install.sh` | `install.ps1` | Why |
+|---|---|---|---|
+| Default home | `$HOME/.hermes` | `%LOCALAPPDATA%\hermes` (plus `HERMES_DATA_DIR_SUFFIX`) | Hermes' own default on Windows |
+| `HERMES_HOME` | used as written | `~`, `$VAR`, `${VAR}`, `%VAR%` expanded; relative, drive-relative (`C:x`), device (`\\?\`, `\\.\`) or still-unexpanded values refused | Hermes expands it the same way and would resolve a relative path against its own working directory, not yours |
+| Profile-shaped home | parent directory named exactly `profiles` | `profiles` matched case-insensitively | Windows paths are case-insensitive |
+| Printed commands | bash: `HERMES_HOME=<home> hermes -p <profile>`, `HERMES_PROFILE=<p> ./scripts/install.sh` | PowerShell: `$env:HERMES_HOME='<home>'; hermes -p <profile>`, `.\scripts\install.ps1 -HermesProfile <p>` | Paste-ready in the shell that runs the script |
+| `HERMES_HOME` for the CLI | exported for the rest of the script | set only around each `hermes` call, then restored | A `.ps1` runs in the caller's session and must not change it |
+| Finding the CLI | `command -v hermes` | first `hermes` on `PATH` with a `PATHEXT` extension; an extensionless shim does not count | Windows cannot run an extensionless POSIX script |
+| Blank value | empty `HERMES_HOME`/`HERMES_PROFILE` means unset | the same for the environment variables; an explicitly passed blank `-HermesHome`/`-HermesProfile` is refused | An empty script variable must not silently install into the default home |
+| Link kind | symlink | symlink, else a directory junction (`Note:` says why) | Symlinks need Developer Mode or elevation and paths under 260 characters |
+| Refusal noun | `symlink` | `symlink` or `junction`, whichever it is | Names the actual link |
+| Path identity | exact string compare after `pwd -P` | every link and junction resolved, case-insensitive | Windows paths are case-insensitive |
+| Unreadable `config.yaml` | `grep:` error, install continues | `install.ps1:` error plus a pointer to the migration steps, install continues | Same behavior; the message comes from a different tool |
+| Link creation | `ln -s` | symlink created directly; a junction is made under a temporary sibling name, then renamed into place | `New-Item` replaces an empty directory with a junction; this never replaces anything that appears at the target meanwhile |
+| Extras | none | `-WhatIf`/`-Confirm` (they also cover each `hermes` call; declining a link or directory exits 1 and lists what was and was not created), `-LinkType`, `Get-Help`; refuses a checkout without its bundled skill; re-checks both links after creating them | PowerShell conventions and additive safety checks |
+| Runtime | bash | PowerShell 7.2+ | `ResolveLinkTarget` needs .NET 6 |
+
 ## Activate
 
 The plugin has two names:

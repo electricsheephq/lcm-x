@@ -254,7 +254,33 @@ Use `HERMES_PROFILE=default ./scripts/install.sh` for `Default`, or
 `HERMES_PROFILE=work ./scripts/install.sh` for padded `Work`. Other spellings
 are refused before links or host calls; the native Hermes CLI still accepts its aliases.
 
-Run `scripts/install.sh` even when the checkout already lives at the canonical
+On Windows, use PowerShell 7.2 or newer (`pwsh`) and `scripts\install.ps1`. Hermes' home
+there is `%LOCALAPPDATA%\hermes` unless `HERMES_HOME` is set:
+
+```powershell
+git clone https://github.com/electricsheephq/lcm-x "$env:LOCALAPPDATA\hermes\plugins\hermes-lcm-x"
+
+# Or, from an existing checkout:
+.\scripts\install.ps1
+
+# Optional profile-aware install:
+.\scripts\install.ps1 -HermesProfile myprofile
+```
+
+`install.ps1` does what `install.sh` does: the same preflight, refusals, profile rules
+and migration output, and the same host step (with the Hermes CLI on PATH it enables
+the core and installs the pinned local-embeddings companion; it deletes nothing). The
+commands it prints for you to run use PowerShell syntax. It creates symbolic links, and
+falls back to directory junctions when symbolic links are not permitted (turn on Windows
+Developer Mode to allow them); Hermes follows both. It also accepts
+`-HermesHome <full path>`, `-LinkType Auto|SymbolicLink|Junction`, and `-WhatIf` to
+preview the install, host calls included, without changing anything (`Get-Help
+.\scripts\install.ps1 -Full` lists every option). `HERMES_HOME` may use `~`, `$VAR`,
+`${VAR}` or `%VAR%` as Hermes does, but a relative or half-expanded path is refused.
+The deliberate differences from `install.sh` are listed in the
+[operator guide](docs/operator-guide.md#windows-installer).
+
+Run `scripts/install.sh` (or `scripts\install.ps1`) even when the checkout already lives at the canonical
 plugin path. It leaves that checkout in place and exposes the bundled
 `hermes-lcm` skill in the matching global/profile `skills/` directory. The
 installer preflights both paths and refuses conflicts before creating links.
