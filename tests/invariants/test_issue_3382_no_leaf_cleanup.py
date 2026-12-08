@@ -8,7 +8,7 @@ from copy import deepcopy
 
 import pytest
 
-from hermes_lcm import engine as lcm_engine, host_uid_emit
+from hermes_lcm import engine as lcm_engine, host_uid_emit, message_patterns
 from hermes_lcm.config import LCMConfig, host_message_uid_mode
 from hermes_lcm.dag import SummaryNode
 from hermes_lcm.emission_projection import _emission_identity
@@ -16,12 +16,20 @@ from hermes_lcm.escalation import SweepBudgetExhausted
 from hermes_lcm.ingest_content import assistant_output_quarantine_reason
 from hermes_lcm.summary_prefix import _summary_part_text
 from hermes_lcm.tokens import count_message_tokens
+from tests.engine_helpers import _FakeTimeoutRegexEngine
 from tests.test_host_uid_shadow import _state_db
 from tests.test_issue_581_582_store_complete_survival import _covered, _frontier, _rows, _turn
 
 
 RAW_LOOP = "The lamp is still blue. The lamp is still blue.\n" * 1600
 FOLLOW = {"role": "user", "content": "Follow-up after a no-leaf pass.", "timestamp": 300}
+
+
+@pytest.fixture(autouse=True)
+def _timeout_capable_regex_engine(monkeypatch):
+    """Configured ignore patterns need a timeout-capable engine; CI shards may lack `regex`."""
+    if message_patterns._regex_engine is None:
+        monkeypatch.setattr(message_patterns, "_regex_engine", _FakeTimeoutRegexEngine)
 SKIP_LOG = "LCM skipped a DAG-verified summary head"
 IGNORE_PATTERN = r"^HEARTBEAT "
 
