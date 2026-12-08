@@ -6,7 +6,6 @@ import copy
 import random
 
 from bench.instruments.gate_kit.live_rows import build, rt, shape
-from bench.instruments.quick_card.report import compare_store
 
 SCALE = 0.06
 WINDOW = 250_000
@@ -16,8 +15,7 @@ RESTART_AFTER = (10, 13)
 TAIL_PAIRS = 78
 TURN_PAIRS = 6
 RESULT_TOKENS = 1_500
-SCREENSHOT_TURN = 3
-SCREENSHOT_CALL = f"quick-card-turn-{SCREENSHOT_TURN}-0"
+SCREENSHOT_TURNS = RESTART_AFTER
 SCREENSHOT_CAPTION = "Quick card synthetic browser screenshot." + " pear" * 30
 SCREENSHOT_CHARS = 14_000
 
@@ -36,81 +34,96 @@ def small_pairs(rng, prefix, count, stamp):
     return rows
 
 
-def screenshot_parts():
+def screenshot_call(turn):
+    return f"quick-card-turn-{turn}-0"
+
+
+def screenshot_parts(chars):
     return [
         {"type": "text", "text": SCREENSHOT_CAPTION},
-        {"type": "image_url", "image_url": {"url": "data:image/png;base64," + "QUJD" * (SCREENSHOT_CHARS // 4)}},
+        {"type": "image_url", "image_url": {"url": "data:image/png;base64," + ("QUJD" * ((chars + 3) // 4))[:chars]}},
     ]
 
 
-def screenshot_reply(reply):
+def screenshot_reply(reply, chars):
     call, result = reply[:2]
     call["tool_calls"][0]["function"]["name"] = "browser_snapshot"
-    result.update(tool_name="browser_snapshot", content=screenshot_parts())
+    result.update(tool_name="browser_snapshot", content=screenshot_parts(chars))
 
 
 SCREENSHOT_REPLAY = {
-    "screenshot-restart": "durable caption and [screenshot]",
-    "screenshot-restart-parts": "original text and image parts",
+    "screenshot-restart": "durable text",
+    "screenshot-restart-parts": "original parts",
 }
 
 
-def restart_view(kit, view, *, shape_name):
+def restart_view(kit, view, *, shape_name, screenshot_turns=()):
     reloaded = shape.restart_view(kit, view)
+    screenshot_ids = {screenshot_call(turn): turn for turn in screenshot_turns}
+    forms = []
     for row in reloaded:
-        if row.get("tool_call_id") == SCREENSHOT_CALL:
-            if shape_name == "screenshot-restart":
+        call_id = row.get("tool_call_id")
+        if call_id not in screenshot_ids:
+            continue
+        if row["content"] == shape.PRUNED_PLACEHOLDER:
+            form = "cleared placeholder"
+        else:
+            form = SCREENSHOT_REPLAY[shape_name]
+            if form == "durable text":
                 # Hermes's _durable_content projects each image to this marker.
                 row["content"] = f"{SCREENSHOT_CAPTION}\n[screenshot]"
-            elif shape_name == "screenshot-restart-parts":
-                row["content"] = screenshot_parts()
-    return reloaded
+        forms.append({"turn": screenshot_ids[call_id], "call_id": call_id, "form": form})
+    if screenshot_turns == SCREENSHOT_TURNS and not any(
+        item["form"] == SCREENSHOT_REPLAY[shape_name] for item in forms
+    ):
+        raise SystemExit(f"{shape_name}: restart replayed no uncleared screenshot with default turns {SCREENSHOT_TURNS}")
+    return reloaded, forms
 
 
-def turns(kit, count, *, screenshot=False):
+def turns(kit, count, *, screenshot_turns=(), screenshot_chars=SCREENSHOT_CHARS):
     rng = random.Random(kit["seed"] + 2_000)
     for number in range(1, count + 1):
         stamp = kit["start_epoch"] + 200_000 + 30 * number
         user = {"role": "user", "content": f"Quick card question {number}", "timestamp": stamp}
         reply = {"role": "assistant", "content": f"Quick card reply {number}", "timestamp": stamp + 29}
         pairs = small_pairs(rng, f"turn-{number}", TURN_PAIRS, stamp + 1)
-        if screenshot and number == SCREENSHOT_TURN:
-            screenshot_reply(pairs)
+        if number in screenshot_turns:
+            screenshot_reply(pairs, screenshot_chars)
         yield user, [*pairs, reply]
 
 
-def seed_kit(engine_module, config, kit, home, db):
+def seed_kit(engine_module, config, kit, home, db, windows):
     """Preserve the kit’s hidden seed rows and original cold-bind sequence."""
     generated = shape.build(kit)
     for index, rows in enumerate(generated["others"]):
         build.ingest_history(engine_module, config, kit, home, rows, f"other{index}-s", f"other{index}-conv")
+        windows.record(f"kit history ingest {index + 1}", rt.stored_identity(db))
     target = kit["target"]
     history = generated["target_history"]
     stamp = kit["start_epoch"] + 100_000
     tail = small_pairs(random.Random(kit["seed"]), "tail", TAIL_PAIRS, stamp)
     build.ingest_history(engine_module, config, kit, home, history, target["session_id"], target["conversation_id"])
-    events = []
+    windows.record("kit target history ingest", rt.stored_identity(db))
     restarts, bound = target["cold_restarts"], target["bound_restarts"]
     view = generated["restart_list"]
     # Like the kit build, only the last two starts can resolve the host session lineage.
     for number in range(restarts):
         if bound and number == restarts - bound:
             rt.host_state_db(home, [target["session_id"]])
-        before = rt.stored_identity(db)
         cold = rt.engine(engine_module, config, kit, home)
         try:
             cold.ingest(copy.deepcopy(view))
         finally:
             cold.shutdown()
-        events.append({"phase": "build", **compare_store(before, rt.stored_identity(db))})
-    before = rt.stored_identity(db)
+        windows.record(f"build restart {number + 1}", rt.stored_identity(db), phase="build")
     engine = rt.engine(engine_module, config, kit, home)
     try:
         engine.ingest(copy.deepcopy(view))
-        events.append({"phase": "build", **compare_store(before, rt.stored_identity(db))})
+        windows.record(f"build restart {restarts + 1}", rt.stored_identity(db), phase="build")
         view = view + tail
         engine.ingest(copy.deepcopy(view))
+        windows.record("kit tail ingest", rt.stored_identity(db))
     except BaseException:
         engine.shutdown()
         raise
-    return engine, view, events, {"input_hash": generated["input_hash"], "counts": generated["counts"]}
+    return engine, view, {"input_hash": generated["input_hash"], "counts": generated["counts"]}

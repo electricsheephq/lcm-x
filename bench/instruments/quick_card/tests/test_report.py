@@ -4,7 +4,18 @@ import logging
 
 import pytest
 
-from bench.instruments.quick_card.report import compare_store, exit_code, promotion_shares, scored_growth, table
+from bench.instruments.gate_kit.live_rows.shape import PRUNED_PLACEHOLDER
+from bench.instruments.quick_card import scenario
+from bench.instruments.quick_card.report import (
+    StoreWindows,
+    compare_store,
+    exit_code,
+    output_paths,
+    promotion_shares,
+    scored_growth,
+    table,
+    tree_path,
+)
 from bench.instruments.quick_card.run import CompactionLogs
 
 
@@ -62,9 +73,75 @@ def test_scored_growth_counts_new_occurrences_by_logical_key():
 def test_exit_code_counts_restart_damage_and_scored_growth(store_delta, restart_delta, code):
     snapshot = compare_store([], [])
     assert exit_code({
-        "store": snapshot | scored_growth({}, {}, 0) | store_delta,
-        "scenario": {"restart_events": [snapshot | restart_delta]},
+        "store": scored_growth({}, {}, 0) | store_delta | {"cold_bind_copies": restart_delta.get("rows_added", 0)},
+        "scenario": {"store_windows": [snapshot | restart_delta]},
+        "max_copies": None,
     }) == code
+
+
+@pytest.mark.parametrize("lost_in", range(6))
+def test_store_windows_detect_loss_from_each_previous_checkpoint(lost_in):
+    names = ("warm-up", "build restart", "kit history", "kit tail", "score start", "scored turns end")
+    chain = StoreWindows()
+    chain.record("first ingest", [(1, b"a")])
+    current = [(1, b"a")]
+    for index, name in enumerate(names):
+        if index == lost_in:
+            current = current[1:]
+        current = [*current, (index + 2, b"new")]
+        chain.record(name, current)
+    assert [window["lost"] for window in chain.windows] == [0] + [
+        int(index == lost_in) for index in range(len(names))
+    ]
+    assert exit_code({
+        "store": scored_growth({}, {}, 0) | {"cold_bind_copies": 0},
+        "scenario": {"store_windows": chain.windows},
+        "max_copies": None,
+    }) == 1
+
+
+@pytest.mark.parametrize(("limit", "code"), [(None, 0), (0, 1), (2, 0)])
+def test_max_copies(limit, code):
+    assert exit_code({
+        "store": scored_growth({}, {}, 0) | {"cold_bind_copies": 2},
+        "scenario": {"store_windows": []},
+        "max_copies": limit,
+    }) == code
+
+
+@pytest.mark.parametrize(("shape_name", "form"), scenario.SCREENSHOT_REPLAY.items())
+def test_screenshot_replay_follows_kit_clearing(shape_name, form):
+    content = scenario.screenshot_parts(400)
+    view = [
+        {"role": "tool", "tool_call_id": scenario.screenshot_call(turn), "content": content}
+        for turn in (3, 10)
+    ]
+    kit = {"seed": 1, "restart_form": {"pruned_tool_share": 0.7}}
+    rows, forms = scenario.restart_view(kit, view, shape_name=shape_name, screenshot_turns=(3, 10))
+    assert [(row["turn"], row["form"]) for row in forms] == [(3, "cleared placeholder"), (10, form)]
+    assert rows[0]["content"] == PRUNED_PLACEHOLDER
+    assert rows[1]["content"] == (f"{scenario.SCREENSHOT_CAPTION}\n[screenshot]" if form == "durable text" else content)
+
+
+def test_default_screenshot_replay_requires_an_uncleared_row():
+    kit = {"seed": 1, "restart_form": {"pruned_tool_share": 1}}
+    view = [{"role": "tool", "tool_call_id": scenario.screenshot_call(10), "content": scenario.screenshot_parts(400)}]
+    with pytest.raises(SystemExit, match="restart replayed no uncleared screenshot"):
+        scenario.restart_view(
+            kit, view, shape_name="screenshot-restart", screenshot_turns=scenario.SCREENSHOT_TURNS,
+        )
+
+
+def test_card_paths(tmp_path):
+    settings = {
+        "database_path": str(tmp_path / "lcm.db"),
+        "large_output_externalization_path": str(tmp_path / "store" / "externalized"),
+    }
+    assert output_paths(settings, tmp_path) == {
+        "database_path": "lcm.db", "large_output_externalization_path": "store/externalized",
+    }
+    assert tree_path("./trees/main", "abc") == "./trees/main"
+    assert tree_path(str(tmp_path / "main"), "abc") == "main@abc"
 
 
 def test_refusal_receipt_preserves_detail_and_counts_chains_separately():
@@ -98,18 +175,20 @@ def test_refusal_receipt_tolerates_missing_fields():
     assert receipt["details"] == [{"hidden_in_slice": None, "line": detail}]
 
 
-def test_table_shows_smoke_limits_and_unbuilt_cells(tmp_path):
+def test_table_shows_smoke_limits_and_unbuilt_cells():
     rendered = table({
         "mode": "SMOKE",
         "config": "default",
         "smoke_overrides": {"floor_s": 0.05},
-        "product_overrides": {"embeddings_enabled": False, "database_path": str(tmp_path / "lcm.db")},
+        "max_copies": 0,
+        "product_overrides": {"embeddings_enabled": False, "database_path": "lcm.db"},
         "preparation": {"prepared": 0},
         "store": compare_store([], []) | scored_growth({}, {}, 0) | {"cold_bind_copies": 2},
         "scenario": {
             "shape": "restart",
-            "restart_events": [
-                compare_store([(1, b"a")], [(2, b"b"), (3, b"c")]) | {"phase": "build"},
+            "restarts_by_phase": {"build": 1, "score": 0},
+            "store_windows": [
+                compare_store([(1, b"a")], [(2, b"b"), (3, b"c")]) | {"phase": "build", "window": "build restart 1"},
             ],
             "start_of_scored_turns": {
                 "target_store_rows": 1, "host_list_rows": 1, "hidden_rows": 0, "cold_bind_copies": 0,
@@ -121,10 +200,10 @@ def test_table_shows_smoke_limits_and_unbuilt_cells(tmp_path):
         "promotion_shares": promotion_shares({}),
         "passes_to_reach_target": None,
         "target_in_one_pass": False,
-    }, tmp_path)
+    })
     assert "waits, calls per pass and target in one pass are smoke figures" in rendered
-    assert str(tmp_path) not in rendered
     assert "database_path=lcm.db" in rendered
+    assert "copy limit 0 exceeded (FAIL); restarts 1 (build 1, score start 0)" in rendered
     assert "build restart 1 lost 1, changed 0, cold-bind copies 2" in rendered
     assert "| Kept in store | lost 1, changed 0, duplicated 2" in rendered
     assert "| Kept in view | not built yet |" in rendered

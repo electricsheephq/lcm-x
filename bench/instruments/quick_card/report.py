@@ -1,7 +1,7 @@
 """Calculate and render the lane 1 cells from the raw observations."""
 
 from collections import Counter
-from os.path import relpath
+from pathlib import Path
 
 
 def promotion_shares(prep):
@@ -28,6 +28,36 @@ def compare_store(before, after):
     }
 
 
+STORE_DAMAGE = ("lost", "changed", "payloads_lost", "payloads_changed")
+
+
+class StoreWindows:
+    """Compare every checkpoint against the immediately preceding store snapshot."""
+
+    def __init__(self, previous=(), windows=None):
+        self.previous = previous
+        self.windows = [] if windows is None else windows
+
+    def record(self, name, current, **details):
+        window = {"window": name, **compare_store(self.previous, current), **details}
+        self.windows.append(window)
+        self.previous = current
+        return window
+
+
+def output_paths(config, out):
+    """Make configured filesystem paths relative to the card's output directory."""
+    return config | {
+        name: Path(config[name]).relative_to(out).as_posix()
+        for name in ("database_path", "large_output_externalization_path")
+    }
+
+
+def tree_path(path, commit):
+    tree = Path(path)
+    return f"{tree.name}@{commit}" if tree.is_absolute() else path
+
+
 def scored_growth(before_keys, after_keys, new_host_rows):
     """Count newly stored occurrences of a logical row, even when its timestamp differs."""
     added = after_keys.keys() - before_keys.keys()
@@ -40,17 +70,21 @@ def scored_growth(before_keys, after_keys, new_host_rows):
     }
 
 
+def copy_limit_exceeded(card):
+    limit = card["max_copies"]
+    return limit is not None and card["store"]["cold_bind_copies"] > limit
+
+
 def exit_code(card):
-    fields = ("lost", "changed", "payloads_lost", "payloads_changed")
     store = card["store"]
-    snapshots = [store, *card["scenario"]["restart_events"]]
     return int(
-        any(snapshot[key] for snapshot in snapshots for key in fields)
+        any(window[key] for window in card["scenario"]["store_windows"] for key in STORE_DAMAGE)
         or bool(store["duplicated"] or store["rows_added_minus_new_host_rows"])
+        or copy_limit_exceeded(card)
     )
 
 
-def table(card, out):
+def table(card):
     mode = card["mode"]
     first = f"# {mode} quick card"
     if mode == "SMOKE":
@@ -76,26 +110,24 @@ def table(card, out):
     diff_sides = counts(diagnostics["diff_sides"])
     hidden = ", ".join(str(entry["hidden_in_slice"]) for entry in diagnostics["details"]) or "—"
     target_pass = card["passes_to_reach_target"]
-    path_keys = {"database_path", "large_output_externalization_path"}
-    overrides = ", ".join(
-        f"{key}={relpath(value, out) if key in path_keys else value}"
-        for key, value in card["product_overrides"].items()
-    )
+    overrides = ", ".join(f"{key}={value}" for key, value in card["product_overrides"].items())
     shares = []
     for label, figures in card["promotion_shares"].items():
         share = "—" if figures["share"] is None else f'{figures["share"]:.1%}'
         shares.append(f'promoted of {label} {figures["promoted"]}/{figures["total"]} ({share})')
-    events = card["scenario"]["restart_events"]
-    restart_counts = "; ".join(
-        f'{event["phase"]} restart {number} lost {event["lost"]}, changed {event["changed"]}, '
-        f'cold-bind copies {event["rows_added"]}'
-        for number, event in enumerate(events, 1)
-    ) or "none"
-    lost = store["lost"] + sum(event["lost"] for event in events)
-    changed = store["changed"] + sum(event["changed"] for event in events)
+    windows = card["scenario"]["store_windows"]
+    window_counts = "; ".join(
+        f'{window["window"]} lost {window["lost"]}, changed {window["changed"]}'
+        + (f', cold-bind copies {window["rows_added"]}' if "phase" in window else "")
+        for window in windows
+    )
+    totals = {key: sum(window[key] for window in windows) for key in STORE_DAMAGE}
     duplicates = store["duplicated"] + store["cold_bind_copies"]
-    payloads_lost = store["payloads_lost"] + sum(event["payloads_lost"] for event in events)
-    payloads_changed = store["payloads_changed"] + sum(event["payloads_changed"] for event in events)
+    restarts = card["scenario"]["restarts_by_phase"]
+    copy_limit = card["max_copies"]
+    limit_status = "no copy limit" if copy_limit is None else (
+        f"copy limit {copy_limit} exceeded (FAIL)" if copy_limit_exceeded(card) else f"copy limit {copy_limit} met"
+    )
     defaults = f"shipped defaults, except {overrides}" if card["config"] == "default" else f"PREP · {overrides}"
     return "\n".join((
         first,
@@ -104,11 +136,13 @@ def table(card, out):
         "| --- | --- |",
         f'| Session start | {card["scenario"]["shape"]}, target stored {starts["target_store_rows"]}, '
         f'host list {starts["host_list_rows"]}, hidden {starts["hidden_rows"]}, copies {starts["cold_bind_copies"]} |',
-        f'| Kept in store | lost {lost}, changed {changed}, duplicated {duplicates} '
+        f'| Kept in store | lost {totals["lost"]}, changed {totals["changed"]}, duplicated {duplicates} '
         f'(cold-bind copies {store["cold_bind_copies"]}, scored duplicates {store["duplicated"]}); '
-        f'payloads lost {payloads_lost}, changed {payloads_changed}; '
+        f'payloads lost {totals["payloads_lost"]}, changed {totals["payloads_changed"]}; '
         f'scored rows added {store["rows_added"]}, new host rows {store["new_host_rows"]}, '
-        f'difference {store["rows_added_minus_new_host_rows"]:+d}; restarts: {restart_counts} |',
+        f'difference {store["rows_added_minus_new_host_rows"]:+d}; {limit_status}; '
+        f'restarts {sum(restarts.values())} (build {restarts["build"]}, score start {restarts["score"]}); '
+        f'windows: {window_counts} |',
         "| Kept in view | not built yet |",
         "| Prompt valid | not built yet |",
         "| Used correctly | empty on a quick run |",
