@@ -44,7 +44,7 @@ def test_reference_diagnostic_choices():
 
 
 @pytest.mark.parametrize("key,removal", (
-    ("LCM_DEFERRED_MAINTENANCE_ENABLED", "v0.31.0"),
+    ("LCM_DEFERRED_MAINTENANCE_ENABLED", "v0.33.0"),
 ))
 def test_reference_deprecation_warning_bytes(monkeypatch, key, removal):
     for name in tuple(config.os.environ):
