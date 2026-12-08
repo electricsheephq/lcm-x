@@ -264,9 +264,11 @@ def _run_passes(writer, view, shape, mode, conversation, caplog):
     print("\nCELL3360 " + json.dumps({"cell": shape, "mode": mode, "before": initial_frontier, "passes": passes}))
     assert all(item["original_rows_unchanged"] for item in passes)
     if shape == "assistant" and mode != "on":
-        # The base can store the synthetic system and summary rows on retry.
+        # #3425 (known, pre-existing on b9c8af3a): the retried pass stores the
+        # synthetic system prompt and the summary head as message rows. Pinned
+        # exactly; when #3425 is fixed this becomes `added == []`.
         added = [(row["role"], row["content"]) for row in _rows(writer) if row["store_id"] > before[-1][0]]
-        assert added in ([], [(view[i]["role"], view[i]["content"]) for i in (0, 2)])
+        assert added == [(view[i]["role"], view[i]["content"]) for i in (0, 2)]
     else:
         assert all(item["rows_added"] == 0 for item in passes)
     skipped = any(item["skip"] for item in passes)
