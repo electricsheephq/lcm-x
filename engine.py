@@ -66,6 +66,7 @@ from .escalation import (
     UnattributedRescueRefused,
     _summary_model_chain,
     closed_summary_route_status,
+    set_summary_thinking,
     summarize_with_escalation,
     summary_route_available,
     verbatim_source,
@@ -774,6 +775,7 @@ class LCMEngine(
         self._ingest_lock_records = deque(maxlen=512)
         self._ingest_lock_totals = Counter()
         self._config = config or LCMConfig.from_env()
+        set_summary_thinking(self._config.summary_thinking)
         # None is turn start. An empty ID denotes a direct response from a host without turn IDs.
         self._turn_start_defer_mid_turn_id: str | None = None
         self._turn_start_defer_logged = False
