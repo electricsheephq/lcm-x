@@ -114,6 +114,7 @@
    "sqlite_util.py",
    "store.py",
    "store_complete.py",
+   "stuck_window.py",
    "summary_attempt.py",
    "summary_input_clip.py",
    "summary_outcome.py",
@@ -310,7 +311,8 @@
     "lifecycle_state.py",
     "engine.py",
     "compress_run.py",
-    "fresh_tail.py"
+    "fresh_tail.py",
+    "stuck_window.py"
    ],
    "symbols": [
     "compress",
