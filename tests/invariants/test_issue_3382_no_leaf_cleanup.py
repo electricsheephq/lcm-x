@@ -478,3 +478,54 @@ def test_following_pass_publishes_after_no_leaf(tmp_path, monkeypatch, caplog, u
         assert _frontier(engine) > before[1]
         assert _snapshot(engine)[0] == before[0]
         assert published["quarantine_placeholder"] and not published["raw_loop"]
+
+
+@pytest.mark.parametrize("mode", ["off", "unset"])
+@pytest.mark.parametrize("shape", ["plain", "blank", "api", "reasoning", "trailing"])
+def test_cleaned_exit_keeps_every_tool_result(tmp_path, monkeypatch, caplog, shape, mode):
+    """#3382 review: the trim never returns a tool call without its result.
+
+    The second sibling result is a recorded ignored-dependent reply. An empty,
+    API-only or reasoning-only assistant row may sit between the results, or a
+    plain reply may follow them. The base keeps every result; so must the
+    cleaned exit after a skipped head.
+    """
+    if mode == "unset":
+        monkeypatch.delenv("LCM_HOST_MESSAGE_UID", raising=False)
+    else:
+        monkeypatch.setenv("LCM_HOST_MESSAGE_UID", mode)
+    monkeypatch.setattr(host_uid_emit, "_host_uid_capability", True)
+    monkeypatch.setattr(lcm_engine, "summarize_with_escalation",
+                        lambda **kwargs: ("Condensed history.\nExpand for details about: prior turns", 1))
+    caplog.set_level(logging.INFO, logger="hermes_lcm")
+    tail = _stamped_turn("session-end", 230, tool=True)[:-1]
+    tail[1]["tool_calls"].append({**tail[1]["tool_calls"][0], "id": "call_second"})
+    tail[2]["content"] = "HEARTBEAT first result"
+    if shape in ("blank", "api", "reasoning"):
+        noise = {"role": "assistant", "content": "", "timestamp": 230.75}
+        if shape == "api":
+            noise["api_content"] = "opaque"
+        elif shape == "reasoning":
+            noise["content"] = [{"type": "thinking", "thinking": "checking"}]
+        tail.append(noise)
+    tail.append({"role": "tool", "tool_call_id": "call_second", "content": "Second result", "timestamp": 231})
+    if shape == "trailing":
+        tail.append({"role": "assistant", "content": "Done.", "timestamp": 232})
+    with _stale_head(tmp_path, monkeypatch, caplog, tail, ignore_heartbeat=True) as (engine, view, _added):
+        with _engine(tmp_path, fresh_tail_count=1, prefix_target=2000, ignore_heartbeat=True) as producer:
+            with monkeypatch.context() as patch:
+                patch.setattr(producer, "_summarize_leaf_chunk_with_rescue", _exhaust_leaf_budget)
+                producer.compress(deepcopy([*view, {"role": "user", "content": "More", "timestamp": 244}]),
+                                  current_tokens=2000)
+            assert producer._load_generated_ignored_dependent_reply_records()
+        before = _rows(engine)
+        returned, attempts = _stop_before_leaf(engine, deepcopy(view), monkeypatch, caplog)
+        middle = _rows(engine)
+        engine.ingest([*deepcopy(view), FOLLOW.copy()])
+        after = _rows(engine)
+        assert True in attempts
+        assert before == middle[:len(before)] and middle == after[:len(middle)]
+        calls = {call["id"] for row in returned for call in row.get("tool_calls") or []}
+        results = {row["tool_call_id"] for row in returned if row.get("role") == "tool"}
+        assert calls <= results, calls - results
+        assert after[-1]["content"] == FOLLOW["content"]
