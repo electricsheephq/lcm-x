@@ -7155,16 +7155,18 @@ class LCMEngine(
         if descriptor is None or (descriptor.get("engine_uid") is not None
                                   and descriptor["engine_uid"] != metadata["message_uid"]):
             return None
-        frontier = int(self._last_compacted_store_id or 0)
-        sources = self._store.find_session_rows_by_content(self._session_id, "user", content, frontier, limit=2)
-        if len(sources) != 1 or sources[0].get("conversation_id") != self._conversation_id:
-            return None
-        source = sources[0]
-        identity = self._message_replay_identity(row, strip_carrier=False)
-        if (not _has_lossy_redacted_identity(identity)
-                and identity == self._message_replay_identity(source, stored_row=True, strip_carrier=False)):
+        if self._matches_stored_objective_source(row, int(self._last_compacted_store_id or 0)):
             return index
         return None
+
+    def _matches_stored_objective_source(self, row, frontier: int) -> bool:
+        """Prove that the objective body is one covered user row in this conversation."""
+        sources = self._store.find_session_rows_by_content(self._session_id, "user", row["content"], frontier, limit=2)
+        if len(sources) != 1 or sources[0].get("conversation_id") != self._conversation_id:
+            return False
+        identity = self._message_replay_identity(row, strip_carrier=False)
+        return (not _has_lossy_redacted_identity(identity)
+                and identity == self._message_replay_identity(sources[0], stored_row=True, strip_carrier=False))
 
     def _remap_cursor_through_host_merge(self, messages, proof) -> Optional[int]:
         """Re-index the post-compress cursor after the host merged scaffold rows.
