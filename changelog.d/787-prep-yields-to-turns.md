@@ -1,2 +1,0 @@
-- Changed: Background leaf preparation yields to active turns and foreground compaction, and logs per-call token estimates, duration and outcome.
-- Changed: Quota and billing refusals pause background leaf preparation across the profile for the configured summary spend backoff.
