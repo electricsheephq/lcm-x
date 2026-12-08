@@ -69,6 +69,7 @@ from .reconcile import (
     _COMPACTION_COMMIT_PROOF_METADATA_PREFIX,
     _COMPACTION_COMMIT_PROOF_VERSION,
     _COMPACTION_COMMIT_PROOF_WIRE_VERSION,
+    _PRESERVED_OBJECTIVE_CONTEXT_PREFIX,
     _carrier_emission_key,
     _commit_proof_identity_digest,
     _emitted_user_replay_digest,
@@ -82,6 +83,7 @@ from .reconcile import (
 from .sanitize import _clean_active_assistant_message, _contains_sensitive_redaction
 from .sqlite_util import PhaseSqlTrace, _is_sqlite_locked_error
 from .store_complete import _UID_COPY_SOURCES, _UID_DROP_INPUT, _UidDropState
+from .summary_prefix import _LCM_SUMMARY_PART_HEADER_RE
 from .survival_fit import _RECOVERY_THRESHOLD_SHARE
 from .tokens import count_message_tokens, count_messages_tokens, count_tokens
 
@@ -4248,9 +4250,9 @@ class CompactionMixin:
             if (scope := _UID_DROP_INPUT.get()) is not None and scope.owner is not self:
                 scope = None
             if keep_host_view:
-                # The selection retry never published a leaf. Keep the host's
-                # head and the cursor established for the original input.
-                state.working_messages = state.pressure_messages = messages
+                # The retry never published a leaf. Clean the ingest replay
+                # with its summary head still attached.
+                state.working_messages = state.pressure_messages = state.replay_messages
                 state.dropped_replayed_scaffold_messages = state.resumed_prefix = False
             elif scope is not None and scope.uid_trimmed:
                 if scope.legacy_replay is not None and scope.matches_binding() and not state.force_overflow:
@@ -4310,9 +4312,10 @@ class CompactionMixin:
             active_context_messages = self._drop_preexisting_generated_ignored_dependent_eof_replies(
                 state.working_messages,
                 state.preexisting_dependent_reply_records,
+                **({"paired_host_view": messages} if keep_host_view else {}),
             )
             adopted_assembly_cap = None
-            kept_host_view = keep_host_view or (  # #2854; under the uid mode the base's replay decision below stays
+            kept_host_view = (  # #2854; under the uid mode the base's replay decision below stays
                 (not uid_recognition_enabled(self) or uid_base)
                 and state.dropped_replayed_scaffold_messages and not state.pre_leaf_condensation_passes
                 and not (state.resumed_prefix or state.ingest_cleanup_changed_active_context
@@ -4363,6 +4366,8 @@ class CompactionMixin:
                         scope, adopt_before_stop=scope.adopt_before_stop,
                     ),
                 )
+                if keep_host_view and sanitized_messages == messages:
+                    sanitized_messages = messages
                 if restored_uid_trim and scope.matches_binding():
                     self._ingest_cursor = len(sanitized_messages)
             if uid_base:
@@ -5170,19 +5175,39 @@ class CompactionMixin:
         entry, identity = (registry or {}).get(id(head), (None, None))
         uid, content = head.get("message_uid"), head.get("content")
         if (entry is None or entry.generated_span is not None or identity is None
-                or not isinstance(uid, str) or not uid or not isinstance(content, str)
+                or not isinstance(uid, str) or not uid
                 or head.get("role") != "user"
                 or any(head.get(key) for key in (
                     "api_content", "name", "tool_calls", "tool_call_id", "store_id", "_absorbed_message_uids",
                 ))):
             return False
-        end, nodes = self._verified_lcm_summary_prefix(content)
-        if end != len(content) or not self._conversation_id or self._is_registered_folded_tail_message(head):
+        if isinstance(content, list) and all(_part_type(part) in _TEXT_PART_TYPES for part in content):
+            content = text_content_for_pattern_matching(content)
+        if not isinstance(content, str) or not self._conversation_id or self._is_registered_folded_tail_message(head):
             return False
+        frontier = self._store_complete_frontier()
+        objective_prefix = _PRESERVED_OBJECTIVE_CONTEXT_PREFIX + "\n"
+        if content.startswith(objective_prefix):
+            separator = "\n\n---\n\n"
+            for header in _LCM_SUMMARY_PART_HEADER_RE.finditer(content, len(objective_prefix) + len(separator)):
+                cut = header.start() - len(separator)
+                if not content.startswith(separator, cut):
+                    continue
+                objective = {"role": "user", "content": content[len(objective_prefix):cut]}
+                suffix = content[header.start():]
+                end, nodes = self._verified_lcm_summary_prefix(suffix)
+                if end == len(suffix) and self._matches_stored_objective_source(objective, frontier):
+                    break
+            else:
+                return False
+        else:
+            end, nodes = self._verified_lcm_summary_prefix(content)
+            if end != len(content):
+                return False
         covered = self._dag.coverage_end(
             nodes, conversation_id=self._conversation_id, session_id=self._session_id,
         )
-        if not covered or covered > self._store_complete_frontier():
+        if not covered or covered > frontier:
             return False
         bindings = {}
         self._host_uid_engine_uids({uid}, bound_uids=bindings)
