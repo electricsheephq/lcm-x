@@ -347,7 +347,8 @@
     "engine.py",
     "fresh_tail.py",
     "head_copy.py",
-    "summary_prefix.py"
+    "summary_prefix.py",
+    "stuck_window.py"
    ],
    "symbols": [
     "StoreCompleteMixin",
@@ -635,7 +636,8 @@
     "store.py",
     "sqlite_session.py",
     "engine.py",
-    "config.py"
+    "config.py",
+    "stuck_window.py"
    ],
    "symbols": [
     "_run_sqlite_write_with_snapshot_retry",
@@ -667,7 +669,8 @@
     "leaf_prep.py",
     "tokens.py",
     "config.py",
-    "tests/**/test_issue_*deadline*.py"
+    "tests/**/test_issue_*deadline*.py",
+    "stuck_window.py"
    ],
    "symbols": [
     "ForegroundEstimates",
