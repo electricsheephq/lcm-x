@@ -2904,6 +2904,14 @@ def _acquire_embedding_backfill_lease(
         raise
 
 
+def _embedding_inflight_count_rows(conn, identity_hash, eligible=""):
+    return conn.execute(
+        "SELECT state, lease_id, generation, COUNT(*) FROM lcm_embedding_backfill_inflight "
+        "WHERE identity_hash=? AND state IN ('claimed','dispatched','uncertain') " + eligible + " GROUP BY state, lease_id, generation",
+        (identity_hash,),
+    )
+
+
 def _embedding_inflight_counts(conn, identity_hash, rows=None, *, eligible="") -> tuple[int, int]:
     """Count unsent claims as in flight; split dispatches by live lease ownership."""
     try:
@@ -2915,11 +2923,7 @@ def _embedding_inflight_counts(conn, identity_hash, rows=None, *, eligible="") -
         owner = (None, None)
     if rows is None:
         try:
-            rows = conn.execute(
-                "SELECT state, lease_id, generation, COUNT(*) FROM lcm_embedding_backfill_inflight "
-                "WHERE identity_hash=? AND state IN ('claimed','dispatched','uncertain') " + eligible + " GROUP BY state, lease_id, generation",
-                (identity_hash,),
-            )
+            rows = _embedding_inflight_count_rows(conn, identity_hash, eligible)
         except sqlite3.OperationalError:
             return (0, 0)
     counts = [0, 0]

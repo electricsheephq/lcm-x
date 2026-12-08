@@ -249,12 +249,17 @@ def _embedding_backlog_label(
 
     # In-flight rows are not pending; a provider failure after dispatch
     # leaves them uncertain until an operator `--retry-uncertain` run.
-    try:
-        counts = command._embedding_inflight_counts(conn, identity)
-    except sqlite3.OperationalError:
-        if strict:
-            raise
-        counts = (0, 0)
+    if strict:
+        table_exists = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='lcm_embedding_backfill_inflight'"
+        ).fetchone() is not None
+        rows = command._embedding_inflight_count_rows(conn, identity) if table_exists else ()
+        counts = command._embedding_inflight_counts(conn, identity, rows=rows)
+    else:
+        try:
+            counts = command._embedding_inflight_counts(conn, identity)
+        except sqlite3.OperationalError:
+            counts = (0, 0)
     parts = [f"{label} {count}" for label, count in zip(("in flight", "uncertain"), counts) if count]
     return f"{pending} ({', '.join(parts)})" if parts else str(pending)
 

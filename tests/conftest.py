@@ -8,6 +8,7 @@ import fnmatch
 import os
 import sys
 import importlib.util
+from datetime import datetime, timezone
 from pathlib import Path
 
 from tests.phase0_hygiene import product_env_keys
@@ -88,6 +89,23 @@ def _check_real_host_environment(request):
     changes = _real_host_environment_changes(before, dict(os.environ))
     if changes:
         pytest.fail(f"{request.node.nodeid} leaked host environment: {', '.join(changes)}")
+
+
+@pytest.fixture
+def rollup_clock(monkeypatch):
+    from hermes_lcm import rollup_builder, rollup_store
+
+    # Friday: three- and four-day-old leaves are in the still-open ISO week.
+    clock = [datetime(2026, 7, 17, 12, tzinfo=timezone.utc)]
+
+    class FrozenDateTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return clock[0].astimezone(tz)
+
+    monkeypatch.setattr(rollup_builder, "datetime", FrozenDateTime)
+    monkeypatch.setattr(rollup_store, "datetime", FrozenDateTime)
+    return clock
 
 
 @pytest.fixture(params=[False, pytest.param(True, marks=pytest.mark.latency, id="latency")], ids=["correctness", "latency"])
