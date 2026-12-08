@@ -354,6 +354,29 @@ def _condensation_source_text(nodes) -> str:
     return "\n\n---\n\n".join(node.summary for node in nodes)
 
 
+def _condensation_source(nodes) -> tuple[str, int]:
+    return _condensation_source_text(nodes), sum(node.token_count for node in nodes)
+
+
+def _condensation_summary_args(nodes, config, focus_topic, *, source=None) -> dict:
+    text, source_tokens = _condensation_source(nodes) if source is None else source
+    return dict(
+        text=text,
+        source_tokens=source_tokens,
+        token_budget=max(1000, int(source_tokens * 0.40)),
+        depth=nodes[0].depth + 1,
+        model=config.summary_model,
+        fallback_models=config.summary_fallback_models,
+        reasoning_effort=config.summary_reasoning_effort,
+        l2_budget_ratio=config.l2_budget_ratio,
+        l3_truncate_tokens=config.l3_truncate_tokens,
+        focus_topic=focus_topic or "",
+        custom_instructions=config.custom_instructions,
+        prompt_version=getattr(config, "summary_prompt_version", 1),
+        verbatim_small_source=True,  # #605 F2
+    )
+
+
 def _visible_reply_text(message: Any) -> str:
     """#1162: the stripped text of a row Hermes' reply anchor treats as the visible reply, else ''."""
     if not isinstance(message, dict) or message.get("role") != "assistant" or message.get("tool_calls"):
@@ -2755,7 +2778,11 @@ class LCMEngine(
             leaf_prep.discard(store.db_path)
 
     def _prepare_leaves_after_turn(self, history) -> None:
-        """#787 (default off): after a completed turn's ingest, enqueue one background leaf preparation (O(1))."""
+        """Enqueue background preparation after ingest (#787, default off).
+
+        With merge planning enabled, read the frontier once per enqueue and select only
+        when the frontier, cached leaves or sweep target changed.
+        """
         if not getattr(self._config, "background_leaf_prep_enabled", False):
             return
         try:
@@ -11713,6 +11740,8 @@ class LCMEngine(
         focus_topic: Optional[str] = None,
         deadline: Optional[float] = None,
         force_overflow: bool = False,
+        admit_uncached: Callable[[], str] | None = None,
+        lookup_stop_reason: str = "",
     ) -> tuple[int, int, int] | None:
         """Persist one same-depth condensation and return source/output tokens and level."""
         if not nodes:
@@ -11720,40 +11749,46 @@ class LCMEngine(
         depth = nodes[0].depth
         if any(node.depth != depth for node in nodes):
             raise ValueError("condensation requires same-depth summary nodes")
-        combined_text = _condensation_source_text(nodes)
-        source_tokens = sum(node.token_count for node in nodes)
-        token_budget = max(1000, int(source_tokens * 0.40))
-        timeout_seconds = self._config.summary_timeout_ms / 1000
-        budget = self._foreground_call_budget()
-        if budget is not None:  # #605: the chain caps each attempt; refuse here before any work
-            budget.admit(self._primary_summary_route())
-        elif deadline is not None:
-            remaining_seconds = deadline - time.monotonic()
-            if remaining_seconds < _THRESHOLD_FULL_SWEEP_MIN_CALL_SECONDS:
-                raise SweepBudgetExhausted("threshold full sweep time budget exhausted")
-            timeout_seconds = min(timeout_seconds, remaining_seconds)
+        combined_text, source_tokens = _condensation_source(nodes)
+        prepared = None
+        if self._config.background_merge_prep_enabled:
+            merge_key = (self._store.db_path, self._conversation_id)
+            if leaf_prep._LEAF_PREP.has_cached_merge(*merge_key):
+                try:
+                    prepared = leaf_prep._LEAF_PREP.matching_merge(
+                        *merge_key, nodes, self._summary_frontier_nodes(), self._config,
+                    )
+                except Exception as exc:
+                    if lookup_stop_reason and _is_sqlite_locked_error(exc):
+                        raise SweepBudgetExhausted(reason=lookup_stop_reason) from exc
+                    raise
         provenance: dict[str, str] = {}
-        summary_text, level = summarize_with_escalation(
-            text=combined_text,
-            source_tokens=source_tokens,
-            token_budget=token_budget,
-            depth=depth + 1,
-            model=self._config.summary_model,
-            fallback_models=self._config.summary_fallback_models,
-            reasoning_effort=self._config.summary_reasoning_effort,
-            circuit_breaker=self._summary_circuit_breaker,
-            spend_guard=self._summary_spend_guard,
-            timeout=timeout_seconds,
-            l2_budget_ratio=self._config.l2_budget_ratio,
-            l3_truncate_tokens=self._config.l3_truncate_tokens,
-            focus_topic=focus_topic or "",
-            custom_instructions=self._config.custom_instructions,
-            prompt_version=getattr(self._config, "summary_prompt_version", 1),
-            provenance=provenance,
-            **({"budget": budget} if budget is not None else
-               {"deadline": deadline} if deadline is not None else {}),  # #666/#605: every attempt
-            verbatim_small_source=True,  # #605 F2
-        )
+        if prepared is not None:
+            summary_text, level = prepared.summary, prepared.level
+            provenance["model"] = prepared.model
+        else:
+            if admit_uncached is not None and (reason := admit_uncached()):
+                raise SweepBudgetExhausted(reason=reason)
+            timeout_seconds = self._config.summary_timeout_ms / 1000
+            budget = self._foreground_call_budget()
+            if budget is not None:  # #605: the chain caps each attempt; refuse here before any work
+                budget.admit(self._primary_summary_route())
+            elif deadline is not None:
+                remaining_seconds = deadline - time.monotonic()
+                if remaining_seconds < _THRESHOLD_FULL_SWEEP_MIN_CALL_SECONDS:
+                    raise SweepBudgetExhausted("threshold full sweep time budget exhausted")
+                timeout_seconds = min(timeout_seconds, remaining_seconds)
+            summary_text, level = summarize_with_escalation(
+                **_condensation_summary_args(
+                    nodes, self._config, focus_topic, source=(combined_text, source_tokens),
+                ),
+                circuit_breaker=self._summary_circuit_breaker,
+                spend_guard=self._summary_spend_guard,
+                timeout=timeout_seconds,
+                provenance=provenance,
+                **({"budget": budget} if budget is not None else
+                   {"deadline": deadline} if deadline is not None else {}),  # #666/#605: every attempt
+            )
         if self._compress_binding_changed() or self._compaction_is_closing():
             return None
         # #1012 F4: a content-filtered group keeps its level 3 truncation, so condensation progresses
@@ -11793,6 +11828,8 @@ class LCMEngine(
             logger.info("LCM condensation publication rejected: reason=%s", exc.reason)
             raise
         self._invalidate_rollups_for_published_node(condensed_node)
+        if prepared is not None:
+            leaf_prep._LEAF_PREP.merge_published(*merge_key, prepared)
         return source_tokens, summary_tokens, level
 
     def _summary_frontier_nodes(self) -> List[SummaryNode]:
@@ -11815,9 +11852,12 @@ class LCMEngine(
         return count_message_tokens({"role": "user", "content": "\n\n---\n\n".join(parts)}) if parts else 0
 
     def _select_threshold_sweep_condensation_group(self) -> List[SummaryNode]:
+        return self._select_sweep_condensation_group(self._summary_frontier_nodes())
+
+    def _select_sweep_condensation_group(self, frontier: List[SummaryNode]) -> List[SummaryNode]:
         """Prefer the shallowest routine depth (heaviest under prefix pressure), then bounded pressure condensation."""
         by_depth: dict[int, list[SummaryNode]] = {}
-        for node in self._summary_frontier_nodes():
+        for node in frontier:
             by_depth.setdefault(node.depth, []).append(node)
         if not by_depth:
             return []
@@ -11851,6 +11891,18 @@ class LCMEngine(
                 return nodes[: min(fanin, len(nodes))]
         return []
 
+    def _summary_sweep_target_tokens(self) -> int:
+        target = int(self._config.summary_prefix_target_tokens)
+        if target <= 0:
+            if self._config.summary_prefix_target_ratio > 0 and self.context_length > 0:
+                target = int(self._config.summary_prefix_target_ratio * self.context_length)
+            else:
+                target = int(self._config.leaf_chunk_tokens)
+                if self.threshold_tokens > 0:
+                    # Keep a small window's summary prefix from filling the threshold (rc3).
+                    target = min(target, int(self.threshold_tokens * compaction._DEFAULT_SWEEP_TARGET_THRESHOLD_SHARE))
+        return max(1, target)
+
     def _run_threshold_sweep_condensation(
         self,
         *,
@@ -11859,28 +11911,70 @@ class LCMEngine(
         deadline: float,
         focus_topic: Optional[str] = None,
         on_stored: Callable[[int, int], None] | None = None,
+        on_cached_merge: Callable[[], None] | None = None,
+        cached_only: bool = False,
+        count_as_progress: bool = True,
     ) -> tuple[int, str]:
-        """Condense an oversized summary frontier within the remaining sweep budget."""
+        """Condense an oversized frontier, optionally publishing only prepared merges."""
         passes = 0
-        while self._summary_frontier_tokens() > target_tokens:
-            if passes >= pass_budget:
-                return passes, "pass_budget_exhausted"
+        foreground_passes = 0
+
+        def foreground_stop_reason() -> str:
+            if foreground_passes >= pass_budget:
+                return "pass_budget_exhausted"
             if time.monotonic() >= deadline:
-                return passes, "time_budget_exhausted"
+                return "time_budget_exhausted"
             if self._summary_route_stop_applies(False):
-                return passes, "summary_route_unavailable"  # #628: no level 3 node while the circuit is open
-            group = self._select_threshold_sweep_condensation_group()
-            if not group:
-                return passes, "no_same_depth_condensation_group"
+                return "summary_route_unavailable"  # #628: no level 3 node while the circuit is open
+            return ""
+
+        def admit_uncached() -> str:
+            nonlocal used_cached
+            used_cached = False
+            return "no_prepared_merge" if cached_only else foreground_stop_reason()
+
+        def stop_without_group() -> str:
+            leaf_prep._LEAF_PREP.matching_merge(
+                self._store.db_path, self._conversation_id, (), self._summary_frontier_nodes(), self._config)
+            return "" if cached_only else foreground_stop_reason()
+
+        while self._summary_frontier_tokens() > target_tokens:
+            cached = cached_only or (
+                self._config.background_merge_prep_enabled and leaf_prep._LEAF_PREP.has_cached_merge(
+                    self._store.db_path, self._conversation_id)
+            )
+            stop_at_entry = "" if cached_only else foreground_stop_reason()
+            if not cached and stop_at_entry:
+                return passes, stop_at_entry
+            try:
+                group = self._select_threshold_sweep_condensation_group()
+                if not group:
+                    reason = stop_without_group() if cached else ""
+                    return passes, reason or "no_same_depth_condensation_group"
+            except Exception as exc:
+                if cached and _is_sqlite_locked_error(exc):
+                    if stop_at_entry:
+                        return passes, stop_at_entry
+                    setattr(exc, "lcm_completed_condensation_passes", passes)
+                raise
+            used_cached = cached
+            looking_up = cached
             try:
                 with self._condensation_in_flight(group) as fresh:
                     if fresh is None:
+                        if cached_only:
+                            return passes, "no_prepared_merge"
+                        if cached and (reason := stop_without_group()):
+                            return passes, reason
                         continue  # a selected node went away before registration (#667): select again
                     before = self._summary_frontier_tokens()
+                    looking_up = False
                     condensed = self._condense_summary_nodes(
                         fresh,
                         focus_topic=focus_topic,
                         deadline=deadline,
+                        **({"admit_uncached": admit_uncached, "lookup_stop_reason": stop_at_entry}
+                           if cached else {}),
                     )
                     if condensed is None:
                         return passes, "shutdown"
@@ -11892,6 +11986,8 @@ class LCMEngine(
                 return passes, "summary_result_rejected"  # #652: no level 3 node; the group stays on the frontier
             except Exception as exc:
                 if _is_sqlite_locked_error(exc):
+                    if looking_up and stop_at_entry:
+                        return passes, stop_at_entry
                     setattr(exc, "lcm_completed_condensation_passes", passes)
                     raise
                 logger.warning(
@@ -11901,6 +11997,11 @@ class LCMEngine(
                 )
                 return passes, "condensation_error"
             passes += 1
+            if used_cached:
+                if on_cached_merge is not None:
+                    on_cached_merge()
+            else:
+                foreground_passes += 1
             self._no_progress_candidate = False  # #909/#651: a stored condensation is progress
             self._clear_persisted_no_progress_hold()
             hold = self._no_progress_hold
@@ -11908,7 +12009,7 @@ class LCMEngine(
                 self._no_progress_hold = None
                 self._no_progress_local_hold = None
                 self._no_progress_local_hold_conversation = None
-            if (budget := self._foreground_call_budget()) is not None:
+            if (budget := self._foreground_call_budget()) is not None and count_as_progress:
                 budget.progress = budget.progress or "condensation"
             try:
                 after = self._summary_frontier_tokens()
@@ -11918,9 +12019,9 @@ class LCMEngine(
                 raise
             if on_stored is not None:
                 on_stored(before, after)
-                if budget is not None:
+                if budget is not None and not cached_only:
                     deadline = budget.step_deadline
-            if after >= before:
+            if after >= before and not cached_only:
                 return passes, "condensation_no_progress"
         return passes, "summary_prefix_target_reached"
 
