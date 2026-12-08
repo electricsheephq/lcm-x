@@ -84,6 +84,7 @@ from .sanitize import _clean_active_assistant_message, _contains_sensitive_redac
 from .sqlite_util import PhaseSqlTrace, _is_sqlite_locked_error
 from .store_complete import _UID_COPY_SOURCES, _UID_DROP_INPUT, _UidDropState
 from .summary_prefix import _LCM_SUMMARY_PART_HEADER_RE
+from .summary_stamps import message_stamps, summary_policy_context, warn_summary_annotation, with_coverage_line
 from .survival_fit import _RECOVERY_THRESHOLD_SHARE
 from .tokens import count_message_tokens, count_messages_tokens, count_tokens
 
@@ -4665,6 +4666,26 @@ class CompactionMixin:
 
         return compressed
 
+    def _selected_leaf_stamps(self, leaf: _LeafState):
+        """Keep durable source IDs with the input objects through sorting and rescue."""
+        full_map = self._compress_run.store_ids_by_message_id or {}
+        direct = {
+            id(message): full_map.get(id(leaf.sources.get(id(message), message)))
+            for message in leaf.summary_input_chunk
+        }
+        bases = {}
+        if _strict_reset_attribution.get() is not self:
+            self._with_merge_append_bases(
+                list(dict.fromkeys(source_id for source_id in direct.values() if source_id is not None)),
+                set(full_map.values()), bases=bases,
+            )
+        ids_by_message = {
+            identity: [*leaf.anchor_claims.get(identity, ()),
+                       *(row_id for row_id in (source_id, bases.get(source_id)) if row_id is not None)]
+            for identity, source_id in direct.items()
+        }
+        return message_stamps(self._store.connection, ids_by_message)
+
     def _summarize_selected_leaf(
         self, state: _CompressionState, leaf: _LeafState,
         sweep_step_done: Callable[[str, float], float],
@@ -4681,8 +4702,24 @@ class CompactionMixin:
             leaf.level = 0
             leaf.rescue_attempts = 0
         else:
+            stamps = None
+            policy_context = ""
+            if getattr(self._config, "summary_input_stamps", False):
+                try:
+                    stamps = self._selected_leaf_stamps(leaf)
+                except Exception as exc:
+                    warn_summary_annotation("selected leaf stamps", exc)
+                if stamps:
+                    policy_context = summary_policy_context(self._config, merge=False)
+                    if not policy_context:
+                        stamps = None
             if state.no_call_only:
-                serialized, clipped = self._serialize_messages_with_clip(leaf.summary_input_chunk)
+                batch = leaf.summary_input_chunk
+                if stamps and leaf.summary_order:
+                    batch = sorted(batch, key=lambda message: leaf.summary_order[id(message)])
+                serialized, clipped = self._serialize_messages_with_clip(
+                    batch, **({"stamps": [stamps.get(id(message)) for message in batch]} if stamps else {}),
+                )
                 if self._summary_route_stop_applies(state.force_overflow, None if clipped else serialized):
                     state.sweep_stop_reason = "summary_route_unavailable"
                     return "break", None
@@ -4726,7 +4763,8 @@ class CompactionMixin:
                 full_map = self._compress_run.store_ids_by_message_id  # #1147 r1: use the full pass lineage.
                 self._leaf_rescue_admit = lambda chunk: any(anchor_claims.get(id(m)) for m in chunk) or bool(
                     self._get_store_ids_for_messages([sources.get(id(m), m) for m in chunk], full_map))
-                self._leaf_summary_order = leaf.summary_order  # #2007: the serializer reads this leaf in store order
+                # #2007: read the leaf in store order
+                self._set_leaf_summary_hooks(leaf.summary_order, stamps, policy_context)
                 summary_kwargs: dict[str, Any] = {"focus_topic": state.focus_topic}
                 if state.threshold_full_sweep_active:
                     summary_kwargs["deadline"] = state.sweep_deadline
@@ -4762,7 +4800,8 @@ class CompactionMixin:
                     return "break", None
                 raise
             finally:
-                self._leaf_rescue_admit = self._leaf_summary_order = None  # #1147 r1 / #2007: hooks for this call only
+                self._set_leaf_summary_hooks(None)
+                self._leaf_rescue_admit = None  # #1147 r1: hooks for this call only
                 if state.threshold_full_sweep_active:
                     sweep_step_done("summariser", step_started)
             if self._compress_binding_changed() or self._compaction_is_closing():
@@ -4806,6 +4845,15 @@ class CompactionMixin:
                 leaf.selected_raw_len = end if end <= first_unproved else 0
         leaf.remaining_messages = state.working_messages[leaf.leading_anchor_count + leaf.selected_raw_len:]
         earliest_at, latest_at = self._store.get_time_bounds(leaf.source_store_ids)
+        expand_hint = self._extract_expand_hint(leaf.summary_text)
+        if getattr(self._config, "summary_coverage_line", False) and leaf.summary_input_chunk:
+            try:
+                leaf.summary_text = with_coverage_line(
+                    self._store.connection, leaf.source_store_ids, "messages", leaf.summary_text,
+                    getattr(self._config, "summary_time_zone", "UTC"),
+                )
+            except Exception as exc:
+                warn_summary_annotation("leaf coverage line", exc)
         leaf.summary_tokens = count_tokens(leaf.summary_text)
 
         leaf.node = SummaryNode(
@@ -4819,7 +4867,7 @@ class CompactionMixin:
             created_at=time.time(),
             earliest_at=earliest_at,
             latest_at=latest_at,
-            expand_hint=self._extract_expand_hint(leaf.summary_text),
+            expand_hint=expand_hint,
         )
         leaf.published_frontier = (
             max(leaf.consumed_store_ids) if leaf.consumed_store_ids else 0
