@@ -11,6 +11,7 @@ Tracker: #1993 (v0.30.0, "nothing lost"). Status: reviewed; ready for phase P1 (
 ## 1. Problem
 - `messages` has no identity key (store.py:522-540). Exactly-once is an in-memory decision made before the INSERT.
 - The cursor and the in-process proof live in memory only (frontier_state.py:7-16). A cold start rebuilds them by tail matching, and when that fails it re-stores whole batches ("persisted ambiguous delta", reconcile.py:3054-3063).
+- Cold-start tail matching and compaction’s host-to-store map after a restart accept the host’s durable `[screenshot]` text as a replay form when it exactly matches the projection of one stored image result in the current session with the same tool call ID and tool name (#3255). Earlier copies remain in the store, and subsequent cold binds can store them again until compaction covers them.
 - Decision evidence commits apart from the rows: before the INSERT (C1), after it (C2), and with the cursor advance (C3).
 - Unkeyed rows are decided by position. A replace or a merge counts as not-new, so the change is lost (#7).
 - The host uid is shadow only (#643).
