@@ -20,7 +20,6 @@ import hermes_lcm.escalation as escalation_module
 import hermes_lcm.maintenance_scheduler as maintenance_scheduler
 import hermes_lcm.rollup_builder as builder_module
 import hermes_lcm.rollup_periods as periods_module
-import hermes_lcm.rollup_store as store_module
 from tests.timing_helpers import earlier_heap_frozen, returns_while_blocked
 
 from hermes_lcm import recent
@@ -324,20 +323,6 @@ def test_empty_builds_have_zero_store_side_effects(rollup_parts):
     assert build_day(store, dag, config, "empty", date(2026, 7, 15)) is None
     assert build_week(store, dag, config, "empty", date(2026, 7, 13)) is None
     assert store.connection.execute("SELECT COUNT(*) FROM lcm_rollups").fetchone()[0] == 0
-
-
-@pytest.fixture
-def rollup_clock(monkeypatch):
-    clock = [datetime(2026, 7, 17, 12, tzinfo=timezone.utc)]
-
-    class FrozenDateTime(datetime):
-        @classmethod
-        def now(cls, tz=None):
-            return clock[0].astimezone(tz)
-
-    monkeypatch.setattr(builder_module, "datetime", FrozenDateTime)
-    monkeypatch.setattr(store_module, "datetime", FrozenDateTime)
-    return clock
 
 
 def _merge_weekend(dag, scope, friday, sunday, leaves):
