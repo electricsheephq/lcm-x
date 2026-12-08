@@ -1,0 +1,1 @@
+- New: Add a quick compaction scorecard for foreground passes, prepared-leaf decisions, and stored-row integrity.
