@@ -998,7 +998,7 @@ _ENV_CHOICES = {
 
 # Deprecation/removal versions shared by the loader and generated reference.
 ENV_FIELD_DEPRECATIONS: dict[str, tuple[str, str]] = {
-    "deferred_maintenance_enabled": ("v0.30.0", "v0.31.0"),
+    "deferred_maintenance_enabled": ("v0.30.0", "v0.33.0"),
 }
 
 

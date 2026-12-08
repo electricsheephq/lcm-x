@@ -1,0 +1,1 @@
+- Changed: The deprecation warning and the configuration reference for `LCM_DEFERRED_MAINTENANCE_ENABLED` now name v0.33.0 as the removal release. The setting was not removed in v0.31.0 and still works.
