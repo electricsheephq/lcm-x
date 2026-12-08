@@ -1,12 +1,12 @@
 {
-  "source_sha": "d7c1b3c5f22f99fe2ec5908b3cc2556e98b10957",
-  "tooling_sha": "d7c1b3c5f22f99fe2ec5908b3cc2556e98b10957",
+  "source_sha": "b9746528b775c27f3064a9a7cce16ac6fa05cbed",
+  "tooling_sha": "b9746528b775c27f3064a9a7cce16ac6fa05cbed",
   "allowlist_sha256": "83b8bf2418d229639abd5bd72bae468b6263549fa601bb763943864add830f07",
   "builder_version": 2,
   "tooling_dirty": false,
   "readme_omitted_links": [],
   "file_count": 128,
-  "total_bytes": 5418538,
+  "total_bytes": 5418559,
   "files": [
     {
       "path": "LICENSE",
@@ -16,7 +16,7 @@
     {
       "path": "README.md",
       "bytes": 1094,
-      "sha256": "d071092ffd177638d1cb495ffada9b2c78ee20fa63bd86b42e3f883a2d9455c5"
+      "sha256": "fe7f4872db079e8c873192a6937255a8a50d11e1d592b5d1416941577a366cae"
     },
     {
       "path": "__init__.py",
@@ -380,8 +380,8 @@
     },
     {
       "path": "plugin.yaml",
-      "bytes": 887,
-      "sha256": "c396e0c3874c77bfd127e4dcfebb26d15ea5a8bd69bd853bba977daf7af417f0"
+      "bytes": 908,
+      "sha256": "8464bbcd38447441f6a863ed1827822bf92548e80351301bcc224786091641b1"
     },
     {
       "path": "plugin_identity.py",
