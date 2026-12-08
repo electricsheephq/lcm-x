@@ -6,6 +6,15 @@ including the `v1.0.0-beta.*` prereleases, have none. GitHub Releases are publis
 
 ## Unreleased
 
+## v0.31.4 (the plugin manifest lists every hook)
+
+A patch release on v0.31.3 that changes no code: one line of `plugin.yaml`, so that the Hermes plugin catalog can list
+the v0.31.x line.
+
+- Fix: plugin.yaml declares the `post_api_request` hook that the turn-start defer gate registers, so the manifest lists
+  every hook the plugin can register. Hermes reads `provides_hooks` only in its catalog code, so nothing changes at run
+  time (Refs #3407; #3408).
+
 ## v0.31.3 (a session stalled after a re-bind compacts again)
 
 A patch release on v0.31.2 with one fix, on the default compaction path.

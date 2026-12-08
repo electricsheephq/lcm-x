@@ -141,11 +141,12 @@ copy-paste setups per agent type. Externalization and temporal rollups are on by
 ## Project status
 
 This tree is
-[`v0.31.3`](https://github.com/electricsheephq/lcm-x/releases/tag/v0.31.3)
-(plugin `hermes-lcm-x`, engine `lcm-x`), a patch release on [`v0.31.2`](https://github.com/electricsheephq/lcm-x/releases/tag/v0.31.2),
-first tagged as the `v0.31.3-rc1` release candidate. The [releases page](https://github.com/electricsheephq/lcm-x/releases) marks the latest stable release.
-It carries one fix: a session that stopped compacting after a re-bind, with every pass refused for
-`selected leaf chunk lacks raw store lineage`, compacts again (#3248).
+[`v0.31.4`](https://github.com/electricsheephq/lcm-x/releases/tag/v0.31.4)
+(plugin `hermes-lcm-x`, engine `lcm-x`), a patch release on [`v0.31.3`](https://github.com/electricsheephq/lcm-x/releases/tag/v0.31.3),
+first tagged as the `v0.31.4-rc1` release candidate. The [releases page](https://github.com/electricsheephq/lcm-x/releases) marks the latest stable release.
+It changes no code: `plugin.yaml` now declares the `post_api_request` hook, so the Hermes plugin catalog can list
+the v0.31.x line (#3407). v0.31.3 carried one fix: a session that stopped compacting after a re-bind, with every
+pass refused for `selected leaf chunk lacks raw store lineage`, compacts again (#3248).
 See [project status](docs/project-status.md) for the release summary,
 the disclosed qualification decisions and current work.
 It requires Hermes 0.21.3 or newer (#1080). It carries
@@ -343,11 +344,11 @@ Expected signals:
 - the normal available-skills index includes `hermes-lcm`; current hosts can
   also resolve the explicit plugin-qualified skill `hermes-lcm-x:hermes-lcm`
 
-Example output for v0.31.3 from a host that registers all 16 tools and lists only LCM-X, with all three opt-in flags enabled:
+Example output for v0.31.4 from a host that registers all 16 tools and lists only LCM-X, with all three opt-in flags enabled:
 
 ```text
 Plugins (1):
-  ✓ hermes-lcm-x v0.31.3 (16 tools)
+  ✓ hermes-lcm-x v0.31.4 (16 tools)
 
 Provider Plugins:
   Context Engine: lcm-x
@@ -500,9 +501,11 @@ separate fleet-migration change owned outside this repository.
 
 The catalog build follows the plugin-catalog admission rules: no self-updater
 (`scripts/update.sh` was removed; catalog installs update only through
-`hermes plugins update hermes-lcm-x`), `provides_hooks` matches what
-`register()` registers (`pre_llm_call`, `post_llm_call`, `subagent_start`,
-`subagent_stop`, all through `ctx.register_hook`), and `hermes plugins validate`
+`hermes plugins update hermes-lcm-x`), `provides_hooks` lists every hook that
+`register()` can register (`pre_llm_call`, `pre_api_request`, `post_api_request`,
+`post_llm_call`, `subagent_start` and `subagent_stop`, all through
+`ctx.register_hook`; `post_api_request` only when the turn-start defer gate is
+set with `LCM_TURN_START_DEFER_CEILING`), and `hermes plugins validate`
 reports the install scanner verdict `safe`: zero `dangerous` and zero `caution`
 (high-severity) findings. Planted-secret fixtures build their PEM markers by
 string concatenation and the bench env captures avoid piping the `env` listing, so test
