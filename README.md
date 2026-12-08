@@ -554,26 +554,28 @@ The catalog build follows the plugin-catalog admission rules: no self-updater
 `register()` can register (`pre_llm_call`, `pre_api_request`, `post_api_request`,
 `post_llm_call`, `subagent_start` and `subagent_stop`, all through
 `ctx.register_hook`; `post_api_request` only when the turn-start defer gate is
-set with `LCM_TURN_START_DEFER_CEILING`). On Hermes v0.23.6, `hermes plugins
-validate` passes on v0.31.4, its security-scan check included, but that check
-reads `caution`, not `safe`. It flagged seven files, none of which the plugin
-loads: `context_exfil` in two docs, `destructive_root_rm` in two workflows,
-`dump_all_env` in a bench script, `python_import_os` in a bench instrument and
-`python_os_environ` in a CI action. Planted-secret fixtures build their PEM
-markers by string concatenation, so test data is not read as a real key.
+set with `LCM_TURN_START_DEFER_CEILING`). The install scanner's verdict is
+`caution`, not `safe`. Its medium-or-higher findings in plugin code are the
+committed baseline in `tests/fixtures/catalog-scanner-findings.json`:
+`proc_access` (high) in `cpu_capacity.py`, the CPU detector's read-only `/proc`
+discovery, and `python_subprocess` (medium) in `inactive_record.py` and
+`runtime_identity.py`. `docs/operations/catalog-payload.md` explains them, and
+the real-host cell fails when a medium-or-higher occurrence is added or removed.
+Planted-secret fixtures build their PEM markers by string concatenation, so test
+data is not read as a real key.
 
-The scanner also lists informational (medium/low) findings:
+The scanner also lists these lower-severity (medium/low) findings:
 
 - `embedded_private_key`, `hardcoded_secret`, `openai_key_leaked` — planted,
   non-functional fixtures in `tests/` that prove redaction and privacy controls.
-- `python_subprocess`, `hex_encoded_string`, `uv_run`, `path_traversal` —
-  benchmark and release-gauntlet harnesses under `bench/` and `benchmarks/`
+- `python_subprocess` (beyond the two baseline files), `hex_encoded_string`,
+  `uv_run`, `path_traversal` — benchmark and release-gauntlet harnesses under `bench/` and `benchmarks/`
   that drive local Hermes runs; not loaded by the plugin.
 - `git_clone`, `unpinned_pip_install`, `dump_all_env` — install/contributor
   docs and CI (`pip install pytest numpy`), plus one doc describing an env
   dump; documentation only.
-- `eval_string`, `proc_access`, `system_passwd_access` — test assertions that
-  such strings are rejected or handled.
+- `eval_string`, `system_passwd_access` — test assertions that such strings are
+  rejected or handled.
 - `oversized_file`, `oversized_bundle`, `too_many_files` — the repository
   ships docs images, large test modules, and benchmark tooling with the plugin.
 - `agent_config_ref`, `hermes_config_ref`, `hardcoded_ip_port` (low) —
