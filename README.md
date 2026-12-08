@@ -554,14 +554,15 @@ The catalog build follows the plugin-catalog admission rules: no self-updater
 `register()` can register (`pre_llm_call`, `pre_api_request`, `post_api_request`,
 `post_llm_call`, `subagent_start` and `subagent_stop`, all through
 `ctx.register_hook`; `post_api_request` only when the turn-start defer gate is
-set with `LCM_TURN_START_DEFER_CEILING`), and `hermes plugins validate`
-reports the install scanner verdict `safe`: zero `dangerous` and zero `caution`
-(high-severity) findings. Planted-secret fixtures build their PEM markers by
-string concatenation and the bench env captures avoid piping the `env` listing, so test
-data is not read as a real key or an environment dump.
+set with `LCM_TURN_START_DEFER_CEILING`). On Hermes v0.23.6, `hermes plugins
+validate` passes on v0.31.4, its security-scan check included, but that check
+reads `caution`, not `safe`. It flagged seven files, none of which the plugin
+loads: `context_exfil` in two docs, `destructive_root_rm` in two workflows,
+`dump_all_env` in a bench script, `python_import_os` in a bench instrument and
+`python_os_environ` in a CI action. Planted-secret fixtures build their PEM
+markers by string concatenation, so test data is not read as a real key.
 
-The scanner still lists informational (medium/low) findings; none affects the
-verdict:
+The scanner also lists informational (medium/low) findings:
 
 - `embedded_private_key`, `hardcoded_secret`, `openai_key_leaked` — planted,
   non-functional fixtures in `tests/` that prove redaction and privacy controls.
