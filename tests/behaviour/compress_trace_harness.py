@@ -986,8 +986,9 @@ def leaf_selection_probe(engine: Any, case: Scenario, provider: Any, events: Tra
     if case.setup == "prepared-split":
         assert "host_unit_split" in rejections
     if case.setup == "prepared-input-price-change":
-        assert counts["split_input"] == counts["rerun"] == 1
-        assert not pending_rerun and rejections == ["host_unit_split"]
+        assert counts["matched"] == counts["matched_input"] > 0
+        assert counts["split_input"] == counts["rerun"] == 0
+        assert not pending_rerun and not rejections
     events.append("selection probes " + encoded(counts) + " rejections=" + encoded(rejections))
 
 
@@ -1037,8 +1038,8 @@ def observe(case: Scenario, root: Path) -> Trace:
                     while frame is not None:
                         names.add(frame.f_code.co_name)
                         frame = frame.f_back
-                    # The host reprices one image after matching. Real input
-                    # budgeting then cuts the prepared unit and reruns the pass.
+                    # The host reprices one image after matching. The prepared
+                    # recheck still accepts the same covered rows.
                     if (not changed and "_store_complete_input" in names and "_compress_impl" in names
                             and "_match_prepared_leaf" not in names):
                         changed = True
