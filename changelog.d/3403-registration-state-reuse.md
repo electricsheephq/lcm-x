@@ -1,0 +1,1 @@
+- Fix: Status and doctor show embedding catch-up on a fresh store when a remembered setup is checked before the store has a profile table, and such a store registers on its first maintenance pass instead of being held back on every pass. The other changes cover test isolation and regressions (#3403).
