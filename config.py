@@ -14,6 +14,7 @@ from functools import lru_cache
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 try:
     import yaml
@@ -1031,6 +1032,9 @@ ENV_FIELD_SPECS: tuple[_EnvFieldSpec, ...] = (
     _EnvFieldSpec("reserve_tokens_floor", "LCM_RESERVE_TOKENS_FLOOR", int),
     _EnvFieldSpec("custom_instructions", "LCM_CUSTOM_INSTRUCTIONS", str),
     _EnvFieldSpec("summary_prompt_version", "LCM_SUMMARY_PROMPT_VERSION", int),
+    _EnvFieldSpec("summary_input_stamps", "LCM_SUMMARY_INPUT_STAMPS", bool),
+    _EnvFieldSpec("summary_coverage_line", "LCM_SUMMARY_COVERAGE_LINE", bool),
+    _EnvFieldSpec("summary_time_zone", "LCM_SUMMARY_TIME_ZONE", str),
     _EnvFieldSpec("extraction_enabled", "LCM_EXTRACTION_ENABLED", bool),
     _EnvFieldSpec("extraction_model", "LCM_EXTRACTION_MODEL", str),
     _EnvFieldSpec("extraction_output_path", "LCM_EXTRACTION_OUTPUT_PATH", str),
@@ -1625,6 +1629,7 @@ class LCMConfig:
     leaf_target_max_tokens: int = 2_000
     # Summariser prompt version (#646): 1 = original prompts and 2x output
     # ceiling; 2 = v2 prompts, focus directives in the policy, 3x ceiling.
+    # 4 = historical-event phrasing with the original 2x ceiling.
     summary_prompt_version: int = 1
     # #787 slice 1: prepare leaf summaries off-turn and publish them at the threshold crossing (default off).
     background_leaf_prep_enabled: bool = False
@@ -1653,7 +1658,22 @@ class LCMConfig:
     background_merge_prep_enabled: bool = False
     embedding_auto_catchup_enabled: bool = True
 
+    summary_input_stamps: bool = False
+    summary_coverage_line: bool = False
+    summary_time_zone: str = "UTC"
+
+    @staticmethod
+    def _checked_summary_zone(name: str, warnings: list[str]) -> str:
+        if name != "UTC":
+            try:
+                ZoneInfo(name)
+            except (ValueError, ZoneInfoNotFoundError):
+                warnings.append(f"invalid LCM_SUMMARY_TIME_ZONE={name!r}; using UTC")
+                return "UTC"
+        return name
+
     def __post_init__(self):
+        self.summary_time_zone = self._checked_summary_zone(self.summary_time_zone, self.config_source_warnings)
         self.turn_start_defer_ceiling = _parse_turn_start_defer_ceiling(
             self.turn_start_defer_ceiling, self, "turn_start_defer_ceiling", self.config_source_warnings,
         )
@@ -1877,7 +1897,7 @@ class LCMConfig:
         c.summary_prompt_version, source, warning = _parse_int_env_with_source(
             "LCM_SUMMARY_PROMPT_VERSION", c.summary_prompt_version
         )
-        if c.summary_prompt_version not in (1, 2):
+        if c.summary_prompt_version not in (1, 2, 4):
             warning = f"unsupported env LCM_SUMMARY_PROMPT_VERSION={c.summary_prompt_version!r} ignored; using 1"
             c.summary_prompt_version, source = 1, "default"
         _record("summary_prompt_version", source, warning)
@@ -1933,6 +1953,8 @@ class LCMConfig:
                     f"deprecated: {spec.env_key} is set; this experiment is removed in {removal} (#1246). "
                     "Until then it behaves as before."
                 )
+
+        c.summary_time_zone = c._checked_summary_zone(c.summary_time_zone, config_source_warnings)
 
         # Validate after the scalar loop so the configured survival reserve is available.
         defer_key = "LCM_TURN_START_DEFER_CEILING"

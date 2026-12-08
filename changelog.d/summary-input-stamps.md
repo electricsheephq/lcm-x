@@ -1,0 +1,1 @@
+- New: Opt-in summary input stamps, policy dates, and source coverage lines, plus prompt version 4 for recording rules and requests as dated events.

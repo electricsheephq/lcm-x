@@ -624,7 +624,10 @@ Useful environment variables:
 | `LCM_EXPANSION_MODEL` | summary model / auxiliary | Override `lcm_expand_query` synthesis model |
 | `LCM_EXPANSION_CONTEXT_TOKENS` | `32000` | Context budget used by the auxiliary LLM for `lcm_expand_query` |
 | `LCM_SUMMARY_TIMEOUT_MS` | `120000` | Timeout for one summarization call (inherits `auxiliary.compression.timeout` when that is set); the foreground time budget can cut a call shorter |
-| `LCM_SUMMARY_PROMPT_VERSION` | `1` | Summariser prompt version: `1` (original prompts) or `2` (opt-in v2 prompts); other values fall back to `1` with a config warning. See [Summary prompt version](#summary-prompt-version) |
+| `LCM_SUMMARY_PROMPT_VERSION` | `1` | Selects version `1`, `2` or `4`. Unsupported values fall back to `1` with a config warning. See [Summary prompt version](#summary-prompt-version) |
+| `LCM_SUMMARY_INPUT_STAMPS` | `false` | Add stored message IDs and times to leaf summary input, and the current date and time to leaf and merge prompt policy. Approximate times use `~`. |
+| `LCM_SUMMARY_COVERAGE_LINE` | `false` | Prefix new leaf and merged summaries with time and ID ranges of their stored source messages. |
+| `LCM_SUMMARY_TIME_ZONE` | `UTC` | IANA time zone for stamps, the prompt date and coverage lines. Unknown or unavailable zones fall back to UTC with a config warning. |
 | `LCM_TEMPORAL_ROLLUPS_ENABLED` | `true` | Enable derived UTC day/week/month summary rollups and their maintenance hooks |
 | `LCM_ROLLUP_DAILY_TARGET_TOKENS` | `5000` | Target size for daily rollup summarization |
 | `LCM_ROLLUP_DAILY_MAX_TOKENS` | `15000` | Hard token ceiling for a daily rollup |
@@ -682,7 +685,11 @@ Version `2` is opt-in: level 1 asks for six fixed headings and exact values, the
 untrusted topical data into the trusted policy (only the topic label stays in the transcript message, tagged
 `<lcm-focus-topic>`), and the output ceiling rises to 3x the budget. The ceiling only applies on routes where the
 host forwards `max_tokens`. The integrity envelope and the `Expand for details about:` closing line are the same
-in both versions. `lcm_status` shows the active value as `summary_prompt_version` (#646).
+in all versions. `lcm_status` shows the active value as `summary_prompt_version` (#646).
+
+Version `4` uses the original 2x output ceiling and asks the summariser to record rules and requests as dated
+events with their stated scope, end and source message IDs. It is designed to be used with
+`LCM_SUMMARY_INPUT_STAMPS=true`, which supplies the dates, IDs and current time.
 
 ### Summary circuit breaker
 

@@ -171,6 +171,8 @@ def route_fingerprint(config) -> str:
             "sensitive_patterns",
         )
     ]
+    if getattr(config, "summary_input_stamps", False):
+        values.extend((True, getattr(config, "summary_time_zone", "UTC")))
     payload = json.dumps(values, ensure_ascii=False, separators=(",", ":"), default=str)
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
@@ -750,6 +752,7 @@ class _LeafPrep:
         )
         from .escalation import summary_route_available
         from .head_copy import is_known_head_copy
+        from .summary_stamps import best_row_time, summary_policy_context, warn_summary_annotation
 
         config = job.config
         if not self._current(job, conn):
@@ -843,6 +846,17 @@ class _LeafPrep:
                 if not unit_end(end):
                     return
             chunk = messages[position:end]
+            policy_context = summary_policy_context(config, merge=False)
+            stamps = {}
+            if policy_context:
+                try:
+                    stamps = {
+                        id(message): (row["store_id"], *best_row_time(row.get("timestamp"), row.get("observed_at")))
+                        for message, row in zip(chunk, rows[position:end])
+                    }
+                except Exception as exc:
+                    warn_summary_annotation("prepared leaf stamps", exc)
+                    policy_context = ""
             # D-6: skip while the live route is open, the foreground guard is short or the own guard is spent
             if not summary_route_available(
                 config.summary_model,
@@ -876,6 +890,7 @@ class _LeafPrep:
                         session_id=job.session_id,
                         externalize_write=False,
                         budget_tokens=budget_tokens,
+                        **({"stamps": [stamps.get(id(message)) for message in batch]} if stamps else {}),
                     ),
                     leaf_target_tokens=lambda tokens: _leaf_target_tokens_for(
                         config, tokens
@@ -890,6 +905,7 @@ class _LeafPrep:
                     ),
                     retry_worthy=_is_retry_worthy_leaf_summary_error,
                     route_key_prefix=ROUTE_KEY_PREFIX,
+                    **({"policy_context": policy_context} if policy_context else {}),
                 )
             except LeafPrepUnavailable:
                 return
