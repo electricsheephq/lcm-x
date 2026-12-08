@@ -514,7 +514,9 @@ A dry run selects whole messages the same way. The two differ when an
 interrupted run left rows claimed: `--apply` recovers those first, and a dry
 run leaves them out. With fill on, the `--apply` report adds `outer_batches`,
 the number of outer batches the run built, including default-sized ones after
-a fallback; `estimated_batches` keeps the default request estimate. A run with
+a fallback and, when a run stops early (its time budget, a shutdown or a lost
+lease), one batch that was built and not sent; `estimated_batches` keeps the
+default request estimate. A run with
 `--retry-uncertain` does not use fill: it sends default batches, and its report
 has no `outer_batches`.
 If Voyage rate-limits a filled request, the run uses default-sized batches for
