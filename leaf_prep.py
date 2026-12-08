@@ -3,9 +3,10 @@
 Turn end (the post_llm_call hook, after its ingest) only enqueues a snapshot: the binding, the durable frontier,
 a copy of the config, the host token count and a ``contextvars.copy_context()``. One daemon thread per process
 runs the jobs, each inside its enqueue-time context. A job never touches the live engine: it opens its own
-read-only SQLite connection, reads the owned rows above the durable frontier (never the fresh tail, never a row
-the foreground would exclude: it stops before one), and summarises one chunk per leaf through the foreground's
+read-only SQLite connection, reads the owned rows above the durable frontier (never the fresh tail), and
+summarises one chunk per leaf through the foreground's
 summariser with that snapshot, its own breaker keys (``prep:``), its own spend guard and no foreground budget.
+Stored preserved context can appear inside a leaf. At a leaf head the worker stops and lets the foreground decide.
 
 Prepared leaves live in a bounded in-memory cache. At the crossing, compress() promotes the longest chain that
 starts at the durable frontier through the fenced publication, re-checking each leaf's coverage digest and route
@@ -23,12 +24,14 @@ import logging
 import re
 import sqlite3
 import threading
+import time
 from collections import Counter, OrderedDict
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from .config import hermes_auxiliary_compression_max_concurrency
+from .dag import SummaryNode
 from .db_bootstrap import select_conversation_range
 from .fresh_tail import resolve_fresh_tail_boundary
 from .message_content import canonical_value, text_content_for_pattern_matching
@@ -37,6 +40,7 @@ from .ingest_protection import (
     redact_sensitive_value,
 )
 from .sidecar_ingest import SIDECAR_SESSION_PREFIX
+from .summary_attempt import is_summary_quota_error
 from .tokens import count_messages_tokens, count_tokens
 
 logger = logging.getLogger(__name__)
@@ -53,8 +57,10 @@ REJECT_REASONS = (
 ROUTE_KEY_PREFIX = "prep:"
 _PER_CONVERSATION = 16
 _PER_PROCESS = 64
+_MERGES_PER_CONVERSATION = 4
 _SCAN_LIMIT = 2000
 _MIN_FOREGROUND_SLOTS = 2
+_TURN_MARK_MAX_SECONDS = 3600
 _ROW_COLUMNS = (
     "store_id, session_id, source, role, content, tool_call_id, "
     "tool_calls, tool_name, timestamp, token_estimate, pinned, conversation_id, "
@@ -90,6 +96,33 @@ class PreparedLeaf:
         return max(self.start_frontier, max(self.covered_store_ids))
 
 
+@dataclass(frozen=True)
+class PreparedMerge:
+    source_ids: tuple[int, ...]
+    source_depth: int
+    source_digest: str
+    route_fingerprint: str
+    summary: str
+    level: int
+    model: str
+
+
+def merge_source_digest(nodes) -> str:
+    """Hash the ordered source IDs and summary text."""
+    pairs = [(node.node_id, node.summary) for node in nodes]
+    return hashlib.sha256(
+        json.dumps(pairs, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+
+
+@dataclass(frozen=True)
+class _MergeSource:
+    node_id: int
+    depth: int
+    summary: str
+    token_count: int
+
+
 @dataclass
 class _Job:
     db_path: str
@@ -109,11 +142,11 @@ class _Job:
     foreground_guard: Any
     context: contextvars.Context = field(repr=False)
     dependent_records: tuple = ()  # the session's marked ignored-dependent replies, read at enqueue
+    merge_plan: tuple[tuple[_MergeSource, ...], ...] = ()
 
     @property
     def key(self) -> tuple:
         return (self.db_path, self.conversation_id)
-
 
 def route_fingerprint(config) -> str:
     """Everything that shapes a leaf's summary except the focus topic, which every pass re-derives (D-4)."""
@@ -185,30 +218,31 @@ _SUMMARY_SCAFFOLD = re.compile(
 )
 
 
-def excluded_from_summary_input(
-    row: Dict[str, Any], session_id: str, dependent_records
-) -> bool:
-    """Review r1 F1: a stored row the leaf loop keeps out of its summary input (a marked ignored-dependent reply,
-    an active-replay placeholder, replay scaffold). Preparation stops before it; read-only and conservative: the
-    foreground decides such rows."""
-    from .compress_run import CompressRun
-    from .placeholder_ledger import PlaceholderLedgerMixin
+def _is_stored_preserved_context(row: Dict[str, Any]) -> bool:
     from .reconcile import (
         _PRESERVED_OBJECTIVE_CONTEXT_PREFIX,
         _PRESERVED_TODO_CONTEXT_PREFIX,
-        ReconcileMixin,
     )
+
+    text = text_content_for_pattern_matching(row.get("content")) or ""
+    return row.get("role") != "tool" and text.lstrip().startswith(
+        (_PRESERVED_OBJECTIVE_CONTEXT_PREFIX, _PRESERVED_TODO_CONTEXT_PREFIX)
+    )
+
+
+def excluded_from_summary_input(
+    row: Dict[str, Any], session_id: str, dependent_records
+) -> bool:
+    """Stop the eligible prefix at a marked ignored-dependent reply, active-replay placeholder or summary scaffold."""
+    from .compress_run import CompressRun
+    from .placeholder_ledger import PlaceholderLedgerMixin
+    from .reconcile import ReconcileMixin
 
     role = str(row.get("role") or "")
     text = text_content_for_pattern_matching(row.get("content")) or ""
     if text.strip().startswith("[LCM active replay placeholder:"):
         return True
-    if role != "tool" and (
-        text.lstrip().startswith(
-            (_PRESERVED_OBJECTIVE_CONTEXT_PREFIX, _PRESERVED_TODO_CONTEXT_PREFIX)
-        )
-        or ("[Expand for details:" in text and _SUMMARY_SCAFFOLD.search(text))
-    ):
+    if role != "tool" and "[Expand for details:" in text and _SUMMARY_SCAFFOLD.search(text):
         return True
     if role not in ("assistant", "tool") or not dependent_records:
         return False
@@ -313,15 +347,46 @@ class _LeafPrep:
         self._condition = threading.Condition()
         self._jobs: "OrderedDict[tuple, _Job]" = OrderedDict()
         self._cache: "OrderedDict[tuple, List[PreparedLeaf]]" = OrderedDict()
+        self._merges: dict[tuple, dict[tuple[int, ...], PreparedMerge]] = {}
+        self._merge_plans: dict[tuple, tuple[tuple, tuple[tuple[_MergeSource, ...], ...]]] = {}
+        self._level_three_merges: dict[tuple, dict[tuple[int, ...], tuple[str, str]]] = {}
         self._generations: Dict[str, int] = {}
         self._worker: Optional[threading.Thread] = None
         self._running = False
         self._call_slot = threading.BoundedSemaphore(1)
+        self._turns: dict[tuple[str, str], float] = {}
+        self._compressing = 0
         # one worker spend guard per profile (Hermes home, store), kept across other profiles' jobs
         self._spend_guards: "OrderedDict[tuple, tuple]" = OrderedDict()
+        self._quota_until: dict[tuple[str, str], float] = {}  # same identities as _spend_guards
         self.counters: Counter = Counter()
 
     # -- turn thread ---------------------------------------------------------------------------------------
+
+    def mark_turn(self, session_id, turn_id=None, *, active=False):
+        with self._condition:
+            if active:
+                now = time.monotonic()
+                self._prune_turns(now)
+                # One turn runs per session: a new turn ends any mark its last turn left. Hermes ends some
+                # turns (an interrupt mid-call, exhausted retries) without post_llm_call or on_turn_complete.
+                for key in [key for key in self._turns if key[0] == session_id]:
+                    del self._turns[key]
+                self._turns[session_id, turn_id] = now + _TURN_MARK_MAX_SECONDS
+            elif turn_id is None:  # session end balances all remaining marks for this session
+                for key in [key for key in self._turns if key[0] == session_id]:
+                    del self._turns[key]
+            else:
+                self._turns.pop((session_id, turn_id), None)
+
+    def _prune_turns(self, now):
+        for key in [key for key, deadline in self._turns.items() if deadline <= now]:
+            del self._turns[key]
+
+    def _foreground_active(self):
+        with self._condition:
+            self._prune_turns(time.monotonic())
+            return bool(self._turns or self._compressing)
 
     def generation(self, db_path: str) -> int:
         with self._condition:
@@ -352,7 +417,69 @@ class _LeafPrep:
                 del self._jobs[key]
             for key in [key for key in self._cache if key[0] == db_path]:
                 self.counters["wasted"] += len(self._cache.pop(key))
+            for key in [key for key in self._merges if key[0] == db_path]:
+                self.counters["dropped_merges"] += len(self._merges.pop(key))
+            for memory in (self._merge_plans, self._level_three_merges):
+                for key in [key for key in memory if key[0] == db_path]:
+                    del memory[key]
             self._condition.notify_all()
+
+    def cache_merge(self, db_path, conversation_id: str, generation: int, merge: PreparedMerge) -> bool:
+        db_path = str(db_path)
+        with self._condition:
+            if merge.level == 3 or generation != self._generations.get(db_path, 0):
+                return False
+            merges = self._merges.setdefault((db_path, conversation_id), {})
+            merges.pop(merge.source_ids, None)
+            merges[merge.source_ids] = merge
+            if len(merges) > _MERGES_PER_CONVERSATION:
+                del merges[next(iter(merges))]
+                self.counters["dropped_merges"] += 1
+            return True
+
+    def has_cached_merge(self, db_path, conversation_id: str) -> bool:
+        with self._condition:
+            return bool(self._merges.get((str(db_path), conversation_id)))
+
+    def matching_merge(self, db_path, conversation_id: str, nodes, frontier, config) -> PreparedMerge | None:
+        key = (str(db_path), conversation_id)
+        with self._condition:
+            merges = self._merges.get(key)
+            if not merges:
+                return None
+            current = {node.node_id: node for node in frontier}
+            selected = tuple(node.node_id for node in nodes)
+            fingerprint = route_fingerprint(config)
+            for ids, merge in list(merges.items()):
+                sources = [current.get(node_id) for node_id in ids]
+                if (
+                    merge.route_fingerprint != fingerprint
+                    or any(node is None or node.depth != merge.source_depth for node in sources)
+                    or merge.source_digest != merge_source_digest(sources)
+                    or (selected != ids and set(selected) == set(ids))
+                    or (selected == ids and merge.source_digest != merge_source_digest(nodes))
+                ):
+                    del merges[ids]
+                    self.counters["dropped_merges"] += 1
+            if not merges:
+                del self._merges[key]
+            return merges.get(selected)
+
+    def merge_published(self, db_path, conversation_id: str, merge: PreparedMerge) -> None:
+        key = (str(db_path), conversation_id)
+        with self._condition:
+            merges = self._merges.get(key)
+            if merges is not None and merges.get(merge.source_ids) is merge:
+                del merges[merge.source_ids]
+                if not merges:
+                    del self._merges[key]
+            self.counters["published_merges"] += 1
+
+    def has_cached_leaf(self, db_path: str, conversation_id: str, frontier: int | None) -> bool:
+        """Probe the cache without refreshing recency or evicting stale leaves."""
+        with self._condition:
+            leaves = self._cache.get((str(db_path), conversation_id), ())
+            return any(frontier is None or leaf.start_frontier == frontier for leaf in leaves)
 
     def ready_chain(
         self, db_path: str, conversation_id: str, frontier: int
@@ -374,6 +501,17 @@ class _LeafPrep:
                 self._remove_locked(key, stale, "frontier_moved")
             return chain
 
+    def peek_leaf_chain(self, job: _Job) -> tuple[PreparedLeaf, ...]:
+        """Read the reachable chain without refreshing or pruning the cache."""
+        with self._condition:
+            by_start = {leaf.start_frontier: leaf for leaf in self._cache.get(job.key, ())}
+            chain, cursor = [], job.frontier
+            while cursor in by_start:
+                leaf = by_start[cursor]
+                chain.append(leaf)
+                cursor = leaf.covered_end
+            return tuple(chain)
+
     def reject(self, db_path: str, conversation_id: str, leaves, reason: str) -> None:
         with self._condition:
             self._remove_locked((str(db_path), conversation_id), list(leaves), reason)
@@ -388,6 +526,7 @@ class _LeafPrep:
             return {
                 "queued_jobs": len(self._jobs),
                 "cached_leaves": sum(len(leaves) for leaves in self._cache.values()),
+                "cached_merges": sum(len(merges) for merges in self._merges.values()),
                 **{
                     name: int(self.counters.get(name, 0))
                     for name in (
@@ -398,6 +537,9 @@ class _LeafPrep:
                         "wasted",
                         "failed",
                         "prep_guard_full",
+                        "prepared_merges",
+                        "published_merges",
+                        "dropped_merges",
                     )
                 },
                 "rejected": {
@@ -481,11 +623,12 @@ class _LeafPrep:
             identity not in self._spend_guards
             and len(self._spend_guards) >= _PER_PROCESS
         ):
+            now = time.monotonic()
             free = next(  # only a guard with no call in its window and no backoff left goes
                 (
                     key
                     for key, (_shape, guard) in self._spend_guards.items()
-                    if guard.max_calls <= 0 or guard.remaining() >= guard.max_calls
+                    if self._quota_until.get(key, 0) <= now and guard.remaining() >= guard.max_calls
                 ),
                 None,
             )
@@ -495,6 +638,7 @@ class _LeafPrep:
                     None  # every kept guard still carries a spend or backoff obligation
                 )
             del self._spend_guards[free]
+            self._quota_until.pop(free, None)
         kept = self._spend_guards.get(identity)
         if kept is None or kept[0] != shape:  # a new profile, or its own limits changed
             from .escalation import SummarySpendGuard
@@ -514,6 +658,8 @@ class _LeafPrep:
     def _prepare(self, job: _Job) -> None:
         if self.generation(job.db_path) != job.generation:
             return
+        if time.monotonic() < self._quota_until.get((job.hermes_home, job.db_path), 0):
+            return
         if (
             hermes_auxiliary_compression_max_concurrency(job.hermes_home) == 1
         ):  # D-7: the host's single aux slot
@@ -522,8 +668,74 @@ class _LeafPrep:
         conn = sqlite3.connect(uri, uri=True, timeout=5.0, check_same_thread=False)
         try:
             self._prepare_on(job, conn)
+            if job.merge_plan:
+                self._prepare_merges(job, conn)
         finally:
             conn.close()
+
+    def _prepare_merges(self, job: _Job, conn: sqlite3.Connection) -> None:
+        from .engine import LeafPrepUnavailable, _condensation_summary_args
+        from .escalation import summarize_with_escalation, summary_route_available
+
+        config, profile = job.config, (job.hermes_home, job.db_path)
+        for index, group in enumerate(job.merge_plan, 1):
+            ids = tuple(node.node_id for node in group)
+            digest = merge_source_digest(group)
+            signature = (digest, job.fingerprint)
+            with self._condition:
+                merges = self._merges.get(job.key, {})
+                cached = merges.get(ids)
+                if cached and (cached.source_digest, cached.route_fingerprint) == signature:
+                    if self._generations.get(job.db_path, 0) != job.generation:
+                        return
+                    merges[ids] = merges.pop(ids)
+                    continue
+                if self._level_three_merges.get(job.key, {}).get(ids) == signature:
+                    continue
+            if (
+                not self._current(job, conn)  # includes the generation check
+                or self._foreground_active()
+                or time.monotonic() < self._quota_until.get(profile, 0)
+                or hermes_auxiliary_compression_max_concurrency(job.hermes_home) == 1
+                or not summary_route_available(config.summary_model, config.summary_fallback_models, job.breaker, prune=False)
+                or job.foreground_guard.remaining() < _MIN_FOREGROUND_SLOTS
+            ):
+                return
+            guard = self._guard(job)
+            if (guard is None or not guard.allows() or not _merge_call_available(guard)
+                    or not self._call_slot.acquire(blocking=False)):
+                return
+            provenance: dict[str, str] = {}
+            try:
+                summary, level = summarize_with_escalation(
+                    **_condensation_summary_args(group, config, job.focus_topic),
+                    circuit_breaker=job.breaker, timeout=config.summary_timeout_ms / 1000,
+                    spend_guard=_PrepCall(self, guard, job.conversation_id, index, profile, sources=len(ids)),
+                    route_key_prefix=ROUTE_KEY_PREFIX, provenance=provenance,
+                )
+            except LeafPrepUnavailable:
+                return
+            except Exception:
+                self._count("failed")
+                logger.debug("LCM background merge preparation summary failed", exc_info=True)
+                return
+            finally:
+                self._call_slot.release()
+            if not self._current(job, conn):
+                return
+            if level == 3:
+                with self._condition:
+                    if self.generation(job.db_path) != job.generation:
+                        return
+                    skipped = self._level_three_merges.setdefault(job.key, {})
+                    skipped.pop(ids, None)
+                    skipped[ids] = signature
+                    if len(skipped) > _MERGES_PER_CONVERSATION:
+                        del skipped[next(iter(skipped))]
+                continue
+            merge = PreparedMerge(ids, group[0].depth, digest, job.fingerprint, summary, level, provenance.get("model", ""))
+            if self.cache_merge(job.db_path, job.conversation_id, job.generation, merge):
+                self._count("prepared_merges")
 
     def _prepare_on(self, job: _Job, conn: sqlite3.Connection) -> None:
         from .compaction import select_oldest_leaf_chunk
@@ -608,6 +820,10 @@ class _LeafPrep:
         if guard is None:
             return
         while freed < need and len(chain) < _PER_CONVERSATION and position < len(rows):
+            if self._foreground_active():
+                return
+            if _is_stored_preserved_context(rows[position]):
+                return  # the foreground decides whether to exclude or cover a preserved row at the head
             remaining = messages[position:]
             if count_messages_tokens(remaining) < chunk_tokens:
                 return  # never a partial chunk: the next turn brings more rows
@@ -652,7 +868,7 @@ class _LeafPrep:
                     config=config,
                     focus_topic=job.focus_topic,
                     circuit_breaker=job.breaker,
-                    spend_guard=guard,
+                    spend_guard=_PrepCall(self, guard, job.conversation_id, len(chain) + 1, (job.hermes_home, job.db_path)),
                     serialize=lambda batch, budget_tokens=None: _serialize_leaf_input(
                         batch,
                         config=config,
@@ -716,9 +932,10 @@ class _LeafPrep:
             freed += leaf.source_tokens - leaf.summary_tokens
 
     def _eligible_prefix(self, conn, job: _Job, rows, messages):
-        """(leading system prompt ids, rows, messages): the rows up to the first one the foreground would exclude
-        or this slice cannot account for: a later stored system prompt, a row a summary already covers, or another
-        session's row of this conversation (carry)."""
+        """Return leading system IDs and candidate rows up to the first unsupported row.
+
+        Preserved context stays eligible here. The worker checks for it at each leaf start.
+        """
         if not rows:
             return (), rows, messages
         ids = [int(row["store_id"]) for row in rows]
@@ -770,7 +987,121 @@ class _LeafPrep:
             return True
 
 
+@dataclass
+class _PrepCall:
+    state: _LeafPrep
+    guard: Any
+    conversation_id: str
+    leaf: int
+    profile: tuple[str, str]
+    sources: int = 0  # positive for a merge group
+
+    def try_record_call(self):
+        from .engine import LeafPrepUnavailable
+
+        with self.state._condition:
+            if self.state._foreground_active():
+                raise LeafPrepUnavailable("foreground turn in flight")
+            if self.sources and not _merge_call_available(self.guard):
+                raise LeafPrepUnavailable("background merge call reserve reached")
+            return self.guard.try_record_call()
+
+    def wrap_attempt(self, invoke, source_tokens, accepts_result):
+        from .engine import LeafPrepUnavailable
+
+        def attempt(prompt, max_tokens, **kwargs):
+            result = invoke(prompt, max_tokens, **kwargs)
+            quota_stop = not result.text and is_summary_quota_error(result.error)
+            accepted = result.text and (accepts_result is None or accepts_result(result.text))
+            kind, ordinal, size_field = ("merge", "group", "sources") if self.sources else ("leaf", "leaf", "input_tokens")
+            logger.info(
+                "LCM background %s preparation call: conversation=%s %s=%d %s=%d "
+                "source_tokens=%d summary_tokens=%d seconds=%.3f outcome=%s",
+                kind, self.conversation_id, ordinal, self.leaf, size_field, self.sources or count_tokens(prompt), source_tokens or 0,
+                count_tokens(result.text or ""), time.monotonic() - result.timing.started,
+                "quota_stop" if quota_stop else "accepted" if accepted else "failed",
+            )
+            if quota_stop:
+                backoff = max(0.0, self.guard.backoff_seconds)
+                self.state._quota_until[self.profile] = time.monotonic() + backoff
+                logger.warning(
+                    "LCM background %s preparation quota stop: conversation=%s %s=%d backoff_seconds=%g",
+                    kind, self.conversation_id, ordinal, self.leaf, backoff,
+                )
+                raise LeafPrepUnavailable("background preparation quota stop")
+            return result
+        return attempt
+
+
 _LEAF_PREP = _LeafPrep()
+
+
+def _merge_call_available(guard) -> bool:
+    # Keep at least one slot even when a one-call window rounds half down to zero.
+    return guard.remaining() > max(1, guard.max_calls // 2)
+
+
+class compress_in_flight:
+    """Marks a foreground ``compress()`` pass in flight while preparation is on, so no prep call starts during it.
+
+    A context manager rather than a decorator: ``compress`` keeps its own code object and frame, which the
+    recorder watches and walks for ``self``."""
+
+    __slots__ = ("_on",)
+
+    def __init__(self, config):
+        self._on = bool(getattr(config, "background_leaf_prep_enabled", False))
+
+    def __enter__(self):
+        if self._on:
+            with _LEAF_PREP._condition:
+                _LEAF_PREP._compressing += 1
+        return self
+
+    def __exit__(self, *_exc):
+        if self._on:
+            with _LEAF_PREP._condition:
+                _LEAF_PREP._compressing -= 1
+        return False
+
+
+def _plan_merges(engine, job: _Job) -> tuple[tuple[_MergeSource, ...], ...]:
+    working = engine._summary_frontier_nodes()
+    target = engine._summary_sweep_target_tokens()
+    with _LEAF_PREP._condition:
+        leaves = _LEAF_PREP.peek_leaf_chain(job)
+        inputs = (
+            tuple((node.node_id, node.token_count) for node in working),
+            tuple((leaf.start_frontier, leaf.covered_end) for leaf in leaves),
+            target,
+        )
+        remembered = _LEAF_PREP._merge_plans.get(job.key)
+        if remembered is not None and remembered[0] == inputs:
+            return remembered[1]
+    working.extend(
+        SummaryNode(summary=leaf.summary, token_count=leaf.summary_tokens,
+                    expand_hint=engine._extract_expand_hint(leaf.summary))
+        for leaf in leaves
+    )
+    projected = sum(node.token_count for node in working)
+    plan = []
+    while projected > target and len(plan) < _MERGES_PER_CONVERSATION:
+        group = engine._select_sweep_condensation_group(working)
+        if not group or any(node.node_id == 0 for node in group):  # simulated nodes have no durable ID
+            break
+        plan.append(tuple(_MergeSource(node.node_id, node.depth, node.summary, node.token_count) for node in group))
+        source_tokens = sum(node.token_count for node in group)
+        estimate = max(1000, int(0.40 * source_tokens))
+        ids = {node.node_id for node in group}
+        working = [node for node in working if node.node_id not in ids]
+        working.append(SummaryNode(depth=group[0].depth + 1, summary=group[0].summary,
+                                   token_count=estimate, expand_hint=group[0].expand_hint))
+        projected -= source_tokens - estimate
+    result = tuple(plan)
+    with _LEAF_PREP._condition:
+        if _LEAF_PREP.generation(job.db_path) == job.generation:
+            _LEAF_PREP._merge_plans[job.key] = (inputs, result)
+    return result
 
 
 def enqueue_after_turn(engine, history) -> bool:
@@ -822,6 +1153,11 @@ def enqueue_after_turn(engine, history) -> bool:
             engine._load_generated_ignored_dependent_reply_records()
         ),
     )
+    if config.background_leaf_prep_enabled and config.background_merge_prep_enabled:
+        try:
+            job.merge_plan = _plan_merges(engine, job)
+        except Exception:
+            logger.debug("LCM background merge planning failed", exc_info=True)
     return _LEAF_PREP.enqueue(job)
 
 
@@ -831,6 +1167,10 @@ def discard(db_path) -> None:
 
 def ready_chain(db_path, conversation_id: str, frontier: int) -> List[PreparedLeaf]:
     return _LEAF_PREP.ready_chain(str(db_path), conversation_id, frontier)
+
+
+def has_cached_leaf(db_path, conversation_id: str, frontier: int | None = None) -> bool:
+    return _LEAF_PREP.has_cached_leaf(str(db_path), conversation_id, frontier)
 
 
 def reject(db_path, conversation_id: str, leaves, reason: str) -> None:

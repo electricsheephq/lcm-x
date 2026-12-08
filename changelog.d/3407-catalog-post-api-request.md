@@ -1,0 +1,1 @@
+- Fix: plugin.yaml declares the `post_api_request` hook that the turn-start defer gate registers, so the manifest lists every hook the plugin can register (#3407).
