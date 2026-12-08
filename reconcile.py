@@ -554,7 +554,7 @@ class _TailReplayRun:
     scaffold_ids: set[int] = field(init=False)
     objective_ids: set[int] = field(init=False)
     active_identity: Callable[[Dict[str, Any]], tuple[str, str, str, str, str]] = field(init=False)
-    borrowed_tool_ids: set[int] = field(init=False)
+    pruned_source_ids: set[int] = field(init=False)
     sanitized_replay_tail: list[tuple[str, str, str, str, str]] = field(init=False)
     effective_session_count: int = field(init=False)
     sanitized_tail_collapsed: bool = field(init=False)
@@ -569,7 +569,10 @@ class _TailReplayRun:
     session_end_prefix_digests: dict[int, str] = field(init=False)
     # Pure identity transforms, scoped to this reconciliation invocation.
     # The prepared messages list retains every object used as an id key.
-    literal_aliased_identities: dict[int, tuple[tuple, tuple[str, str, str, str, str]]] = field(
+    literal_pruned_identities: dict[int, tuple[tuple, tuple[str, str, str, str, str]]] = field(
+        default_factory=dict, init=False
+    )
+    literal_durable_tool_text_identities: dict[int, tuple[tuple, tuple[str, str, str, str, str]]] = field(
         default_factory=dict, init=False
     )
     persisted_marker_texts: dict[int, tuple[tuple[str, str, int], str]] = field(default_factory=dict, init=False)
@@ -2331,7 +2334,6 @@ class ReconcileMixin:
         ) -> tuple[str, str, str, str, str]:
             return occurrence_identities.get(id(message)) or self._message_replay_identity(message, strip_carrier=False)
 
-        durable_text_ids = set()
         for message in messages:
             if id(message) not in occurrence_identities:
                 continue
@@ -2344,15 +2346,14 @@ class ReconcileMixin:
                 snapshot = None  # The exact per-candidate scan still supports this row.
             if (alias := self._durable_tool_text_identity(message, run.durable_tool_text_memo)) is not None:
                 occurrence_identities[id(message)] = alias
-                durable_text_ids.add(id(message))
                 run.durable_tool_text_snapshots[id(message)] = snapshot
 
-        borrowed_tool_ids = {  # #773/#3255: borrowed identities are never tool anchors
+        pruned_source_ids = {  # #773: host rows that took a stored row's identity (see the tool anchors)
             id(m) for m in messages
             if m.get("role") == "tool"
             and normalize_content_value(m.get("content")) == _HERMES_PRUNED_TOOL_PLACEHOLDER
             and active_identity(m)[1] != _HERMES_PRUNED_TOOL_PLACEHOLDER
-        } | durable_text_ids
+        }
 
         sanitized_replay_tail = self._stored_tail_for_sanitized_active_replay(stored_tail)
         effective_session_count = len(sanitized_replay_tail)
@@ -2453,7 +2454,7 @@ class ReconcileMixin:
         run.scaffold_positions = [index for index, msg in enumerate(messages) if id(msg) in scaffold_ids]
         run.objective_ids = objective_ids
         run.active_identity = active_identity
-        run.borrowed_tool_ids = borrowed_tool_ids
+        run.pruned_source_ids = pruned_source_ids
         run.sanitized_replay_tail = sanitized_replay_tail
         run.effective_session_count = effective_session_count
         run.sanitized_tail_collapsed = sanitized_tail_collapsed
@@ -2491,20 +2492,24 @@ class ReconcileMixin:
             if _IGNORED_REPLAY_PLACEHOLDER_RE.fullmatch(text.strip()):
                 return False  # the ignored-placeholder check reads the live ledger per candidate
             identity = run.active_identity(msg)
-            if id(msg) in run.borrowed_tool_ids:
+            durable_text = id(msg) in run.durable_tool_text_snapshots
+            borrowed_identity = durable_text or id(msg) in run.pruned_source_ids
+            if borrowed_identity:
                 calls, *labels = fields[2], *fields[3:]
                 if (role != "tool" or type(content) is not str
                         or (calls is not None and not (type(calls) is list and not calls))
                         or any(label is not None and type(label) is not str for label in labels)):
                     return False
-                if id(msg) in run.durable_tool_text_snapshots:
+                if durable_text:
                     if (run.durable_tool_text_snapshots[id(msg)] != facts.snapshot[-1][1]
                             or type(msg.get("timestamp")) not in (type(None), str, int, float, bool)
                             or _replay_identity_memo_gate(role, content, ("n",))):
                         return False  # The image alias and literal must describe the same stable input.
-                elif content != _HERMES_PRUNED_TOOL_PLACEHOLDER:
-                    return False
-                literal = self._literal_aliased_tool_identity(run, msg)
+                    literal = self._literal_durable_tool_text_identity(run, msg)
+                else:
+                    if content != _HERMES_PRUNED_TOOL_PLACEHOLDER:
+                        return False
+                    literal = self._literal_pruned_replay_identity(run, msg)
             else:
                 literal = identity
             if facts.first_quarantined == len(run.messages) and self._is_quarantined_assistant_replay_identity(identity):
@@ -2525,7 +2530,7 @@ class ReconcileMixin:
                 facts.np_marker_text.append(marker)
             if facts.np_first_lossy == position and not _has_lossy_redacted_identity(identity):
                 facts.np_first_lossy = position + 1
-            if identity[0] == "tool" and identity[2] and id(msg) not in run.borrowed_tool_ids:
+            if identity[0] == "tool" and identity[2] and not borrowed_identity:
                 facts.np_anchor_idx.append(position)
             if identity[0] == "user":
                 facts.np_user_idx.append(position)
@@ -2673,7 +2678,8 @@ class ReconcileMixin:
         occurrence_by_id = run.occurrence_by_id
         v4 = run.v4
         session_end_snapshot_digests = run.session_end_snapshot_digests
-        borrowed_tool_ids = run.borrowed_tool_ids
+        pruned_source_ids = run.pruned_source_ids
+        durable_text_snapshots = run.durable_tool_text_snapshots
         stored_tool_identities = run.stored_tool_identities
         durable_replay_identities = run.durable_replay_identities
         candidate_prefix = candidate.candidate_prefix
@@ -2735,7 +2741,8 @@ class ReconcileMixin:
         candidate_tool_anchor_indexes = [
             index
             for index, (msg, identity) in enumerate(zip(candidate_identity_messages, candidate_prefix))
-            if identity[0] == "tool" and identity[2] and id(msg) not in borrowed_tool_ids
+            if (identity[0] == "tool" and identity[2]
+                and id(msg) not in pruned_source_ids and id(msg) not in durable_text_snapshots)
         ] if facts is None else facts.anchor_indexes(candidate.walk_counts[1])
         candidate_has_tool_anchor = bool(candidate_tool_anchor_indexes)
         # ...and that exact-identity match is only evidence when EVERY
@@ -3140,25 +3147,36 @@ class ReconcileMixin:
         candidate.has_scaffold_suffix_replay = has_scaffold_suffix_replay
         candidate.has_raw_cleanup_replay = has_raw_cleanup_replay
 
-    def _literal_aliased_tool_identity(
+    def _literal_pruned_replay_identity(
         self, run: _TailReplayRun, msg: Dict[str, Any],
+    ) -> tuple[str, str, str, str, str]:
+        return self._literal_tool_replay_identity(msg, run.literal_pruned_identities)
+
+    def _literal_durable_tool_text_identity(
+        self, run: _TailReplayRun, msg: Dict[str, Any],
+    ) -> tuple[str, str, str, str, str]:
+        return self._literal_tool_replay_identity(msg, run.literal_durable_tool_text_identities, durable_text=True)
+
+    def _literal_tool_replay_identity(
+        self, msg: Dict[str, Any], memo, *, durable_text: bool = False,
     ) -> tuple[str, str, str, str, str]:
         if type(msg) is not dict:
             return self._message_replay_identity(msg, allow_pruned_tool_alias=False)
         fields = tuple(map(msg.get, _REPLAY_IDENTITY_FIELDS))
         role, content, calls, *labels = fields
-        # A message can change after borrowed_tool_ids was prepared. Admit only
+        # A message can change after its aliased identity was prepared. Admit only
         # literal tool rows with immutable labels and no calls (hence no projection).
         if (type(role) is not str or role != "tool"
                 or type(content) is not str
                 or (content != _HERMES_PRUNED_TOOL_PLACEHOLDER and (
-                    _HERMES_SCREENSHOT_MARKER not in content or _replay_identity_memo_gate(role, content, ("n",))
+                    not durable_text or _HERMES_SCREENSHOT_MARKER not in content
+                    or _replay_identity_memo_gate(role, content, ("n",))
                 ))
                 or (calls is not None and not (type(calls) is list and not calls))
                 or any(label is not None and type(label) is not str for label in labels)):
             return self._message_replay_identity(msg, allow_pruned_tool_alias=False)
         inputs = (role, content, None if calls is None else (), *labels)
-        entry = run.literal_aliased_identities.get(id(msg))
+        entry = memo.get(id(msg))
         if entry is not None and entry[0] == inputs:
             return entry[1]
         snapshot = dict(zip(_REPLAY_IDENTITY_FIELDS, inputs))
@@ -3166,7 +3184,7 @@ class ReconcileMixin:
             snapshot["tool_calls"] = []
         identity = self._message_replay_identity(
             snapshot, allow_pruned_tool_alias=False)
-        run.literal_aliased_identities[id(msg)] = (inputs, identity)
+        memo[id(msg)] = (inputs, identity)
         return identity
 
     def _find_reconciled_cursor_for_store_tail(
@@ -3224,7 +3242,8 @@ class ReconcileMixin:
             runs.append(run)
         messages = run.messages
         active_identity = run.active_identity
-        borrowed_tool_ids = run.borrowed_tool_ids
+        pruned_source_ids = run.pruned_source_ids
+        durable_text_snapshots = run.durable_tool_text_snapshots
         sanitized_replay_tail = run.sanitized_replay_tail
         native_recovery_snapshot_digests = run.native_recovery_snapshot_digests
         native_prefix_digests = run.native_prefix_digests
@@ -3274,8 +3293,9 @@ class ReconcileMixin:
                 literal_visible_prefix, literal_prefix = run.walk_projection.buffers[2], run.walk_projection.buffers[5]
             else:
                 literal_visible_prefix = [
-                    self._literal_aliased_tool_identity(run, msg)
-                    if id(msg) in borrowed_tool_ids else active_identity(msg)
+                    self._literal_durable_tool_text_identity(run, msg) if id(msg) in durable_text_snapshots
+                    else self._literal_pruned_replay_identity(run, msg) if id(msg) in pruned_source_ids
+                    else active_identity(msg)
                     for msg in candidate_visible_messages
                 ]
                 literal_by_id = {id(msg): identity for msg, identity in zip(candidate_visible_messages, literal_visible_prefix)}
