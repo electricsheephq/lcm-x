@@ -5,6 +5,7 @@ import re
 import sqlite3
 import threading
 import time
+from contextlib import closing, contextmanager
 
 import pytest
 
@@ -2330,56 +2331,75 @@ class TestPostCompactionIngestion:
         finally:
             engine.shutdown()
 
-    def test_summary_only_session_end_metadata_write_failure_preserves_messages(
-        self,
-        tmp_path,
-        monkeypatch,
-    ):
-        """Missing replay-proof metadata must fail toward duplicates, not loss."""
+    @contextmanager
+    def _rebound_without_session_end_replay_proof(self, tmp_path, monkeypatch):
         session_id = "summary-only-metadata-write-failure"
-        database_path = str(tmp_path / "summary-only-metadata-write-failure.db")
+        database_path = tmp_path / "summary-only-metadata-write-failure.db"
 
-        seed = LCMEngine(config=LCMConfig(database_path=database_path))
-        seed.on_session_start(session_id, context_length=200000)
-        # A real (DAG-verified) summary: only those are scaffold to reconciliation (#486).
-        summary = _real_lcm_summary(
-            seed,
-            session_id,
-            "## Active Focus\nCanary rebind idempotency under summary-only replay.\n"
-            "Expand for details about: active canary state",
-            "active canary state",
-        )
-        snapshot = [{"role": "user", "content": summary}, *self._summary_only_snapshot()[1:]]
-
-        original_write_metadata_json = seed._store.write_metadata_json
-
-        def fail_snapshot_metadata_write(keys, serialized, *, skip_unchanged=False):
-            if any(key.startswith("session_end_replay_snapshot_digests:") for key in keys):
-                raise RuntimeError("simulated session-end snapshot metadata write failure")
-            return original_write_metadata_json(
-                keys,
-                serialized,
-                skip_unchanged=skip_unchanged,
-            )
-
-        monkeypatch.setattr(seed._store, "write_metadata_json", fail_snapshot_metadata_write)
+        seed = LCMEngine(config=LCMConfig(database_path=str(database_path)))
         try:
+            seed.on_session_start(session_id, context_length=200000)
+            # A real (DAG-verified) summary: only those are scaffold to reconciliation (#486).
+            summary = _real_lcm_summary(
+                seed,
+                session_id,
+                "## Active Focus\nCanary rebind idempotency under summary-only replay.\n"
+                "Expand for details about: active canary state",
+                "active canary state",
+            )
+            snapshot = [{"role": "user", "content": summary}, *self._summary_only_snapshot()[1:]]
+            original_write_metadata_json = seed._store.write_metadata_json
+
+            def fail_snapshot_metadata_write(keys, serialized, *, skip_unchanged=False):
+                if any(key.startswith("session_end_replay_snapshot_digests:") for key in keys):
+                    raise RuntimeError("simulated session-end snapshot metadata write failure")
+                return original_write_metadata_json(
+                    keys,
+                    serialized,
+                    skip_unchanged=skip_unchanged,
+                )
+
+            monkeypatch.setattr(seed._store, "write_metadata_json", fail_snapshot_metadata_write)
             seed.on_session_end(session_id, snapshot)
-            assert seed._store.get_session_count(session_id) == len(snapshot)
-            assert seed._load_session_end_replay_snapshot_digests() == []
         finally:
             seed.shutdown()
 
-        rebound = LCMEngine(config=LCMConfig(database_path=database_path))
-        rebound.on_session_start(session_id, context_length=200000)
+        rebound = LCMEngine(config=LCMConfig(database_path=str(database_path)))
         try:
-            rebound.on_session_end(session_id, [dict(message) for message in snapshot])
-            # Without durable proof, only the scaffold prefix is skipped and the
-            # uncertain visible tail is preserved again (duplicate-over-loss).
-            assert rebound._store.get_session_count(session_id) == len(snapshot) * 2 - 1
+            rebound.on_session_start(session_id, context_length=200000)
+            assert rebound._store.get_session_count(session_id) == len(snapshot)
+            assert rebound._load_session_end_replay_snapshot_digests() == []
+            yield rebound, database_path, session_id, snapshot
         finally:
+            # Retry a deferred session end before closing the store.
             rebound.shutdown()
 
+    @staticmethod
+    def _durable_session_count(database_path, session_id):
+        with closing(sqlite3.connect(f"{database_path.as_uri()}?mode=ro", uri=True)) as reader:
+            return reader.execute(
+                "SELECT COUNT(*) FROM messages WHERE session_id = ?", (session_id,)
+            ).fetchone()[0]
+
+    def test_summary_only_session_end_metadata_write_failure_preserves_messages(self, tmp_path, monkeypatch):
+        """Missing replay-proof metadata must fail toward duplicates, not loss."""
+        with self._rebound_without_session_end_replay_proof(tmp_path, monkeypatch) as replay:
+            rebound, database_path, session_id, snapshot = replay
+            rebound.on_session_end(session_id, [dict(message) for message in snapshot])
+
+        # Without durable proof, only the scaffold prefix is skipped and the
+        # uncertain visible tail is preserved again (duplicate-over-loss).
+        assert self._durable_session_count(database_path, session_id) == len(snapshot) * 2 - 1
+
+    def test_summary_only_session_end_lock_deferral_preserves_messages(self, tmp_path, monkeypatch):
+        with self._rebound_without_session_end_replay_proof(tmp_path, monkeypatch) as replay:
+            rebound, database_path, session_id, snapshot = replay
+            with closing(sqlite3.connect(database_path)) as lock_holder:
+                lock_holder.execute("BEGIN IMMEDIATE")
+                rebound.on_session_end(session_id, [dict(message) for message in snapshot])
+            assert self._durable_session_count(database_path, session_id) == len(snapshot)
+
+        assert self._durable_session_count(database_path, session_id) == len(snapshot) * 2 - 1
 
 
 class TestStoreIdMapping:

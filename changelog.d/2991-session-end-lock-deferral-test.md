@@ -1,0 +1,1 @@
+- Tests: Verify that shutdown preserves the visible session-end tail after a SQLite write lock defers ingestion.
