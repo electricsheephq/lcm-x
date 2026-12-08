@@ -1,1 +1,0 @@
-- Added counts-only diagnostics for unmapped host rows when a prepared leaf is refused, including whether their content extends or equals hidden stored text (Refs #3241).

@@ -1,2 +1,0 @@
-- Changed: With background leaf and merge preparation enabled, threshold sweeps publish prepared leaves and then prepared merges. If the summary prefix started over the cap and remains over it, the sweep runs foreground merges first and reserves time for one leaf. Otherwise it writes foreground leaves first and merges with the remaining budget.
-  In a pass that starts under the cap, prepared merges published before the leaves do not use up the first summary call, which starts without the time estimate check.
