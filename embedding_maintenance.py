@@ -326,6 +326,10 @@ def _cloud_profile_receipt(profiles):
 def _cloud_setup_was_active(conn, receipt) -> bool:
     # Filesystems can reuse an inode and Python may not expose its birth time.
     # A peer's registration retains our old rows, including their timestamps.
+    if conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='lcm_embedding_profile'"
+    ).fetchone() is None:
+        return False
     return conn.execute(
         "SELECT COUNT(*) FROM lcm_embedding_profile "
         "WHERE (identity_hash, registered_at) IN ((?, ?), (?, ?))",

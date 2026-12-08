@@ -201,6 +201,23 @@ def _isolate_embedding_process_state(request):
             patch.setattr(provider, "_FASTEMBED_MODELS", {})
             patch.setattr(provider, "_FASTEMBED_BUILD_LOCKS", {})
         if maintenance is not None:
+            # Keep the original objects so imports and other retained references
+            # see the reset even when a test temporarily patches a module attribute.
+            registration_state = (
+                maintenance._CLOUD_REGISTRATION_HOLDS,
+                maintenance._CLOUD_REGISTRATION_SUMMARY_FAILED,
+                maintenance._CLOUD_ACTIVE_SETUPS,
+                maintenance._CLOUD_SETUP_CHANGE_WARNED,
+                maintenance._LAST_PASS,
+                maintenance._FAILURES,
+                maintenance._FAILURE_WARNED,
+                maintenance._CLOUD_NO_PROGRESS_UNTIL,
+                maintenance._CLOUD_UNCERTAIN_RETRY_AT,
+                maintenance._CLOUD_REJECTED_UNTIL,
+            )
+            with maintenance._STATE_LOCK:
+                for state in registration_state:
+                    state.clear()
             patch.setattr(maintenance, "_PREPARE", {})
             patch.setattr(maintenance, "_PREPARE_RETRY", {}, raising=False)
             patch.setattr(maintenance, "_PREPARE_READY", {})
@@ -208,10 +225,16 @@ def _isolate_embedding_process_state(request):
             if request.node.path.name != "test_issue_1586_local_precursor.py":
                 patch.setattr(maintenance, "start_local_model_prepare", lambda *_a, **_k: False)
         yield
-        thread = getattr(maintenance, "_PREPARE_THREAD", None)
-        if thread is not None:
-            thread.join(5)
-            assert not thread.is_alive(), "model preparation outlived its test"
+        try:
+            thread = getattr(maintenance, "_PREPARE_THREAD", None)
+            if thread is not None:
+                thread.join(5)
+                assert not thread.is_alive(), "model preparation outlived its test"
+        finally:
+            if maintenance is not None:
+                with maintenance._STATE_LOCK:
+                    for state in registration_state:
+                        state.clear()
 
 
 @pytest.fixture(autouse=True)
