@@ -57,11 +57,31 @@ def test_recreated_store_status_ignores_old_registration_receipt(reused_db_path)
 
         _remove_database(path)
         with _store_at(path) as fresh:
+            with closing(command._embedding_read_connection(path)) as conn:
+                # The case under test exists only while the fresh store has no profile table.
+                assert conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='lcm_embedding_profile'"
+                ).fetchone() is None
             health, guidance = _health_and_guidance(fresh)
             status = "\n".join(command._embedding_maintenance_status_lines(fresh))
             assert all("catching up" in output for output in (health, guidance, status))
             with closing(command._embedding_read_connection(path)) as conn:
                 assert maintenance._cloud_setup_was_active(conn, receipt) is False
+
+
+def test_recreated_store_registers_on_its_first_pass(reused_db_path):
+    path = reused_db_path
+    with VoyageStub().installed():
+        with _store_at(path) as original:
+            assert maintenance.run_incremental_embedding_pass(path, original._config) == _COMPLETE
+
+    _remove_database(path)
+    with VoyageStub().installed() as stub, _store_at(path) as fresh:
+        # Without the table check this pass raised "no such table" on the remembered setup,
+        # made no provider request, and re-armed a hold on every later pass.
+        assert maintenance.run_incremental_embedding_pass(path, fresh._config) == _COMPLETE
+        assert stub.log, "the fresh store made no provider request"
+        assert maintenance._cloud_registration_database(path) not in maintenance._CLOUD_REGISTRATION_HOLDS
 
 
 @pytest.mark.xfail(
