@@ -2059,13 +2059,15 @@ class CompactionMixin:
         db_path, conversation_id = str(self._store.db_path), self._conversation_id
         state = self._lifecycle.get_by_conversation(conversation_id)
         chain = leaf_prep.ready_chain(db_path, conversation_id, int(getattr(state, "current_frontier_store_id", 0) or 0))
-        bounds = leaf_prep.levels(self.threshold_tokens, self.context_length,
-                                  self._working_leaf_chunk_tokens(raw_tokens_outside_tail))
+        bounds = leaf_prep.levels(
+            self.threshold_tokens, self.context_length, self._working_leaf_chunk_tokens(raw_tokens_outside_tail),
+        )
         if not chain or bounds is None:
             return None
         if depth_target_tokens:
             estimated_active_tokens += depth_recall_reserve
-        if estimated_active_tokens + depth_load_addend <= (depth_target_tokens or bounds[1]):
+        promotion_target = depth_target_tokens or bounds[1]
+        if estimated_active_tokens + depth_load_addend <= promotion_target:
             return None
         leaf = chain[0]
         if leaf.session_id != self._session_id:
@@ -2086,7 +2088,7 @@ class CompactionMixin:
                 covered = list(leaf.covered_store_ids)  # review r1 F1: the summary's text and the consumption
                 if self._prepared_chunk_consumption(chunk, working_messages, accounted_ids,
                                                     dependent_reply_message_ids) == (covered, covered):
-                    return leaf, chunk, bounds[1]
+                    return leaf, chunk, promotion_target
             reason = "host_unit_split"
         self._reject_prepared_chain(leaf, reason)
         return None
@@ -2435,9 +2437,16 @@ class CompactionMixin:
             rows, anchor_source_messages, override, persist=False,
             choose_stub_replay=partial(self._choose_stub_replay, messages, cap, overhead, trial_target, recall),
         )
-        trial_tokens = self._survival_measure(candidate) + overhead + recall
+        candidate_tokens = trial_tokens = self._survival_measure(candidate) + overhead + recall
+        if trial_target < target and trial_tokens > target:
+            # The depth chooser may have rejected a host splice that fits the ordinary target.
+            candidate = self._assemble_committed_compaction_context(
+                rows, anchor_source_messages, override, persist=False,
+                choose_stub_replay=partial(self._choose_stub_replay, messages, cap, overhead, target, recall),
+            )
+            candidate_tokens = self._survival_measure(candidate) + overhead + recall
         if (
-            trial_tokens > target
+            candidate_tokens > target
             or (cap is not None and count_messages_tokens(candidate) + recall > cap)
             or self._committed_replay_drops(working_messages, start, **(
                 {"uid_first": False} if uid_recognition_enabled(self) else {}))[0]  # #457
@@ -3599,8 +3608,11 @@ class CompactionMixin:
     ) -> None:
         """Settle the leaf stop without changing a committed partial result."""
         if state.promoted_leaves:
+            estimated_prompt = state.estimated_active_tokens + state.depth_load_addend
+            if state.depth_target_tokens and self._config.proactive_recall_enabled:
+                estimated_prompt += int(self._config.proactive_recall_budget_tokens)
             logger.info("LCM promoted %d prepared leaves: tokens_freed=%d low_water=%d at_low_water=%s",
-                        state.promoted_leaves, state.prep_freed, int(state.prep_low_water), state.estimated_active_tokens <= state.prep_low_water)
+                        state.promoted_leaves, state.prep_freed, int(state.prep_low_water), estimated_prompt <= state.prep_low_water)
         self._end_pre_leaf_phase(state.budget, "leaf" if state.leaf_compacted_this_turn else "stopped")
         if state.no_call_only:  # #628: this pass stored no leaf while every route is refused
             state.sweep_stop_reason, state.sweep_raw_drained = "summary_route_unavailable", False
