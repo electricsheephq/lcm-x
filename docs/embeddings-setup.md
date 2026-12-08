@@ -362,7 +362,10 @@ is refused until the pass ends, as with two manual runs.
   while cloud catch-up is active.
   After an authentication error (HTTP 401 or 403) that starts a hold, the next trigger
   after the hold can retry pending work.
-  A corpus whose batch fails pauses alone for 600 seconds while the other corpus makes progress, and rate
+  A corpus that sends a request and writes no vectors while the other corpus makes progress pauses alone
+  for 600 seconds, unless the pass ended in a whole-run error (an authentication error, for example), was
+  refused or found the lease held, or lost its lease or its embedding identity: catch-up then stops and
+  no per-corpus pause starts. Rate
   limits use the provider's `Retry-After` (60 seconds by default, capped at 3,600) to schedule a delayed
   retry. If the delayed pass also ends in HTTP 429 without progress, both corpora
   are held for the latest retry delay.
@@ -511,7 +514,9 @@ A dry run selects whole messages the same way. The two differ when an
 interrupted run left rows claimed: `--apply` recovers those first, and a dry
 run leaves them out. With fill on, the `--apply` report adds `outer_batches`,
 the number of outer batches the run built, including default-sized ones after
-a fallback; `estimated_batches` keeps the default request estimate.
+a fallback; `estimated_batches` keeps the default request estimate. A run with
+`--retry-uncertain` does not use fill: it sends default batches, and its report
+has no `outer_batches`.
 If Voyage rate-limits a filled request, the run uses default-sized batches for
 the unpublished documents from the refused batch, followed by the remaining
 selected documents. The report shows `request_fill_backed_off: rate_limit`
