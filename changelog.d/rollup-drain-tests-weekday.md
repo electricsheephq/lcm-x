@@ -1,0 +1,1 @@
+- Fix: Make rollup drain tests independent of the weekday (tests only).
