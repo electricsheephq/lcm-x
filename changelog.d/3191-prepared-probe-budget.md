@@ -1,1 +1,0 @@
-- Fixed: Prepared leaves can promote across hidden rows or oversized stored units while respecting the host prefix, fresh tail, and coverage checks.

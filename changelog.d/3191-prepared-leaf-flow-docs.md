@@ -1,1 +1,0 @@
-- Changed: the compaction flow page (`docs/architecture/compaction-flow.md`) now shows how background leaf preparation works, how a prepared leaf is checked before it is published, and what each refusal reason and log line means (Refs #1674).

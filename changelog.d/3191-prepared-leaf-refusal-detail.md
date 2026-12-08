@@ -1,1 +1,0 @@
-- Changed: Prepared-leaf host-unit split logs now identify the candidate boundary and explain the refusal using store IDs, roles, and counts.
