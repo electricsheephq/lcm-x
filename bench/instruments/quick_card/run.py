@@ -1,0 +1,503 @@
+"""Run one tree/configuration through the quick scorecard."""
+
+from __future__ import annotations
+
+import argparse
+import copy
+import json
+import logging
+import os
+import sqlite3
+import subprocess
+import sys
+import threading
+import time
+from collections import Counter
+from contextlib import closing
+from dataclasses import asdict
+from importlib import import_module
+from pathlib import Path
+from typing import Any
+
+from bench.instruments.gate_kit.live_rows import build, rt
+from bench.instruments.gate_kit.live_rows.cells import host_turn
+from bench.instruments.gate_kit.live_rows.run import digest, key, pressure
+from bench.instruments.quick_card import report, scenario
+
+PREP = {
+    "LCM_BACKGROUND_LEAF_PREP_ENABLED": "1",
+    "LCM_DEPTH_TARGET_RATIO": "0.165",
+    "LCM_CONTEXT_THRESHOLD": "0.666",
+}
+SMOKE_GUARDS = {"LCM_BACKGROUND_LEAF_PREP_MAX_CALLS": "64", "LCM_SUMMARY_SPEND_MAX_CALLS": "96"}
+KIT_OVERRIDES = ("database_path", "embeddings_enabled", "large_output_externalization_path")
+
+
+def isolate(home, arm):
+    """Use the kit's offline setup while keeping both home variables continuously assigned."""
+    home = rt.plain_dir(home)
+    home.mkdir(exist_ok=True)
+    for name in list(os.environ):
+        if name != "HERMES_HOME" and name.startswith(("LCM_", "HERMES_")):
+            del os.environ[name]
+    os.environ.update(arm)
+    rt.deny_network()
+
+
+class CompactionLogs(logging.Handler):
+    def __init__(self):
+        super().__init__(logging.INFO)
+        self.spend_refusals = 0
+        self.rejections = []
+        self.details = []
+
+    def emit(self, record):
+        message = record.getMessage()
+        if message.startswith("LCM summary spend guard active; skipping LLM summarization"):
+            self.spend_refusals += 1
+        elif message.startswith("LCM prepared leaf promotion rejected: "):
+            self.rejections.append(message)
+        elif message.startswith("LCM prepared leaf refusal detail: "):
+            self.details.append(message)
+
+    def preparation_receipt(self):
+        def fields(line):
+            return dict(field.split("=", 1) for field in line.partition(": ")[2].split() if "=" in field)
+
+        def number(value):
+            return int(value) if value.isascii() and value.isdecimal() else None
+
+        reasons, leaves, tried, diff_sides = Counter(), Counter(), Counter(), Counter()
+        for line in self.rejections:
+            values = fields(line)
+            reason = values.get("reason", "unknown")
+            reasons[reason] += 1
+            if (count := number(values.get("leaves", ""))) is not None:
+                leaves[reason] += count
+        details = []
+        for line in self.details:
+            values = fields(line)
+            for entry in values.get("tried", "").split(","):
+                _, sep, verdict = entry.partition(":")
+                if sep and verdict:
+                    tried[verdict] += 1
+                elif entry.startswith("+") and entry.endswith("more"):
+                    # Older tree logs cap the list. Count the attempts with unavailable verdicts.
+                    tried["unlisted"] += number(entry[1:-4]) or 0
+            if side := values.get("diff_side"):
+                diff_sides[side] += 1
+            details.append({"hidden_in_slice": number(values.get("hidden_in_slice", "")), "line": line})
+        return {
+            "chains_by_reason": dict(reasons), "leaves_by_reason": dict(leaves),
+            "tried_verdicts": dict(tried), "diff_sides": dict(diff_sides),
+            "rejection_lines": self.rejections, "details": details,
+        }
+
+
+def observe_passes(engine, kit, passes, logs):
+    """Observe the synchronous call made inside the kit host turn."""
+    compress = engine.compress
+
+    def observed(messages, *, current_tokens):
+        thread = threading.get_ident()
+        call_start = len(rt.aux.CALLS)
+        refused = logs.spend_refusals
+        ready = engine.get_status().get("background_leaf_prep", {})
+        previous_sweep = engine._last_threshold_full_sweep
+        before_sweep = previous_sweep.copy()
+        started = time.monotonic()
+        returned = compress(messages, current_tokens=current_tokens)
+        blocked = time.monotonic() - started
+        calls = [c for c in rt.aux.CALLS[call_start:] if c["thread"] == thread]
+        status = engine.get_status()
+        sweep = status["threshold_full_sweep"]
+        if engine._last_threshold_full_sweep is previous_sweep and sweep == before_sweep:
+            sweep = {}  # Early returns can leave the preceding call's sweep telemetry in place.
+        prep_after = status.get("background_leaf_prep", {})
+        depth = sweep.get("depth_target_tokens")
+        tokens_after = pressure(kit, returned) if isinstance(returned, list) else None
+        target_reached = sweep.get("depth_target_met") if depth else None
+        over_trigger = current_tokens >= engine.threshold_tokens
+        if not engine._config.depth_target_ratio and (sweep or over_trigger):
+            target_reached = tokens_after is not None and tokens_after < engine.threshold_tokens
+        elif over_trigger and not sweep:
+            target_reached = False
+        passes.append({
+            "blocked_seconds": blocked, "summary_calls": len(calls),
+            "prepared_promoted": prep_after.get("promoted", 0) - ready.get("promoted", 0),
+            "summary_calls_cut": sum(c.get("outcome") == "cut" for c in calls),
+            "ready_before": ready.get("cached_leaves", 0), "prepared_before": ready.get("prepared", 0),
+            "summary_spend_refusals": logs.spend_refusals - refused, "host_tokens_before": current_tokens,
+            "host_tokens_after": tokens_after, "whole_prompt_tokens_after": sweep.get("whole_prompt_tokens_after"),
+            "depth_target_tokens": depth, "target_reached": target_reached,
+            "sweep_ran": bool(sweep),
+            "stop_reason": sweep.get("stop_reason"), "compression_status": status["last_compression_status"],
+            "leaf_passes": sweep.get("leaf_passes"), "condensation_passes": sweep.get("condensation_passes"),
+        })
+        return returned
+
+    engine.compress = observed
+
+
+def drop_row(db, conversation):
+    # Prefer a quiet conversation when the kit provides one.
+    with closing(sqlite3.connect(db)) as conn, conn:
+        key_id, = conn.execute(
+            "SELECT store_id FROM messages WHERE role = 'user' "
+            "ORDER BY conversation_id = ?, store_id LIMIT 1", (conversation,),
+        ).fetchone()
+        conn.execute("DELETE FROM messages WHERE store_id = ?", (key_id,))
+    return key_id
+
+
+def change_user_row(db, conversation, content):
+    with closing(sqlite3.connect(db)) as conn, conn:
+        [(row_id,)] = conn.execute(
+            "SELECT store_id FROM messages WHERE conversation_id = ? AND role = 'user' AND content = ?",
+            (conversation, content),
+        ).fetchall()
+        conn.execute(
+            "UPDATE messages SET content = ? WHERE store_id = ?",
+            (f"{content} [injected change]", row_id),
+        )
+    return row_id
+
+
+def drive_turn(engine, kit, view, user, reply, number, args, leaf_prep, passes=None):
+    pre = view + [user]
+    pass_count = len(passes) if passes is not None else 0
+    turn = host_turn(engine, pre, pre + reply, kit)
+    if passes and len(passes) > pass_count:
+        passes[-1]["turn"] = number
+    returned = turn["returned"]
+    view = (returned if returned is not None else pre) + reply
+    engine._prepare_leaves_after_turn(view)
+    if engine._config.background_leaf_prep_enabled:
+        if args.smoke and not leaf_prep._LEAF_PREP.wait_idle(60):
+            raise RuntimeError("preparation worker did not drain between smoke turns")
+        if not args.smoke:
+            time.sleep(rt.aux.SETTINGS["floor_s"] + 3)
+    return view
+
+
+def start_rows(db, kit, view, copies):
+    rows = rt.stored_rows(db, kit["target"]["conversation_id"])
+    stored_keys = [key(role, content, call) for _, _, role, content, call in rows]
+    host_keys = [digest(row) for row in view]
+    represented = sum((Counter(stored_keys) & Counter(host_keys)).values())
+    return {
+        "target_store_rows": len(rows), "host_list_rows": len(view),
+        "hidden_rows": len(rows) - represented, "unmatched_host_rows": len(view) - represented,
+        "host_and_store_order_match": stored_keys == host_keys, "cold_bind_copies": copies,
+    }
+
+
+def screenshot_store_ids(db, call_id):
+    """Locate the original pair and any replayed occurrences without recording content."""
+    with closing(sqlite3.connect(rt.ro_uri(db), uri=True)) as conn:
+        return conn.execute(
+            "SELECT store_id, role FROM messages WHERE tool_call_id = ? OR tool_calls LIKE ? ORDER BY store_id",
+            (call_id, f'%"{call_id}"%'),
+        ).fetchall()
+
+
+def scored_row_keys(db):
+    """Match logical messages without timestamps or tool-result serialization."""
+    with closing(sqlite3.connect(rt.ro_uri(db), uri=True)) as conn:
+        return {
+            row_id: (conversation, session, key(role, content, call_id), calls)
+            for row_id, conversation, session, role, content, call_id, calls in conn.execute(
+                "SELECT store_id, conversation_id, session_id, role, content, tool_call_id, tool_calls FROM messages"
+            )
+        }
+
+
+def replay_restart(engine_module, config, kit, home, view, args, windows, *, phase, after_turn,
+                   previous_engine=None, inject=False):
+    db = home.parent / "lcm.db"
+    view, screenshot_rows = scenario.restart_view(
+        kit, view, shape_name=args.shape, screenshot_turns=args.screenshot_turns,
+    )
+    for row in screenshot_rows:
+        pair = screenshot_store_ids(db, row["call_id"])
+        row["original_store_id"] = next((row_id for row_id, role in pair if role == "tool"), None)
+    if previous_engine is not None:
+        previous_engine.shutdown()
+    dropped = drop_row(db, kit["target"]["conversation_id"]) if inject else None
+    engine = rt.engine(engine_module, config, kit, home)
+    try:
+        engine.ingest(copy.deepcopy(view))
+        current = rt.stored_identity(db)
+        if screenshot_rows:
+            previous_ids = {row_id for row_id, _ in windows.previous}
+            new_ids = [row_id for row_id, _ in current if isinstance(row_id, int) and row_id not in previous_ids]
+            for row in screenshot_rows:
+                row["pair_rows"] = screenshot_store_ids(db, row["call_id"])
+                result_id = row["original_store_id"]
+                row["added_offsets"] = [row_id - result_id for row_id in new_ids] if result_id is not None else []
+        name = f"build restart after turn {after_turn}" if phase == "build" else "score-start restart"
+        windows.record(name, current, phase=phase, after_turn=after_turn, screenshot_rows=screenshot_rows)
+    except BaseException:
+        engine.shutdown()
+        raise
+    return engine, view, dropped
+
+
+def build_session(engine_module, config, kit, home, args, leaf_prep, turns, warmup, windows):
+    db = home.parent / "lcm.db"
+    if args.shape == "kit":
+        engine, view, generated = scenario.seed_kit(engine_module, config, kit, home, db, windows)
+        return engine, view, generated, None
+
+    rt.host_state_db(home, [kit["target"]["session_id"]])
+    engine, view, dropped = rt.engine(engine_module, config, kit, home), [], None
+    inject_at_restart = args.inject == "drop-row-at-restart"
+    try:
+        for number in range(1, warmup + 1):
+            user, reply = next(turns)
+            view = drive_turn(engine, kit, view, user, reply, number, args, leaf_prep)
+            if number == 2:
+                second_warmup_user = user["content"]
+            if number == 4 and args.inject == "change-warmup-row":
+                dropped = change_user_row(db, kit["target"]["conversation_id"], second_warmup_user)
+            current = rt.stored_identity(db)
+            if number == 1:
+                windows.record("first warm-up ingest", current)
+            restarting = args.shape != "aligned" and number in scenario.RESTART_AFTER
+            if restarting or number == warmup:
+                windows.record(f"warm-up through turn {number}", current)
+            else:
+                windows.record(f"warm-up turn {number}", current)
+            if number == 1 and args.inject == "drop-row-in-warmup":
+                dropped = drop_row(db, kit["target"]["conversation_id"])
+            if restarting:
+                engine, view, injected = replay_restart(
+                    engine_module, config, kit, home, view, args, windows, phase="build", after_turn=number,
+                    previous_engine=engine, inject=inject_at_restart,
+                )
+                inject_at_restart = False
+                if injected is not None:
+                    dropped = injected
+    except BaseException:
+        engine.shutdown()
+        raise
+    return engine, view, None, dropped
+
+
+def build_in_subprocess(args, out):
+    # The kit registers hermes_lcm once per process. Keep both trees' module state separate.
+    command = [
+        sys.executable, "-B", "-m", "bench.instruments.quick_card.run",
+        "--build-only", "--tree", args.build_tree, "--config", args.config,
+        "--shape", args.shape, "--out", str(out),
+    ]
+    if args.screenshot_turns:
+        command.extend(("--screenshot-turns", ",".join(map(str, args.screenshot_turns)),
+                        "--screenshot-chars", str(args.screenshot_chars)))
+    if args.inject in {"drop-row-in-warmup", "change-warmup-row"}:
+        command.extend(("--inject", args.inject))
+    if args.smoke:
+        command.extend(("--smoke", "--stand-in-floor", str(args.stand_in_floor)))
+    if args.soft_seconds is not None:
+        command.extend(("--soft-seconds", str(args.soft_seconds)))
+    subprocess.run(command, check=True)
+    return json.loads((out / "build-handoff.json").read_text())
+
+
+def run(args) -> dict[str, Any]:
+    started = time.monotonic()
+    out = rt.plain_dir(args.out)
+    for tree in (args.tree, args.build_tree):
+        if tree and out.resolve().is_relative_to(Path(tree).resolve()):
+            raise ValueError("the output directory must be outside both product trees")
+    home = out / "home"
+    os.environ["TMPDIR"] = str(out)
+    os.environ["HOME"] = os.environ["HERMES_HOME"] = str(home)
+    handoff = build_in_subprocess(args, out) if args.build_tree is not None else None
+    if handoff is None:
+        out.mkdir(parents=True)
+    arm = dict(PREP) if args.config == "prep" else {}
+    smoke_env = dict(SMOKE_GUARDS) if args.smoke else {}
+    if args.soft_seconds is not None:
+        smoke_env["LCM_FOREGROUND_SOFT_SECONDS"] = str(args.soft_seconds)
+    isolate(home, arm | smoke_env)
+    commit = subprocess.check_output(["git", "-C", str(args.tree), "rev-parse", "HEAD"], text=True).strip()
+    tree = Path(args.tree)
+    tree_identity = rt.driver.tree_identity(tree.resolve()) | {"path": report.tree_path(args.tree, commit)}
+    kit = build.scaled(rt.load_kit(), scenario.SCALE)
+    kit["target"]["context_length"] = scenario.WINDOW
+    config_module, engine_module, _lines = rt.load(tree, kit)
+    leaf_prep = import_module("hermes_lcm.leaf_prep")
+    smoke_settings = {}
+    if args.smoke:
+        smoke_settings = {"floor_s": args.stand_in_floor, "rate_tps": 1e9}
+        rt.aux.configure(**smoke_settings)
+    db = out / "lcm.db"
+    config = rt.config_for(config_module, db)
+    logs = CompactionLogs()
+    logging.getLogger("hermes_lcm").addHandler(logs)
+    seeded = args.shape == "kit"
+    warmup = 0 if seeded else scenario.WARMUP_TURNS
+    turns = iter(scenario.turns(
+        kit, warmup + scenario.TURNS, screenshot_turns=args.screenshot_turns, screenshot_chars=args.screenshot_chars,
+    ))
+    windows = report.StoreWindows()
+    if handoff is None:
+        engine, view, generated, dropped = build_session(
+            engine_module, config, kit, home, args, leaf_prep, turns, warmup, windows,
+        )
+        if args.build_only:
+            engine.shutdown()
+            return {
+                "commit": commit, "tree": tree_identity, "view": view, "store_windows": windows.windows,
+                "generated": generated, "injected_store_id": dropped,
+                "before_shutdown": [(row_id, value.hex()) for row_id, value in windows.previous],
+                "build_seconds": time.monotonic() - started,
+            }
+        build_commit, build_tree = commit, tree_identity
+        build_seconds = time.monotonic() - started
+    else:
+        build_commit, build_tree = handoff["commit"], handoff["tree"]
+        build_seconds = handoff["build_seconds"]
+        generated = handoff["generated"]
+        windows = report.StoreWindows(
+            [(row_id, bytes.fromhex(value)) for row_id, value in handoff["before_shutdown"]], handoff["store_windows"],
+        )
+        for _ in range(warmup):
+            next(turns)
+        engine, view, dropped = replay_restart(
+            engine_module, config, kit, home, handoff["view"], args, windows, phase="score", after_turn=warmup,
+            inject=args.inject == "drop-row-at-restart",
+        )
+        if dropped is None:
+            dropped = handoff["injected_store_id"]
+    restart_events = [window for window in windows.windows if "phase" in window]
+    restart_counts = Counter(event["phase"] for event in restart_events)
+    copies = sum(event["rows_added"] for event in restart_events)
+    passes: list[dict] = []
+    new_host_rows = 0
+    try:
+        observe_passes(engine, kit, passes, logs)
+        before = rt.stored_identity(db)
+        windows.record("scored turns start", before)
+        before_keys = scored_row_keys(db)
+        starts = start_rows(db, kit, view, copies)
+        initial_host_tokens = pressure(kit, view)
+        effective = report.output_paths(asdict(engine._config), out)
+        effective_overrides = {key: effective[key] for key in KIT_OVERRIDES}
+        threshold = engine.threshold_tokens
+        context_length = engine.context_length
+        for number, (user, reply) in enumerate(turns, warmup + 1):
+            view = drive_turn(engine, kit, view, user, reply, number, args, leaf_prep, passes)
+            new_host_rows += 1 + len(reply)
+            scored_turn = number - warmup
+            if scored_turn == 1:
+                first_scored_user = user["content"]
+            if scored_turn == scenario.TURNS // 2:
+                if args.inject == "drop-row":
+                    dropped = drop_row(db, kit["target"]["conversation_id"])
+                elif args.inject == "change-scored-row":
+                    dropped = change_user_row(db, kit["target"]["conversation_id"], first_scored_user)
+            windows.record(f"scored turn {scored_turn}", rt.stored_identity(db))
+        prep_enabled = engine._config.background_leaf_prep_enabled
+        if prep_enabled and not leaf_prep._LEAF_PREP.wait_idle(600):
+            raise RuntimeError("preparation worker did not drain at teardown")
+        prep_before_shutdown = leaf_prep.status() if prep_enabled else {}
+    finally:
+        engine.shutdown()
+    prep = leaf_prep.status() if prep_enabled else {}
+    after = rt.stored_identity(db)
+    windows.record("scored turns end", after)
+    store = report.compare_store(before, after) | report.store_damage_totals(windows.windows)
+    store.update(report.scored_growth(before_keys, scored_row_keys(db), new_host_rows), cold_bind_copies=copies)
+    shares = report.promotion_shares(prep)
+    target_checks = [p["target_reached"] for p in passes if p["target_reached"] is not None]
+    return {
+        "commit": commit, "tree": tree_identity, "build_commit": build_commit, "build_tree": build_tree,
+        "config": args.config, "mode": "SMOKE" if args.smoke else "REAL TIME",
+        "effective_config": effective, "product_overrides": effective_overrides | arm | smoke_env,
+        "smoke_overrides": smoke_settings | smoke_env, "stand_in": dict(rt.aux.SETTINGS),
+        "trigger_tokens": threshold,
+        "depth_target_tokens": next((p["depth_target_tokens"] for p in passes if p["depth_target_tokens"]), None),
+        "scenario": {
+            "shape": args.shape, "seed": kit["seed"], "scale": scenario.SCALE if seeded else None,
+            "input_hash": generated["input_hash"] if seeded else None,
+            "generated": generated["counts"] if seeded else None,
+            "empty_at_start": not seeded, "start_of_scored_turns": starts,
+            "initial_store_rows": sum(isinstance(key_id, int) for key_id, _ in before),
+            "context_length": context_length, "initial_host_tokens": initial_host_tokens,
+            "cold_restarts": len(restart_events), "restart_events": restart_events,
+            "store_windows": windows.windows,
+            "restarts_by_phase": {phase: restart_counts[phase] for phase in ("build", "score")},
+            "screenshot": {"turns": args.screenshot_turns, "inline_base64_chars": args.screenshot_chars}
+            if args.screenshot_turns else None,
+            "warmup_turns": warmup, "turns": scenario.TURNS,
+            "tail_pairs": scenario.TAIL_PAIRS if seeded else warmup * scenario.TURN_PAIRS,
+            "pairs_per_turn": scenario.TURN_PAIRS,
+            "result_tokens_nominal": scenario.RESULT_TOKENS, "build_seconds": build_seconds,
+        },
+        "passes": passes, "preparation": {"prepared": 0, "promoted": 0, "wasted": 0, "rejected": {},
+                                         "prep_guard_full": 0} | prep,
+        "target_in_one_pass": target_checks[0] if target_checks else None,
+        "passes_to_reach_target": next((i for i, reached in enumerate(target_checks, 1) if reached), None),
+        "prepared_refusals": logs.preparation_receipt(),
+        "preparation_before_shutdown": prep_before_shutdown,
+        "promoted_share": shares["decided"]["share"], "promotion_shares": shares,
+        "summary_spend_refusals": logs.spend_refusals, "store": store, "injected_store_id": dropped,
+        "max_copies": args.max_copies,
+        "wall_seconds": time.monotonic() - started,
+    }
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--tree", required=True)
+    parser.add_argument("--build-tree", help="build on this tree, then cold-bind and score on --tree")
+    parser.add_argument("--build-only", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--config", choices=("default", "prep"), required=True)
+    parser.add_argument("--out", type=Path, required=True, help="new directory for the synthetic store and receipts")
+    parser.add_argument("--smoke", action="store_true")
+    parser.add_argument("--shape", choices=("aligned", "restart", "kit", *scenario.SCREENSHOT_REPLAY), default="restart")
+    parser.add_argument("--screenshot-turns", default=",".join(map(str, scenario.SCREENSHOT_TURNS)))
+    parser.add_argument("--screenshot-chars", type=int, default=scenario.SCREENSHOT_CHARS)
+    parser.add_argument("--max-copies", type=int, help="fail if cold-bind copies exceed this count")
+    parser.add_argument(
+        "--inject",
+        choices=("drop-row", "drop-row-at-restart", "drop-row-in-warmup", "change-scored-row", "change-warmup-row"),
+    )
+    parser.add_argument("--stand-in-floor", type=float, help="smoke-only stand-in floor in seconds")
+    parser.add_argument("--soft-seconds", type=float, help="smoke-only foreground soft budget in seconds")
+    args = parser.parse_args(argv)
+    if not args.smoke and (args.stand_in_floor is not None or args.soft_seconds is not None):
+        parser.error("--stand-in-floor and --soft-seconds require --smoke")
+    if args.build_only and args.build_tree is not None:
+        parser.error("--build-only and --build-tree are mutually exclusive")
+    if args.inject == "drop-row-at-restart" and args.build_tree is None and args.shape in {"aligned", "kit"}:
+        parser.error("drop-row-at-restart requires a driven restart or --build-tree")
+    if args.inject in {"drop-row-in-warmup", "change-warmup-row"} and args.shape == "kit":
+        parser.error(f"{args.inject} requires driven warm-up turns")
+    if args.max_copies is not None and args.max_copies < 0:
+        parser.error("--max-copies must be non-negative")
+    if args.screenshot_chars <= 0:
+        parser.error("--screenshot-chars must be positive")
+    try:
+        screenshot_turns = tuple(sorted({int(turn) for turn in args.screenshot_turns.split(",")}))
+    except ValueError:
+        parser.error("--screenshot-turns requires comma-separated turn numbers")
+    if not all(1 <= turn <= scenario.WARMUP_TURNS + scenario.TURNS for turn in screenshot_turns):
+        parser.error("--screenshot-turns must be within the driven session")
+    args.screenshot_turns = screenshot_turns if args.shape in scenario.SCREENSHOT_REPLAY else ()
+    if args.stand_in_floor is None:
+        args.stand_in_floor = 0.05
+    card = run(args)
+    if args.build_only:
+        (args.out / "build-handoff.json").write_text(json.dumps(card) + "\n")
+        return 0
+    (args.out / "card.json").write_text(json.dumps(card, indent=2, sort_keys=True) + "\n")
+    (args.out / "card.md").write_text(report.table(card))
+    print(f'{args.out / "card.json"} ({card["wall_seconds"]:.2f} s)')
+    return report.exit_code(card)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

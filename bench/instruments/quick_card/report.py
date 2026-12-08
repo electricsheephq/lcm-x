@@ -1,0 +1,166 @@
+"""Calculate and render the lane 1 cells from the raw observations."""
+
+from collections import Counter
+from pathlib import Path
+
+
+def promotion_shares(prep):
+    promoted = prep.get("promoted", 0)
+    decided = promoted + prep.get("wasted", 0) + sum(prep.get("rejected", {}).values())
+    return {
+        label: {"promoted": promoted, "total": total, "share": promoted / total if total else None}
+        for label, total in (("decided", decided), ("prepared", prep.get("prepared", 0)))
+    }
+
+
+def compare_store(before, after):
+    """Count removals and changed values by stored ID, including timestamp and payload changes."""
+    old, new = dict(before), dict(after)
+    removed = old.keys() - new.keys()
+    shared = old.keys() & new.keys()
+    changed = {key for key in shared if old[key] != new[key]}
+    return {
+        "lost": sum(isinstance(key, int) for key in removed),
+        "changed": sum(isinstance(key, int) for key in changed),
+        "payloads_lost": sum(isinstance(key, str) for key in removed),
+        "payloads_changed": sum(isinstance(key, str) for key in changed),
+        "rows_added": sum(isinstance(key, int) for key in new.keys() - old.keys()),
+    }
+
+
+STORE_DAMAGE = ("lost", "changed", "payloads_lost", "payloads_changed")
+
+
+def store_damage_totals(windows):
+    """Count row and payload losses and changes across every checkpoint window."""
+    return {key: sum(window[key] for window in windows) for key in STORE_DAMAGE}
+
+
+class StoreWindows:
+    """Compare every checkpoint against the immediately preceding store snapshot."""
+
+    def __init__(self, previous=(), windows=None):
+        self.previous = previous
+        self.windows = [] if windows is None else windows
+
+    def record(self, name, current, **details):
+        window = {"window": name, **compare_store(self.previous, current), **details}
+        self.windows.append(window)
+        self.previous = current
+        return window
+
+
+def output_paths(config, out):
+    """Make configured filesystem paths relative to the card's output directory."""
+    return config | {
+        name: Path(config[name]).relative_to(out).as_posix()
+        for name in ("database_path", "large_output_externalization_path")
+    }
+
+
+def tree_path(path, commit):
+    tree = Path(path)
+    return f"{tree.name}@{commit}" if tree.is_absolute() else path
+
+
+def scored_growth(before_keys, after_keys, new_host_rows):
+    """Count newly stored occurrences of a logical row, even when its timestamp differs."""
+    added = after_keys.keys() - before_keys.keys()
+    existing = set(before_keys.values())
+    copies = Counter(after_keys[row_id] for row_id in added)
+    return {
+        "new_host_rows": new_host_rows,
+        "rows_added_minus_new_host_rows": len(added) - new_host_rows,
+        "duplicated": sum(count - (key not in existing) for key, count in copies.items()),
+    }
+
+
+def copy_limit_exceeded(card):
+    limit = card["max_copies"]
+    return limit is not None and card["store"]["cold_bind_copies"] > limit
+
+
+def exit_code(card):
+    store = card["store"]
+    return int(
+        any(window[key] for window in card["scenario"]["store_windows"] for key in STORE_DAMAGE)
+        or bool(store["duplicated"] or store["rows_added_minus_new_host_rows"])
+        or copy_limit_exceeded(card)
+    )
+
+
+def table(card):
+    mode = card["mode"]
+    first = f"# {mode} quick card"
+    if mode == "SMOKE":
+        overrides = ", ".join(f"{key}={value}" for key, value in card["smoke_overrides"].items())
+        first += f" · waits, calls per pass and target in one pass are smoke figures · {overrides}"
+    prep, store = card["preparation"], card["store"]
+    passes = card["passes"]
+    calls = ", ".join(str(p["summary_calls"]) for p in passes) or "—"
+    waits = ", ".join(f'{p["blocked_seconds"]:.3f}' for p in passes) or "—"
+
+    def verdict(value):
+        return "—" if value is None else "yes" if value else "no"
+
+    reached = ", ".join(verdict(p["target_reached"]) for p in passes) or "—"
+    diagnostics = card["prepared_refusals"]
+    starts = card["scenario"]["start_of_scored_turns"]
+
+    def counts(values):
+        return ", ".join(f"{name} {n}" for name, n in values.items() if n) or "none"
+
+    reasons = counts(diagnostics["chains_by_reason"])
+    tried = counts(diagnostics["tried_verdicts"])
+    diff_sides = counts(diagnostics["diff_sides"])
+    hidden = ", ".join(str(entry["hidden_in_slice"]) for entry in diagnostics["details"]) or "—"
+    target_pass = card["passes_to_reach_target"]
+    overrides = ", ".join(f"{key}={value}" for key, value in card["product_overrides"].items())
+    shares = []
+    for label, figures in card["promotion_shares"].items():
+        share = "—" if figures["share"] is None else f'{figures["share"]:.1%}'
+        shares.append(f'promoted of {label} {figures["promoted"]}/{figures["total"]} ({share})')
+    windows = card["scenario"]["store_windows"]
+    window_counts = "; ".join(
+        f'{window["window"]} lost {window["lost"]}, changed {window["changed"]}'
+        + (f', payloads lost {window["payloads_lost"]}, changed {window["payloads_changed"]}'
+           if window["payloads_lost"] or window["payloads_changed"] else "")
+        + (f', cold-bind copies {window["rows_added"]}' if "phase" in window else "")
+        for window in windows
+    )
+    totals = store_damage_totals(windows)
+    duplicates = store["duplicated"] + store["cold_bind_copies"]
+    restarts = card["scenario"]["restarts_by_phase"]
+    copy_limit = card["max_copies"]
+    limit_status = "no copy limit" if copy_limit is None else (
+        f"copy limit {copy_limit} exceeded (FAIL)" if copy_limit_exceeded(card) else f"copy limit {copy_limit} met"
+    )
+    defaults = f"shipped defaults, except {overrides}" if card["config"] == "default" else f"PREP · {overrides}"
+    return "\n".join((
+        first,
+        "",
+        "| Cell | Result |",
+        "| --- | --- |",
+        f'| Session start | {card["scenario"]["shape"]}, target stored {starts["target_store_rows"]}, '
+        f'host list {starts["host_list_rows"]}, hidden {starts["hidden_rows"]}, copies {starts["cold_bind_copies"]} |',
+        f'| Kept in store | lost {totals["lost"]}, changed {totals["changed"]}, duplicated {duplicates} '
+        f'(cold-bind copies {store["cold_bind_copies"]}, scored duplicates {store["duplicated"]}); '
+        f'payloads lost {totals["payloads_lost"]}, changed {totals["payloads_changed"]}; '
+        f'scored rows added {store["rows_added"]}, new host rows {store["new_host_rows"]}, '
+        f'difference {store["rows_added_minus_new_host_rows"]:+d}; {limit_status}; '
+        f'restarts {sum(restarts.values())} (build {restarts["build"]}, score start {restarts["score"]}); '
+        f'windows: {window_counts} |',
+        "| Kept in view | not built yet |",
+        "| Prompt valid | not built yet |",
+        "| Used correctly | empty on a quick run |",
+        f"| At shipped defaults | {defaults} |",
+        "| Any harness | empty in version 1 |",
+        f'| Unnoticed | blocked seconds [{waits}]; summary calls [{calls}]; target per pass [{reached}]; '
+        f'target in one pass {verdict(card["target_in_one_pass"])}; '
+        f'passes to reach target {target_pass if target_pass is not None else "—"}; '
+        f'prep guard full {prep.get("prep_guard_full", 0)}, spend refusals {card["summary_spend_refusals"]}; '
+        f'prepared {prep.get("prepared", 0)}, promoted {prep.get("promoted", 0)}, wasted {prep.get("wasted", 0)}; '
+        f'{"; ".join(shares)}; rejected leaves {counts(prep.get("rejected", {}))}; rejected chains {reasons}; '
+        f'tried {tried}; diff side {diff_sides}; hidden in slice [{hidden}] |',
+        "",
+    ))
