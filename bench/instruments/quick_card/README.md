@@ -57,6 +57,7 @@ Smoke drains the worker after each turn, lowers stand-in latency and raises the 
   the row-loss checks. Use a driven restart shape or an explicit build tree for the restart injection.
   `--inject drop-row-at-restart` deletes the oldest user row (preferring a quiet conversation when
   present), and a tree may store more rows again as a result.
+  `--inject change-scored-row` changes the first scored user row midway through scoring.
 
 `card.md` summarizes the run. Waits, calls per pass and target in one pass are smoke figures in smoke
 mode. The stand-in writes filler and the driver uses one synthetic seed, so live-host behavior,

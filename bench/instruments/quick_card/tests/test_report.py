@@ -5,7 +5,7 @@ import logging
 import pytest
 
 from bench.instruments.gate_kit.live_rows.shape import PRUNED_PLACEHOLDER
-from bench.instruments.quick_card import scenario
+from bench.instruments.quick_card import report, scenario
 from bench.instruments.quick_card.report import (
     StoreWindows,
     compare_store,
@@ -98,6 +98,20 @@ def test_store_windows_detect_loss_from_each_previous_checkpoint(lost_in):
         "scenario": {"store_windows": chain.windows},
         "max_copies": None,
     }) == 1
+
+
+def test_store_windows_detect_changes_to_rows_and_payloads_first_seen_during_scoring():
+    chain = StoreWindows()
+    chain.record("scored turns start", [(1, b"existing")])
+    chain.record("scored turn 1", [(1, b"existing"), (2, b"new"), ("payload:x", b"new")])
+    chain.record("scored turn 2", [(1, b"existing"), (2, b"edited"), ("payload:x", b"edited")])
+
+    assert [window["changed"] for window in chain.windows] == [0, 0, 1]
+    assert [window["payloads_changed"] for window in chain.windows] == [0, 0, 1]
+    assert chain.windows[-1]["window"] == "scored turn 2"
+    assert report.store_damage_totals(chain.windows) == {
+        "lost": 0, "changed": 1, "payloads_lost": 0, "payloads_changed": 1,
+    }
 
 
 @pytest.mark.parametrize(("limit", "code"), [(None, 0), (0, 1), (2, 0)])

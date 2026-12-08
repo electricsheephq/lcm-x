@@ -150,6 +150,19 @@ def drop_row(db, conversation):
     return key_id
 
 
+def change_scored_row(db, conversation, content):
+    with closing(sqlite3.connect(db)) as conn, conn:
+        [(row_id,)] = conn.execute(
+            "SELECT store_id FROM messages WHERE conversation_id = ? AND role = 'user' AND content = ?",
+            (conversation, content),
+        ).fetchall()
+        conn.execute(
+            "UPDATE messages SET content = ? WHERE store_id = ?",
+            (f"{content} [injected change]", row_id),
+        )
+    return row_id
+
+
 def drive_turn(engine, kit, view, user, reply, number, args, leaf_prep, passes=None):
     pre = view + [user]
     pass_count = len(passes) if passes is not None else 0
@@ -370,8 +383,15 @@ def run(args) -> dict[str, Any]:
         for number, (user, reply) in enumerate(turns, warmup + 1):
             view = drive_turn(engine, kit, view, user, reply, number, args, leaf_prep, passes)
             new_host_rows += 1 + len(reply)
-            if args.inject == "drop-row" and number == warmup + scenario.TURNS // 2:
-                dropped = drop_row(db, kit["target"]["conversation_id"])
+            scored_turn = number - warmup
+            if scored_turn == 1:
+                first_scored_user = user["content"]
+            if scored_turn == scenario.TURNS // 2:
+                if args.inject == "drop-row":
+                    dropped = drop_row(db, kit["target"]["conversation_id"])
+                elif args.inject == "change-scored-row":
+                    dropped = change_scored_row(db, kit["target"]["conversation_id"], first_scored_user)
+            windows.record(f"scored turn {scored_turn}", rt.stored_identity(db))
         prep_enabled = engine._config.background_leaf_prep_enabled
         if prep_enabled and not leaf_prep._LEAF_PREP.wait_idle(600):
             raise RuntimeError("preparation worker did not drain at teardown")
@@ -379,7 +399,9 @@ def run(args) -> dict[str, Any]:
     finally:
         engine.shutdown()
     prep = leaf_prep.status() if prep_enabled else {}
-    store = windows.record("scored turns end", rt.stored_identity(db)).copy()
+    after = rt.stored_identity(db)
+    windows.record("scored turns end", after)
+    store = report.compare_store(before, after) | report.store_damage_totals(windows.windows)
     store.update(report.scored_growth(before_keys, scored_row_keys(db), new_host_rows), cold_bind_copies=copies)
     shares = report.promotion_shares(prep)
     target_checks = [p["target_reached"] for p in passes if p["target_reached"] is not None]
@@ -432,7 +454,9 @@ def main(argv=None):
     parser.add_argument("--screenshot-turns", default=",".join(map(str, scenario.SCREENSHOT_TURNS)))
     parser.add_argument("--screenshot-chars", type=int, default=scenario.SCREENSHOT_CHARS)
     parser.add_argument("--max-copies", type=int, help="fail if cold-bind copies exceed this count")
-    parser.add_argument("--inject", choices=("drop-row", "drop-row-at-restart", "drop-row-in-warmup"))
+    parser.add_argument(
+        "--inject", choices=("drop-row", "drop-row-at-restart", "drop-row-in-warmup", "change-scored-row"),
+    )
     parser.add_argument("--stand-in-floor", type=float, help="smoke-only stand-in floor in seconds")
     parser.add_argument("--soft-seconds", type=float, help="smoke-only foreground soft budget in seconds")
     args = parser.parse_args(argv)

@@ -31,6 +31,11 @@ def compare_store(before, after):
 STORE_DAMAGE = ("lost", "changed", "payloads_lost", "payloads_changed")
 
 
+def store_damage_totals(windows):
+    """Count row and payload losses and changes across every checkpoint window."""
+    return {key: sum(window[key] for window in windows) for key in STORE_DAMAGE}
+
+
 class StoreWindows:
     """Compare every checkpoint against the immediately preceding store snapshot."""
 
@@ -118,10 +123,12 @@ def table(card):
     windows = card["scenario"]["store_windows"]
     window_counts = "; ".join(
         f'{window["window"]} lost {window["lost"]}, changed {window["changed"]}'
+        + (f', payloads lost {window["payloads_lost"]}, changed {window["payloads_changed"]}'
+           if window["payloads_lost"] or window["payloads_changed"] else "")
         + (f', cold-bind copies {window["rows_added"]}' if "phase" in window else "")
         for window in windows
     )
-    totals = {key: sum(window[key] for window in windows) for key in STORE_DAMAGE}
+    totals = store_damage_totals(windows)
     duplicates = store["duplicated"] + store["cold_bind_copies"]
     restarts = card["scenario"]["restarts_by_phase"]
     copy_limit = card["max_copies"]
