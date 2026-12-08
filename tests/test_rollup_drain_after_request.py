@@ -1,5 +1,5 @@
 import json
-from datetime import datetime, timedelta, timezone
+from datetime import timedelta
 from time import perf_counter
 from types import SimpleNamespace
 
@@ -49,6 +49,12 @@ def test_continuation_spend_guard_leaves_four_calls_in_reserve():
     assert guard.allows(now=3)
 
 
+@pytest.fixture
+def drain_clock(monkeypatch, rollup_clock):
+    monkeypatch.setattr(recent, "datetime", rollup_builder.datetime)
+    return rollup_clock[0]
+
+
 def _add_leaf(engine, monkeypatch, session, when, content):
     timestamp = when.timestamp()
     with monkeypatch.context() as patch:
@@ -61,9 +67,9 @@ def _add_leaf(engine, monkeypatch, session, when, content):
     ))
 
 
-def test_post_compaction_chain_reserves_rollup_spend_for_a_newly_closed_day(tmp_path, monkeypatch):
+def test_post_compaction_chain_reserves_rollup_spend_for_a_newly_closed_day(tmp_path, monkeypatch, drain_clock):
     session = "rollup-spend-reserve"
-    today = datetime.now(timezone.utc).replace(hour=12, minute=0, second=0, microsecond=0)
+    today = drain_clock
     calls = []
 
     def summarize(text, *, spend_guard, **_kwargs):
@@ -98,9 +104,9 @@ def test_post_compaction_chain_reserves_rollup_spend_for_a_newly_closed_day(tmp_
         assert result["mode"] == "rollup", result.get("fallback_reason")
 
 
-def test_post_compaction_chain_reserves_calls_when_builds_use_multiple_attempts(tmp_path, monkeypatch):
+def test_post_compaction_chain_reserves_calls_when_builds_use_multiple_attempts(tmp_path, monkeypatch, drain_clock):
     session = "rollup-multiple-attempts"
-    today = datetime.now(timezone.utc).replace(hour=12, minute=0, second=0, microsecond=0)
+    today = drain_clock
     calls = 0
 
     def summarize(_text, *, spend_guard, **_kwargs):
@@ -138,10 +144,10 @@ def test_post_compaction_chain_reserves_calls_when_builds_use_multiple_attempts(
 
 @pytest.mark.parametrize("expire_every_pass", [False, True], ids=["first-pass-only", "every-pass"])
 def test_post_compaction_retries_one_pass_that_times_out_before_building(
-    tmp_path, monkeypatch, expire_every_pass,
+    tmp_path, monkeypatch, drain_clock, expire_every_pass,
 ):
     session = "rollup-early-timeout"
-    newer = datetime.now(timezone.utc).replace(hour=12, minute=0, second=0, microsecond=0) - timedelta(days=3)
+    newer = drain_clock - timedelta(days=3)
     closed_days = (newer, newer - timedelta(days=1))
     budget_ms = 5_000
     elapsed = 0.0
@@ -180,9 +186,9 @@ def test_post_compaction_retries_one_pass_that_times_out_before_building(
         assert passes == 2
 
 
-def test_drain_finishes_closed_days_after_a_pass_spends_its_time_budget(tmp_path, monkeypatch):
+def test_drain_finishes_closed_days_after_a_pass_spends_its_time_budget(tmp_path, monkeypatch, drain_clock):
     session = "rollup-drain"
-    newer = datetime.now(timezone.utc).replace(hour=12, minute=0, second=0, microsecond=0) - timedelta(days=3)
+    newer = drain_clock - timedelta(days=3)
     older = newer - timedelta(days=1)
     budget_ms = 5_000
     elapsed = 0.0
@@ -234,9 +240,9 @@ def test_drain_finishes_closed_days_after_a_pass_spends_its_time_budget(tmp_path
         assert result["mode"] == "rollup", (states, result.get("fallback_reason"))
 
 
-def test_post_compaction_timeout_leaves_pending_week_for_a_later_pass(tmp_path, monkeypatch):
+def test_post_compaction_timeout_leaves_pending_week_for_a_later_pass(tmp_path, monkeypatch, drain_clock):
     session = "rollup-week-timeout"
-    closed_day = datetime.now(timezone.utc).replace(hour=12, minute=0, second=0, microsecond=0) - timedelta(weeks=2)
+    closed_day = drain_clock - timedelta(weeks=2)
     week_start = closed_day.date() - timedelta(days=closed_day.weekday())
     budget_ms = 5_000
     elapsed = 0.0
@@ -296,9 +302,9 @@ def _daily_rollup(engine, session, when):
     [(True, "short leaf"), (True, "long leaf " * 90), (False, "short leaf")],
     ids=["reserve-short", "reserve-long", "real-guard-short"],
 )
-def test_rollup_interrupted_mid_build(tmp_path, monkeypatch, continuation, content):
+def test_rollup_interrupted_mid_build(tmp_path, monkeypatch, drain_clock, continuation, content):
     session = "rollup-interrupted"
-    day = datetime.now(timezone.utc) - timedelta(days=3)
+    day = drain_clock - timedelta(days=3)
     calls = 0
     attempts = 6
 
@@ -343,9 +349,9 @@ def test_rollup_interrupted_mid_build(tmp_path, monkeypatch, continuation, conte
         assert calls == 2
 
 
-def test_post_compaction_chain_keeps_reserve_when_build_cost_increases(tmp_path, monkeypatch):
+def test_post_compaction_chain_keeps_reserve_when_build_cost_increases(tmp_path, monkeypatch, drain_clock):
     session = "rollup-increasing-cost"
-    today = datetime.now(timezone.utc).replace(hour=12, minute=0, second=0, microsecond=0)
+    today = drain_clock
     newly_closed = today - timedelta(days=1)
     interrupted = today - timedelta(days=21)
     elapsed = 0.0
@@ -402,9 +408,9 @@ def test_post_compaction_chain_keeps_reserve_when_build_cost_increases(tmp_path,
         assert _daily_rollup(engine, session, interrupted) == ("ready", "daily rollup fixture")
 
 
-def test_first_post_compaction_pass_can_spend_into_reserve(tmp_path, monkeypatch):
+def test_first_post_compaction_pass_can_spend_into_reserve(tmp_path, monkeypatch, drain_clock):
     session = "rollup-first-pass"
-    newer = datetime.now(timezone.utc) - timedelta(days=3)
+    newer = drain_clock - timedelta(days=3)
     days = (newer, newer - timedelta(days=1))
     calls = 0
 
