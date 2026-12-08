@@ -54,7 +54,6 @@ from .externalize import (
 )
 from .fresh_tail import tool_group_safe_end
 from .host_uid import _uid_recognition_pass
-from .host_uid_emit import identity_emit_enabled
 from .ingest_protection import redact_sensitive_value
 from . import ingest_ledger, leaf_prep
 from .stuck_window import ResetPass
@@ -5192,9 +5191,8 @@ class CompactionMixin:
         registry = self._compress_occurrences
         entry, identity = (registry or {}).get(id(head), (None, None))
         uid, content = head.get("message_uid"), head.get("content")
-        binding_unavailable = uid is None and not identity_emit_enabled()
         if (entry is None or entry.generated_span is not None or identity is None
-                or (not binding_unavailable and (not isinstance(uid, str) or not uid))
+                or not isinstance(uid, str) or not uid
                 or head.get("role") != "user"
                 or any(head.get(key) for key in (
                     "api_content", "name", "tool_calls", "tool_call_id", "store_id", "_absorbed_message_uids",
@@ -5228,11 +5226,10 @@ class CompactionMixin:
         )
         if not covered or covered > frontier:
             return False
-        if not binding_unavailable:
-            bindings = {}
-            self._host_uid_engine_uids({uid}, bound_uids=bindings)
-            if bindings.get(uid) != [(0, "engine")]:
-                return False
+        bindings = {}
+        self._host_uid_engine_uids({uid}, bound_uids=bindings)
+        if bindings.get(uid) != [(0, "engine")]:
+            return False
         registry[id(head)] = (entry, None)
         logger.info("LCM skipped a DAG-verified summary head without an emission descriptor")
         return True
