@@ -114,6 +114,7 @@
    "sqlite_util.py",
    "store.py",
    "store_complete.py",
+   "stuck_window.py",
    "summary_attempt.py",
    "summary_input_clip.py",
    "summary_outcome.py",
@@ -310,7 +311,8 @@
     "lifecycle_state.py",
     "engine.py",
     "compress_run.py",
-    "fresh_tail.py"
+    "fresh_tail.py",
+    "stuck_window.py"
    ],
    "symbols": [
     "compress",
@@ -345,7 +347,8 @@
     "engine.py",
     "fresh_tail.py",
     "head_copy.py",
-    "summary_prefix.py"
+    "summary_prefix.py",
+    "stuck_window.py"
    ],
    "symbols": [
     "StoreCompleteMixin",
@@ -633,7 +636,8 @@
     "store.py",
     "sqlite_session.py",
     "engine.py",
-    "config.py"
+    "config.py",
+    "stuck_window.py"
    ],
    "symbols": [
     "_run_sqlite_write_with_snapshot_retry",
@@ -665,7 +669,8 @@
     "leaf_prep.py",
     "tokens.py",
     "config.py",
-    "tests/**/test_issue_*deadline*.py"
+    "tests/**/test_issue_*deadline*.py",
+    "stuck_window.py"
    ],
    "symbols": [
     "ForegroundEstimates",

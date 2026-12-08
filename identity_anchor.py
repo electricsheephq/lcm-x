@@ -1875,11 +1875,36 @@ class IdentityAnchorMixin:
                 merged.setdefault(digest, sid)
         return merged
 
+    def _retained_escape_memo_strict(self) -> tuple[bool, dict]:
+        """Read the durable memo even when the ordinary cache contains an empty parse fallback."""
+        merged = {}
+        try:
+            for session_id in [self._session_id, *self._identity_anchor_chain()]:
+                key = self._replay_snapshot_metadata_key("retained_escape", session_id)
+                payload = self._store.read_metadata_json(key)
+                if payload is None:
+                    continue
+                if not isinstance(payload, list):
+                    return False, {}
+                for item in payload:
+                    digest, sid = item["identity_sha256"], int(item["store_id"])
+                    if not isinstance(digest, str) or sid <= 0:
+                        return False, {}
+                    merged.setdefault(digest, sid)
+        except Exception:
+            logger.debug("LCM strict retained escape metadata load failed", exc_info=True)
+            return False, {}
+        return True, merged
+
     @staticmethod
     def _retained_escape_digest(identity) -> str:
         return hashlib.sha256(json.dumps(list(identity), ensure_ascii=False, separators=(",", ":")).encode("utf-8")).hexdigest()
 
-    def _record_retained_escape(self, escaped) -> None:
+    def _record_retained_escape(self, escaped, view=None) -> None:
+        """#2819: past the cap, a row whose host copy is still in ``view`` (the list the host handed to
+        compress) keeps its digests; only rows with no copy in view are trimmed to the 256 highest ids. An
+        evicted digest turns its live copy back into an unmapped row with no lineage, and every later pass
+        refuses it (#3202). The kept rows are at most the view's distinct digests plus 256."""
         if not escaped:
             return
         try:
@@ -1891,6 +1916,17 @@ class IdentityAnchorMixin:
                 for form in self._stored_row_forms(row):
                     memo[self._retained_escape_digest(form)] = sid
             recent = set(sorted(set(memo.values()))[-256:])  # cap rows, not their alternate forms
+            if len(recent) < len(set(memo.values())) and view:
+                shown = set()
+                for message in view:
+                    for strip_carrier in (False, True):
+                        try:  # a row whose identity cannot be read pins nothing; it never blocks the write
+                            shown.add(self._retained_escape_digest(
+                                self._message_replay_identity(message, strip_carrier=strip_carrier)))
+                        except Exception:
+                            continue
+                pinned = {sid for digest, sid in memo.items() if digest in shown}
+                recent = pinned | set(sorted(set(memo.values()) - pinned)[-256:])
             memo = {digest: sid for digest, sid in memo.items() if sid in recent}
             rows = [{"store_id": sid, "identity_sha256": digest} for digest, sid in sorted(memo.items())]
             self._store.write_metadata_json([key], json.dumps(rows, sort_keys=True), skip_unchanged=True)

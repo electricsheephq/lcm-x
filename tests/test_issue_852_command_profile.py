@@ -167,6 +167,7 @@ def test_resolver_legacy_return_stays_an_engine(plugin, engines, monkeypatch):
 @pytest.mark.parametrize("raw_args", [
     "doctor", "doctor clean apply", "doctor clean lifecycle apply", "doctor repair",
     "doctor repair apply", "doctor repair level3", "doctor repair level3 apply",
+    "doctor repair stuck-window", "doctor repair stuck-window apply",
     "doctor repair schema-stamp", "doctor repair schema-stamp apply", "doctor source apply",
     "backup", "rotate apply", "rollups rebuild day", "assertions rebuild --apply",
     "preset apply codex_gpt_long_context --dry-run", "embed backfill", "future-command",

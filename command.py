@@ -521,6 +521,7 @@ def _help_text(error: str | None = None) -> str:
         "- /lcm doctor dedupe mark: backfill stored hashes and copy markers without deleting messages",
         "- /lcm doctor repair: read-only scan for SQLite/FTS index repair needs",
         "- /lcm doctor repair apply: backup-first repair/rebuild of message and summary FTS indexes",
+        "- /lcm doctor repair stuck-window [apply]: preview or arm a reset of the current stuck window",
         "- /lcm doctor repair level3: read-only scan for level 3 truncation fragments and the condensed nodes built on them",
         "- /lcm doctor repair level3 apply: backup-first re-summary of those nodes in place (ids and links kept)",
         "- /lcm doctor repair schema-stamp: read-only scan for an interim-build schema_version stamp ahead of the actual v5 shape",
@@ -1008,6 +1009,18 @@ def _doctor_repair_apply_text(engine) -> str:
         f"nodes_fts_degraded: {_fmt_bool(nodes_result['degraded'])}",
         "note: backup created before repair apply",
     ])
+
+
+def _doctor_repair_stuck_window_text(engine) -> str:
+    from .stuck_window import command
+
+    return command(engine)
+
+
+def _doctor_repair_stuck_window_apply_text(engine) -> str:
+    from .stuck_window import command
+
+    return command(engine, apply=True)
 
 
 def _doctor_repair_level3_text(engine) -> str:
@@ -6404,6 +6417,20 @@ def handle_lcm_command(
         decision = authorize(invocation)
     if decision in (Decision.PROFILE_MISMATCH, Decision.OWNERSHIP_UNPROVEN):
         return decision.value
+    if tokens and tuple(part.lower() for part in tokens[:3]) == ("doctor", "repair", "stuck-window"):
+        if ((session_context_present and not session_engine_resolved)
+                or (context_session_id and context_session_id != engine._session_id)
+                or (context_conversation_id and context_conversation_id != engine._conversation_id)):
+            return Decision.OWNERSHIP_UNPROVEN.value
+    if tuple(part.lower() for part in tokens) == ("doctor", "repair", "stuck-window", "apply"):
+        binding = engine._compaction_refusal_binding()
+        result = engine._run_stably(
+            lambda active: route(tokens[0], tokens[1:], active, globals()),
+            validate=lambda active: (active._compaction_refusal_binding() == binding
+                                     and (not context_session_id or context_session_id == active._session_id)
+                                     and (not context_conversation_id or context_conversation_id == active._conversation_id)),
+        )
+        return result.value if result.used else Decision.OWNERSHIP_UNPROVEN.value
     if not session_engine_resolved:
         result = handle_lcm_command(raw_args, engine)
         if decision is Decision.ALLOW_WITH_STORE:
