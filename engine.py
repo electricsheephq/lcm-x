@@ -9264,12 +9264,6 @@ class LCMEngine(
             )
             if native_lossy:
                 self._ingest_cursor_needs_reconcile = True
-            elif (host_input is not None and n >= len(host_input)
-                  and (fingerprint := proof.get("cleanup_input_fingerprint")) is not None
-                  and fingerprint == self._cleanup_input_fingerprint(messages[:len(host_input)])):
-                # The cleaned output can itself be a prefix of the original input.
-                cursor = self._ingest_cursor = accepted_compaction_prefix = len(host_input)
-                self._compress_commit_proof = None
             elif n >= self._ingest_cursor and [
                 self._proof_replay_identity(m, strip_carrier=False, allow_pruned_tool_alias=idx not in recent_tools)
                 for idx, m in enumerate(messages[: self._ingest_cursor])

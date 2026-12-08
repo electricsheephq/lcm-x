@@ -16,7 +16,6 @@ lifecycle) through normal attribute lookup. ``LCMEngine`` mixes this in ahead of
 from __future__ import annotations
 
 import copy
-import hashlib
 import json
 import logging
 import sqlite3
@@ -1614,15 +1613,6 @@ class CompactionMixin:
             if key not in added_hide_keys or value is not True
         } == input_metadata
 
-    @staticmethod
-    def _cleanup_input_fingerprint(messages) -> Optional[str]:
-        """Bind the unadopted replay to its full payload and occurrence metadata."""
-        try:
-            data = json.dumps(messages, sort_keys=True, separators=(",", ":")).encode("utf-8")
-        except (TypeError, ValueError):
-            return None
-        return hashlib.sha256(data).hexdigest()
-
     def _record_compress_commit_proof(self, messages, result):
         """Remember the exact host input of this compress() call (process-local).
 
@@ -1675,9 +1665,6 @@ class CompactionMixin:
                 ),
                 "emissions": emissions,
             }
-            if getattr(self._foreground_budget, "cleaned_skipped_head_replay", False) and result != messages:
-                # The host can keep the fully ingested input after an EOF cleanup.
-                proof["cleanup_input_fingerprint"] = self._cleanup_input_fingerprint(messages)
             for item in emissions:  # multiplicity witness for carried-forward proofs, which omit "output"
                 item["output_multiplicity"] = proof["output"].count(proof["output"][item["output_occurrence"]["index"]])
             # #1286: a cleanup-only rewrite (status sanitized: an externalized stub swapped in) keeps the replay
@@ -4327,6 +4314,7 @@ class CompactionMixin:
             active_context_messages = self._drop_preexisting_generated_ignored_dependent_eof_replies(
                 state.working_messages,
                 state.preexisting_dependent_reply_records,
+                **({"paired_host_view": messages} if keep_host_view else {}),
             )
             adopted_assembly_cap = None
             kept_host_view = (  # #2854; under the uid mode the base's replay decision below stays
@@ -4380,11 +4368,8 @@ class CompactionMixin:
                         scope, adopt_before_stop=scope.adopt_before_stop,
                     ),
                 )
-                if keep_host_view:
-                    if sanitized_messages == messages:
-                        sanitized_messages = messages
-                    else:
-                        state.budget.cleaned_skipped_head_replay = True
+                if keep_host_view and sanitized_messages == messages:
+                    sanitized_messages = messages
                 if restored_uid_trim and scope.matches_binding():
                     self._ingest_cursor = len(sanitized_messages)
             if uid_base:

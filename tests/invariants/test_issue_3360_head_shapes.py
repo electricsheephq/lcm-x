@@ -277,7 +277,9 @@ def _run_passes(writer, view, shape, mode, conversation, caplog):
         assert f"failure={_UID_TRIM_BLOCKED[shape]}" in "\n".join(stops)
         assert frontier == initial_frontier
         assert Counter(_covered(writer)) == initial_coverage
-    elif shape in _REFUSED and not (mode == "on" and shape in _UID_TRIM_PROGRESS):
+    elif (shape in _REFUSED and not (mode == "on" and shape in _UID_TRIM_PROGRESS)
+          or (shape == "uid-off" and mode == "off")
+          or (shape == "host-without-uid" and mode != "on")):
         assert not skipped
         assert refused
         assert frontier == initial_frontier
@@ -303,9 +305,10 @@ def _run_passes(writer, view, shape, mode, conversation, caplog):
         pytest.param(shape, mode, id=f"{shape}-{mode}")
         for shape in _SHAPES
         for mode in (("unset", "shadow", "on", "off") if shape == "uid-off" else ("unset", "shadow", "on"))
-    ],
+    ] + [pytest.param("later-authored", "off", id="later-authored-off")],
 )
 def test_summary_head_shape(tmp_path, monkeypatch, caplog, shape, mode):
+    """Without a usable UID, the uid-off and host-without-uid cases pin the base's #3360 stall."""
     if mode == "unset":
         monkeypatch.delenv("LCM_HOST_MESSAGE_UID", raising=False)
     else:
@@ -326,6 +329,8 @@ def test_summary_head_shape(tmp_path, monkeypatch, caplog, shape, mode):
         seed = [row for i in range(4) for row in _stamped_turn(f"covered-{i}", 100 + i, keep_user=keep_users or i == 0)]
         tail = [row for i in range(7) for row in _stamped_turn(f"backlog-{i}", 200 + i, tool=i == 2, keep_user=keep_users)]
         short_view, head, store_ids, frontier = _seed_head(writer, conversation, seed, tail)
+        if shape == "later-authored":
+            head["timestamp"] = 215
         writer.shutdown()
         writer = _open_engine(tmp_path, conversation)
         writer.ingest(deepcopy(short_view))
@@ -361,10 +366,56 @@ def test_summary_head_shape(tmp_path, monkeypatch, caplog, shape, mode):
             print(f"\nOWNER3360 {shape} {mode} coverage_end={actual}")
         if shape in _REFUSED:
             _assert_skip_refused(writer, view, head, occurrences, conversation, monkeypatch, caplog)
-        _run_passes(writer, view, shape, mode, conversation, caplog)
+        if shape == "later-authored":
+            authored = {"role": "user", "content": head["content"], "timestamp": 270}
+            caplog.clear()
+            returned = writer.compress([authored, *deepcopy(view[1:])], current_tokens=2_000, force=True)
+            assert _SKIP not in caplog.text
+            assert _REFUSAL in caplog.text
+            assert authored in returned
+            assert _frontier(writer, conversation) == frontier
+        else:
+            _run_passes(writer, view, shape, mode, conversation, caplog)
         if shape in _OWNERS:
             assert actual == expected
     finally:
         if reader is not None:
             reader.shutdown()
+        writer.shutdown()
+
+
+def test_stored_authored_summary_bytes_are_covered_once(tmp_path, monkeypatch, caplog):
+    monkeypatch.setenv("LCM_HOST_MESSAGE_UID", "off")
+    monkeypatch.setattr(host_uid_emit, "_host_uid_capability", True)
+    monkeypatch.setattr(
+        lcm_engine, "summarize_with_escalation",
+        lambda **kw: ("Condensed history.\nExpand for details about: prior turns", 1),
+    )
+    _state_db(tmp_path, [("S", None, None)])
+    caplog.set_level(logging.INFO, logger="hermes_lcm")
+    writer = _open_engine(tmp_path, "conv")
+    try:
+        seed = [row for i in range(4) for row in _stamped_turn(f"covered-{i}", 100 + i)]
+        short, head, _, frontier = _seed_head(writer, "conv", seed, [])
+        authored = {"role": "user", "content": head["content"], "timestamp": 240}
+        opener = _stamped_turn("first-live-turn", 235)
+        tail = [row for i in range(7) for row in _stamped_turn(f"backlog-{i}", 250 + i)]
+        writer.ingest(deepcopy([*short, *opener]))
+        source_id = writer._store.append("S", authored, conversation_id="conv")
+        for key, value in writer._real_user_scaffold_metadata_rows(authored, source_id):
+            writer._store.write_metadata_json([key], value)
+        # Model a session that already stored the authored occurrence.
+        writer._ingest_cursor = len(short) + len(opener) + 1
+        writer.ingest(deepcopy([*short, *opener, authored, *tail]))
+        source, = [row for row in _rows(writer) if row["content"] == authored["content"]]
+        assert source["role"] == "user" and source["store_id"] == source_id > frontier
+        assert writer._has_real_user_scaffold_provenance(source["store_id"])
+
+        view = [authored, *tail]
+        occurrences, _ = writer._replay_occurrences(view)
+        _assert_skip_refused(writer, view, authored, occurrences, "conv", monkeypatch, caplog)
+        writer.compress(deepcopy([*opener, *view]), current_tokens=2_000, force=True)
+        assert _SKIP not in caplog.text
+        assert Counter(_covered(writer))[source_id] == 1
+    finally:
         writer.shutdown()

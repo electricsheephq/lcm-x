@@ -138,7 +138,6 @@ class ForegroundBudget:
     compaction ("leaf" or "condensation"; empty before it); ``slot_taken`` its one spend-guard slot."""
 
     catchup_open = catchup_ended = False
-    cleaned_skipped_head_replay = False
 
     def __init__(self, *, soft: float, hard: float, configured_timeout: float, estimates: ForegroundEstimates,
                  host_hard: float = float("inf")):

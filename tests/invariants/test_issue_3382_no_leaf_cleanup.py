@@ -240,7 +240,7 @@ def _assert_follow_up_only(engine, returned):
 
 def _assert_cleanup(
     engine, view, quarantine, placeholder, monkeypatch, caplog, record_property, *,
-    ignored_user=None, follow_from_host=False,
+    ignored_user=None,
 ):
     index = view.index(quarantine)
     assert index >= engine._fresh_tail_start(view)
@@ -268,7 +268,7 @@ def _assert_cleanup(
     assert original == view
     assert _snapshot(engine) == before
     assert _leaf_ids(engine) == leaves
-    _assert_follow_up_only(engine, view if follow_from_host else returned)
+    _assert_follow_up_only(engine, returned)
     record_property("follow_up_only", True)
     failures = []
     if attempts != [True]:
@@ -282,16 +282,95 @@ def _assert_cleanup(
     assert not failures, (failures, observed)
 
 
-@pytest.mark.parametrize("follow_from_host", [False, True], ids=["returned-replay", "host-replay"])
-def test_no_leaf_returns_cleaned_view(tmp_path, monkeypatch, caplog, uid_mode, record_property, follow_from_host):
+def test_no_leaf_returns_cleaned_view(tmp_path, monkeypatch, caplog, uid_mode, record_property):
     tail = _cleanup_tail()
     with _stale_head(tmp_path, monkeypatch, caplog, tail) as (engine, view, added):
         assert [row["content"] for row in added[1:]] == [row["content"] for row in tail[1:]]
         _record_eof(engine, view[-1], added[-1])
         _assert_cleanup(
             engine, view, tail[0], _placeholder(added[0]), monkeypatch, caplog, record_property,
-            follow_from_host=follow_from_host,
         )
+
+
+def test_adopted_cleanup_stores_a_new_byte_identical_reply(tmp_path, monkeypatch, caplog, uid_mode):
+    tail = _stamped_turn("session-end", 230)
+    tail[-1] = {"role": "assistant", "content": "Done."}
+    with _stale_head(tmp_path, monkeypatch, caplog, tail, fresh_tail_count=2) as (engine, view, added):
+        _record_eof(engine, view[-1], added[-1])
+        returned, attempts = _stop_before_leaf(engine, deepcopy(view), monkeypatch, caplog, force=True)
+        assert attempts == [True] and returned == view[:-1]
+        before = _rows(engine)
+        engine.ingest(deepcopy([*returned, view[-1], FOLLOW]))
+        after = _rows(engine)
+        assert after[:len(before)] == before
+        assert [row["content"] for row in after[len(before):]] == [view[-1]["content"], FOLLOW["content"]]
+
+
+@pytest.mark.parametrize("restart", [False, True], ids=["warm", "restart"])
+@pytest.mark.parametrize("unstamped", [False, True], ids=["quarantine", "unstamped-eof"])
+def test_raw_replay_after_no_leaf_cleanup(tmp_path, monkeypatch, caplog, uid_mode, restart, unstamped):
+    if unstamped:
+        tail = _stamped_turn("session-end", 230)
+        tail[-1] = {"role": "assistant", "content": "Done."}
+        settings = {"fresh_tail_count": 2}
+    else:
+        tail = _cleanup_tail()
+        settings = {}
+
+    with _stale_head(tmp_path, monkeypatch, caplog, tail, **settings) as (engine, view, added):
+        _record_eof(engine, view[-1], added[-1])
+        before = _rows(engine)
+        returned, attempts = _stop_before_leaf(engine, deepcopy(view), monkeypatch, caplog, force=unstamped)
+        assert attempts == [True] and len(returned) == len(view) - 1
+        after_compress = _rows(engine)
+        follow = [*deepcopy(view), FOLLOW.copy()]
+        if restart:
+            engine.shutdown()
+            with _engine(tmp_path, **settings) as fresh:
+                fresh.ingest(follow)
+                after = _rows(fresh)
+        else:
+            engine.ingest(follow)
+            after = _rows(engine)
+
+        assert after[:len(after_compress)] == after_compress
+        assert after_compress[:len(before)] == before
+        # 0caccb6e has the same counts. On warm replay b9c8af3a leaves
+        # the raw view in place, so it avoids storing one extra row.
+        if unstamped:
+            assert (len(before), len(after_compress), len(after)) == (27, 28, 30)
+            assert [row["content"] for row in after[-2:]] == ["Done.", FOLLOW["content"]]
+        elif restart:
+            assert (len(before), len(after_compress), len(after)) == (30, 30, 31)
+            assert after[-1]["content"] == FOLLOW["content"]
+        else:
+            assert (len(before), len(after_compress), len(after)) == (30, 30, 32)
+            assert [row["content"] for row in after[-2:]] == [view[0]["content"], FOLLOW["content"]]
+
+
+@pytest.mark.parametrize("record", ["producer", "seeded"])
+def test_cleaned_exit_keeps_the_tool_group(tmp_path, monkeypatch, caplog, uid_mode, record):
+    tail = _stamped_turn("session-end", 230, tool=True)[:-1]
+    second = {**tail[1]["tool_calls"][0], "id": "call_second"}
+    tail[1]["tool_calls"].append(second)
+    tail[2]["content"] = "HEARTBEAT first result"
+    tail.append({"role": "tool", "tool_call_id": second["id"], "content": "Second result", "timestamp": 231})
+    with _stale_head(tmp_path, monkeypatch, caplog, tail, ignore_heartbeat=True) as (engine, view, added):
+        if record == "producer":
+            with _engine(tmp_path, fresh_tail_count=1, prefix_target=2_000, ignore_heartbeat=True) as producer:
+                more = {"role": "user", "content": "More", "timestamp": 244}
+                with monkeypatch.context() as stopped:
+                    stopped.setattr(producer, "_summarize_leaf_chunk_with_rescue", _exhaust_leaf_budget)
+                    producer.compress(deepcopy([*view, more]), current_tokens=2_000)
+                assert len(producer._load_generated_ignored_dependent_reply_records()) == 1
+        else:
+            _record_eof(engine, view[-1], added[-1])
+        returned, attempts = _stop_before_leaf(engine, deepcopy(view), monkeypatch, caplog)
+        assert attempts == [True]
+        calls = [call["id"] for row in returned for call in row.get("tool_calls", [])]
+        results = [row["tool_call_id"] for row in returned if row["role"] == "tool"]
+        assert calls == results and second["id"] in results
+        assert returned == view  # The b9c8af3a exit returns this input intact.
 
 
 def test_configured_ignore_produces_eof_record(tmp_path, monkeypatch, caplog, uid_mode, record_property):

@@ -25,6 +25,7 @@ from typing import Any, Dict, List, Optional
 
 from .host_uid_emit import carry_identity
 from .message_content import canonical_text, text_content_for_pattern_matching
+from .tool_pairs import repair_tool_pairs
 
 logger = logging.getLogger(__name__)
 
@@ -584,6 +585,8 @@ class PlaceholderLedgerMixin:
         self,
         messages: List[Dict[str, Any]],
         records: list[dict[str, str]],
+        *,
+        paired_host_view: Optional[List[Dict[str, Any]]] = None,
     ) -> List[Dict[str, Any]]:
         if not records or not messages:
             return messages
@@ -606,6 +609,32 @@ class PlaceholderLedgerMixin:
                     break
                 drop_from = idx
                 idx -= 1
+            if paired_host_view is not None and any(row.get("role") == "tool" for row in messages[drop_from:]):
+                # Keep the suffix through its last paired result. Sanitation
+                # on this exit does not insert stubs for trimmed results.
+                paired = repair_tool_pairs(
+                    messages, stub=self._missing_tool_result_stub, insert_missing_tool_stubs=False,
+                    is_api_only=self._is_api_only_assistant_message,
+                )
+                result_ids = {id(row) for row in paired.rows if row.get("role") == "tool"}
+                for idx in range(len(messages) - 1, drop_from - 1, -1):
+                    if id(messages[idx]) in result_ids:
+                        drop_from = idx + 1
+                        if len(paired_host_view) == len(messages):
+                            # The base kept the host result group, including any
+                            # sibling replaced by an ignore placeholder on ingest.
+                            kept = messages[:drop_from]
+                            while idx >= 0 and (kept[idx].get("role") == "tool"
+                                                or self._is_api_only_assistant_message(kept[idx])):
+                                replay, original = kept[idx], paired_host_view[idx]
+                                if (replay.get("role") == original.get("role") == "tool"
+                                        and replay.get("tool_call_id") == original.get("tool_call_id")
+                                        and replay.get("content") == self._ignored_active_replay_placeholder(
+                                            text_content_for_pattern_matching(original.get("content")) or "")):
+                                    kept[idx] = original
+                                idx -= 1
+                            return kept
+                        break
             if drop_from == len(messages):
                 return messages
             return messages[:drop_from]
