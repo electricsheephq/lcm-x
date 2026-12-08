@@ -1,0 +1,1 @@
+- Changed: Tests only, no behaviour change: the release line's regression tests for a compaction caller refused while another pass runs, UID-mode restamps, cold replays of a repeated turn (with the known residual #2962 as strict expected failures) and the name-only cold bind with UID recognition on.
