@@ -963,6 +963,10 @@ class CompactionMixin:
         engine, changed = _compaction_binding_check.get()
         return engine is self and changed()
 
+    def _active_compress_pass_budget(self):
+        engine, binding_changed = _compaction_binding_check.get()
+        return self._foreground_call_budget() if engine is self and not binding_changed() else None
+
     def _claim_compress_owner(self, caller: int) -> bool:
         """Claim under the compaction gate, preserving same-thread nesting."""
         if self._compress_owner not in (None, caller):

@@ -1424,8 +1424,6 @@ class ReconcileMixin:
     def _durable_tool_text_memo(self, fallback):
         # The pending frontier is discarded after an ingest attempt, including a reclassification.
         # The foreground budget is discarded at pass exit. Its context guard excludes other callers.
-        from .compaction import _compaction_binding_check
-
         store = self._store
         pending = getattr(self, "_pending_ingest_frontier", None)
         if pending is not None and not (
@@ -1433,8 +1431,8 @@ class ReconcileMixin:
             or getattr(store, "_read_only_ingest_thread", None) == threading.get_ident()
         ):
             pending = None
-        engine, binding_changed = _compaction_binding_check.get()
-        budget = self._foreground_call_budget() if engine is self and not binding_changed() else None
+        pass_budget = getattr(self, "_active_compress_pass_budget", None)
+        budget = pass_budget() if pass_budget is not None else None
         owner = pending if pending is not None else budget
         if owner is None:
             return fallback
