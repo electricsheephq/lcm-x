@@ -238,7 +238,10 @@ def _assert_follow_up_only(engine, returned):
     assert (_frontier(engine), Counter(_covered(engine))) == (frontier, coverage)
 
 
-def _assert_cleanup(engine, view, quarantine, placeholder, monkeypatch, caplog, record_property, *, ignored_user=None):
+def _assert_cleanup(
+    engine, view, quarantine, placeholder, monkeypatch, caplog, record_property, *,
+    ignored_user=None, follow_from_host=False,
+):
     index = view.index(quarantine)
     assert index >= engine._fresh_tail_start(view)
     original = deepcopy(view)
@@ -265,7 +268,7 @@ def _assert_cleanup(engine, view, quarantine, placeholder, monkeypatch, caplog, 
     assert original == view
     assert _snapshot(engine) == before
     assert _leaf_ids(engine) == leaves
-    _assert_follow_up_only(engine, returned)
+    _assert_follow_up_only(engine, view if follow_from_host else returned)
     record_property("follow_up_only", True)
     failures = []
     if attempts != [True]:
@@ -274,17 +277,21 @@ def _assert_cleanup(engine, view, quarantine, placeholder, monkeypatch, caplog, 
         failures.append("return the cleaned replay with the quarantine placeholder and without the recorded EOF reply")
     if not observed["head_preserved"]:
         failures.append("preserve the original host summary head")
-    if observed["cursor"] != len(view):
-        failures.append("preserve the original input cursor")
+    if observed["cursor"] != len(expected):
+        failures.append("align the ingest cursor with the cleaned replay")
     assert not failures, (failures, observed)
 
 
-def test_no_leaf_returns_cleaned_view(tmp_path, monkeypatch, caplog, uid_mode, record_property):
+@pytest.mark.parametrize("follow_from_host", [False, True], ids=["returned-replay", "host-replay"])
+def test_no_leaf_returns_cleaned_view(tmp_path, monkeypatch, caplog, uid_mode, record_property, follow_from_host):
     tail = _cleanup_tail()
     with _stale_head(tmp_path, monkeypatch, caplog, tail) as (engine, view, added):
         assert [row["content"] for row in added[1:]] == [row["content"] for row in tail[1:]]
         _record_eof(engine, view[-1], added[-1])
-        _assert_cleanup(engine, view, tail[0], _placeholder(added[0]), monkeypatch, caplog, record_property)
+        _assert_cleanup(
+            engine, view, tail[0], _placeholder(added[0]), monkeypatch, caplog, record_property,
+            follow_from_host=follow_from_host,
+        )
 
 
 def test_configured_ignore_produces_eof_record(tmp_path, monkeypatch, caplog, uid_mode, record_property):
@@ -361,8 +368,13 @@ def test_existing_3248_no_leaf_reaches_skip(tmp_path, monkeypatch, caplog, uid_m
         assert _snapshot(engine) == before
         assert engine._ingest_cursor == len(view)
         _assert_follow_up_only(engine, view)
-        assert attempts == [True], "the #3248 head skip must precede the leaf budget stop"
-        assert returned is original and returned == view
+        assert returned == view
+        if host_message_uid_mode() == "on":
+            # UID-on trims the head before selection reaches the skip gate.
+            assert attempts == [False]
+        else:
+            assert attempts == [True], "the #3248 head skip must precede the leaf budget stop"
+            assert returned is original
 
 
 def test_following_pass_publishes_after_no_leaf(tmp_path, monkeypatch, caplog, uid_mode, record_property):

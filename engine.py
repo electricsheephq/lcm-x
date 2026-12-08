@@ -7155,16 +7155,18 @@ class LCMEngine(
         if descriptor is None or (descriptor.get("engine_uid") is not None
                                   and descriptor["engine_uid"] != metadata["message_uid"]):
             return None
-        frontier = int(self._last_compacted_store_id or 0)
-        sources = self._store.find_session_rows_by_content(self._session_id, "user", content, frontier, limit=2)
-        if len(sources) != 1 or sources[0].get("conversation_id") != self._conversation_id:
-            return None
-        source = sources[0]
-        identity = self._message_replay_identity(row, strip_carrier=False)
-        if (not _has_lossy_redacted_identity(identity)
-                and identity == self._message_replay_identity(source, stored_row=True, strip_carrier=False)):
+        if self._matches_stored_objective_source(row, int(self._last_compacted_store_id or 0)):
             return index
         return None
+
+    def _matches_stored_objective_source(self, row, frontier: int) -> bool:
+        """Prove that the objective body is one covered user row in this conversation."""
+        sources = self._store.find_session_rows_by_content(self._session_id, "user", row["content"], frontier, limit=2)
+        if len(sources) != 1 or sources[0].get("conversation_id") != self._conversation_id:
+            return False
+        identity = self._message_replay_identity(row, strip_carrier=False)
+        return (not _has_lossy_redacted_identity(identity)
+                and identity == self._message_replay_identity(sources[0], stored_row=True, strip_carrier=False))
 
     def _remap_cursor_through_host_merge(self, messages, proof) -> Optional[int]:
         """Re-index the post-compress cursor after the host merged scaffold rows.
@@ -9262,6 +9264,12 @@ class LCMEngine(
             )
             if native_lossy:
                 self._ingest_cursor_needs_reconcile = True
+            elif (host_input is not None and n >= len(host_input)
+                  and (fingerprint := proof.get("cleanup_input_fingerprint")) is not None
+                  and fingerprint == self._cleanup_input_fingerprint(messages[:len(host_input)])):
+                # The cleaned output can itself be a prefix of the original input.
+                cursor = self._ingest_cursor = accepted_compaction_prefix = len(host_input)
+                self._compress_commit_proof = None
             elif n >= self._ingest_cursor and [
                 self._proof_replay_identity(m, strip_carrier=False, allow_pruned_tool_alias=idx not in recent_tools)
                 for idx, m in enumerate(messages[: self._ingest_cursor])
