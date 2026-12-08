@@ -550,9 +550,11 @@ separate fleet-migration change owned outside this repository.
 
 The catalog build follows the plugin-catalog admission rules: no self-updater
 (`scripts/update.sh` was removed; catalog installs update only through
-`hermes plugins update hermes-lcm-x`), `provides_hooks` matches what
-`register()` registers (`pre_llm_call`, `post_llm_call`, `subagent_start`,
-`subagent_stop`, all through `ctx.register_hook`), and `hermes plugins validate`
+`hermes plugins update hermes-lcm-x`), `provides_hooks` lists every hook that
+`register()` can register (`pre_llm_call`, `pre_api_request`, `post_api_request`,
+`post_llm_call`, `subagent_start` and `subagent_stop`, all through
+`ctx.register_hook`; `post_api_request` only when the turn-start defer gate is
+set with `LCM_TURN_START_DEFER_CEILING`), and `hermes plugins validate`
 reports the install scanner verdict `safe`: zero `dangerous` and zero `caution`
 (high-severity) findings. Planted-secret fixtures build their PEM markers by
 string concatenation and the bench env captures avoid piping the `env` listing, so test
