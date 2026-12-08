@@ -530,8 +530,10 @@ near the cap may carry less evidence.
 A recorded summary or chunk backlog sets `degraded: true` and reports
 `summary semantic index catching up` or `chunk semantic index catching up`.
 Rows from the current turn alone do not raise the chunk reason when the last
-scan found no backlog, at most 64 rows arrived after it, and automatic chunk
-catch-up is active. A recall made before the next turn's first message is stored
+scan found no backlog, at most 64 rows arrived after it, the caller is the
+foreground session, the record belongs to the store's current chunk profile,
+and automatic chunk catch-up is active. A reader that spans sessions always
+keeps the reason. A recall made before the next turn's first message is stored
 treats the latest stored turn as the current one. The summary reason includes `(N rows not yet embedded)`
 when the count is known. The record is per corpus and embedding identity, and
 completing catch-up clears it. Non-FastEmbed uncertain rows instead report
@@ -548,9 +550,11 @@ lookup, without counting corpus rows; coverage enums still describe the kNN scan
 When enabled, it includes an entry for each active `summary` or `chunk` profile,
 with `provider`, `model`, `catchup`, and `behind`. `catchup` is the recorded
 `remaining` (boolean or count), `operator_retry` count, and `updated_at` (ISO 8601
-UTC or `null`), or `null` when the record is missing or malformed. `behind` is
-the same backlog estimate string as in `/lcm status`, with `"unknown"` when
-the estimate is unavailable. An unreadable profile can appear as
+UTC or `null`), or `null` when the record is missing or malformed, including
+wrong field types. `behind` is the same backlog estimate string as in
+`/lcm status`. It reads `"unknown"` when the estimate is unavailable, the
+estimate exceeds the status tool's per-profile time bound, or the in-flight
+count cannot be read. An unreadable profile can appear as
 `{"behind": "unknown"}` alone.
 
 ### Privacy-policy errors are not a degrade

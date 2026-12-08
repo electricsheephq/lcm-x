@@ -70,6 +70,8 @@ ALLOWLIST = (
     ('tools.py', '_lcm_recall_summary_source_hits', 'set_progress_handler', 'local conn from sqlite3.connect(mode=ro) in this function; separate from MessageStore._conn'),
     ('tools.py', '_lcm_recall_has_usable_vector_corpus', 'set_progress_handler', 'local conn from sqlite3.connect(mode=ro) in this function; separate from MessageStore._conn'),
     ('tools.py', '_lcm_recall_adjacent_reply', 'set_progress_handler', 'local conn from sqlite3.connect(mode=ro) in this function; separate from MessageStore._conn'),
+    ('tools.py', '_lcm_status_embeddings', 'set_progress_handler', 'local read-only conn from command._embedding_read_connection; separate from MessageStore._conn'),
+    ('tools.py', '_lcm_status_embeddings', 'set_progress_handler', 'clears that local read-only connection before reading the next profile'),
     ('vector_store.py', 'VectorStore._load_binary_with_deadline', 'set_progress_handler', 'VectorStore._conn; _init_db opens it independently of MessageStore'),
     ('vector_store.py', 'VectorStore._load_binary_with_deadline', 'set_progress_handler', 'VectorStore._conn; _init_db opens it independently of MessageStore'),
 )

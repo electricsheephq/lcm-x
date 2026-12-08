@@ -6397,6 +6397,9 @@ def _inspect_externalized_payload_metadata(
 lcm_inspect = _inspect_tools.lcm_inspect
 
 
+_LCM_STATUS_EMBEDDING_ESTIMATE_TIMEOUT_S = 0.5
+
+
 def _lcm_status_embeddings(engine) -> dict[str, Any]:
     from . import command
     from .command_status import _embedding_backlog_label
@@ -6434,25 +6437,39 @@ def _lcm_status_embeddings(engine) -> dict[str, Any]:
                 ).fetchone()
                 if row is not None:
                     record = json.loads(row[0])
+                    if not isinstance(record, dict):
+                        raise ValueError("catch-up record must be an object")
+                    remaining = record.get("remaining")
+                    retry = record.get("operator_retry", 0)
+                    if not isinstance(remaining, int) or remaining < 0 or type(retry) is not int or retry < 0:
+                        raise ValueError("invalid catch-up counters")
                     updated = record.get("updated_at")
+                    if updated is not None and (type(updated) not in (int, float) or not math.isfinite(updated)):
+                        raise ValueError("invalid catch-up timestamp")
                     catchup = {
-                        "remaining": record.get("remaining", False),
-                        "operator_retry": record.get("operator_retry", 0),
+                        "remaining": remaining,
+                        "operator_retry": retry,
                         "updated_at": datetime.fromtimestamp(updated, tz=timezone.utc).isoformat()
                         if updated is not None else None,
                     }
             except sqlite3.Error:
                 catchup_read_failed = True
-            except (ValueError, TypeError, AttributeError, OverflowError, OSError):
+            except (ValueError, TypeError, OverflowError, OSError):
                 pass
             behind = "unknown"
             if not catchup_read_failed:
+                deadline = time.monotonic() + _LCM_STATUS_EMBEDDING_ESTIMATE_TIMEOUT_S
+                conn.set_progress_handler(lambda: int(time.monotonic() >= deadline), 1000)
                 try:
                     pending = (command._chunk_backlog_estimate(conn, identity, policy) if task == "chunk"
                                else command._embedding_pending_rows(conn, identity, 0)[0])
-                    behind = _embedding_backlog_label(conn, identity, pending, strict=True)
+                    label = _embedding_backlog_label(conn, identity, pending, strict=True)
+                    if time.monotonic() < deadline:
+                        behind = label
                 except Exception:  # noqa: BLE001 - the estimate is advisory
                     pass
+                finally:
+                    conn.set_progress_handler(None, 0)
             result[task] = {
                 "provider": profile["provider"], "model": profile["model_name"],
                 "catchup": catchup, "behind": behind,
