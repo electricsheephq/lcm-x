@@ -150,7 +150,7 @@ def drop_row(db, conversation):
     return key_id
 
 
-def change_scored_row(db, conversation, content):
+def change_user_row(db, conversation, content):
     with closing(sqlite3.connect(db)) as conn, conn:
         [(row_id,)] = conn.execute(
             "SELECT store_id FROM messages WHERE conversation_id = ? AND role = 'user' AND content = ?",
@@ -256,13 +256,20 @@ def build_session(engine_module, config, kit, home, args, leaf_prep, turns, warm
         for number in range(1, warmup + 1):
             user, reply = next(turns)
             view = drive_turn(engine, kit, view, user, reply, number, args, leaf_prep)
+            if number == 2:
+                second_warmup_user = user["content"]
+            if number == 4 and args.inject == "change-warmup-row":
+                dropped = change_user_row(db, kit["target"]["conversation_id"], second_warmup_user)
+            current = rt.stored_identity(db)
             if number == 1:
-                windows.record("first warm-up ingest", rt.stored_identity(db))
-                if args.inject == "drop-row-in-warmup":
-                    dropped = drop_row(db, kit["target"]["conversation_id"])
+                windows.record("first warm-up ingest", current)
             restarting = args.shape != "aligned" and number in scenario.RESTART_AFTER
             if restarting or number == warmup:
-                windows.record(f"warm-up through turn {number}", rt.stored_identity(db))
+                windows.record(f"warm-up through turn {number}", current)
+            else:
+                windows.record(f"warm-up turn {number}", current)
+            if number == 1 and args.inject == "drop-row-in-warmup":
+                dropped = drop_row(db, kit["target"]["conversation_id"])
             if restarting:
                 engine, view, injected = replay_restart(
                     engine_module, config, kit, home, view, args, windows, phase="build", after_turn=number,
@@ -287,7 +294,7 @@ def build_in_subprocess(args, out):
     if args.screenshot_turns:
         command.extend(("--screenshot-turns", ",".join(map(str, args.screenshot_turns)),
                         "--screenshot-chars", str(args.screenshot_chars)))
-    if args.inject == "drop-row-in-warmup":
+    if args.inject in {"drop-row-in-warmup", "change-warmup-row"}:
         command.extend(("--inject", args.inject))
     if args.smoke:
         command.extend(("--smoke", "--stand-in-floor", str(args.stand_in_floor)))
@@ -390,7 +397,7 @@ def run(args) -> dict[str, Any]:
                 if args.inject == "drop-row":
                     dropped = drop_row(db, kit["target"]["conversation_id"])
                 elif args.inject == "change-scored-row":
-                    dropped = change_scored_row(db, kit["target"]["conversation_id"], first_scored_user)
+                    dropped = change_user_row(db, kit["target"]["conversation_id"], first_scored_user)
             windows.record(f"scored turn {scored_turn}", rt.stored_identity(db))
         prep_enabled = engine._config.background_leaf_prep_enabled
         if prep_enabled and not leaf_prep._LEAF_PREP.wait_idle(600):
@@ -455,7 +462,8 @@ def main(argv=None):
     parser.add_argument("--screenshot-chars", type=int, default=scenario.SCREENSHOT_CHARS)
     parser.add_argument("--max-copies", type=int, help="fail if cold-bind copies exceed this count")
     parser.add_argument(
-        "--inject", choices=("drop-row", "drop-row-at-restart", "drop-row-in-warmup", "change-scored-row"),
+        "--inject",
+        choices=("drop-row", "drop-row-at-restart", "drop-row-in-warmup", "change-scored-row", "change-warmup-row"),
     )
     parser.add_argument("--stand-in-floor", type=float, help="smoke-only stand-in floor in seconds")
     parser.add_argument("--soft-seconds", type=float, help="smoke-only foreground soft budget in seconds")
@@ -466,8 +474,8 @@ def main(argv=None):
         parser.error("--build-only and --build-tree are mutually exclusive")
     if args.inject == "drop-row-at-restart" and args.build_tree is None and args.shape in {"aligned", "kit"}:
         parser.error("drop-row-at-restart requires a driven restart or --build-tree")
-    if args.inject == "drop-row-in-warmup" and args.shape == "kit":
-        parser.error("drop-row-in-warmup requires driven warm-up turns")
+    if args.inject in {"drop-row-in-warmup", "change-warmup-row"} and args.shape == "kit":
+        parser.error(f"{args.inject} requires driven warm-up turns")
     if args.max_copies is not None and args.max_copies < 0:
         parser.error("--max-copies must be non-negative")
     if args.screenshot_chars <= 0:
