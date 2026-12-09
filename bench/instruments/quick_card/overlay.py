@@ -8,6 +8,7 @@ from contextlib import closing, contextmanager
 from fractions import Fraction
 from importlib import import_module
 from threading import local
+from types import SimpleNamespace
 
 from bench.instruments.gate_kit.live_rows import rt
 from bench.instruments.quick_card import p2
@@ -33,6 +34,7 @@ def source_vector(messages):
 
 def source_positions(source, output):
     by_object, by_digest = defaultdict(list), defaultdict(list)
+    output_counts = Counter(digest for _, digest in output)
     for i, (row, digest) in enumerate(source):
         by_object[id(row)].append((i, digest))
         by_digest[digest].append(i)
@@ -40,7 +42,7 @@ def source_positions(source, output):
         if matches := by_object.get(id(row)):
             candidates = [i for i, original_digest in matches if original_digest == digest]
         else:
-            candidates = by_digest[digest]
+            candidates = by_digest[digest] if output_counts[digest] == 1 else ()
         yield candidates[0] if len(candidates) == 1 else None
 
 
@@ -183,6 +185,11 @@ class Overlay:
             self.remember(snap, "ingest", entries, self.sequence(conn))
         self.sources[snap.lineage] = source, entries
         self.compare(event, result.rows, inserted, len(added - set(inserted.values())))
+        return True
+
+    def skip_ingest(self, event, reason):
+        event.update(skipped_views=1, skip_reason=reason)
+        self.diverged = True
 
     def before_ingest(self, event, engine, messages):
         with self.reader(engine) as conn:
@@ -203,6 +210,8 @@ class Overlay:
             handle = engine._emission_handle
             rows = {e["output_index"]: e for e in snap.emissions if handle and handle.lineage == snap.lineage
                     and e["view_seq"] == handle.view_seq > sequence}
+            if not rows:
+                return
             source, entries = self.sources.get(snap.lineage, ((), ()))
             # The compressor may have ingested the exact input again inside the call.
             if [key for _, key in source] == [key for _, key in original]:
@@ -222,17 +231,20 @@ class Overlay:
                     entry = retained_entry(entry, original_entries[i] if i is not None else None)
                     event["unresolved_retained"] += entry.ref is None
                 vector.append(entry)
-            seq = max(e["view_seq"] for e in rows.values()) if rows else self.sequence(conn)
-            self.remember(snap, "emission", tuple(vector), seq, emission=bool(rows))
+            self.remember(snap, "emission", tuple(vector), handle.view_seq, emission=True)
 
     @contextmanager
     def installed(self):
         factory = rt.engine
 
-        def create(*args, **kwargs):
-            engine = factory(*args, **kwargs)
-            self.attach(engine)
-            return engine
+        def create(engine_module, *args, **kwargs):
+            def construct(*engine_args, **engine_kwargs):
+                engine = engine_module.LCMEngine(*engine_args, **engine_kwargs)
+                self.attach(engine)
+                return engine
+
+            # Keep the kit's session-start policy, but attach before it runs.
+            return factory(SimpleNamespace(LCMEngine=construct), *args, **kwargs)
 
         rt.engine = create
         try:
@@ -245,17 +257,28 @@ class Overlay:
         calls = local()
 
         def observed_ingest(messages, **kwargs):
+            previous = getattr(calls, "active", None)
+            if kwargs.get("no_view"):
+                calls.active = None
+                try:
+                    return ingest(messages, **kwargs)
+                finally:
+                    calls.active = previous
             event = self.event("ingest", len(messages))
             observed, before = self.hook(event, "ingest_before", self.before_ingest, event, engine, messages) or (None, None)
             inserted = []
-            previous = getattr(calls, "active", None)
             calls.active = event, inserted
             try:
                 result = ingest(messages, **kwargs)
+            except BaseException:
+                self.skip_ingest(event, "ingest_raised")
+                raise
             finally:
                 calls.active = previous
-            self.hook(event, "ingest_after", self.finish_ingest, event, engine, observed,
-                      inserted[-1] if inserted else None, before)
+            finished = self.hook(event, "ingest_after", self.finish_ingest, event, engine, observed,
+                                 inserted[-1] if inserted else None, before)
+            if not finished:
+                self.skip_ingest(event, "hook_error" if event["error"] else "early_return")
             return result
 
         def observed_transaction(messages, after_commit, *args, **kwargs):
@@ -305,7 +328,7 @@ class Overlay:
         views = [t for t in self.turns if t["kind"] == "ingest"]
         heads = Counter(t["head_rule"] or "unclassified" for t in views)
         totals = {key: sum(t.get(key, 0) for t in self.turns) for key in (
-            *p2.BUCKETS, "unresolved_retained", "next_occ_fallback_empty", "divergence_affected",
+            *p2.BUCKETS, "unresolved_retained", "next_occ_fallback_empty", "skipped_views", "divergence_affected",
         )}
         return {key: value for key, value in neutrality.items() if key in ("neutral", "first_difference", "baseline_error")} | {
             "uid_mode": p2.UID_MODE, "turns": self.turns, "totals": totals, "errors": self.errors,
