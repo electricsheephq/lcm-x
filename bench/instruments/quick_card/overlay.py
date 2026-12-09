@@ -187,7 +187,7 @@ class Overlay:
         self.compare(event, result.rows, inserted, len(added - set(inserted.values())))
         return True
 
-    def skip_ingest(self, event, reason):
+    def skip_view(self, event, reason):
         event.update(skipped_views=1, skip_reason=reason)
         self.diverged = True
 
@@ -201,17 +201,19 @@ class Overlay:
             return self.sequence(conn), source_vector(messages)
 
     def finish_compress(self, event, engine, before, returned):
-        if before is None or not isinstance(returned, list):
-            return
         sequence, original = before
         with self.reader(engine) as conn:
             conn.execute("BEGIN")
             snap = self.snapshot(conn, engine)
+            fresh = [e for e in snap.emissions if e["view_seq"] > sequence]
+            if not fresh:
+                return True  # A sanitize-only pass leaves no emission vector to record.
             handle = engine._emission_handle
-            rows = {e["output_index"]: e for e in snap.emissions if handle and handle.lineage == snap.lineage
-                    and e["view_seq"] == handle.view_seq > sequence}
-            if not rows:
-                return
+            if not isinstance(returned, list) or not handle or handle.lineage != snap.lineage:
+                return False
+            rows = {e["output_index"]: e for e in fresh if e["view_seq"] == handle.view_seq}
+            if not rows or any(not 0 <= i < len(returned) for i in rows):
+                return False
             source, entries = self.sources.get(snap.lineage, ((), ()))
             # The compressor may have ingested the exact input again inside the call.
             if [key for _, key in source] == [key for _, key in original]:
@@ -225,13 +227,15 @@ class Overlay:
                 entry = self.ledger.ViewEntry(row.identity_digest, row.stamp_digest, row.uidset_digest, None)
                 generated = rows.get(row.index)
                 if generated:
-                    if generated["descriptor_digest"] == row.identity_digest:
-                        entry = entry._replace(ref=generated["emission_id"], is_descriptor=True)
+                    if generated["descriptor_digest"] != row.identity_digest:
+                        return False
+                    entry = entry._replace(ref=generated["emission_id"], is_descriptor=True)
                 else:
                     entry = retained_entry(entry, original_entries[i] if i is not None else None)
                     event["unresolved_retained"] += entry.ref is None
                 vector.append(entry)
             self.remember(snap, "emission", tuple(vector), handle.view_seq, emission=True)
+        return True
 
     @contextmanager
     def installed(self):
@@ -271,14 +275,14 @@ class Overlay:
             try:
                 result = ingest(messages, **kwargs)
             except BaseException:
-                self.skip_ingest(event, "ingest_raised")
+                self.skip_view(event, "ingest_raised")
                 raise
             finally:
                 calls.active = previous
             finished = self.hook(event, "ingest_after", self.finish_ingest, event, engine, observed,
                                  inserted[-1] if inserted else None, before)
             if not finished:
-                self.skip_ingest(event, "hook_error" if event["error"] else "early_return")
+                self.skip_view(event, "hook_error" if event["error"] else "early_return")
             return result
 
         def observed_transaction(messages, after_commit, *args, **kwargs):
@@ -295,8 +299,17 @@ class Overlay:
             event = self.event("emission")
             event["unresolved_retained"] = 0
             before = self.hook(event, "compress_before", self.before_compress, engine, messages)
-            result = compress(messages, *args, **kwargs)
-            self.hook(event, "compress_after", self.finish_compress, event, engine, before, result)
+            if before is None:
+                self.skip_view(event, "compress_hook_error")
+                return compress(messages, *args, **kwargs)
+            try:
+                result = compress(messages, *args, **kwargs)
+            except BaseException:
+                self.skip_view(event, "compress_raised")
+                raise
+            finished = self.hook(event, "compress_after", self.finish_compress, event, engine, before, result)
+            if not finished:
+                self.skip_view(event, "compress_hook_error" if event["error"] else "compress_vector_missing")
             return result
 
         engine._ingest_messages = observed_ingest

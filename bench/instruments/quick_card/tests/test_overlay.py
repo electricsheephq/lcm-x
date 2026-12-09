@@ -164,8 +164,10 @@ def test_sanitize_only_compaction_keeps_the_two_real_emission_records(monkeypatc
     observer.remember(snap, "emission", (), 2, emission=True)
     returned = [{"content": "sanitized"}]
     event = observer.event("emission") | {"unresolved_retained": 0}
-    observer.finish_compress(event, engine, (2, overlay.source_vector(returned)), returned)
+    assert observer.finish_compress(event, engine, (2, overlay.source_vector(returned)), returned)
     assert [r["view_seq"] for r in observer.records["L"]] == [1, 2]
+    snap.emissions = [{"view_seq": 3, "output_index": 0}]
+    assert observer.finish_compress(event, engine, (2, overlay.source_vector(returned)), returned) is False
 
 
 @pytest.mark.parametrize("reason", ["hook_error", "ingest_raised", "early_return"])
@@ -207,3 +209,36 @@ def test_session_start_ingest_gap_marks_later_views_and_no_view_is_ignored(monke
     assert first["skip_reason"] == reason and first["divergence_affected"] == 0
     assert "skip_reason" not in second and second["divergence_affected"] == 1
     assert observer.result({})["totals"]["skipped_views"] == 1
+
+
+@pytest.mark.parametrize("stage", ["before_compress", "finish_compress"])
+def test_compaction_hook_gap_marks_later_ingest_views(monkeypatch, stage):
+    observer = overlay.Overlay()
+    messages = [{"content": "fresh row"}]
+
+    def fail(*args):
+        raise ValueError("compaction observer failed")
+
+    def finish_ingest(event, *_):
+        observer.compare(event, [SimpleNamespace(verdict="new", reason=None)], {0: 1}, 0)
+        return True
+
+    engine = SimpleNamespace(_ingest_messages=lambda rows: rows,
+                             _ingest_messages_transaction=lambda: None, compress=lambda rows: rows)
+    monkeypatch.setattr(observer, "before_ingest", lambda *_: (object(), 0))
+    monkeypatch.setattr(observer, "finish_ingest", finish_ingest)
+    monkeypatch.setattr(observer, "before_compress", lambda *_: (0, ()))
+    monkeypatch.setattr(observer, "finish_compress", lambda *_: True)
+    monkeypatch.setattr(observer, stage, fail)
+    observer.attach(engine)
+
+    assert engine._ingest_messages(messages) is messages
+    assert engine.compress(messages) is messages
+    assert engine._ingest_messages(messages) is messages
+    assert engine._ingest_messages(messages) is messages
+
+    first, emission, *later = observer.turns
+    assert first["both_new"] == 1
+    assert emission["skipped_views"] == 1 and emission["skip_reason"] == "compress_hook_error"
+    assert all(view["divergence_affected"] == 1 and view["error"] == 0 for view in later)
+    assert all(not any(view[bucket] for bucket in p2.BUCKETS) for view in later)
