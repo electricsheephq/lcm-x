@@ -1,0 +1,1 @@
+- Changed: The operator guide says when a closed day's daily summary is built (once every row of the day is covered by a summary, or 24 hours after the day ends) and what `lcm_recent` returns for that day until then: the day's leaf summaries, cut at the length limit and marked as truncated only when content is omitted.
