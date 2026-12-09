@@ -214,13 +214,14 @@ def test_coverage_format_and_idempotence(tmp_path):
 
 
 @pytest.mark.parametrize("source_type", ["messages", "nodes"])
-@pytest.mark.parametrize("generated", [
-    "Covers: time unknown (#12 to #15).",
-    "Covers: 2026-11-24 07:05 to 2026-11-24 07:06 (#12 to #15).",
-    "Covers: time unknown (#12 to #15)",
-    "Covers: time unknown (#12 to #15). ",
+@pytest.mark.parametrize(("generated", "exact"), [
+    ("Covers: time unknown (#12 to #15).", True),
+    ("Covers: 2026-11-24 07:05Z to 2026-11-24 07:06Z (#12 to #15).", True),
+    ("Covers: 2026-11-24 07:05 to 2026-11-24 07:06 (#12 to #15).", False),
+    ("Covers: time unknown (#12 to #15)", False),
+    ("Covers: time unknown (#12 to #15). ", False),
 ])
-def test_coverage_replaces_generated_lines_and_preserves_prose(tmp_path, source_type, generated):
+def test_coverage_replaces_generated_lines_and_preserves_prose(tmp_path, source_type, generated, exact):
     instance = _engine(tmp_path)
     try:
         source_id = instance._store.append("S", SMALL_VIEW[1], token_estimate=1)
@@ -232,12 +233,42 @@ def test_coverage_replaces_generated_lines_and_preserves_prose(tmp_path, source_
             ))]
         prose = "Covers: January invoices only; February remains unpaid.\r\n"
         generated += "\r\n"
-        trailing = generated if source_type == "messages" else ""
+        trailing = generated if source_type == "messages" or not exact else ""
         actual = summary_stamps.with_coverage_line(
             instance._store.connection, sources, source_type, generated + prose + generated + "Body.", "UTC",
         )
         own = summary_stamps.with_coverage_line(instance._store.connection, sources, source_type, "", "UTC")
         assert actual == own + prose + trailing + "Body."
+    finally:
+        instance.shutdown()
+
+
+@pytest.mark.parametrize("store_whole", [False, True])
+def test_condensation_keeps_coverage_like_prose(tmp_path, monkeypatch, store_whole):
+    instance = _engine(tmp_path, summary_coverage_line=True, l3_truncate_tokens=10_000 if store_whole else 10)
+    invoices = "Covers: January invoices only; February remains unpaid (#12 to #15)."
+    rollback = "Covers: deployment rollback steps (#12 to #15)."
+    exact = "Covers: time unknown (#12 to #15)."
+    body = f"Earlier notes.\n{invoices}\n{exact}\n{rollback}"
+    reply = f"{exact}\n{body}"
+    try:
+        children = _seed_merge(instance, text=f"{invoices}\n{reply}")
+        if store_whole:
+            monkeypatch.setattr(escalation, "_invoke_summary_llm", lambda *a, **k: pytest.fail("unexpected provider call"))
+        else:
+            monkeypatch.setattr(escalation, "_invoke_summary_llm", lambda *a, **k: reply)
+        instance._condense_summary_nodes(children)
+        parent = _nodes(instance)[-1]
+        assert parent.source_ids == [child.node_id for child in children]
+        published_body = parent.summary.split("\n", 1)[1]
+        assert exact not in published_body
+        if store_whole:
+            assert instance._dag.get_node_provenance(parent.node_id)["escalation_level"] == 3
+            source, _ = engine._condensation_source(children)
+            assert published_body == source.replace(exact + "\n", "")
+        else:
+            assert instance._dag.get_node_provenance(parent.node_id)["escalation_level"] == 1
+            assert published_body == body.replace(exact + "\n", "")
     finally:
         instance.shutdown()
 

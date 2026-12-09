@@ -261,7 +261,7 @@ def test_prepared_promotion_revalidates_origin(tmp_path, monkeypatch, initial_se
 
 
 @pytest.mark.parametrize("prepared", [False, True])
-@pytest.mark.parametrize("sender_state", ["partial", "complete", "late"])
+@pytest.mark.parametrize("sender_state", ["partial", "complete", "late", "chain", "late-chain"])
 def test_host_merge_append_uses_all_source_ids_and_senders(tmp_path, monkeypatch, prepared, sender_state):
     prep = leaf_prep._LeafPrep()
     monkeypatch.setattr(leaf_prep, "_LEAF_PREP", prep)
@@ -272,44 +272,108 @@ def test_host_merge_append_uses_all_source_ids_and_senders(tmp_path, monkeypatch
     instance = _engine(case, summary_prompt_version=5, summary_input_stamps=True,
                        background_leaf_prep_enabled=prepared, leaf_chunk_tokens=3300,
                        dynamic_leaf_chunk_enabled=False, embeddings_enabled=False)
+    chain_input = sender_state in {"chain", "late-chain"}
+    late_sender = sender_state in {"late", "late-chain"}
     try:
         view = _crossing_view(instance)
         view[1]["timestamp"] = EPOCH
         instance.ingest(view[:2])
         base_id = next(row["store_id"] for row in instance._store.get_session_messages("S") if row["role"] == "user")
         view[1] = {**view[1], "content": view[1]["content"] + "\n\nAppended request.", "timestamp": EPOCH + 86400}
-        instance.ingest(view)
+        instance.ingest(view[:2] if chain_input else view)
         merged_id = next(row["store_id"] for row in instance._store.get_session_messages("S")
                          if row["content"] == view[1]["content"])
         _plant_sender(instance, merged_id)
         if sender_state == "complete":
             _plant_sender(instance, base_id)
+        ids = [base_id, merged_id]
+        latest = "2026-11-25 07:05"
+        last_request = "Appended request."
+        if chain_input:
+            last_request = "Final appended turn."
+            view[1] = {**view[1], "content": view[1]["content"] + "\n\n" + last_request, "timestamp": EPOCH + 172800}
+            instance.ingest(view)
+            final_id = next(row["store_id"] for row in instance._store.get_session_messages("S")
+                            if row["content"] == view[1]["content"])
+            _plant_sender(instance, final_id)
+            ids.append(final_id)
+            latest = "2026-11-26 07:05"
 
         def assert_composite_prompt(verified):
             role = "USER(SENDER RECORDED)" if verified else "USER(NO SENDER)"
-            stamp = f"[2026-11-24 07:05 to 2026-11-25 07:05 · #{base_id}+#{merged_id} · {role}]:"
-            transcript, = [call.args[0] for call in provider.call_args_list if "Appended request." in call.args[0]]
+            source_ids = "+".join(f"#{source_id}" for source_id in ids)
+            stamp = f"[2026-11-24 07:05 to {latest} · {source_ids} · {role}]:"
+            transcript, = [call.args[0] for call in provider.call_args_list if last_request in call.args[0]]
             assert stamp in transcript
 
         if prepared:
             _turn_end(instance, view)
             chain = prep.ready_chain(instance._store.db_path, "conv", 0)
-            assert chain and {base_id, merged_id}.issubset(chain[0].covered_store_ids)
+            assert chain and set(ids).issubset(chain[0].covered_store_ids)
             assert_composite_prompt(sender_state == "complete")
             provider.reset_mock()
-        if sender_state == "late":
+        if late_sender:
             _plant_sender(instance, base_id)
 
         instance.compress(view, current_tokens=instance.threshold_tokens + 1)
 
-        assert any({base_id, merged_id}.issubset(node.source_ids) for node in instance._dag.get_session_nodes("S"))
-        if not prepared or sender_state == "late":
-            assert_composite_prompt(sender_state != "partial")
-        if prepared and sender_state == "late":
+        assert any(set(ids).issubset(node.source_ids) for node in instance._dag.get_session_nodes("S"))
+        if not prepared or late_sender:
+            assert_composite_prompt(sender_state == "complete" or late_sender)
+        if prepared and late_sender:
             assert prep.status()["rejected"]["origin_changed"] == len(chain)
         elif prepared:
             assert prep.counters["promoted"] > 0, prep.status()["rejected"]
             assert prep.status()["rejected"]["origin_changed"] == 0
+    finally:
+        assert prep.wait_idle(10)
+        instance.shutdown()
+
+
+@pytest.mark.parametrize("stamps_on", [False, True])
+@pytest.mark.parametrize("late_time", [EPOCH, EPOCH - 86400])
+def test_prepared_promotion_revalidates_stamp_times(tmp_path, monkeypatch, caplog, stamps_on, late_time):
+    prep = leaf_prep._LeafPrep()
+    monkeypatch.setattr(leaf_prep, "_LEAF_PREP", prep)
+    provider = Mock(return_value="Prepared turns.")
+    monkeypatch.setattr(escalation, "_invoke_summary_llm", provider)
+    instance = _engine(tmp_path, summary_prompt_version=4 if stamps_on else 1, summary_input_stamps=stamps_on,
+                       leaf_chunk_tokens=3300, dynamic_leaf_chunk_enabled=False, embeddings_enabled=False)
+    try:
+        view = _crossing_view(instance)
+        instance.ingest(view)
+        conn = instance._store.connection
+        first_id = conn.execute("SELECT MIN(store_id) FROM messages WHERE role = 'user'").fetchone()[0]
+        conn.execute("UPDATE messages SET timestamp=?, observed_at=NULL WHERE store_id=?", (EPOCH, first_id))
+        conn.commit()
+        _turn_end(instance, view)
+        chain = prep.ready_chain(instance._store.db_path, "conv", 0)
+        assert chain and first_id in chain[0].covered_store_ids
+        assert (f"~2026-11-24 07:05 · #{first_id} · USER" in provider.call_args_list[0].args[0]) is stamps_on
+        provider.reset_mock()
+        provider.return_value = "Foreground turns."
+        conn.execute("UPDATE messages SET observed_at=? WHERE store_id=?", (late_time, first_id))
+        conn.commit()
+        queries = []
+        conn.set_trace_callback(queries.append)
+        with caplog.at_level("INFO"):
+            instance.compress(view, current_tokens=instance.threshold_tokens + 1)
+
+        node, = [node for node in instance._dag.get_session_nodes("S") if first_id in node.source_ids]
+        if stamps_on:
+            assert prep.status()["rejected"].get("stamps_changed", 0) == len(chain)
+            assert "LCM prepared leaf promotion rejected: reason=stamps_changed" in caplog.text
+            assert node.summary == "Foreground turns."
+            expected_date = "2026-11-24" if late_time == EPOCH else "2026-11-23"
+            assert f"[{expected_date} 07:05 · #{first_id} · USER]:" in provider.call_args_list[0].args[0]
+        else:
+            assert not any(prep.status()["rejected"].values())
+            assert node.summary == "Prepared turns."
+            assert not any("SELECT store_id, timestamp, observed_at FROM messages" in query for query in queries)
+            assert instance.get_status()["background_leaf_prep"]["rejected"].keys() == {
+                "frontier_moved", "binding_changed", "coverage_digest_mismatch", "route_fingerprint_mismatch",
+                "host_unit_split", "fence_conflict", "stale_evicted",
+            }
     finally:
         assert prep.wait_idle(10)
         instance.shutdown()

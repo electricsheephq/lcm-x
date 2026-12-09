@@ -507,6 +507,9 @@ _SUMMARY_LABEL_LOOKALIKES = str.maketrans(
     "АВЕКМНОРСТУХΑΒΕΚΜΝΟΡΤΥΧ\u0387\u2022\u2219\u30fb",
     "ABEKMHOPCTYXABEKMNOPTYX····",
 )
+_SUMMARY_LABEL_BLANKS = frozenset("\u3164\u2800\u115f\u1160\uffa0")
+_SUMMARY_LABEL_INVISIBLE = {"Cf", "Mn", "Cc"}
+_SUMMARY_LABEL_PREFIX_CATEGORIES = _SUMMARY_LABEL_INVISIBLE | {"Zs"}
 
 
 def _quote_summary_label_lines(body: str) -> str:
@@ -514,7 +517,7 @@ def _quote_summary_label_lines(body: str) -> str:
     for line in body.splitlines(keepends=True):
         offset = 0
         for char in line:
-            if char not in "\u3164\u2800\u115f\u1160\uffa0" and unicodedata.category(char) not in {"Zs", "Cf", "Mn", "Cc"}:
+            if char not in _SUMMARY_LABEL_BLANKS and unicodedata.category(char) not in _SUMMARY_LABEL_PREFIX_CATEGORIES:
                 break
             offset += 1
         if line.startswith("[", offset):
@@ -523,9 +526,17 @@ def _quote_summary_label_lines(body: str) -> str:
             for match in _SUMMARY_LABEL_END.finditer(line, start):
                 end = match.start()
             label = line[start:end if end >= 0 else None]
+            label = "".join(
+                " " if char.isspace() else char for char in label
+                if char.isspace() or (
+                    char not in _SUMMARY_LABEL_BLANKS and unicodedata.category(char) not in _SUMMARY_LABEL_INVISIBLE
+                )
+            )
             # Replace the number sign before NFKC expands it to "No".
             normalized = unicodedata.normalize("NFKC", label.replace("№", "#"))
-            if _SUMMARY_LABEL_CUE.search(normalized.upper().translate(_SUMMARY_LABEL_LOOKALIKES)):
+            normalized = normalized.upper().translate(_SUMMARY_LABEL_LOOKALIKES)
+            # Keep word boundaries for ordinary labels and also check for split cues.
+            if _SUMMARY_LABEL_CUE.search(normalized) or _SUMMARY_LABEL_CUE.search(normalized.replace(" ", "")):
                 line = "> " + line
         lines.append(line)
     return "".join(lines)
@@ -7026,7 +7037,9 @@ class LCMEngine(
             "threshold_full_sweep": dict(self._last_threshold_full_sweep),
             "last_stub_first_exit": dict(self._last_stub_first_exit) if self._last_stub_first_exit else None,
             "no_progress_hold": self._no_progress_hold_status(),
-            **({"background_leaf_prep": leaf_prep.status()}  # #787 D-13; absent while off
+            **({"background_leaf_prep": leaf_prep.status(
+                include_stamp_rejections=getattr(self._config, "summary_input_stamps", False),
+            )}  # #787 D-13; absent while off
                if getattr(self._config, "background_leaf_prep_enabled", False) else {}),
             "zero_leaf_streak": self._zero_leaf_streak_status(),
             **self._hidden_only_streak_status(),
@@ -11123,24 +11136,34 @@ class LCMEngine(
         """#535: a consumed row the host built by merging a new user row behind the previous lineage
         row B consumes B too when B is above F, owned as the publication requires (this session or a
         proven carry range, same conversation), no message of the full list maps it, and its bytes
-        are inside the consumed row (the summarizer reads them there)."""
+        are inside the consumed row (the summarizer reads them there). With ``bases``, also trace stamp ancestry
+        through rows that have their own input occurrence."""
         frontier, rows, carry, out = int(self._last_compacted_store_id or 0), self._store.get_batch(ids), None, []
         for store_id in ids:
             row = rows.get(store_id) or {}
-            if row.get("role") == "user" and "\n\n" in str(row.get("content") or ""):
+            row_id = store_id
+            ancestor_ids = []
+            while row.get("role") == "user" and "\n\n" in str(row.get("content") or ""):
                 carry = self._load_compression_carry_ranges() if carry is None else carry  # a rotation child's parents
-                prior = self._store.get_session_rows_through(self._session_id, store_id - 1, 1) + [
+                prior = self._store.get_session_rows_through(self._session_id, row_id - 1, 1) + [
                     r for sid, start, end in carry
-                    for r in self._store.get_session_rows_through(sid, min(end, store_id - 1), 1) if int(r["store_id"]) > start
+                    for r in self._store.get_session_rows_through(sid, min(end, row_id - 1), 1) if int(r["store_id"]) > start
                 ]
                 base = max(prior, key=lambda r: int(r["store_id"]), default=None) or {}
                 base_id, owner = int(base.get("store_id") or 0), str(base.get("session_id") or "")
                 owned = owner == self._session_id or any(owner == sid and start < base_id <= end for sid, start, end in carry)
                 owned = owned and str(base.get("conversation_id") or "").strip() in {"", str(self._conversation_id or "")}
-                if owned and frontier < base_id and base_id not in mapped.union(ids, out) and self._merged_pair_row(base, row):
-                    out.append(base_id)
-                    if bases is not None:
-                        bases[store_id] = base_id
+                # Stamp provenance includes an ancestor even if the input also shows it as a separate row.
+                if not owned or base_id <= frontier or (bases is None and base_id in mapped.union(ids, out)):
+                    break
+                if not self._merged_pair_row(base, row):
+                    break
+                ancestor_ids.append(base_id)
+                if bases is None:
+                    break
+                bases[row_id] = base_id
+                row_id, row = base_id, base
+            out.extend(reversed(ancestor_ids))
             out.append(store_id)
         return out
 
@@ -11907,6 +11930,7 @@ class LCMEngine(
                     summary_text = with_coverage_line(
                         self._dag.connection, source_ids, "nodes", summary_text,
                         getattr(self._config, "summary_time_zone", "UTC"),
+                        **({"deterministic": True} if level == 3 else {}),
                     )
             except Exception as exc:
                 warn_summary_annotation("merged coverage line", exc)

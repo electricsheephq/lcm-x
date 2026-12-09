@@ -24,7 +24,7 @@ import time
 from collections import Counter
 from contextlib import contextmanager, suppress
 from contextvars import ContextVar
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from decimal import Decimal
 from functools import lru_cache, partial, wraps
 from inspect import signature
@@ -87,6 +87,8 @@ from .summary_prefix import _LCM_SUMMARY_PART_HEADER_RE
 from .summary_stamps import (
     DateAudit,
     SenderOrigins,
+    committed_stamp_times,
+    merge_append_source_ids,
     message_stamps,
     origin_tags_enabled,
     record_summary_dates,
@@ -2567,25 +2569,29 @@ class CompactionMixin:
             return chunk, count_messages_tokens(chunk), leaf.summary, leaf.level, 0
         return summarize
 
-    def _prepared_leaf_revalidation(self, leaf, selected):
-        """#787 (D-4): check the covered rows, route and any sender tags inside the publication transaction."""
-        user_groups = None
-        if origin_tags_enabled(self._config):
+    def _prepared_leaf_for_publication(self, selected):
+        prepared = selected.prepared
+        if origin_tags_enabled(self._config) and isinstance(prepared, leaf_prep._AnnotatedPreparedLeaf):
             try:
-                source_groups = self._selected_leaf_source_ids(selected)
+                groups = self._selected_leaf_source_ids(selected)
                 user_groups = {
-                    id(message): source_groups[id(message)] for message in selected.summary_input_chunk
+                    id(message): groups[id(message)] for message in selected.summary_input_chunk
                     if message.get("role") == "user"
-                } if any(source_groups.values()) else {}
+                } if any(groups.values()) else {}
+                return replace(prepared, promotion_user_groups=user_groups)
             except Exception as exc:
                 warn_summary_annotation("selected leaf stamps", exc)
+        return prepared
 
+    def _prepared_leaf_revalidation(self, leaf):
+        """#787 (D-4): check covered rows, route, sender tags and times in the publication transaction."""
         def revalidate(conn) -> None:
             if leaf_prep.route_fingerprint(self._config) != leaf.route_fingerprint:
                 raise leaf_prep.PromotionRejected("route_fingerprint_mismatch")
             if leaf_prep.committed_coverage_digest(conn, leaf.covered_store_ids) != leaf.coverage_digest:
                 raise leaf_prep.PromotionRejected("coverage_digest_mismatch")
             if origin_tags_enabled(self._config):
+                user_groups = getattr(leaf, "promotion_user_groups", None)
                 if user_groups is None:
                     raise leaf_prep.PromotionRejected("origin_changed")
                 try:
@@ -2599,6 +2605,17 @@ class CompactionMixin:
                     raise leaf_prep.PromotionRejected("origin_changed") from exc
                 if current_origins != getattr(leaf, "user_origins", ()):
                     raise leaf_prep.PromotionRejected("origin_changed")
+            if getattr(self._config, "summary_input_stamps", False):
+                prepared_times = getattr(leaf, "stamp_times", None)
+                if prepared_times is not None:
+                    try:
+                        source_ids = [store_id for store_id, _, _ in prepared_times]
+                        current_times = committed_stamp_times(conn, source_ids)
+                    except Exception as exc:
+                        warn_summary_annotation("prepared stamp revalidation", exc)
+                        raise leaf_prep.PromotionRejected("stamps_changed") from exc
+                    if current_times != prepared_times:
+                        raise leaf_prep.PromotionRejected("stamps_changed")
         return revalidate
 
     def _other_window_publication_backoff(
@@ -4713,16 +4730,18 @@ class CompactionMixin:
         }
         bases = {}
         if _strict_reset_attribution.get() is not self:
-            self._with_merge_append_bases(
-                list(dict.fromkeys(source_id for source_id in direct.values() if source_id is not None)),
-                set(full_map.values()), bases=bases,
-            )
-        return {
-            identity: tuple(sorted(set(leaf.anchor_claims.get(identity, ())).union(
-                row_id for row_id in (source_id, bases.get(source_id)) if row_id is not None
-            )))
-            for identity, source_id in direct.items()
-        }
+            claimed = [store_id for claims in leaf.anchor_claims.values() for store_id in claims]
+            candidates = dict.fromkeys([*(source_id for source_id in direct.values() if source_id is not None), *claimed])
+            self._with_merge_append_bases(list(candidates), set(full_map.values()), bases=bases)
+        groups = {}
+        for identity, source_id in direct.items():
+            ids = set(leaf.anchor_claims.get(identity, ()))
+            if source_id is not None:
+                ids.add(source_id)
+            groups[identity] = tuple(sorted({
+                ancestor for row_id in ids for ancestor in merge_append_source_ids(row_id, bases)
+            }))
+        return groups
 
     def _selected_leaf_stamps(self, leaf: _LeafState, *, user_origins: SenderOrigins | None = None):
         """Keep stamps with the input objects through sorting and rescue."""
@@ -4912,6 +4931,7 @@ class CompactionMixin:
                 leaf.summary_text = with_coverage_line(
                     self._store.connection, leaf.source_store_ids, "messages", leaf.summary_text,
                     getattr(self._config, "summary_time_zone", "UTC"),
+                    **({"deterministic": True} if leaf.level == 3 else {}),
                 )
             except Exception as exc:
                 warn_summary_annotation("leaf coverage line", exc)
@@ -4969,7 +4989,8 @@ class CompactionMixin:
                 filter_exclusion_proofs=leaf.filter_exclusion_proofs,
                 carried_ranges=leaf.carried_ranges,
                 store_complete=bool(leaf.summary_input_chunk),
-                before_publication=None if leaf.prepared is None else self._prepared_leaf_revalidation(leaf.prepared, leaf),
+                before_publication=None if leaf.prepared is None else self._prepared_leaf_revalidation(
+                    self._prepared_leaf_for_publication(leaf)),
                 **({"window_reset": state.window_reset} if state.window_reset is not None else {}),
             )
         except Exception as exc:

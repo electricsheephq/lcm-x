@@ -140,6 +140,21 @@ def best_row_time(saved: object, observed: object) -> tuple[float | None, bool]:
     return saved, False
 
 
+def merge_append_source_ids(store_id: int, bases: dict[int, int]) -> tuple[int, ...]:
+    """Return a merged row and its successive stored bases in store order."""
+    ids = [store_id]
+    while store_id in bases:
+        store_id = bases[store_id]
+        ids.append(store_id)
+    return tuple(reversed(ids))
+
+
+def committed_stamp_times(conn, source_ids) -> tuple[TimeStamp, ...]:
+    """Read each source row's usable time and exactness inside publication."""
+    rows = conn.execute(_COVERAGE_ROWS_BY_ID, (json.dumps(source_ids),))
+    return tuple(sorted((store_id, *best_row_time(saved, observed)) for store_id, saved, observed in rows))
+
+
 def summary_zone(name: str) -> tzinfo:
     try:
         return timezone.utc if name == "UTC" else ZoneInfo(name)
@@ -287,14 +302,17 @@ def _coverage_time(epoch: float, exact: bool, zone: tzinfo) -> str | None:
         return None
 
 
-_COVERAGE_LINE = re.compile(r"Covers:.*\(#[0-9]+ to #[0-9]+\)\.?")
+_COVERAGE_ID_RANGE = r"\(#[0-9]+ to #[0-9]+\)"
+_COVERAGE_TIME = r"~?[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}(?:Z|[+-][0-9]{2}(?::[0-9]{2})?)"
+_COVERAGE_LINE = re.compile(rf"Covers: (?:time unknown|{_COVERAGE_TIME} to {_COVERAGE_TIME}) {_COVERAGE_ID_RANGE}\.")
+_LEADING_COVERAGE_ATTEMPT = re.compile(rf"Covers:.*{_COVERAGE_ID_RANGE}\.?")
 
 
 def strip_leading_coverage_lines(summary: str) -> str:
     """Drop copied coverage lines with a source ID range from the start of a summary."""
     start = 0
     for line in summary.splitlines(keepends=True):
-        if not _COVERAGE_LINE.fullmatch(line.rstrip()):
+        if not _LEADING_COVERAGE_ATTEMPT.fullmatch(line.rstrip()):
             break
         start += len(line)
     return summary[start:]
@@ -319,7 +337,7 @@ _COVERAGE_ROWS_BY_ID = """
 _STAMP_ROWS_WITH_SENDER = _COVERAGE_ROWS_BY_ID.replace("observed_at FROM", "observed_at, role, sender_source FROM")
 
 
-def with_coverage_line(conn, source_ids, source_type: str, summary: str, time_zone: str) -> str:
+def with_coverage_line(conn, source_ids, source_type: str, summary: str, time_zone: str, *, deterministic=False) -> str:
     """Replace the coverage line using durable raw rows under the new node."""
     query = _COVERAGE_ROWS_BY_NODE if source_type == "nodes" else _COVERAGE_ROWS_BY_ID
     low_id = high_id = None
@@ -345,11 +363,11 @@ def with_coverage_line(conn, source_ids, source_type: str, summary: str, time_zo
     span = "time unknown"
     if earliest is not None:
         span = f"{earliest[2]} to {latest[2]}"
-    if source_type == "nodes":
-        summary = "".join(line for line in summary.splitlines(keepends=True)
-                          if not _COVERAGE_LINE.fullmatch(line.rstrip()))
-    else:
+    if not deterministic:
         summary = strip_leading_coverage_lines(summary)
+    if source_type == "nodes" or deterministic:
+        summary = "".join(line for line in summary.splitlines(keepends=True)
+                          if not _COVERAGE_LINE.fullmatch(line.rstrip("\r\n")))
     return f"Covers: {span} (#{low_id} to #{high_id}).\n" + summary
 
 

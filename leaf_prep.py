@@ -10,7 +10,7 @@ Stored preserved context can appear inside a leaf. At a leaf head the worker sto
 
 Prepared leaves live in a bounded in-memory cache. At the crossing, compress() promotes the longest chain that
 starts at the durable frontier through the fenced publication, re-checking each leaf's coverage digest, route
-fingerprint and any sender tags inside the publication transaction; a rejected leaf ends the chain and the foreground
+fingerprint and any stamp times and sender tags inside the publication transaction; a rejected leaf ends the chain and the foreground
 path runs as before. A restart, a shutdown or a storage rebind loses the cache; nothing durable is written off-turn.
 """
 
@@ -42,7 +42,8 @@ from .ingest_protection import (
 from .sidecar_ingest import SIDECAR_SESSION_PREFIX
 from .summary_attempt import is_summary_quota_error
 from .summary_stamps import (
-    DateAudit, SenderOrigins, UserOriginTags, user_origin_flags, user_origin_snapshot, warn_summary_annotation,
+    DateAudit, SenderOrigins, TimeStamp, UserOriginTags, merge_append_source_ids,
+    user_origin_flags, user_origin_snapshot, warn_summary_annotation,
 )
 from .tokens import count_messages_tokens, count_tokens
 
@@ -54,6 +55,7 @@ REJECT_REASONS = (
     "coverage_digest_mismatch",
     "route_fingerprint_mismatch",
     "origin_changed",
+    "stamps_changed",
     "host_unit_split",
     "fence_conflict",
     "stale_evicted",
@@ -102,8 +104,10 @@ class PreparedLeaf:
 
 @dataclass(frozen=True)
 class _AnnotatedPreparedLeaf(PreparedLeaf):
-    date_audit: DateAudit | None = field(kw_only=True)
-    user_origins: UserOriginTags = field(kw_only=True)
+    date_audit: DateAudit | None = field(kw_only=True, default=None)
+    user_origins: UserOriginTags = field(kw_only=True, default=())
+    stamp_times: tuple[TimeStamp, ...] | None = field(kw_only=True, default=None)
+    promotion_user_groups: dict[int, tuple[int, ...]] | None = field(kw_only=True, default=None)
 
 
 @dataclass(frozen=True)
@@ -842,6 +846,7 @@ class _LeafPrep:
             for index, row in enumerate(rows)
         }
         merge_append_bases = _stored_merge_append_bases(rows) if config.summary_input_stamps else {}
+        stamp_rows = {row["store_id"]: row for row in rows} if config.summary_input_stamps else {}
         messages = _summary_input(rows, config, job.hermes_home, job.session_id)
         tail = resolve_fresh_tail_boundary(
             messages,
@@ -925,12 +930,11 @@ class _LeafPrep:
                 try:
                     leaf_rows = rows[position:end]
                     for message, row in zip(chunk, leaf_rows):
-                        store_id = row["store_id"]
-                        base_id = merge_append_bases.get(store_id)
-                        source_groups[id(message)] = (base_id, store_id) if base_id is not None else (store_id,)
+                        source_groups[id(message)] = merge_append_source_ids(row["store_id"], merge_append_bases)
                     times = {
-                        row["store_id"]: best_row_time(row.get("timestamp"), row.get("observed_at"))
-                        for row in leaf_rows
+                        source_id: best_row_time(stamp_rows[source_id].get("timestamp"),
+                                                 stamp_rows[source_id].get("observed_at"))
+                        for source_id in {source_id for ids in source_groups.values() for source_id in ids}
                     }
                     stamps = stamps_from_row_times(source_groups, times)
                     if origins is not None:
@@ -1016,8 +1020,16 @@ class _LeafPrep:
                 if len(stamp := stamps.get(id(message), ())) == 4
             }) if origins is not None else ()
             annotations = {}
-            if date_audits or user_origins:
-                annotations = {"date_audit": date_audits[0] if date_audits else None, "user_origins": user_origins}
+            if config.summary_input_stamps or date_audits:
+                stamp_times = None
+                if stamps:
+                    stamped_ids = {source_id for message in result.chunk for source_id in source_groups[id(message)]}
+                    stamp_times = tuple((source_id, *times[source_id]) for source_id in sorted(stamped_ids))
+                annotations = {
+                    "date_audit": date_audits[0] if date_audits else None,
+                    "user_origins": user_origins,
+                    "stamp_times": stamp_times,
+                }
             leaf_type = _AnnotatedPreparedLeaf if annotations else PreparedLeaf
             leaf = leaf_type(
                 session_id=job.session_id,
@@ -1294,5 +1306,9 @@ def promoted(db_path, conversation_id: str, leaf: PreparedLeaf) -> None:
     _LEAF_PREP.promoted(str(db_path), conversation_id, leaf)
 
 
-def status() -> Dict[str, Any]:
-    return _LEAF_PREP.status()
+def status(*, include_stamp_rejections: bool = True) -> Dict[str, Any]:
+    result = _LEAF_PREP.status()
+    if not include_stamp_rejections:
+        rejected = result["rejected"]
+        del rejected["origin_changed"], rejected["stamps_changed"]
+    return result
