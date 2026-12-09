@@ -845,9 +845,13 @@ closed UTC periods for the session. They try days first, then weeks and months,
 with the newest periods first in each group. Up to `LCM_ROLLUP_BUILDS_PER_PASS`
 rows can start summarization per pass. Restores use the same time budget and
 leave those slots available. A closed day is eligible once its messages
-are covered or it has been closed for 24 hours. So a closed day's daily summary is built once every row of the day
-is covered by a summary, or 24 hours after the day ends; until then, a question to `lcm_recent` about that day gets
-the day's leaf summaries, cut at the length limit and marked as truncated only when content is omitted. Automatic attempts use the
+are covered or it has been closed for 24 hours. So a closed day becomes eligible for its daily summary once every
+row of the day is covered by a summary, or 24 hours after the day ends; the rollup spend guard or a refused summary
+route can still delay the build. Until a ready daily summary can serve it (a whole-day window, exact coverage, no
+pending invalidation, and no other session of the conversation family on that day), a question to `lcm_recent`
+about that day gets the day's summaries instead: its leaf summaries, or a parent summary where a child is
+unavailable, cut at the length limit. The response's `truncated` flag is set whenever content or detail is cut or
+left out, and when coverage is incomplete. Automatic attempts use the
 rollup spend guard and a 60-minute cooldown per row. After compaction,
 maintenance runs additional bounded passes for the remaining closed days and
 the eligible early retries. It requests another pass only while the rollup
