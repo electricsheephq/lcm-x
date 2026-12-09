@@ -152,3 +152,70 @@ def test_a_held_job_counts_once_when_both_steps_hold(make_engine, worker, prep, 
     assert prep.status()["held_by_spend_guard"] == 1
     prep._prepare(job)  # a later job counts again
     assert prep.status()["held_by_spend_guard"] == 2
+
+
+def _fake_clock(monkeypatch):
+    now = SimpleNamespace(value=100.0)
+    for module in (leaf_prep, escalation):
+        monkeypatch.setattr(module, "time", SimpleNamespace(monotonic=lambda: now.value))
+    return now
+
+
+def test_a_refusal_inside_an_admitted_call_is_a_hold(engine, provider, _isolated, monkeypatch, caplog):
+    now = _fake_clock(monkeypatch)
+    caplog.set_level("INFO")
+    engine._config.background_leaf_prep_max_calls = 2
+    answers = iter([prep_cases.SUMMARY, ""])  # the second leaf's first attempt fails
+    provider.result = lambda prompt: next(answers, prep_cases.SUMMARY)
+    view = _crossing_view(engine)
+
+    _turn_end(engine, view)  # the second leaf is admitted with one slot left; its next attempt finds none
+    status = _isolated.status()
+    assert provider.on("lcm-leaf-prep") == 2
+    assert (status["held_by_spend_guard"], status["prepared"], status["cached_leaves"]) == (1, 1, 1)
+    assert (status["failed"], status["wasted"]) == (0, 0)
+    assert len([r for r in caplog.records if r.message.startswith(HELD_LINE)]) == 1
+    assert not any("spend guard active" in r.message for r in caplog.records)
+
+    now.value += 601  # both calls aged out: the next job prepares
+    _turn_end(engine, view)
+    assert provider.on("lcm-leaf-prep") > 2 and _isolated.status()["prepared"] > 1
+
+
+def test_the_quota_stop_backs_off_for_the_configured_seconds(engine, provider, _isolated, monkeypatch, caplog):
+    now = _fake_clock(monkeypatch)
+    caplog.set_level("INFO")
+    engine._config.summary_spend_backoff_seconds = 90.0  # not the dataclass default
+    provider.result = RuntimeError("synthetic limit")
+    provider.result.status_code = 429
+    view = _crossing_view(engine)
+    _turn_end(engine, view)
+    assert provider.on("lcm-leaf-prep") == 1
+    assert list(_isolated._quota_until.values()) == [190.0]  # now + summary_spend_backoff_seconds
+    assert any(r.message.endswith("backoff_seconds=90") for r in caplog.records if r.levelname == "WARNING")
+    provider.result = prep_cases.SUMMARY
+    now.value += 89
+    _turn_end(engine, view)
+    assert provider.on("lcm-leaf-prep") == 1
+    now.value += 1
+    _turn_end(engine, view)
+    assert provider.on("lcm-leaf-prep") > 1
+
+
+def test_one_profiles_hold_leaves_another_profile_alone(tmp_path, provider, _isolated, caplog):
+    caplog.set_level("INFO", logger=leaf_prep.__name__)
+    first = prep_cases._engine(tmp_path, background_leaf_prep_max_calls=1)
+    second = prep_cases._engine(tmp_path / "b", database_path=str(tmp_path / "b.db"), background_leaf_prep_max_calls=1)
+    try:
+        _turn_end(first, _crossing_view(first))
+        assert provider.on("lcm-leaf-prep") == 1 and _isolated.status()["held_by_spend_guard"] == 1
+        assert len(_isolated._spend_guards) == 1
+        _turn_end(second, _crossing_view(second))  # its own guard, its own window and its own log line
+        assert provider.on("lcm-leaf-prep") == 2 and _isolated.status()["held_by_spend_guard"] == 2
+        guards = [guard for _shape, guard in _isolated._spend_guards.values()]
+        assert len(guards) == 2 and [len(guard._calls) for guard in guards] == [1, 1]
+        assert len(_isolated._held_logged) == 2
+        assert len([r for r in caplog.records if r.message.startswith(HELD_LINE)]) == 2
+    finally:
+        first.shutdown()
+        second.shutdown()

@@ -1303,7 +1303,7 @@ def test_r2_b_a_guard_with_a_live_obligation_is_never_evicted(_isolated):
     tripped = _isolated._guard(_guard_job("A"))
     for _ in range(2):
         tripped.record_call()
-    assert tripped.remaining() == 0  # A is in its backoff
+    assert tripped.remaining() == 0  # A's window is full
     for index in range(leaf_prep._PER_PROCESS):  # 64 other profiles arrive
         assert _isolated._guard(_guard_job(f"other-{index}")) is not None
 

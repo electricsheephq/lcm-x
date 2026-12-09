@@ -660,9 +660,9 @@ class _LeafPrep:
         self._spend_guards.move_to_end(identity)
         return kept[1]
 
-    def _held_by_spend_guard(self, job: _Job, guard) -> None:
+    def _held_by_spend_guard(self, profile: tuple[str, str], conversation_id: str, guard) -> None:
         """#3443: the job returns because its own guard has no room; the next enqueue tries again."""
-        profile, now = (job.hermes_home, job.db_path), time.monotonic()
+        now = time.monotonic()
         with self._condition:
             if not self._job_held:
                 self._job_held = True
@@ -673,7 +673,7 @@ class _LeafPrep:
             self._held_logged[profile] = now
         logger.info(
             "LCM background preparation held by its spend guard: conversation=%s max_calls=%d window_seconds=%g",
-            job.conversation_id, guard.max_calls, guard.window_seconds,
+            conversation_id, guard.max_calls, guard.window_seconds,
         )
 
     def _prepare(self, job: _Job) -> None:
@@ -727,7 +727,7 @@ class _LeafPrep:
             if guard is None:
                 return
             if not guard.allows():
-                self._held_by_spend_guard(job, guard)
+                self._held_by_spend_guard((job.hermes_home, job.db_path), job.conversation_id, guard)
                 return
             if not _merge_call_available(guard) or not self._call_slot.acquire(blocking=False):
                 return
@@ -880,7 +880,7 @@ class _LeafPrep:
             if job.foreground_guard.remaining() < _MIN_FOREGROUND_SLOTS:
                 return
             if not guard.allows():
-                self._held_by_spend_guard(job, guard)
+                self._held_by_spend_guard((job.hermes_home, job.db_path), job.conversation_id, guard)
                 return
             if not self._call_slot.acquire(
                 blocking=False
@@ -1030,7 +1030,11 @@ class _PrepCall:
                 raise LeafPrepUnavailable("foreground turn in flight")
             if self.sources and not _merge_call_available(self.guard):
                 raise LeafPrepUnavailable("background merge call reserve reached")
-            return self.guard.try_record_call()
+            if self.guard.try_record_call():
+                return True
+        # #3443: a later attempt of an admitted call found no room: a hold, not a level-3 truncation
+        self.state._held_by_spend_guard(self.profile, self.conversation_id, self.guard)
+        raise LeafPrepUnavailable("background preparation spend guard full")
 
     def wrap_attempt(self, invoke, source_tokens, accepts_result):
         from .engine import LeafPrepUnavailable
