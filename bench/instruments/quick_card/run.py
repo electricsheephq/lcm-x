@@ -534,7 +534,7 @@ def main(argv=None):
                 for item in checkpoints
             ):
                 raise ValueError("invalid no-P2 checkpoint list")
-        except (OSError, ValueError, subprocess.SubprocessError, KeyboardInterrupt) as exc:
+        except (OSError, ValueError, subprocess.SubprocessError) as exc:
             card["p2_shadow"] = shadow.result(None) | {
                 "baseline_error": {"type": type(exc).__name__, "message": str(exc)[:160]},
             }
