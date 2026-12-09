@@ -323,11 +323,11 @@ Expected signals:
 - ordinary skill discovery includes `hermes-lcm`; plugin-qualified explicit
   loading is `hermes-lcm-x:hermes-lcm` on hosts that support plugin skills
 
-On the `main` line, output with all three opt-in flags enabled is:
+For v0.32.0, output with all three opt-in flags enabled is:
 
 ```text
 Plugins (1):
-  ✓ hermes-lcm-x v0.30.0 (16 tools)
+  ✓ hermes-lcm-x v0.32.0 (16 tools)
 
 Provider Plugins:
   Context Engine: lcm-x
@@ -335,11 +335,14 @@ Provider Plugins:
 
 Older `v0.23.x` stable tags report `hermes-lcm v0.23.x (15 tools)` and
 engine `lcm`. Version text alone is not release proof; verify the loaded commit
-and tag. `0.30.0` is the forward identity of the next minor release: the `v0.30.0-rc1`
-tag carries it first, the gauntlet runs at the last rc tag, and the GA tree must be
-that rc tree plus the GA release-notes file. The rollback target for this candidate
-is the latest stable release (`v0.29.2`); take a SQLite-safe backup and verify ordered messages and summary
-provenance through rollback and re-upgrade. A rollback to v0.29.2 loses no rows; a tool result Hermes saved
+and tag. `0.32.0` is main's next minor release, on
+[v0.31.4](https://github.com/electricsheephq/lcm-x/releases/tag/v0.31.4), cut on the `release/v0.32.0` branch: the
+`v0.32.0-rc1` tag carries it first, the gauntlet runs at the last rc tag, and the GA tree must be
+that rc tree plus the GA release-notes file. The rollback target for this candidate is `v0.31.4`. The store's schema
+changes in v0.32.0, so the rollback reinstalls v0.31.4 with `--force --ref <its commit>` and keeps the database, and the
+upgrade and rollback roundtrip row checks this before GA; take a SQLite-safe backup first and verify ordered messages
+and summary provenance through rollback and re-upgrade. `0.30.0` was the forward identity of the earlier minor
+release, first tagged as `v0.30.0-rc1`, and its rollback target was `v0.29.2`. A rollback from v0.30.0 to v0.29.2 loses no rows; a tool result Hermes saved
 to a file is stored once more, with its tool call, at the first v0.29.2 replay, and the copy does not grow
 ([#2552](https://github.com/electricsheephq/lcm-x/issues/2552)). This tree also stores
 recall-only rows for user messages that reach it only as a sidecar ([#3089](https://github.com/electricsheephq/lcm-x/pull/3089)), in a companion
@@ -347,9 +350,9 @@ session whose id starts with `lcm-sidecar:`. A rollback target without that supp
 stored session: before any cleanup there, check that no ignore or stateless session pattern you set matches that id,
 and take the backup first. With proactive recall or pre-answer evidence turned on there (both off by default), its
 rows can also come back as recall hits in a prompt. The current stable release is
-[v0.29.2](https://github.com/electricsheephq/lcm-x/releases/tag/v0.29.2)
-at `261d41ea928eec3dc5b8db13c70f044392adf124` (2026-11-09); see [project status](project-status.md).
-The rollback target for v0.29.2 is `v0.29.1`; it adds no schema change. Take a
+[v0.31.4](https://github.com/electricsheephq/lcm-x/releases/tag/v0.31.4)
+at `ddabe529b709691be9940fe12fa120d6b932a01f` (2026-12-08); see [project status](project-status.md).
+The rollback target for v0.31.4 is `v0.31.3`; it adds no schema change. Take a
 SQLite-safe backup first, and compare ordered raw messages and summary provenance
 through upgrade, rollback and re-upgrade.
 
@@ -845,7 +848,9 @@ closed UTC periods for the session. They try days first, then weeks and months,
 with the newest periods first in each group. Up to `LCM_ROLLUP_BUILDS_PER_PASS`
 rows can start summarization per pass. Restores use the same time budget and
 leave those slots available. A closed day is eligible once its messages
-are covered or it has been closed for 24 hours. Automatic attempts use the
+are covered or it has been closed for 24 hours. So a closed day's daily summary is built once every row of the day
+is covered by a summary, or 24 hours after the day ends; until then, a question to `lcm_recent` about that day gets
+the day's leaf summaries, cut at the length limit and marked as truncated. Automatic attempts use the
 rollup spend guard and a 60-minute cooldown per row. After compaction,
 maintenance runs additional bounded passes for the remaining closed days and
 the eligible early retries. It requests another pass only while the rollup

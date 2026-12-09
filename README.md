@@ -197,12 +197,12 @@ copy-paste setups per agent type. Externalization and temporal rollups are on by
 
 ## Project status
 
-The latest stable release is
-[`v0.29.2`](https://github.com/electricsheephq/lcm-x/releases/tag/v0.29.2)
-at `261d41ea928eec3dc5b8db13c70f044392adf124`, released 2026-11-09 (plugin `hermes-lcm-x`, engine `lcm-x`).
-Compaction retries past a contiguity stop at the scan limit and keeps its exit
-headroom, shutdown waits for a running compaction, and a profile's storage opens
-only when that profile is used. See [project status](docs/project-status.md) for the release summary,
+This tree is
+[`v0.32.0`](https://github.com/electricsheephq/lcm-x/releases/tag/v0.32.0)
+(plugin `hermes-lcm-x`, engine `lcm-x`), main's next minor release on v0.31.4,
+first tagged as the `v0.32.0-rc1` release candidate. The [releases page](https://github.com/electricsheephq/lcm-x/releases) marks the latest stable release.
+`lcm_recall` takes explicit time bounds, `lcm_recent` composes its window day by day,
+date filters use a message's trusted host time, and a configured cloud embedding setup registers itself. See [project status](docs/project-status.md) for the release summary,
 the disclosed qualification decisions and current work.
 It requires Hermes 0.21.3 or newer (#1080). It carries
 the v0.23.2 lossless
@@ -218,9 +218,9 @@ separate proof planes; do not describe an arbitrary `main` checkout as the
 installed stable product.
 
 v0.29.1 was cut from the `release/v0.29.x` maintenance branch, not from `main`; v0.29.x
-patch releases are cut from that branch. The `main` line carries the forward identity
-`hermes-lcm-x v0.30.0` — nothing lost — which the `v0.30.0-rc1` tag carries first.
-That tag is cut from `main`, while `v0.29.2` comes from `release/v0.29.x`.
+patch releases are cut from that branch. The `release/v0.32.0` branch, cut from `main`, carries the identity
+`hermes-lcm-x v0.32.0`, which the `v0.32.0-rc1` tag carries first; v0.31.x patch releases, up to `v0.31.4`,
+come from `release/v0.31.0`, and `v0.29.2` comes from `release/v0.29.x`.
 An identity is never a restamp of any past commit's own recorded identity
 (#385 fixed the earlier drift).
 The manifest declares 16 tools; runtime discovery advertises 13 by default.
@@ -393,11 +393,11 @@ Expected signals:
 - the normal available-skills index includes `hermes-lcm`; current hosts can
   also resolve the explicit plugin-qualified skill `hermes-lcm-x:hermes-lcm`
 
-On the `main` line, output with all three opt-in flags enabled is:
+For v0.32.0, output with all three opt-in flags enabled is:
 
 ```text
 Plugins (1):
-  ✓ hermes-lcm-x v0.30.0 (16 tools)
+  ✓ hermes-lcm-x v0.32.0 (16 tools)
 
 Provider Plugins:
   Context Engine: lcm-x
@@ -1492,7 +1492,7 @@ See [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md) for project conduct expectations
 and [SECURITY.md](SECURITY.md) for vulnerability reporting.
 See the [releases page](https://github.com/electricsheephq/lcm-x/releases),
 [tags page](https://github.com/electricsheephq/lcm-x/tags), and
-[CHANGELOG](CHANGELOG.md) for version history. `v0.29.2` is the latest stable
+[CHANGELOG](CHANGELOG.md) for version history. `v0.31.4` is the latest stable
 GitHub Release; verify its exact SHA before installation.
 
 ## License

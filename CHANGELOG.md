@@ -8,6 +8,34 @@ including the `v1.0.0-beta.*` prereleases, have none. GitHub Releases are publis
 
 - Fix: Ollama embeddings default to `http://127.0.0.1:11434` to avoid IPv6 connection delays on Windows (#2126, PR #2162 by @phatloi0010).
 
+## v0.32.0 (recall within a time window, a day-by-day `lcm_recent`, dates from a message's own time, and cloud embeddings that set themselves up)
+
+main's next minor release, on v0.31.4. It includes every fix of v0.31.1 to v0.31.4, plus v0.31.5's summary-head fix (#3427).
+
+- New: `lcm_recall` accepts inclusive `time_from` and `time_to` bounds, honoured by keyword, chunk and summary
+  retrieval (#3292).
+- New: `/lcm doctor dedupe mark` backfills a content hash and copy marker per stored row and deletes nothing (#3264);
+  `LCM_RECALL_HIDE_COPIES=all` (default `off`) groups marked copies in `lcm_recall` (#3281).
+- Fix: a cold bind recognises the host's text form of a screenshot LCM-X already stored, so it is not stored again
+  (#3420, refs #3255). Earlier copies remain until compacted.
+- Changed: with a cloud embedding provider, a configured model and a key, a store registers and embeds itself in the
+  background without `/lcm embed warmup` (#3303, refs #3270); a mismatched registration backs off and is reported (#3332).
+- Fix: a store recreated after a remembered embedding setup registers again (#3411); automatic catch-up honours
+  `Retry-After` across triggers (#3297); the manual backfill's review follow-ups (#3402).
+- Changed: `lcm_recent` combines ready daily rollups with summaries and handles for uncovered rows, reports verified
+  empty days and coverage gaps (#3294), and never calls a day empty while its raw rows exist (#3346).
+- New: temporal rollups build closed UTC periods in the background (#3298, #3334, #3343). A closed day's daily summary is
+  built once the day is covered by summaries or 24 hours after it ends; until then `lcm_recent` answers from the
+  day's leaf summaries, cut at the length limit and marked as truncated.
+- Changed: date filters in `lcm_grep`, `lcm_recall` and `lcm_load_session` use a message's trusted host time (#3337);
+  `LCM_EVENT_TIME_DATES=false` restores stored time (#3354). Summaries record their sources' event-time span (#3348).
+- New: opt-in `LCM_SUMMARY_PROMPT_VERSION=3` keeps each name with its value in merged summaries (#3347).
+- Fix: `lcm_status` reports a malformed catch-up record as null and a slow backlog estimate as unknown (#3378), and
+  reports embedding catch-up (#3374); recall drops a needless "catching up" reason (#3377).
+- Changed: the deprecation notice for `LCM_DEFERRED_MAINTENANCE_ENABLED` names v0.33.0 as its removal release (#3421).
+- Schema change: three event-time columns on `summary_nodes` and a message-copy table. The rollback target is v0.31.4,
+  reinstalled with `--force --ref <its commit>`, keeping the database.
+
 ## v0.31.1 (no stall after a large escape, skipped rows covered before compaction moves on, a reset for a stuck window, and prepared leaves that match more often)
 
 A patch release on v0.31.0. The #2819 fix, the #1250 skipped-rows fix and the refusal record behind the stuck-window
