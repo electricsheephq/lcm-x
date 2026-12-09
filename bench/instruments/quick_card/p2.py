@@ -60,6 +60,7 @@ def classify(engine, messages):
 class Observation:
     def __init__(self, classify_views):
         self.classify_views = classify_views
+        self.overlay = None
         self.turns, self.errors, self.checkpoints = [], [], []
         self.reasons = Counter()
         self.verdicts = Counter(dict.fromkeys(VERDICTS, 0))
@@ -115,6 +116,7 @@ class Observation:
         return {
             "turns": self.turns, "reasons": dict(self.reasons), "verdicts": dict(self.verdicts),
             "errors": self.errors, "checkpoints": self.checkpoints,
+            **({"overlay": self.overlay.state()} if self.overlay else {}),
         }
 
     def extend(self, state):
@@ -123,6 +125,8 @@ class Observation:
         self.verdicts.update(state["verdicts"])
         self.errors.extend(state["errors"])
         self.checkpoints.extend(state["checkpoints"])
+        if self.overlay:
+            self.overlay.extend(state["overlay"])
 
     def result(self, baseline):
         differing = None if baseline is None else next((

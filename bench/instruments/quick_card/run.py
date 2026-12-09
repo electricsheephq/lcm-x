@@ -23,7 +23,7 @@ from typing import Any
 from bench.instruments.gate_kit.live_rows import build, rt
 from bench.instruments.gate_kit.live_rows.cells import host_turn
 from bench.instruments.gate_kit.live_rows.run import digest, key, pressure
-from bench.instruments.quick_card import p2, report, scenario
+from bench.instruments.quick_card import overlay, p2, report, scenario
 
 PREP = {
     "LCM_BACKGROUND_LEAF_PREP_ENABLED": "1",
@@ -218,6 +218,8 @@ def scored_row_keys(db):
 def observe_ingest(shadow, engine, messages, turn, phase, passes=None):
     if shadow is None:
         return nullcontext()
+    if shadow.overlay:
+        shadow.overlay.location = {"turn": turn, "phase": phase}
     keys = partial(scored_row_keys, Path(engine._config.database_path))
     return shadow.observe(engine, keys, messages, turn=turn, phase=phase, passes=() if passes is None else passes)
 
@@ -313,6 +315,10 @@ def build_in_subprocess(args, out):
         command.extend(("--soft-seconds", str(args.soft_seconds)))
     if args.p2_shadow:
         command.append("--p2-shadow")
+    if args.p2_overlay:
+        command.append("--p2-overlay")
+    if args.p2_overlay_fault:
+        command.append("--p2-overlay-fault")
     if args.p2_baseline:
         command.append("--p2-baseline")
     subprocess.run(command, check=True)
@@ -489,6 +495,8 @@ def main(argv=None):
     parser.add_argument("--stand-in-floor", type=float, help="smoke-only stand-in floor in seconds")
     parser.add_argument("--soft-seconds", type=float, help="smoke-only foreground soft budget in seconds")
     parser.add_argument("--p2-shadow", action="store_true", help="compare P2 verdicts and check against a no-P2 run")
+    parser.add_argument("--p2-overlay", action="store_true", help="compare P2 against its own resolved history")
+    parser.add_argument("--p2-overlay-fault", action="store_true", help="inject failures in the overlay observer")
     parser.add_argument("--p2-baseline", action="store_true", help=argparse.SUPPRESS)
     argv = sys.argv[1:] if argv is None else argv
     args = parser.parse_args(argv)
@@ -513,18 +521,25 @@ def main(argv=None):
     args.screenshot_turns = screenshot_turns if args.shape in scenario.SCREENSHOT_REPLAY else ()
     if args.stand_in_floor is None:
         args.stand_in_floor = 0.05
-    shadow = p2.Observation(args.p2_shadow) if args.p2_shadow or args.p2_baseline else None
-    card = run(args, shadow)
+    if args.p2_overlay_fault and not args.p2_overlay:
+        parser.error("--p2-overlay-fault requires --p2-overlay")
+    typed = overlay.Overlay(args.p2_overlay_fault) if args.p2_overlay else None
+    shadow = p2.Observation(args.p2_shadow) if args.p2_shadow or args.p2_baseline or typed else None
+    if shadow:
+        shadow.overlay = typed
+    with typed.installed() if typed else nullcontext():
+        card = run(args, shadow)
     if args.build_only:
         (args.out / "build-handoff.json").write_text(json.dumps(card) + "\n")
         return 0
     if args.p2_baseline:
         (args.out / "p2-checkpoints.json").write_text(json.dumps(shadow.checkpoints))
         return 0
-    if args.p2_shadow:
+    if args.p2_shadow or typed:
         baseline = args.out / "p2-baseline"
         command = [sys.executable, "-B", "-m", "bench.instruments.quick_card.run"]
-        command.extend(arg for arg in argv if not (arg.startswith("--") and "--p2-shadow".startswith(arg)))
+        switches = ("--p2-shadow", "--p2-overlay", "--p2-overlay-fault")
+        command.extend(arg for arg in argv if not (arg.startswith("--") and any(flag.startswith(arg) for flag in switches)))
         command.extend(("--out", str(baseline), "--p2-baseline"))
         try:
             subprocess.run(command, check=True)
@@ -535,11 +550,15 @@ def main(argv=None):
             ):
                 raise ValueError("invalid no-P2 checkpoint list")
         except (OSError, ValueError, subprocess.SubprocessError) as exc:
-            card["p2_shadow"] = shadow.result(None) | {
+            comparison = shadow.result(None) | {
                 "baseline_error": {"type": type(exc).__name__, "message": str(exc)[:160]},
             }
         else:
-            card["p2_shadow"] = shadow.result(checkpoints)
+            comparison = shadow.result(checkpoints)
+        if args.p2_shadow:
+            card["p2_shadow"] = comparison
+        if typed:
+            card["p2_overlay"] = typed.result(comparison)
     (args.out / "card.json").write_text(json.dumps(card, indent=2, sort_keys=True) + "\n")
     (args.out / "card.md").write_text(report.table(card))
     print(f'{args.out / "card.json"} ({card["wall_seconds"]:.2f} s)')

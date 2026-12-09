@@ -93,3 +93,28 @@ call IDs in place of result content, and pass records omit blocked time. The car
 difference when the runs diverge. If the baseline fails or cannot be read, both cards are still
 written, with `neutral: null` and a JSON `baseline_error` containing the type and up to 160 characters.
 The comparison uses synthetic host views without host UIDs.
+
+## P2 overlay comparison
+
+Add `--p2-overlay` to observe actual ingest calls, including any during session start,
+preflight, compaction and cold binds. Calls marked `no_view` by the engine are excluded.
+The observer keeps the last two resolved ingest vectors and the last two compaction
+vectors with emission rows per lineage in bench state. Each NEW reference requires a
+row committed by that call. Retained compaction rows require the same unchanged input
+object or a digest unique in both lists. Ledger bindings, emissions and stamps come
+from the synthetic store. Add `--p2-shadow` to run the original comparison alongside it.
+
+The card counts head rules and runs across every ingest view. Failed classifications
+count as unclassified. A hook error, an ingest exception or early return, or a compaction
+whose emission vector cannot be recorded can leave a gap. The card counts these under
+`skipped_views` and records a reason per skipped call. After the first disagreement or gap, later views count under
+`divergence_affected` and are excluded from the agreement buckets. Counts from those
+later views cannot predict the wired classifier: the overlay continues with missing
+or unresolved occurrences where the wired classifier would have applied its own plan.
+
+The card also counts retained rows with no proven reference and views where P2's
+`next_occ_id` fallback reads an empty column. A separate run checks neutrality
+against the unobserved engine, including with `--p2-overlay-fault`. The synthetic host
+adds timestamps to most fresh user, assistant and tool rows, and the classifier reads
+those timestamps. The cold-rebuilt list drops timestamps from assistant and tool rows.
+Live-host behavior and the effects of applying the write plan require separate evidence.
