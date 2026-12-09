@@ -41,7 +41,9 @@ from .ingest_protection import (
 )
 from .sidecar_ingest import SIDECAR_SESSION_PREFIX
 from .summary_attempt import is_summary_quota_error
-from .summary_stamps import DateAudit, SenderOrigins
+from .summary_stamps import (
+    DateAudit, SenderOrigins, UserOriginTags, user_origin_flags, user_origin_snapshot, warn_summary_annotation,
+)
 from .tokens import count_messages_tokens, count_tokens
 
 logger = logging.getLogger(__name__)
@@ -101,7 +103,7 @@ class PreparedLeaf:
 @dataclass(frozen=True)
 class _AnnotatedPreparedLeaf(PreparedLeaf):
     date_audit: DateAudit | None = field(kw_only=True)
-    user_origins: tuple[tuple[int, bool], ...] = field(kw_only=True)
+    user_origins: UserOriginTags = field(kw_only=True)
 
 
 @dataclass(frozen=True)
@@ -209,18 +211,25 @@ def committed_coverage_digest(conn: sqlite3.Connection, store_ids) -> Optional[s
 
 
 def committed_user_origins(
-    conn: sqlite3.Connection, store_ids, origins: SenderOrigins,
-) -> tuple[tuple[int, bool], ...]:
-    """Compute the current tag state for the covered user rows in store order."""
+    conn: sqlite3.Connection, user_groups: dict[int, tuple[int, ...]], origins: SenderOrigins,
+) -> UserOriginTags:
+    """Compute the current tag state for the same source groups the foreground would stamp."""
+    if not user_groups:
+        return ()
+    store_ids = sorted({source_id for ids in user_groups.values() for source_id in ids})
     rows = conn.execute(
-        "SELECT m.store_id, m.sender_source FROM json_each(?) AS source CROSS JOIN messages AS m "
-        "WHERE m.store_id = source.value AND m.role = 'user' ORDER BY m.store_id",
+        "SELECT m.store_id, m.role, m.sender_source FROM json_each(?) AS source CROSS JOIN messages AS m "
+        "WHERE m.store_id = source.value",
         (json.dumps(store_ids),),
     )
-    flags = tuple((store_id, bool(sender_source)) for store_id, sender_source in rows)
-    if flags and origins.enabled(conn, local_sender=any(verified for _, verified in flags)):
-        return flags
-    return ()
+    sender_ids, non_user_ids = set(), set()
+    for store_id, role, sender_source in rows:
+        if role != "user":
+            non_user_ids.add(store_id)
+        elif sender_source:
+            sender_ids.add(store_id)
+    flags = user_origin_flags(user_groups, sender_ids, non_user_ids, conn, origins)
+    return user_origin_snapshot(user_groups, flags)
 
 
 def working_leaf_chunk_tokens(config, context_length: int, raw_tokens: int) -> int:
@@ -336,6 +345,24 @@ def _decode_row(row) -> Dict[str, Any]:
     return MessageStore._row_to_dict(
         None, row
     )  # stateless decoder (store.py); no live store is touched
+
+
+def _stored_merge_append_bases(rows) -> dict[int, int]:
+    """Recognize plain adjacent user merge-appends in the worker's own row snapshot."""
+    bases = {}
+    for base, row in zip(rows, rows[1:]):
+        if base["role"] != "user" or row["role"] != "user":
+            continue
+        if base["session_id"] != row["session_id"]:
+            continue
+        earlier, merged = base.get("content"), row.get("content")
+        if not isinstance(earlier, str) or not isinstance(merged, str) or not earlier.strip():
+            continue
+        for prefix in (earlier, earlier.rstrip()):
+            if merged.startswith(prefix + "\n\n") and merged[len(prefix) + 2:].strip():
+                bases[row["store_id"]] = base["store_id"]
+                break
+    return bases
 
 
 def _summary_input(
@@ -781,9 +808,9 @@ class _LeafPrep:
             best_row_time,
             leaf_policy_context,
             origin_tags_enabled,
+            stamps_from_row_times,
             summary_policy_context,
             tag_user_stamps,
-            warn_summary_annotation,
         )
 
         config = job.config
@@ -809,11 +836,12 @@ class _LeafPrep:
         if len(raw) >= _SCAN_LIMIT:
             return  # the newest rows (the fresh tail) were not read
         rows = [row for raw_row in raw if not is_known_head_copy(conn, row := _decode_row(raw_row))]
-        sender_ids = {row[0] for row in raw if row[-1]} if origins is not None else set()
+        sender_ids = {row[0] for row in raw if row[3] == "user" and row[-1]} if origins is not None else set()
         following = {  # the next stored row, tail included: what the host could merge a chunk end with
             int(row["store_id"]): rows[index + 1] if index + 1 < len(rows) else None
             for index, row in enumerate(rows)
         }
+        merge_append_bases = _stored_merge_append_bases(rows) if config.summary_input_stamps else {}
         messages = _summary_input(rows, config, job.hermes_home, job.session_id)
         tail = resolve_fresh_tail_boundary(
             messages,
@@ -874,9 +902,12 @@ class _LeafPrep:
             end = position + len(select_oldest_leaf_chunk(remaining, chunk_tokens))
 
             def unit_end(end: int) -> bool:
-                return host_unit_boundary(
-                    rows[end - 1], following.get(int(rows[end - 1]["store_id"]))
-                )
+                previous = rows[end - 1]
+                previous_id = previous["store_id"]
+                next_row = following.get(previous_id)
+                if next_row is not None and merge_append_bases.get(next_row["store_id"]) == previous_id:
+                    return False
+                return host_unit_boundary(previous, next_row)
 
             while end > position and not unit_end(end):  # back to a host-unit boundary,
                 end -= 1
@@ -889,25 +920,29 @@ class _LeafPrep:
             chunk = messages[position:end]
             policy_context = summary_policy_context(config, merge=False) if not use_origins or origins else ""
             stamps = {}
+            source_groups = {}
             if policy_context:
                 try:
                     leaf_rows = rows[position:end]
-                    stamps = {
-                        id(message): (row["store_id"], *best_row_time(row.get("timestamp"), row.get("observed_at")))
-                        for message, row in zip(chunk, leaf_rows)
+                    for message, row in zip(chunk, leaf_rows):
+                        store_id = row["store_id"]
+                        base_id = merge_append_bases.get(store_id)
+                        source_groups[id(message)] = (base_id, store_id) if base_id is not None else (store_id,)
+                    times = {
+                        row["store_id"]: best_row_time(row.get("timestamp"), row.get("observed_at"))
+                        for row in leaf_rows
                     }
+                    stamps = stamps_from_row_times(source_groups, times)
                     if origins is not None:
-                        users = {id(message) for message in chunk if message.get("role") == "user"}
-                        verified = {
-                            id(message) for message, row in zip(chunk, leaf_rows)
-                            if id(message) in users and row["store_id"] in sender_ids
-                        }
-                        stamps = tag_user_stamps(stamps, users, verified, conn, origins)
+                        groups = {id(message): source_groups[id(message)] for message in chunk
+                                  if message.get("role") == "user"}
+                        stamps = tag_user_stamps(stamps, groups, sender_ids, set(), conn, origins)
                         policy_context = leaf_policy_context(policy_context, stamps)
                 except Exception as exc:
                     warn_summary_annotation("prepared leaf stamps", exc)
                     stamps = {}
                     policy_context = ""
+
             # D-6: skip while the live route is open, the foreground guard is short or the own guard is spent
             if not summary_route_available(
                 config.summary_model,
@@ -976,11 +1011,10 @@ class _LeafPrep:
             if not unit_end(position + len(covered_rows)):
                 return  # a rescue prefix that ends inside a host unit could never be promoted
             start = chain[-1].covered_end if chain else job.frontier
-            user_origins = tuple(
-                (int(row["store_id"]), stamp[3])
-                for message, row in zip(result.chunk, covered_rows)
+            user_origins = user_origin_snapshot(source_groups, {
+                id(message): stamp[3] for message in result.chunk
                 if len(stamp := stamps.get(id(message), ())) == 4
-            ) if origins is not None else ()
+            }) if origins is not None else ()
             annotations = {}
             if date_audits or user_origins:
                 annotations = {"date_audit": date_audits[0] if date_audits else None, "user_origins": user_origins}

@@ -16,6 +16,7 @@ import re
 import sqlite3
 import threading
 import time
+import unicodedata
 import uuid
 from bisect import bisect_left, bisect_right
 from collections import Counter, defaultdict, deque
@@ -500,6 +501,36 @@ def _primary_summary_route_for(config, circuit_breaker) -> str:
     return next((model for model in chain if circuit_breaker.allows(model)), chain[0])
 
 
+_SUMMARY_LABEL_CUE = re.compile(r"·|#\d|\b(?:USER|ASSISTANT|TOOL|SYSTEM|SENDER|RECORDED)\b", re.IGNORECASE)
+_SUMMARY_LABEL_END = re.compile(r"\]\s*[:：]")
+_SUMMARY_LABEL_LOOKALIKES = str.maketrans(
+    "АВЕКМНОРСТУХΑΒΕΚΜΝΟΡΤΥΧ\u0387\u2022\u2219\u30fb",
+    "ABEKMHOPCTYXABEKMNOPTYX····",
+)
+
+
+def _quote_summary_label_lines(body: str) -> str:
+    lines = []
+    for line in body.splitlines(keepends=True):
+        offset = 0
+        for char in line:
+            if char not in "\u3164\u2800\u115f\u1160\uffa0" and unicodedata.category(char) not in {"Zs", "Cf", "Mn", "Cc"}:
+                break
+            offset += 1
+        if line.startswith("[", offset):
+            start = offset + 1
+            end = line.rfind("]", start)
+            for match in _SUMMARY_LABEL_END.finditer(line, start):
+                end = match.start()
+            label = line[start:end if end >= 0 else None]
+            # Replace the number sign before NFKC expands it to "No".
+            normalized = unicodedata.normalize("NFKC", label.replace("№", "#"))
+            if _SUMMARY_LABEL_CUE.search(normalized.upper().translate(_SUMMARY_LABEL_LOOKALIKES)):
+                line = "> " + line
+        lines.append(line)
+    return "".join(lines)
+
+
 def _serialize_leaf_input(
     messages: List[Dict[str, Any]],
     *,
@@ -519,7 +550,7 @@ def _serialize_leaf_input(
     background preparation) writes no payload file and raises LeafPrepUnavailable for a result whose file is not
     already on disk.
     """
-    parts: List[List[Any]] = []  # per message: literal strings and indexes into texts
+    parts: List[List[Any]] = []  # role label, body index, optional tool-call block
     texts: List[str] = []
     kinds: List[str] = []
 
@@ -600,14 +631,25 @@ def _serialize_leaf_input(
 
         role_label = role.upper()
         if tag_origins and role == "user" and stamp is not None and len(stamp) == 4:
-            role_label = "USER(VERIFIED)" if stamp[3] else "USER(UNVERIFIED)"
+            role_label = "USER(SENDER RECORDED)" if stamp[3] else "USER(NO SENDER)"
         parts.append([f"[{label}{role_label}]: ", text(content)])
 
     clipped_texts = clip_to_budget(
         texts, config.leaf_chunk_tokens if budget_tokens is None else budget_tokens, kinds)
     clipped = any(before != after for before, after in zip(texts, clipped_texts))
-    texts = clipped_texts
-    return "\n\n".join("".join(texts[x] if isinstance(x, int) else x for x in part) for part in parts), clipped
+    if not getattr(config, "summary_input_stamps", False):
+        return "\n\n".join("".join(clipped_texts[x] if isinstance(x, int) else x for x in part) for part in parts), clipped
+
+    # Quote after clipping, keeping the code-written headers outside the body scan.
+    serialized = []
+    for header, body_index, *tool_block in parts:
+        message = header + _quote_summary_label_lines(clipped_texts[body_index])
+        if tool_block:
+            opening, *calls, closing = tool_block
+            rendered_calls = "".join(clipped_texts[x] if isinstance(x, int) else x for x in calls)
+            message += opening + _quote_summary_label_lines(rendered_calls) + closing
+        serialized.append(message)
+    return "\n\n".join(serialized), clipped
 
 
 def summarize_leaf_chunk_with_rescue(

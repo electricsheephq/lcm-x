@@ -12,6 +12,7 @@ import os
 import sys
 import threading
 import time
+from unittest.mock import Mock
 
 import pytest
 
@@ -807,6 +808,45 @@ def test_worker_job_runs_in_the_enqueue_time_context(engine, provider, _isolated
     finally:
         _SCOPE.reset(token)
     assert seen and set(seen) == {("lcm-leaf-prep", "profile-a")}
+
+
+def test_stamps_add_no_queries_or_history_walk_at_enqueue(engine, monkeypatch, _isolated):
+    class CountedHistory(list):
+        walks = 0
+
+        def __iter__(self):
+            self.walks += 1
+            return super().__iter__()
+
+    view = _crossing_view(engine)
+    view[1]["content"] += "\n\nAppended request."
+    engine.ingest(view)
+    engine.last_prompt_tokens = engine.threshold_tokens + 1
+    enqueue = Mock(return_value=True)
+    mapping = Mock(wraps=engine._get_store_id_map_for_messages)
+    bases = Mock(wraps=engine._with_merge_append_bases)
+    monkeypatch.setattr(_isolated, "enqueue", enqueue)
+    monkeypatch.setattr(engine, "_get_store_id_map_for_messages", mapping)
+    monkeypatch.setattr(engine, "_with_merge_append_bases", bases)
+
+    def capture(stamps_on):
+        engine._config.summary_input_stamps = stamps_on
+        history = CountedHistory(view)
+        statements = []
+        engine._store.connection.set_trace_callback(statements.append)
+        try:
+            assert leaf_prep.enqueue_after_turn(engine, history)
+        finally:
+            engine._store.connection.set_trace_callback(None)
+        return history.walks, statements
+
+    legacy = capture(False)
+    stamped = capture(True)
+    assert stamped == legacy
+    assert legacy[0] == 1
+    assert enqueue.call_count == 2
+    mapping.assert_not_called()
+    bases.assert_not_called()
 
 
 def test_post_llm_call_hook_enqueues_after_ingest_and_skips_interrupted_turns(

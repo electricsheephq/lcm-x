@@ -380,6 +380,8 @@ def _summarize_capped(
             raise RollupLevel3NotStored(max(1, previous_tokens))
         if getattr(config, "summary_coverage_line", False):
             summary = strip_leading_coverage_lines(summary)
+            if not summary.strip():
+                raise ValueError("empty rollup summary")
         summary_tokens = count_tokens(summary)
         if summary_tokens <= hard_max:
             return summary, summary_tokens

@@ -704,17 +704,23 @@ only on synthetic conversations with a stand-in model; its tighter retry has not
 
 Version `4` keeps the 2× output ceiling and records rules and requests as dated events with their stated scope,
 end and source message IDs. Version `5` adds terse wording, sender-origin guidance and leaf instructions to state
-a rule's end when the source states or implies one. It logs counts of dates without a source.
+a rule's end when the source states or implies one. Its date audit excludes today and dates within one day of the
+node's time window, so the log does not count every date without a source.
 
-Use `LCM_SUMMARY_INPUT_STAMPS=true` to supply dates and IDs. A leaf that fits the store-whole token bound only
-without stamps will need a summary call when stamps are enabled. A tilde marks a stored save time when a plausible
-host time is unavailable. With version `5`, `USER(VERIFIED)` marks a row with an authenticated sender recorded
-by the host. `USER(UNVERIFIED)` marks a row without that evidence. These tags appear when LCM-X finds sender
-evidence for the conversation and the call includes a tagged user line. Set `LCM_SUMMARY_TIME_ZONE=Asia/Tokyo`
-to display times in that zone; the default is UTC.
+Versions `4` and `5` warn when `LCM_SUMMARY_INPUT_STAMPS` is off because the summariser is missing the current date.
+A leaf that fits the store-whole token bound only without stamps will need a summary call when stamps are enabled.
+A tilde marks a stored save time when a plausible host time is unavailable. With stamps on, LCM-X prefixes
+any line in a message body that looks like a code-written message label with `> `, including the first line.
+A merged message shows every source ID joined by `+` and the earliest usable time. If the earliest and latest
+usable times are at least one minute apart, the stamp shows both. Version `5` marks it `USER(SENDER RECORDED)` only if the host recorded a sender for every covered user row.
+`USER(NO SENDER)` marks a line with incomplete or missing sender records. These tags describe sender metadata
+only. Identity and authentication require separate evidence. The tags appear when LCM-X finds sender evidence
+for the conversation and the call includes a tagged user line. Set `LCM_SUMMARY_TIME_ZONE=Asia/Tokyo` to display
+times in that zone. The default is UTC.
 
 `LCM_SUMMARY_COVERAGE_LINE=true` adds a line to new leaf and condensed nodes. A condensed node derives the
-range from its children's stored messages. Level-3 repair recomputes coverage lines for the nodes it repairs.
+range from its children's stored messages. Enabling the setting leaves existing summaries as written until
+level-3 repair recomputes the coverage line of a node it repairs.
 Rollups strip any exact coverage lines copied to the start of their output.
 
 Versions `4` and `5` use their own merge contracts in the first temporal rollup prompt and their level-2

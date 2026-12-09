@@ -216,8 +216,9 @@ def test_repair_uses_own_coverage_and_strips_copied_child_line(engine, monkeypat
     fragment = _node(engine, "s1", 0, leaf_line + "\nFragment." + _L3_TRUNCATION_MARKER, [first])
     sibling = _node(engine, "s1", 0, child_line + "\nHealthy.", [second])
     parent = _node(engine, "s1", 1, "Old parent.", [fragment, sibling], "nodes")
-    leaf_text = "Repaired leaf.\nExpand for details about: leaf"
-    parent_text = "Repaired parent.\nExpand for details about: parent"
+    prose = "Covers: January invoices only; February remains unpaid.\n"
+    leaf_text = prose + "Repaired leaf.\nExpand for details about: leaf"
+    parent_text = prose + "Repaired parent.\nExpand for details about: parent"
 
     def summarize(*, text, depth, **_kwargs):
         if depth == 0:

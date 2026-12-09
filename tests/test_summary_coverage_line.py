@@ -67,16 +67,18 @@ def _run_replay(tmp_path, monkeypatch, stamps_on, path, *, coverage_on):
     monkeypatch.setattr(leaf_prep, "_LEAF_PREP", prep)
     calls = []
     merge = path in {"merge", "prepared-merge"}
+    leaf_prose = "Covers: January invoices only; February remains unpaid.\n"
+    merge_prose = "Covers: free-form lead"
 
     def provider(prompt, *_args, **_kwargs):
         calls.append(prompt)
         if "\n\n---\n\n" in prompt:
             copied = [line for line in prompt.splitlines() if line.startswith("Covers: 2026")]
             assert len(copied) == int(coverage_on)  # one legacy leaf and, when enabled, one with a line
-            return "\n".join(["Covers: free-form lead", *copied, MERGE, "Covers: context quoted in the model's own words."])
+            return "\n".join([merge_prose, *copied, MERGE, "Covers: context quoted in the model's own words."])
         if merge:
             return LEAF + HINT
-        return "Covers: wrong\nCovers: fabricated\n" + LEAF + HINT
+        return "Covers: time unknown (#12 to #15).\n" + leaf_prose + LEAF + HINT
 
     prepared = path == "prepared-leaf"
     settings = dict(
@@ -128,13 +130,15 @@ def _run_replay(tmp_path, monkeypatch, stamps_on, path, *, coverage_on):
                 assert summary_stamps.with_coverage_line(
                     instance._dag.connection, published.source_ids, "nodes", published.summary, "Asia/Tokyo",
                 ) == published.summary
-                assert published.summary.splitlines()[1:] == [MERGE, "Covers: context quoted in the model's own words."]
+                assert published.summary.splitlines()[1:] == [
+                    merge_prose, MERGE, "Covers: context quoted in the model's own words.",
+                ]
             assert any("Do not copy those lines" in call for call in calls) is (stamps_on and coverage_on)
         else:
             published = first
             if coverage_on:
                 assert published.summary.startswith("Covers: ~")
-                assert published.summary.split("\n", 1)[1] == LEAF + HINT
+                assert published.summary.split("\n", 1)[1] == leaf_prose + LEAF + HINT
             assert published.expand_hint == "synthetic turns"
         assert published.token_count == count_tokens(published.summary)
         before_replay = _stored_row_signature(instance)
@@ -199,12 +203,41 @@ def test_coverage_format_and_idempotence(tmp_path):
         conn = instance._store.connection
         ids = [instance._store.append("S", row, token_estimate=1) for row in SMALL_VIEW[1:3]]
         conn.execute("UPDATE messages SET timestamp=?, observed_at=NULL WHERE store_id=?", (EPOCH - 60, ids[1]))
-        leaf = with_coverage_line(conn, ids, "messages", "Covers: fake\nBody", "Asia/Kolkata")
+        leaf = with_coverage_line(conn, ids, "messages", "Covers: time unknown (#1 to #2).\nBody", "Asia/Kolkata")
         expected = f"Covers: ~2026-11-24 12:34+05:30 to 2026-11-24 12:35+05:30 (#{ids[0]} to #{ids[1]})."
         assert leaf == expected + "\nBody"
         assert with_coverage_line(conn, ids, "messages", leaf, "Asia/Kolkata") == leaf
         raw = f"Quoted exactly:\n{expected}\nCovers: free prose\nKeep this.\r\n"
         assert with_coverage_line(conn, ids, "messages", raw, "Asia/Kolkata").endswith(raw)
+    finally:
+        instance.shutdown()
+
+
+@pytest.mark.parametrize("source_type", ["messages", "nodes"])
+@pytest.mark.parametrize("generated", [
+    "Covers: time unknown (#12 to #15).",
+    "Covers: 2026-11-24 07:05 to 2026-11-24 07:06 (#12 to #15).",
+    "Covers: time unknown (#12 to #15)",
+    "Covers: time unknown (#12 to #15). ",
+])
+def test_coverage_replaces_generated_lines_and_preserves_prose(tmp_path, source_type, generated):
+    instance = _engine(tmp_path)
+    try:
+        source_id = instance._store.append("S", SMALL_VIEW[1], token_estimate=1)
+        sources = [source_id]
+        if source_type == "nodes":
+            sources = [instance._dag.add_node(SummaryNode(
+                session_id="S", depth=0, summary="Source summary.", token_count=4,
+                source_ids=sources, source_type="messages",
+            ))]
+        prose = "Covers: January invoices only; February remains unpaid.\r\n"
+        generated += "\r\n"
+        trailing = generated if source_type == "messages" else ""
+        actual = summary_stamps.with_coverage_line(
+            instance._store.connection, sources, source_type, generated + prose + generated + "Body.", "UTC",
+        )
+        own = summary_stamps.with_coverage_line(instance._store.connection, sources, source_type, "", "UTC")
+        assert actual == own + prose + trailing + "Body."
     finally:
         instance.shutdown()
 

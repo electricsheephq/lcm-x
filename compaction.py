@@ -2567,21 +2567,36 @@ class CompactionMixin:
             return chunk, count_messages_tokens(chunk), leaf.summary, leaf.level, 0
         return summarize
 
-    def _prepared_leaf_revalidation(self, leaf):
+    def _prepared_leaf_revalidation(self, leaf, selected):
         """#787 (D-4): check the covered rows, route and any sender tags inside the publication transaction."""
+        user_groups = None
+        if origin_tags_enabled(self._config):
+            try:
+                source_groups = self._selected_leaf_source_ids(selected)
+                user_groups = {
+                    id(message): source_groups[id(message)] for message in selected.summary_input_chunk
+                    if message.get("role") == "user"
+                } if any(source_groups.values()) else {}
+            except Exception as exc:
+                warn_summary_annotation("selected leaf stamps", exc)
+
         def revalidate(conn) -> None:
             if leaf_prep.route_fingerprint(self._config) != leaf.route_fingerprint:
                 raise leaf_prep.PromotionRejected("route_fingerprint_mismatch")
             if leaf_prep.committed_coverage_digest(conn, leaf.covered_store_ids) != leaf.coverage_digest:
                 raise leaf_prep.PromotionRejected("coverage_digest_mismatch")
             if origin_tags_enabled(self._config):
+                if user_groups is None:
+                    raise leaf_prep.PromotionRejected("origin_changed")
                 try:
-                    origins = SenderOrigins(str(self._store.db_path), leaf.conversation_id)
-                    current_origins = leaf_prep.committed_user_origins(conn, leaf.covered_store_ids, origins)
+                    database = str(self._store.db_path)
+                    origins = SenderOrigins(conn if database == ":memory:" else database, leaf.conversation_id)
+                    current_origins = leaf_prep.committed_user_origins(conn, user_groups, origins)
+                    if current_origins and not summary_policy_context(self._config, merge=False):
+                        current_origins = ()
                 except Exception as exc:
-                    # An unavailable lookup also leaves the foreground leaf untagged.
                     warn_summary_annotation("selected leaf stamps", exc)
-                    current_origins = ()
+                    raise leaf_prep.PromotionRejected("origin_changed") from exc
                 if current_origins != getattr(leaf, "user_origins", ()):
                     raise leaf_prep.PromotionRejected("origin_changed")
         return revalidate
@@ -4689,8 +4704,8 @@ class CompactionMixin:
 
         return compressed
 
-    def _selected_leaf_stamps(self, leaf: _LeafState, *, user_origins: SenderOrigins | None = None):
-        """Keep durable source IDs with the input objects through sorting and rescue."""
+    def _selected_leaf_source_ids(self, leaf: _LeafState) -> dict[int, tuple[int, ...]]:
+        """Return the durable source IDs for each input object, including merged rows."""
         full_map = self._compress_run.store_ids_by_message_id or {}
         direct = {
             id(message): full_map.get(id(leaf.sources.get(id(message), message)))
@@ -4702,11 +4717,16 @@ class CompactionMixin:
                 list(dict.fromkeys(source_id for source_id in direct.values() if source_id is not None)),
                 set(full_map.values()), bases=bases,
             )
-        ids_by_message = {
-            identity: [*leaf.anchor_claims.get(identity, ()),
-                       *(row_id for row_id in (source_id, bases.get(source_id)) if row_id is not None)]
+        return {
+            identity: tuple(sorted(set(leaf.anchor_claims.get(identity, ())).union(
+                row_id for row_id in (source_id, bases.get(source_id)) if row_id is not None
+            )))
             for identity, source_id in direct.items()
         }
+
+    def _selected_leaf_stamps(self, leaf: _LeafState, *, user_origins: SenderOrigins | None = None):
+        """Keep stamps with the input objects through sorting and rescue."""
+        ids_by_message = self._selected_leaf_source_ids(leaf)
         if user_origins is None:
             return message_stamps(self._store.connection, ids_by_message)
         return message_stamps(
@@ -4949,7 +4969,7 @@ class CompactionMixin:
                 filter_exclusion_proofs=leaf.filter_exclusion_proofs,
                 carried_ranges=leaf.carried_ranges,
                 store_complete=bool(leaf.summary_input_chunk),
-                before_publication=None if leaf.prepared is None else self._prepared_leaf_revalidation(leaf.prepared),
+                before_publication=None if leaf.prepared is None else self._prepared_leaf_revalidation(leaf.prepared, leaf),
                 **({"window_reset": state.window_reset} if state.window_reset is not None else {}),
             )
         except Exception as exc:

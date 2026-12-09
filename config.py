@@ -14,7 +14,7 @@ from functools import lru_cache
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any
-from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+from zoneinfo import ZoneInfo
 
 try:
     import yaml
@@ -1716,7 +1716,7 @@ class LCMConfig:
         if name != "UTC":
             try:
                 ZoneInfo(name)
-            except (ValueError, ZoneInfoNotFoundError):
+            except Exception:
                 warnings.append(f"invalid LCM_SUMMARY_TIME_ZONE={name!r}; using UTC")
                 return "UTC"
         return name
@@ -2069,6 +2069,11 @@ class LCMConfig:
                 )
 
         c.summary_time_zone = c._checked_summary_zone(c.summary_time_zone, config_source_warnings)
+        if c.summary_prompt_version in (4, 5) and not c.summary_input_stamps:
+            config_source_warnings.append(
+                "LCM_SUMMARY_PROMPT_VERSION 4 and 5 expect LCM_SUMMARY_INPUT_STAMPS=true; "
+                "without it the summariser is not told the current date"
+            )
 
         # Validate after the scalar loop so the configured survival reserve is available.
         defer_key = "LCM_TURN_START_DEFER_CEILING"
