@@ -22,12 +22,10 @@ from . import config as config_choices
 from .ingest_policy import embedding_prefix_suffix, split_prefix_revision
 from .config import effective_embedding_model, embedding_provider_id, lcm_env_get
 from .command_auth import CommandInvocation, Decision, authorize
-from .doctor_dedupe import _doctor_dedupe_mark_text as _doctor_dedupe_mark_text
-from .doctor_dedupe import _doctor_dedupe_text as _doctor_dedupe_text
 from .command_doctor import (
     _doctor_text as _doctor_text,
 )
-from .command_router import FALLBACK_HELP, route
+from .command_router import route
 from .command_status import (
     _status_text as _status_text,
     _embedding_maintenance_status_lines as _embedding_maintenance_status_lines,
@@ -86,9 +84,8 @@ from . import rollup_builder
 from .rollup_store import RollupStore
 from .sidecar_ingest import SIDECAR_SESSION_PREFIX
 from .session_patterns import build_session_match_keys, matches_session_pattern
-from .store import build_message_fts_spec, build_message_stem_fts_spec, delete_chunk_inflight, delete_host_uid_bindings, delete_ingest_ledger_rows, delete_message_copy_marks, delete_message_relations, delete_session_lineage, \
-    run_session_purges, RecordsFormatError
-from .store import ensure_event_time_index
+from .store import build_message_fts_spec, build_message_stem_fts_spec, delete_chunk_inflight, delete_host_uid_bindings, delete_ingest_ledger_rows, delete_message_relations, delete_session_lineage, \
+    run_session_purges
 from .survival_fit import SURVIVAL_FIT_COUNTER_KEY as SURVIVAL_FIT_COUNTER_KEY, survival_counter_store_key as survival_counter_store_key
 from .host_uid import host_uid_doctor_lines as host_uid_doctor_lines
 from .chunking import (
@@ -444,7 +441,6 @@ _VOYAGE_USD_PER_MILLION_TOKENS = {
     "voyage-4-large": 0.12,
     "voyage-4": 0.06,
     "voyage-4-lite": 0.02,
-    "voyage-context-4": 0.12,
     "voyage-context-3": 0.18,
     "voyage-3-lite": 0.02,
     "voyage-3.5-lite": 0.02,
@@ -517,8 +513,6 @@ def _help_text(error: str | None = None) -> str:
         "- /lcm doctor clean apply: backup-first cleanup for safe pattern-matched candidates only",
         "- /lcm doctor clean lifecycle: read-only scan for lifecycle rows with zero messages/nodes",
         "- /lcm doctor clean lifecycle apply: backup-first cleanup of empty lifecycle rows only",
-        "- /lcm doctor dedupe: read-only report of exact-copy markers",
-        "- /lcm doctor dedupe mark: backfill stored hashes and copy markers without deleting messages",
         "- /lcm doctor repair: read-only scan for SQLite/FTS index repair needs",
         "- /lcm doctor repair apply: backup-first repair/rebuild of message and summary FTS indexes",
         "- /lcm doctor repair stuck-window [apply]: preview or arm a reset of the current stuck window",
@@ -526,7 +520,6 @@ def _help_text(error: str | None = None) -> str:
         "- /lcm doctor repair level3 apply: backup-first re-summary of those nodes in place (ids and links kept)",
         "- /lcm doctor repair schema-stamp: read-only scan for an interim-build schema_version stamp ahead of the actual v5 shape",
         "- /lcm doctor repair schema-stamp apply: backup-first reset of an interim schema_version stamp back to the supported version",
-        "- /lcm doctor repair event-index [apply]: count messages or build the optional event-time index",
         "- /lcm doctor source: read-only scan for legacy blank-source rows",
         "- /lcm doctor source apply: backup-first normalization of legacy blank-source rows to unknown",
         "- /lcm doctor retention: read-only retention analysis for stored session footprint and age",
@@ -908,28 +901,6 @@ def _scan_fts_repair(engine) -> dict[str, Any]:
         "checks": checks,
         "needs_repair": any(item["needs_repair"] for item in checks.values()),
     }
-
-
-def _doctor_repair_dispatch(args: list[str], engine) -> str:
-    if not args:
-        return _doctor_repair_text(engine)
-    options = tuple(arg.lower() for arg in args)
-    if options not in (("event-index",), ("event-index", "apply")):
-        return _help_text(FALLBACK_HELP["doctor"])
-    messages = engine._store
-    title = "LCM doctor repair event-index"
-    apply = options[-1] == "apply"
-    if apply:
-        title += " apply"
-    try:
-        if not apply:
-            count = messages.connection.execute("SELECT COUNT(*) FROM messages").fetchone()[0]
-            return f"{title}\nstatus: dry-run\nmessages: {count}"
-        with messages.atomic(immediate=True):
-            status = ensure_event_time_index(messages.connection)
-    except sqlite3.Error as exc:
-        return f"{title}\nstatus: error\nerror: {exc}"
-    return f"{title}\nstatus: {status}"
 
 
 def _doctor_repair_text(engine) -> str:
@@ -1494,11 +1465,6 @@ def _delete_clean_candidates_atomically(engine, session_ids: set[str]) -> dict[s
             f"SELECT 1 FROM {scope_table} AS scope "
             "WHERE scope.session_id = messages.session_id)"
         ))
-        delete_message_copy_marks(conn, (
-            f"SELECT store_id FROM messages WHERE EXISTS ("
-            f"SELECT 1 FROM {scope_table} AS scope "
-            "WHERE scope.session_id = messages.session_id)"
-        ))
         delete_chunk_inflight(conn, (
             f"SELECT store_id FROM messages WHERE EXISTS (SELECT 1 FROM {scope_table} AS scope "
             "WHERE scope.session_id = messages.session_id)"
@@ -1635,7 +1601,7 @@ def _doctor_clean_apply_text(engine) -> str:
     session_ids = {item["session_id"] for item in candidates}
     try:
         deleted = _delete_clean_candidates_atomically(engine, session_ids)
-    except (sqlite3.Error, RecordsFormatError) as exc:
+    except sqlite3.Error as exc:
         return "\n".join([
             "LCM doctor clean apply",
             "status: error",
@@ -1987,6 +1953,11 @@ def _rollups_status_text(engine) -> str:
         "oldest_stale_age_seconds: "
         + (str(oldest_age) if oldest_age is not None else "(none)")
     )
+    for kind in ("day", "week", "month"):
+        cursor = status["last_build_cursors"][kind]
+        built_at = status["last_built_at"][kind]
+        lines.append(f"last_build_cursor_{kind}: {cursor or '(none)'}")
+        lines.append(f"last_built_at_{kind}: {built_at or '(never)'}")
     lines.append(f"last_error: {status['last_error'] or '(none)'}")
     if status.get("query_error"):
         lines.append(f"query_error: {status['query_error']}")
@@ -2339,22 +2310,6 @@ def _resolve_store_dim(config, provider_dim: int, override: int | None = None) -
     if store_dim <= 0 or store_dim >= int(provider_dim):
         return int(provider_dim)
     return store_dim
-
-
-def _configured_cloud_embedding_profiles(config) -> tuple[dict[str, str], dict[str, str]]:
-    """Derive warmup's cloud identity fields that do not require a probe."""
-    provider = embedding_provider_id(str(config.embedding_provider or "").strip().lower())
-    model = effective_embedding_model(provider, config.embedding_model)
-    suffix = embedding_prefix_suffix(config, provider)
-    # Cloud registrations have a nonempty privacy revision, so the store's
-    # float32 prescreen tag (for empty revisions) never applies.
-    shared = dict(provider=provider, revision=embedding_privacy_revision(config) + suffix,
-                  dtype=_resolve_storage_dtype(config), byteorder="little")
-    task_suffix = "+prefix" if suffix else ""
-    return (
-        dict(shared, model_name=model, task="summary" + task_suffix),
-        dict(shared, model_name=default_chunk_model(provider, model), task="chunk" + task_suffix),
-    )
 
 
 def _embedding_register_profiles(config, db_path, *, allow_download: bool) -> str | dict[str, Any]:
@@ -2904,14 +2859,6 @@ def _acquire_embedding_backfill_lease(
         raise
 
 
-def _embedding_inflight_count_rows(conn, identity_hash, eligible=""):
-    return conn.execute(
-        "SELECT state, lease_id, generation, COUNT(*) FROM lcm_embedding_backfill_inflight "
-        "WHERE identity_hash=? AND state IN ('claimed','dispatched','uncertain') " + eligible + " GROUP BY state, lease_id, generation",
-        (identity_hash,),
-    )
-
-
 def _embedding_inflight_counts(conn, identity_hash, rows=None, *, eligible="") -> tuple[int, int]:
     """Count unsent claims as in flight; split dispatches by live lease ownership."""
     try:
@@ -2923,7 +2870,11 @@ def _embedding_inflight_counts(conn, identity_hash, rows=None, *, eligible="") -
         owner = (None, None)
     if rows is None:
         try:
-            rows = _embedding_inflight_count_rows(conn, identity_hash, eligible)
+            rows = conn.execute(
+                "SELECT state, lease_id, generation, COUNT(*) FROM lcm_embedding_backfill_inflight "
+                "WHERE identity_hash=? AND state IN ('claimed','dispatched','uncertain') " + eligible + " GROUP BY state, lease_id, generation",
+                (identity_hash,),
+            )
         except sqlite3.OperationalError:
             return (0, 0)
     counts = [0, 0]
@@ -3695,15 +3646,11 @@ def _record_embedding_catchup(db_path, task: str, identity: str, remaining: int 
                     )
                     return
                 state = scan_state or {}
-                record = {"remaining": remaining, "operator_retry": operator_retry,
-                          "updated_at": time.time(), "inflight_cursor": state.get("inflight_cursor", ""),
-                          "inflight_actionable_seen": state.get("inflight_actionable_seen", False),
-                          "inflight_uncertain_count": state.get("inflight_uncertain_count", 0),
-                          "inflight_cycle_started_at": state.get("inflight_cycle_started_at", 0)}
-                if task == "chunk":
-                    record["scan_max_store_id"] = state.get("max_store_id")
-                    record["pending_at_scan"] = state.get("pending_at_scan")
-                value = json.dumps(record)
+                value = json.dumps({"remaining": remaining, "operator_retry": operator_retry,
+                                    "updated_at": time.time(), "inflight_cursor": state.get("inflight_cursor", ""),
+                                    "inflight_actionable_seen": state.get("inflight_actionable_seen", False),
+                                    "inflight_uncertain_count": state.get("inflight_uncertain_count", 0),
+                                    "inflight_cycle_started_at": state.get("inflight_cycle_started_at", 0)})
                 conn.execute(
                     "INSERT INTO metadata(key, value) SELECT ?, CASE WHEN ? IS NOT NULL AND "
                     "EXISTS (SELECT 1 FROM messages WHERE store_id > ?) "
@@ -5457,14 +5404,7 @@ def _chunk_backfill_text(
         confirm_raw_text=confirm_raw_text, include_next_hint=include_next_hint,
         expected_dtype=expected_dtype,
     )
-    return str(result) if isinstance(result, str) else _chunk_backfill_report(**result)
-
-
-def _chunk_backfill_report(*, outer_batches: int | None = None, **report) -> str:
-    rendered = _embedding_backfill_report(**report)
-    if outer_batches is not None:
-        rendered += f"\nouter_batches: {outer_batches}"
-    return rendered
+    return str(result) if isinstance(result, str) else _embedding_backfill_report(**result)
 
 
 def _chunk_backfill_estimates(
@@ -5613,13 +5553,8 @@ def _chunk_backfill_run(
             )
         if apply and profile is not None and profile_suffix != embedding_prefix_suffix(config, configured_provider):
             return _refused("configured provider does not match the chunk profile: embedding prefix settings changed; run /lcm embed warmup, then backfill")
-        request_fill = 0.0
-        if not (retry_uncertain or incremental or maintenance_slice) and embedding_provider_id(provider_name) == "voyage":
-            request_fill = getattr(config, "embedding_request_fill", 0.0)
         if not apply:
-            # With fill off this call stays positional: tests stub this seam that way.
-            fill_selection = {"whole_messages": True} if request_fill > 0 else {}
-            pending, rows, _ = _chunk_pending_rows(read_conn, identity, policy, limit, **fill_selection)
+            pending, rows, _ = _chunk_pending_rows(read_conn, identity, policy, limit)
     except sqlite3.Error as exc:
         return _refused(f"could not discover pending chunks ({exc})")
     finally:
@@ -5691,6 +5626,10 @@ def _chunk_backfill_run(
             "no chunk embedding profile is registered; register one before "
             "`--corpus chunks --apply`"
         )
+
+    request_fill = 0.0
+    if not (retry_uncertain or incremental or maintenance_slice) and embedding_provider_id(provider_name) == "voyage":
+        request_fill = getattr(config, "embedding_request_fill", 0.0)
 
     # Consent gate: unlike the summary corpus (which sends only generated
     # summaries), the chunk corpus sends RAW, VERBATIM message text — including
@@ -5770,7 +5709,6 @@ def _chunk_backfill_run(
         while (
             _prepare_inflight_for_lease(conn, identity, lease)
             and not (incremental or maintenance_slice or retry_uncertain)
-            and not (budget_s > 0 and time.monotonic() - started > budget_s)
             and conn.execute(
                 "SELECT 1 FROM lcm_embedding_backfill_inflight "
                 "WHERE identity_hash = ? AND state IN ('claimed', 'dispatched') "
@@ -6317,10 +6255,6 @@ def _chunk_backfill_run(
     backlog = True if scan_state.get("inflight_incomplete") else remaining + in_flight_count + uncertain_count - operator_retry
     if incremental and policy != configured_policy:
         backlog = True  # Override coverage cannot certify configured coverage; avoid a fresh full-history walk.
-    # The in-flight scan sets its cycle state only after a successful read.
-    # A boolean backlog (incomplete or override-policy) cannot certify coverage.
-    if type(backlog) is int and "inflight_cycle_started_at" in scan_state:
-        scan_state["pending_at_scan"] = backlog
     _record_embedding_catchup(db_path, "chunk", identity, bool(backlog) if incremental else backlog,
                               operator_retry=operator_retry, scan_state=scan_state)
     selected_embeddable = len(documents) - len(skipped)
@@ -6335,6 +6269,8 @@ def _chunk_backfill_run(
     estimated_tokens, estimated_cost_tokens, estimated_batches = _chunk_backfill_estimates(
         documents=documents, provider_name=provider_name, model=model, config=config,
     )
+    if request_fill > 0:
+        estimated_batches = built_batches
     report = dict(
         mode=mode, status=status, provider=provider_name, model=model,
         pending=pending, selected=len(documents) + privacy_withheld,
@@ -6349,13 +6285,11 @@ def _chunk_backfill_run(
         privacy_blocked=privacy_blocked,
         privacy_withheld=privacy_withheld,
     )
-    if request_fill > 0:
-        report["outer_batches"] = built_batches
     if cloud_catchup:
         report.update(retry_after_s=retry_after_s, dispatched=bool(request_by_index or failed))
         report["held_only"] = bool(not retry_uncertain and pending and not documents and not privacy_withheld)
     if backoff_lines:
-        return "\n".join([_chunk_backfill_report(**report), *backoff_lines])
+        return "\n".join([_embedding_backfill_report(**report), *backoff_lines])
     return report
 
 

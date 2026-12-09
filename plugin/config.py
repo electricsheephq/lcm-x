@@ -215,7 +215,6 @@ def _parse_int_env(key: str, default: int, *, warnings: list[str] | None = None)
 def _recall_snippet_window_hits(
     value: Any, *, warnings: list[str] | None = None, allow_string: bool = True,
     source: str = "recall_snippet_window_hits", name: str = "recall_snippet_window_hits",
-    max_count: int = 25,
 ) -> int:
     """Validate the opt-in window count; match tools._LCM_RECALL_LIMIT_CAP."""
     try:
@@ -229,35 +228,13 @@ def _recall_snippet_window_hits(
             warnings.append(f"invalid {source}={value!r} ignored; using {name}=0")
         return 0
     # Mirrors tools._LCM_RECALL_LIMIT_CAP (25).
-    return min(count, max_count)
+    return min(count, 25)
 
 
 def _recall_extra_entries(value: Any, **kwargs) -> int:
     return _recall_snippet_window_hits(value, **{
         "source": "recall_extra_entries", "name": "recall_extra_entries", **kwargs,
     })
-
-
-def _recall_later_statements(value: Any, **kwargs) -> int:
-    return _recall_snippet_window_hits(value, **{
-        "source": "recall_later_statements", "name": "recall_later_statements",
-        "max_count": 5, **kwargs,
-    })
-
-
-def _recall_recency_floor(
-    value: Any, *, warnings: list[str], allow_string: bool, source: str,
-) -> float:
-    try:
-        if isinstance(value, bool) or not isinstance(value, (int, float, str) if allow_string else (int, float)):
-            raise ValueError
-        floor = float(value)
-        if not 0.0 <= floor <= 1.0:
-            raise ValueError
-    except (TypeError, ValueError, OverflowError):
-        warnings.append(f"invalid {source}={value!r} ignored; using recall_recency_floor=0.5")
-        return 0.5
-    return floor
 
 
 def _parse_float_env(key: str, default: float, *, warnings: list[str] | None = None) -> float:
@@ -552,11 +529,8 @@ _SUPPORTED_LCM_CONFIG_YAML_KEYS = {
     "expansion_reasoning_effort",
     "embedding_query_prefix", "embedding_document_prefix",
     "recall_adjacent_reply",
-    "recall_guidance", "recall_session_hints", "recall_min_sessions",
     "recall_snippet_window_hits",
     "recall_extra_entries",
-    "recall_later_statements",
-    "recall_recency_floor", "recall_grep_stemmed",
     "large_output_active_replay_stub_threshold_tokens",
     "large_output_active_replay_stub_aged_threshold_tokens",
     "recall_summary_event_time",
@@ -985,7 +959,6 @@ def companion_enable_command() -> str:
 _ENV_CHOICES = {
     "recall_delivery_unit": (("hits", "session"), str.lower, "ignored; using 'hits'"),
     "recall_delivery_order": (("score", "time"), str.lower, "ignored; using 'score'"),
-    "recall_hide_copies": (("off", "all"), str.lower, "ignored; using 'off'"),
     "embedding_provider": (
         tuple(spelling for spellings in EMBEDDING_PROVIDER_SPELLINGS.values() for spelling in spellings),
         str.lower, "provider resolution raises ProviderUnavailable when requested",
@@ -998,7 +971,7 @@ _ENV_CHOICES = {
 
 # Deprecation/removal versions shared by the loader and generated reference.
 ENV_FIELD_DEPRECATIONS: dict[str, tuple[str, str]] = {
-    "deferred_maintenance_enabled": ("v0.30.0", "v0.33.0"),
+    "deferred_maintenance_enabled": ("v0.30.0", "v0.31.0"),
 }
 
 
@@ -1125,18 +1098,11 @@ ENV_FIELD_SPECS: tuple[_EnvFieldSpec, ...] = (
     _EnvFieldSpec("recall_reference_strict", "LCM_RECALL_REFERENCE_STRICT", bool),
     _EnvFieldSpec("recall_delivery_unit", "LCM_RECALL_DELIVERY_UNIT", str),
     _EnvFieldSpec("recall_delivery_order", "LCM_RECALL_DELIVERY_ORDER", str),
-    _EnvFieldSpec("recall_hide_copies", "LCM_RECALL_HIDE_COPIES", str),
     _EnvFieldSpec("recall_summary_event_time", "LCM_RECALL_SUMMARY_EVENT_TIME", bool),
     _EnvFieldSpec("recall_adjacent_reply", "LCM_RECALL_ADJACENT_REPLY", bool),
     _EnvFieldSpec("recall_snippet_window_hits", "LCM_RECALL_SNIPPET_WINDOW_HITS", int),
     _EnvFieldSpec("recall_extra_entries", "LCM_RECALL_EXTRA_ENTRIES", int),
-    _EnvFieldSpec("recall_later_statements", "LCM_RECALL_LATER_STATEMENTS", int),
-    _EnvFieldSpec("recall_min_sessions", "LCM_RECALL_MIN_SESSIONS", int),
-    _EnvFieldSpec("recall_session_hints", "LCM_RECALL_SESSION_HINTS", bool),
-    _EnvFieldSpec("recall_guidance", "LCM_RECALL_GUIDANCE", str),
     _EnvFieldSpec("recall_fts_anchor", "LCM_RECALL_FTS_ANCHOR", bool),
-    _EnvFieldSpec("recall_recency_floor", "LCM_RECALL_RECENCY_FLOOR", float),
-    _EnvFieldSpec("recall_grep_stemmed", "LCM_RECALL_GREP_STEMMED", bool),
     _EnvFieldSpec("proactive_recall_enabled", "LCM_PROACTIVE_RECALL_ENABLED", bool),
     _EnvFieldSpec("proactive_recall_min_score", "LCM_PROACTIVE_RECALL_MIN_SCORE", float),
     _EnvFieldSpec("proactive_recall_budget_tokens", "LCM_PROACTIVE_RECALL_BUDGET_TOKENS", int),
@@ -1176,7 +1142,6 @@ ENV_FIELD_SPECS: tuple[_EnvFieldSpec, ...] = (
     _EnvFieldSpec("empty_lifecycle_gc_enabled", "LCM_EMPTY_LIFECYCLE_GC_ENABLED", bool),
     _EnvFieldSpec("empty_lifecycle_gc_threshold", "LCM_EMPTY_LIFECYCLE_GC_THRESHOLD", int),
     _EnvFieldSpec("temporal_rollups_enabled", "LCM_TEMPORAL_ROLLUPS_ENABLED", bool),
-    _EnvFieldSpec("event_time_dates", "LCM_EVENT_TIME_DATES", bool),
     _EnvFieldSpec("rollup_daily_target_tokens", "LCM_ROLLUP_DAILY_TARGET_TOKENS", int),
     _EnvFieldSpec("rollup_daily_max_tokens", "LCM_ROLLUP_DAILY_MAX_TOKENS", int),
     _EnvFieldSpec("rollup_aggregate_max_tokens", "LCM_ROLLUP_AGGREGATE_MAX_TOKENS", int),
@@ -1198,11 +1163,8 @@ _PARSER_BY_TYPE = {
 # Fields whose env reading needs provenance tracking or a computed default;
 # ``from_env`` handles these explicitly, so the uniform loop skips them.
 _SOURCE_TRACKED_ENV_FIELDS = frozenset({
-    "recall_guidance", "recall_session_hints", "recall_min_sessions",
     "recall_snippet_window_hits",
     "recall_extra_entries",
-    "recall_later_statements",
-    "recall_recency_floor", "recall_grep_stemmed",
     "large_output_active_replay_stub_threshold_tokens",
     "large_output_active_replay_stub_aged_threshold_tokens",
     "fresh_tail_count",
@@ -1525,7 +1487,6 @@ class LCMConfig:
     recall_reference_strict: bool = True
     recall_delivery_unit: str = "hits"
     recall_delivery_order: str = "score"
-    recall_hide_copies: str = "off"
     # Opt-in: model-called lcm_recall summary hits carry event_time_start/end,
     # the MIN/MAX host observed_at over all their source messages (never write
     # time). Default-off keeps every response byte-identical.
@@ -1533,19 +1494,11 @@ class LCMConfig:
     recall_adjacent_reply: bool = False
     recall_snippet_window_hits: int = 0
     recall_extra_entries: int = 0
-    recall_later_statements: int = 0
-    # Preserve today's recency prior; 1.0 disables decay, including undated hits.
-    recall_recency_floor: float = 0.5
-    # Opt-in Porter-index grep and relevance ordering for an implicit-sort OR query.
-    recall_grep_stemmed: bool = False
     # lcm_recall FTS anchor slot: with two or more arms, the FTS arm's best
     # message is kept inside the delivered window (at most one session evicted).
     # Evidence (#950): frozen LongMemEval-M LOCAL replay, R@10 0.898 -> 0.905 (470 q).
     # FTS-only (embeddings-off) output is unchanged; False restores the previous order.
     recall_fts_anchor: bool = True
-    recall_min_sessions: int = 0
-    recall_session_hints: bool = False
-    recall_guidance: str = "v1"
     # -- Proactive memory injection (SPEC F, default-OFF) ---
     # At active-context assembly, embed the newest user message and run the
     # lcm_recall pipeline to surface cross-session memories the model would
@@ -1586,7 +1539,7 @@ class LCMConfig:
     # conversational (default) | heads | full. Unknown values degrade to the
     # default in the chunker's normalize_content_policy.
     embedding_content_policy: str = "conversational"
-    ollama_base_url: str = "http://127.0.0.1:11434"
+    ollama_base_url: str = "http://localhost:11434"
     embedding_base_url: str = ""
     embedding_api_key_env: str = "LCM_EMBEDDING_API_KEY"
     embedding_query_timeout_s: float = 3.0
@@ -1671,8 +1624,7 @@ class LCMConfig:
     leaf_target_min_tokens: int = 2_000
     leaf_target_max_tokens: int = 2_000
     # Summariser prompt version (#646): 1 = original prompts and 2x output
-    # ceiling; 2 = v2 prompts, focus directives in the policy, 3x ceiling;
-    # 3 = version 1 with name/value pairing rules at merge depths.
+    # ceiling; 2 = v2 prompts, focus directives in the policy, 3x ceiling.
     summary_prompt_version: int = 1
     # #787 slice 1: prepare leaf summaries off-turn and publish them at the threshold crossing (default off).
     background_leaf_prep_enabled: bool = False
@@ -1696,11 +1648,10 @@ class LCMConfig:
     # Below this share of the model window, wait until turn start to compact. Zero disables deferral.
     # Appended last so positional LCMConfig(...) construction keeps every earlier field's position.
     turn_start_defer_ceiling: float = 0.0
-    embedding_auto_catchup_enabled: bool = True
-    event_time_dates: bool = True
     # #2924: the effective host idle limit, if enabled; appended last for the same reason.
     hermes_context_timeout_seconds: float = 0.0
     background_merge_prep_enabled: bool = False
+    embedding_auto_catchup_enabled: bool = True
 
     def __post_init__(self):
         self.turn_start_defer_ceiling = _parse_turn_start_defer_ceiling(
@@ -1749,21 +1700,6 @@ class LCMConfig:
 
         cfg_yaml = _load_hermes_config_yaml_for_env(env)
         prefix_yaml = cfg_yaml.get("lcm", {}) if isinstance(cfg_yaml, dict) else {}
-        raw_floor = env.get("LCM_RECALL_RECENCY_FLOOR", "").strip()
-        floor_value = raw_floor or (prefix_yaml.get("recall_recency_floor", c.recall_recency_floor)
-                                   if isinstance(prefix_yaml, dict) else c.recall_recency_floor)
-        floor_source = "env:LCM_RECALL_RECENCY_FLOOR" if raw_floor else (
-            "config_yaml:lcm.recall_recency_floor" if isinstance(prefix_yaml, dict)
-            and "recall_recency_floor" in prefix_yaml else "default")
-        warning_count = len(config_source_warnings)
-        c.recall_recency_floor = _recall_recency_floor(
-            floor_value, warnings=config_source_warnings, allow_string=bool(raw_floor),
-            source="env LCM_RECALL_RECENCY_FLOOR" if raw_floor else "config.yaml lcm.recall_recency_floor",
-        )
-        _record("recall_recency_floor", floor_source
-                if len(config_source_warnings) == warning_count else "default")
-        _record("recall_grep_stemmed", "default")
-
         for name in ("embedding_query_prefix", "embedding_document_prefix"):
             if isinstance(prefix_yaml, dict) and isinstance(prefix_yaml.get(name), str):
                 setattr(c, name, prefix_yaml[name])
@@ -1774,23 +1710,6 @@ class LCMConfig:
                 c.recall_adjacent_reply = value
             else:
                 config_source_warnings.append("invalid config.yaml lcm.recall_adjacent_reply ignored; expected bool")
-
-        for name, expected in (("recall_guidance", "v1 or v2"), ("recall_session_hints", "bool"),
-                               ("recall_grep_stemmed", "bool")):
-            key = "LCM_" + name.upper()
-            raw = env.get(key, "").strip()
-            value = raw or (prefix_yaml.get(name, getattr(c, name)) if isinstance(prefix_yaml, dict) else getattr(c, name))
-            source = f"env:{key}" if raw else (f"config_yaml:lcm.{name}"
-                if isinstance(prefix_yaml, dict) and name in prefix_yaml else "default")
-            if expected == "bool" and raw:
-                value = _PARSER_BY_TYPE[bool](key, None)
-            if name == "recall_guidance" and isinstance(value, str):
-                value = value.strip().lower()
-            valid = isinstance(value, bool) if expected == "bool" else value in ("v1", "v2")
-            setattr(c, name, value if valid else getattr(cls, name))
-            if raw or source != "default":
-                _record(name, source if valid else "default", None if valid else
-                        f"invalid {'env ' + key if raw else 'config.yaml lcm.' + name} ignored; expected {expected}")
 
         window_hits = prefix_yaml.get("recall_snippet_window_hits", 0) if isinstance(prefix_yaml, dict) else 0
         window_env = env.get("LCM_RECALL_SNIPPET_WINDOW_HITS", "")
@@ -1825,39 +1744,6 @@ class LCMConfig:
         )
         _record("recall_extra_entries", window_source
                 if len(config_source_warnings) == warning_count else "default")
-
-        window_hits = prefix_yaml.get("recall_later_statements", 0) if isinstance(prefix_yaml, dict) else 0
-        window_env = env.get("LCM_RECALL_LATER_STATEMENTS", "")
-        window_source = (
-            "env:LCM_RECALL_LATER_STATEMENTS" if window_env.strip()
-            else "config_yaml:lcm.recall_later_statements"
-            if isinstance(prefix_yaml, dict) and "recall_later_statements" in prefix_yaml else "default"
-        )
-        warning_count = len(config_source_warnings)
-        c.recall_later_statements = _recall_later_statements(
-            window_env if window_env.strip() else window_hits, warnings=config_source_warnings,
-            allow_string=bool(window_env.strip()),
-            source="env LCM_RECALL_LATER_STATEMENTS" if window_env.strip()
-            else "config.yaml lcm.recall_later_statements",
-        )
-        _record("recall_later_statements", window_source
-                if len(config_source_warnings) == warning_count else "default")
-
-        raw_floor = env.get("LCM_RECALL_MIN_SESSIONS", "").strip()
-        floor_value = raw_floor or (prefix_yaml.get("recall_min_sessions", 0)
-                                   if isinstance(prefix_yaml, dict) else 0)
-        floor_source = "env:LCM_RECALL_MIN_SESSIONS" if raw_floor else (
-            "config_yaml:lcm.recall_min_sessions" if isinstance(prefix_yaml, dict)
-            and "recall_min_sessions" in prefix_yaml else "default")
-        try:
-            if isinstance(floor_value, bool) or (
-                    isinstance(floor_value, float) and not floor_value.is_integer()):
-                raise ValueError
-            c.recall_min_sessions = max(0, min(10, int(floor_value)))
-        except (ValueError, TypeError, OverflowError):
-            _record("recall_min_sessions", "default", "invalid recall_min_sessions ignored; expected int")
-        else:
-            _record("recall_min_sessions", floor_source)
 
         c.ignored_config_yaml_lcm_keys = _ignored_lcm_config_yaml_keys(cfg_yaml, env=env)
 
@@ -1991,7 +1877,7 @@ class LCMConfig:
         c.summary_prompt_version, source, warning = _parse_int_env_with_source(
             "LCM_SUMMARY_PROMPT_VERSION", c.summary_prompt_version
         )
-        if c.summary_prompt_version not in (1, 2, 3):
+        if c.summary_prompt_version not in (1, 2):
             warning = f"unsupported env LCM_SUMMARY_PROMPT_VERSION={c.summary_prompt_version!r} ignored; using 1"
             c.summary_prompt_version, source = 1, "default"
         _record("summary_prompt_version", source, warning)
@@ -2064,9 +1950,6 @@ class LCMConfig:
         c.recall_delivery_order = c.recall_delivery_order.strip().lower()
         if c.recall_delivery_order not in ("score", "time"):
             c.recall_delivery_order = "score"
-        c.recall_hide_copies = c.recall_hide_copies.strip().lower()
-        if c.recall_hide_copies not in ("off", "all"):
-            c.recall_hide_copies = "off"
         # The environment (applied above) wins; otherwise lcm.recall_summary_event_time.
         raw, source = _lcm_config_string_with_source(
             "LCM_RECALL_SUMMARY_EVENT_TIME", "recall_summary_event_time", "", env=env)

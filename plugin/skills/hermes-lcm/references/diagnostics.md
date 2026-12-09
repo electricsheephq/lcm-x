@@ -25,13 +25,6 @@ Use read-only product tools before changing configuration or running an apply pa
    `compaction_progress` warns at three hidden-only passes, with the streak and latest pass. Compaction must reach rows the host still holds before the host context can shrink.
 6. `lcm_doctor` with `action: repair_level3`: read-only scan for level 3 truncation fragments and their condensed ancestors in the foreground session. Each page returns at most 50 `flagged` nodes and 50 `ancestors`, with `total_flagged`, `total_ancestors` and `next_cursor` when more remain; pass that integer as `cursor` for the next page. It writes nothing and refuses `apply`. The operator's slash command `/lcm doctor repair level3` keeps the store-wide view; `/lcm doctor repair level3 apply` backs up first, then re-summarises each group in place and schedules enabled rollup maintenance. Suggest it to the user, never run it yourself.
 
-The `records` check reports an absent optional records file, a refused format, or its
-format, size, attached/unattached counts and pending purge intents. Message counts
-still count canonical `messages`. A normal store never creates this file. Operator
-backups include an existing `<database filename>.records` as `<backup filename>.records`;
-restore both together. Recorder snapshots exclude records. See
-[the records container](https://github.com/electricsheephq/lcm-x/blob/main/docs/records.md).
-
 If optional slash commands are enabled, `/lcm status` and `/lcm doctor` expose the corresponding operator views.
 
 For repeated `selected leaf chunk lacks raw store lineage` refusals, the status
@@ -60,18 +53,9 @@ warning per applying pass. `reset not applied` reports a failed row check,
 `reset cancelled` reports a changed window, `reset adopted` records that the
 copies left the host list, and `reset expired` ends the attempt after three
 passes without publication or adoption.
+All three views warn under `sqlite_wal_reset` when Python links a SQLite version affected by the WAL-reset bug (#1085). In WAL mode with several connections, whole recently committed transactions can vanish. Upgrade to a Python with SQLite 3.51.3 or newer, 3.50.7+ on the 3.50 branch, or 3.44.6+ on the 3.44 branch.
 
-Raw-message date filters work with or without the event-time index. Preview the
-number of messages with `/lcm doctor repair event-index`. Build the index with
-`/lcm doctor repair event-index apply`; it can hold the SQLite write lock while
-it scans the messages table. Repeating the apply reports `present` when the
-index already exists.
-
-When `/lcm` runs with session context, it compares the task-local session profile with the serving engine's captured home through the host profile helper. Different known profiles refuse every command, reads included: run it from a process launched for that profile. Equal known profiles keep normal output, including cold starts with no resident engine. If either profile is unknown, read commands (`status`, `help`, `doctor clean`, `doctor clean lifecycle`, `doctor dedupe`, `doctor source`, `doctor retention`, `rotate`, `rollups`, `preset show`, `preset suggest`) run, and when no session engine resolved they append `store: …` naming the opened store; inspect it before relying on the result. Write commands, including plain `doctor`, fail closed unless a resolved session engine is bound to the invoking session. Without session context (a local CLI), commands run against the process engine and append the store line.
-
-## SQLite WAL-reset advisory
-
-`/lcm status`, `/lcm doctor`, and `lcm_doctor` warn under `sqlite_wal_reset` when Python links an affected SQLite version (#1085). In WAL mode with several connections, whole recently committed transactions can vanish. Upgrade to a Python with SQLite 3.51.3 or newer, 3.50.7+ on the 3.50 branch, or 3.44.6+ on the 3.44 branch.
+When `/lcm` runs with session context, it compares the task-local session profile with the serving engine's captured home through the host profile helper. Different known profiles refuse every command, reads included: run it from a process launched for that profile. Equal known profiles keep normal output, including cold starts with no resident engine. If either profile is unknown, read commands (`status`, `help`, `doctor clean`, `doctor clean lifecycle`, `doctor source`, `doctor retention`, `rotate`, `rollups`, `preset show`, `preset suggest`) run, and when no session engine resolved they append `store: …` naming the opened store; inspect it before relying on the result. Write commands, including plain `doctor`, fail closed unless a resolved session engine is bound to the invoking session. Without session context (a local CLI), commands run against the process engine and append the store line.
 
 ## SQLite connections and file descriptors
 

@@ -11,7 +11,7 @@ import time
 from . import tokens
 from .message_analysis import _tool_call_id
 from .reasoning import resolve_occurrence_time
-from .recall_delivery import _message_event_time, _timestamp_in_window, _without_event_time
+from .recall_delivery import _without_event_time
 from .retrieval_context import RetrievalContext
 from .head_copy import known_head_copies_in_rows, known_head_copy_ids
 
@@ -32,19 +32,11 @@ def session_schema(schema):
     props = schema["parameters"]["properties"]
     props["limit"]["description"] = "Ranked seed limit (default 8, maximum 25), not delivered message count."
     props["include"]["description"] = "Retrieval arms for seeds; session delivery returns raw source messages."
-    props["detail"]["description"] = (
-        "Response detail. Session delivery returns bounded source-message neighborhoods for either value; "
-        "'answer_ready' is still required for seen_refs and include_occurrence_time."
-    )
     return schema
 
 
 def deliver_session(ordered, response, *, engine, deadline, excluded, allowed, seen_refs,
-                    delta_requested, event_time_fields, occurrence, summary_leads, summary_event_time=None,
-                    elapsed_for_answer=None):
-    time_window = response.get("time_window")
-    source_bounds = ({"since": time_window["time_from"], "until": time_window["time_to"]}
-                     if time_window else {})
+                    delta_requested, event_time_fields, occurrence, summary_leads, summary_event_time=None):
     encoder = tokens._get_encoder()
     count = partial(tokens.count_tokens_with_encoder, encoder=encoder)
     delivery = dict(unit="session", seed_limit=response["limit"], requested_seed_limit=response.get(
@@ -69,19 +61,12 @@ def deliver_session(ordered, response, *, engine, deadline, excluded, allowed, s
         if time.monotonic() >= deadline:
             raise TimeoutError
 
-    def matches_time_window(row):
-        return time_window is None or _timestamp_in_window(
-            _message_event_time(row, enabled=engine._config.event_time_dates), time_window,
-        )
-
     def encode():
         nonlocal last_encoded
         hits = [item for group in admitted for item in group]
         priority = {s["session_id"]: i for i, s in enumerate(delivery["sessions"])}
         hits.sort(key=lambda h: (priority[h["session_id"]], h["store_id"]))
         response["hits"], response["total_results"] = hits, len(hits)
-        if "session_floor" in response["provenance"]:
-            response["provenance"]["session_floor"]["delivered"] = len({h["session_id"] for h in hits})
         delivery.update(message_count=len(hits), session_count=len({h["session_id"] for h in hits}))
         for meta in delivery["sessions"]:
             ids = [h["store_id"] for h in hits if h["session_id"] == meta["session_id"]]
@@ -264,9 +249,7 @@ def deliver_session(ordered, response, *, engine, deadline, excluded, allowed, s
                 continue
             if hit.get("kind") == "summary":
                 node = io.dag.get_node(int(hit["node_id"]))
-                ids = io.dag.source_message_ids(
-                    node.node_id, limit=25, **source_bounds,
-                ) if node and node.session_id == sid else []
+                ids = io.dag.source_message_ids(node.node_id, limit=25) if node and node.session_id == sid else []
                 sources = store.get_batch(ids) if ids else {}
                 copies = known_head_copies_in_rows(getattr(store, "connection", None), sources.values())
                 row = next((sources[i] for i in ids if i in sources and sources[i]["session_id"] == sid
@@ -278,7 +261,7 @@ def deliver_session(ordered, response, *, engine, deadline, excluded, allowed, s
                         expand_hint=f"lcm_expand(node_id={hit['node_id']}, session_id={json.dumps(sid)})"))
             else:
                 row = store.get(int(hit["store_id"])) if hit.get("store_id") is not None else None
-            if row is None or row["session_id"] != sid or row["store_id"] in matched or not matches_time_window(row):
+            if row is None or row["session_id"] != sid or row["store_id"] in matched:
                 continue
             matched[row["store_id"]] = entry
             if sid not in sessions:
@@ -309,19 +292,6 @@ def deliver_session(ordered, response, *, engine, deadline, excluded, allowed, s
                     omissions[sid].append((meta["omission_reason"], meta["expand_hint"]))
                     continue
                 visited.update(r["store_id"] for r in batch)
-                if time_window is not None:
-                    drop_group = any(not matches_time_window(r) for r in batch)
-                    bounded_before = before if before is None or matches_time_window(rows[before]) else None
-                    bounded_after = after if after is None or matches_time_window(rows[after]) else None
-                    if drop_group or (before, after) != (bounded_before, bounded_after):
-                        if meta["omission_reason"] is None:
-                            meta["omission_reason"] = "time_window"
-                        omissions[sid].append(("time_window", None))
-                    before, after = bounded_before, bounded_after
-                    if drop_group:
-                        # Leave a tool call and its results together at a window edge.
-                        queue.extend(x for x in (before, after) if x is not None and x not in visited)
-                        continue
                 pending = [item(r) for r in batch if r["store_id"] not in emitted]
                 if delta_requested and any(h.get("exact_ref") in seen_refs for h in pending):
                     meta["omission_reason"] = "no_novel_exact_ref"
@@ -394,10 +364,6 @@ def deliver_session(ordered, response, *, engine, deadline, excluded, allowed, s
         not s["complete"] for s in delivery["sessions"])
     # Final metadata and escaped JSON count too: refit whole groups and delta.
     def refit():
-        if elapsed_for_answer is not None:
-            elapsed = elapsed_for_answer(bool(response.get("timeout")))
-            if elapsed is not None:
-                response["provenance"]["elapsed_ms"] = elapsed
         while not evidence_fits():
             if not admitted:
                 break
@@ -483,12 +449,9 @@ def deliver_session(ordered, response, *, engine, deadline, excluded, allowed, s
             # Return an explicit bounded failure, never silently overrun it.
             delivery.update(sessions=[], summary_leads=[], truncated=True, stop_reason="budget")
             delivery.pop("seed_leads", None)
-            elapsed = response["provenance"].get("elapsed_ms")
             response.clear()
             response.update(error="session_base_envelope_over_budget", query="",
                             provenance={"delivery": delivery})
-            if elapsed is not None:
-                response["provenance"]["elapsed_ms"] = elapsed
             break
     raw = encode()
     if raw is not None:
@@ -497,9 +460,6 @@ def deliver_session(ordered, response, *, engine, deadline, excluded, allowed, s
     # The last attempt retains size_nonconvergence from the failed refits.
     if len(last_encoded) <= CHAR_BUDGET and count(last_encoded) <= TOKEN_BUDGET:
         return last_encoded
-    provenance = {"delivery": dict(unit="session", estimator=delivery["estimator"],
-                                   stop_reason="size_nonconvergence", truncated=True)}
-    if "elapsed_ms" in response["provenance"]:
-        provenance["elapsed_ms"] = response["provenance"]["elapsed_ms"]
     return json.dumps(dict(error="session_size_nonconvergence", hits=[], total_results=0,
-                           provenance=provenance))
+        provenance={"delivery": dict(unit="session", estimator=delivery["estimator"],
+                                    stop_reason="size_nonconvergence", truncated=True)}))

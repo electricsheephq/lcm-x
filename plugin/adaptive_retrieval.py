@@ -71,9 +71,7 @@ _ALLOWED_RETRIEVAL_TOOLS = frozenset({
     "lcm_expand",
 })
 _TOOL_ARGUMENT_KEYS: dict[str, frozenset[str]] = {
-    "lcm_recall": frozenset({
-        "query", "limit", "scope_bias", "include", "detail", "time_from", "time_to",
-    }),
+    "lcm_recall": frozenset({"query", "limit", "scope_bias", "include", "detail"}),
     "lcm_recent": frozenset({"period", "scope", "limit"}),
     "lcm_query_state": frozenset({
         "subject_key", "predicate_key", "kinds", "scope_key", "speaker_role",

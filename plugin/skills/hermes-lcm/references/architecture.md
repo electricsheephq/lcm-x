@@ -63,17 +63,11 @@ With embeddings on and registered profiles, bounded background passes embed new 
 summaries after publication and on session bind. They embed message chunks for FastEmbed,
 loopback Ollama and cloud providers with both profiles registered for the configured
 provider. Active cloud catch-up also enqueues on turn completion when it stores new
-messages. A dispatched pass that writes no vectors and ends without HTTP 429 stops the
-chain and pauses automatic summary and chunk maintenance for that database for 600 seconds
-in the process while cloud catch-up is active. A corpus that sends a request and writes no
-vectors while the other corpus makes progress pauses alone for 600 seconds, unless the pass ended in a
-whole-run error (an authentication error, for example), was refused or found the lease held, or lost
-its lease or its embedding identity; catch-up then stops with no per-corpus pause. After an authentication error (HTTP 401 or 403)
-that starts a hold, the next trigger after the hold can retry pending work.
-HTTP 429 schedules a retry using `Retry-After` (60 seconds by default, capped at 3,600).
-If the delayed pass also ends in HTTP 429 without progress, both corpora are held for the
-latest retry delay.
-When regular work drains or stalls, retry passes continue while writing vectors
+messages. A dispatched pass that writes no vectors stops the chain and pauses automatic
+summary and chunk maintenance for that database for 600 seconds in the process while
+cloud catch-up is active. After an authentication error (HTTP 401 or 403) that starts a
+hold, the next trigger after each hold sends the same batch again until the key is fixed.
+Rate limits use a separate delay. When regular work drains or stalls, retry passes continue while writing vectors
 and stop for 3,600 seconds after a retry pass writes none. Set
 `LCM_EMBEDDING_AUTO_CATCHUP_ENABLED=false` for manual cloud chunk embedding and single-pass
 summary maintenance. The pass shares the backfill

@@ -1,10 +1,5 @@
 """Tool schemas for LCM — what the LLM sees."""
 
-_MESSAGE_TIME_BOUNDS_DESCRIPTION = (
-    "Uses the message's own time when the host gave a trustworthy one "
-    "(not before 2000 and not more than 5 minutes after LCM stored it), else its stored time."
-)
-
 LCM_GREP = {
     "name": "lcm_grep",
     "description": (
@@ -37,7 +32,7 @@ LCM_GREP = {
                     "Indexed history full-text query: AND by default; uppercase OR/NOT, quoted phrases, and term* prefixes "
                     "(at least 2 alphanumeric characters) are honoured. In mode='full_text', zero hits with multiple terms retry once "
                     "as any-term matching (retried='any_term'), except top-level OR/NOT queries and CJK/emoji substring searches. "
-                    "content_scope='externalized' matches the query as typed or all its terms in any order (quoted phrases kept, uppercase OR honoured); a NOT query matches only as typed."
+                    "content_scope='externalized' matches the literal query text; operators and retry do not apply."
                 ),
             },
             "limit": {
@@ -130,21 +125,15 @@ LCM_GREP = {
             "time_from": {
                 "anyOf": [{"type": "number"}, {"type": "string"}],
                 "description": (
-                    f"Optional inclusive minimum message time. {_MESSAGE_TIME_BOUNDS_DESCRIPTION} "
-                    "Accepts Unix seconds (number or numeric "
-                    "string) or timezone-aware ISO 8601 (Z or offset). Current-scope full-text search also returns "
-                    "summaries whose covered span overlaps the window. Role or conversation filters return raw "
-                    "message hits only."
+                    "Optional inclusive minimum raw-message timestamp. Accepts Unix seconds or timezone-aware ISO 8601; "
+                    "naive ISO timestamps are rejected. When supplied, lcm_grep returns raw message hits only."
                 ),
             },
             "time_to": {
                 "anyOf": [{"type": "number"}, {"type": "string"}],
                 "description": (
-                    f"Optional inclusive maximum message time. {_MESSAGE_TIME_BOUNDS_DESCRIPTION} "
-                    "Accepts Unix seconds (number or numeric "
-                    "string) or timezone-aware ISO 8601 (Z or offset). Current-scope full-text search also returns "
-                    "summaries whose covered span overlaps the window. Role or conversation filters return raw "
-                    "message hits only."
+                    "Optional inclusive maximum raw-message timestamp. Accepts Unix seconds or timezone-aware ISO 8601; "
+                    "naive ISO timestamps are rejected. When supplied, lcm_grep returns raw message hits only."
                 ),
             },
         },
@@ -164,9 +153,8 @@ LCM_RECALL = {
         "Not for retrieving exact/verbatim text within a known time range — "
         "use lcm_grep(mode='full_text') for that. Not for full transcripts — after locating the right "
         "conversation, use lcm_load_session(session_id). Recency and current-conversation preference are soft "
-        "ranking boosts, not filters; explicit session exclusions are hard filters. "
-        "Optional time_from/time_to are inclusive bounds in Unix seconds (number or numeric string) or "
-        "timezone-aware ISO 8601 (Z or offset). Summaries match when their covered span overlaps the window. "
+        "ranking boosts, not filters; explicit session exclusions are hard filters. For hard time bounds "
+        "use lcm_grep time_from/time_to. "
         "Set detail='answer_ready' to apply bounded per-session diversity and hydrate exact "
         "refs into answer-ready evidence windows without running another search."
     ),
@@ -244,22 +232,6 @@ LCM_RECALL = {
                     "Opt in to source-backed occurrence-time fields on exact message "
                     "evidence. Unknown remains valid and observation time is never "
                     "silently used as event time."
-                ),
-            },
-            "time_from": {
-                "anyOf": [{"type": "number"}, {"type": "string"}],
-                "description": (
-                    "Optional inclusive lower bound in Unix seconds (number or numeric string) or timezone-aware "
-                    f"ISO 8601 (Z or offset). {_MESSAGE_TIME_BOUNDS_DESCRIPTION} Matches summaries whose covered span "
-                    "reaches this bound."
-                ),
-            },
-            "time_to": {
-                "anyOf": [{"type": "number"}, {"type": "string"}],
-                "description": (
-                    "Optional inclusive upper bound in Unix seconds (number or numeric string) or timezone-aware "
-                    f"ISO 8601 (Z or offset). {_MESSAGE_TIME_BOUNDS_DESCRIPTION} Matches summaries whose covered span "
-                    "starts by this bound."
                 ),
             },
         },
@@ -934,11 +906,9 @@ LCM_RETRIEVE = {
 LCM_RECENT = {
     "name": "lcm_recent",
     "description": (
-        "Read recent conversation history composed by UTC day. Closed days may use ready rollups. "
-        "The open day uses summaries and uncovered message handles. Newly composed sections name their "
-        "input in source. Carried legacy rollup sections have kind, period_kind and period_start instead. "
-        "Coverage reports probe completeness, and ranges identify verified empty days or days without a "
-        "coverage result."
+        "Retrieve recent conversation summaries by a natural UTC time period. "
+        "Ready temporal rollups are served when available; otherwise the tool "
+        "transparently falls back to existing leaf summaries in the same window."
     ),
     "parameters": {
         "type": "object",
@@ -947,8 +917,7 @@ LCM_RECENT = {
                 "type": "string",
                 "description": (
                     "UTC period: today, yesterday, Nd (for example 7d), week, "
-                    "month, date:YYYY-MM-DD, month:YYYY-MM, week:YYYY-Www (ISO week), "
-                    "or last Nh (an exact rolling interval, for example last 6h)."
+                    "month, date:YYYY-MM-DD, or last Nh (for example last 6h)."
                 ),
             },
             "scope": {
@@ -1018,15 +987,11 @@ LCM_LOAD_SESSION = {
             },
             "time_from": {
                 "type": "number",
-                "description": (
-                    f"Optional inclusive minimum message time (Unix seconds). {_MESSAGE_TIME_BOUNDS_DESCRIPTION}"
-                ),
+                "description": "Optional inclusive minimum message timestamp (Unix seconds).",
             },
             "time_to": {
                 "type": "number",
-                "description": (
-                    f"Optional inclusive maximum message time (Unix seconds). {_MESSAGE_TIME_BOUNDS_DESCRIPTION}"
-                ),
+                "description": "Optional inclusive maximum message timestamp (Unix seconds).",
             },
             "include_exact_ref": {
                 "type": "boolean",
@@ -1310,43 +1275,3 @@ LCM_MEMORY = {
         "required": ["action"],
     },
 }
-
-
-def recall_guidance_schemas(schemas, variant):
-    """Select read-path guidance without imports or changing the input schemas."""
-    if variant != "v2":
-        return schemas
-    selected = []
-    for schema in schemas:
-        name = schema.get("name")
-        if name == "lcm_recall":
-            schema = {**schema, "description": schema["description"] + " " + (
-                "For questions that combine or compare facts from several conversations, read across "
-                "sessions to support totals, lists, changes over time, 'how many' or 'which ... first'. "
-                + ('With detail="answer_ready", check `provenance.answer_ready.sessions_delivered` '
-                   "against `provenance.answer_ready.sessions_in_pool`. "
-                   "If fewer sessions were delivered than are in the pool, call again with "
-                   if "Session delivery" not in schema["description"] else "To look for more sessions, call again with ") +
-                "`exclude_session_ids` set to the sessions you have read or raise `min_sessions`. "
-                "When a hit carries a session_hint, read around it using that hint. "
-                "Stop when cited spans support every part of the question or a call finds no new sessions; say what you could not find.")}
-            params = schema["parameters"]
-            schema = {**schema, "parameters": {**params, "properties": {**params["properties"],
-                "min_sessions": {"type": "integer", "minimum": 0, "maximum": 10,
-                    "description": "minimum distinct sessions in the window; 0 disables; when omitted uses LCM_RECALL_MIN_SESSIONS"}}}}
-        elif name == "lcm_load_session":
-            params = schema["parameters"]
-            schema = {**schema, "description": schema["description"].replace(
-                "Use this after session_search or lcm_grep has identified a session_id "
-                "that already exists in lcm.db.",
-                "Use this after lcm_recall, session_search or lcm_grep has identified a session_id "
-                "that already exists in lcm.db; pass anchor_store_id to read the conversation around one hit."),
-                "parameters": {**params, "properties": {**params["properties"],
-                    "anchor_store_id": {"type": "integer", "description":
-                        ("Optional exact message anchor belonging to session_id; returns its surrounding window. "
-                         "To read past the window, call again without anchor_store_id and with after_store_id set to next_cursor.")},
-                    **{key: {"type": "integer", "default": default, "description":
-                             f"Rows {key} the anchor, clamped to 0..40; used only with anchor_store_id."}
-                       for key, default in (("before", 6), ("after", 12))}}}}
-        selected.append(schema)
-    return selected

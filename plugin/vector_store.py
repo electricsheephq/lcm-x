@@ -22,12 +22,10 @@ from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from enum import Enum
-from operator import not_
 from pathlib import Path
 from typing import Any, Iterator, Optional, Sequence
 
 from .config import LCMConfig
-from .dag import _NODE_COLUMNS
 from .db_bootstrap import (
     configure_connection,
     ensure_chunk_tables,
@@ -40,13 +38,10 @@ from .db_bootstrap import (
 )
 from .sqlite_session import ConnectionPolicy, open_connection
 from .sqlite_util import _is_sqlite_locked_error
-from .store import _hidden_copy_clause, _message_event_time_sql
 
 logger = logging.getLogger(__name__)
 
 _monotonic = time.monotonic
-_SUMMARY_SPAN_COLUMNS = {"earliest_at", "latest_at"}
-_SUMMARY_BASE_COLUMNS = set(_NODE_COLUMNS) - _SUMMARY_SPAN_COLUMNS
 
 
 @contextmanager
@@ -337,7 +332,6 @@ class VectorStore:
         self.db_path = Path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         resolved_config = config or LCMConfig.from_env()
-        self._event_time_dates = resolved_config.event_time_dates
         self.bounded_scan_rows = (
             resolved_config.embedding_bounded_scan_rows
             if bounded_scan_rows is None
@@ -1382,28 +1376,6 @@ class VectorStore:
         )
         return rowids, loaded_ids, kinds, matrix
 
-    @staticmethod
-    def _summary_time_overlap(
-        columns: set[str], since: float | None, until: float | None
-    ) -> tuple[list[str], list[float]]:
-        """Filter covered spans by closed-interval overlap."""
-        where = []
-        args = []
-        for bound, operator, endpoints in (
-            (since, ">=", ("latest_at", "earliest_at")),
-            (until, "<=", ("earliest_at", "latest_at")),
-        ):
-            if bound is None:
-                continue
-            available = [f"sn.{column}" for column in endpoints if column in columns]
-            expression = (
-                f"COALESCE({', '.join(available)}, sn.created_at)"
-                if available else "sn.created_at"
-            )
-            where.append(f"{expression} {operator} ?")
-            args.append(float(bound))
-        return where, args
-
     def _bounded_candidate_ids(
         self,
         identity_hash: str,
@@ -1413,7 +1385,6 @@ class VectorStore:
         conversation_ids: Sequence[str] | None,
         source: str | None,
         limit: int,
-        require_vector: bool = False,
     ) -> list[str]:
         """Enumerate at most ``limit`` live candidate ids, most-recent first.
 
@@ -1443,6 +1414,8 @@ class VectorStore:
         columns = self._table_columns("summary_nodes")
         if not columns:
             return []
+        if (since is not None or until is not None) and "latest_at" not in columns:
+            return []
         # Per-row fallback matters, not just column existence: the DAG
         # migration adds ``latest_at`` without backfilling legacy rows, and a
         # bare ``latest_at DESC`` sorts those NULLs last — silently dropping
@@ -1456,18 +1429,12 @@ class VectorStore:
         args: list[object] = [str(identity_hash)]
         if "suppressed_at" in columns:
             where.append("sn.suppressed_at IS NULL")
-        if require_vector:
-            where.append("""EXISTS (
-                SELECT 1 FROM lcm_embedding_vectors v
-                WHERE v.embedded_id = m.embedded_id AND v.identity_hash = m.identity_hash
-            )""")
-        order_sql = (
-            f"ORDER BY {recency_expr} DESC, sn.node_id DESC"
-            if not require_vector or source is not None else ""
-        )
-        time_where, time_args = self._summary_time_overlap(columns, since, until)
-        where.extend(time_where)
-        args.extend(time_args)
+        if since is not None:
+            where.append(f"{recency_expr} >= ?")
+            args.append(float(since))
+        if until is not None:
+            where.append(f"{recency_expr} <= ?")
+            args.append(float(until))
         args.append(int(limit))
         with self._optional_temp_id_table(conversation_ids) as conversation_table:
             conversation_join = (
@@ -1482,7 +1449,7 @@ class VectorStore:
                 JOIN summary_nodes sn ON sn.node_id = CAST(m.embedded_id AS INTEGER)
                 {conversation_join}
                 WHERE {' AND '.join(where)}
-                {order_sql}
+                ORDER BY {recency_expr} DESC, sn.node_id DESC
                 LIMIT ?
                 """,
                 args,
@@ -1819,36 +1786,25 @@ class VectorStore:
         until: float | None,
         conversation_ids: Sequence[str] | None,
         source: str | None,
-        hide_copies: bool = False,
-        hide_copies_same_observed_at: bool = False,
-        has_observed_at: bool = True,
     ) -> tuple[list[str], Any]:
         """Load the FULL live sign-bit corpus for a chunk identity as a uint8 matrix.
 
         The same message-column filters the bounded chunk path applies
-        (message date/session/source) run in the WHERE clause, but WITHOUT a LIMIT —
+        (recency/session/source) run in the WHERE clause, but WITHOUT a LIMIT —
         the whole point of the two-stage path is full-corpus reach. Returns the
         parallel chunk-id list and an ``(N, nbytes)`` uint8 matrix.
         """
         where = ["cm.identity_hash = ?", "cm.archived = 0"]
         args: list[object] = [str(identity_hash)]
-        event_time = _message_event_time_sql("m.", enabled=self._event_time_dates, has_observed_at=has_observed_at)
         if since is not None:
-            where.append(f"{event_time} >= ?")
+            where.append("m.timestamp >= ?")
             args.append(float(since))
         if until is not None:
-            where.append(f"{event_time} <= ?")
+            where.append("m.timestamp <= ?")
             args.append(float(until))
         if source is not None:
             where.append("m.source = ?")
             args.append(str(source))
-        if hide_copies:
-            clause, copy_args = self._chunk_copy_clause(
-                since, until, binary=True, same_observed_at=hide_copies_same_observed_at,
-                has_observed_at=has_observed_at)
-            if clause:
-                where.append(clause)
-                args.extend(copy_args)
         with self._optional_temp_id_table(conversation_ids) as conversation_table:
             conversation_join = (
                 f"JOIN {conversation_table} c ON c.id = m.session_id"
@@ -1886,13 +1842,21 @@ class VectorStore:
         gates on ``source is None`` before calling this).
         """
         columns = self._table_columns("summary_nodes")
+        recency_expr = (
+            "COALESCE(sn.latest_at, sn.created_at)"
+            if "latest_at" in columns
+            else "sn.created_at"
+        )
         where = ["m.identity_hash = ?", "m.archived = 0"]
         args: list[object] = [str(identity_hash)]
         if "suppressed_at" in columns:
             where.append("sn.suppressed_at IS NULL")
-        time_where, time_args = self._summary_time_overlap(columns, since, until)
-        where.extend(time_where)
-        args.extend(time_args)
+        if since is not None:
+            where.append(f"{recency_expr} >= ?")
+            args.append(float(since))
+        if until is not None:
+            where.append(f"{recency_expr} <= ?")
+            args.append(float(until))
         with self._optional_temp_id_table(conversation_ids) as conversation_table:
             conversation_join = (
                 f"JOIN {conversation_table} c ON c.id = sn.session_id"
@@ -2018,47 +1982,6 @@ class VectorStore:
     def _read_with_deadline(self, loader, deadline: float | None):
         """Run a candidate read through the shared interruptible read path."""
         return self._load_binary_with_deadline(loader, deadline)
-
-    def _read_candidate_window(self, load, deadline, *, probe, is_empty=not_):
-        if probe is None:
-            return self._read_with_deadline(load, deadline), False
-
-        def read(reader):
-            # Keep the empty-window probe on the snapshot that produced the
-            # candidates, including when a separate writer commits a backfill.
-            with reader._write_lock:
-                conn = reader._conn
-                owns_transaction = not conn.in_transaction
-                if owns_transaction:
-                    conn.execute("BEGIN")
-                try:
-                    candidates = load(reader)
-                    return candidates, is_empty(candidates) and bool(probe(reader))
-                finally:
-                    if owns_transaction:
-                        conn.rollback()
-
-        return self._read_with_deadline(read, deadline)
-
-    def _read_knn_binary_matrix(self, identity, load, deadline, *, chunk, cacheable, probe):
-        if probe is not None:
-            return self._read_candidate_window(
-                load, deadline,
-                probe=lambda reader: reader._binary_fully_synced(identity, chunk=chunk) and probe(reader),
-                is_empty=lambda loaded: loaded[1].shape[0] == 0,
-            )
-        cache = self._chunk_binary_matrix_cache if chunk else self._binary_matrix_cache
-        loaded = self._cached_binary_matrix(
-            cache, identity, lambda: self._load_binary_with_deadline(load, deadline),
-            cacheable=cacheable, deadline=deadline,
-        )
-        return loaded, False
-
-    @staticmethod
-    def _empty_knn_result(empty_window: bool) -> KNNResult:
-        if empty_window:
-            return KNNResult(coverage="full", reason="no_candidates_in_window")
-        return KNNResult(coverage="none")
 
     def _fetch_binary_matrix(self, numpy, sql, args):
         # Both aggregates consume the same scan stream, pairing IDs and bytes
@@ -2209,11 +2132,7 @@ class VectorStore:
         summary_columns = self._table_columns("summary_nodes")
         if conversation_ids is not None and "session_id" not in summary_columns:
             return KNNResult(coverage="none", reason="unverifiable_provenance")
-        time_filtered = since is not None or until is not None
-        # A complete DAG layout can use creation time when neither span column
-        # exists. Older vector-only worker layouts still lack that provenance.
-        if (time_filtered and _SUMMARY_SPAN_COLUMNS.isdisjoint(summary_columns)
-                and not _SUMMARY_BASE_COLUMNS.issubset(summary_columns)):
+        if (since is not None or until is not None) and "latest_at" not in summary_columns:
             return KNNResult(coverage="none", reason="unverifiable_provenance")
         if source is not None and "source" not in self._table_columns("messages"):
             return KNNResult(coverage="none", reason="unverifiable_provenance")
@@ -2238,24 +2157,6 @@ class VectorStore:
         except ImportError:
             numpy = None
 
-        probe_limit, scan_limit = self._scan_limits(
-            full_scan=full_scan, scan_max_rows=scan_max_rows
-        )
-
-        def find_candidates(reader, lower, upper, *, limit, **options):
-            return reader._bounded_candidate_ids(
-                identity, since=lower, until=upper,
-                conversation_ids=conversation_ids, source=source, limit=limit, **options,
-            )
-
-        def probe_window(reader):
-            return find_candidates(
-                reader, None, None, limit=probe_limit if source is not None else 1,
-                require_vector=True,
-            )
-
-        probe = probe_window if time_filtered else None
-
         # Two-stage full-corpus path when this identity's sign-bit prescreen is a
         # COMPLETE mirror of its vectors. A partial binary corpus (FIX 1) stays on
         # the exact scan below so no vector is silently INNER-JOINed away. The
@@ -2269,20 +2170,23 @@ class VectorStore:
             and not self._scan_bounds_requested(scan_max_rows, scan_budget_s)
             and self._binary_fully_synced(identity, chunk=False)
         ):
+            unfiltered = since is None and until is None and conversation_ids is None
             try:
-                (binary_ids, binary_matrix), empty_window = self._read_knn_binary_matrix(
+                binary_ids, binary_matrix = self._cached_binary_matrix(
+                    self._binary_matrix_cache,
                     identity,
-                    lambda reader: reader._load_embedding_binary_matrix(
-                        numpy,
-                        identity,
-                        since=since,
-                        until=until,
-                        conversation_ids=conversation_ids,
+                    lambda: self._load_binary_with_deadline(
+                        lambda reader: reader._load_embedding_binary_matrix(
+                            numpy,
+                            identity,
+                            since=since,
+                            until=until,
+                            conversation_ids=conversation_ids,
+                        ),
+                        deadline,
                     ),
-                    deadline,
-                    chunk=False,
-                    cacheable=not time_filtered and conversation_ids is None,
-                    probe=probe,
+                    cacheable=unfiltered,
+                    deadline=deadline,
                 )
             except _PrescreenDeadlineExpired as exc:
                 return KNNResult(
@@ -2290,7 +2194,7 @@ class VectorStore:
                     scanned=exc.scanned,
                 )
             if binary_matrix.shape[0] == 0:
-                return self._empty_knn_result(empty_window)
+                return KNNResult(coverage="none")
             try:
                 candidates = self._two_stage_rank(
                     numpy,
@@ -2315,6 +2219,9 @@ class VectorStore:
             # approximate (recall@M) result, not exact like the exact-scan 'full'.
             return KNNResult(candidates, coverage="full_approx")
 
+        probe_limit, scan_limit = self._scan_limits(
+            full_scan=full_scan, scan_max_rows=scan_max_rows
+        )
         scan_deadline = deadline
         if scan_budget_s > 0:
             budget_deadline = operation_started + scan_budget_s
@@ -2327,10 +2234,16 @@ class VectorStore:
         # This determines full-vs-bounded coverage without COUNT(*) scanning the
         # entire identity on every request.
         try:
-            probed_ids, empty_window = self._read_candidate_window(
-                lambda reader: find_candidates(reader, since, until, limit=probe_limit),
+            probed_ids = self._read_with_deadline(
+                lambda reader: reader._bounded_candidate_ids(
+                    identity,
+                    since=since,
+                    until=until,
+                    conversation_ids=conversation_ids,
+                    source=source,
+                    limit=probe_limit,
+                ),
                 scan_deadline,
-                probe=probe,
             )
         except _UnverifiableProvenance:
             return KNNResult(coverage="none", reason="unverifiable_provenance")
@@ -2340,7 +2253,7 @@ class VectorStore:
                 scanned=exc.scanned,
             )
         if not probed_ids:
-            return self._empty_knn_result(empty_window)
+            return KNNResult(coverage="none")
         scan_ids = probed_ids if scan_limit is None else probed_ids[:scan_limit]
         candidate_coverage = (
             "bounded"
@@ -2697,31 +2610,6 @@ class VectorStore:
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name='lcm_chunk_meta'"
         ).fetchone() is not None
 
-    def _chunk_copy_clause(self, since, until, *, binary=False, same_observed_at=False,
-                           has_observed_at=True):
-        # A partial canonical chunk backfill must leave the copy's unmatched
-        # spans reachable. The prescreen also needs a live binary entry.
-        binary_join = ""
-        if binary:
-            binary_join = (
-                "JOIN lcm_chunk_binary kb ON kb.chunk_id = km.chunk_id AND kb.identity_hash = km.identity_hash "
-                "AND typeof(kb.bits) = 'blob' AND length(kb.bits) = length(b.bits)"
-            )
-        return _hidden_copy_clause(self._conn, "m", since, until, same_observed_at=same_observed_at,
-                                   event_time_dates=self._event_time_dates,
-                                   has_observed_at=has_observed_at, canonical_filter=f"""
-            EXISTS (
-                SELECT 1 FROM lcm_chunk_meta km
-                JOIN lcm_chunk_vectors kv ON kv.chunk_id = km.chunk_id AND kv.identity_hash = km.identity_hash
-                JOIN lcm_embedding_profile kp ON kp.identity_hash = km.identity_hash
-                {binary_join}
-                WHERE km.store_id = k.store_id AND km.identity_hash = cm.identity_hash AND km.archived = 0
-                  AND km.chunk_index IS cm.chunk_index AND km.char_start IS cm.char_start
-                  AND km.char_end IS cm.char_end AND typeof(kv.vec) = 'blob'
-                  AND length(kv.vec) = CASE kp.dtype WHEN 'int8' THEN kp.dim + 4 ELSE kp.dim * 4 END
-            )
-        """)
-
     def _bounded_chunk_candidate_ids(
         self,
         identity_hash: str,
@@ -2731,15 +2619,11 @@ class VectorStore:
         conversation_ids: Sequence[str] | None,
         source: str | None,
         limit: int,
-        hide_copies: bool = False,
-        hide_copies_same_observed_at: bool = False,
-        require_vector: bool = False,
-        has_observed_at: bool = True,
     ) -> list[str]:
         """Enumerate at most ``limit`` live chunk ids, most-recent-message first.
 
         The candidate enumeration is bounded at the SQL layer exactly like the
-        summary path: message date, conversation (message
+        summary path: recency (message timestamp), conversation (message
         session_id), and source (message source) filters live in the WHERE
         clause and a hard LIMIT caps the result. Unlike the summary corpus a
         chunk maps DIRECTLY to one raw message, so the source filter is a plain
@@ -2758,29 +2642,15 @@ class VectorStore:
             return []
         where = ["cm.identity_hash = ?", "cm.archived = 0"]
         args: list[object] = [str(identity_hash)]
-        if require_vector:
-            where.append("""EXISTS (
-                SELECT 1 FROM lcm_chunk_vectors v
-                WHERE v.chunk_id = cm.chunk_id AND v.identity_hash = cm.identity_hash
-            )""")
-        order_sql = "ORDER BY m.timestamp DESC, cm.chunk_id DESC" if not require_vector else ""
-        event_time = _message_event_time_sql("m.", enabled=self._event_time_dates, has_observed_at=has_observed_at)
         if since is not None:
-            where.append(f"{event_time} >= ?")
+            where.append("m.timestamp >= ?")
             args.append(float(since))
         if until is not None:
-            where.append(f"{event_time} <= ?")
+            where.append("m.timestamp <= ?")
             args.append(float(until))
         if source is not None:
             where.append("m.source = ?")
             args.append(str(source))
-        if hide_copies:
-            clause, copy_args = self._chunk_copy_clause(
-                since, until, same_observed_at=hide_copies_same_observed_at,
-                has_observed_at=has_observed_at)
-            if clause:
-                where.append(clause)
-                args.extend(copy_args)
         args.append(int(limit))
         with self._optional_temp_id_table(conversation_ids) as conversation_table:
             conversation_join = (
@@ -2795,7 +2665,7 @@ class VectorStore:
                 JOIN messages m ON m.store_id = cm.store_id
                 {conversation_join}
                 WHERE {' AND '.join(where)}
-                {order_sql}
+                ORDER BY m.timestamp DESC, cm.chunk_id DESC
                 LIMIT ?
                 """,
                 args,
@@ -2958,9 +2828,6 @@ class VectorStore:
         scan_budget_s: float = 0.0,
         deadline: float | None = None,
         revision_suffix: str | None = None,
-        *,
-        hide_copies: bool = False,
-        hide_copies_same_observed_at: bool = False,
     ) -> KNNResult:
         """Chunk KNN with the summary coverage contract.
 
@@ -2979,10 +2846,8 @@ class VectorStore:
         message_columns = self._table_columns("messages")
         if conversation_ids is not None and "session_id" not in message_columns:
             return KNNResult(coverage="none", reason="unverifiable_provenance")
-        time_filtered = since is not None or until is not None
-        if time_filtered and "timestamp" not in message_columns:
+        if (since is not None or until is not None) and "timestamp" not in message_columns:
             return KNNResult(coverage="none", reason="unverifiable_provenance")
-        legacy_time_filter = {"has_observed_at": False} if time_filtered and "observed_at" not in message_columns else {}
         if source is not None and "source" not in message_columns:
             return KNNResult(coverage="none", reason="unverifiable_provenance")
         profile = (
@@ -3001,27 +2866,10 @@ class VectorStore:
         except ImportError:
             numpy = None
 
-        copy_filter = (
-            {"hide_copies": True, "hide_copies_same_observed_at": hide_copies_same_observed_at}
-            if hide_copies else {}
-        )
-
-        def find_candidates(reader, lower, upper, *, limit, **options):
-            return reader._bounded_chunk_candidate_ids(
-                identity, since=lower, until=upper,
-                conversation_ids=conversation_ids, source=source, limit=limit,
-                **copy_filter, **legacy_time_filter, **options,
-            )
-
-        def probe_window(reader):
-            return find_candidates(reader, None, None, limit=1, require_vector=True)
-
-        probe = probe_window if time_filtered else None
-
         # Two-stage full-corpus path when this chunk identity's sign-bit prescreen
         # is a COMPLETE mirror of its vectors (FIX 1 — a partial binary corpus
         # would be silently truncated by the INNER JOIN). Chunk filters are plain
-        # message predicates (message date/session_id/source), so they all apply
+        # indexed message columns (timestamp/session_id/source), so they all apply
         # in the binary load over the whole (filtered) corpus. A requested hard
         # bound routes to the exact path, which is the only one that can enforce
         # and disclose it.
@@ -3031,27 +2879,26 @@ class VectorStore:
             and self._binary_fully_synced(identity, chunk=True)
         ):
             unfiltered = (
-                not time_filtered
+                since is None and until is None
                 and conversation_ids is None and source is None
-                and not hide_copies
             )
             try:
-                (binary_ids, binary_matrix), empty_window = self._read_knn_binary_matrix(
+                binary_ids, binary_matrix = self._cached_binary_matrix(
+                    self._chunk_binary_matrix_cache,
                     identity,
-                    lambda reader: reader._load_chunk_binary_matrix(
-                        numpy,
-                        identity,
-                        since=since,
-                        until=until,
-                        conversation_ids=conversation_ids,
-                        source=source,
-                        **copy_filter,
-                        **legacy_time_filter,
+                    lambda: self._load_binary_with_deadline(
+                        lambda reader: reader._load_chunk_binary_matrix(
+                            numpy,
+                            identity,
+                            since=since,
+                            until=until,
+                            conversation_ids=conversation_ids,
+                            source=source,
+                        ),
+                        deadline,
                     ),
-                    deadline,
-                    chunk=True,
                     cacheable=unfiltered,
-                    probe=probe,
+                    deadline=deadline,
                 )
             except _PrescreenDeadlineExpired as exc:
                 return KNNResult(
@@ -3059,7 +2906,7 @@ class VectorStore:
                     scanned=exc.scanned,
                 )
             if binary_matrix.shape[0] == 0:
-                return self._empty_knn_result(empty_window)
+                return KNNResult(coverage="none")
             try:
                 candidates = self._two_stage_rank(
                     numpy,
@@ -3095,10 +2942,16 @@ class VectorStore:
                 else min(scan_deadline, budget_deadline)
             )
         try:
-            probed_ids, empty_window = self._read_candidate_window(
-                lambda reader: find_candidates(reader, since, until, limit=probe_limit),
+            probed_ids = self._read_with_deadline(
+                lambda reader: reader._bounded_chunk_candidate_ids(
+                    identity,
+                    since=since,
+                    until=until,
+                    conversation_ids=conversation_ids,
+                    source=source,
+                    limit=probe_limit,
+                ),
                 scan_deadline,
-                probe=probe,
             )
         except _PrescreenDeadlineExpired as exc:
             return KNNResult(
@@ -3106,7 +2959,7 @@ class VectorStore:
                 scanned=exc.scanned,
             )
         if not probed_ids:
-            return self._empty_knn_result(empty_window)
+            return KNNResult(coverage="none")
         scan_ids = probed_ids if scan_limit is None else probed_ids[:scan_limit]
         candidate_coverage = (
             "bounded"

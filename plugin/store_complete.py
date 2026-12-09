@@ -36,8 +36,8 @@ from .fresh_tail import tool_group_safe_end
 from .ingest_protection import quarantine_suspicious_assistant_messages
 from .lifecycle_state import provisional_publication_owners, select_unpublished_provisional_rows
 from .message_analysis import _tool_call_id
-from .head_copy import is_known_head_copy
 from .reconcile import _HERMES_PRUNED_TOOL_PLACEHOLDER, _emission_identity, _has_lossy_redacted_identity
+from .head_copy import is_known_head_copy
 from .store import _MESSAGE_SELECT_COLUMNS
 from .tokens import count_message_tokens
 

@@ -69,19 +69,13 @@ def persist_sidecar_messages(store, session_id, conversation_id, source, message
 
     conn = store.connection
     timeout = nullcontext() if busy_timeout is None else _temporary_sqlite_busy_timeout([conn], busy_timeout)
-    with store._write_lock, timeout:
-        if next(_pending_blocks(store, session_id, conversation_id, messages, blocks, carrier_ids, ignore_message),
-                None) is None:
-            return
-        with store.atomic(immediate=True), _sqlite_savepoint(conn, owner_active=True, abort_on_cleanup_failure=True):
-            # Another connection may have stored a companion before we acquired the lock.
-            for keys, message, carrier in _pending_blocks(
-                store, session_id, conversation_id, messages, blocks, carrier_ids, ignore_message,
-            ):
-                _append_block(store, session_id, conversation_id, source, keys, message, carrier)
+    with store._write_lock, timeout, store.atomic(immediate=True), _sqlite_savepoint(
+        conn, owner_active=True, abort_on_cleanup_failure=True,
+    ):
+        _persist_blocks(store, session_id, conversation_id, source, messages, blocks, carrier_ids, ignore_message)
 
 
-def _pending_blocks(store, session_id, conversation_id, messages, blocks, carrier_ids, ignore_message):
+def _persist_blocks(store, session_id, conversation_id, source, messages, blocks, carrier_ids, ignore_message):
     from .reconcile import _OOB_MESSAGE_BLOCK_RE
 
     contents = [normalize_content_value(row.get("content")) or "" for row in messages]
@@ -114,7 +108,7 @@ def _pending_blocks(store, session_id, conversation_id, messages, blocks, carrie
                 key = _receipt_key(scope, identity)
                 receipt = store.read_metadata_json(key)
                 if not receipt or not store.get(receipt["store_id"]):
-                    yield [key], message, carrier_ids(i)
+                    _append_block(store, session_id, conversation_id, source, [key], message, carrier_ids(i))
                 continue
             carrier = carrier_ids(i)
             origin = (*occurrence_key, occurrences[occurrence_key])
@@ -127,7 +121,7 @@ def _pending_blocks(store, session_id, conversation_id, messages, blocks, carrie
                     if old and old["carrier_store_id"] in (None, carrier):
                         receipt = old
                 if not receipt or not store.get(receipt["store_id"]):
-                    yield keys, message, carrier
+                    _append_block(store, session_id, conversation_id, source, keys, message, carrier)
 
 
 def _append_block(store, session_id, conversation_id, source, keys, message, carrier):
