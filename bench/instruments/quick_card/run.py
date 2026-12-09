@@ -13,8 +13,9 @@ import sys
 import threading
 import time
 from collections import Counter
-from contextlib import closing
+from contextlib import closing, nullcontext
 from dataclasses import asdict
+from functools import partial
 from importlib import import_module
 from pathlib import Path
 from typing import Any
@@ -22,7 +23,7 @@ from typing import Any
 from bench.instruments.gate_kit.live_rows import build, rt
 from bench.instruments.gate_kit.live_rows.cells import host_turn
 from bench.instruments.gate_kit.live_rows.run import digest, key, pressure
-from bench.instruments.quick_card import report, scenario
+from bench.instruments.quick_card import p2, report, scenario
 
 PREP = {
     "LCM_BACKGROUND_LEAF_PREP_ENABLED": "1",
@@ -163,12 +164,14 @@ def change_user_row(db, conversation, content):
     return row_id
 
 
-def drive_turn(engine, kit, view, user, reply, number, args, leaf_prep, passes=None):
+def drive_turn(engine, kit, view, user, reply, number, args, leaf_prep, passes=None, shadow=None):
     pre = view + [user]
     pass_count = len(passes) if passes is not None else 0
-    turn = host_turn(engine, pre, pre + reply, kit)
-    if passes and len(passes) > pass_count:
-        passes[-1]["turn"] = number
+    post = pre + reply
+    with observe_ingest(shadow, engine, post, number, "build" if passes is None else "score", passes):
+        turn = host_turn(engine, pre, post, kit)
+        if passes and len(passes) > pass_count:
+            passes[-1]["turn"] = number
     returned = turn["returned"]
     view = (returned if returned is not None else pre) + reply
     engine._prepare_leaves_after_turn(view)
@@ -212,8 +215,15 @@ def scored_row_keys(db):
         }
 
 
+def observe_ingest(shadow, engine, messages, turn, phase, passes=None):
+    if shadow is None:
+        return nullcontext()
+    keys = partial(scored_row_keys, Path(engine._config.database_path))
+    return shadow.observe(engine, keys, messages, turn=turn, phase=phase, passes=() if passes is None else passes)
+
+
 def replay_restart(engine_module, config, kit, home, view, args, windows, *, phase, after_turn,
-                   previous_engine=None, inject=False):
+                   previous_engine=None, inject=False, shadow=None):
     db = home.parent / "lcm.db"
     view, screenshot_rows = scenario.restart_view(
         kit, view, shape_name=args.shape, screenshot_turns=args.screenshot_turns,
@@ -226,7 +236,8 @@ def replay_restart(engine_module, config, kit, home, view, args, windows, *, pha
     dropped = drop_row(db, kit["target"]["conversation_id"]) if inject else None
     engine = rt.engine(engine_module, config, kit, home)
     try:
-        engine.ingest(copy.deepcopy(view))
+        with observe_ingest(shadow, engine, view, after_turn, f"{phase}-restart"):
+            engine.ingest(copy.deepcopy(view))
         current = rt.stored_identity(db)
         if screenshot_rows:
             previous_ids = {row_id for row_id, _ in windows.previous}
@@ -243,7 +254,7 @@ def replay_restart(engine_module, config, kit, home, view, args, windows, *, pha
     return engine, view, dropped
 
 
-def build_session(engine_module, config, kit, home, args, leaf_prep, turns, warmup, windows):
+def build_session(engine_module, config, kit, home, args, leaf_prep, turns, warmup, windows, shadow=None):
     db = home.parent / "lcm.db"
     if args.shape == "kit":
         engine, view, generated = scenario.seed_kit(engine_module, config, kit, home, db, windows)
@@ -255,7 +266,7 @@ def build_session(engine_module, config, kit, home, args, leaf_prep, turns, warm
     try:
         for number in range(1, warmup + 1):
             user, reply = next(turns)
-            view = drive_turn(engine, kit, view, user, reply, number, args, leaf_prep)
+            view = drive_turn(engine, kit, view, user, reply, number, args, leaf_prep, shadow=shadow)
             if number == 2:
                 second_warmup_user = user["content"]
             if number == 4 and args.inject == "change-warmup-row":
@@ -273,7 +284,7 @@ def build_session(engine_module, config, kit, home, args, leaf_prep, turns, warm
             if restarting:
                 engine, view, injected = replay_restart(
                     engine_module, config, kit, home, view, args, windows, phase="build", after_turn=number,
-                    previous_engine=engine, inject=inject_at_restart,
+                    previous_engine=engine, inject=inject_at_restart, shadow=shadow,
                 )
                 inject_at_restart = False
                 if injected is not None:
@@ -300,11 +311,15 @@ def build_in_subprocess(args, out):
         command.extend(("--smoke", "--stand-in-floor", str(args.stand_in_floor)))
     if args.soft_seconds is not None:
         command.extend(("--soft-seconds", str(args.soft_seconds)))
+    if args.p2_shadow:
+        command.append("--p2-shadow")
+    if args.p2_baseline:
+        command.append("--p2-baseline")
     subprocess.run(command, check=True)
     return json.loads((out / "build-handoff.json").read_text())
 
 
-def run(args) -> dict[str, Any]:
+def run(args, shadow=None) -> dict[str, Any]:
     started = time.monotonic()
     out = rt.plain_dir(args.out)
     for tree in (args.tree, args.build_tree):
@@ -344,7 +359,7 @@ def run(args) -> dict[str, Any]:
     windows = report.StoreWindows()
     if handoff is None:
         engine, view, generated, dropped = build_session(
-            engine_module, config, kit, home, args, leaf_prep, turns, warmup, windows,
+            engine_module, config, kit, home, args, leaf_prep, turns, warmup, windows, shadow,
         )
         if args.build_only:
             engine.shutdown()
@@ -353,10 +368,13 @@ def run(args) -> dict[str, Any]:
                 "generated": generated, "injected_store_id": dropped,
                 "before_shutdown": [(row_id, value.hex()) for row_id, value in windows.previous],
                 "build_seconds": time.monotonic() - started,
+                **({"p2_observations": shadow.state()} if shadow else {}),
             }
         build_commit, build_tree = commit, tree_identity
         build_seconds = time.monotonic() - started
     else:
+        if shadow:
+            shadow.extend(handoff["p2_observations"])
         build_commit, build_tree = handoff["commit"], handoff["tree"]
         build_seconds = handoff["build_seconds"]
         generated = handoff["generated"]
@@ -367,7 +385,7 @@ def run(args) -> dict[str, Any]:
             next(turns)
         engine, view, dropped = replay_restart(
             engine_module, config, kit, home, handoff["view"], args, windows, phase="score", after_turn=warmup,
-            inject=args.inject == "drop-row-at-restart",
+            inject=args.inject == "drop-row-at-restart", shadow=shadow,
         )
         if dropped is None:
             dropped = handoff["injected_store_id"]
@@ -388,7 +406,7 @@ def run(args) -> dict[str, Any]:
         threshold = engine.threshold_tokens
         context_length = engine.context_length
         for number, (user, reply) in enumerate(turns, warmup + 1):
-            view = drive_turn(engine, kit, view, user, reply, number, args, leaf_prep, passes)
+            view = drive_turn(engine, kit, view, user, reply, number, args, leaf_prep, passes, shadow)
             new_host_rows += 1 + len(reply)
             scored_turn = number - warmup
             if scored_turn == 1:
@@ -409,7 +427,10 @@ def run(args) -> dict[str, Any]:
     after = rt.stored_identity(db)
     windows.record("scored turns end", after)
     store = report.compare_store(before, after) | report.store_damage_totals(windows.windows)
-    store.update(report.scored_growth(before_keys, scored_row_keys(db), new_host_rows), cold_bind_copies=copies)
+    after_keys = scored_row_keys(db)
+    store.update(report.scored_growth(before_keys, after_keys, new_host_rows), cold_bind_copies=copies)
+    if shadow:
+        shadow.checkpoint({"turn": warmup + scenario.TURNS, "phase": "end"}, after_keys, passes)
     shares = report.promotion_shares(prep)
     target_checks = [p["target_reached"] for p in passes if p["target_reached"] is not None]
     return {
@@ -467,6 +488,9 @@ def main(argv=None):
     )
     parser.add_argument("--stand-in-floor", type=float, help="smoke-only stand-in floor in seconds")
     parser.add_argument("--soft-seconds", type=float, help="smoke-only foreground soft budget in seconds")
+    parser.add_argument("--p2-shadow", action="store_true", help="compare P2 verdicts and check against a no-P2 run")
+    parser.add_argument("--p2-baseline", action="store_true", help=argparse.SUPPRESS)
+    argv = sys.argv[1:] if argv is None else argv
     args = parser.parse_args(argv)
     if not args.smoke and (args.stand_in_floor is not None or args.soft_seconds is not None):
         parser.error("--stand-in-floor and --soft-seconds require --smoke")
@@ -489,10 +513,33 @@ def main(argv=None):
     args.screenshot_turns = screenshot_turns if args.shape in scenario.SCREENSHOT_REPLAY else ()
     if args.stand_in_floor is None:
         args.stand_in_floor = 0.05
-    card = run(args)
+    shadow = p2.Observation(args.p2_shadow) if args.p2_shadow or args.p2_baseline else None
+    card = run(args, shadow)
     if args.build_only:
         (args.out / "build-handoff.json").write_text(json.dumps(card) + "\n")
         return 0
+    if args.p2_baseline:
+        (args.out / "p2-checkpoints.json").write_text(json.dumps(shadow.checkpoints))
+        return 0
+    if args.p2_shadow:
+        baseline = args.out / "p2-baseline"
+        command = [sys.executable, "-B", "-m", "bench.instruments.quick_card.run"]
+        command.extend(arg for arg in argv if not (arg.startswith("--") and "--p2-shadow".startswith(arg)))
+        command.extend(("--out", str(baseline), "--p2-baseline"))
+        try:
+            subprocess.run(command, check=True)
+            checkpoints = json.loads((baseline / "p2-checkpoints.json").read_text())
+            if not isinstance(checkpoints, list) or any(
+                not isinstance(item, dict) or not {"turn", "phase", "row_keys", "passes"} <= item.keys()
+                for item in checkpoints
+            ):
+                raise ValueError("invalid no-P2 checkpoint list")
+        except (OSError, ValueError, subprocess.SubprocessError) as exc:
+            card["p2_shadow"] = shadow.result(None) | {
+                "baseline_error": {"type": type(exc).__name__, "message": str(exc)[:160]},
+            }
+        else:
+            card["p2_shadow"] = shadow.result(checkpoints)
     (args.out / "card.json").write_text(json.dumps(card, indent=2, sort_keys=True) + "\n")
     (args.out / "card.md").write_text(report.table(card))
     print(f'{args.out / "card.json"} ({card["wall_seconds"]:.2f} s)')

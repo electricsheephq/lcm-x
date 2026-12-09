@@ -64,3 +64,32 @@ Smoke drains the worker after each turn, lowers stand-in latency and raises the 
 mode. The stand-in writes filler and the driver uses one synthetic seed, so live-host behavior,
 provider timing and summary quality need their own measurements. Lane 2 covers kept in view and
 prompt validity.
+
+## P2 shadow comparison
+
+Add `--p2-shadow` to compare the tree's unwired ranked ingest classifier to the engine.
+The classifier sees the current host history plus the whole turn before preflight can ingest
+the user row. At cold binds it sees the replay view. Kit seeding binds are outside the observation.
+Each new store ID can match the newest available host row for its logical key, including assistant
+tool-call IDs. Compaction may replace rows in the view during the turn. The comparison counts
+occurrences from the original view.
+
+| Bucket | Meaning |
+| --- | --- |
+| `both_new` | P2 said new and the engine appended a matching row |
+| `both_known` | P2 said skip or replay and the engine appended no match |
+| `p2_known_engine_stored` | P2 said skip or replay and the engine appended a match |
+| `p2_new_engine_known` | P2 said new and the engine appended no match |
+| `deferred` | P2 returned the reason `deferred`. This bucket does not distinguish whether the engine stored the row |
+| `error` | Classification or mapping raised. The card records the type and up to 120 characters once per failed view. Its rows contribute to no bucket |
+| `unmatched_stored` | New stored row in the observed conversation and session with no remaining host match |
+
+The JSON reports counts per turn and overall, plus aggregate P2 `reasons` and `verdicts` (`new`,
+`skip`, and `replay`) for successfully mapped views, including deferred verdicts.
+
+A separate subprocess repeats the run with P2 disabled. The neutrality check compares only the
+`messages` table's logical row keys and the pass records at each checkpoint. Tool result keys use
+call IDs in place of result content, and pass records omit blocked time. The card records the first
+difference when the runs diverge. If the baseline fails or cannot be read, both cards are still
+written, with `neutral: null` and a JSON `baseline_error` containing the type and up to 160 characters.
+The comparison uses synthetic host views without host UIDs.

@@ -136,7 +136,7 @@ def table(card):
         f"copy limit {copy_limit} exceeded (FAIL)" if copy_limit_exceeded(card) else f"copy limit {copy_limit} met"
     )
     defaults = f"shipped defaults, except {overrides}" if card["config"] == "default" else f"PREP · {overrides}"
-    return "\n".join((
+    rendered = "\n".join((
         first,
         "",
         "| Cell | Result |",
@@ -164,3 +164,23 @@ def table(card):
         f'tried {tried}; diff side {diff_sides}; hidden in slice [{hidden}] |',
         "",
     ))
+    shadow = card.get("p2_shadow")
+    return rendered if shadow is None else rendered + p2_table(shadow)
+
+
+def p2_table(shadow):
+    lines = ["", "## P2 shadow", "", "| Bucket | Rows or errors |", "| --- | ---: |"]
+    lines.extend(f"| `{bucket}` | {count} |" for bucket, count in shadow["totals"].items())
+    neutral = "unavailable" if shadow["neutral"] is None else "yes" if shadow["neutral"] else "no"
+    lines.extend(("", f"Neutral against the no-P2 run: {neutral}."))
+    if error := shadow.get("baseline_error"):
+        lines.append(f'Baseline error ({error["type"]}): {error["message"]}')
+    if difference := shadow.get("first_difference"):
+        lines.append(f'First difference: {difference["phase"]} turn {difference["turn"]}.')
+    copied = ", ".join(
+        f'{turn["phase"]} turn {turn["turn"]} ({turn["p2_known_engine_stored"]})'
+        for turn in shadow["turns"] if turn["p2_known_engine_stored"]
+    )
+    if copied:
+        lines.extend(("", f"P2 known, engine stored: {copied}."))
+    return "\n".join([*lines, ""])
