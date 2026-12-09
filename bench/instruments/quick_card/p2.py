@@ -12,7 +12,9 @@ from bench.instruments.gate_kit.live_rows.run import digest
 UID_MODE = "shadow"
 BUCKETS = (
     "both_new", "both_known", "p2_known_engine_stored", "p2_new_engine_known", "deferred", "error",
+    "unmatched_stored",
 )
+VERDICTS = ("new", "skip", "replay")
 
 
 def occurrence_key(row_digest, calls):
@@ -25,10 +27,13 @@ def occurrence_key(row_digest, calls):
 def count_rows(verdicts, host_keys, added):
     counts, reasons = dict.fromkeys(BUCKETS, 0), Counter()
     available = Counter(added)
-    for verdict, key in zip(verdicts, host_keys, strict=True):
+    verdict_counts = Counter()
+    # Matching from the end credits the newest occurrence of each key first.
+    for verdict, key in zip(reversed(verdicts), reversed(host_keys), strict=True):
         stored = available[key] > 0
         available[key] -= stored
         reasons[verdict.reason or "unspecified"] += 1
+        verdict_counts[verdict.verdict] += 1
         if verdict.reason == "deferred":
             bucket = "deferred"
         elif verdict.verdict == "new":
@@ -36,7 +41,8 @@ def count_rows(verdicts, host_keys, added):
         else:
             bucket = "p2_known_engine_stored" if stored else "both_known"
         counts[bucket] += 1
-    return counts, reasons
+    counts["unmatched_stored"] = available.total()
+    return counts, reasons, verdict_counts
 
 
 def classify(engine, messages):
@@ -56,6 +62,7 @@ class Observation:
         self.classify_views = classify_views
         self.turns, self.errors, self.checkpoints = [], [], []
         self.reasons = Counter()
+        self.verdicts = Counter(dict.fromkeys(VERDICTS, 0))
 
     def checkpoint(self, location, rows, passes=()):
         store_digest = hashlib.sha256(repr(sorted(rows.items())).encode()).hexdigest()
@@ -71,42 +78,54 @@ class Observation:
             yield
             self.checkpoint(location, row_keys(), passes)
             return
-        before = row_keys()
+        error = None
         try:
+            before = row_keys()
             verdicts = classify(engine, messages)
             if len(verdicts) != len(messages):
                 raise ValueError("classifier returned a different number of rows than the host view")
         except Exception as exc:
-            self.errors.append(location | {"type": type(exc).__name__, "message": str(exc)[:120]})
-            verdicts = None
+            error = exc
         yield
-        after = row_keys()
+        after = None
         counts = dict.fromkeys(BUCKETS, 0)
-        if verdicts is None:
+        try:
+            after = row_keys()
+            if error is None:
+                host_keys = [occurrence_key(digest(row), row.get("tool_calls")) for row in messages]
+                added = (
+                    occurrence_key(row_digest, calls)
+                    for row_id, (conversation, session, row_digest, calls) in after.items()
+                    if row_id not in before and (conversation, session) == (engine._conversation_id, engine._session_id)
+                )
+                counts, reasons, verdict_counts = count_rows(verdicts, host_keys, added)
+                self.reasons.update(reasons)
+                self.verdicts.update(verdict_counts)
+        except Exception as exc:
+            if error is None:
+                error = exc
+        if error is not None:
             counts["error"] = 1
-        else:
-            host_keys = [occurrence_key(digest(row), row.get("tool_calls")) for row in messages]
-            added = (
-                occurrence_key(row_digest, calls)
-                for row_id, (conversation, session, row_digest, calls) in after.items()
-                if row_id not in before and (conversation, session) == (engine._conversation_id, engine._session_id)
-            )
-            counts, reasons = count_rows(verdicts, host_keys, added)
-            self.reasons.update(reasons)
+            self.errors.append(location | {"type": type(error).__name__, "message": str(error)[:120]})
         self.turns.append(location | counts)
-        self.checkpoint(location, after, passes)
+        if after is not None:
+            self.checkpoint(location, after, passes)
 
     def state(self):
-        return {"turns": self.turns, "reasons": dict(self.reasons), "errors": self.errors, "checkpoints": self.checkpoints}
+        return {
+            "turns": self.turns, "reasons": dict(self.reasons), "verdicts": dict(self.verdicts),
+            "errors": self.errors, "checkpoints": self.checkpoints,
+        }
 
     def extend(self, state):
         self.turns.extend(state["turns"])
         self.reasons.update(state["reasons"])
+        self.verdicts.update(state["verdicts"])
         self.errors.extend(state["errors"])
         self.checkpoints.extend(state["checkpoints"])
 
     def result(self, baseline):
-        differing = next((
+        differing = None if baseline is None else next((
             observed or expected
             for observed, expected in zip_longest(self.checkpoints, baseline)
             if observed != expected
@@ -114,7 +133,8 @@ class Observation:
         out = {
             "uid_mode": UID_MODE, "turns": self.turns, "reasons": dict(self.reasons), "errors": self.errors,
             "totals": {bucket: sum(turn[bucket] for turn in self.turns) for bucket in BUCKETS},
-            "neutral": differing is None,
+            "verdicts": dict(self.verdicts),
+            "neutral": None if baseline is None else differing is None,
         }
         if differing is not None:
             out["first_difference"] = {name: differing[name] for name in ("turn", "phase")}

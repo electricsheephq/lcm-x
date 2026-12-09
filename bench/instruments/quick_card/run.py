@@ -526,8 +526,20 @@ def main(argv=None):
         command = [sys.executable, "-B", "-m", "bench.instruments.quick_card.run"]
         command.extend(arg for arg in argv if not (arg.startswith("--") and "--p2-shadow".startswith(arg)))
         command.extend(("--out", str(baseline), "--p2-baseline"))
-        subprocess.run(command, check=True)
-        card["p2_shadow"] = shadow.result(json.loads((baseline / "p2-checkpoints.json").read_text()))
+        try:
+            subprocess.run(command, check=True)
+            checkpoints = json.loads((baseline / "p2-checkpoints.json").read_text())
+            if not isinstance(checkpoints, list) or any(
+                not isinstance(item, dict) or not {"turn", "phase", "row_keys", "passes"} <= item.keys()
+                for item in checkpoints
+            ):
+                raise ValueError("invalid no-P2 checkpoint list")
+        except (OSError, ValueError, subprocess.SubprocessError, KeyboardInterrupt) as exc:
+            card["p2_shadow"] = shadow.result(None) | {
+                "baseline_error": {"type": type(exc).__name__, "message": str(exc)[:160]},
+            }
+        else:
+            card["p2_shadow"] = shadow.result(checkpoints)
     (args.out / "card.json").write_text(json.dumps(card, indent=2, sort_keys=True) + "\n")
     (args.out / "card.md").write_text(report.table(card))
     print(f'{args.out / "card.json"} ({card["wall_seconds"]:.2f} s)')

@@ -171,8 +171,10 @@ def table(card):
 def p2_table(shadow):
     lines = ["", "## P2 shadow", "", "| Bucket | Rows or errors |", "| --- | ---: |"]
     lines.extend(f"| `{bucket}` | {count} |" for bucket, count in shadow["totals"].items())
-    neutral = "yes" if shadow["neutral"] else "no"
+    neutral = "unavailable" if shadow["neutral"] is None else "yes" if shadow["neutral"] else "no"
     lines.extend(("", f"Neutral against the no-P2 run: {neutral}."))
+    if error := shadow.get("baseline_error"):
+        lines.append(f'Baseline error ({error["type"]}): {error["message"]}')
     if difference := shadow.get("first_difference"):
         lines.append(f'First difference: {difference["phase"]} turn {difference["turn"]}.')
     copied = ", ".join(
