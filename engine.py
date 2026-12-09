@@ -86,8 +86,14 @@ from .extraction import (
     strip_injected_context_blocks,
 )
 from .summary_stamps import (
+    DateAudit,
+    LeafPolicyContext,
     Stamp,
+    leaf_policy_context,
+    origin_tags_enabled,
+    record_summary_dates,
     stamp_label,
+    summary_date_audit,
     summary_policy_context,
     summary_zone,
     warn_summary_annotation,
@@ -417,6 +423,7 @@ class LeafSummaryResult(NamedTuple):
     model: str
     content_filter_error: bool
     level_3_verbatim: bool
+    date_audit: DateAudit | None = None
 
 
 def _leaf_target_tokens_for(config, source_tokens: int) -> int:
@@ -520,8 +527,10 @@ def _serialize_leaf_input(
     matched_tool_ids = _matched_tool_call_ids(messages)
     tool_result_names = _tool_result_names(messages)
     zone = summary_zone(getattr(config, "summary_time_zone", "UTC")) if stamps is not None else None
+    tag_origins = stamps is not None and origin_tags_enabled(config)
     for index, msg in enumerate(messages):
-        label = stamp_label(stamps[index], zone) if zone is not None else ""
+        stamp = stamps[index] if stamps is not None else None
+        label = stamp_label(stamp, zone) if zone is not None else ""
         role = msg.get("role", "unknown")
         content = redact_sensitive_value(
             msg.get("content") or "",
@@ -585,7 +594,10 @@ def _serialize_leaf_input(
             parts.append(part)
             continue
 
-        parts.append([f"[{label}{role.upper()}]: ", text(content)])
+        role_label = role.upper()
+        if tag_origins and role == "user" and stamp is not None and len(stamp) == 4:
+            role_label = "USER(VERIFIED)" if stamp[3] else "USER(UNVERIFIED)"
+        parts.append([f"[{label}{role_label}]: ", text(content)])
 
     clipped_texts = clip_to_budget(
         texts, config.leaf_chunk_tokens if budget_tokens is None else budget_tokens, kinds)
@@ -610,7 +622,7 @@ def summarize_leaf_chunk_with_rescue(
     deadline: Optional[float] = None,
     route_key_prefix: str = "",
     admit_rescue: Optional[Callable[[list], bool]] = None,
-    policy_context: str = "",
+    policy_context: LeafPolicyContext = "",
 ) -> LeafSummaryResult:
     """#787 D-2: the leaf summariser with its adaptive rescue (#751), every input explicit, the provenance and the
     level 3 flags returned. The foreground passes its live values; a background preparation passes a snapshot,
@@ -620,6 +632,7 @@ def summarize_leaf_chunk_with_rescue(
     attempt_number = 0
     clip_budget = config.leaf_chunk_tokens
     floor = min(clip_budget, _LEAF_RESCUE_FLOOR_TOKENS)
+    prompt_version = getattr(config, "summary_prompt_version", 1)
 
     while attempt_chunk and attempt_number < max_attempts:
         attempt_number += 1
@@ -660,6 +673,7 @@ def summarize_leaf_chunk_with_rescue(
                     raise SweepBudgetExhausted("threshold full sweep time budget exhausted")
                 timeout_seconds = min(timeout_seconds, remaining_seconds)
             provenance: dict[str, str] = {}
+            attempt_context = policy_context(attempt_chunk) if callable(policy_context) else policy_context
             summary_text, level = summarize_with_escalation(
                 text=serialized,
                 source_tokens=source_tokens,
@@ -675,7 +689,7 @@ def summarize_leaf_chunk_with_rescue(
                 l3_truncate_tokens=config.l3_truncate_tokens,
                 focus_topic=focus_topic or "",
                 custom_instructions=config.custom_instructions,
-                prompt_version=getattr(config, "summary_prompt_version", 1),
+                prompt_version=prompt_version,
                 provenance=provenance,
                 **({"budget": budget} if budget is not None else
                    {"deadline": deadline} if deadline is not None else {}),  # #666/#605: every attempt
@@ -683,7 +697,7 @@ def summarize_leaf_chunk_with_rescue(
                 verbatim_small_source=not clipped,  # #605 F2; #947: clipped input is not whole
                 # #751: a refusal for size reaches the rescue below; without a smaller chunk it counts as before
                 context_length_rescue=can_rescue,
-                **({"policy_context": policy_context} if policy_context else {}),
+                **({"policy_context": attempt_context} if attempt_context else {}),
             )
             if level == 3 and provenance.get("context_length_error") and summary_text != serialized and can_rescue:
                 if admit_rescue is not None and not admit_rescue(rescue_chunk):  # #1147 r1: refuse before retry.
@@ -702,6 +716,7 @@ def summarize_leaf_chunk_with_rescue(
                 content_filter_error=bool(provenance.get("content_filter_error")),
                 # #652: no fragment; #947: a clipped source returned unchanged by the level-3 fallback is a fragment
                 level_3_verbatim=level == 3 and not clipped and summary_text == serialized,
+                date_audit=summary_date_audit(summary_text, serialized) if prompt_version == 5 else None,
             )
         except Exception as exc:
             if isinstance(exc, (SweepBudgetExhausted, UnattributedRescueRefused)):
@@ -3439,11 +3454,15 @@ class LCMEngine(
         initial_chunk: List[Dict[str, Any]],
         focus_topic: Optional[str] = None,
         deadline: Optional[float] = None,
+        *,
+        date_audit_out: list[DateAudit] | None = None,
     ) -> tuple[List[Dict[str, Any]], int, str, int, int]:
         """The foreground leaf summariser: the live values in, the provenance written back (#441, #652)."""
         order = getattr(self, "_leaf_summary_order", None)
         stamps = getattr(self, "_leaf_summary_stamps", None)
         policy_context = getattr(self, "_leaf_summary_policy_context", "") if stamps else ""
+        if origin_tags_enabled(self._config):
+            policy_context = leaf_policy_context(policy_context, stamps)
 
         def serialize(batch, **budget):  # #2007: a host-reordered leaf, or its rescue prefix, is read in store order
             if order and all(id(m) in order for m in batch):
@@ -3472,6 +3491,8 @@ class LCMEngine(
             self._last_leaf_summary_model = result.model
             self._last_leaf_content_filter_error = result.content_filter_error
             self._last_leaf_level_3_verbatim = result.level_3_verbatim
+            if date_audit_out is not None and result.date_audit is not None:
+                date_audit_out.append(result.date_audit)
         return result.chunk, result.source_tokens, result.summary, result.level, result.attempts
 
     # -- ContextEngine optional methods ------------------------------------
@@ -11285,6 +11306,10 @@ class LCMEngine(
             [node.node_id for node in nodes]
         )
         source_ids = [node.node_id for node in nodes]
+        date_audit = (
+            summary_date_audit(summary_text, combined_text)
+            if getattr(self._config, "summary_prompt_version", 1) == 5 else None
+        )
         expand_hint = self._extract_expand_hint(summary_text)
         if getattr(self._config, "summary_coverage_line", False):
             try:
@@ -11313,6 +11338,11 @@ class LCMEngine(
         self._dag.add_node(
             condensed_node, escalation_level=level, model=provenance.get("model", "")
         )
+        if date_audit is not None:
+            record_summary_dates(
+                date_audit, depth=condensed_node.depth, time_zone=getattr(self._config, "summary_time_zone", "UTC"),
+                earliest_at=condensed_node.earliest_at, latest_at=condensed_node.latest_at,
+            )
         self._invalidate_rollups_for_published_node(condensed_node)
         if prepared is not None:
             leaf_prep._LEAF_PREP.merge_published(*merge_key, prepared)

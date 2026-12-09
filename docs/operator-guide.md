@@ -631,7 +631,7 @@ Useful environment variables:
 | `LCM_EXPANSION_MODEL` | summary model / auxiliary | Override `lcm_expand_query` synthesis model |
 | `LCM_EXPANSION_CONTEXT_TOKENS` | `32000` | Context budget used by the auxiliary LLM for `lcm_expand_query` |
 | `LCM_SUMMARY_TIMEOUT_MS` | `120000` | Timeout for one summarization call (inherits `auxiliary.compression.timeout` when that is set); the foreground time budget can cut a call shorter |
-| `LCM_SUMMARY_PROMPT_VERSION` | `1` | Selects version `1`, `2` or `4`. Unsupported values fall back to `1` with a config warning. See [Summary prompt version](#summary-prompt-version) |
+| `LCM_SUMMARY_PROMPT_VERSION` | `1` | Selects version `1`, `2`, `4`, or `5`. Unsupported values fall back to `1` with a config warning. See [Summary prompt version](#summary-prompt-version) |
 | `LCM_SUMMARY_INPUT_STAMPS` | `false` | Add stored message IDs and times to leaf summary input, and the current date and time to leaf and merge prompt policy. Approximate times use `~`. |
 | `LCM_SUMMARY_COVERAGE_LINE` | `false` | Prefix new leaf and merged summaries with time and ID ranges of their stored source messages. |
 | `LCM_SUMMARY_TIME_ZONE` | `UTC` | IANA time zone for stamps, the prompt date and coverage lines. Unknown or unavailable zones fall back to UTC with a config warning. |
@@ -697,6 +697,11 @@ in all versions. `lcm_status` shows the active value as `summary_prompt_version`
 Version `4` uses the original 2x output ceiling and asks the summariser to record rules and requests as dated
 events with their stated scope, end and source message IDs. It is designed to be used with
 `LCM_SUMMARY_INPUT_STAMPS=true`, which supplies the dates, IDs and current time.
+
+Version `5` keeps the 2x ceiling, adds sender-origin guidance with input stamps, asks for terser summaries, and logs
+counts of dates without a source. `USER(VERIFIED)` means the host recorded an authenticated sender.
+`USER(UNVERIFIED)` means no authenticated sender was recorded for that row. The tags appear only when LCM-X
+finds sender evidence in the conversation.
 
 ### Summary circuit breaker
 

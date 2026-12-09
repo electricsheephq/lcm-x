@@ -1897,7 +1897,7 @@ class LCMConfig:
         c.summary_prompt_version, source, warning = _parse_int_env_with_source(
             "LCM_SUMMARY_PROMPT_VERSION", c.summary_prompt_version
         )
-        if c.summary_prompt_version not in (1, 2, 4):
+        if c.summary_prompt_version not in (1, 2, 4, 5):
             warning = f"unsupported env LCM_SUMMARY_PROMPT_VERSION={c.summary_prompt_version!r} ignored; using 1"
             c.summary_prompt_version, source = 1, "default"
         _record("summary_prompt_version", source, warning)

@@ -742,7 +742,7 @@ assistant even when doing so exceeds a configured bound.
 | `LCM_EXPANSION_CONTEXT_TOKENS` | `32000` | Context budget used by the auxiliary LLM for `lcm_expand_query` |
 | `LCM_SUMMARY_TIMEOUT_MS` | `120000` | Timeout for one summarization call (inherits `auxiliary.compression.timeout` when that is set); the foreground time budget can cut a call shorter |
 | `LCM_SHUTDOWN_COMPACTION_WAIT_S` | `10.0` | Seconds shutdown waits for active compaction after taking the lifecycle lease; on timeout connections stay open for a later shutdown retry. New compactions return the host messages unchanged once shutdown starts. Finite nonnegative float, capped at `86400`; invalid values use the default. |
-| `LCM_SUMMARY_PROMPT_VERSION` | `1` | `1` uses original prompts, `2` uses six headings and a 3× output ceiling, and `4` records instructions as historical events. Version `4` is designed for use with input stamps. |
+| `LCM_SUMMARY_PROMPT_VERSION` | `1` | `1` uses original prompts, `2` uses six headings and a 3× output ceiling, `4` records instructions as historical events, and `5` adds sender-origin guidance and terser summaries. Versions `4` and `5` are designed for use with input stamps. |
 | `LCM_SUMMARY_INPUT_STAMPS` | `false` | Include message times and IDs in leaf input and the current date and time in leaf and merge policy. |
 | `LCM_SUMMARY_COVERAGE_LINE` | `false` | Prefix new leaf and merged summaries with the source message time and ID ranges. |
 | `LCM_SUMMARY_TIME_ZONE` | `UTC` | IANA time zone for summary times. An unavailable or unknown zone falls back to UTC with a config warning. |
