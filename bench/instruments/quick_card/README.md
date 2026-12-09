@@ -64,3 +64,25 @@ Smoke drains the worker after each turn, lowers stand-in latency and raises the 
 mode. The stand-in writes filler and the driver uses one synthetic seed, so live-host behavior,
 provider timing and summary quality need their own measurements. Lane 2 covers kept in view and
 prompt validity.
+
+## P2 shadow comparison
+
+Add `--p2-shadow` to compare the tree's unwired ranked ingest classifier to the engine.
+The classifier sees the current host history plus the whole turn before preflight can ingest
+the user row. At cold binds it sees the replay view. Each new store ID can match one host
+row, using the scorecard's logical keys and assistant tool-call IDs. Compaction may replace
+rows in the view during the turn. The comparison counts occurrences from the original view.
+
+| Bucket | Meaning |
+| --- | --- |
+| `both_new` | P2 said new and the engine appended a matching row |
+| `both_known` | P2 said skip or replay and the engine appended no match |
+| `p2_known_engine_stored` | P2 said skip or replay and the engine appended a match |
+| `p2_new_engine_known` | P2 said new and the engine appended no match |
+| `deferred` | P2 returned the reason `deferred` |
+| `error` | Classification raised. The card records the type and up to 120 characters, once per failed view |
+
+A separate subprocess repeats the run with P2 disabled. The card compares stored row keys and
+pass records at each checkpoint, omitting elapsed timing, and records the first difference if
+the runs diverge. The comparison uses synthetic host views without host UIDs. It exercises the
+current classifier only, including its limit on what can be decided while parts are deferred.
