@@ -1,0 +1,325 @@
+"""Time and row IDs in the leaf summariser input, using synthetic conversations."""
+
+import re
+from datetime import datetime, timezone
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import pytest
+
+from hermes_lcm import engine, escalation, leaf_prep, level3_repair, summary_stamps
+from hermes_lcm.config import LCMConfig
+from tests.test_787_slice1_background_leaf_prep import _crossing_view, _engine, _turn_end
+from tests.test_issue_667_level3_repair import _rows
+
+
+MESSAGES = [
+    {"role": "user", "content": "question"},
+    {"role": "assistant", "content": "checking", "tool_calls": [
+        {"id": "call_1", "function": {"name": "lookup", "arguments": "{}"}},
+    ]},
+    {"role": "tool", "content": "result", "tool_call_id": "call_1"},
+    {"role": "assistant", "content": ""},
+    {"role": "system", "content": "policy"},
+]
+BASE_TEXT = (
+    "[USER]: question\n\n[ASSISTANT]: checking\n[Tool calls:\n  lookup({})\n]"
+    "\n\n[TOOL RESULT call_1]: result\n\n[SYSTEM]: policy"
+)
+EPOCH = 1795503900  # 2026-11-24 07:05 UTC
+
+
+@pytest.mark.parametrize(("saved", "observed", "expected"), [
+    (EPOCH, EPOCH - 60, (EPOCH - 60, True)),
+    (EPOCH, EPOCH + 300, (EPOCH + 300, True)),
+    (EPOCH, EPOCH + 301, (EPOCH, False)),
+    (EPOCH, 946684799, (EPOCH, False)),
+    (EPOCH, None, (EPOCH, False)),
+    (None, None, (None, False)),
+    ("unknown", EPOCH, (None, False)),
+    (b"unknown", EPOCH, (None, False)),
+])
+def test_best_time(saved, observed, expected):
+    from hermes_lcm.summary_stamps import best_row_time
+    assert best_row_time(saved, observed) == expected
+
+
+def test_unstamped_serializer_matches_base(tmp_path):
+    kwargs = dict(config=LCMConfig(), hermes_home=str(tmp_path), session_id="S")
+    assert engine._serialize_leaf_input(MESSAGES, **kwargs) == (BASE_TEXT, False)
+    assert engine._serialize_leaf_input(MESSAGES, stamps=None, **kwargs) == (BASE_TEXT, False)
+
+
+@pytest.mark.parametrize(("zone", "local"), [
+    ("Asia/Tokyo", "16:05"), ("Asia/Kolkata", "12:35"), ("UTC", "07:05"),
+])
+def test_stamps_preserve_roles_tool_ids_and_alignment(tmp_path, zone, local):
+    serialized, clipped = engine._serialize_leaf_input(
+        MESSAGES, config=LCMConfig(summary_time_zone=zone), hermes_home=str(tmp_path),
+        session_id="S", stamps=[(11, EPOCH, True), (12, EPOCH, False),
+                                (13, None, False), (14, EPOCH, True), None],
+    )
+    assert not clipped
+    assert serialized.split("\n\n") == [
+        f"[2026-11-24 {local} · #11 · USER]: question",
+        f"[~2026-11-24 {local} · #12 · ASSISTANT]: checking\n[Tool calls:\n  lookup({{}})\n]",
+        "[#13 · TOOL RESULT call_1]: result",
+        "[SYSTEM]: policy",
+    ]
+    text, _ = engine._serialize_leaf_input(
+        [MESSAGES[2]], config=LCMConfig(summary_time_zone=zone),
+        hermes_home=str(tmp_path), session_id="S", stamps=[(13, EPOCH, True)],
+    )
+    assert text == f"[2026-11-24 {local} · #13 · TOOL RESULT call_1]: result"
+
+
+@pytest.mark.parametrize("stamps_on", [False, True])
+@pytest.mark.parametrize("prepared", [False, True])
+def test_compress_leaf_input(tmp_path, monkeypatch, stamps_on, prepared):
+    prep = leaf_prep._LeafPrep()
+    monkeypatch.setattr(leaf_prep, "_LEAF_PREP", prep)
+    call_texts = []
+
+    def provider(prompt, *_args, **_kwargs):
+        call_texts.append(prompt.split("\n\nCONTENT:\n", 1)[1])
+        return "Earlier turns."
+
+    monkeypatch.setattr(escalation, "_invoke_summary_llm", provider)
+    instance = _engine(tmp_path, summary_input_stamps=stamps_on, background_leaf_prep_enabled=prepared)
+    try:
+        view = _crossing_view(instance)
+        exact_contents = {row["content"] for row in view[1::2]}
+        for row in view[1::2]:
+            row["timestamp"] = EPOCH
+        _turn_end(instance, view) if prepared else instance.ingest(view)
+        instance.compress(view, current_tokens=instance.threshold_tokens + 1)
+        nodes = instance._dag.get_session_nodes("S")
+        assert call_texts and nodes
+        if prepared:
+            assert prep.counters["promoted"] > 0
+        by_content = {}
+        for node in nodes:
+            for row in instance._store.get_batch(node.source_ids).values():
+                by_content[row["content"]] = row
+        checked = set()
+        for transcript in call_texts:
+            for line in transcript.splitlines():
+                match = re.fullmatch(r"\[([^\]]+)\]: (.*)", line)
+                if match is None or match[2] not in by_content:
+                    continue
+                row = by_content[match[2]]
+                role = row["role"].upper()
+                exact = row["content"] in exact_contents
+                if stamps_on:
+                    epoch = EPOCH if exact else row["timestamp"]
+                    date = datetime.fromtimestamp(epoch, timezone.utc).strftime("%Y-%m-%d %H:%M")
+                    assert match[1] == f"{'' if exact else '~'}{date} · #{row['store_id']} · {role}"
+                else:
+                    assert match[1] == role
+                checked.add(exact)
+        assert checked == {False, True}
+    finally:
+        assert prep.wait_idle(10)
+        instance.shutdown()
+
+
+@pytest.mark.parametrize("prepared", [False, True])
+@pytest.mark.parametrize(("saved", "observed", "first_prefix"), [
+    (EPOCH, "unknown", "~2026-11-24 07:05 · "),
+    ("unknown", EPOCH, ""),
+])
+def test_invalid_row_time_keeps_other_stamps(tmp_path, monkeypatch, prepared, saved, observed, first_prefix):
+    prep = leaf_prep._LeafPrep()
+    monkeypatch.setattr(leaf_prep, "_LEAF_PREP", prep)
+    provider = Mock(return_value="Earlier turns.")
+    monkeypatch.setattr(escalation, "_invoke_summary_llm", provider)
+    instance = _engine(tmp_path, summary_input_stamps=True, background_leaf_prep_enabled=prepared)
+    try:
+        view = _crossing_view(instance)
+        instance.ingest(view)
+        with instance._store.connection as conn:
+            first, second = conn.execute(
+                "SELECT store_id FROM messages WHERE role = 'user' ORDER BY store_id LIMIT 2"
+            ).fetchall()
+            conn.executemany(
+                "UPDATE messages SET timestamp = ?, observed_at = ? WHERE store_id = ?",
+                [(saved, observed, first[0]), (EPOCH, EPOCH, second[0])],
+            )
+        if prepared:
+            _turn_end(instance, view)
+        instance.compress(view, current_tokens=instance.threshold_tokens + 1)
+        assert bool(prep.counters["promoted"]) is prepared
+        prompts = "\n".join(call.args[0] for call in provider.call_args_list)
+        assert f"[{first_prefix}#{first[0]} · USER]:" in prompts
+        assert f"[2026-11-24 07:05 · #{second[0]} · USER]:" in prompts
+    finally:
+        assert prep.wait_idle(10)
+        instance.shutdown()
+
+
+def test_sorted_rescue_prefix_keeps_stamps_attached_to_messages(tmp_path, monkeypatch):
+    instance = _engine(tmp_path, summary_input_stamps=True)
+    seen = []
+
+    def summarize(**kwargs):
+        seen.append(kwargs["text"])
+        if len(seen) == 1:
+            kwargs["provenance"]["context_length_error"] = True
+            return "truncated", 3
+        return "Short.", 1
+
+    monkeypatch.setattr(engine, "summarize_with_escalation", summarize)
+    first, second = MESSAGES[0], {"role": "user", "content": "older"}
+    instance._leaf_summary_order = {id(first): 2, id(second): 1}
+    stamps = {id(first): (24, None, False), id(second): (15, None, False)}
+    monkeypatch.setattr(instance, "_next_leaf_rescue_chunk", lambda batch, tokens, final: batch[:1])
+    try:
+        chunk, _, _, _, attempts = instance._summarize_leaf_chunk_with_rescue([first, second], stamps=stamps)
+        assert chunk == [first] and attempts == 2
+        assert seen == ["[#15 · USER]: older\n\n[#24 · USER]: question", "[#24 · USER]: question"]
+    finally:
+        instance.shutdown()
+
+
+def test_extraction_and_repair_stay_unstamped(tmp_path, monkeypatch):
+    instance = _engine(tmp_path, summary_input_stamps=True)
+    extraction = Mock()
+    monkeypatch.setattr(engine, "extract_before_compaction", extraction)
+    repair = Mock(return_value=("repaired", 1))
+    monkeypatch.setattr(level3_repair, "summarize_with_escalation", repair)
+    try:
+        instance._run_pre_compaction_extraction(MESSAGES)
+        assert extraction.call_args.kwargs["serialized_messages"] == BASE_TEXT
+        source = _rows(instance, "S", 1)[0]
+        rows = {10: (10, "S", 0, "old", 3, f"[{source}]", "messages")}
+        result, reason = level3_repair._summarise_group(instance, rows, [10], {"calls": 0}, None)
+        assert result and not reason
+        assert repair.call_args.kwargs["text"] == "[USER]: row 0 S"
+        assert "policy_context" not in repair.call_args.kwargs
+    finally:
+        instance.shutdown()
+
+
+def test_config_zone_and_switches(monkeypatch):
+    monkeypatch.setenv("LCM_SUMMARY_INPUT_STAMPS", "true")
+    monkeypatch.setenv("LCM_SUMMARY_COVERAGE_LINE", "true")
+    monkeypatch.setenv("LCM_SUMMARY_TIME_ZONE", "Asia/Tokyo")
+    config = LCMConfig.from_env()
+    assert config.summary_input_stamps and config.summary_coverage_line
+    assert config.summary_time_zone == "Asia/Tokyo"
+    monkeypatch.setenv("LCM_SUMMARY_TIME_ZONE", "Invalid/Zone")
+    fallback = LCMConfig.from_env()
+    assert fallback.summary_time_zone == "UTC"
+    assert any("LCM_SUMMARY_TIME_ZONE" in warning for warning in fallback.config_source_warnings)
+
+
+def test_unformattable_stamp_time_keeps_source_id(tmp_path):
+    text, clipped = engine._serialize_leaf_input(
+        MESSAGES[:1], config=SimpleNamespace(leaf_chunk_tokens=2000), hermes_home=str(tmp_path), session_id="S",
+        stamps=[(11, 1.7e12, False)],
+    )
+    assert (text, clipped) == ("[#11 · USER]: question", False)
+
+
+@pytest.mark.parametrize("failure", ["stamp query", "date context", "time zone"])
+def test_foreground_leaf_annotation_failure_falls_back(tmp_path, monkeypatch, caplog, failure):
+    monkeypatch.setattr(summary_stamps, "_warned_annotations", set())
+    instance = _engine(tmp_path, summary_input_stamps=True, background_leaf_prep_enabled=False)
+    prompts = []
+
+    def provider(prompt, *_args, **_kwargs):
+        prompts.append(prompt)
+        return "Earlier turns."
+
+    def unavailable_clock():
+        raise RuntimeError("private clock details")
+
+    if failure == "stamp query":
+        monkeypatch.setattr(summary_stamps, "_COVERAGE_ROWS_BY_ID", "SELECT * FROM unavailable_stamp_table")
+        operation, exception = "selected leaf stamps", "OperationalError"
+    elif failure == "date context":
+        monkeypatch.setattr(summary_stamps, "_summary_now", unavailable_clock)
+        operation, exception = "date context", "RuntimeError"
+    else:
+        instance._config = SimpleNamespace(**(vars(instance._config) | {"summary_time_zone": "Invalid/Zone"}))
+        operation, exception = "time zone", "ZoneInfoNotFoundError"
+    monkeypatch.setattr(escalation, "_invoke_summary_llm", provider)
+    try:
+        view = _crossing_view(instance)[:32]
+        instance.ingest(view)
+        instance.compress(view, current_tokens=instance.threshold_tokens + 1)
+        nodes = instance._dag.get_session_nodes("S")
+        assert nodes and all(node.summary == "Earlier turns." for node in nodes)
+        assert prompts
+        if failure == "time zone":
+            assert all("(UTC, UTC+00:00)" in p and " · #" in p for p in prompts)
+        else:
+            assert all("Now:" not in p and " · #" not in p and "[USER]:" in p for p in prompts)
+        assert [r.message for r in caplog.records if "summary annotation fallback" in r.message] == [
+            f"LCM summary annotation fallback ({operation}): {exception}",
+        ]
+    finally:
+        instance.shutdown()
+
+
+@pytest.mark.parametrize("bad_stamp", [False, True])
+def test_prepared_leaf_uses_base_calls_when_stamps_off_or_unavailable(tmp_path, monkeypatch, caplog, bad_stamp):
+    prep = leaf_prep._LeafPrep()
+    monkeypatch.setattr(leaf_prep, "_LEAF_PREP", prep)
+    monkeypatch.setattr(summary_stamps, "_warned_annotations", set())
+
+    serialize = Mock(wraps=engine._serialize_leaf_input)
+    rescue = Mock(wraps=engine.summarize_leaf_chunk_with_rescue)
+    summarize = Mock(wraps=escalation.summarize_with_escalation)
+    prompts = []
+
+    def provider(prompt, *_args, **_kwargs):
+        prompts.append(prompt)
+        return "Earlier turns."
+
+    monkeypatch.setattr(engine, "_serialize_leaf_input", serialize)
+    monkeypatch.setattr(engine, "summarize_leaf_chunk_with_rescue", rescue)
+    monkeypatch.setattr(engine, "summarize_with_escalation", summarize)
+    monkeypatch.setattr(escalation, "_invoke_summary_llm", provider)
+    instance = _engine(tmp_path, summary_input_stamps=bad_stamp)
+    try:
+        view = _crossing_view(instance)
+        with monkeypatch.context() as prepare_patch:
+            if bad_stamp:
+                prepare_patch.setattr(
+                    summary_stamps, "best_row_time", Mock(side_effect=RuntimeError("stamp time unavailable")),
+                )
+            _turn_end(instance, view)
+        assert prompts and all("Now:" not in p and " · #" not in p and "[USER]:" in p for p in prompts)
+        assert serialize.call_count == rescue.call_count == summarize.call_count == len(prompts)
+        for serialized_call, rescue_call, summary_call in zip(
+            serialize.call_args_list, rescue.call_args_list, summarize.call_args_list,
+        ):
+            chunk, = rescue_call.args
+            assert rescue_call.kwargs.keys() == {
+                "config", "focus_topic", "circuit_breaker", "spend_guard", "serialize", "leaf_target_tokens",
+                "next_rescue_chunk", "primary_route", "retry_worthy", "route_key_prefix",
+            }
+            assert serialized_call.args == (chunk,)
+            assert serialized_call.kwargs == {
+                "config": rescue_call.kwargs["config"], "hermes_home": instance._hermes_home,
+                "session_id": "S", "externalize_write": False, "budget_tokens": None,
+            }
+            assert not summary_call.args
+            assert summary_call.kwargs.keys() == {
+                "text", "source_tokens", "token_budget", "depth", "model", "fallback_models", "reasoning_effort",
+                "circuit_breaker", "spend_guard", "timeout", "l2_budget_ratio", "l3_truncate_tokens", "focus_topic",
+                "custom_instructions", "prompt_version", "provenance", "route_key_prefix", "verbatim_small_source",
+                "context_length_rescue",
+            }
+            assert summary_call.kwargs["route_key_prefix"] == leaf_prep.ROUTE_KEY_PREFIX
+            assert summary_call.kwargs["text"].startswith("[USER]:")
+        instance.compress(view, current_tokens=instance.threshold_tokens + 1)
+        assert prep.counters["promoted"] > 0
+        assert all(node.summary == "Earlier turns." for node in instance._dag.get_session_nodes("S"))
+        assert [r.message for r in caplog.records if "summary annotation fallback" in r.message] == (
+            ["LCM summary annotation fallback (prepared leaf stamps): RuntimeError"] if bad_stamp else []
+        )
+    finally:
+        assert prep.wait_idle(10)
+        instance.shutdown()

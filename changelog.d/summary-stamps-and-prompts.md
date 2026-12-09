@@ -1,0 +1,1 @@
+- New: Opt-in summary input stamps, source coverage lines and an IANA display time zone (UTC by default). New versions v4 and v5 record rules as dated events, and v5 adds sender tags with stamps, terse wording and a rule's stated or implied end. With v4 or v5, rollups use the merge contract and level-3 repair uses v1 prompts.

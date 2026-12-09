@@ -627,7 +627,10 @@ Useful environment variables:
 | `LCM_EXPANSION_MODEL` | summary model / auxiliary | Override `lcm_expand_query` synthesis model |
 | `LCM_EXPANSION_CONTEXT_TOKENS` | `32000` | Context budget used by the auxiliary LLM for `lcm_expand_query` |
 | `LCM_SUMMARY_TIMEOUT_MS` | `120000` | Timeout for one summarization call (inherits `auxiliary.compression.timeout` when that is set); the foreground time budget can cut a call shorter |
-| `LCM_SUMMARY_PROMPT_VERSION` | `1` | Summariser prompt version: `1` (original prompts), `2` (opt-in v2 prompts), or `3` (opt-in v1 with merge pairing rules). Other values fall back to `1` with a config warning. See [Summary prompt version](#summary-prompt-version) |
+| `LCM_SUMMARY_PROMPT_VERSION` | `1` | Selects version `1`, `2`, `3`, `4`, or `5`. Unsupported values fall back to `1` with a config warning. See [Summary prompt version](#summary-prompt-version). |
+| `LCM_SUMMARY_INPUT_STAMPS` | `false` | Add message IDs and times to leaf summary input and the current date and time to leaf and merge prompt policy. A tilde marks save times. |
+| `LCM_SUMMARY_COVERAGE_LINE` | `false` | Prefix newly published leaf and condensed summaries with time and ID ranges computed from their stored source messages. |
+| `LCM_SUMMARY_TIME_ZONE` | `UTC` | IANA display time zone for stamps, the prompt date and coverage lines. Unknown or unavailable zones fall back to UTC with a config warning. |
 | `LCM_TEMPORAL_ROLLUPS_ENABLED` | `true` | Enable derived UTC day/week/month summary rollups and their maintenance hooks |
 | `LCM_ROLLUP_DAILY_TARGET_TOKENS` | `5000` | Target size for daily rollup summarization |
 | `LCM_ROLLUP_DAILY_MAX_TOKENS` | `15000` | Hard token ceiling for a daily rollup |
@@ -699,7 +702,26 @@ pairs while listing their names on the closing line if space runs out. Leaves an
 unchanged: a rollup is summarised at depth 0, like a leaf, and does not get the rules. The merge prompt has been measured
 only on synthetic conversations with a stand-in model; its tighter retry has not been measured.
 
-All three versions keep the integrity envelope and the `Expand for details about:` closing line.
+Version `4` keeps the 2× output ceiling and records rules and requests as dated events with their stated scope,
+end and source message IDs. Version `5` adds terse wording, sender-origin guidance and leaf instructions to state
+a rule's end when the source states or implies one. It logs counts of dates without a source.
+
+Use `LCM_SUMMARY_INPUT_STAMPS=true` to supply dates and IDs. A leaf that fits the store-whole token bound only
+without stamps will need a summary call when stamps are enabled. A tilde marks a stored save time when a plausible
+host time is unavailable. With version `5`, `USER(VERIFIED)` marks a row with an authenticated sender recorded
+by the host. `USER(UNVERIFIED)` marks a row without that evidence. These tags appear when LCM-X finds sender
+evidence for the conversation and the call includes a tagged user line. Set `LCM_SUMMARY_TIME_ZONE=Asia/Tokyo`
+to display times in that zone; the default is UTC.
+
+`LCM_SUMMARY_COVERAGE_LINE=true` adds a line to new leaf and condensed nodes. A condensed node derives the
+range from its children's stored messages. Level-3 repair recomputes coverage lines for the nodes it repairs.
+Rollups strip any exact coverage lines copied to the start of their output.
+
+Versions `4` and `5` use their own merge contracts in the first temporal rollup prompt and their level-2
+contracts on retry. Level-3 repair uses version `1` prompts at the node's depth. Both paths use plain input
+and omit date and sender policy context.
+
+All versions keep the integrity envelope and the `Expand for details about:` closing line.
 `lcm_status` shows the active value as `summary_prompt_version` (#646).
 
 ### Summary circuit breaker
