@@ -149,6 +149,7 @@ def test_cli_default_writes_only_the_existing_report(monkeypatch, tmp_path):
 
     def baseline_run(args, shadow):
         assert not args.p2_shadow
+        assert not args.p2_overlay
         assert shadow is None
         return card.copy()
 

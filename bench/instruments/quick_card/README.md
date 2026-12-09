@@ -93,3 +93,21 @@ call IDs in place of result content, and pass records omit blocked time. The car
 difference when the runs diverge. If the baseline fails or cannot be read, both cards are still
 written, with `neutral: null` and a JSON `baseline_error` containing the type and up to 160 characters.
 The comparison uses synthetic host views without host UIDs.
+
+## P2 overlay comparison
+
+Add `--p2-overlay` to classify each actual ingest, including preflight, compaction
+ingest and cold binds. The observer keeps the last two resolved ingest vectors and
+last two compaction vectors per lineage in bench state. Each NEW reference requires a
+row committed by that call. Retained compaction rows require the same input object or
+an unchanged digest unique in the source. Ledger bindings, emissions and stamps are
+read from the synthetic store. Add `--p2-shadow` for the original comparison alongside it.
+
+The card counts head rules and runs across every ingest view. Failed classifications
+count as unclassified. After the first disagreement, subsequent ingest views count
+under `divergence_affected`. The output also counts retained rows with no proven
+reference and ingest views where P2's `next_occ_id` fallback reads an empty column.
+A separate run checks neutrality against the unobserved
+engine, including when `--p2-overlay-fault` injects an error at each observer hook.
+This models the classifier's view history on synthetic inputs. Live-host behavior
+and the effects of applying P2's write plan require separate evidence.

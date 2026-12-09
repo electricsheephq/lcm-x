@@ -165,11 +165,18 @@ def table(card):
         "",
     ))
     shadow = card.get("p2_shadow")
-    return rendered if shadow is None else rendered + p2_table(shadow)
+    if shadow is not None:
+        rendered += p2_table(shadow)
+    if overlay := card.get("p2_overlay"):
+        rendered += p2_table(overlay, title="P2 overlay")
+        heads = ", ".join(f"{rule} {count}" for rule, count in overlay["head_rules"].items())
+        rendered += f'\nHeads across {overlay["views"]} views: {heads}. Runs found: {overlay["runs_found"]}.\n'
+    return rendered
 
 
-def p2_table(shadow):
-    lines = ["", "## P2 shadow", "", "| Bucket | Rows or errors |", "| --- | ---: |"]
+def p2_table(shadow, title="P2 shadow"):
+    units = "Rows or errors" if title == "P2 shadow" else "Count"
+    lines = ["", f"## {title}", "", f"| Bucket | {units} |", "| --- | ---: |"]
     lines.extend(f"| `{bucket}` | {count} |" for bucket, count in shadow["totals"].items())
     neutral = "unavailable" if shadow["neutral"] is None else "yes" if shadow["neutral"] else "no"
     lines.extend(("", f"Neutral against the no-P2 run: {neutral}."))
