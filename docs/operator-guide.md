@@ -350,9 +350,9 @@ session whose id starts with `lcm-sidecar:`. A rollback target without that supp
 stored session: before any cleanup there, check that no ignore or stateless session pattern you set matches that id,
 and take the backup first. With proactive recall or pre-answer evidence turned on there (both off by default), its
 rows can also come back as recall hits in a prompt. The current stable release is
-[v0.29.2](https://github.com/electricsheephq/lcm-x/releases/tag/v0.29.2)
-at `261d41ea928eec3dc5b8db13c70f044392adf124` (2026-11-09); see [project status](project-status.md).
-The rollback target for v0.29.2 is `v0.29.1`; it adds no schema change. Take a
+[v0.31.4](https://github.com/electricsheephq/lcm-x/releases/tag/v0.31.4)
+at `ddabe529b709691be9940fe12fa120d6b932a01f` (2026-12-08); see [project status](project-status.md).
+The rollback target for v0.31.4 is `v0.31.3`; it adds no schema change. Take a
 SQLite-safe backup first, and compare ordered raw messages and summary provenance
 through upgrade, rollback and re-upgrade.
 
