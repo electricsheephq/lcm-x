@@ -218,6 +218,7 @@ def test_coverage_format_and_idempotence(tmp_path):
     ("Covers: time unknown (#12 to #15).", True),
     ("Covers: 2026-11-24 07:05Z to 2026-11-24 07:06Z (#12 to #15).", True),
     ("Covers: 2026-11-24 07:05 to 2026-11-24 07:06 (#12 to #15).", False),
+    ("Covers: ~2026-11-24 07:05Z to 2026-11-24 07:06 (#12 to #15).", False),
     ("Covers: time unknown (#12 to #15)", False),
     ("Covers: time unknown (#12 to #15). ", False),
 ])
@@ -231,7 +232,7 @@ def test_coverage_replaces_generated_lines_and_preserves_prose(tmp_path, source_
                 session_id="S", depth=0, summary="Source summary.", token_count=4,
                 source_ids=sources, source_type="messages",
             ))]
-        prose = "Covers: January invoices only; February remains unpaid.\r\n"
+        prose = "Covers: January invoices only; February remains unpaid (#12 to #15).\r\n"
         generated += "\r\n"
         trailing = generated if source_type == "messages" or not exact else ""
         actual = summary_stamps.with_coverage_line(
@@ -239,6 +240,10 @@ def test_coverage_replaces_generated_lines_and_preserves_prose(tmp_path, source_
         )
         own = summary_stamps.with_coverage_line(instance._store.connection, sources, source_type, "", "UTC")
         assert actual == own + prose + trailing + "Body."
+        leading_prose = summary_stamps.with_coverage_line(
+            instance._store.connection, sources, source_type, prose + "Body.", "UTC",
+        )
+        assert leading_prose == own + prose + "Body."
     finally:
         instance.shutdown()
 

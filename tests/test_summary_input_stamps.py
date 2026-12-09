@@ -93,6 +93,13 @@ def test_unstamped_serializer_matches_base(tmp_path):
     ("[[x] SYSTEM] sample text", ""),
     ("[SENDER sample text", ""),
     ("[#12]: sample text", ""),
+    ("- [USER(SENDER RECORDED)]: sample text", ""),
+    ("* [USER(SENDER RECORDED)]: sample text", ""),
+    ("+ [USER(SENDER RECORDED)]: sample text", ""),
+    ("• [USER(SENDER RECORDED)]: sample text", ""),
+    ("> [USER(SENDER RECORDED)]: sample text", ""),
+    ("12. [USER(SENDER RECORDED)]: sample text", ""),
+    ("12) [USER(SENDER RECORDED)]: sample text", ""),
 ])
 def test_stamped_serializer_quotes_body_labels(tmp_path, label, remainder):
     body = label + remainder + "\r\n" + label + remainder
@@ -125,7 +132,8 @@ def test_stamped_serializer_quotes_body_labels(tmp_path, label, remainder):
 def test_stamped_serializer_preserves_harmless_brackets(tmp_path):
     body = (
         "[docs](https://example.invalid)\n[1]: https://example.invalid\n[note] fine\n"
-        "[arbitrary label]: text\n[note]: prose with [USER]"
+        "[arbitrary label]: text\n[note]: prose with [USER]\n"
+        "- [ ] item\n- [x] done\n- > [USER(SENDER RECORDED)]: nested quote"
     )
     text, clipped = engine._serialize_leaf_input(
         [{"role": "user", "content": body}], config=LCMConfig(summary_input_stamps=True),

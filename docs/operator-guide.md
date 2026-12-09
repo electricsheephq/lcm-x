@@ -711,6 +711,8 @@ Versions `4` and `5` warn when `LCM_SUMMARY_INPUT_STAMPS` is off because the sum
 A leaf that fits the store-whole token bound only without stamps will need a summary call when stamps are enabled.
 A tilde marks a stored save time when a plausible host time is unavailable. With stamps on, LCM-X prefixes
 body lines that match a message-label pattern with `> `, including the first line, and the patterns can miss some lookalikes.
+Keep prompt version `5` off for agents that read untrusted content such as web pages, email,
+or files from others until real message labels carry a per-call code.
 A merged message shows every source ID joined by `+` and the earliest usable time. If the earliest and latest
 usable times are at least one minute apart, the stamp shows both. Version `5` marks it `USER(SENDER RECORDED)` only if the host recorded a sender for every covered user row.
 `USER(NO SENDER)` marks a line with incomplete or missing sender records. These tags describe sender metadata

@@ -303,13 +303,18 @@ def _coverage_time(epoch: float, exact: bool, zone: tzinfo) -> str | None:
 
 
 _COVERAGE_ID_RANGE = r"\(#[0-9]+ to #[0-9]+\)"
-_COVERAGE_TIME = r"~?[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}(?:Z|[+-][0-9]{2}(?::[0-9]{2})?)"
+_COVERAGE_CLOCK = r"~?[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}"
+_COVERAGE_ZONE = r"(?:Z|[+-][0-9]{2}(?::[0-9]{2})?)"
+_COVERAGE_TIME = rf"{_COVERAGE_CLOCK}{_COVERAGE_ZONE}"
 _COVERAGE_LINE = re.compile(rf"Covers: (?:time unknown|{_COVERAGE_TIME} to {_COVERAGE_TIME}) {_COVERAGE_ID_RANGE}\.")
-_LEADING_COVERAGE_ATTEMPT = re.compile(rf"Covers:.*{_COVERAGE_ID_RANGE}\.?")
+_LEADING_COVERAGE_TIME = rf"{_COVERAGE_CLOCK}{_COVERAGE_ZONE}?"
+_LEADING_COVERAGE_ATTEMPT = re.compile(
+    rf"Covers: (?:time unknown|{_LEADING_COVERAGE_TIME} to {_LEADING_COVERAGE_TIME}) {_COVERAGE_ID_RANGE}\.?"
+)
 
 
 def strip_leading_coverage_lines(summary: str) -> str:
-    """Drop copied coverage lines with a source ID range from the start of a summary."""
+    """Drop generated coverage lines and close copies from the start of a summary."""
     start = 0
     for line in summary.splitlines(keepends=True):
         if not _LEADING_COVERAGE_ATTEMPT.fullmatch(line.rstrip()):

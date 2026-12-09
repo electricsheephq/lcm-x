@@ -503,11 +503,16 @@ def _primary_summary_route_for(config, circuit_breaker) -> str:
 
 _SUMMARY_LABEL_CUE = re.compile(r"·|#\d|\b(?:USER|ASSISTANT|TOOL|SYSTEM|SENDER|RECORDED)\b", re.IGNORECASE)
 _SUMMARY_LABEL_END = re.compile(r"\]\s*[:：]")
+_SUMMARY_LABEL_MARKER = re.compile(r"(?:[-*+•>]|[0-9]+[.)])\s*")
+# Characters that resemble the middle-dot stamp separator.
+_SUMMARY_LABEL_DOT_LOOKALIKES = (0x0387, 0x2022, 0x2219, 0x30FB)
 _SUMMARY_LABEL_LOOKALIKES = str.maketrans(
-    "АВЕКМНОРСТУХΑΒΕΚΜΝΟΡΤΥΧ\u0387\u2022\u2219\u30fb",
+    "АВЕКМНОРСТУХΑΒΕΚΜΝΟΡΤΥΧ" + "".join(map(chr, _SUMMARY_LABEL_DOT_LOOKALIKES)),
     "ABEKMHOPCTYXABEKMNOPTYX····",
 )
-_SUMMARY_LABEL_BLANKS = frozenset("\u3164\u2800\u115f\u1160\uffa0")
+# Hangul fillers and the blank Braille pattern.
+_SUMMARY_LABEL_BLANK_CODEPOINTS = (0x3164, 0x2800, 0x115F, 0x1160, 0xFFA0)
+_SUMMARY_LABEL_BLANKS = frozenset(map(chr, _SUMMARY_LABEL_BLANK_CODEPOINTS))
 _SUMMARY_LABEL_INVISIBLE = {"Cf", "Mn", "Cc"}
 _SUMMARY_LABEL_PREFIX_CATEGORIES = _SUMMARY_LABEL_INVISIBLE | {"Zs"}
 
@@ -520,6 +525,9 @@ def _quote_summary_label_lines(body: str) -> str:
             if char not in _SUMMARY_LABEL_BLANKS and unicodedata.category(char) not in _SUMMARY_LABEL_PREFIX_CATEGORIES:
                 break
             offset += 1
+        marker = _SUMMARY_LABEL_MARKER.match(line, offset)
+        if marker:
+            offset = marker.end()
         if line.startswith("[", offset):
             start = offset + 1
             end = line.rfind("]", start)
