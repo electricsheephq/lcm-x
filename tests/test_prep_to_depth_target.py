@@ -1,6 +1,7 @@
 """Depth targeting through the real worker and fenced leaf publication."""
 
 import logging
+from collections import Counter
 from types import SimpleNamespace
 
 import pytest
@@ -126,7 +127,7 @@ def test_pass_promotes_to_shared_low_water(run, provider, monkeypatch, caplog):
     "cap, effective_cap", [(40_000, 40_000), (0, 30_000)], ids=["explicit", "auto"]
 )
 def test_tail_cap_above_depth_does_not_cut_promotion_short(
-    run, monkeypatch, caplog, cap, effective_cap
+    run, provider, monkeypatch, caplog, cap, effective_cap
 ):
     depth = 20_000
     monkeypatch.setenv("LCM_FRESH_TAIL_MAX_TOKENS", str(cap))
@@ -136,15 +137,20 @@ def test_tail_cap_above_depth_does_not_cut_promotion_short(
     )
     assert engine._effective_fresh_tail_max_tokens() == effective_cap
     _turn_end(engine, view)
-    prepared = len(_chain(engine))
+    chain = _chain(engine)
     with caplog.at_level(logging.INFO):
         engine.compress(view, current_tokens=tokens.count_messages_tokens(view))
     sweep = engine._last_threshold_full_sweep
 
-    # On dbd1e558 the same history and settings promoted nine and ended at 20,346.
-    assert sweep["promoted_leaves"] >= 9
-    assert sweep["whole_prompt_tokens_after"] <= 20_346
-    assert 9 < prepared <= 16
+    # The pass promotes the whole chain and stops at ordinary low water before the depth target.
+    assert sweep["promoted_leaves"] == len(chain)
+    assert 9 < len(chain) <= 16
+    assert sorted(_leaf_sources(engine)) == [
+        list(leaf.covered_store_ids) for leaf in chain
+    ]
+    assert sweep["stop_reason"] == "prepared_leaves_promoted"
+    assert depth < sweep["whole_prompt_tokens_after"] <= LOW_WATER
+    assert provider.on("MainThread") == 0
     assert f"low_water={depth} " in caplog.text
 
 
@@ -173,7 +179,7 @@ def test_publication_rejects_stale_deeper_suffix_without_losing_rows(run, _isola
     query = "SELECT store_id, session_id, role, content FROM messages ORDER BY store_id"
     before = list(conn.execute(query))
     assert _leaf_sources(engine) == []
-    engine.compress(view, current_tokens=tokens.count_messages_tokens(view))
+    result = engine.compress(view, current_tokens=tokens.count_messages_tokens(view))
 
     assert list(conn.execute(query)) == before
     assert (
@@ -181,10 +187,28 @@ def test_publication_rejects_stale_deeper_suffix_without_losing_rows(run, _isola
         == len(chain) - index
         > 1
     )
-    assert engine._last_threshold_full_sweep["promoted_leaves"] == index
-    published = sorted(_leaf_sources(engine))
-    assert published[:index] == [list(leaf.covered_store_ids) for leaf in chain[:index]]
-    covered = [store_id for ids in published for store_id in ids]
-    assert changed in covered and covered == [
-        row[0] for row in before[1 : len(covered) + 1]
+    sweep = engine._last_threshold_full_sweep
+    assert sweep["promoted_leaves"] == index
+    # After rejecting the stale suffix, the pass stops at ordinary low water with the suffix raw.
+    assert sweep["stop_reason"] == "prepared_leaves_promoted"
+    assert sorted(_leaf_sources(engine)) == [
+        list(leaf.covered_store_ids) for leaf in chain[:index]
     ]
+    covered = {
+        store_id for leaf in chain[:index] for store_id in leaf.covered_store_ids
+    }
+    assert changed not in covered
+    raw = Counter(
+        (role, content)
+        for store_id, _, role, content in before
+        if store_id not in covered
+    )
+    system = result[0]
+    assert system["role"] == "system"
+    assert system["content"].startswith(
+        view[0]["content"]
+        + "\n\n[Note: This conversation uses Lossless Context Management"
+    )
+    returned = Counter((message["role"], message["content"]) for message in result[1:])
+    returned[("system", view[0]["content"])] += 1
+    assert raw <= returned
