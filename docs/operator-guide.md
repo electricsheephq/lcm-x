@@ -1177,7 +1177,10 @@ What the main knobs do:
   pressure falls below the trigger. `LCM_DEPTH_TARGET_RATIO` can stop the leaf passes
   early based on the whole-prompt estimate, including the host's fixed load.
   The sweep then condenses an oversized summary frontier toward the configured
-  prefix budget. The whole invocation is bounded to 12 summary calls,
+  prefix budget. In a depth-targeted sweep with at least one promoted prepared leaf,
+  once no more prepared leaves can be promoted, foreground work stops at the ordinary
+  low-water mark L instead of continuing toward the depth target.
+  The whole invocation is bounded to 12 summary calls,
   persists each completed DAG pass,
   and publishes one active context at the end. It remains synchronous and does
   not enable deferred/background maintenance.

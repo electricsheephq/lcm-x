@@ -11917,7 +11917,7 @@ class LCMEngine(
         pass_budget: int,
         deadline: float,
         focus_topic: Optional[str] = None,
-        on_stored: Callable[[int, int], None] | None = None,
+        on_stored: Callable[[int, int], str | None] | None = None,
         on_cached_merge: Callable[[], None] | None = None,
         cached_only: bool = False,
         count_as_progress: bool = True,
@@ -12025,7 +12025,8 @@ class LCMEngine(
                     setattr(exc, "lcm_completed_condensation_passes", passes)
                 raise
             if on_stored is not None:
-                on_stored(before, after)
+                if reason := on_stored(before, after):
+                    return passes, reason
                 if budget is not None and not cached_only:
                     deadline = budget.step_deadline
             if after >= before and not cached_only:

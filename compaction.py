@@ -257,6 +257,7 @@ class _CompressionState:
     leaf_compacted_this_turn: bool = False
     prep_freed: int = 0
     prep_low_water: float = 0.0
+    prep_ordinary_low_water: float = 0.0
 
     sweep_step_seconds: Dict[str, float] = field(default_factory=dict)
     preexisting_dependent_reply_records: list[dict[str, str]] = field(default_factory=list)
@@ -2191,7 +2192,8 @@ class CompactionMixin:
     def _match_prepared_leaf(self, candidate_raw, working_messages, accounted_ids, dependent_reply_message_ids,
                              estimated_active_tokens: int, raw_tokens_outside_tail: int, *,
                              depth_target_tokens: int = 0, depth_load_addend: int = 0,
-                             depth_recall_reserve: int = 0, fresh_tail_start: int | None = None):
+                             depth_recall_reserve: int = 0, fresh_tail_start: int | None = None,
+                             compression_state: _CompressionState | None = None):
         """#787 (amendment M-1): the prepared leaf at the durable frontier and the host range ``candidate_raw[:k]``
         whose consumption, derived exactly as the leaf loop derives it (claims included), equals the leaf's covered
         rows at a tool-group-safe end: (leaf, chunk, L). None when nothing is ready, the conversation is at or
@@ -2233,6 +2235,8 @@ class CompactionMixin:
                     chunk, working_messages, accounted_ids, dependent_reply_message_ids,
                     prepared_end=last, fresh_tail_start=fresh_tail_start, detail=detail, k=k,
                 ) == (covered, covered):
+                    if compression_state is not None:
+                        compression_state.prep_ordinary_low_water = bounds[1]
                     return leaf, chunk, promotion_target
             self._reject_prepared_chain(leaf, "host_unit_split")
             with detail.guard(report_failure=True) as emit:
@@ -3519,6 +3523,12 @@ class CompactionMixin:
         recall_reserve = int(self._config.proactive_recall_budget_tokens) if self._config.proactive_recall_enabled else 0
         return estimate + state.depth_load_addend + recall_reserve <= state.depth_target_tokens
 
+    def _at_prepared_low_water(self, state: _CompressionState) -> bool:
+        if not (state.depth_target_tokens and state.promoted_leaves):
+            return False
+        recall_reserve = int(self._config.proactive_recall_budget_tokens) if self._config.proactive_recall_enabled else 0
+        return state.estimated_active_tokens + state.depth_load_addend + recall_reserve <= state.prep_ordinary_low_water
+
     def _update_depth_catchup(self, state: _CompressionState) -> None:
         budget = state.budget
         if (state.depth_target_tokens <= 0 or (budget.soft, budget.hard) != (60.0, 120.0)
@@ -3679,9 +3689,17 @@ class CompactionMixin:
             if legacy_admitted:
                 state.budget.leaf_reserve = state.budget.estimate(self._primary_summary_route())
 
-            def record_frontier(_before: int, after: int) -> None:
+            initial_estimate = state.estimated_active_tokens
+
+            def record_frontier(_before: int, after: int) -> str | None:
                 nonlocal frontier_after
                 frontier_after = after
+                if state.promoted_leaves:
+                    state.estimated_active_tokens = initial_estimate
+                    self._credit_condensation_saving(state, frontier_before, after)
+                    if self._at_prepared_low_water(state):
+                        return "prepared_leaves_promoted"
+                return None
 
             def record_cached_merge() -> None:
                 nonlocal cached_passes
@@ -3704,11 +3722,12 @@ class CompactionMixin:
                         on_cached_merge=record_cached_merge,
                         cached_only=True,
                         count_as_progress=state.started_oversized,
+                        **({"on_stored": record_frontier} if state.depth_target_tokens and state.promoted_leaves else {}),
                     )
                     if self._compress_binding_changed() or self._compaction_is_closing():
                         return "return", state.host_messages
                     frontier_after = self._summary_frontier_tokens()
-                if _should_condense_before_foreground(
+                if not self._at_prepared_low_water(state) and _should_condense_before_foreground(
                     leaf_prep_enabled=leaf_prep_enabled, merge_prep_enabled=merge_prep_enabled,
                     sweep_active=state.threshold_full_sweep_active,
                     started_oversized=state.started_oversized, still_oversized=frontier_after > state.sweep_target_tokens,
@@ -3780,6 +3799,7 @@ class CompactionMixin:
             if state.pre_leaf_condensation_passes:
                 state.max_leaf_passes -= state.pre_leaf_condensation_passes - cached_passes
             if state.depth_target_tokens and state.pre_leaf_condensation_passes:
+                state.estimated_active_tokens = initial_estimate
                 self._credit_condensation_saving(state, frontier_before, frontier_after)
         state.pre_leaf_cached_condensation_passes = cached_passes
         if self._compress_binding_changed() or self._compaction_is_closing():
@@ -4481,7 +4501,10 @@ class CompactionMixin:
         state.post_drain_condensation_skipped = ""
         try:
             if state.threshold_full_sweep_active:
-                post_leaf_condensation = state.sweep_raw_drained or state.sweep_stop_reason == "depth_target_reached"
+                post_leaf_condensation = (
+                    (state.sweep_raw_drained or state.sweep_stop_reason == "depth_target_reached")
+                    and not (state.depth_target_tokens and state.sweep_stop_reason == "prepared_leaves_promoted")
+                )
                 if post_leaf_condensation and state.pre_leaf_condensation_reason == "summary_result_rejected":
                     state.post_drain_condensation_skipped = "pre_leaf_rejected"
                     state.sweep_stop_reason = "summary_result_rejected"
@@ -4497,11 +4520,12 @@ class CompactionMixin:
                         state.budget.progress = "condensation"
                     self._update_depth_catchup(state)
 
-                    def credit_group(before: int, after: int) -> None:
+                    def credit_group(before: int, after: int) -> str | None:
                         self._credit_condensation_saving(state, before, after)
                         self._update_depth_catchup(state)
                         if self._depth_target_reached(state):
                             self._last_threshold_full_sweep["depth_target_met"] = True
+                        return "prepared_leaves_promoted" if self._at_prepared_low_water(state) else None
 
                     def record_cached_merge() -> None:
                         nonlocal cached_passes
@@ -4968,8 +4992,12 @@ class CompactionMixin:
                 freed = int(round(freed * state.depth_token_scale))
             state.estimated_active_tokens = max(0, state.estimated_active_tokens - freed)
             if self._depth_target_reached(state):
-                state.sweep_stop_reason = "depth_target_reached"
                 self._last_threshold_full_sweep["depth_target_met"] = True
+                if not state.promoted_leaves:
+                    state.sweep_stop_reason = "depth_target_reached"
+                    return "break", None
+            if leaf.prepared is None and self._at_prepared_low_water(state):
+                state.sweep_stop_reason = "prepared_leaves_promoted"
                 return "break", None
         else:
             state.estimated_active_tokens = max(0, state.estimated_active_tokens - leaf.source_tokens + leaf.summary_tokens)
@@ -5167,7 +5195,7 @@ class CompactionMixin:
                                               dependent_reply_message_ids, state.estimated_active_tokens,
                                               raw_tokens_outside_tail, depth_target_tokens=state.depth_target_tokens,
                                               depth_load_addend=state.depth_load_addend, depth_recall_reserve=recall_reserve,
-                                              fresh_tail_start=leaf.fresh_tail_start)
+                                              fresh_tail_start=leaf.fresh_tail_start, compression_state=state)
             if match is not None:
                 leaf.prepared, leaf.to_compact, state.prep_low_water = match
         return "next", None
@@ -5535,6 +5563,8 @@ class CompactionMixin:
         while leaf_passes < max_leaf_passes:
             if promotion_frontier is not None and not leaf_prep.has_cached_leaf(*prepared_key, promotion_frontier):
                 promotion_frontier = None
+                if self._at_prepared_low_water(state):
+                    break
             if promotion_frontier is None and condensation_pending:
                 if not leaf_passes:
                     state.estimated_active_tokens = promotion_estimate
@@ -5545,7 +5575,7 @@ class CompactionMixin:
                     return result
                 if not leaf_passes and not prepared_first:
                     restore_first_promotion()
-                if leaf_passes >= max_leaf_passes:
+                if leaf_passes >= max_leaf_passes or self._at_prepared_low_water(state):
                     break
             try:
                 leaf = _LeafState()
@@ -5622,6 +5652,8 @@ class CompactionMixin:
                 if action == "return":
                     return result
                 prepared = leaf.prepared
+                if prepared is None and self._at_prepared_low_water(state):
+                    break
                 if state.preparing_promotion and prepared is None:
                     promotion_frontier = None
                     if condensation_pending:
@@ -5773,13 +5805,17 @@ class CompactionMixin:
             if action == "return":
                 return result
 
-        if condensation_pending and (
+        if not self._at_prepared_low_water(state) and condensation_pending and (
             state.started_oversized or promotion_frontier is None
             or not leaf_prep.has_cached_leaf(*prepared_key, promotion_frontier)
         ):
             action, result = condense_before_foreground()
             if action == "return":
                 return result
+        if self._at_prepared_low_water(state):
+            sweep_stop_reason = "prepared_leaves_promoted"
+            if self._depth_target_reached(state):
+                self._last_threshold_full_sweep["depth_target_met"] = True
 
         state.promoted_leaves = promoted_leaves
         state.prep_freed = prep_freed

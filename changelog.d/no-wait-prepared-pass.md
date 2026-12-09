@@ -1,0 +1,1 @@
+- Changed: A depth-targeted sweep that promotes prepared leaves stops foreground summarization at the ordinary low-water mark once the prepared leaves run out.
