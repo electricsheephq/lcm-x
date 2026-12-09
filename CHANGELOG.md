@@ -10,7 +10,7 @@ including the `v1.0.0-beta.*` prereleases, have none. GitHub Releases are publis
 
 ## v0.32.0 (recall within a time window, a day-by-day `lcm_recent`, dates from a message's own time, and cloud embeddings that set themselves up)
 
-main's next minor release, on v0.31.4. It includes every fix of v0.31.1 to v0.31.5 (v0.31.5's through #3427).
+main's next minor release, on v0.31.4. It includes every fix of v0.31.1 to v0.31.4, plus v0.31.5's summary-head fix (#3427).
 
 - New: `lcm_recall` accepts inclusive `time_from` and `time_to` bounds, honoured by keyword, chunk and summary
   retrieval (#3292).
