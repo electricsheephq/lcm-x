@@ -359,6 +359,8 @@ class _LeafPrep:
         # one worker spend guard per profile (Hermes home, store), kept across other profiles' jobs
         self._spend_guards: "OrderedDict[tuple, tuple]" = OrderedDict()
         self._quota_until: dict[tuple[str, str], float] = {}  # same identities as _spend_guards
+        self._held_logged: dict[tuple[str, str], float] = {}  # #3443: when a hold was last logged, per profile
+        self._job_held = False  # the running job was held back by its own guard (counted once per job)
         self.counters: Counter = Counter()
 
     # -- turn thread ---------------------------------------------------------------------------------------
@@ -537,6 +539,7 @@ class _LeafPrep:
                         "wasted",
                         "failed",
                         "prep_guard_full",
+                        "held_by_spend_guard",
                         "prepared_merges",
                         "published_merges",
                         "dropped_merges",
@@ -639,6 +642,7 @@ class _LeafPrep:
                 )
             del self._spend_guards[free]
             self._quota_until.pop(free, None)
+            self._held_logged.pop(free, None)
         kept = self._spend_guards.get(identity)
         if kept is None or kept[0] != shape:  # a new profile, or its own limits changed
             from .escalation import SummarySpendGuard
@@ -648,14 +652,32 @@ class _LeafPrep:
                 SummarySpendGuard(
                     max_calls=shape[0],
                     window_seconds=shape[1],
-                    backoff_seconds=shape[2],
+                    backoff_seconds=shape[2],  # read by the quota stop
+                    backoff_on_limit=False,  # #3443: a rate limit, not a breaker
                 ),
             )
             self._spend_guards[identity] = kept
         self._spend_guards.move_to_end(identity)
         return kept[1]
 
+    def _held_by_spend_guard(self, job: _Job, guard) -> None:
+        """#3443: the job returns because its own guard has no room; the next enqueue tries again."""
+        profile, now = (job.hermes_home, job.db_path), time.monotonic()
+        with self._condition:
+            if not self._job_held:
+                self._job_held = True
+                self.counters["held_by_spend_guard"] += 1
+            last = self._held_logged.get(profile)
+            if last is not None and now - last < guard.window_seconds:
+                return  # one line per window while holding back
+            self._held_logged[profile] = now
+        logger.info(
+            "LCM background preparation held by its spend guard: conversation=%s max_calls=%d window_seconds=%g",
+            job.conversation_id, guard.max_calls, guard.window_seconds,
+        )
+
     def _prepare(self, job: _Job) -> None:
+        self._job_held = False
         if self.generation(job.db_path) != job.generation:
             return
         if time.monotonic() < self._quota_until.get((job.hermes_home, job.db_path), 0):
@@ -702,8 +724,12 @@ class _LeafPrep:
             ):
                 return
             guard = self._guard(job)
-            if (guard is None or not guard.allows() or not _merge_call_available(guard)
-                    or not self._call_slot.acquire(blocking=False)):
+            if guard is None:
+                return
+            if not guard.allows():
+                self._held_by_spend_guard(job, guard)
+                return
+            if not _merge_call_available(guard) or not self._call_slot.acquire(blocking=False):
                 return
             provenance: dict[str, str] = {}
             try:
@@ -851,10 +877,10 @@ class _LeafPrep:
                 prune=False,  # a read of the live breaker, never a write
             ):
                 return
-            if (
-                job.foreground_guard.remaining() < _MIN_FOREGROUND_SLOTS
-                or not guard.allows()
-            ):
+            if job.foreground_guard.remaining() < _MIN_FOREGROUND_SLOTS:
+                return
+            if not guard.allows():
+                self._held_by_spend_guard(job, guard)
                 return
             if not self._call_slot.acquire(
                 blocking=False
