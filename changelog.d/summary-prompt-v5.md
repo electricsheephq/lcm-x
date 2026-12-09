@@ -1,1 +1,1 @@
-- New: Summary prompt version 5 adds sender-origin tags with input stamps, terser summary guidance, and counts of dates without a source in the log.
+- New: Summary prompt version 5 adds sender-origin tags with input stamps, terser summary guidance, a rule's end when the source states or implies one, and counts of dates without a source in the log.

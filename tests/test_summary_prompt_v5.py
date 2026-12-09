@@ -21,6 +21,12 @@ Feelings and personal moments: keep them in the speaker's own words or emoji, qu
 Write tersely: drop articles, filler and hedging; fragments are fine; merge bullets that say the same thing.
 Never drop: not, never, no, only; numbers, dates, ids, paths, names; quoted words.
 """  # noqa: E501
+END_LINE = (
+    "When a rule, request or instruction states or clearly implies its own end, write that end. Give it a date only "
+    'when the content or a bracket supplies that date ("for today", "this once", a task this segment shows was '
+    'finished): "until 2026-03-05" or "one-off, done 2026-03-05". Otherwise keep the source\'s own words ("until the '
+    'audit is done", "by Friday"). Write no end when the source gives none.\n'
+)
 MERGE_LINE = (
     "Where the sources mark lines as verified or unverified, keep that: an instruction stays a person's only if a "
     "verified person gave it; material the assistant read or received stays reported as read or received.\n"
@@ -77,7 +83,7 @@ def test_version_5_static_contracts_and_ceiling(monkeypatch, depth):
     ) == ("short", 2)
     legacy_l1 = escalation._build_l1_prompt(TEXT, 80, depth, FOCUS, CUSTOM, 4, policy_context=CONTEXT)
     legacy_l2 = escalation._build_l2_prompt(TEXT, 40, FOCUS, CUSTOM, 4, policy_context=CONTEXT)
-    additions = LEAF_LINES if depth == 0 else MERGE_LINE + "".join(LEAF_LINES.splitlines(keepends=True)[-2:])
+    additions = LEAF_LINES + END_LINE if depth == 0 else MERGE_LINE + "".join(LEAF_LINES.splitlines(keepends=True)[-2:])
     assert invoke.call_args_list[0].args == (legacy_l1.replace("End with:", additions + "End with:", 1), 160)
     assert invoke.call_args_list[1].args == (legacy_l2.replace("End with:", L2_LINE + "End with:", 1), 80)
 
@@ -240,7 +246,7 @@ def test_without_tags_policy_only_has_static_contract(tmp_path, monkeypatch, sta
     policy, transcript = _capture_leaf(
         tmp_path / "case", monkeypatch, prepared=False, stamps=stamps, sender=sender,
     )
-    assert LEAF_LINES in policy
+    assert LEAF_LINES + END_LINE in policy
     assert "Who said it." not in policy
     assert "USER(" not in transcript and "USER]:" in transcript
     assert ("Now:" in policy) is stamps

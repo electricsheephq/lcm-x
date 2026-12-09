@@ -698,8 +698,10 @@ Version `4` uses the original 2x output ceiling and asks the summariser to recor
 events with their stated scope, end and source message IDs. It is designed to be used with
 `LCM_SUMMARY_INPUT_STAMPS=true`, which supplies the dates, IDs and current time.
 
-Version `5` keeps the 2x ceiling, adds sender-origin guidance with input stamps, asks for terser summaries, and logs
-counts of dates without a source. `USER(VERIFIED)` means the host recorded an authenticated sender.
+Version `5` keeps the 2x ceiling, adds sender-origin guidance with input stamps, asks for terser summaries, asks leaf
+summaries to state a rule's end when the source states or implies one (dated only when the source supplies the
+date), and logs counts of dates without a source.
+`USER(VERIFIED)` means the host recorded an authenticated sender.
 `USER(UNVERIFIED)` means no authenticated sender was recorded for that row. The tags appear only when LCM-X
 finds sender evidence in the conversation.
 
