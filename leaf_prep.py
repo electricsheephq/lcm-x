@@ -143,10 +143,19 @@ class _Job:
     context: contextvars.Context = field(repr=False)
     dependent_records: tuple = ()  # the session's marked ignored-dependent replies, read at enqueue
     merge_plan: tuple[tuple[_MergeSource, ...], ...] = ()
+    owner: Any = None  # the plugin registration, when Hermes supports unload
 
     @property
     def key(self) -> tuple:
-        return (self.db_path, self.conversation_id)
+        return _cache_key(self.db_path, self.conversation_id, self.owner)
+
+
+def _cache_key(db_path: str, conversation_id: str, owner=None) -> tuple:
+    return (str(db_path), conversation_id) if owner is None else (str(db_path), conversation_id, owner)
+
+
+def _key_owner(key: tuple):
+    return key[2] if len(key) > 2 else None
 
 def route_fingerprint(config) -> str:
     """Everything that shapes a leaf's summary except the focus topic, which every pass re-derives (D-4)."""
@@ -350,9 +359,10 @@ class _LeafPrep:
         self._merges: dict[tuple, dict[tuple[int, ...], PreparedMerge]] = {}
         self._merge_plans: dict[tuple, tuple[tuple, tuple[tuple[_MergeSource, ...], ...]]] = {}
         self._level_three_merges: dict[tuple, dict[tuple[int, ...], tuple[str, str]]] = {}
-        self._generations: Dict[str, int] = {}
+        self._generations: Dict[tuple, int] = {}
         self._worker: Optional[threading.Thread] = None
         self._running = False
+        self._running_owner = None
         self._call_slot = threading.BoundedSemaphore(1)
         self._turns: dict[tuple[str, str], float] = {}
         self._compressing = 0
@@ -388,13 +398,20 @@ class _LeafPrep:
             self._prune_turns(time.monotonic())
             return bool(self._turns or self._compressing)
 
-    def generation(self, db_path: str) -> int:
+    def generation(self, db_path: str, owner=None) -> int:
         with self._condition:
-            return self._generations.get(db_path, 0)
+            return self._generations.get((db_path, owner), 0)
+
+    def _matches_generation(self, job: _Job) -> bool:
+        owner = getattr(job, "owner", None)
+        return (
+            (owner is None or not owner.closing.is_set())
+            and job.generation == self._generations.get((job.db_path, owner), 0)
+        )
 
     def enqueue(self, job: _Job) -> bool:
         with self._condition:
-            if job.generation != self._generations.get(job.db_path, 0):
+            if not self._matches_generation(job):
                 return False
             if self._jobs.pop(job.key, None) is not None:
                 self.counters["jobs_superseded"] += 1
@@ -408,28 +425,35 @@ class _LeafPrep:
             self._condition.notify_all()
             return True
 
-    def discard(self, db_path: str) -> None:
+    def discard(self, db_path: str, owner=None) -> None:
         """Shutdown or storage rebind: drop the queued jobs and prepared leaves; a running job is discarded."""
         db_path = str(db_path)
         with self._condition:
-            self._generations[db_path] = self._generations.get(db_path, 0) + 1
-            for key in [key for key in self._jobs if key[0] == db_path]:
+            if owner is not None and owner.closing.is_set():
+                return  # plugin unload retires this owner's jobs across all its databases
+            generation_key = (db_path, owner)
+            self._generations[generation_key] = self._generations.get(generation_key, 0) + 1
+            for key in [key for key in self._jobs if key[0] == db_path and _key_owner(key) is owner]:
                 del self._jobs[key]
-            for key in [key for key in self._cache if key[0] == db_path]:
+            for key in [key for key in self._cache if key[0] == db_path and _key_owner(key) is owner]:
                 self.counters["wasted"] += len(self._cache.pop(key))
-            for key in [key for key in self._merges if key[0] == db_path]:
+            for key in [key for key in self._merges if key[0] == db_path and _key_owner(key) is owner]:
                 self.counters["dropped_merges"] += len(self._merges.pop(key))
             for memory in (self._merge_plans, self._level_three_merges):
-                for key in [key for key in memory if key[0] == db_path]:
+                for key in [key for key in memory if key[0] == db_path and _key_owner(key) is owner]:
                     del memory[key]
             self._condition.notify_all()
 
-    def cache_merge(self, db_path, conversation_id: str, generation: int, merge: PreparedMerge) -> bool:
+    def cache_merge(self, db_path, conversation_id: str, generation: int, merge: PreparedMerge, owner=None) -> bool:
         db_path = str(db_path)
         with self._condition:
-            if merge.level == 3 or generation != self._generations.get(db_path, 0):
+            if (
+                merge.level == 3
+                or (owner is not None and owner.closing.is_set())
+                or generation != self._generations.get((db_path, owner), 0)
+            ):
                 return False
-            merges = self._merges.setdefault((db_path, conversation_id), {})
+            merges = self._merges.setdefault(_cache_key(db_path, conversation_id, owner), {})
             merges.pop(merge.source_ids, None)
             merges[merge.source_ids] = merge
             if len(merges) > _MERGES_PER_CONVERSATION:
@@ -437,12 +461,12 @@ class _LeafPrep:
                 self.counters["dropped_merges"] += 1
             return True
 
-    def has_cached_merge(self, db_path, conversation_id: str) -> bool:
+    def has_cached_merge(self, db_path, conversation_id: str, owner=None) -> bool:
         with self._condition:
-            return bool(self._merges.get((str(db_path), conversation_id)))
+            return bool(self._merges.get(_cache_key(db_path, conversation_id, owner)))
 
-    def matching_merge(self, db_path, conversation_id: str, nodes, frontier, config) -> PreparedMerge | None:
-        key = (str(db_path), conversation_id)
+    def matching_merge(self, db_path, conversation_id: str, nodes, frontier, config, owner=None) -> PreparedMerge | None:
+        key = _cache_key(db_path, conversation_id, owner)
         with self._condition:
             merges = self._merges.get(key)
             if not merges:
@@ -465,8 +489,8 @@ class _LeafPrep:
                 del self._merges[key]
             return merges.get(selected)
 
-    def merge_published(self, db_path, conversation_id: str, merge: PreparedMerge) -> None:
-        key = (str(db_path), conversation_id)
+    def merge_published(self, db_path, conversation_id: str, merge: PreparedMerge, owner=None) -> None:
+        key = _cache_key(db_path, conversation_id, owner)
         with self._condition:
             merges = self._merges.get(key)
             if merges is not None and merges.get(merge.source_ids) is merge:
@@ -475,17 +499,34 @@ class _LeafPrep:
                     del self._merges[key]
             self.counters["published_merges"] += 1
 
-    def has_cached_leaf(self, db_path: str, conversation_id: str, frontier: int | None) -> bool:
+    def has_cached_leaf(self, db_path: str, conversation_id: str, frontier: int | None, owner=None) -> bool:
         """Probe the cache without refreshing recency or evicting stale leaves."""
         with self._condition:
-            leaves = self._cache.get((str(db_path), conversation_id), ())
+            leaves = self._cache.get(_cache_key(db_path, conversation_id, owner), ())
             return any(frontier is None or leaf.start_frontier == frontier for leaf in leaves)
 
+    def retire_owner(self, owner, *, timeout: float) -> bool:
+        """Cancel this registration's queued work and wait for its running job to close SQLite."""
+        with self._condition:
+            for key in [key for key in self._jobs if _key_owner(key) is owner]:
+                del self._jobs[key]
+            for key in [key for key in self._cache if _key_owner(key) is owner]:
+                self.counters["wasted"] += len(self._cache.pop(key))
+            for key in [key for key in self._merges if _key_owner(key) is owner]:
+                self.counters["dropped_merges"] += len(self._merges.pop(key))
+            for memory in (self._merge_plans, self._level_three_merges):
+                for key in [key for key in memory if _key_owner(key) is owner]:
+                    del memory[key]
+            for key in [key for key in self._generations if key[1] is owner]:
+                del self._generations[key]
+            self._condition.notify_all()
+            return self._condition.wait_for(lambda: self._running_owner is not owner, timeout)
+
     def ready_chain(
-        self, db_path: str, conversation_id: str, frontier: int
+        self, db_path: str, conversation_id: str, frontier: int, owner=None
     ) -> List[PreparedLeaf]:
         """The cached chain starting at ``frontier``; leaves no longer reachable from it are dropped."""
-        key = (str(db_path), conversation_id)
+        key = _cache_key(db_path, conversation_id, owner)
         with self._condition:
             leaves = self._cache.get(key)
             if not leaves:
@@ -512,13 +553,13 @@ class _LeafPrep:
                 cursor = leaf.covered_end
             return tuple(chain)
 
-    def reject(self, db_path: str, conversation_id: str, leaves, reason: str) -> None:
+    def reject(self, db_path: str, conversation_id: str, leaves, reason: str, owner=None) -> None:
         with self._condition:
-            self._remove_locked((str(db_path), conversation_id), list(leaves), reason)
+            self._remove_locked(_cache_key(db_path, conversation_id, owner), list(leaves), reason)
 
-    def promoted(self, db_path: str, conversation_id: str, leaf: PreparedLeaf) -> None:
+    def promoted(self, db_path: str, conversation_id: str, leaf: PreparedLeaf, owner=None) -> None:
         with self._condition:
-            self._remove_locked((str(db_path), conversation_id), [leaf], None)
+            self._remove_locked(_cache_key(db_path, conversation_id, owner), [leaf], None)
             self.counters["promoted"] += 1
 
     def status(self) -> Dict[str, Any]:
@@ -580,11 +621,13 @@ class _LeafPrep:
         while True:
             with self._condition:
                 self._running = False
+                self._running_owner = None
                 self._condition.notify_all()
                 while not self._jobs:
                     self._condition.wait()
-                _key, job = self._jobs.popitem(last=False)
+                job = self._jobs.popitem(last=False)[1]
                 self._running = True
+                self._running_owner = job.owner
             try:
                 job.context.run(
                     self._prepare, job
@@ -596,11 +639,14 @@ class _LeafPrep:
                     job.conversation_id,
                     exc_info=True,
                 )
+            finally:
+                del job
 
     def _current(self, job: _Job, conn: sqlite3.Connection) -> bool:
         """The job's binding and frontier still hold, and no shutdown/rebind intervened."""
-        if self.generation(job.db_path) != job.generation:
-            return False
+        with self._condition:
+            if not self._matches_generation(job):
+                return False
         row = conn.execute(
             "SELECT current_session_id, current_frontier_store_id FROM lcm_lifecycle_state WHERE conversation_id = ?",
             (job.conversation_id,),
@@ -656,8 +702,9 @@ class _LeafPrep:
         return kept[1]
 
     def _prepare(self, job: _Job) -> None:
-        if self.generation(job.db_path) != job.generation:
-            return
+        with self._condition:
+            if not self._matches_generation(job):
+                return
         if time.monotonic() < self._quota_until.get((job.hermes_home, job.db_path), 0):
             return
         if (
@@ -686,7 +733,7 @@ class _LeafPrep:
                 merges = self._merges.get(job.key, {})
                 cached = merges.get(ids)
                 if cached and (cached.source_digest, cached.route_fingerprint) == signature:
-                    if self._generations.get(job.db_path, 0) != job.generation:
+                    if not self._matches_generation(job):
                         return
                     merges[ids] = merges.pop(ids)
                     continue
@@ -725,7 +772,7 @@ class _LeafPrep:
                 return
             if level == 3:
                 with self._condition:
-                    if self.generation(job.db_path) != job.generation:
+                    if not self._matches_generation(job):
                         return
                     skipped = self._level_three_merges.setdefault(job.key, {})
                     skipped.pop(ids, None)
@@ -734,7 +781,7 @@ class _LeafPrep:
                         del skipped[next(iter(skipped))]
                 continue
             merge = PreparedMerge(ids, group[0].depth, digest, job.fingerprint, summary, level, provenance.get("model", ""))
-            if self.cache_merge(job.db_path, job.conversation_id, job.generation, merge):
+            if self.cache_merge(job.db_path, job.conversation_id, job.generation, merge, job.owner):
                 self._count("prepared_merges")
 
     def _prepare_on(self, job: _Job, conn: sqlite3.Connection) -> None:
@@ -794,7 +841,7 @@ class _LeafPrep:
         )  # D-10: down to L, plus one chunk of lookahead
 
         position, freed = 0, 0
-        chain = self.ready_chain(job.db_path, job.conversation_id, job.frontier)
+        chain = self.ready_chain(job.db_path, job.conversation_id, job.frontier, job.owner)
         for index, leaf in enumerate(chain):
             covered = [
                 int(row["store_id"])
@@ -861,8 +908,9 @@ class _LeafPrep:
             ):  # D-7: one worker model call per process
                 return
             try:
-                if self.generation(job.db_path) != job.generation:
-                    return
+                with self._condition:
+                    if not self._matches_generation(job):
+                        return
                 result = summarize_leaf_chunk_with_rescue(
                     chunk,
                     config=config,
@@ -973,7 +1021,7 @@ class _LeafPrep:
 
     def _cache_leaf(self, job: _Job, leaf: PreparedLeaf) -> bool:
         with self._condition:
-            if self._generations.get(job.db_path, 0) != job.generation:
+            if not self._matches_generation(job):
                 return False
             leaves = self._cache.setdefault(job.key, [])
             leaves.append(leaf)
@@ -1099,7 +1147,7 @@ def _plan_merges(engine, job: _Job) -> tuple[tuple[_MergeSource, ...], ...]:
         projected -= source_tokens - estimate
     result = tuple(plan)
     with _LEAF_PREP._condition:
-        if _LEAF_PREP.generation(job.db_path) == job.generation:
+        if _LEAF_PREP._matches_generation(job):
             _LEAF_PREP._merge_plans[job.key] = (inputs, result)
     return result
 
@@ -1129,6 +1177,7 @@ def enqueue_after_turn(engine, history) -> bool:
     ):
         return False
     db_path = str(engine._store.db_path)
+    owner = getattr(engine, "_unload_group", None)
     config = copy.copy(engine._config)
     recent = engine._redact_active_replay_messages(canonical_value(list(history or [])[-64:]))
     job = _Job(
@@ -1137,7 +1186,7 @@ def enqueue_after_turn(engine, history) -> bool:
         session_id=engine._session_id,
         conversation_id=engine._conversation_id,
         frontier=int(getattr(state, "current_frontier_store_id", 0) or 0),
-        generation=_LEAF_PREP.generation(db_path),
+        generation=_LEAF_PREP.generation(db_path, owner),
         config=config,
         fingerprint=route_fingerprint(config),
         tokens=tokens,
@@ -1152,6 +1201,7 @@ def enqueue_after_turn(engine, history) -> bool:
         dependent_records=tuple(
             engine._load_generated_ignored_dependent_reply_records()
         ),
+        owner=owner,
     )
     if config.background_leaf_prep_enabled and config.background_merge_prep_enabled:
         try:
@@ -1161,24 +1211,28 @@ def enqueue_after_turn(engine, history) -> bool:
     return _LEAF_PREP.enqueue(job)
 
 
-def discard(db_path) -> None:
-    _LEAF_PREP.discard(str(db_path))
+def discard(db_path, owner=None) -> None:
+    _LEAF_PREP.discard(str(db_path), owner)
 
 
-def ready_chain(db_path, conversation_id: str, frontier: int) -> List[PreparedLeaf]:
-    return _LEAF_PREP.ready_chain(str(db_path), conversation_id, frontier)
+def retire_owner(owner, *, timeout: float) -> bool:
+    return _LEAF_PREP.retire_owner(owner, timeout=timeout)
 
 
-def has_cached_leaf(db_path, conversation_id: str, frontier: int | None = None) -> bool:
-    return _LEAF_PREP.has_cached_leaf(str(db_path), conversation_id, frontier)
+def ready_chain(db_path, conversation_id: str, frontier: int, owner=None) -> List[PreparedLeaf]:
+    return _LEAF_PREP.ready_chain(str(db_path), conversation_id, frontier, owner)
 
 
-def reject(db_path, conversation_id: str, leaves, reason: str) -> None:
-    _LEAF_PREP.reject(str(db_path), conversation_id, leaves, reason)
+def has_cached_leaf(db_path, conversation_id: str, frontier: int | None = None, owner=None) -> bool:
+    return _LEAF_PREP.has_cached_leaf(str(db_path), conversation_id, frontier, owner)
 
 
-def promoted(db_path, conversation_id: str, leaf: PreparedLeaf) -> None:
-    _LEAF_PREP.promoted(str(db_path), conversation_id, leaf)
+def reject(db_path, conversation_id: str, leaves, reason: str, owner=None) -> None:
+    _LEAF_PREP.reject(str(db_path), conversation_id, leaves, reason, owner)
+
+
+def promoted(db_path, conversation_id: str, leaf: PreparedLeaf, owner=None) -> None:
+    _LEAF_PREP.promoted(str(db_path), conversation_id, leaf, owner)
 
 
 def status() -> Dict[str, Any]:

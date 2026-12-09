@@ -36,6 +36,7 @@ from typing import Any, Callable, Dict, List, Literal, Optional
 from .config import uid_recognition_enabled
 from .dag import SummaryNode
 from .config import ingest_ledger_mode
+from .engine_registry import engine_unload_group
 from .escalation import (
     _THRESHOLD_FULL_SWEEP_MIN_CALL_SECONDS,
     ForegroundBudget,
@@ -129,6 +130,33 @@ def _has_embedded_payload_marker(content):
                 and _part_type(content) in _TEXT_PART_TYPES):
             content = content.get("text")
     return not (isinstance(content, str) and _is_standalone_externalized_placeholder(content))
+
+
+def _counted_compaction():
+    """Keep connections live through preflight, delegating unloading engines to hibernate-in-place."""
+    def decorate(operation):
+        @wraps(operation)
+        def counted(self, messages, *args, **kwargs):
+            with self._compaction_gate:
+                unloading = self._plugin_is_unloading() and not self._is_dormant_active()
+                if not unloading:
+                    if self._compaction_closing and not self._is_dormant_active():
+                        return False
+                    self._compaction_inflight += 1
+            if unloading:
+                ok, value = self._run_dormant_as_main(
+                    lambda engine: engine.should_compress_preflight(messages),
+                    default=False,
+                )
+                return bool(value) if ok else False
+            try:
+                return operation(self, messages, *args, **kwargs)
+            finally:
+                with self._compaction_gate:
+                    self._compaction_inflight -= 1
+                    self._compaction_gate.notify_all()
+        return counted
+    return decorate
 
 
 _PROGRESS_FIELDS = ("role", "content", "tool_call_id", "tool_calls")
@@ -468,6 +496,7 @@ class CompactionMixin:
         self._end_turn_start_defer_episode()
         return tokens >= self.threshold_tokens and not self._sweep_budget_hold_applies(tokens, managed_scope=True)
 
+    @_counted_compaction()
     def should_compress_preflight(self, messages):
         """Pre-flight check — also ingests messages into the store."""
         with self._fresh_tail_pressure_yield_invocation():
@@ -1004,11 +1033,34 @@ class CompactionMixin:
         # Bypass detection can inspect the auxiliary registry. Keep it outside the compaction gate.
         owned = not self._bypasses_lcm_context_management()
         with self._compaction_gate:
-            if self._compaction_closing or (owned and not self._claim_compress_owner(caller)):
-                return messages
-            if owned and not (getattr(self, "_compress_refusal", None) or {}).get("refused"):
-                self._compress_refusal = None
-            self._compaction_inflight += 1
+            unloading = self._plugin_is_unloading() and not self._is_dormant_active()
+            if not unloading:
+                if (self._compaction_closing and not self._is_dormant_active()) or (
+                    owned and not self._claim_compress_owner(caller)
+                ):
+                    return messages
+                if owned and not (getattr(self, "_compress_refusal", None) or {}).get("refused"):
+                    self._compress_refusal = None
+                self._compaction_inflight += 1
+        if unloading:
+            def invoke(engine):
+                try:
+                    result = engine.compress(
+                        messages, current_tokens, focus_topic, force, bypass_cooldown,
+                        host_pairs=host_pairs, caller_messages=caller_messages,
+                    )
+                    if _lcm_admission is not None:
+                        _lcm_admission[:] = [True]  # inner LCMEngine.compress already ran host-row restoration
+                    return result
+                except Exception as exc:
+                    return exc
+
+            ok, result = self._run_dormant_as_main(invoke, default=messages, allow_unbound=True)
+            if ok and isinstance(result, Exception):
+                raise result
+            return result if ok and isinstance(result, list) else messages
+        binding = (self._session_id, self._conversation_id, self._db_path)
+        input_messages = messages
         try:
             self._maybe_reclassify_late_auxiliary_before_compaction_write()
             with self._bypass_compression_binding() as bypassed:
@@ -1033,8 +1085,8 @@ class CompactionMixin:
                 # Generated pairs match the copy made here and take precedence.
                 host_pairs = host_view.get("host_pairs", host_pairs)
                 if self._compaction_is_closing():
-                    return messages
-                if bypassed:
+                    result = messages
+                elif bypassed:
                     if owned:  # First-ingest reclassification found a late auxiliary caller.
                         with self._compaction_gate:
                             self._release_compress_owner()
@@ -1043,9 +1095,17 @@ class CompactionMixin:
                     if handle is not None and handle.session_id == self._bypass_lcm_session_id():
                         self._emission_handle = None
                     # #1931: store a delegated child's rows before the host rewrites its view.
-                    return self._compress_delegate_child_bypassed(messages, current_tokens, focus_topic, force)
-            return self._compress_owned(messages, current_tokens, focus_topic, force, bypass_cooldown,
-                                        host_pairs=host_pairs, caller_messages=caller_messages)
+                    result = self._compress_delegate_child_bypassed(messages, current_tokens, focus_topic, force)
+                else:
+                    result = self._compress_owned(messages, current_tokens, focus_topic, force, bypass_cooldown,
+                                                  host_pairs=host_pairs, caller_messages=caller_messages)
+            if ((result is input_messages or result is messages)
+                    and self._plugin_is_unloading() and not self._is_dormant_active()):
+                # Shutdown drains this admitted call (_compaction_inflight == 1)
+                # while holding _stable_use_lock; ingest on the open store directly.
+                if binding == (self._session_id, self._conversation_id, self._db_path):
+                    self._ingest_unloaded_compress_view(input_messages, host_pairs=host_pairs)
+            return result
         finally:
             # Keep the store open and the owner held through the pass's finalizers.
             with self._compaction_gate:
@@ -2200,7 +2260,11 @@ class CompactionMixin:
             return None
         db_path, conversation_id = str(self._store.db_path), self._conversation_id
         state = self._lifecycle.get_by_conversation(conversation_id)
-        chain = leaf_prep.ready_chain(db_path, conversation_id, int(getattr(state, "current_frontier_store_id", 0) or 0))
+        owner = engine_unload_group(self)
+        chain = leaf_prep.ready_chain(
+            db_path, conversation_id, int(getattr(state, "current_frontier_store_id", 0) or 0),
+            *(() if owner is None else (owner,)),
+        )
         bounds = leaf_prep.levels(
             self.threshold_tokens, self.context_length, self._working_leaf_chunk_tokens(raw_tokens_outside_tail),
         )
@@ -2543,8 +2607,10 @@ class CompactionMixin:
     def _reject_prepared_chain(self, leaf, reason: str) -> None:
         """#787: the first rejection ends the chain from ``leaf`` on, each leaf counted under ``reason``."""
         db_path, conversation_id = str(self._store.db_path), str(self._conversation_id or "")
-        chain = leaf_prep.ready_chain(db_path, conversation_id, leaf.start_frontier) or [leaf]
-        leaf_prep.reject(db_path, conversation_id, chain, reason)
+        owner = engine_unload_group(self)
+        owner_args = () if owner is None else (owner,)
+        chain = leaf_prep.ready_chain(db_path, conversation_id, leaf.start_frontier, *owner_args) or [leaf]
+        leaf_prep.reject(db_path, conversation_id, chain, reason, *owner_args)
         logger.info("LCM prepared leaf promotion rejected: reason=%s leaves=%d", reason, len(chain))
 
     def _prepared_leaf_summary(self, leaf):
@@ -4958,7 +5024,11 @@ class CompactionMixin:
         self._clear_persisted_no_progress_hold()
         state.leaf_passes += 1
         if leaf.prepared is not None:  # #787: a promoted pass spends no summariser pass
-            leaf_prep.promoted(str(self._store.db_path), self._conversation_id, leaf.prepared)
+            owner = engine_unload_group(self)
+            leaf_prep.promoted(
+                str(self._store.db_path), self._conversation_id, leaf.prepared,
+                *(() if owner is None else (owner,)),
+            )
             state.promoted_leaves, state.max_leaf_passes = state.promoted_leaves + 1, state.max_leaf_passes + 1
             state.prep_freed += count_messages_tokens(leaf.source_lookup_chunk) - count_tokens(leaf.summary_text)
         state.level3_leaves += leaf.level == 3
@@ -5426,12 +5496,13 @@ class CompactionMixin:
         prepared_first = self._config.background_leaf_prep_enabled and self._config.background_merge_prep_enabled
         condensation_topic = focus_topic
         promotion_frontier = None
+        prepared_owner = engine_unload_group(self)
         prepared_key = None
         if (prep_enabled and not self._config.extraction_enabled
                 and threshold_full_sweep_active and other_window_conflict is None
                 and self._session_id and self._conversation_id):
             prepared_key = (self._store.db_path, self._conversation_id)
-            if leaf_prep.has_cached_leaf(*prepared_key):
+            if leaf_prep.has_cached_leaf(*prepared_key, *(() if prepared_owner is None else (None, prepared_owner))):
                 try:
                     binding = self._lifecycle.get_by_conversation(self._conversation_id)
                 except sqlite3.Error as exc:
@@ -5440,7 +5511,9 @@ class CompactionMixin:
                     # Keep the ordinary schedule if the probe cannot establish readiness.
                 else:
                     frontier = int(getattr(binding, "current_frontier_store_id", 0) or 0)
-                    if leaf_prep.has_cached_leaf(*prepared_key, frontier):
+                    if leaf_prep.has_cached_leaf(
+                        *prepared_key, frontier, *(() if prepared_owner is None else (prepared_owner,)),
+                    ):
                         promotion_frontier = frontier
         condensation_pending = promotion_frontier is not None and (prepared_first or state.started_oversized)
         if not condensation_pending:
@@ -5533,7 +5606,9 @@ class CompactionMixin:
         if budget.pre_leaf is not None:
             budget.pre_leaf.steps = sweep_step_seconds
         while leaf_passes < max_leaf_passes:
-            if promotion_frontier is not None and not leaf_prep.has_cached_leaf(*prepared_key, promotion_frontier):
+            if promotion_frontier is not None and not leaf_prep.has_cached_leaf(
+                *prepared_key, promotion_frontier, *(() if prepared_owner is None else (prepared_owner,)),
+            ):
                 promotion_frontier = None
             if promotion_frontier is None and condensation_pending:
                 if not leaf_passes:
@@ -5775,7 +5850,9 @@ class CompactionMixin:
 
         if condensation_pending and (
             state.started_oversized or promotion_frontier is None
-            or not leaf_prep.has_cached_leaf(*prepared_key, promotion_frontier)
+            or not leaf_prep.has_cached_leaf(
+                *prepared_key, promotion_frontier, *(() if prepared_owner is None else (prepared_owner,)),
+            )
         ):
             action, result = condense_before_foreground()
             if action == "return":
