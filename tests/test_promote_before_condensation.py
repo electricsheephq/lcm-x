@@ -162,8 +162,8 @@ def test_refused_chain_preserves_foreground_fallback(sweep, monkeypatch, provide
     assert "LCM prepared leaf promotion rejected: reason=host_unit_split leaves=3" in caplog.messages
 
 
-@pytest.mark.parametrize("ratio", [0.0, 0.74])
-def test_promotion_stop_points(sweep, monkeypatch, provider, clock, ratio, _isolated):
+@pytest.mark.parametrize(("ratio", "stop_reason"), [(0.0, "prepared_leaves_promoted"), (0.74, "depth_target_reached")])
+def test_promotion_stop_points(sweep, monkeypatch, provider, clock, ratio, stop_reason, _isolated):
     engine = sweep(leaves=8, depth_target_ratio=ratio, proactive_recall_enabled=False)
     view = _view(110)
     chain = _prepare(engine, view, 8)
@@ -176,7 +176,7 @@ def test_promotion_stop_points(sweep, monkeypatch, provider, clock, ratio, _isol
     assert events[:promoted] == ["promote"] * promoted
     assert events[promoted:] and set(events[promoted:]) == {"condense"}
     status = engine._last_threshold_full_sweep
-    assert status["stop_reason"] == "prepared_leaves_promoted"
+    assert status["stop_reason"] == stop_reason
     assert status["leaf_passes"] == promoted
 
 

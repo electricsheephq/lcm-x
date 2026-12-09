@@ -11925,8 +11925,11 @@ class LCMEngine(
         """Condense an oversized frontier, optionally publishing only prepared merges."""
         passes = 0
         foreground_passes = 0
+        deferred_reason = ""
 
         def foreground_stop_reason() -> str:
+            if deferred_reason:
+                return deferred_reason
             if foreground_passes >= pass_budget:
                 return "pass_budget_exhausted"
             if time.monotonic() >= deadline:
@@ -12025,13 +12028,12 @@ class LCMEngine(
                     setattr(exc, "lcm_completed_condensation_passes", passes)
                 raise
             if on_stored is not None:
-                if reason := on_stored(before, after):
-                    return passes, reason
+                deferred_reason = on_stored(before, after) or deferred_reason
                 if budget is not None and not cached_only:
                     deadline = budget.step_deadline
             if after >= before and not cached_only:
-                return passes, "condensation_no_progress"
-        return passes, "summary_prefix_target_reached"
+                return passes, deferred_reason or "condensation_no_progress"
+        return passes, deferred_reason or "summary_prefix_target_reached"
 
     # -- Internal: context assembly ----------------------------------------
 
