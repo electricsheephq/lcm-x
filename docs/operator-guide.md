@@ -844,8 +844,12 @@ weeks and months. A merge leaves those rollups ready. Background passes build
 closed UTC periods for the session. They try days first, then weeks and months,
 with the newest periods first in each group. Up to `LCM_ROLLUP_BUILDS_PER_PASS`
 rows can start summarization per pass. Restores use the same time budget and
-leave those slots available. A closed day is eligible once its messages
-are covered or it has been closed for 24 hours. Automatic attempts use the
+leave those slots available. A closed day is eligible once a check proves that
+summaries cover all of its messages, or once it has been closed for 24 hours. The check covers at most 2,000
+messages per session, so a larger day waits the 24 hours. Until a ready daily summary can answer for a closed day,
+`lcm_recent` answers for it from the day's stored summaries instead, within the same length limit; the
+[retrieval tools](retrieval-tools.md) page describes those responses and their uncovered-message handles.
+Automatic attempts use the
 rollup spend guard and a 60-minute cooldown per row. After compaction,
 maintenance runs additional bounded passes for the remaining closed days and
 the eligible early retries. It requests another pass only while the rollup
