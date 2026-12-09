@@ -3732,6 +3732,9 @@ class CompactionMixin:
                     if self._compress_binding_changed() or self._compaction_is_closing():
                         return "return", state.host_messages
                     frontier_after = self._summary_frontier_tokens()
+                    if cached_passes and state.promoted_leaves and state.depth_target_tokens:
+                        state.estimated_active_tokens = initial_estimate
+                        self._credit_condensation_saving(state, frontier_before, frontier_after)
                 if not self._prepared_condensation_stop(state) and _should_condense_before_foreground(
                     leaf_prep_enabled=leaf_prep_enabled, merge_prep_enabled=merge_prep_enabled,
                     sweep_active=state.threshold_full_sweep_active,

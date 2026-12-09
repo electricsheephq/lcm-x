@@ -56,11 +56,24 @@ def test_prepared_chain_stops_before_pending_condensation(sweep, monkeypatch, pr
     assert result[-2]["tool_call_id"] == call["id"]
     assert engine._sanitize_active_context_messages(result) == result
     assert status["fixed_load_tokens"] == fixed_load
-    if fixed_load:
-        assert estimates[0] != tokens.count_messages_tokens(result) + fixed_load
+    counted = tokens.count_messages_tokens(result) + fixed_load
+    assert estimates[0] < counted
+    threshold = engine.threshold_tokens
+    next_turn = {"role": "user", "content": "What did we decide next?"}
+    # Each four-character pad adds one token under the fixture's counter.
+    spare = threshold - counted - tokens.count_message_tokens(next_turn)
+    assert spare > 1
+    next_turn["content"] += " pad" * (spare - 1)
+    next_counted = tokens.count_messages_tokens([*result, next_turn]) + fixed_load
+    assert next_counted == threshold - 1
+    assert not engine.should_compress(prompt_tokens=next_counted)
 
-    next_prompt = result + [{"role": "user", "content": "What did we decide next?"}]
-    assert not engine.should_compress(prompt_tokens=tokens.count_messages_tokens(next_prompt) + fixed_load)
+    # The next turn uses its observed prompt count even if the sweep's
+    # estimate plus the same new tokens would still be below the trigger.
+    next_turn["content"] += " pad"
+    next_counted = tokens.count_messages_tokens([*result, next_turn]) + fixed_load
+    assert estimates[0] + tokens.count_message_tokens(next_turn) < next_counted == threshold
+    assert engine.should_compress(prompt_tokens=next_counted)
 
 
 @pytest.mark.parametrize(("ratio", "ready", "stop_reason"), [
@@ -144,12 +157,51 @@ def test_prepared_merges_publish_at_the_cutoff(sweep, monkeypatch, provider, clo
     assert status["stop_reason"] == "prepared_leaves_promoted"
 
 
+def test_prepared_merges_cross_low_water_before_foreground(sweep, monkeypatch, provider, clock):
+    engine = sweep(leaves=3, depth_target_ratio=0.3, proactive_recall_enabled=False)
+    view = _crossing_view(engine)
+    chain = _prepare(engine, view, 3)
+    engine._config.background_merge_prep_enabled = True
+    nodes = engine._summary_frontier_nodes()
+    _seed(engine, nodes[:2])
+    _seed(engine, nodes[2:4])
+    events = _trace(monkeypatch, provider, clock, seconds=0)
+    condense = engine._condense_before_leaves
+    estimates = []
+
+    def observe(state, *args, **kwargs):
+        assert state.started_oversized
+        assert state.promoted_leaves == len(chain)
+        before = state.estimated_active_tokens
+        outcome = condense(state, *args, **kwargs)
+        estimates.append((before, state.estimated_active_tokens))
+        return outcome
+
+    monkeypatch.setattr(engine, "_condense_before_leaves", observe)
+    engine.compress(view, current_tokens=tokens.count_messages_tokens(view))
+
+    assert events == ["promote"] * len(chain)
+    assert leaf_prep.status()["published_merges"] == 2
+    (before, after), = estimates
+    assert 18_000 < after <= 39_000 < before
+    status = engine._last_threshold_full_sweep
+    assert status["summary_prefix_tokens_after"] > status["summary_prefix_target_tokens"]
+    assert status["stop_reason"] == "prepared_leaves_promoted"
+
+
 def test_deadline_below_low_water_keeps_partial_status(sweep, monkeypatch, provider, clock):
     engine = sweep(leaves=8, depth_target_ratio=0.3, proactive_recall_enabled=False)
     view = _crossing_view(engine)
     chain = _prepare(engine, view, 8)
     events = _trace(monkeypatch, provider, clock, seconds=0)
     publish = leaf_prep.promoted
+    advance = engine._advance_after_leaf
+    estimates = []
+
+    def record_estimate(state, *args):
+        outcome = advance(state, *args)
+        estimates.append(state.estimated_active_tokens)
+        return outcome
 
     def expire_deadline(*args):
         publish(*args)
@@ -157,13 +209,41 @@ def test_deadline_below_low_water_keeps_partial_status(sweep, monkeypatch, provi
             clock.offset = 211
 
     monkeypatch.setattr(leaf_prep, "promoted", expire_deadline)
+    monkeypatch.setattr(engine, "_advance_after_leaf", record_estimate)
     engine.compress(view, current_tokens=tokens.count_messages_tokens(view))
 
-    assert events == ["promote"] * (len(chain) - 1)
-    assert _frontier(engine) == chain[-2].covered_end
+    assert events == ["promote"] * 7
+    assert 18_000 < estimates[6] <= 39_000
+    assert _frontier(engine) == chain[6].covered_end
+    assert leaf_prep.ready_chain(engine._store.db_path, "conv", _frontier(engine)) == chain[7:]
     status = engine._last_threshold_full_sweep
     assert status["stop_reason"] == "time_budget_exhausted"
     assert status["status"] == "partial" and status["budget_exhausted"] is True
+
+
+def test_low_water_leaf_exit_restores_no_call_only(sweep, monkeypatch, provider, clock):
+    engine = sweep(leaves=8, depth_target_ratio=0.3, proactive_recall_enabled=False)
+    view = _crossing_view(engine)
+    chain = _prepare(engine, view, 8)
+    events = _trace(monkeypatch, provider, clock, seconds=0)
+    select = engine._select_leaf_candidate
+    refused = []
+
+    def observe(state, leaf, *args):
+        outcome = select(state, leaf, *args)
+        if state.no_call_only:
+            assert leaf.prepared is None and engine._at_prepared_low_water(state)
+            refused.append(state.promoted_leaves)
+        return outcome
+
+    monkeypatch.setattr(engine, "_summary_route_stop_applies", lambda *_: len(events) == 7)
+    monkeypatch.setattr(engine, "_select_leaf_candidate", observe)
+    engine.compress(view, current_tokens=tokens.count_messages_tokens(view))
+
+    assert refused == [7]
+    assert events == ["promote"] * 7
+    assert _frontier(engine) == chain[6].covered_end
+    assert engine._last_threshold_full_sweep["stop_reason"] == "prepared_leaves_promoted"
 
 
 def test_post_drain_condensation_stops_after_reaching_low_water(sweep, monkeypatch, provider, clock):

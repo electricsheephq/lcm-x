@@ -1179,8 +1179,9 @@ What the main knobs do:
   The sweep then condenses an oversized summary frontier toward the configured
   prefix budget. A sweep that promotes prepared leaves stops leaf work at the
   shallower of the ordinary low-water mark and the depth target once no more prepared
-  leaves can be promoted. When low water is the shallower line, the sweep still publishes
-  prepared merges and skips further model calls. It reports `prepared_leaves_promoted`
+  leaves can be promoted. When ordinary low water is the shallower line, reaching it
+  through prepared leaves or prepared merges ends model calls for the sweep. Prepared
+  merges can still publish. The sweep reports `prepared_leaves_promoted`
   for a low-water stop while the depth target remains unmet, and `depth_target_reached`
   when the target is met. A budget or route stop retains its own reason. When depth is
   the shallower line, the sweep uses its usual prefix condensation schedule.
