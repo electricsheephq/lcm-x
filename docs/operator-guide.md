@@ -317,11 +317,11 @@ Expected signals:
 - ordinary skill discovery includes `hermes-lcm`; plugin-qualified explicit
   loading is `hermes-lcm-x:hermes-lcm` on hosts that support plugin skills
 
-Example output for v0.31.4 from a host that registers all 16 tools and lists only LCM-X, with all three opt-in flags enabled:
+Example output for v0.31.5 from a host that registers all 16 tools and lists only LCM-X, with all three opt-in flags enabled:
 
 ```text
 Plugins (1):
-  ✓ hermes-lcm-x v0.31.4 (16 tools)
+  ✓ hermes-lcm-x v0.31.5 (16 tools)
 
 Provider Plugins:
   Context Engine: lcm-x
@@ -329,7 +329,11 @@ Provider Plugins:
 
 Older `v0.23.x` stable tags report `hermes-lcm v0.23.x (15 tools)` and
 engine `lcm`. Version text alone is not release proof; verify the loaded commit
-and tag. `0.31.4` is a patch release on
+and tag. `0.31.5` is a patch release on
+[v0.31.4](https://github.com/electricsheephq/lcm-x/releases/tag/v0.31.4); it was first tagged as `v0.31.5-rc1`. It changes
+compaction's summary-head skip and its no-leaf exit (#3360, #3382). Its rollback target is `v0.31.4` (see its release
+notes), and it adds no schema change.
+`0.31.4` is a patch release on
 [v0.31.3](https://github.com/electricsheephq/lcm-x/releases/tag/v0.31.3); it was first tagged as `v0.31.4-rc1`. It changes
 only `plugin.yaml`'s hook list. Its rollback target is `v0.31.3` (see its release notes), and it adds no schema change.
 `0.31.3` is a patch release on

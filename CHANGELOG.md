@@ -6,6 +6,13 @@ including the `v1.0.0-beta.*` prereleases, have none. GitHub Releases are publis
 
 ## Unreleased
 
+## v0.31.5 (the remaining summary-head stall shapes compact again)
+A patch release on v0.31.4.
+- The remaining summary-head shapes of the #3248 stall pass its skip, so a session stalled in one of them compacts
+  again (Refs #3360; #3423). Two shapes with the host's uid matching off or unavailable stay known issues.
+- A pass that publishes no leaf after a skipped summary head returns the cleaned replay, not the host's raw list
+  (Refs #3382; #3423).
+
 ## v0.31.4 (the plugin manifest lists every hook)
 
 A patch release on v0.31.3 that changes no code: one line of `plugin.yaml`, so that the Hermes plugin catalog can list

@@ -141,12 +141,12 @@ copy-paste setups per agent type. Externalization and temporal rollups are on by
 ## Project status
 
 This tree is
-[`v0.31.4`](https://github.com/electricsheephq/lcm-x/releases/tag/v0.31.4)
-(plugin `hermes-lcm-x`, engine `lcm-x`), a patch release on [`v0.31.3`](https://github.com/electricsheephq/lcm-x/releases/tag/v0.31.3),
-first tagged as the `v0.31.4-rc1` release candidate. The [releases page](https://github.com/electricsheephq/lcm-x/releases) marks the latest stable release.
-It changes no code: `plugin.yaml` now declares the `post_api_request` hook, so the Hermes plugin catalog can list
-the v0.31.x line (#3407). v0.31.3 carried one fix: a session that stopped compacting after a re-bind, with every
-pass refused for `selected leaf chunk lacks raw store lineage`, compacts again (#3248).
+[`v0.31.5`](https://github.com/electricsheephq/lcm-x/releases/tag/v0.31.5)
+(plugin `hermes-lcm-x`, engine `lcm-x`), a patch release on [`v0.31.4`](https://github.com/electricsheephq/lcm-x/releases/tag/v0.31.4),
+first tagged as the `v0.31.5-rc1` release candidate. The [releases page](https://github.com/electricsheephq/lcm-x/releases) marks the latest stable release.
+It carries one fix: the remaining summary-head shapes of the #3248 stall pass its skip, so a session stalled in one of
+them compacts again, and a pass that publishes no leaf after a skipped head returns the cleaned replay (#3360, #3382).
+v0.31.4 changed only `plugin.yaml`'s hook list (#3407); v0.31.3 fixed the first #3248 stall shape.
 See [project status](docs/project-status.md) for the release summary,
 the disclosed qualification decisions and current work.
 It requires Hermes 0.21.3 or newer (#1080). It carries
@@ -344,11 +344,11 @@ Expected signals:
 - the normal available-skills index includes `hermes-lcm`; current hosts can
   also resolve the explicit plugin-qualified skill `hermes-lcm-x:hermes-lcm`
 
-Example output for v0.31.4 from a host that registers all 16 tools and lists only LCM-X, with all three opt-in flags enabled:
+Example output for v0.31.5 from a host that registers all 16 tools and lists only LCM-X, with all three opt-in flags enabled:
 
 ```text
 Plugins (1):
-  ✓ hermes-lcm-x v0.31.4 (16 tools)
+  ✓ hermes-lcm-x v0.31.5 (16 tools)
 
 Provider Plugins:
   Context Engine: lcm-x
