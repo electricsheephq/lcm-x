@@ -200,6 +200,7 @@ class PlaceholderLedgerMixin:
         try:
             payload = json.dumps(ordered_hashes)
             with self._ingest_evidence():
+                self._store._sync_ingest_prelock()
                 self._store.write_metadata_json(keys, payload)
         except Exception as exc:
             self._raise_ingest_busy(exc)
@@ -262,8 +263,10 @@ class PlaceholderLedgerMixin:
             # skip_unchanged avoids the fsync commit (under synchronous=FULL) when
             # the stored value already matches; this runs on every ingest.
             with self._ingest_evidence():
+                self._store._sync_ingest_prelock()
                 self._store.write_metadata_json(count_keys, serialized, skip_unchanged=True)
         except Exception as exc:
+            self._store._ingest_prelock_write_failed(exc)
             self._raise_ingest_busy(exc)
             logger.debug("LCM ignored placeholder count metadata write failed", exc_info=True)
 
@@ -325,8 +328,10 @@ class PlaceholderLedgerMixin:
             # Skip the write (and its fsync commit) when unchanged; see the counts
             # writer above for rationale.
             with self._ingest_evidence():
+                self._store._sync_ingest_prelock()
                 self._store.write_metadata_json(ordinal_keys, serialized, skip_unchanged=True)
         except Exception as exc:
+            self._store._ingest_prelock_write_failed(exc)
             self._raise_ingest_busy(exc)
             logger.debug("LCM ignored placeholder ordinal metadata write failed", exc_info=True)
 
@@ -504,7 +509,8 @@ class PlaceholderLedgerMixin:
         try:
             payload = json.dumps(normalized)
             self._store.write_metadata_json(keys, payload)
-        except Exception:
+        except Exception as exc:
+            self._store._ingest_prelock_write_failed(exc)
             logger.debug("LCM ignored-dependent reply metadata write failed", exc_info=True)
 
     def _load_generated_ignored_dependent_reply_hashes(self) -> set[str]:
@@ -584,6 +590,8 @@ class PlaceholderLedgerMixin:
         self,
         messages: List[Dict[str, Any]],
         records: list[dict[str, str]],
+        *,
+        paired_host_view: Optional[List[Dict[str, Any]]] = None,
     ) -> List[Dict[str, Any]]:
         if not records or not messages:
             return messages
@@ -606,6 +614,29 @@ class PlaceholderLedgerMixin:
                     break
                 drop_from = idx
                 idx -= 1
+            if paired_host_view is not None and any(row.get("role") == "tool" for row in messages[drop_from:]):
+                # Sanitation on this exit inserts no stubs, so never trim a
+                # tool result: keep the suffix through its last result.
+                idx = max(i for i in range(drop_from, len(messages)) if messages[i].get("role") == "tool")
+                drop_from = idx + 1
+                if len(paired_host_view) == len(messages):
+                    # The base kept the host result group, including any
+                    # sibling replaced by an ignore placeholder on ingest.
+                    def in_group(row):
+                        if row.get("role") == "tool" or self._is_api_only_assistant_message(row):
+                            return True
+                        return (row.get("role") == "assistant" and not row.get("tool_calls")
+                                and not (text_content_for_pattern_matching(row.get("content")) or "").strip())
+                    kept = messages[:drop_from]
+                    while idx >= 0 and in_group(kept[idx]):
+                        replay, original = kept[idx], paired_host_view[idx]
+                        if (replay.get("role") == original.get("role") == "tool"
+                                and replay.get("tool_call_id") == original.get("tool_call_id")
+                                and replay.get("content") == self._ignored_active_replay_placeholder(
+                                    text_content_for_pattern_matching(original.get("content")) or "")):
+                            kept[idx] = original
+                        idx -= 1
+                    return kept
             if drop_from == len(messages):
                 return messages
             return messages[:drop_from]

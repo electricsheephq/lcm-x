@@ -35,6 +35,9 @@ logger = logging.getLogger(__name__)
 # if the original builder returns late, so a generous lease only costs a
 # possible redundant rebuild, never a wrong publish.
 _BUILD_LEASE_SECONDS = 900
+# Store the one post-compaction retry alongside the opaque source digest.
+CATCHUP_FINGERPRINT_PREFIX = "catchup:"
+CATCHUP_FINGERPRINT_GLOB = CATCHUP_FINGERPRINT_PREFIX + "*"
 
 
 class RollupBuildToken(NamedTuple):
@@ -49,6 +52,9 @@ class RollupBuildToken(NamedTuple):
     rollup_id: int
     generation: int
     nonce: str = ""
+    summary: str | None = None
+    token_count: int | None = None
+    source_fingerprint: str | None = None
 
 
 class RollupStore:
@@ -142,7 +148,7 @@ class RollupStore:
             "token_count": row["token_count"],
             "status": row["status"],
             "built_at": row["built_at"],
-            "source_fingerprint": row["source_fingerprint"],
+            "source_fingerprint": (row["source_fingerprint"] or "").removeprefix(CATCHUP_FINGERPRINT_PREFIX) or None,
             "error": row["error"],
             "generation": int(row["generation"] or 0),
             "source_node_ids": [int(source_row["node_id"]) for source_row in source_rows],
@@ -165,8 +171,10 @@ class RollupStore:
         return self._row_to_rollup(row)
 
     def upsert_building(
-        self, period_kind: str, period_start: str, scope: str
-    ) -> RollupBuildToken:
+        self, period_kind: str, period_start: str, scope: str, *,
+        attempt_cutoff: str | None = None,
+        catchup: bool = False,
+    ) -> RollupBuildToken | None:
         """Claim a build lease, returning the row id and its NEW generation.
 
         The claim is itself a compare-and-set: re-claiming an existing row
@@ -177,16 +185,20 @@ class RollupStore:
         ``lease_expires_at`` is stamped so a crashed builder's row can later be
         reclaimed by :meth:`reclaim_stale_building`.
 
-        The claim deliberately does NOT clear ``lcm_rollup_sources``: the prior
-        last-known-good lineage stays queryable until :meth:`mark_ready` swaps it
+        Automatic claims supply a cutoff. A regular claim reserves one
+        post-compaction retry if later publication stales it inside the
+        cooldown. The operator claims without a cutoff.
+
+        The claim keeps the published text, fingerprint and lineage. The prior
+        lineage stays queryable until :meth:`mark_ready` swaps it
         (sources-replace + ``status = 'ready'`` in one transaction). Clearing at
-        claim opened a purge/deletion race — a concurrent purge-by-node queried
+        claim once opened a purge/deletion race: the purge-by-node path (since removed) queried
         the affected rollups, found ZERO sources (lineage already cleared) and so
         did not re-stale, letting the in-flight build publish deleted-node
         content as ``ready`` (maintainer #387 A2).
         """
         with self._write_transaction():
-            self._conn.execute(
+            claim = self._conn.execute(
                 """
                 INSERT INTO lcm_rollups(
                     period_kind, period_start, scope, status, built_at,
@@ -200,25 +212,47 @@ class RollupStore:
                     lease_expires_at = excluded.lease_expires_at,
                     lease_nonce = excluded.lease_nonce,
                     failed_at = NULL,
-                    source_fingerprint = NULL,
                     error = NULL
+                WHERE ? IS NULL OR (
+                    lcm_rollups.status IN ('stale', 'failed')
+                    AND (
+                        (? = 0 AND (lcm_rollups.built_at IS NULL OR lcm_rollups.built_at <= ?))
+                        OR (? AND lcm_rollups.status = 'stale' AND lcm_rollups.failed_at IS NULL
+                            AND lcm_rollups.built_at > ? AND lcm_rollups.source_fingerprint GLOB ?)
+                    )
+                )
                 """,
                 (
                     period_kind, period_start, scope, self._now(),
                     self._lease_deadline(), uuid.uuid4().hex,
+                    attempt_cutoff, catchup, attempt_cutoff,
+                    catchup, attempt_cutoff, CATCHUP_FINGERPRINT_GLOB,
                 ),
             )
+            if claim.rowcount == 0:
+                return None
             row = self._conn.execute(
                 """
-                SELECT rollup_id, generation, lease_nonce
+                SELECT rollup_id, generation, lease_nonce, summary, token_count,
+                       source_fingerprint
                 FROM lcm_rollups
                 WHERE period_kind = ? AND period_start = ? AND scope = ?
                 """,
                 (period_kind, period_start, scope),
             ).fetchone()
             rollup_id = int(row["rollup_id"])
+            digest = (row["source_fingerprint"] or "").removeprefix(CATCHUP_FINGERPRINT_PREFIX)
+            catchup_available = attempt_cutoff is not None and not catchup
+            fingerprint = CATCHUP_FINGERPRINT_PREFIX + digest if catchup_available else (digest or None)
+            # Consume an early retry in the transaction that takes the lease.
+            if fingerprint != row["source_fingerprint"]:
+                self._conn.execute(
+                    "UPDATE lcm_rollups SET source_fingerprint = ? WHERE rollup_id = ?",
+                    (fingerprint, rollup_id),
+                )
         return RollupBuildToken(
-            rollup_id, int(row["generation"] or 0), str(row["lease_nonce"] or "")
+            rollup_id, int(row["generation"] or 0), str(row["lease_nonce"] or ""),
+            row["summary"], row["token_count"], digest or None,
         )
 
     def mark_ready(
@@ -245,6 +279,9 @@ class RollupStore:
         """
         unique_source_ids = list(dict.fromkeys(int(node_id) for node_id in source_node_ids))
         with self._write_transaction():
+            # Reserve the main database writer before source validation opens a
+            # read snapshot. A deferred read-to-write upgrade can skip the busy timeout.
+            self._conn.execute("BEGIN IMMEDIATE")
             owned = self._conn.execute(
                 """
                 SELECT period_kind, period_start, scope FROM lcm_rollups
@@ -353,7 +390,8 @@ class RollupStore:
                 """
                 UPDATE lcm_rollups
                 SET summary = ?, token_count = ?, status = 'ready', built_at = ?,
-                    source_fingerprint = ?, error = NULL, failed_at = NULL,
+                    source_fingerprint = CASE WHEN source_fingerprint GLOB ? THEN ? ELSE ? END,
+                    error = NULL, failed_at = NULL,
                     lease_expires_at = NULL, lease_nonce = ''
                 WHERE rollup_id = ? AND generation = ? AND lease_nonce = ?
                   AND status = 'building'
@@ -362,7 +400,7 @@ class RollupStore:
                     canonical_text(summary),
                     int(token_count),
                     self._now(),
-                    fingerprint,
+                    CATCHUP_FINGERPRINT_GLOB, CATCHUP_FINGERPRINT_PREFIX + fingerprint, fingerprint,
                     int(token.rollup_id),
                     int(token.generation),
                     str(token.nonce),
@@ -471,34 +509,6 @@ class RollupStore:
             )
         return int(cur.rowcount or 0)
 
-    def upsert_stale(self, period_kind: str, period_start: str, scope: str) -> int:
-        """Durably seed a single ``stale`` row for one period.
-
-        Used by ``/lcm rollups rebuild`` to queue every requested target before
-        the per-pass build budget is applied, so unattempted targets remain
-        durably ``stale`` (not absent) and get built by later maintenance. Does
-        not disturb a row that is currently ``building``.
-        """
-        targets = self._expand_stale_targets([(period_kind, period_start, scope)])
-        with self._write_transaction():
-            affected = 0
-            for target_kind, target_start, target_scope in targets:
-                cur = self._conn.execute(
-                    """
-                    INSERT INTO lcm_rollups(period_kind, period_start, scope, status)
-                    VALUES(?, ?, ?, 'stale')
-                    ON CONFLICT(period_kind, period_start, scope) DO UPDATE SET
-                        status = 'stale',
-                        generation = lcm_rollups.generation + 1,
-                        lease_expires_at = NULL,
-                        lease_nonce = ''
-                    WHERE lcm_rollups.status != 'building'
-                    """,
-                    (target_kind, target_start, target_scope),
-                )
-                affected += int(cur.rowcount or 0)
-        return affected
-
     @classmethod
     def _expand_stale_targets(
         cls, targets: Sequence[tuple[str, str, str]]
@@ -528,14 +538,17 @@ class RollupStore:
         a mid-batch failure leave some targets seeded and others absent (e.g. a
         missing month with no row); seeding them together makes the batch
         atomic — a failure on any target rolls the whole seed back so no target
-        is left half-queued (maintainer #391 D2). Per-target semantics match
-        :meth:`upsert_stale`: a currently-``building`` row is left untouched, and
-        a conflicting seed advances ``generation`` to supersede an in-flight
-        build.
+        is left half-queued (maintainer #391 D2). For each target, a
+        currently-``building`` row is left untouched; any other existing row is
+        re-staled with ``generation`` advanced, which invalidates any older
+        build token for that row. Explicitly requested periods also lose their
+        fingerprint so a later maintenance pass rebuilds them with the current
+        summarizer. Implicit week and month targets retain their fingerprints.
         """
         rows = self._expand_stale_targets(targets)
         if not rows:
             return 0
+        requested = set(targets)
         affected = 0
         with self._write_transaction():
             for period_kind, period_start, scope in rows:
@@ -546,14 +559,29 @@ class RollupStore:
                     ON CONFLICT(period_kind, period_start, scope) DO UPDATE SET
                         status = 'stale',
                         generation = lcm_rollups.generation + 1,
+                        source_fingerprint = CASE WHEN ? THEN NULL
+                            ELSE lcm_rollups.source_fingerprint END,
                         lease_expires_at = NULL,
                         lease_nonce = ''
                     WHERE lcm_rollups.status != 'building'
                     """,
-                    (period_kind, period_start, scope),
+                    (period_kind, period_start, scope, (period_kind, period_start, scope) in requested),
                 )
                 affected += int(cur.rowcount or 0)
         return affected
+
+    def seed_missing(self, targets: Sequence[tuple[str, str, str]]) -> None:
+        """Create only absent requested periods, preserving concurrent builds."""
+        if targets:
+            with self._write_transaction():
+                self._conn.executemany(
+                    """
+                    INSERT INTO lcm_rollups(period_kind, period_start, scope, status)
+                    VALUES(?, ?, ?, 'stale')
+                    ON CONFLICT(period_kind, period_start, scope) DO NOTHING
+                    """,
+                    targets,
+                )
 
     def defer_incomplete(self, token: RollupBuildToken, reason: str) -> bool:
         """Release a claimed aggregate build back to ``stale`` with a reason.
@@ -753,91 +781,6 @@ class RollupStore:
             (period_kind, start, end, scope),
         ).fetchall()
         return [self._row_to_rollup(row) for row in rows]
-
-    def get_cursor(self, period_kind: str, scope: str = "") -> str | None:
-        row = self._conn.execute(
-            "SELECT last_build_cursor FROM lcm_rollup_state WHERE period_kind = ? AND scope = ?",
-            (period_kind, scope),
-        ).fetchone()
-        return str(row["last_build_cursor"]) if row and row["last_build_cursor"] is not None else None
-
-    def set_cursor(
-        self,
-        period_kind: str,
-        cursor: str | None,
-        scope: str = "",
-        *,
-        built_at: str | None = None,
-    ) -> None:
-        with self._write_transaction():
-            self._conn.execute(
-                """
-                INSERT INTO lcm_rollup_state(period_kind, scope, last_build_cursor, last_built_at)
-                VALUES(?, ?, ?, ?)
-                ON CONFLICT(period_kind, scope) DO UPDATE SET
-                    last_build_cursor = excluded.last_build_cursor,
-                    last_built_at = excluded.last_built_at
-                """,
-                (period_kind, scope, cursor, built_at or self._now()),
-            )
-
-    def purge_rollups_for_sources(self, node_ids: Sequence[int]) -> int:
-        """Invalidate rollups built from now-purged source nodes.
-
-        The affected periods are re-seeded ``stale`` (generation advanced, so an
-        in-flight build cannot publish purged content) rather than hard-deleted:
-        a deleted row at/before the build cursor would leave the cursor advanced
-        with no pending row, so the window would never be rebuilt. Re-staling
-        leaves a durable pending row that maintenance rebuilds from whatever
-        sources remain (or clears via :meth:`resolve_no_source` if none do). The
-        rollups' stale source rows are dropped and repopulated on rebuild.
-        Returns the number of periods re-staled.
-        """
-        unique_node_ids = list(dict.fromkeys(int(node_id) for node_id in node_ids))
-        if not unique_node_ids:
-            return 0
-        with self._write_transaction():
-            self._conn.execute(
-                "CREATE TEMP TABLE IF NOT EXISTS lcm_rollup_purge_nodes "
-                "(node_id INTEGER PRIMARY KEY) WITHOUT ROWID"
-            )
-            self._conn.execute("DELETE FROM temp.lcm_rollup_purge_nodes")
-            self._conn.executemany(
-                "INSERT INTO temp.lcm_rollup_purge_nodes(node_id) VALUES(?)",
-                ((node_id,) for node_id in unique_node_ids),
-            )
-            cur = self._conn.execute(
-                """
-                UPDATE lcm_rollups
-                SET status = 'stale',
-                    generation = generation + 1,
-                    summary = NULL,
-                    token_count = NULL,
-                    source_fingerprint = NULL,
-                    error = NULL,
-                    lease_expires_at = NULL,
-                    lease_nonce = ''
-                WHERE rollup_id IN (
-                    SELECT source.rollup_id
-                    FROM lcm_rollup_sources source
-                    JOIN temp.lcm_rollup_purge_nodes purged
-                      ON purged.node_id = source.node_id
-                )
-                """,
-            )
-            affected = int(cur.rowcount or 0)
-            self._conn.execute(
-                """
-                DELETE FROM lcm_rollup_sources
-                WHERE rollup_id IN (
-                    SELECT source.rollup_id
-                    FROM lcm_rollup_sources source
-                    JOIN temp.lcm_rollup_purge_nodes purged
-                      ON purged.node_id = source.node_id
-                )
-                """
-            )
-        return affected
 
     def close(self) -> None:
         conn = getattr(self, "_conn", None)

@@ -11,10 +11,10 @@ from enum import Enum
 # Arguments remain part of the path except for preset show.
 READ_LCM_SUBCOMMANDS = frozenset({
     "status", "help", "doctor clean", "doctor clean lifecycle", "doctor source",
-    "doctor retention", "rotate", "rollups", "preset show", "preset suggest",
+    "doctor dedupe", "doctor retention", "rotate", "rollups", "preset show", "preset suggest",
 })
 WRITE_LCM_SUBCOMMANDS = frozenset({
-    "doctor", "doctor clean apply", "doctor clean lifecycle apply",
+    "doctor", "doctor clean apply", "doctor clean lifecycle apply", "doctor dedupe mark",
     "doctor repair", "doctor repair apply", "doctor repair level3",
     "doctor repair level3 apply", "doctor repair stuck-window",
     "doctor repair stuck-window apply", "doctor repair schema-stamp",

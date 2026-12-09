@@ -19,12 +19,13 @@ ROUTES = (
     Route(("status",), "_status_text"),
     Route(("doctor",), "_doctor_text"),
     Route(("doctor", "clean"), "_doctor_clean_text"),
-    Route(("doctor", "repair"), "_doctor_repair_text"),
     Route(("doctor", "source"), "_doctor_source_text"),
     Route(("doctor", "retention"), "_doctor_retention_text"),
     Route(("doctor", "clean", "apply"), "_doctor_clean_apply_text"),
     Route(("doctor", "clean", "lifecycle"), "_doctor_clean_lifecycle_text"),
     Route(("doctor", "clean", "lifecycle", "apply"), "_doctor_clean_lifecycle_apply_text"),
+    Route(("doctor", "dedupe"), "_doctor_dedupe_text"),
+    Route(("doctor", "dedupe", "mark"), "_doctor_dedupe_mark_text"),
     Route(("doctor", "repair", "apply"), "_doctor_repair_apply_text"),
     Route(("doctor", "repair", "stuck-window"), "_doctor_repair_stuck_window_text"),
     Route(("doctor", "repair", "stuck-window", "apply"), "_doctor_repair_stuck_window_apply_text"),
@@ -32,6 +33,7 @@ ROUTES = (
     Route(("doctor", "repair", "level3", "apply"), "_doctor_repair_level3_apply_text"),
     Route(("doctor", "repair", "schema-stamp"), "_doctor_repair_schema_stamp_text"),
     Route(("doctor", "repair", "schema-stamp", "apply"), "_doctor_repair_schema_stamp_apply_text"),
+    Route(("doctor", "repair"), "_doctor_repair_dispatch", "tail"),
     Route(("doctor", "source", "apply"), "_doctor_source_apply_text"),
     Route(("backup",), "_backup_text"),
     Route(("rotate",), "_rotate_text"),
@@ -50,7 +52,8 @@ FALLBACK_HELP = {
         "`/lcm doctor` currently supports `clean`, `clean apply`, `clean lifecycle`, "
         "`clean lifecycle apply`, `repair`, `repair apply`, `repair schema-stamp`, "
         "`repair schema-stamp apply`, `source`, `source apply`, and `retention` as "
-        "extra subcommands, plus `repair level3`, `repair level3 apply`, and `repair stuck-window [apply]`."
+        "extra subcommands, plus `repair level3`, `repair level3 apply`, `repair stuck-window [apply]`, `dedupe`, and `dedupe mark`. "
+        "Use `repair event-index` to preview or `repair event-index apply` to build the event-time index."
     ),
     "backup": "`/lcm backup` does not accept extra arguments.",
     "rotate": "`/lcm rotate` accepts an optional `apply` subcommand.",

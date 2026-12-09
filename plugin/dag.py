@@ -20,6 +20,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence
 
+from .day_sources import missing_schema
 from .db_bootstrap import (
     ExternalContentFtsSpec,
     add_column_if_missing,
@@ -51,7 +52,14 @@ from .search_query import (
     sanitize_like_query,
     should_apply_directness_rank_adjustment,
 )
-from .store import _normalize_source_value, _UNKNOWN_SOURCE, _legacy_blank_source_clause
+from .store import (
+    _EVENT_REFRESH_KEY_PREFIX,
+    _UNKNOWN_SOURCE,
+    _legacy_blank_source_clause,
+    _message_event_time_sql,
+    _normalize_source_value,
+    _record_event_refresh,
+)
 from .sqlite_session import ConnectionPolicy, open_connection
 from .sqlite_util import _run_sqlite_write_with_snapshot_retry
 from .summary_prefix import summary_coverage_end
@@ -169,14 +177,32 @@ _NODE_COLUMNS = (
 )
 _NODE_SELECT = ", ".join(_NODE_COLUMNS)
 _NODE_SELECT_N = ", ".join(f"n.{column}" for column in _NODE_COLUMNS)
+_NODE_SELECT_WITHOUT_EVENT_SPAN = ", ".join(
+    f"NULL AS {column}" if column in {"earliest_at", "latest_at"} else f"n.{column}"
+    for column in _NODE_COLUMNS
+)
+
+
+class CondensationPublicationRejected(RuntimeError):
+    """The selected summary sources no longer support publication."""
+
+    def __init__(self, reason: str):
+        super().__init__(reason)
+        self.reason = reason
 
 
 class SummaryDAG:
     """SQLite-backed DAG of summary nodes."""
 
     DELETE_SESSION_SCOPE_TABLE = _DELETE_SESSION_SCOPE_TABLE
+    _search_node_select = _NODE_SELECT_N
+    _search_recency_sql = "COALESCE(n.latest_at, n.created_at)"
+    _search_earliest_sql = "COALESCE(n.earliest_at, n.latest_at, n.created_at)"
+    _search_latest_sql = "COALESCE(n.latest_at, n.earliest_at, n.created_at)"
+    _bounded_search_projection: tuple[str, str] | None = None
 
-    def __init__(self, db_path: str | Path):
+    def __init__(self, db_path: str | Path, *, event_time_dates: bool = True):
+        self._event_time_dates = event_time_dates
         self.db_path = Path(db_path)
         self._conn: Optional[sqlite3.Connection] = None
         self._db_lock = threading.RLock()
@@ -228,8 +254,10 @@ class SummaryDAG:
             CREATE INDEX IF NOT EXISTS idx_nodes_session_depth_node
                 ON summary_nodes(session_id, depth, node_id);
 
-            -- #441: a sidecar, not a summary_nodes column, because older builds
-            -- decode rows by position after a rollback.
+            -- #441 kept provenance in a sidecar for positional readers.
+            -- The appended event-span columns affect relevance and hybrid search
+            -- in v0.28.1 and v0.29.0, which decode event_earliest_at as rank.
+            -- v0.30.0 and later select summary columns by name.
             CREATE TABLE IF NOT EXISTS summary_node_provenance (
                 node_id INTEGER PRIMARY KEY,
                 escalation_level INTEGER NOT NULL,
@@ -261,6 +289,22 @@ class SummaryDAG:
         add_column_if_missing(
             self._conn, columns, "latest_at",
             "ALTER TABLE summary_nodes ADD COLUMN latest_at REAL",
+        )
+        add_column_if_missing(
+            self._conn, columns, "event_earliest_at",
+            "ALTER TABLE summary_nodes ADD COLUMN event_earliest_at REAL",
+        )
+        add_column_if_missing(
+            self._conn, columns, "event_latest_at",
+            "ALTER TABLE summary_nodes ADD COLUMN event_latest_at REAL",
+        )
+        add_column_if_missing(
+            self._conn, columns, "event_span_state",
+            "ALTER TABLE summary_nodes ADD COLUMN event_span_state TEXT",
+        )
+        self._conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_nodes_session_event_latest "
+            "ON summary_nodes(session_id, event_latest_at)"
         )
         self._conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_nodes_session_latest ON summary_nodes(session_id, latest_at, created_at)"
@@ -300,23 +344,36 @@ class SummaryDAG:
                 raise RuntimeError("SummaryDAG connection is closed")
 
             def insert_node() -> int:
+                # Reserve the write lock before reading lineage on this connection.
+                if not conn.in_transaction:
+                    conn.execute("BEGIN IMMEDIATE")
+                source_ids = json.dumps(node.source_ids)
+                try:
+                    event_span = self._publication_event_span(conn, node, source_ids)
+                except sqlite3.OperationalError as error:
+                    if not missing_schema(error):
+                        raise
+                    # A standalone DAG can publish before MessageStore creates or upgrades its table.
+                    event_span = (None, None, None)
                 cur = conn.execute(
                     """INSERT INTO summary_nodes
                        (session_id, depth, summary, token_count, source_token_count,
-                        source_ids, source_type, created_at, earliest_at, latest_at, expand_hint)
-                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                        source_ids, source_type, created_at, earliest_at, latest_at, expand_hint,
+                        event_earliest_at, event_latest_at, event_span_state)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                     (
                         node.session_id,
                         node.depth,
                         canonical_text(node.summary),
                         node.token_count,
                         node.source_token_count,
-                        json.dumps(node.source_ids),
+                        source_ids,
                         node.source_type,
                         node.created_at or time.time(),
                         node.earliest_at,
                         node.latest_at,
                         canonical_text(node.expand_hint) if node.expand_hint is not None else None,
+                        *event_span,
                     ),
                 )
                 if cur.lastrowid is None:
@@ -339,6 +396,71 @@ class SummaryDAG:
                 operation_name="summary_dag.add_node",
             )
             return node.node_id
+
+    @staticmethod
+    def _publication_event_span(
+        conn: sqlite3.Connection, node: SummaryNode, source_ids: str,
+    ) -> tuple[float | None, float | None, str | None]:
+        pending = (None, None, None)
+        if not node.source_ids:
+            return pending
+        expected = len(set(node.source_ids))
+        if node.source_type == "nodes":
+            first, last, found, ready, exact = conn.execute(
+                """SELECT MIN(event_earliest_at), MAX(event_latest_at), COUNT(*),
+                          COUNT(event_span_state), COUNT(CASE WHEN event_span_state = 'exact' THEN 1 END)
+                   FROM summary_nodes WHERE node_id IN (SELECT value FROM json_each(?))""",
+                (source_ids,),
+            ).fetchone()
+            if ready != found:
+                return pending
+            return first, last, "exact" if exact == expected else "partial"
+        if node.source_type == "messages":
+            sql = ("SELECT MIN({stamp}), MAX({stamp}), COUNT(*) FROM messages "
+                   "WHERE store_id IN (SELECT value FROM json_each(?))")
+            # Summary event spans are computed regardless of the date switch (#3333).
+            try:
+                first, last, found = conn.execute(
+                    sql.format(stamp=_message_event_time_sql(enabled=True)), (source_ids,),
+                ).fetchone()
+            except sqlite3.OperationalError as error:
+                if str(error) != "no such column: observed_at":
+                    raise
+                first, last, found = conn.execute(
+                    sql.format(stamp=_message_event_time_sql(enabled=True, has_observed_at=False)), (source_ids,),
+                ).fetchone()
+            if found:
+                return first, last, "exact" if found == expected else "partial"
+        return pending
+
+    @staticmethod
+    def validate_condensation_sources(conn: sqlite3.Connection, node: SummaryNode, node_id: int) -> None:
+        """Recheck the source set in the transaction that inserted the new parent."""
+        source_ids = json.dumps(node.source_ids)
+        depths = conn.execute(
+            """SELECT source.depth
+               FROM json_each(?) AS selected
+               LEFT JOIN summary_nodes AS source
+                 ON source.node_id = selected.value AND source.node_id != ?
+                AND source.session_id = ?""",
+            (source_ids, node_id, node.session_id),
+        ).fetchall()
+        if any(row[0] is None for row in depths):
+            raise CondensationPublicationRejected("source_missing")
+        if any(row[0] != node.depth - 1 for row in depths):
+            raise CondensationPublicationRejected("source_wrong_depth")
+        claimed = conn.execute(
+            """SELECT 1
+               FROM summary_nodes AS parent INDEXED BY idx_nodes_session_depth,
+                    json_each(parent.source_ids) AS edge
+               WHERE parent.session_id = ? AND parent.depth = ?
+                 AND parent.node_id != ? AND parent.source_type = 'nodes'
+                 AND CAST(edge.value AS INTEGER) IN (SELECT value FROM json_each(?))
+               LIMIT 1""",
+            (node.session_id, node.depth, node_id, source_ids),
+        ).fetchone()
+        if claimed is not None:
+            raise CondensationPublicationRejected("source_already_claimed")
 
     @staticmethod
     def stage_delete_session_scope(
@@ -464,13 +586,17 @@ class SummaryDAG:
         Used for /new carry-over where retained summaries should become part of
         the fresh session while preserving node IDs and node-to-node links.
         """
-        with self._db_lock:
-            cur = self._conn.execute(
+        with self._db_lock, self._conn:
+            moved = self._conn.execute(
                 "UPDATE summary_nodes SET session_id = ? WHERE session_id = ?",
                 (new_session_id, old_session_id),
-            )
-            moved = cur.rowcount
-            self._conn.commit()
+            ).rowcount
+            if old_session_id != new_session_id:
+                old_key = _EVENT_REFRESH_KEY_PREFIX + old_session_id
+                row = self._conn.execute("SELECT value FROM metadata WHERE key = ?", (old_key,)).fetchone()
+                if row is not None:
+                    _record_event_refresh(self._conn, new_session_id, int(row[0]))
+                    self._conn.execute("DELETE FROM metadata WHERE key = ?", (old_key,))
         return moved
 
     # -- Read ---------------------------------------------------------------
@@ -501,16 +627,6 @@ class SummaryDAG:
                     (session_id, limit),
                 ).fetchall()
         return [self._row_to_node(r) for r in rows]
-
-    def count_at_depth(self, session_id: str, depth: int) -> int:
-        """Count nodes at a specific depth for a session."""
-        with self._db_lock:
-            row = self._conn.execute(
-                """SELECT COUNT(*) FROM summary_nodes
-                   WHERE session_id = ? AND depth = ?""",
-                (session_id, depth),
-            ).fetchone()
-        return row[0] if row else 0
 
     def get_session_node_count(self, session_id: str) -> int:
         """Count summary nodes for a session without loading node rows."""
@@ -647,11 +763,31 @@ class SummaryDAG:
 
     # -- Search -------------------------------------------------------------
 
+    def _summary_search_projection(self, time_bounded: bool) -> tuple[str, str]:
+        if time_bounded and self._bounded_search_projection is not None:
+            return self._bounded_search_projection
+        return self._search_node_select, self._search_recency_sql
+
+    def _summary_search_overlap(
+        self, time_from: float | None, time_to: float | None,
+    ) -> tuple[list[str], list[float]]:
+        clauses: list[str] = []
+        params: list[float] = []
+        if time_to is not None:
+            clauses.append(f"{self._search_earliest_sql} <= ?")
+            params.append(time_to)
+        if time_from is not None:
+            clauses.append(f"{self._search_latest_sql} >= ?")
+            params.append(time_from)
+        return clauses, params
+
     def search(self, query: str, session_id: str | None = None,
                limit: int = 20, sort: str | None = None,
                source: str | None = None, *,
                agent_operators: bool = False,
-               allow_operators: bool = False) -> List[SummaryNode]:
+               allow_operators: bool = False,
+               time_from: float | None = None,
+               time_to: float | None = None) -> List[SummaryNode]:
         """FTS5 search across summary nodes.
 
         Retrieval contract:
@@ -661,6 +797,9 @@ class SummaryDAG:
         - ``source`` filters summaries by descendant raw-message lineage, not by
           session-level source presence
         - mixed-source nodes may match more than one ``source`` filter
+        - ``time_from`` and ``time_to`` require overlap with the inclusive
+          covered event span. A missing endpoint uses the other endpoint, then
+          ``created_at`` if neither is available.
         """
         safe_query = sanitize_fts5_query(query, agent_operators=agent_operators, allow_operators=allow_operators)
         syntax_retried = False
@@ -671,9 +810,15 @@ class SummaryDAG:
         # NOT one of those: it sanitizes to a term form the index answers, so it
         # stays on the FTS path (F31 §3).
         if requires_like_fallback(query, safe_query):
-            return self._search_like(query, session_id=session_id, limit=limit, sort=sort, source=source)
+            return self._search_like(
+                query, session_id=session_id, limit=limit, sort=sort, source=source,
+                time_from=time_from, time_to=time_to,
+            )
 
-        order_by = _build_search_order_by(sort, "COALESCE(n.latest_at, n.created_at)")
+        overlap_clauses, overlap_params = self._summary_search_overlap(time_from, time_to)
+        overlap_sql = "".join(f" AND {clause}" for clause in overlap_clauses)
+        node_select, recency_sql = self._summary_search_projection(bool(overlap_clauses))
+        order_by = _build_search_order_by(sort, recency_sql)
         fetch_limit = compute_search_fetch_limit(limit, terms, phrases)
         candidate_cap = compute_search_candidate_cap(limit)
         apply_directness_adjustment = should_apply_directness_rank_adjustment(terms, phrases)
@@ -687,19 +832,19 @@ class SummaryDAG:
                 with self._db_lock:
                     if session_id is not None:
                         rows = self._conn.execute(
-                            f"""SELECT {_NODE_SELECT_N}, rank as search_rank FROM nodes_fts fts
+                            f"""SELECT {node_select}, rank as search_rank FROM nodes_fts fts
                                JOIN summary_nodes n ON n.node_id = fts.rowid
-                               WHERE nodes_fts MATCH ? AND n.session_id = ?
+                               WHERE nodes_fts MATCH ? AND n.session_id = ?{overlap_sql}
                                ORDER BY {order_by} LIMIT ? OFFSET ?""",
-                            (safe_query, session_id, fetch_limit, offset),
+                            (safe_query, session_id, *overlap_params, fetch_limit, offset),
                         ).fetchall()
                     else:
                         rows = self._conn.execute(
-                            f"""SELECT {_NODE_SELECT_N}, rank as search_rank FROM nodes_fts fts
+                            f"""SELECT {node_select}, rank as search_rank FROM nodes_fts fts
                                JOIN summary_nodes n ON n.node_id = fts.rowid
-                               WHERE nodes_fts MATCH ?
+                               WHERE nodes_fts MATCH ?{overlap_sql}
                                ORDER BY {order_by} LIMIT ? OFFSET ?""",
-                            (safe_query, fetch_limit, offset),
+                            (safe_query, *overlap_params, fetch_limit, offset),
                         ).fetchall()
                 scanned_rows += len(rows)
             except sqlite3.Error as exc:
@@ -710,7 +855,10 @@ class SummaryDAG:
                     results.clear()
                     continue
                 logger.warning("FTS node search failed, falling back to LIKE: %s", exc)
-                return self._search_like(query, session_id=session_id, limit=limit, sort=sort, source=source)
+                return self._search_like(
+                    query, session_id=session_id, limit=limit, sort=sort, source=source,
+                    time_from=time_from, time_to=time_to,
+                )
 
             raw_nodes = [self._row_to_node(r) for r in rows]
             for node in raw_nodes:
@@ -749,7 +897,9 @@ class SummaryDAG:
 
     def _search_like(self, query: str, session_id: str | None = None,
                      limit: int = 20, sort: str | None = None,
-                     source: str | None = None) -> List[SummaryNode]:
+                     source: str | None = None, *,
+                     time_from: float | None = None,
+                     time_to: float | None = None) -> List[SummaryNode]:
         # LIKE keeps every character the index cannot spell (emoji, punctuation)
         # because substring matching is the only way to find those rows.
         safe_query = sanitize_like_query(query)
@@ -769,6 +919,10 @@ class SummaryDAG:
             like_clauses.append("summary LIKE ? ESCAPE '\\'")
             args.append(f"%{escape_like(term)}%")
         where.append("(" + " OR ".join(like_clauses) + ")")
+        overlap_clauses, overlap_params = self._summary_search_overlap(time_from, time_to)
+        node_select, _ = self._summary_search_projection(bool(overlap_clauses))
+        where.extend(overlap_clauses)
+        args.extend(overlap_params)
         fetch_limit = compute_like_fallback_fetch_limit(limit, terms, phrases)
         base_args = list(args)
         collapse_risky_repeats = contains_risky_fts_ascii(query)
@@ -780,7 +934,7 @@ class SummaryDAG:
         while True:
             with self._db_lock:
                 rows = self._conn.execute(
-                    f"""SELECT {_NODE_SELECT} FROM summary_nodes
+                    f"""SELECT {node_select} FROM summary_nodes n
                         WHERE {' AND '.join(where)}
                         LIMIT ? OFFSET ?""",
                     [*base_args, fetch_limit, offset],
@@ -875,13 +1029,17 @@ class SummaryDAG:
         with self._db_lock:
             return summary_coverage_end(self._conn, node_ids, conversation_id=conversation_id, session_id=session_id)
 
-    def source_message_ids(self, node_id: int, *, limit: int) -> List[int]:
+    def source_message_ids(
+        self, node_id: int, *, limit: int,
+        since: float | None = None, until: float | None = None,
+    ) -> List[int]:
         """Resolve a node to the store_ids of the messages underneath it.
 
         Walks ``source_ids`` down through nested nodes to the ``messages`` leaves,
         so a derived (depth > 0) node resolves to real rows rather than to the
         child nodes it was built from. Ordered by store_id and bounded by
         ``limit`` so a node summarizing a long session cannot flood a caller.
+        Inclusive bounds filter message dates before the limit.
 
         A node's own summary text is generated prose and is never a citation for
         these rows; this is the lineage link, used to let the source MESSAGES be
@@ -889,8 +1047,22 @@ class SummaryDAG:
         """
         if limit <= 0:
             return []
-        with self._db_lock:
-            rows = self._conn.execute(
+        time_filters = []
+        args = [node_id]
+        if since is not None or until is not None:
+            has_observed_at = self._event_time_dates and any(
+                row[1] == "observed_at" for row in self._conn.execute("PRAGMA table_info(messages)")
+            )
+            event_time = _message_event_time_sql(
+                "m.", enabled=self._event_time_dates, has_observed_at=has_observed_at,
+            )
+        if since is not None:
+            time_filters.append(f"{event_time} >= ?")
+            args.append(since)
+        if until is not None:
+            time_filters.append(f"{event_time} <= ?")
+            args.append(until)
+        sql = (
                 """
                 WITH RECURSIVE source_walk(source_type, source_id) AS (
                     SELECT n.source_type, CAST(j.value AS INTEGER)
@@ -913,9 +1085,16 @@ class SummaryDAG:
                  AND m.store_id = walk.source_id
                 ORDER BY m.store_id
                 LIMIT ?
-                """,
-                (node_id, limit),
-            ).fetchall()
+                """
+        )
+        if time_filters:
+            sql = sql.replace(
+                "ORDER BY m.store_id",
+                f"WHERE {' AND '.join(time_filters)}\n                ORDER BY m.store_id",
+                1,
+            )
+        with self._db_lock:
+            rows = self._conn.execute(sql, (*args, limit)).fetchall()
         return [int(row[0]) for row in rows]
 
     def _node_matches_source(

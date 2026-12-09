@@ -239,11 +239,18 @@ def _hook_question_date(payload: dict) -> object:
     return None
 
 
+_SIDECAR_SESSION_PREFIX = "lcm-sidecar:"  # sidecar_ingest.SIDECAR_SESSION_PREFIX, pinned by test_records_sidecar
+
+
 def _preanswer_recall(active_engine, recall_args):
-    from .sidecar_ingest import SIDECAR_SESSION_PREFIX
+    if __package__ in sys.modules:
+        from .sidecar_ingest import SIDECAR_SESSION_PREFIX
+    else:  # Standalone plugin inspection has no package context.
+        SIDECAR_SESSION_PREFIX = _SIDECAR_SESSION_PREFIX
 
     raw = active_engine.handle_tool_call(
         "lcm_recall", recall_args, delivery_unit="hits", delivery_order="score", adjacent_reply=False,
+        later_statements=0, min_sessions=0, session_hints=False, recall_guidance="v1", recency_floor=0.5,
         summary_event_time=False,
     )
     payload = json.loads(raw) if isinstance(raw, str) else raw
@@ -783,6 +790,9 @@ def register(ctx):
     if getattr(engine._config, "recall_delivery_unit", "hits") == "session":
         from .recall_session import session_schema
         _TOOLS = [(name, session_schema(schema), emoji) for name, schema, emoji in _TOOLS]
+    from .schemas import recall_guidance_schemas
+    selected = recall_guidance_schemas([s for _, s, _ in _TOOLS], getattr(engine._config, "recall_guidance", "v1"))
+    _TOOLS = [(name, schema, emoji) for (name, _, emoji), schema in zip(_TOOLS, selected)]
     # Share the loaded-config filter with the native context-engine path:
     # explicitly disabled and flag-dormant tools cost no schema tokens.
     _disabled = engine._omitted_tool_names()
