@@ -22,9 +22,12 @@ python -B -m bench.instruments.quick_card.run \
 
 | Screenshot case | Replay under test |
 | --- | --- |
-| Recent, default turns | Durable text in `screenshot-restart`, original text and image parts in the `screenshot-restart-parts` control |
+| Recent text form, default turns | `screenshot-restart` replays the caption and `[screenshot]` marker. The replay can append copies after a cold bind. |
+| Recent original parts, default turns | `screenshot-restart-parts` keeps the original text and image parts as a control. |
 | Old, default size (`--screenshot-turns 3`) | Cleared placeholder for a large screenshot |
 | Old and small (`--screenshot-turns 3 --screenshot-chars 400`) | Cleared placeholder for a row stored as a part list |
+
+Use the default copy reporting for the text-form shape. Use `--max-copies 0` only when the comparison specifically requires a zero-copy replay.
 
 Without `--build-tree`, `--tree` builds and scores the session with no score-start restart.
 With `--build-tree X`, X builds the store and runs the warm-up and initial restarts in a separate
