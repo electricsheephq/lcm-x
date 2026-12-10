@@ -71,17 +71,27 @@ def shape_fields(args, passes, windows):
         return {}
     return {"real_compactions": real_compactions(passes), "restarts": [
         {key: window[key] for key in ("window", "after_turn", "head_role", "system_index") if key in window}
-        | {"form": args.restart_form, "cold_bind_copies": window["rows_added"]}
+        | {"form": window.get("form", "kit"), "cold_bind_copies": window["rows_added"]}
         for window in windows if "phase" in window
     ]}
 
 
-def reply_allowance(args, kit):
-    """With `--same-reply`, each scored turn legitimately stores one more `Done.` reply."""
-    if not args.same_reply:
-        return None
-    target = kit["target"]
-    return {(target["conversation_id"], target["session_id"], key("assistant", scenario.SAME_REPLY, None), None): args.turns}
+def stamped_replies(db, keys):
+    """Tell identical `Done.` replies apart by the host timestamp the store keeps for each (`observed_at`)."""
+    with closing(sqlite3.connect(rt.ro_uri(db), uri=True)) as conn:
+        stamps = dict(conn.execute(
+            "SELECT store_id, observed_at FROM messages WHERE role = 'assistant' AND content = ?", (scenario.SAME_REPLY,),
+        ))
+    return {row_id: value + (stamps[row_id],) if row_id in stamps else value for row_id, value in keys.items()}
+
+
+def unstamped_replies(db):
+    """A scored reply always carries a host timestamp, so a `Done.` row stored without one is a copy."""
+    with closing(sqlite3.connect(rt.ro_uri(db), uri=True)) as conn:
+        return {row_id for row_id, in conn.execute(
+            "SELECT store_id FROM messages WHERE role = 'assistant' AND content = ? AND observed_at IS NULL",
+            (scenario.SAME_REPLY,),
+        )}
 
 
 def isolate(home, arm):
@@ -302,9 +312,11 @@ def replay_restart(engine_module, config, kit, home, view, args, windows, *, pha
                 row["added_offsets"] = [row_id - result_id for row_id in new_ids] if result_id is not None else []
         if name is None:
             name = f"build restart after turn {after_turn}" if phase == "build" else "score-start restart"
-        head = head_row(view) if args.leading_system else {}
+        details = head_row(view) if args.leading_system else {}
+        if args.restart_form != "kit":
+            details["form"] = args.restart_form  # windows without a form used the kit's restart form
         windows.record(name, current, phase=window_phase or phase, after_turn=after_turn,
-                       screenshot_rows=screenshot_rows, **head)
+                       screenshot_rows=screenshot_rows, **details)
     except BaseException:
         engine.shutdown()
         raise
@@ -501,7 +513,11 @@ def run(args, shadow=None) -> dict[str, Any]:
     store = report.compare_store(before, after) | report.store_damage_totals(windows.windows)
     after_keys = scored_row_keys(db)
     restarts = report.restart_accounting(windows.windows)
-    store.update(report.scored_growth(before_keys, after_keys, new_host_rows, reply_allowance(args, kit), restart_rows),
+    growth_keys, unstamped = (before_keys, after_keys), ()
+    if args.same_reply:
+        growth_keys = (stamped_replies(db, before_keys), stamped_replies(db, after_keys))
+        unstamped = unstamped_replies(db)
+    store.update(report.scored_growth(*growth_keys, new_host_rows, restart_rows, unstamped),
                  cold_bind_copies=restarts["cold_bind_copies"])
     if shadow:
         shadow.checkpoint({"turn": warmup + args.turns, "phase": "end"}, after_keys, passes)
@@ -605,6 +621,8 @@ def main(argv=None):
     warm_restart = any(turn <= total - args.turns for turn in args.restart_after)
     if args.inject == "drop-row-at-restart" and args.build_tree is None and not warm_restart:
         parser.error("drop-row-at-restart requires a warm-up restart or --build-tree")
+    if args.shape == "kit" and args.restart_form != "kit" and args.build_tree is None and not args.restart_after:
+        parser.error("--restart-form needs a restart that uses it: the kit's seeded restarts use the kit form")
     if args.shape in scenario.SCREENSHOT_REPLAY and (args.restart_after_given or args.restart_form != "kit"):
         parser.error("the screenshot shapes keep the default restarts and restart form")
     if args.inject in {"drop-row", "change-scored-row"} and injection_turn(args) < 1:
@@ -615,6 +633,8 @@ def main(argv=None):
         parser.error("--screenshot-turns requires comma-separated turn numbers")
     if not all(1 <= turn <= scenario.WARMUP_TURNS + args.turns for turn in screenshot_turns):
         parser.error("--screenshot-turns must be within the driven session")
+    if args.shape in scenario.SCREENSHOT_REPLAY and any(turn > max(args.restart_after) for turn in screenshot_turns):
+        parser.error("--screenshot-turns must be at or before the last restart, which replays them")
     args.screenshot_turns = screenshot_turns if args.shape in scenario.SCREENSHOT_REPLAY else ()
     if args.stand_in_floor is None:
         args.stand_in_floor = 0.05

@@ -12,7 +12,8 @@ python -B -m bench.instruments.quick_card.run \
 - `aligned` ingests a fresh history in host order. `restart` reloads the same history through the kit's cold
   restart form, which strips timestamps from assistant and tool rows and prunes older results.
 - The screenshot shapes replace one tool result on each selected turn with a synthetic inline image
-  and caption. The defaults are `--screenshot-turns 10,13 --screenshot-chars 14000`. Hermes's
+  and caption. The defaults are `--screenshot-turns 10,13 --screenshot-chars 14000`. A screenshot turn
+  must be at or before the last restart (13), because a later one is never replayed. Hermes's
   `_durable_content` joins the text parts and one `[screenshot]` marker per image with newlines.
   Both shapes preserve clearing by the kit's restart form. The JSON records the form of each
   replayed screenshot, its pair IDs and the offsets of appended rows.

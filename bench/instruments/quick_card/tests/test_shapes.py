@@ -1,4 +1,6 @@
 import json
+import sqlite3
+from contextlib import closing
 from types import SimpleNamespace
 
 import pytest
@@ -60,7 +62,8 @@ def test_same_reply_keeps_distinct_stamps():
     assert [reply[-1]["content"] for _, reply in scenario.turns(KIT, 2)] == ["Quick card reply 1", "Quick card reply 2"]
 
 
-def test_leading_system_is_sent_once_and_reported_after_a_restart(monkeypatch):
+@pytest.mark.parametrize("form", ["kit", "stamped-cleared"])
+def test_leading_system_is_sent_once_and_reported_after_a_restart(monkeypatch, form):
     views = []
 
     def drive(engine, kit, view, user, reply, number, args, leaf_prep, passes=None, shadow=None):
@@ -72,7 +75,7 @@ def test_leading_system_is_sent_once_and_reported_after_a_restart(monkeypatch):
     monkeypatch.setattr(run.rt, "engine", lambda *_: engine)
     monkeypatch.setattr(run.rt, "host_state_db", lambda *_: None)
     monkeypatch.setattr(run.rt, "stored_identity", lambda _: [])
-    args = SimpleNamespace(shape="restart", inject=None, restart_after=(2,), restart_form="kit",
+    args = SimpleNamespace(shape="restart", inject=None, restart_after=(2,), restart_form=form,
                            screenshot_turns=(), leading_system=True)
     windows = report.StoreWindows()
     _, view, _, _ = run.build_session(None, None, KIT, run.Path("home"), args, None, scenario.turns(KIT, 3), 3,
@@ -81,6 +84,7 @@ def test_leading_system_is_sent_once_and_reported_after_a_restart(monkeypatch):
     assert [sum(row["role"] == "system" for row in seen) for seen in views[1:]] == [1, 1]
     restart, = [window for window in windows.windows if "phase" in window]
     assert restart["after_turn"] == 2 and restart["head_role"] == "system" and restart["system_index"] == 0
+    assert restart.get("form", "kit") == form and ("form" in restart) == (form != "kit")
 
 
 def test_head_row_after_a_pass(monkeypatch):
@@ -158,19 +162,34 @@ def test_build_and_baseline_commands_carry_every_shape_option(monkeypatch, tmp_p
     assert run.shape_argv(parsed(monkeypatch, tmp_path / "plain")) == []
 
 
-def test_same_reply_allowance_counts_only_extra_copies():
-    before = {1: "done", 2: "other"}
-    after = before | {3: "done", 4: "done", 5: "done"}
-    assert report.scored_growth(before, after, 3)["duplicated"] == 3
-    assert report.scored_growth(before, after, 3, {"done": 3})["duplicated"] == 0
-    assert report.scored_growth(before, after | {6: "done"}, 3, {"done": 3})["duplicated"] == 1
-    assert report.scored_growth({}, {3: "done", 4: "done"}, 2) == report.scored_growth({}, {3: "done", 4: "done"}, 2, {})
-    allowance = run.reply_allowance(SimpleNamespace(same_reply=True, turns=66), KIT)
-    (conversation, session, row_key, calls), = allowance
-    assert (conversation, session, calls, allowance[conversation, session, row_key, calls]) == (
-        KIT["target"]["conversation_id"], KIT["target"]["session_id"], None, 66)
-    assert row_key == run.digest({"role": "assistant", "content": "Done."})
-    assert run.reply_allowance(SimpleNamespace(same_reply=False, turns=66), KIT) is None
+def test_same_reply_matches_each_reply_to_its_own_stamp(tmp_path):
+    db = tmp_path / "store.db"
+    done = ("C", "S", run.digest({"role": "assistant", "content": "Done."}), None)
+    with closing(sqlite3.connect(db)) as conn, conn:
+        conn.execute("CREATE TABLE messages (store_id INTEGER PRIMARY KEY, role TEXT, content TEXT, observed_at REAL)")
+        conn.executemany("INSERT INTO messages VALUES (?, 'assistant', 'Done.', ?)",
+                         [(1, 100.0), (2, 200.0), (3, 300.0), (4, 200.0), (5, 200.0), (6, None), (7, None), (8, None)])
+    before = {1: done}
+    legit, doubled = before | {2: done, 3: done}, before | {4: done, 5: done}  # 5 doubles 4; turn 300 is missing
+    assert report.scored_growth(before, legit, 2)["duplicated"] == 2  # role and content alone cannot tell them apart
+    stamped = run.stamped_replies(db, before)
+    assert report.scored_growth(stamped, run.stamped_replies(db, legit), 2)["duplicated"] == 0
+    assert report.scored_growth(stamped, run.stamped_replies(db, doubled), 2)["duplicated"] == 1
+    assert run.stamped_replies(db, {9: ("C", "S", "other", None)}) == {9: ("C", "S", "other", None)}
+    # An unstamped copy (a timestamp-stripped re-send) stored during scoring is a duplicate outright.
+    unstamped = run.unstamped_replies(db)
+    assert unstamped == {6, 7, 8}
+    before = {1: done, 8: done}
+    stamped = run.stamped_replies(db, before)
+    for extra, expected in [({}, 0), ({6: done}, 1), ({6: done, 7: done}, 2)]:
+        after = run.stamped_replies(db, legit | {8: done} | extra)
+        assert report.scored_growth(stamped, after, 2, (), unstamped)["duplicated"] == expected
+    assert report.scored_growth(before, legit, 2, (), {8}) == report.scored_growth(before, legit, 2)  # 8 predates scoring
+    # The case the outright rule exists for: no unstamped row before scoring, one stored during it.
+    first = run.stamped_replies(db, {1: done})
+    after = run.stamped_replies(db, legit | {6: done})
+    assert report.scored_growth(first, after, 3)["duplicated"] == 0  # the keyed count alone misses it
+    assert report.scored_growth(first, after, 3, (), unstamped)["duplicated"] == 1
 
 
 def test_scored_restart_is_in_the_restart_accounting_not_in_scored_growth():
@@ -184,8 +203,32 @@ def test_scored_restart_is_in_the_restart_accounting_not_in_scored_growth():
     assert accounting["restarts_by_phase"] == {"build": 2, "score": 0, "scored": 1}
     assert report.restart_accounting(windows[:4])["restarts_by_phase"] == {"build": 2, "score": 0}
     before, after = {1: "a"}, {1: "a", 2: "b", 3: "a", 4: "b"}
-    assert report.scored_growth(before, after, 1, restart_rows={3, 4}) == {
-        "new_host_rows": 1, "rows_added_minus_new_host_rows": 0, "duplicated": 0}
+    growth = report.scored_growth(before, after, 1, restart_rows={3, 4})
+    assert growth == {"rows_added": 1, "rows_added_including_restart_copies": 3, "new_host_rows": 1,
+                      "rows_added_minus_new_host_rows": 0, "duplicated": 0}
+    assert growth["rows_added"] - growth["new_host_rows"] == growth["rows_added_minus_new_host_rows"]
+    assert report.scored_growth(before, after, 3, restart_rows={9}).keys() == {
+        "new_host_rows", "rows_added_minus_new_host_rows", "duplicated"}
+
+
+def test_restarts_report_the_form_each_restart_used(monkeypatch, tmp_path):
+    windows = [{"window": "build restart 1", "phase": "build", "rows_added": 0},
+               {"window": "score restart after turn 11", "phase": "scored", "rows_added": 2, "form": "stamped-cleared"}]
+    args = parsed(monkeypatch, tmp_path / "a", "--shape", "kit", "--restart-form", "stamped-cleared",
+                  "--restart-after", "11")
+    assert [entry["form"] for entry in run.shape_fields(args, [], windows)["restarts"]] == ["kit", "stamped-cleared"]
+    with pytest.raises(SystemExit):
+        parsed(monkeypatch, tmp_path / "b", "--shape", "kit", "--restart-form", "stamped-cleared")
+
+
+@pytest.mark.parametrize(("turns", "refused"), [("13", False), ("3,10", False), ("14", True), ("20", True)])
+def test_screenshot_turns_must_reach_a_restart(monkeypatch, tmp_path, turns, refused):
+    argv = ("--shape", "screenshot-restart", "--turns", "66", "--screenshot-turns", turns)
+    if refused:
+        with pytest.raises(SystemExit):
+            parsed(monkeypatch, tmp_path, *argv)
+    else:
+        assert parsed(monkeypatch, tmp_path, *argv).screenshot_turns == tuple(map(int, turns.split(",")))
 
 
 @pytest.mark.parametrize("argv", [("--shape", "screenshot-restart", "--restart-after", "10,13"),
@@ -237,3 +280,49 @@ def test_run_hands_the_turn_caps_to_the_engine_environment(monkeypatch, tmp_path
     with pytest.raises(Stop) as stopped:
         REAL_RUN(args)
     assert stopped.value.args[0] == run.smoke_guards(total)
+
+
+def test_run_accounts_a_restart_after_a_scored_turn(monkeypatch, tmp_path):
+    rows = {}
+
+    def store(count, logical=None):
+        for _ in range(count):
+            rows[len(rows) + 1] = logical or f"row {len(rows) + 1}"
+
+    def build_session(engine_module, config, kit, home, args, leaf_prep, turns, warmup, windows, shadow=None):
+        for number in range(1, warmup + 1):
+            next(turns)
+            store(14)
+            windows.record(f"warm-up turn {number}", list(rows.items()))
+            if number in args.restart_after:
+                windows.record(f"build restart after turn {number}", list(rows.items()), phase="build")
+        return engine, [], None, None
+
+    def drive(engine, kit, view, user, reply, number, args, leaf_prep, passes=None, shadow=None):
+        store(1 + len(reply))
+        return view
+
+    engine = SimpleNamespace(ingest=lambda view: store(2, "row 1"), shutdown=lambda: None, threshold_tokens=1,
+                             context_length=1, _config=SimpleNamespace(background_leaf_prep_enabled=False))
+    for name in ("HOME", "HERMES_HOME", "TMPDIR"):
+        monkeypatch.setenv(name, str(tmp_path))
+    for name, value in {"isolate": lambda *_: None, "import_module": lambda _: None, "build_session": build_session,
+                        "observe_passes": lambda *_: None, "drive_turn": drive, "start_rows": lambda *_: {},
+                        "pressure": lambda *_: 0, "asdict": lambda _: {},
+                        "scored_row_keys": lambda _: dict(rows)}.items():
+        monkeypatch.setattr(run, name, value)
+    for owner, name, value in [(run.rt, "load", lambda *_: (None, None, None)), (run.rt, "config_for", lambda *_: None),
+                               (run.rt, "engine", lambda *_: engine), (run.rt, "stored_identity", lambda _: list(rows.items())),
+                               (run.rt.driver, "tree_identity", lambda _: {}), (run.rt.aux, "configure", lambda **_: None),
+                               (run.report, "output_paths", lambda *_: dict.fromkeys(run.KIT_OVERRIDES))]:
+        monkeypatch.setattr(owner, name, value)
+    args = parsed(monkeypatch, tmp_path / "parse", "--smoke", "--turns", "3", "--restart-after", "10,13,15")
+    args.out = tmp_path / "out"
+    monkeypatch.setattr(run.logging.getLogger("hermes_lcm"), "handlers", [])  # restored after the test
+    card = REAL_RUN(args)
+    scored, = [window for window in card["scenario"]["store_windows"] if window.get("phase") == "scored"]
+    assert scored["window"] == "score restart after turn 15" and scored["rows_added"] == 2
+    assert card["scenario"]["restarts_by_phase"] == {"build": 2, "score": 0, "scored": 1}
+    assert card["scenario"]["cold_restarts"] == 3 and card["store"]["cold_bind_copies"] == 2
+    assert card["store"]["duplicated"] == 0 and card["store"]["rows_added_minus_new_host_rows"] == 0
+    assert (card["store"]["rows_added"], card["store"]["rows_added_including_restart_copies"]) == (42, 44)

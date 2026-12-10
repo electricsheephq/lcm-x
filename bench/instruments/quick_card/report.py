@@ -63,22 +63,21 @@ def tree_path(path, commit):
     return f"{tree.name}@{commit}" if tree.is_absolute() else path
 
 
-def scored_growth(before_keys, after_keys, new_host_rows, allowance=None, restart_rows=()):
+def scored_growth(before_keys, after_keys, new_host_rows, restart_rows=(), known_copies=()):
     """Count newly stored occurrences of a logical row, even when its timestamp differs.
 
-    `allowance` maps a logical key to the new host rows that legitimately carry it; only stored occurrences
-    beyond it are duplicates. Rows a restart added during scoring are cold-bind copies, counted elsewhere."""
-    added = after_keys.keys() - before_keys.keys() - set(restart_rows)
+    Rows a restart added during scoring are cold-bind copies, counted elsewhere: the scored total then
+    leaves them out too, and the raw total gets its own key. New rows in `known_copies` are duplicates outright."""
+    grown = after_keys.keys() - before_keys.keys()
+    added = grown - set(restart_rows)
+    outright = added & set(known_copies)
     existing = set(before_keys.values())
-    copies = Counter(after_keys[row_id] for row_id in added)
-    allowance = allowance or {}
-    return {
+    copies = Counter(after_keys[row_id] for row_id in added - outright)
+    totals = {"rows_added": len(added), "rows_added_including_restart_copies": len(grown)} if grown - added else {}
+    return totals | {
         "new_host_rows": new_host_rows,
         "rows_added_minus_new_host_rows": len(added) - new_host_rows,
-        "duplicated": sum(
-            count - (key not in existing) if key not in allowance else max(0, count - allowance[key])
-            for key, count in copies.items()
-        ),
+        "duplicated": len(outright) + sum(count - (key not in existing) for key, count in copies.items()),
     }
 
 
