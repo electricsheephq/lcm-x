@@ -73,9 +73,27 @@ def test_restart_clearing_modes(monkeypatch, tmp_path, form):
     assert scenario.restart_view(host_kit, view, shape_name="restart", form=form)[0][5]["content"] == "b" * 201
     view[3]["content"] = "a" * 201
     host_rows, _ = scenario.restart_view(host_kit, view, shape_name="restart", form=form)
-    assert host_rows[3]["content"] == shape.PRUNED_PLACEHOLDER
+    # Both long outputs are the newest two before the prune position, so the host's salvage leaves them whole.
+    assert [host_rows[i]["content"] for i in (3, 5, 7)] == ["a" * 201, "b" * 201, "result 2"]
     kit_rows, _ = scenario.restart_view(KIT, view, shape_name="restart", form=form)
     assert [kit_rows[i]["content"] for i in (3, 5, 7)] == [shape.PRUNED_PLACEHOLDER] * 2 + ["result 2"]
+
+    longer = small_view()
+    done = longer.pop()
+    for index in (3, 4):
+        longer.extend(({"role": "assistant", "content": "", "timestamp": 101 + 2 * index,
+                        "tool_calls": [{"id": f"c{index}", "type": "function", "function": {"name": "read"}}]},
+                       {"role": "tool", "content": "", "tool_call_id": f"c{index}",
+                        "tool_name": "read", "timestamp": 102 + 2 * index}))
+    longer.append(done)
+    tools = (3, 5, 7, 9, 11)
+    for i in tools:
+        longer[i]["content"] = "x" * 201
+    host_rows, _ = scenario.restart_view(host_kit, longer, shape_name="restart", form=form)
+    # Three tool results sit before the prune position: the oldest is cleared, the newest two there stay whole.
+    assert [host_rows[i]["content"] == shape.PRUNED_PLACEHOLDER for i in tools] == [True, False, False, False, False]
+    kit_rows, _ = scenario.restart_view(KIT, longer, shape_name="restart", form=form)
+    assert [kit_rows[i]["content"] == shape.PRUNED_PLACEHOLDER for i in tools] == [True, True, True, False, False]
 
 
 @pytest.fixture

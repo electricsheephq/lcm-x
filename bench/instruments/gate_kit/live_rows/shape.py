@@ -118,7 +118,7 @@ def restart_view(kit: dict[str, Any], rows: list[dict[str, Any]]) -> list[dict[s
     """The host list as the host hands it after a restart, rebuilt cold from its own records: assistant and tool
     rows without timestamps (#1674), tool rows naming their tool in `name`, not `tool_name` (#2886), and tool
     outputs older than the newest `pruned_tool_before_last_turns` turns cleared to the host's placeholder.
-    Optional clearing limits protect short and non-string outputs and the most recent tool results."""
+    Optional clearing limits protect short and non-string outputs and the newest tool results before the prune position."""
     form = kit.get("restart_form") or {}
     unstamp = set(form.get("unstamp_roles") or ())
     rng = random.Random(kit["seed"] * 31 + 7)
@@ -130,17 +130,19 @@ def restart_view(kit: dict[str, Any], rows: list[dict[str, Any]]) -> list[dict[s
     if min_chars is not None:
         min_chars = int(min_chars)
     keep_recent = int(form.get("prune_keep_recent_tools", 0))
+    recent_tools = set()
     if share or keep_recent > 0:
         tools = [i for i, row in enumerate(rows) if row["role"] == "tool"]
         count = int(len(tools) * share)
         if count:
             prune_before = max(prune_before, tools[count - 1] + 1)
-        if keep_recent > 0 and tools:
-            prune_before = min(prune_before, tools[max(0, len(tools) - keep_recent)])
+        if keep_recent > 0:
+            tools_before_prune = [i for i in tools if i < prune_before]
+            recent_tools.update(tools_before_prune[-keep_recent:])
     out = []
     for index, row in enumerate(rows):
         row = dict(row)
-        if row["role"] == "tool" and index < prune_before:
+        if row["role"] == "tool" and index < prune_before and index not in recent_tools:
             content = row.get("content")
             if min_chars is None or (isinstance(content, str) and len(content) > min_chars):
                 row["content"] = PRUNED_PLACEHOLDER

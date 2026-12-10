@@ -21,14 +21,17 @@ python -B -m bench.instruments.quick_card.run \
 - `kit` uses the scaled live-rows seed, which starts with rows hidden from the host and runs the kit's
   cold binds before the scored turns.
 
-`--restart-clearing host` is the default for other shapes. It clears only old string outputs
-longer than a size limit and keeps the newest few tool results. The two limits are read from
+`--restart-clearing host` is the default for other shapes. It models what remains after one pass
+of the host's transcript salvage. The kit's prune position marks where that pass ran, so the
+model clears every string output longer than the limit before that position except for the
+newest few tool results there and leaves all outputs at or after it whole. The two limits are read from
 the product's constants in the tree under test (200 characters and two tool results today).
 `--restart-clearing kit` clears every tool output before the kit's prune position. The option
 applies to driven restarts that clear outputs and to the `kit` shape's seeded restart list and
 cold binds. The card records the setting in JSON and Markdown, along with the two limits when
-using host clearing. They are the configured clearing: with `--restart-form unchanged`, or in a
-run without a restart, no output is cleared. In a two-tree run the build tree applies its own
+using host clearing. With `--restart-form unchanged`, driven restarts and the score-start cold
+bind clear nothing, while a seeded `kit` run still ingests the restart list built with the chosen
+clearing. A run without any restart clears nothing. In a two-tree run the build tree applies its own
 limits and the card records the scoring tree's.
 
 | Screenshot case | Replay under test |

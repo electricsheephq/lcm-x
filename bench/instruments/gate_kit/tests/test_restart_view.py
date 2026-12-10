@@ -47,6 +47,34 @@ def test_restart_clearing_limits(limits, cleared):
     assert [row["content"] for row in rows[1:-1]] == contents
 
 
+@pytest.mark.parametrize(("keep_recent", "cleared"), [(2, {0, 3}), (10, set())])
+def test_restart_clearing_keeps_recent_tools_before_prune_position(keep_recent, cleared):
+    contents = [
+        "a" * 201,
+        "short",
+        [{"type": "text", "text": "b" * 201}],
+        "c" * 201,
+        "d" * 201,
+        "e" * 201,
+        "f" * 201,
+        "g" * 201,
+    ]
+    rows = [{"role": "tool", "content": content} for content in contents]
+    kit = {
+        "seed": 1,
+        "restart_form": {
+            "pruned_tool_share": 0.75,
+            "prune_min_chars": 200,
+            "prune_keep_recent_tools": keep_recent,
+        },
+    }
+
+    assert [row["content"] for row in shape.restart_view(kit, rows)] == [
+        shape.PRUNED_PLACEHOLDER if index in cleared else content
+        for index, content in enumerate(contents)
+    ]
+
+
 def test_restart_clearing_before_last_turns_without_limits():
     rows = [
         {"role": "user", "content": "first question"},
