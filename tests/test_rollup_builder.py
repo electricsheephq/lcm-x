@@ -298,6 +298,24 @@ def test_builder_failure_is_marked_failed_and_does_not_raise(rollup_parts):
     assert "summarizer unavailable" in failed["error"]
 
 
+@pytest.mark.parametrize("coverage_on", [False, True])
+@pytest.mark.parametrize("remainder", ["", "\n \t\n", "\nRollup text."])
+def test_rollup_requires_text_after_stripping_coverage(rollup_parts, coverage_on, remainder):
+    store, dag, config = rollup_parts
+    config.summary_coverage_line = coverage_on
+    scope = "coverage-rollup"
+    day = date(2026, 7, 15)
+    _add_node(dag, scope, day, "source summary")
+    output = "Covers: time unknown (#12 to #15)." + remainder
+    result = build_day(store, dag, config, scope, day, summarizer=lambda _text, **_kwargs: (output, 1))
+    if coverage_on and not remainder.strip():
+        assert result is None
+        assert store.get_rollup("day", day.isoformat(), scope)["status"] == "failed"
+    else:
+        assert result["status"] == "ready"
+        assert result["summary"] == (remainder[1:] if coverage_on else output)
+
+
 def test_empty_builds_have_zero_store_side_effects(rollup_parts):
     store, dag, config = rollup_parts
 

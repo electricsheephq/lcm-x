@@ -155,6 +155,7 @@
     "summary_spend_backoff_seconds": 1800.0,
     "summary_spend_max_calls": 24,
     "summary_spend_window_seconds": 600.0,
+    "summary_sender_platforms": "telegram,discord,whatsapp,whatsapp_cloud,slack,signal,mattermost,matrix,sms,dingtalk,feishu,wecom,weixin,bluebubbles,qqbot,yuanbao,desktop,local",
     "summary_time_zone": "UTC",
     "summary_timeout_ms": 120000,
     "survival_fit": true,

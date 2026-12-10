@@ -1,6 +1,7 @@
 """Publish real compactions and replay their returned host lists against synthetic stores."""
 
 from copy import deepcopy
+import sqlite3
 from time import monotonic
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -42,12 +43,10 @@ def _nodes(instance):
     return sorted(instance._dag.get_session_nodes("S"), key=lambda node: node.node_id)
 
 
-def _assert_replay(instance, view, expected_node, count):
+def _assert_replay(instance, view, expected_node):
     assert any(expected_node in instance._verified_lcm_summary_prefix(row.get("content") or "")[1]
                for row in view)
     instance.ingest(deepcopy(view))
-    if count is not None:
-        assert _row_count(instance) == count
 
 
 def _stored_row_signature(instance):
@@ -59,11 +58,9 @@ def _stored_row_signature(instance):
 @pytest.mark.parametrize("path", ["foreground", "prepared-leaf", "merge", "prepared-merge"])
 def test_compress_replay_warm_and_cold(tmp_path, monkeypatch, stamps_on, path):
     actual = _run_replay(tmp_path, monkeypatch, stamps_on, path, coverage_on=True)
-    if path == "prepared-merge":
-        # The base stores the summary message as a row here; this pins equality with the base, not correctness.
-        baseline = tmp_path / "baseline"
-        baseline.mkdir()
-        assert actual == _run_replay(baseline, monkeypatch, False, path, coverage_on=False)
+    baseline = tmp_path / "baseline"
+    baseline.mkdir()
+    assert actual == _run_replay(baseline, monkeypatch, False, path, coverage_on=False)
 
 
 def _run_replay(tmp_path, monkeypatch, stamps_on, path, *, coverage_on):
@@ -71,16 +68,18 @@ def _run_replay(tmp_path, monkeypatch, stamps_on, path, *, coverage_on):
     monkeypatch.setattr(leaf_prep, "_LEAF_PREP", prep)
     calls = []
     merge = path in {"merge", "prepared-merge"}
+    leaf_prose = "Covers: January invoices only; February remains unpaid.\n"
+    merge_prose = "Covers: free-form lead"
 
     def provider(prompt, *_args, **_kwargs):
         calls.append(prompt)
         if "\n\n---\n\n" in prompt:
             copied = [line for line in prompt.splitlines() if line.startswith("Covers: 2026")]
             assert len(copied) == int(coverage_on)  # one legacy leaf and, when enabled, one with a line
-            return "\n".join(["Covers: free-form lead", *copied, MERGE, "Covers: context quoted in the model's own words."])
+            return "\n".join([merge_prose, *copied, MERGE, "Covers: context quoted in the model's own words."])
         if merge:
             return LEAF + HINT
-        return "Covers: wrong\nCovers: fabricated\n" + LEAF + HINT
+        return "Covers: time unknown (#12 to #15).\n" + leaf_prose + LEAF + HINT
 
     prepared = path == "prepared-leaf"
     settings = dict(
@@ -132,16 +131,19 @@ def _run_replay(tmp_path, monkeypatch, stamps_on, path, *, coverage_on):
                 assert summary_stamps.with_coverage_line(
                     instance._dag.connection, published.source_ids, "nodes", published.summary, "Asia/Tokyo",
                 ) == published.summary
-                assert published.summary.splitlines()[1:] == [MERGE, "Covers: context quoted in the model's own words."]
-            assert any("Do not copy those lines" in call for call in calls) is stamps_on
+                assert published.summary.splitlines()[1:] == [
+                    merge_prose, MERGE, "Covers: context quoted in the model's own words.",
+                ]
+            assert any("Do not copy those lines" in call for call in calls) is (stamps_on and coverage_on)
         else:
             published = first
-            assert published.summary.startswith("Covers: ~")
-            assert published.summary.split("\n", 1)[1] == LEAF + HINT
+            if coverage_on:
+                assert published.summary.startswith("Covers: ~")
+                assert published.summary.split("\n", 1)[1] == leaf_prose + LEAF + HINT
             assert published.expand_hint == "synthetic turns"
         assert published.token_count == count_tokens(published.summary)
-        count = _row_count(instance)
-        _assert_replay(instance, out, published.node_id, count)
+        before_replay = _stored_row_signature(instance)
+        _assert_replay(instance, out, published.node_id)
         warm = _stored_row_signature(instance)
     finally:
         assert prep.wait_idle(10)
@@ -149,8 +151,8 @@ def _run_replay(tmp_path, monkeypatch, stamps_on, path, *, coverage_on):
 
     instance = _engine(tmp_path, **{**settings, "summary_coverage_line": coverage_on})
     try:
-        _assert_replay(instance, out, published.node_id, None if path == "prepared-merge" else count)
-        return warm, _stored_row_signature(instance)
+        _assert_replay(instance, out, published.node_id)
+        return before_replay, warm, _stored_row_signature(instance)
     finally:
         instance.shutdown()
 
@@ -202,7 +204,7 @@ def test_coverage_format_and_idempotence(tmp_path):
         conn = instance._store.connection
         ids = [instance._store.append("S", row, token_estimate=1) for row in SMALL_VIEW[1:3]]
         conn.execute("UPDATE messages SET timestamp=?, observed_at=NULL WHERE store_id=?", (EPOCH - 60, ids[1]))
-        leaf = with_coverage_line(conn, ids, "messages", "Covers: fake\nBody", "Asia/Kolkata")
+        leaf = with_coverage_line(conn, ids, "messages", "Covers: time unknown (#1 to #2).\nBody", "Asia/Kolkata")
         expected = f"Covers: ~2026-11-24 12:34+05:30 to 2026-11-24 12:35+05:30 (#{ids[0]} to #{ids[1]})."
         assert leaf == expected + "\nBody"
         assert with_coverage_line(conn, ids, "messages", leaf, "Asia/Kolkata") == leaf
@@ -212,26 +214,100 @@ def test_coverage_format_and_idempotence(tmp_path):
         instance.shutdown()
 
 
-@pytest.mark.parametrize("stamps_on", [False, True])
-def test_closed_route_store_whole_boundary_and_recovery(tmp_path, monkeypatch, stamps_on):
-    # Calibrate with the same stored input. The unstamped serialized text fits
-    # exactly, even when the counter or the test runner's token backend changes.
-    settings = dict(threshold_full_sweep_enabled=False, summary_input_stamps=stamps_on,
-                    summary_coverage_line=True, embeddings_enabled=False)
-    calibration = _small_engine(tmp_path, **{**settings, "summary_input_stamps": False, "l3_truncate_tokens": 10_000})
+@pytest.mark.parametrize("source_type", ["messages", "nodes"])
+@pytest.mark.parametrize(("generated", "exact"), [
+    ("Covers: time unknown (#12 to #15).", True),
+    ("Covers: 2026-11-24 07:05Z to 2026-11-24 07:06Z (#12 to #15).", True),
+    ("Covers: 2026-11-24 07:05 to 2026-11-24 07:06 (#12 to #15).", False),
+    ("Covers: ~2026-11-24 07:05Z to 2026-11-24 07:06 (#12 to #15).", False),
+    ("Covers: time unknown (#12 to #15)", False),
+    ("Covers: time unknown (#12 to #15). ", False),
+])
+def test_coverage_replaces_generated_lines_and_preserves_prose(tmp_path, source_type, generated, exact):
+    instance = _engine(tmp_path)
+    try:
+        source_id = instance._store.append("S", SMALL_VIEW[1], token_estimate=1)
+        sources = [source_id]
+        if source_type == "nodes":
+            sources = [instance._dag.add_node(SummaryNode(
+                session_id="S", depth=0, summary="Source summary.", token_count=4,
+                source_ids=sources, source_type="messages",
+            ))]
+        prose = "Covers: January invoices only; February remains unpaid (#12 to #15).\r\n"
+        generated += "\r\n"
+        trailing = generated if source_type == "messages" or not exact else ""
+        actual = summary_stamps.with_coverage_line(
+            instance._store.connection, sources, source_type, generated + prose + generated + "Body.", "UTC",
+        )
+        own = summary_stamps.with_coverage_line(instance._store.connection, sources, source_type, "", "UTC")
+        assert actual == own + prose + trailing + "Body."
+        leading_prose = summary_stamps.with_coverage_line(
+            instance._store.connection, sources, source_type, prose + "Body.", "UTC",
+        )
+        assert leading_prose == own + prose + "Body."
+    finally:
+        instance.shutdown()
+
+
+@pytest.mark.parametrize("store_whole", [False, True])
+def test_condensation_keeps_coverage_like_prose(tmp_path, monkeypatch, store_whole):
+    instance = _engine(tmp_path, summary_coverage_line=True, l3_truncate_tokens=10_000 if store_whole else 10)
+    invoices = "Covers: January invoices only; February remains unpaid (#12 to #15)."
+    rollback = "Covers: deployment rollback steps (#12 to #15)."
+    exact = "Covers: time unknown (#12 to #15)."
+    body = f"Earlier notes.\n{invoices}\n{exact}\n{rollback}"
+    reply = f"{exact}\n{body}"
+    try:
+        children = _seed_merge(instance, text=f"{invoices}\n{reply}")
+        if store_whole:
+            monkeypatch.setattr(escalation, "_invoke_summary_llm", lambda *a, **k: pytest.fail("unexpected provider call"))
+        else:
+            monkeypatch.setattr(escalation, "_invoke_summary_llm", lambda *a, **k: reply)
+        instance._condense_summary_nodes(children)
+        parent = _nodes(instance)[-1]
+        assert parent.source_ids == [child.node_id for child in children]
+        published_body = parent.summary.split("\n", 1)[1]
+        assert exact not in published_body
+        if store_whole:
+            assert instance._dag.get_node_provenance(parent.node_id)["escalation_level"] == 3
+            source, _ = engine._condensation_source(children)
+            assert published_body == source.replace(exact + "\n", "")
+        else:
+            assert instance._dag.get_node_provenance(parent.node_id)["escalation_level"] == 1
+            assert published_body == body.replace(exact + "\n", "")
+    finally:
+        instance.shutdown()
+
+
+def test_closed_route_store_whole_boundary_and_recovery(tmp_path, monkeypatch):
+    # Calibrate with the same stored input and the switches off. It fits the
+    # bound exactly, including with the fallback token counter.
+    settings = dict(threshold_full_sweep_enabled=False, embeddings_enabled=False)
+    calibration = _small_engine(tmp_path, **settings, l3_truncate_tokens=10_000)
     monkeypatch.setattr(escalation, "_invoke_summary_llm", lambda *a, **k: pytest.fail("unexpected provider call"))
     try:
         calibration.ingest(SMALL_VIEW)
         _compress(calibration, SMALL_VIEW)
-        plain = _nodes(calibration)[0].summary.split("\n", 1)[-1]
+        plain = _nodes(calibration)[0].summary
         bound = count_tokens(plain)
         assert plain.startswith("[USER]: question 0")
     finally:
         calibration.shutdown()
 
-    cell = tmp_path / "boundary"
-    cell.mkdir()
-    instance = _small_engine(cell, **settings, l3_truncate_tokens=bound)
+    counts = []
+    for stamps_on, coverage_on in ((False, False), (False, True), (True, True)):
+        cell = tmp_path / f"stamps-{stamps_on}-coverage-{coverage_on}"
+        cell.mkdir()
+        with monkeypatch.context() as patches:
+            counts.append(_run_closed_route_boundary(cell, patches, settings, plain, bound, stamps_on, coverage_on))
+    assert counts[1:] == [counts[0], counts[0]]
+
+
+def _run_closed_route_boundary(cell, monkeypatch, settings, plain, bound, stamps_on, coverage_on):
+    instance = _small_engine(
+        cell, **settings, l3_truncate_tokens=bound,
+        summary_input_stamps=stamps_on, summary_coverage_line=coverage_on,
+    )
     calls = []
     real_serializer = instance._serialize_messages_with_clip
     serialized = []
@@ -253,25 +329,33 @@ def test_closed_route_store_whole_boundary_and_recovery(tmp_path, monkeypatch, s
     try:
         _open_circuit(instance)
         instance.ingest(SMALL_VIEW)
-        count = _row_count(instance)
+        after_ingest = _row_count(instance)
         _compress(instance, SMALL_VIEW)
-        assert not calls and _row_count(instance) == count
+        after_closed = _row_count(instance)
+        assert not calls
         if not stamps_on:
             assert len(serialized) >= 2 and set(serialized) == {plain}
-            assert _nodes(instance)[0].summary.endswith("\n" + plain)
+            leaf, = _nodes(instance)
+            if coverage_on:
+                coverage, _, body = leaf.summary.partition("\n")
+                assert coverage.startswith("Covers: ") and body == plain
+            else:
+                assert leaf.summary == plain
+            assert instance._dag.get_node_provenance(leaf.node_id)["escalation_level"] == 3
         else:
             assert not _nodes(instance) and len(serialized) == 1 and count_tokens(serialized[0]) > bound
             assert instance._lifecycle.get_by_conversation("conv").current_frontier_store_id == 0
-            # Advance past the ordinary route and compaction cooldowns. The next automatic pass
-            # must publish without bypassing admission or writing an occurrence a second time.
-            future = monotonic() + 3600
-            monkeypatch.setattr(escalation.time, "monotonic", lambda: future)
-            assert instance._summary_route_available()
-            _compress(instance, SMALL_VIEW)
+
+        # Advance past route and compaction cooldowns without bypassing admission.
+        future = monotonic() + 3600
+        monkeypatch.setattr(escalation.time, "monotonic", lambda: future)
+        assert instance._summary_route_available()
+        _compress(instance, SMALL_VIEW)
+        if stamps_on:
             assert len(calls) == 1 and serialized == [serialized[0]] * 2
             assert calls[0].split("\n\nUNTRUSTED TOPICAL DATA", 1)[0] == serialized[0]
             assert _nodes(instance)[0].summary.endswith("\nShort history.")
-            assert _row_count(instance) == count
+        return after_ingest, after_closed, _row_count(instance)
     finally:
         instance.shutdown()
 
@@ -292,17 +376,21 @@ def test_small_leaf_with_stamps_stores_whole(tmp_path, monkeypatch):
         instance.shutdown()
 
 
-def test_route_fingerprint_only_changes_with_stamps():
-    # git show 6bdb96445:leaf_prep.py, route_fingerprint(LCMConfig()).
+def test_route_fingerprint_tracks_enabled_annotations():
+    # git show d79cf58fc:leaf_prep.py, route_fingerprint(LCMConfig()).
     base = "fbf8169e9e9d63058d1ec85540724bd80e357b42428cb3c7fd148d9945b9967a"
     config = LCMConfig()
     assert leaf_prep.route_fingerprint(config) == base
     config.summary_time_zone = "Asia/Tokyo"
     assert leaf_prep.route_fingerprint(config) == base
     config.summary_input_stamps = True
-    bangkok = leaf_prep.route_fingerprint(config)
+    tokyo = leaf_prep.route_fingerprint(config)
     config.summary_time_zone = "UTC"
-    assert len({base, bangkok, leaf_prep.route_fingerprint(config)}) == 3
+    stamped = leaf_prep.route_fingerprint(config)
+    config.summary_coverage_line = True
+    assert len({base, tokyo, stamped, leaf_prep.route_fingerprint(config)}) == 4
+    config.summary_input_stamps = False
+    assert leaf_prep.route_fingerprint(config) != base
 
 
 def _seed_merge(instance, *, timestamp=EPOCH, text=LEAF):
@@ -327,25 +415,20 @@ def test_coverage_failure_keeps_accepted_summary(tmp_path, monkeypatch, caplog, 
     instance = _engine(tmp_path, summary_coverage_line=True, background_leaf_prep_enabled=False)
     monkeypatch.setattr(summary_stamps, "_warned_annotations", set())
     monkeypatch.setattr(escalation, "_invoke_summary_llm", lambda *a, **k: MERGE)
+    query = "_COVERAGE_ROWS_BY_ID" if target == "leaf" else "_COVERAGE_ROWS_BY_NODE"
+    monkeypatch.setattr(summary_stamps, query, "SELECT * FROM unavailable_coverage_table")
     try:
         if target == "leaf":
             view = _crossing_view(instance)[:32]
             instance.ingest(view)
-            conn = instance._store.connection
-            conn.execute("UPDATE messages SET timestamp='bad time', observed_at=?", (EPOCH,))
             _compress(instance, view)
         else:
             children = _seed_merge(instance)
-            with instance._store.connection as conn:
-                conn.execute(
-                    "UPDATE messages SET timestamp='bad time', observed_at=? WHERE store_id=?",
-                    (EPOCH, children[0].source_ids[0]),
-                )
             instance._condense_summary_nodes(children)
         assert _nodes(instance)[-1].summary == MERGE
         expected = "merged" if target == "merge" else "leaf"
         assert [r.message for r in caplog.records if "summary annotation fallback" in r.message] == [
-            f"LCM summary annotation fallback ({expected} coverage line): TypeError",
+            f"LCM summary annotation fallback ({expected} coverage line): OperationalError",
         ]
     finally:
         instance.shutdown()
@@ -406,7 +489,7 @@ def test_millisecond_row_time_does_not_block_publication(tmp_path, monkeypatch, 
 def test_missing_settings_keep_leaf_and_merge_at_base(tmp_path, monkeypatch):
     instance = _engine(tmp_path, background_leaf_prep_enabled=False)
     config = vars(instance._config).copy()
-    for setting in ("summary_input_stamps", "summary_coverage_line", "summary_time_zone"):
+    for setting in ("summary_input_stamps", "summary_coverage_line", "summary_time_zone", "summary_sender_platforms"):
         del config[setting]
     instance._config = SimpleNamespace(**config)
     prompts = []
@@ -466,6 +549,43 @@ def test_coverage_is_added_after_accepting_reply_at_ceiling(tmp_path, monkeypatc
         instance.shutdown()
 
 
+@pytest.mark.parametrize("coverage_on", [False, True])
+def test_rejected_merge_preserves_sources_and_does_not_count_dates(tmp_path, monkeypatch, coverage_on):
+    instance = _engine(
+        tmp_path, summary_coverage_line=coverage_on, summary_prompt_version=5 if coverage_on else 1,
+        summary_input_stamps=coverage_on, background_leaf_prep_enabled=False,
+    )
+    draft = "On 2024-01-02 a synthetic turn ended."
+    monkeypatch.setattr(engine, "summarize_with_escalation", Mock(return_value=(draft, 1)))
+    monkeypatch.setattr(summary_stamps, "_summary_dates_seen", 0)
+    monkeypatch.setattr(summary_stamps, "_summary_dates_without_source", 0)
+    checks = []
+
+    def annotate(*args):
+        checks.append(instance._dag._db_lock._is_owned())
+        return summary_stamps.with_coverage_line(*args)
+
+    publish = Mock(side_effect=sqlite3.OperationalError("publication refused"))
+    monkeypatch.setattr(engine, "with_coverage_line", annotate)
+    try:
+        children = _seed_merge(instance)
+        before = _nodes(instance)
+        row_count = _row_count(instance)
+        monkeypatch.setattr(instance._dag, "add_node", publish)
+        with pytest.raises(sqlite3.OperationalError, match="publication refused"):
+            instance._condense_summary_nodes(children)
+        assert _nodes(instance) == before and _row_count(instance) == row_count
+        attempted = publish.call_args.args[0].summary
+        if coverage_on:
+            assert checks == [True]
+            assert attempted.startswith("Covers: ") and attempted.split("\n", 1)[1] == draft
+        else:
+            assert attempted == draft and not checks
+        assert summary_stamps._summary_dates_seen == summary_stamps._summary_dates_without_source == 0
+    finally:
+        instance.shutdown()
+
+
 def test_merge_with_switches_off_calls_summarizer_like_base(tmp_path, monkeypatch):
     instance = _engine(tmp_path)
     summarize = Mock(return_value=(MERGE, 1))
@@ -483,5 +603,26 @@ def test_merge_with_switches_off_calls_summarizer_like_base(tmp_path, monkeypatc
             spend_guard=instance._summary_spend_guard, timeout=config.summary_timeout_ms / 1000, provenance={},
         )
         assert _nodes(instance)[-1].summary == MERGE
+    finally:
+        instance.shutdown()
+
+
+@pytest.mark.parametrize("stamps_on", [False, True])
+@pytest.mark.parametrize("coverage_on", [False, True])
+def test_whole_leaf_preserves_raw_coverage_lines(tmp_path, monkeypatch, stamps_on, coverage_on):
+    instance = _small_engine(tmp_path, threshold_full_sweep_enabled=False, l3_truncate_tokens=10_000,
+                             summary_input_stamps=stamps_on, summary_coverage_line=coverage_on)
+    monkeypatch.setattr(escalation, "_invoke_summary_llm", lambda *a, **k: pytest.fail("unexpected provider call"))
+    raw = "Notes:\nCovers: time unknown (#12 to #15).\nEnd."
+    view = deepcopy(SMALL_VIEW)
+    view[1]["content"] = raw
+    try:
+        instance.ingest(view)
+        _compress(instance, view)
+        leaf, = _nodes(instance)
+        assert instance._dag.get_node_provenance(leaf.node_id)["escalation_level"] == 3
+        assert " · k=" not in leaf.summary
+        assert ((" · USER]: " if stamps_on else "[USER]: ") + raw) in leaf.summary
+        assert leaf.summary.startswith("Covers: ") is coverage_on
     finally:
         instance.shutdown()

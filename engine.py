@@ -16,6 +16,7 @@ import re
 import sqlite3
 import threading
 import time
+import unicodedata
 import uuid
 from bisect import bisect_left, bisect_right
 from collections import Counter, defaultdict, deque
@@ -89,6 +90,7 @@ from .summary_stamps import (
     DateAudit,
     LeafPolicyContext,
     Stamp,
+    StampedLeafText,
     leaf_policy_context,
     origin_tags_enabled,
     record_summary_dates,
@@ -496,6 +498,56 @@ def _primary_summary_route_for(config, circuit_breaker) -> str:
     return next((model for model in chain if circuit_breaker.allows(model)), chain[0])
 
 
+_SUMMARY_LABEL_CUE = re.compile(r"·|#\d|\b(?:USER|ASSISTANT|TOOL|SYSTEM|SENDER|RECORDED)\b", re.IGNORECASE)
+_SUMMARY_LABEL_END = re.compile(r"\]\s*[:：]")
+_SUMMARY_LABEL_UNSAFE = re.compile(r"[^A-Za-z0-9_.:-]")
+_SUMMARY_LABEL_MARKER = re.compile(r"(?:[-*+•>]|[0-9]+[.)])\s*")
+# Characters that resemble the middle-dot stamp separator.
+_SUMMARY_LABEL_DOT_LOOKALIKES = (0x0387, 0x2022, 0x2219, 0x30FB)
+_SUMMARY_LABEL_LOOKALIKES = str.maketrans(
+    "АВЕКМНОРСТУХΑΒΕΚΜΝΟΡΤΥΧ" + "".join(map(chr, _SUMMARY_LABEL_DOT_LOOKALIKES)),
+    "ABEKMHOPCTYXABEKMNOPTYX····",
+)
+# Hangul fillers and the blank Braille pattern.
+_SUMMARY_LABEL_BLANK_CODEPOINTS = (0x3164, 0x2800, 0x115F, 0x1160, 0xFFA0)
+_SUMMARY_LABEL_BLANKS = frozenset(map(chr, _SUMMARY_LABEL_BLANK_CODEPOINTS))
+_SUMMARY_LABEL_INVISIBLE = {"Cf", "Mn", "Cc"}
+_SUMMARY_LABEL_PREFIX_CATEGORIES = _SUMMARY_LABEL_INVISIBLE | {"Zs"}
+
+
+def _quote_summary_label_lines(body: str) -> str:
+    lines = []
+    for line in body.splitlines(keepends=True):
+        offset = 0
+        for char in line:
+            if char not in _SUMMARY_LABEL_BLANKS and unicodedata.category(char) not in _SUMMARY_LABEL_PREFIX_CATEGORIES:
+                break
+            offset += 1
+        marker = _SUMMARY_LABEL_MARKER.match(line, offset)
+        if marker:
+            offset = marker.end()
+        if line.startswith("[", offset):
+            start = offset + 1
+            end = line.rfind("]", start)
+            for match in _SUMMARY_LABEL_END.finditer(line, start):
+                end = match.start()
+            label = line[start:end if end >= 0 else None]
+            label = "".join(
+                " " if char.isspace() else char for char in label
+                if char.isspace() or (
+                    char not in _SUMMARY_LABEL_BLANKS and unicodedata.category(char) not in _SUMMARY_LABEL_INVISIBLE
+                )
+            )
+            # Replace the number sign before NFKC expands it to "No".
+            normalized = unicodedata.normalize("NFKC", label.replace("№", "#"))
+            normalized = normalized.upper().translate(_SUMMARY_LABEL_LOOKALIKES)
+            # Keep word boundaries for ordinary labels and also check for split cues.
+            if _SUMMARY_LABEL_CUE.search(normalized) or _SUMMARY_LABEL_CUE.search(normalized.replace(" ", "")):
+                line = "> " + line
+        lines.append(line)
+    return "".join(lines)
+
+
 def _serialize_leaf_input(
     messages: List[Dict[str, Any]],
     *,
@@ -515,7 +567,7 @@ def _serialize_leaf_input(
     background preparation) writes no payload file and raises LeafPrepUnavailable for a result whose file is not
     already on disk.
     """
-    parts: List[List[Any]] = []  # per message: literal strings and indexes into texts
+    parts: List[List[Any]] = []  # role label, body index, optional tool-call block
     texts: List[str] = []
     kinds: List[str] = []
 
@@ -528,6 +580,9 @@ def _serialize_leaf_input(
     tool_result_names = _tool_result_names(messages)
     zone = summary_zone(getattr(config, "summary_time_zone", "UTC")) if stamps is not None else None
     tag_origins = stamps is not None and origin_tags_enabled(config)
+    stamps_enabled = getattr(config, "summary_input_stamps", False)
+    track_labels = stamps_enabled and stamps is not None
+    externalized_label_ends = {}
     for index, msg in enumerate(messages):
         stamp = stamps[index] if stamps is not None else None
         label = stamp_label(stamp, zone) if zone is not None else ""
@@ -538,7 +593,8 @@ def _serialize_leaf_input(
             parse_json_strings=False,
         )
         if role == "tool":
-            tool_id = str(msg.get("tool_call_id") or "").strip()
+            raw_tool_id = str(msg.get("tool_call_id") or "")
+            tool_id = raw_tool_id.strip()
             externalized = maybe_externalize_tool_output(
                 content,
                 tool_call_id=tool_id,
@@ -550,11 +606,15 @@ def _serialize_leaf_input(
             )
             if externalized and not externalize_write and not Path(externalized["path"]).exists():
                 raise LeafPrepUnavailable("externalized tool result payload is not on disk")
+            display_id = _SUMMARY_LABEL_UNSAFE.sub("_", raw_tool_id[:64]) if stamps_enabled else tool_id
+            header = f"[{label}TOOL RESULT {display_id}]: "
             if externalized:
                 preview = externalized_preview(sanitize_pre_compaction_content(content))
-                parts.append([f"[{label}TOOL RESULT {tool_id}]: " + externalized["placeholder"], text(preview, "preview")])
+                if track_labels:
+                    externalized_label_ends[len(parts)] = len(header) - len("]: ")
+                parts.append([header + externalized["placeholder"], text(preview, "preview")])
             else:
-                parts.append([f"[{label}TOOL RESULT {tool_id}]: ", text(sanitize_pre_compaction_content(content))])
+                parts.append([header, text(sanitize_pre_compaction_content(content))])
             continue
 
         content = sanitize_pre_compaction_content(content)
@@ -595,16 +655,34 @@ def _serialize_leaf_input(
             continue
 
         role_label = role.upper()
+        if stamps_enabled:
+            role_label = _SUMMARY_LABEL_UNSAFE.sub("_", role_label)
         if tag_origins and role == "user" and stamp is not None and len(stamp) == 4:
-            role_label = "USER(VERIFIED)" if stamp[3] else "USER(UNVERIFIED)"
+            role_label = "USER(SENDER RECORDED)" if stamp[3] else "USER(NO SENDER)"
         parts.append([f"[{label}{role_label}]: ", text(content)])
 
     clipped_texts = clip_to_budget(
         texts, config.leaf_chunk_tokens if budget_tokens is None else budget_tokens, kinds)
     clipped = any(before != after for before, after in zip(texts, clipped_texts))
-    texts = clipped_texts
-    return "\n\n".join("".join(texts[x] if isinstance(x, int) else x for x in part) for part in parts), clipped
+    if not stamps_enabled:
+        return "\n\n".join("".join(clipped_texts[x] if isinstance(x, int) else x for x in part) for part in parts), clipped
 
+    # Quote after clipping, keeping the code-written headers outside the body scan.
+    serialized = []
+    label_ends = []
+    offset = 0
+    for index, (header, body_index, *tool_block) in enumerate(parts):
+        if track_labels:
+            label_ends.append(offset + externalized_label_ends.get(index, len(header) - len("]: ")))
+        message = header + _quote_summary_label_lines(clipped_texts[body_index])
+        if tool_block:
+            opening, *calls, closing = tool_block
+            rendered_calls = "".join(clipped_texts[x] if isinstance(x, int) else x for x in calls)
+            message += opening + _quote_summary_label_lines(rendered_calls) + closing
+        serialized.append(message)
+        offset += len(message) + len("\n\n")
+    transcript = "\n\n".join(serialized)
+    return (StampedLeafText(transcript, tuple(label_ends)) if label_ends else transcript), clipped
 
 def summarize_leaf_chunk_with_rescue(
     initial_chunk: List[Dict[str, Any]],
@@ -642,10 +720,11 @@ def summarize_leaf_chunk_with_rescue(
             if clip_budget == config.leaf_chunk_tokens else
             serialize(attempt_chunk, budget_tokens=clip_budget)
         )
+        source_text = str(serialized) if isinstance(serialized, StampedLeafText) else serialized
         token_budget = leaf_target_tokens(source_tokens)
         logger.info(  # #611 recorder: the serialized summariser input of this leaf call
             "LCM leaf summary input: input_tokens=%d source_tokens=%d messages=%d",
-            count_tokens(serialized), source_tokens, len(attempt_chunk),
+            count_tokens(source_text), source_tokens, len(attempt_chunk),
         )
 
         # #751: a size refusal is excused only when a smaller chunk can still be tried
@@ -656,7 +735,7 @@ def summarize_leaf_chunk_with_rescue(
         can_rescue = bool(rescue_chunk) and len(rescue_chunk) < len(attempt_chunk)
         rescue_budget = clip_budget
         # #1132: an indivisible chunk, or an oversized final shrink, can still use #611's floor clip.
-        if (attempt_number < max_attempts and clip_budget > floor and count_tokens(serialized) > floor
+        if (attempt_number < max_attempts and clip_budget > floor and count_tokens(source_text) > floor
                 and (not can_rescue or (attempt_number + 1 >= max_attempts
                                        and count_messages_tokens(rescue_chunk) > floor))):
             if not can_rescue:
@@ -699,7 +778,7 @@ def summarize_leaf_chunk_with_rescue(
                 context_length_rescue=can_rescue,
                 **({"policy_context": attempt_context} if attempt_context else {}),
             )
-            if level == 3 and provenance.get("context_length_error") and summary_text != serialized and can_rescue:
+            if level == 3 and provenance.get("context_length_error") and summary_text != source_text and can_rescue:
                 if admit_rescue is not None and not admit_rescue(rescue_chunk):  # #1147 r1: refuse before retry.
                     raise UnattributedRescueRefused()
                 logger.warning(
@@ -715,8 +794,8 @@ def summarize_leaf_chunk_with_rescue(
                 model=provenance.get("model", ""),
                 content_filter_error=bool(provenance.get("content_filter_error")),
                 # #652: no fragment; #947: a clipped source returned unchanged by the level-3 fallback is a fragment
-                level_3_verbatim=level == 3 and not clipped and summary_text == serialized,
-                date_audit=summary_date_audit(summary_text, serialized) if prompt_version == 5 else None,
+                level_3_verbatim=level == 3 and not clipped and summary_text == source_text,
+                date_audit=summary_date_audit(summary_text, source_text) if prompt_version == 5 else None,
             )
         except Exception as exc:
             if isinstance(exc, (SweepBudgetExhausted, UnattributedRescueRefused)):
@@ -6570,7 +6649,9 @@ class LCMEngine(
             "threshold_full_sweep": dict(self._last_threshold_full_sweep),
             "last_stub_first_exit": dict(self._last_stub_first_exit) if self._last_stub_first_exit else None,
             "no_progress_hold": self._no_progress_hold_status(),
-            **({"background_leaf_prep": leaf_prep.status()}  # #787 D-13; absent while off
+            **({"background_leaf_prep": leaf_prep.status(
+                include_stamp_rejections=getattr(self._config, "summary_input_stamps", False),
+            )}  # #787 D-13; absent while off
                if getattr(self._config, "background_leaf_prep_enabled", False) else {}),
             "zero_leaf_streak": self._zero_leaf_streak_status(),
             **self._hidden_only_streak_status(),
@@ -10535,24 +10616,34 @@ class LCMEngine(
         """#535: a consumed row the host built by merging a new user row behind the previous lineage
         row B consumes B too when B is above F, owned as the publication requires (this session or a
         proven carry range, same conversation), no message of the full list maps it, and its bytes
-        are inside the consumed row (the summarizer reads them there)."""
+        are inside the consumed row (the summarizer reads them there). With ``bases``, also trace stamp ancestry
+        through rows that have their own input occurrence."""
         frontier, rows, carry, out = int(self._last_compacted_store_id or 0), self._store.get_batch(ids), None, []
         for store_id in ids:
             row = rows.get(store_id) or {}
-            if row.get("role") == "user" and "\n\n" in str(row.get("content") or ""):
+            row_id = store_id
+            ancestor_ids = []
+            while row.get("role") == "user" and "\n\n" in str(row.get("content") or ""):
                 carry = self._load_compression_carry_ranges() if carry is None else carry  # a rotation child's parents
-                prior = self._store.get_session_rows_through(self._session_id, store_id - 1, 1) + [
+                prior = self._store.get_session_rows_through(self._session_id, row_id - 1, 1) + [
                     r for sid, start, end in carry
-                    for r in self._store.get_session_rows_through(sid, min(end, store_id - 1), 1) if int(r["store_id"]) > start
+                    for r in self._store.get_session_rows_through(sid, min(end, row_id - 1), 1) if int(r["store_id"]) > start
                 ]
                 base = max(prior, key=lambda r: int(r["store_id"]), default=None) or {}
                 base_id, owner = int(base.get("store_id") or 0), str(base.get("session_id") or "")
                 owned = owner == self._session_id or any(owner == sid and start < base_id <= end for sid, start, end in carry)
                 owned = owned and str(base.get("conversation_id") or "").strip() in {"", str(self._conversation_id or "")}
-                if owned and frontier < base_id and base_id not in mapped.union(ids, out) and self._merged_pair_row(base, row):
-                    out.append(base_id)
-                    if bases is not None:
-                        bases[store_id] = base_id
+                # Stamp provenance includes an ancestor even if the input also shows it as a separate row.
+                if not owned or base_id <= frontier or (bases is None and base_id in mapped.union(ids, out)):
+                    break
+                if not self._merged_pair_row(base, row):
+                    break
+                ancestor_ids.append(base_id)
+                if bases is None:
+                    break
+                bases[row_id] = base_id
+                row_id, row = base_id, base
+            out.extend(reversed(ancestor_ids))
             out.append(store_id)
         return out
 
@@ -11313,10 +11404,12 @@ class LCMEngine(
         expand_hint = self._extract_expand_hint(summary_text)
         if getattr(self._config, "summary_coverage_line", False):
             try:
-                summary_text = with_coverage_line(
-                    self._dag.connection, source_ids, "nodes", summary_text,
-                    getattr(self._config, "summary_time_zone", "UTC"),
-                )
+                with self._dag._db_lock:
+                    summary_text = with_coverage_line(
+                        self._dag.connection, source_ids, "nodes", summary_text,
+                        getattr(self._config, "summary_time_zone", "UTC"),
+                        **({"deterministic": True} if level == 3 else {}),
+                    )
             except Exception as exc:
                 warn_summary_annotation("merged coverage line", exc)
         summary_tokens = count_tokens(summary_text)

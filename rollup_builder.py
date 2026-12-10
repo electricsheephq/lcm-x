@@ -16,6 +16,7 @@ from .escalation import _deterministic_truncate, summarize_with_escalation, summ
 from .rollup_periods import CoverageNode, canonical_frontier, load_source_lineage
 from .rollup_store import RollupBuildToken, RollupStore
 from .sqlite_util import _sqlite_savepoint
+from .summary_stamps import strip_leading_coverage_lines
 from .tokens import count_tokens
 
 logger = logging.getLogger(__name__)
@@ -260,6 +261,7 @@ def _daily_sources(dag: SummaryDAG, scope: str, day: date) -> list[dict[str, obj
 
 
 def _summary_controls(config: LCMConfig) -> dict[str, object]:
+    version = getattr(config, "summary_prompt_version", 1)
     return {
         "model": config.summary_model,
         "reasoning_effort": config.summary_reasoning_effort,
@@ -267,7 +269,8 @@ def _summary_controls(config: LCMConfig) -> dict[str, object]:
         "l2_budget_ratio": config.l2_budget_ratio,
         "custom_instructions": config.custom_instructions,
         "fallback_models": config.summary_fallback_models,
-        "prompt_version": getattr(config, "summary_prompt_version", 1),
+        "prompt_version": version,
+        **({"prompt_scope": "rollup"} if version in (4, 5) else {}),
     }
 
 
@@ -301,6 +304,10 @@ def _summarize_capped(
         summary = str(summary)
         if level == 3 and summary != text:  # #669: a verbatim level 3 (#652) is still stored
             raise RollupLevel3NotStored(max(1, previous_tokens))
+        if getattr(config, "summary_coverage_line", False):
+            summary = strip_leading_coverage_lines(summary)
+            if not summary.strip():
+                raise ValueError("empty rollup summary")
         summary_tokens = count_tokens(summary)
         if summary_tokens <= hard_max:
             return summary, summary_tokens

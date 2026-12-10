@@ -14,7 +14,7 @@ from functools import lru_cache
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any
-from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+from zoneinfo import ZoneInfo
 
 try:
     import yaml
@@ -122,6 +122,12 @@ def containment_base_dir():
     It is never routed through a profile, so a profile can neither drop nor widen it.
     """
     return os.environ.get("LCM_HERMES_BASE_DIR")
+
+
+DEFAULT_SUMMARY_SENDER_PLATFORMS = (
+    "telegram,discord,whatsapp,whatsapp_cloud,slack,signal,mattermost,matrix,sms,dingtalk,feishu,"
+    "wecom,weixin,bluebubbles,qqbot,yuanbao,desktop,local"
+)
 
 
 def _parse_pattern_list(raw: str) -> list[str]:
@@ -527,6 +533,7 @@ _SUPPORTED_LCM_CONFIG_YAML_KEYS = {
     "context_threshold_tokens",
     "model_thresholds",
     "summary_reasoning_effort",
+    "summary_sender_platforms",
     "expansion_reasoning_effort",
     "embedding_query_prefix", "embedding_document_prefix",
     "recall_adjacent_reply",
@@ -1035,6 +1042,7 @@ ENV_FIELD_SPECS: tuple[_EnvFieldSpec, ...] = (
     _EnvFieldSpec("summary_input_stamps", "LCM_SUMMARY_INPUT_STAMPS", bool),
     _EnvFieldSpec("summary_coverage_line", "LCM_SUMMARY_COVERAGE_LINE", bool),
     _EnvFieldSpec("summary_time_zone", "LCM_SUMMARY_TIME_ZONE", str),
+    _EnvFieldSpec("summary_sender_platforms", "LCM_SUMMARY_SENDER_PLATFORMS", str),
     _EnvFieldSpec("extraction_enabled", "LCM_EXTRACTION_ENABLED", bool),
     _EnvFieldSpec("extraction_model", "LCM_EXTRACTION_MODEL", str),
     _EnvFieldSpec("extraction_output_path", "LCM_EXTRACTION_OUTPUT_PATH", str),
@@ -1661,19 +1669,45 @@ class LCMConfig:
     summary_input_stamps: bool = False
     summary_coverage_line: bool = False
     summary_time_zone: str = "UTC"
+    summary_sender_platforms: str = DEFAULT_SUMMARY_SENDER_PLATFORMS
+
+    @staticmethod
+    def _checked_summary_sender_platforms(raw: object, warnings: list[str]) -> str:
+        invalid = "invalid LCM_SUMMARY_SENDER_PLATFORMS; using the default platforms"
+        if not isinstance(raw, str):
+            warnings.append(invalid)
+            return DEFAULT_SUMMARY_SENDER_PLATFORMS
+        platforms = _parse_pattern_list(raw.lower())
+        if not platforms:
+            warnings.append("empty LCM_SUMMARY_SENDER_PLATFORMS; using the default platforms")
+            return DEFAULT_SUMMARY_SENDER_PLATFORMS
+        if any(
+            name != "*" and (
+                not re.fullmatch(r"[a-z0-9_.-]{1,32}", name)
+                or not re.search(r"[a-z]", name)
+                or name in {"true", "false", "yes", "no", "on", "off", "none", "null"}
+            )
+            for name in platforms
+        ):
+            warnings.append(invalid)
+            return DEFAULT_SUMMARY_SENDER_PLATFORMS
+        return "*" if "*" in platforms else ",".join(platforms)
 
     @staticmethod
     def _checked_summary_zone(name: str, warnings: list[str]) -> str:
         if name != "UTC":
             try:
                 ZoneInfo(name)
-            except (ValueError, ZoneInfoNotFoundError):
+            except Exception:
                 warnings.append(f"invalid LCM_SUMMARY_TIME_ZONE={name!r}; using UTC")
                 return "UTC"
         return name
 
     def __post_init__(self):
         self.summary_time_zone = self._checked_summary_zone(self.summary_time_zone, self.config_source_warnings)
+        self.summary_sender_platforms = self._checked_summary_sender_platforms(
+            self.summary_sender_platforms, self.config_source_warnings,
+        )
         self.turn_start_defer_ceiling = _parse_turn_start_defer_ceiling(
             self.turn_start_defer_ceiling, self, "turn_start_defer_ceiling", self.config_source_warnings,
         )
@@ -1955,6 +1989,28 @@ class LCMConfig:
                 )
 
         c.summary_time_zone = c._checked_summary_zone(c.summary_time_zone, config_source_warnings)
+        sender_platform_source = None
+        warning_count = len(config_source_warnings)
+        if "LCM_SUMMARY_SENDER_PLATFORMS" in env:
+            sender_platform_source = "env:LCM_SUMMARY_SENDER_PLATFORMS"
+        elif isinstance(prefix_yaml, dict) and "summary_sender_platforms" in prefix_yaml:
+            sender_platform_source = "config_yaml:lcm.summary_sender_platforms"
+            raw_platforms = prefix_yaml["summary_sender_platforms"]
+            if isinstance(raw_platforms, str):
+                c.summary_sender_platforms = raw_platforms
+            else:
+                config_source_warnings.append("invalid config.yaml lcm.summary_sender_platforms; expected a string")
+        c.summary_sender_platforms = c._checked_summary_sender_platforms(
+            c.summary_sender_platforms, config_source_warnings,
+        )
+        if sender_platform_source:
+            _record("summary_sender_platforms", sender_platform_source
+                    if len(config_source_warnings) == warning_count else "default")
+        if c.summary_prompt_version in (4, 5) and not c.summary_input_stamps:
+            config_source_warnings.append(
+                "LCM_SUMMARY_PROMPT_VERSION 4 and 5 expect LCM_SUMMARY_INPUT_STAMPS=true; "
+                "without it the summariser is not told the current date"
+            )
 
         # Validate after the scalar loop so the configured survival reserve is available.
         defer_key = "LCM_TURN_START_DEFER_CEILING"
