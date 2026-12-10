@@ -16,16 +16,16 @@ from scripts.golden_outcome_gate import outcomes
 from tests.behaviour import compress_trace_harness as traces
 
 VARIANTS = {"valid": None, "raises": "judge_failed", "hangs": "judge_timeout"}
-MODEL = "trace-judge"
+MODEL = "trace-rule-check-model"
 
 
-def _checker_frontier(database, session_id, published, limit):
-    frontier, new = _read_nodes(database, session_id, published, limit)
+def _checker_frontier(database, session_id, publications, limit):
+    summaries, leaves, superseded_by = _read_nodes(database, session_id, publications, limit)
     # Give the checker a historical rule to judge even on a first publication.
     # This fixture enters only the worker's read snapshot, so the trace's
     # persisted rows and compaction inputs are identical in all four runs.
-    older_id = min(frontier.keys() | new.keys()) - 1
-    return {older_id: "Archive the draft after review. (#1)", **frontier}, new
+    older_id = min(summaries) - 1
+    return {older_id: "Archive the draft after review. (#1)", **summaries}, leaves, superseded_by
 
 
 _read_nodes = rule_checker._read_nodes
@@ -78,6 +78,7 @@ def test_rule_checker_preserves_compress_outcomes(tmp_path: Path, monkeypatch: p
     scheduler = maintenance_scheduler.rule_check_scheduler()
     schedule = scheduler.schedule
     scheduled = set()
+    with_leaves = set()
     drains = []
 
     def record_schedule(key, job, **kwargs):
@@ -85,6 +86,12 @@ def test_rule_checker_preserves_compress_outcomes(tmp_path: Path, monkeypatch: p
         if accepted:
             scheduled.add(Path(key[0]).parent)
         return accepted
+
+    def observe_frontier(database, session_id, publications, limit):
+        summaries, leaves, superseded_by = _checker_frontier(database, session_id, publications, limit)
+        if leaves:
+            with_leaves.add(database.parent)
+        return summaries, leaves, superseded_by
 
     @contextmanager
     def scope(engine, use_public_wrapper):
@@ -107,7 +114,7 @@ def test_rule_checker_preserves_compress_outcomes(tmp_path: Path, monkeypatch: p
                 if owner is not None:
                     drains.append(scheduler.drain_owner(owner, timeout=2))
 
-    monkeypatch.setattr(rule_checker, "_read_nodes", _checker_frontier)
+    monkeypatch.setattr(rule_checker, "_read_nodes", observe_frontier)
     monkeypatch.setattr(scheduler, "schedule", record_schedule)
     monkeypatch.setattr(rule_checker, "count_tokens", len)
     golden = json.loads(traces.GOLDEN.read_text())
@@ -124,6 +131,7 @@ def test_rule_checker_preserves_compress_outcomes(tmp_path: Path, monkeypatch: p
 
         for variant, expected_reason in VARIANTS.items():
             tally = counts[variant]
+            judged = 0
             for case in traces.SCENARIOS:
                 root = tmp_path / variant / case.name
                 events = _observe(case, root, variant, scope, monkeypatch)
@@ -136,14 +144,19 @@ def test_rule_checker_preserves_compress_outcomes(tmp_path: Path, monkeypatch: p
                 if root in scheduled:
                     runs = [
                         json.loads(line)
-                        for path in (root / "lcm-rule-check").glob("findings-*.jsonl")
+                        for path in (root / "lcm-rule-check").glob("*/findings-*.jsonl")
                         for line in path.read_text().splitlines()
                     ]
-                    assert any(
-                        run["type"] == "run" and run["counts"]["requests"] > 0 and run["reason"] == expected_reason
-                        for run in runs
-                    ), f"{case.name}, {variant}: no checker run recorded the expected judge behavior"
+                    run_lines = [run for run in runs if run["type"] == "run"]
+                    assert run_lines, f"{case.name}, {variant}: no checker run was recorded"
+                    if root in with_leaves:
+                        assert any(run["counts"]["requests"] > 0 and run["reason"] == expected_reason
+                                   for run in run_lines), f"{case.name}, {variant}: unexpected judge behavior"
+                        judged += 1
+                    else:
+                        assert all(run["counts"]["requests"] == 0 and run["reason"] is None for run in run_lines)
             assert tally[1] > 0, f"{variant}: no trace scenario scheduled a checker job"
+            assert judged > 0, f"{variant}: no trace scenario called the judge"
     finally:
         for variant, (run, jobs, equal) in counts.items():
             print(f"{variant}: scenarios run={run}, scheduled={jobs}, equal={equal}")

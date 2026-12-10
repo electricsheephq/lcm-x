@@ -11,7 +11,7 @@ import sqlite3
 import threading
 import time
 from contextlib import closing
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date, datetime, timezone
 from functools import lru_cache
 from pathlib import Path
@@ -25,6 +25,7 @@ from . import rule_checker_judge as judge
 from .maintenance_scheduler import RuleCheckState
 from .readonly_store import open_readonly_connection
 from .runtime_identity import _plugin_metadata
+from .summary_stamps import summary_zone
 from .tokens import count_tokens
 
 logger = logging.getLogger(__name__)
@@ -34,9 +35,10 @@ _PAUSE_S = 30 * 60
 _MAX_FAILURES = 3
 _MAX_FINDINGS_BYTES = 50_000_000
 _BATCH_SIZE = 50
-_TIER_ONE_STATE_TOKENS = 2_000
+_MIN_TIER_ONE_EVIDENCE_TOKENS = 2_000
 _MAX_ITEM_CHARS = 1_600
 _REQUEST_TOKENS = 12_000
+_MAX_TIER_ONE_ITEM_TOKENS_WITH_CLIPPING = _REQUEST_TOKENS // 2
 # Unmeasured starting values for a chat model on the Hermes auxiliary route.
 _THRESHOLDS = {
     "version": "shadow-v2",
@@ -68,6 +70,7 @@ class Candidate:
     text: str
     text_hash: str
     cited_ids: tuple[int, ...]
+    superseded_by_node_id: int | None
 
     def end_date(self) -> date | None:
         dates = []
@@ -102,28 +105,41 @@ def _items(summary: str):
 
 
 def _read_nodes(
-    database: Path, session_id: str, published: list[int], limit: "RunLimit",
-) -> tuple[dict[int, str], dict[int, str]]:
-    """Read the frontier as of the publishing pass, plus all of its new nodes."""
+    database: Path, session_id: str, publications: list[list[int]], limit: "RunLimit",
+) -> tuple[dict[int, str], set[int], dict[int, int]]:
+    """Read summary text through the last publication and the session's merge references."""
+    published = {node_id for batch in publications for node_id in batch}
     with closing(open_readonly_connection(database, timeout=min(1.0, limit.remaining()))) as conn:
         conn.set_progress_handler(lambda: limit.stop.is_set() or time.monotonic() >= limit.deadline, 1000)
         rows = conn.execute(
-            "SELECT node_id, summary, source_type, source_ids FROM summary_nodes "
-            "WHERE session_id = ? AND node_id <= ? ORDER BY node_id",
-            (session_id, max(published)),
+            "SELECT node_id, CASE WHEN node_id <= ? THEN summary END, source_type, "
+            "CASE WHEN source_type = 'nodes' THEN source_ids END FROM summary_nodes "
+            "WHERE session_id = ? ORDER BY node_id",
+            (max(published), session_id),
         )
-        summaries, referenced = {}, set()
+        summaries, leaves, superseded_by = {}, set(), {}
         for node_id, summary, source_type, source_ids in rows:
             limit.remaining()
-            summaries[node_id] = summary
+            if summary is not None:
+                summaries[node_id] = summary
+            if node_id in published and source_type == "messages":
+                leaves.add(node_id)
             if source_type == "nodes":
-                referenced.update(json.loads(source_ids))
-    if any(node_id not in summaries for node_id in published):
+                for source_id in json.loads(source_ids):
+                    superseded_by.setdefault(source_id, node_id)
+    if not published.issubset(summaries):
         raise judge.JudgeError("published_nodes_missing", "MissingPublishedNodes")
-    return (
-        {node_id: text for node_id, text in summaries.items() if node_id not in referenced},
-        {node_id: summaries[node_id] for node_id in sorted(published)},
-    )
+    return summaries, leaves, superseded_by
+
+
+def _frontier_before(summaries: dict[int, str], superseded_by: dict[int, int], first_id: int) -> dict[int, str]:
+    frontier = {}
+    for node_id, text in summaries.items():
+        if node_id >= first_id:
+            break
+        if superseded_by.get(node_id, first_id) >= first_id:
+            frontier[node_id] = text
+    return frontier
 
 
 def _decision(result: judge.Judgment) -> tuple[bool, bool]:
@@ -186,23 +202,23 @@ def _prompt_item(text: str) -> str:
 
 
 def _second_tier_prompt(
-    node_id: int, chain: dict[int, str], item: str, limit: "RunLimit",
+    node_id: int, chain: dict[int, str], evidence_ids: set[int], item: str, limit: "RunLimit",
 ) -> tuple[dict[int, str], str] | None:
     limit.remaining()
     own = _clip(chain[node_id], _REQUEST_TOKENS // 3)
     state = {node_id: own}
-    prompt = judge.build_prompt(2, [own], [item])
-    budget = _REQUEST_TOKENS - count_tokens(prompt)
-    if budget < 0:
-        return None
+    budget = _REQUEST_TOKENS - count_tokens(judge.build_prompt(2, [own], [item], evidence_positions=[]))
     later = {later_id: chain[later_id] for later_id in sorted(chain) if later_id > node_id}
     while budget > 0 and later:
         full_state = state | _recent_state(later, budget, limit)
-        full_prompt = judge.build_prompt(2, list(full_state.values()), [item])
+        positions = [pos for pos, later_id in enumerate(full_state, 1) if later_id in evidence_ids]
+        if not positions:
+            break
+        full_prompt = judge.build_prompt(2, list(full_state.values()), [item], evidence_positions=positions)
         if count_tokens(full_prompt) <= _REQUEST_TOKENS:
             return full_state, full_prompt
         budget //= 2
-    return state, prompt
+    return None
 
 
 def _json_line(record: dict) -> bytes:
@@ -238,6 +254,7 @@ class Findings:
         return sum(path.stat().st_size for path in self.directory.glob("findings-????-??.jsonl")) >= _MAX_FINDINGS_BYTES
 
     def append(self, findings: list[dict], run: dict) -> None:
+        self.directory.parent.mkdir(mode=0o700, exist_ok=True)
         self.directory.mkdir(mode=0o700, exist_ok=True)
         if fcntl is None:
             self._append_records([], run)
@@ -337,6 +354,8 @@ class RunLimit:
     failed_batches: int = 0
     consecutive_failed_batches: int = 0
     skipped_oversize: int = 0
+    unjudged: int = 0
+    clipped_evidence: set[int] = field(default_factory=set)
     batch_error_type: str | None = None
 
     def remaining(self) -> float:
@@ -380,10 +399,10 @@ class RunLimit:
 
 
 def run_rule_check(
-    state: RuleCheckState, database: Path, session_id: str, published: list[int], model: str,
-    timeout_ms: int, max_requests: int,
+    state: RuleCheckState, database: Path, session_id: str, publications: list[list[int]], model: str,
+    timeout_ms: int, max_requests: int, summary_time_zone: str,
 ) -> None:
-    """Read, judge and record one pass on the maintenance worker."""
+    """Read, judge and record ordered compaction passes on the maintenance worker."""
     started = time.monotonic()
     now = datetime.now(timezone.utc)
     model = model.strip()
@@ -397,46 +416,41 @@ def run_rule_check(
         **common, "type": "run", "reason": None, "error_type": None,
         "counts": dict.fromkeys((
             "candidates", "skipped_nodes", "skipped_oversize", "requests", "failed_batches", "queued", "uncertain",
+            "unjudged", "evidence_clipped",
         ), 0),
     }
     counts = run["counts"]
-    findings = []
+    batch_findings = []
     limit = RunLimit(state.stop, started + _RUN_TIMEOUT_S, max(0, max_requests))
+    writer = None
     try:
-        writer = _findings(database.resolve().parent / "lcm-rule-check")
+        database = database.resolve()
+        writer = _findings(database.parent / "lcm-rule-check" / database.name)
         if fcntl is None:
             raise judge.JudgeError("locking_unavailable", None)
         if writer.at_capacity():
             raise judge.JudgeError("size_limit", "FindingsSizeLimit")
         if started < state.paused_until:
             raise judge.JudgeError("failure_pause", None)
-        frontier, new = _read_nodes(database, session_id, published, limit)
-        pending = []
-        first_published = min(new)
-        for node_id, text in frontier.items():
-            if node_id >= first_published:
-                break
-            has_citation = False
-            for position, item in enumerate(_items(text), start=1):
-                limit.remaining()
-                ids = tuple(dict.fromkeys(int(value) for value in _CITATION.findall(item)))
-                if not ids:
-                    continue
-                has_citation = True
-                counts["candidates"] += 1
-                candidate = Candidate(node_id, position, item, hashlib.sha256(item.encode()).hexdigest(), ids)
-                end = candidate.end_date()
-                if end is not None and end < now.date():
-                    findings.append(_finding(common, candidate, "ended_by_date", evidence=node_id))
-                if not model:
-                    findings.append(_finding(common, candidate, "candidate"))
-                elif end is None or end >= now.date():
-                    pending.append(candidate)
-            if not has_citation:
-                counts["skipped_nodes"] += 1
-        _judge_candidates(
-            pending, frontier | new, new, model, max(1, timeout_ms) / 1000, limit, common, findings,
-        )
+        summaries, leaves, superseded_by = _read_nodes(database, session_id, publications, limit)
+        today = now.astimezone(summary_zone(summary_time_zone)).date()
+        judge_batches = []
+        # A spent judge budget must not skip date findings from later publications.
+        for batch in publications:
+            first_id = min(batch)
+            frontier = _frontier_before(summaries, superseded_by, first_id)
+            new = {node_id: summaries[node_id] for node_id in sorted(batch) if node_id in leaves}
+            findings = []
+            batch_findings.append(findings)
+            pending = _collect_candidates(
+                frontier, superseded_by, today, bool(model), bool(new), limit, common, counts, findings,
+            )
+            if pending:
+                judge_batches.append((first_id, new, pending, findings))
+                limit.unjudged += len(pending)
+        for first_id, new, pending, findings in judge_batches:
+            chain = _frontier_before(summaries, superseded_by, first_id) | new
+            _judge_candidates(pending, chain, new, model, max(1, timeout_ms) / 1000, limit, common, findings)
     except judge.JudgeError as exc:
         run["reason"], run["error_type"] = exc.args
     except sqlite3.Error as exc:
@@ -458,13 +472,17 @@ def run_rule_check(
     counts["requests"] = limit.requests
     counts["failed_batches"] = limit.failed_batches
     counts["skipped_oversize"] = limit.skipped_oversize
+    counts["unjudged"] = limit.unjudged
+    counts["evidence_clipped"] = len(limit.clipped_evidence)
+    findings = [finding for batch in batch_findings for finding in batch]
     for finding in findings:
         verdict = finding["verdict"]
         if verdict in ("queued", "uncertain"):
             counts[verdict] += 1
     run["duration_ms"] = round((time.monotonic() - started) * 1000)
     try:
-        _findings(database.resolve().parent / "lcm-rule-check").append(findings, run)
+        if writer is not None:
+            writer.append(findings, run)
     except Exception as exc:
         logger.warning("LCM rule checker could not append findings (%s)", type(exc).__name__)
         run.update(reason="write_failed", error_type=type(exc).__name__)
@@ -480,13 +498,44 @@ def run_rule_check(
         state.failures = 0
 
 
+def _collect_candidates(
+    frontier: dict[int, str], superseded_by: dict[int, int], today: date, use_model: bool, has_evidence: bool,
+    limit: RunLimit, common: dict, counts: dict, findings: list[dict],
+) -> list[Candidate]:
+    pending = []
+    for node_id, text in frontier.items():
+        limit.remaining()
+        has_citation = False
+        for position, item in enumerate(_items(text), start=1):
+            limit.remaining()
+            ids = tuple(dict.fromkeys(int(value) for value in _CITATION.findall(item)))
+            if not ids:
+                continue
+            has_citation = True
+            counts["candidates"] += 1
+            candidate = Candidate(node_id, position, item, hashlib.sha256(item.encode()).hexdigest(), ids,
+                                  superseded_by.get(node_id))
+            end = candidate.end_date()
+            if end is not None and end < today:
+                findings.append(_finding(common, candidate, "ended_by_date", evidence=node_id))
+            elif use_model and has_evidence:
+                pending.append(candidate)
+            if not use_model and has_evidence:
+                findings.append(_finding(common, candidate, "candidate"))
+        if not has_citation:
+            counts["skipped_nodes"] += 1
+    return pending
+
+
 def _finding(
     common: dict, candidate: Candidate, verdict: str, *, evidence: int | None = None,
     first: judge.Judgment | None = None, second: judge.Judgment | None = None,
     first_hash: str | None = None, second_hash: str | None = None,
+    second_failure: str | None = None,
 ) -> dict:
     return {
         **common, "type": "finding", "verdict": verdict, "node_id": candidate.node_id,
+        "superseded_by_node_id": candidate.superseded_by_node_id,
         "position": candidate.position, "text": candidate.text, "text_hash": candidate.text_hash,
         "cited_message_ids": candidate.cited_ids, "evidence_node_id": evidence,
         "tier_1_evidence_node_id": first.evidence_node_id if first else None,
@@ -494,67 +543,105 @@ def _finding(
         "tier_1_probabilities": first.probabilities if first else None,
         "tier_2_probabilities": second.probabilities if second else None,
         "tier_1_request_fingerprint": first_hash, "tier_2_request_fingerprint": second_hash,
+        "tier_2_failed": second_failure is not None, "tier_2_failure_reason": second_failure,
     }
+
+
+def _first_tier_prompt(
+    new: dict[int, str], items: list[str], limit: RunLimit,
+) -> tuple[dict[int, str], str] | None:
+    limit.remaining()
+    base_cost = count_tokens(judge.build_prompt(1, [], items))
+    budget = _REQUEST_TOKENS - base_cost
+    if budget < _MIN_TIER_ONE_EVIDENCE_TOKENS:
+        return None
+    state = dict(reversed(new.items()))
+    prompt = judge.build_prompt(1, list(state.values()), items)
+    if count_tokens(prompt) <= _REQUEST_TOKENS:
+        return state, prompt
+
+    item_cost = base_cost - count_tokens(judge.build_prompt(1, [], []))
+    if item_cost > _MAX_TIER_ONE_ITEM_TOKENS_WITH_CLIPPING:
+        return None
+    while budget > 0:
+        state = dict(reversed(_recent_state(new, budget, limit).items()))
+        prompt = judge.build_prompt(1, list(state.values()), items)
+        excess = count_tokens(prompt) - _REQUEST_TOKENS
+        if excess <= 0:
+            return state, prompt
+        budget -= excess
+    return None
 
 
 def _judge_candidates(
     pending: list[Candidate], chain: dict[int, str], new: dict[int, str], model: str, timeout: float,
     limit: RunLimit, common: dict, findings: list[dict],
 ) -> None:
-    if not pending:
-        return
-    state = _recent_state(new, _TIER_ONE_STATE_TOKENS, limit)
-    second_pass = []
     offset = 0
+    evidence_ids = set(new)
     while offset < len(pending):
+        if limit.requests >= limit.max_requests:
+            raise judge.JudgeError("request_limit", None)
         batch = pending[offset:offset + _BATCH_SIZE]
         items = [_prompt_item(candidate.text) for candidate in batch]
         while True:
-            limit.remaining()
-            prompt = judge.build_prompt(1, list(state.values()), items)
-            fits = count_tokens(prompt) <= _REQUEST_TOKENS
-            if fits or len(items) == 1:
+            prepared = _first_tier_prompt(new, items, limit)
+            if prepared is not None or len(items) == 1:
                 break
             items = items[:len(items) // 2]
         offset += len(items)
-        if not fits:
-            limit.skipped_oversize += 1
-            continue
-        result = limit.ask(prompt, state, len(items), model, timeout, set(state))
-        if result is None:
-            continue
-        first, first_hash = result
-        for candidate, judgment in zip(batch, first):
-            queued, middle = _decision(judgment)
-            if queued or middle:
-                second_pass.append((candidate, judgment, queued, first_hash))
-    for candidate, first, queued, first_hash in second_pass:
-        prepared = _second_tier_prompt(candidate.node_id, chain, _prompt_item(candidate.text), limit)
         if prepared is None:
             limit.skipped_oversize += 1
             continue
         state, prompt = prepared
         requests = limit.requests
-        failure = None
         try:
-            result = limit.ask(prompt, state, 1, model, timeout, set(state) - {candidate.node_id})
-        except Exception as exc:
-            # A run limit can stop the pass before any second opinion is attempted.
-            if (isinstance(exc, judge.JudgeError) and limit.requests == requests
-                    and exc.args[0] in ("request_limit", "retired", "time_limit")):
-                raise
-            failure = exc
-            result = None
+            result = limit.ask(prompt, state, len(items), model, timeout, evidence_ids)
+        finally:
+            if limit.requests > requests:
+                limit.unjudged -= len(items)
+                limit.clipped_evidence.update(node_id for node_id, text in new.items() if state.get(node_id) != text)
         if result is None:
-            finding = _finding(common, candidate, "uncertain", evidence=first.evidence_node_id,
-                               first=first, first_hash=first_hash)
-            findings.append({**finding, "tier_2_failed": True})
-            if failure is not None:
-                raise failure
             continue
-        second, second_hash = result
-        verdict = "queued" if queued and _decision(second[0])[0] else "uncertain"
+        first, first_hash = result
+        _second_opinions(batch, first, first_hash, chain, evidence_ids, model, timeout, limit, common, findings)
+
+
+def _second_opinions(
+    batch: list[Candidate], first: list[judge.Judgment], first_hash: str, chain: dict[int, str],
+    evidence_ids: set[int], model: str, timeout: float, limit: RunLimit, common: dict, findings: list[dict],
+) -> None:
+    failure = None
+    for candidate, judgment in zip(batch, first):
+        queued, middle = _decision(judgment)
+        if not (queued or middle):
+            continue
+        second, second_hash, reason = None, None, None
+        if failure is None:
+            try:
+                if limit.requests >= limit.max_requests:
+                    raise judge.JudgeError("request_limit", None)
+                prepared = _second_tier_prompt(candidate.node_id, chain, evidence_ids, _prompt_item(candidate.text),
+                                               limit)
+                if prepared is None:
+                    limit.skipped_oversize += 1
+                    reason = "oversize"
+                else:
+                    state, prompt = prepared
+                    result = limit.ask(prompt, state, 1, model, timeout, evidence_ids)
+                    if result is None:
+                        reason = "judge_failed"
+                    else:
+                        answers, second_hash = result
+                        second = answers[0]
+            except Exception as exc:
+                failure = exc
+        if failure is not None:
+            reason = failure.args[0] if isinstance(failure, judge.JudgeError) else "check_failed"
+        verdict = "queued" if queued and second is not None and _decision(second)[0] else "uncertain"
         findings.append(_finding(
-            common, candidate, verdict, evidence=first.evidence_node_id or second[0].evidence_node_id,
-            first=first, second=second[0], first_hash=first_hash, second_hash=second_hash,
+            common, candidate, verdict, evidence=judgment.evidence_node_id or (second and second.evidence_node_id),
+            first=judgment, second=second, first_hash=first_hash, second_hash=second_hash, second_failure=reason,
         ))
+    if failure is not None:
+        raise failure

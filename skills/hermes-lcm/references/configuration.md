@@ -318,20 +318,23 @@ advisory check of older cited rule items. Leave `LCM_RULE_CHECK_MODEL` empty to 
 An explicitly configured model uses the Hermes auxiliary `rule_check` route. It receives summary
 node text and cited rule items. The two-pass thresholds are unmeasured for chat models on this route.
 
-The checker makes one request at a time and does not retry. Hermes applies its own auxiliary-call
-rules. It may retry a timed-out call or send it to a configured auxiliary fallback provider, so
-the selected summary text can reach that provider. The checker passes `LCM_RULE_CHECK_TIMEOUT_MS`
+The checker makes one request at a time. Hermes v1.0.0 retries transient failures according to
+`auxiliary.transient_retries` (default `2`), so a check can be attempted up to three times by default.
+Hermes can send the selected summary text to a configured auxiliary fallback provider. If that
+provider fails for a check, other tasks skip it temporarily. Hermes applies retries and fallbacks
+to all auxiliary calls. Keep the checker off or leave its model unset if your summariser depends on
+fallback providers. The checker passes `LCM_RULE_CHECK_TIMEOUT_MS`
 to Hermes and waits up to that timeout or the remaining run time, whichever is shorter. It cannot
 stop a host call that outlives that wait and reports the judge as busy on later attempts until the
 call returns.
 
-The checker warns if its model route matches the configured summary model or any summary fallback
-model. If Hermes closes their shared client after a timeout, a timed-out check can abort a summary
-request in flight. Checking stays enabled. Use a different model for the checker.
+The checker turns off and logs a warning if its route matches the configured summary model or any
+summary fallback model. Use a different model or leave the model unset for local checks.
 
 The checker leaves summaries and prompts as they were. It writes rule text, hashes, citations,
-verdicts, evidence, and run outcomes to monthly `lcm-rule-check/findings-YYYY-MM.jsonl` files beside the
-store. The four settings also accept their lowercase names under `lcm` in `config.yaml`. Environment
+verdicts, evidence, and run outcomes to monthly `lcm-rule-check/<store filename>/findings-YYYY-MM.jsonl`
+files beside the store. Explicit rule end dates use `LCM_SUMMARY_TIME_ZONE` (default UTC).
+The four checker settings also accept their lowercase names under `lcm` in `config.yaml`. Environment
 values take precedence. See the [operator guide](https://github.com/electricsheephq/lcm-x/blob/main/docs/operator-guide.md#shadow-rule-checker)
 for the data path and run limits.
 

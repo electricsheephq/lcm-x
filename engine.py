@@ -912,6 +912,8 @@ class LCMEngine(
         self._ingest_lock_records = deque(maxlen=512)
         self._ingest_lock_totals = Counter()
         self._config = config or LCMConfig.from_env()
+        if getattr(self._config, "rule_check_enabled", False):
+            self._config._disable_shared_rule_check_route()
         # None is turn start. An empty ID denotes a direct response from a host without turn IDs.
         self._turn_start_defer_mid_turn_id: str | None = None
         self._turn_start_defer_logged = False
@@ -3617,12 +3619,13 @@ class LCMEngine(
                 scheduler = maintenance_scheduler.rule_check_scheduler()
                 config = self._config
                 for (database, session_id), node_ids in publications.items():
-                    def maintain(node_ids, database=database, session_id=session_id,
+                    def maintain(batches, database=database, session_id=session_id,
                                  model=config.rule_check_model.strip(), timeout=config.rule_check_timeout_ms,
-                                 requests=config.rule_check_max_requests):
+                                 requests=config.rule_check_max_requests, summary_time_zone=config.summary_time_zone):
                         from .rule_checker import run_rule_check
 
-                        run_rule_check(checker, database, session_id, node_ids, model, timeout, requests)
+                        run_rule_check(checker, database, session_id, batches, model, timeout, requests,
+                                       summary_time_zone)
 
                     job = maintenance_scheduler.RuleCheckJob(profile_bound(maintain), [node_ids])
                     scheduler.schedule((str(database), session_id), job, owner=checker, handoff=True)

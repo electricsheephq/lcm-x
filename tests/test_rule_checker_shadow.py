@@ -8,6 +8,7 @@ import sqlite3
 import sys
 import threading
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 
@@ -17,6 +18,7 @@ from hermes_lcm import (
     config, maintenance_scheduler, model_routing, rule_checker as checker, rule_checker_judge as judge, tokens,
 )
 from hermes_lcm.dag import SummaryNode
+from hermes_lcm.engine import LCMEngine
 from tests.behaviour import compress_trace_harness as traces
 from tests.harness import engine_context, pin_char_counter
 from tests.test_summary_source_escapes import escaped_literals
@@ -83,12 +85,13 @@ def store(tmp_path):
 
 def _run(store, published, *, state=None, model=MODEL, timeout_ms=1000, max_requests=40):
     state = state or maintenance_scheduler.RuleCheckState()
-    checker.run_rule_check(state, store._dag.db_path, SESSION, published, model, timeout_ms, max_requests)
+    checker.run_rule_check(state, store._dag.db_path, SESSION, [published], model, timeout_ms, max_requests,
+                           store._config.summary_time_zone)
     return state
 
 
 def _records(root):
-    return [json.loads(line) for path in sorted((root / "lcm-rule-check").glob("findings-*.jsonl"))
+    return [json.loads(line) for path in sorted((root / "lcm-rule-check" / "lcm.db").glob("findings-*.jsonl"))
             for line in path.read_text().splitlines()]
 
 
@@ -126,10 +129,10 @@ def _compact(engine, view):
     return engine.compress(view, current_tokens=4000, force=True)
 
 
-def _observe_compactions(root, monkeypatch, enabled, between, after):
+def _observe_compactions(root, monkeypatch, enabled, between, after, *, model=MODEL, summary="fixture-summary"):
     pin_char_counter(monkeypatch)
     with engine_context(
-        root, window=200_000, rule_check_enabled=enabled, rule_check_model=MODEL,
+        root, window=200_000, rule_check_enabled=enabled, rule_check_model=model, summary_model=summary,
         rule_check_timeout_ms=300, fresh_tail_count=2, leaf_chunk_tokens=120,
         threshold_full_sweep_enabled=False, incremental_max_depth=0, embeddings_enabled=False,
         temporal_rollups_enabled=False, large_output_externalization_enabled=False,
@@ -362,7 +365,7 @@ def test_no_model_records_each_candidate_once_and_explicit_dates(store, tmp_path
     assert len(_verdicts(records, "ended_by_date")) == 1
     assert records[-1]["counts"] == {
         "candidates": 3, "skipped_nodes": 1, "requests": 0, "failed_batches": 0, "queued": 0, "uncertain": 0,
-        "skipped_oversize": 0,
+        "skipped_oversize": 0, "unjudged": 0, "evidence_clipped": 0,
     }
     assert [run["reason"] for run in records if run["type"] == "run"] == ["no_model", "no_model"]
     assert all("session_id" not in record for record in records)
@@ -428,28 +431,32 @@ def test_failed_second_opinions_keep_both_uncertain_findings(store, tmp_path, fa
             "evidence_node_id", "probabilities", "request_fingerprint",
         ))
     assert records[-1]["counts"]["uncertain"] == 2
+    assert [finding["tier_2_failure_reason"] for finding in findings] == ["judge_failed", "consecutive_failed_batches"]
     assert records[-1]["counts"]["requests"] == len(calls) == 3
     assert records[-1]["reason"] == "consecutive_failed_batches"
 
 
-def test_second_opinion_timeout_keeps_uncertain_finding(store, tmp_path, monkeypatch, fake_aux):
-    _node(store, TASK)
+@pytest.mark.parametrize("reason", ["judge_timeout", "time_limit"])
+def test_second_opinion_timeout_keeps_uncertain_findings(store, tmp_path, monkeypatch, fake_aux, reason):
+    _node(store, f"- {TASK}\n- Close the ticket once review finishes (#12).")
     new = _node(store, EVENT)
-    _install_reply(fake_aux, lambda _data: json.dumps([_reply(evidence=1)]))
+    _install_reply(fake_aux, lambda _data: json.dumps([_reply(evidence=1)] * 2))
     request = judge.request
 
     def timeout_on_second(prompt, *args, **kwargs):
         if "Does the evidence concern the same obligation?" in prompt:
-            kwargs["on_start"]()
-            raise judge.JudgeError("judge_timeout", "TimeoutError")
+            if reason == "judge_timeout":
+                kwargs["on_start"]()
+            raise judge.JudgeError(reason, "TimeoutError")
         return request(prompt, *args, **kwargs)
 
     monkeypatch.setattr(judge, "request", timeout_on_second)
     _run(store, [new])
     records = _records(tmp_path)
-    [finding] = _verdicts(records, "uncertain")
-    assert finding["tier_2_failed"] is True
-    assert records[-1]["reason"] == "judge_timeout"
+    findings = _verdicts(records, "uncertain")
+    assert len(findings) == 2 and all(finding["tier_2_failed"] for finding in findings)
+    assert {finding["tier_2_failure_reason"] for finding in findings} == {reason}
+    assert records[-1]["reason"] == reason
 
 
 @pytest.mark.parametrize("first", [
@@ -596,10 +603,13 @@ def test_tier_one_bounds_complete_prompts_with_plugin_token_counter(store, monke
     assert 1 < len(calls) < 40
     assert sum(len(data["rule_items"]) for data in observed) == 50
     for call, data in zip(calls, observed):
-        assert 0 < sum(map(counter, data["summary_nodes"])) <= checker._TIER_ONE_STATE_TOKENS
+        assert sum(map(counter, data["summary_nodes"])) >= checker._MIN_TIER_ONE_EVIDENCE_TOKENS
+        assert counter(json.dumps(data["rule_items"])) <= checker._MAX_TIER_ONE_ITEM_TOKENS_WITH_CLIPPING
         assert all(len(item) <= checker._MAX_ITEM_CHARS and item.endswith("[truncated]")
                    for item in data["rule_items"])
         assert counter(call["messages"][0]["content"]) <= checker._REQUEST_TOKENS
+    [run] = _records(store._dag.db_path.parent)
+    assert run["counts"]["evidence_clipped"] == 2
 
 
 def test_tier_two_bounds_complete_prompt_and_keeps_recent_evidence(store, tmp_path, fake_aux):
@@ -633,9 +643,11 @@ def test_spend_guard_and_fifty_candidate_batch(store, tmp_path, fake_aux):
 
     calls = _install_reply(fake_aux, respond)
     _run(store, [new], max_requests=1)
-    [run] = _records(tmp_path)
+    records = _records(tmp_path)
+    run = records[-1]
     assert run["reason"] == "request_limit"
     assert run["counts"]["candidates"] == 51 and run["counts"]["requests"] == len(calls) == 1
+    assert len(_verdicts(records, "uncertain")) == 50
 
 
 def test_whole_run_time_limit(store, tmp_path, monkeypatch, fake_aux):
@@ -663,8 +675,8 @@ def test_three_failed_runs_pause_for_thirty_minutes(store, tmp_path, caplog, fak
 
 
 def test_size_cap_across_months_warns_once(store, tmp_path, monkeypatch, caplog):
-    directory = tmp_path / "lcm-rule-check"
-    directory.mkdir()
+    directory = tmp_path / "lcm-rule-check" / "lcm.db"
+    directory.mkdir(parents=True)
     prior = directory / "findings-2000-01.jsonl"
     prior.write_bytes(b" " * 700 + b"\n")
     monkeypatch.setattr(checker, "_MAX_FINDINGS_BYTES", 800)
@@ -722,7 +734,7 @@ def test_yaml_settings_and_environment_precedence(monkeypatch):
         ("false", MODEL, MODEL, MODEL, False),
     ],
 )
-def test_shared_summary_model_route_warning(monkeypatch, enabled, model, summary, fallbacks, shared):
+def test_shared_summary_model_route_is_refused(monkeypatch, enabled, model, summary, fallbacks, shared):
     monkeypatch.setattr(config, "_load_hermes_config_yaml", lambda: {})
     monkeypatch.setattr(
         model_routing, "_provider_route_is_resolvable", {"fixture-provider", "other-provider"}.__contains__,
@@ -740,10 +752,43 @@ def test_shared_summary_model_route_warning(monkeypatch, enabled, model, summary
     ]
     assert len(warnings) == int(shared)
     if shared:
-        assert "abort a summary request in flight" in warnings[0]
+        assert "off because" in warnings[0]
         assert "different model" in warnings[0]
-    assert settings.rule_check_enabled is (enabled == "true")
+    assert settings.rule_check_enabled is (enabled == "true" and not shared)
     assert settings.rule_check_model == (model or "")
+
+
+@pytest.mark.parametrize("model,summary,refused", [
+    (MODEL, MODEL, True), (MODEL, "fixture-summary", False), ("", MODEL, False),
+])
+def test_compaction_uses_only_an_allowed_checker_route(tmp_path, monkeypatch, caplog, fake_aux, model, summary, refused):
+    monkeypatch.setattr(maintenance_scheduler, "_RULE_CHECK_SCHEDULER", None)
+    threads = {t.ident for t in threading.enumerate() if t.name.startswith("lcm-rule-check")}
+    calls = _install_reply(fake_aux, lambda data: json.dumps([
+        _reply(evidence=None, same=0.1, finished=0.1) for _ in data["rule_items"]
+    ]))
+
+    def after(engine):
+        if refused:
+            assert maintenance_scheduler._RULE_CHECK_SCHEDULER is None
+            assert not hasattr(engine, "_rule_checker")
+            assert "rule_check" not in engine.get_status()
+        else:
+            _drain(engine)
+
+    try:
+        _observe_compactions(tmp_path, monkeypatch, True, lambda _: None, after, model=model, summary=summary)
+        assert caplog.text.count("shares the summariser's model route") == int(refused)
+        assert bool(calls) is (bool(model) and not refused)
+        if refused:
+            assert {t.ident for t in threading.enumerate() if t.name.startswith("lcm-rule-check")} == threads
+            assert not (tmp_path / "lcm-rule-check").exists()
+        elif not model:
+            assert _verdicts(_records(tmp_path), "candidate")
+    finally:
+        scheduler = maintenance_scheduler._RULE_CHECK_SCHEDULER
+        if scheduler is not None:
+            assert scheduler.quiesce(2)
 
 
 @pytest.mark.parametrize("value", [0, -5])
@@ -816,12 +861,12 @@ def test_replaced_waiting_job_keeps_all_published_nodes(store, monkeypatch, acti
     try:
         assert scheduler.schedule(blocker, block)
         assert active.wait(1)
-        for published in ([1, 2], [2, 3], [4]):
+        for published in ([1, 2], [3], [4]):
             store._rollup_compaction.rule_check_publications = {(db, SESSION): published}
             store._schedule_rule_check()
         release.set()
         assert scheduler.drain({key, blocker}, timeout=2)
-        assert seen == [[1, 2, 3, 4]]
+        assert seen == [[[1, 2], [3], [4]]]
     finally:
         release.set()
         assert scheduler.quiesce(2)
@@ -839,10 +884,148 @@ def test_judges_only_the_published_evidence_and_live_older_chain(store, fake_aux
     def respond(data):
         assert data["rule_items"] == [TASK]
         states.append(data["summary_nodes"])
-        return json.dumps([_reply(evidence=len(data["summary_nodes"]))])
+        return json.dumps([_reply(evidence=data["summary_nodes"].index(other_event) + 1)])
 
     _install_reply(fake_aux, respond)
     _run(store, [first, second])
-    assert states == [[EVENT, other_event], [TASK, EVENT, other_event]]
+    assert states == [[other_event, EVENT], [TASK, EVENT, other_event]]
     [queued] = _verdicts(_records(tmp_path), "queued")
     assert queued["evidence_node_id"] == second
+
+
+def test_a_pass_checks_rules_in_the_entire_frontier_it_merges(store, tmp_path, fake_aux):
+    old = _node(store, TASK)
+    dated = _node(store, "File the record until 2000-01-01 (#13).")
+    leaf = _node(store, EVENT)
+    merge = _node(store, "Merged summary text.", source_type="nodes", sources=[old, dated, leaf])
+    states = []
+
+    def respond(data):
+        states.append(data["summary_nodes"])
+        return json.dumps([_reply(evidence=len(data["summary_nodes"]))])
+
+    _install_reply(fake_aux, respond)
+    _run(store, [leaf, merge])
+    records = _records(tmp_path)
+    assert states[0] == [EVENT]
+    [queued] = _verdicts(records, "queued")
+    [ended] = _verdicts(records, "ended_by_date")
+    assert (queued["node_id"], ended["node_id"]) == (old, dated)
+    assert queued["evidence_node_id"] == leaf
+    assert queued["superseded_by_node_id"] == ended["superseded_by_node_id"] == merge
+
+
+def test_merge_only_pass_checks_dates_without_calling_the_judge(store, tmp_path, fake_aux):
+    old = _node(store, "File the record until 2000-01-01 (#13).")
+    other = _node(store, TASK)
+    merge = _node(store, "Merged summary text.", source_type="nodes", sources=[old, other])
+    _run(store, [merge])
+    records = _records(tmp_path)
+    [ended] = _verdicts(records, "ended_by_date")
+    assert ended["node_id"] == old and ended["superseded_by_node_id"] == merge
+    assert not fake_aux[1] and records[-1]["counts"]["candidates"] == 2
+
+
+def test_three_coalesced_publications_give_the_same_findings_as_separate_runs(tmp_path, fake_aux):
+    first_task = "Review the record for today's run (#14)."
+    next_task = "Prepare the next record for review (#15)."
+    closing_note = "Review and preparation of the two records finished."
+
+    def respond(data):
+        state = data["summary_nodes"]
+        evidence = state.index(closing_note) + 1 if closing_note in state else None
+        scores = {} if evidence else {"same": 0.1, "finished": 0.1}
+        return json.dumps([_reply(evidence=evidence, **scores) for _ in data["rule_items"]])
+
+    _install_reply(fake_aux, respond)
+
+    def inspect(root, coalesced):
+        with engine_context(root, embeddings_enabled=False, temporal_rollups_enabled=False) as engine:
+            first = _node(engine, first_task)
+            second = _node(engine, next_task)
+            closing = _node(engine, closing_note)
+            merge = _node(engine, "Merged summary text.", source_type="nodes", sources=[first, second, closing])
+            publications = [[first], [second], [closing, merge]]
+            state = maintenance_scheduler.RuleCheckState()
+            if coalesced:
+                checker.run_rule_check(state, engine._dag.db_path, SESSION, publications, MODEL, 1000, 40, "UTC")
+            else:
+                for batch in publications:
+                    _run(engine, batch, state=state)
+        findings = _verdicts(_records(root), "queued")
+        observed = [(row["node_id"], row["evidence_node_id"], row["superseded_by_node_id"]) for row in findings]
+        assert observed == [(first, closing, merge), (second, closing, merge)]
+        return observed
+
+    assert inspect(tmp_path / "coalesced", True) == inspect(tmp_path / "separate", False)
+
+
+def test_second_pass_runs_before_next_first_pass_batch(store, tmp_path, fake_aux):
+    _node(store, "\n".join(f"- Close ticket {i} (#{i})." for i in range(1, 52)))
+    new = _node(store, EVENT)
+
+    def respond(data):
+        return json.dumps([_reply(evidence=len(data["summary_nodes"]))] * len(data["rule_items"]))
+
+    calls = _install_reply(fake_aux, respond)
+    _run(store, [new], max_requests=2)
+    records = _records(tmp_path)
+    assert len(calls) == 2
+    assert len(_verdicts(records, "queued")) == 1
+    uncertain = _verdicts(records, "uncertain")
+    assert len(uncertain) == 49
+    assert {row["tier_2_failure_reason"] for row in uncertain} == {"request_limit"}
+    assert records[-1]["counts"]["unjudged"] == 1
+
+
+def test_stores_with_the_same_stem_have_independent_findings(tmp_path):
+    for extension in ("db", "sqlite"):
+        database = tmp_path / f"fixture.{extension}"
+        settings = config.LCMConfig(database_path=str(database), embeddings_enabled=False,
+                                    temporal_rollups_enabled=False)
+        engine = LCMEngine(config=settings, hermes_home=str(tmp_path / "home"))
+        try:
+            old = _node(engine, TASK)
+            leaf = _node(engine, EVENT)
+            _run(engine, [leaf], model="")
+            [path] = (tmp_path / "lcm-rule-check" / database.name).glob("findings-*.jsonl")
+            [candidate] = _verdicts([json.loads(line) for line in path.read_text().splitlines()], "candidate")
+            assert candidate["node_id"] == old and candidate["text"] == TASK
+        finally:
+            engine.shutdown()
+
+
+def test_first_pass_sees_all_three_leaf_summaries_newest_first(store, tmp_path, fake_aux):
+    _node(store, TASK)
+    texts = [f"Leaf {i}: " + "fixture words " * 100 for i in range(3)]
+    leaves = [_node(store, text) for text in texts]
+
+    def respond(data):
+        assert data["summary_nodes"] == texts[::-1]
+        return json.dumps([_reply(evidence=None, same=0.1, finished=0.1)])
+
+    _install_reply(fake_aux, respond)
+    _run(store, leaves)
+    [run] = _records(tmp_path)
+    assert run["reason"] is None and run["counts"]["evidence_clipped"] == 0
+
+
+@pytest.mark.parametrize("zone,instant,ended", [
+    ("America/Los_Angeles", (3, 5), False),
+    ("America/Los_Angeles", (3, 9), True),
+    ("Asia/Tokyo", (2, 16), True),
+    ("Asia/Tokyo", (2, 14), False),
+    ("Invalid/Fixture", (3, 0), True),
+])
+def test_end_date_expires_at_the_end_of_the_local_day(store, tmp_path, monkeypatch, zone, instant, ended):
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz):
+            return datetime(2026, 3, *instant, tzinfo=timezone.utc).astimezone(tz)
+
+    monkeypatch.setattr(checker, "datetime", Clock)
+    store._config.summary_time_zone = zone
+    _node(store, "File the record until 2026-03-02 (#13).")
+    leaf = _node(store, EVENT)
+    _run(store, [leaf], model="")
+    assert bool(_verdicts(_records(tmp_path), "ended_by_date")) is ended

@@ -17,7 +17,7 @@ logger = logging.getLogger(f"{__package__}.engine" if __package__ else "engine")
 
 @dataclass
 class RuleCheckJob:
-    run: Callable[[list[int]], None]
+    run: Callable[[list[list[int]]], None]
     publications: list[list[int]]
 
     def keep_waiting_publications(self, waiting: Callable[[], None] | None) -> None:
@@ -27,8 +27,7 @@ class RuleCheckJob:
             self.publications = waiting.publications
 
     def __call__(self) -> None:
-        # Flatten and deduplicate only on the worker, after dequeue.
-        self.run(list(dict.fromkeys(node for batch in self.publications for node in batch)))
+        self.run(self.publications)
 
 
 class _RollupMaintenanceScheduler:

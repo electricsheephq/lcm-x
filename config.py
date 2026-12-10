@@ -1784,6 +1784,22 @@ class LCMConfig:
         if self.embeddings_enabled is None:
             self.embeddings_enabled = not model_only and embedding_provider_id(normalize_embedding_provider(self.embedding_provider)) in {"", "fastembed"}
 
+    def _disable_shared_rule_check_route(self) -> None:
+        if not self.rule_check_enabled or not self.rule_check_model.strip():
+            return
+        from .model_routing import parse_lcm_model_override
+
+        checker_route = parse_lcm_model_override(self.rule_check_model)
+        if any(checker_route == parse_lcm_model_override(model)
+               for model in (self.summary_model, *self.summary_fallback_models)):
+            self.rule_check_enabled = False
+            warning = (
+                "LCM rule checker is off because LCM_RULE_CHECK_MODEL shares the summariser's model route. "
+                "Use a different model for the checker or leave LCM_RULE_CHECK_MODEL unset for local checks."
+            )
+            self.config_source_warnings.append(warning)
+            logger.warning(warning)
+
     @classmethod
     def from_env(cls) -> "LCMConfig":
         """Build config from environment variables (LCM_ prefix)."""
@@ -2199,17 +2215,6 @@ class LCMConfig:
         raw_summary_fallback_models = lcm_env_get("LCM_SUMMARY_FALLBACK_MODELS")
         if raw_summary_fallback_models is not None:
             c.summary_fallback_models = _parse_pattern_list(raw_summary_fallback_models)
-        if c.rule_check_enabled and c.rule_check_model.strip():
-            from .model_routing import parse_lcm_model_override
-
-            checker_route = parse_lcm_model_override(c.rule_check_model)
-            summary_models = [c.summary_model, *c.summary_fallback_models]
-            if any(checker_route == parse_lcm_model_override(model) for model in summary_models):
-                config_source_warnings.append(
-                    "LCM_RULE_CHECK_MODEL shares the summariser's model route. "
-                    "If Hermes closes the shared client after a timeout, a timed-out check can "
-                    "abort a summary request in flight. Use a different model for the checker."
-                )
 
         raw_max_age = lcm_env_get("LCM_EMPTY_LIFECYCLE_GC_MAX_AGE_HOURS")
         if raw_max_age is not None:
@@ -2246,4 +2251,5 @@ class LCMConfig:
             c.embedding_provider = "fastembed"
         c.config_sources = config_sources
         c.config_source_warnings = config_source_warnings
+        c._disable_shared_rule_check_route()
         return c

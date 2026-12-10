@@ -822,10 +822,10 @@ describes index fallback and timestamp handling.
 | `LCM_SUMMARY_SENDER_PLATFORMS` | `telegram,discord,whatsapp,whatsapp_cloud,slack,signal,mattermost,matrix,sms,dingtalk,feishu,wecom,weixin,bluebubbles,qqbot,yuanbao,desktop,local` | Also `lcm.summary_sender_platforms` in config.yaml. The environment takes precedence. Enter comma-separated platform names, lowercased on load. In version `5` with stamps on, sender tags appear only when LCM-X finds sender evidence for the conversation. A tag is `USER(SENDER RECORDED)` when every covered user row has a sender from a listed platform, and `USER(NO SENDER)` otherwise. Empty or invalid values warn and keep the default. Including `*` allows every platform. A recorded sender identifies the account the host named, and establishing who typed the line requires separate evidence. |
 | `LCM_SUMMARY_COVERAGE_LINE` | `false` | Prefix new leaf and condensed summaries with the time and ID ranges of their stored source messages. Existing summaries retain their text until level-3 repair recomputes the line of a node it repairs. |
 | `LCM_RULE_CHECK_ENABLED` | `false` | After a file-backed compaction publishes summaries, check older cited rules in the background. Records findings for review and leaves stored summaries and prompts as they were. |
-| `LCM_RULE_CHECK_MODEL` | empty | An explicit model for Hermes's auxiliary `rule_check` route. Requests send the selected summary text verbatim, including anything the summariser wrote there. Leave the model empty for local candidates and explicit past dates. |
+| `LCM_RULE_CHECK_MODEL` | empty | An explicit model for Hermes's auxiliary `rule_check` route. Requests send selected summary text and inherit Hermes retries and fallbacks. A route shared with the summariser disables checking. Leave the model empty for local candidates and explicit past dates. |
 | `LCM_RULE_CHECK_TIMEOUT_MS` | `20000` | Per-request timeout in milliseconds, passed to Hermes. Zero and negative settings keep the default and produce a warning. |
-| `LCM_RULE_CHECK_MAX_REQUESTS` | `40` | Maximum judge requests per compaction check. Zero and negative settings keep the default and produce a warning. |
-| `LCM_SUMMARY_TIME_ZONE` | `UTC` | IANA display time zone for stamps, the prompt date and coverage lines. An unknown or unavailable zone falls back to UTC with a config warning. |
+| `LCM_RULE_CHECK_MAX_REQUESTS` | `40` | Maximum checker requests per background run, which can cover several compactions. Hermes retries and fallback attempts happen within those requests. Zero and negative settings keep the default and produce a warning. |
+| `LCM_SUMMARY_TIME_ZONE` | `UTC` | IANA time zone for stamps, the prompt date, coverage lines and rule-check end dates. An unknown or unavailable zone falls back to UTC with a config warning. |
 | `LCM_NATIVE_RECOVERY` | `false` | removed in v0.25.0; ignored if set (`true` logs one WARNING each time the plugin loads) |
 | `LCM_SURVIVAL_FIT` | `true` | When compaction cannot bring the returned list under the model window (a publication failure, a sweep deadline, a lock), drop the oldest whole user turns from live context until it fits; an oversized newest turn gets a bounded projection. Nothing is deleted: the rows stay stored and reachable with `lcm_grep` / `lcm_load_session`. Logs `LCM survival fit applied`, warns the user once, and `/lcm doctor` reports `survival_fit` as history without changing its status. The `lcm_doctor` tool returns it in the top-level `survival_fit` field, or null when no fit is recorded |
 | `LCM_SURVIVAL_RESERVE` | `0.15` | Share of the model window the survival fit keeps free for the response and host overhead (the fit target is window x (1 - reserve), minus the observed host overhead) |
@@ -833,16 +833,18 @@ describes index fallback and timestamp handling.
 | `LCM_CRITICAL_BUDGET_PRESSURE_RATIO` | `0.0` | Disabled at `0.0`; when set, permits critical-pressure bypasses for bounded deferred catch-up only |
 
 The opt-in rule checker writes cited rule text, evidence, verdicts and run outcomes to
-`lcm-rule-check/findings-YYYY-MM.jsonl` beside the store. Its chat-model thresholds are unmeasured starting values.
-The checker makes one request at a time and does not retry. Hermes applies its own auxiliary-call
-rules and may retry a timed-out request or send it to a configured auxiliary fallback provider,
-where the selected summary text can also be received. The checker waits only up to its time limit.
+`lcm-rule-check/<store filename>/findings-YYYY-MM.jsonl` beside the store. Its chat-model thresholds
+are unmeasured starting values. The checker makes one request at a time. Hermes v1.0.0 controls
+auxiliary retries with `auxiliary.transient_retries` (default `2`), so a transient failure can lead
+to three attempts by default. Hermes can also send selected summary text to a configured auxiliary
+fallback provider. A fallback provider that fails during a check is temporarily skipped by other
+tasks. Hermes applies retries and fallbacks to all auxiliary calls. Keep the checker off or its
+model unset if your summariser depends on fallback providers. The checker waits up to its time limit.
 It cannot stop a host call that outlives that limit and reports the judge as busy on later attempts
 until the call returns.
 
-The checker warns if its model route matches the configured summary model or any summary fallback
-model. If Hermes closes their shared client after a timeout, a timed-out check can abort a summary
-request in flight. The checker remains enabled. Use a different model for the checker.
+The checker turns off and logs a warning if its route matches the configured summary model or any
+summary fallback model. Use a different model or leave the model unset for local checks.
 See [the operator guide](docs/operator-guide.md#shadow-rule-checker) for routing and controls.
 
 For agents that read untrusted content, consider keeping prompt version `5` off.
