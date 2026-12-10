@@ -286,6 +286,9 @@ Traces:
   - For [p, q] → [q, p], the run first binds q at j = 1. The head excludes p, which is NEW with `possible_replay_of` (A5, `window`); rank 5 never reopens the run.
   - The number stored is never below the number of new rows (no loss), and never more than Σ(hi_d − lo_d) above it, all of them visible.
   - An identical run of unchanged length is matched in full by every maximum alignment. That is M2.
+
+PR 1 accepts one case ahead of the alignment. After the tool-segment cuts, a lone unstamped, unkeyed, non-generated row outside a tool segment may bind the only unused kept binding with a stored message and an ordinal between its immediately adjacent strong replays. With no later strong replay, the gap after the left replay is open-ended if the next row is absent or has a known stamp. The occurrence must have the same digest, pass the Window, Order and key vetoes, and be neither superseded nor generated. Superseded and generated occurrences count toward the gap's size. In uid modes `shadow` and `on`, an incoming row without a uid cannot bind a candidate with a host uid or constituent uid. When a rank-5 replay consumes another row's deferred candidate, that row stays deferred to the next unused rank-5 candidate, if any. Otherwise it becomes plain NEW. An indistinguishable in-place replacement in this single-slot gap is M2.
+
 - **Supersedes pairing (L3-2).** The accepted matches (of any rank) cut the gap into sub-gaps.
   - When a sub-gap holds as many unmatched entries of the newest ingest VECTOR as NEW rows, they pair in order as changed slots: NEW plus `supersedes` (PR 2).
   - Otherwise nothing pairs, and each unmatched entry is a plain drop.
@@ -709,8 +712,9 @@ Sources: the r3.2 findings of the Codex reviewer (A) and of the Claude reviewer 
 - C11 ii: M14 uses occurrence proof rather than differing identities/stamps; `test_c_a1_fresh_restamp`, `test_c17_occurrence_proven_restamp`.
 - C11 iii: collect complete segment mappings and all row pairs, accept only unique levels among maximum increasing sequences; `test_c11_same_stamp_twins_uniqueness`, `test_c_c4_name_elision`.
 - C11 iv: supersedes pairing uses the newest ingest vector even with history base; pairing code waits for PR 2; selector: `test_c06_a6_second_row_and_c08_previous`.
+- M2 is read on the incoming row, so an unkeyed row re-sent identically in place, with the run length unchanged, is REPLAY even when the stored row has a stamp.
 
-PR 1 returns plans only: no engine wiring, PARTIAL acceptance or rank-5 alignment. Deferred rows store all incoming bytes with `possible_replay_of`; discovery precedes the single segment cut. A cut keeps the original head/base and reports only the committed run. Outcome reasons `deferred` and `segment` take precedence over rejection reasons. See `tests/invariants/test_p2_classifier.py` and `tests/invariants/test_1232_classifier_twins.py`.
+PR 1 returns plans only and implements the single rank-5 case in §3.4.5 ahead of the full alignment. Engine wiring and PARTIAL acceptance remain deferred. Deferred rows store all incoming bytes with `possible_replay_of`; discovery precedes the single segment cut. A cut keeps the original head/base and reports only the committed run. Outcome reasons `deferred` and `segment` take precedence over rejection reasons. See `tests/invariants/test_p2_classifier.py` and `tests/invariants/test_1232_classifier_twins.py`.
 
 A cut whose assistant precedes the run start removes the entire run and its later replays (`test_c_segment_cut_before_run_start`). C1's 504 non-skipped executions split into 288 fully asserted and 216 cold, ledger-off, partial-coverage executions (72 per cold shape). The latter retain stored-row and third-view checks; their full loss/silent-surplus bar belongs to pre-ledger L2b. The suite asserts that no other C1 class has partial coverage. PR 1's pure classifier remains outside the turn-path file map until L1 wires it; its four-fixture local cost bar is marked `latency` and excluded by CI's `-m "not latency"` selection; the 50 ms bar binds only with `LCM_E_COST_BAR=1` on a declared quiet host.
 

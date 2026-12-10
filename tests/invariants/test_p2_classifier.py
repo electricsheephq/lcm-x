@@ -282,8 +282,8 @@ def test_c_c4_externalized_stub_alias(factory, monkeypatch, named):
         assert verdicts(result) == ["replay", "new", "new", "new"]
         assert result.rows[2].reason == "no_witness" and possible(result.rows[2]) == [binding["occ_id"]]
     else:
-        assert verdicts(result) == ["replay", "replay", "replay", "new"]
-        assert result.rows[3].deferred == "rank5"
+        assert verdicts(result) == ["replay"] * 4
+        assert result.rows[3].evidence == "rank5" and result.rows[3].deferred is None
         assert result.rows[2].evidence == "alias" and result.rows[2].target == binding["occ_id"]
 
 
@@ -815,3 +815,215 @@ def test_e_cost(factory):
     if not enforce_bar:
         pytest.skip("50 ms bar requires LCM_E_COST_BAR=1; measured p99: " + ", ".join(
             f"{card['case']}={card['p99_ms']:.3f} ms" for card in cards))
+
+
+@pytest.mark.parametrize("mode", ["off", "shadow"])
+def test_rank5_dropped_reply_does_not_consume_new_turn(factory, mode):
+    prefix = [msg("old", 1), *pair(2)]
+    reply = msg("OK", role="assistant")
+    engine = history(factory, [prefix + [reply]], mode)
+    result = classify(engine, prefix + [msg("new", 5), *pair(6), reply], mode)
+    assert result.rows[-1].verdict == "new"
+
+
+@pytest.mark.parametrize("stored_stamp", [4, None], ids=["stamped", "unstamped"])
+def test_rank5_single_interior_occurrence(factory, stored_stamp):
+    prefix, end = [msg("old", 1), *pair(2)], msg("next", 5)
+    original = prefix + [msg("OK", stored_stamp, role="assistant"), end]
+    # Evict the ingest vector so the unstamped variant needs rank 5, too.
+    engine = history(factory, [original, [msg("later", 6)], [msg("latest", 7)]])
+    snap = snapshot(engine)
+    target = next(b["occ_id"] for b in snap.bindings.values() if b["content"] == "OK")
+    result = classify(engine, prefix + [msg("OK", role="assistant"), end], snap=snap)
+    assert result.rows[3] == classifier.RowVerdict("replay", "rank5", target)
+    assert result.writes.entries[3].ref == target
+
+
+@pytest.mark.parametrize("append_user", [False, True])
+def test_rank5_single_open_end_occurrence(factory, append_user):
+    prefix = [msg("old", 1), *pair(2)]
+    engine = history(factory, [prefix + [msg("OK", 4, role="assistant")]])
+    view = prefix + [msg("OK", role="assistant")]
+    if append_user:
+        view.append(msg("new", 5))
+    result = classify(engine, view)
+    assert result.rows[3].verdict == "replay" and result.rows[3].evidence == "rank5"
+    if append_user:
+        assert result.rows[4].verdict == "new"
+
+
+def test_rank5_consumed_candidate_drops_deferred_relation(factory):
+    prefix = [msg("old", 1), *pair(2)]
+    reply = msg("OK", role="assistant")
+    engine = history(factory, [prefix + [msg("OK", 4, role="assistant")]])
+    result = classify(engine, prefix + [reply, msg("new", 5), *pair(6), reply])
+    assert result.rows[3].verdict == "replay" and result.rows[3].evidence == "rank5"
+    assert result.rows[-1].verdict == "new"
+    assert result.rows[-1].deferred is None and not possible(result.rows[-1])
+
+
+@pytest.mark.parametrize("text", ["OK", "fresh"])
+def test_rank5_trailing_unstamped_row_keeps_match_deferred(factory, text):
+    prefix = [msg("old", 1), *pair(2)]
+    engine = history(factory, [prefix + [msg("OK", 4, role="assistant")]])
+    result = classify(engine, prefix + [msg("OK", role="assistant"), msg(text, role="assistant")])
+    assert result.rows[3].deferred == "rank5"
+    if text == "OK":
+        assert result.rows[4].deferred == "rank5"
+
+
+@pytest.mark.parametrize("intervening", [msg("fresh", role="assistant"), msg("skip", role="system")],
+                         ids=["new", "skip"])
+def test_rank5_needs_immediate_left_replay(factory, intervening):
+    prefix, end = [msg("old", 1), *pair(2)], msg("next", 5)
+    engine = history(factory, [prefix + [msg("OK", 4, role="assistant"), end]])
+    result = classify(engine, prefix + [intervening, msg("OK", role="assistant"), end])
+    assert result.rows[4].deferred == "rank5"
+
+
+def test_rank5_two_unstamped_rows_stay_deferred(factory):
+    prefix, end = [msg("old", 1), *pair(2)], msg("next", 6)
+    engine = history(factory, [prefix + [msg("one", 4, role="assistant"), msg("two", 5, role="assistant"), end]])
+    result = classify(engine, prefix + [msg("one", role="assistant"), msg("two", role="assistant"), end])
+    assert [row.deferred for row in result.rows[3:5]] == ["rank5", "rank5"]
+
+
+def test_rank5_cut_segment_cannot_anchor_following_text(factory):
+    original = [msg("old", 1), *pair(2), msg("OK", 4, role="assistant")]
+    engine = history(factory, [original])
+    view = [dict(original[1], content="fresh assistant"), original[2], msg("OK", role="assistant")]
+    result = classify(engine, view)
+    assert result.rows[1].reason == "segment"
+    assert result.rows[2].deferred == "rank5"
+
+
+@pytest.mark.parametrize("reply", [msg("changed", role="assistant"), msg("OK")], ids=["text", "role"])
+def test_rank5_requires_same_identity(factory, reply):
+    prefix = [msg("old", 1), *pair(2)]
+    engine = history(factory, [prefix + [msg("OK", 4, role="assistant")]])
+    result = classify(engine, prefix + [reply])
+    assert result.rows[3].verdict == "new" and result.rows[3].deferred is None
+
+
+def test_rank5_anchorless_view_stores_matching_row(factory):
+    engine = history(factory, [[msg("old", 1), *pair(2), msg("OK", 4, role="assistant")]])
+    result = classify(engine, [msg("fresh", 5), msg("OK", role="assistant")])
+    assert result.head.kind == "h4" and verdicts(result) == ["new", "new"]
+
+
+@pytest.mark.parametrize("mode", ["shadow", "on"])
+def test_rank5_replay_plans_no_stamp_or_uid_writes(factory, mode):
+    prefix = [msg("old", 1), *pair(2)]
+    engine = history(factory, [prefix + [msg("OK", 4, role="assistant")]], mode)
+    reply = msg("OK", uid="new-uid", role="assistant", _absorbed_message_uids=["part-uid"])
+    result = classify(engine, prefix + [reply], mode)
+    assert result.rows[3].evidence == "rank5"
+    assert not result.writes.alt_stamps and not result.writes.uid_bindings
+
+
+def test_rank5_does_not_reopen_window_before_head(factory):
+    old_reply = msg("OK", 4, role="assistant")
+    later = [msg("later", 5), *pair(6)]
+    engine = history(factory, [[msg("old", 1), *pair(2), old_reply], later])
+    snap = snapshot(engine)
+    old = next(b for b in snap.bindings.values() if b["content"] == "OK")
+    result = classify(engine, later + [msg("OK", role="assistant")], snap=snap)
+    assert result.head.ordinal > old["ordinal"]
+    assert result.rows[-1].verdict == "new"
+
+
+def test_rank5_keeps_superseded_occurrence_deferred(factory):
+    left, old, right, revision = [msg(text, i) for i, text in enumerate(("L", "X", "H", "X2"), 1)]
+    engine = history(factory, [[left, old, right, revision]])
+    bindings = {b["content"]: b for b in snapshot(engine).bindings.values()}
+    old_id, revision_id = (bindings[text]["store_id"] for text in ("X", "X2"))
+    engine._store.add_message_relations([[(revision_id, "supersedes", old_id, None, None)]])
+    result = classify(engine, [left, msg("X"), right])
+    assert result.rows[1].verdict == "new" and result.rows[1].deferred == "rank5"
+    assert possible(result.rows[1]) == [bindings["X"]["occ_id"]]
+
+
+@pytest.mark.parametrize("pending", [False, True], ids=["marker", "pending-digest"])
+def test_rank5_keeps_generated_occurrence_deferred(factory, pending):
+    left, right = msg("L", 1), msg("H", 3)
+    text = "recovered" if pending else "[LCM overflow recovery] recovered"
+    engine = history(factory, [[left, msg(text, 2, role="assistant"), right]])
+    snap, reply = snapshot(engine), msg(text, role="assistant")
+    if pending:
+        snap.pending_digests.add(ledger.identity_digest(snap.salt, reply))
+    else:
+        assert classifier.EngineOracle(engine).has_generated_marker(reply)
+    result = classify(engine, [left, reply, right], snap=snap)
+    assert result.rows[1].verdict == "new" and result.rows[1].deferred == "rank5"
+
+
+@pytest.mark.parametrize("mode", ["off", "shadow", "on"])
+@pytest.mark.parametrize("kind", ["canonical", "constituent"])
+def test_rank5_missing_incoming_uid_keeps_bound_candidate_deferred(factory, mode, kind):
+    left, stored = msg("L", 1), msg("reply", 2, role="assistant")
+    engine = history(factory, [[left, stored]], "on")
+    snap = snapshot(engine)
+    target = next(b for b in snap.bindings.values() if b["content"] == "reply")
+    proof = "stored_new" if kind == "canonical" else "absorbed"
+    engine._store.add_host_uid_bindings(snap.lineage, [(target["store_id"], "reply-uid", kind, proof)])
+    result = classify(engine, [left, msg("reply", role="assistant")], mode)
+    row = result.rows[1]
+    if mode == "off":
+        assert row == classifier.RowVerdict("replay", "rank5", target["occ_id"])
+    else:
+        assert row.verdict == "new" and row.deferred == "rank5"
+        assert possible(row) == [target["occ_id"]]
+
+
+def test_rank5_consumed_candidate_preserves_earlier_weak_hint(factory):
+    rejected, left, reply = msg("different", 1), msg("L", 2), msg("reply")
+    engine = history(factory, [[rejected, left, reply]])
+    # Retain two newer views of just the anchor, leaving the store unchanged.
+    for _ in range(2):
+        materialize(engine, [left], classify(engine, [left]))
+    result = classify(engine, [left, reply, dict(reply, timestamp=1)])
+    assert result.rows[1].verdict == "replay" and result.rows[1].evidence == "rank5"
+    row = result.rows[2]
+    assert row.verdict == "new" and row.deferred is None
+    assert row.reason == "window" and possible(row) == [1]
+
+
+def test_rank5_does_not_accept_deferred_tool_call(factory):
+    left = msg("L", 1)
+    call, tool_result = pair()
+    engine = history(factory, [[left, dict(call, timestamp=2)]])
+    result = classify(engine, [left, call, dict(tool_result, timestamp=3)])
+    assert verdicts(result) == ["replay", "new", "new"]
+    assert result.rows[1].deferred == "rank5"
+
+
+def test_rank5_does_not_accept_eligible_uid_outside_window(factory):
+    older, left, stored = msg("older", 1, "bound-uid"), msg("L", 2), msg("reply", 3)
+    engine = history(factory, [[older, left, stored]], "on")
+    result = classify(engine, [left, msg("reply", uid="bound-uid")], "on")
+    assert result.rows[0].verdict == "replay"
+    assert result.rows[1].verdict == "new" and result.rows[1].deferred == "rank5"
+
+
+@pytest.mark.parametrize("generated_side", ["incoming", "stored"])
+def test_rank5_generated_marker_on_one_side_keeps_match_deferred(factory, generated_side):
+    left, right = msg("L", 1), msg("H", 3)
+    marker_text = "[LCM overflow recovery] recovered"
+    if generated_side == "incoming":
+        # Structured parts and their serialized text have the same digest.
+        incoming = msg([{"type": "text", "text": marker_text}], role="assistant")
+        stored = msg(json.dumps(incoming["content"], sort_keys=True), 2, role="assistant")
+    else:
+        # The digest strips the model-switch prefix, while marker detection sees it.
+        incoming = msg("[Note: model was just switched from A to B]\n" + marker_text, role="assistant")
+        stored = msg(marker_text, 2, role="assistant")
+    engine = history(factory, [[left, stored, right]])
+    snap, oracle = snapshot(engine), classifier.EngineOracle(engine)
+    digest = ledger.identity_digest(snap.salt, incoming)
+    (target,) = snap.by_digest[digest]
+    assert digest not in snap.pending_digests
+    assert oracle.has_generated_marker(incoming) == (generated_side == "incoming")
+    assert oracle.has_generated_marker(snap.payload(target["occ_id"])) == (generated_side == "stored")
+    result = classify(engine, [left, incoming, right], snap=snap)
+    assert verdicts(result) == ["replay", "new", "replay"]
+    assert result.rows[1].deferred == "rank5"
