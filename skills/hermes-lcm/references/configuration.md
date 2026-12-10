@@ -304,6 +304,12 @@ A published retained-occurrence escape logs one WARNING per pass naming the stor
 - `LCM_SUMMARY_COVERAGE_LINE` (default `false`): adds a first line with the time and ID ranges of the stored messages a new leaf or condensed summary covers. Enabling this leaves existing summaries as written until a later level-3 repair recomputes the line of a node it repairs. A leaf stored whole preserves source lines that match the generated format.
 - `LCM_SUMMARY_TIME_ZONE` (default `UTC`): IANA display zone for stamps, the policy date and coverage lines, for example `Asia/Tokyo`. An unknown or unavailable zone falls back to UTC with a config warning.
 
+For agents that read untrusted content, consider keeping prompt version `5` off.
+Version `5` lowers the chance that a summary reports text from tools, files or other agents as a
+person's instruction. It can still happen. Quoting label-like text and adding a per-call code to
+real labels are safeguards. A replay found no measured gain from the code over the version `5` rules
+alone. If the stamped text cannot be coded, the summariser gets the labels without the code.
+A leaf stored whole has no per-call code.
 
 ## Generated scalar environment reference
 

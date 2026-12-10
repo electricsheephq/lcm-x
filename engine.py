@@ -504,6 +504,7 @@ def _primary_summary_route_for(config, circuit_breaker) -> str:
 
 _SUMMARY_LABEL_CUE = re.compile(r"·|#\d|\b(?:USER|ASSISTANT|TOOL|SYSTEM|SENDER|RECORDED)\b", re.IGNORECASE)
 _SUMMARY_LABEL_END = re.compile(r"\]\s*[:：]")
+_SUMMARY_LABEL_UNSAFE = re.compile(r"[^A-Za-z0-9_.:-]")
 _SUMMARY_LABEL_MARKER = re.compile(r"(?:[-*+•>]|[0-9]+[.)])\s*")
 # Characters that resemble the middle-dot stamp separator.
 _SUMMARY_LABEL_DOT_LOOKALIKES = (0x0387, 0x2022, 0x2219, 0x30FB)
@@ -583,7 +584,8 @@ def _serialize_leaf_input(
     tool_result_names = _tool_result_names(messages)
     zone = summary_zone(getattr(config, "summary_time_zone", "UTC")) if stamps is not None else None
     tag_origins = stamps is not None and origin_tags_enabled(config)
-    track_labels = stamps is not None and getattr(config, "summary_input_stamps", False)
+    stamps_enabled = getattr(config, "summary_input_stamps", False)
+    track_labels = stamps_enabled and stamps is not None
     externalized_label_ends = {}
     for index, msg in enumerate(messages):
         stamp = stamps[index] if stamps is not None else None
@@ -595,7 +597,8 @@ def _serialize_leaf_input(
             parse_json_strings=False,
         )
         if role == "tool":
-            tool_id = str(msg.get("tool_call_id") or "").strip()
+            raw_tool_id = str(msg.get("tool_call_id") or "")
+            tool_id = raw_tool_id.strip()
             externalized = maybe_externalize_tool_output(
                 content,
                 tool_call_id=tool_id,
@@ -607,7 +610,7 @@ def _serialize_leaf_input(
             )
             if externalized and not externalize_write and not Path(externalized["path"]).exists():
                 raise LeafPrepUnavailable("externalized tool result payload is not on disk")
-            display_id = " ".join(tool_id.splitlines()) if track_labels else tool_id
+            display_id = _SUMMARY_LABEL_UNSAFE.sub("_", raw_tool_id[:64]) if stamps_enabled else tool_id
             header = f"[{label}TOOL RESULT {display_id}]: "
             if externalized:
                 preview = externalized_preview(sanitize_pre_compaction_content(content))
@@ -655,7 +658,9 @@ def _serialize_leaf_input(
             parts.append(part)
             continue
 
-        role_label = " ".join(role.upper().splitlines()) if track_labels else role.upper()
+        role_label = role.upper()
+        if stamps_enabled:
+            role_label = _SUMMARY_LABEL_UNSAFE.sub("_", role_label)
         if tag_origins and role == "user" and stamp is not None and len(stamp) == 4:
             role_label = "USER(SENDER RECORDED)" if stamp[3] else "USER(NO SENDER)"
         parts.append([f"[{label}{role_label}]: ", text(content)])
@@ -663,7 +668,7 @@ def _serialize_leaf_input(
     clipped_texts = clip_to_budget(
         texts, config.leaf_chunk_tokens if budget_tokens is None else budget_tokens, kinds)
     clipped = any(before != after for before, after in zip(texts, clipped_texts))
-    if not getattr(config, "summary_input_stamps", False):
+    if not stamps_enabled:
         return "\n\n".join("".join(clipped_texts[x] if isinstance(x, int) else x for x in part) for part in parts), clipped
 
     # Quote after clipping, keeping the code-written headers outside the body scan.

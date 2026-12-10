@@ -708,6 +708,13 @@ end and source message IDs. Version `5` adds terse wording, sender-origin guidan
 a rule's end when the source states or implies one. The date audit reads only `YYYY-MM-DD` dates in a reply.
 Its unsourced-date count excludes today and dates within one day of the node's time window.
 
+For agents that read untrusted content, consider keeping prompt version `5` off.
+Version `5` lowers the chance that a summary reports text from tools, files or other agents as a
+person's instruction. It can still happen. Quoting label-like text and adding a per-call code to
+real labels are safeguards. A replay found no measured gain from the code over the version `5` rules
+alone. If the stamped text cannot be coded, the summariser gets the labels without the code.
+A leaf stored whole has no per-call code.
+
 Versions `4` and `5` warn when `LCM_SUMMARY_INPUT_STAMPS` is off because the summariser is missing the current date.
 A leaf that fits the store-whole token bound only without stamps will need a summary call when stamps are enabled.
 A tilde marks a stored save time when a plausible host time is unavailable. Each provider call marks real leaf
