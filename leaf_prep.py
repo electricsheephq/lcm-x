@@ -402,8 +402,9 @@ class _LeafPrep:
         with self._condition:
             if job.generation != self._generations.get(job.db_path, 0):
                 return False
-            if job.merge_plan and job.key not in self._merge_recency:
-                # The conversation can be evicted between planning and enqueue.
+            remembered = self._merge_plans.get(job.key)
+            if job.merge_plan and (remembered is None or remembered[1] is not job.merge_plan):
+                # Caching an earlier merge can restore recency without restoring the plan.
                 job.merge_plan = ()
             if self._jobs.pop(job.key, None) is not None:
                 self.counters["jobs_superseded"] += 1

@@ -194,6 +194,59 @@ def test_enqueue_clears_a_plan_evicted_before_queueing(prep, backlog):
     assert prep._jobs[original.key].merge_plan == ()
 
 
+def test_enqueue_clears_an_evicted_plan_after_cache_readmission(prep, backlog):
+    job, plan = backlog
+    assert job.merge_plan
+    assert prep._merge_plans[job.key][1] is job.merge_plan
+    sources = job.merge_plan[0]
+    merge = leaf_prep.PreparedMerge(
+        source_ids=tuple(source.node_id for source in sources),
+        source_depth=sources[0].depth,
+        source_digest=leaf_prep.merge_source_digest(sources),
+        route_fingerprint=job.fingerprint,
+        summary=MERGE_SUMMARY,
+        level=1,
+        model=MODEL,
+    )
+    for index in range(CAP):
+        plan(index)
+    assert job.key not in prep._merge_recency
+    assert job.merge_plan
+
+    # An earlier job can finish its merge after this job's plan was evicted.
+    assert prep.cache_merge(*job.key, job.generation, merge)
+    assert job.key in prep._merge_recency
+    assert job.key not in prep._merge_plans
+    recency = prep._merge_recency.copy()
+    plans = prep._merge_plans.copy()
+    expected_job = replace(job, merge_plan=())
+    assert not prep._jobs
+
+    assert leaf_prep._LeafPrep.enqueue(prep, job)
+    assert not prep._jobs[job.key].merge_plan
+    assert prep._jobs == {job.key: expected_job}
+    assert prep._merge_recency == recency
+    assert prep._merge_plans == plans
+    assert prep._merges == {job.key: {merge.source_ids: merge}}
+    assert not prep._level_three_merges
+
+
+def test_enqueue_keeps_the_stored_plan_after_planning_again(prep, backlog):
+    _, plan = backlog
+    job = plan(0)
+    stored = prep._merge_plans[job.key][1]
+    assert stored
+    assert job.merge_plan is stored
+    assert leaf_prep._LeafPrep.enqueue(prep, job)
+    assert prep._jobs[job.key].merge_plan is stored
+
+    refreshed = plan(0)
+    assert refreshed.merge_plan is stored
+    assert leaf_prep._LeafPrep.enqueue(prep, refreshed)
+    assert prep._jobs[job.key] is refreshed
+    assert refreshed.merge_plan is prep._merge_plans[job.key][1]
+
+
 def test_queued_jobs_keep_their_plans_at_and_below_cap(prep, backlog):
     original, plan = backlog
     jobs = (original, *(plan(index) for index in range(CAP - 1)))
