@@ -16,8 +16,6 @@ main's next minor release, on v0.31.4. It includes every fix of v0.31.1 to v0.31
   retrieval (#3292).
 - New: `/lcm doctor dedupe mark` backfills a content hash and copy marker per stored row and deletes nothing (#3264);
   `LCM_RECALL_HIDE_COPIES=all` (default `off`) groups marked copies in `lcm_recall` (#3281).
-- Fix: a cold bind recognises the host's text form of a screenshot LCM-X already stored, so it is not stored again
-  (#3420, refs #3255). Earlier copies remain until compacted.
 - Changed: with a cloud embedding provider, a configured model and a key, a store registers and embeds itself in the
   background without `/lcm embed warmup` (#3303, refs #3270); a mismatched registration backs off and is reported (#3332).
 - Fix: a store recreated after a remembered embedding setup registers again (#3411); automatic catch-up honours
