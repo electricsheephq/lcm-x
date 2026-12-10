@@ -55,6 +55,21 @@ def _rows(engine):
     return engine._store.get_session_messages(engine.current_session_id)
 
 
+def _assert_new_turn_stored(before, after, expected_keys):
+    """The new turn is stored whole: its four rows are the last four stored, in order."""
+    before_counts = Counter(map(_row_key, before))
+    after_counts = Counter(map(_row_key, after))
+    increases = {key: after_counts[key] - before_counts[key] for key in expected_keys}
+    detail = (len(before), len(after), increases)
+    assert len(after) >= len(before) + 4, detail
+    assert all(count >= 1 for count in increases.values()), detail
+    added = after[len(before):]
+    assert [_row_key(row) for row in added[-4:]] == expected_keys, detail
+    # The first turn's user row carries a host time, also when it is replayed. Only the
+    # new turn's user row has none, so copies of the replayed turn cannot stand in for it.
+    assert added[-4]["observed_at"] is None, detail
+
+
 @pytest.mark.parametrize(
     ("size", "with_history", "distinct_ids", "new_projection"),
     [
@@ -87,10 +102,20 @@ def test_cold_bind_stores_whole_new_screenshot_turn(tmp_path, size, with_history
     restarted.ingest(history + new_turn)
     after = _rows(restarted)
 
-    before_counts = Counter(map(_row_key, before))
-    after_counts = Counter(map(_row_key, after))
-    increases = {key: after_counts[key] - before_counts[key] for key in expected_keys}
-    assert len(after) >= len(before) + 4, (len(before), len(after), increases)
-    assert all(count >= 1 for count in increases.values()), (len(before), len(after), increases)
+    _assert_new_turn_stored(before, after, expected_keys)
     if not with_history:
         assert len(after) == 8
+
+
+def test_copies_of_the_replayed_turn_do_not_count_as_the_new_turn():
+    """A pure check of the assertion: four copies of the first turn must not pass for the new turn."""
+    stored = [dict(row, observed_at=1_700_000_000 if row["role"] == "user" else None)
+              for row in _turn(_PROJECTION, call_id=_CALL_ID)]
+    new_turn = [dict(row, observed_at=None) for row in _turn(_PROJECTION, call_id=_CALL_ID)]
+    expected_keys = list(map(_row_key, new_turn))
+    with pytest.raises(AssertionError):
+        _assert_new_turn_stored(stored, stored + stored, expected_keys)
+    with pytest.raises(AssertionError):
+        _assert_new_turn_stored(stored, stored + new_turn[:3], expected_keys)
+    _assert_new_turn_stored(stored, stored + new_turn, expected_keys)
+    _assert_new_turn_stored(stored, stored + stored[1:] + new_turn, expected_keys)
