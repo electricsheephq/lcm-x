@@ -4288,10 +4288,13 @@ def _embedding_backfill_summary_run(
                         reason = f"provider_{exc.kind}:{exc}"
                     elif isinstance(exc, ProviderInputTooLarge):
                         # The route refused on size and accepted nothing, so the
-                        # rows are safe to retry and the next process starts at
-                        # a smaller window. Named apart from a plain provider
-                        # error: an operator lowering the bound must be able to
-                        # tell "still too big" from "the route is down".
+                        # rows are safe to retry. The halved window lives on
+                        # this provider instance only: later batches in this
+                        # process start smaller, a new process starts back at
+                        # the configured bound. Named apart from a plain
+                        # provider error: an operator lowering the bound must
+                        # be able to tell "still too big" from "the route is
+                        # down".
                         reason = f"provider_input_too_large:{exc}"
                     else:
                         reason = f"provider_error:{exc}"
@@ -6255,10 +6258,13 @@ def _chunk_backfill_run(
                         reason = f"provider_{exc.kind}:{exc}"
                     elif isinstance(exc, ProviderInputTooLarge):
                         # The route refused on size and accepted nothing, so the
-                        # rows are safe to retry and the next process starts at
-                        # a smaller window. Named apart from a plain provider
-                        # error: an operator lowering the bound must be able to
-                        # tell "still too big" from "the route is down".
+                        # rows are safe to retry. The halved window lives on
+                        # this provider instance only: later batches in this
+                        # process start smaller, a new process starts back at
+                        # the configured bound. Named apart from a plain
+                        # provider error: an operator lowering the bound must
+                        # be able to tell "still too big" from "the route is
+                        # down".
                         reason = f"provider_input_too_large:{exc}"
                     else:
                         reason = f"provider_error:{exc}"

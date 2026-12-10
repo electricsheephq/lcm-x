@@ -17,6 +17,7 @@ import json
 
 import pytest
 
+from hermes_lcm import embedding_provider as embedding_provider_module
 from hermes_lcm.command import (
     _count_provider_truncations,
     _embedding_backfill_report,
@@ -48,6 +49,19 @@ _CONTEXT_REFUSAL = {
 
 def _response(status: int, payload, headers=None) -> HttpResponse:
     return HttpResponse(status=status, headers=headers or {}, body=json.dumps(payload).encode())
+
+
+def _ratio_counter(text) -> int:
+    """Deterministic stand-in for the module's estimator, for boundary tests.
+
+    ``count_tokens`` is char/4 (with script corrections) until tiktoken's
+    bounded loader completes, so a fake route that refuses above a token
+    threshold flips green/red with the machine's estimator state and even
+    across calls inside one process. Tests that put the fake route's threshold
+    between two ladder windows pin the provider's cut walk and the route's
+    refusal check to this one counter instead.
+    """
+    return max(1, len(str(text)) // 4) if text else 0
 
 
 class RoutingTransport:
@@ -122,14 +136,60 @@ def test_zero_budget_disables_the_bound():
 
 
 def test_size_refusal_markers_match_the_route_and_exclude_rate_limits():
-    assert _refuses_input_size(json.dumps(_CONTEXT_REFUSAL).encode())
-    assert _refuses_input_size(b'{"error":"input (30000 tokens) is too large to process"}')
-    assert _refuses_input_size(b'{"error":"prompt is too long: 40000 tokens"}')
+    assert _refuses_input_size(json.dumps(_CONTEXT_REFUSAL).encode(), status=400)
+    assert _refuses_input_size(b'{"error":"input (30000 tokens) is too large to process"}', status=400)
+    assert _refuses_input_size(b'{"error":"prompt is too long: 40000 tokens"}', status=400)
+    # llama.cpp answers a real size refusal with a 500; size classification
+    # keeps up with that (only 429 is excluded, see the test below).
+    assert _refuses_input_size(b'{"error":"input (30000 tokens) is too large to process"}', status=500)
     # A rate limit is a healthy route under load, not a size verdict: it must
     # not be reclassified, or the retry ladder would mask real backpressure.
-    assert not _refuses_input_size(b'{"error":"rate limit reached for this deployment"}')
-    assert not _refuses_input_size(b'{"error":"quota exceeded, upgrade your plan"}')
-    assert not _refuses_input_size(b'{"error":"model not found: bge-m3"}')
+    assert not _refuses_input_size(b'{"error":"rate limit reached for this deployment"}', status=400)
+    assert not _refuses_input_size(b'{"error":"quota exceeded, upgrade your plan"}', status=400)
+    assert not _refuses_input_size(b'{"error":"model not found: bge-m3"}', status=400)
+
+
+def test_a_429_is_never_a_size_refusal_whatever_its_body_says():
+    # Swarm review finding: a per-minute token quota message matches the
+    # too-many-tokens marker. Classified as a size refusal it would bypass the
+    # availability breaker and burn the window-shrink resends on a verdict the
+    # Retry-After header already answers. The status, not the prose, decides.
+    body = json.dumps(
+        {"error": "Too many tokens per minute for this deployment"}
+    ).encode()
+    assert _refuses_input_size(body, status=400)  # marker works on size statuses
+    assert not _refuses_input_size(body, status=429)
+
+
+def test_a_429_on_the_wire_stays_a_breaker_eligible_rate_limit():
+    # End-to-end pin of the same rule: a 429 with a token-quota body must come
+    # back as a plain route failure carrying status_code/retry_after_s for the
+    # cloud catch-up bookkeeping, with no shrink resends burned.
+    breaker = EmbeddingCircuitBreaker(failure_threshold=2, cooldown_seconds=300.0)
+    transport = RoutingTransport(
+        lambda payload: _response(
+            429,
+            {"error": "Too many tokens per minute for this deployment"},
+            headers={"Retry-After": "7"},
+        )
+    )
+    provider = _ollama(
+        transport=transport,
+        breaker=breaker,
+        config=LCMConfig(embedding_max_input_tokens=1024),
+    )
+
+    with pytest.raises(EmbeddingProviderError) as exc_info:
+        provider.embed_documents(["alpha bravo charlie " * 4000])
+
+    assert not isinstance(exc_info.value, ProviderInputTooLarge)
+    assert exc_info.value.status_code == 429
+    assert exc_info.value.retry_after_s == 7.0
+    assert len(transport.calls) == 1  # one request: no shrink ladder ran
+    assert breaker.is_open() is False  # failure counted, not swallowed
+    with pytest.raises(EmbeddingProviderError):
+        provider.embed_documents(["alpha bravo charlie " * 4000])
+    assert breaker.is_open() is True  # breaker-eligible after the threshold
 
 
 # --------------------------------------------------------------------------
@@ -215,14 +275,20 @@ def test_default_bound_is_below_the_measured_deployed_ceiling():
 # when the estimate is still too optimistic
 
 
-def test_size_refusal_halves_the_window_and_resends_the_same_indexes():
+def test_size_refusal_halves_the_window_and_resends_the_same_indexes(monkeypatch):
+    # Boundary test: the fake route's 256-token refusal line sits between two
+    # ladder windows, so both sides count with one pinned counter (see
+    # _ratio_counter) instead of the machine's stateful estimator.
+    monkeypatch.setattr(
+        embedding_provider_module, "count_tokens", _ratio_counter
+    )
     dispatched: list[tuple[int, ...]] = []
     seen: list[list[str]] = []
 
     def responder(payload):
         inputs = list(payload["input"])
         seen.append(inputs)
-        if count_tokens(inputs[0]) > 256:
+        if _ratio_counter(inputs[0]) > 256:
             return _response(400, _CONTEXT_REFUSAL)
         return _ollama_success(len(inputs))
 
@@ -245,8 +311,8 @@ def test_size_refusal_halves_the_window_and_resends_the_same_indexes():
     assert dispatched == [(0, 1)]
     # 1024 refused, 512 refused, 256 accepted: the window is learned, not guessed.
     assert len(seen) == 3
-    assert count_tokens(seen[1][0]) <= 512
-    assert count_tokens(seen[2][0]) <= 256
+    assert _ratio_counter(seen[1][0]) <= 512
+    assert _ratio_counter(seen[2][0]) <= 256
     assert provider.input_token_limit == 1024  # configured limit is unchanged ...
     assert provider._input().window_tokens == 256  # ... the learned window shrank
 
@@ -268,6 +334,23 @@ def test_the_shrink_ladder_stops_at_the_floor_instead_of_embedding_a_stub():
 
     assert len(transport.calls) == 1  # already at the floor: no ladder to climb
     assert provider._input().window_tokens == 128
+
+
+def test_a_configured_window_below_the_floor_fails_without_shrinking():
+    # Floor semantics pinned to the docs (operator guide, MAX_INPUT_TOKENS):
+    # the shrink floor is min(128, window), so a configured window below 128
+    # leaves nothing to halve -- the first size refusal fails the row at once
+    # instead of embedding heading-sized text under the floor.
+    transport = RoutingTransport(lambda payload: _response(400, _CONTEXT_REFUSAL))
+    provider = _ollama(
+        transport=transport, config=LCMConfig(embedding_max_input_tokens=64)
+    )
+
+    with pytest.raises(ProviderInputTooLarge):
+        provider.embed_documents(["alpha bravo charlie " * 4000])
+
+    assert len(transport.calls) == 1
+    assert provider._input().window_tokens == 64
 
 
 def test_persistent_refusal_reports_input_too_large_without_echoing_text():
@@ -331,11 +414,17 @@ def test_a_broken_route_is_still_a_route_failure():
 
 def test_openai_compatible_route_is_bounded_the_same_way(monkeypatch):
     monkeypatch.setenv("LCM_EMBEDDING_API_KEY", "test-key")
+    # Same boundary-pinning as the ollama ladder test: the fake route refuses
+    # at 128 tokens while the configured window is 256, and that line is only
+    # exact when both the cut walk and the refusal check share one counter.
+    monkeypatch.setattr(
+        embedding_provider_module, "count_tokens", _ratio_counter
+    )
     seen: list[list[str]] = []
 
     def responder(payload):
         seen.append(list(payload["input"]))
-        if any(count_tokens(item) > 128 for item in payload["input"]):
+        if any(_ratio_counter(item) > 128 for item in payload["input"]):
             return _response(400, _CONTEXT_REFUSAL)
         return _openai_success(len(payload["input"]))
 
@@ -353,7 +442,7 @@ def test_openai_compatible_route_is_bounded_the_same_way(monkeypatch):
     assert len(vectors) == 1
     # 256 refused, 128 accepted: the same ladder on the other HTTP provider.
     assert len(seen) == 2
-    assert count_tokens(seen[-1][0]) <= 128
+    assert _ratio_counter(seen[-1][0]) <= 128
 
 
 # --------------------------------------------------------------------------
