@@ -488,7 +488,7 @@ def test_millisecond_row_time_does_not_block_publication(tmp_path, monkeypatch, 
 def test_missing_settings_keep_leaf_and_merge_at_base(tmp_path, monkeypatch):
     instance = _engine(tmp_path, background_leaf_prep_enabled=False)
     config = vars(instance._config).copy()
-    for setting in ("summary_input_stamps", "summary_coverage_line", "summary_time_zone"):
+    for setting in ("summary_input_stamps", "summary_coverage_line", "summary_time_zone", "summary_sender_platforms"):
         del config[setting]
     instance._config = SimpleNamespace(**config)
     prompts = []
