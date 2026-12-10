@@ -26,6 +26,9 @@ def test_reference_diagnostic_ranges():
         "survival_reserve": (0.0, 0.9, True),
         "leaf_chunk_tokens": (1, None, True),
         "summary_timeout_ms": (0, None, False),
+        # 0 is a legitimate value here (it disables the client-side embedding
+        # input bound); only negatives are out of range.
+        "embedding_max_input_tokens": (0, None, True),
     }
 
 

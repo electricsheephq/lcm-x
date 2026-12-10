@@ -6,6 +6,7 @@ including the `v1.0.0-beta.*` prereleases, have none. GitHub Releases are publis
 
 ## Unreleased
 
+- Fix: an embed input larger than the served context window no longer takes the rest of its request down with it. HTTP embed providers (`ollama`, `openai-compatible`) now bound every input client-side to `LCM_EMBEDDING_MAX_INPUT_TOKENS` (default 1024, in LCM's own token units; `0` sends inputs whole) before the request is built, cutting to a word boundary with the embedding prefix intact; when a route still refuses a bounded input for its size, the window halves for the rest of the process and the row is reported as `provider_input_too_large` instead of tripping the availability breaker. `/lcm embed backfill` reports every cut under `truncated_inputs`, and stored summaries and chunks are never modified. This matters because the served window is a property of the deployment, not the model card: `bge-m3` documents 8,192 positions but is commonly served with a smaller context, so a 21k-token summary used to answer HTTP 400/413 and the whole summary corpus stayed unembedded, leaving `lcm_recall` on full-text only.
 - Fix: Ollama embeddings default to `http://127.0.0.1:11434` to avoid IPv6 connection delays on Windows (#2126, PR #2162 by @phatloi0010).
 
 ## v0.31.1 (no stall after a large escape, skipped rows covered before compaction moves on, a reset for a stuck window, and prepared leaves that match more often)

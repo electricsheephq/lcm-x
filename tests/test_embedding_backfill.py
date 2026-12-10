@@ -1671,6 +1671,9 @@ def test_summary_dispatch_page_boundary_and_resume(monkeypatch, tmp_path, count,
         skipped=[], failed=[], remaining=(0 if retry else count - selected) if apply else pending,
         duration=0.0, consumed_tokens=9 * selected if apply else 0, error=None,
         privacy_revision=None, privacy_transformed=0, privacy_blocked=0, privacy_withheld=0,
+        # The summaries here are "summary-N" stubs, far under the input bound,
+        # and the fixture provider bounds nothing: nothing was cut.
+        truncated_inputs=0, dropped_tokens=0, input_bound_tokens=0,
     )
     if apply:
         expected.update(

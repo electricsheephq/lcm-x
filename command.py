@@ -106,6 +106,7 @@ from .embedding_provider import (
     EmbeddedDocumentBatch,
     EmbeddingProviderError,
     FastembedProvider,
+    ProviderInputTooLarge,
     ProviderPreDispatchError,
     VoyageError,
     _VOYAGE_BATCH_TOKEN_BUDGET,
@@ -3419,6 +3420,9 @@ def _embedding_backfill_report(
     privacy_transformed: int = 0,
     privacy_blocked: int = 0,
     privacy_withheld: int = 0,
+    truncated_inputs: int = 0,
+    dropped_tokens: int = 0,
+    input_bound_tokens: int = 0,
 ) -> str:
     header = "LCM embedding backfill" if corpus is None else f"LCM {corpus} backfill"
     lines = [header, f"mode: {mode}"]
@@ -3457,6 +3461,17 @@ def _embedding_backfill_report(
             f"privacy_withheld: {privacy_withheld} document(s) refused by the "
             "privacy policy; not sent, they stay pending (an uncertain row "
             "retried with --retry-uncertain keeps its in-flight marker)"
+        )
+    if truncated_inputs:
+        # A truncation is neither a failure nor a skip: the vector was written,
+        # from less text than the summary holds. Say so explicitly -- and say the
+        # stored summary is untouched, because the obvious worry is that the
+        # bound ate the corpus rather than the request.
+        lines.append(
+            f"truncated_inputs: {truncated_inputs} document(s) exceeded the "
+            f"{input_bound_tokens}-token input bound and embedded from a "
+            f"truncated head ({dropped_tokens} tokens not embedded); stored "
+            "summaries and chunks are unchanged"
         )
     if error:
         lines.append(f"error: {error}")
@@ -3524,6 +3539,34 @@ def _provider_document_batches(provider, texts: list[str], *, before_dispatch, s
         indexes=indexes,
         vectors=tuple(tuple(vector) for vector in vectors),
     )
+
+
+def _count_provider_truncations(provider, *, batch_size: int) -> tuple[int, int]:
+    """Count what the provider had to cut from the batch it just dispatched.
+
+    Returns ``(documents_truncated, tokens_dropped)``. Bounded to the caller's
+    batch size because the provider object outlives one batch, and a record left
+    over from the previous batch would be counted twice.
+    """
+    documents = 0
+    dropped = 0
+    for record in getattr(provider, "last_truncated_documents", ()) or ():
+        try:
+            index = int(record.index)
+        except (AttributeError, TypeError, ValueError):  # pragma: no cover - foreign provider
+            continue
+        if 0 <= index < batch_size:
+            documents += 1
+            dropped += max(0, int(record.tokens_before) - int(record.tokens_after))
+    return documents, dropped
+
+
+def _provider_input_bound(provider) -> int:
+    """The provider's client-side input bound, 0 when it bounds nothing."""
+    try:
+        return max(0, int(getattr(provider, "input_token_limit", 0) or 0))
+    except (TypeError, ValueError):  # pragma: no cover - foreign provider
+        return 0
 
 
 def _prepare_embedding_provider_documents(
@@ -3873,6 +3916,12 @@ def _embedding_backfill_summary_run(
             privacy_transformed=privacy_transformed,
             privacy_blocked=privacy_blocked,
             privacy_withheld=privacy_withheld,
+            # A dry run dispatches nothing, so nothing was cut, and the input
+            # bound is a property of the provider that would do the dispatching
+            # -- which this path never resolves. Zeros, not a config guess.
+            truncated_inputs=0,
+            dropped_tokens=0,
+            input_bound_tokens=0,
         )
 
     ttl_s = _embedding_backfill_lease_ttl_s()
@@ -3897,6 +3946,10 @@ def _embedding_backfill_summary_run(
     privacy_transformed = 0
     privacy_blocked = 0
     privacy_withheld = 0
+    # What the client did to oversized inputs on this run (see report builder).
+    truncated_inputs = 0
+    dropped_tokens = 0
+    input_bound_tokens = 0
     try:
         store = VectorStore(db_path, config=config)
         conn = store.connection
@@ -3998,6 +4051,7 @@ def _embedding_backfill_summary_run(
             batch_size = _embedding_backfill_batch_size(
                 getattr(config, "embedding_max_batch_items", None)
             )
+            input_bound_tokens = _provider_input_bound(provider)
             for offset in range(0, len(documents), batch_size):
                 if stop_event is not None and stop_event.is_set():
                     stop_reason = "process_exit"
@@ -4210,6 +4264,15 @@ def _embedding_backfill_summary_run(
                             lease_lost = True
                             stop_reason = "lease_lost"
                             break
+                    # Inputs the client had to cut for the route: the vector was
+                    # written, but from truncated text, and the report has to say
+                    # so rather than let it look like a clean embed of the whole
+                    # summary.
+                    cut_docs, cut_tokens = _count_provider_truncations(
+                        provider, batch_size=len(batch)
+                    )
+                    truncated_inputs += cut_docs
+                    dropped_tokens += cut_tokens
                     unresolved = set(range(len(batch))) - accepted_indexes - skipped_indexes
                     if unresolved:
                         raise EmbeddingProviderError(
@@ -4223,6 +4286,13 @@ def _embedding_backfill_summary_run(
                         reason = exc.reason
                     elif isinstance(exc, VoyageError):
                         reason = f"provider_{exc.kind}:{exc}"
+                    elif isinstance(exc, ProviderInputTooLarge):
+                        # The route refused on size and accepted nothing, so the
+                        # rows are safe to retry and the next process starts at
+                        # a smaller window. Named apart from a plain provider
+                        # error: an operator lowering the bound must be able to
+                        # tell "still too big" from "the route is down".
+                        reason = f"provider_input_too_large:{exc}"
                     else:
                         reason = f"provider_error:{exc}"
                     status_code = getattr(exc, "status_code", None)
@@ -4230,6 +4300,7 @@ def _embedding_backfill_summary_run(
                     definitive_rejection = (
                         isinstance(exc, ProviderPreDispatchError)
                         or cloud_rejection
+                        or isinstance(exc, ProviderInputTooLarge)
                         or (
                             isinstance(exc, VoyageError)
                             and exc.kind in {"auth", "bad_request", "rate_limit"}
@@ -4349,6 +4420,9 @@ def _embedding_backfill_summary_run(
         privacy_transformed=privacy_transformed,
         privacy_blocked=privacy_blocked,
         privacy_withheld=privacy_withheld,
+        truncated_inputs=truncated_inputs,
+        dropped_tokens=dropped_tokens,
+        input_bound_tokens=input_bound_tokens,
     )
 
 
@@ -5683,6 +5757,12 @@ def _chunk_backfill_run(
             privacy_transformed=privacy_transformed,
             privacy_blocked=privacy_blocked,
             privacy_withheld=privacy_withheld,
+            # A dry run dispatches nothing, so nothing was cut, and the input
+            # bound is a property of the provider that would do the dispatching
+            # -- which this path never resolves. Zeros, not a config guess.
+            truncated_inputs=0,
+            dropped_tokens=0,
+            input_bound_tokens=0,
         )
 
     # -- apply --
@@ -5752,6 +5832,10 @@ def _chunk_backfill_run(
     privacy_transformed = 0
     privacy_blocked = 0
     privacy_withheld = 0
+    # What the client did to oversized inputs on this run (see report builder).
+    truncated_inputs = 0
+    dropped_tokens = 0
+    input_bound_tokens = 0
     try:
         store = VectorStore(db_path, config=config)
         store.ensure_chunk_schema()
@@ -5882,6 +5966,7 @@ def _chunk_backfill_run(
         ):
             error = "configured provider does not match the chunk profile; run `/lcm embed warmup`"
         else:
+            input_bound_tokens = _provider_input_bound(provider)
             if request_fill > 0:
                 batches = _chunk_request_fill_batches(
                     documents, chunk_meta, fill=request_fill,
@@ -6143,6 +6228,15 @@ def _chunk_backfill_run(
                             lease_lost = True
                             stop_reason = "lease_lost"
                             break
+                    # Inputs the client had to cut for the route: the vector was
+                    # written, but from truncated text, and the report has to say
+                    # so rather than let it look like a clean embed of the whole
+                    # summary.
+                    cut_docs, cut_tokens = _count_provider_truncations(
+                        provider, batch_size=len(batch)
+                    )
+                    truncated_inputs += cut_docs
+                    dropped_tokens += cut_tokens
                     unresolved = (
                         set(range(len(batch))) - accepted_indexes - skipped_indexes - rejected_indexes
                     )
@@ -6159,6 +6253,13 @@ def _chunk_backfill_run(
                         reason = exc.reason
                     elif isinstance(exc, VoyageError):
                         reason = f"provider_{exc.kind}:{exc}"
+                    elif isinstance(exc, ProviderInputTooLarge):
+                        # The route refused on size and accepted nothing, so the
+                        # rows are safe to retry and the next process starts at
+                        # a smaller window. Named apart from a plain provider
+                        # error: an operator lowering the bound must be able to
+                        # tell "still too big" from "the route is down".
+                        reason = f"provider_input_too_large:{exc}"
                     else:
                         reason = f"provider_error:{exc}"
                     status_code = getattr(exc, "status_code", None)
@@ -6166,6 +6267,7 @@ def _chunk_backfill_run(
                     definitive_rejection = (
                         isinstance(exc, ProviderPreDispatchError)
                         or cloud_rejection
+                        or isinstance(exc, ProviderInputTooLarge)
                         or (
                             isinstance(exc, VoyageError)
                             and exc.kind in {"auth", "bad_request", "rate_limit"}
@@ -6348,6 +6450,9 @@ def _chunk_backfill_run(
         privacy_transformed=privacy_transformed,
         privacy_blocked=privacy_blocked,
         privacy_withheld=privacy_withheld,
+        truncated_inputs=truncated_inputs,
+        dropped_tokens=dropped_tokens,
+        input_bound_tokens=input_bound_tokens,
     )
     if request_fill > 0:
         report["outer_batches"] = built_batches

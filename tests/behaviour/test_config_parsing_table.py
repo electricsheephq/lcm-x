@@ -137,6 +137,7 @@ CONFIG_ROWS = (
     ('embedding_store_dim', 'LCM_EMBEDDING_STORE_DIM', 'int', 0),
     ('knn_prescreen_multiplier', 'LCM_KNN_PRESCREEN_MULTIPLIER', 'int', 4),
     ('embedding_max_batch_items', 'LCM_EMBEDDING_MAX_BATCH_ITEMS', 'int', 1000),
+    ('embedding_max_input_tokens', 'LCM_EMBEDDING_MAX_INPUT_TOKENS', 'int', 1024),
     ('embedding_query_spend_max_calls', 'LCM_EMBEDDING_QUERY_SPEND_MAX_CALLS', 'int', 600),
     ('new_session_retain_depth', 'LCM_NEW_SESSION_RETAIN_DEPTH', 'int', 2),
     ('empty_lifecycle_gc_threshold', 'LCM_EMPTY_LIFECYCLE_GC_THRESHOLD', 'int', 200),

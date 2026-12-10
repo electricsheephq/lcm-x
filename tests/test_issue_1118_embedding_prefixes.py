@@ -226,13 +226,38 @@ def test_pair_encoding_and_aliases():
 @pytest.mark.parametrize("provider_name", PROVIDERS)
 @pytest.mark.parametrize("method", METHODS)
 def test_long_input_sent_complete(provider_name, method, monkeypatch):
+    # #1118's contract: the prefix is PREPENDED to the document and the client
+    # never lets the ROUTE do the cutting (truncate=False). The client's own
+    # input bound is switched off here so this keeps proving prefix fidelity
+    # over a long input; the bound has its own contract below, plus
+    # tests/test_embedding_input_bound.py.
+    config = configured(provider_name, QUERY_PREFIX, DOCUMENT_PREFIX)
+    config.embedding_max_input_tokens = 0
+    provider, payloads = provider_with_transport(config, monkeypatch)
+    text = "é long text " * 10000
+    invoke(provider, method, text)
+    prefix = QUERY_PREFIX if method.startswith("embed_query") else DOCUMENT_PREFIX
+    assert json.loads(payloads[0])["input"] == [prefix + text]
+    if provider_name == "ollama":
+        assert json.loads(payloads[0])["truncate"] is False
+
+
+@pytest.mark.parametrize("provider_name", PROVIDERS)
+@pytest.mark.parametrize("method", METHODS)
+def test_default_bound_cuts_the_document_and_keeps_the_prefix(provider_name, method, monkeypatch):
+    # The input bound bounds the WIRE text, so the cut can only ever shorten the
+    # document: a head that started inside the prefix would change the vector
+    # identity the prefix digest guards, which is the one thing #1118 forbids.
     provider, payloads = provider_with_transport(
         configured(provider_name, QUERY_PREFIX, DOCUMENT_PREFIX), monkeypatch,
     )
     text = "é long text " * 10000
     invoke(provider, method, text)
     prefix = QUERY_PREFIX if method.startswith("embed_query") else DOCUMENT_PREFIX
-    assert json.loads(payloads[0])["input"] == [prefix + text]
+    sent = json.loads(payloads[0])["input"][0]
+    assert sent.startswith(prefix)
+    assert sent[len(prefix):] == text[: len(sent) - len(prefix)]
+    assert len(sent) < len(prefix) + len(text)
     if provider_name == "ollama":
         assert json.loads(payloads[0])["truncate"] is False
 

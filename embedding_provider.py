@@ -22,12 +22,12 @@ from datetime import timezone
 from email.utils import parsedate_to_datetime
 from functools import partial
 from pathlib import Path
-from typing import Any, Callable, Iterator, Mapping, Protocol, Sequence
+from typing import TYPE_CHECKING, Any, Callable, Iterator, Mapping, Protocol, Sequence
 from urllib.parse import urlsplit
 
 from .ingest_policy import embedding_prefix_suffix
 from .runtime_identity import _plugin_metadata, plugin_docs_url
-from .config import companion_enable_command, effective_embedding_model, LCMConfig, embedding_provider_id, lcm_env_get, normalize_embedding_provider, profile_bound
+from .config import companion_enable_command, DEFAULT_EMBEDDING_MAX_INPUT_TOKENS, effective_embedding_model, LCMConfig, embedding_provider_id, lcm_env_get, normalize_embedding_provider, profile_bound
 from .tokens import count_tokens
 
 logger = logging.getLogger(__name__)
@@ -84,6 +84,42 @@ _LOCAL_EMBED_MAX_WORKERS = 4
 _LOCAL_EMBED_WORKER_SLOTS = threading.BoundedSemaphore(_LOCAL_EMBED_MAX_WORKERS)
 
 BeforeDispatch = Callable[[tuple[int, ...]], None]
+
+# --- client-side input bound for the HTTP embed routes ----------------------
+# An HTTP embed route answers 400 to any input above its context window, and a
+# refused input is an embedding that never lands. The route's window is NOT the
+# model card's window: bge-m3 trains 8,192 positions but llmbox serves it
+# through a 2,048-token embedder context, and the embed proxy is built to
+# REFUSE rather than truncate (Ollama's default is a silent cut), while
+# llama.cpp cannot extrapolate past n_ctx_train at all. So the only place a
+# bound can live is here, before the payload is built, measured in
+# `count_tokens` units -- which are the units the caller's corpus is counted in.
+#
+# The configured default and the measurement behind it live in
+# config.DEFAULT_EMBEDDING_MAX_INPUT_TOKENS. When the route still refuses a
+# bounded input the window halves and the same indexes are re-sent, down to this
+# floor; the char/4 token estimate under-counts scripts like CJK by roughly 4x,
+# so shrinking converges where a fixed cut would keep failing.
+_EMBEDDING_INPUT_FLOOR_TOKENS = 128
+_EMBEDDING_INPUT_SHRINK_RETRIES = 3
+_EMBEDDING_INPUT_SHRINK_FACTOR = 0.5
+# A cut snaps back to a word boundary only when that keeps this fraction of the
+# window; below it the snap would discard more text than the cut itself did.
+_EMBEDDING_INPUT_SNAP_FLOOR = 0.75
+# Phrasings providers use to refuse an input for its size. Scanned for
+# CLASSIFICATION ONLY: the matched text is never copied into an exception
+# message, because a provider error body can echo the caller's documents and
+# this plugin keeps document text out of logs and run reports (see
+# _scrub_response_body). Mirrors summary_attempt._CONTEXT_LENGTH_ERROR_TOKENS.
+_CONTEXT_LENGTH_REFUSAL_MARKERS = (
+    "context length", "context window", "maximum context", "max context",
+    "context limit", "too many tokens", "token limit",
+    "maximum number of tokens", "prompt is too long", "input too long",
+    "input is too long", "input length exceeds", "request too large",
+    # llama.cpp's own wording for the same verdict (the shape this card was
+    # filed on): "input (30000 tokens) is too large to process".
+    "too large to process", "input is too large", "entity too large",
+)
 
 # Default model per provider for the raw-history CHUNK corpus. Voyage maps to
 # voyage-context-4 (its contextualized-chunks model); local providers reuse the
@@ -229,7 +265,18 @@ class EmbeddingProvider(Protocol):
 
 
 class EmbeddingProviderError(RuntimeError):
-    """Base class for operator-readable provider failures."""
+    """Base class for operator-readable provider failures.
+
+    HTTP paths attach ``status_code`` (and, for a 429 with ``Retry-After``,
+    ``retry_after_s``) to the instance; the cloud catch-up bookkeeping reads
+    both with ``getattr``. They stay instance attributes -- a class-level
+    default would flip ``hasattr`` probes in the trace recorder and re-digest
+    the backfill golden fixture -- so the declaration is typing-only.
+    """
+
+    if TYPE_CHECKING:
+        status_code: int | None
+        retry_after_s: float | None
 
 
 class ProviderUnavailable(EmbeddingProviderError):
@@ -253,6 +300,35 @@ class ProviderPreDispatchError(EmbeddingProviderError):
 
     kind = "pre_dispatch"
     transport_started = False
+
+
+class ProviderInputTooLarge(EmbeddingProviderError):
+    """Definitive outcome: the route refused an input for its size.
+
+    A property of the input, not of the route's health (the same reading
+    ``summary_attempt.is_summary_context_length_error`` gives a summary call),
+    so this class is kept out of the availability breaker: a run of oversized
+    summaries must not blackhole recall queries. The message is synthetic --
+    provider error text can echo the caller's documents, so it is never copied
+    into the failure an operator sees.
+    """
+
+    kind = "input_too_large"
+
+    def __init__(self, message: str, *, status: int) -> None:
+        super().__init__(message)
+        self.status = status
+        self.status_code = status
+
+
+@dataclass(frozen=True)
+class InputTruncation:
+    """One input the client cut to fit the route before dispatching it."""
+
+    index: int
+    tokens_before: int
+    tokens_after: int
+    window_tokens: int
 
 
 class VoyageError(EmbeddingProviderError):
@@ -525,7 +601,13 @@ class _ResilientProvider:
             # unavailable. Keeping them out of the breaker preserves the
             # actionable VoyageError on every attempt instead of eventually
             # replacing it with a misleading cooling-down error.
-            if not (isinstance(exc, VoyageError) and exc.kind == "auth"):
+            if not (isinstance(exc, VoyageError) and exc.kind == "auth") and not isinstance(
+                exc, ProviderInputTooLarge
+            ):
+                # A size refusal is the client sending too much, not the route
+                # being unhealthy: recording it would trip the breaker on a
+                # large backfill and replace every recall query with a
+                # cooling-down error.
                 self.breaker.record_failure()
             raise
         # A caller handling a definitive rejection can return the error as
@@ -534,6 +616,280 @@ class _ResilientProvider:
         if not isinstance(result, EmbeddingProviderError):
             self.breaker.record_success()
         return result
+
+
+def _cut_to_token_budget(text: str, budget_tokens: int) -> tuple[str, int, int]:
+    """Return ``(text, tokens_before, tokens_after)`` for one embeddable input.
+
+    ``text`` comes back unchanged when it already fits ``budget_tokens`` as
+    ``hermes_lcm.tokens.count_tokens`` counts them -- the same counter the
+    corpus is counted in, so the bound is expressed in units the caller can
+    reason about. The cut is estimated by proportion (the client count is itself
+    a char ratio, so the first guess is close), walked back until the count
+    actually fits, then snapped back to the last word boundary that keeps most
+    of the window so a bound does not sever a word for nothing.
+    """
+    tokens_before = count_tokens(text)
+    if budget_tokens <= 0 or tokens_before <= 0 or tokens_before <= budget_tokens:
+        return text, tokens_before, tokens_before
+    cut = max(1, int(len(text) * budget_tokens / tokens_before))
+    # The walk, not the ratio, is what guarantees the budget: a real tokenizer
+    # can disagree with the char estimate in either direction.
+    for _ in range(32):
+        if count_tokens(text[:cut]) <= budget_tokens:
+            break
+        cut = max(1, int(cut * _EMBEDDING_INPUT_SHRINK_FACTOR))
+    boundary = max(text.rfind(" ", 0, cut + 1), text.rfind("\n", 0, cut + 1))
+    if boundary >= max(1, int(cut * _EMBEDDING_INPUT_SNAP_FLOOR)):
+        cut = boundary
+    bounded = text[:cut]
+    return bounded, tokens_before, count_tokens(bounded)
+
+
+def _refuses_input_size(body: bytes, *, status: int) -> bool:
+    """True when a provider error body refuses the input for its size.
+
+    Read for CLASSIFICATION only: nothing from the body is returned, raised or
+    logged, because a provider error can echo the caller's documents.
+
+    A 429 never classifies as a size refusal, whatever its body says: rate
+    responses routinely mention tokens ("Too many tokens per minute" matches
+    the too-many-tokens marker), and misclassifying one would bypass the
+    availability breaker and burn the window-shrink resends on a retryable
+    verdict. 5xx stays classifiable because llama.cpp answers a genuine size
+    refusal ("input (30000 tokens) is too large to process") with a 500.
+    """
+    if status == 429:
+        return False
+    if isinstance(body, (bytes, bytearray)):
+        decoded = bytes(body).decode("utf-8", "replace")
+    else:  # pragma: no cover - defensive against a transport that returns text
+        decoded = str(body or "")
+    normalized = " ".join(
+        decoded[:4096].replace("-", " ").replace("_", " ").lower().split()
+    )
+    return any(marker in normalized for marker in _CONTEXT_LENGTH_REFUSAL_MARKERS)
+
+
+class InputWindowBound:
+    """Bounds one HTTP route's embed inputs and learns that route's real window.
+
+    The configured budget estimates a property of the DEPLOYMENT (the server's
+    context setting and its tokenizer), not of the model, so it is allowed to be
+    wrong: when the route refuses an input the client already bounded, the window
+    halves and stays halved for the life of the provider. That converges for any
+    script ratio, where a fixed cut would keep failing the same documents.
+    """
+
+    def __init__(self, *, provider: str, max_tokens: int) -> None:
+        self.provider = provider
+        self.limit_tokens = max(0, int(max_tokens))
+        self.window_tokens = self.limit_tokens
+        self.truncated: list[InputTruncation] = []
+
+    @property
+    def enabled(self) -> bool:
+        return self.limit_tokens > 0
+
+    def reset(self) -> None:
+        """Forget the previous call's truncations: one report per provider call."""
+        self.truncated = []
+
+    def apply(
+        self,
+        texts: Sequence[str],
+        *,
+        indexes: Sequence[int] | None = None,
+        record: bool = True,
+    ) -> list[str]:
+        """Bound every input, recording cuts under the caller's own indexes."""
+        if not self.enabled:
+            return [str(text) for text in texts]
+        window = self.window_tokens
+        bounded: list[str] = []
+        for position, raw in enumerate(texts):
+            text = str(raw)
+            cut, before, after = _cut_to_token_budget(text, window)
+            if len(cut) != len(text):
+                index = position if indexes is None else int(indexes[position])
+                if record:
+                    self.truncated.append(InputTruncation(
+                        index=index,
+                        tokens_before=before,
+                        tokens_after=after,
+                        window_tokens=window,
+                    ))
+                logger.warning(
+                    "%s embedding input index=%d is %d tokens; sent %d of it "
+                    "(window=%d; LCM_EMBEDDING_MAX_INPUT_TOKENS)",
+                    self.provider, index, before, after, window,
+                )
+            bounded.append(cut)
+        return bounded
+
+    def bound_text(self, text: str) -> str:
+        """Bound one standalone input (a query). Logged, not recorded."""
+        if not self.enabled:
+            return text
+        text = str(text)
+        cut, before, after = _cut_to_token_budget(text, self.window_tokens)
+        if len(cut) != len(text):
+            logger.info(
+                "%s embedding query cut from %d to %d tokens (window=%d)",
+                self.provider, before, after, self.window_tokens,
+            )
+        return cut
+
+    def shrink(self) -> int:
+        """Halve the window after a size refusal; 0 once the floor is reached."""
+        if not self.enabled:
+            return 0
+        floor = min(_EMBEDDING_INPUT_FLOOR_TOKENS, self.window_tokens)
+        candidate = max(floor, int(self.window_tokens * _EMBEDDING_INPUT_SHRINK_FACTOR))
+        if candidate >= self.window_tokens:
+            return 0
+        previous = self.window_tokens
+        self.window_tokens = candidate
+        logger.warning(
+            "%s embedding route refused a %d-token input; the client input "
+            "window is %d tokens for this process",
+            self.provider, previous, candidate,
+        )
+        return candidate
+
+
+class _InputBoundedProvider:
+    """Input bounding shared by the two HTTP embed providers.
+
+    Both put several documents in one request, so one oversized summary used to
+    fail the whole request and lose every vector in it. Every input is bounded
+    before the payload is built, and a size refusal re-sends the same indexes
+    under a halved window before the operator is told anything went wrong.
+    """
+
+    # Provided by the concrete HTTP providers; declared here so the shared
+    # helpers type-check against the mixin on its own.
+    provider_id = "unknown"
+
+    def _embed(
+        self,
+        texts: Sequence[str],
+        *,
+        timeout: float | None = None,
+        max_attempts: int = _MAX_ATTEMPTS,
+        deadline_budget_s: float | None = None,
+        before_transport: Callable[[], None] | None = None,
+    ) -> list[list[float]]:
+        raise NotImplementedError("_InputBoundedProvider requires an HTTP provider")
+
+    def _http_failure(
+        self, response: HttpResponse, *, provider: str
+    ) -> EmbeddingProviderError:
+        """Build the error for a non-2xx embed response.
+
+        A size refusal gets its own class so maintenance reports can name it and
+        the availability breaker can ignore it. Only the classification reads the
+        body: the returned message is synthetic because a provider error body can
+        echo the caller's documents.
+
+        Every failure carries ``status_code``, and a 429 with ``Retry-After``
+        carries ``retry_after_s``: the cloud catch-up bookkeeping in command.py
+        reads both attributes to decide definitive rejections and backoff, on
+        every provider path, so they are attached here once rather than at
+        each raise site.
+        """
+        if _refuses_input_size(response.body, status=response.status):
+            error: EmbeddingProviderError = ProviderInputTooLarge(
+                f"{provider} embedding request refused: the input exceeds the "
+                f"provider context window (HTTP {response.status}). Inputs are "
+                f"bounded to LCM_EMBEDDING_MAX_INPUT_TOKENS; this route accepts "
+                f"less, so lower it.",
+                status=response.status,
+            )
+        else:
+            error = EmbeddingProviderError(
+                f"{provider} embedding request failed ({response.status})"
+            )
+        error.status_code = response.status
+        if response.status == 429 and (
+            retry_after := _header(response.headers, "Retry-After")
+        ) is not None:
+            error.retry_after_s = _retry_after_seconds(retry_after)
+        return error
+
+    def _init_input_bound(self, config: LCMConfig | None) -> None:
+        raw = getattr(config, "embedding_max_input_tokens", None)
+        if raw is None:
+            raw = DEFAULT_EMBEDDING_MAX_INPUT_TOKENS
+        try:
+            max_tokens = int(raw)
+        except (TypeError, ValueError):
+            max_tokens = DEFAULT_EMBEDDING_MAX_INPUT_TOKENS
+        self._input_bound = InputWindowBound(
+            provider=self.provider_id, max_tokens=max_tokens
+        )
+
+    def _input(self) -> InputWindowBound:
+        """The provider's bound, built lazily so subclass shims stay safe."""
+        bound = getattr(self, "_input_bound", None)
+        if bound is None:
+            bound = InputWindowBound(
+                provider=self.provider_id,
+                max_tokens=DEFAULT_EMBEDDING_MAX_INPUT_TOKENS,
+            )
+            self._input_bound = bound
+        return bound
+
+    @property
+    def last_truncated_documents(self) -> list[InputTruncation]:
+        """Which inputs the most recent document call cut to fit the route."""
+        return list(self._input().truncated)
+
+    @property
+    def input_token_limit(self) -> int:
+        """The configured input bound in count_tokens units (0 = send whole)."""
+        return self._input().limit_tokens
+
+    def _bound_inputs(
+        self, texts: Sequence[str], *, indexes: Sequence[int] | None = None
+    ) -> list[str]:
+        return self._input().apply(texts, indexes=indexes)
+
+    def _embed_bounded_documents(
+        self,
+        texts: Sequence[str],
+        *,
+        deadline_budget_s: float | None = None,
+        max_attempts: int = _MAX_ATTEMPTS,
+        before_transport: Callable[[], None] | None = None,
+    ) -> list[list[float]]:
+        """Embed bounded documents, halving the window if the route refuses."""
+        deadline = time.monotonic() + max(float(deadline_budget_s or 0.0), 0.0)
+        attempts = 0
+        while True:
+            try:
+                return self._embed(
+                    texts,
+                    deadline_budget_s=deadline_budget_s,
+                    max_attempts=max_attempts,
+                    before_transport=before_transport,
+                )
+            except ProviderInputTooLarge:
+                remaining = deadline - time.monotonic()
+                window = (
+                    self._input().shrink()
+                    if attempts < _EMBEDDING_INPUT_SHRINK_RETRIES
+                    else 0
+                )
+                if window <= 0 or remaining <= 0.0:
+                    raise
+                attempts += 1
+                # The indexes are already durably dispatched under the previous
+                # request id and the route refused without accepting anything,
+                # so the retry re-sends them without marking dispatch twice.
+                texts = self._input().apply(texts, record=False)
+                before_transport = None
+                deadline_budget_s = remaining
 
 
 def _response_json(response: HttpResponse, *, provider: str) -> dict[str, Any]:
@@ -1494,7 +1850,7 @@ class VoyageProvider(_ResilientProvider):
         )
 
 
-class OllamaProvider(_ResilientProvider):
+class OllamaProvider(_InputBoundedProvider, _ResilientProvider):
     provider_id = "ollama"
 
     def __init__(
@@ -1521,6 +1877,7 @@ class OllamaProvider(_ResilientProvider):
         self._query_prefix = getattr(config, "embedding_query_prefix", "")
         self._document_prefix = getattr(config, "embedding_document_prefix", "")
         self.identity_revision_suffix = embedding_prefix_suffix(config, self.provider_id)
+        self._init_input_bound(config)
 
     @property
     def model_id(self) -> str:
@@ -1580,9 +1937,7 @@ class OllamaProvider(_ResilientProvider):
                 # begins, so an automatic identical resend is not safe.
                 raise EmbeddingProviderError(f"Ollama network error: {exc}") from exc
             if not 200 <= response.status < 300:
-                raise EmbeddingProviderError(
-                    f"Ollama embedding request failed ({response.status})"
-                )
+                raise self._http_failure(response, provider="Ollama")
             remaining = (
                 None if deadline is None else deadline - time.monotonic()
             )
@@ -1651,7 +2006,13 @@ class OllamaProvider(_ResilientProvider):
         # Normal operations also get ONE absolute deadline across attempts +
         # backoff (self.timeout), so retryable failures cannot stack backoff
         # sleeps beyond the configured budget.
-        return self._embed([self._document_prefix + str(text) for text in texts], deadline_budget_s=self.timeout)
+        # Inputs are bounded before the payload is built: the route refuses an
+        # oversized input outright, and a refused input embeds nothing.
+        self._input().reset()
+        return self._embed_bounded_documents(
+            self._bound_inputs([self._document_prefix + str(text) for text in texts]),
+            deadline_budget_s=self.timeout,
+        )
 
     # Shared: OpenAICompatibleProvider reuses this method object; keep it provider-neutral.
     def embed_document_batches(
@@ -1663,8 +2024,14 @@ class OllamaProvider(_ResilientProvider):
         normalized = tuple(self._document_prefix + str(text) for text in texts)
         if not normalized:
             return
+        self._input().reset()
         indexes = tuple(range(len(normalized)))
-        vectors = self._embed(
+        # Bound before dispatch, and re-send the SAME indexes under a halved
+        # window if the route still refuses (see _embed_bounded_documents): one
+        # oversized summary used to fail the whole request and lose every vector
+        # in it, which is how whole backfills came home empty.
+        normalized = tuple(self._bound_inputs(normalized, indexes=indexes))
+        vectors = self._embed_bounded_documents(
             normalized,
             max_attempts=1 if before_dispatch is not None else _MAX_ATTEMPTS,
             deadline_budget_s=self.timeout,
@@ -1680,12 +2047,19 @@ class OllamaProvider(_ResilientProvider):
         )
 
     def embed_query(self, text: str) -> list[float]:
-        return self._embed((self._query_prefix + text,), deadline_budget_s=self.timeout)[0]
+        # The bound applies to the wire text (prefix included) so a query cannot
+        # slip past it by the width of the prefix.
+        return self._embed(
+            (self._input().bound_text(self._query_prefix + text),),
+            deadline_budget_s=self.timeout,
+        )[0]
 
     def embed_query_interactive(self, text: str, *, timeout: float) -> list[float]:
         """Embed a latency-sensitive query under one absolute time budget."""
         return self._embed(
-            (self._query_prefix + text,), timeout=timeout, deadline_budget_s=timeout
+            (self._input().bound_text(self._query_prefix + text),),
+            timeout=timeout,
+            deadline_budget_s=timeout,
         )[0]
 
 
@@ -1696,7 +2070,7 @@ def _load_fastembed():
     return TextEmbedding
 
 
-class OpenAICompatibleProvider(_ResilientProvider):
+class OpenAICompatibleProvider(_InputBoundedProvider, _ResilientProvider):
     """OpenAI-compatible ``/v1/embeddings`` provider (SiliconFlow, etc.).
 
     Local patch (Vocllum): hermes-lcm ships only voyage/ollama/fastembed.
@@ -1744,6 +2118,7 @@ class OpenAICompatibleProvider(_ResilientProvider):
         self._query_prefix = getattr(config, "embedding_query_prefix", "")
         self._document_prefix = getattr(config, "embedding_document_prefix", "")
         self.identity_revision_suffix = embedding_prefix_suffix(config, self.provider_id)
+        self._init_input_bound(config)
 
     @property
     def model_id(self) -> str:
@@ -1814,13 +2189,7 @@ class OpenAICompatibleProvider(_ResilientProvider):
                     f"OpenAI-compatible network error: {exc}"
                 ) from exc
             if not 200 <= response.status < 300:
-                error = EmbeddingProviderError(
-                    f"OpenAI-compatible embedding request failed ({response.status})"
-                )
-                error.status_code = response.status
-                if response.status == 429 and (retry_after := _header(response.headers, "Retry-After")) is not None:
-                    error.retry_after_s = _retry_after_seconds(retry_after)
-                raise error
+                raise self._http_failure(response, provider="OpenAI-compatible")
             remaining = (
                 None if deadline is None else deadline - time.monotonic()
             )
@@ -1901,18 +2270,31 @@ class OpenAICompatibleProvider(_ResilientProvider):
         return vectors
 
     def embed_documents(self, texts: Sequence[str]) -> list[list[float]]:
-        return self._embed([self._document_prefix + str(text) for text in texts], deadline_budget_s=self.timeout)
+        # Same bound as the Ollama path: an oversized input is refused by the
+        # route, and a refused input embeds nothing.
+        self._input().reset()
+        return self._embed_bounded_documents(
+            self._bound_inputs([self._document_prefix + str(text) for text in texts]),
+            deadline_budget_s=self.timeout,
+        )
 
     # Both HTTP providers use the same lazy batch adapter around self._embed.
     embed_document_batches = OllamaProvider.embed_document_batches
 
     def embed_query(self, text: str) -> list[float]:
-        return self._embed((self._query_prefix + text,), deadline_budget_s=self.timeout)[0]
+        # The bound applies to the wire text (prefix included) so a query cannot
+        # slip past it by the width of the prefix.
+        return self._embed(
+            (self._input().bound_text(self._query_prefix + text),),
+            deadline_budget_s=self.timeout,
+        )[0]
 
     def embed_query_interactive(self, text: str, *, timeout: float) -> list[float]:
         """Embed a latency-sensitive query under one absolute time budget."""
         return self._embed(
-            (self._query_prefix + text,), timeout=timeout, deadline_budget_s=timeout
+            (self._input().bound_text(self._query_prefix + text),),
+            timeout=timeout,
+            deadline_budget_s=timeout,
         )[0]
 
 
