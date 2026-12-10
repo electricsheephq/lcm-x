@@ -17,7 +17,9 @@ import secrets
 import sqlite3
 import threading
 import time
-from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext
+from collections import Counter
+from contextlib import AbstractContextManager, ExitStack, closing, contextmanager, nullcontext, suppress
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from functools import wraps
 from pathlib import Path
@@ -61,6 +63,7 @@ from .message_content import normalize_content_value as _normalize_content_value
 from .sqlite_session import ConnectionPolicy, TransactionOwner, open_connection
 from .sqlite_util import (
     _SqliteSavepointError,
+    _IngestReclassify,
     _is_ingest_busy_error,
     _run_sqlite_write_with_snapshot_retry,
     _sqlite_savepoint,
@@ -117,13 +120,56 @@ def ledger_digest(salt: bytes, *parts) -> bytes:
 
 
 _MESSAGE_ROLE_BIAS_SQL = "CASE m.role WHEN 'user' THEN 0 WHEN 'assistant' THEN 1 WHEN 'tool' THEN 2 ELSE 1 END"
+_MESSAGE_TIME_COLUMNS = ("ingested_at", "observed_at", "observed_at_source")
 _MESSAGE_SELECT_COLUMNS = (
     "store_id, session_id, source, role, content, tool_call_id, "
     "tool_calls, tool_name, timestamp, token_estimate, pinned, conversation_id, "
-    "ingested_at, observed_at, observed_at_source"
+    + ", ".join(_MESSAGE_TIME_COLUMNS)
 )
 _MESSAGE_SELECT_COLUMN_COUNT = len(_MESSAGE_SELECT_COLUMNS.split(","))
 _UNKNOWN_SOURCE = "unknown"
+_EVENT_TIME_FLOOR = 946684800
+_EVENT_TIME_LATE_TOLERANCE_S = 300
+_EVENT_REFRESH_KEY_PREFIX = "r3a_event_refresh:"
+
+
+def _message_event_time_trusted_sql(prefix: str = "") -> str:
+    observed_at = f"{prefix}observed_at"
+    return (
+        f"{observed_at} IS NOT NULL AND {observed_at} >= {_EVENT_TIME_FLOOR} "
+        f"AND {observed_at} <= {prefix}timestamp + {_EVENT_TIME_LATE_TOLERANCE_S}"
+    )
+
+
+def _message_event_time_sql(prefix: str = "", *, enabled: bool, has_observed_at: bool = True) -> str:
+    timestamp = f"{prefix}timestamp"
+    if not enabled or not has_observed_at:
+        return timestamp
+    return f"CASE WHEN {_message_event_time_trusted_sql(prefix)} THEN {prefix}observed_at ELSE {timestamp} END"
+
+
+def _record_event_refresh(conn: sqlite3.Connection, session_id: str, store_id: int) -> None:
+    conn.execute(
+        """INSERT INTO metadata (key, value) VALUES (?, ?)
+           ON CONFLICT(key) DO UPDATE SET value = MAX(
+               COALESCE(CAST(metadata.value AS INTEGER), 0), CAST(excluded.value AS INTEGER)
+           )""",
+        (_EVENT_REFRESH_KEY_PREFIX + session_id, store_id),
+    )
+
+
+def ensure_event_time_index(conn: sqlite3.Connection) -> str:
+    """Build or replace the optional index in the operator's write transaction."""
+    ddl = f"CREATE INDEX idx_msg_session_event ON messages(session_id, {_message_event_time_sql(enabled=True)})"
+    existing = conn.execute(
+        "SELECT sql FROM sqlite_master WHERE type = 'index' AND name = 'idx_msg_session_event'"
+    ).fetchone()
+    if existing is not None:
+        if existing[0] == ddl:
+            return "present"
+        conn.execute("DROP INDEX idx_msg_session_event")
+    conn.execute(ddl)
+    return "built"
 
 
 class _HeadCopySearchNeeded(Exception):
@@ -445,6 +491,107 @@ def delete_host_uid_bindings(conn: sqlite3.Connection, rows_sql: str, args: tupl
         conn.execute(f"DELETE FROM host_uid_bindings WHERE store_id IN ({rows_sql})", args)
 
 
+MESSAGE_COPY_TABLE = "lcm_message_copy"
+
+
+def ensure_message_copy_table(conn: sqlite3.Connection) -> None:
+    conn.execute(
+        f"CREATE TABLE IF NOT EXISTS {MESSAGE_COPY_TABLE} ("
+        "store_id INTEGER PRIMARY KEY, content_hash TEXT NOT NULL, copy_key TEXT NOT NULL, copy_of INTEGER, "
+        "marked_at REAL NOT NULL)"
+    )
+    conn.execute(
+        f"CREATE INDEX IF NOT EXISTS idx_lcm_message_copy_hash ON {MESSAGE_COPY_TABLE}(content_hash, store_id)"
+    )
+    # Kept-row lookup while marking: one entry per copy key, however often the same text repeats elsewhere.
+    conn.execute(
+        f"CREATE INDEX IF NOT EXISTS idx_lcm_message_copy_key ON {MESSAGE_COPY_TABLE}(copy_key, store_id) "
+        "WHERE copy_of IS NULL"
+    )
+    # Reverse lookup: the copies of a kept row (recall shows "N more occurrences, latest at T").
+    conn.execute(
+        f"CREATE INDEX IF NOT EXISTS idx_lcm_message_copy_of ON {MESSAGE_COPY_TABLE}(copy_of, store_id) "
+        "WHERE copy_of IS NOT NULL"
+    )
+
+
+def delete_message_copy_marks(conn: sqlite3.Connection, rows_sql: str, args: tuple = ()) -> None:
+    """Markers of rows about to be deleted go with them (and markers pointing at them), on the caller's
+    transaction. The table is created lazily; when it is absent there is nothing to purge."""
+    if message_copy_table_exists(conn):
+        conn.execute(
+            f"DELETE FROM {MESSAGE_COPY_TABLE} WHERE store_id IN ({rows_sql}) OR copy_of IN ({rows_sql})",
+            (*args, *args),
+        )
+
+
+def message_copy_table_exists(conn: sqlite3.Connection) -> bool:
+    return conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", (MESSAGE_COPY_TABLE,)
+    ).fetchone() is not None
+
+
+def equal_message_content_sql(left: str, right: str) -> str:
+    """Compare the stored fields that contribute to a message's content hash."""
+    return " AND ".join(
+        f"{left}.{column} IS {right}.{column}"
+        for column in ("role", "content", "tool_call_id", "tool_calls", "tool_name")
+    )
+
+
+def same_message_copy_sql(left: str, right: str) -> str:
+    """Same session, conversation, source and sender, and byte-equal content fields."""
+    return (
+        f"{left}.session_id = {right}.session_id AND {left}.conversation_id IS {right}.conversation_id "
+        f"AND {left}.source IS {right}.source AND {left}.sender_id IS {right}.sender_id "
+        f"AND {left}.sender_source IS {right}.sender_source AND {equal_message_content_sql(left, right)}"
+    )
+
+
+def _hidden_copy_clause(conn, alias, time_from, time_to, *, event_time_dates, canonical_filter="", canonical_args=(),
+                        same_observed_at=False, has_observed_at=True):
+    if (same_observed_at and not has_observed_at) or not message_copy_table_exists(conn):
+        return "", []
+    where = [
+        f"c.store_id = {alias}.store_id", "c.copy_of IS NOT NULL", f"k.store_id < {alias}.store_id",
+        same_message_copy_sql("k", alias),
+    ]
+    args = []
+    if same_observed_at:
+        # Only a copy with the same known host time as its kept row (issue 1681's rule); NULL never matches.
+        where.append(f"k.observed_at = {alias}.observed_at")
+    if time_from is not None:
+        where.append(f"{_message_event_time_sql('k.', enabled=event_time_dates, has_observed_at=has_observed_at)} >= ?")
+        args.append(time_from)
+    if time_to is not None:
+        where.append(f"{_message_event_time_sql('k.', enabled=event_time_dates, has_observed_at=has_observed_at)} <= ?")
+        args.append(time_to)
+    if canonical_filter:
+        where.append(canonical_filter)
+        args.extend(canonical_args)
+    return (
+        f"NOT EXISTS (SELECT 1 FROM {MESSAGE_COPY_TABLE} c JOIN messages k ON k.store_id = c.copy_of "
+        f"WHERE {' AND '.join(where)})",
+        args,
+    )
+
+
+def hidden_copy_clause(
+    conn: sqlite3.Connection, alias: str = "m", time_from=None, time_to=None, *,
+    canonical_filter: str = "", canonical_args=(), same_observed_at: bool = False,
+    has_observed_at: bool = True, event_time_dates: bool = True,
+) -> tuple[str, list]:
+    """Keep candidate rows unless an earlier, byte-equal canonical is in scope.
+
+    ``canonical_filter`` re-applies, on alias ``k``, any predicate equal content does not
+    guarantee (an FTS ``MATCH``: the index can lack the canonical). This works per candidate:
+    under recency sorts or a limit the older canonical can still rank off the page, so an arm
+    that turns hiding on must measure page-level reach (#3259)."""
+    return _hidden_copy_clause(conn, alias, time_from, time_to, canonical_filter=canonical_filter,
+                               canonical_args=canonical_args, same_observed_at=same_observed_at,
+                               has_observed_at=has_observed_at, event_time_dates=event_time_dates)
+
+
 def delete_ingest_ledger_rows(conn: sqlite3.Connection, rows_sql: str, args: tuple = ()) -> None:
     """Join the caller's forget/purge transaction; never create absent ledger tables.
 
@@ -512,14 +659,365 @@ def _database_identity(path: Path, store: object) -> str:
         return str(path)
 
 
+# Records format 1; oldest reader v0.30.2; no planned removal. Canonical DDL is unchanged.
+_RECORDS_TABLES: dict[str, tuple[str, dict[str, str]]] = {}
+RECORDS_PURGE_BUSY_MS = 50  # Each purge intent/completion has its own bounded SQLite wait.
+
+
+class RecordsFormatError(ValueError):
+    def __init__(self, version):
+        self.version = version
+        super().__init__(f"records: refused format {version}")
+
+
+def records_path(db_path) -> Path | None:
+    """Bind from MessageStore.db_identity when available; never re-resolve a bound object."""
+    identity = str(getattr(db_path, "db_identity", db_path))
+    if identity.startswith(":memory:"):
+        return None
+    canonical = Path(identity) if hasattr(db_path, "db_identity") else Path(identity).resolve()
+    return Path(str(canonical) + ".records")
+
+
+def register_records_table(name: str, ddl: str, owner_columns: dict[str, str]) -> None:
+    """Map record columns to messages columns: first store_id, then occurrence evidence.
+
+    Writers must include immutable occurrence evidence (e.g. timestamp AND ingested_at),
+    not merely a session or equal text. Scope always comes from the current owner.
+    This registry is process-local; every reader loads the owning writer's registration.
+    """
+    columns = dict(owner_columns)
+    for identifier in (name, *columns, *columns.values()):
+        if not identifier.isidentifier() or not identifier.isascii():
+            raise ValueError("invalid records identifier")
+    if name.startswith("_records_") or len(columns) < 2 or next(iter(columns.values())) != "store_id":
+        raise ValueError("records require owner id and occurrence evidence")
+    if {"session_id", "conversation_id"} & set(columns.values()):
+        raise ValueError("scope is not occurrence evidence")
+    _RECORDS_TABLES[name] = (ddl, columns)
+
+
+def ensure_records_format(conn: sqlite3.Connection) -> None:
+    """Check BEFORE any mutation, including journal mode or registered table DDL."""
+    version = conn.execute("PRAGMA user_version").fetchone()[0]
+    if version not in (0, 1):
+        raise RecordsFormatError(version)
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        # Recheck under the writer reservation: another process may have upgraded
+        # between the initial read and acquiring this lock.
+        version = conn.execute("PRAGMA user_version").fetchone()[0]
+        if version not in (0, 1):
+            raise RecordsFormatError(version)
+        conn.execute("PRAGMA journal_mode=DELETE")
+        conn.execute("CREATE TABLE IF NOT EXISTS _records_purge_intents ("
+                     "token TEXT, table_name TEXT, owner_id INTEGER, evidence TEXT, "
+                     "PRIMARY KEY(token, table_name, owner_id))")
+        conn.execute("PRAGMA user_version=1")
+        conn.commit()
+    except BaseException:
+        conn.rollback()
+        raise
+
+
+def _records_ro(path):
+    conn = sqlite3.connect(Path(path).as_uri() + "?mode=ro", uri=True, timeout=0)
+    conn.row_factory = sqlite3.Row
+    return conn
+
+
+def _recover_records_journal(path):
+    # A read-only handle cannot roll back a crashed writer's hot journal.
+    # Never create a missing file or checkpoint a newer format's WAL.
+    if Path(str(path) + '-journal').exists() and not Path(str(path) + '-wal').exists():
+        with closing(sqlite3.connect(path.as_uri() + '?mode=rw', uri=True, timeout=0)) as recovery:
+            recovery.execute('PRAGMA user_version').fetchone()
+
+
+def _records_has_table(conn, table):
+    return conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)).fetchone()
+
+
+def _records_owner(canonical, columns, row):
+    names = list(columns)
+    owner = canonical.execute("SELECT * FROM messages WHERE store_id=?", (row[names[0]],)).fetchone()
+    if owner is None or any(owner[col] != row[key] for key, col in columns.items()):
+        return None
+    return owner
+
+
+class RecordsWriter:
+    """Owns only a records connection and frozen paths; never a canonical write lock."""
+
+    def __init__(self, canonical_path, path, conn):
+        self.db_path, self.path, self.connection = canonical_path, path, conn
+
+    def insert(self, table, values):
+        """Return a refusal reason, or None after commit. SQLite failures propagate."""
+        ddl, columns = _RECORDS_TABLES[table]
+        conn = self.connection
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            _check_records_write_format(conn)
+            with closing(_records_ro(self.db_path)) as canonical:
+                canonical.execute("BEGIN")
+                self._complete(canonical)
+                owner = _records_owner(canonical, columns, values)
+                if owner is None:
+                    conn.rollback()
+                    return "owner not committed or evidence mismatch"
+                evidence = json.dumps({key: owner[col] for key, col in columns.items()}, sort_keys=True)
+                if conn.execute("SELECT 1 FROM _records_purge_intents WHERE table_name=? "
+                                "AND owner_id=? AND evidence=?", (table, values[next(iter(columns))], evidence)).fetchone():
+                    conn.rollback()
+                    return "pending purge intent"
+                conn.execute(ddl)
+                keys = list(values)
+                if any(not key.isidentifier() or not key.isascii() for key in keys):
+                    raise ValueError("invalid records column")
+                conn.execute(f"INSERT INTO {table} ({','.join(keys)}) VALUES ({','.join('?' for _ in keys)})",
+                             [values[key] for key in keys])
+            conn.commit()
+        except BaseException:
+            conn.rollback()
+            raise
+        return None
+
+    def _complete(self, canonical, token=None):
+        # Absence of a matching owner only completes an explicit purge intent.
+        # An unattached record with no intent is NEVER swept.
+        query = "SELECT * FROM _records_purge_intents" + (" WHERE token=?" if token is not None else "")
+        for intent in self.connection.execute(query, () if token is None else (token,)).fetchall():
+            table = intent[1]
+            if table not in _RECORDS_TABLES:
+                continue  # An unloaded writer must not lose its pending cleanup.
+            columns = _RECORDS_TABLES[table][1]
+            evidence = json.loads(intent[3])
+            if _records_owner(canonical, columns, evidence) is not None:
+                continue  # May be an in-flight purge. Never infer rollback.
+            self._delete_intent(intent, evidence)
+
+    def _delete_intent(self, intent, evidence):
+        table = intent[1]
+        if _records_has_table(self.connection, table):
+            clause = ' AND '.join(f'{key} IS ?' for key in evidence)
+            self.connection.execute(f"DELETE FROM {table} WHERE {clause}", list(evidence.values()))
+        self.connection.execute("DELETE FROM _records_purge_intents WHERE table_name=? AND owner_id=? AND evidence=?",
+                                tuple(intent[1:]))
+
+    def maintain(self):
+        """Explicit maintenance point; also run at every records insert."""
+        self.connection.execute("BEGIN IMMEDIATE")
+        try:
+            _check_records_write_format(self.connection)
+            with closing(_records_ro(self.db_path)) as canonical:
+                canonical.execute("BEGIN")
+                self._complete(canonical)
+            self.connection.commit()
+        except BaseException:
+            self.connection.rollback()
+            raise
+
+    def close(self):
+        self.connection.close()
+
+
+def _check_records_write_format(conn):
+    version = conn.execute("PRAGMA user_version").fetchone()[0]
+    if version not in (0, 1):
+        raise RecordsFormatError(version)
+
+
+def open_records_writer(db_path, *, _busy_timeout_ms=0) -> RecordsWriter:
+    """The sole file creator. A busy write raises without canonical error handling."""
+    path = records_path(db_path)
+    if path is None:
+        raise ValueError("records unavailable for an in-memory store")
+    if path.exists():
+        _recover_records_journal(path)
+        # Even closing a read-write handle can checkpoint an unknown WAL format.
+        # Refuse it before opening any handle capable of changing its bytes.
+        with closing(_records_ro(path)) as probe:
+            version = probe.execute("PRAGMA user_version").fetchone()[0]
+            if version not in (0, 1):
+                raise RecordsFormatError(version)
+    conn = sqlite3.connect(str(path), timeout=_busy_timeout_ms / 1000)
+    try:
+        ensure_records_format(conn)
+    except BaseException:
+        conn.close()
+        raise
+    return RecordsWriter(Path(str(path)[:-len('.records')]), path, conn)
+
+
+@dataclass
+class RecordsReadCut:
+    path: Path | None
+    records: sqlite3.Connection | None
+    canonical: sqlite3.Connection | None
+    refused_format: int | None = None
+
+
+@contextmanager
+def records_read_cut(db_path, *, _for_backup=False):
+    """Pin rollback-journal records BEFORE the one canonical snapshot used by callers."""
+    path = records_path(db_path)
+    with ExitStack() as stack:
+        records = canonical = None
+        refused = None
+        if path is not None and path.exists():
+            _recover_records_journal(path)
+            records = stack.enter_context(closing(_records_ro(path)))
+            records.execute("BEGIN")
+            version = records.execute("PRAGMA user_version").fetchone()[0]
+            records.execute("SELECT count(*) FROM sqlite_master").fetchone()  # pin even an empty container
+            if version not in (0, 1) and not _for_backup:
+                refused, records = version, None
+        if path is not None:
+            canonical = stack.enter_context(closing(_records_ro(str(path)[:-len('.records')])))
+            canonical.execute("BEGIN")
+            canonical.execute("SELECT count(*) FROM sqlite_master").fetchone()
+        yield RecordsReadCut(path, records, canonical, refused)
+
+
+def read_records(cut, table):
+    """Return (attached dictionaries, unattached count). No writes or orphan deletion."""
+    if cut.records is None or not _records_has_table(cut.records, table):
+        return [], 0
+    columns = _RECORDS_TABLES[table][1]
+    attached, unattached = [], 0
+    for row in cut.records.execute(f"SELECT * FROM {table}"):
+        owner = _records_owner(cut.canonical, columns, row)
+        if owner is None:
+            unattached += 1
+        else:
+            attached.append(dict(row, session_id=owner['session_id'], conversation_id=owner['conversation_id']))
+    return attached, unattached
+
+
+def records_doctor(db_path):
+    with records_read_cut(db_path) as cut:
+        if cut.refused_format is not None:
+            return (f"records: refused format {cut.refused_format}; newer than this version reads; "
+                    "purges refused until LCM-X is upgraded")
+        if cut.records is None:
+            return "records: absent"
+        counts = []
+        for table in _RECORDS_TABLES:
+            rows, unattached = read_records(cut, table)
+            counts.append(f"{table} attached={len(rows)} unattached={unattached}")
+        pending = (cut.records.execute("SELECT count(DISTINCT token) FROM _records_purge_intents").fetchone()[0]
+                   if _records_has_table(cut.records, '_records_purge_intents') else 0)
+        size = cut.path.stat().st_size
+        label = 'format 0 (empty)' if size == 0 else 'format 1'
+        return f"records: {label}; bytes={size}; " + '; '.join([*counts, f"pending purge intents={pending}"])
+
+
+def _purge_records(conn, sessions_sql, args):
+    identity = conn.execute("PRAGMA database_list").fetchone()[2]
+    path = records_path(identity) if identity else None
+    if path is None or not path.exists():
+        return
+    owner = next(item for item in TransactionOwner._active_owners.get() if item.owns(conn))
+    writer = open_records_writer(identity, _busy_timeout_ms=RECORDS_PURGE_BUSY_MS)
+    side = writer.connection
+    token = secrets.token_hex(16)
+    try:
+        side.execute(f"PRAGMA busy_timeout={RECORDS_PURGE_BUSY_MS}")
+        side.execute("BEGIN IMMEDIATE")
+        _check_records_write_format(side)
+        for table, (_, columns) in _RECORDS_TABLES.items():
+            cursor = conn.execute(f"SELECT * FROM messages WHERE session_id IN ({sessions_sql})", args)
+            names = [column[0] for column in cursor.description]
+            for values in cursor:
+                row = dict(zip(names, values))
+                evidence = {key: row[col] for key, col in columns.items()}
+                side.execute("INSERT INTO _records_purge_intents VALUES (?,?,?,?)",
+                             (token, table, row['store_id'], json.dumps(evidence, sort_keys=True)))
+        side.commit()
+    finally:
+        writer.close()
+
+    def finish(committed):
+        # Rebind by frozen identity, never by a mutable profile configuration.
+        _recover_records_journal(path)
+        with closing(_records_ro(path)) as probe:
+            version = probe.execute("PRAGMA user_version").fetchone()[0]
+            if version != 1:
+                raise RecordsFormatError(version)
+        with closing(sqlite3.connect(path.as_uri() + "?mode=rw", uri=True,
+                                     timeout=RECORDS_PURGE_BUSY_MS / 1000)) as side:
+            side.execute("BEGIN IMMEDIATE")
+            try:
+                version = side.execute("PRAGMA user_version").fetchone()[0]
+                if version != 1:
+                    raise RecordsFormatError(version)
+                if committed:
+                    worker = RecordsWriter(identity, path, side)
+                    with closing(_records_ro(identity)) as canonical:
+                        canonical.execute("BEGIN")
+                        worker._complete(canonical, token)
+                else:
+                    # A commit can succeed before its caller reports an error.
+                    # Only matching surviving owners prove this intent rolled back.
+                    with closing(_records_ro(identity)) as canonical:
+                        canonical.execute("BEGIN")
+                        for intent in side.execute("SELECT * FROM _records_purge_intents WHERE token=?", (token,)).fetchall():
+                            table, evidence = intent[1], json.loads(intent[3])
+                            if table in _RECORDS_TABLES and _records_owner(canonical, _RECORDS_TABLES[table][1], evidence):
+                                side.execute("DELETE FROM _records_purge_intents WHERE token=? AND table_name=? "
+                                             "AND owner_id=?", tuple(intent[:3]))
+                side.commit()
+            except BaseException:
+                side.rollback()
+                raise
+
+    owner.on_commit.append(lambda: finish(True))
+    owner.on_rollback.append(lambda: finish(False))
+
+
+register_session_purge("records", _purge_records)
+
+
+@dataclass
+class _IngestAttempt:
+    acquire: Callable[[], None]
+    sync: Callable[[], None]
+    rollback_uncovered: Callable[[], bool]
+    G0: tuple
+    timing: dict
+    start_timer: Callable[..., None]
+    phase: str = "prelock"
+    poisoned: bool = False
+    begin_failed: BaseException | None = None
+    busy_budget_spent: bool = False
+    reclassify_pending: bool = False
+    scopes: list = field(default_factory=list)
+    T_clean: int = 0
+    clean_at: float = field(default_factory=time.perf_counter)
+    attempt_after_writes: bool = False
+    validated: bool = False
+    thread: int = field(default_factory=threading.get_ident)
+
+
 class MessageStore:
     """SQLite-backed immutable message store."""
 
-    def __init__(self, db_path: str | Path, *, ingest_protection_config=None, hermes_home: str = ""):
+    _ingest_prelock = True
+
+    def __init__(self, db_path: str | Path, *, ingest_protection_config=None, hermes_home: str = "",
+                 event_time_dates: bool | None = None):
+        self.ingest_prelock_counts = Counter()
+        self._ingest_prelock_state = None
         self.db_path = Path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self.db_identity = _database_identity(self.db_path, self)  # fixed at open: a later cwd or symlink change cannot move it
         self._ingest_protection_config = ingest_protection_config or LCMConfig(database_path=str(self.db_path))
+        if event_time_dates is None:
+            event_time_dates = (
+                ingest_protection_config.event_time_dates if ingest_protection_config is not None else True
+            )
+        self._event_time_dates = event_time_dates
         self._hermes_home = hermes_home or str(self.db_path.parent)
         self._context_window_tokens: dict[str, int] = {}  # transient, session-keyed; never LCMConfig/SQLite
         self._conn: Optional[sqlite3.Connection] = None
@@ -702,6 +1200,7 @@ class MessageStore:
             if self._transaction_owner.owns_connection(self._conn) and (
                 isinstance(exc, _SqliteSavepointError) or _is_ingest_busy_error(exc)
                 or isinstance(exc, sqlite3.Error) and not self._conn.in_transaction
+                and not self._ingest_is_prelock()
             ):
                 raise
             if not was_in_transaction and self._conn.in_transaction:
@@ -882,6 +1381,7 @@ class MessageStore:
             return ids
 
         with self._write_lock:
+            self._acquire_ingest_prelock()
             if (getattr(self, "_foreground_ingest_owner", False)
                     and self._transaction_owner.owns_connection(conn) and not conn.in_transaction):
                 raise _SqliteSavepointError("Foreground ingest transaction lost before INSERT")
@@ -963,6 +1463,7 @@ class MessageStore:
             delete_ingest_ledger_rows(self._conn, "SELECT store_id FROM messages WHERE session_id = ?", (session_id,))
             delete_message_relations(self._conn, "SELECT store_id FROM messages WHERE session_id = ?", (session_id,))
             delete_host_uid_bindings(self._conn, "SELECT store_id FROM messages WHERE session_id = ?", (session_id,))
+            delete_message_copy_marks(self._conn, "SELECT store_id FROM messages WHERE session_id = ?", (session_id,))
             delete_chunk_inflight(self._conn, "SELECT store_id FROM messages WHERE session_id = ?", (session_id,))
             delete_session_lineage(self._conn, "SELECT ?", (session_id,))
             run_session_purges(self._conn, "SELECT ?", (session_id,))
@@ -1035,8 +1536,9 @@ class MessageStore:
 
     def get(self, store_id: int) -> Optional[Dict[str, Any]]:
         """Retrieve a single message by store_id."""
+        columns = self._message_select_columns(self._search_missing_time_columns())
         row = self._conn.execute(
-            f"SELECT {_MESSAGE_SELECT_COLUMNS} FROM messages WHERE store_id = ?", (store_id,)
+            f"SELECT {columns} FROM messages WHERE store_id = ?", (store_id,)
         ).fetchone()
         return self._row_to_dict(row) if row else None
 
@@ -1170,11 +1672,16 @@ class MessageStore:
             placeholders = ",".join("?" for _ in roles)
             where.append(f"role IN ({placeholders})")
             args.extend(roles)
+        if time_from is not None or time_to is not None:
+            event_time = _message_event_time_sql(
+                enabled=self._event_time_dates,
+                has_observed_at="observed_at" not in self._search_missing_time_columns(),
+            )
         if time_from is not None:
-            where.append("timestamp >= ?")
+            where.append(f"{event_time} >= ?")
             args.append(time_from)
         if time_to is not None:
-            where.append("timestamp <= ?")
+            where.append(f"{event_time} <= ?")
             args.append(time_to)
         return where, args
 
@@ -1230,6 +1737,7 @@ class MessageStore:
         roles: list[str] | None = None,
         time_from: float | None = None,
         time_to: float | None = None,
+        _copy_ids: Collection[int] = (),
     ) -> List[Dict[str, Any]]:
         """Load one ordered raw-message page for a session.
 
@@ -1242,13 +1750,15 @@ class MessageStore:
             time_from=time_from,
             time_to=time_to,
         )
+        exclude_head_copies(where, args, _copy_ids)
         return self._load_session_page(where, args, after_store_id, limit)
 
     def _load_session_page(self, where, args, after_store_id, limit):
         where.append("store_id > ?")
         args.extend([after_store_id, limit])
+        columns = self._message_select_columns(self._search_missing_time_columns())
         rows = self._conn.execute(
-            f"""SELECT {_MESSAGE_SELECT_COLUMNS} FROM messages
+            f"""SELECT {columns} FROM messages
                WHERE {' AND '.join(where)}
                ORDER BY store_id LIMIT ?""",
             args,
@@ -1262,16 +1772,19 @@ class MessageStore:
         anchor_store_id: int,
         before: int = 2,
         after: int = 3,
-        _snapshot_copy_ids: Callable[[], set[int]] | None = None,
+        window_cap: int = 12,
+        _snapshot_copy_ids: Callable[[str], set[int]] | None = None,
     ) -> List[Dict[str, Any]]:
         """Load one bounded ordered window around an exact message anchor."""
-        before = min(12, max(0, int(before)))
-        after = min(12, max(0, int(after)))
+        before = min(window_cap, max(0, int(before)))
+        after = min(window_cap, max(0, int(after)))
+
+        columns = self._message_select_columns(self._search_missing_time_columns())
 
         def read_window(copies=()):
             where, args = ["session_id = ?"], [session_id]
             exclude_head_copies(where, args, copies)
-            sql = f"SELECT {_MESSAGE_SELECT_COLUMNS} FROM messages WHERE {' AND '.join(where)}"
+            sql = f"SELECT {columns} FROM messages WHERE {' AND '.join(where)}"
             prior = self._conn.execute(
                 f"{sql} AND store_id < ? ORDER BY store_id DESC LIMIT ?",
                 (*args, anchor_store_id, before),
@@ -1285,7 +1798,7 @@ class MessageStore:
         rows = read_window()
         if any(_head_copy_candidate(row) for row in rows):
             with self._read_snapshot():
-                copies = (_snapshot_copy_ids() if _snapshot_copy_ids is not None
+                copies = (_snapshot_copy_ids(session_id) if _snapshot_copy_ids is not None
                           else known_head_copy_ids(self._conn, session_id))
                 return read_window(copies)
         return rows
@@ -1413,6 +1926,7 @@ class MessageStore:
     def _ensure_identity_anchor_schema(self) -> None:
         """Additive, created on first anchored use: one non-unique index and ``message_relations``
         (no UNIQUE constraint beyond its primary key)."""
+        self._sync_ingest_prelock()
         if getattr(self, "_read_only_ingest_thread", None) == threading.get_ident():
             return  # Session-end fallback may read existing schema, never create it.
         if getattr(self, "_identity_anchor_schema_ready", False):
@@ -1436,6 +1950,7 @@ class MessageStore:
                 CREATE INDEX IF NOT EXISTS idx_msg_relations_observed ON message_relations(kind, observed_at);
             """
             if self._transaction_owner.owns_connection(self._conn):
+                self._acquire_ingest_prelock()
                 # executescript commits an open transaction before running DDL.
                 # Same schema, same owner; do not cache uncommitted creation.
                 for statement in schema.split(";"):
@@ -1566,12 +2081,13 @@ class MessageStore:
             exists = bool(self._conn.execute(
                 "SELECT 1 FROM sqlite_master WHERE type='table' AND name='host_uid_bindings'").fetchone())
             # A re-entrant read can see DDL that a failed commit will roll back.
-            if not self._conn.in_transaction:
+            if not self._conn.in_transaction and not self._ingest_is_prelock():
                 self._host_uid_schema_ready = exists
             return exists
 
     def _ensure_host_uid_schema(self) -> None:
         """On the first binding, NAMED step ``host_uid_bindings_v1``: no SCHEMA_VERSION bump, ``messages`` untouched."""
+        self._sync_ingest_prelock()
         if getattr(self, "_host_uid_schema_ready", False):
             return
         if getattr(self, "_pending_host_uid_schema", False) and self._transaction_owner.owns_connection(self._conn):
@@ -1916,6 +2432,15 @@ class MessageStore:
                 "WHERE store_id = ? AND observed_at IS NULL",
                 (float(observed_at), int(store_id)),
             )
+            if cur.rowcount > 0:
+                updated = self._conn.execute(
+                    "SELECT store_id, session_id, observed_at FROM messages WHERE store_id = ?",
+                    (int(store_id),),
+                ).fetchone()
+                if updated is not None:
+                    updated_id, session_id, stored_stamp = updated
+                    if stored_stamp is not None:
+                        _record_event_refresh(self._conn, session_id, updated_id)
             self._commit()
             return cur.rowcount > 0
 
@@ -1924,12 +2449,25 @@ class MessageStore:
         rows = [(float(stamp), int(store_id)) for store_id, stamp in pairs]
         if not rows:  # no commit: an empty pass must not commit a caller's open transaction (the per-row loop did not)
             return 0
+
         def write():
-            return self._conn.executemany(
-                "UPDATE messages SET observed_at = ?, observed_at_source = 'host_message_timestamp' "
-                "WHERE store_id = ? AND observed_at IS NULL",
-                rows,
-            ).rowcount
+            refresh = {}
+            filled = 0
+            for row in rows:
+                updated = self._conn.execute(
+                    "UPDATE messages SET observed_at = ?, observed_at_source = 'host_message_timestamp' "
+                    "WHERE store_id = ? AND observed_at IS NULL RETURNING store_id, session_id, observed_at",
+                    row,
+                ).fetchone()
+                if updated is not None:
+                    filled += 1
+                    store_id, session_id, observed_at = updated
+                    if observed_at is not None:
+                        refresh[session_id] = max(refresh.get(session_id, store_id), store_id)
+            for session_id, store_id in refresh.items():
+                _record_event_refresh(self._conn, session_id, store_id)
+            return filled
+
         with self._write_lock:
             if self._transaction_owner.owns_connection(self._conn):
                 return write()
@@ -2209,13 +2747,160 @@ class MessageStore:
         """Commit a standalone helper; an enclosing atomic block owns its commit."""
         self._transaction_owner.commit(self._conn)
 
-    def ingest_atomic(self, *, admission_retry=False):
+    def _ingest_transaction_lost(self, conn=None):
+        """True when a required transaction is gone (SQLite aborted it). A lazy ingest attempt before its first
+        write has none by design (#2293)."""
+        conn = self._conn if conn is None else conn
+        return not conn.in_transaction and not (conn is self._conn and self._ingest_is_prelock())
+
+    def _ingest_is_prelock(self):
+        state = self._ingest_prelock_state
+        return state is not None and state.phase == "prelock" and state.thread == threading.get_ident()
+
+    def _ingest_prelock_before_begin(self) -> None:
+        """Test seam immediately before foreground admission, in either mode."""
+
+    def _ingest_write_generation(self):
+        return (*self.write_generation(), self._conn.execute("PRAGMA schema_version").fetchone()[0])
+
+    def _acquire_ingest_prelock(self):
+        self._sync_ingest_prelock()
+        if not self._ingest_is_prelock():
+            return
+        state = self._ingest_prelock_state
+        self._begin_ingest_prelock(state)
+
+    def _begin_ingest_prelock(self, state):
+        """Explicit admission, also used after discarding implicit writes."""
+        conn = self._conn
+        if state.begin_failed is not None:
+            raise state.begin_failed
+        if conn.in_transaction:  # sync and restart end every implicit transaction before this point
+            raise _SqliteSavepointError("Foreground ingest transaction lost before BEGIN")
+        trace = getattr(conn, "_lcm_trace", None)
+        if trace is not None:
+            trace.ingest_admission = True
+        try:
+            type(self)._ingest_prelock_before_begin(self)
+            with (_temporary_sqlite_busy_timeout([conn], 0) if state.busy_budget_spent else nullcontext()):
+                conn.execute("BEGIN IMMEDIATE")
+        except BaseException as exc:
+            state.begin_failed = exc
+            raise
+        finally:
+            if trace is not None:
+                trace.ingest_admission = False
+        state.start_timer()
+        state.timing["acquired_at"] = time.perf_counter()
+        conn.execute("SAVEPOINT lcm_ingest_attempt")
+        state.phase = "acquired"
+        self.ingest_prelock_counts["acquired"] += 1
+        if self._ingest_write_generation() != state.G0 or state.poisoned:
+            state.reclassify_pending = True
+            raise _IngestReclassify()
+        for scope in state.scopes:
+            if not scope["uncovered"]:
+                conn.execute("SAVEPOINT lcm_ingest")
+                scope["materialized"] = True
+
+    def _sync_ingest_prelock(self):
+        """Promote Python's implicit write transaction before any owner control."""
+        state, conn = self._ingest_prelock_state, self._conn
+        if not self._ingest_is_prelock():  # only the attempt's own thread acts on it
+            return
+        if not conn.in_transaction:
+            state.T_clean, state.clean_at = conn.total_changes, time.perf_counter()
+            if state.T_clean != state.G0[0] and not state.poisoned:
+                logger.warning("LCM foreground ingest saw a write outside its transaction; reclassifying")
+                self._ingest_prelock_write_failed(sqlite3.DatabaseError("write outside ingest transaction"))
+            return
+        # Python began before DML since the last clean control point. All scopes
+        # already open there lack a real savepoint covering those writes.
+        for scope in state.scopes:
+            scope["uncovered"] = True
+        # Even an invalid implicit transaction held the writer lock. Record it
+        # before validation can roll it back and restart the attempt.
+        state.start_timer(state.clean_at)
+        state.timing["acquired_at"] = state.clean_at
+        valid = (state.T_clean == state.G0[0] and not state.poisoned
+                 and self._ingest_write_generation()[1:] == state.G0[1:])
+        if not valid:
+            # Implicit writes precede our attempt savepoint. Discard them before
+            # explicit acquisition and reclassification (the implicit-path D3 exception).
+            self._restart_ingest_prelock()
+            state.reclassify_pending = True
+            raise _IngestReclassify()
+        state.phase = "acquired"
+        conn.execute("SAVEPOINT lcm_ingest_attempt")
+        state.attempt_after_writes = True
+        self.ingest_prelock_counts["acquired"] += 1
+        for scope in state.scopes:
+            if not scope["uncovered"]:
+                conn.execute("SAVEPOINT lcm_ingest")
+                scope["materialized"] = True
+
+    def _rollback_uncovered_ingest_prelock(self):
+        """An evidence scope open at the implicit BEGIN failed. Every write since that BEGIN happened inside it, so
+        discarding the whole transaction is exactly eager's ROLLBACK TO that scope; the attempt continues before the
+        lock. True when done; False sends the caller to the full reclassify."""
+        state, conn = self._ingest_prelock_state, self._conn
+        if (state.phase != "acquired" or not state.attempt_after_writes or state.poisoned
+                or not conn.in_transaction or any(scope["materialized"] for scope in state.scopes)):
+            return False
+        conn.rollback()  # releases the lock: G0 was validated at the BEGIN and nothing could commit since
+        state.phase = "prelock"
+        state.attempt_after_writes = False
+        state.G0 = (conn.total_changes, *state.G0[1:])  # total_changes counts the discarded writes
+        state.timing["acquired_at"] = None  # no lock is held again until the next acquisition
+        for scope in state.scopes:
+            scope["uncovered"] = False
+        state.T_clean, state.clean_at = conn.total_changes, time.perf_counter()
+        self.ingest_prelock_counts["scope_rollback"] += 1
+        return True
+
+    def _restart_ingest_prelock(self):
+        """Re-acquire explicitly when writes predate the attempt savepoint."""
+        state, conn = self._ingest_prelock_state, self._conn
+        conn.rollback()
+        state.timing["acquired_at"] = None
+        state.attempt_after_writes = False
+        state.phase = "prelock"
+        # total_changes includes rolled-back writes: recheck without sync's outside-write guard.
+        self._begin_ingest_prelock(state)
+
+    def _finish_ingest_prelock(self):
+        """Validate a read-only decision and surface swallowed acquisition signals."""
+        self._sync_ingest_prelock()
+        state = self._ingest_prelock_state
+        if state is None or state.validated:  # the engine validated it; a later commit cannot change that decision
+            return
+        if state.begin_failed is not None:
+            raise state.begin_failed
+        if state.reclassify_pending:
+            raise _IngestReclassify()
+        if state.phase == "prelock" and (state.poisoned or self._ingest_write_generation() != state.G0):
+            self._acquire_ingest_prelock()
+        state.validated = state.phase == "prelock"
+
+    def _ingest_prelock_write_failed(self, exc):
+        """A fail-open SQLite error may hide a failed implicit BEGIN: rerun eager."""
+        if self._ingest_is_prelock() and isinstance(exc, sqlite3.Error):
+            state = self._ingest_prelock_state
+            if _is_ingest_busy_error(exc, require_code=True) and not self._conn.in_transaction:
+                # Implicit BEGIN already waited; later admission only rechecks the lock.
+                state.busy_budget_spent = True
+            if not state.poisoned:
+                self.ingest_prelock_counts["poisoned"] += 1
+            state.poisoned = True
+
+    def ingest_atomic(self, *, admission_retry=False, prelock=False):
         """End only an unowned dangling transaction before reserving foreground ingest."""
-        return self._ingest_atomic(admission_retry=admission_retry)
+        return self._ingest_atomic(admission_retry=admission_retry, prelock=prelock)
 
     @contextmanager
-    def _ingest_atomic(self, *, admission_retry=False):
+    def _ingest_atomic(self, *, admission_retry=False, prelock=False):
         timing = {"hold_ms": None}
+        lazy = prelock and self._ingest_prelock
         with self._write_lock:
             if self._transaction_owner.owns(self._conn):
                 raise _SqliteSavepointError("Foreground ingest cannot join an enclosing transaction")
@@ -2223,16 +2908,18 @@ class MessageStore:
                 self._conn.commit()  # Preserve standalone writes, and end stale read snapshots.
                 logger.debug("LCM ingest committed an unowned transaction before BEGIN IMMEDIATE")
             with ExitStack() as owner:
-                # An ordinary BEGIN wait already spent the configured budget.
-                # Its retry is an immediate recheck, not another full timeout.
                 trace = getattr(self._conn, "_lcm_trace", None)
                 if trace is not None:
                     trace.ingest_admission = True
                 try:
                     with (_temporary_sqlite_busy_timeout([self._conn], 0) if admission_retry else nullcontext()):
                         start_timer = self._start_lock_timer(timing, owner)
-                        owner.enter_context(self.atomic(immediate=True))
-                        start_timer()
+                        if not lazy:
+                            type(self)._ingest_prelock_before_begin(self)
+                        owner.enter_context(self.atomic(immediate=not lazy))
+                        if not lazy:
+                            start_timer()
+                            timing["acquired_at"] = time.perf_counter()
                 finally:
                     if trace is not None:
                         trace.ingest_admission = False
@@ -2240,29 +2927,45 @@ class MessageStore:
                 self._foreground_ingest_owner = True
                 self._ingest_folded_tail_reads = {}
                 try:
-                    # #2345: a foreign COMMIT or ROLLBACK on this shared connection drops this savepoint.
-                    # Python then opens a new transaction implicitly, which in_transaction cannot tell apart.
-                    self._conn.execute("SAVEPOINT lcm_ingest_attempt")
+                    if lazy:
+                        state = _IngestAttempt(self._acquire_ingest_prelock, self._sync_ingest_prelock,
+                                               self._rollback_uncovered_ingest_prelock,
+                                               self._ingest_write_generation(),
+                                               timing, start_timer)
+                        self._ingest_prelock_state = self._transaction_owner.ingest_state = state
+                        state.T_clean = state.G0[0]
+                        self.ingest_prelock_counts["lazy"] += 1
+                    else:
+                        self._conn.execute("SAVEPOINT lcm_ingest_attempt")
                     yield timing
-                    if not self._conn.in_transaction:
-                        raise _SqliteSavepointError("Foreground ingest transaction lost before COMMIT")
-                    try:
-                        self._conn.execute("RELEASE lcm_ingest_attempt")
-                    except sqlite3.OperationalError as exc:  # no such savepoint: rows were lost or half-committed
-                        raise _SqliteSavepointError("Foreground ingest transaction lost before COMMIT") from exc
+                    self._finish_ingest_prelock()
+                    if self._ingest_is_prelock():
+                        self.ingest_prelock_counts["no_write"] += 1
+                        timing["hold_ms"] = 0.0  # read-only: no lock was held (None still means BEGIN failed)
+                    else:
+                        if not self._conn.in_transaction:
+                            raise _SqliteSavepointError("Foreground ingest transaction lost before COMMIT")
+                        try:
+                            self._conn.execute("RELEASE lcm_ingest_attempt")
+                        except sqlite3.OperationalError as exc:
+                            raise _SqliteSavepointError("Foreground ingest transaction lost before COMMIT") from exc
                 finally:
+                    if lazy:
+                        self._ingest_prelock_state = self._transaction_owner.ingest_state = None
                     self._ingest_folded_tail_reads = None
                     self._foreground_ingest_owner = previous
 
     @staticmethod
     def _start_lock_timer(timing, timer):
         if timing is None:
-            return lambda: None
+            return lambda at=None: None
         started = None
-        def start():
+        def start(at=None):
             nonlocal started
             try:
-                started = time.perf_counter()
+                acquired = time.perf_counter() if at is None else at
+                started = acquired if started is None else min(started, acquired)
+                timing["first_acquired_at"] = started  # survives rollback and re-acquisition
             except Exception as exc:
                 timing["telemetry_error"] = type(exc).__name__
         try:
@@ -2371,7 +3074,9 @@ class MessageStore:
             return None
         return data if isinstance(data, dict) else None
 
-    def try_increment_compaction_telemetry(self, conversation_id, increment, updates):
+    def try_increment_compaction_telemetry(
+        self, conversation_id: str, increment: int, updates: Dict[str, Any],
+    ) -> Optional[Dict[str, Any]]:
         """Skip a turn's diagnostic update if another thread owns the store."""
         lock = self._write_lock
         if lock.acquire(blocking=False):
@@ -2532,6 +3237,20 @@ class MessageStore:
 
     # -- Search -------------------------------------------------------------
 
+    def _search_missing_time_columns(self) -> set[str]:
+        # A writer has already upgraded these columns at open. Read-only views
+        # can still be on a layout that predates the observation contract.
+        return set()
+
+    @staticmethod
+    def _message_select_columns(missing_time_columns: set[str]) -> str:
+        if not missing_time_columns:
+            return _MESSAGE_SELECT_COLUMNS
+        return ", ".join(
+            f"NULL AS {column}" if column in missing_time_columns else column
+            for column in _MESSAGE_SELECT_COLUMNS.split(", ")
+        )
+
     def _stem_state(self) -> str:
         if not getattr(self, "_stem_usable", True):
             return ""
@@ -2565,7 +3284,8 @@ class MessageStore:
                     agent_operators: bool = False,
                     stemmed: bool = False,
                     matching_names: Collection[str] | None = None,
-                    _include_like_excerpt: bool = False, _memory=None, *, _copy_ids=None) -> List[Dict[str, Any]]:
+                    _include_like_excerpt: bool = False, _memory=None, *, hide_copies: bool = False,
+                    hide_copies_same_observed_at: bool = False, _copy_ids=None) -> List[Dict[str, Any]]:
         """FTS5 search across raw messages.
 
         Retrieval contract:
@@ -2605,9 +3325,23 @@ class MessageStore:
                 time_to=time_to,
                 exclude_session_ids=exclude_session_ids,
                 **({"matching_names": matching_names} if matching_names is not None else {}),
+                **({"hide_copies": True} if hide_copies else {}),
+                **({"hide_copies_same_observed_at": True} if hide_copies_same_observed_at else {}),
                 _include_excerpt=_include_like_excerpt, _memory=_memory,
             )
 
+        missing_time_columns = (
+            self._search_missing_time_columns() if time_from is not None or time_to is not None else set()
+        )
+        has_observed_at = "observed_at" not in missing_time_columns
+        event_time = _message_event_time_sql("m.", enabled=self._event_time_dates, has_observed_at=has_observed_at)
+        # Keep the event-time range off the expression index so FTS can lead.
+        if self._event_time_dates and has_observed_at:
+            event_time = f"+{event_time}"
+        ingested_at, observed_at, observed_at_source = (
+            f"NULL AS {column}" if column in missing_time_columns else f"m.{column}"
+            for column in _MESSAGE_TIME_COLUMNS
+        )
         order_by = _build_search_order_by(
             sort,
             "m.timestamp",
@@ -2624,12 +3358,12 @@ class MessageStore:
         offset = 0
         scanned_rows = 0
         results: list[Dict[str, Any]] = []
-        copy_where, copy_args = [], []
-        exclude_head_copies(copy_where, copy_args, _copy_ids, "m.store_id")
+        head_copy_where, head_copy_args = [], []
+        exclude_head_copies(head_copy_where, head_copy_args, _copy_ids, "m.store_id")
         while True:
             try:
-                where = [f"{fts_table} MATCH ?", *copy_where]
-                args: list[Any] = [safe_query, *copy_args]
+                where = [f"{fts_table} MATCH ?", *head_copy_where]
+                args: list[Any] = [safe_query, *head_copy_args]
                 if session_id is not None:
                     where.append("m.session_id = ?")
                     args.append(session_id)
@@ -2652,11 +3386,25 @@ class MessageStore:
                     where.append("m.role = ?")
                     args.append(role)
                 if time_from is not None:
-                    where.append("m.timestamp >= ?")
+                    where.append(f"{event_time} >= ?")
                     args.append(time_from)
                 if time_to is not None:
-                    where.append("m.timestamp <= ?")
+                    where.append(f"{event_time} <= ?")
                     args.append(time_to)
+                if hide_copies:
+                    k_names, k_name_args = _matching_names_filter(matching_names, "k.")
+                    copy_clause, copy_args = hidden_copy_clause(
+                        self._conn, "m", time_from, time_to,
+                        canonical_filter=" AND ".join(filter(None, (
+                            f"k.store_id IN (SELECT rowid FROM {fts_table} WHERE {fts_table} MATCH ?)", k_names))),
+                        canonical_args=[safe_query, *k_name_args],
+                        same_observed_at=hide_copies_same_observed_at,
+                        has_observed_at=has_observed_at,
+                        event_time_dates=self._event_time_dates,
+                    )
+                    if copy_clause:
+                        where.append(copy_clause)
+                        args.extend(copy_args)
                 args.extend([fetch_limit, offset])
                 rows = _fetch_ranked_search_rows(
                     self._conn,
@@ -2673,7 +3421,7 @@ class MessageStore:
                        )
                        SELECT keys.ordinal, m.store_id, m.session_id, m.source, m.role, m.content, m.tool_call_id,
                               m.tool_calls, m.tool_name, m.timestamp, m.token_estimate, m.pinned, m.conversation_id,
-                              m.ingested_at, m.observed_at, m.observed_at_source,
+                              {ingested_at}, {observed_at}, {observed_at_source},
                               keys.search_rank,
                               snippet({fts_table}, 0, '>>>', '<<<', '...', 40) as snippet
                        FROM numbered_keys keys
@@ -2687,7 +3435,7 @@ class MessageStore:
                 memory_rows = []
                 if _memory is not None and offset == 0:
                     memory_rows = self._conn.execute(
-                        f"SELECT m.store_id,m.session_id,m.timestamp,m.observed_at,({_head_copy_shape_sql('m.')}) "
+                        f"SELECT m.store_id,m.session_id,m.timestamp,{observed_at},({_head_copy_shape_sql('m.')}) "
                         f"FROM {fts_table} fts JOIN messages m ON m.store_id=fts.rowid WHERE {' AND '.join(where)}",
                         args[:-2],
                     ).fetchall()
@@ -2727,6 +3475,8 @@ class MessageStore:
                     time_to=time_to,
                     exclude_session_ids=exclude_session_ids,
                     **({"matching_names": matching_names} if matching_names is not None else {}),
+                    **({"hide_copies": True} if hide_copies else {}),
+                **({"hide_copies_same_observed_at": True} if hide_copies_same_observed_at else {}),
                     _include_excerpt=_include_like_excerpt, _memory=_memory,
                 )
 
@@ -2772,7 +3522,8 @@ class MessageStore:
                      time_to: float | None = None,
                      exclude_session_ids: Collection[str] | None = None, *,
                      matching_names: Collection[str] | None = None,
-                     _include_excerpt: bool = False, _memory=None, _copy_ids=None) -> List[Dict[str, Any]]:
+                     _include_excerpt: bool = False, _memory=None, hide_copies: bool = False,
+                     hide_copies_same_observed_at: bool = False, _copy_ids=None) -> List[Dict[str, Any]]:
         # LIKE keeps every character the index cannot spell (emoji, punctuation)
         # because substring matching is the only way to find those rows.
         if _memory is not None:
@@ -2782,6 +3533,14 @@ class MessageStore:
         phrases = extract_quoted_phrases(safe_query)
         if not terms:
             return []
+
+        missing_time_columns = (
+            self._search_missing_time_columns() if time_from is not None or time_to is not None else set()
+        )
+        has_observed_at = "observed_at" not in missing_time_columns
+        event_time = _message_event_time_sql(enabled=self._event_time_dates, has_observed_at=has_observed_at)
+        select_columns = self._message_select_columns(missing_time_columns)
+        observed_at = "observed_at" if has_observed_at else "NULL"
 
         where: list[str] = ["content IS NOT NULL"]
         args: list[Any] = []
@@ -2808,16 +3567,27 @@ class MessageStore:
             where.append("role = ?")
             args.append(role)
         if time_from is not None:
-            where.append("timestamp >= ?")
+            where.append(f"{event_time} >= ?")
             args.append(time_from)
         if time_to is not None:
-            where.append("timestamp <= ?")
+            where.append(f"{event_time} <= ?")
             args.append(time_to)
         like_clauses = []
         for term in terms:
             like_clauses.append("content LIKE ? ESCAPE '\\'")
             args.append(f"%{escape_like(term)}%")
         where.append("(" + " OR ".join(like_clauses) + ")")
+        if hide_copies:
+            k_names, k_name_args = _matching_names_filter(matching_names, "k.")
+            copy_clause, copy_args = hidden_copy_clause(
+                self._conn, "messages", time_from, time_to, canonical_filter=k_names, canonical_args=k_name_args,
+                same_observed_at=hide_copies_same_observed_at, has_observed_at=has_observed_at,
+                event_time_dates=self._event_time_dates)
+            if copy_clause:
+                # Qualify the outer columns without aliasing the default-off SQL.
+                where.append(copy_clause)
+                args.extend(copy_args)
+        base_args = list(args)
         normalized_sort = normalize_search_sort(sort)
         results: List[Dict[str, Any]] = []
         collapse_risky_repeats = contains_risky_fts_ascii(query)
@@ -2918,12 +3688,12 @@ class MessageStore:
         if normalized_sort == "recency":
             candidate_cap = compute_search_candidate_cap(limit)
             rows = self._conn.execute(
-                f"""SELECT {_MESSAGE_SELECT_COLUMNS}
+                f"""SELECT {select_columns}
                     FROM messages
                     WHERE {' AND '.join(where)}
                     {order_by}
                     LIMIT ? OFFSET ?""",
-                [*args, *order_args, candidate_cap, 0],
+                [*base_args, *order_args, candidate_cap, 0],
             ).fetchall()
             add_rows(rows)
             if len(rows) == candidate_cap:
@@ -2933,11 +3703,11 @@ class MessageStore:
                 # Only the boundary role-bias group can continue the window, so SQL filters on it and the
                 # rows stream; other roles sharing the timestamp are never materialized (#1047 review).
                 tie_rows = self._conn.execute(
-                    f"""SELECT {_MESSAGE_SELECT_COLUMNS}
+                    f"""SELECT {select_columns}
                         FROM messages
                         WHERE {' AND '.join(where)} AND timestamp = ? AND ({role_bias}) = ?
                         {order_by}""",
-                    [*args, boundary_timestamp, boundary_role_bias, *order_args],
+                    [*base_args, boundary_timestamp, boundary_role_bias, *order_args],
                 )
                 add_rows(tie_row for tie_row in tie_rows if tie_row[0] not in window_ids)
         else:
@@ -2974,23 +3744,19 @@ class MessageStore:
                 f"{role_bias} ASC, timestamp DESC, store_id DESC"
             )
             candidate_cap = compute_search_candidate_cap(limit)
-            sql = f"SELECT {_MESSAGE_SELECT_COLUMNS} FROM messages WHERE {' AND '.join(where)}"
+            sql = f"SELECT {select_columns} FROM messages WHERE {' AND '.join(where)}"
             rows = self._conn.execute(
                 f"{sql} {order_by} LIMIT ? OFFSET ?",
-                [*args, *order_args, *exact_args, candidate_cap, 0],
-            ).fetchall()
-            add_rows(rows)
+                [*base_args, *order_args, *exact_args, candidate_cap, 0]).fetchall()
             if _memory is not None:
-                memory_rows = []
                 for r in self._conn.execute(
-                        f"SELECT store_id,session_id,timestamp,observed_at,content,role FROM messages "
-                        f"WHERE {' AND '.join(where)}", args):
-                    if _copy_ids is None and _could_be_head_copy(r[5], r[4]):
-                        raise _HeadCopySearchNeeded(session_id)
+                        f"SELECT store_id,session_id,timestamp,{observed_at},content,role FROM messages WHERE {' AND '.join(where)}", base_args):
                     score = sum(min(count_term_matches(r[4], t), 1) if collapse_risky_repeats else count_term_matches(r[4], t) for t in terms)
                     if score > 0:
-                        memory_rows.append(dict(zip(('store_id', 'session_id', 'timestamp', 'observed_at'), r)))
-                _memory['rows'].extend(memory_rows)
+                        if _copy_ids is None and _could_be_head_copy(r[5], r[4]):
+                            raise _HeadCopySearchNeeded(session_id)
+                        _memory['rows'].append(dict(zip(('store_id', 'session_id', 'timestamp', 'observed_at'), r)))
+            add_rows(rows)
 
         results.sort(key=lambda result: _fallback_result_sort_key(result, sort))
         for result in results:
@@ -3066,11 +3832,31 @@ class MessageStore:
     def backup(self, dest: sqlite3.Connection) -> None:
         """Copy the store's database into the already-open ``dest`` connection.
 
-        Thin wrapper over ``sqlite3.Connection.backup`` so callers snapshot the
-        store without reaching its private connection. Requires a live
-        connection, matching direct ``_conn.backup(dest)`` use.
+        When records exist, copy the pinned pair with SQLite's backup API and
+        publish ``<destination>.records`` only after both copies succeed.
+        The caller supplies a fresh staging file and publishes the pair.
+        Requires a live connection; records formats are copied uninterpreted.
         """
-        self._conn.backup(dest)
+        path = records_path(self)
+        if path is None or not path.exists():
+            self._conn.backup(dest)
+            return
+        destination = dest.execute("PRAGMA database_list").fetchone()[2]
+        if not destination:
+            raise ValueError("a records pair requires a file-backed backup destination")
+        target = Path(destination + ".records")
+        staged = target.with_name(target.name + ".tmp")
+        try:
+            # Pin records first; both backups use precisely the same read cut as attachment.
+            with records_read_cut(self, _for_backup=True) as cut:
+                with closing(sqlite3.connect(str(staged))) as side:
+                    cut.records.backup(side)
+                cut.records.rollback()  # Purges need not wait for the canonical copy.
+                cut.canonical.backup(dest)
+            staged.replace(target)
+        finally:
+            with suppress(OSError):
+                staged.unlink(missing_ok=True)
 
     # -- Lifecycle ----------------------------------------------------------
 

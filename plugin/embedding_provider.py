@@ -75,7 +75,6 @@ _VOYAGE_CONTEXT_REQUEST_TOKEN_BUDGET = int(
 )
 _MAX_ATTEMPTS = 3
 _RETRY_AFTER_BUDGET_S = 60.0
-_DEFAULT_FASTEMBED_CACHE = Path.home() / ".cache" / "fastembed"
 _FASTEMBED_THREADS = 2
 _FASTEMBED_MODEL_LOCK = threading.RLock()
 _FASTEMBED_MODELS: dict[tuple[str, str, int], Any] = {}
@@ -388,8 +387,8 @@ def _automatic_chunks_allowed(config: Any, *, include_cloud: bool = False) -> bo
         return True  # FastEmbed runs in this process
     # Read the base URL exactly as resolve_provider/OllamaProvider do.
     base_url = str(
-        getattr(config, "ollama_base_url", "http://localhost:11434")
-    ).strip().rstrip("/") or "http://localhost:11434"
+        getattr(config, "ollama_base_url", "http://127.0.0.1:11434")
+    ).strip().rstrip("/") or "http://127.0.0.1:11434"
     return _is_loopback_url(base_url)
 
 
@@ -1503,7 +1502,7 @@ class OllamaProvider(_ResilientProvider):
         model: str,
         *,
         config: LCMConfig | None = None,
-        base_url: str = "http://localhost:11434",
+        base_url: str = "http://127.0.0.1:11434",
         transport: HttpTransport | None = None,
         timeout: float = 3.0,
         sleeper: Callable[[float], None] = time.sleep,
@@ -1514,7 +1513,7 @@ class OllamaProvider(_ResilientProvider):
         self._model_id = str(model).strip()
         if not self._model_id:
             raise ValueError("Ollama embedding model must not be empty")
-        self.base_url = str(base_url).strip().rstrip("/") or "http://localhost:11434"
+        self.base_url = str(base_url).strip().rstrip("/") or "http://127.0.0.1:11434"
         self._transport = transport or _default_http_transport
         self.timeout = float(timeout)
         self._sleep = sleeper
@@ -1934,7 +1933,7 @@ class FastembedProvider(_ResilientProvider):
         if not self._model_id:
             raise ValueError("FastEmbed embedding model must not be empty")
         if cache_dir is None:
-            cache_dir = os.environ.get("FASTEMBED_CACHE_PATH", "").strip() or _DEFAULT_FASTEMBED_CACHE
+            cache_dir = os.environ.get("FASTEMBED_CACHE_PATH", "").strip() or Path.home() / ".cache" / "fastembed"
         self.cache_dir = Path(cache_dir)
         self.timeout = float(timeout)
         self._model: Any = None
@@ -2167,7 +2166,7 @@ def resolve_provider(
     if embedding_provider_id(provider) == "ollama":
         return OllamaProvider(
             model, config=config,
-            base_url=getattr(config, "ollama_base_url", "http://localhost:11434"),
+            base_url=getattr(config, "ollama_base_url", "http://127.0.0.1:11434"),
             timeout=timeout,
             spend_guard=spend_guard,
         )

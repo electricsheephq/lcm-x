@@ -24,6 +24,7 @@ from datetime import datetime
 from functools import cached_property, lru_cache, wraps
 from pathlib import Path
 from time import perf_counter as _perf_counter
+from types import SimpleNamespace
 from typing import Any, Callable, Dict, List, NamedTuple, Optional, Tuple
 
 from agent.context_engine import ContextEngine
@@ -35,10 +36,10 @@ from .compaction_policy import (
     threshold_tokens,
 )
 from .config import (
-    LCMConfig, _disabled_tool_names, _parse_float_env, containment_base_dir, host_message_uid_mode, identity_anchor_enabled,
-    ingest_ledger_mode, lcm_env_get, profile_bound, uid_recognition_enabled,
+    LCMConfig, _disabled_tool_names, _parse_float_env, containment_base_dir, host_message_uid_mode,
+    identity_anchor_enabled, ingest_ledger_mode, lcm_env_get, profile_bound, uid_recognition_enabled,
 )
-from .dag import SummaryDAG, SummaryNode
+from .dag import CondensationPublicationRejected, SummaryDAG, SummaryNode
 from . import ingest_ledger, sender_capture, survival_codec
 from . import maintenance_scheduler
 from . import tokens as _token_counter
@@ -74,6 +75,7 @@ from .externalize import (
     extract_externalized_ref,
     find_externalized_payload_for_message,
     find_externalized_tool_result_content_for_call,
+    get_large_output_storage_dir,
     is_externalized_placeholder,
     load_externalized_payload,
     maybe_externalize_tool_output,
@@ -192,6 +194,7 @@ from .message_content import (
 )
 from .sqlite_util import (
     _SqliteSavepointError,
+    _IngestReclassify,
     _is_ingest_busy_error,
     _is_sqlite_locked_error,
     _sqlite_savepoint,
@@ -199,7 +202,9 @@ from .sqlite_util import (
 )
 from .head_copy import has_head_copy_shape, known_head_copy_parts
 from .store import MessageStore, _normalize_conversation_id_value, _normalize_observed_at
-from .summary_prefix import _LCM_SUMMARY_PART_HEADER_RE, _summary_part_text, complete_summary_coverage, verify_summary_prefix
+from .summary_prefix import (
+    _LCM_SUMMARY_PART_HEADER_RE, _summary_part_text, complete_summary_coverage, verify_summary_prefix,
+)
 from .tokens import _get_encoder, count_message_tokens, count_messages_tokens, count_tokens
 from .assembly_plan import PrefixBudgetFacts, default_prefix_budget, select_prefix, select_tail
 from .frontier_state import FrontierState
@@ -832,6 +837,7 @@ class LCMEngine(
         # #667: node ids a condensation has selected, until it publishes or fails; the level 3 repair skips them.
         self._condensation_inflight_ids: Counter[int] = Counter()
         self._condensation_inflight_lock = threading.Lock()
+        self._condensation_publication_rejections: Counter[str] = Counter()
         self._stable_use_owner_thread: int | None = None
         self._stable_use_closed = False
         self._pending_session_tails: list[dict] = []
@@ -1171,6 +1177,7 @@ class LCMEngine(
         # The scheduler associates this identity only with outstanding work, so
         # diagnostic drains do not retain every historical session key forever.
         self._rollup_maintenance_owner = object()
+        self._rollup_compaction = threading.local()
         self._embedding_maintenance_owner = object()
         self._embedding_maintenance_lock = threading.Lock()
         self._embedding_maintenance_retired = False
@@ -1380,9 +1387,10 @@ class LCMEngine(
                 db_path,
                 ingest_protection_config=self._config,
                 hermes_home=hermes_home,
+                event_time_dates=self._config.event_time_dates,
             )
             self._store._stuck_window_keys = load_stuck_window_keys(self._store)
-            self._dag = SummaryDAG(db_path)
+            self._dag = SummaryDAG(db_path, event_time_dates=self._config.event_time_dates)
             if self._config.temporal_rollups_enabled:
                 # Install the transaction-coupled summary mutation triggers before
                 # this engine can publish or delete a DAG node.
@@ -3233,15 +3241,8 @@ class LCMEngine(
         # Match surviving occurrences by object, address and content in that order.
         # A role's remaining ordinal is usable when its aligned counts and anchors agree.
         generated = self._generated_ignored_active_replay_placeholder_message_ids.copy()
-        pending = getattr(self, "_pending_emission_candidates", None) or ()
-        generated.update(id(candidate.get("row")) for candidate in pending)
+        generated.update(id(candidate.get("row")) for candidate in getattr(self, "_pending_emission_candidates", None) or ())
         recovered_rows = getattr(self._thread_context, "recovered_head_copy_rows", None) or ()
-        rebuilt = [candidate for candidate in pending if candidate.get("rebuilt_head")]
-        if rebuilt:
-            returned_ids = {id(row) for row in result}
-            rebuilt_prefixes = [candidate["span"] for candidate in rebuilt if id(candidate["row"]) in returned_ids]
-        else:
-            rebuilt_prefixes = []
         if (fit := getattr(self, "_survival_fit_emission", None)) is not None:
             generated.add(id(fit.get("row")))
         replacements = {}
@@ -3288,12 +3289,6 @@ class LCMEngine(
                     continue
                 if host is row:
                     continue
-                if rebuilt_prefixes and isinstance(raw := row.get("content"), str) and any(
-                    host.get("content") in (prefix + "\n\n" + raw, prefix + "\n\n---\n\n" + raw)
-                    for prefix in rebuilt_prefixes
-                ):
-                    # The verified head is already visible. Keep the recovered original's bytes.
-                    continue
                 content = (host.get("content"), host.get("api_content"))
                 canonical = tuple(canonical_value(value) for value in content)
                 if canonical != content and canonical == (row.get("content"), row.get("api_content")):
@@ -3318,37 +3313,52 @@ class LCMEngine(
 
     @wraps(CompactionMixin.compress)
     def compress(self, messages, *args, **kwargs):
-        # Share the actual admission decision with the backstop after the pass.
-        admission = []
-        with leaf_prep.compress_in_flight(self._config):  # no prep call starts during a foreground pass
-            # Keep recovered originals alive through both host restoration calls.
-            previous = getattr(self._thread_context, "recovered_head_copy_rows", None)
-            self._thread_context.recovered_head_copy_rows = {}
-            try:
-                result = super().compress(messages, *args, **kwargs, _lcm_admission=admission)
-                if admission != [True]:
-                    result = self._keep_host_compress_rows(messages, result)
-            finally:
-                self._thread_context.recovered_head_copy_rows = previous
-            if result is messages or not isinstance(result, list):
-                return result
-            with_api = {id(row): row for row in result if isinstance(row, dict) and "api_content" in row}
-            if not with_api:
-                return result
-
-            input_pairs = [(row.get("content"), row["api_content"]) for row in messages
-                           if isinstance(row, dict) and "api_content" in row]
-            input_pairs += [(canonical_value(content), canonical_value(api)) for content, api in input_pairs]
-            # Index ordinary text pairs, and compare structured values by equality.
-            text_pairs = {(content, api) for content, api in input_pairs
-                          if isinstance(content, str) and isinstance(api, str)}
-            for row in with_api.values():
-                content, api = row.get("content"), row["api_content"]
-                matches = text_pairs if isinstance(content, str) and isinstance(api, str) else input_pairs
-                if (content, api) not in matches:
-                    # A caller-owned row necessarily matched its own pair above.
-                    row.pop("api_content")
+        # All compaction routes converge here, with the original host list still available.
+        outermost = not hasattr(self._rollup_compaction, "scopes")
+        if outermost:
+            self._rollup_compaction.scopes = set()
+        try:
+            # Share the actual admission decision with the backstop after the pass.
+            admission = []
+            with leaf_prep.compress_in_flight(self._config):  # no prep call starts during a foreground pass
+                # Keep recovered originals alive through both host restoration calls.
+                previous = getattr(self._thread_context, "recovered_head_copy_rows", None)
+                self._thread_context.recovered_head_copy_rows = {}
+                try:
+                    result = super().compress(messages, *args, **kwargs, _lcm_admission=admission)
+                    if admission != [True]:
+                        result = self._keep_host_compress_rows(messages, result)
+                finally:
+                    self._thread_context.recovered_head_copy_rows = previous
+        finally:
+            if outermost:
+                scopes = self._rollup_compaction.scopes
+                del self._rollup_compaction.scopes
+                self._rollup_compaction.finishing = True
+                try:
+                    for scope in scopes:
+                        self._schedule_rollup_maintenance(scope)
+                finally:
+                    del self._rollup_compaction.finishing
+        if result is messages or not isinstance(result, list):
             return result
+        with_api = {id(row): row for row in result if isinstance(row, dict) and "api_content" in row}
+        if not with_api:
+            return result
+
+        input_pairs = [(row.get("content"), row["api_content"]) for row in messages
+                       if isinstance(row, dict) and "api_content" in row]
+        input_pairs += [(canonical_value(content), canonical_value(api)) for content, api in input_pairs]
+        # Index ordinary text pairs, and compare structured values by equality.
+        text_pairs = {(content, api) for content, api in input_pairs
+                      if isinstance(content, str) and isinstance(api, str)}
+        for row in with_api.values():
+            content, api = row.get("content"), row["api_content"]
+            matches = text_pairs if isinstance(content, str) and isinstance(api, str) else input_pairs
+            if (content, api) not in matches:
+                # A caller-owned row necessarily matched its own pair above.
+                row.pop("api_content")
+        return result
 
     def ingest(self, messages: List[Dict[str, Any]], *, host_pairs=()) -> None:
         """Persist messages to the durable store every turn.
@@ -3467,40 +3477,90 @@ class LCMEngine(
     def release_rollup_operator_lease(self, key: tuple[str, str]) -> None:
         maintenance_scheduler._ROLLUP_MAINTENANCE_SCHEDULER.release_exclusive(key)
 
-    def _schedule_rollup_maintenance(self, scope: str) -> None:
+    def _schedule_rollup_maintenance(
+        self, scope: str, seed: tuple[tuple[str, str], ...] = (), *,
+        after_compaction: bool = False, continuation: bool = False,
+    ) -> None:
         """Enqueue one best-effort rollup pass using private SQLite helpers."""
+        if (
+            not self._config.temporal_rollups_enabled
+            or self._session_ignored
+            or self._session_stateless
+        ):
+            return
         try:
             raw_database_path = str(self._dag.db_path)
             if raw_database_path == ":memory:":
-                logger.warning(
-                    "LCM cannot run background temporal rollup maintenance for "
-                    "an isolated in-memory SQLite database; maintenance skipped"
-                )
                 return
             database_path = Path(raw_database_path).resolve()
             key = self._rollup_maintenance_key(scope)
             config = copy.deepcopy(self._config)
             circuit_breaker = self._summary_circuit_breaker
             spend_guard = self._rollup_spend_guard
+            after_compaction |= getattr(self._rollup_compaction, "finishing", False)
+            scheduler = maintenance_scheduler._ROLLUP_MAINTENANCE_SCHEDULER
+
+            def request_catchup() -> None:
+                # Keep the binding stable across the identity check and enqueue.
+                with self._storage_lock, scheduler._condition:
+                    if (
+                        not self._stable_use_closed
+                        and self._rollup_maintenance_owner in scheduler._key_owners.get(key, ())
+                        and self._rollup_maintenance_key(scope) == key
+                    ):
+                        self._schedule_rollup_maintenance(scope, after_compaction=True, continuation=True)
 
             def maintain() -> None:
-                private_dag = SummaryDAG(database_path)
+                with scheduler._condition:
+                    seeds = tuple(pending.seeds)
+                    catchup = pending.after_compaction
+                    is_continuation = catchup and not pending.initial_catchup
+                    pending.seeds.clear()
+                    pending.after_compaction = False
+                    pending.initial_catchup = False
+                private_dag = SummaryDAG(database_path, event_time_dates=config.event_time_dates)
                 try:
                     run_rollup_maintenance(
                         private_dag,
                         config,
                         scope,
+                        seed=seeds,
+                        after_compaction=catchup,
+                        continuation=is_continuation,
                         circuit_breaker=circuit_breaker,
                         spend_guard=spend_guard,
+                        on_catchup_remaining=request_catchup,
                     )
                 finally:
                     private_dag.close()
 
-            maintenance_scheduler._ROLLUP_MAINTENANCE_SCHEDULER.schedule(
-                key,
-                profile_bound(maintain),
-                owner=self._rollup_maintenance_owner,
-            )
+            # Keep requests on the pending callback so retirement discards
+            # them. Admission and the worker share this lock.
+            with scheduler._condition:
+                queued = next(
+                    (job for queued_key, job in scheduler._jobs if queued_key == key),
+                    None,
+                )
+                if queued is None and scheduler._follow_up_key == key:
+                    queued = scheduler._follow_up_job
+                pending = getattr(queued, "rollup_pending", None)
+                if pending is None:
+                    pending = SimpleNamespace(seeds=set(), after_compaction=False, initial_catchup=False)
+                job = profile_bound(maintain)
+                job.rollup_pending = pending
+                if scheduler.schedule(key, job, owner=self._rollup_maintenance_owner):
+                    pending.after_compaction |= after_compaction
+                    # A fresh compaction coalesced with a continuation still gets its initial retry.
+                    pending.initial_catchup |= after_compaction and not continuation
+                    for target in seed[:16]:
+                        if len(pending.seeds) >= 64:
+                            break
+                        pending.seeds.add(target)
+                elif after_compaction or seed:
+                    logger.info(
+                        "LCM temporal maintenance dropped rollup request: catch-up=%s seeds=%d scope=%s",
+                        after_compaction, len(seed), hashlib.sha256(key[1].encode()).hexdigest()[:16],
+                    )
         except Exception:
             # Maintenance is opportunistic; a scheduler/setup failure must never
             # turn a successful foreground session bind into a host failure.
@@ -3533,8 +3593,10 @@ class LCMEngine(
             from .embedding_provider import _automatic_chunks_allowed
             from .vector_store import VectorStore
 
-            cloud_active = _cloud_embedding_catchup_active(config, lambda: self._store.connection)
-            chunks_allowed = cloud_active or _automatic_chunks_allowed(config)
+            # A configured cloud install gets chunk schema and continuation
+            # state even before its first pair of profiles exists.
+            cloud_allowed = _cloud_embedding_catchup_active(config, lambda: self._store.connection)
+            chunks_allowed = cloud_allowed or _automatic_chunks_allowed(config)
             schema_key = (database_path, chunks_allowed)
             with _EMBEDDING_SCHEMA_LOCK:
                 if schema_key not in _EMBEDDING_SCHEMA_READY:
@@ -3567,7 +3629,7 @@ class LCMEngine(
             maintenance_key = self._rollup_maintenance_key("embeddings")
             owner = self._embedding_maintenance_owner
             slice_state = {} if config.embedding_provider.strip().lower() in {"fastembed", "fast-embed"} else None
-            cloud_state = {} if cloud_active else None
+            cloud_state = {} if cloud_allowed else None
             pass_state = slice_state if slice_state is not None else cloud_state
             pass_options = ({"slice_state": slice_state} if slice_state is not None else
                             {"cloud_state": cloud_state} if cloud_state is not None else {})
@@ -3687,7 +3749,13 @@ class LCMEngine(
             and not self._session_ignored
             and not self._session_stateless
         ):
-            self._schedule_rollup_maintenance(session_id)
+            if str(self._dag.db_path) == ":memory:":
+                logger.warning(
+                    "LCM cannot run background temporal rollup maintenance for "
+                    "an isolated in-memory SQLite database; maintenance skipped"
+                )
+            else:
+                self._schedule_rollup_maintenance(session_id)
         if not self._session_ignored and not self._session_stateless:
             self._schedule_embedding_maintenance()
 
@@ -3695,29 +3763,31 @@ class LCMEngine(
         return self._session_platform == _DELEGATE_SOURCE or self._is_known_delegate_child(self._session_id)
 
     def _invalidate_rollups_for_published_node(self, node: "SummaryNode") -> None:
-        """Stale the rollups covering EVERY UTC day a just-published node spans.
+        """Drain invalidations and request a maintenance pass for published leaves.
 
-        Rollups consume published summary nodes, so publication — not raw ingest
-        — is the load-bearing staleness signal (maintainer #388 blocker 1). This
-        is called after every ``_dag.add_node`` on the engine so a later summary
-        cannot leave an older rollup ``ready`` and apparently current. The node's
-        ``earliest_at``/``latest_at`` coverage span is passed through so a summary
-        crossing midnight stales BOTH days, not only its newest (maintainer #388
-        blocker 2 / B2).
-        A leaf publication is also the trigger for incremental embedding
-        (#1014); condensed nodes are not embedding targets.
+        A new leaf invalidates every UTC day its coverage spans and also
+        triggers incremental embedding (#1014). Merges preserve the
+        published coverage and create no invalidation.
         """
         if node.depth == 0:
             self._schedule_embedding_maintenance()
         if not self._config.temporal_rollups_enabled:
             return
+        scope = str(node.session_id or "")
         mark_stale_for_published_summary(
             self._dag,
-            str(node.session_id or ""),
+            scope,
             node.latest_at,
             node.created_at,
             earliest_at=node.earliest_at,
         )
+        if node.depth == 0 and scope:
+            scopes = getattr(self._rollup_compaction, "scopes", None)
+            if scopes is None:
+                self._schedule_rollup_maintenance(scope)
+            else:
+                # The pass should see all leaves from this compaction.
+                scopes.add(scope)
 
     def _register_active_engine_binding(self) -> None:
         session_id = str(self._session_id or "")
@@ -5906,9 +5976,13 @@ class LCMEngine(
                     )
                     self._ingest_telemetry(self._log_ingest_route, session_id, "S3", prefix_count,
                                            "off-current session end", ids)
+                except KeyboardInterrupt:
+                    self._warn_session_end_unstored(session_id, messages, "off_current_suffix_append_interrupted")
+                    raise
                 except Exception as exc:
                     if queue_off_current_busy_tail(exc):
                         return
+                    self._warn_session_end_unstored(session_id, messages, "off_current_suffix_append_failed")
                     raise
             self._persist_ingest_sidecars(
                 session_id, off_current_normal_conversation_id, off_current_source, messages,
@@ -5934,6 +6008,11 @@ class LCMEngine(
         ):
             if off_current_should_bypass:
                 self._log_session_ingest_outcome(session_id, reason="bypass_lineage_end")
+                # Warn even when a stored prefix covers the view: this route compares content, not stamps.
+                if off_current_normal_conversation_id:
+                    self._warn_session_end_unstored(session_id, messages, "prefix_mismatch_bypass_lineage")
+            elif same_id_should_bypass and len(messages) > same_id_bypass_prefix_count:
+                self._warn_session_end_unstored(session_id, messages, "bypass_lineage_end")
             self._end_host_fallback_compressor_for_session(
                 session_id,
                 messages,
@@ -5941,11 +6020,10 @@ class LCMEngine(
             )
             return
         if session_id != self._session_id:
-            logger.warning(
-                "LCM ignored unverified stale session-end callback for %s while bound to %s",
-                session_id,
-                self._session_id,
-            )
+            with _temporary_sqlite_busy_timeout(
+                [getattr(self._store, "_conn", None)], _SESSION_END_BUSY_TIMEOUT_MS
+            ):
+                self._fallback_off_current_session_end(session_id, messages)
             return
         # Only this path ends the foreground binding. Same-id bypass callbacks
         # above can leave it serving, so session-id equality alone is insufficient.
@@ -5955,6 +6033,302 @@ class LCMEngine(
         finally:
             with self._attribution_span("retire"):
                 self._retire_embedding_maintenance(wait=False)
+
+    def _warn_off_current_fallback(self, session_id, reason, view=None):
+        self._ledger_count("ledger.offcurrent_fallback.refused." + reason.split(":", 1)[0].replace(" ", ""))
+        logger.warning(
+            "LCM ignored unverified stale session-end callback for %s while bound to %s; %s",
+            session_id, self._session_id, reason,
+        )
+        # No view for sessions excluded by design: they are unstored on purpose (#2543).
+        self._warn_session_end_unstored(session_id, view, "unverified_stale_end")
+
+    def _off_current_fallback_owner(self, tail):
+        store, session = tail["store"], tail["session_id"]
+        if ingest_ledger_mode() == "off" or store.ingest_ledger_state() != "ready":
+            return None, "gate 1: ledger off or not ready"
+        lineage = ingest_ledger.persisted_lineage(store._conn, session, None)
+        if not lineage or lineage.startswith("provisional:"):
+            return None, "gate 1: missing or provisional lineage"
+        path = self._state_db_path(hermes_home=tail["hermes_home"], db_path=store.db_path)
+        home_tag = hashlib.sha256(str(path.resolve()).encode()).hexdigest()[:16]
+        if lineage.split(":", 1)[0] != home_tag:
+            return None, "gate 1: foreign home"
+        if tail.get("fallback_lineage", lineage) != lineage:
+            return None, "gate 1: changed lineage"
+        return lineage, None
+
+    def _off_current_fallback_rows(self, tail):
+        store = tail["store"]
+        rows = store.get_range(tail["session_id"], limit=len(tail["view"]) + 1)
+        sources = dict(store._conn.execute("SELECT store_id,source FROM messages "
+            "WHERE store_id IN (SELECT value FROM json_each(?))", (json.dumps([r["store_id"] for r in rows]),)))
+        for row in rows:
+            row["source"] = sources.get(row["store_id"])
+        return rows
+
+    def _off_current_fallback_inputs(self, tail, rows, lineage):
+        conn, external, seen = tail["store"]._conn, {}, set()
+        discovery = tail.setdefault("fallback_file_discovery", {})
+        compared = tail.setdefault("fallback_reference_discovery", {})
+        directory = get_large_output_storage_dir(self._config, hermes_home=tail["hermes_home"], create=False)
+        def file_generation(path):
+            # Coarse timestamps can miss same-size in-place rewrites within one tick;
+            # LCM-X's own writers always change st_ino.
+            try:
+                stat = path.stat()
+                return (stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns, stat.st_ino)
+            except OSError:
+                return None
+        def capture_file(path, read):
+            key = str(path)
+            if key in seen:
+                return
+            seen.add(key)
+            generation = file_generation(path)
+            external[key] = generation
+            cached = discovery.get(key)
+            if cached is not None and cached[0] == generation:
+                nested = cached[1]
+            else:
+                try:
+                    nested = read() if generation is not None else None
+                except (OSError, ValueError, AttributeError):
+                    nested = None
+                discovery[key] = (generation, nested)
+            capture(nested)
+        def capture(value):
+            if isinstance(value, (dict, list)):
+                for child in value.values() if isinstance(value, dict) else value:
+                    capture(child)
+            elif isinstance(value, str) and ("[" in value or "<persisted-output>" in value):
+                refs = [ref for ref in extract_ingest_externalized_refs(value) + [extract_externalized_ref(value)]
+                        if ref and Path(ref).name == ref]
+                for ref in refs:
+                    path = directory / ref
+                    capture_file(path, lambda: json.loads(path.read_bytes()).get("content"))
+                whole = is_externalized_placeholder(value.strip()) or (
+                    len(refs) == 1 and value.strip().startswith("[Externalized LCM ingest payload:")
+                    and value.strip().endswith("]"))
+                text = value
+                if refs and not whole:
+                    cached = compared.get(value)
+                    if (cached is None or cached[0] != str(directory) or any(
+                            file_generation(Path(path)) != stamp for path, stamp in cached[1].items())):
+                        text = self._session_end_prefix_compare_value(value, session_id=tail["session_id"],
+                            hermes_home=tail["hermes_home"])
+                        # text only finds persisted-output paths and can be stale after a nested change;
+                        # the nested file's stamp in external then makes the snapshot differ (full compare).
+                        compared[value] = (str(directory),
+                            {str(directory / ref): external.get(str(directory / ref)) for ref in refs}, text)
+                    else:
+                        text = cached[2]
+                if _is_hermes_persisted_output_marker(text):
+                    capture_file(Path(_persisted_output_saved_path(text)), lambda: (
+                        recover_hermes_persisted_output_with_file_stat(text, hermes_home=tail["hermes_home"]) or (None,))[0])
+        for row in (*rows, *tail["view"]):
+            capture([row.get("content"), row.get("tool_calls")])
+        records = ingest_ledger._rows(conn.execute(
+            "SELECT b.* FROM occurrence_bindings b INDEXED BY idx_occ_store WHERE b.lineage=? "
+            "AND b.store_id IN (SELECT value FROM json_each(?)) ORDER BY b.occ_id",
+            (lineage, json.dumps([row["store_id"] for row in rows]))))
+        seqs = sorted({b["view_seq"] for b in records if b["view_seq"] is not None})
+        views = list(conn.execute("SELECT view_seq,entries FROM ingest_views WHERE lineage=? AND kind='ingest' "
+            "AND (view_seq IN (SELECT value FROM json_each(?)) OR view_seq IN (SELECT view_seq FROM ingest_views "
+            "WHERE lineage=? AND kind='ingest' ORDER BY view_seq DESC LIMIT 2)) ORDER BY view_seq",
+            (lineage, json.dumps(seqs), lineage)))
+        host_uids = list(conn.execute(
+            "SELECT store_id,uid FROM host_uid_bindings INDEXED BY idx_host_uid_store "
+            "WHERE store_id IN (SELECT value FROM json_each(?)) AND kind IN ('canonical','version') "
+            "ORDER BY store_id,uid", (json.dumps([row["store_id"] for row in rows]),)
+        )) if tail["store"]._host_uid_table_exists() else []
+        return (rows, lineage, records, views, tail["store"].ingest_ledger_salt(),
+                copy.deepcopy(vars(self._config)), external, copy.deepcopy(tail["view"]), host_uids)
+
+    def _off_current_fallback_uid(self, incoming, index, view, salt, positional, identities, agreement,
+                                  known=(), host_uids=()):
+        """Apply positional, binding and durable host UID vetoes in that order."""
+        if incoming is not None:
+            for position, entries in enumerate(positional):
+                if index >= len(entries) or entries[index].uidset_digest in (None, incoming):
+                    continue
+                if position not in agreement:
+                    agreement[position] = True
+                    for shared in range(min(len(entries), len(view))):
+                        if shared not in identities:
+                            identities[shared] = ingest_ledger.identity_digest(salt, view[shared])
+                        if entries[shared].identity_digest != identities[shared]:
+                            agreement[position] = False
+                            break
+                if agreement[position]:
+                    return "gate 3: occurrence UID mismatch"
+        if incoming is not None and any(uid is not None and uid != incoming for uid in known):
+            return "gate 3: occurrence UID mismatch"
+        message = view[index]
+        if host_uids and _valid_uid(message.get("message_uid")):
+            absorbed = message.get("_absorbed_message_uids")
+            absorbed = [uid for uid in absorbed if _valid_uid(uid)] if isinstance(absorbed, (list, tuple)) else []
+            if set(host_uids).isdisjoint([message["message_uid"], *absorbed]):
+                return "gate 3: occurrence UID mismatch"
+        return None
+
+    def _off_current_fallback_prefix(self, tail, rows, lineage):
+        """Prove the entire session, never a conversation-filtered fragment of it."""
+        view, session = tail["view"], tail["session_id"]
+        conversations = {row.get("conversation_id") for row in rows}
+        if len(conversations) != 1 or not str(next(iter(conversations), "") or "").strip():
+            return None, "gate 2: no single nonblank conversation"
+        conversation = next(iter(conversations))
+        if tail.get("conversation_id", conversation) != conversation:
+            return None, "gate 2: changed conversation"
+        tail["conversation_id"] = conversation
+        if len(rows) > len(view):
+            return None, "gate 3: stored sequence advanced past end view"
+        # Known stamps and UID sets veto equal content. Read only bindings for
+        # these session-indexed rows; a missing binding supplies no new proof.
+        bindings, uids = {}, {}
+        snapshot = tail.pop("fallback_inputs", None) or self._off_current_fallback_inputs(tail, rows, lineage)
+        records, views, salt = snapshot[2:5]
+        host_uids = {}
+        for store_id, uid in snapshot[-1]:
+            host_uids.setdefault(store_id, set()).add(uid)
+        for record in records:
+            bindings.setdefault(record["store_id"], []).append(record)
+        # Retained positions still carry UID vetoes after a binding's own view is pruned.
+        positional = []
+        for seq, entries in views:
+            decoded = ingest_ledger.decode_entries(entries) if entries else []
+            positional.append(decoded)
+            for entry in decoded:
+                uids[(seq, entry.ref)] = entry.uidset_digest
+        identities, agreement = {}, {}
+        for index, (row, message) in enumerate(zip(rows, view)):
+            if not self._session_end_rows_equal(row, message, session_id=session, hermes_home=tail["hermes_home"]):
+                return None, "gate 3: stored sequence mismatch"
+            stamp, seen = _normalize_observed_at(message.get("timestamp")), _normalize_observed_at(row.get("observed_at"))
+            if None not in (stamp, seen) and stamp != seen:
+                return None, "gate 3: occurrence stamp mismatch"
+            absorbed = message.get("_absorbed_message_uids")
+            absorbed = [uid for uid in absorbed if _valid_uid(uid)] if isinstance(absorbed, (list, tuple)) else []
+            incoming = ingest_ledger.uidset_digest(salt, message["message_uid"], absorbed) if (
+                salt is not None and _valid_uid(message.get("message_uid"))) else None
+            reason = self._off_current_fallback_uid(incoming, index, view, salt, positional, identities, agreement)
+            if reason:
+                return None, reason
+            for binding in bindings.get(row["store_id"], ()):
+                known = uids.get((binding["view_seq"], binding["occ_id"]))
+                bound_stamp = _normalize_observed_at(binding["stamp"])
+                if None not in (stamp, bound_stamp) and stamp != bound_stamp:
+                    return None, "gate 3: occurrence binding stamp mismatch"
+                reason = self._off_current_fallback_uid(incoming, index, view, salt, (), identities, agreement, (known,))
+                if reason:
+                    return None, reason
+            reason = self._off_current_fallback_uid(incoming, index, view, salt, (), identities, agreement,
+                host_uids=host_uids.get(row["store_id"], ()))
+            if reason:
+                return None, reason
+        tail["fallback_snapshot"] = snapshot
+        return len(rows), None
+
+    def _retry_off_current_fallback(self, tail):
+        """Revalidate under BEGIN IMMEDIATE; do not finalize or retire any binding."""
+        store, session, ids = tail["store"], tail["session_id"], []
+        if any(matches_session_pattern(build_session_match_keys(session, platform=tail["source"]), patterns)
+               for patterns in (self._compiled_ignore_session_patterns, self._compiled_stateless_session_patterns)):
+            self._warn_off_current_fallback(session, "gate 1: session excluded from storage")
+            return True
+        with store.ingest_atomic():
+            lineage, reason = self._off_current_fallback_owner(tail)
+            if reason is None:
+                rows = self._off_current_fallback_rows(tail)
+                inputs = self._off_current_fallback_inputs(tail, rows, lineage)
+                if inputs == tail.get("fallback_snapshot"):
+                    count = len(rows)
+                elif (tail.get("fallback_snapshot") is not None and
+                      inputs[:3] + inputs[4:] == tail["fallback_snapshot"][:3] + tail["fallback_snapshot"][4:]):
+                    # All other gate-3 inputs match the outer pass that passed;
+                    # only UID checks can change their verdict when retained views change.
+                    positional = [ingest_ledger.decode_entries(entries) if entries else [] for _, entries in inputs[3]]
+                    uids = {(seq, entry.ref): entry.uidset_digest for (seq, _), entries in zip(inputs[3], positional)
+                            for entry in entries}
+                    bindings, identities, agreement = {}, {}, {}
+                    host_uids = {}
+                    for store_id, uid in inputs[-1]:
+                        host_uids.setdefault(store_id, set()).add(uid)
+                    for record in inputs[2]:
+                        bindings.setdefault(record["store_id"], []).append(uids.get((record["view_seq"], record["occ_id"])))
+                    for index, (row, message) in enumerate(zip(rows, tail["view"])):
+                        absorbed = message.get("_absorbed_message_uids")
+                        absorbed = [uid for uid in absorbed if _valid_uid(uid)] if isinstance(absorbed, (list, tuple)) else []
+                        incoming = ingest_ledger.uidset_digest(inputs[4], message["message_uid"], absorbed) if (
+                            inputs[4] is not None and _valid_uid(message.get("message_uid"))) else None
+                        reason = self._off_current_fallback_uid(incoming, index, tail["view"], inputs[4],
+                            positional, identities, agreement, bindings.get(row["store_id"], ()),
+                            host_uids.get(row["store_id"], ()))
+                        if reason:
+                            break
+                    if reason is None:
+                        tail["fallback_snapshot"] = inputs
+                        count = len(rows)
+                else:
+                    tail["fallback_inputs"] = inputs
+                    count, reason = self._off_current_fallback_prefix(tail, rows, lineage)
+            if reason is None and count < len(tail["view"]):
+                ids = self._append_off_current_session_end_suffix(session, tail["view"][count:],
+                    source=tail["source"], conversation_id=tail["conversation_id"], store=store,
+                    hermes_home=tail["hermes_home"], _log_outcome=False,
+                    context_window_tokens=tail.get("context_window_tokens"))
+        if reason:
+            self._warn_off_current_fallback(session, reason, tail["view"])
+        elif ids:
+            self._ledger_count("ledger.offcurrent_fallback.stored")
+            self._log_session_ingest_outcome(session, rows=len(ids))
+            logger.info("LCM durable off-current session-end fallback stored session=%s rows=%d", session, len(ids))
+        else:
+            self._ledger_count("ledger.offcurrent_fallback.noop")
+            logger.debug("LCM durable off-current session-end fallback covered session=%s", session)
+        return True  # A refused retry is terminal; uncertain evidence never authorizes a write.
+
+    def _fallback_off_current_session_end(self, session_id, messages):
+        tail = dict(store=self._store, hermes_home=str(self._hermes_home or ""),
+                    session_id=session_id, view=messages, source="")
+        stage, warn_view = "gate 1: ownership proof unavailable", messages
+        try:
+            lineage, reason = self._off_current_fallback_owner(tail)
+            if reason is None:
+                tail["fallback_lineage"] = lineage
+                rows = self._off_current_fallback_rows(tail)
+                tail["source"] = next((r["source"] for r in reversed(rows) if str(r.get("source") or "").strip()), "")
+                if any(matches_session_pattern(build_session_match_keys(session_id, platform=tail["source"]), patterns)
+                       for patterns in (self._compiled_ignore_session_patterns, self._compiled_stateless_session_patterns)):
+                    reason, warn_view = "gate 1: session excluded from storage", None
+                else:
+                    stage = "gate 3: compare failed"
+                    count, reason = self._off_current_fallback_prefix(tail, rows, lineage)
+            if reason:
+                self._warn_off_current_fallback(session_id, reason, warn_view)
+                return False
+            if count == len(messages):
+                self._ledger_count("ledger.offcurrent_fallback.noop")
+                logger.debug("LCM durable off-current session-end fallback covered session=%s", session_id)
+                return True
+            stage = "gate 4: atomic revalidation failed"
+            return self._retry_off_current_fallback(tail)
+        except KeyboardInterrupt:
+            self._warn_session_end_unstored(session_id, messages, "off_current_fallback_interrupted")
+            raise
+        except Exception as exc:
+            if "fallback_lineage" in tail and "conversation_id" in tail and _is_ingest_busy_error(exc):
+                try:
+                    self._queue_cold_session_tail(messages, session_id=session_id,
+                        conversation_id=tail["conversation_id"], source=tail["source"], error=exc,
+                        fallback_lineage=tail["fallback_lineage"])
+                    return True
+                except Exception:
+                    stage = "gate 5: busy tail queue failed"
+            self._warn_off_current_fallback(session_id, stage, messages)
+            logger.debug("LCM durable session-end fallback refused", exc_info=True)
+            return False
 
     def _finalize_foreground_session_end_unlocked(
         self,
@@ -6021,6 +6395,20 @@ class LCMEngine(
             )
             return
         unflushed = "unknown" if self._ingest_cursor_needs_reconcile else max(0, len(messages) - self._ingest_cursor)
+        last_identities = getattr(self, "_last_active_replay_source_identities", None)
+        last_identities = list(last_identities) if unflushed == 0 and last_identities is not None else None
+        last_replay = list(getattr(self, "_last_active_replay_messages", None) or ()) if last_identities is not None else None
+
+        def fully_stored():
+            # The cursor is only a length; a host can rewrite a row below it.
+            try:
+                return (unflushed == 0 and [self._message_replay_identity(m, strip_carrier=False)
+                                            for m in messages] == last_identities
+                        and len(last_replay) == len(messages)
+                        and not any(self._host_occurrence_changed(m, p) for m, p in zip(messages, last_replay)))
+            except Exception:
+                return False
+
         pending_before = len(self._pending_session_tails)
         ingest_finished = False
         try:
@@ -6050,6 +6438,8 @@ class LCMEngine(
                     self._session_end_flush_active = False
                     ingest_finished = True
                 except KeyboardInterrupt:
+                    if not fully_stored():
+                        self._warn_session_end_unstored(session_id, messages, "foreground_ingest_interrupted")
                     logger.warning(
                         "LCM session-end raw-message ingest interrupted; "
                         "final messages may be absent from the plugin-local store unflushed=%s",
@@ -6058,6 +6448,18 @@ class LCMEngine(
                     return
                 except Exception as exc:
                     if _is_ingest_busy_error(exc):
+                        if not fully_stored() and len(self._pending_session_tails) == pending_before and not (self.__dict__.get(
+                                "_frozen_tail_reached") and any(t.get("kind") == "warm" and t.get("session_id") == session_id
+                                and t.get("store") is self._store for t in self._pending_session_tails)) and not any(
+                                t.get("session_id") == session_id
+                                and t.get("store") is self._store
+                                and t.get("conversation_id") == self._conversation_id
+                                and (t.get("view", [])[:len(messages)] == messages if t.get("kind") == "cold" else
+                                     self._ingest_cursor < len(messages)
+                                     and t.get("metadata_messages", [])[:len(messages) - self._ingest_cursor]
+                                     == messages[self._ingest_cursor:])
+                                for t in self._pending_session_tails):
+                            self._warn_session_end_unstored(session_id, messages, "foreground_ingest_busy_unqueued")
                         self._queue_cold_session_tail(messages, session_id=session_id,
                             conversation_id=self._conversation_id, source=self._session_platform, error=exc,
                             sidecars_only=True)
@@ -6110,6 +6512,8 @@ class LCMEngine(
                 with self._attribution_span("snapshot"):
                     self._remember_session_end_replay_snapshot(session_id, messages)
         except KeyboardInterrupt:
+            if not ingest_finished and not fully_stored():
+                self._warn_session_end_unstored(session_id, messages, "foreground_flush_interrupted")
             logger.warning(
                 "LCM session-end ingest/finalize interrupted before bounded flush completed%s",
                 f" unflushed={unflushed}" if not ingest_finished else "",
@@ -6117,6 +6521,8 @@ class LCMEngine(
             return
         except Exception as exc:
             if _is_sqlite_locked_error(exc):
+                if not ingest_finished and not fully_stored() and len(self._pending_session_tails) == pending_before:
+                    self._warn_session_end_unstored(session_id, messages, "foreground_flush_locked")
                 if not ingest_finished:
                     self._queue_cold_session_tail(messages, session_id=session_id,
                         conversation_id=self._conversation_id, source=self._session_platform, error=exc,
@@ -6377,6 +6783,8 @@ class LCMEngine(
         if getattr(getattr(self, "_config", None), "recall_delivery_unit", "hits") == "session":
             from .recall_session import session_schema
             schemas = [session_schema(s) for s in schemas]
+        from .schemas import recall_guidance_schemas
+        schemas = recall_guidance_schemas(schemas, getattr(getattr(self, "_config", None), "recall_guidance", "v1"))
         if disabled:
             return [s for s in schemas if s.get("name") not in disabled]
         return schemas
@@ -6421,8 +6829,22 @@ class LCMEngine(
         }
         handler = handlers.get(name)
         if handler:
-            return canonical_text(handler(canonical_value(args), engine=self,
-                           **{k: v for k, v in kwargs.items() if k in {"delivery_unit", "delivery_order", "adjacent_reply", "summary_event_time", "snippet_window_hits", "extra_entries"}}))
+            tool_args = canonical_value(args)
+            tool_kwargs = {k: v for k, v in kwargs.items() if k in {
+                "delivery_unit", "delivery_order", "adjacent_reply", "summary_event_time",
+                "snippet_window_hits", "extra_entries",
+                "later_statements", "min_sessions", "session_hints", "recall_guidance", "recency_floor",
+            }}
+            # Native and registered agent calls share this dispatch. Internal
+            # recall through dispatch explicitly pins summary event time off.
+            recall_timing = (
+                lcm_tools._log_dispatched_recall_timing()
+                if name == "lcm_recall" and "summary_event_time" not in tool_kwargs
+                else contextlib.nullcontext()
+            )
+            with recall_timing:
+                result = handler(tool_args, engine=self, **tool_kwargs)
+            return canonical_text(result)
         return json.dumps({"error": f"Unknown LCM tool: {name}"})
 
     def _database_path_source(self) -> str:
@@ -6793,6 +7215,18 @@ class LCMEngine(
                             session_id, platform or "-", parent or "-", decision, reason, self._diagnostic_engine_token)
         except Exception:
             pass  # Diagnostics cannot change bind or storage outcomes.
+
+    def _warn_session_end_unstored(self, session_id, view, reason, prefix=None):
+        try:
+            if not view:
+                return
+            if prefix is None:
+                logger.warning("LCM session-end rows not stored: session=%s reason=%s view_rows=%d",
+                               session_id, reason, len(view))
+            else:
+                logger.warning("%s reason=%s view_rows=%d", prefix, reason, len(view))
+        except Exception:
+            pass  # Diagnostics cannot change storage or retry outcomes.
 
     def _log_session_ingest_outcome(self, session_id, *, rows=0, reason=""):
         try:
@@ -7785,12 +8219,38 @@ class LCMEngine(
                     linked = {row["store_id"] for row in self._store.get_message_relations(
                         list(current), "possible_replay_of")}
                     linked_stamps, predecessors = set(), None
+                    target_buckets, target_identities = defaultdict(list), {}
+                    bucket_positions, bucket_identities = {}, {}
+
+                    def bucket_targets(rows):
+                        for target in rows:
+                            target_buckets[(target["session_id"], target["observed_at"])].append(target)
+
+                    def target_identity(target):
+                        # Call-local: only replay relations are written here. Stored row bytes,
+                        # the bound engine and pre-row pruned-tool sources stay unchanged; an
+                        # alt_stamp changes observed_at, which stored replay identity ignores.
+                        sid = target["store_id"]
+                        if sid not in target_identities:
+                            target_identities[sid] = _proof_user_identity(
+                                self._message_replay_identity(target, stored_row=True))
+                        return target_identities[sid]
+
+                    bucket_targets(targets)
 
                     def same_occurrence(tier, stamp, identity, sid):
-                        return [target for target in targets
-                                if target["session_id"] == tier and target["observed_at"] == stamp
-                                and target["store_id"] < sid and _proof_user_identity(self._message_replay_identity(
-                                    target, stored_row=True)) == _proof_user_identity(identity)]
+                        key = (tier, stamp)
+                        bucket = target_buckets.get(key, ())  # store order, including alt_stamps
+                        identities = bucket_identities.setdefault(key, defaultdict(list))
+                        position = bucket_positions.get(key, 0)
+                        # Index only eligible targets, lazily, once; do not read a future row's
+                        # payload. Later lookups touch the identity's candidates, not the bucket.
+                        while position < len(bucket) and bucket[position]["store_id"] < sid:
+                            target = bucket[position]
+                            identities[target_identity(target)].append(target)
+                            position += 1
+                        bucket_positions[key] = position
+                        return [target for target in identities.get(identity, ()) if target["store_id"] < sid]
 
                     for idx, (session, row) in sorted(previous.items()):
                         sid = stored_at.get(idx)
@@ -7799,8 +8259,8 @@ class LCMEngine(
                         stamp = self._host_occurrence_metadata(messages[idx])["timestamp"]
                         if stamp is None or row.get("timestamp") is None or stamp == row["timestamp"]:
                             continue
-                        identity = self._message_replay_identity(current[sid], stored_row=True)
-                        if _commit_proof_identity_digest(_proof_user_identity(identity)) != row.get("identity_sha256"):
+                        identity = target_identity(current[sid])
+                        if _commit_proof_identity_digest(identity) != row.get("identity_sha256"):
                             continue
                         # Per row, in tiers: the proof's session, then the current session, then (a
                         # carried row the child's proof records may live there) the one-hop predecessor.
@@ -7816,6 +8276,7 @@ class LCMEngine(
                                     [target["store_id"] for target in more], "possible_replay_of", related=True)
                                     if relation["observed_at"] is None}  # a borrowed-stamp link never consumes
                                 targets = [*targets, *more]
+                                bucket_targets(more)
                         for tier in [s for s in predecessors if s not in tiers] if not matches else ():
                             matches = matches or same_occurrence(tier, row["timestamp"], identity, sid)
                         if len(matches) > 1:
@@ -8109,9 +8570,12 @@ class LCMEngine(
                 ledger_digest_ms=0.0, ledger_ms=0.0)
             ledger_prepared = self._prepare_ingest_ledger(messages, attribution)
             admission_retry = busy_retried = False
-            # One busy retry, plus one #1815 evidence-fault retry that only the first attempt can take.
-            for attempt in range(3):
-                self._ingest_attempt_index = attempt
+            pending = missing = snapshots = receipts = after_commit = emission_claim = None
+            emission_committed = tail_registered = False
+            prepared, record, rollback_failures = {}, None, 0
+
+            def begin_iteration():
+                nonlocal pending, missing, snapshots, receipts, after_commit, emission_claim, emission_committed, prepared, tail_registered, record, rollback_failures
                 # Keep the published frontier untouched until COMMIT. Helpers read
                 # and write the attempt-local holder through the legacy properties.
                 pending = copy.copy(self._frontier)
@@ -8142,11 +8606,9 @@ class LCMEngine(
                 receipts = [(receipt, dict(receipt)) for receipt in getattr(self, "_identity_anchor_recoveries", ())]
                 after_commit = []
                 emission_claim, emission_committed = object(), False
-                prepared = {}
+                prepared = ({"view_only": prepared["view_only"]} if "view_only" in prepared else {})
                 tail_registered = self in maintenance_scheduler._PENDING_TAIL_ENGINES
-                held_at = None
                 record = self._ingest_telemetry(self._new_ingest_lock_record, messages, attempt + 1, no_view)
-                sample = None
                 rollback_failures = self._store._transaction_owner.rollback_failures
                 published_rollbacks = getattr(self, "_ledger_rollback_failures_published", 0)
                 if rollback_failures > published_rollbacks:
@@ -8154,69 +8616,142 @@ class LCMEngine(
                                         self._ledger_count("ledger.rollback_failed", amount=amount))
                 after_commit.append(lambda value=rollback_failures:
                                     setattr(self, "_ledger_rollback_failures_published", value))
+
+            def restore_iteration():
+                for name, value in snapshots.items():
+                    if value is missing:
+                        self.__dict__.pop(name, None)
+                    else:
+                        self.__dict__[name] = value
+                for receipt, previous in receipts:
+                    receipt.clear()
+                    receipt.update(previous)
+                if not tail_registered:
+                    maintenance_scheduler._PENDING_TAIL_ENGINES.discard(self)
+                attribution.update(rows_written=0, bytes_written=0)
+                self._ingest_ledger_attempt = None
+                if not emission_committed and ledger_prepared is not None:
+                    ingest_ledger.settle_pending_emissions(emission_claim)
+
+            # One busy retry, plus one #1815 evidence-fault retry that only the first attempt can take.
+            for attempt in range(3):
+                self._ingest_attempt_index = attempt
+                prepared = {}
+                begin_iteration()
+                held_at = sample = None
                 try:
                     prepared["view_only"] = self._precompute_ingest_view_only(messages)
                     if getattr(self, "_identity_anchor_recovery", None):
                         self._identity_anchor_observe_recovery()
-                    with self._store.ingest_atomic(admission_retry=admission_retry) as sample:
-                        held_at = _perf_counter()
-                        emission_attempt = self._ingest_ledger_attempt = (
-                            dict(ledger_prepared, stored={}, matched={}, remainders={}, observations=[])
-                            if ledger_prepared is not None else None)
-                        if self._ingest_ledger_attempt is not None and no_view:
-                            self._ingest_ledger_attempt["no_view"] = True
-                        if self._ingest_ledger_attempt is not None:
-                            emission_attempt["lineage"] = self._ledger_adopt(self._store, self._session_id,
-                                emission_attempt["resolved"], emission_attempt["salt"], after_commit) or emission_attempt["lineage"]
-                            emission_attempt["adopted"] = True
-                            self._retry_pending_emissions(self._ingest_ledger_attempt, after_commit, emission_claim)
-                        active, finish = self._ingest_messages_transaction(
-                            messages, after_commit, attribution,
-                            prepared=prepared, telemetry=record,
-                            allow_session_end_replay_proof=allow_session_end_replay_proof, host_pairs=host_pairs)
-                        if self._ingest_ledger_attempt is not None:
-                            self._write_ingest_ledger(self._ingest_ledger_attempt, after_commit, attribution)
-                        self._link_stored_todo_replays(messages, prepared.get("stored_at", {}))
+                    with self._store.ingest_atomic(admission_retry=admission_retry,
+                            prelock=retried_tail is None and not admission_retry) as sample:
+                        entered_at = _perf_counter()
+                        reclassified = False
+                        poisoned_before = self._store.ingest_prelock_counts["poisoned"]
+                        try:
+                            while True:
+                                try:
+                                    emission_attempt = self._ingest_ledger_attempt = (
+                                        dict(ledger_prepared, stored={}, matched={}, remainders={}, observations=[])
+                                        if ledger_prepared is not None else None)
+                                    if self._ingest_ledger_attempt is not None and no_view:
+                                        self._ingest_ledger_attempt["no_view"] = True
+                                    if self._ingest_ledger_attempt is not None:
+                                        emission_attempt["lineage"] = self._ledger_adopt(self._store, self._session_id,
+                                            emission_attempt["resolved"], emission_attempt["salt"], after_commit) or emission_attempt["lineage"]
+                                        emission_attempt["adopted"] = True
+                                        self._retry_pending_emissions(self._ingest_ledger_attempt, after_commit, emission_claim)
+                                    active, finish = self._ingest_messages_transaction(
+                                        messages, after_commit, attribution,
+                                        prepared=prepared, telemetry=record,
+                                        allow_session_end_replay_proof=allow_session_end_replay_proof, host_pairs=host_pairs)
+                                    if self._ingest_ledger_attempt is not None:
+                                        self._write_ingest_ledger(self._ingest_ledger_attempt, after_commit, attribution)
+                                    self._link_stored_todo_replays(messages, prepared.get("stored_at", {}))
 
-                        @lru_cache(maxsize=1)
-                        def replay_store_ids():
-                            return self._get_store_id_map_for_messages(messages)
+                                    @lru_cache(maxsize=1)
+                                    def replay_store_ids():
+                                        return self._get_store_id_map_for_messages(messages)
 
-                        stored_at = prepared.get("stored_at", {})
-                        self._persist_ingest_sidecars(
-                            self._session_id, self._conversation_id, self._session_platform, messages,
-                            lambda i: stored_at.get(i) or replay_store_ids().get(id(messages[i])),
-                        )
+                                    stored_at = prepared.get("stored_at", {})
+                                    self._persist_ingest_sidecars(
+                                        self._session_id, self._conversation_id, self._session_platform, messages,
+                                        lambda i: stored_at.get(i) or replay_store_ids().get(id(messages[i])),
+                                    )
+                                    self._store._finish_ingest_prelock()
+                                    break
+                                except BaseException as error:
+                                    state = self._store._ingest_prelock_state
+                                    if (isinstance(error, _IngestReclassify) and state is not None
+                                            and state.begin_failed is not None):
+                                        raise state.begin_failed from error
+                                    # A crash-like exit (not an Exception) is never retried; the owner rolls back.
+                                    if (not isinstance(error, (Exception, _IngestReclassify)) or state is None
+                                            or state.begin_failed is not None
+                                            or not (isinstance(error, _IngestReclassify)
+                                                    or state.phase == "prelock" or state.poisoned)):
+                                        raise
+                                    if (not isinstance(error, _IngestReclassify) and state.phase == "prelock"
+                                            and not state.poisoned and not self._store._conn.in_transaction):
+                                        # Nothing was written. Eager meets this error only once its BEGIN succeeds:
+                                        # take the lock first (a busy BEGIN raises eager's busy error). With nothing
+                                        # committed since G0 the pass saw what eager sees: raise the same error.
+                                        try:
+                                            self._store._acquire_ingest_prelock()
+                                        except _IngestReclassify:
+                                            pass  # a commit landed since G0: reclassify below, under the lock
+                                        else:
+                                            raise error
+                                    if reclassified:
+                                        raise AssertionError("Ingest reclassified twice") from error
+                                    if (getattr(error, "full", False) or state.attempt_after_writes
+                                            or self._store._conn.in_transaction and state.phase == "prelock"):
+                                        # Writes predate the attempt savepoint: only a full rollback discards them.
+                                        try:
+                                            self._store._restart_ingest_prelock()
+                                        except _IngestReclassify:
+                                            pass
+                                    else:
+                                        try:
+                                            self._store._acquire_ingest_prelock()
+                                        except _IngestReclassify:
+                                            pass
+                                        self._store._conn.execute("ROLLBACK TO lcm_ingest_attempt")
+                                    restore_iteration()
+                                    self._store._ingest_folded_tail_reads = {}
+                                    begin_iteration()
+                                    if getattr(self, "_identity_anchor_recovery", None):
+                                        self._identity_anchor_observe_recovery()
+                                    state.poisoned = state.reclassify_pending = False
+                                    self._store.ingest_prelock_counts["reclassified"] += 1
+                                    self._ledger_count("ingest.prelock.reclassified")
+                                    reclassified = True
+                        finally:
+                            held_at = sample.get("first_acquired_at", sample.get("acquired_at")) if isinstance(sample, dict) else entered_at
+                            if self._store.ingest_prelock_counts["poisoned"] > poisoned_before:
+                                self._ledger_count("ingest.prelock.poisoned")
                     emission_committed = True
                     if ledger_prepared is not None:
                         ingest_ledger.settle_pending_emissions(
                             emission_claim, completed=emission_attempt["retried_emissions"])
-                    attribution["lock_hold_ms"] += (_perf_counter() - held_at) * 1000
+                    if held_at is not None:
+                        attribution["lock_hold_ms"] += (_perf_counter() - held_at) * 1000
                 except BaseException as exc:
                     self._ingest_telemetry(self._record_ingest_attempt, record, sample, attribution,
                                            None if emission_committed else exc)
                     self._ingest_ledger_attempt = None
                     if held_at is not None:
                         attribution["lock_hold_ms"] += (_perf_counter() - held_at) * 1000
-                    for name, value in snapshots.items():
-                        if value is missing:
-                            self.__dict__.pop(name, None)
-                        else:
-                            self.__dict__[name] = value
-                    for receipt, previous in receipts:
-                        receipt.clear()
-                        receipt.update(previous)
-                    if not tail_registered:
-                        maintenance_scheduler._PENDING_TAIL_ENGINES.discard(self)
-                    attribution.update(rows_written=0, bytes_written=0)
+                    restore_iteration()
                     rollback_ok = self._store._transaction_owner.rollback_failures == rollback_failures
                     if rollback_ok and attempt == 0 and isinstance(exc, _EvidenceFaultRetry):
                         continue  # #1815: nothing of the faulted attempt is kept; the retry classifies again
+                    acquired_at = sample.get("acquired_at") if isinstance(sample, dict) else None
                     if rollback_ok and isinstance(exc, Exception) and not busy_retried and (_is_ingest_busy_error(exc)
-                                                                      or held_at is None and isinstance(exc, sqlite3.Error)):
+                                                                      or acquired_at is None and isinstance(exc, sqlite3.Error)):
                         busy_retried = True
                         attribution["busy_snapshot_retry"] = True
-                        admission_retry = held_at is None and _is_ingest_busy_error(exc)
+                        admission_retry = acquired_at is None and _is_ingest_busy_error(exc)
                         continue
                     if rollback_ok and isinstance(exc, Exception) and self._session_end_flush_active and _is_ingest_busy_error(exc):
                         self._ingest_read_only = exc
@@ -8549,6 +9084,7 @@ class LCMEngine(
             if store.ingest_ledger_state() != "ready" or getattr(self, "_ingest_read_only", None) is not None:
                 return
             salt = store.ingest_ledger_salt()
+            store._sync_ingest_prelock()
             claimed, dropped = ingest_ledger.claim_pending_emissions((store.db_identity, salt), token)
             if dropped:
                 self._ledger_count("ledger.emission_unproven_salt_changed", amount=dropped)
@@ -8558,6 +9094,7 @@ class LCMEngine(
                         persisted = conn.execute("SELECT value FROM ledger_meta WHERE key=?",
                             ("session_lineage:" + str(entry["session_id"]),)).fetchone()
                         lineage = persisted[0] if persisted else entry["lineage"]
+                        store._sync_ingest_prelock()
                         seq = ingest_ledger.next_view_seq(conn)
                         ingest_ledger.insert_emissions(conn, lineage, seq, entry["rows"])
                         conn.execute("INSERT INTO ledger_meta(key,value) VALUES (?,?) "
@@ -8566,7 +9103,8 @@ class LCMEngine(
                                      ("emission_recovered:" + lineage, str(seq)))
                     succeeded.append(entry)
                 except Exception as exc:
-                    if _is_ingest_busy_error(exc) or isinstance(exc, _SqliteSavepointError) or not conn.in_transaction:
+                    store._ingest_prelock_write_failed(exc)
+                    if _is_ingest_busy_error(exc) or isinstance(exc, _SqliteSavepointError) or store._ingest_transaction_lost(conn):
                         raise
                     ingest_ledger.settle_pending_emissions(token, release=[entry])
                     self._ledger_count("ledger.emission_retry_failed", exc)
@@ -8577,7 +9115,8 @@ class LCMEngine(
                     self._ledger_count("ledger.emission_recovered_provenance_only")
             after_commit.append(publish)
         except Exception as exc:
-            if _is_ingest_busy_error(exc) or isinstance(exc, _SqliteSavepointError) or not conn.in_transaction:
+            store._ingest_prelock_write_failed(exc)
+            if _is_ingest_busy_error(exc) or isinstance(exc, _SqliteSavepointError) or store._ingest_transaction_lost(conn):
                 raise
             ingest_ledger.settle_pending_emissions(token)
             self._ledger_count("ledger.emission_retry_failed", exc)
@@ -8698,6 +9237,7 @@ class LCMEngine(
             with _sqlite_savepoint(conn, abort_on_cleanup_failure=True, owner_active=True, foreground_ingest=True):
                 if any(conn.execute(f"SELECT 1 FROM {table} WHERE lineage=? LIMIT 1", (provisional,)).fetchone()
                        for table in ("occurrence_bindings", "ingest_views", "ledger_emissions")):
+                    store._sync_ingest_prelock()
                     result = ingest_ledger.merge_provisional(conn, provisional, lineage)
                     # One possible_replay_of per source: a row another writer already linked keeps its link.
                     linked = {row["store_id"] for row in store.get_message_relations(
@@ -8705,11 +9245,13 @@ class LCMEngine(
                     store.add_message_relations([[(p, "possible_replay_of", target, None, None)]
                                                  for p, target in result["pairs"] if p not in linked])
                 if not persisted:
+                    store._sync_ingest_prelock()
                     conn.execute("INSERT INTO ledger_meta(key,value) VALUES (?,?)", ("session_lineage:" + str(sid), lineage))
         except BaseException as exc:
+            store._ingest_prelock_write_failed(exc)
             store._pending_relation_schema = flag
             if (not isinstance(exc, Exception) or _is_ingest_busy_error(exc)
-                    or isinstance(exc, _SqliteSavepointError) or not conn.in_transaction):
+                    or isinstance(exc, _SqliteSavepointError) or store._ingest_transaction_lost(conn)):
                 raise
             after_commit.append(lambda exc=exc: self._ledger_count("ledger.lineage_merge_failed", exc))
             return persisted or provisional
@@ -8850,14 +9392,16 @@ class LCMEngine(
                                         linked.add(sid)
                                         used.add(target)
                                         stripped_count += int(strip)
+                            store._sync_ingest_prelock()
                             written = store.add_message_relations(pairs)
                         delta["ledger.replay_pairs.cursor0"] += written
                         delta["ledger.replay_pairs.cursor0_unlinked"] += len(candidate_ids - linked)
                         delta["ledger.replay_pairs.cursor0_stripped"] += stripped_count
                     except BaseException as exc:
+                        store._ingest_prelock_write_failed(exc)
                         store._pending_relation_schema = flag
                         if (not isinstance(exc, Exception) or _is_ingest_busy_error(exc)
-                                or isinstance(exc, _SqliteSavepointError) or not conn.in_transaction):
+                                or isinstance(exc, _SqliteSavepointError) or store._ingest_transaction_lost(conn)):
                             raise
                         delta["ledger.write_failed"] += 1
                 key = "session_lineage:" + str(self._session_id)
@@ -8867,6 +9411,7 @@ class LCMEngine(
                     delta["ledger.lineage_drift"] += 1
                 if (attempt.get("recovery_probe") or getattr(self, "_identity_anchor_durable_recovery_pending", False)
                         or "recovery" in attempt.get("stored_markers", {}).values()):
+                    store._sync_ingest_prelock()
                     pending = self._identity_anchor_link_durable_recovery(attempt, lineage)
                     if pending is not None:
                         after_commit.append(lambda pending=pending: setattr(
@@ -8881,6 +9426,7 @@ class LCMEngine(
                                    if attempt["entries"][idx].identity_digest in digests)
                 if flagged:
                     groups = [[(attempt["stored"][idx], "generated_unproven", None, None, None)] for idx in sorted(flagged)]
+                    store._sync_ingest_prelock()
                     delta["ledger.generated_unproven_rows"] += store.add_message_relations(groups)
                 delta.update("ledger.marker_rows." + kind for kind in markers.values())
                 mark, session_top, lag = conn.execute(
@@ -8940,6 +9486,7 @@ class LCMEngine(
                         stamps.add(stamp)
                 seq, rebind_ok = None, True
                 if pending or observations or not same or changed_ref:
+                    store._sync_ingest_prelock()
                     seq = ingest_ledger.next_view_seq(conn)
                     if respace:
                         ingest_ledger.apply_respace(conn, lineage, respace)
@@ -8980,6 +9527,7 @@ class LCMEngine(
                                     pairs.append((i, sid))
                                     placements.append(ingest_ledger.Placement(left, right))
                                     last = bounds
+                                store._sync_ingest_prelock()
                                 rebind_seq = seq if seq is not None else ingest_ledger.next_view_seq(conn) if plan["pairs"] else None
                                 refs = []
                                 if pairs:
@@ -9002,9 +9550,10 @@ class LCMEngine(
                             if not rebind_ok:
                                 self.__dict__.setdefault("_ledger_rebind_too_large", set()).add(memo)
                         except BaseException as exc:
+                            store._ingest_prelock_write_failed(exc)
                             store._pending_relation_schema = flag
                             if (not isinstance(exc, Exception) or _is_ingest_busy_error(exc)
-                                    or isinstance(exc, _SqliteSavepointError) or not conn.in_transaction):
+                                    or isinstance(exc, _SqliteSavepointError) or store._ingest_transaction_lost(conn)):
                                 raise
                             delta["ledger.rebind_failed"] += 1
                             rebind_ok = False
@@ -9018,9 +9567,10 @@ class LCMEngine(
                     ingest_ledger.update_store_mark(conn, lineage, target)
                     delta["ledger.store_mark_advanced"] += 1
         except BaseException as exc:
+            store._ingest_prelock_write_failed(exc)
             store._pending_relation_schema = pending_relation_schema
             if (not isinstance(exc, Exception) or _is_ingest_busy_error(exc)
-                    or isinstance(exc, _SqliteSavepointError) or not conn.in_transaction):
+                    or isinstance(exc, _SqliteSavepointError) or store._ingest_transaction_lost(conn)):
                 raise
             self._ledger_count("ledger.write_failed", exc)
         finally:
@@ -9035,9 +9585,12 @@ class LCMEngine(
 
     def _raise_ingest_busy(self, error, *, store=None):
         store = self._store if store is None else store  # a detached cold tail's own store (#2210)
+        store._ingest_prelock_write_failed(error)
+        store._sync_ingest_prelock()
         if store._transaction_owner.owns_connection(store._conn) and (
             isinstance(error, _SqliteSavepointError) or _is_ingest_busy_error(error, require_code=True)
             or isinstance(error, sqlite3.Error) and not store._conn.in_transaction
+            and not store._ingest_is_prelock()
         ):
             raise error
 
@@ -9384,7 +9937,8 @@ class LCMEngine(
             self._ingest_cursor = self._reconcile_ingest_cursor_from_store(
                 reconcile_messages,
                 allow_session_end_replay_proof=allow_session_end_replay_proof,
-                session_counts=bind_session_counts, uid_fetched=uid_fetched,
+                session_counts=bind_session_counts,
+                **({"uid_fetched": uid_fetched} if uid_recognition else {}),
                 ingest_drop_decisions=ingest_drop_decisions, original_messages=messages,
                 provisional_tool_rewind=provisional_tool_rewind,
             )
@@ -11130,6 +11684,8 @@ class LCMEngine(
                     if condensed is None:
                         break
                     source_tokens, summary_tokens, level = condensed
+            except CondensationPublicationRejected:
+                continue  # the candidate rolled back; check the next depth
             except SummaryResultRejected:
                 result_rejected = True  # #652: the nodes stay on the frontier
                 break
@@ -11265,9 +11821,19 @@ class LCMEngine(
         )
         if self._compaction_is_closing():
             return None
-        self._dag.add_node(
-            condensed_node, escalation_level=level, model=provenance.get("model", "")
-        )
+
+        def validate_sources(conn, node_id):
+            self._dag.validate_condensation_sources(conn, condensed_node, node_id)
+
+        try:
+            self._dag.add_node(
+                condensed_node, before_commit=validate_sources,
+                escalation_level=level, model=provenance.get("model", ""),
+            )
+        except CondensationPublicationRejected as exc:
+            self._condensation_publication_rejections[exc.reason] += 1
+            logger.info("LCM condensation publication rejected: reason=%s", exc.reason)
+            raise
         self._invalidate_rollups_for_published_node(condensed_node)
         if prepared is not None:
             leaf_prep._LEAF_PREP.merge_published(*merge_key, prepared)
@@ -11419,6 +11985,8 @@ class LCMEngine(
                     )
                     if condensed is None:
                         return passes, "shutdown"
+            except CondensationPublicationRejected as exc:
+                return passes, exc.reason  # continue compaction without retrying the stale group
             except SweepBudgetExhausted as exc:
                 return passes, getattr(exc, "reason", "time_budget_exhausted")  # #605: keep a soft stop
             except SummaryResultRejected:
@@ -11754,7 +12322,7 @@ class LCMEngine(
                 # FTS-only anchor under the floor would displace an eligible hit.
                 fts_anchor=False,
                 delivery_unit="hits",
-                delivery_order="score", adjacent_reply=False,
+                delivery_order="score", adjacent_reply=False, later_statements=0, min_sessions=0, session_hints=False, recall_guidance="v1", recency_floor=0.5,
                 snippet_window_hits=0, extra_entries=0,
                 summary_event_time=False,
             )
@@ -11849,7 +12417,7 @@ class LCMEngine(
         return f"<relevant-memories>\n{body}\n</relevant-memories>"
 
     def _without_known_head_copies(
-        self, messages, *, rebuilt_heads=None, recovered_sources=None,
+        self, messages, *, resolve_uids=False, rebuilt_heads=None, recovered_sources=None,
         project_carriers=False, preserve_carriers=False, summary_node_ids=(), leading_messages=(),
         oversized_carrier_budget=None, carrier_sources=None, budget_head_ids=(),
         discard_leading_assistant_witnesses=False,
@@ -11873,12 +12441,16 @@ class LCMEngine(
                 stored = self._store.get(row["store_id"])
                 if stored and stored["session_id"] != row["session_id"]:
                     stored = None
-            elif rebuilt_heads is not None or project_carriers:
+            elif ((resolve_uids or project_carriers) and uid_recognition_enabled(self)
+                  and _valid_uid(row.get("message_uid"))):
+                # Match the complete host view, including the ordering of repeated UIDs.
                 if uid_rows is None:
                     uid_rows = self._host_uid_resolve(messages)
                 stored = uid_rows.get(index)
-                if stored is None:
+                if stored is None and (rebuilt_heads is not None or project_carriers):
                     stored = self._head_copy_at_host_stamp(row, messages)
+            elif rebuilt_heads is not None or project_carriers:
+                stored = self._head_copy_at_host_stamp(row, messages)
                 if stored is None and _valid_uid(uid := row.get("message_uid")) and host_message_uid_mode() == "shadow":
                     stored = self._head_copy_at_shadow_uid(uid, row, messages)
             if (not stored or stored["content"] != content
@@ -11895,13 +12467,14 @@ class LCMEngine(
             prefix_end, source_id, node_ids = parts
             if carrier_sources is not None and source_id is None:
                 # The candidate check replans combined carriers only.
-                if addressed:
+                if addressed or (uid_rows is not None and index in uid_rows):
                     changed = True
                 else:
                     kept.append(row)
                 continue
             if rebuilt_heads is None:
-                if addressed and (source_id is None or not (project_carriers or preserve_carriers)):
+                if ((addressed and (source_id is None or not (project_carriers or preserve_carriers)))
+                        or (resolve_uids and not project_carriers and not preserve_carriers)):
                     changed = True
                     continue
                 if source_id is not None and project_carriers:
@@ -12108,6 +12681,14 @@ class LCMEngine(
         kept[anchor_count:anchor_count] = restored
         return kept, restored
 
+    @staticmethod
+    def _has_independent_api_content(row):
+        api_content = row.get("api_content")
+        content = row.get("content")
+        return api_content is not None and not (
+            isinstance(api_content, str) and isinstance(content, str) and api_content.startswith(content)
+        )
+
     def _head_copy_source_is_visible(
         self, source, messages, uid_rows, *, allow_content_match=False, addressed_carrier=False,
         identity_only=False,
@@ -12172,7 +12753,7 @@ class LCMEngine(
             return True
         if stamped != 1:
             return False
-        matches = self._store.find_rows_by_observed_at(self._conversation_id, [session_id], [stamp], ensure_schema=False)
+        matches = self._store.find_rows_by_observed_at(self._conversation_id, [session_id], [stamp])
         return {row["store_id"] for row in matches if row["role"] == "user" and row["content"] == source["content"]} == {
             source_id,
         }
@@ -12198,7 +12779,7 @@ class LCMEngine(
                and _normalize_observed_at(other.get("timestamp")) == stamp for other in messages) != 1:
             return None
         matches = [stored for stored in self._store.find_rows_by_observed_at(
-            self._conversation_id, [self._session_id], [stamp], ensure_schema=False,
+            self._conversation_id, [self._session_id], [stamp],
         ) if stored["role"] == "user" and stored["content"] == content]
         # An alternate-stamp match projects its stamp onto the result. Prove the
         # copy against the stored occurrence's own stamp.
@@ -12518,7 +13099,7 @@ class LCMEngine(
                 result.append(proactive_msg)
 
         if summary_message is not None and compaction._compaction_binding_check.get()[0] is self:
-            rebuilt_heads = getattr(self._thread_context.foreground_budget, "rebuilt_heads", ())
+            rebuilt_heads = getattr(getattr(self._thread_context, "foreground_budget", None), "replayed_head_parts", ())
             redundant_heads = {
                 id(head) for head in rebuilt_heads
                 if (nodes := self._verified_lcm_summary_prefix(head["content"])[1])
@@ -12789,7 +13370,8 @@ class LCMEngine(
                 tail_selected
                 and tail_selected[0].get("role") == summary_role
             ):
-                source_ids = self._get_store_id_map_for_messages(tail_selected, uid_first=False)
+                source_ids = self._get_store_id_map_for_messages(
+                    tail_selected, **({"uid_first": False} if uid_recognition_enabled(self) else {}))
                 folded_source_store_id = int(
                     source_ids.get(id(tail_selected[0])) or 0
                 )
@@ -12828,14 +13410,6 @@ class LCMEngine(
                 })
         return (generated_context_row, carried_tail, folded_source_store_id,
                 folded_result_index, folded_original_tail, tail_selected)
-
-    @staticmethod
-    def _has_independent_api_content(row):
-        api_content = row.get("api_content")
-        content = row.get("content")
-        return api_content is not None and not (
-            isinstance(api_content, str) and isinstance(content, str) and api_content.startswith(content)
-        )
 
     def _emit_summary_carrier(
         self, summary_message, leading_msg, result, tail_selected, summary_candidate, carried_tail, source_id=None,
@@ -13014,9 +13588,11 @@ class LCMEngine(
         text = next((t for m in reversed(tail_messages) if (t := _visible_reply_text(m))), "")
         if a is None or not kept or a >= start or _visible_reply_text(selection[a]) != text:
             return kept, room, None
-        held = getattr(self._compress_run.store_ids_by_message_id, "held", {})
+        recognize = uid_recognition_enabled(self)
+        held = getattr(self._compress_run.store_ids_by_message_id, "held", {}) if recognize else {}
         ids = self._get_store_id_map_for_messages(
-            selection, uid_first=False, **({"exclude_store_ids": held} if held else {}))
+            selection, **({"uid_first": False} if recognize else {}),
+            **({"exclude_store_ids": held} if held else {}))
         reply_id = int(ids.get(id(selection[a])) or 0)
         if reply_id <= int(self._last_compacted_store_id or 0):
             return kept, room, None
@@ -13056,7 +13632,8 @@ class LCMEngine(
         host_result, host_before = _host_estimate(result), _host_estimate(host_input)
         if host_result is not None and host_before is not None and host_result > host_before:
             return "growth"
-        ids = self._get_store_id_map_for_messages(result, uid_first=False)
+        ids = self._get_store_id_map_for_messages(
+            result, **({"uid_first": False} if uid_recognition_enabled(self) else {}))
         if twin is None or any(int(ids.get(id(m)) or 0) > reply["store_id"] for m in result[:twin]):
             return "postcondition"
         return ""
@@ -13769,7 +14346,7 @@ class LCMEngine(
             message.get("observed_at") if stored else _normalize_observed_at(message.get("timestamp")),
         )
 
-    def _queue_cold_session_tail(self, view, *, session_id, conversation_id, source, error, sidecars_only=False):
+    def _queue_cold_session_tail(self, view, *, session_id, conversation_id, source, error, fallback_lineage=None, sidecars_only=False):
         # Preserve host-only retries when the view cannot contain a recoverable sidecar.
         if sidecars_only and not any(
             row.get("role") == "user" and isinstance(api := row.get("api_content"), str)
@@ -13778,7 +14355,11 @@ class LCMEngine(
             return
         tail = dict(kind="cold", store=self._store, hermes_home=str(self._hermes_home or ""), session_id=session_id,
                     conversation_id=conversation_id, source=source, view=copy.deepcopy(view),
-                    context_window_tokens=self._store.get_context_window_tokens(session_id), sidecars_only=sidecars_only)
+                    context_window_tokens=self._store.get_context_window_tokens(session_id))
+        if sidecars_only:  # Absent means False, so a full cold tail keeps main's shape.
+            tail["sidecars_only"] = True
+        if fallback_lineage is not None:
+            tail["fallback_lineage"] = fallback_lineage
         if not any(self._tail_key(old) == self._tail_key(tail) for old in self._pending_session_tails):
             self._pending_session_tails.append(tail)
             self._ledger_count("ledger.tail.queued.cold." + type(error).__name__)
@@ -13790,7 +14371,7 @@ class LCMEngine(
     def _tail_key(tail):
         if tail.get("kind") == "cold":
             return ("cold", tail.get("sidecars_only", False), tail["store"].db_path, tail["hermes_home"],
-                    tail["session_id"], tail["conversation_id"], tail["view"])
+                    tail["session_id"], tail["conversation_id"], tail["view"], tail.get("fallback_lineage"))
         return (tail.get("kind", "warm"), tail["store"].db_path, *(tail[key] for key in (
             "session_id", "conversation_id", "after_store_id", "messages", "metadata_messages")))
 
@@ -13896,6 +14477,7 @@ class LCMEngine(
                     "AND disposition IN ('stored','migrated','ambiguous')", (lineage, left)).fetchone()[0]
                 ordinals, respace = ingest_ledger.plan_ordinals(ingest_ledger.lineage_ordinals(conn, lineage),
                     [ingest_ledger.Placement(left, right)] * len(ids))
+                store._sync_ingest_prelock()
                 ingest_ledger.apply_respace(conn, lineage, respace)
                 seq = ingest_ledger.next_view_seq(conn)
                 ingest_ledger.insert_bindings(conn, lineage, [dict(ordinal=ordinal, store_id=sid,
@@ -13907,8 +14489,9 @@ class LCMEngine(
             if respace:
                 after_commit.append(lambda: self._ledger_count("ledger.respaced"))
         except BaseException as exc:
+            store._ingest_prelock_write_failed(exc)
             if (not isinstance(exc, Exception) or _is_ingest_busy_error(exc)
-                    or isinstance(exc, _SqliteSavepointError) or not conn.in_transaction):
+                    or isinstance(exc, _SqliteSavepointError) or store._ingest_transaction_lost(conn)):
                 raise
             after_commit.append(lambda exc=exc: self._ledger_count("ledger.write_failed", exc))
 
@@ -13922,10 +14505,12 @@ class LCMEngine(
                                           retry_store=tail["store"])
             return True
         tail.pop("kept_on_conflict", None)
+        if tail["store"]._conn is None:
+            self._ledger_count("ledger.tail.cold_store_unbound")
+            return False
+        if "fallback_lineage" in tail:
+            return self._retry_off_current_fallback(tail)
         if not self._cold_tail_is_bound(tail):
-            if tail["store"]._conn is None:
-                self._ledger_count("ledger.tail.cold_store_unbound")
-                return False
             return self._retry_cold_tail_s3(tail, stamps=True, hermes_home=tail["hermes_home"], deadline=deadline)
         same = (not sibling and tail["session_id"] == self._session_id
                 and _normalize_conversation_id_value(tail["conversation_id"]) ==
@@ -13959,8 +14544,10 @@ class LCMEngine(
                 if conflict is False:
                     self._ledger_count("ledger.tail.cold_scan_capped")
                 if not tail.get("unmatched_warned"):
-                    logger.warning("LCM session-end cold tail conflict scan capped; retry pending" if conflict is False else
-                                   "LCM session-end cold tail conflicting stamp unplaced; retry pending")
+                    self._warn_session_end_unstored(tail["session_id"], tail["view"],
+                        "cold_tail_scan_capped" if conflict is False else "cold_tail_conflicting_stamp_unplaced",
+                        "LCM session-end cold tail conflict scan capped; retry pending" if conflict is False else
+                        "LCM session-end cold tail conflicting stamp unplaced; retry pending")
                     tail["unmatched_warned"] = True
                 return False
             return True
@@ -14084,8 +14671,10 @@ class LCMEngine(
                 if conflict is False:
                     self._ledger_count("ledger.tail.cold_scan_capped")
                 if not tail.get("unmatched_warned"):
-                    logger.warning("LCM session-end cold tail conflict scan capped; retry pending" if conflict is False else
-                                   "LCM session-end cold tail prefix mismatch; retry pending")
+                    self._warn_session_end_unstored(tail["session_id"], tail["view"],
+                        "cold_tail_scan_capped" if conflict is False else "cold_tail_prefix_mismatch",
+                        "LCM session-end cold tail conflict scan capped; retry pending" if conflict is False else
+                        "LCM session-end cold tail prefix mismatch; retry pending")
                     tail["unmatched_warned"] = True
                 return False
             if stored < len(view):
@@ -14099,7 +14688,7 @@ class LCMEngine(
         return True
 
     def _retry_pending_session_tails(self, *, deadline: float | None = None, exiting: bool = False,
-                                     sibling: bool = False) -> None:
+                                     sibling: bool = False, shutdown: bool = False) -> None:
         """Drain under the lifecycle lock, sharing one busy-wait budget."""
         if not self._pending_session_tails:
             return
@@ -14170,7 +14759,8 @@ class LCMEngine(
             if time.monotonic() >= deadline:
                 break
         if exiting:
-            self._warn_unflushed_session_tails("SQLite lock", deadline=deadline)
+            self._warn_unflushed_session_tails("SQLite lock", deadline=deadline,
+                outcome_reason="pending_tail_dropped_at_shutdown" if shutdown else "pending_tail_dropped_at_exit")
         elif not self._pending_session_tails:
             maintenance_scheduler._PENDING_TAIL_ENGINES.discard(self)
 
@@ -14203,7 +14793,8 @@ class LCMEngine(
         return missing + sum(max(0, amount - available[identity]) for (identity, stamp), amount in wanted.items()
                              if stamp is None)
 
-    def _warn_unflushed_session_tails(self, reason: str, *, deadline=None) -> None:
+    def _warn_unflushed_session_tails(self, reason: str, *, deadline=None,
+                                     outcome_reason="pending_tail_dropped_at_exit") -> None:
         counts = {}
         for tail in self._pending_session_tails:
             if tail.get("sidecars_only"):
@@ -14217,6 +14808,9 @@ class LCMEngine(
                     pass  # A still-busy or unreadable store retains the conservative exit count.
                 finally:
                     tail["store"]._write_lock.release()
+            if remaining:
+                self._warn_session_end_unstored(tail["session_id"],
+                    tail["view"] if tail.get("kind") == "cold" else tail["messages"], outcome_reason)
             counts[why] = counts.get(why, 0) + remaining
         for why, remaining in counts.items():
             if not remaining:
@@ -14332,7 +14926,7 @@ class LCMEngine(
             except Exception:
                 logger.warning("LCM shutdown: deferred compaction refusal restore failed", exc_info=True)
         self._retry_pending_session_tails(
-            deadline=deadline, exiting=True,
+            deadline=deadline, exiting=True, shutdown=True,
         )
         self._discard_prepared_leaves()
         self._retire_embedding_maintenance(wait=True)

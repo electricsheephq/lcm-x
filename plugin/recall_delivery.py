@@ -16,12 +16,35 @@ from typing import Any
 
 from .reasoning import resolve_occurrence_time
 from .retrieval_core import _hit_identity
-from .store import _normalize_observed_at
+from .store import _EVENT_TIME_FLOOR, _EVENT_TIME_LATE_TOLERANCE_S, _normalize_observed_at
 
 # Optional time fields the response cap strips before it drops a hit. The
 # summary span keys appear only with ``read_summary_event_time`` (opt-in).
 _EVENT_TIME_KEYS = ("event_time", "event_time_source", "time_uncertain",
                     "event_time_start", "event_time_end")
+
+
+def _message_event_time(row: dict[str, Any], *, enabled: bool) -> float | None:
+    timestamp = row.get("timestamp")
+    if not enabled:
+        return timestamp
+    observed_at = row.get("observed_at")
+    if (
+        isinstance(observed_at, (int, float))
+        and isinstance(timestamp, (int, float))
+        and _EVENT_TIME_FLOOR <= observed_at <= timestamp + _EVENT_TIME_LATE_TOLERANCE_S
+    ):
+        return observed_at
+    return timestamp
+
+
+def _timestamp_in_window(timestamp: float | None, window: dict[str, float | None]) -> bool:
+    since, until = window["time_from"], window["time_to"]
+    return (
+        timestamp is not None
+        and (since is None or timestamp >= since)
+        and (until is None or timestamp <= until)
+    )
 
 
 def deliver_recall(
@@ -64,15 +87,21 @@ def deliver_recall(
     event_time_fields: Callable[[dict[str, Any] | None], dict[str, str]],
     read_occurrence_source: Callable[[int], tuple[dict, dict | None]],
     rerank_enabled: Callable[[], bool],
+    session_hint: Callable[[dict[str, Any]], str | None] | None = None,
+    guidance_v2: bool = False,
+    session_floor_info: dict[str, Any] | None = None,
     session_delivery: Callable[..., str] | None = None,
+    elapsed_for_answer: Callable[[bool], dict[str, int] | None] | None = None,
     delivery_order: str = "score",
     read_summary_event_time: Callable[..., tuple[dict[int, dict[str, str]], str | None]] | None = None,
     adjacent_reply: list[dict[str, int]] | None = None,
     adjacent_reply_unavailable: str | None = None,
+    place_later: Callable[..., tuple[list, dict, str | None]] | None = None,
     snippet_window_hits: int = 0,
     read_snippet_windows: Callable[..., tuple[dict, str | None]] | None = None,
     extra_entries: int = 0,
     read_extra_entries: Callable[..., tuple[dict, str | None]] | None = None,
+    time_window: dict[str, float | None] | None = None,
     _fit_snippets: bool = True,
 ) -> str:
     """Deliver ranked entries without changing retrieval or host-read policy."""
@@ -178,6 +207,15 @@ def deliver_recall(
         selected_entries = ordered
         diversity_dropped = 0
         answer_ready_content = {}
+    later_statements, later_statements_unavailable = None, None
+    if place_later is not None:
+        later_originals = {_hit_identity(e["hit"]): e for e in selected_entries} if reference_strict else {}
+        selected_entries, later_statements, later_statements_unavailable = place_later(
+            selected_entries, limit=limit, seen_refs=seen_refs, reference_strict=reference_strict, delta_requested=delta_requested,
+            hydrate=hydrate if detail == "answer_ready" else None,
+            rows_by_id=strict_rows if detail == "answer_ready" else None,
+            answer_ready_content=answer_ready_content,
+        )
     snippet_window_content = {}
     snippet_window_skipped = None
     if detail == "snippets" and snippet_window_hits > 0:
@@ -260,6 +298,11 @@ def deliver_recall(
         }
         if hit.get("adjacent_to") is not None:
             item.update(adjacent_to=hit["adjacent_to"], arms=[*arms, "adjacent"])
+        if hit.get("later_statement_of") is not None:
+            item["arms"] = [*arms, "later_statement"]
+        for key in ("later_statement_of", "has_later_statements"):
+            if key in hit:
+                item[key] = hit[key]
         window = snippet_window_content.get(_hit_identity(hit))
         if window is not None:
             item["snippet"] = window["content"]
@@ -280,11 +323,15 @@ def deliver_recall(
             item["store_id"] = hit.get("store_id")
             if hit.get("duplicate_store_ids"):
                 item["duplicate_store_ids"] = hit["duplicate_store_ids"]
+            if "copy_occurrences" in hit:
+                item["copy_occurrences"] = hit["copy_occurrences"]
             if hit.get("chunk_span"):
                 item["chunk_span"] = hit["chunk_span"]
             if _hit_identity(hit) not in answer_ready_content and hit.get("store_id") is not None:
                 item.update(event_time_fields(event_time_rows.get(int(hit.get("store_id") or 0))))
         if detail == "answer_ready":
+            if session_hint and (hint := session_hint(hit)):
+                item["session_hint"] = hint
             item["role"] = hit.get("role")
             item["source"] = hit.get("source") or (
                 "summary" if hit.get("kind") == "summary" else ""
@@ -367,7 +414,7 @@ def deliver_recall(
             len(json.dumps(item, ensure_ascii=window is not None)) - item_chars
         )
         if reference_strict:
-            strict_selector.deliver(entry)
+            strict_selector.deliver(later_originals.get(_hit_identity(hit), entry) if place_later is not None else entry)
         if (
             hit.get("kind") != "summary"
             and hit.get("store_id") is not None
@@ -419,6 +466,15 @@ def deliver_recall(
         },
         "degraded": degraded,
     }
+    if time_window is not None:
+        response["time_window"] = time_window
+    if session_floor_info is not None:
+        response["provenance"]["session_floor"] = {**session_floor_info, "delivered": _sessions(hits_out)}
+    if later_statements is not None:
+        response["provenance"]["later_statements"] = later_statements
+        _refresh_later_statements(response)
+    if later_statements_unavailable is not None:
+        response["provenance"]["later_statements_unavailable"] = later_statements_unavailable
     if adjacent_reply and detail != "answer_ready":
         # Snippets hits are final here; answer_ready publishes after fitting.
         receipts = _delivered_adjacent_receipts(hits_out, adjacent_reply)
@@ -454,6 +510,8 @@ def deliver_recall(
         response["provenance"]["summary_event_time_unavailable"] = summary_event_time_unavailable
     if snippet_window_skipped is not None:
         response["snippet_window_skipped"] = snippet_window_skipped
+    if elapsed_for_answer is not None and (elapsed := elapsed_for_answer(timed_out)) is not None:
+        response["provenance"]["elapsed_ms"] = elapsed
     if detail == "snippets" and _fit_snippets and response_cap_truncated:
         response["response_cap_truncated"] = True
     if detail == "snippets" and _fit_snippets and (
@@ -465,6 +523,9 @@ def deliver_recall(
         # to a fixed point; windows retain main's time-marker budget and fit order.
         def encoded_size(payload=response) -> int:
             survivors, provenance = payload["hits"], payload["provenance"]
+            if "session_floor" in provenance:
+                provenance["session_floor"]["delivered"] = _sessions(survivors)
+            _refresh_later_statements(payload)
             if adjacent_reply:
                 provenance.pop("adjacent_reply", None)
                 receipts = _delivered_adjacent_receipts(survivors, adjacent_reply)
@@ -530,6 +591,10 @@ def deliver_recall(
                 strict_selector.unreferenced_dropped
             )
             expansion["unreferenced_omitted_count"] = unreferenced_omitted
+            if session_hint:
+                for lead in summary_leads:
+                    if hint := session_hint(lead):
+                        lead["session_hint"] = hint
             expansion["summary_leads"] = summary_leads
             expansion["reference_policy"] = (
                 "every delivered hit publishes the (store_id, content_offset, "
@@ -540,6 +605,9 @@ def deliver_recall(
                 "source messages beneath them, and the nodes themselves come "
                 "back here as non-evidence drill-down leads"
             )
+        if guidance_v2:
+            expansion.update(sessions_delivered=_sessions(hits_out),
+                             sessions_in_pool=_sessions([e["hit"] for e in ordered] + hits_out))
         response["detail"] = detail
         response["provenance"]["detail"] = detail
         response["provenance"]["answer_ready"] = expansion
@@ -565,6 +633,7 @@ def deliver_recall(
             response_char_cap=response_char_cap, expansion=expansion,
             delta_requested=delta_requested, arm_hits=arm_hits,
             adjacent_reply=adjacent_reply,
+            ranked_hits=[e["hit"] for e in ordered] if guidance_v2 else None,
         )
         if delivery_order != "time":
             return encoded
@@ -636,8 +705,11 @@ def deliver_recall(
                     response.pop("extra_entries_skipped")
             else:
                 hits_out.extend(extras)
-                while len(hits_out) > limit and len(json.dumps(response)) > response_char_cap:
+                while len(hits_out) > limit:
+                    if len(json.dumps(response)) <= response_char_cap:
+                        break
                     hits_out.pop()
+            # Extras are not window hits: session_floor.delivered keeps the full-hit count.
             return json.dumps(response)
     return marked
 
@@ -651,12 +723,14 @@ def _fit_answer_ready_response(
     delta_requested: bool,
     arm_hits: dict[str, list[dict[str, Any]]],
     adjacent_reply: list[dict[str, int]] | None = None,
+    ranked_hits: list[dict[str, Any]] | None = None,
 ) -> str:
     anchor_fired = bool(fts_anchor_info and fts_anchor_info.get("fired"))
     if anchor_fired:
         # Size the cap check with the widest value (``false``) so the final
         # recompute below can never grow the encoded response past the cap.
         fts_anchor_info["delivered"] = False
+    _refresh_later_statements(response)
     encoded = json.dumps(response, ensure_ascii=False)
     event_time_marker_deferred: str | None = None
     if len(encoded) > response_char_cap:
@@ -677,9 +751,16 @@ def _fit_answer_ready_response(
             expansion["summary_leads"].pop()
         response["total_results"] = len(response["hits"])
         expansion["response_truncated"] = True
+        _refresh_later_statements(response)
+        if "session_floor" in response["provenance"]:
+            response["provenance"]["session_floor"]["delivered"] = _sessions(response["hits"])
         expansion["expanded_hit_count"] = sum(
             "content" in hit for hit in response["hits"]
         )
+        if "sessions_delivered" in expansion:
+            expansion["sessions_delivered"] = _sessions(response["hits"])
+            # The pool is the ranked sessions plus delivered children that survived fitting.
+            expansion["sessions_in_pool"] = _sessions((ranked_hits or []) + response["hits"])
         encoded = json.dumps(response, ensure_ascii=False)
     if event_time_marker_deferred is not None:
         # Put the marker back with its original reason, only if it fits.
@@ -732,6 +813,23 @@ def _fit_answer_ready_response(
             response["provenance"]["adjacent_reply"] = receipts
             encoded = marked_encoded
     return encoded
+
+
+def _refresh_later_statements(response):
+    info = response["provenance"].get("later_statements")
+    if info is None:
+        return
+    hits = response["hits"]
+    by_id = {h.get("store_id"): h for h in hits if h.get("kind") != "summary"}
+    for hit in hits:
+        links = [sid for sid in hit.get("has_later_statements", []) if sid in by_id
+                 and by_id[sid].get("later_statement_of") == hit.get("store_id")]
+        if "has_later_statements" in hit:
+            if links:
+                hit["has_later_statements"] = links
+            else:
+                hit.pop("has_later_statements")
+    info["delivered"] = sum("later_statement_of" in h for h in hits)
 
 
 def _delivered_adjacent_receipts(
@@ -883,3 +981,7 @@ def _fts_anchor_delivered(
 # The opt-in empty-envelope call must not re-enter observer wrappers installed
 # on deliver_recall (FMP observes the real tools.py caller's effective K caps).
 _deliver_hits = deliver_recall
+
+
+def _sessions(hits: list[dict[str, Any]]) -> int:
+    return len({h.get("session_id") for h in hits} - {None, ""})

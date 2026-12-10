@@ -21,6 +21,14 @@ def _head_copy_shape_sql(prefix=""):
     )
 
 
+def _has_observed_at(conn) -> bool:
+    """Read-only views can open a layout that predates the observation column (#3337); without it nothing is stamped."""
+    try:
+        return any(column[1] == "observed_at" for column in conn.execute("PRAGMA table_info(messages)"))
+    except sqlite3.Error:
+        return True
+
+
 def _read_head_copy_candidates(conn, sql, args):
     try:
         return conn.execute(sql, args)
@@ -92,16 +100,17 @@ def _verify_marked_head_copy(conn, row) -> tuple[int, int | None, list[int]] | N
     return None
 
 
-def _carrier_remainder_source(conn, row, remainder, node_ids, predecessors) -> int | None:
+def _carrier_remainder_source(conn, row, remainder, node_ids, predecessors):
     if not {"observed_at", "conversation_id", "tool_call_id", "tool_calls", "tool_name"} <= row.keys():
         return None
     stamp = row["observed_at"]
     conversation = (row["conversation_id"] or "").strip()
     sessions = [row["session_id"], *predecessors()]
+    stamped_sql, stamp_args = ("observed_at=?", (stamp,)) if _has_observed_at(conn) else ("NULL", ())
     matches = [(store_id, session_id, same_stamp) for store_id, session_id, same_stamp, prior_conv in conn.execute(
-        "SELECT store_id, session_id, observed_at=?, conversation_id FROM messages "
+        f"SELECT store_id, session_id, {stamped_sql}, conversation_id FROM messages "
         f"WHERE session_id IN ({','.join('?' * len(sessions))}) AND store_id<? AND role='user' AND content=?",
-        (stamp, *sessions, row["store_id"], remainder),
+        (*stamp_args, *sessions, row["store_id"], remainder),
     ) if (prior_conv or "").strip() in ("", conversation)]
     if not matches:
         return None
@@ -180,7 +189,7 @@ def known_head_copies_in_rows(conn, rows) -> set[int]:
         conn, "SELECT DISTINCT store_id FROM message_relations WHERE kind='generated_unproven' "
         "AND store_id IN (SELECT value FROM json_each(?))", (json.dumps(list(candidates)),)
     )
-    return ({store_id for (store_id,) in marked if _verify_marked_head_copy(conn, candidates[store_id]) is not None}
+    return ({store_id for (store_id,) in marked if _verify_marked_head_copy(conn, candidates[store_id])}
             if marked is not None else set())
 
 
@@ -193,7 +202,8 @@ def known_head_copy_ids(conn, session_id=None, *, store_ids=None) -> set[int]:
     candidates = _read_head_copy_candidates(
         conn,
         "SELECT DISTINCT m.store_id, m.session_id, m.conversation_id, m.role, m.content, "
-        "m.tool_call_id, m.tool_calls, m.tool_name, m.observed_at "
+        "m.tool_call_id, m.tool_calls, m.tool_name, "
+        f"{'m.observed_at' if _has_observed_at(conn) else 'NULL AS observed_at'} "
         "FROM message_relations r JOIN messages m USING (store_id) "
         f"WHERE r.kind='generated_unproven' AND {_head_copy_shape_sql('m.')} {session_filter} {id_filter}", args
     )
@@ -201,7 +211,7 @@ def known_head_copy_ids(conn, session_id=None, *, store_ids=None) -> set[int]:
         return set()
     columns = [column[0] for column in candidates.description]
     return {row["store_id"] for raw in candidates if _head_copy_candidate(row := dict(zip(columns, raw)))
-            and _verify_marked_head_copy(conn, row) is not None}
+            and _verify_marked_head_copy(conn, row)}
 
 
 def exclude_head_copies(where, args, copies, column="store_id"):

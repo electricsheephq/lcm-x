@@ -21,7 +21,6 @@ import logging
 import sqlite3
 import sys
 import time
-from threading import get_ident
 from collections import Counter
 from contextlib import contextmanager, suppress
 from contextvars import ContextVar
@@ -30,6 +29,7 @@ from decimal import Decimal
 from functools import lru_cache, partial, wraps
 from inspect import signature
 from itertools import zip_longest
+from threading import get_ident
 from types import SimpleNamespace
 from typing import Any, Callable, Dict, List, Literal, Optional
 
@@ -112,11 +112,10 @@ _THRESHOLD_FULL_SWEEP_PARTIAL_STOP_REASONS = frozenset({
     "condensation_error",
     "condensation_no_progress",
     "no_same_depth_condensation_group",
+    "source_missing",
+    "source_wrong_depth",
+    "source_already_claimed",
 })
-
-
-# The owner guard's refusal: the caller gets its own list back, never the canonical copy (#2783 on this tree).
-_OWNER_REFUSED = object()
 
 
 def _has_embedded_payload_marker(content):
@@ -130,44 +129,6 @@ def _has_embedded_payload_marker(content):
                 and _part_type(content) in _TEXT_PART_TYPES):
             content = content.get("text")
     return not (isinstance(content, str) and _is_standalone_externalized_placeholder(content))
-
-
-def _counted_compaction(operation):
-    """Keep connections live through the entire pass, including its finalizers."""
-    @wraps(operation)
-    def counted(self, messages, *args, **kwargs):
-        with self._compaction_gate:
-            if self._compaction_closing:
-                return messages
-            self._compaction_inflight += 1
-        raw = messages
-        try:
-            messages, host_view = self._canonical_host_view(messages)
-        except Exception as exc:
-            # On this line canonicalization precedes foreground admission, even on errors.
-            if self._config.turn_start_defer_ceiling:
-                self._maybe_reclassify_late_auxiliary_before_compaction_write()
-                with self._bypass_compression_binding() as bypassed, self._compaction_gate:
-                    if not bypassed and self._compress_owner in (None, get_ident()):
-                        self._clear_turn_start_defer_phase()
-            self._last_compression_status = "error"
-            self._record_ingest_failure("compress", exc)
-            return messages
-        else:
-            # This call's generated pairs win over a caller-supplied keyword: they match the copy made here.
-            result = operation(self, messages, *args, **{**kwargs, **host_view})
-            return raw if result is _OWNER_REFUSED else result
-        finally:
-            with self._compaction_gate:
-                self._compaction_inflight -= 1
-                self._compaction_gate.notify_all()
-    return counted
-
-
-@dataclass
-class _CompactionUidDropState(_UidDropState):
-    adopt_before_stop: bool = False
-    drop_stage_reached: bool = False
 
 
 _PROGRESS_FIELDS = ("role", "content", "tool_call_id", "tool_calls")
@@ -228,6 +189,12 @@ def _reports_progress(operation):
 
 
 @dataclass
+class _CompactionUidDropState(_UidDropState):
+    adopt_before_stop: bool = False
+    drop_stage_reached: bool = False
+
+
+@dataclass
 class _CompressionState:
     """Per-invocation phase results; engine-owned state stays on the engine."""
 
@@ -241,7 +208,8 @@ class _CompressionState:
     force_overflow: bool = False
     recovery_assembly_cap: Optional[int] = None
     working_messages: List[Dict[str, Any]] = field(default_factory=list)
-    rebuilt_heads: List[Dict[str, Any]] = field(default_factory=list)
+    replayed_head_parts: List[Dict[str, Any]] = field(default_factory=list)
+    synthesized_head_ids: set[int] = field(default_factory=set)
     ingest_cleanup_changed_active_context: bool = False
     fit_would_strand: bool = False
     anchor_source_messages: List[Dict[str, Any]] = field(default_factory=list)
@@ -862,9 +830,10 @@ class CompactionMixin:
         so the pressure-yield gate judges tail blockage from the numbers the
         compaction pass would actually see.
         """
-        rebuilt_heads, carrier_sources, recovered_sources = [], {}, []
+        replayed_head_parts, carrier_sources, recovered_sources = [], {}, []
         messages = self._without_known_head_copies(
-            messages, rebuilt_heads=rebuilt_heads, carrier_sources=carrier_sources, recovered_sources=recovered_sources,
+            messages, resolve_uids=True, rebuilt_heads=replayed_head_parts,
+            carrier_sources=carrier_sources, recovered_sources=recovered_sources,
         )
         if not messages:
             return False, "empty message list", 0
@@ -876,7 +845,7 @@ class CompactionMixin:
         candidate_start = leading_anchor_count
         if carrier_sources:
             # Compress skips only the leading scaffold before selecting a leaf.
-            head_ids = {id(head) for head in rebuilt_heads}
+            head_ids = {id(head) for head in replayed_head_parts}
             while candidate_start < fresh_tail_start:
                 row = messages[candidate_start]
                 if id(row) not in head_ids and not self._is_replayed_context_scaffold_message(row):
@@ -1020,49 +989,70 @@ class CompactionMixin:
             self._compress_owner = None
 
     @_reports_progress
-    @_counted_compaction
     def compress(self, messages: List[Dict[str, Any]],
                  current_tokens: int = None,
                  focus_topic: Optional[str] = None,
                  force: bool = False,
-                 bypass_cooldown: bool = False, *, host_pairs=(), _lcm_admission=None) -> List[Dict[str, Any]]:
+                 bypass_cooldown: bool = False, *, host_pairs=(), caller_messages=None, _lcm_admission=None) -> List[Dict[str, Any]]:
         """Run compaction and leave a terminal public status on every failure. ``bypass_cooldown`` is the
         host's mark of a recovery attempt (#608): the returned list fits under the compaction threshold."""
-        if self._compaction_is_closing():
-            return messages
-        self._maybe_reclassify_late_auxiliary_before_compaction_write()
-        with self._bypass_compression_binding() as bypassed:
-            if _lcm_admission is not None:
-                _lcm_admission.append(bypassed)
-            if bypassed:
-                handle = self._emission_handle
-                if handle is not None and handle.session_id == self._bypass_lcm_session_id():
-                    self._emission_handle = None
-                # #1931: store a delegated child's rows before the host rewrites its view.
-                return self._compress_delegate_child_bypassed(messages, current_tokens, focus_topic, force)
         caller = get_ident()
+        # Bypass detection can inspect the auxiliary registry. Keep it outside the compaction gate.
+        owned = not self._bypasses_lcm_context_management()
         with self._compaction_gate:
-            if not self._claim_compress_owner(caller):
-                return _OWNER_REFUSED
-            if not (self._compress_refusal or {}).get("refused"):
+            if self._compaction_closing or (owned and not self._claim_compress_owner(caller)):
+                return messages
+            if owned and not (getattr(self, "_compress_refusal", None) or {}).get("refused"):
                 self._compress_refusal = None
+            self._compaction_inflight += 1
         try:
-            # Inside the try whose finally releases the owner, as on main: a raise here cannot leak the owner.
-            self._clear_turn_start_defer_phase()
+            self._maybe_reclassify_late_auxiliary_before_compaction_write()
+            with self._bypass_compression_binding() as bypassed:
+                if _lcm_admission is not None:
+                    _lcm_admission.append(bypassed)
+                if not bypassed:
+                    if not owned:  # A bypass may have ended while the call was preparing.
+                        with self._compaction_gate:
+                            owned = self._claim_compress_owner(caller)
+                            if not owned:
+                                return messages
+                    # Clear at foreground pass entry so even an early exit drops deferral for the host's overflow recheck.
+                    self._turn_start_defer_mid_turn_id = None
+                    self._end_turn_start_defer_episode()
+                caller_messages = messages
+                try:
+                    messages, host_view = self._canonical_host_view(caller_messages)
+                except Exception as exc:
+                    self._last_compression_status = "error"
+                    self._record_ingest_failure("compress", exc)
+                    return caller_messages
+                # Generated pairs match the copy made here and take precedence.
+                host_pairs = host_view.get("host_pairs", host_pairs)
+                if self._compaction_is_closing():
+                    return messages
+                if bypassed:
+                    if owned:  # First-ingest reclassification found a late auxiliary caller.
+                        with self._compaction_gate:
+                            self._release_compress_owner()
+                            owned = False
+                    handle = self._emission_handle
+                    if handle is not None and handle.session_id == self._bypass_lcm_session_id():
+                        self._emission_handle = None
+                    # #1931: store a delegated child's rows before the host rewrites its view.
+                    return self._compress_delegate_child_bypassed(messages, current_tokens, focus_topic, force)
             return self._compress_owned(messages, current_tokens, focus_topic, force, bypass_cooldown,
-                                        **({"host_pairs": host_pairs} if host_pairs else {}))
+                                        host_pairs=host_pairs, caller_messages=caller_messages)
         finally:
+            # Keep the store open and the owner held through the pass's finalizers.
             with self._compaction_gate:
-                self._release_compress_owner()
-
-    def _clear_turn_start_defer_phase(self) -> None:
-        # A foreground pass reopens the gate for the host's overflow recheck.
-        self._turn_start_defer_mid_turn_id = None
-        self._end_turn_start_defer_episode()
+                if owned:
+                    self._release_compress_owner()
+                self._compaction_inflight -= 1
+                self._compaction_gate.notify_all()
 
     @_uid_recognition_pass
-    def _compress_owned(self, messages, current_tokens, focus_topic, force, bypass_cooldown, *, host_pairs=()):
-        uid_binding = self._uid_recognition_binding() if uid_recognition_enabled(self) else None
+    def _compress_owned(self, messages, current_tokens, focus_topic, force, bypass_cooldown, *,
+                        host_pairs, caller_messages):
         handle = self._emission_handle
         if handle is not None and handle.session_id == self._session_id:
             self._emission_handle = None
@@ -1090,11 +1080,12 @@ class CompactionMixin:
         # map must too, or a later ingest can match a reused address and store a carried ignored placeholder.
         store_id_scope = self._compress_run.preserve_store_ids()
         store_id_scope.__enter__()
+        uid_binding = self._uid_recognition_binding() if uid_recognition_enabled(self) else None
+        binding_scope = _compaction_binding_check.set((self, binding_changed))
         uid_drop_scope = _UID_DROP_INPUT.set(
             _CompactionUidDropState(self, [], uid_binding) if uid_binding is not None else None
         )
         copy_sources_scope = _UID_COPY_SOURCES.set({} if uid_binding is not None else None)
-        binding_scope = _compaction_binding_check.set((self, binding_changed))
         try:
             budget.pre_leaf = PhaseSqlTrace()  # #1127: timed until the first leaf call, or the stop before one
             budget.pre_leaf.install([(self._store, "_conn"), (self._store, "_write_lock"), (self._dag, "_conn"),
@@ -1156,7 +1147,7 @@ class CompactionMixin:
                     if reset is not None:
                         reset.finish()
             if uid_binding is None and binding_changed():  # #2851: main's place when the uid mode is not active
-                return messages
+                return caller_messages
             if self._compaction_is_closing():
                 self._stop_pass_for_shutdown()
                 returned = messages
@@ -1164,32 +1155,36 @@ class CompactionMixin:
             occurrences = self._compress_occurrences
             self._compress_occurrences = None
             scope = _UID_DROP_INPUT.get()
-            restore_trimmed = False
             guarded_restore = stubbed_guard_restore = None
-            if budget.leaves and scope is not None:
-                if scope.matches_binding():
+            if scope is not None and scope.matches_binding():
+                restore_trimmed = False
+                if budget.leaves:
                     guarded = self._guard_uid_covered_drop(result)
                     restore_trimmed = scope.uid_trimmed and guarded is not result
                     if restore_trimmed:
                         guarded_restore = guarded
                     result = guarded
-            # The stub-first fallback assembles from pre-trim rows, as the ratio-0 immediate exit does.
-            elif scope is not None and scope.uid_trimmed and result is not messages and not self._stub_first_exit_now:
-                restore_trimmed = True
-            if restore_trimmed:
-                result = self._sanitize_active_context_messages(
-                    scope.before,
-                    insert_missing_tool_stubs=guarded_restore is not None or self._uid_restore_needs_tool_stubs(
-                        scope, adopt_before_stop=False, occurrences=occurrences,
-                    ),
-                )
-                if guarded_restore is not None:
-                    stubbed_guard_restore = result
-                if scope.matches_binding():
-                    self._ingest_cursor = len(result)
-                    self._compress_host_rows_consumed = 0
+                    if binding_changed():
+                        return caller_messages
+                # The stub-first fallback assembles from pre-trim rows, as the ratio-0 immediate exit does.
+                elif scope.uid_trimmed and result is not messages and not self._stub_first_exit_now:
+                    restore_trimmed = True
+                if restore_trimmed:
+                    result = self._sanitize_active_context_messages(
+                        scope.before,
+                        insert_missing_tool_stubs=guarded_restore is not None or self._uid_restore_needs_tool_stubs(
+                            scope, adopt_before_stop=False, occurrences=occurrences,
+                        ),
+                    )
+                    if binding_changed():
+                        return caller_messages
+                    if guarded_restore is not None:
+                        stubbed_guard_restore = result
+                    if scope.matches_binding():
+                        self._ingest_cursor = len(result)
+                        self._compress_host_rows_consumed = 0
             if uid_binding is not None and binding_changed():  # #2851: under the uid mode, after its block above
-                return messages
+                return caller_messages
             if (
                 isinstance(result, list)
                 and result is not messages
@@ -1231,7 +1226,7 @@ class CompactionMixin:
             result = fit(result, **({"refit_without_omission": refit_without_omission}
                                    if getattr(budget, "escape_omission", None) else {}))
             if binding_changed():
-                return messages
+                return caller_messages
             comparison = guarded_restore if guarded_restore is not None and result is stubbed_guard_restore else result
             hidden_only = (budget.leaves >= 1 and self._compress_host_rows_consumed == 0
                            and len(comparison) >= len(messages)
@@ -1262,7 +1257,7 @@ class CompactionMixin:
                     and self._last_compression_status != "error" and len(result) >= len(messages)) and (
                     count_messages_tokens(result) >= count_messages_tokens(messages))
             if binding_changed():
-                return messages
+                return caller_messages
             if self._compaction_is_closing():
                 self._stop_pass_for_shutdown()
                 returned = messages
@@ -1299,7 +1294,7 @@ class CompactionMixin:
         except BaseException as exc:
             if binding_changed():
                 if isinstance(exc, Exception):
-                    return messages
+                    return caller_messages
                 raise
             self._compress_occurrences = None
             if isinstance(exc, Exception) and self._compaction_is_closing():
@@ -1329,7 +1324,7 @@ class CompactionMixin:
                     logger.debug("LCM survival fit after a compress exception failed", exc_info=True)
                     fitted = messages
                 if binding_changed():
-                    return messages
+                    return caller_messages
                 if fitted is not messages:
                     exit_capture = self._bind_survival_fit_emission(messages, fitted)  # #1000: no proof on this path
                     self._host_uid_record_engine(fitted)
@@ -1396,9 +1391,9 @@ class CompactionMixin:
             finally:
                 if thread_context is not None:
                     thread_context.compress_refusal = outer_refusal
-                _compaction_binding_check.reset(binding_scope)
                 _UID_COPY_SOURCES.reset(copy_sources_scope)
                 _UID_DROP_INPUT.reset(uid_drop_scope)
+                _compaction_binding_check.reset(binding_scope)
                 store_id_scope.__exit__(None, None, None)  # #2344: last, even if the cleanup above raises
 
     def _compress_bypassed(self, messages, current_tokens, focus_topic, force):
@@ -1645,9 +1640,11 @@ class CompactionMixin:
             self._carry_prior_emissions(messages, result, emissions, emission_binding)
             # The output's rows map through THIS proof's emissions (A3), never a DAG-shaped strip (F1).
             occurrences, _v4 = self._replay_occurrences(result, {"version": 4, **emission_binding, "emissions": emissions})
-            held = getattr(self._compress_run.store_ids_by_message_id, "held", {})
+            recognize = uid_recognition_enabled(self)
+            held = getattr(self._compress_run.store_ids_by_message_id, "held", {}) if recognize else {}
             store_ids = self._get_store_id_map_for_messages(
-                result, occurrences, uid_first=False, **({"exclude_store_ids": held} if held else {}))
+                result, occurrences, **({"uid_first": False} if recognize else {}),
+                **({"exclude_store_ids": held} if held else {}))
             carried_rows = self._store.get_batch(sorted({store_ids[id(m)] for m in result if id(m) in store_ids}))
             proof = {
                 "version": _COMPACTION_COMMIT_PROOF_VERSION,
@@ -1911,7 +1908,8 @@ class CompactionMixin:
         emissions: list = []
         self._carry_prior_emissions(messages, messages, emissions, emission_binding)
         occurrences, _v4 = self._replay_occurrences(messages, {"version": 4, **emission_binding, "emissions": emissions})
-        store_ids = self._get_store_id_map_for_messages(messages, occurrences, uid_first=False)
+        store_ids = self._get_store_id_map_for_messages(
+            messages, occurrences, **({"uid_first": False} if uid_recognition_enabled(self) else {}))
         carried_rows = self._store.get_batch(sorted({store_ids[id(m)] for m in messages if id(m) in store_ids}))
         output = [self._proof_replay_identity(m, strip_carrier=False) for m in messages]
         for item in emissions:
@@ -3355,9 +3353,10 @@ class CompactionMixin:
             return "return", messages
         self._snapshot_compression_input(getattr(self._thread_context, "compress_refusal", None))
         self._note_deadline_after_ingest(state)
+        replay_messages = state.working_messages
         recovered_sources = []
         state.working_messages = self._without_known_head_copies(
-            state.working_messages, rebuilt_heads=state.rebuilt_heads,
+            replay_messages, resolve_uids=True, rebuilt_heads=state.replayed_head_parts,
             recovered_sources=recovered_sources,
         )
         recovered_rows = getattr(self._thread_context, "recovered_head_copy_rows", None)
@@ -3370,14 +3369,19 @@ class CompactionMixin:
                 source for source, _ in recovered_sources
                 if source["session_id"] != self._session_id and self._identity_anchor_owned(source, prior_carry)
             )
-        if state.rebuilt_heads:
-            state.budget.rebuilt_heads = state.rebuilt_heads
-        # A cleanup-only return can emit the rebuilt head without assembly.
-        for head in state.rebuilt_heads:
-            self._pending_emission_candidates.append({
-                "kind": "summary", "span": head["content"], "full_identity": _emission_identity(head),
-                "row": head, "rebuilt_head": True,
-            })
+        if state.replayed_head_parts:
+            budget = getattr(self._thread_context, "foreground_budget", None)
+            if budget is not None:
+                budget.replayed_head_parts = state.replayed_head_parts
+            replay_ids = {id(row) for row in replay_messages}
+            state.synthesized_head_ids = {id(row) for row in state.replayed_head_parts} - replay_ids
+            # A cleanup-only return can emit the reconstructed head without
+            # assembly. Bind that exact occurrence for the next host replay.
+            self._pending_emission_candidates = [
+                *getattr(self, "_pending_emission_candidates", ()),
+                *({"kind": "summary", "span": row["content"], "full_identity": _emission_identity(row), "row": row}
+                  for row in state.replayed_head_parts),
+            ]
         if self._stuck_window_reset_enabled:
             state.window_reset_input = (state.working_messages, messages, host_pairs)
             if _compaction_binding_check.get()[0] is self:
@@ -3547,7 +3551,7 @@ class CompactionMixin:
         )
         state.anchor_source_messages = list(state.working_messages)
         state.pressure_messages = (
-            messages if not state.rebuilt_heads and len(messages) == len(state.working_messages)
+            messages if not state.replayed_head_parts and len(messages) == len(state.working_messages)
             else state.working_messages
         )
         state.estimated_active_tokens = (
@@ -3872,17 +3876,13 @@ class CompactionMixin:
             return "break", None
 
         leaf.candidate_start = leaf.leading_anchor_count
-        rebuilt_head_ids = {id(head) for head in state.rebuilt_heads}
-        while leaf.candidate_start < leaf.fresh_tail_start:
-            row = state.working_messages[leaf.candidate_start]
-            if id(row) not in rebuilt_head_ids:
-                scaffold = (
-                    self._is_replayed_context_scaffold_message(row)
-                    if self._compress_occurrences is None  # no v4 proof in force: the rc4 contract
-                    else self._compress_occurrences.get(id(row), (None, ()))[1] is None
-                )
-                if not scaffold:
-                    break
+        replayed_head_ids = {id(row) for row in state.replayed_head_parts}
+        while leaf.candidate_start < leaf.fresh_tail_start and (
+            id(row := state.working_messages[leaf.candidate_start]) in replayed_head_ids
+            or (self._is_replayed_context_scaffold_message(row)
+                if self._compress_occurrences is None  # no v4 proof in force: the rc4 contract
+                else self._compress_occurrences.get(id(row), (None, ()))[1] is None)
+        ):
             leaf.candidate_start += 1
         # #457: a retry replays rows a cancelled attempt already committed; drop
         # those with the scaffold, keeping any row committed lineage does not hold.
@@ -3900,7 +3900,7 @@ class CompactionMixin:
                     scope.drop_stage_reached = False
                 return "break", None
             if ((scope := _UID_DROP_INPUT.get()) is not None and scope.owner is self and scope.before
-                    and scope.matches_binding()):
+                    and scope.matches_binding() and not self._compress_binding_changed()):
                 working, start = state.working_messages, leaf.candidate_start
                 scaffold = {i for i in resumed if leaf.leading_anchor_count <= i < leaf.fresh_tail_start
                             and self._host_uid_whole_scaffold(working[i], allow_task_list=False)}
@@ -3937,12 +3937,10 @@ class CompactionMixin:
             state.no_call_only, adopt_before_stop = True, False
         if drops:
             scaffold = state.working_messages[leaf.leading_anchor_count:leaf.candidate_start]
-            if rebuilt_head_ids:
-                # An in-view head reused during rebuilding can still have a durable row.
-                replay_ids = {id(row) for row in state.replay_messages}
-                synthesized_head_ids = rebuilt_head_ids - replay_ids
-                scaffold = [row for row in scaffold if id(row) not in synthesized_head_ids]
-            if scaffold or not rebuilt_head_ids:
+            if state.synthesized_head_ids:
+                # Only a synthesized head has no durable row to exclude.
+                scaffold = [row for row in scaffold if id(row) not in state.synthesized_head_ids]
+            if scaffold or not replayed_head_ids:
                 leaf.publication_excluded_store_ids.extend(self._get_store_ids_for_messages(scaffold))
             state.dropped_replayed_scaffold_messages = True
             state.working_messages = [message for index, message in enumerate(state.working_messages) if index not in drops]
@@ -5470,7 +5468,6 @@ class CompactionMixin:
         estimated_active_tokens = state.estimated_active_tokens
         pre_leaf_condensation_passes = state.pre_leaf_condensation_passes
         pre_leaf_condensation_reason = state.pre_leaf_condensation_reason
-        max_leaf_passes = state.max_leaf_passes
         pre_promotion_messages = working_messages
 
         def condense_before_foreground():
@@ -5490,8 +5487,8 @@ class CompactionMixin:
             pre_leaf_condensation_reason = state.pre_leaf_condensation_reason
             return action, result
 
-        if ((scope := _UID_DROP_INPUT.get()) is not None and scope.owner is self
-                and scope.matches_binding() and uid_recognition_enabled(self)
+        if ((scope := _UID_DROP_INPUT.get()) is not None and scope.owner is self and scope.matches_binding()
+                and not self._compress_binding_changed() and uid_recognition_enabled(self)
                 and not (reset is not None and reset.masked)):
             scope.before = working_messages
             trimmed = self._drop_uid_covered_live_rows(working_messages)
@@ -5499,6 +5496,7 @@ class CompactionMixin:
                 scope.uid_trimmed = True
                 working_messages = pressure_messages = trimmed
                 dropped_replayed_scaffold_messages = True
+        max_leaf_passes = state.max_leaf_passes
 
         if condensation_pending:
             # A refused first promotion has no publication to carry into the foreground pass.
@@ -5704,10 +5702,10 @@ class CompactionMixin:
                 if action == "return":
                     return result
             except Exception as exc:
-                if leaf_passes or not state.stub_first_fallback:
-                    raise
                 if self._compress_binding_changed():
                     return messages
+                if leaf_passes or not state.stub_first_fallback:
+                    raise
                 # The staged free cuts belong to the old binding after a lifecycle failure.
                 if isinstance(exc, (LifecycleBindingChangedError, LifecyclePublicationConflictError)):
                     return self._fail_open_after_publication_failure(
