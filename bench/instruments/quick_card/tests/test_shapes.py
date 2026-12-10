@@ -103,6 +103,13 @@ def test_head_row_after_a_pass(monkeypatch):
     assert run.real_compactions([{"turn": 3, "leaf_passes": 0, "summary_calls": 0, "prepared_promoted": 0},
                                  {"turn": 5, "leaf_passes": None, "summary_calls": 2},
                                  {"turn": 9, "leaf_passes": 0, "summary_calls": 0, "prepared_promoted": 1}]) == [5, 9]
+    # A pass counts when it stored a summary: an attempted or cut call alone is not a compaction.
+    assert run.real_compactions([
+        {"turn": 11, "sweep_ran": True, "leaf_passes": 0, "condensation_passes": 0, "summary_calls": 2, "summary_calls_cut": 2},
+        {"turn": 12, "leaf_passes": None, "summary_calls": 2, "summary_calls_cut": 2},
+        {"turn": 13, "sweep_ran": True, "leaf_passes": 0, "condensation_passes": 1, "summary_calls": 0},
+        {"turn": 14, "sweep_ran": True, "leaf_passes": 0, "condensation_passes": 0, "summary_calls": 3, "summary_calls_cut": 1},
+    ]) == [13]
 
 
 def test_turns_moves_the_injection_and_the_smoke_caps(monkeypatch, tmp_path):
@@ -246,6 +253,14 @@ def test_drop_row_at_restart_needs_a_warm_up_restart(monkeypatch, tmp_path):
     args = parsed(monkeypatch, tmp_path / "c", "--shape", "aligned", "--restart-after", "5",
                   "--inject", "drop-row-at-restart")
     assert args.restart_after == (5,)
+
+
+def test_kit_restart_form_reaches_the_build_child(monkeypatch, tmp_path):
+    form = ("--shape", "kit", "--restart-form", "unchanged")
+    with pytest.raises(SystemExit):
+        parsed(monkeypatch, tmp_path / "a", *form)  # standalone: no restart would use the form
+    # A two-tree run hands the form to its build child; the parent's score-start restart uses it.
+    assert parsed(monkeypatch, tmp_path / "b", *form, "--build-only").restart_form == "unchanged"
 
 
 @pytest.mark.parametrize("inject", ["drop-row", "change-scored-row"])

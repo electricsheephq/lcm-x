@@ -32,7 +32,7 @@ PREP = {
 }
 SMOKE_GUARDS = {"LCM_BACKGROUND_LEAF_PREP_MAX_CALLS": "64", "LCM_SUMMARY_SPEND_MAX_CALLS": "96"}
 KIT_OVERRIDES = ("database_path", "embeddings_enabled", "large_output_externalization_path")
-REAL_PASS = ("leaf_passes", "summary_calls", "prepared_promoted")
+REAL_PASS = ("leaf_passes", "condensation_passes", "prepared_promoted")
 
 
 def smoke_guards(total=None):
@@ -62,7 +62,15 @@ def head_row(view):
 
 
 def real_compactions(passes):
-    return [p.get("turn") for p in passes if any(p.get(name) or 0 for name in REAL_PASS)]
+    """Turns whose pass stored a summary: a leaf, a merge or a promoted prepared leaf.
+
+    A pass without sweep counts falls back to a summary call that completed; a cut call stored nothing."""
+    def stored(p):
+        if any(p.get(name) or 0 for name in REAL_PASS):
+            return True
+        return not p.get("sweep_ran") and (p.get("summary_calls") or 0) > (p.get("summary_calls_cut") or 0)
+
+    return [p.get("turn") for p in passes if stored(p)]
 
 
 def shape_fields(args, passes, windows):
@@ -621,7 +629,9 @@ def main(argv=None):
     warm_restart = any(turn <= total - args.turns for turn in args.restart_after)
     if args.inject == "drop-row-at-restart" and args.build_tree is None and not warm_restart:
         parser.error("drop-row-at-restart requires a warm-up restart or --build-tree")
-    if args.shape == "kit" and args.restart_form != "kit" and args.build_tree is None and not args.restart_after:
+    # A two-tree run hands the form to its build child; the parent's score-start restart uses it.
+    if (args.shape == "kit" and args.restart_form != "kit" and args.build_tree is None
+            and not args.build_only and not args.restart_after):
         parser.error("--restart-form needs a restart that uses it: the kit's seeded restarts use the kit form")
     if args.shape in scenario.SCREENSHOT_REPLAY and (args.restart_after_given or args.restart_form != "kit"):
         parser.error("the screenshot shapes keep the default restarts and restart form")
