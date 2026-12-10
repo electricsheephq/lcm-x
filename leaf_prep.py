@@ -21,6 +21,7 @@ import copy
 import hashlib
 import json
 import logging
+import math
 import re
 import sqlite3
 import threading
@@ -30,7 +31,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from .config import hermes_auxiliary_compression_max_concurrency
+from .config import LCMConfig, hermes_auxiliary_compression_max_concurrency
 from .dag import SummaryNode
 from .db_bootstrap import select_conversation_range
 from .fresh_tail import resolve_fresh_tail_boundary
@@ -359,6 +360,9 @@ class _LeafPrep:
         # one worker spend guard per profile (Hermes home, store), kept across other profiles' jobs
         self._spend_guards: "OrderedDict[tuple, tuple]" = OrderedDict()
         self._quota_until: dict[tuple[str, str], float] = {}  # same identities as _spend_guards
+        # #3443: (time, window) of each profile's last logged hold; kept across guard eviction, dropped a window later
+        self._held_logged: dict[tuple[str, str], tuple[float, float]] = {}
+        self._job_held = False  # the running job was held back by its own guard (counted once per job)
         self.counters: Counter = Counter()
 
     # -- turn thread ---------------------------------------------------------------------------------------
@@ -537,6 +541,7 @@ class _LeafPrep:
                         "wasted",
                         "failed",
                         "prep_guard_full",
+                        "held_by_spend_guard",
                         "prepared_merges",
                         "published_merges",
                         "dropped_merges",
@@ -613,9 +618,12 @@ class _LeafPrep:
 
     def _guard(self, job: _Job):
         config = job.config
+        window = float(config.background_leaf_prep_window_s)
+        if math.isnan(window) or window == math.inf:  # #3443: never pruned and no backoff: prep would stop for good
+            window = LCMConfig.background_leaf_prep_window_s
         shape = (
             int(config.background_leaf_prep_max_calls),
-            float(config.background_leaf_prep_window_s),
+            window,
             float(config.summary_spend_backoff_seconds),
         )
         identity = (job.hermes_home, job.db_path)
@@ -648,14 +656,34 @@ class _LeafPrep:
                 SummarySpendGuard(
                     max_calls=shape[0],
                     window_seconds=shape[1],
-                    backoff_seconds=shape[2],
+                    backoff_seconds=shape[2],  # read by the quota stop
+                    backoff_on_limit=False,  # #3443: a rate limit, not a breaker
                 ),
             )
             self._spend_guards[identity] = kept
         self._spend_guards.move_to_end(identity)
         return kept[1]
 
+    def _held_by_spend_guard(self, profile: tuple[str, str], conversation_id: str, guard) -> None:
+        """#3443: the job returns because its own guard has no room; the next enqueue tries again."""
+        now = time.monotonic()
+        with self._condition:
+            if not self._job_held:
+                self._job_held = True
+                self.counters["held_by_spend_guard"] += 1
+            for key, (at, window) in list(self._held_logged.items()):  # bounded: a stamp lives one window
+                if now - at >= window:
+                    del self._held_logged[key]
+            if profile in self._held_logged:
+                return  # one line per window while holding back
+            self._held_logged[profile] = (now, guard.window_seconds)
+        logger.info(
+            "LCM background preparation held by its spend guard: conversation=%s max_calls=%d window_seconds=%g",
+            conversation_id, guard.max_calls, guard.window_seconds,
+        )
+
     def _prepare(self, job: _Job) -> None:
+        self._job_held = False
         if self.generation(job.db_path) != job.generation:
             return
         if time.monotonic() < self._quota_until.get((job.hermes_home, job.db_path), 0):
@@ -702,8 +730,12 @@ class _LeafPrep:
             ):
                 return
             guard = self._guard(job)
-            if (guard is None or not guard.allows() or not _merge_call_available(guard)
-                    or not self._call_slot.acquire(blocking=False)):
+            if guard is None:
+                return
+            if not guard.allows():
+                self._held_by_spend_guard((job.hermes_home, job.db_path), job.conversation_id, guard)
+                return
+            if not _merge_call_available(guard) or not self._call_slot.acquire(blocking=False):
                 return
             provenance: dict[str, str] = {}
             try:
@@ -851,10 +883,10 @@ class _LeafPrep:
                 prune=False,  # a read of the live breaker, never a write
             ):
                 return
-            if (
-                job.foreground_guard.remaining() < _MIN_FOREGROUND_SLOTS
-                or not guard.allows()
-            ):
+            if job.foreground_guard.remaining() < _MIN_FOREGROUND_SLOTS:
+                return
+            if not guard.allows():
+                self._held_by_spend_guard((job.hermes_home, job.db_path), job.conversation_id, guard)
                 return
             if not self._call_slot.acquire(
                 blocking=False
@@ -1004,7 +1036,11 @@ class _PrepCall:
                 raise LeafPrepUnavailable("foreground turn in flight")
             if self.sources and not _merge_call_available(self.guard):
                 raise LeafPrepUnavailable("background merge call reserve reached")
-            return self.guard.try_record_call()
+            if self.guard.try_record_call():
+                return True
+        # #3443: a later attempt of an admitted call found no room: a hold, not a level-3 truncation
+        self.state._held_by_spend_guard(self.profile, self.conversation_id, self.guard)
+        raise LeafPrepUnavailable("background preparation spend guard full")
 
     def wrap_attempt(self, invoke, source_tokens, accepts_result):
         from .engine import LeafPrepUnavailable
