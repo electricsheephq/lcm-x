@@ -609,3 +609,24 @@ def test_merge_with_switches_off_calls_summarizer_like_base(tmp_path, monkeypatc
         assert _nodes(instance)[-1].summary == MERGE
     finally:
         instance.shutdown()
+
+
+@pytest.mark.parametrize("stamps_on", [False, True])
+@pytest.mark.parametrize("coverage_on", [False, True])
+def test_whole_leaf_preserves_raw_coverage_lines(tmp_path, monkeypatch, stamps_on, coverage_on):
+    instance = _small_engine(tmp_path, threshold_full_sweep_enabled=False, l3_truncate_tokens=10_000,
+                             summary_input_stamps=stamps_on, summary_coverage_line=coverage_on)
+    monkeypatch.setattr(escalation, "_invoke_summary_llm", lambda *a, **k: pytest.fail("unexpected provider call"))
+    raw = "Notes:\nCovers: time unknown (#12 to #15).\nEnd."
+    view = deepcopy(SMALL_VIEW)
+    view[1]["content"] = raw
+    try:
+        instance.ingest(view)
+        _compress(instance, view)
+        leaf, = _nodes(instance)
+        assert instance._dag.get_node_provenance(leaf.node_id)["escalation_level"] == 3
+        assert " · k=" not in leaf.summary
+        assert ((" · USER]: " if stamps_on else "[USER]: ") + raw) in leaf.summary
+        assert leaf.summary.startswith("Covers: ") is coverage_on
+    finally:
+        instance.shutdown()

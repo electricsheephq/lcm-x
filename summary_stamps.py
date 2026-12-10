@@ -10,6 +10,7 @@ from threading import Lock
 from typing import Callable, Sequence
 from zoneinfo import ZoneInfo
 
+from .config import DEFAULT_SUMMARY_SENDER_PLATFORMS
 from .store import _EVENT_TIME_FLOOR, _EVENT_TIME_LATE_TOLERANCE_S
 
 
@@ -18,6 +19,20 @@ class StampTimeRange:
     earliest: float
     latest: float
     latest_exact: bool
+
+
+class StampedLeafText(str):
+    """Plain transcript text with trusted offsets of closing label brackets."""
+
+    __slots__ = ("label_ends",)
+
+    def __new__(cls, text: str, label_ends: tuple[int, ...]):
+        instance = super().__new__(cls, text)
+        instance.label_ends = label_ends
+        return instance
+
+    def __reduce__(self):
+        return type(self), (str(self), self.label_ends)
 
 
 StampIds = int | tuple[int, ...] | None
@@ -53,9 +68,19 @@ _ORIGIN_POLICY = (
 class SenderOrigins:
     """Use local sender evidence first, then one bounded read per foreground pass or worker job."""
 
-    def __init__(self, database, conversation_id: str):
+    def __init__(self, database, conversation_id: str, *, platforms: str = DEFAULT_SUMMARY_SENDER_PLATFORMS):
+        self._legacy = platforms == "*"
+        self._platforms = frozenset(platforms.split(","))
         self._key = (database, conversation_id)
         self._missing = False
+
+    def allows_recorded_sender(self, sender_id: str | None) -> bool:
+        if self._legacy:
+            return True  # Preserve the legacy sender_source-only rule.
+        if not isinstance(sender_id, str):
+            return False
+        platform, separator, _account = sender_id.partition(":")
+        return bool(separator) and platform.lower() in self._platforms
 
     def enabled(self, conn, *, local_sender: bool) -> bool:
         with _origin_lock:
@@ -81,24 +106,29 @@ def origin_tags_enabled(config) -> bool:
 
 def tag_user_stamps(
     stamps: dict[int, Stamp], user_groups: dict[int, tuple[int, ...]],
-    sender_ids: set[int], non_user_ids: set[int], conn, origins: SenderOrigins,
+    recorded_senders: dict[int, str | None], non_user_ids: set[int], conn, origins: SenderOrigins,
 ) -> dict[int, Stamp]:
-    for identity, verified in user_origin_flags(user_groups, sender_ids, non_user_ids, conn, origins).items():
+    for identity, verified in user_origin_flags(user_groups, recorded_senders, non_user_ids, conn, origins).items():
         stamp = stamps.get(identity, (None, None, False))
         stamps[identity] = (*stamp[:3], verified)
     return stamps
 
 
 def user_origin_flags(
-    user_groups: dict[int, tuple[int, ...]], sender_ids: set[int], non_user_ids: set[int], conn, origins: SenderOrigins,
+    user_groups: dict[int, tuple[int, ...]], recorded_senders: dict[int, str | None],
+    non_user_ids: set[int], conn, origins: SenderOrigins,
 ) -> dict[int, bool]:
-    local_sender = any(sender_ids.intersection(ids) for ids in user_groups.values())
+    # Any recorded sender can enable tags, independently of platform eligibility.
+    local_sender = any(source_id in recorded_senders for ids in user_groups.values() for source_id in ids)
     if not user_groups or not origins.enabled(conn, local_sender=local_sender):
         return {}
     flags = {}
     for identity, ids in user_groups.items():
         user_ids = set(ids) - non_user_ids
-        flags[identity] = bool(user_ids) and sender_ids.issuperset(user_ids)
+        flags[identity] = bool(user_ids) and all(
+            source_id in recorded_senders and origins.allows_recorded_sender(recorded_senders[source_id])
+            for source_id in user_ids
+        )
     return flags
 
 
@@ -236,20 +266,20 @@ def message_stamps(
     if not source_ids:
         return {}
     query = _STAMP_ROWS_WITH_SENDER if user_origins is not None else _COVERAGE_ROWS_BY_ID
-    times, sender_ids, non_user_ids = {}, set(), set()
+    times, recorded_senders, non_user_ids = {}, {}, set()
     for source_id, saved, observed, *origin in conn.execute(query, (json.dumps(source_ids),)):
         times[source_id] = best_row_time(saved, observed)
         if origin:
-            role, sender_source = origin
+            role, sender_source, sender_id = origin
             if role != "user":
                 non_user_ids.add(source_id)
             elif sender_source:
-                sender_ids.add(source_id)
+                recorded_senders[source_id] = sender_id
     source_groups = {identity: tuple(sorted(set(ids))) for identity, ids in ids_by_message.items()}
     stamps = stamps_from_row_times(source_groups, times)
     if user_origins is not None and user_messages:
         user_groups = {identity: source_groups[identity] for identity in user_messages}
-        return tag_user_stamps(stamps, user_groups, sender_ids, non_user_ids, conn, user_origins)
+        return tag_user_stamps(stamps, user_groups, recorded_senders, non_user_ids, conn, user_origins)
     return stamps
 
 
@@ -339,7 +369,9 @@ _COVERAGE_ROWS_BY_ID = """
     WHERE store_id IN (SELECT value FROM json_each(?))
 """
 
-_STAMP_ROWS_WITH_SENDER = _COVERAGE_ROWS_BY_ID.replace("observed_at FROM", "observed_at, role, sender_source FROM")
+_STAMP_ROWS_WITH_SENDER = _COVERAGE_ROWS_BY_ID.replace(
+    "observed_at FROM", "observed_at, role, sender_source, sender_id FROM",
+)
 
 
 def with_coverage_line(conn, source_ids, source_type: str, summary: str, time_zone: str, *, deterministic=False) -> str:
@@ -370,7 +402,7 @@ def with_coverage_line(conn, source_ids, source_type: str, summary: str, time_zo
         span = f"{earliest[2]} to {latest[2]}"
     if not deterministic:
         summary = strip_leading_coverage_lines(summary)
-    if source_type == "nodes" or deterministic:
+    if source_type == "nodes":
         summary = "".join(line for line in summary.splitlines(keepends=True)
                           if not _COVERAGE_LINE.fullmatch(line.rstrip("\r\n")))
     return f"Covers: {span} (#{low_id} to #{high_id}).\n" + summary

@@ -92,6 +92,7 @@ from .summary_stamps import (
     DateAudit,
     LeafPolicyContext,
     Stamp,
+    StampedLeafText,
     leaf_policy_context,
     origin_tags_enabled,
     record_summary_dates,
@@ -582,6 +583,8 @@ def _serialize_leaf_input(
     tool_result_names = _tool_result_names(messages)
     zone = summary_zone(getattr(config, "summary_time_zone", "UTC")) if stamps is not None else None
     tag_origins = stamps is not None and origin_tags_enabled(config)
+    track_labels = stamps is not None and getattr(config, "summary_input_stamps", False)
+    externalized_label_ends = {}
     for index, msg in enumerate(messages):
         stamp = stamps[index] if stamps is not None else None
         label = stamp_label(stamp, zone) if zone is not None else ""
@@ -604,11 +607,15 @@ def _serialize_leaf_input(
             )
             if externalized and not externalize_write and not Path(externalized["path"]).exists():
                 raise LeafPrepUnavailable("externalized tool result payload is not on disk")
+            display_id = " ".join(tool_id.splitlines()) if track_labels else tool_id
+            header = f"[{label}TOOL RESULT {display_id}]: "
             if externalized:
                 preview = externalized_preview(sanitize_pre_compaction_content(content))
-                parts.append([f"[{label}TOOL RESULT {tool_id}]: " + externalized["placeholder"], text(preview, "preview")])
+                if track_labels:
+                    externalized_label_ends[len(parts)] = len(header) - len("]: ")
+                parts.append([header + externalized["placeholder"], text(preview, "preview")])
             else:
-                parts.append([f"[{label}TOOL RESULT {tool_id}]: ", text(sanitize_pre_compaction_content(content))])
+                parts.append([header, text(sanitize_pre_compaction_content(content))])
             continue
 
         content = sanitize_pre_compaction_content(content)
@@ -648,7 +655,7 @@ def _serialize_leaf_input(
             parts.append(part)
             continue
 
-        role_label = role.upper()
+        role_label = " ".join(role.upper().splitlines()) if track_labels else role.upper()
         if tag_origins and role == "user" and stamp is not None and len(stamp) == 4:
             role_label = "USER(SENDER RECORDED)" if stamp[3] else "USER(NO SENDER)"
         parts.append([f"[{label}{role_label}]: ", text(content)])
@@ -661,14 +668,20 @@ def _serialize_leaf_input(
 
     # Quote after clipping, keeping the code-written headers outside the body scan.
     serialized = []
-    for header, body_index, *tool_block in parts:
+    label_ends = []
+    offset = 0
+    for index, (header, body_index, *tool_block) in enumerate(parts):
+        if track_labels:
+            label_ends.append(offset + externalized_label_ends.get(index, len(header) - len("]: ")))
         message = header + _quote_summary_label_lines(clipped_texts[body_index])
         if tool_block:
             opening, *calls, closing = tool_block
             rendered_calls = "".join(clipped_texts[x] if isinstance(x, int) else x for x in calls)
             message += opening + _quote_summary_label_lines(rendered_calls) + closing
         serialized.append(message)
-    return "\n\n".join(serialized), clipped
+        offset += len(message) + len("\n\n")
+    transcript = "\n\n".join(serialized)
+    return (StampedLeafText(transcript, tuple(label_ends)) if label_ends else transcript), clipped
 
 
 def summarize_leaf_chunk_with_rescue(
@@ -708,10 +721,11 @@ def summarize_leaf_chunk_with_rescue(
             if clip_budget == config.leaf_chunk_tokens else
             serialize(attempt_chunk, budget_tokens=clip_budget)
         )
+        source_text = str(serialized) if isinstance(serialized, StampedLeafText) else serialized
         token_budget = leaf_target_tokens(source_tokens)
         logger.info(  # #611 recorder: the serialized summariser input of this leaf call
             "LCM leaf summary input: input_tokens=%d source_tokens=%d messages=%d",
-            count_tokens(serialized), source_tokens, len(attempt_chunk),
+            count_tokens(source_text), source_tokens, len(attempt_chunk),
         )
 
         # #751: a size refusal is excused only when a smaller chunk can still be tried
@@ -722,7 +736,7 @@ def summarize_leaf_chunk_with_rescue(
         can_rescue = bool(rescue_chunk) and len(rescue_chunk) < len(attempt_chunk)
         rescue_budget = clip_budget
         # #1132: an indivisible chunk, or an oversized final shrink, can still use #611's floor clip.
-        if (attempt_number < max_attempts and clip_budget > floor and count_tokens(serialized) > floor
+        if (attempt_number < max_attempts and clip_budget > floor and count_tokens(source_text) > floor
                 and (not can_rescue or (attempt_number + 1 >= max_attempts
                                        and count_messages_tokens(rescue_chunk) > floor))):
             if not can_rescue:
@@ -765,7 +779,7 @@ def summarize_leaf_chunk_with_rescue(
                 context_length_rescue=can_rescue,
                 **({"policy_context": attempt_context} if attempt_context else {}),
             )
-            if level == 3 and provenance.get("context_length_error") and summary_text != serialized and can_rescue:
+            if level == 3 and provenance.get("context_length_error") and summary_text != source_text and can_rescue:
                 if admit_rescue is not None and not admit_rescue(rescue_chunk):  # #1147 r1: refuse before retry.
                     raise UnattributedRescueRefused()
                 logger.warning(
@@ -777,7 +791,7 @@ def summarize_leaf_chunk_with_rescue(
                 clip_budget = rescue_budget
                 continue
             if date_audit_out is not None:
-                audit = summary_date_audit(summary_text, serialized)
+                audit = summary_date_audit(summary_text, source_text)
                 if audit is not None:
                     date_audit_out.append(audit)
             return LeafSummaryResult(
@@ -785,7 +799,7 @@ def summarize_leaf_chunk_with_rescue(
                 model=provenance.get("model", ""),
                 content_filter_error=bool(provenance.get("content_filter_error")),
                 # #652: no fragment; #947: a clipped source returned unchanged by the level-3 fallback is a fragment
-                level_3_verbatim=level == 3 and not clipped and summary_text == serialized,
+                level_3_verbatim=level == 3 and not clipped and summary_text == source_text,
             )
         except Exception as exc:
             if isinstance(exc, (SweepBudgetExhausted, UnattributedRescueRefused)):
