@@ -386,6 +386,7 @@ def build_in_subprocess(args, out):
     if args.inject in {"drop-row-in-warmup", "change-warmup-row"}:
         command.extend(("--inject", args.inject))
     command.extend(shape_argv(args))
+    command.extend(("--restart-clearing", args.restart_clearing))
     if args.smoke:
         command.extend(("--smoke", "--stand-in-floor", str(args.stand_in_floor)))
     if args.soft_seconds is not None:
@@ -427,6 +428,15 @@ def run(args, shadow=None) -> dict[str, Any]:
     kit = build.scaled(rt.load_kit(), scenario.SCALE)
     kit["target"]["context_length"] = scenario.WINDOW
     config_module, engine_module, _lines = rt.load(tree, kit)
+    clearing = {"restart_clearing": args.restart_clearing}
+    if args.restart_clearing == "host":
+        reconcile = import_module("hermes_lcm.reconcile")
+        kit = scenario.host_clearing(kit, reconcile)
+        form = kit["restart_form"]
+        clearing["restart_clearing_limits"] = {
+            "min_chars": form["prune_min_chars"],
+            "keep_recent_tools": form["prune_keep_recent_tools"],
+        }
     leaf_prep = import_module("hermes_lcm.leaf_prep")
     smoke_settings = {}
     if args.smoke:
@@ -534,6 +544,7 @@ def run(args, shadow=None) -> dict[str, Any]:
     return {
         "commit": commit, "tree": tree_identity, "build_commit": build_commit, "build_tree": build_tree,
         "config": args.config, "mode": "SMOKE" if args.smoke else "REAL TIME",
+        **clearing,
         "effective_config": effective, "product_overrides": effective_overrides | arm | smoke_env,
         "smoke_overrides": smoke_settings | smoke_env, "stand_in": dict(rt.aux.SETTINGS),
         "trigger_tokens": threshold,
@@ -595,6 +606,8 @@ def main(argv=None):
     parser.add_argument("--restart-after", help="restart after these turns, counting warm-up and scored turns "
                         "(default 10,13 except for aligned and kit; empty for none)")
     parser.add_argument("--restart-form", choices=scenario.RESTART_FORMS, default="kit")
+    parser.add_argument("--restart-clearing", choices=("host", "kit"),
+                        help="tool-output clearing rules (default host; screenshot shapes require kit)")
     parser.add_argument("--same-reply", action="store_true", help="every final reply reads Done.")
     parser.add_argument("--leading-system", action="store_true", help="the first host view starts with a system row")
     argv = sys.argv[1:] if argv is None else argv
@@ -633,8 +646,14 @@ def main(argv=None):
     if (args.shape == "kit" and args.restart_form != "kit" and args.build_tree is None
             and not args.build_only and not args.restart_after):
         parser.error("--restart-form needs a restart that uses it: the kit's seeded restarts use the kit form")
-    if args.shape in scenario.SCREENSHOT_REPLAY and (args.restart_after_given or args.restart_form != "kit"):
-        parser.error("the screenshot shapes keep the default restarts and restart form")
+    if args.shape in scenario.SCREENSHOT_REPLAY:
+        if args.restart_after_given or args.restart_form != "kit":
+            parser.error("the screenshot shapes keep the default restarts and restart form")
+        if args.restart_clearing == "host":
+            parser.error("the screenshot shapes require --restart-clearing kit")
+        args.restart_clearing = "kit"
+    elif args.restart_clearing is None:
+        args.restart_clearing = "host"
     if args.inject in {"drop-row", "change-scored-row"} and injection_turn(args) < 1:
         parser.error(f"{args.inject} needs at least two scored turns")
     try:

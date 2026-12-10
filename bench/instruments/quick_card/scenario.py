@@ -60,6 +60,14 @@ SCREENSHOT_REPLAY = {
 }
 
 
+def host_clearing(kit, reconcile):
+    """Apply the loaded product tree's salvage limits to every quick-card restart."""
+    return kit | {"restart_form": (kit.get("restart_form") or {}) | {
+        "prune_min_chars": reconcile._HERMES_PRUNE_MIN_CHARS,
+        "prune_keep_recent_tools": reconcile._HERMES_SALVAGE_KEEP_RECENT_TOOLS,
+    }}
+
+
 def restart_view(kit, view, *, shape_name, screenshot_turns=(), form="kit"):
     if form == "unchanged":
         reloaded = copy.deepcopy(view)

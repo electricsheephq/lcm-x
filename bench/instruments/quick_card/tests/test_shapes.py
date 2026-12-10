@@ -1,7 +1,9 @@
 import json
 import sqlite3
+import sys
 from contextlib import closing
-from types import SimpleNamespace
+from importlib import import_module
+from types import ModuleType, SimpleNamespace
 
 import pytest
 
@@ -10,7 +12,7 @@ from bench.instruments.quick_card import report, run, scenario
 
 KIT = build.scaled(run.rt.load_kit(), scenario.SCALE)
 REAL_RUN = run.run
-SHAPE_OPTIONS = ["--turns", "66", "--restart-after=10,13,45", "--restart-form", "unchanged",
+SHAPE_OPTIONS = ["--turns", "66", "--restart-after=10,13,45", "--restart-form", "unchanged", "--restart-clearing", "kit",
                  "--same-reply", "--leading-system"]
 
 
@@ -53,6 +55,58 @@ def test_restart_forms(form):
     assert tools == [shape.PRUNED_PLACEHOLDER, shape.PRUNED_PLACEHOLDER, "result 2"]
     stamped = [("timestamp" in row) for row in reloaded[2:]]
     assert stamped == [form == "stamped-cleared"] * 7
+
+
+@pytest.mark.parametrize("form", ["kit", "stamped-cleared"])
+def test_restart_clearing_modes(monkeypatch, tmp_path, form):
+    view = small_view()
+    view[5]["content"] = "b" * 201
+    default = parsed(monkeypatch, tmp_path / "host")
+    legacy = parsed(monkeypatch, tmp_path / "kit", "--restart-clearing", "kit")
+    assert (default.restart_clearing, legacy.restart_clearing) == ("host", "kit")
+
+    product = SimpleNamespace(_HERMES_PRUNE_MIN_CHARS=200, _HERMES_SALVAGE_KEEP_RECENT_TOOLS=2)
+    host_kit = scenario.host_clearing(KIT, product)
+    assert host_kit["restart_form"]["prune_min_chars"] == product._HERMES_PRUNE_MIN_CHARS
+    assert host_kit["restart_form"]["prune_keep_recent_tools"] == product._HERMES_SALVAGE_KEEP_RECENT_TOOLS
+    assert scenario.restart_view(host_kit, view, shape_name="restart", form=form)[0][3]["content"] == "result 0"
+    assert scenario.restart_view(host_kit, view, shape_name="restart", form=form)[0][5]["content"] == "b" * 201
+    view[3]["content"] = "a" * 201
+    host_rows, _ = scenario.restart_view(host_kit, view, shape_name="restart", form=form)
+    # Both long outputs are the newest two before the prune position, so the host's salvage leaves them whole.
+    assert [host_rows[i]["content"] for i in (3, 5, 7)] == ["a" * 201, "b" * 201, "result 2"]
+    kit_rows, _ = scenario.restart_view(KIT, view, shape_name="restart", form=form)
+    assert [kit_rows[i]["content"] for i in (3, 5, 7)] == [shape.PRUNED_PLACEHOLDER] * 2 + ["result 2"]
+
+    longer = small_view()
+    done = longer.pop()
+    for index in (3, 4):
+        longer.extend(({"role": "assistant", "content": "", "timestamp": 101 + 2 * index,
+                        "tool_calls": [{"id": f"c{index}", "type": "function", "function": {"name": "read"}}]},
+                       {"role": "tool", "content": "", "tool_call_id": f"c{index}",
+                        "tool_name": "read", "timestamp": 102 + 2 * index}))
+    longer.append(done)
+    tools = (3, 5, 7, 9, 11)
+    for i in tools:
+        longer[i]["content"] = "x" * 201
+    host_rows, _ = scenario.restart_view(host_kit, longer, shape_name="restart", form=form)
+    # Three tool results sit before the prune position: the oldest is cleared, the newest two there stay whole.
+    assert [host_rows[i]["content"] == shape.PRUNED_PLACEHOLDER for i in tools] == [True, False, False, False, False]
+    kit_rows, _ = scenario.restart_view(KIT, longer, shape_name="restart", form=form)
+    assert [kit_rows[i]["content"] == shape.PRUNED_PLACEHOLDER for i in tools] == [True, True, True, False, False]
+
+
+@pytest.fixture
+def product_reconcile(monkeypatch):
+    package = ModuleType("_quick_card_reconcile_test_tree")
+    package.__path__ = [str(run.rt.REPO)]
+    monkeypatch.setitem(sys.modules, package.__name__, package)
+    return import_module(f"{package.__name__}.reconcile")
+
+
+def test_host_clearing_limits_match_product(product_reconcile):
+    assert product_reconcile._HERMES_PRUNE_MIN_CHARS == 200
+    assert product_reconcile._HERMES_SALVAGE_KEEP_RECENT_TOOLS == 2
 
 
 def test_same_reply_keeps_distinct_stamps():
@@ -166,6 +220,7 @@ def test_build_and_baseline_commands_carry_every_shape_option(monkeypatch, tmp_p
     baseline, build_only = commands
     for command in (baseline, build_only):
         assert all(option in command for option in SHAPE_OPTIONS)
+        assert command[command.index("--restart-clearing") + 1] == "kit"
     assert run.shape_argv(parsed(monkeypatch, tmp_path / "plain")) == []
 
 
@@ -245,6 +300,16 @@ def test_screenshot_shapes_refuse_restart_options(monkeypatch, tmp_path, argv):
         parsed(monkeypatch, tmp_path, *argv)
 
 
+@pytest.mark.parametrize("shape_name", scenario.SCREENSHOT_REPLAY)
+def test_screenshot_shapes_require_kit_clearing(monkeypatch, tmp_path, capsys, shape_name):
+    argv = ("--shape", shape_name)
+    assert parsed(monkeypatch, tmp_path / "default", *argv).restart_clearing == "kit"
+    assert parsed(monkeypatch, tmp_path / "kit", *argv, "--restart-clearing", "kit").restart_clearing == "kit"
+    with pytest.raises(SystemExit, match="2"):
+        parsed(monkeypatch, tmp_path / "host", *argv, "--restart-clearing", "host")
+    assert "the screenshot shapes require --restart-clearing kit" in capsys.readouterr().err
+
+
 def test_drop_row_at_restart_needs_a_warm_up_restart(monkeypatch, tmp_path):
     with pytest.raises(SystemExit):
         parsed(monkeypatch, tmp_path / "a", "--restart-after", "", "--inject", "drop-row-at-restart")
@@ -297,8 +362,15 @@ def test_run_hands_the_turn_caps_to_the_engine_environment(monkeypatch, tmp_path
     assert stopped.value.args[0] == run.smoke_guards(total)
 
 
-def test_run_accounts_a_restart_after_a_scored_turn(monkeypatch, tmp_path):
+@pytest.mark.parametrize("clearing", ["host", "kit"])
+def test_run_accounts_a_restart_after_a_scored_turn(monkeypatch, tmp_path, clearing, product_reconcile):
     rows = {}
+    restart_forms = []
+    restart_view = scenario.restart_view
+
+    def capture_restart_form(kit, *args, **kwargs):
+        restart_forms.append(kit["restart_form"])
+        return restart_view(kit, *args, **kwargs)
 
     def store(count, logical=None):
         for _ in range(count):
@@ -321,7 +393,8 @@ def test_run_accounts_a_restart_after_a_scored_turn(monkeypatch, tmp_path):
                              context_length=1, _config=SimpleNamespace(background_leaf_prep_enabled=False))
     for name in ("HOME", "HERMES_HOME", "TMPDIR"):
         monkeypatch.setenv(name, str(tmp_path))
-    for name, value in {"isolate": lambda *_: None, "import_module": lambda _: None, "build_session": build_session,
+    for name, value in {"isolate": lambda *_: None, "import_module": {"hermes_lcm.reconcile": product_reconcile, "hermes_lcm.leaf_prep": None}.__getitem__,
+                        "build_session": build_session,
                         "observe_passes": lambda *_: None, "drive_turn": drive, "start_rows": lambda *_: {},
                         "pressure": lambda *_: 0, "asdict": lambda _: {},
                         "scored_row_keys": lambda _: dict(rows)}.items():
@@ -331,10 +404,23 @@ def test_run_accounts_a_restart_after_a_scored_turn(monkeypatch, tmp_path):
                                (run.rt.driver, "tree_identity", lambda _: {}), (run.rt.aux, "configure", lambda **_: None),
                                (run.report, "output_paths", lambda *_: dict.fromkeys(run.KIT_OVERRIDES))]:
         monkeypatch.setattr(owner, name, value)
-    args = parsed(monkeypatch, tmp_path / "parse", "--smoke", "--turns", "3", "--restart-after", "10,13,15")
+    monkeypatch.setattr(scenario, "restart_view", capture_restart_form)
+    clearing_args = ["--restart-clearing", "kit"] if clearing == "kit" else []
+    args = parsed(monkeypatch, tmp_path / "parse", "--smoke", "--turns", "3", "--restart-after", "10,13,15",
+                  *clearing_args)
     args.out = tmp_path / "out"
     monkeypatch.setattr(run.logging.getLogger("hermes_lcm"), "handlers", [])  # restored after the test
     card = REAL_RUN(args)
+    assert card["restart_clearing"] == clearing
+    restart_form, = restart_forms
+    if clearing == "host":
+        assert restart_form["prune_min_chars"] == 200
+        assert restart_form["prune_keep_recent_tools"] == 2
+        assert card["restart_clearing_limits"] == {"min_chars": 200, "keep_recent_tools": 2}
+    else:
+        assert "prune_min_chars" not in restart_form
+        assert "prune_keep_recent_tools" not in restart_form
+        assert "restart_clearing_limits" not in card
     scored, = [window for window in card["scenario"]["store_windows"] if window.get("phase") == "scored"]
     assert scored["window"] == "score restart after turn 15" and scored["rows_added"] == 2
     assert card["scenario"]["restarts_by_phase"] == {"build": 2, "score": 0, "scored": 1}

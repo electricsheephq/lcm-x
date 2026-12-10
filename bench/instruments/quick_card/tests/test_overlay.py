@@ -125,7 +125,7 @@ def test_descriptor_survives_build_handoff_and_reaches_classifier_snapshot(monke
     monkeypatch.setattr(overlay, "import_module", lambda name: ledger if name.endswith("ledger") else classifier)
 
     def build(args, observation):
-        assert args.build_only
+        assert args.build_only and args.restart_clearing == "host"
         observation.overlay.remember(snap, "emission", (descriptor,), 4, emission=True)
         return {"p2_observations": observation.state()}
 
@@ -138,7 +138,7 @@ def test_descriptor_survives_build_handoff_and_reaches_classifier_snapshot(monke
     args = SimpleNamespace(build_tree=".", config="prep", shape="aligned", screenshot_turns=(), inject=None,
                            smoke=False, soft_seconds=None, p2_shadow=False, p2_overlay=True,
                            p2_overlay_fault=False, p2_baseline=False, turns_given=False, restart_after_given=False,
-                           restart_form="kit", same_reply=False, leading_system=False)
+                           restart_form="kit", restart_clearing="host", same_reply=False, leading_system=False)
     handoff = run.build_in_subprocess(args, tmp_path)
     observation = p2.Observation(False)
     observation.overlay = observer = overlay.Overlay()
