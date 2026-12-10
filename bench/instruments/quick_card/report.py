@@ -63,15 +63,34 @@ def tree_path(path, commit):
     return f"{tree.name}@{commit}" if tree.is_absolute() else path
 
 
-def scored_growth(before_keys, after_keys, new_host_rows):
-    """Count newly stored occurrences of a logical row, even when its timestamp differs."""
-    added = after_keys.keys() - before_keys.keys()
+def scored_growth(before_keys, after_keys, new_host_rows, restart_rows=(), known_copies=()):
+    """Count newly stored occurrences of a logical row, even when its timestamp differs.
+
+    Rows a restart added during scoring are cold-bind copies, counted elsewhere: the scored total then
+    leaves them out too, and the raw total gets its own key. New rows in `known_copies` are duplicates outright."""
+    grown = after_keys.keys() - before_keys.keys()
+    added = grown - set(restart_rows)
+    outright = added & set(known_copies)
     existing = set(before_keys.values())
-    copies = Counter(after_keys[row_id] for row_id in added)
-    return {
+    copies = Counter(after_keys[row_id] for row_id in added - outright)
+    totals = {"rows_added": len(added), "rows_added_including_restart_copies": len(grown)} if grown - added else {}
+    return totals | {
         "new_host_rows": new_host_rows,
         "rows_added_minus_new_host_rows": len(added) - new_host_rows,
-        "duplicated": sum(count - (key not in existing) for key, count in copies.items()),
+        "duplicated": len(outright) + sum(count - (key not in existing) for key, count in copies.items()),
+    }
+
+
+def restart_accounting(windows):
+    """Every restart window, including restarts after a scored turn (phase `scored`, listed only when present)."""
+    events = [window for window in windows if "phase" in window]
+    counts = Counter(event["phase"] for event in events)
+    by_phase = {phase: counts[phase] for phase in ("build", "score")}
+    if counts["scored"]:
+        by_phase["scored"] = counts["scored"]
+    return {
+        "restart_events": events, "cold_restarts": len(events), "restarts_by_phase": by_phase,
+        "cold_bind_copies": sum(event["rows_added"] for event in events),
     }
 
 
@@ -148,7 +167,8 @@ def table(card):
         f'payloads lost {totals["payloads_lost"]}, changed {totals["payloads_changed"]}; '
         f'scored rows added {store["rows_added"]}, new host rows {store["new_host_rows"]}, '
         f'difference {store["rows_added_minus_new_host_rows"]:+d}; {limit_status}; '
-        f'restarts {sum(restarts.values())} (build {restarts["build"]}, score start {restarts["score"]}); '
+        f'restarts {sum(restarts.values())} (build {restarts["build"]}, score start {restarts["score"]}'
+        + (f', after scored turns {restarts["scored"]}' if "scored" in restarts else "") + '); '
         f'windows: {window_counts} |',
         "| Kept in view | not built yet |",
         "| Prompt valid | not built yet |",

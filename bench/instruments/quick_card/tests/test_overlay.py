@@ -137,7 +137,8 @@ def test_descriptor_survives_build_handoff_and_reaches_classifier_snapshot(monke
     monkeypatch.setattr(run.subprocess, "run", launch)
     args = SimpleNamespace(build_tree=".", config="prep", shape="aligned", screenshot_turns=(), inject=None,
                            smoke=False, soft_seconds=None, p2_shadow=False, p2_overlay=True,
-                           p2_overlay_fault=False, p2_baseline=False)
+                           p2_overlay_fault=False, p2_baseline=False, turns_given=False, restart_after_given=False,
+                           restart_form="kit", same_reply=False, leading_system=False)
     handoff = run.build_in_subprocess(args, tmp_path)
     observation = p2.Observation(False)
     observation.overlay = observer = overlay.Overlay()

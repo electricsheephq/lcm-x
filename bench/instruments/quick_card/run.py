@@ -32,6 +32,74 @@ PREP = {
 }
 SMOKE_GUARDS = {"LCM_BACKGROUND_LEAF_PREP_MAX_CALLS": "64", "LCM_SUMMARY_SPEND_MAX_CALLS": "96"}
 KIT_OVERRIDES = ("database_path", "embeddings_enabled", "large_output_externalization_path")
+REAL_PASS = ("leaf_passes", "condensation_passes", "prepared_promoted")
+
+
+def smoke_guards(total=None):
+    """An explicit `--turns` raises the caps to 2x and 3x the driven turns, never below today's values."""
+    if total is None:
+        return dict(SMOKE_GUARDS)
+    return {name: str(max(int(value), factor * total)) for (name, value), factor in zip(SMOKE_GUARDS.items(), (2, 3))}
+
+
+def shape_argv(args):
+    """The session-shape options as given; empty when the card keeps today's shape."""
+    argv = ["--turns", str(args.turns)] if args.turns_given else []
+    if args.restart_after_given:
+        argv.append("--restart-after=" + ",".join(map(str, args.restart_after)))
+    if args.restart_form != "kit":
+        argv.extend(("--restart-form", args.restart_form))
+    return argv + ["--same-reply"] * args.same_reply + ["--leading-system"] * args.leading_system
+
+
+def injection_turn(args):
+    return args.turns // 2
+
+
+def head_row(view):
+    return {"head_role": view[0]["role"] if view else None,
+            "system_index": next((i for i, row in enumerate(view) if row.get("role") == "system"), None)}
+
+
+def real_compactions(passes):
+    """Turns whose pass stored a summary: a leaf, a merge or a promoted prepared leaf.
+
+    A pass without sweep counts falls back to a summary call that completed; a cut call stored nothing."""
+    def stored(p):
+        if any(p.get(name) or 0 for name in REAL_PASS):
+            return True
+        return not p.get("sweep_ran") and (p.get("summary_calls") or 0) > (p.get("summary_calls_cut") or 0)
+
+    return [p.get("turn") for p in passes if stored(p)]
+
+
+def shape_fields(args, passes, windows):
+    """The card's shape fields, present only when a session-shape option is given."""
+    if not shape_argv(args):
+        return {}
+    return {"real_compactions": real_compactions(passes), "restarts": [
+        {key: window[key] for key in ("window", "after_turn", "head_role", "system_index") if key in window}
+        | {"form": window.get("form", "kit"), "cold_bind_copies": window["rows_added"]}
+        for window in windows if "phase" in window
+    ]}
+
+
+def stamped_replies(db, keys):
+    """Tell identical `Done.` replies apart by the host timestamp the store keeps for each (`observed_at`)."""
+    with closing(sqlite3.connect(rt.ro_uri(db), uri=True)) as conn:
+        stamps = dict(conn.execute(
+            "SELECT store_id, observed_at FROM messages WHERE role = 'assistant' AND content = ?", (scenario.SAME_REPLY,),
+        ))
+    return {row_id: value + (stamps[row_id],) if row_id in stamps else value for row_id, value in keys.items()}
+
+
+def unstamped_replies(db):
+    """A scored reply always carries a host timestamp, so a `Done.` row stored without one is a copy."""
+    with closing(sqlite3.connect(rt.ro_uri(db), uri=True)) as conn:
+        return {row_id for row_id, in conn.execute(
+            "SELECT store_id FROM messages WHERE role = 'assistant' AND content = ? AND observed_at IS NULL",
+            (scenario.SAME_REPLY,),
+        )}
 
 
 def isolate(home, arm):
@@ -173,6 +241,8 @@ def drive_turn(engine, kit, view, user, reply, number, args, leaf_prep, passes=N
         if passes and len(passes) > pass_count:
             passes[-1]["turn"] = number
     returned = turn["returned"]
+    if args.leading_system and passes and len(passes) > pass_count:
+        passes[-1].update(head_row(returned if returned is not None else pre))
     view = (returned if returned is not None else pre) + reply
     engine._prepare_leaves_after_turn(view)
     if engine._config.background_leaf_prep_enabled:
@@ -225,10 +295,10 @@ def observe_ingest(shadow, engine, messages, turn, phase, passes=None):
 
 
 def replay_restart(engine_module, config, kit, home, view, args, windows, *, phase, after_turn,
-                   previous_engine=None, inject=False, shadow=None):
+                   previous_engine=None, inject=False, shadow=None, name=None, window_phase=None):
     db = home.parent / "lcm.db"
     view, screenshot_rows = scenario.restart_view(
-        kit, view, shape_name=args.shape, screenshot_turns=args.screenshot_turns,
+        kit, view, shape_name=args.shape, screenshot_turns=args.screenshot_turns, form=args.restart_form,
     )
     for row in screenshot_rows:
         pair = screenshot_store_ids(db, row["call_id"])
@@ -248,8 +318,13 @@ def replay_restart(engine_module, config, kit, home, view, args, windows, *, pha
                 row["pair_rows"] = screenshot_store_ids(db, row["call_id"])
                 result_id = row["original_store_id"]
                 row["added_offsets"] = [row_id - result_id for row_id in new_ids] if result_id is not None else []
-        name = f"build restart after turn {after_turn}" if phase == "build" else "score-start restart"
-        windows.record(name, current, phase=phase, after_turn=after_turn, screenshot_rows=screenshot_rows)
+        if name is None:
+            name = f"build restart after turn {after_turn}" if phase == "build" else "score-start restart"
+        details = head_row(view) if args.leading_system else {}
+        if args.restart_form != "kit":
+            details["form"] = args.restart_form  # windows without a form used the kit's restart form
+        windows.record(name, current, phase=window_phase or phase, after_turn=after_turn,
+                       screenshot_rows=screenshot_rows, **details)
     except BaseException:
         engine.shutdown()
         raise
@@ -263,7 +338,8 @@ def build_session(engine_module, config, kit, home, args, leaf_prep, turns, warm
         return engine, view, generated, None
 
     rt.host_state_db(home, [kit["target"]["session_id"]])
-    engine, view, dropped = rt.engine(engine_module, config, kit, home), [], None
+    view = [dict(scenario.SYSTEM_ROW)] if args.leading_system else []
+    engine, dropped = rt.engine(engine_module, config, kit, home), None
     inject_at_restart = args.inject == "drop-row-at-restart"
     try:
         for number in range(1, warmup + 1):
@@ -276,7 +352,7 @@ def build_session(engine_module, config, kit, home, args, leaf_prep, turns, warm
             current = rt.stored_identity(db)
             if number == 1:
                 windows.record("first warm-up ingest", current)
-            restarting = args.shape != "aligned" and number in scenario.RESTART_AFTER
+            restarting = number in args.restart_after
             if restarting or number == warmup:
                 windows.record(f"warm-up through turn {number}", current)
             else:
@@ -309,6 +385,7 @@ def build_in_subprocess(args, out):
                         "--screenshot-chars", str(args.screenshot_chars)))
     if args.inject in {"drop-row-in-warmup", "change-warmup-row"}:
         command.extend(("--inject", args.inject))
+    command.extend(shape_argv(args))
     if args.smoke:
         command.extend(("--smoke", "--stand-in-floor", str(args.stand_in_floor)))
     if args.soft_seconds is not None:
@@ -338,7 +415,9 @@ def run(args, shadow=None) -> dict[str, Any]:
     if handoff is None:
         out.mkdir(parents=True)
     arm = dict(PREP) if args.config == "prep" else {}
-    smoke_env = dict(SMOKE_GUARDS) if args.smoke else {}
+    seeded = args.shape == "kit"
+    warmup = 0 if seeded else scenario.WARMUP_TURNS
+    smoke_env = smoke_guards(warmup + args.turns if args.turns_given else None) if args.smoke else {}
     if args.soft_seconds is not None:
         smoke_env["LCM_FOREGROUND_SOFT_SECONDS"] = str(args.soft_seconds)
     isolate(home, arm | smoke_env)
@@ -357,10 +436,9 @@ def run(args, shadow=None) -> dict[str, Any]:
     config = rt.config_for(config_module, db)
     logs = CompactionLogs()
     logging.getLogger("hermes_lcm").addHandler(logs)
-    seeded = args.shape == "kit"
-    warmup = 0 if seeded else scenario.WARMUP_TURNS
     turns = iter(scenario.turns(
-        kit, warmup + scenario.TURNS, screenshot_turns=args.screenshot_turns, screenshot_chars=args.screenshot_chars,
+        kit, warmup + args.turns, screenshot_turns=args.screenshot_turns, screenshot_chars=args.screenshot_chars,
+        same_reply=args.same_reply,
     ))
     windows = report.StoreWindows()
     if handoff is None:
@@ -395,9 +473,8 @@ def run(args, shadow=None) -> dict[str, Any]:
         )
         if dropped is None:
             dropped = handoff["injected_store_id"]
-    restart_events = [window for window in windows.windows if "phase" in window]
-    restart_counts = Counter(event["phase"] for event in restart_events)
-    copies = sum(event["rows_added"] for event in restart_events)
+    copies = report.restart_accounting(windows.windows)["cold_bind_copies"]
+    restart_rows = set()
     passes: list[dict] = []
     new_host_rows = 0
     try:
@@ -417,12 +494,21 @@ def run(args, shadow=None) -> dict[str, Any]:
             scored_turn = number - warmup
             if scored_turn == 1:
                 first_scored_user = user["content"]
-            if scored_turn == scenario.TURNS // 2:
+            if scored_turn == injection_turn(args):
                 if args.inject == "drop-row":
                     dropped = drop_row(db, kit["target"]["conversation_id"])
                 elif args.inject == "change-scored-row":
                     dropped = change_user_row(db, kit["target"]["conversation_id"], first_scored_user)
             windows.record(f"scored turn {scored_turn}", rt.stored_identity(db))
+            if number in args.restart_after and number > warmup:
+                prior = {row_id for row_id, _ in windows.previous}
+                engine, view, _ = replay_restart(
+                    engine_module, config, kit, home, view, args, windows, phase="score", after_turn=number,
+                    previous_engine=engine, shadow=shadow, name=f"score restart after turn {number}",
+                    window_phase="scored",
+                )
+                restart_rows |= {row_id for row_id, _ in windows.previous if isinstance(row_id, int)} - prior
+                observe_passes(engine, kit, passes, logs)
         prep_enabled = engine._config.background_leaf_prep_enabled
         if prep_enabled and not leaf_prep._LEAF_PREP.wait_idle(600):
             raise RuntimeError("preparation worker did not drain at teardown")
@@ -434,9 +520,15 @@ def run(args, shadow=None) -> dict[str, Any]:
     windows.record("scored turns end", after)
     store = report.compare_store(before, after) | report.store_damage_totals(windows.windows)
     after_keys = scored_row_keys(db)
-    store.update(report.scored_growth(before_keys, after_keys, new_host_rows), cold_bind_copies=copies)
+    restarts = report.restart_accounting(windows.windows)
+    growth_keys, unstamped = (before_keys, after_keys), ()
+    if args.same_reply:
+        growth_keys = (stamped_replies(db, before_keys), stamped_replies(db, after_keys))
+        unstamped = unstamped_replies(db)
+    store.update(report.scored_growth(*growth_keys, new_host_rows, restart_rows, unstamped),
+                 cold_bind_copies=restarts["cold_bind_copies"])
     if shadow:
-        shadow.checkpoint({"turn": warmup + scenario.TURNS, "phase": "end"}, after_keys, passes)
+        shadow.checkpoint({"turn": warmup + args.turns, "phase": "end"}, after_keys, passes)
     shares = report.promotion_shares(prep)
     target_checks = [p["target_reached"] for p in passes if p["target_reached"] is not None]
     return {
@@ -453,12 +545,12 @@ def run(args, shadow=None) -> dict[str, Any]:
             "empty_at_start": not seeded, "start_of_scored_turns": starts,
             "initial_store_rows": sum(isinstance(key_id, int) for key_id, _ in before),
             "context_length": context_length, "initial_host_tokens": initial_host_tokens,
-            "cold_restarts": len(restart_events), "restart_events": restart_events,
+            "cold_restarts": restarts["cold_restarts"], "restart_events": restarts["restart_events"],
             "store_windows": windows.windows,
-            "restarts_by_phase": {phase: restart_counts[phase] for phase in ("build", "score")},
+            "restarts_by_phase": restarts["restarts_by_phase"],
             "screenshot": {"turns": args.screenshot_turns, "inline_base64_chars": args.screenshot_chars}
             if args.screenshot_turns else None,
-            "warmup_turns": warmup, "turns": scenario.TURNS,
+            "warmup_turns": warmup, "turns": args.turns,
             "tail_pairs": scenario.TAIL_PAIRS if seeded else warmup * scenario.TURN_PAIRS,
             "pairs_per_turn": scenario.TURN_PAIRS,
             "result_tokens_nominal": scenario.RESULT_TOKENS, "build_seconds": build_seconds,
@@ -472,7 +564,7 @@ def run(args, shadow=None) -> dict[str, Any]:
         "promoted_share": shares["decided"]["share"], "promotion_shares": shares,
         "summary_spend_refusals": logs.spend_refusals, "store": store, "injected_store_id": dropped,
         "max_copies": args.max_copies,
-        "wall_seconds": time.monotonic() - started,
+        "wall_seconds": time.monotonic() - started, **shape_fields(args, passes, windows.windows),
     }
 
 
@@ -491,6 +583,7 @@ def main(argv=None):
     parser.add_argument(
         "--inject",
         choices=("drop-row", "drop-row-at-restart", "drop-row-in-warmup", "change-scored-row", "change-warmup-row"),
+        help="drop-row-at-restart acts at the first warm-up or score-start restart, never at a scored restart",
     )
     parser.add_argument("--stand-in-floor", type=float, help="smoke-only stand-in floor in seconds")
     parser.add_argument("--soft-seconds", type=float, help="smoke-only foreground soft budget in seconds")
@@ -498,26 +591,60 @@ def main(argv=None):
     parser.add_argument("--p2-overlay", action="store_true", help="compare P2 against its own resolved history")
     parser.add_argument("--p2-overlay-fault", action="store_true", help="inject failures in the overlay observer")
     parser.add_argument("--p2-baseline", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--turns", type=int, help=f"scored turns (default {scenario.TURNS})")
+    parser.add_argument("--restart-after", help="restart after these turns, counting warm-up and scored turns "
+                        "(default 10,13 except for aligned and kit; empty for none)")
+    parser.add_argument("--restart-form", choices=scenario.RESTART_FORMS, default="kit")
+    parser.add_argument("--same-reply", action="store_true", help="every final reply reads Done.")
+    parser.add_argument("--leading-system", action="store_true", help="the first host view starts with a system row")
     argv = sys.argv[1:] if argv is None else argv
     args = parser.parse_args(argv)
     if not args.smoke and (args.stand_in_floor is not None or args.soft_seconds is not None):
         parser.error("--stand-in-floor and --soft-seconds require --smoke")
     if args.build_only and args.build_tree is not None:
         parser.error("--build-only and --build-tree are mutually exclusive")
-    if args.inject == "drop-row-at-restart" and args.build_tree is None and args.shape in {"aligned", "kit"}:
-        parser.error("drop-row-at-restart requires a driven restart or --build-tree")
     if args.inject in {"drop-row-in-warmup", "change-warmup-row"} and args.shape == "kit":
         parser.error(f"{args.inject} requires driven warm-up turns")
     if args.max_copies is not None and args.max_copies < 0:
         parser.error("--max-copies must be non-negative")
     if args.screenshot_chars <= 0:
         parser.error("--screenshot-chars must be positive")
+    if args.turns is not None and args.turns < 1:
+        parser.error("--turns must be positive")
+    if args.leading_system and args.shape == "kit":
+        parser.error("--leading-system requires driven turns")
+    args.turns_given = args.turns is not None
+    args.turns = args.turns if args.turns_given else scenario.TURNS
+    total = (0 if args.shape == "kit" else scenario.WARMUP_TURNS) + args.turns
+    args.restart_after_given = args.restart_after is not None
+    if not args.restart_after_given:
+        args.restart_after = () if args.shape in {"aligned", "kit"} else scenario.RESTART_AFTER
+    else:
+        try:
+            args.restart_after = tuple(sorted({int(turn) for turn in args.restart_after.split(",") if turn.strip()}))
+        except ValueError:
+            parser.error("--restart-after requires comma-separated turn numbers")
+        if not all(1 <= turn <= total for turn in args.restart_after):
+            parser.error("--restart-after must be within the driven session")
+    warm_restart = any(turn <= total - args.turns for turn in args.restart_after)
+    if args.inject == "drop-row-at-restart" and args.build_tree is None and not warm_restart:
+        parser.error("drop-row-at-restart requires a warm-up restart or --build-tree")
+    # A two-tree run hands the form to its build child; the parent's score-start restart uses it.
+    if (args.shape == "kit" and args.restart_form != "kit" and args.build_tree is None
+            and not args.build_only and not args.restart_after):
+        parser.error("--restart-form needs a restart that uses it: the kit's seeded restarts use the kit form")
+    if args.shape in scenario.SCREENSHOT_REPLAY and (args.restart_after_given or args.restart_form != "kit"):
+        parser.error("the screenshot shapes keep the default restarts and restart form")
+    if args.inject in {"drop-row", "change-scored-row"} and injection_turn(args) < 1:
+        parser.error(f"{args.inject} needs at least two scored turns")
     try:
         screenshot_turns = tuple(sorted({int(turn) for turn in args.screenshot_turns.split(",")}))
     except ValueError:
         parser.error("--screenshot-turns requires comma-separated turn numbers")
-    if not all(1 <= turn <= scenario.WARMUP_TURNS + scenario.TURNS for turn in screenshot_turns):
+    if not all(1 <= turn <= scenario.WARMUP_TURNS + args.turns for turn in screenshot_turns):
         parser.error("--screenshot-turns must be within the driven session")
+    if args.shape in scenario.SCREENSHOT_REPLAY and any(turn > max(args.restart_after) for turn in screenshot_turns):
+        parser.error("--screenshot-turns must be at or before the last restart, which replays them")
     args.screenshot_turns = screenshot_turns if args.shape in scenario.SCREENSHOT_REPLAY else ()
     if args.stand_in_floor is None:
         args.stand_in_floor = 0.05

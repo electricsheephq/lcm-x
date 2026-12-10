@@ -12,7 +12,8 @@ python -B -m bench.instruments.quick_card.run \
 - `aligned` ingests a fresh history in host order. `restart` reloads the same history through the kit's cold
   restart form, which strips timestamps from assistant and tool rows and prunes older results.
 - The screenshot shapes replace one tool result on each selected turn with a synthetic inline image
-  and caption. The defaults are `--screenshot-turns 10,13 --screenshot-chars 14000`. Hermes's
+  and caption. The defaults are `--screenshot-turns 10,13 --screenshot-chars 14000`. A screenshot turn
+  must be at or before the last restart (13), because a later one is never replayed. Hermes's
   `_durable_content` joins the text parts and one `[screenshot]` marker per image with newlines.
   Both shapes preserve clearing by the kit's restart form. The JSON records the form of each
   replayed screenshot, its pair IDs and the offsets of appended rows.
@@ -31,6 +32,14 @@ process. At score start, the scoring tree cold-binds that store using the kit's 
 every shape, including `aligned` and `kit`. Use `--build-tree X --tree X` as the same-tree baseline
 for a mixed run. The card records the restart count by phase and the JSON records both commits.
 The oldest tree tested is v0.31.2.
+
+Session-shape options, all off by default: `--turns N` sets the scored turns (smoke then raises the
+prep and spend limits to at least 2x and 3x the driven turns); `--restart-after 10,13,45` restarts after
+those turns, warm-up and scored turns counted together (empty for none; `aligned` and `kit` restart only
+when given); `--restart-form unchanged` re-sends the host view as it is and `stamped-cleared` clears old
+tool outputs but keeps every timestamp; `--same-reply` makes every final reply `Done.`; `--leading-system`
+starts the first host view with one system row. With any of them the JSON adds `real_compactions`
+(the turns whose pass stored a summary), `restarts` and, for `--leading-system`, each pass's and restart's head role and system-row index.
 
 `default` leaves preparation off and uses the shipped threshold. `prep` enables background preparation
 with a 0.666 trigger and a 0.165 depth target. Both set isolated store and externalization paths and

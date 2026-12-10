@@ -18,6 +18,9 @@ RESULT_TOKENS = 1_500
 SCREENSHOT_TURNS = RESTART_AFTER
 SCREENSHOT_CAPTION = "Quick card synthetic browser screenshot." + " pear" * 30
 SCREENSHOT_CHARS = 14_000
+RESTART_FORMS = ("kit", "unchanged", "stamped-cleared")
+SAME_REPLY = "Done."
+SYSTEM_ROW = {"role": "system", "content": "Quick card system prompt. " + "Answer from the tools you are given. " * 21}
 
 
 def small_pairs(rng, prefix, count, stamp):
@@ -57,8 +60,14 @@ SCREENSHOT_REPLAY = {
 }
 
 
-def restart_view(kit, view, *, shape_name, screenshot_turns=()):
-    reloaded = shape.restart_view(kit, view)
+def restart_view(kit, view, *, shape_name, screenshot_turns=(), form="kit"):
+    if form == "unchanged":
+        reloaded = copy.deepcopy(view)
+    elif form == "stamped-cleared":
+        kept = kit | {"restart_form": (kit.get("restart_form") or {}) | {"unstamp_roles": []}}
+        reloaded = shape.restart_view(kept, view)
+    else:
+        reloaded = shape.restart_view(kit, view)
     screenshot_ids = {screenshot_call(turn): turn for turn in screenshot_turns}
     forms = []
     for row in reloaded:
@@ -66,13 +75,13 @@ def restart_view(kit, view, *, shape_name, screenshot_turns=()):
         if call_id not in screenshot_ids:
             continue
         if row["content"] == shape.PRUNED_PLACEHOLDER:
-            form = "cleared placeholder"
+            replay = "cleared placeholder"
         else:
-            form = SCREENSHOT_REPLAY[shape_name]
-            if form == "durable text":
+            replay = SCREENSHOT_REPLAY[shape_name]
+            if replay == "durable text":
                 # Hermes's _durable_content projects each image to this marker.
                 row["content"] = f"{SCREENSHOT_CAPTION}\n[screenshot]"
-        forms.append({"turn": screenshot_ids[call_id], "call_id": call_id, "form": form})
+        forms.append({"turn": screenshot_ids[call_id], "call_id": call_id, "form": replay})
     if screenshot_turns == SCREENSHOT_TURNS and not any(
         item["form"] == SCREENSHOT_REPLAY[shape_name] for item in forms
     ):
@@ -80,12 +89,13 @@ def restart_view(kit, view, *, shape_name, screenshot_turns=()):
     return reloaded, forms
 
 
-def turns(kit, count, *, screenshot_turns=(), screenshot_chars=SCREENSHOT_CHARS):
+def turns(kit, count, *, screenshot_turns=(), screenshot_chars=SCREENSHOT_CHARS, same_reply=False):
     rng = random.Random(kit["seed"] + 2_000)
     for number in range(1, count + 1):
         stamp = kit["start_epoch"] + 200_000 + 30 * number
         user = {"role": "user", "content": f"Quick card question {number}", "timestamp": stamp}
-        reply = {"role": "assistant", "content": f"Quick card reply {number}", "timestamp": stamp + 29}
+        text = SAME_REPLY if same_reply else f"Quick card reply {number}"
+        reply = {"role": "assistant", "content": text, "timestamp": stamp + 29}
         pairs = small_pairs(rng, f"turn-{number}", TURN_PAIRS, stamp + 1)
         if number in screenshot_turns:
             screenshot_reply(pairs, screenshot_chars)
