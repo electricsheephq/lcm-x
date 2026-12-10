@@ -21,6 +21,7 @@ import copy
 import hashlib
 import json
 import logging
+import math
 import re
 import sqlite3
 import threading
@@ -30,7 +31,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from .config import hermes_auxiliary_compression_max_concurrency
+from .config import LCMConfig, hermes_auxiliary_compression_max_concurrency
 from .dag import SummaryNode
 from .db_bootstrap import select_conversation_range
 from .fresh_tail import resolve_fresh_tail_boundary
@@ -359,7 +360,8 @@ class _LeafPrep:
         # one worker spend guard per profile (Hermes home, store), kept across other profiles' jobs
         self._spend_guards: "OrderedDict[tuple, tuple]" = OrderedDict()
         self._quota_until: dict[tuple[str, str], float] = {}  # same identities as _spend_guards
-        self._held_logged: dict[tuple[str, str], float] = {}  # #3443: when a hold was last logged, per profile
+        # #3443: (time, window) of each profile's last logged hold; kept across guard eviction, dropped a window later
+        self._held_logged: dict[tuple[str, str], tuple[float, float]] = {}
         self._job_held = False  # the running job was held back by its own guard (counted once per job)
         self.counters: Counter = Counter()
 
@@ -616,9 +618,12 @@ class _LeafPrep:
 
     def _guard(self, job: _Job):
         config = job.config
+        window = float(config.background_leaf_prep_window_s)
+        if math.isnan(window) or window == math.inf:  # #3443: never pruned and no backoff: prep would stop for good
+            window = LCMConfig.background_leaf_prep_window_s
         shape = (
             int(config.background_leaf_prep_max_calls),
-            float(config.background_leaf_prep_window_s),
+            window,
             float(config.summary_spend_backoff_seconds),
         )
         identity = (job.hermes_home, job.db_path)
@@ -642,7 +647,6 @@ class _LeafPrep:
                 )
             del self._spend_guards[free]
             self._quota_until.pop(free, None)
-            self._held_logged.pop(free, None)
         kept = self._spend_guards.get(identity)
         if kept is None or kept[0] != shape:  # a new profile, or its own limits changed
             from .escalation import SummarySpendGuard
@@ -667,10 +671,12 @@ class _LeafPrep:
             if not self._job_held:
                 self._job_held = True
                 self.counters["held_by_spend_guard"] += 1
-            last = self._held_logged.get(profile)
-            if last is not None and now - last < guard.window_seconds:
+            for key, (at, window) in list(self._held_logged.items()):  # bounded: a stamp lives one window
+                if now - at >= window:
+                    del self._held_logged[key]
+            if profile in self._held_logged:
                 return  # one line per window while holding back
-            self._held_logged[profile] = now
+            self._held_logged[profile] = (now, guard.window_seconds)
         logger.info(
             "LCM background preparation held by its spend guard: conversation=%s max_calls=%d window_seconds=%g",
             conversation_id, guard.max_calls, guard.window_seconds,

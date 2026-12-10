@@ -10,7 +10,10 @@ from __future__ import annotations
 
 from types import SimpleNamespace
 
+import pytest
+
 from hermes_lcm import escalation, leaf_prep, tokens
+from hermes_lcm.config import LCMConfig
 from hermes_lcm.escalation import SummarySpendGuard
 from tests import test_787_slice1_background_leaf_prep as prep_cases
 from tests import test_prepared_merges_worker as merge_cases
@@ -219,3 +222,59 @@ def test_one_profiles_hold_leaves_another_profile_alone(tmp_path, provider, _iso
     finally:
         first.shutdown()
         second.shutdown()
+
+
+@pytest.mark.parametrize("window", [float("nan"), float("inf")])
+def test_a_window_no_backoff_would_free_falls_back_to_the_default(_isolated, window):
+    job = SimpleNamespace(config=LCMConfig(background_leaf_prep_window_s=window), hermes_home="home-w", db_path="db-w")
+    guard = _isolated._guard(job)
+    assert guard.window_seconds == LCMConfig().background_leaf_prep_window_s == 600.0
+    t0 = 1000.0
+    assert all(_reserve(guard, t0 + i) for i in range(8))
+    assert not _reserve(guard, t0 + 8)
+    assert _reserve(guard, t0 + 601) and not _reserve(guard, t0 + 601)
+    assert _isolated._guard(job) is guard  # the same shape keeps the guard
+
+
+@pytest.mark.parametrize("window", [0.0, -5.0, float("-inf")])
+def test_a_window_of_zero_or_less_is_kept_as_before(_isolated, window):
+    job = SimpleNamespace(config=LCMConfig(background_leaf_prep_window_s=window), hermes_home="home-z", db_path="db-z")
+    guard = _isolated._guard(job)
+    assert guard.window_seconds == window  # every older call leaves the window at once: no limit, as on main
+    assert all(_reserve(guard, 1000.0 + i) for i in range(20))
+
+
+def test_the_log_stamp_outlives_the_guards_eviction(_isolated, monkeypatch, caplog):
+    now = _fake_clock(monkeypatch)
+    caplog.set_level("INFO", logger=leaf_prep.__name__)
+    profile_a = ("home-A", "db-A")
+
+    def held_lines():
+        return [r for r in caplog.records if r.message.startswith(HELD_LINE)]
+
+    def hold(name):
+        guard = _isolated._guard(_guard_job(name, max_calls=1))
+        assert not guard.allows()
+        _isolated._job_held = False  # a new job
+        _isolated._held_by_spend_guard((f"home-{name}", f"db-{name}"), "conv", guard)
+
+    now.value = 0.0
+    assert _isolated._guard(_guard_job("A", max_calls=1)).try_record_call()
+    now.value = 599.0
+    hold("A")
+    assert len(held_lines()) == 1
+    for index in range(leaf_prep._PER_PROCESS - 1):  # the table fills with busy profiles
+        assert _isolated._guard(_guard_job(f"busy-{index}", max_calls=1)).try_record_call()
+    now.value = 601.0
+    assert _isolated._guard(_guard_job("new", max_calls=1)) is not None  # A's window is empty: A is evicted
+    assert profile_a not in _isolated._spend_guards
+    assert _isolated._guard(_guard_job("A", max_calls=1)).try_record_call()  # A returns ("new" goes)
+    now.value = 602.0
+    hold("A")
+    assert len(held_lines()) == 1  # still inside the window of A's first line
+    assert _isolated.counters["held_by_spend_guard"] == 2
+
+    now.value = 599.0 + 600.0  # the stamp has aged out; a hold anywhere drops it
+    hold("busy-0")  # its call at 599 is exactly one window old: it still counts
+    assert profile_a not in _isolated._held_logged and len(_isolated._held_logged) == 1
+    assert len(held_lines()) == 2
