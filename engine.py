@@ -409,6 +409,18 @@ class LeafSummaryResult(NamedTuple):
     level_3_verbatim: bool
 
 
+class _AssemblySelection(NamedTuple):
+    tail: list[dict[str, Any]]
+    parts: dict[int | None, str]
+    anchor_part: str | None
+    anchor_candidates: list[str]
+    omitted: dict
+    budget_head_ids: set[int]
+    kept_reply: dict | None
+    unwrapped: dict[str, Any] | None
+    source_id: int | None
+
+
 def _leaf_target_tokens_for(config, source_tokens: int) -> int:
     """Leaf summary target (#614); defaults give a fixed 2,000-token target: min(2000, max(2000, 20%)).
 
@@ -11851,7 +11863,7 @@ class LCMEngine(
     def _without_known_head_copies(
         self, messages, *, rebuilt_heads=None, recovered_sources=None,
         project_carriers=False, preserve_carriers=False, summary_node_ids=(), leading_messages=(),
-        oversized_carrier_budget=None, carrier_sources=None, budget_head_ids=(),
+        oversized_carrier_budget=None, carrier_sources=None, budget_head_ids=(), addressed_carrier_ids=None,
         discard_leading_assistant_witnesses=False,
     ):
         """Filter proven copies against the active view or rebuild them for compaction."""
@@ -11904,6 +11916,8 @@ class LCMEngine(
                 if addressed and (source_id is None or not (project_carriers or preserve_carriers)):
                     changed = True
                     continue
+                if addressed and addressed_carrier_ids is not None:
+                    addressed_carrier_ids.add(id(row))
                 if source_id is not None and project_carriers:
                     carriers[len(kept)] = parts
                 kept.append(row)
@@ -11990,11 +12004,11 @@ class LCMEngine(
                 )
             )
             if oversized_carrier_budget is not None:
-                # This row could never pass the selector whole. Charge its head
-                # before the raw tail so the newer exchange has priority.
-                if source_visible and count_message_tokens(row) > oversized_carrier_budget:
+                too_large = (source_visible or addressed) and count_message_tokens(row) > oversized_carrier_budget
+                if source_visible and too_large:
+                    # Charge just the head before the raw tail so the newer exchange has priority.
                     budget_heads.append({"role": "user", "content": row["content"][:prefix_end]})
-                else:
+                elif not too_large:
                     projected.append(row)
                 continue
             missing = list(dict.fromkeys(node_id for node_id in node_ids if node_id not in available))
@@ -12301,7 +12315,10 @@ class LCMEngine(
           [highest-depth summary nodes first, then lower]
           [fresh tail messages]
         """
-        tail_messages = self._without_known_head_copies(tail_messages, preserve_carriers=True)
+        addressed_carrier_ids = set()
+        tail_messages = self._without_known_head_copies(
+            tail_messages, preserve_carriers=True, addressed_carrier_ids=addressed_carrier_ids,
+        )
         result = []
         emission_candidates: list[dict[str, Any]] = []
         summary_candidate: Optional[dict[str, Any]] = None
@@ -12337,75 +12354,6 @@ class LCMEngine(
             else self._effective_assembly_token_cap()
         )
 
-        # Stub durably externalized evictable tool payloads before the assembly
-        # budget pass so the selector sees their reduced provider-visible cost.
-        # The helper protects the configured fresh tail and is fail-open.
-        assembly_tail_messages = (_prepared_tail if _prepared_tail is not None else
-                                  self._stub_large_tool_results_for_active_replay(tail_messages, write=persist))
-        tail_for_selection = assembly_tail_messages
-        anchor_source = (_anchor_source if _anchor_source is not None else
-                         getattr(self, "_pending_context_anchor_messages", None))
-        if anchor_source is None:
-            anchor_source = tail_messages
-        anchor_part: Optional[str] = None
-        anchor_candidates: List[str] = []
-        summary_budget = None
-        kept_reply = None
-        if assembly_cap is not None:
-            tail_for_selection = self._sanitize_active_context_messages(
-                assembly_tail_messages,
-                insert_missing_tool_stubs=False,
-                # Intermediate pass for per-turn token-budget selection: weigh
-                # each turn on its own; do NOT merge adjacent assistants here or
-                # a small tail turn glued to an oversized one gets dropped with
-                # it. The final assembled result is merged downstream.
-                merge_adjacent_assistants=False,
-                preserve_head_carriers=True,
-            )
-        # Charge only the carried user row to the tail. The new summary has its own budget (#2895).
-        unwrapped = None
-        source_id = None
-        if _prepared_tail is None and retained_user_msg is None and tail_for_selection:
-            incoming_carrier = tail_for_selection[0]
-            source_id = self._incoming_carrier_source_id(incoming_carrier, tail_for_selection)
-            first = self._unwrap_incoming_carrier(incoming_carrier, source_id)
-            if first is not incoming_carrier:
-                unwrapped = first
-                tail_for_selection = [first, *tail_for_selection[1:]]
-        tail_selected = tail_for_selection
-        budget_head_ids = set()
-        if assembly_cap is not None:
-            used = count_messages_tokens(result)
-            budget_tail = self._without_known_head_copies(
-                tail_for_selection, project_carriers=True, leading_messages=result,
-                oversized_carrier_budget=assembly_cap - used,
-            )
-            if budget_tail is not tail_for_selection:
-                budget_head_ids = {id(row) for row in budget_tail} - {id(row) for row in tail_for_selection}
-                tail_for_selection = budget_tail
-            if not stub_over_cap_tool_results:
-                selection = select_tail(
-                    tail_for_selection, assembly_cap, used, count_message_tokens,
-                    count_messages_tokens=count_messages_tokens,
-                    missing_tool_result_stub=self._missing_tool_result_stub,
-                    is_budget_droppable_tail_message=self._is_budget_droppable_tail_message,
-                )
-                tail_selected = [tail_for_selection[i] for i in selection.indexes]
-                tail_token_total = selection.charged_tokens
-            else:
-                tail_selected, tail_token_total = self._select_tail_forced_recovery(
-                    tail_for_selection, assembly_cap, used)
-            summary_budget = max(0, assembly_cap - used - tail_token_total)
-            tail_selected, summary_budget, kept_reply = self._keep_newest_reply(
-                tail_messages, anchor_source, tail_for_selection, tail_selected, summary_budget, _reply_rejected)
-        if anchor_source is not None:
-            anchor_tail = ([incoming_carrier if row is unwrapped else row for row in tail_selected]
-                           if unwrapped is not None else tail_selected)
-            anchor_candidates = self._latest_user_context_anchor_candidates(anchor_source, anchor_tail)
-            anchor_part = anchor_candidates[0] if anchor_candidates else None
-
-        # Collect DAG summaries — highest depth first for context hierarchy
-        summary_parts: list[str] = []
         last_role = result[-1].get("role", "system") if result else "system"
         if retained_user_msg is not None:
             summary_role = "assistant"
@@ -12419,73 +12367,76 @@ class LCMEngine(
             summary_role = "user"
         else:
             summary_role = "assistant" if last_role != "assistant" else "user"
-        # #653: (selection group, node id) per part; the anchor goes first, then each depth, deepest first.
-        part_keys: list[tuple[int, Optional[int]]] = []
-        for candidate_index, candidate in enumerate(anchor_candidates):
-            # Scaffold-only fallbacks are sanitized lazily, only when tried.
-            if candidate_index >= 2:
-                candidate = self._build_preserved_objective_summary_part({
-                    "role": "user", "content": candidate[len(_PRESERVED_OBJECTIVE_CONTEXT_PREFIX) + 1:],
-                })
-            anchor_msg = {"role": summary_role, "content": strip_injected_context_blocks(candidate)}
-            if summary_budget is None or count_message_tokens(anchor_msg) <= summary_budget:
-                anchor_part = candidate
-                summary_parts.append(anchor_part)
-                part_keys.append((-1, None))
-                break
+        pending_anchor = (_anchor_source if _anchor_source is not None else
+                          getattr(self, "_pending_context_anchor_messages", None))
 
-        # Node ids placed in the summary prefix — used to dedupe proactive-recall
-        # injection against summaries already visible in the active context.
-        active_summary_node_ids: set = set()
-        # #750: every depth in the session, deepest first; get_session_nodes() stops at 1000 rows.
-        depths = self._dag.get_session_depths(self._session_id)[::-1]
-        omitted = {}
-        if depths:
-            # Group by depth, take the most recent uncondensed at each level
-            # For active context, we want the highest-level summaries
-            # that haven't been condensed into even higher levels
-            for group, d in enumerate(depths):
-                uncondensed = self._dag.get_uncondensed_at_depth(self._session_id, d, newest=True)
-                if d == 0 and not _render_escape_leaves:
-                    try:
-                        omitted = self._visible_escape_leaves(uncondensed, [*result, *tail_selected])
-                    except Exception:
-                        logger.debug("LCM could not prove retained escape witnesses", exc_info=True)
-                for node in uncondensed:
-                    if node.node_id in omitted:
-                        continue
-                    part_keys.append((group, node.node_id))
-                    summary_parts.append(_summary_part_text(node))
+        def select_context(messages, prepared):
+            # Charge durable replay stubs before budgeting, using this view's fresh tail.
+            prepared_rows = (prepared if prepared is not None else
+                             self._stub_large_tool_results_for_active_replay(messages, write=persist))
+            anchors = messages if pending_anchor is None else pending_anchor
+            selection_args = (
+                system_msg, retained_user_msg, result, summary_role, assembly_cap,
+                stub_over_cap_tool_results, _reply_rejected, _render_escape_leaves,
+            )
+            plan = self._select_assembly_context(
+                messages, prepared_rows, anchors, *selection_args, unwrap_incoming=prepared is None,
+            )
+            if addressed_carrier_ids and assembly_cap is not None and plan.unwrapped is not None and not plan.parts:
+                # The leading carrier stays whole when no prefix replaces it.
+                plan = self._select_assembly_context(
+                    messages, prepared_rows, anchors, *selection_args, unwrap_incoming=False,
+                )
+            return plan, prepared_rows, anchors
+
+        baseline = None
+        if assembly_cap is not None and addressed_carrier_ids:
+            # The pre-#3329 assembly dropped these carriers before preparing the tail.
+            base_messages = [row for row in tail_messages if id(row) not in addressed_carrier_ids]
+            base_prepared = (None if _prepared_tail is None else
+                             [row for row in _prepared_tail if id(row) not in addressed_carrier_ids])
+            baseline = select_context(base_messages, base_prepared)
+
+        selected = select_context(tail_messages, _prepared_tail)
+        if baseline is not None:
+            base_plan = baseline[0]
+            carrier_plan = selected[0]
+            carrier_rows = iter(carrier_plan.tail)
+            # A base summary part also survives when a kept whole carrier renders its text
+            # (#3340 review r2, R2-1: the carrier's head is the part).
+            carrier_texts = [
+                row["content"] for row in carrier_plan.tail
+                if row.get("role") == "user" and isinstance(row.get("content"), str)
+            ]
+            parts_kept = all(
+                carrier_plan.parts.get(node_id) == text
+                or (text and any(text in content for content in carrier_texts))
+                for node_id, text in base_plan.parts.items()
+            )
+            # Match rows in order and by occurrence; forced recovery can build equal stubs in each pass.
+            if not parts_kept or not all(any(row == base_row for row in carrier_rows) for base_row in base_plan.tail):
+                selected = baseline
+        (tail_selected, selected_parts, anchor_part, anchor_candidates, omitted,
+         budget_head_ids, kept_reply, unwrapped, source_id), assembly_tail_messages, anchor_source = selected
 
         retained_generated_context_parts: list[str] = []
         summary_message: Optional[Dict[str, Any]] = None
-        if summary_parts:
-            summary_budget, anchor_part = self._resolve_survival_prefix_budget(
-                system_msg, retained_user_msg, anchor_source, tail_selected, result,
-                summary_role, summary_parts, part_keys, anchor_candidates, summary_budget, anchor_part)
-            selection = select_prefix(summary_parts, PrefixBudgetFacts(
-                part_keys=part_keys, summary_role=summary_role, summary_budget=summary_budget,
-                assembly_cap=assembly_cap, survival_fit=self._config.survival_fit,
-                count_message_tokens=count_message_tokens,
-            ))
-            kept_indexes, selected_parts = selection.kept_indexes, selection.selected_parts
-            active_summary_node_ids.update(
-                part_keys[i][1] for i in kept_indexes if part_keys[i][1] is not None)
-            if selected_parts:
-                combined = "\n\n---\n\n".join(selected_parts)
-                if retained_user_msg is not None:
-                    retained_generated_context_parts.append(combined)
-                else:
-                    summary_message = {"role": summary_role, "content": combined}
-                    result.append(summary_message)
-                    summary_candidate = {
-                        "kind": "objective" if combined.lstrip().startswith(_PRESERVED_OBJECTIVE_CONTEXT_PREFIX) else "summary",
-                        "span": combined,
-                        "full_identity": _emission_identity(summary_message),
-                        "row": summary_message,
-                    }
-                    emission_candidates.append(summary_candidate)
-
+        # Node IDs in the selected prefix also deduplicate proactive recall.
+        active_summary_node_ids = set(selected_parts) - {None}
+        if selected_parts:
+            combined = "\n\n---\n\n".join(selected_parts.values())
+            if retained_user_msg is not None:
+                retained_generated_context_parts.append(combined)
+            else:
+                summary_message = {"role": summary_role, "content": combined}
+                result.append(summary_message)
+                summary_candidate = {
+                    "kind": "objective" if combined.lstrip().startswith(_PRESERVED_OBJECTIVE_CONTEXT_PREFIX) else "summary",
+                    "span": combined,
+                    "full_identity": _emission_identity(summary_message),
+                    "row": summary_message,
+                }
+                emission_candidates.append(summary_candidate)
         if unwrapped is not None and summary_message is None:
             # Without a replacement prefix, rerun selection with the original carrier intact.
             return self._assemble_context(
@@ -12658,6 +12609,125 @@ class LCMEngine(
         self._pending_emission_candidates = emission_candidates
         self._kept_reply_mark = (result, kept_reply["tokens"]) if kept_reply is not None else None
         return result
+
+    def _select_assembly_context(
+        self, tail_messages, assembly_tail_messages, anchor_source,
+        system_msg, retained_user_msg, result, summary_role, assembly_cap,
+        stub_over_cap_tool_results, _reply_rejected, _render_escape_leaves, *, unwrap_incoming,
+    ) -> _AssemblySelection:
+        """Plan tail and prefix selection together, before emission or lineage updates."""
+        tail_for_selection = assembly_tail_messages
+        anchor_part: Optional[str] = None
+        anchor_candidates: List[str] = []
+        summary_budget = None
+        kept_reply = None
+        if assembly_cap is not None:
+            tail_for_selection = self._sanitize_active_context_messages(
+                assembly_tail_messages,
+                insert_missing_tool_stubs=False,
+                # Intermediate pass for per-turn token-budget selection: weigh
+                # each turn on its own; do NOT merge adjacent assistants here or
+                # a small tail turn glued to an oversized one gets dropped with
+                # it. The final assembled result is merged downstream.
+                merge_adjacent_assistants=False,
+                preserve_head_carriers=True,
+            )
+        # Charge only the carried user row to the tail. The new summary has its own budget (#2895).
+        unwrapped = None
+        source_id = None
+        if unwrap_incoming and retained_user_msg is None and tail_for_selection:
+            incoming_carrier = tail_for_selection[0]
+            source_id = self._incoming_carrier_source_id(incoming_carrier, tail_for_selection)
+            first = self._unwrap_incoming_carrier(incoming_carrier, source_id)
+            if first is not incoming_carrier:
+                unwrapped = first
+                tail_for_selection = [first, *tail_for_selection[1:]]
+        tail_selected = tail_for_selection
+        budget_head_ids = set()
+        if assembly_cap is not None:
+            used = count_messages_tokens(result)
+            budget_tail = self._without_known_head_copies(
+                tail_for_selection, project_carriers=True, leading_messages=result,
+                oversized_carrier_budget=assembly_cap - used,
+            )
+            if budget_tail is not tail_for_selection:
+                budget_head_ids = {id(row) for row in budget_tail} - {id(row) for row in tail_for_selection}
+                tail_for_selection = budget_tail
+            tail_selected, tail_token_total = self._select_capped_tail(
+                tail_for_selection, assembly_cap, used, stub_over_cap_tool_results)
+            summary_budget = max(0, assembly_cap - used - tail_token_total)
+            tail_selected, summary_budget, kept_reply = self._keep_newest_reply(
+                tail_messages, anchor_source, tail_for_selection, tail_selected, summary_budget, _reply_rejected)
+        if anchor_source is not None:
+            anchor_tail = ([incoming_carrier if row is unwrapped else row for row in tail_selected]
+                           if unwrapped is not None else tail_selected)
+            anchor_candidates = self._latest_user_context_anchor_candidates(anchor_source, anchor_tail)
+            anchor_part = anchor_candidates[0] if anchor_candidates else None
+
+        summary_parts: list[str] = []
+        # #653: (selection group, node id) per part; the anchor goes first, then each depth, deepest first.
+        part_keys: list[tuple[int, Optional[int]]] = []
+        for candidate_index, candidate in enumerate(anchor_candidates):
+            # Scaffold-only fallbacks are sanitized lazily, only when tried.
+            if candidate_index >= 2:
+                candidate = self._build_preserved_objective_summary_part({
+                    "role": "user", "content": candidate[len(_PRESERVED_OBJECTIVE_CONTEXT_PREFIX) + 1:],
+                })
+            anchor_msg = {"role": summary_role, "content": strip_injected_context_blocks(candidate)}
+            if summary_budget is None or count_message_tokens(anchor_msg) <= summary_budget:
+                anchor_part = candidate
+                summary_parts.append(anchor_part)
+                part_keys.append((-1, None))
+                break
+
+        # Collect DAG summaries in context hierarchy order, deepest first.
+        # #750: every depth in the session, deepest first; get_session_nodes() stops at 1000 rows.
+        depths = self._dag.get_session_depths(self._session_id)[::-1]
+        omitted = {}
+        if depths:
+            # Group by depth, take the most recent uncondensed at each level
+            # For active context, we want the highest-level summaries
+            # that haven't been condensed into even higher levels
+            for group, d in enumerate(depths):
+                uncondensed = self._dag.get_uncondensed_at_depth(self._session_id, d, newest=True)
+                if d == 0 and not _render_escape_leaves:
+                    try:
+                        omitted = self._visible_escape_leaves(uncondensed, [*result, *tail_selected])
+                    except Exception:
+                        logger.debug("LCM could not prove retained escape witnesses", exc_info=True)
+                for node in uncondensed:
+                    if node.node_id in omitted:
+                        continue
+                    part_keys.append((group, node.node_id))
+                    summary_parts.append(_summary_part_text(node))
+
+        parts = {}
+        if summary_parts:
+            summary_budget, anchor_part = self._resolve_survival_prefix_budget(
+                system_msg, retained_user_msg, anchor_source, tail_selected, result,
+                summary_role, summary_parts, part_keys, anchor_candidates, summary_budget, anchor_part)
+            selection = select_prefix(summary_parts, PrefixBudgetFacts(
+                part_keys=part_keys, summary_role=summary_role, summary_budget=summary_budget,
+                assembly_cap=assembly_cap, survival_fit=self._config.survival_fit,
+                count_message_tokens=count_message_tokens,
+            ))
+            parts = {part_keys[i][1]: part for i, part in zip(selection.kept_indexes, selection.selected_parts)}
+
+        return _AssemblySelection(
+            tail_selected, parts, anchor_part, anchor_candidates, omitted,
+            budget_head_ids, kept_reply, unwrapped, source_id,
+        )
+
+    def _select_capped_tail(self, rows, cap, anchor_cost, stub_tool_results):
+        if stub_tool_results:
+            return self._select_tail_forced_recovery(rows, cap, anchor_cost)
+        selection = select_tail(
+            rows, cap, anchor_cost, count_message_tokens,
+            count_messages_tokens=count_messages_tokens,
+            missing_tool_result_stub=self._missing_tool_result_stub,
+            is_budget_droppable_tail_message=self._is_budget_droppable_tail_message,
+        )
+        return [rows[index] for index in selection.indexes], selection.charged_tokens
 
     def _select_tail_forced_recovery(self, tail_for_selection, assembly_cap, used) -> tuple[list[Dict[str, Any]], int]:
         """#636 forced recovery: newest-first tool rows, over-cap results stubbed, kept only with their call."""
