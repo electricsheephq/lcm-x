@@ -1,0 +1,239 @@
+import json
+from types import SimpleNamespace
+
+import pytest
+
+from bench.instruments.gate_kit.live_rows import build, shape
+from bench.instruments.quick_card import report, run, scenario
+
+KIT = build.scaled(run.rt.load_kit(), scenario.SCALE)
+REAL_RUN = run.run
+SHAPE_OPTIONS = ["--turns", "66", "--restart-after=10,13,45", "--restart-form", "unchanged",
+                 "--same-reply", "--leading-system"]
+
+
+def small_view():
+    view = [dict(scenario.SYSTEM_ROW), {"role": "user", "content": "q", "timestamp": 100}]
+    for index in range(3):
+        view.extend(({"role": "assistant", "content": "", "timestamp": 101 + 2 * index,
+                      "tool_calls": [{"id": f"c{index}", "type": "function", "function": {"name": "read"}}]},
+                     {"role": "tool", "content": f"result {index}", "tool_call_id": f"c{index}",
+                      "tool_name": "read", "timestamp": 102 + 2 * index}))
+    return view + [{"role": "assistant", "content": "Done.", "timestamp": 129}]
+
+
+def parsed(monkeypatch, tmp_path, *argv):
+    seen = {}
+
+    def fake_run(args, shadow):
+        seen["args"] = args
+        return {"wall_seconds": 0.1}
+
+    monkeypatch.setattr(run, "run", fake_run)
+    monkeypatch.setattr(report, "table", lambda _: "")
+    monkeypatch.setattr(report, "exit_code", lambda _: 0)
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    run.main(["--tree", ".", "--config", "default", "--out", str(tmp_path), *argv])
+    return seen["args"]
+
+
+@pytest.mark.parametrize("form", scenario.RESTART_FORMS)
+def test_restart_forms(form):
+    view = small_view()
+    sent = json.dumps(view)
+    reloaded, _ = scenario.restart_view(KIT, view, shape_name="restart", form=form)
+    assert json.dumps(view) == sent
+    assert reloaded[:2] == view[:2]  # the system row and the user row keep their form and stamp
+    tools = [row["content"] for row in reloaded if row["role"] == "tool"]
+    if form == "unchanged":
+        assert reloaded == view and reloaded[2] is not view[2]
+        return
+    assert tools == [shape.PRUNED_PLACEHOLDER, shape.PRUNED_PLACEHOLDER, "result 2"]
+    stamped = [("timestamp" in row) for row in reloaded[2:]]
+    assert stamped == [form == "stamped-cleared"] * 7
+
+
+def test_same_reply_keeps_distinct_stamps():
+    replies = [reply[-1] for _, reply in scenario.turns(KIT, 3, same_reply=True)]
+    assert [row["content"] for row in replies] == ["Done."] * 3
+    assert len({row["timestamp"] for row in replies}) == 3
+    assert [reply[-1]["content"] for _, reply in scenario.turns(KIT, 2)] == ["Quick card reply 1", "Quick card reply 2"]
+
+
+def test_leading_system_is_sent_once_and_reported_after_a_restart(monkeypatch):
+    views = []
+
+    def drive(engine, kit, view, user, reply, number, args, leaf_prep, passes=None, shadow=None):
+        views.append(view)
+        return view + [user] + reply
+
+    engine = SimpleNamespace(ingest=lambda rows: None, shutdown=lambda: None)
+    monkeypatch.setattr(run, "drive_turn", drive)
+    monkeypatch.setattr(run.rt, "engine", lambda *_: engine)
+    monkeypatch.setattr(run.rt, "host_state_db", lambda *_: None)
+    monkeypatch.setattr(run.rt, "stored_identity", lambda _: [])
+    args = SimpleNamespace(shape="restart", inject=None, restart_after=(2,), restart_form="kit",
+                           screenshot_turns=(), leading_system=True)
+    windows = report.StoreWindows()
+    _, view, _, _ = run.build_session(None, None, KIT, run.Path("home"), args, None, scenario.turns(KIT, 3), 3,
+                                      windows)
+    assert views[0] == [scenario.SYSTEM_ROW]
+    assert [sum(row["role"] == "system" for row in seen) for seen in views[1:]] == [1, 1]
+    restart, = [window for window in windows.windows if "phase" in window]
+    assert restart["after_turn"] == 2 and restart["head_role"] == "system" and restart["system_index"] == 0
+
+
+def test_head_row_after_a_pass(monkeypatch):
+    def host_turn(engine, pre, post, kit):
+        passes.append({})
+        return {"returned": pre[2:]}
+
+    passes = []
+    monkeypatch.setattr(run, "host_turn", host_turn)
+    engine = SimpleNamespace(_prepare_leaves_after_turn=lambda _: None,
+                             _config=SimpleNamespace(background_leaf_prep_enabled=False))
+    args = SimpleNamespace(leading_system=True, smoke=True)
+    view = [dict(scenario.SYSTEM_ROW), {"role": "user", "content": "a"}, {"role": "assistant", "content": "b"}]
+    run.drive_turn(engine, KIT, view, {"role": "user", "content": "c"}, [], 7, args, None, passes)
+    assert passes == [{"turn": 7, "head_role": "assistant", "system_index": None}]
+    assert run.real_compactions([{"turn": 3, "leaf_passes": 0, "summary_calls": 0, "prepared_promoted": 0},
+                                 {"turn": 5, "leaf_passes": None, "summary_calls": 2},
+                                 {"turn": 9, "leaf_passes": 0, "summary_calls": 0, "prepared_promoted": 1}]) == [5, 9]
+
+
+def test_turns_moves_the_injection_and_the_smoke_caps(monkeypatch, tmp_path):
+    default = parsed(monkeypatch, tmp_path / "a")
+    assert (default.turns, default.turns_given, run.injection_turn(default)) == (scenario.TURNS, False, 11)
+    longer = parsed(monkeypatch, tmp_path / "b", "--turns", "66")
+    assert (longer.turns, longer.turns_given, run.injection_turn(longer)) == (66, True, 33)
+    assert run.smoke_guards() == run.SMOKE_GUARDS
+    assert run.smoke_guards(20) == run.SMOKE_GUARDS
+    assert run.smoke_guards(79) == {"LCM_BACKGROUND_LEAF_PREP_MAX_CALLS": "158", "LCM_SUMMARY_SPEND_MAX_CALLS": "237"}
+    with pytest.raises(SystemExit):
+        parsed(monkeypatch, tmp_path / "c", "--turns", "0")
+
+
+@pytest.mark.parametrize(("argv", "expected", "given"), [
+    ((), (10, 13), False),
+    (("--shape", "aligned"), (), False),
+    (("--shape", "kit"), (), False),
+    (("--restart-after", "35,10, 13"), (10, 13, 35), True),
+    (("--restart-after", ""), (), True),
+    (("--shape", "aligned", "--restart-after", "35"), (35,), True),
+    (("--turns", "66", "--restart-after", "79"), (79,), True),
+])
+def test_restart_after_parsing(monkeypatch, tmp_path, argv, expected, given):
+    args = parsed(monkeypatch, tmp_path, *argv)
+    assert (args.restart_after, args.restart_after_given) == (expected, given)
+
+
+@pytest.mark.parametrize("argv", [
+    ("--restart-after", "x"), ("--restart-after", "0"), ("--restart-after", "36"),
+    ("--turns", "66", "--restart-after", "80"), ("--shape", "kit", "--restart-after", "23"),
+    ("--shape", "kit", "--leading-system"),
+])
+def test_restart_after_bounds(monkeypatch, tmp_path, argv):
+    with pytest.raises(SystemExit):
+        parsed(monkeypatch, tmp_path, *argv)
+
+
+def test_build_and_baseline_commands_carry_every_shape_option(monkeypatch, tmp_path):
+    commands = []
+
+    def launch(command, *, check):
+        commands.append(command)
+        if "--build-only" in command:
+            (tmp_path / "build" / "build-handoff.json").write_text("{}")
+        else:
+            raise OSError("no baseline")
+
+    monkeypatch.setattr(run.subprocess, "run", launch)
+    args = parsed(monkeypatch, tmp_path / "card", "--p2-shadow", *SHAPE_OPTIONS)
+    (tmp_path / "build").mkdir()
+    args.build_tree = "."
+    run.build_in_subprocess(args, tmp_path / "build")
+    baseline, build_only = commands
+    for command in (baseline, build_only):
+        assert all(option in command for option in SHAPE_OPTIONS)
+    assert run.shape_argv(parsed(monkeypatch, tmp_path / "plain")) == []
+
+
+def test_same_reply_allowance_counts_only_extra_copies():
+    before = {1: "done", 2: "other"}
+    after = before | {3: "done", 4: "done", 5: "done"}
+    assert report.scored_growth(before, after, 3)["duplicated"] == 3
+    assert report.scored_growth(before, after, 3, {"done": 3})["duplicated"] == 0
+    assert report.scored_growth(before, after | {6: "done"}, 3, {"done": 3})["duplicated"] == 1
+    assert report.scored_growth({}, {3: "done", 4: "done"}, 2) == report.scored_growth({}, {3: "done", 4: "done"}, 2, {})
+    allowance = run.reply_allowance(SimpleNamespace(same_reply=True, turns=66), KIT)
+    (conversation, session, row_key, calls), = allowance
+    assert (conversation, session, calls, allowance[conversation, session, row_key, calls]) == (
+        KIT["target"]["conversation_id"], KIT["target"]["session_id"], None, 66)
+    assert row_key == run.digest({"role": "assistant", "content": "Done."})
+    assert run.reply_allowance(SimpleNamespace(same_reply=False, turns=66), KIT) is None
+
+
+def test_scored_restart_is_in_the_restart_accounting_not_in_scored_growth():
+    windows = [{"window": "first warm-up ingest", "rows_added": 40},
+               {"window": "build restart after turn 10", "phase": "build", "rows_added": 1},
+               {"window": "build restart after turn 13", "phase": "build", "rows_added": 0},
+               {"window": "scored turn 32", "rows_added": 14},
+               {"window": "score restart after turn 45", "phase": "scored", "rows_added": 2}]
+    accounting = report.restart_accounting(windows)
+    assert accounting["cold_restarts"] == 3 and accounting["cold_bind_copies"] == 3
+    assert accounting["restarts_by_phase"] == {"build": 2, "score": 0, "scored": 1}
+    assert report.restart_accounting(windows[:4])["restarts_by_phase"] == {"build": 2, "score": 0}
+    before, after = {1: "a"}, {1: "a", 2: "b", 3: "a", 4: "b"}
+    assert report.scored_growth(before, after, 1, restart_rows={3, 4}) == {
+        "new_host_rows": 1, "rows_added_minus_new_host_rows": 0, "duplicated": 0}
+
+
+@pytest.mark.parametrize("argv", [("--shape", "screenshot-restart", "--restart-after", "10,13"),
+                                  ("--shape", "screenshot-restart-parts", "--restart-form", "unchanged")])
+def test_screenshot_shapes_refuse_restart_options(monkeypatch, tmp_path, argv):
+    with pytest.raises(SystemExit):
+        parsed(monkeypatch, tmp_path, *argv)
+
+
+def test_drop_row_at_restart_needs_a_warm_up_restart(monkeypatch, tmp_path):
+    with pytest.raises(SystemExit):
+        parsed(monkeypatch, tmp_path / "a", "--restart-after", "", "--inject", "drop-row-at-restart")
+    with pytest.raises(SystemExit):
+        parsed(monkeypatch, tmp_path / "b", "--restart-after", "20", "--inject", "drop-row-at-restart")
+    args = parsed(monkeypatch, tmp_path / "c", "--shape", "aligned", "--restart-after", "5",
+                  "--inject", "drop-row-at-restart")
+    assert args.restart_after == (5,)
+
+
+@pytest.mark.parametrize("inject", ["drop-row", "change-scored-row"])
+def test_scored_injection_needs_an_injection_turn(monkeypatch, tmp_path, inject):
+    with pytest.raises(SystemExit):
+        parsed(monkeypatch, tmp_path / "a", "--turns", "1", "--inject", inject)
+    assert parsed(monkeypatch, tmp_path / "b", "--turns", "2", "--inject", inject).turns == 2
+
+
+def test_default_card_has_no_shape_keys(monkeypatch, tmp_path):
+    windows = [{"window": "build restart after turn 10", "phase": "build", "rows_added": 0}]
+    passes = [{"turn": 22, "leaf_passes": 8, "summary_calls": 8, "prepared_promoted": 0}]
+    assert run.shape_fields(parsed(monkeypatch, tmp_path / "a"), passes, windows) == {}
+    fields = run.shape_fields(parsed(monkeypatch, tmp_path / "b", "--same-reply"), passes, windows)
+    assert fields == {"real_compactions": [22], "restarts": [
+        {"window": "build restart after turn 10", "form": "kit", "cold_bind_copies": 0}]}
+
+
+@pytest.mark.parametrize(("argv", "total"), [((), None), (("--turns", "66"), 79)])
+def test_run_hands_the_turn_caps_to_the_engine_environment(monkeypatch, tmp_path, argv, total):
+    class Stop(Exception):
+        pass
+
+    def isolate(home, arm):
+        raise Stop(arm)
+
+    for name in ("HOME", "HERMES_HOME", "TMPDIR"):
+        monkeypatch.setenv(name, str(tmp_path))
+    monkeypatch.setattr(run, "isolate", isolate)
+    args = parsed(monkeypatch, tmp_path / "parse", "--smoke", *argv)
+    args.out = tmp_path / "out"
+    with pytest.raises(Stop) as stopped:
+        REAL_RUN(args)
+    assert stopped.value.args[0] == run.smoke_guards(total)

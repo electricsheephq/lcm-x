@@ -32,6 +32,14 @@ every shape, including `aligned` and `kit`. Use `--build-tree X --tree X` as the
 for a mixed run. The card records the restart count by phase and the JSON records both commits.
 The oldest tree tested is v0.31.2.
 
+Session-shape options, all off by default: `--turns N` sets the scored turns (smoke then raises the
+prep and spend limits to at least 2x and 3x the driven turns); `--restart-after 10,13,45` restarts after
+those turns, warm-up and scored turns counted together (empty for none; `aligned` and `kit` restart only
+when given); `--restart-form unchanged` re-sends the host view as it is and `stamped-cleared` clears old
+tool outputs but keeps every timestamp; `--same-reply` makes every final reply `Done.`; `--leading-system`
+starts the first host view with one system row. With any of them the JSON adds `real_compactions`,
+`restarts` and, for `--leading-system`, each pass's and restart's head role and system-row index.
+
 `default` leaves preparation off and uses the shipped threshold. `prep` enables background preparation
 with a 0.666 trigger and a 0.165 depth target. Both set isolated store and externalization paths and
 disable embeddings. `card.json` records the effective configuration, overrides, resolved token
