@@ -321,7 +321,7 @@ node text and cited rule items. The two-pass thresholds are unmeasured for chat 
 The checker leaves summaries and prompts as they were. It writes rule text, hashes, citations,
 verdicts, evidence, and run outcomes to monthly `lcm-rule-check/findings-YYYY-MM.jsonl` files beside the
 store. The four settings also accept their lowercase names under `lcm` in `config.yaml`. Environment
-values take precedence. See the [operator guide](../../../docs/operator-guide.md#shadow-rule-checker)
+values take precedence. See the [operator guide](https://github.com/electricsheephq/lcm-x/blob/main/docs/operator-guide.md#shadow-rule-checker)
 for the data path and run limits.
 
 ## Generated scalar environment reference
