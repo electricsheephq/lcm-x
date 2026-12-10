@@ -758,12 +758,22 @@ Both passes cut rule items to 1,600 characters, including the `[truncated]` mark
 The second pass selects text from the rule's own summary and later summaries within its token budget.
 The probability thresholds are unmeasured starting values for this chat-model route.
 
-Set `LCM_RULE_CHECK_TIMEOUT_MS` (default `20000`) for one request and
-`LCM_RULE_CHECK_MAX_REQUESTS` (default `40`) for a run. Zero or negative values warn and keep
-the default. The checker makes one request at a time and never retries a failed batch.
+The checker makes one request at a time and does not retry. Hermes applies its own auxiliary-call
+rules. It may retry a timed-out call and, if you configured auxiliary fallback providers, send the
+request to one of them. The selected summary text can therefore reach a fallback provider.
+
+The checker passes `LCM_RULE_CHECK_TIMEOUT_MS` (default `20000`) to Hermes. It waits only up to
+that timeout or the remaining run time, whichever is shorter. It cannot stop a host call that
+outlives that wait and reports the judge as busy on later attempts until the call returns.
+`LCM_RULE_CHECK_MAX_REQUESTS` (default `40`) limits checker requests per run. Zero or negative
+values for either setting warn and keep the default.
 The whole run has a 120-second limit. Three consecutive failed runs pause checking for 30 minutes.
 In `config.yaml`, the equivalent keys under `lcm` are `rule_check_enabled`, `rule_check_model`,
 `rule_check_timeout_ms`, and `rule_check_max_requests`. Environment values take precedence.
+
+The checker warns if its model route matches the configured summary model or any summary fallback
+model. If Hermes closes their shared client after a timeout, a timed-out check can abort a summary
+request in flight. Checking stays enabled. Use a different model for the checker.
 
 Findings are appended by UTC month to `lcm-rule-check/findings-YYYY-MM.jsonl` beside the store.
 Keep these files as private as the summaries. The checker rechecks the 50 MB cap each run and

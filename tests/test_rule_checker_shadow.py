@@ -13,7 +13,9 @@ from types import ModuleType, SimpleNamespace
 
 import pytest
 
-from hermes_lcm import config, maintenance_scheduler, rule_checker as checker, rule_checker_judge as judge, tokens
+from hermes_lcm import (
+    config, maintenance_scheduler, model_routing, rule_checker as checker, rule_checker_judge as judge, tokens,
+)
 from hermes_lcm.dag import SummaryNode
 from tests.behaviour import compress_trace_harness as traces
 from tests.harness import engine_context, pin_char_counter
@@ -703,6 +705,45 @@ def test_yaml_settings_and_environment_precedence(monkeypatch):
     assert settings.config_sources["rule_check_model"] == "env:LCM_RULE_CHECK_MODEL"
     assert settings.config_sources["rule_check_enabled"] == "config_yaml:lcm.rule_check_enabled"
     assert not settings.ignored_config_yaml_lcm_keys
+
+
+@pytest.mark.parametrize(
+    "enabled,model,summary,fallbacks,shared",
+    [
+        ("true", MODEL, MODEL, "", True),
+        ("true", "Custom:Fixture-Provider/ model-a ", "fixture-provider/model-a",
+         "fixture-provider/model-a, fixture-provider/model-a", True),
+        ("true", "Custom:Fixture-Provider/ model-a ", "other-model",
+         "other-fallback, fixture-provider/model-a", True),
+        ("true", "fixture-provider/model-a", "other-provider/model-a", "", False),
+        ("true", MODEL, "other-model", "other-fallback", False),
+        ("true", None, MODEL, MODEL, False),
+        ("true", "  ", MODEL, MODEL, False),
+        ("false", MODEL, MODEL, MODEL, False),
+    ],
+)
+def test_shared_summary_model_route_warning(monkeypatch, enabled, model, summary, fallbacks, shared):
+    monkeypatch.setattr(config, "_load_hermes_config_yaml", lambda: {})
+    monkeypatch.setattr(
+        model_routing, "_provider_route_is_resolvable", {"fixture-provider", "other-provider"}.__contains__,
+    )
+    monkeypatch.setenv("LCM_RULE_CHECK_ENABLED", enabled)
+    if model is not None:
+        monkeypatch.setenv("LCM_RULE_CHECK_MODEL", model)
+    monkeypatch.setenv("LCM_SUMMARY_MODEL", summary)
+    monkeypatch.setenv("LCM_SUMMARY_FALLBACK_MODELS", fallbacks)
+
+    settings = config.LCMConfig.from_env()
+    warnings = [
+        warning for warning in settings.config_source_warnings
+        if "shares the summariser's model route" in warning
+    ]
+    assert len(warnings) == int(shared)
+    if shared:
+        assert "abort a summary request in flight" in warnings[0]
+        assert "different model" in warnings[0]
+    assert settings.rule_check_enabled is (enabled == "true")
+    assert settings.rule_check_model == (model or "")
 
 
 @pytest.mark.parametrize("value", [0, -5])

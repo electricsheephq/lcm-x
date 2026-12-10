@@ -823,7 +823,7 @@ describes index fallback and timestamp handling.
 | `LCM_SUMMARY_COVERAGE_LINE` | `false` | Prefix new leaf and condensed summaries with the time and ID ranges of their stored source messages. Existing summaries retain their text until level-3 repair recomputes the line of a node it repairs. |
 | `LCM_RULE_CHECK_ENABLED` | `false` | After a file-backed compaction publishes summaries, check older cited rules in the background. Records findings for review and leaves stored summaries and prompts as they were. |
 | `LCM_RULE_CHECK_MODEL` | empty | An explicit model for Hermes's auxiliary `rule_check` route. Requests send the selected summary text verbatim, including anything the summariser wrote there. Leave the model empty for local candidates and explicit past dates. |
-| `LCM_RULE_CHECK_TIMEOUT_MS` | `20000` | Milliseconds allowed per judge request. Zero and negative settings keep the default and produce a warning. |
+| `LCM_RULE_CHECK_TIMEOUT_MS` | `20000` | Per-request timeout in milliseconds, passed to Hermes. Zero and negative settings keep the default and produce a warning. |
 | `LCM_RULE_CHECK_MAX_REQUESTS` | `40` | Maximum judge requests per compaction check. Zero and negative settings keep the default and produce a warning. |
 | `LCM_SUMMARY_TIME_ZONE` | `UTC` | IANA display time zone for stamps, the prompt date and coverage lines. An unknown or unavailable zone falls back to UTC with a config warning. |
 | `LCM_NATIVE_RECOVERY` | `false` | removed in v0.25.0; ignored if set (`true` logs one WARNING each time the plugin loads) |
@@ -834,6 +834,15 @@ describes index fallback and timestamp handling.
 
 The opt-in rule checker writes cited rule text, evidence, verdicts and run outcomes to
 `lcm-rule-check/findings-YYYY-MM.jsonl` beside the store. Its chat-model thresholds are unmeasured starting values.
+The checker makes one request at a time and does not retry. Hermes applies its own auxiliary-call
+rules and may retry a timed-out request or send it to a configured auxiliary fallback provider,
+where the selected summary text can also be received. The checker waits only up to its time limit.
+It cannot stop a host call that outlives that limit and reports the judge as busy on later attempts
+until the call returns.
+
+The checker warns if its model route matches the configured summary model or any summary fallback
+model. If Hermes closes their shared client after a timeout, a timed-out check can abort a summary
+request in flight. The checker remains enabled. Use a different model for the checker.
 See [the operator guide](docs/operator-guide.md#shadow-rule-checker) for routing and controls.
 
 For agents that read untrusted content, consider keeping prompt version `5` off.

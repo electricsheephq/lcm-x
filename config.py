@@ -2199,6 +2199,17 @@ class LCMConfig:
         raw_summary_fallback_models = lcm_env_get("LCM_SUMMARY_FALLBACK_MODELS")
         if raw_summary_fallback_models is not None:
             c.summary_fallback_models = _parse_pattern_list(raw_summary_fallback_models)
+        if c.rule_check_enabled and c.rule_check_model.strip():
+            from .model_routing import parse_lcm_model_override
+
+            checker_route = parse_lcm_model_override(c.rule_check_model)
+            summary_models = [c.summary_model, *c.summary_fallback_models]
+            if any(checker_route == parse_lcm_model_override(model) for model in summary_models):
+                config_source_warnings.append(
+                    "LCM_RULE_CHECK_MODEL shares the summariser's model route. "
+                    "If Hermes closes the shared client after a timeout, a timed-out check can "
+                    "abort a summary request in flight. Use a different model for the checker."
+                )
 
         raw_max_age = lcm_env_get("LCM_EMPTY_LIFECYCLE_GC_MAX_AGE_HOURS")
         if raw_max_age is not None:
