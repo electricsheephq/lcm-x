@@ -1,0 +1,436 @@
+"""Read-only compaction follow-up that records advisory rule findings."""
+
+from __future__ import annotations
+
+import fcntl
+import hashlib
+import json
+import logging
+import os
+import re
+import sqlite3
+import threading
+import time
+from contextlib import closing
+from dataclasses import dataclass
+from datetime import date, datetime, timezone
+from functools import lru_cache
+from pathlib import Path
+
+from . import rule_checker_judge as judge
+from .maintenance_scheduler import RuleCheckState
+from .readonly_store import open_readonly_connection
+from .runtime_identity import _plugin_metadata
+from .tokens import count_tokens
+
+logger = logging.getLogger(__name__)
+
+_RUN_TIMEOUT_S = 120.0
+_PAUSE_S = 30 * 60
+_MAX_FAILURES = 3
+_MAX_FINDINGS_BYTES = 50_000_000
+_BATCH_SIZE = 50
+_TIER_TWO_TOKENS = 12_000
+# Unmeasured starting values for a chat model on the Hermes auxiliary route.
+_THRESHOLDS = {
+    "version": "shadow-v1",
+    "middle": 0.3,
+    "agree": 0.7,
+    "one_time": 0.5,
+    "standing_replacement": 0.8,
+}
+
+_CITATION = re.compile(r"\(#([0-9]+)\)")
+_DATE = re.compile(r"\b(?:until|through|ends|ended)\s+(?:on\s+)?([0-9]{4}-[0-9]{2}-[0-9]{2})\b", re.I)
+_BULLET = re.compile(r"^(\s*)(?:[-*+] |[0-9]+[.)] )")
+_SENTENCE = re.compile(r"[.!?](?:\s+\(#[0-9]+\))*(?P<separator>\s+)(?!\s|\(#[0-9]+\))")
+
+
+def _sentences(text: str):
+    start = 0
+    for match in _SENTENCE.finditer(text):
+        yield text[start:match.start("separator")]
+        start = match.end()
+    if start < len(text):
+        yield text[start:]
+
+
+@dataclass(frozen=True)
+class Candidate:
+    node_id: int
+    position: int
+    text: str
+    text_hash: str
+    cited_ids: tuple[int, ...]
+
+    def end_date(self) -> date | None:
+        dates = []
+        for value in _DATE.findall(self.text):
+            try:
+                dates.append(date.fromisoformat(value))
+            except ValueError:
+                return None
+        return max(dates, default=None)
+
+
+def _items(summary: str):
+    block = []
+    bullet_indent = None
+    for line in summary.splitlines() + [""]:
+        stripped = line.strip()
+        marker = _BULLET.match(line)
+        if block and (marker or not stripped or (
+            bullet_indent is not None and len(line) - len(line.lstrip()) <= bullet_indent
+        )):
+            text = "\n".join(block)
+            if bullet_indent is None:
+                yield from _sentences(text)
+            else:
+                yield text
+            block = []
+            bullet_indent = None
+        if marker:
+            bullet_indent = len(marker[1])
+        if stripped:
+            block.append(stripped)
+
+
+def _read_nodes(
+    database: Path, session_id: str, published: list[int], limit: "RunLimit",
+) -> tuple[dict[int, str], dict[int, str]]:
+    """Read the frontier as of the publishing pass, plus all of its new nodes."""
+    with closing(open_readonly_connection(database, timeout=min(1.0, limit.remaining()))) as conn:
+        conn.set_progress_handler(lambda: limit.stop.is_set() or time.monotonic() >= limit.deadline, 1000)
+        rows = conn.execute(
+            "SELECT node_id, summary, source_type, source_ids FROM summary_nodes "
+            "WHERE session_id = ? AND node_id <= ? ORDER BY node_id",
+            (session_id, max(published)),
+        )
+        summaries, referenced = {}, set()
+        for node_id, summary, source_type, source_ids in rows:
+            limit.remaining()
+            summaries[node_id] = summary
+            if source_type == "nodes":
+                referenced.update(json.loads(source_ids))
+    if any(node_id not in summaries for node_id in published):
+        raise judge.JudgeError("published_nodes_missing", "MissingPublishedNodes")
+    return (
+        {node_id: text for node_id, text in summaries.items() if node_id not in referenced},
+        {node_id: summaries[node_id] for node_id in sorted(published)},
+    )
+
+
+def _decision(result: judge.Judgment) -> tuple[bool, bool]:
+    scores = result.probabilities
+    same, replaced, finished, one_time = (
+        scores[key] for key in ("same_matter", "withdrawn_or_replaced", "finished", "one_time_task")
+    )
+    agree = _THRESHOLDS["agree"]
+    if one_time < _THRESHOLDS["one_time"]:
+        ends = replaced >= _THRESHOLDS["standing_replacement"]
+        deciding = (same, replaced, one_time)
+    else:
+        ends = max(replaced, finished) >= agree
+        deciding = (same, replaced, finished, one_time)
+    return (
+        same >= agree and ends and result.evidence_node_id is not None,
+        any(_THRESHOLDS["middle"] <= value < agree for value in deciding),
+    )
+
+
+def _clip(text: str, budget: int) -> str:
+    """Clip a summary with the plugin's token counter, keeping its recent end."""
+    if count_tokens(text) <= budget:
+        return text
+    # Bound the search even for text with a very high characters-per-token ratio.
+    text = text[-budget * 8:]
+    while count_tokens(text) > budget:
+        text = text[len(text) // 4 + 1:]
+    return text
+
+
+def _second_tier_state(node_id: int, chain: dict[int, str], limit: "RunLimit") -> dict[int, str]:
+    own = _clip(chain[node_id], _TIER_TWO_TOKENS // 3)
+    budget = _TIER_TWO_TOKENS - count_tokens(own)
+    state = {node_id: own}
+    for later in sorted(chain, reverse=True):
+        if later <= node_id or budget <= 0:
+            break
+        limit.remaining()
+        state[later] = text = _clip(chain[later], budget)
+        budget -= count_tokens(text)
+    return dict(sorted(state.items()))
+
+
+def _json_line(record: dict) -> bytes:
+    return (json.dumps(record, ensure_ascii=False, separators=(",", ":"), allow_nan=False) + "\n").encode()
+
+
+class Findings:
+    """Append monthly JSONL with a directory-wide cap and candidate hash index."""
+
+    def __init__(self, directory: Path) -> None:
+        self.directory = directory
+        self._files: dict[Path, tuple[tuple, set[str]]] = {}
+        self.cap_reached = False
+
+    @staticmethod
+    def _identity(stat: os.stat_result) -> tuple:
+        return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns
+
+    def append(self, findings: list[dict], run: dict) -> None:
+        if self.cap_reached:
+            self._size_limit(run)
+            return
+        self.directory.mkdir(mode=0o700, exist_ok=True)
+        # Lock the directory so separate writers agree on the combined monthly budget.
+        # Avoid holding this lock across store reads or provider calls.
+        fd = os.open(self.directory, os.O_RDONLY)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self._append_locked(findings, run)
+        finally:
+            os.close(fd)
+
+    def _append_locked(self, findings: list[dict], run: dict) -> None:
+        size = 0
+        files = {}
+        seen = set()
+        for path in self.directory.glob("findings-????-??.jsonl"):
+            identity = self._identity(path.stat())
+            size += identity[2]
+            if size >= _MAX_FINDINGS_BYTES:
+                self._size_limit(run)
+                return
+            cached_identity, hashes = self._files.get(path, (None, set()))
+            if identity != cached_identity:
+                hashes = set()
+                with path.open("rb") as source:
+                    for line in source:
+                        try:
+                            entry = json.loads(line)
+                        except (ValueError, RecursionError):
+                            continue  # An interrupted append may leave a partial line.
+                        if isinstance(entry, dict) and entry.get("verdict") == "candidate":
+                            if isinstance(text_hash := entry.get("text_hash"), str):
+                                hashes.add(text_hash)
+            seen.update(hashes)
+            files[path] = (identity, hashes)
+        self._files = files
+        path = self.directory / f"findings-{run['time'][:7]}.jsonl"
+        current = path in files
+        separator = b""
+        if current and files[path][0][2]:
+            with path.open("rb") as source:
+                source.seek(-1, os.SEEK_END)
+                if source.read(1) != b"\n":
+                    separator = b"\n"
+        run_line = _json_line(run)
+        remaining = _MAX_FINDINGS_BYTES - size - len(separator)
+        if len(run_line) > remaining:
+            self._size_limit(run)
+            return
+        capped_line = _json_line({**run, "reason": "size_limit", "error_type": "FindingsSizeLimit"})
+        reserve = max(len(run_line), len(capped_line))
+        output = [separator]
+        new_hashes = set()
+        for finding in findings:
+            if finding["verdict"] == "candidate" and finding["text_hash"] in seen:
+                continue
+            line = _json_line(finding)
+            # Reserve enough room to report a partial run if the next line hits the cap.
+            if len(line) + reserve > remaining:
+                self._size_limit(run)
+                run_line = capped_line
+                break
+            output.append(line)
+            remaining -= len(line)
+            if finding["verdict"] == "candidate":
+                new_hashes.add(finding["text_hash"])
+                seen.add(finding["text_hash"])
+        if len(run_line) > remaining:
+            return
+        with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600), "ab") as target:
+            target.writelines(output)
+            target.write(run_line)
+            target.flush()
+            identity = self._identity(os.fstat(target.fileno()))
+        self._files[path] = (identity, files[path][1] | new_hashes if current else new_hashes)
+
+    def _size_limit(self, run: dict) -> None:
+        run["reason"] = "size_limit"
+        run["error_type"] = "FindingsSizeLimit"
+        if not self.cap_reached:
+            logger.warning("LCM rule checker findings size limit reached")
+            self.cap_reached = True
+
+
+@lru_cache(maxsize=64)
+def _findings(directory: Path) -> Findings:
+    return Findings(directory)
+
+
+@dataclass
+class RunLimit:
+    stop: threading.Event
+    deadline: float
+    max_requests: int
+    requests: int = 0
+
+    def remaining(self) -> float:
+        if self.stop.is_set():
+            raise judge.JudgeError("retired", None)
+        remaining = self.deadline - time.monotonic()
+        if remaining <= 0:
+            raise judge.JudgeError("time_limit", "TimeoutError")
+        return remaining
+
+    def record_request(self) -> None:
+        self.requests += 1
+
+    def ask(
+        self, tier: int, state: dict[int, str], items: list[str], model: str, timeout: float,
+        evidence_ids: set[int],
+    ) -> tuple[list[judge.Judgment], str]:
+        if self.requests >= self.max_requests:
+            raise judge.JudgeError("request_limit", None)
+        prompt = judge.build_prompt(tier, list(state.values()), items)
+        evidence_nodes = {pos: node_id for pos, node_id in enumerate(state, 1) if node_id in evidence_ids}
+        timeout = min(timeout, self.remaining())
+        request_hash = judge.fingerprint(prompt, model, timeout)
+        return judge.request(
+            prompt, model, timeout, deadline=self.deadline, stop=self.stop,
+            count=len(items), evidence_nodes=evidence_nodes, on_start=self.record_request,
+        ), request_hash
+
+
+def run_rule_check(
+    state: RuleCheckState, database: Path, session_id: str, published: list[int], model: str,
+    timeout_ms: int, max_requests: int,
+) -> None:
+    """Read, judge and record one pass on the maintenance worker."""
+    started = time.monotonic()
+    now = datetime.now(timezone.utc)
+    model = model.strip()
+    common = {
+        "time": now.isoformat(),
+        "plugin_version": _plugin_metadata().get("version", "unknown"),
+        "threshold_version": _THRESHOLDS["version"],
+        "model": model,
+        "session_id": session_id,
+    }
+    run = {
+        **common, "type": "run", "reason": None, "error_type": None,
+        "counts": dict.fromkeys(("candidates", "skipped_nodes", "requests", "queued", "uncertain"), 0),
+    }
+    counts = run["counts"]
+    findings = []
+    limit = RunLimit(state.stop, started + _RUN_TIMEOUT_S, max(0, max_requests))
+    try:
+        writer = _findings(database.resolve().parent / "lcm-rule-check")
+        if writer.cap_reached:
+            raise judge.JudgeError("size_limit", "FindingsSizeLimit")
+        if started < state.paused_until:
+            raise judge.JudgeError("failure_pause", None)
+        frontier, new = _read_nodes(database, session_id, published, limit)
+        pending = []
+        first_published = min(new)
+        for node_id, text in frontier.items():
+            if node_id >= first_published:
+                break
+            has_citation = False
+            for position, item in enumerate(_items(text), start=1):
+                limit.remaining()
+                ids = tuple(dict.fromkeys(int(value) for value in _CITATION.findall(item)))
+                if not ids:
+                    continue
+                has_citation = True
+                counts["candidates"] += 1
+                candidate = Candidate(node_id, position, item, hashlib.sha256(item.encode()).hexdigest(), ids)
+                end = candidate.end_date()
+                if end is not None and end < now.date():
+                    findings.append(_finding(common, candidate, "ended_by_date", evidence=node_id))
+                if not model:
+                    findings.append(_finding(common, candidate, "candidate"))
+                elif end is None or end >= now.date():
+                    pending.append(candidate)
+            if not has_citation:
+                counts["skipped_nodes"] += 1
+        _judge_candidates(
+            pending, frontier | new, new, model, max(1, timeout_ms) / 1000, limit, common, findings,
+        )
+    except judge.JudgeError as exc:
+        run["reason"], run["error_type"] = exc.args
+    except sqlite3.Error as exc:
+        try:
+            limit.remaining()
+        except judge.JudgeError as stopped:
+            run["reason"], run["error_type"] = stopped.args
+        else:
+            run.update(reason="read_failed", error_type=type(exc).__name__)
+    except Exception as exc:
+        run.update(reason="check_failed", error_type=type(exc).__name__)
+    if not model and run["reason"] is None:
+        run["reason"] = "no_model"
+    counts["requests"] = limit.requests
+    for finding in findings:
+        verdict = finding["verdict"]
+        if verdict in ("queued", "uncertain"):
+            counts[verdict] += 1
+    run["duration_ms"] = round((time.monotonic() - started) * 1000)
+    try:
+        _findings(database.resolve().parent / "lcm-rule-check").append(findings, run)
+    except Exception as exc:
+        logger.warning("LCM rule checker could not append findings (%s)", type(exc).__name__)
+        run.update(reason="write_failed", error_type=type(exc).__name__)
+    state.status = {"last_run_at": run["time"], "counts": counts, "last_error_type": run["error_type"],
+                   "last_run_reason": run["reason"]}
+    if run["error_type"] and run["reason"] not in ("failure_pause", "size_limit"):
+        state.failures += 1
+        if state.failures >= _MAX_FAILURES and started >= state.paused_until:
+            state.failures = 0
+            state.paused_until = time.monotonic() + _PAUSE_S
+            logger.warning("LCM rule checker paused for 30 minutes after three failed runs")
+    elif run["reason"] != "failure_pause":
+        state.failures = 0
+
+
+def _finding(
+    common: dict, candidate: Candidate, verdict: str, *, evidence: int | None = None,
+    first: judge.Judgment | None = None, second: judge.Judgment | None = None,
+    first_hash: str | None = None, second_hash: str | None = None,
+) -> dict:
+    return {
+        **common, "type": "finding", "verdict": verdict, "node_id": candidate.node_id,
+        "position": candidate.position, "text": candidate.text, "text_hash": candidate.text_hash,
+        "cited_message_ids": candidate.cited_ids, "evidence_node_id": evidence,
+        "tier_1_evidence_node_id": first.evidence_node_id if first else None,
+        "tier_2_evidence_node_id": second.evidence_node_id if second else None,
+        "tier_1_probabilities": first.probabilities if first else None,
+        "tier_2_probabilities": second.probabilities if second else None,
+        "tier_1_request_fingerprint": first_hash, "tier_2_request_fingerprint": second_hash,
+    }
+
+
+def _judge_candidates(
+    pending: list[Candidate], chain: dict[int, str], new: dict[int, str], model: str, timeout: float,
+    limit: RunLimit, common: dict, findings: list[dict],
+) -> None:
+    second_pass = []
+    for offset in range(0, len(pending), _BATCH_SIZE):
+        batch = pending[offset:offset + _BATCH_SIZE]
+        first, first_hash = limit.ask(1, new, [item.text for item in batch], model, timeout, set(new))
+        for candidate, judgment in zip(batch, first):
+            queued, middle = _decision(judgment)
+            if queued or middle:
+                second_pass.append((candidate, judgment, queued, first_hash))
+    for candidate, first, queued, first_hash in second_pass:
+        state = _second_tier_state(candidate.node_id, chain, limit)
+        second, second_hash = limit.ask(
+            2, state, [candidate.text], model, timeout, set(state) - {candidate.node_id},
+        )
+        verdict = "queued" if queued and _decision(second[0])[0] else "uncertain"
+        findings.append(_finding(
+            common, candidate, verdict, evidence=first.evidence_node_id or second[0].evidence_node_id,
+            first=first, second=second[0], first_hash=first_hash, second_hash=second_hash,
+        ))

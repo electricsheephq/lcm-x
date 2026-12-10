@@ -742,6 +742,32 @@ and omit date and sender policy context.
 All versions keep the integrity envelope and the `Expand for details about:` closing line.
 `lcm_status` shows the active value as `summary_prompt_version` (#646).
 
+### Shadow rule checker
+
+The checker is off by default. Set `LCM_RULE_CHECK_ENABLED=true` to inspect cited rules after a
+file-backed compaction publishes summaries. The background worker reads the summaries and records
+advisory findings. Compaction, recalled context, and stored rows continue to use their existing content.
+
+With no `LCM_RULE_CHECK_MODEL`, the checker makes zero model calls. It records explicitly expired
+dates and emits each candidate once per text hash. Set an explicit model to use Hermes's auxiliary
+`rule_check` task through the usual LCM model routing. The selected route receives text from the new
+summaries and the cited rule items. The second pass also sends the rule's own summary and later
+summaries within a token budget. The worker builds requests from those summary texts and rule
+items alone. The probability thresholds are unmeasured starting values for this chat-model route.
+
+Set `LCM_RULE_CHECK_TIMEOUT_MS` (default `20000`) for one request and
+`LCM_RULE_CHECK_MAX_REQUESTS` (default `40`, or `0` for zero requests) for a run.
+The whole run has a 120-second limit. Three consecutive failures pause checking for 30 minutes.
+In `config.yaml`, the equivalent keys under `lcm` are `rule_check_enabled`, `rule_check_model`,
+`rule_check_timeout_ms`, and `rule_check_max_requests`. Environment values take precedence.
+
+Findings are appended by UTC month to `lcm-rule-check/findings-YYYY-MM.jsonl` beside the store.
+The files hold rule text and its hash, cited message IDs, evidence node IDs, verdicts, scores,
+the configured model, request fingerprints, versions, and run outcomes. Keep them private as
+you would the summaries. Writing stops at the 50 MB cap. When enabled, engine status exposes
+`rule_check` with the last run time, counts, and any error type. Check the run reason before
+interpreting the findings if a run was skipped, failed or stopped early.
+
 ### Summary circuit breaker
 
 A summary call that raises or times out is a failure and counts toward

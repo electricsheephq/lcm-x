@@ -3454,6 +3454,7 @@ class LCMEngine(
                         self._schedule_rollup_maintenance(scope)
                 finally:
                     del self._rollup_compaction.finishing
+                    self._schedule_rule_check()
         if result is messages or not isinstance(result, list):
             return result
         with_api = {id(row): row for row in result if isinstance(row, dict) and "api_content" in row}
@@ -3599,6 +3600,35 @@ class LCMEngine(
 
     def release_rollup_operator_lease(self, key: tuple[str, str]) -> None:
         maintenance_scheduler._ROLLUP_MAINTENANCE_SCHEDULER.release_exclusive(key)
+
+    def _schedule_rule_check(self) -> None:
+        if not getattr(self._config, "rule_check_enabled", False):
+            return
+        try:
+            publications = self._rollup_compaction.__dict__.pop("rule_check_publications", {})
+            if not publications:
+                return
+            with self._compaction_gate:
+                if self._compaction_closing:
+                    return
+                checker = getattr(self, "_rule_checker", None)
+                if checker is None:
+                    checker = self._rule_checker = maintenance_scheduler.RuleCheckState()
+                scheduler = maintenance_scheduler.rule_check_scheduler()
+                config = self._config
+                for (database, session_id), node_ids in publications.items():
+                    def maintain(database=database, session_id=session_id, node_ids=node_ids,
+                                 model=config.rule_check_model.strip(), timeout=config.rule_check_timeout_ms,
+                                 requests=config.rule_check_max_requests):
+                        from .rule_checker import run_rule_check
+
+                        run_rule_check(checker, database, session_id, node_ids, model, timeout, requests)
+
+                    # Replacement is tied to the latest published IDs in this store and session.
+                    scheduler.schedule((str(database), session_id), profile_bound(maintain), owner=checker,
+                                       handoff=True)
+        except Exception as exc:
+            logger.warning("LCM could not schedule the rule checker (%s)", type(exc).__name__)
 
     def _schedule_rollup_maintenance(
         self, scope: str, seed: tuple[tuple[str, str], ...] = (), *,
@@ -3892,6 +3922,14 @@ class LCMEngine(
         triggers incremental embedding (#1014). Merges preserve the
         published coverage and create no invalidation.
         """
+        if getattr(self._config, "rule_check_enabled", False) and hasattr(self._rollup_compaction, "scopes"):
+            try:
+                database = self.__dict__["_dag"].db_path
+                if str(database) != ":memory:" and node.session_id and node.node_id is not None:
+                    publications = self._rollup_compaction.__dict__.setdefault("rule_check_publications", {})
+                    publications.setdefault((Path(database), node.session_id), []).append(node.node_id)
+            except Exception as exc:
+                logger.warning("LCM could not capture publication for the rule checker (%s)", type(exc).__name__)
         if node.depth == 0:
             self._schedule_embedding_maintenance()
         if not self._config.temporal_rollups_enabled:
@@ -7031,6 +7069,12 @@ class LCMEngine(
 
     def get_status(self) -> Dict[str, Any]:
         status = super().get_status()
+        if getattr(self._config, "rule_check_enabled", False):
+            checker = getattr(self, "_rule_checker", None)
+            latest = checker.status if checker is not None else {
+                "last_run_at": None, "counts": {}, "last_error_type": None,
+            }
+            status["rule_check"] = {**latest, "counts": dict(latest["counts"])}
         sidecar_failure_count, last_sidecar_failure_at = self._sidecar_recovery_failures
         if sidecar_failure_count:
             status["sidecar_recovery_failure_count"] = sidecar_failure_count
@@ -15091,6 +15135,11 @@ class LCMEngine(
         )
         self._discard_prepared_leaves()
         self._retire_embedding_maintenance(wait=True)
+        if (checker := getattr(self, "_rule_checker", None)) is not None:
+            checker.stop.set()
+            scheduler = maintenance_scheduler._RULE_CHECK_SCHEDULER
+            if scheduler is not None:
+                scheduler.retire_owner(checker, timeout=maintenance_scheduler.RULE_CHECK_DRAIN_TIMEOUT_S)
         cleanup = [
             self._unregister_active_engine_binding,
             *(

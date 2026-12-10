@@ -551,7 +551,13 @@ def _load_hermes_config_yaml(cfg_path: Path | None = None) -> dict[str, Any]:
     return root
 
 
+_RULE_CHECK_KEYS = {
+    "rule_check_enabled", "rule_check_model", "rule_check_timeout_ms", "rule_check_max_requests",
+}
+
+
 _SUPPORTED_LCM_CONFIG_YAML_KEYS = {
+    *_RULE_CHECK_KEYS,
     "context_threshold",
     "context_threshold_tokens",
     "model_thresholds",
@@ -1198,6 +1204,10 @@ ENV_FIELD_SPECS: tuple[_EnvFieldSpec, ...] = (
     _EnvFieldSpec("background_leaf_prep_max_calls", "LCM_BACKGROUND_LEAF_PREP_MAX_CALLS", int),
     _EnvFieldSpec("background_leaf_prep_window_s", "LCM_BACKGROUND_LEAF_PREP_WINDOW_S", float),
     _EnvFieldSpec("background_merge_prep_enabled", "LCM_BACKGROUND_MERGE_PREP_ENABLED", bool),
+    _EnvFieldSpec("rule_check_enabled", "LCM_RULE_CHECK_ENABLED", bool),
+    _EnvFieldSpec("rule_check_model", "LCM_RULE_CHECK_MODEL", str),
+    _EnvFieldSpec("rule_check_timeout_ms", "LCM_RULE_CHECK_TIMEOUT_MS", int),
+    _EnvFieldSpec("rule_check_max_requests", "LCM_RULE_CHECK_MAX_REQUESTS", int),
 )
 
 _PARSER_BY_TYPE = {
@@ -1720,6 +1730,11 @@ class LCMConfig:
     summary_time_zone: str = "UTC"
     summary_sender_platforms: str = DEFAULT_SUMMARY_SENDER_PLATFORMS
 
+    rule_check_enabled: bool = False
+    rule_check_model: str = ""
+    rule_check_timeout_ms: int = 20_000
+    rule_check_max_requests: int = 40
+
     @staticmethod
     def _checked_summary_sender_platforms(raw: object, warnings: list[str]) -> str:
         invalid = "invalid LCM_SUMMARY_SENDER_PLATFORMS; using the default platforms"
@@ -2094,6 +2109,19 @@ class LCMConfig:
                 value = parser(spec.env_key, default, warnings=config_source_warnings)
                 if lcm_env_get(spec.env_key, "").strip() and len(config_source_warnings) == warning_count:
                     _warn_env_range(spec.name, value, config_source_warnings)
+            if spec.name in _RULE_CHECK_KEYS:
+                if spec.env_key in env:
+                    _record(spec.name, f"env:{spec.env_key}"
+                            if len(config_source_warnings) == warning_count else "default")
+                elif isinstance(prefix_yaml, dict) and spec.name in prefix_yaml:
+                    raw = prefix_yaml[spec.name]
+                    source = f"config_yaml:lcm.{spec.name}"
+                    if type(raw) is spec.py_type:
+                        value = raw
+                        _record(spec.name, source)
+                    else:
+                        _record(spec.name, "default",
+                                f"invalid {source}; expected {spec.py_type.__name__}")
             setattr(c, spec.name, value)
             if value is True and spec.name in ENV_FIELD_DEPRECATIONS:
                 _since, removal = ENV_FIELD_DEPRECATIONS[spec.name]

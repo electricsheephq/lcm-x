@@ -5,6 +5,7 @@ import atexit
 import logging
 import threading
 import time
+from dataclasses import dataclass, field
 from collections import deque
 from typing import Any, Callable
 
@@ -29,9 +30,11 @@ class _RollupMaintenanceScheduler:
         max_pending_jobs: int = 64,
         *,
         kind: str = "temporal rollup",
+        replace_pending: bool = False,
         thread_name: str = "lcm-rollup-maintenance",
     ) -> None:
         self._kind = kind
+        self._replace_pending = replace_pending
         self._thread_name = thread_name
         self._condition = threading.Condition()
         self._max_pending_jobs = max(1, int(max_pending_jobs))
@@ -39,6 +42,7 @@ class _RollupMaintenanceScheduler:
             tuple[tuple[str, str], Callable[[], None]]
         ] = deque()
         self._queued_keys: set[tuple[str, str]] = set()
+        self._latest_jobs: dict[tuple[str, str], Callable[[], None]] = {}
         # Keep one equally bounded overflow bank; admission never grows the ready queue.
         self._deferred_jobs: dict[tuple[str, str], Callable[[], None]] = {}
         self._not_before: dict[tuple[str, str], float] = {}
@@ -69,7 +73,10 @@ class _RollupMaintenanceScheduler:
         self._owned_keys.setdefault(owner, set()).add(key)
         self._key_owners.setdefault(key, set()).add(owner)
         if job is not None:
-            self._handoff_jobs.setdefault(key, {})[owner] = job
+            handoffs = self._handoff_jobs.setdefault(key, {})
+            if self._replace_pending:
+                handoffs.pop(owner, None)
+            handoffs[owner] = job
 
     def _release_key_owners_if_idle_locked(self, key: tuple[str, str]) -> None:
         if (
@@ -114,6 +121,13 @@ class _RollupMaintenanceScheduler:
                 )
                 return False
             if key in self._queued_keys or key in self._deferred_jobs:
+                if self._replace_pending:
+                    # The checker needs the latest publication, even while a
+                    # previous follow-up is running and this key is queued.
+                    if key in self._deferred_jobs:
+                        self._deferred_jobs[key] = job
+                    else:
+                        self._latest_jobs[key] = job
                 if delay > 0:
                     self._not_before[key] = max(
                         self._not_before.get(key, 0), time.monotonic() + delay,
@@ -251,8 +265,11 @@ class _RollupMaintenanceScheduler:
                     if owners:
                         if handoffs:
                             # LOCAL dedup retains each live owner's profile-bound job.
-                            job = next(iter(handoffs.values()))
-                            self._jobs = deque((k, job if k == key else j) for k, j in self._jobs)
+                            job = next(reversed(handoffs.values())) if self._replace_pending else next(iter(handoffs.values()))
+                            if self._replace_pending and key in self._queued_keys:
+                                self._latest_jobs[key] = job
+                            else:
+                                self._jobs = deque((k, job if k == key else j) for k, j in self._jobs)
                             if key in self._deferred_jobs:
                                 self._deferred_jobs[key] = job
                             if self._follow_up_key == key:
@@ -261,6 +278,7 @@ class _RollupMaintenanceScheduler:
                     self._handoff_jobs.pop(key, None)
                     self._key_owners.pop(key, None)
                     self._deferred_jobs.pop(key, None)
+                    self._latest_jobs.pop(key, None)
                     self._not_before.pop(key, None)
                     if key in self._queued_keys:
                         self._jobs = deque(
@@ -308,6 +326,7 @@ class _RollupMaintenanceScheduler:
                 if self._follow_up_key is not None:
                     pending_keys.add(self._follow_up_key)
                 self._jobs.clear()
+                self._latest_jobs.clear()
                 self._queued_keys.clear()
                 self._follow_up_key = None
                 self._follow_up_job = None
@@ -355,6 +374,7 @@ class _RollupMaintenanceScheduler:
                 while self._not_before.get(self._jobs[0][0], 0) > time.monotonic():
                     self._jobs.rotate(-1)
                 key, job = self._jobs.popleft()
+                job = self._latest_jobs.pop(key, job)
                 self._not_before.pop(key, None)
                 if self._deferred_jobs:
                     deferred_key = next(iter(self._deferred_jobs))
@@ -391,6 +411,32 @@ class _RollupMaintenanceScheduler:
                     self._release_key_owners_if_idle_locked(key)
                     self._condition.notify_all()
                     break
+
+
+RULE_CHECK_DRAIN_TIMEOUT_S = 2.0
+
+
+@dataclass(eq=False)
+class RuleCheckState:
+    stop: threading.Event = field(default_factory=threading.Event)
+    status: dict = field(default_factory=lambda: {"last_run_at": None, "counts": {}, "last_error_type": None})
+    failures: int = 0
+    paused_until: float = 0.0
+
+
+_RULE_CHECK_SCHEDULER: _RollupMaintenanceScheduler | None = None
+_RULE_CHECK_SCHEDULER_LOCK = threading.Lock()
+
+
+def rule_check_scheduler() -> _RollupMaintenanceScheduler:
+    """Create the checker scheduler only after an enabled file-backed publication."""
+    global _RULE_CHECK_SCHEDULER
+    with _RULE_CHECK_SCHEDULER_LOCK:
+        if _RULE_CHECK_SCHEDULER is None:
+            _RULE_CHECK_SCHEDULER = _RollupMaintenanceScheduler(
+                kind="rule check", thread_name="lcm-rule-check", replace_pending=True,
+            )
+        return _RULE_CHECK_SCHEDULER
 
 
 _ROLLUP_MAINTENANCE_SCHEDULER = _RollupMaintenanceScheduler()

@@ -183,6 +183,10 @@ CONFIG_ROWS = (
     ('ollama_base_url', 'LCM_OLLAMA_BASE_URL', 'str', 'http://127.0.0.1:11434'),
     ('embedding_base_url', 'LCM_EMBEDDING_BASE_URL', 'str', ''),
     ('embedding_api_key_env', 'LCM_EMBEDDING_API_KEY_ENV', 'str', 'LCM_EMBEDDING_API_KEY'),
+    ('rule_check_enabled', 'LCM_RULE_CHECK_ENABLED', 'bool', False),
+    ('rule_check_model', 'LCM_RULE_CHECK_MODEL', 'str', ''),
+    ('rule_check_timeout_ms', 'LCM_RULE_CHECK_TIMEOUT_MS', 'int', 20000),
+    ('rule_check_max_requests', 'LCM_RULE_CHECK_MAX_REQUESTS', 'int', 40),
 )
 
 EXTRA_CONFIG_ROWS = (

@@ -1,0 +1,462 @@
+"""Synthetic proof for the shadow checker and its compaction boundary."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import sqlite3
+import sys
+import threading
+import time
+from pathlib import Path
+from types import ModuleType, SimpleNamespace
+
+import pytest
+
+from hermes_lcm import config, maintenance_scheduler, rule_checker as checker, rule_checker_judge as judge
+from hermes_lcm.dag import SummaryNode
+from tests.behaviour import compress_trace_harness as traces
+from tests.harness import engine_context, pin_char_counter
+from tests.test_summary_source_escapes import escaped_literals
+
+SESSION = "S"
+MODEL = "fixture-judge"
+TASK = "Archive the draft once the review finishes (#11)."
+STANDING = "There are no quiet hours; go quiet only after a goodnight (#12)."
+EVENT = "The draft was archived. A goodnight message was sent."
+
+
+@pytest.fixture(autouse=True)
+def fake_aux(monkeypatch):
+    client = ModuleType("agent.auxiliary_client")
+    calls = []
+
+    def unexpected(**kwargs):
+        calls.append(kwargs)
+        raise AssertionError("an unconfigured test called the provider")
+
+    client.call_llm = unexpected
+    monkeypatch.setitem(sys.modules, "agent.auxiliary_client", client)
+    monkeypatch.setattr(checker, "count_tokens", len)
+    return client, calls
+
+
+def _reply(*, evidence, same=0.9, replaced=0.1, finished=0.9, one_time=0.9):
+    return {
+        "evidence_node": evidence, "same_matter": same, "withdrawn_or_replaced": replaced,
+        "finished": finished, "one_time_task": one_time,
+    }
+
+
+def _install_reply(fake_aux, respond):
+    client, calls = fake_aux
+
+    def send(**kwargs):
+        calls.append(kwargs)
+        assert kwargs["task"] == "rule_check"
+        [message] = kwargs["messages"]
+        data = json.loads(message["content"].split("\nDATA\n", 1)[1])
+        content = respond(data)
+        return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content=content))])
+
+    client.call_llm = send
+    return calls
+
+
+def _node(engine, text, *, source_type="messages", sources=()):
+    node = SummaryNode(
+        session_id=SESSION, depth=int(source_type == "nodes"), summary=text, token_count=12,
+        source_token_count=200, source_ids=list(sources), source_type=source_type,
+        created_at=100, earliest_at=100, latest_at=100,
+    )
+    engine._dag.add_node(node, escalation_level=1, model="fixture-summary")
+    return node.node_id
+
+
+@pytest.fixture
+def store(tmp_path):
+    with engine_context(tmp_path, embeddings_enabled=False, temporal_rollups_enabled=False) as engine:
+        yield engine
+
+
+def _run(store, published, *, state=None, model=MODEL, timeout_ms=1000, max_requests=40):
+    state = state or maintenance_scheduler.RuleCheckState()
+    checker.run_rule_check(state, store._dag.db_path, SESSION, published, model, timeout_ms, max_requests)
+    return state
+
+
+def _records(root):
+    return [json.loads(line) for path in sorted((root / "lcm-rule-check").glob("findings-*.jsonl"))
+            for line in path.read_text().splitlines()]
+
+
+def _verdicts(records, verdict):
+    return [record for record in records if record.get("verdict") == verdict]
+
+
+def test_off_means_off(tmp_path, monkeypatch, fake_aux):
+    monkeypatch.setattr(maintenance_scheduler, "_RULE_CHECK_SCHEDULER", None)
+    def worker_names():
+        return {thread.ident for thread in threading.enumerate() if thread.name.startswith("lcm-rule-check")}
+
+    before = worker_names()
+    case = next(case for case in traces.SCENARIOS if case.name == "selection-pressure-sweep")
+    golden = json.loads(traces.GOLDEN.read_text())[case.name]
+    assert traces.observe(case, tmp_path) == golden
+    assert maintenance_scheduler._RULE_CHECK_SCHEDULER is None
+    assert worker_names() == before
+    assert not list(tmp_path.rglob("lcm-rule-check"))
+    assert not fake_aux[1]
+    with engine_context(tmp_path / "status") as engine:
+        assert "rule_check" not in engine.get_status()
+
+
+def _messages(start):
+    return [
+        {"role": "user" if i % 2 == 0 else "assistant",
+         "content": f"Input {i}: " + ("fixture words " * 80), "timestamp": 110 + i}
+        for i in range(start, start + 10)
+    ]
+
+
+def _compact(engine, view):
+    engine.ingest(view)
+    return engine.compress(view, current_tokens=4000, force=True)
+
+
+def _observe_compactions(root, monkeypatch, enabled, between, after):
+    pin_char_counter(monkeypatch)
+    with engine_context(
+        root, window=200_000, rule_check_enabled=enabled, rule_check_model=MODEL,
+        rule_check_timeout_ms=300, fresh_tail_count=2, leaf_chunk_tokens=120,
+        threshold_full_sweep_enabled=False, incremental_max_depth=0, embeddings_enabled=False,
+        temporal_rollups_enabled=False, large_output_externalization_enabled=False,
+    ) as engine:
+        engine.threshold_tokens = 1
+
+        def summarize(chunk, **_kwargs):
+            return chunk, 200, EVENT, 1, 0
+
+        monkeypatch.setattr(engine, "_summarize_leaf_chunk_with_rescue", summarize)
+        seed = engine._store.append(SESSION, {"role": "user", "content": "synthetic seed"})
+        _node(engine, TASK, sources=[seed])
+        view = _messages(0)
+        first = _compact(engine, view)
+        assert first != view
+        first_count = engine._dag.get_session_node_count(SESSION)
+        assert first_count > 1
+        between(engine)
+        second_input = [*first, *_messages(20)]
+        second = _compact(engine, second_input)
+        assert second != second_input
+        assert engine._dag.get_session_node_count(SESSION) > first_count
+        rows = engine._dag.connection.execute(
+            "SELECT node_id, depth, summary, source_ids, source_type FROM summary_nodes ORDER BY node_id",
+        ).fetchall()
+        next_turn = engine._assemble_context(None, second)
+        after(engine)
+        return first, second, rows, next_turn
+
+
+def _drain(engine):
+    assert maintenance_scheduler.rule_check_scheduler().drain_owner(engine._rule_checker, timeout=2)
+
+
+def test_failure_isolation_when_judge_raises(tmp_path, monkeypatch, fake_aux):
+    def broken(_data):
+        raise RuntimeError("fake judge failure")
+
+    calls = _install_reply(fake_aux, broken)
+    baseline = _observe_compactions(tmp_path / "off", monkeypatch, False, lambda _e: None, lambda _e: None)
+    observed = _observe_compactions(tmp_path / "on", monkeypatch, True, _drain, _drain)
+    assert observed == baseline
+    assert len(calls) == 2
+    assert [run["error_type"] for run in _records(tmp_path / "on")] == ["RuntimeError", "RuntimeError"]
+
+
+def test_failure_isolation_when_judge_hangs_through_two_compactions_and_shutdown(
+    tmp_path, monkeypatch, fake_aux,
+):
+    entered, release, exited = threading.Event(), threading.Event(), threading.Event()
+    calls = []
+
+    def hung(_data):
+        calls.append(threading.current_thread())
+        entered.set()
+        try:
+            assert release.wait(8)
+        finally:
+            exited.set()
+        return "[]"
+
+    _install_reply(fake_aux, hung)
+    baseline = _observe_compactions(tmp_path / "off", monkeypatch, False, lambda _e: None, lambda _e: None)
+
+    def hold_first(engine):
+        assert entered.wait(1)
+        assert calls[0].daemon and calls[0].is_alive()
+
+    def shutdown(engine):
+        _drain(engine)
+        records = _records(tmp_path / "on")
+        assert [run["reason"] for run in records] == ["judge_timeout", "judge_busy"]
+        assert [run["counts"]["requests"] for run in records] == [1, 0]
+        started = time.monotonic()
+        engine.shutdown()
+        assert time.monotonic() - started < 2
+        assert calls[0].is_alive()
+
+    try:
+        assert _observe_compactions(tmp_path / "on", monkeypatch, True, hold_first, shutdown) == baseline
+        assert len(calls) == 1
+    finally:
+        release.set()
+        if calls:
+            assert exited.wait(1)
+            calls[0].join(1)
+
+
+def test_data_path_explicit_model_and_read_is_closed_before_judge(store, tmp_path, monkeypatch, fake_aux):
+    raw = "RAW MESSAGE SENTINEL"
+    source = store._store.append(SESSION, {"role": "user", "content": raw})
+    old = _node(store, TASK, sources=[source])
+    new = _node(store, EVENT)
+    opened = []
+    connect = checker.open_readonly_connection
+
+    def tracked(*args, **kwargs):
+        connection = connect(*args, **kwargs)
+        with pytest.raises(sqlite3.OperationalError, match="readonly"):
+            connection.execute("CREATE TABLE forbidden (x)")
+        connection.set_authorizer(
+            lambda action, table, *_: sqlite3.SQLITE_DENY
+            if action == sqlite3.SQLITE_READ and table == "messages" else sqlite3.SQLITE_OK,
+        )
+        opened.append(connection)
+        return connection
+
+    monkeypatch.setattr(checker, "open_readonly_connection", tracked)
+
+    def respond(data):
+        assert opened
+        for connection in opened:
+            with pytest.raises(sqlite3.ProgrammingError, match="closed"):
+                connection.execute("SELECT 1")
+        assert data["rule_items"] == [TASK]
+        assert data["summary_nodes"] in ([EVENT], [TASK, EVENT])
+        assert raw not in json.dumps(data)
+        return json.dumps([_reply(evidence=len(data["summary_nodes"]))])
+
+    calls = _install_reply(fake_aux, respond)
+    monkeypatch.setattr(judge, "apply_lcm_model_route",
+                        lambda kwargs, route: kwargs.update(provider="fixture-provider", model=route))
+    _run(store, [new])
+    assert len(calls) == 2
+    assert all(call["model"] == MODEL and call["provider"] == "fixture-provider"
+               and call["timeout"] == 1 for call in calls)
+    [queued] = _verdicts(_records(tmp_path), "queued")
+    assert queued["node_id"] == old and queued["evidence_node_id"] == new
+    assert queued["cited_message_ids"] == [11]
+    assert len(queued["tier_1_request_fingerprint"]) == len(queued["tier_2_request_fingerprint"]) == 64
+
+
+def _stored_snapshot(conn):
+    tables = conn.execute("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name").fetchall()
+    schema = {name: conn.execute(f'PRAGMA table_info("{name}")').fetchall() for (name,) in tables}
+    rows = {
+        name: hashlib.sha256(repr(conn.execute(f"SELECT * FROM {name} ORDER BY rowid").fetchall()).encode()).digest()
+        for name in ("summary_nodes", "summary_node_provenance", "messages")
+    }
+    return tables, schema, rows
+
+
+def test_no_schema_change_or_stored_row_change(store, tmp_path, fake_aux):
+    source = store._store.append(SESSION, {"role": "user", "content": "one synthetic message"})
+    _node(store, TASK, sources=[source])
+    new = _node(store, EVENT)
+    before = _stored_snapshot(store._dag.connection)
+    _install_reply(fake_aux, lambda data: json.dumps([_reply(evidence=len(data["summary_nodes"]))]))
+    _run(store, [new])
+    assert len(_verdicts(_records(tmp_path), "queued")) == 1
+    assert _stored_snapshot(store._dag.connection) == before
+
+
+def test_no_model_records_each_candidate_once_and_explicit_dates(store, tmp_path, fake_aux):
+    _node(store, "- Rule ended on 2001-03-04 (#21).\n- Future rule until 2999-01-01 (#22).\n"
+                 "  Keep its continuation.\n- Uncited bullet.")
+    _node(store, "A note without a citation.")
+    _node(store, "A lead sentence. Next sentence cites a row. (#23)")
+    new = _node(store, EVENT)
+    _run(store, [new], model="")
+    checker._findings.cache_clear()  # A fresh worker reconstructs its candidate index.
+    _run(store, [new], model="")
+    records = _records(tmp_path)
+    assert not fake_aux[1]
+    candidates = _verdicts(records, "candidate")
+    assert len(candidates) == 3
+    assert len({candidate["text_hash"] for candidate in candidates}) == 3
+    assert candidates[1]["text"].endswith("Keep its continuation.")
+    assert candidates[2]["text"] == "Next sentence cites a row. (#23)"
+    assert len(_verdicts(records, "ended_by_date")) == 2
+    assert records[-1]["counts"] == {"candidates": 3, "skipped_nodes": 1, "requests": 0, "queued": 0, "uncertain": 0}
+    assert [run["reason"] for run in records if run["type"] == "run"] == ["no_model", "no_model"]
+
+
+def test_standing_rule_does_not_queue_when_related_one_off_finishes(store, tmp_path, fake_aux):
+    _node(store, STANDING)
+    new = _node(store, EVENT)
+    calls = _install_reply(fake_aux, lambda _data: json.dumps([
+        _reply(evidence=1, same=0.8, replaced=0.2, finished=0.75, one_time=0.1),
+    ]))
+    _run(store, [new])
+    [run] = _records(tmp_path)
+    assert run["counts"]["queued"] == 0 and run["counts"]["uncertain"] == 0
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize("first,second", [(0.55, 0.9), (0.9, 0.55)])
+def test_both_tiers_must_agree_to_queue(store, tmp_path, fake_aux, first, second):
+    _node(store, TASK)
+    new = _node(store, EVENT)
+    _install_reply(fake_aux, lambda data: json.dumps([
+        _reply(evidence=len(data["summary_nodes"]), finished=first if len(data["summary_nodes"]) == 1 else second),
+    ]))
+    _run(store, [new])
+    records = _records(tmp_path)
+    assert not _verdicts(records, "queued")
+    [uncertain] = _verdicts(records, "uncertain")
+    assert uncertain["tier_1_probabilities"]["finished"] == first
+    assert uncertain["tier_2_probabilities"]["finished"] == second
+
+
+@pytest.mark.parametrize("bad_reply", ["not JSON", '[]', '[{"finished": NaN}]', "```json\n[]\n```"])
+def test_malformed_reply_marks_judge_failed(store, tmp_path, fake_aux, bad_reply):
+    _node(store, TASK)
+    new = _node(store, EVENT)
+    _install_reply(fake_aux, lambda _data: bad_reply)
+    state = _run(store, [new])
+    [run] = _records(tmp_path)
+    assert run["reason"] == "judge_failed"
+    assert state.status["last_error_type"] == "InvalidJudgeReply"
+
+
+def test_spend_guard_and_fifty_candidate_batch(store, tmp_path, fake_aux):
+    _node(store, "\n".join(f"- Close ticket {i} (#{i})." for i in range(1, 52)))
+    new = _node(store, EVENT)
+
+    def respond(data):
+        assert len(data["rule_items"]) == 50
+        return json.dumps([_reply(evidence=1)] * 50)
+
+    calls = _install_reply(fake_aux, respond)
+    _run(store, [new], max_requests=1)
+    [run] = _records(tmp_path)
+    assert run["reason"] == "request_limit"
+    assert run["counts"]["candidates"] == 51 and run["counts"]["requests"] == len(calls) == 1
+
+
+def test_whole_run_time_limit(store, tmp_path, monkeypatch, fake_aux):
+    _node(store, TASK)
+    new = _node(store, EVENT)
+    monkeypatch.setattr(checker, "_RUN_TIMEOUT_S", 0)
+    _run(store, [new])
+    [run] = _records(tmp_path)
+    assert run["reason"] == "time_limit" and run["error_type"] == "TimeoutError"
+    assert not fake_aux[1]
+
+
+def test_three_failed_runs_pause_for_thirty_minutes(store, tmp_path, caplog, fake_aux):
+    _node(store, TASK)
+    new = _node(store, EVENT)
+    calls = _install_reply(fake_aux, lambda _data: "broken")
+    state = maintenance_scheduler.RuleCheckState()
+    start = time.monotonic()
+    for _ in range(5):
+        _run(store, [new], state=state)
+    assert len(calls) == 3
+    assert start + 1800 <= state.paused_until <= time.monotonic() + 1800
+    assert caplog.text.count("paused for 30 minutes") == 1
+    assert [run["reason"] for run in _records(tmp_path)] == ["judge_failed"] * 3 + ["failure_pause"] * 2
+
+
+def test_size_cap_across_months_warns_once(store, tmp_path, monkeypatch, caplog):
+    directory = tmp_path / "lcm-rule-check"
+    directory.mkdir()
+    prior = directory / "findings-2000-01.jsonl"
+    prior.write_bytes(b" " * 700 + b"\n")
+    monkeypatch.setattr(checker, "_MAX_FINDINGS_BYTES", 800)
+    new = _node(store, EVENT)
+    state = _run(store, [new], model="")
+    _run(store, [new], state=state, model="")
+    assert state.status["last_error_type"] == "FindingsSizeLimit"
+    assert caplog.text.count("findings size limit reached") == 1
+    assert sum(path.stat().st_size for path in directory.iterdir()) == 701
+
+
+def test_yaml_settings_and_environment_precedence(monkeypatch):
+    monkeypatch.setattr(config, "_load_hermes_config_yaml", lambda: {
+        "lcm": {"rule_check_enabled": True, "rule_check_model": MODEL,
+                "rule_check_timeout_ms": 400, "rule_check_max_requests": 3},
+    })
+    monkeypatch.setenv("LCM_RULE_CHECK_MODEL", "")
+    settings = config.LCMConfig.from_env()
+    assert settings.rule_check_enabled is True
+    assert settings.rule_check_model == ""
+    assert settings.rule_check_timeout_ms == 400
+    assert settings.rule_check_max_requests == 3
+    assert settings.config_sources["rule_check_model"] == "env:LCM_RULE_CHECK_MODEL"
+    assert settings.config_sources["rule_check_enabled"] == "config_yaml:lcm.rule_check_enabled"
+    assert not settings.ignored_config_yaml_lcm_keys
+
+
+def test_source_has_no_unicode_or_hex_escapes():
+    for module in (checker, judge):
+        assert not escaped_literals(Path(module.__file__))
+
+
+def test_latest_pending_publication_replaces_waiting_work():
+    scheduler = maintenance_scheduler._RollupMaintenanceScheduler(
+        kind="rule check", thread_name="lcm-rule-check-test", replace_pending=True,
+    )
+    active, release = threading.Event(), threading.Event()
+    calls = []
+
+    def block():
+        calls.append("active")
+        active.set()
+        release.wait(2)
+
+    try:
+        # Keep the second key in the ready queue while the first key is active.
+        assert scheduler.schedule(("store", "blocker"), block)
+        assert active.wait(1)
+        key = ("store", SESSION)
+        assert scheduler.schedule(key, lambda: calls.append("stale"))
+        assert scheduler.schedule(key, lambda: calls.append("latest"))
+        release.set()
+        assert scheduler.drain({key, ("store", "blocker")}, timeout=2)
+        assert calls == ["active", "latest"]
+    finally:
+        release.set()
+        assert scheduler.quiesce(2)
+
+
+def test_judges_only_the_published_evidence_and_live_older_chain(store, fake_aux, tmp_path):
+    obsolete = _node(store, "A condensed child rule (#13).")
+    _node(store, TASK, source_type="nodes", sources=[obsolete])
+    first = _node(store, EVENT)
+    other_event = "A second new summary."
+    second = _node(store, other_event)
+    _node(store, "A later compaction beyond the scheduled pass.")
+    states = []
+
+    def respond(data):
+        assert data["rule_items"] == [TASK]
+        states.append(data["summary_nodes"])
+        return json.dumps([_reply(evidence=len(data["summary_nodes"]))])
+
+    _install_reply(fake_aux, respond)
+    _run(store, [first, second])
+    assert states == [[EVENT, other_event], [TASK, EVENT, other_event]]
+    [queued] = _verdicts(_records(tmp_path), "queued")
+    assert queued["evidence_node_id"] == second
