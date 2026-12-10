@@ -1,13 +1,16 @@
 """Issue #3405: one LRU bound for all background merge-preparation state."""
 
 from dataclasses import replace
+from types import SimpleNamespace
 
 import pytest
 
 from hermes_lcm import escalation, leaf_prep
 from hermes_lcm import engine as lcm_engine
+from tests.test_787_slice1_background_leaf_prep import _view
 from tests.test_prepared_merges_worker import MERGE_SUMMARY, MODEL, _add_nodes
 from tests.test_prepared_merges_worker import make_engine as make_engine
+from tests.test_prepared_merges_worker import model as model
 from tests.test_prepared_merges_worker import prep as prep
 from tests.test_prepared_merges_worker import worker as worker
 
@@ -144,3 +147,86 @@ def test_discard_frees_capacity_for_other_stores(prep, seeded, tmp_path):
     keys.update(seed(index).key for index in range(1, CAP))
     assert _state_keys(prep) == (keys, keys, keys)
     assert prep.counters["dropped_merges"] == CAP - 1
+
+
+def _plan_for_conversation(engine, original, index):
+    job = replace(original, conversation_id=f"queued-{index}")
+    return replace(job, merge_plan=leaf_prep._plan_merges(engine, job))
+
+
+@pytest.fixture
+def backlog(prep, make_engine, worker, monkeypatch):
+    engine = make_engine()
+    _add_nodes(engine)
+    original = worker(engine, start=False)
+    # Keep the actual enqueue path, without a worker draining the queue.
+    monkeypatch.setattr(prep, "_worker", SimpleNamespace(is_alive=lambda: True))
+    yield original, lambda index: _plan_for_conversation(engine, original, index)
+    prep.discard(original.db_path)
+
+
+def test_queued_plans_are_evicted_without_dropping_jobs(prep, backlog):
+    original, plan = backlog
+    jobs = [original]
+    assert leaf_prep._LeafPrep.enqueue(prep, original)
+    for index in range(CAP + 2):
+        job = plan(index)
+        assert job.merge_plan
+        assert leaf_prep._LeafPrep.enqueue(prep, job)
+        jobs.append(job)
+
+    assert list(prep._jobs) == [job.key for job in jobs]
+    for job in jobs[:-CAP]:
+        assert prep._jobs[job.key].merge_plan == ()
+    assert {job.key for job in prep._jobs.values() if job.merge_plan} == {
+        job.key for job in jobs[-CAP:]
+    }
+
+
+def test_enqueue_clears_a_plan_evicted_before_queueing(prep, backlog):
+    original, plan = backlog
+    assert original.merge_plan
+    for index in range(CAP):
+        plan(index)
+    assert original.key not in prep._merge_recency
+
+    assert leaf_prep._LeafPrep.enqueue(prep, original)
+    assert prep._jobs[original.key].merge_plan == ()
+
+
+def test_queued_jobs_keep_their_plans_at_and_below_cap(prep, backlog):
+    original, plan = backlog
+    jobs = (original, *(plan(index) for index in range(CAP - 1)))
+    plans = {}
+    for job in jobs:
+        assert job.merge_plan
+        plans[job.key] = job.merge_plan
+        assert leaf_prep._LeafPrep.enqueue(prep, job)
+
+        assert list(prep._jobs) == list(plans)
+        for key, original_plan in plans.items():
+            assert prep._jobs[key].merge_plan is original_plan
+
+
+def test_worker_prepares_leaves_when_queued_merge_plan_is_evicted(
+    prep, make_engine, worker, model, monkeypatch,
+):
+    monkeypatch.setattr(leaf_prep, "_MERGE_CONVERSATIONS_PER_PROCESS", 1)
+    engine = make_engine(background_leaf_prep_max_calls=12)
+    _add_nodes(engine)
+    history = _view(110)
+    engine.ingest(history)
+    job = worker(engine, history, start=False, current_tokens=38_500)
+    assert job.merge_plan
+
+    # The worker cannot take the queued job until the eviction completes.
+    with prep._condition:
+        assert leaf_prep._LeafPrep.enqueue(prep, job)
+        other = _plan_for_conversation(engine, job, 0)
+        assert other.merge_plan
+        assert job.key not in prep._merge_recency
+
+    assert prep.wait_idle(10)
+    assert len(prep.peek_leaf_chain(job)) == 2
+    assert [call[0] for call in model] == ["leaf", "leaf"]
+    assert prep.counters["prepared_merges"] == prep.counters["failed"] == 0

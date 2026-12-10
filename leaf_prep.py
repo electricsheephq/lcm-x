@@ -402,6 +402,9 @@ class _LeafPrep:
         with self._condition:
             if job.generation != self._generations.get(job.db_path, 0):
                 return False
+            if job.merge_plan and job.key not in self._merge_recency:
+                # The conversation can be evicted between planning and enqueue.
+                job.merge_plan = ()
             if self._jobs.pop(job.key, None) is not None:
                 self.counters["jobs_superseded"] += 1
             self._jobs[job.key] = job
@@ -434,6 +437,9 @@ class _LeafPrep:
             self.counters["dropped_merges"] += len(merges)
         self._merge_plans.pop(key, None)
         self._level_three_merges.pop(key, None)
+        queued = self._jobs.get(key)
+        if queued is not None:
+            queued.merge_plan = ()
 
     def _touch_merge_state_locked(self, key: tuple) -> None:
         self._merge_recency[key] = None
