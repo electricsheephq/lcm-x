@@ -27,6 +27,7 @@ VALUE_IDS = ("unset", "empty", "true", "false", "1", "0", "yes", "no", "on",
              "off", "uppercase", "padded", "garbage", "negative", "fraction", "huge")
 D = object()  # The pinned default in this row, not the current production default.
 INT = (D, D, D, D, 1, 0, D, D, D, D, D, D, D, -1, D, HUGE)
+POSITIVE_INT = (D, D, D, D, 1, D, D, D, D, D, D, D, D, D, D, HUGE)
 FLOAT = (D, D, D, D, 1.0, 0.0, D, D, D, D, D, D, D, -1.0, 0.5, 1e100)
 BOOL = (D, D, True, False, True, False, True, False, True, False, True, True, D, D, D, D)
 FLAG = (D, False, True, False, True, False, True, False, True, False, True, True, False, False, False, False)
@@ -223,6 +224,8 @@ SPECIAL = {
     "summary_prompt_version": (1,) * 16,
     "summary_sender_platforms": (D, D, D, D, D, D, D, D, D, D, D, D, "garbage", D, D, D),
     "summary_time_zone": (D,) * 16,  # Every nonempty string in this grid is an unknown zone.
+    "rule_check_timeout_ms": POSITIVE_INT,
+    "rule_check_max_requests": POSITIVE_INT,
     "stub_first_exit_target_ratio": (D, D, D, D, 1.0, 0.0, D, D, D, D, D, D, D, D, 0.5, D),
     "depth_target_ratio": (D, D, D, D, D, 0.0, D, D, D, D, D, D, D, D, 0.5, D),
     "summary_prefix_target_ratio": (D, D, D, D, D, 0.0, D, D, D, D, D, D, D, D, 0.5, D),

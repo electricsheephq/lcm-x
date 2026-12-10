@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import fcntl
 import hashlib
 import json
 import logging
@@ -17,6 +16,11 @@ from datetime import date, datetime, timezone
 from functools import lru_cache
 from pathlib import Path
 
+try:
+    import fcntl
+except ImportError:
+    fcntl = None
+
 from . import rule_checker_judge as judge
 from .maintenance_scheduler import RuleCheckState
 from .readonly_store import open_readonly_connection
@@ -30,10 +34,13 @@ _PAUSE_S = 30 * 60
 _MAX_FAILURES = 3
 _MAX_FINDINGS_BYTES = 50_000_000
 _BATCH_SIZE = 50
+_TIER_ONE_STATE_TOKENS = 2_000
+_MAX_ITEM_CHARS = 1_600
+_TIER_ONE_REQUEST_TOKENS = 12_000
 _TIER_TWO_TOKENS = 12_000
 # Unmeasured starting values for a chat model on the Hermes auxiliary route.
 _THRESHOLDS = {
-    "version": "shadow-v1",
+    "version": "shadow-v2",
     "middle": 0.3,
     "agree": 0.7,
     "one_time": 0.5,
@@ -69,7 +76,7 @@ class Candidate:
             try:
                 dates.append(date.fromisoformat(value))
             except ValueError:
-                return None
+                continue
         return max(dates, default=None)
 
 
@@ -126,16 +133,21 @@ def _decision(result: judge.Judgment) -> tuple[bool, bool]:
         scores[key] for key in ("same_matter", "withdrawn_or_replaced", "finished", "one_time_task")
     )
     agree = _THRESHOLDS["agree"]
+    near_standing_bar = False
     if one_time < _THRESHOLDS["one_time"]:
         ends = replaced >= _THRESHOLDS["standing_replacement"]
+        near_standing_bar = same >= agree and replaced >= agree and not ends
         deciding = (same, replaced, one_time)
     else:
         ends = max(replaced, finished) >= agree
         deciding = (same, replaced, finished, one_time)
-    return (
-        same >= agree and ends and result.evidence_node_id is not None,
-        any(_THRESHOLDS["middle"] <= value < agree for value in deciding),
+    confident = same >= agree and ends
+    has_evidence = result.evidence_node_id is not None
+    needs_review = (
+        near_standing_bar or (confident and not has_evidence)
+        or any(_THRESHOLDS["middle"] <= value < agree for value in deciding)
     )
+    return confident and has_evidence, needs_review
 
 
 def _clip(text: str, budget: int) -> str:
@@ -147,6 +159,32 @@ def _clip(text: str, budget: int) -> str:
     while count_tokens(text) > budget:
         text = text[len(text) // 4 + 1:]
     return text
+
+
+def _first_tier_state(new: dict[int, str], limit: "RunLimit") -> dict[int, str]:
+    budget = _TIER_ONE_STATE_TOKENS
+    state = {}
+    for node_id in reversed(new):
+        if budget <= 0:
+            break
+        limit.remaining()
+        text = _clip(new[node_id], budget)
+        # Charge for JSON escaping as well as the text itself.
+        cost = max(count_tokens(text), count_tokens(json.dumps(text, ensure_ascii=False)))
+        while text and cost > budget:
+            text = text[len(text) // 4 + 1:]
+            cost = max(count_tokens(text), count_tokens(json.dumps(text, ensure_ascii=False)))
+        if text:
+            state[node_id] = text
+            budget -= cost
+    return dict(reversed(state.items()))
+
+
+def _prompt_item(text: str) -> str:
+    if len(text) <= _MAX_ITEM_CHARS:
+        return text
+    marker = " [truncated]"
+    return text[:_MAX_ITEM_CHARS - len(marker)] + marker
 
 
 def _second_tier_state(node_id: int, chain: dict[int, str], limit: "RunLimit") -> dict[int, str]:
@@ -166,33 +204,49 @@ def _json_line(record: dict) -> bytes:
     return (json.dumps(record, ensure_ascii=False, separators=(",", ":"), allow_nan=False) + "\n").encode()
 
 
+def _finding_key(record: dict) -> tuple | None:
+    verdict, text_hash = record.get("verdict"), record.get("text_hash")
+    if not isinstance(text_hash, str):
+        return None
+    if verdict == "candidate":
+        return verdict, text_hash
+    node, evidence = record.get("node_id"), record.get("evidence_node_id")
+    if (verdict in ("queued", "uncertain", "ended_by_date") and type(node) is int
+            and (evidence is None or type(evidence) is int)):
+        return verdict, node, text_hash, evidence
+    return None
+
+
 class Findings:
-    """Append monthly JSONL with a directory-wide cap and candidate hash index."""
+    """Append monthly JSONL with a directory-wide cap and finding index."""
 
     def __init__(self, directory: Path) -> None:
         self.directory = directory
-        self._files: dict[Path, tuple[tuple, set[str]]] = {}
-        self.cap_reached = False
+        self._files: dict[Path, tuple[tuple, set[tuple]]] = {}
+        self._warned_size_limit = False
 
     @staticmethod
     def _identity(stat: os.stat_result) -> tuple:
         return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns
 
+    def at_capacity(self) -> bool:
+        return sum(path.stat().st_size for path in self.directory.glob("findings-????-??.jsonl")) >= _MAX_FINDINGS_BYTES
+
     def append(self, findings: list[dict], run: dict) -> None:
-        if self.cap_reached:
-            self._size_limit(run)
-            return
         self.directory.mkdir(mode=0o700, exist_ok=True)
+        if fcntl is None:
+            self._append_records([], run)
+            return
         # Lock the directory so separate writers agree on the combined monthly budget.
         # Avoid holding this lock across store reads or provider calls.
         fd = os.open(self.directory, os.O_RDONLY)
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            self._append_locked(findings, run)
+            self._append_records(findings, run)
         finally:
             os.close(fd)
 
-    def _append_locked(self, findings: list[dict], run: dict) -> None:
+    def _append_records(self, findings: list[dict], run: dict) -> None:
         size = 0
         files = {}
         seen = set()
@@ -202,20 +256,19 @@ class Findings:
             if size >= _MAX_FINDINGS_BYTES:
                 self._size_limit(run)
                 return
-            cached_identity, hashes = self._files.get(path, (None, set()))
+            cached_identity, keys = self._files.get(path, (None, set()))
             if identity != cached_identity:
-                hashes = set()
+                keys = set()
                 with path.open("rb") as source:
                     for line in source:
                         try:
                             entry = json.loads(line)
                         except (ValueError, RecursionError):
                             continue  # An interrupted append may leave a partial line.
-                        if isinstance(entry, dict) and entry.get("verdict") == "candidate":
-                            if isinstance(text_hash := entry.get("text_hash"), str):
-                                hashes.add(text_hash)
-            seen.update(hashes)
-            files[path] = (identity, hashes)
+                        if isinstance(entry, dict) and (key := _finding_key(entry)) is not None:
+                            keys.add(key)
+            seen.update(keys)
+            files[path] = (identity, keys)
         self._files = files
         path = self.directory / f"findings-{run['time'][:7]}.jsonl"
         current = path in files
@@ -233,9 +286,10 @@ class Findings:
         capped_line = _json_line({**run, "reason": "size_limit", "error_type": "FindingsSizeLimit"})
         reserve = max(len(run_line), len(capped_line))
         output = [separator]
-        new_hashes = set()
+        new_keys = set()
         for finding in findings:
-            if finding["verdict"] == "candidate" and finding["text_hash"] in seen:
+            key = _finding_key(finding)
+            if key in seen:
                 continue
             line = _json_line(finding)
             # Reserve enough room to report a partial run if the next line hits the cap.
@@ -245,9 +299,8 @@ class Findings:
                 break
             output.append(line)
             remaining -= len(line)
-            if finding["verdict"] == "candidate":
-                new_hashes.add(finding["text_hash"])
-                seen.add(finding["text_hash"])
+            new_keys.add(key)
+            seen.add(key)
         if len(run_line) > remaining:
             return
         with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600), "ab") as target:
@@ -255,14 +308,14 @@ class Findings:
             target.write(run_line)
             target.flush()
             identity = self._identity(os.fstat(target.fileno()))
-        self._files[path] = (identity, files[path][1] | new_hashes if current else new_hashes)
+        self._files[path] = (identity, files[path][1] | new_keys if current else new_keys)
 
     def _size_limit(self, run: dict) -> None:
         run["reason"] = "size_limit"
         run["error_type"] = "FindingsSizeLimit"
-        if not self.cap_reached:
+        if not self._warned_size_limit:
             logger.warning("LCM rule checker findings size limit reached")
-            self.cap_reached = True
+            self._warned_size_limit = True
 
 
 @lru_cache(maxsize=64)
@@ -276,6 +329,8 @@ class RunLimit:
     deadline: float
     max_requests: int
     requests: int = 0
+    failed_batches: int = 0
+    batch_error_type: str | None = None
 
     def remaining(self) -> float:
         if self.stop.is_set():
@@ -289,19 +344,27 @@ class RunLimit:
         self.requests += 1
 
     def ask(
-        self, tier: int, state: dict[int, str], items: list[str], model: str, timeout: float,
+        self, prompt: str, state: dict[int, str], count: int, model: str, timeout: float,
         evidence_ids: set[int],
-    ) -> tuple[list[judge.Judgment], str]:
+    ) -> tuple[list[judge.Judgment], str] | None:
         if self.requests >= self.max_requests:
             raise judge.JudgeError("request_limit", None)
-        prompt = judge.build_prompt(tier, list(state.values()), items)
         evidence_nodes = {pos: node_id for pos, node_id in enumerate(state, 1) if node_id in evidence_ids}
         timeout = min(timeout, self.remaining())
         request_hash = judge.fingerprint(prompt, model, timeout)
-        return judge.request(
-            prompt, model, timeout, deadline=self.deadline, stop=self.stop,
-            count=len(items), evidence_nodes=evidence_nodes, on_start=self.record_request,
-        ), request_hash
+        try:
+            return judge.request(
+                prompt, model, timeout, deadline=self.deadline, stop=self.stop,
+                count=count, evidence_nodes=evidence_nodes, on_start=self.record_request,
+            ), request_hash
+        except judge.JudgeError as exc:
+            reason, error_type = exc.args
+            if reason in ("judge_failed", "judge_timeout"):
+                self.failed_batches += 1
+                self.batch_error_type = error_type
+            if reason != "judge_failed":
+                raise
+            return None
 
 
 def run_rule_check(
@@ -317,18 +380,19 @@ def run_rule_check(
         "plugin_version": _plugin_metadata().get("version", "unknown"),
         "threshold_version": _THRESHOLDS["version"],
         "model": model,
-        "session_id": session_id,
     }
     run = {
         **common, "type": "run", "reason": None, "error_type": None,
-        "counts": dict.fromkeys(("candidates", "skipped_nodes", "requests", "queued", "uncertain"), 0),
+        "counts": dict.fromkeys(("candidates", "skipped_nodes", "requests", "failed_batches", "queued", "uncertain"), 0),
     }
     counts = run["counts"]
     findings = []
     limit = RunLimit(state.stop, started + _RUN_TIMEOUT_S, max(0, max_requests))
     try:
         writer = _findings(database.resolve().parent / "lcm-rule-check")
-        if writer.cap_reached:
+        if fcntl is None:
+            raise judge.JudgeError("locking_unavailable", None)
+        if writer.at_capacity():
             raise judge.JudgeError("size_limit", "FindingsSizeLimit")
         if started < state.paused_until:
             raise judge.JudgeError("failure_pause", None)
@@ -370,9 +434,15 @@ def run_rule_check(
             run.update(reason="read_failed", error_type=type(exc).__name__)
     except Exception as exc:
         run.update(reason="check_failed", error_type=type(exc).__name__)
+    if limit.failed_batches:
+        if run["reason"] is None:
+            run["reason"] = "judge_failed"
+        if run["error_type"] is None:
+            run["error_type"] = limit.batch_error_type
     if not model and run["reason"] is None:
         run["reason"] = "no_model"
     counts["requests"] = limit.requests
+    counts["failed_batches"] = limit.failed_batches
     for finding in findings:
         verdict = finding["verdict"]
         if verdict in ("queued", "uncertain"):
@@ -416,19 +486,38 @@ def _judge_candidates(
     pending: list[Candidate], chain: dict[int, str], new: dict[int, str], model: str, timeout: float,
     limit: RunLimit, common: dict, findings: list[dict],
 ) -> None:
+    if not pending:
+        return
+    state = _first_tier_state(new, limit)
     second_pass = []
-    for offset in range(0, len(pending), _BATCH_SIZE):
+    offset = 0
+    while offset < len(pending):
         batch = pending[offset:offset + _BATCH_SIZE]
-        first, first_hash = limit.ask(1, new, [item.text for item in batch], model, timeout, set(new))
+        items = [_prompt_item(candidate.text) for candidate in batch]
+        while True:
+            limit.remaining()
+            prompt = judge.build_prompt(1, list(state.values()), items)
+            if count_tokens(prompt) <= _TIER_ONE_REQUEST_TOKENS:
+                break
+            if len(items) == 1:
+                raise judge.JudgeError("request_size_limit", "JudgePromptSizeLimit")
+            items = items[:len(items) // 2]
+        offset += len(items)
+        result = limit.ask(prompt, state, len(items), model, timeout, set(state))
+        if result is None:
+            continue
+        first, first_hash = result
         for candidate, judgment in zip(batch, first):
             queued, middle = _decision(judgment)
             if queued or middle:
                 second_pass.append((candidate, judgment, queued, first_hash))
     for candidate, first, queued, first_hash in second_pass:
         state = _second_tier_state(candidate.node_id, chain, limit)
-        second, second_hash = limit.ask(
-            2, state, [candidate.text], model, timeout, set(state) - {candidate.node_id},
-        )
+        prompt = judge.build_prompt(2, list(state.values()), [_prompt_item(candidate.text)])
+        result = limit.ask(prompt, state, 1, model, timeout, set(state) - {candidate.node_id})
+        if result is None:
+            continue
+        second, second_hash = result
         verdict = "queued" if queued and _decision(second[0])[0] else "uncertain"
         findings.append(_finding(
             common, candidate, verdict, evidence=first.evidence_node_id or second[0].evidence_node_id,

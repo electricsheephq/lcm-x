@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import re
 import threading
 import time
 from collections.abc import Callable
@@ -90,9 +91,15 @@ def _unique_keys(pairs: list[tuple]) -> dict:
 
 
 def _parse_reply(reply: str, count: int, evidence_nodes: dict[int, int]) -> list[Judgment]:
+    from .escalation import _strip_reasoning_blocks
+
     try:
         if not isinstance(reply, str):
             raise ValueError("expected text")
+        reply = _strip_reasoning_blocks(reply).strip()
+        fence = re.fullmatch(r"```[ \t]*(?:json)?[ \t]*\r?\n(.*?)\r?\n[ \t]*```", reply, re.I | re.S)
+        if fence:
+            reply = fence[1]
         entries = json.loads(reply, object_pairs_hook=_unique_keys)
         if not isinstance(entries, list) or len(entries) != count:
             raise ValueError("wrong number of judgments")

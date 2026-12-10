@@ -2110,18 +2110,24 @@ class LCMConfig:
                 if lcm_env_get(spec.env_key, "").strip() and len(config_source_warnings) == warning_count:
                     _warn_env_range(spec.name, value, config_source_warnings)
             if spec.name in _RULE_CHECK_KEYS:
+                source = None
                 if spec.env_key in env:
-                    _record(spec.name, f"env:{spec.env_key}"
-                            if len(config_source_warnings) == warning_count else "default")
+                    source = f"env:{spec.env_key}" if len(config_source_warnings) == warning_count else "default"
                 elif isinstance(prefix_yaml, dict) and spec.name in prefix_yaml:
                     raw = prefix_yaml[spec.name]
                     source = f"config_yaml:lcm.{spec.name}"
                     if type(raw) is spec.py_type:
                         value = raw
-                        _record(spec.name, source)
                     else:
                         _record(spec.name, "default",
                                 f"invalid {source}; expected {spec.py_type.__name__}")
+                        source = None
+                if source is not None:
+                    if spec.py_type is int and value <= 0:
+                        _record(spec.name, "default", f"invalid {source}; expected a positive integer")
+                        value = default
+                    else:
+                        _record(spec.name, source)
             setattr(c, spec.name, value)
             if value is True and spec.name in ENV_FIELD_DEPRECATIONS:
                 _since, removal = ENV_FIELD_DEPRECATIONS[spec.name]

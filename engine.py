@@ -3617,16 +3617,15 @@ class LCMEngine(
                 scheduler = maintenance_scheduler.rule_check_scheduler()
                 config = self._config
                 for (database, session_id), node_ids in publications.items():
-                    def maintain(database=database, session_id=session_id, node_ids=node_ids,
+                    def maintain(node_ids, database=database, session_id=session_id,
                                  model=config.rule_check_model.strip(), timeout=config.rule_check_timeout_ms,
                                  requests=config.rule_check_max_requests):
                         from .rule_checker import run_rule_check
 
                         run_rule_check(checker, database, session_id, node_ids, model, timeout, requests)
 
-                    # Replacement is tied to the latest published IDs in this store and session.
-                    scheduler.schedule((str(database), session_id), profile_bound(maintain), owner=checker,
-                                       handoff=True)
+                    job = maintenance_scheduler.RuleCheckJob(profile_bound(maintain), [node_ids])
+                    scheduler.schedule((str(database), session_id), job, owner=checker, handoff=True)
         except Exception as exc:
             logger.warning("LCM could not schedule the rule checker (%s)", type(exc).__name__)
 

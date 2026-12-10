@@ -15,6 +15,22 @@ from .embedding_maintenance import _STOP_EMBEDDING_MAINTENANCE
 logger = logging.getLogger(f"{__package__}.engine" if __package__ else "engine")
 
 
+@dataclass
+class RuleCheckJob:
+    run: Callable[[list[int]], None]
+    publications: list[list[int]]
+
+    def keep_waiting_publications(self, waiting: Callable[[], None] | None) -> None:
+        if isinstance(waiting, RuleCheckJob):
+            # Share the waiting batches with the other owners eligible for handoff.
+            waiting.publications.append(self.publications[0])
+            self.publications = waiting.publications
+
+    def __call__(self) -> None:
+        # Flatten and deduplicate only on the worker, after dequeue.
+        self.run(list(dict.fromkeys(node for batch in self.publications for node in batch)))
+
+
 class _RollupMaintenanceScheduler:
     """Run deduplicated rollup jobs on one process-wide worker.
 
@@ -122,12 +138,10 @@ class _RollupMaintenanceScheduler:
                 return False
             if key in self._queued_keys or key in self._deferred_jobs:
                 if self._replace_pending:
-                    # The checker needs the latest publication, even while a
-                    # previous follow-up is running and this key is queued.
-                    if key in self._deferred_jobs:
-                        self._deferred_jobs[key] = job
-                    else:
-                        self._latest_jobs[key] = job
+                    waiting = self._deferred_jobs if key in self._deferred_jobs else self._latest_jobs
+                    if isinstance(job, RuleCheckJob):
+                        job.keep_waiting_publications(waiting.get(key))
+                    waiting[key] = job
                 if delay > 0:
                     self._not_before[key] = max(
                         self._not_before.get(key, 0), time.monotonic() + delay,
@@ -139,6 +153,8 @@ class _RollupMaintenanceScheduler:
                 if self._follow_up_key == key:
                     self._follow_up_key = self._follow_up_job = None
             if key in self._active_keys and not self._running_follow_up and delay <= 0:
+                if self._replace_pending and self._follow_up_key == key and isinstance(job, RuleCheckJob):
+                    job.keep_waiting_publications(self._follow_up_job)
                 self._follow_up_key = key
                 self._follow_up_job = job
                 self._track_owner_locked(key, owner, job if handoff else None)
@@ -175,6 +191,8 @@ class _RollupMaintenanceScheduler:
                 self._worker = worker
             self._jobs.append((key, job))
             self._queued_keys.add(key)
+            if self._replace_pending:
+                self._latest_jobs[key] = job
             self._track_owner_locked(key, owner, job if handoff else None)
             self._condition.notify_all()
             return True
@@ -266,6 +284,11 @@ class _RollupMaintenanceScheduler:
                         if handoffs:
                             # LOCAL dedup retains each live owner's profile-bound job.
                             job = next(reversed(handoffs.values())) if self._replace_pending else next(iter(handoffs.values()))
+                            if isinstance(job, RuleCheckJob):
+                                waiting = (self._follow_up_job if self._follow_up_key == key
+                                           else self._latest_jobs.get(key) or self._deferred_jobs.get(key))
+                                if isinstance(waiting, RuleCheckJob):
+                                    job = RuleCheckJob(job.run, waiting.publications)
                             if self._replace_pending and key in self._queued_keys:
                                 self._latest_jobs[key] = job
                             else:

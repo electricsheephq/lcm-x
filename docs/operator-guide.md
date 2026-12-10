@@ -750,23 +750,38 @@ advisory findings. Compaction, recalled context, and stored rows continue to use
 
 With no `LCM_RULE_CHECK_MODEL`, the checker makes zero model calls. It records explicitly expired
 dates and emits each candidate once per text hash. Set an explicit model to use Hermes's auxiliary
-`rule_check` task through the usual LCM model routing. The selected route receives text from the new
-summaries and the cited rule items. The second pass also sends the rule's own summary and later
-summaries within a token budget. The worker builds requests from those summary texts and rule
-items alone. The probability thresholds are unmeasured starting values for this chat-model route.
+`rule_check` task through the usual LCM model routing. The selected summary text is sent verbatim.
+Whatever the summariser wrote in the selected text goes with it, including any names, paths, or
+sensitive information it included. The first pass selects up to 2,000 tokens of recent summary text
+and sends up to 50 cited items in a request of at most 12,000 prompt tokens, measured by LCM-X.
+Both passes cut rule items to 1,600 characters, including the `[truncated]` marker when needed.
+The second pass selects text from the rule's own summary and later summaries within its token budget.
+The probability thresholds are unmeasured starting values for this chat-model route.
 
 Set `LCM_RULE_CHECK_TIMEOUT_MS` (default `20000`) for one request and
-`LCM_RULE_CHECK_MAX_REQUESTS` (default `40`, or `0` for zero requests) for a run.
-The whole run has a 120-second limit. Three consecutive failures pause checking for 30 minutes.
+`LCM_RULE_CHECK_MAX_REQUESTS` (default `40`) for a run. Zero or negative values warn and keep
+the default. The checker makes one request at a time and never retries a failed batch.
+The whole run has a 120-second limit. Three consecutive failed runs pause checking for 30 minutes.
 In `config.yaml`, the equivalent keys under `lcm` are `rule_check_enabled`, `rule_check_model`,
 `rule_check_timeout_ms`, and `rule_check_max_requests`. Environment values take precedence.
 
 Findings are appended by UTC month to `lcm-rule-check/findings-YYYY-MM.jsonl` beside the store.
-The files hold rule text and its hash, cited message IDs, evidence node IDs, verdicts, scores,
-the configured model, request fingerprints, versions, and run outcomes. Keep them private as
-you would the summaries. Writing stops at the 50 MB cap. When enabled, engine status exposes
-`rule_check` with the last run time, counts, and any error type. Check the run reason before
-interpreting the findings if a run was skipped, failed or stopped early.
+Keep these files as private as the summaries. The checker rechecks the 50 MB cap each run and
+resumes writing when there is room. Each line contains `type`, `time`, `plugin_version`,
+`threshold_version`, and `model`.
+
+| Line type | Other fields |
+| --- | --- |
+| `finding` | `verdict`, `node_id`, `position`, `text`, `text_hash`, `cited_message_ids`, `evidence_node_id`, `tier_1_evidence_node_id`, `tier_2_evidence_node_id`, `tier_1_probabilities`, `tier_2_probabilities`, `tier_1_request_fingerprint`, `tier_2_request_fingerprint` |
+| `run` | `reason`, `error_type`, `duration_ms`, and `counts` with `candidates`, `skipped_nodes`, `requests`, `failed_batches`, `queued`, and `uncertain` |
+
+Each probability object contains `same_matter`, `withdrawn_or_replaced`, `finished`, and
+`one_time_task`. Judge fields are null when unused. Candidate lines are deduplicated by text
+hash. The other verdicts (`queued`, `uncertain`, and `ended_by_date`) are deduplicated by
+node ID, text hash, verdict, and evidence node ID. Run counts describe the work in that run.
+Check the reason and failed-batch count before interpreting the findings. Platforms without
+file locking record a `locking_unavailable` run and skip checking.
+When enabled, engine status exposes `rule_check` with the last run time, reason, counts, and error type.
 
 ### Summary circuit breaker
 
