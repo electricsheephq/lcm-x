@@ -912,13 +912,90 @@ def test_rank5_anchorless_view_stores_matching_row(factory):
 
 
 @pytest.mark.parametrize("mode", ["shadow", "on"])
-def test_rank5_replay_plans_no_stamp_or_uid_writes(factory, mode):
+def test_rank5_uid_mismatch_plans_bindings_only_for_new_row(factory, mode):
     prefix = [msg("old", 1), *pair(2)]
     engine = history(factory, [prefix + [msg("OK", 4, role="assistant")]], mode)
     reply = msg("OK", uid="new-uid", role="assistant", _absorbed_message_uids=["part-uid"])
     result = classify(engine, prefix + [reply], mode)
-    assert result.rows[3].evidence == "rank5"
-    assert not result.writes.alt_stamps and not result.writes.uid_bindings
+    assert result.rows[3].verdict == "new" and result.rows[3].deferred == "rank5"
+    assert not result.writes.alt_stamps
+    ref = classifier.NewRow(3)
+    assert result.writes.uid_bindings == [
+        (ref, "new-uid", "canonical", "stored_new"),
+        (ref, "part-uid", "constituent", "absorbed"),
+    ]
+
+
+@pytest.mark.parametrize("mode", ["off", "shadow", "on"])
+def test_rank5_replay_plans_no_stamp_or_uid_writes(factory, mode):
+    prefix = [msg("old", 1), *pair(2)]
+    reply = msg("OK", uid="new-uid", role="assistant", _absorbed_message_uids=["part-uid"])
+    stored = msg("OK", 4, role="assistant")
+    engine = history(factory, [prefix + [stored]], mode)
+    snap = snapshot(engine)
+    (target,) = snap.by_digest[ledger.identity_digest(snap.salt, stored)]
+    if mode != "off":
+        engine._store.add_host_uid_bindings(snap.lineage, [
+            (target["store_id"], "new-uid", "canonical", "stored_new"),
+            (target["store_id"], "part-uid", "constituent", "absorbed"),
+        ])
+    result = classify(engine, prefix + [reply], mode)
+    evidence = "run_keyed" if mode == "on" else "rank5"
+    assert result.rows[3] == classifier.RowVerdict("replay", evidence, target["occ_id"])
+    if mode != "on":
+        assert not result.writes.alt_stamps and not result.writes.uid_bindings
+
+
+@pytest.mark.parametrize("mode", ["off", "shadow", "on"])
+@pytest.mark.parametrize("constituents", [("Y",), (), ("X", "Y")], ids=["other", "none", "superset"])
+def test_rank5_incoming_uid_requires_equal_stored_evidence(factory, mode, constituents):
+    left, stored = msg("L", 1), msg("reply", 2, role="assistant")
+    engine = history(factory, [[left, stored]], mode)
+    snap = snapshot(engine)
+    (target,) = snap.by_digest[ledger.identity_digest(snap.salt, stored)]
+    engine._store.add_host_uid_bindings(snap.lineage, [
+        (target["store_id"], uid, "constituent", "absorbed") for uid in constituents
+    ])
+    snap = snapshot(engine)
+    assert not snap.bindings[target["occ_id"]]["uids"]
+    assert snap.bindings[target["occ_id"]]["constituents"] == set(constituents)
+    result = classify(engine, [left, msg("reply", uid="X", role="assistant")], mode, snap=snap)
+    row = result.rows[1]
+    if mode == "off":
+        assert row == classifier.RowVerdict("replay", "rank5", target["occ_id"])
+    else:
+        assert row.verdict == "new" and row.deferred == "rank5"
+        assert possible(row) == [target["occ_id"]]
+
+
+@pytest.mark.parametrize("mode", ["shadow", "on"])
+def test_rank5_matching_canonical_uid(factory, mode):
+    left, stored = msg("L", 1), msg("reply", 2, uid="X", role="assistant")
+    engine = history(factory, [[left, stored]], mode)
+    snap = snapshot(engine)
+    (target,) = snap.by_digest[ledger.identity_digest(snap.salt, stored)]
+    assert target["uids"] == {"X"} and not target["constituents"]
+    result = classify(engine, [left, msg("reply", uid="X", role="assistant")], mode, snap=snap)
+    evidence = "run_keyed" if mode == "on" else "rank5"
+    assert result.rows[1] == classifier.RowVerdict("replay", evidence, target["occ_id"])
+
+
+def test_rank5_stamped_row_stays_deferred_when_stamps_are_unreliable(factory):
+    left, right = msg("L", 1, "left-uid"), msg("H", 3, "right-uid")
+    stored = msg("reply", 2, role="assistant")
+    # Evict the original ingest vector so the neighbours anchor by uid.
+    engine = history(factory, [[left, stored, right], [msg("later", 4)], [msg("latest", 5)]], "on")
+    snap = snapshot(engine)
+    with engine._store.atomic():
+        ledger._update_mark(engine._store._conn, snap.lineage, "stamp_policy", "stamp_unreliable")
+    snap = snapshot(engine)
+    assert snap.stamp_policy == "stamp_unreliable"
+    (target,) = snap.by_digest[ledger.identity_digest(snap.salt, stored)]
+    control = classify(engine, [left, msg("reply", role="assistant"), right], "on", snap=snap)
+    assert control.rows[1] == classifier.RowVerdict("replay", "rank5", target["occ_id"])
+    result = classify(engine, [left, stored, right], "on", snap=snap)
+    assert verdicts(result) == ["replay", "new", "replay"]
+    assert result.rows[1].deferred == "rank5" and possible(result.rows[1]) == [target["occ_id"]]
 
 
 def test_rank5_does_not_reopen_window_before_head(factory):

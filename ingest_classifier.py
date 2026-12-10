@@ -1014,8 +1014,11 @@ class _Pass:
                     or target["identity_digest"] != row.identity_digest
                     or self.oracle.has_generated_marker(self.s.payload(target["occ_id"]))):
                 continue
-            if self.mode != "off" and row.uid is None and (target["uids"] or target["constituents"]):
-                continue
+            if self.mode != "off":
+                evidence = target["uids"] | target["constituents"]
+                incoming = {row.uid, *row.absorbed_uids} - {None}
+                if (row.uid is None and evidence) or (incoming and incoming != evidence):
+                    continue
             if target["occ_id"] in self.rank5_candidates(row):
                 self.accept(i, target["occ_id"], "rank5")
                 accepted.add(target["occ_id"])
