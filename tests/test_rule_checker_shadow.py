@@ -174,6 +174,10 @@ def test_failure_isolation_when_judge_raises(tmp_path, monkeypatch, fake_aux):
     assert [run["error_type"] for run in _records(tmp_path / "on")] == ["RuntimeError", "RuntimeError"]
 
 
+def test_rule_checker_drain_budget_is_two_seconds():
+    assert maintenance_scheduler.RULE_CHECK_DRAIN_TIMEOUT_S == 2.0
+
+
 def test_failure_isolation_when_judge_hangs_through_two_compactions_and_shutdown(
     tmp_path, monkeypatch, fake_aux,
 ):
@@ -203,8 +207,8 @@ def test_failure_isolation_when_judge_hangs_through_two_compactions_and_shutdown
         assert [run["counts"]["requests"] for run in records] == [1, 0]
         started = time.monotonic()
         engine.shutdown()
-        # The judge hangs for good, so finishing at all proves no wait on it; the
-        # bound is loose because a loaded runner makes a tight one flaky.
+        # The judge waits up to eight seconds. The thread check proves shutdown
+        # returned before it exited, even with a loose bound for loaded runners.
         assert time.monotonic() - started < 20
         assert calls[0].is_alive()
 
@@ -356,6 +360,7 @@ def test_no_model_records_each_candidate_once_and_explicit_dates(store, tmp_path
     assert len(_verdicts(records, "ended_by_date")) == 1
     assert records[-1]["counts"] == {
         "candidates": 3, "skipped_nodes": 1, "requests": 0, "failed_batches": 0, "queued": 0, "uncertain": 0,
+        "skipped_oversize": 0,
     }
     assert [run["reason"] for run in records if run["type"] == "run"] == ["no_model", "no_model"]
     assert all("session_id" not in record for record in records)
@@ -394,6 +399,55 @@ def test_both_tiers_must_agree_to_queue(store, tmp_path, fake_aux, first, second
     [uncertain] = _verdicts(records, "uncertain")
     assert uncertain["tier_1_probabilities"]["finished"] == first
     assert uncertain["tier_2_probabilities"]["finished"] == second
+
+
+def test_failed_second_opinions_keep_both_uncertain_findings(store, tmp_path, fake_aux):
+    old = _node(store, f"- {TASK}\n- Close the ticket once review finishes (#12).")
+    new = _node(store, EVENT)
+
+    def respond(data):
+        if len(data["rule_items"]) == 2:
+            return json.dumps([_reply(evidence=1)] * 2)
+        return "broken"
+
+    calls = _install_reply(fake_aux, respond)
+    _run(store, [new])
+    records = _records(tmp_path)
+    findings = _verdicts(records, "uncertain")
+    assert len(findings) == 2
+    assert [finding["cited_message_ids"] for finding in findings] == [[11], [12]]
+    for finding in findings:
+        assert finding["node_id"] == old
+        assert finding["evidence_node_id"] == finding["tier_1_evidence_node_id"] == new
+        assert finding["tier_1_probabilities"]["finished"] == 0.9
+        assert finding["tier_1_request_fingerprint"]
+        assert finding["tier_2_failed"] is True
+        assert all(finding[f"tier_2_{field}"] is None for field in (
+            "evidence_node_id", "probabilities", "request_fingerprint",
+        ))
+    assert records[-1]["counts"]["uncertain"] == 2
+    assert records[-1]["counts"]["requests"] == len(calls) == 3
+    assert records[-1]["reason"] == "consecutive_failed_batches"
+
+
+def test_second_opinion_timeout_keeps_uncertain_finding(store, tmp_path, monkeypatch, fake_aux):
+    _node(store, TASK)
+    new = _node(store, EVENT)
+    _install_reply(fake_aux, lambda _data: json.dumps([_reply(evidence=1)]))
+    request = judge.request
+
+    def timeout_on_second(prompt, *args, **kwargs):
+        if "Does the evidence concern the same obligation?" in prompt:
+            kwargs["on_start"]()
+            raise judge.JudgeError("judge_timeout", "TimeoutError")
+        return request(prompt, *args, **kwargs)
+
+    monkeypatch.setattr(judge, "request", timeout_on_second)
+    _run(store, [new])
+    records = _records(tmp_path)
+    [finding] = _verdicts(records, "uncertain")
+    assert finding["tier_2_failed"] is True
+    assert records[-1]["reason"] == "judge_timeout"
 
 
 @pytest.mark.parametrize("first", [
@@ -480,6 +534,50 @@ def test_bad_batch_is_not_retried_and_later_batch_gets_both_tiers(store, tmp_pat
     assert records[-1]["counts"]["failed_batches"] == 1
 
 
+@pytest.mark.parametrize("success_at,requests,failures", [(None, 2, 2), (2, 4, 3)])
+def test_two_consecutive_failed_batches_end_the_run(
+    store, tmp_path, monkeypatch, fake_aux, success_at, requests, failures,
+):
+    monkeypatch.setattr(checker, "_BATCH_SIZE", 1)
+    _node(store, "\n".join(f"- Close ticket {i} (#{i})." for i in range(1, 7)))
+    new = _node(store, EVENT)
+
+    def respond(_data):
+        if len(calls) == success_at:
+            return json.dumps([_reply(evidence=1, same=0.1, finished=0.1)])
+        return "broken"
+
+    calls = _install_reply(fake_aux, respond)
+    state = _run(store, [new])
+    [run] = _records(tmp_path)
+    assert run["counts"]["requests"] == len(calls) == requests
+    assert run["counts"]["failed_batches"] == failures
+    assert run["reason"] == "consecutive_failed_batches"
+    assert run["error_type"] == "InvalidJudgeReply"
+    assert state.failures == 1
+
+
+def test_oversize_single_item_is_skipped_before_the_next_batch(store, tmp_path, monkeypatch, fake_aux):
+    oversized = "Oversize fixture (#10)."
+    _node(store, oversized)
+    _node(store, TASK)
+    new = _node(store, EVENT)
+
+    def counter(text):
+        if "\nDATA\n" in text and oversized in text:
+            return 100_000
+        return len(text)
+
+    monkeypatch.setattr(checker, "count_tokens", counter)
+    calls = _install_reply(fake_aux, lambda data: json.dumps([_reply(evidence=len(data["summary_nodes"]))]))
+    _run(store, [new])
+    records = _records(tmp_path)
+    assert len(calls) == 2
+    [finding] = _verdicts(records, "queued")
+    assert finding["cited_message_ids"] == [11]
+    assert records[-1]["counts"]["skipped_oversize"] == 1
+
+
 def test_tier_one_bounds_complete_prompts_with_plugin_token_counter(store, monkeypatch, fake_aux):
     counter = tokens.count_tokens
     monkeypatch.setattr(checker, "count_tokens", counter)
@@ -499,7 +597,28 @@ def test_tier_one_bounds_complete_prompts_with_plugin_token_counter(store, monke
         assert 0 < sum(map(counter, data["summary_nodes"])) <= checker._TIER_ONE_STATE_TOKENS
         assert all(len(item) <= checker._MAX_ITEM_CHARS and item.endswith("[truncated]")
                    for item in data["rule_items"])
-        assert counter(call["messages"][0]["content"]) <= checker._TIER_ONE_REQUEST_TOKENS
+        assert counter(call["messages"][0]["content"]) <= checker._REQUEST_TOKENS
+
+
+def test_tier_two_bounds_complete_prompt_and_keeps_recent_evidence(store, tmp_path, fake_aux):
+    old = _node(store, TASK)
+    later_text = ('"\\' * 3400) + EVENT
+    new = _node(store, later_text)
+    observed = []
+
+    def respond(data):
+        observed.append(data["summary_nodes"])
+        return json.dumps([_reply(evidence=len(data["summary_nodes"]))])
+
+    calls = _install_reply(fake_aux, respond)
+    _run(store, [new])
+    assert len(calls) == 2
+    assert all(len(call["messages"][0]["content"]) <= checker._REQUEST_TOKENS for call in calls)
+    assert observed[1][0] == TASK
+    assert len(observed[1][1]) < len(later_text)
+    assert observed[1][1].endswith(EVENT)
+    [finding] = _verdicts(_records(tmp_path), "queued")
+    assert finding["node_id"] == old and finding["tier_2_evidence_node_id"] == new
 
 
 def test_spend_guard_and_fifty_candidate_batch(store, tmp_path, fake_aux):

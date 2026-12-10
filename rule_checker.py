@@ -36,8 +36,7 @@ _MAX_FINDINGS_BYTES = 50_000_000
 _BATCH_SIZE = 50
 _TIER_ONE_STATE_TOKENS = 2_000
 _MAX_ITEM_CHARS = 1_600
-_TIER_ONE_REQUEST_TOKENS = 12_000
-_TIER_TWO_TOKENS = 12_000
+_REQUEST_TOKENS = 12_000
 # Unmeasured starting values for a chat model on the Hermes auxiliary route.
 _THRESHOLDS = {
     "version": "shadow-v2",
@@ -161,14 +160,13 @@ def _clip(text: str, budget: int) -> str:
     return text
 
 
-def _first_tier_state(new: dict[int, str], limit: "RunLimit") -> dict[int, str]:
-    budget = _TIER_ONE_STATE_TOKENS
+def _recent_state(nodes: dict[int, str], budget: int, limit: "RunLimit") -> dict[int, str]:
     state = {}
-    for node_id in reversed(new):
+    for node_id in reversed(nodes):
         if budget <= 0:
             break
         limit.remaining()
-        text = _clip(new[node_id], budget)
+        text = _clip(nodes[node_id], budget)
         # Charge for JSON escaping as well as the text itself.
         cost = max(count_tokens(text), count_tokens(json.dumps(text, ensure_ascii=False)))
         while text and cost > budget:
@@ -187,17 +185,24 @@ def _prompt_item(text: str) -> str:
     return text[:_MAX_ITEM_CHARS - len(marker)] + marker
 
 
-def _second_tier_state(node_id: int, chain: dict[int, str], limit: "RunLimit") -> dict[int, str]:
-    own = _clip(chain[node_id], _TIER_TWO_TOKENS // 3)
-    budget = _TIER_TWO_TOKENS - count_tokens(own)
+def _second_tier_prompt(
+    node_id: int, chain: dict[int, str], item: str, limit: "RunLimit",
+) -> tuple[dict[int, str], str] | None:
+    limit.remaining()
+    own = _clip(chain[node_id], _REQUEST_TOKENS // 3)
     state = {node_id: own}
-    for later in sorted(chain, reverse=True):
-        if later <= node_id or budget <= 0:
-            break
-        limit.remaining()
-        state[later] = text = _clip(chain[later], budget)
-        budget -= count_tokens(text)
-    return dict(sorted(state.items()))
+    prompt = judge.build_prompt(2, [own], [item])
+    budget = _REQUEST_TOKENS - count_tokens(prompt)
+    if budget < 0:
+        return None
+    later = {later_id: chain[later_id] for later_id in sorted(chain) if later_id > node_id}
+    while budget > 0 and later:
+        full_state = state | _recent_state(later, budget, limit)
+        full_prompt = judge.build_prompt(2, list(full_state.values()), [item])
+        if count_tokens(full_prompt) <= _REQUEST_TOKENS:
+            return full_state, full_prompt
+        budget //= 2
+    return state, prompt
 
 
 def _json_line(record: dict) -> bytes:
@@ -330,6 +335,8 @@ class RunLimit:
     max_requests: int
     requests: int = 0
     failed_batches: int = 0
+    consecutive_failed_batches: int = 0
+    skipped_oversize: int = 0
     batch_error_type: str | None = None
 
     def remaining(self) -> float:
@@ -353,10 +360,10 @@ class RunLimit:
         timeout = min(timeout, self.remaining())
         request_hash = judge.fingerprint(prompt, model, timeout)
         try:
-            return judge.request(
+            judgments = judge.request(
                 prompt, model, timeout, deadline=self.deadline, stop=self.stop,
                 count=count, evidence_nodes=evidence_nodes, on_start=self.record_request,
-            ), request_hash
+            )
         except judge.JudgeError as exc:
             reason, error_type = exc.args
             if reason in ("judge_failed", "judge_timeout"):
@@ -364,7 +371,12 @@ class RunLimit:
                 self.batch_error_type = error_type
             if reason != "judge_failed":
                 raise
+            self.consecutive_failed_batches += 1
+            if self.consecutive_failed_batches == 2:
+                raise judge.JudgeError("consecutive_failed_batches", error_type) from None
             return None
+        self.consecutive_failed_batches = 0
+        return judgments, request_hash
 
 
 def run_rule_check(
@@ -383,7 +395,9 @@ def run_rule_check(
     }
     run = {
         **common, "type": "run", "reason": None, "error_type": None,
-        "counts": dict.fromkeys(("candidates", "skipped_nodes", "requests", "failed_batches", "queued", "uncertain"), 0),
+        "counts": dict.fromkeys((
+            "candidates", "skipped_nodes", "skipped_oversize", "requests", "failed_batches", "queued", "uncertain",
+        ), 0),
     }
     counts = run["counts"]
     findings = []
@@ -443,6 +457,7 @@ def run_rule_check(
         run["reason"] = "no_model"
     counts["requests"] = limit.requests
     counts["failed_batches"] = limit.failed_batches
+    counts["skipped_oversize"] = limit.skipped_oversize
     for finding in findings:
         verdict = finding["verdict"]
         if verdict in ("queued", "uncertain"):
@@ -488,7 +503,7 @@ def _judge_candidates(
 ) -> None:
     if not pending:
         return
-    state = _first_tier_state(new, limit)
+    state = _recent_state(new, _TIER_ONE_STATE_TOKENS, limit)
     second_pass = []
     offset = 0
     while offset < len(pending):
@@ -497,12 +512,14 @@ def _judge_candidates(
         while True:
             limit.remaining()
             prompt = judge.build_prompt(1, list(state.values()), items)
-            if count_tokens(prompt) <= _TIER_ONE_REQUEST_TOKENS:
+            fits = count_tokens(prompt) <= _REQUEST_TOKENS
+            if fits or len(items) == 1:
                 break
-            if len(items) == 1:
-                raise judge.JudgeError("request_size_limit", "JudgePromptSizeLimit")
             items = items[:len(items) // 2]
         offset += len(items)
+        if not fits:
+            limit.skipped_oversize += 1
+            continue
         result = limit.ask(prompt, state, len(items), model, timeout, set(state))
         if result is None:
             continue
@@ -512,10 +529,28 @@ def _judge_candidates(
             if queued or middle:
                 second_pass.append((candidate, judgment, queued, first_hash))
     for candidate, first, queued, first_hash in second_pass:
-        state = _second_tier_state(candidate.node_id, chain, limit)
-        prompt = judge.build_prompt(2, list(state.values()), [_prompt_item(candidate.text)])
-        result = limit.ask(prompt, state, 1, model, timeout, set(state) - {candidate.node_id})
+        prepared = _second_tier_prompt(candidate.node_id, chain, _prompt_item(candidate.text), limit)
+        if prepared is None:
+            limit.skipped_oversize += 1
+            continue
+        state, prompt = prepared
+        requests = limit.requests
+        failure = None
+        try:
+            result = limit.ask(prompt, state, 1, model, timeout, set(state) - {candidate.node_id})
+        except Exception as exc:
+            # A run limit can stop the pass before any second opinion is attempted.
+            if (isinstance(exc, judge.JudgeError) and limit.requests == requests
+                    and exc.args[0] in ("request_limit", "retired", "time_limit")):
+                raise
+            failure = exc
+            result = None
         if result is None:
+            finding = _finding(common, candidate, "uncertain", evidence=first.evidence_node_id,
+                               first=first, first_hash=first_hash)
+            findings.append({**finding, "tier_2_failed": True})
+            if failure is not None:
+                raise failure
             continue
         second, second_hash = result
         verdict = "queued" if queued and _decision(second[0])[0] else "uncertain"
