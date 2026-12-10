@@ -155,8 +155,14 @@ def table(card):
         f"copy limit {copy_limit} exceeded (FAIL)" if copy_limit_exceeded(card) else f"copy limit {copy_limit} met"
     )
     defaults = f"shipped defaults, except {overrides}" if card["config"] == "default" else f"PREP · {overrides}"
+    clearing_line = f'Restart clearing · {card["restart_clearing"]}'
+    limits = card.get("restart_clearing_limits")
+    if limits is not None:
+        clearing_line += f' (min_chars={limits["min_chars"]}, keep_recent_tools={limits["keep_recent_tools"]})'
     rendered = "\n".join((
         first,
+        "",
+        clearing_line,
         "",
         "| Cell | Result |",
         "| --- | --- |",

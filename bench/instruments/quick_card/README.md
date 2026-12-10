@@ -6,7 +6,7 @@ the repository root with a new output directory outside both product trees.
 
 ```sh
 python -B -m bench.instruments.quick_card.run \
-  --tree "$TREE" --config prep --shape screenshot-restart --out "$OUT" --smoke
+  --tree "$TREE" --config prep --shape screenshot-restart --restart-clearing kit --out "$OUT" --smoke
 ```
 
 - `aligned` ingests a fresh history in host order. `restart` reloads the same history through the kit's cold
@@ -15,10 +15,17 @@ python -B -m bench.instruments.quick_card.run \
   and caption. The defaults are `--screenshot-turns 10,13 --screenshot-chars 14000`. A screenshot turn
   must be at or before the last restart (13), because a later one is never replayed. Hermes's
   `_durable_content` joins the text parts and one `[screenshot]` marker per image with newlines.
-  Both shapes preserve clearing by the kit's restart form. The JSON records the form of each
-  replayed screenshot, its pair IDs and the offsets of appended rows.
+  Both shapes use `--restart-clearing kit` and reject `host`. Host clearing preserves part lists,
+  so it cannot produce the cleared cases below. The JSON records the form of each replayed
+  screenshot, its pair IDs and the offsets of appended rows.
 - `kit` uses the scaled live-rows seed, which starts with rows hidden from the host and runs the kit's
   cold binds before the scored turns.
+
+`--restart-clearing host` is the default for other shapes. It clears only old string outputs
+longer than 200 characters and keeps the newest two tool results. `--restart-clearing kit`
+clears every tool output before the kit's prune position. The option applies to driven restarts
+that clear outputs and to the `kit` shape's seeded restart list and cold binds. The card records
+the setting in JSON and Markdown, along with the two limits when using host clearing.
 
 | Screenshot case | Replay under test |
 | --- | --- |
@@ -28,9 +35,10 @@ python -B -m bench.instruments.quick_card.run \
 
 Without `--build-tree`, `--tree` builds and scores the session with no score-start restart.
 With `--build-tree X`, X builds the store and runs the warm-up and initial restarts in a separate
-process. At score start, the scoring tree cold-binds that store using the kit's restart form for
-every shape, including `aligned` and `kit`. Use `--build-tree X --tree X` as the same-tree baseline
-for a mixed run. The card records the restart count by phase and the JSON records both commits.
+process. At score start, the scoring tree cold-binds that store using the selected restart form
+and clearing rules for every shape, including `aligned` and `kit`. Use `--build-tree X --tree X`
+as the same-tree baseline for a mixed run. The card records the restart count by phase and the JSON
+records both commits.
 The oldest tree tested is v0.31.2.
 
 Session-shape options, all off by default: `--turns N` sets the scored turns (smoke then raises the
