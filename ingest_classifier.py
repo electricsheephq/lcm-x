@@ -1,11 +1,12 @@
 """P2 PR 1: read-only classification of one host view against one lineage.
 
-No plan is applied here. PARTIAL and rank 5 are discovery-only until PR 2.
+No plan is applied here. PARTIAL is discovery-only until PR 2.
+Rank 5 accepts a lone unkeyed row at an anchored slot with a single stored occurrence.
 The caller owns the snapshot transaction and resolves NewRow references on insert.
 """
 from __future__ import annotations
 
-from bisect import bisect_left
+from bisect import bisect_left, bisect_right
 from collections import Counter, defaultdict
 from contextlib import suppress
 from copy import deepcopy
@@ -428,6 +429,7 @@ class _Pass:
         self.ignore_stamps = ignore_stamps
         self.rows = [RowVerdict("skip" if r.never_stored else "new") for r in view]
         self.rejected, self.first = defaultdict(set), {}
+        self.rank5_targets = {}
         self.candidates, self.target_rejections = defaultdict(list), defaultdict(set)
         self.used, self.counts = set(), Counter()
         self._placed = None
@@ -962,11 +964,72 @@ class _Pass:
                     break
             if verdict.deferred:
                 continue
+            candidate = next(self.rank5_candidates(row), None)
+            if candidate is not None:
+                self.rank5_targets[row.index] = candidate
+                self.defer(row.index, "rank5", [candidate])
+
+    def rank5_candidates(self, row):
+        if "order" not in self.rejected[row.index]:
             for b in reversed(self.s.by_digest.get(row.identity_digest, ())):
-                if ("order" not in self.rejected[row.index] and b["occ_id"] not in self.used
-                        and not self.position(row.index, b) and not self.veto(row, b)):
-                    self.defer(row.index, "rank5", [b["occ_id"]])
-                    break
+                if b["occ_id"] not in self.used and not self.position(row.index, b) and not self.veto(row, b):
+                    yield b["occ_id"]
+
+    def accept_single_rank5(self):
+        if self.head.kind == "h4" or not any(v.deferred == "rank5" for v in self.rows):
+            return
+        # These placements survived the segment cuts. Freeze them before the
+        # first rank-5 replay so a weak placement can never anchor another.
+        strong = {i: self.ordinal(v.target) for i, v in enumerate(self.rows) if v.verdict == "replay"}
+        if not strong:
+            return
+        last_strong = max(strong)
+        kept = sorted((b for group in self.s.by_digest.values() for b in group if b["ordinal"] is not None),
+                      key=lambda b: b["ordinal"])
+        ordinals = [b["ordinal"] for b in kept]
+        accepted = set()
+        for row, verdict in zip(self.view, self.rows):
+            i = row.index
+            left = strong.get(i - 1)
+            if verdict.deferred != "rank5" or left is None or row.stamp is not None or row.tool_segment is not None:
+                continue
+            if i < last_strong:
+                right = strong.get(i + 1)
+                if right is None or right <= left:
+                    continue
+                end = bisect_left(ordinals, right)
+            else:
+                if i + 1 < len(self.view) and self.known_stamp(self.view[i + 1]) is None:
+                    continue
+                end = len(kept)
+            uid = self.latest(row.uid)
+            if self.mode == "on" and uid is not None and self.eligible(uid):
+                continue
+            if row.identity_digest in self.s.pending_digests or self.oracle.has_generated_marker(self.message(row)):
+                continue
+            gap = (b for index in range(bisect_right(ordinals, left), end)
+                   if (b := kept[index])["occ_id"] not in self.used)
+            target = next(gap, None)
+            if (target is None or next(gap, None) is not None or target.get("superseded_by") is not None
+                    or target["identity_digest"] != row.identity_digest
+                    or self.oracle.has_generated_marker(self.s.payload(target["occ_id"]))):
+                continue
+            if self.mode != "off":
+                evidence = target["uids"] | target["constituents"]
+                incoming = {row.uid, *row.absorbed_uids} - {None}
+                if (row.uid is None and evidence) or (incoming and incoming != evidence):
+                    continue
+            if target["occ_id"] in self.rank5_candidates(row):
+                self.accept(i, target["occ_id"], "rank5")
+                accepted.add(target["occ_id"])
+
+        for row, verdict in zip(self.view, self.rows):
+            if verdict.deferred == "rank5" and self.rank5_targets.get(row.index) in accepted:
+                candidate = next(self.rank5_candidates(row), None)
+                if candidate is None:
+                    verdict.deferred = verdict.reason = None
+                else:
+                    self.first[row.index] = candidate
 
     def finish(self):
         cuts = []
@@ -985,6 +1048,7 @@ class _Pass:
                 self.cut(i)
             self.counts["run.segment_cut"] += original
             self.run = self.run._replace(k=end - self.run.i) if end > self.run.i else None
+        self.accept_single_rank5()
         record = self.run_record if self.base != "history" and self.head.kind != "h4" else self.previous
         a5 = defaultdict(list)
         if record:
@@ -1049,6 +1113,11 @@ class _Pass:
                     right = None if right is None or previous.right is None else max(right, previous.right)
                 supersedes = next((self.ordinal(r.target) for r in verdict.relations if r.kind == "supersedes"), None)
                 self.plan.placements.append((row.index, ledger.Placement(left, right, supersedes)))
+            elif verdict.evidence == "rank5":
+                # Weak evidence records the vector ref without strengthening its keys.
+                ref = verdict.target
+                self.plan.entries.append(ledger.ViewEntry(row.identity_digest, row.stamp_digest, row.uidset_digest, ref))
+                continue
             else:
                 ref = verdict.target
                 if isinstance(ref, Descriptor):
