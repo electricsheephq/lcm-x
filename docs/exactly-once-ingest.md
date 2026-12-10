@@ -11,7 +11,6 @@ Tracker: #1993 (v0.30.0, "nothing lost"). Status: reviewed; ready for phase P1 (
 ## 1. Problem
 - `messages` has no identity key (store.py:522-540). Exactly-once is an in-memory decision made before the INSERT.
 - The cursor and the in-process proof live in memory only (frontier_state.py:7-16). A cold start rebuilds them by tail matching, and when that fails it re-stores whole batches ("persisted ambiguous delta", reconcile.py:3054-3063).
-- Cold-start tail matching and compaction’s host-to-store map after a restart accept the host’s durable `[screenshot]` text as a replay form when it exactly matches the projection of one stored image result in the current session with the same tool call ID and tool name (#3255). Earlier copies remain in the store, and subsequent cold binds can store them again until compaction covers them.
 - Decision evidence commits apart from the rows: before the INSERT (C1), after it (C2), and with the cursor advance (C3).
 - Unkeyed rows are decided by position. A replace or a merge counts as not-new, so the change is lost (#7).
 - The host uid is shadow only (#643).
@@ -58,6 +57,7 @@ Tracker: #1993 (v0.30.0, "nothing lost"). Status: reviewed; ready for phase P1 (
 - **E5b Same-stamp rules.**
   - Same stamp, and the identity is in the stored occurrence's alias set: REPLAY, subject to E5c and E2b.
     - The alias set covers the pruned-tool alias (`reconcile.py::_pruned_tool_output_identity`, #773), host-rewrite overrides, carrier strip (`reconcile.py::_message_replay_identity` via `_generated_context_carrier_remainder`), and an externalized stub equal to its raw output (`reconcile.py::_message_replay_identity` via `load_externalized_payload`, #588).
+    - We removed the screenshot text alias (#3420) because two different images can have the same caption and marker, and reusing a tool-call ID after a crash could cause the new turn to be skipped.
     - It applies at rank 2, and at rank 3 when the incoming row has no stamp (scoped to the user anchor).
     - A named stored tool row also has a name-elided alias for a nameless incoming row, but only with its own equal-stamp witness or eligible equal uid in `on`. Without one it is NEW with `possible_replay_of`, reason `no_witness` (C4); name omission never extends the run or sets the head. Named means the binding identity carries a name, even if `messages.tool_name` is NULL. A digest-equal nameless stored form proves no name was elided; otherwise an empty-name tool alias requires the witness (the conservative fallback when the ledger cannot establish the name). A genuinely nameless externalized-stub alias keeps rank 3; `test_c_c4_externalized_stub_alias`.
   - Same stamp, and the identity extends the stored one: PARTIAL (the §3.4.6 guards).
