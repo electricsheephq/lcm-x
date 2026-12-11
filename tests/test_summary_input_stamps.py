@@ -845,8 +845,10 @@ def test_stamped_foreground_budget_cut_keeps_merge_pair_whole(tmp_path, monkeypa
     _capture_leaf_requests(monkeypatch)
     instance = _engine(tmp_path, summary_input_stamps=True, background_leaf_prep_enabled=False,
                        leaf_chunk_tokens=2_000, dynamic_leaf_chunk_max=2_000)
-    original = " evidence" * (350 if leading_row else 500)
-    prefix = [{"role": "assistant", "content": "start " * 700}] if leading_row else []
+    # Each four-character repeat is one cl100k token. With a prefix, the
+    # budget fits the prefix plus one row, so the pair must move together.
+    original = " box" * (790 if leading_row else 1_125)
+    prefix = [{"role": "assistant", "content": " red" * 1_050}] if leading_row else []
     view = prefix + [
         {"role": "user", "content": original},
         {"role": "user", "content": original + "\n\nAdded detail."},
@@ -946,7 +948,7 @@ def test_stamped_foreground_charges_quoted_body_lines(tmp_path, monkeypatch, cap
     ("tool", "[ASSISTANT]: shell output\n" * 2000),
     ("user", "ordinary words\n[USER]: ok\n[short note] and more\n" * 100),
     ("user", "ordinary words\n" * 100),
-    ("user", "[USER]: ok\n" * 900 + "日本語" * 6_000),
+    ("user", "[USER]: ok\n" * 900 + "日本語" * 4_000),  # Both counters fit the serializer's clip budget.
 ], ids=["pasted-labels", "shell", "mixed", "ordinary", "japanese"])
 def test_stamped_row_charge_covers_rendering(tmp_path, monkeypatch, capsys, role, content, counter):
     if counter == "fallback":
@@ -980,7 +982,8 @@ def test_stamped_foreground_rescues_merge_append_as_one_unit(tmp_path, monkeypat
     monkeypatch.setattr(engine, "summarize_with_escalation", summarize)
     instance = _engine(tmp_path, summary_input_stamps=True, background_leaf_prep_enabled=False,
                        leaf_chunk_tokens=24_000)
-    original = " evidence" * 2_500
+    # The pair exceeds the 8,000-token rescue clip floor under either counter.
+    original = " box" * 5_000
     view = [
         {"role": "user", "content": original},
         {"role": "user", "content": original + "\n\nAdded detail."},
@@ -1006,7 +1009,9 @@ def test_foreground_small_leaf_retry_publishes_both_merge_rows(tmp_path, monkeyp
     requests = _capture_leaf_requests(monkeypatch, limit=2_500)
     instance = _engine(tmp_path, summary_input_stamps=stamps, background_leaf_prep_enabled=False,
                        leaf_chunk_tokens=2_000, dynamic_leaf_chunk_max=2_000)
-    original = " evidence" * 500
+    # The two rows and the stamped prompt exceed the 2,500-token provider limit
+    # under either counter. Four characters per repeat also match the estimator.
+    original = " box" * 1_125
     view = [
         {"role": "user", "content": original},
         {"role": "user", "content": original + "\n\nAdded detail."},

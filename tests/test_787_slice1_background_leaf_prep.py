@@ -1521,11 +1521,14 @@ def test_worker_rescues_merge_append_as_one_unit(tmp_path, monkeypatch, capsys):
 
     monkeypatch.setattr(engine_module, "summarize_with_escalation", summarize)
     instance = _engine(tmp_path, window=200_000, leaf_chunk_tokens=24_000, summary_input_stamps=True)
-    original = " evidence" * 2500
+    # Each four-character repeat is one cl100k token. The pair exceeds the
+    # 8,000-token rescue floor, and the separate row fills the worker backlog
+    # without fitting in the initial leaf.
+    original = " box" * 5_000
     view = [
         {"role": "user", "content": original},
         {"role": "user", "content": original + "\n\nAdded detail."},
-        {"role": "user", "content": " separate" * 8000},
+        {"role": "user", "content": " red" * 18_000},
         {"role": "user", "content": "Fresh request."},
         {"role": "assistant", "content": "Fresh reply."},
     ]
