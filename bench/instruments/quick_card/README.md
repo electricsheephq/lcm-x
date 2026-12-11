@@ -63,6 +63,7 @@ starts the first host view with one system row. With any of them the JSON adds `
 product UID mode. A durable-text screenshot replay retains its ID with `keep` and receives a new
 one with `fresh`. The seeded `kit` shape cannot use host IDs. `--in-place-boundary` sends a compression
 boundary before each driven cold restart and records the count of boundaries the engine kept.
+`--drop-assistant-after-screenshot` drops the first plain assistant row after each replayed screenshot tool group and records the total across restarts.
 
 `default` leaves preparation off and uses the shipped threshold. `prep` enables background preparation
 with a 0.666 trigger and a 0.165 depth target. Both set isolated store and externalization paths and

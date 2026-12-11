@@ -300,9 +300,11 @@ def observe_ingest(shadow, engine, messages, turn, phase, passes=None):
 def replay_restart(engine_module, config, kit, home, view, args, windows, *, phase, after_turn,
                    previous_engine=None, inject=False, shadow=None, name=None, window_phase=None):
     db = home.parent / "lcm.db"
+    host_rows = len(view)
+    drop_assistant = getattr(args, "drop_assistant_after_screenshot", False)
     view, screenshot_rows = scenario.restart_view(
         kit, view, shape_name=args.shape, screenshot_turns=args.screenshot_turns, form=args.restart_form,
-        id_mode=getattr(args, "id_mode", None),
+        id_mode=getattr(args, "id_mode", None), drop_assistant_after_screenshot=drop_assistant,
     )
     for row in screenshot_rows:
         pair = screenshot_store_ids(db, row["call_id"])
@@ -331,6 +333,8 @@ def replay_restart(engine_module, config, kit, home, view, args, windows, *, pha
         if name is None:
             name = f"build restart after turn {after_turn}" if phase == "build" else "score-start restart"
         details = head_row(view) if args.leading_system else {}
+        if drop_assistant:
+            details["dropped_host_rows"] = host_rows - len(view)
         if args.restart_form != "kit":
             details["form"] = args.restart_form  # windows without a form used the kit's restart form
         windows.record(name, current, phase=window_phase or phase, after_turn=after_turn,
@@ -403,6 +407,8 @@ def build_in_subprocess(args, out):
     if (getattr(args, "in_place_boundary", False) and args.shape != "kit"
             and any(turn <= scenario.WARMUP_TURNS for turn in args.restart_after)):
         command.append("--in-place-boundary")
+    if args.drop_assistant_after_screenshot:
+        command.append("--drop-assistant-after-screenshot")
     command.extend(("--restart-clearing", args.restart_clearing))
     if args.smoke:
         command.extend(("--smoke", "--stand-in-floor", str(args.stand_in_floor)))
@@ -598,6 +604,8 @@ def run(args, shadow=None) -> dict[str, Any]:
         "summary_spend_refusals": logs.spend_refusals, "store": store, "injected_store_id": dropped,
         "max_copies": args.max_copies,
         "wall_seconds": time.monotonic() - started, **shape_fields(args, passes, windows.windows),
+        **({"dropped_host_rows": sum(w.get("dropped_host_rows", 0) for w in windows.windows)}
+           if args.drop_assistant_after_screenshot else {}),
         **({"id_mode": args.id_mode} if args.id_mode else {}),
         **({"in_place_boundaries": logs.in_place_boundaries + (handoff or {}).get("in_place_boundaries", 0)}
            if args.id_mode or args.in_place_boundary else {}),
@@ -638,6 +646,7 @@ def main(argv=None):
     parser.add_argument("--leading-system", action="store_true", help="the first host view starts with a system row")
     parser.add_argument("--id-mode", choices=tuple(mode for mode in cases_3466.ID_MODES if mode != "no-ids"))
     parser.add_argument("--in-place-boundary", action="store_true")
+    parser.add_argument("--drop-assistant-after-screenshot", action="store_true")
     argv = sys.argv[1:] if argv is None else argv
     args = parser.parse_args(argv)
     if not args.smoke and (args.stand_in_floor is not None or args.soft_seconds is not None):
@@ -672,6 +681,8 @@ def main(argv=None):
         parser.error("--id-mode requires a driven shape; kit history has no ids")
     if args.in_place_boundary and (not args.restart_after or (args.build_only and not warm_restart)):
         parser.error("--in-place-boundary requires a driven restart")
+    if args.drop_assistant_after_screenshot and args.shape not in scenario.SCREENSHOT_REPLAY:
+        parser.error("--drop-assistant-after-screenshot requires a screenshot shape")
     if args.inject == "drop-row-at-restart" and args.build_tree is None and not warm_restart:
         parser.error("drop-row-at-restart requires a warm-up restart or --build-tree")
     # A two-tree run hands the form to its build child; the parent's score-start restart uses it.
@@ -743,6 +754,10 @@ def main(argv=None):
     markdown = report.table(card)
     if args.id_mode or args.in_place_boundary:
         markdown += f'Host ids · {args.id_mode or "none"}; in-place boundaries {card["in_place_boundaries"]}\n'
+    if args.drop_assistant_after_screenshot:
+        if args.id_mode or args.in_place_boundary:
+            markdown = markdown.rstrip("\n") + "; "
+        markdown += f'Dropped host rows {card["dropped_host_rows"]}\n'
     (args.out / "card.md").write_text(markdown)
     print(f'{args.out / "card.json"} ({card["wall_seconds"]:.2f} s)')
     return report.exit_code(card)
