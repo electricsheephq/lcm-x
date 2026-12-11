@@ -165,6 +165,9 @@ CONFIG_ROWS = (
     ('large_output_externalization_path', 'LCM_LARGE_OUTPUT_EXTERNALIZATION_PATH', 'str', ''),
     ('summary_model', 'LCM_SUMMARY_MODEL', 'str', ''),
     ('summary_time_zone', 'LCM_SUMMARY_TIME_ZONE', 'str', 'UTC'),
+    ('summary_sender_platforms', 'LCM_SUMMARY_SENDER_PLATFORMS', 'str',
+     'telegram,discord,whatsapp,whatsapp_cloud,slack,signal,mattermost,matrix,sms,dingtalk,feishu,'
+     'wecom,weixin,bluebubbles,qqbot,yuanbao,desktop,local'),
     ('expansion_model', 'LCM_EXPANSION_MODEL', 'str', ''),
     ('database_path', 'LCM_DATABASE_PATH', 'str', ''),
     ('rerank_model', 'LCM_RERANK_MODEL', 'str', 'rerank-2.5-lite'),
@@ -214,6 +217,7 @@ SPECIAL = {
     "leaf_target_min_tokens": (D, D, D, D, 1, D, D, D, D, D, D, D, D, D, D, D),
     "leaf_target_max_tokens": (D, D, D, D, D, D, D, D, D, D, D, D, D, D, D, HUGE),
     "summary_prompt_version": (1,) * 16,
+    "summary_sender_platforms": (D, D, D, D, D, D, D, D, D, D, D, D, "garbage", D, D, D),
     "summary_time_zone": (D,) * 16,  # Every nonempty string in this grid is an unknown zone.
     "stub_first_exit_target_ratio": (D, D, D, D, 1.0, 0.0, D, D, D, D, D, D, D, D, 0.5, D),
     "depth_target_ratio": (D, D, D, D, D, 0.0, D, D, D, D, D, D, D, D, 0.5, D),
@@ -527,3 +531,56 @@ def test_config_warning_presence(monkeypatch, caplog, key, raw, field, expected,
         assert key in current.config_source_warnings[0]
     else:
         assert not caplog.records
+
+
+@pytest.mark.parametrize(("raw", "expected"), [
+    ("  Telegram, DISCORD ,, local ", "telegram,discord,local"),
+    (" * ", "*"),
+    (" Kanban, *, Telegram ", "*"),
+    (" , , ", None),
+    ("", None),
+])
+def test_summary_sender_platform_list(monkeypatch, raw, expected):
+    monkeypatch.setenv("LCM_SUMMARY_SENDER_PLATFORMS", raw)
+    loaded = config.LCMConfig.from_env()
+    direct = config.LCMConfig(summary_sender_platforms=raw)
+    for result in (loaded, direct):
+        assert result.summary_sender_platforms == (expected or config.LCMConfig().summary_sender_platforms)
+        assert [warning for warning in result.config_source_warnings if "LCM_SUMMARY_SENDER_PLATFORMS" in warning] == (
+            ["empty LCM_SUMMARY_SENDER_PLATFORMS; using the default platforms"] if expected is None else []
+        )
+
+
+@pytest.mark.parametrize("raw", ["false", "true", "0", "none", "null", "telegram, not a platform"])
+def test_invalid_summary_sender_platform_list(monkeypatch, raw):
+    monkeypatch.setenv("LCM_SUMMARY_SENDER_PLATFORMS", raw)
+    for result in (config.LCMConfig.from_env(), config.LCMConfig(summary_sender_platforms=raw)):
+        assert result.summary_sender_platforms == config.DEFAULT_SUMMARY_SENDER_PLATFORMS
+        assert any("invalid LCM_SUMMARY_SENDER_PLATFORMS" in warning for warning in result.config_source_warnings)
+
+
+@pytest.mark.parametrize(("env_value", "expected", "source"), [
+    (None, "telegram,slack", "config_yaml:lcm.summary_sender_platforms"),
+    (" DISCORD ", "discord", "env:LCM_SUMMARY_SENDER_PLATFORMS"),
+    ("", None, "default"),
+])
+def test_summary_sender_platforms_config_yaml(monkeypatch, env_value, expected, source):
+    monkeypatch.setattr(config, "_load_hermes_config_yaml", lambda *a: {
+        "lcm": {"summary_sender_platforms": " Telegram , Slack "},
+    })
+    set_value(monkeypatch, "LCM_SUMMARY_SENDER_PLATFORMS", env_value)
+    loaded = config.LCMConfig.from_env()
+    assert loaded.summary_sender_platforms == (expected or config.LCMConfig().summary_sender_platforms)
+    assert loaded.config_sources["summary_sender_platforms"] == source
+    assert "summary_sender_platforms" not in loaded.ignored_config_yaml_lcm_keys
+
+
+@pytest.mark.parametrize("raw", [False, True, 0, None, ["telegram"], "none"])
+def test_invalid_summary_sender_platform_yaml(monkeypatch, raw):
+    monkeypatch.delenv("LCM_SUMMARY_SENDER_PLATFORMS", raising=False)
+    monkeypatch.setattr(config, "_load_hermes_config_yaml", lambda *a: {"lcm": {"summary_sender_platforms": raw}})
+    loaded = config.LCMConfig.from_env()
+    assert loaded.summary_sender_platforms == config.DEFAULT_SUMMARY_SENDER_PLATFORMS
+    assert loaded.config_sources["summary_sender_platforms"] == "default"
+    assert len(loaded.config_source_warnings) == 1
+    assert "summary_sender_platforms" in loaded.config_source_warnings[0].lower()

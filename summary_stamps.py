@@ -12,7 +12,7 @@ from typing import Callable, Sequence
 from zoneinfo import ZoneInfo
 
 from . import tokens
-from .config import LCMConfig
+from .config import DEFAULT_SUMMARY_SENDER_PLATFORMS, LCMConfig
 from .extraction import sanitize_pre_compaction_content, sanitize_pre_compaction_tool_arguments
 from .ingest_protection import redact_sensitive_value
 from .store import _EVENT_TIME_FLOOR, _EVENT_TIME_LATE_TOLERANCE_S
@@ -23,6 +23,20 @@ class StampTimeRange:
     earliest: float
     latest: float
     latest_exact: bool
+
+
+class StampedLeafText(str):
+    """Plain transcript text with trusted offsets of closing label brackets."""
+
+    __slots__ = ("label_ends",)
+
+    def __new__(cls, text: str, label_ends: tuple[int, ...]):
+        instance = super().__new__(cls, text)
+        instance.label_ends = label_ends
+        return instance
+
+    def __reduce__(self):
+        return type(self), (str(self), self.label_ends)
 
 
 StampIds = int | tuple[int, ...] | None
@@ -58,9 +72,19 @@ _ORIGIN_POLICY = (
 class SenderOrigins:
     """Use local sender evidence first, then one bounded read per foreground pass or worker job."""
 
-    def __init__(self, database, conversation_id: str):
+    def __init__(self, database, conversation_id: str, *, platforms: str = DEFAULT_SUMMARY_SENDER_PLATFORMS):
+        self._legacy = platforms == "*"
+        self._platforms = frozenset(platforms.split(","))
         self._key = (database, conversation_id)
         self._missing = False
+
+    def allows_recorded_sender(self, sender_id: str | None) -> bool:
+        if self._legacy:
+            return True  # Preserve the legacy sender_source-only rule.
+        if not isinstance(sender_id, str):
+            return False
+        platform, separator, _account = sender_id.partition(":")
+        return bool(separator) and platform.lower() in self._platforms
 
     def enabled(self, conn, *, local_sender: bool) -> bool:
         with _origin_lock:
@@ -86,24 +110,29 @@ def origin_tags_enabled(config) -> bool:
 
 def tag_user_stamps(
     stamps: dict[int, Stamp], user_groups: dict[int, tuple[int, ...]],
-    sender_ids: set[int], non_user_ids: set[int], conn, origins: SenderOrigins,
+    recorded_senders: dict[int, str | None], non_user_ids: set[int], conn, origins: SenderOrigins,
 ) -> dict[int, Stamp]:
-    for identity, verified in user_origin_flags(user_groups, sender_ids, non_user_ids, conn, origins).items():
+    for identity, verified in user_origin_flags(user_groups, recorded_senders, non_user_ids, conn, origins).items():
         stamp = stamps.get(identity, (None, None, False))
         stamps[identity] = (*stamp[:3], verified)
     return stamps
 
 
 def user_origin_flags(
-    user_groups: dict[int, tuple[int, ...]], sender_ids: set[int], non_user_ids: set[int], conn, origins: SenderOrigins,
+    user_groups: dict[int, tuple[int, ...]], recorded_senders: dict[int, str | None],
+    non_user_ids: set[int], conn, origins: SenderOrigins,
 ) -> dict[int, bool]:
-    local_sender = any(sender_ids.intersection(ids) for ids in user_groups.values())
+    # Any recorded sender can enable tags, independently of platform eligibility.
+    local_sender = any(source_id in recorded_senders for ids in user_groups.values() for source_id in ids)
     if not user_groups or not origins.enabled(conn, local_sender=local_sender):
         return {}
     flags = {}
     for identity, ids in user_groups.items():
         user_ids = set(ids) - non_user_ids
-        flags[identity] = bool(user_ids) and sender_ids.issuperset(user_ids)
+        flags[identity] = bool(user_ids) and all(
+            source_id in recorded_senders and origins.allows_recorded_sender(recorded_senders[source_id])
+            for source_id in user_ids
+        )
     return flags
 
 
@@ -227,13 +256,21 @@ def stamp_label(stamp: Stamp | None, zone: tzinfo) -> str:
     return "".join(f"{field} · " for field in fields)
 
 
-def leaf_input_label(role: str, tool_id: str, prefix: str, sender_recorded: bool | None) -> str:
+_SUMMARY_LABEL_UNSAFE = re.compile(r"[^A-Za-z0-9_.:-]")
+
+
+def leaf_input_label(
+    role: str, tool_id: str, prefix: str, sender_recorded: bool | None, *, stamped: bool = False,
+) -> str:
     if role == "tool":
-        role_label = f"TOOL RESULT {tool_id}"
+        display_id = _SUMMARY_LABEL_UNSAFE.sub("_", tool_id[:64]) if stamped else tool_id.strip()
+        role_label = f"TOOL RESULT {display_id}"
     elif role == "user" and sender_recorded is not None:
         role_label = "USER(SENDER RECORDED)" if sender_recorded else "USER(NO SENDER)"
     else:
         role_label = role.upper()
+        if stamped:
+            role_label = _SUMMARY_LABEL_UNSAFE.sub("_", role_label[:64])
     return f"[{prefix}{role_label}]: "
 
 
@@ -297,8 +334,9 @@ def _row_quote_tokens(row, config, labels, charges) -> tuple[int, int]:
     tool_calls = row.get("tool_calls") or () if row.get("role") == "assistant" else ()
     functions = [call.get("function", {}) for call in tool_calls if isinstance(call, dict)]
     calls = [(function.get("name", "?"), function.get("arguments", "")) for function in functions]
-    if isinstance(content, str) and "[" not in content and not any(
-        not isinstance(args, str) or "[" in args or "[" in str(name) for name, args in calls
+    if isinstance(content, str) and content.isascii() and "[" not in content and not any(
+        not isinstance(args, str) or not args.isascii() or "[" in args or not str(name).isascii() or "[" in str(name)
+        for name, args in calls
     ):
         return 0, 0
 
@@ -314,15 +352,17 @@ def _row_quote_tokens(row, config, labels, charges) -> tuple[int, int]:
         return charges[key]
 
     quoted_body, quoted_block = quote_summary_label_lines(body), quote_summary_label_lines(block)
-    if quoted_body == body and quoted_block == block:
+    needs_quote = quoted_body != body or quoted_block != block
+    if not needs_quote and body.isascii() and block.isascii():
         return 0, 0
     if block:
         body += f"\n[Tool calls:\n{block}\n]"
         quoted_body += f"\n[Tool calls:\n{quoted_block}\n]"
 
-    # Measure the whole rendered row. Neither the line costs nor the label and body costs are additive.
+    # The fallback estimates dense Unicode from the whole row. A standalone
+    # ASCII-heavy code estimate can be smaller than its cost alongside that body.
     original = max(tokens.count_tokens(label + body) for label in label_texts)
-    rendered = max(tokens.count_tokens(label + quoted_body) for label in label_texts)
+    rendered = max(tokens.count_tokens(label + quoted_body) for label in label_texts) if needs_quote else original
     charges[key] = (rendered - original, rendered)
     return charges[key]
 
@@ -339,6 +379,12 @@ def stamped_leaf_cost(
     """
     zone = summary_zone(getattr(config, "summary_time_zone", "UTC"))
     tag_origins = origin_tags_enabled(config)
+    code_suffix = ""
+    if getattr(config, "summary_input_stamps", False):
+        from .escalation import _STAMP_CODE_BUDGET_TAG, _stamp_code_suffix
+
+        code_suffix = _stamp_code_suffix(_STAMP_CODE_BUDGET_TAG)
+        extra_label_tokens += tokens.count_tokens(code_suffix)
     if label_charges is None:
         label_charges = {}
     if quote_charges is None:
@@ -347,7 +393,7 @@ def stamped_leaf_cost(
     def cost(message, charged=None):
         row = message if charged is None else charged
         role = row.get("role", "unknown")
-        tool_id = str(row.get("tool_call_id") or "").strip() if role == "tool" else ""
+        tool_id = str(row.get("tool_call_id") or "") if role == "tool" else ""
         stamp = stamps.get(id(message))
         if reserve_user_tag and stamp is not None:
             stamp = stamp[:3]
@@ -363,17 +409,19 @@ def stamped_leaf_cost(
 
         def labels():
             prefix = stamp_label(stamp, zone)
-            return tuple(leaf_input_label(role, tool_id, prefix, variant) for variant in variants)
+            labels = tuple(leaf_input_label(role, tool_id, prefix, variant, stamped=True) for variant in variants)
+            return tuple(f"{label[:-3]}{code_suffix}]: " for label in labels) if code_suffix else labels
 
         quote_delta, rendered = _row_quote_tokens(row, config, labels, quote_charges)
-        return max(tokens.count_message_tokens(row) + label_tokens + quote_delta, rendered) + extra_label_tokens
+        row_tokens = tokens.count_message_tokens(row) + label_tokens + quote_delta + extra_label_tokens
+        return max(row_tokens, rendered)
 
     return cost
 
 
 def _leaf_label_tokens(role, tool_id, stamp, zone, variants):
     prefix = stamp_label(stamp, zone)
-    labels = (leaf_input_label(role, tool_id, prefix, variant) for variant in variants)
+    labels = (leaf_input_label(role, tool_id, prefix, variant, stamped=True) for variant in variants)
     return max(max(tokens.count_tokens(label), tokens.count_tokens(label + "\n\n")) for label in labels)
 
 
@@ -430,15 +478,15 @@ def message_stamps(
     stamps = stamps_from_row_times(source_groups, times)
     if user_origins is not None and user_messages:
         user_groups = {identity: source_groups[identity] for identity in user_messages}
-        sender_ids, non_user_ids = set(), set()
+        recorded_senders, non_user_ids = {}, set()
         for sid, row in cached.items():
             if row is not None:
-                role, sender_source = row[1]
+                role, sender_source, sender_id = row[1]
                 if role != "user":
                     non_user_ids.add(sid)
                 elif sender_source:
-                    sender_ids.add(sid)
-        return tag_user_stamps(stamps, user_groups, sender_ids, non_user_ids, conn, user_origins)
+                    recorded_senders[sid] = sender_id
+        return tag_user_stamps(stamps, user_groups, recorded_senders, non_user_ids, conn, user_origins)
     return stamps
 
 
@@ -528,7 +576,9 @@ _COVERAGE_ROWS_BY_ID = """
     WHERE store_id IN (SELECT value FROM json_each(?))
 """
 
-_STAMP_ROWS_WITH_SENDER = _COVERAGE_ROWS_BY_ID.replace("observed_at FROM", "observed_at, role, sender_source FROM")
+_STAMP_ROWS_WITH_SENDER = _COVERAGE_ROWS_BY_ID.replace(
+    "observed_at FROM", "observed_at, role, sender_source, sender_id FROM",
+)
 
 
 def with_coverage_line(conn, source_ids, source_type: str, summary: str, time_zone: str, *, deterministic=False) -> str:
@@ -559,7 +609,7 @@ def with_coverage_line(conn, source_ids, source_type: str, summary: str, time_zo
         span = f"{earliest[2]} to {latest[2]}"
     if not deterministic:
         summary = strip_leading_coverage_lines(summary)
-    if source_type == "nodes" or deterministic:
+    if source_type == "nodes":
         summary = "".join(line for line in summary.splitlines(keepends=True)
                           if not _COVERAGE_LINE.fullmatch(line.rstrip("\r\n")))
     return f"Covers: {span} (#{low_id} to #{high_id}).\n" + summary

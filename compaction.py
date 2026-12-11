@@ -2690,7 +2690,10 @@ class CompactionMixin:
                     raise leaf_prep.PromotionRejected("origin_changed")
                 try:
                     database = str(self._store.db_path)
-                    origins = SenderOrigins(conn if database == ":memory:" else database, leaf.conversation_id)
+                    origins = SenderOrigins(
+                        conn if database == ":memory:" else database, leaf.conversation_id,
+                        platforms=self._config.summary_sender_platforms,
+                    )
                     current_origins = leaf_prep.committed_user_origins(conn, user_groups, origins)
                     if current_origins and not summary_policy_context(self._config, merge=False):
                         current_origins = ()
@@ -4899,7 +4902,9 @@ class CompactionMixin:
                             database = str(self._store.db_path)
                             if database == ":memory:":
                                 database = self._store.connection
-                            state.sender_origins = SenderOrigins(database, self._conversation_id)
+                            state.sender_origins = SenderOrigins(
+                                database, self._conversation_id, platforms=self._config.summary_sender_platforms,
+                            )
                         stamps = self._selected_leaf_stamps(leaf, user_origins=state.sender_origins)
                     else:
                         stamps = self._selected_leaf_stamps(leaf)

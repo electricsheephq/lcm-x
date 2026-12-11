@@ -628,9 +628,10 @@ Useful environment variables:
 | `LCM_EXPANSION_CONTEXT_TOKENS` | `32000` | Context budget used by the auxiliary LLM for `lcm_expand_query` |
 | `LCM_SUMMARY_TIMEOUT_MS` | `120000` | Timeout for one summarization call (inherits `auxiliary.compression.timeout` when that is set); the foreground time budget can cut a call shorter |
 | `LCM_SUMMARY_PROMPT_VERSION` | `1` | Selects version `1`, `2`, `3`, `4`, or `5`. Unsupported values fall back to `1` with a config warning. See [Summary prompt version](#summary-prompt-version). |
-| `LCM_SUMMARY_INPUT_STAMPS` | `false` | Add message IDs and times to leaf summary input and the current date and time to leaf and merge prompt policy. A tilde marks save times. |
-| `LCM_SUMMARY_COVERAGE_LINE` | `false` | Prefix newly published leaf and condensed summaries with time and ID ranges computed from their stored source messages. |
-| `LCM_SUMMARY_TIME_ZONE` | `UTC` | IANA display time zone for stamps, the prompt date and coverage lines. Unknown or unavailable zones fall back to UTC with a config warning. |
+| `LCM_SUMMARY_INPUT_STAMPS` | `false` | Add message IDs and times to leaf summary input and the current date and time to leaf and merge prompt policy. A tilde marks save times. Environment only. LCM-X ignores YAML entries for this setting and reports a warning in `/lcm doctor`. |
+| `LCM_SUMMARY_SENDER_PLATFORMS` | `telegram,discord,whatsapp,whatsapp_cloud,slack,signal,mattermost,matrix,sms,dingtalk,feishu,wecom,weixin,bluebubbles,qqbot,yuanbao,desktop,local` | Version `5` sender allowlist with stamps. Empty or invalid values warn and keep the default. Including `*` allows every platform. |
+| `LCM_SUMMARY_COVERAGE_LINE` | `false` | Prefix newly published leaf and condensed summaries with time and ID ranges computed from their stored source messages. Environment only. LCM-X ignores YAML entries for this setting and reports a warning in `/lcm doctor`. |
+| `LCM_SUMMARY_TIME_ZONE` | `UTC` | IANA display time zone for stamps, the prompt date and coverage lines. Unknown or unavailable zones fall back to UTC with a config warning. Environment only. LCM-X ignores YAML entries for this setting and reports a warning in `/lcm doctor`. |
 | `LCM_TEMPORAL_ROLLUPS_ENABLED` | `true` | Enable derived UTC day/week/month summary rollups and their maintenance hooks |
 | `LCM_ROLLUP_DAILY_TARGET_TOKENS` | `5000` | Target size for daily rollup summarization |
 | `LCM_ROLLUP_DAILY_MAX_TOKENS` | `15000` | Hard token ceiling for a daily rollup |
@@ -704,25 +705,34 @@ only on synthetic conversations with a stand-in model; its tighter retry has not
 
 Version `4` keeps the 2× output ceiling and records rules and requests as dated events with their stated scope,
 end and source message IDs. Version `5` adds terse wording, sender-origin guidance and leaf instructions to state
-a rule's end when the source states or implies one. Its date audit excludes today and dates within one day of the
-node's time window, so the log does not count every date without a source.
+a rule's end when the source states or implies one. The date audit reads only `YYYY-MM-DD` dates in a reply.
+Its unsourced-date count excludes today and dates within one day of the node's time window.
+
+For agents that read untrusted content, consider keeping prompt version `5` off.
+Version `5` lowers the chance that a summary reports text from tools, files or other agents as a
+person's instruction. It can still happen. Quoting label-like text and adding a per-call code to
+real labels are safeguards. A replay found no measured gain from the code over the version `5` rules
+alone. If the stamped text cannot be coded, the summariser gets the labels without the code.
+A leaf stored whole has no per-call code.
 
 Versions `4` and `5` warn when `LCM_SUMMARY_INPUT_STAMPS` is off because the summariser is missing the current date.
 A leaf that fits the store-whole token bound only without stamps will need a summary call when stamps are enabled.
-A tilde marks a stored save time when a plausible host time is unavailable. With stamps on, LCM-X prefixes
-body lines that match a message-label pattern with `> `, including the first line, and the patterns can miss some lookalikes.
-Keep prompt version `5` off for agents that read untrusted content such as web pages, email,
-or files from others until real message labels carry a per-call code.
+A tilde marks a stored save time when a plausible host time is unavailable. Each provider call marks real leaf
+labels with a fresh code. LCM-X also quotes body lines that match a label pattern with `> `, including the first line.
 A merged message shows every source ID joined by `+` and the earliest usable time. If the earliest and latest
-usable times are at least one minute apart, the stamp shows both. Version `5` marks it `USER(SENDER RECORDED)` only if the host recorded a sender for every covered user row.
-`USER(NO SENDER)` marks a line with incomplete or missing sender records. These tags describe sender metadata
-only. Identity and authentication require separate evidence. The tags appear when LCM-X finds sender evidence
-for the conversation and the call includes a tagged user line. Set `LCM_SUMMARY_TIME_ZONE=Asia/Tokyo` to display
-times in that zone. The default is UTC.
+usable times are at least one minute apart, the stamp shows both. Version `5` marks a user label
+`USER(SENDER RECORDED)` only if every covered user row has a recorded sender whose ID starts with a platform
+in `LCM_SUMMARY_SENDER_PLATFORMS` or `lcm.summary_sender_platforms` in config.yaml. The environment takes
+precedence. Enter a comma-separated list. Names are lowercased on load. Other tagged user lines use
+`USER(NO SENDER)`. The tags appear when LCM-X finds sender evidence for the conversation and the call
+includes a tagged user line. A recorded sender identifies the account the host named, and establishing
+who typed the line requires separate evidence.
+Set `LCM_SUMMARY_TIME_ZONE=Asia/Tokyo` to display times in that zone. The default is UTC.
 
 `LCM_SUMMARY_COVERAGE_LINE=true` adds a line to new leaf and condensed nodes. A condensed node derives the
 range from its children's stored messages. Enabling the setting leaves existing summaries as written until
 level-3 repair recomputes the coverage line of a node it repairs.
+A leaf stored whole preserves source lines that look like the generated coverage line.
 Rollups strip any exact coverage lines copied to the start of their output.
 
 Versions `4` and `5` use their own merge contracts in the first temporal rollup prompt and their level-2

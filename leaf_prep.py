@@ -224,17 +224,17 @@ def committed_user_origins(
         return ()
     store_ids = sorted({source_id for ids in user_groups.values() for source_id in ids})
     rows = conn.execute(
-        "SELECT m.store_id, m.role, m.sender_source FROM json_each(?) AS source CROSS JOIN messages AS m "
+        "SELECT m.store_id, m.role, m.sender_source, m.sender_id FROM json_each(?) AS source CROSS JOIN messages AS m "
         "WHERE m.store_id = source.value",
         (json.dumps(store_ids),),
     )
-    sender_ids, non_user_ids = set(), set()
-    for store_id, role, sender_source in rows:
+    recorded_senders, non_user_ids = {}, set()
+    for store_id, role, sender_source, sender_id in rows:
         if role != "user":
             non_user_ids.add(store_id)
         elif sender_source:
-            sender_ids.add(store_id)
-    flags = user_origin_flags(user_groups, sender_ids, non_user_ids, conn, origins)
+            recorded_senders[store_id] = sender_id
+    flags = user_origin_flags(user_groups, recorded_senders, non_user_ids, conn, origins)
     return user_origin_snapshot(user_groups, flags)
 
 
@@ -912,7 +912,10 @@ class _LeafPrep:
         if not self._current(job, conn):
             return
         use_origins = origin_tags_enabled(config)
-        origins = SenderOrigins(job.db_path, job.conversation_id) if use_origins else None
+        origins = (
+            SenderOrigins(job.db_path, job.conversation_id, platforms=config.summary_sender_platforms)
+            if use_origins else None
+        )
 
         def read_rows(columns):
             return select_conversation_range(
@@ -921,7 +924,7 @@ class _LeafPrep:
 
         if use_origins:
             try:
-                raw = read_rows(_ROW_COLUMNS + ", sender_source")
+                raw = read_rows(_ROW_COLUMNS + ", sender_source, sender_id")
             except Exception as exc:
                 warn_summary_annotation("prepared leaf stamps", exc)
                 origins = None
@@ -931,7 +934,9 @@ class _LeafPrep:
         if len(raw) >= _SCAN_LIMIT:
             return  # the newest rows (the fresh tail) were not read
         rows = [row for raw_row in raw if not is_known_head_copy(conn, row := _decode_row(raw_row))]
-        sender_ids = {row[0] for row in raw if row[3] == "user" and row[-1]} if origins is not None else set()
+        recorded_senders = {
+            row[0]: row[-1] for row in raw if row[3] == "user" and row[-2]
+        } if origins is not None else {}
         following = {  # the next stored row, tail included: what the host could merge a chunk end with
             int(row["store_id"]): rows[index + 1] if index + 1 < len(rows) else None
             for index, row in enumerate(rows)
@@ -1057,7 +1062,7 @@ class _LeafPrep:
                     if origins is not None:
                         groups = {id(message): source_groups[id(message)] for message in chunk
                                   if message.get("role") == "user"}
-                        stamps = tag_user_stamps(stamps, groups, sender_ids, set(), conn, origins)
+                        stamps = tag_user_stamps(stamps, groups, recorded_senders, set(), conn, origins)
                         policy_context = leaf_policy_context(policy_context, stamps)
                 except Exception as exc:
                     warn_summary_annotation("prepared leaf stamps", exc)
