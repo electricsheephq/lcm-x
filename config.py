@@ -551,7 +551,13 @@ def _load_hermes_config_yaml(cfg_path: Path | None = None) -> dict[str, Any]:
     return root
 
 
+_RULE_CHECK_KEYS = {
+    "rule_check_enabled", "rule_check_model", "rule_check_timeout_ms", "rule_check_max_requests",
+}
+
+
 _SUPPORTED_LCM_CONFIG_YAML_KEYS = {
+    *_RULE_CHECK_KEYS,
     "context_threshold",
     "context_threshold_tokens",
     "model_thresholds",
@@ -1198,6 +1204,10 @@ ENV_FIELD_SPECS: tuple[_EnvFieldSpec, ...] = (
     _EnvFieldSpec("background_leaf_prep_max_calls", "LCM_BACKGROUND_LEAF_PREP_MAX_CALLS", int),
     _EnvFieldSpec("background_leaf_prep_window_s", "LCM_BACKGROUND_LEAF_PREP_WINDOW_S", float),
     _EnvFieldSpec("background_merge_prep_enabled", "LCM_BACKGROUND_MERGE_PREP_ENABLED", bool),
+    _EnvFieldSpec("rule_check_enabled", "LCM_RULE_CHECK_ENABLED", bool),
+    _EnvFieldSpec("rule_check_model", "LCM_RULE_CHECK_MODEL", str),
+    _EnvFieldSpec("rule_check_timeout_ms", "LCM_RULE_CHECK_TIMEOUT_MS", int),
+    _EnvFieldSpec("rule_check_max_requests", "LCM_RULE_CHECK_MAX_REQUESTS", int),
 )
 
 _PARSER_BY_TYPE = {
@@ -1720,6 +1730,11 @@ class LCMConfig:
     summary_time_zone: str = "UTC"
     summary_sender_platforms: str = DEFAULT_SUMMARY_SENDER_PLATFORMS
 
+    rule_check_enabled: bool = False
+    rule_check_model: str = ""
+    rule_check_timeout_ms: int = 20_000
+    rule_check_max_requests: int = 40
+
     @staticmethod
     def _checked_summary_sender_platforms(raw: object, warnings: list[str]) -> str:
         invalid = "invalid LCM_SUMMARY_SENDER_PLATFORMS; using the default platforms"
@@ -1768,6 +1783,33 @@ class LCMConfig:
             self.embedding_provider = "" if model_only else "fastembed"
         if self.embeddings_enabled is None:
             self.embeddings_enabled = not model_only and embedding_provider_id(normalize_embedding_provider(self.embedding_provider)) in {"", "fastembed"}
+
+    def _disable_shared_rule_check_route(self) -> None:
+        if not self.rule_check_enabled or not self.rule_check_model.strip():
+            return
+        from .model_routing import parse_lcm_model_override
+
+        checker_route = parse_lcm_model_override(self.rule_check_model)
+        if checker_route.provider and not (self.summary_model or "").strip():
+            warning = (
+                "LCM rule checker is off because LCM_RULE_CHECK_MODEL names a provider while LCM_SUMMARY_MODEL is unset. "
+                "The two routes cannot be compared. Set LCM_SUMMARY_MODEL, name the checker's model without a provider, "
+                "or leave LCM_RULE_CHECK_MODEL unset for local checks."
+            )
+        elif any(
+            route.model == checker_route.model
+            and (not route.provider or not checker_route.provider or route.provider == checker_route.provider)
+            for route in map(parse_lcm_model_override, (self.summary_model, *(self.summary_fallback_models or ())))
+        ):
+            warning = (
+                "LCM rule checker is off because LCM_RULE_CHECK_MODEL shares the summariser's model route. "
+                "Use a different model for the checker or leave LCM_RULE_CHECK_MODEL unset for local checks."
+            )
+        else:
+            return
+        self.rule_check_enabled = False
+        self.config_source_warnings.append(warning)
+        logger.warning(warning)
 
     @classmethod
     def from_env(cls) -> "LCMConfig":
@@ -2094,6 +2136,25 @@ class LCMConfig:
                 value = parser(spec.env_key, default, warnings=config_source_warnings)
                 if lcm_env_get(spec.env_key, "").strip() and len(config_source_warnings) == warning_count:
                     _warn_env_range(spec.name, value, config_source_warnings)
+            if spec.name in _RULE_CHECK_KEYS:
+                source = None
+                if spec.env_key in env:
+                    source = f"env:{spec.env_key}" if len(config_source_warnings) == warning_count else "default"
+                elif isinstance(prefix_yaml, dict) and spec.name in prefix_yaml:
+                    raw = prefix_yaml[spec.name]
+                    source = f"config_yaml:lcm.{spec.name}"
+                    if type(raw) is spec.py_type:
+                        value = raw
+                    else:
+                        _record(spec.name, "default",
+                                f"invalid {source}; expected {spec.py_type.__name__}")
+                        source = None
+                if source is not None:
+                    if spec.py_type is int and value <= 0:
+                        _record(spec.name, "default", f"invalid {source}; expected a positive integer")
+                        value = default
+                    else:
+                        _record(spec.name, source)
             setattr(c, spec.name, value)
             if value is True and spec.name in ENV_FIELD_DEPRECATIONS:
                 _since, removal = ENV_FIELD_DEPRECATIONS[spec.name]
@@ -2201,4 +2262,5 @@ class LCMConfig:
             c.embedding_provider = "fastembed"
         c.config_sources = config_sources
         c.config_source_warnings = config_source_warnings
+        c._disable_shared_rule_check_route()
         return c

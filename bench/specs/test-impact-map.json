@@ -171,6 +171,8 @@
   "recorder.py",
   "recorder_read.py",
   "requirements_compiler.py",
+  "rule_checker.py",
+  "rule_checker_judge.py",
   "scope_storage.py",
   "selective_compiler.py",
   "sender_capture.py",

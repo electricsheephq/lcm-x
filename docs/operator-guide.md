@@ -742,6 +742,85 @@ and omit date and sender policy context.
 All versions keep the integrity envelope and the `Expand for details about:` closing line.
 `lcm_status` shows the active value as `summary_prompt_version` (#646).
 
+### Shadow rule checker
+
+The checker is off by default. Set `LCM_RULE_CHECK_ENABLED=true` to inspect cited rules after a
+file-backed compaction publishes summaries. The background worker reads the summaries and records
+advisory findings. Each compaction's new leaf summaries are evidence for the cited items in
+summaries that were live just before that compaction published. A pass that publishes only merges
+checks dates. A rule can expire after that day ends in `LCM_SUMMARY_TIME_ZONE` (default UTC) when
+it says `until [on] YYYY-MM-DD` or `through [on] YYYY-MM-DD`. Dates after `ends` or `ended`
+stay eligible for the judge. Within a clause, `after`, `once`, `when`, `since`, `before`, `if`,
+or `unless` prevents later dates in that clause from expiring the rule. A comma, semicolon, colon,
+opening parenthesis, or spaced hyphen starts a new clause for this check. Compaction, recalled
+context, and stored rows continue to use their existing content.
+
+With no `LCM_RULE_CHECK_MODEL`, the checker makes zero model calls. It records explicitly expired
+dates and emits each candidate once per text hash. Set an explicit model to use Hermes's auxiliary
+`rule_check` task through the usual LCM model routing. The selected summary text is sent verbatim.
+Whatever the summariser wrote in the selected text goes with it, including any names, paths, or
+sensitive information it included. The first pass includes new leaf summaries newest first and up
+to 50 cited items in a request of at most 12,000 prompt tokens, measured by LCM-X. Evidence gets the
+space left after the items, with at least 2,000 tokens available. If evidence needs clipping, items
+use at most half the request budget.
+Both passes cut rule items to 1,600 characters, including the `[truncated]` marker when needed.
+The second pass runs before the next first-pass request. It selects text from the rule's own summary
+and later summaries within its token budget. Only the compaction's new leaves can be cited as evidence.
+The probability thresholds are unmeasured starting values for this chat-model route.
+
+The checker makes one request at a time. Hermes v1.0.0 retries transient failures according to
+`auxiliary.transient_retries` (default `2`), so a check can be attempted up to three times by default.
+Hermes can send the selected summary text to a configured auxiliary fallback provider. If that
+provider fails for a check, other tasks skip it temporarily. Hermes applies retries and fallbacks
+to all auxiliary calls. Keep the checker off or leave its model unset if your summariser depends
+on fallback providers.
+
+The checker passes `LCM_RULE_CHECK_TIMEOUT_MS` (default `20000`) to Hermes. It waits only up to
+that timeout or the remaining run time, whichever is shorter. It cannot stop a host call that
+outlives that wait and reports the judge as busy on later attempts until the call returns.
+`LCM_RULE_CHECK_MAX_REQUESTS` (default `40`) limits checker requests per run. A run can cover several
+compactions. Hermes retries and fallback attempts happen within those requests. Zero or negative
+values for either setting warn and keep the default.
+The whole run has a 120-second limit. Three consecutive failed runs pause checking for 30 minutes.
+In `config.yaml`, the equivalent keys under `lcm` are `rule_check_enabled`, `rule_check_model`,
+`rule_check_timeout_ms`, and `rule_check_max_requests`. Environment values take precedence.
+
+The checker turns off with a warning when it cannot tell its model route apart from the
+summariser's. This happens if the checker names a provider and `LCM_SUMMARY_MODEL` is unset, or if
+the checker uses the exact same model name as the summary model or any summary fallback and either
+route omits the provider or both name the same provider. Leave `LCM_RULE_CHECK_MODEL` unset for
+local checks. Keep the host's `rule_check` and `compression` task routes distinct because pinning
+both tasks to the same provider and model shares a client in a way LCM-X cannot see.
+
+Findings are appended by UTC month to `lcm-rule-check/<store filename>/findings-YYYY-MM.jsonl`
+beside the store. The directory uses the full filename, including its extension. Keep these files
+as private as the summaries. The checker rechecks the per-store 50 MB cap each run and
+resumes writing when there is room. Each line contains `type`, `time`, `plugin_version`,
+`threshold_version`, and `model`.
+
+| Line type | Other fields |
+| --- | --- |
+| `finding` (including `candidate` verdicts) | `verdict`, `node_id`, `position`, `text`, `text_hash`, `cited_message_ids`, `evidence_node_id`, `superseded_by_node_id`, `tier_1_evidence_node_id`, `tier_2_evidence_node_id`, `tier_1_probabilities`, `tier_2_probabilities`, `tier_1_request_fingerprint`, `tier_2_request_fingerprint`, `tier_2_failed`, `tier_2_failure_reason` |
+| `run` | `reason`, `error_type`, `duration_ms`, and `counts` with `candidates`, `skipped_nodes`, `skipped_oversize` (candidates skipped for size in the first or second pass), `requests`, `failed_batches`, `queued`, `uncertain`, `unjudged`, and `evidence_clipped` |
+
+Each probability object contains `same_matter`, `withdrawn_or_replaced`, `finished`, and
+`one_time_task`. The evidence, probabilities, fingerprints and failure reason are null when unused.
+`superseded_by_node_id` names the first merge that references the candidate node in the worker's
+read, or null if none does. `tier_2_failed` marks an `uncertain` finding whose second opinion was
+unavailable. `unjudged` counts candidates eligible for a first opinion whose request never started.
+`evidence_clipped` counts distinct new leaf summaries whose text was shortened or omitted in a
+first-pass request. Candidate lines are deduplicated by text
+hash. The other verdicts (`queued`, `uncertain`, and `ended_by_date`) are deduplicated by
+node ID, text hash, verdict, and evidence node ID. Run counts describe the work in that run.
+Check the reason and failed-batch count before interpreting the findings. Platforms without
+file locking record a `locking_unavailable` run and skip checking.
+When the queue is full, the engine keeps up to 16 refused publication batches per conversation
+across at most 64 conversations. It offers the kept batches in order before the next publishing
+compaction's batch. If a new conversation needs space, the engine drops all batches from the
+conversation it has held longest. Engine status exposes `rule_check` with the last run time,
+reason, counts, error type, and `dropped_publication_batches`, which counts batches evicted by
+either cap.
+
 ### Summary circuit breaker
 
 A summary call that raises or times out is a failure and counts toward

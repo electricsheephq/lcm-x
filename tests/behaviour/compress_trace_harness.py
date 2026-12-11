@@ -23,8 +23,8 @@ import sqlite3
 import sys
 import tempfile
 import time
-from collections.abc import Iterator
-from contextlib import contextmanager
+from collections.abc import Callable, Iterator
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
@@ -995,11 +995,18 @@ def leaf_selection_probe(engine: Any, case: Scenario, provider: Any, events: Tra
     events.append("selection probes " + encoded(counts) + " rejections=" + encoded(rejections))
 
 
-def observe(case: Scenario, root: Path) -> Trace:
+def observe(
+    case: Scenario,
+    root: Path,
+    *,
+    compress_scope: Callable[[Any, bool], AbstractContextManager[None]] | None = None,
+    capture_caller_input: bool = False,
+) -> Trace:
     root = root.resolve()
     root.mkdir(parents=True, exist_ok=True)
     events: Trace = []
     clock, canonical = Clock(expiry_checkpoint=case.expiry_checkpoint), Canonical(root)
+    caller_input = Canonical(root) if capture_caller_input else None
     with pytest.MonkeyPatch.context() as patch:
         # Shared harness helpers are deliberately untyped; keep the boundary Any.
         pin: Any = pin_char_counter
@@ -1417,9 +1424,11 @@ def observe(case: Scenario, root: Path) -> Trace:
                             sys.setprofile(profile_leaf)
                         if case.name.startswith("publish-advance-"):
                             sys.setprofile(profile_publication)
+                        use_public_wrapper = case.name.startswith("stop-reason-") and (case.setup != "rotated" or bool(attempt))
+                        scope = compress_scope(engine, use_public_wrapper) if compress_scope else nullcontext()
                         try:
-                            with leaf_selection_probe(engine, case, provider, events), engine._fresh_tail_pressure_yield_invocation():
-                                if case.name.startswith("stop-reason-") and (case.setup != "rotated" or attempt):
+                            with scope, leaf_selection_probe(engine, case, provider, events), engine._fresh_tail_pressure_yield_invocation():
+                                if use_public_wrapper:
                                     returned = engine.compress(view, current_tokens=case.current_tokens,
                                                                force=case.force, focus_topic=case.focus)
                                 else:
@@ -1650,6 +1659,8 @@ def observe(case: Scenario, root: Path) -> Trace:
                                           for row in assembled)
                         except Exception as exc:
                             events.append(f"assemble raise {type(exc).__name__}")
+                        if caller_input is not None:
+                            events.append("input-after " + compact(caller_input.value(view)))
                         if case.setup == "replay":
                             view = returned
                     final = state(engine, canonical)

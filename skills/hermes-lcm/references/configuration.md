@@ -311,6 +311,39 @@ real labels are safeguards. A replay found no measured gain from the code over t
 alone. If the stamped text cannot be coded, the summariser gets the labels without the code.
 A leaf stored whole has no per-call code.
 
+### Shadow rule checking
+
+`LCM_RULE_CHECK_ENABLED` defaults to false. When enabled, file-backed compactions enqueue an
+advisory check of older cited rule items. Leave `LCM_RULE_CHECK_MODEL` empty to keep checking local.
+Local date checks use `until [on] YYYY-MM-DD` and `through [on] YYYY-MM-DD` outside subordinate
+clauses. Dates after `ends` or `ended` leave the rule eligible for judgment.
+An explicitly configured model uses the Hermes auxiliary `rule_check` route. It receives summary
+node text and cited rule items. The two-pass thresholds are unmeasured for chat models on this route.
+
+The checker makes one request at a time. Hermes v1.0.0 retries transient failures according to
+`auxiliary.transient_retries` (default `2`), so a check can be attempted up to three times by default.
+Hermes can send the selected summary text to a configured auxiliary fallback provider. If that
+provider fails for a check, other tasks skip it temporarily. Hermes applies retries and fallbacks
+to all auxiliary calls. Keep the checker off or leave its model unset if your summariser depends on
+fallback providers. The checker passes `LCM_RULE_CHECK_TIMEOUT_MS`
+to Hermes and waits up to that timeout or the remaining run time, whichever is shorter. It cannot
+stop a host call that outlives that wait and reports the judge as busy on later attempts until the
+call returns.
+
+The checker turns off with a warning when it cannot tell its model route apart from the
+summariser's. This happens if the checker names a provider and `LCM_SUMMARY_MODEL` is unset, or if
+the checker uses the exact same model name as the summary model or any summary fallback and either
+route omits the provider or both name the same provider. Leave `LCM_RULE_CHECK_MODEL` unset for
+local checks. Keep the host's `rule_check` and `compression` task routes distinct because pinning
+both tasks to the same provider and model shares a client in a way LCM-X cannot see.
+
+The checker leaves summaries and prompts as they were. It writes rule text, hashes, citations,
+verdicts, evidence, and run outcomes to monthly `lcm-rule-check/<store filename>/findings-YYYY-MM.jsonl`
+files beside the store. Explicit rule end dates use `LCM_SUMMARY_TIME_ZONE` (default UTC).
+The four checker settings also accept their lowercase names under `lcm` in `config.yaml`. Environment
+values take precedence. See the [operator guide](https://github.com/electricsheephq/lcm-x/blob/main/docs/operator-guide.md#shadow-rule-checker)
+for the data path and run limits.
+
 ## Generated scalar environment reference
 
 > **Unsupported/experimental: not maintained; do not enable.** Durable sensitive-pattern redaction (`LCM_SENSITIVE_PATTERNS_ENABLED`) stays off by default. It is no longer maintained, and a bug that occurs only with it enabled is not fixed. The cloud embedding privacy filter (`LCM_EMBEDDING_PRIVACY_ENABLED`) is a separate setting, and this note does not cover it. If you already enabled it, set it to `false`; rows it already redacted stay redacted, and new content is then stored without redaction.
@@ -478,6 +511,10 @@ without changing its behavior until removal.
 | `LCM_BACKGROUND_LEAF_PREP_MAX_CALLS` | `int` | `8` | — | — |
 | `LCM_BACKGROUND_LEAF_PREP_WINDOW_S` | `float` | `600.0` | — | — |
 | `LCM_BACKGROUND_MERGE_PREP_ENABLED` | `bool` | `false` | — | — |
+| `LCM_RULE_CHECK_ENABLED` | `bool` | `false` | — | — |
+| `LCM_RULE_CHECK_MODEL` | `str` | `""` | — | — |
+| `LCM_RULE_CHECK_TIMEOUT_MS` | `int` | `20000` | — | — |
+| `LCM_RULE_CHECK_MAX_REQUESTS` | `int` | `40` | — | — |
 <!-- END GENERATED CONFIG REFERENCE -->
 
 If Ollama listens only on IPv6, override the default `http://127.0.0.1:11434` with `LCM_OLLAMA_BASE_URL=http://[::1]:11434` or use `http://localhost:11434` as its value.
