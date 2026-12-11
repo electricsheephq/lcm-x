@@ -242,11 +242,15 @@ def test_table_shows_smoke_limits_and_unbuilt_cells(clearing, limits, clearing_l
     assert "| Any harness | empty in version 1 |" in rendered
     assert "shipped defaults, except embeddings_enabled=False" in rendered
     card["scenario"].update(shape="kit")
-    card["scenario"]["store_windows"][-1]["reach"] = {"basis": "all leaves"}
-    new = table(card | {"config": "default-no-prep", "reach_summary": {"end": 1, "max": 2}})
+    windows = card["scenario"]["store_windows"]
+    windows[-1]["reach"] = {"basis": "summary headers", "out_of_reach": 2}
+    windows.append(compare_store([], []) | {"window": "scored turns end", "reach": {"basis": "all leaves", "out_of_reach": 1}})
+    summary = report.summarize_reach(windows)
+    assert summary == {"end": 1, "max": 2, "max_basis": "summary headers"}
+    new = table(card | {"config": "default-no-prep", "reach_summary": summary})
     assert ("| At shipped defaults | shipped defaults, except embeddings_enabled=False, database_path=lcm.db, "
             "LCM_BACKGROUND_LEAF_PREP_ENABLED=0 |") in new
-    assert "Kept in reach · out of reach at end 1, max 2 (all leaves) (seeded windows not measured)" in new
+    assert "Kept in reach · out of reach at end 1, max 2 (summary headers) (seeded windows not measured)" in new
     assert "blocked seconds [0.215]; summary calls [4]; target per pass [no]" in rendered
     assert "target in one pass no; passes to reach target —;" in rendered
     assert "prepared 0, promoted 0, wasted 0; promoted of decided 0/0 (—); promoted of prepared 0/0 (—); rejected leaves none" in rendered

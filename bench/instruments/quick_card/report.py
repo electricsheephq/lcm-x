@@ -53,6 +53,14 @@ class StoreWindows:
         return window
 
 
+def summarize_reach(windows):
+    measured = [window["reach"] for window in windows if "reach" in window]
+    if not measured:
+        return {}
+    peak = max(measured, key=lambda reach: reach["out_of_reach"])
+    return {"end": measured[-1]["out_of_reach"], "max": peak["out_of_reach"], "max_basis": peak["basis"]}
+
+
 def output_paths(config, out):
     """Make configured filesystem paths relative to the card's output directory."""
     return config | {
@@ -197,7 +205,7 @@ def table(card):
         "",
     ))
     if summary := card.get("reach_summary"):
-        basis = windows[-1]["reach"]["basis"]
+        basis = summary["max_basis"]
         seeded = " (seeded windows not measured)" if card["scenario"]["shape"] == "kit" else ""
         rendered += f'\nKept in reach · out of reach at end {summary["end"]}, max {summary["max"]} ({basis}){seeded}\n'
     shadow = card.get("p2_shadow")

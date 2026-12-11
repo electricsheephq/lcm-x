@@ -1,3 +1,4 @@
+import json
 import os
 import re
 import sqlite3
@@ -10,11 +11,11 @@ def test_reach(tmp_path):
     db = tmp_path / "store.db"
     with closing(sqlite3.connect(db)) as conn:
         conn.executescript("""
-            CREATE TABLE messages (store_id, conversation_id, session_id, role, content, tool_call_id);
+            CREATE TABLE messages (store_id, conversation_id, session_id, role, content, tool_call_id, tool_calls);
             CREATE TABLE summary_nodes (node_id, session_id, source_type, source_ids);
-            INSERT INTO messages VALUES (120,'target','s','user','raw',NULL), (300,'target','s','assistant','same',NULL),
-                (350,'target','s','assistant','same',NULL), (401,'target','s','user','second part',NULL),
-                (500,'other','t','user','unrelated',NULL);
+            INSERT INTO messages VALUES (120,'target','s','user','raw',NULL,NULL), (300,'target','s','assistant','same',NULL,NULL),
+                (350,'target','s','assistant','same',NULL,NULL), (401,'target','s','user','second part',NULL,NULL),
+                (500,'other','t','user','unrelated',NULL,NULL);
             INSERT INTO summary_nodes VALUES (1,'s','messages','[300]'), (2,'s','messages','[120]'),
                 (3,'s','nodes','[1]'), (4,'s','messages','[401]');
         """)
@@ -37,6 +38,54 @@ def test_reach(tmp_path):
     assert (empty["ids"], empty["basis"]) == ([120, 300, 350, 401], "no summary rows")
     raw_only = reach.measure(db, "target", [raw], header_re)
     assert (raw_only["ids"], raw_only["basis"]) == ([300, 350, 401], "no summary rows")
+
+
+def test_reach_pairs_occurrences_by_tool_identity(tmp_path):
+    db = tmp_path / "store.db"
+    call = {"id": "call-live", "function": {"name": "search"}}
+    distinct_id = call | {"id": "call-lost"}
+    distinct_name = call | {"function": {"name": "browse"}}
+    with closing(sqlite3.connect(db)) as conn:
+        conn.execute("CREATE TABLE messages (store_id, conversation_id, role, content, tool_call_id, tool_calls)")
+        conn.executemany("INSERT INTO messages VALUES (?, 'target', 'assistant', '', NULL, ?)",
+                         enumerate((json.dumps([item]) for item in (call, call, call, distinct_id, distinct_name)), 1))
+        conn.execute("""
+            INSERT INTO messages VALUES (6, 'target', 'assistant', 'same', NULL, NULL),
+                (7, 'target', 'assistant', 'same', NULL, NULL), (8, 'target', 'tool', '[ref]', 'call-live', NULL)
+        """)
+        conn.commit()
+    host = [
+        {"role": "assistant", "content": "", "tool_calls": [call]},
+        {"role": "assistant", "content": "same"},
+        {"role": "tool", "content": "original result", "tool_call_id": "call-live"},
+    ]
+    header_re = re.compile(r"\[Recent Summary \(d(\d+), node (\d+)\)\]\n")
+    assert reach.measure(db, "target", host, header_re) == {
+        "out_of_reach": 5, "by_role": {"assistant": 5}, "ids": [2, 3, 4, 5, 7], "twins": 2, "basis": "no summary rows",
+    }
+
+
+def test_summary_covered_row_leaves_raw_occurrence_for_uncovered_twin(tmp_path):
+    db = tmp_path / "store.db"
+    calls = [{"id": "call-live", "function": {"name": "search"}}]
+    with closing(sqlite3.connect(db)) as conn:
+        conn.executescript("""
+            CREATE TABLE messages (store_id, conversation_id, session_id, role, content, tool_call_id, tool_calls);
+            CREATE TABLE summary_nodes (node_id, session_id, source_type, source_ids);
+            INSERT INTO summary_nodes VALUES (1, 's', 'messages', '[300]');
+        """)
+        conn.executemany("INSERT INTO messages VALUES (?, 'target', 's', 'assistant', 'same', NULL, ?)",
+                         [(300, json.dumps(calls)), (350, json.dumps(calls))])
+        conn.commit()
+    header_re = re.compile(r"\[Recent Summary \(d(\d+), node (\d+)\)\]\n")
+    summary = {"role": "assistant", "content": "[Recent Summary (d0, node 1)]\nfirst"}
+    raw = {"role": "assistant", "content": "same", "tool_calls": calls}
+    assert reach.measure(db, "target", [summary, raw], header_re) == {
+        "out_of_reach": 0, "by_role": {}, "ids": [], "twins": 0, "basis": "summary headers",
+    }
+    assert reach.measure(db, "target", [summary], header_re) == {
+        "out_of_reach": 1, "by_role": {"assistant": 1}, "ids": [350], "twins": 1, "basis": "summary headers",
+    }
 
 
 def test_pair_chains():

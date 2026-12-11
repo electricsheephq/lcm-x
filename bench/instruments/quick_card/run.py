@@ -556,7 +556,7 @@ def run(args, shadow=None) -> dict[str, Any]:
     prep = leaf_prep.status() if prep_enabled else {}
     after = rt.stored_identity(db)
     windows.record("scored turns end", after, view=view)
-    measured = [window["reach"]["out_of_reach"] for window in windows.windows if "reach" in window]
+    reach_summary = report.summarize_reach(windows.windows)
     store = report.compare_store(before, after) | report.store_damage_totals(windows.windows)
     after_keys = scored_row_keys(db)
     restarts = report.restart_accounting(windows.windows)
@@ -600,7 +600,7 @@ def run(args, shadow=None) -> dict[str, Any]:
         "target_in_one_pass": target_checks[0] if target_checks else None,
         "passes_to_reach_target": next((i for i, reached in enumerate(target_checks, 1) if reached), None),
         "prepared_refusals": logs.preparation_receipt(),
-        **({"reach_summary": {"end": measured[-1], "max": max(measured)}} if measured else {}),
+        **({"reach_summary": reach_summary} if reach_summary else {}),
         "preparation_before_shutdown": prep_before_shutdown,
         "promoted_share": shares["decided"]["share"], "promotion_shares": shares,
         "summary_spend_refusals": logs.spend_refusals, "store": store, "injected_store_id": dropped,

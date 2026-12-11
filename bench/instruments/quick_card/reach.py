@@ -7,7 +7,7 @@ from collections import Counter
 from contextlib import closing
 
 from bench.instruments.gate_kit.live_rows.rt import ro_uri
-from bench.instruments.gate_kit.live_rows.run import digest, key
+from bench.instruments.gate_kit.live_rows.run import key
 
 DETAIL = "LCM prepared leaf refusal detail: "
 REJECTION = "LCM prepared leaf promotion rejected: "
@@ -38,13 +38,23 @@ def pair_chains(lines):
             "unpaired_details": unpaired_details}
 
 
+def _reach_key(role, content, call_id, tool_calls):
+    base = key(role, content, call_id)
+    if role != "assistant":
+        return base
+    if isinstance(tool_calls, str) and tool_calls:
+        tool_calls = json.loads(tool_calls)
+    calls = tuple((call.get("id"), (call.get("function") or {}).get("name")) for call in tool_calls or ())
+    return base, calls
+
+
 def measure(db_path, conversation_id, host_rows, header_re):
-    active, raw = set(), set()
+    active, raw = set(), Counter()
     has_summary = False
     for row in host_rows:
         content = row.get("content")
         if not isinstance(content, str) or not SUMMARY_TITLE.match(content):
-            raw.add(digest(row))
+            raw[_reach_key(row.get("role"), content, row.get("tool_call_id"), row.get("tool_calls"))] += 1
             continue
         has_summary = True
         for part in content.split("\n\n---\n\n"):
@@ -54,11 +64,8 @@ def measure(db_path, conversation_id, host_rows, header_re):
                 active.add(int(header.group(2)))
 
     basis = "summary headers" if active else "all leaves" if has_summary else "no summary rows"
+    in_reach, outside = Counter(), []
     with closing(sqlite3.connect(ro_uri(db_path), uri=True)) as conn:
-        rows = [(sid, role, key(role, content, call)) for sid, role, content, call in conn.execute(
-            "SELECT store_id, role, content, tool_call_id FROM messages WHERE conversation_id = ? ORDER BY store_id",
-            (conversation_id,),
-        )]
         if has_summary and not active:
             active = {node_id for node_id, in conn.execute(
                 "SELECT node_id FROM summary_nodes WHERE source_type = 'messages' AND session_id IN "
@@ -73,7 +80,19 @@ def measure(db_path, conversation_id, host_rows, header_re):
                 active.update(set(json.loads(node[1])) - visited)
             elif node and node[0] == "messages":
                 covered.update(json.loads(node[1]))
-    in_reach = {row_key for sid, _, row_key in rows if sid in covered or row_key in raw}
-    outside = [(sid, role, row_key) for sid, role, row_key in rows if sid not in covered and row_key not in raw]
+        rows = conn.execute(
+            "SELECT store_id, role, content, tool_call_id, tool_calls FROM messages "
+            "WHERE conversation_id = ? ORDER BY store_id", (conversation_id,),
+        )
+        for sid, role, content, call_id, tool_calls in rows:
+            row_key = _reach_key(role, content, call_id, tool_calls)
+            if sid in covered:
+                in_reach[row_key] += 1
+            elif raw[row_key]:
+                raw[row_key] -= 1
+                in_reach[row_key] += 1
+            else:
+                outside.append((sid, role, row_key))
+    twins = (in_reach & Counter(row_key for _, _, row_key in outside)).total()
     return {"out_of_reach": len(outside), "by_role": dict(Counter(role for _, role, _ in outside)),
-            "ids": [sid for sid, _, _ in outside[:10]], "twins": sum(k in in_reach for _, _, k in outside), "basis": basis}
+            "ids": [sid for sid, _, _ in outside[:10]], "twins": twins, "basis": basis}
