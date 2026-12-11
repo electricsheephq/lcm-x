@@ -349,6 +349,7 @@ def test_stamp_read_failure_keeps_text_only_selection(tmp_path, monkeypatch, cap
 
 
 def test_sweep_reads_each_stamp_once(tmp_path, monkeypatch):
+    monkeypatch.setattr(summary_stamps, "_summary_now", lambda: datetime.fromtimestamp(EPOCH, timezone.utc))
     label_prices = Counter()
     price = summary_stamps._leaf_label_tokens
 
@@ -751,6 +752,7 @@ def test_prepared_leaf_uses_base_calls_when_stamps_off_or_unavailable(tmp_path, 
 
 
 def _capture_leaf_requests(monkeypatch, *, limit=None):
+    monkeypatch.setattr(summary_stamps, "_summary_now", lambda: datetime.fromtimestamp(EPOCH, timezone.utc))
     requests = []
     nonce = "f0" * 16
     monkeypatch.setattr(escalation.secrets, "token_hex", lambda size: nonce)

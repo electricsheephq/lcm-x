@@ -212,7 +212,7 @@ class _Probe(StoreCompleteMixin, ReconcileMixin):
     _working_leaf_chunk_tokens = CompactionMixin._working_leaf_chunk_tokens
 
     def _stamp_budget_enabled(self):
-        # The snapshot inspector infers wedges from text prices and the captured selection budget.
+        # Budget-dependent attribution is only assessed for unstamped captures.
         return False
 
     def __init__(self, connection, rows, session_id, frontier, config, covered, conversation_id):
@@ -486,20 +486,15 @@ def _view_probe(connection, rows, covered, frontier, session_id, config, snapsho
     view = view[:leading] + filtered + view[max(leading, tail.start):]
     tail = resolve_fresh_tail_boundary(view, fresh_tail_count=config["fresh_tail_count"], fresh_tail_max_tokens=tail_cap)
     raw = view[leading:max(leading, tail.start)]
+    stamped = probe._config.summary_input_stamps
     # CompactionMixin._select_leaf_candidate returns before selection below the
     # working threshold. Force/fit/sweep/deferred state is absent from V1 captures.
     probe.context_length = config["context_window"]
-    raw_tokens = tokens.count_messages_tokens(raw)
-    _require(not raw or (not probe._config.dynamic_leaf_chunk_enabled
-                        and (config["pressure_yield_limit"] > 0
-                             or raw_tokens >= probe._working_leaf_chunk_tokens(raw_tokens))),
+    raw_tokens = 0 if stamped else tokens.count_messages_tokens(raw)
+    _require(stamped or not raw or (not probe._config.dynamic_leaf_chunk_enabled
+                                   and (config["pressure_yield_limit"] > 0
+                                        or raw_tokens >= probe._working_leaf_chunk_tokens(raw_tokens))),
              "leaf_admission_unassessed")
-    chunk = select_oldest_leaf_chunk(raw, config["selection_budget"])
-    top = max((mapping[id(m)] for m in chunk if id(m) in mapping), default=0)
-    end = top - 1 if top > frontier else min(
-        (sid - 1 for sid in mapping.values() if sid > frontier and sid not in excluded), default=None)
-    scanned = probe._store_complete_owned_rows(frontier, end, [], excluded_ids=excluded) if (
-        end is None or end > frontier) else ([], False)
     # CompactionMixin._select_leaf_candidate stops before attribution when there
     # is no candidate_raw and no hidden backlog (StoreCompleteMixin._store_complete_backlog).
     noop = False
@@ -517,6 +512,25 @@ def _view_probe(connection, rows, covered, frontier, session_id, config, snapsho
         copies = {sid for sid, matches in twins.items() if not truncated and sid not in blocked
                   and any(t in twin_covered for t in matches)}
         noop = not ({r["store_id"] for r in loose} - covered - copies)
+
+    missing = sorted({r["store_id"] for r in rows} - covered - visible)
+    shown_positions = set(shown.values())
+    # Ingest deliberately leaves ignored messages without durable rows. Reuse
+    # the imported production pattern predicate through the probe's filter.
+    complete = all(id(message) in mapping or i in shown_positions
+                   or probe._matches_ignore_message_patterns(message)
+                   for i, message in enumerate(snapshot["messages"]))
+    if stamped and not noop:
+        return dict(view_state="complete" if complete else "unknown", unreachable_source_ids=missing,
+                    leaf_budget=config["leaf_chunk_tokens"], selection_budget=config["selection_budget"],
+                    evidence_code="stamped_pricing_unassessed")
+
+    chunk = select_oldest_leaf_chunk(raw, config["selection_budget"])
+    top = max((mapping[id(m)] for m in chunk if id(m) in mapping), default=0)
+    end = top - 1 if top > frontier else min(
+        (sid - 1 for sid in mapping.values() if sid > frontier and sid not in excluded), default=None)
+    scanned = probe._store_complete_owned_rows(frontier, end, [], excluded_ids=excluded) if (
+        end is None or end > frontier) else ([], False)
 
     def attribute(budget):
         selected = [m for m in chunk if id(m) not in dependent_ids]
@@ -548,13 +562,6 @@ def _view_probe(connection, rows, covered, frontier, session_id, config, snapsho
     first_group = select_oldest_leaf_chunk(prefix_messages, 1)
     first_group_exception = len(first_group) == len(prefix_messages)
     empty = "none" if noop else _empty_input_kind(actual, actual_blocker, reason, chunk, mapping)
-    missing = sorted({r["store_id"] for r in rows} - covered - visible)
-    shown_positions = set(shown.values())
-    # Ingest deliberately leaves ignored messages without durable rows. Reuse
-    # the imported production pattern predicate through the probe's filter.
-    complete = all(id(message) in mapping or i in shown_positions
-                   or probe._matches_ignore_message_patterns(message)
-                   for i, message in enumerate(snapshot["messages"]))
     return dict(view_state="complete" if complete else "unknown", empty_input_kind=empty,
                 prefix_over_leaf_budget=bool(blocker and cost > config["leaf_chunk_tokens"] and not first_group_exception),
                 blocker_in_fresh_tail=bool(blocker and any(i >= tail.start for i in positions)),
@@ -618,7 +625,7 @@ def inspect_store(copy, *, session_id, conversation_id, view_snapshot=None, effe
                 except Exception:
                     result["evidence_code"] = "snapshot_invalid"
             result["healthy"] = (result["view_state"] == "complete" and not suspects
-                                 and not result["unreachable_source_ids"] and not result["selection_failed"]
+                                 and not result["unreachable_source_ids"] and result.get("selection_failed") is False
                                  and not result["prefix_over_leaf_budget"] and not result["blocker_in_fresh_tail"])
             connection.rollback()
     except (sqlite3.Error, ValueError, TypeError, KeyError, RecursionError) as error:
