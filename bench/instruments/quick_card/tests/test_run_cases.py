@@ -76,7 +76,10 @@ def test_system_row_predicate_uses_the_engine_scaffold_rule(product_engine):
     assert not overlay.never_stored_system(product_engine, {"role": "system", "content": prompt})
     assert overlay.never_stored_system(product_engine, {"role": "system", "content": note})
     assert overlay.never_stored_system(product_engine, {"role": "system", "content": notice})
-    assert not overlay.never_stored_system(product_engine, {"role": "user", "content": note})
+    # The engine treats this user row as generated, so only the overlay's role check keeps it in the view.
+    expanded = {"role": "user", "content": "[Expand for details: x]\n[Recent Summary (d0, node 1)] earlier turns"}
+    assert product_engine._is_replayed_context_scaffold_message(expanded, bound=False)
+    assert not overlay.never_stored_system(product_engine, expanded)
 
 
 @pytest.mark.parametrize("second, equal", [(b"same", True), (b"different", False), (None, False)])
