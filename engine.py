@@ -475,7 +475,7 @@ def _next_leaf_rescue_chunk_for(
     if len(current_chunk) <= 1:
         return []
 
-    cost = _stamped_rescue_cost.get()
+    cost = _stamped_rescue_cost.get() if boundary is not None else None
     if cost is not None:
         current_source_tokens = sum(cost(row) for row in current_chunk)
 
@@ -678,6 +678,7 @@ def summarize_leaf_chunk_with_rescue(
     admit_rescue: Optional[Callable[[list], bool]] = None,
     policy_context: LeafPolicyContext = "",
     date_audit_out: list[DateAudit] | None = None,
+    starts_with_merge_pair: Callable[[list], bool] | None = None,
 ) -> LeafSummaryResult:
     """#787 D-2: the leaf summariser with its adaptive rescue (#751), every input explicit, the provenance and the
     level 3 flags returned. The foreground passes its live values; a background preparation passes a snapshot,
@@ -720,6 +721,13 @@ def summarize_leaf_chunk_with_rescue(
                 rescue_chunk = attempt_chunk
             rescue_budget = floor
             can_rescue = True
+        if (not can_rescue and attempt_number < max_attempts and len(attempt_chunk) > 1
+                and starts_with_merge_pair is not None and starts_with_merge_pair(attempt_chunk)):
+            # There is no smaller pair-safe input or clip budget left. Use the plain rescue cut.
+            rescue_chunk = _next_leaf_rescue_chunk_for(
+                config, select_oldest_leaf_chunk, attempt_chunk, source_tokens, final=attempt_number + 1 >= max_attempts,
+            )
+            can_rescue = bool(rescue_chunk) and len(rescue_chunk) < len(attempt_chunk)
         try:
             timeout_seconds = config.summary_timeout_ms / 1000
             if budget is not None:  # #605: the chain caps each attempt; refuse here before any work
@@ -3530,7 +3538,8 @@ class LCMEngine(
             return self._serialize_messages_with_clip(batch, **budget)
 
         cache = self._active_leaf_budget_cache() if stamps else None
-        cost = (stamped_leaf_cost(self._config, stamps, reserve_user_tag=True, label_charges=cache.labels)
+        cost = (stamped_leaf_cost(self._config, stamps, reserve_user_tag=True,
+                                  label_charges=cache.labels, quote_charges=cache.quotes)
                 if cache is not None else None)
         with stamped_rescue_budget(self._config, stamps, cost=cost):
             result = summarize_leaf_chunk_with_rescue(
@@ -3549,6 +3558,8 @@ class LCMEngine(
                 admit_rescue=getattr(self, "_leaf_rescue_admit", None),
                 **({"policy_context": attempt_policy} if attempt_policy else {}),
                 **({"date_audit_out": date_audit_out} if date_audit_out is not None else {}),
+                **({"starts_with_merge_pair": lambda rows: bool(self._merged_pair_row(rows[0], rows[1]))}
+                   if stamps else {}),
             )
         if not self._compress_binding_changed():
             self._last_leaf_summary_model = result.model

@@ -292,36 +292,44 @@ def quote_summary_label_lines(body: str) -> str:
                    for line in body.splitlines(keepends=True))
 
 
-def _summary_label_quote_tokens(body: str) -> int:
-    if "[" not in body:
-        return 0
-    prefix_tokens = tokens.count_tokens(_LABEL_QUOTE_PREFIX)
-    return sum(
-        max(prefix_tokens, tokens.count_tokens(_LABEL_QUOTE_PREFIX + line) - tokens.count_tokens(line))
-        for line in body.splitlines(keepends=True) if _is_summary_label_line(line)
-    )
-
-
-def _row_quote_tokens(row, config) -> int:
+def _row_quote_tokens(row, config, labels, charges) -> tuple[int, int]:
     content = row.get("content") or ""
-    charge = 0
-    if not isinstance(content, str) or "[" in content:
-        content = redact_sensitive_value(content, config, parse_json_strings=False)
-        charge = _summary_label_quote_tokens(sanitize_pre_compaction_content(content))
-    if row.get("role") == "assistant":
-        for call in row.get("tool_calls") or ():
-            if isinstance(call, dict):
-                function = call.get("function", {})
-                name, arguments = function.get("name", "?"), function.get("arguments", "")
-                if not isinstance(arguments, str) or "[" in arguments or "[" in str(name):
-                    arguments = redact_sensitive_value(arguments, config, parse_json_strings=True)
-                    clean = sanitize_pre_compaction_tool_arguments(arguments)
-                    charge += _summary_label_quote_tokens(f"  {name}({clean})")
-    return charge
+    tool_calls = row.get("tool_calls") or () if row.get("role") == "assistant" else ()
+    functions = [call.get("function", {}) for call in tool_calls if isinstance(call, dict)]
+    calls = [(function.get("name", "?"), function.get("arguments", "")) for function in functions]
+    if isinstance(content, str) and "[" not in content and not any(
+        not isinstance(args, str) or "[" in args or "[" in str(name) for name, args in calls
+    ):
+        return 0, 0
+
+    body = sanitize_pre_compaction_content(redact_sensitive_value(content, config, parse_json_strings=False))
+    call_lines = []
+    for name, args in calls:
+        args = redact_sensitive_value(args, config, parse_json_strings=True)
+        call_lines.append(f"  {name}({sanitize_pre_compaction_tool_arguments(args)})")
+    block = "\n".join(call_lines)
+    label_texts = labels()
+    key = (body, block, label_texts)
+    if key in charges:
+        return charges[key]
+
+    quoted_body, quoted_block = quote_summary_label_lines(body), quote_summary_label_lines(block)
+    if quoted_body == body and quoted_block == block:
+        return 0, 0
+    if block:
+        body += f"\n[Tool calls:\n{block}\n]"
+        quoted_body += f"\n[Tool calls:\n{quoted_block}\n]"
+
+    # Measure the whole rendered row. Neither the line costs nor the label and body costs are additive.
+    original = max(tokens.count_tokens(label + body) for label in label_texts)
+    rendered = max(tokens.count_tokens(label + quoted_body) for label in label_texts)
+    charges[key] = (rendered - original, rendered)
+    return charges[key]
 
 
 def stamped_leaf_cost(
     config, stamps: dict[int, Stamp], *, reserve_user_tag=False, extra_label_tokens=0, label_charges=None,
+    quote_charges=None,
 ):
     """Return a row charge using the same labels as the serializer.
 
@@ -333,6 +341,8 @@ def stamped_leaf_cost(
     tag_origins = origin_tags_enabled(config)
     if label_charges is None:
         label_charges = {}
+    if quote_charges is None:
+        quote_charges = {}
 
     def cost(message, charged=None):
         row = message if charged is None else charged
@@ -350,7 +360,13 @@ def stamped_leaf_cost(
         if label_tokens is None:
             label_tokens = _leaf_label_tokens(role, tool_id, stamp, zone, variants)
             label_charges[key] = label_tokens
-        return tokens.count_message_tokens(row) + label_tokens + _row_quote_tokens(row, config) + extra_label_tokens
+
+        def labels():
+            prefix = stamp_label(stamp, zone)
+            return tuple(leaf_input_label(role, tool_id, prefix, variant) for variant in variants)
+
+        quote_delta, rendered = _row_quote_tokens(row, config, labels, quote_charges)
+        return max(tokens.count_message_tokens(row) + label_tokens + quote_delta, rendered) + extra_label_tokens
 
     return cost
 

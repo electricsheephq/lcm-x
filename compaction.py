@@ -214,6 +214,7 @@ class _CompactionUidDropState(_UidDropState):
 class _LeafBudgetCache:
     rows: dict = field(default_factory=dict)
     labels: dict = field(default_factory=dict)
+    quotes: dict = field(default_factory=dict)
     selection: dict = field(default_factory=dict)
     ancestry: dict = field(default_factory=dict)
     merge_bases: dict[int, int] = field(default_factory=dict)
@@ -1047,7 +1048,8 @@ class CompactionMixin:
                 cache.failed = True
             return None
         cost = stamped_leaf_cost(self._config, stamps, reserve_user_tag=True,
-                                 label_charges=cache.labels if cache else None)
+                                 label_charges=cache.labels if cache else None,
+                                 quote_charges=cache.quotes if cache else None)
         if not selection:
             return cost
 
@@ -5363,31 +5365,19 @@ class CompactionMixin:
                     selected = self._select_oldest_leaf_chunk(rows, budget)
                 finally:
                     _stamped_leaf_selection.reset(scope)
-                # The fresh-tail cut already defines the eligible prefix. Budget
-                # cuts inside that prefix must also respect host-unit boundaries.
                 if not selected or len(selected) == len(rows):
                     return selected
-                tail = state.working_messages[leaf.fresh_tail_start:]
 
-                def unit_end(end):
-                    previous = rows[end - 1]
-                    following = rows[end] if end < len(rows) else tail[0] if tail else None
-                    return (leaf_prep.host_unit_boundary(previous, following)
-                            and not self._merged_pair_row(previous, following)
-                            and tool_group_safe_end(rows, end) == end)
-
+                # Defer a split merge-append pair to the next leaf unless it starts this one.
                 end = len(selected)
-                while end and not unit_end(end):
+                while end and self._merged_pair_row(rows[end - 1], rows[end]):
                     end -= 1
                 if end:
-                    return list(rows[:end])
-                # Without a backward host boundary, keep the budget's prefix.
-                # A cut through a merged user row still takes the pair together.
-                end = len(selected)
+                    return selected[:end]
+                end = len(selected) + 1
                 while end < len(rows) and self._merged_pair_row(rows[end - 1], rows[end]):
                     end += 1
-                if end > len(selected):
-                    leaf.stamped_budget = max(budget, sum(cost(row) for row in rows[:end]))
+                leaf.stamped_budget = max(budget, sum(cost(row) for row in rows[:end]))
                 return list(rows[:end])
 
         if leaf.hidden_backlog:

@@ -962,11 +962,14 @@ class _LeafPrep:
                     working = stamped_static_leaf_ceiling(config, context_cap, focus_topic=job.focus_topic)
                 end = position + len(select_leaf_by_cost(remaining, working, lambda row: charges[id(row)]))
 
-            def unit_end(end: int) -> bool:
+            def starts_next_merge(previous, next_row):
+                return next_row is not None and merge_append_bases.get(next_row["store_id"]) == previous["store_id"]
+
+            def unit_end(end: int, *, keep_merge_pair: bool = True) -> bool:
                 previous = rows[end - 1]
                 previous_id = previous["store_id"]
                 next_row = following.get(previous_id)
-                if next_row is not None and merge_append_bases.get(next_row["store_id"]) == previous_id:
+                if keep_merge_pair and starts_next_merge(previous, next_row):
                     return False
                 return host_unit_boundary(previous, next_row)
 
@@ -1048,6 +1051,8 @@ class _LeafPrep:
                         route_key_prefix=ROUTE_KEY_PREFIX,
                         **({"policy_context": policy_context} if policy_context else {}),
                         **({"date_audit_out": date_audits} if getattr(config, "summary_prompt_version", 1) == 5 else {}),
+                        **({"starts_with_merge_pair": lambda _batch: starts_next_merge(rows[position], rows[position + 1])}
+                           if charges is not None else {}),
                     )
             except LeafPrepUnavailable:
                 return
@@ -1062,7 +1067,9 @@ class _LeafPrep:
             if result.level == 3 and not result.level_3_verbatim:
                 return  # a truncation is never prepared; the foreground decides about level 3 (#652)
             covered_rows = rows[position : position + len(result.chunk)]
-            if not unit_end(position + len(covered_rows)):
+            # The stamped rescue can split a leading merge-append pair after a size refusal.
+            # Its prefix must still end at a host boundary before it can be promoted.
+            if not unit_end(position + len(covered_rows), keep_merge_pair=charges is None):
                 return  # a rescue prefix that ends inside a host unit could never be promoted
             start = chain[-1].covered_end if chain else job.frontier
             user_origins = user_origin_snapshot(source_groups, {

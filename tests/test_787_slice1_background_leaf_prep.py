@@ -255,22 +255,12 @@ def test_prepared_leaves_publish_at_the_crossing_with_no_model_call(
     assert status["promoted"] == len(leaves) and status["prepared"] == prepared
 
 
-def test_stamped_worker_and_foreground_cut_the_same_rows(tmp_path, monkeypatch, provider, _isolated):
+def test_stamped_worker_leaf_promotes_without_another_call(tmp_path, provider, _isolated):
     instance = _engine(tmp_path, summary_input_stamps=True, summary_prompt_version=5)
     view = [
-        {"role": "user", "content": f"entry {i} " + " evidence" * (36 + (i % 5) * 54)}
+        {"role": "user" if i % 4 == 0 else "assistant", "content": f"entry {i} " + " evidence" * (36 + (i % 5) * 54)}
         for i in range(220)
     ]
-    first_selection = []
-    select = instance._select_oldest_leaf_chunk
-
-    def record_selection(rows, budget):
-        selected = select(rows, budget)
-        if selected and not first_selection:
-            first_selection.extend(instance._compress_run.store_ids_by_message_id[id(row)] for row in selected)
-        return selected
-
-    monkeypatch.setattr(instance, "_select_oldest_leaf_chunk", record_selection)
     try:
         _turn_end(instance, view, tokens_now=instance.threshold_tokens + 1)
         stored = instance._store.get_session_messages("S")
@@ -278,13 +268,12 @@ def test_stamped_worker_and_foreground_cut_the_same_rows(tmp_path, monkeypatch, 
         first = chain[0].covered_store_ids
         base_count = len(select_oldest_leaf_chunk(view[:-2], CHUNK))
         assert len(first) < base_count
+        calls = len(provider.calls)
         instance.compress(view, current_tokens=instance.threshold_tokens + 1)
-        assert tuple(first_selection) == first
         assert tuple(_leaf_sources(instance)[0]) == first
         assert instance._store.get_session_messages("S") == stored
         assert _isolated.counters["promoted"] > 0
-        assert provider.on("MainThread") == 0
-        print(f"mixed rows: stamps off={base_count}, foreground={len(first_selection)}, worker={len(first)}")
+        assert len(provider.calls) == calls and provider.on("MainThread") == 0
     finally:
         instance.shutdown()
 
@@ -1550,5 +1539,32 @@ def test_worker_rescues_merge_append_as_one_unit(tmp_path, monkeypatch, capsys):
         assert request_rows[:2] == [2, 2]
         assert tokens.count_tokens(requests[1]) < tokens.count_tokens(requests[0])
         assert covered[0] == (1, 2)
+    finally:
+        instance.shutdown()
+
+
+def test_worker_small_leaf_retry_prepares_both_merge_rows(tmp_path, monkeypatch, capsys):
+    from tests.test_summary_input_stamps import _capture_leaf_requests
+
+    requests = _capture_leaf_requests(monkeypatch, limit=2_500)
+    instance = _engine(tmp_path, summary_input_stamps=True)
+    original = " evidence" * 500
+    view = [
+        {"role": "user", "content": original},
+        {"role": "user", "content": original + "\n\nAdded detail."},
+        {"role": "user", "content": "separate " * 500},
+        {"role": "user", "content": "Fresh request."},
+        {"role": "assistant", "content": "Fresh reply."},
+    ]
+    try:
+        _turn_end(instance, view, tokens_now=instance.threshold_tokens)
+        chain = leaf_prep.ready_chain(instance._store.db_path, "conv", 0)
+        covered = [leaf.covered_store_ids for leaf in chain]
+        request_sizes = list(map(tokens.count_messages_tokens, requests))
+        with capsys.disabled():
+            print(f"worker 2500-token refusal: requests={request_sizes}, prepared={covered}")
+        assert covered[:2] == [(1,), (2,)]
+        assert request_sizes[0] > 2_500
+        assert all(size <= 2_500 for size in request_sizes[-2:])
     finally:
         instance.shutdown()

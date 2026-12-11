@@ -750,13 +750,15 @@ def test_prepared_leaf_uses_base_calls_when_stamps_off_or_unavailable(tmp_path, 
         instance.shutdown()
 
 
-def _capture_leaf_requests(monkeypatch):
+def _capture_leaf_requests(monkeypatch, *, limit=None):
     requests = []
     nonce = "f0" * 16
     monkeypatch.setattr(escalation.secrets, "token_hex", lambda size: nonce)
 
     def capture(*, messages, **_kwargs):
         requests.append(messages)
+        if limit is not None and count_messages_tokens(messages) > limit:
+            raise RuntimeError("context length exceeded")
         content = (f'<lcm-summary nonce="{nonce}">\n'
                    "The records were checked and the result was saved for the next turn.\n"
                    "Expand for details about: turns\n</lcm-summary>")
@@ -768,8 +770,9 @@ def _capture_leaf_requests(monkeypatch):
 
 def _budget_compaction(tmp_path, monkeypatch, view, *, window, current_tokens=None, focus=None, **config):
     requests = _capture_leaf_requests(monkeypatch)
+    config.setdefault("leaf_chunk_tokens", LCMConfig.leaf_chunk_tokens)
     instance = _engine(tmp_path, window=window, fresh_tail_count=24, background_leaf_prep_enabled=False,
-                       leaf_chunk_tokens=LCMConfig.leaf_chunk_tokens, **config)
+                       **config)
     try:
         instance.ingest(view)
         if config.get("summary_prompt_version") == 5:
@@ -801,6 +804,60 @@ def test_stamped_foreground_does_not_extend_over_budget(tmp_path, monkeypatch, c
     on_rows, on_request, fixed = proofs[1]
     assert on_request <= LCMConfig.leaf_chunk_tokens + fixed + count_message_tokens(rows[0])
     assert on_rows <= proofs[0][0]
+
+
+def test_stamped_static_leaf_uses_its_budget_inside_an_assistant_run(tmp_path, monkeypatch, capsys):
+    rows = [
+        {"role": "user", "content": "Check the records."},
+        {"role": "assistant", "content": "The records are ready."},
+        {"role": "user", "content": "Review the next batch."},
+    ]
+    rows += [{"role": "assistant", "content": f"entry {i} " + "x " * 620} for i in range(300)]
+    rows += [{"role": role, "content": f"turn {i} " + "x " * 620}
+             for i in range(30) for role in ("user", "assistant")]
+    proofs = []
+    for stamps in (False, True):
+        home = tmp_path / str(stamps)
+        home.mkdir()
+        leaves, requests = _budget_compaction(
+            home, monkeypatch, rows, window=200_000, leaf_chunk_tokens=40_000,
+            threshold_full_sweep_enabled=False, dynamic_leaf_chunk_enabled=False, summary_input_stamps=stamps,
+        )
+        fixed = request_tokens = 0
+        if requests:
+            request = requests[0]
+            opening, _, rest = request[1]["content"].partition("\n")
+            _, _, closing = rest.rpartition("\n")
+            fixed = count_messages_tokens([request[0], {**request[1], "content": f"{opening}\n\n{closing}"}])
+            request_tokens = count_messages_tokens(request)
+        proofs.append((len(leaves[0]) if leaves else 0, request_tokens, fixed))
+    with capsys.disabled():
+        print(f"static assistant run (rows, request, fixed): off={proofs[0]} on={proofs[1]}")
+    on_rows, on_request, fixed = proofs[1]
+    assert 0.8 * proofs[0][0] <= on_rows <= proofs[0][0]
+    assert 0 < on_request <= 40_000 + fixed + count_message_tokens(rows[3])
+
+
+@pytest.mark.parametrize("leading_row", [False, True], ids=["pair-first", "pair-after-prefix"])
+def test_stamped_foreground_budget_cut_keeps_merge_pair_whole(tmp_path, monkeypatch, leading_row):
+    _capture_leaf_requests(monkeypatch)
+    instance = _engine(tmp_path, summary_input_stamps=True, background_leaf_prep_enabled=False,
+                       leaf_chunk_tokens=2_000, dynamic_leaf_chunk_max=2_000)
+    original = " evidence" * (350 if leading_row else 500)
+    prefix = [{"role": "assistant", "content": "start " * 700}] if leading_row else []
+    view = prefix + [
+        {"role": "user", "content": original},
+        {"role": "user", "content": original + "\n\nAdded detail."},
+        {"role": "user", "content": "Fresh request."},
+        {"role": "assistant", "content": "Fresh reply."},
+    ]
+    try:
+        instance.ingest(view)
+        instance.compress(view, current_tokens=instance.threshold_tokens + 1)
+        leaves = [node.source_ids for node in instance._dag.get_session_nodes("S") if node.depth == 0]
+        assert leaves == ([[1], [2, 3]] if leading_row else [[1, 2]])
+    finally:
+        instance.shutdown()
 
 
 @pytest.mark.parametrize("dynamic", [False, True])
@@ -881,13 +938,18 @@ def test_stamped_foreground_charges_quoted_body_lines(tmp_path, monkeypatch, cap
     assert transcript_tokens <= 24_000
 
 
+@pytest.mark.parametrize("counter", ["fallback", "active"])
 @pytest.mark.parametrize(("role", "content"), [
     ("user", "[USER]: ok\n" * 68),
     ("tool", "[ASSISTANT]: shell output\n" * 2000),
     ("user", "ordinary words\n[USER]: ok\n[short note] and more\n" * 100),
     ("user", "ordinary words\n" * 100),
-], ids=["pasted-labels", "shell", "mixed", "ordinary"])
-def test_stamped_row_charge_covers_rendering(tmp_path, capsys, role, content):
+    ("user", "[USER]: ok\n" * 900 + "日本語" * 6_000),
+], ids=["pasted-labels", "shell", "mixed", "ordinary", "japanese"])
+def test_stamped_row_charge_covers_rendering(tmp_path, monkeypatch, capsys, role, content, counter):
+    if counter == "fallback":
+        monkeypatch.setattr(tokens, "_get_encoder", lambda: None)
+        monkeypatch.setattr(tokens, "_encoder_generation", tokens._encoder_generation + 1)
     row = {"role": role, "content": content, "tool_call_id": "call_1"}
     config = LCMConfig(summary_input_stamps=True, large_output_externalization_enabled=False)
     stamp = (1, EPOCH, True)
@@ -896,9 +958,10 @@ def test_stamped_row_charge_covers_rendering(tmp_path, capsys, role, content):
         [row], config=config, hermes_home=str(tmp_path), session_id="S", stamps=[stamp],
     )
     assert not clipped
-    rendered_tokens = count_tokens(rendered)
+    rendered_tokens = tokens.count_tokens(rendered)
     with capsys.disabled():
-        print(f"{role} ({len(content.splitlines())} lines): charged={charge}, rendered={rendered_tokens}")
+        print(f"{counter}/{tokens.token_counter_status()['counter']} {role} ({len(content.splitlines())} lines): "
+              f"charged={charge}, rendered={rendered_tokens}")
     assert charge >= rendered_tokens
 
 
@@ -932,6 +995,32 @@ def test_stamped_foreground_rescues_merge_append_as_one_unit(tmp_path, monkeypat
         assert request_rows == [2, 2]
         assert count_tokens(requests[1]) < count_tokens(requests[0])
         assert leaves == [[1, 2]]
+    finally:
+        instance.shutdown()
+
+
+@pytest.mark.parametrize("stamps", [False, True])
+def test_foreground_small_leaf_retry_publishes_both_merge_rows(tmp_path, monkeypatch, capsys, stamps):
+    requests = _capture_leaf_requests(monkeypatch, limit=2_500)
+    instance = _engine(tmp_path, summary_input_stamps=stamps, background_leaf_prep_enabled=False,
+                       leaf_chunk_tokens=2_000, dynamic_leaf_chunk_max=2_000)
+    original = " evidence" * 500
+    view = [
+        {"role": "user", "content": original},
+        {"role": "user", "content": original + "\n\nAdded detail."},
+        {"role": "user", "content": "Fresh request."},
+        {"role": "assistant", "content": "Fresh reply."},
+    ]
+    try:
+        instance.ingest(view)
+        instance.compress(view, current_tokens=instance.threshold_tokens + 1)
+        leaves = [node.source_ids for node in instance._dag.get_session_nodes("S") if node.depth == 0]
+        with capsys.disabled():
+            print(f"foreground 2500-token refusal stamps={stamps}: "
+                  f"requests={list(map(count_messages_tokens, requests))}, leaves={leaves}")
+        assert [row_id for leaf in leaves for row_id in leaf] == [1, 2]
+        if stamps:
+            assert count_messages_tokens(requests[0]) > 2_500
     finally:
         instance.shutdown()
 
