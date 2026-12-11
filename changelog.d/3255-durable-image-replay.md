@@ -1,1 +1,0 @@
-- Fix: Recognise screenshots already stored by LCM-X when Hermes reloads their text form after a restart (#3255). Earlier copies remain and can replay again until compacted.
