@@ -37,8 +37,12 @@ def test_screenshot_smoke(monkeypatch, tmp_path, mode, env, boundary):
             assert after.get("message_uid") == (f"{uid}-text" if fresh else uid)
         return rows, screenshots
 
+    monkeypatch.delenv("TMPDIR", raising=False)  # exercise a missing variable even with the test helper
     for name in ("HOME", "HERMES_HOME", "TMPDIR"):
-        monkeypatch.setenv(name, os.environ[name])  # restore after the card sets its own run home
+        if name in os.environ:
+            monkeypatch.setenv(name, os.environ[name])
+        else:
+            monkeypatch.delenv(name, raising=False)
     monkeypatch.setattr(run, "host_turn", observe_turn)
     monkeypatch.setattr(scenario, "restart_view", observe_restart)
     argv = ["--tree", str(run.rt.REPO), "--out", str(out), "--smoke", "--config", "prep",

@@ -29,27 +29,42 @@ def run_one(arm, shape, config, tree, out):
         sys.executable, "-B", "-m", f"bench.instruments.quick_card.{module}",
         "--tree", str(tree), "--config", config, *options, "--out", str(out),
     ], check=False)
-    if result.returncode:
+    receipt = out / filename
+    if not receipt.is_file():
         return {"exit_code": result.returncode}
 
-    data = json.loads((out / filename).read_text())
+    data = json.loads(receipt.read_text())
     prep, refusals = data["preparation"], data["prepared_refusals"]
     store = data.get("store", {}) if arm == "noid" else {}
+    pair_rows = []
+    if arm == "noid":
+        windows = data["scenario"]["store_windows"]
+        reach_end = next((window["reach"] for window in reversed(windows) if "reach" in window), None)
+        pair_rows = [[store_id for store_id, _ in row["pair_rows"]]
+                     for window in windows for row in window.get("screenshot_rows", []) if "pair_rows" in row]
+    else:
+        reach_end = data["store_windows"][-1]
     decided = prep["promoted"] + sum(prep["rejected"].values()) + prep["wasted"]
     split = refusals["leaves_by_reason"].get(SPLIT, 0)
+    calls = [step["summary_calls"] for step in data["passes"]]
     by_cycle = {}
     if arm == "id":
         for entry in data["passes"]:
             cycle = entry["cycle"]
             by_cycle[cycle] = by_cycle.get(cycle, 0) + reach.pair_chains(entry["refusal_lines"])["signature_chains"]
     return {
-        "exit_code": 0,
-        "foreground_calls": sum(step["summary_calls"] for step in data["passes"]),
+        "exit_code": result.returncode,
+        "foreground_calls": sum(calls), "foreground_calls_per_pass": calls,
         "real_passes": len(data["real_compactions"]),
         **{key: prep[key] for key in ("prepared", "promoted")},
         **{key: refusals[key] for key in ("chains_by_reason", "leaves_by_reason", "signature_chains",
                                          "signature_leaves", "unpaired_details")},
-        "reach_summary": data["reach_summary"],
+        "reach_summary": data.get("reach_summary"),
+        "reach_end": {key: reach_end[key] for key in ("out_of_reach", "by_role", "twins", "ids")}
+        if reach_end is not None else None,
+        "pc1_slices": [detail["slice"] for chain in refusals["chains"] if chain["reason"] == SPLIT
+                       for detail in chain["details"] if detail["slice"] is not None],
+        **({"pair_rows": pair_rows} if pair_rows else {}),
         "waste_share": split / prep["prepared"] if prep["prepared"] else None,
         "signature_waste_share": refusals["signature_leaves"] / prep["prepared"] if prep["prepared"] else None,
         "decided_waste_share": split / decided if decided else None,
@@ -70,7 +85,7 @@ def positive_control(arm, runs):
 
 
 def score(arm, runs):
-    failed = [name for name, row in runs.items() if row["exit_code"]]
+    failed = [name for name, row in runs.items() if "real_passes" not in row]
     errors = [name for name, row in runs.items() if row.get("unpaired_details", 0) > 0]
     minimum = all(row["real_passes"] >= 4 for name, row in runs.items() if name not in failed)
 
@@ -83,10 +98,15 @@ def score(arm, runs):
 
     control = withheld("S-prep", "P-prep", require_minimum=False) or positive_control(arm, runs)
     figures = (*SHARES, "signature_chains_by_cycle") if arm == "id" else SHARES
-    runs = {name: runs[name] | dict.fromkeys(figures, status) if (status := withheld(name)) else runs[name]
-            for name in sorted(runs, key=lambda name: name not in failed)}
+    runs = dict(sorted(runs.items(), key=lambda item: item[0] not in failed))
+    for name, row in runs.items():
+        if name in errors:
+            runs[name] = {key: value if key in ("exit_code", "unpaired_details") else "instrument error"
+                          for key, value in row.items()}
+        elif status := withheld(name):
+            runs[name] = row | dict.fromkeys(figures, status)
     share = runs["S-default"]["waste_share"]
-    trigger = "not applicable (this tree's defaults do not prepare)"
+    trigger = "not applicable (S-default prepared no leaves)"
     if share is not None:
         trigger = ("fires" if share > 0.5 else "does not fire") if isinstance(share, (int, float)) else share
     gain = withheld(*(f"{shape}-{config}" for shape in SHAPES for config in CONFIGS[1:]))
@@ -111,15 +131,15 @@ def compute_gain(runs):
 
 def markdown(report):
     lines = ["# #3255-shaped cell", ""]
+    for arm, result in report["arms"].items():
+        for name, row in result["runs"].items():
+            if row["exit_code"] and name not in result["failed_runs"]:
+                lines.append(f"- exit {row['exit_code']} from {arm}-{name} (the run's own verdict)")
     for key, label in (("instrument_errors", "instrument error"), ("failed_runs", "run failed")):
         for arm, result in report["arms"].items():
             if result[key]:
                 lines.append(f"- {label}: {', '.join(result[key])} ({arm})")
     for arm, result in report["arms"].items():
-        mode = ID["id_mode"]
-        mode_label = "the product default" if mode == "shadow" else "a non-default host-id mode"
-        suffix = f" — host-id mode {mode} ({mode_label})" if arm == "id" else ""
-        lines.append(f"- {arm} trigger: {result['trigger']}{suffix}")
         runs = result["runs"]
         share, decided = (runs["S-default"][key] for key in ("waste_share", "decided_waste_share"))
         if result["trigger"] in ("fires", "does not fire") and isinstance(decided, (int, float)):
@@ -128,7 +148,12 @@ def markdown(report):
         for config in CONFIGS:
             row = runs[f"P-{config}"]
             if isinstance(row["waste_share"], (int, float)) and row["waste_share"] > 0:
-                lines.append(f"- the control does not isolate at {config}: P discards {row['leaves_by_reason'][SPLIT]} host_unit_split leaves")
+                lines.append(f"- {arm}: the control does not isolate at {config}: P discards {row['leaves_by_reason'][SPLIT]} host_unit_split leaves")
+    for arm, result in report["arms"].items():
+        mode = ID["id_mode"]
+        mode_label = "the product default" if mode == "shadow" else "a non-default host-id mode"
+        suffix = f" — host-id mode {mode} ({mode_label})" if arm == "id" else ""
+        lines.append(f"- {arm} trigger: {result['trigger']}{suffix}")
     for arm, result in report["arms"].items():
         control = result["positive_control"]
         details = ", ".join(f"{key}={value}" for key, value in control.items()) if isinstance(control, dict) else control
@@ -138,11 +163,18 @@ def markdown(report):
         fields = dict.fromkeys(key for row in runs.values() for key in row)
         lines.extend(["", f"## {arm}", "", f"Gain (information only): {result['gain_information_only']}", "",
                       f"Excess over P (information only): {result['excess_over_p']}", ""])
+        s_prep = runs["S-prep"]
+        slices = s_prep.get("pc1_slices", "run failed")
+        lines.append(f"PC1's place: {', '.join(slices) or 'none' if isinstance(slices, list) else slices}")
+        if arm == "noid" and "pair_rows" in s_prep:
+            lines.append(f"Screenshot pair store IDs: {s_prep['pair_rows']}")
+        lines.append("")
         lines.append("| Run | " + " | ".join(f"{key} (information only)" if key in SHARES[1:] else key
                                               for key in fields) + " |")
         lines.append("| --- |" + " --- |" * len(fields))
         for name, row in runs.items():
-            lines.append(f"| {name} | " + " | ".join(str(row.get(key, "—")) for key in fields) + " |")
+            missing = "instrument error" if name in result["instrument_errors"] else "—"
+            lines.append(f"| {name} | " + " | ".join(str(row.get(key, missing)) for key in fields) + " |")
         if arm == "id":
             lines.extend(["", "P controls the rewrite cleanly only in cycle 1"])
     return "\n".join(lines) + "\n"

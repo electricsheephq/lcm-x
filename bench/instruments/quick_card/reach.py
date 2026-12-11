@@ -1,6 +1,7 @@
 """Measure quick-card reach and pair prepared-leaf refusal logs."""
 
 import json
+import re
 import sqlite3
 from collections import Counter
 from contextlib import closing
@@ -10,6 +11,7 @@ from bench.instruments.gate_kit.live_rows.run import digest, key
 
 DETAIL = "LCM prepared leaf refusal detail: "
 REJECTION = "LCM prepared leaf promotion rejected: "
+SUMMARY_TITLE = re.compile(r"\[(?:Recent|Session Arc|Durable|Depth-\d+) Summary\b")
 
 
 def pair_chains(lines):
@@ -38,29 +40,30 @@ def pair_chains(lines):
 
 def measure(db_path, conversation_id, host_rows, header_re):
     active, raw = set(), set()
+    has_summary = False
     for row in host_rows:
         content = row.get("content")
-        if not isinstance(content, str) or not header_re.match(content):
+        if not isinstance(content, str) or not SUMMARY_TITLE.match(content):
             raw.add(digest(row))
             continue
+        has_summary = True
         for part in content.split("\n\n---\n\n"):
-            if not (header := header_re.match(part)):
+            if not SUMMARY_TITLE.match(part):
                 break
-            active.add(int(header.group(2)))
+            if header := header_re.match(part):
+                active.add(int(header.group(2)))
 
-    basis = "summary headers"
+    basis = "summary headers" if active else "all leaves" if has_summary else "no summary rows"
     with closing(sqlite3.connect(ro_uri(db_path), uri=True)) as conn:
         rows = [(sid, role, key(role, content, call)) for sid, role, content, call in conn.execute(
             "SELECT store_id, role, content, tool_call_id FROM messages WHERE conversation_id = ? ORDER BY store_id",
             (conversation_id,),
         )]
-        if not active:
+        if has_summary and not active:
             active = {node_id for node_id, in conn.execute(
                 "SELECT node_id FROM summary_nodes WHERE source_type = 'messages' AND session_id IN "
                 "(SELECT session_id FROM messages WHERE conversation_id = ?)", (conversation_id,),
             )}
-            if active:
-                basis = "all leaves"
         covered, visited = set(), set()
         while active:
             node_id = active.pop()

@@ -28,8 +28,15 @@ def test_reach(tmp_path):
     assert reach.measure(db, "target", [summary], header_re)["ids"] == [120, 350]
     assert reach.measure(db, "target", [summary | {"content": "[Recent Summary (d0, node 2)]\nonly"}],
                          header_re)["ids"] == [300, 350, 401]
-    fallback = reach.measure(db, "target", [], header_re)
-    assert (fallback["ids"], fallback["basis"]) == ([350], "all leaves")
+    for title in ("Recent", "Session Arc", "Durable", "Depth-3"):
+        unnumbered = summary | {"content": f"[{title} Summary]\nfirst"}
+        fallback = reach.measure(db, "target", [unnumbered], header_re)
+        assert (fallback["ids"], fallback["basis"]) == ([350], "all leaves")
+        assert reach.measure(db, "target", [unnumbered, summary], header_re)["basis"] == "summary headers"
+    empty = reach.measure(db, "target", [], header_re)
+    assert (empty["ids"], empty["basis"]) == ([120, 300, 350, 401], "no summary rows")
+    raw_only = reach.measure(db, "target", [raw], header_re)
+    assert (raw_only["ids"], raw_only["basis"]) == ([300, 350, 401], "no summary rows")
 
 
 def test_pair_chains():
@@ -58,6 +65,15 @@ def test_pair_chains():
 def test_default_no_prep_environment(monkeypatch, tmp_path):
     name = "LCM_BACKGROUND_LEAF_PREP_ENABLED"
     monkeypatch.setenv(name, "1")
+    monkeypatch.setenv("HERMES_QUICK_CARD_TEST", "restore")
     monkeypatch.setattr(run.rt, "deny_network", lambda: None)
-    run.isolate(tmp_path, run.ARMS["default-no-prep"])
-    assert os.environ[name] == "0"
+    arm = run.ARMS["default-no-prep"]
+    with monkeypatch.context() as restore:
+        for key in list(os.environ):
+            if key != "HERMES_HOME" and key.startswith(("LCM_", "HERMES_")):
+                restore.setenv(key, os.environ[key])
+        for key in arm:
+            restore.delenv(key, raising=False)
+        run.isolate(tmp_path, arm)
+        assert os.environ[name] == "0" and "HERMES_QUICK_CARD_TEST" not in os.environ
+    assert os.environ[name] == "1" and os.environ["HERMES_QUICK_CARD_TEST"] == "restore"

@@ -113,9 +113,10 @@ def _turn(engine, view, leaf_prep, calls, logs):
     before = engine._dag._conn.execute(sql).fetchone()
     returned = engine.compress(view, current_tokens=pressure)
     stored = engine._dag._conn.execute(sql).fetchone() != before
-    ran_pass = stored or engine._last_threshold_full_sweep is not sweep
+    summary_calls = calls[call_start:].count("MainThread")
+    ran_pass = stored or engine._last_threshold_full_sweep is not sweep or summary_calls > 0
     return returned if isinstance(returned, list) else view, ran_pass, stored, {
-        "summary_calls": calls[call_start:].count("MainThread"),
+        "summary_calls": summary_calls,
         "prepared_promoted": leaf_prep.status()["promoted"] - promoted,
         "ready_before": len(ready),
         "refusal_lines": logs.refusal_lines[log_start:],

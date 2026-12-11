@@ -137,7 +137,10 @@ def table(card):
     diff_sides = counts(diagnostics["diff_sides"])
     hidden = ", ".join(str(entry["hidden_in_slice"]) for entry in diagnostics["details"]) or "—"
     target_pass = card["passes_to_reach_target"]
-    overrides = ", ".join(f"{key}={value}" for key, value in card["product_overrides"].items())
+    overrides = card["product_overrides"]
+    if card["config"] == "default-no-prep":
+        overrides = overrides | {"LCM_BACKGROUND_LEAF_PREP_ENABLED": "0"}
+    overrides = ", ".join(f"{key}={value}" for key, value in overrides.items())
     shares = []
     for label, figures in card["promotion_shares"].items():
         share = "—" if figures["share"] is None else f'{figures["share"]:.1%}'
@@ -157,9 +160,7 @@ def table(card):
     limit_status = "no copy limit" if copy_limit is None else (
         f"copy limit {copy_limit} exceeded (FAIL)" if copy_limit_exceeded(card) else f"copy limit {copy_limit} met"
     )
-    defaults = f"shipped defaults, except {overrides}" if card["config"] == "default" else f"PREP · {overrides}"
-    if card["config"] == "default-no-prep":
-        defaults = "shipped defaults, except LCM_BACKGROUND_LEAF_PREP_ENABLED=0"
+    defaults = f"PREP · {overrides}" if card["config"] == "prep" else f"shipped defaults, except {overrides}"
     clearing_line = f'Restart clearing · {card["restart_clearing"]}'
     limits = card.get("restart_clearing_limits")
     if limits is not None:

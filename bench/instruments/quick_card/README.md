@@ -100,7 +100,10 @@ prompt validity.
 `default-no-prep` uses shipped defaults with `LCM_BACKGROUND_LEAF_PREP_ENABLED=0`. The card pairs
 refusal details with the rejection logged just before them and flags the tool-group refusal signature. Kept in
 reach counts stored messages covered by active summaries or raw host rows, with an all-leaves
-fallback when headers are absent. The `kit` shape's seeded windows are outside that measurement.
+fallback when summary rows are present but none identifies a node. Kept in reach keys a tool row by
+its call ID, so a pruned or rewritten host result with the same call ID still counts the stored
+original toward what compaction keeps in reach regardless of what the host shows. The `kit` shape's
+seeded windows are outside that measurement.
 
 ## #3255-shaped cell
 

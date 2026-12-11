@@ -10,14 +10,16 @@ from bench.instruments.quick_card import cell_3255 as cell
 @pytest.mark.parametrize("leaves,prepared,promoted,short,fault,trigger", [
     (3, 4, 1, False, False, "fires"),
     (2, 4, 0, False, False, "does not fire"),
-    (0, 0, 1, False, False, "not applicable (this tree's defaults do not prepare)"),
+    (0, 0, 1, False, False, "not applicable (S-default prepared no leaves)"),
     (3, 4, 1, True, False, "too few passes"),
     (3, 4, 1, False, "exit", "run failed"),
+    (3, 4, 1, False, "verdict", "fires"),
     (3, 4, 1, False, "unpaired", "fires"),
 ])
 def test_synthetic_cell(tmp_path, monkeypatch, leaves, prepared, promoted, short, fault, trigger):
     tree, out = tmp_path / "tree", tmp_path / "out"
     calls = []
+    reach_end = {"out_of_reach": 1, "by_role": {"tool": 1}, "twins": 0, "ids": [23]}
 
     def run(command, *, check):
         dest = Path(command[-1])
@@ -36,21 +38,32 @@ def test_synthetic_cell(tmp_path, monkeypatch, leaves, prepared, promoted, short
         split = shape == "S"
         count = prepared if config == "default" else 4
         lines = [cell.reach.REJECTION + "reason=host_unit_split leaves=1",
-                 cell.reach.DETAIL + "tried=1:tool_group consumed=none"] if split else []
+                 cell.reach.DETAIL + "tried=1:tool_group consumed=none slice=11..20/20",
+                 cell.reach.REJECTION + "reason=unequal leaves=2",
+                 cell.reach.DETAIL + "slice=21..30/30"] if split else []
         data = {
-            "passes": [{"summary_calls": 1, "cycle": cycle, "refusal_lines": lines} for cycle in (1, 1, 2)],
+            "passes": [{"summary_calls": count, "cycle": cycle, "refusal_lines": lines}
+                       for count, cycle in zip((1, 0, 2), (1, 1, 2), strict=True)],
             "real_compactions": [0] * (3 if short and config == "prep" else 4),
             "preparation": {"prepared": count, "promoted": promoted if count else 0,
                             "rejected": {"a": 2, "b": 2} if count else {}, "wasted": int(bool(count))},
             "prepared_refusals": {"chains_by_reason": {"host_unit_split": int(split)},
                                   "leaves_by_reason": {"host_unit_split": leaves if split else int(config == "default" and leaves == 3)},
+                                  "chains": cell.reach.pair_chains(lines)["chains"],
                                   "signature_chains": int(split), "signature_leaves": int(split),
                                   "unpaired_details": int(fault == "unpaired" and dest.name == "noid-S-prep")},
             "reach_summary": {"end": 1, "max": 2}, "store": {"cold_bind_copies": 2},
         }
+        measured = reach_end | {"basis": "summary headers"}
+        if arm == "noid":
+            data["scenario"] = {"store_windows": [{"reach": {}}, {"reach": measured}, {
+                "screenshot_rows": [{"pair_rows": [[21, "assistant"], [22, "tool"]]}],
+            }]}
+        else:
+            data["store_windows"] = [{}, measured]
         dest.mkdir()
         (dest / ("card.json" if arm == "noid" else "history.json")).write_text(json.dumps(data))
-        return SimpleNamespace(returncode=0)
+        return SimpleNamespace(returncode=int(fault == "verdict" and dest.name == "noid-S-default"))
 
     monkeypatch.setattr(cell.subprocess, "run", run)
     monkeypatch.setattr(cell.subprocess, "check_output", lambda *_args, **_kwargs: "test-sha\n")
@@ -64,8 +77,16 @@ def test_synthetic_cell(tmp_path, monkeypatch, leaves, prepared, promoted, short
     assert md.endswith("P controls the rewrite cleanly only in cycle 1\n")
     assert "signature_waste_share (information only)" in md
     assert ("the two waste shares disagree about 0.5 on S-default: the reading goes to the maintainer" in md) == (leaves == 3 and not short)
-    assert ("the control does not isolate at default: P discards 1 host_unit_split leaves" in md) == (leaves == 3 and not short)
-    if fault:
+    for arm in ("noid", "id"):
+        reading = f"- {arm}: the control does not isolate at default: P discards 1 host_unit_split leaves"
+        assert (reading in md) == (leaves == 3 and not short)
+    assert all(md.index(line) < md.index("- noid trigger:") for line in md.splitlines()
+               if "control does not isolate" in line or "the two waste shares disagree" in line)
+    assert md.count("PC1's place: 11..20/20\n") == (1 if fault == "unpaired" else 2)
+    assert md.count("Screenshot pair store IDs: [[21, 22]]") == int(fault != "unpaired")
+    if fault == "verdict":
+        assert md.splitlines()[2] == "- exit 1 from noid-S-default (the run's own verdict)"
+    if fault in ("exit", "unpaired"):
         first = "run failed: S-default" if fault == "exit" else "instrument error: S-prep"
         assert md.splitlines()[2].startswith("- " + first)
     else:
@@ -75,10 +96,17 @@ def test_synthetic_cell(tmp_path, monkeypatch, leaves, prepared, promoted, short
         row = result["runs"]["S-default"]
         failed = fault == "exit" and arm == "noid"
         error = fault == "unpaired" and arm == "noid"
+        assert result["failed_runs"] == (["S-default"] if failed else [])
+        assert row["exit_code"] == int(arm == "noid" and fault in ("exit", "verdict"))
+        if not failed:
+            assert row["reach_end"] == reach_end and row["foreground_calls_per_pass"] == [1, 0, 2]
         control = result["positive_control"]
         assert (control if error else control["verdict"]) == ("instrument error" if error else "met" if promoted else "not met")
         if error:
-            assert result["runs"]["S-prep"]["waste_share"] == "instrument error"
+            instrument = result["runs"]["S-prep"]
+            assert instrument["unpaired_details"] == 1 and instrument["exit_code"] == 0
+            assert all(value == "instrument error" for key, value in instrument.items()
+                       if key not in ("exit_code", "unpaired_details"))
         if short or failed:
             status = "run failed" if failed else "too few passes"
             assert all(row[key] == status for key in cell.SHARES)

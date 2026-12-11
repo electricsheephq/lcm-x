@@ -244,7 +244,8 @@ def test_table_shows_smoke_limits_and_unbuilt_cells(clearing, limits, clearing_l
     card["scenario"].update(shape="kit")
     card["scenario"]["store_windows"][-1]["reach"] = {"basis": "all leaves"}
     new = table(card | {"config": "default-no-prep", "reach_summary": {"end": 1, "max": 2}})
-    assert "| At shipped defaults | shipped defaults, except LCM_BACKGROUND_LEAF_PREP_ENABLED=0 |" in new
+    assert ("| At shipped defaults | shipped defaults, except embeddings_enabled=False, database_path=lcm.db, "
+            "LCM_BACKGROUND_LEAF_PREP_ENABLED=0 |") in new
     assert "Kept in reach · out of reach at end 1, max 2 (all leaves) (seeded windows not measured)" in new
     assert "blocked seconds [0.215]; summary calls [4]; target per pass [no]" in rendered
     assert "target in one pass no; passes to reach target —;" in rendered
