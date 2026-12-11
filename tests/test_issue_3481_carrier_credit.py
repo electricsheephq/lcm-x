@@ -54,11 +54,12 @@ class Advance(NamedTuple):
 def make_engine(tmp_path, provider):
     instances = []
 
-    def make(*, depth=0, window=WINDOW):
+    def make(*, depth=0, window=WINDOW, background_leaf_prep_enabled=True):
         engine = _engine(
             tmp_path / str(len(instances)),
             window=window,
             depth_target_ratio=depth / window,
+            background_leaf_prep_enabled=background_leaf_prep_enabled,
             proactive_recall_enabled=False,
             survival_fit=False,
             embeddings_enabled=False,
