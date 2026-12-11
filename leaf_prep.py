@@ -1108,8 +1108,9 @@ _LEAF_PREP = _LeafPrep()
 
 
 def _merge_call_available(guard) -> bool:
-    # Keep at least one slot even when a one-call window rounds half down to zero.
-    return guard.remaining() > max(1, guard.max_calls // 2)
+    # Keep one call available for a leaf.
+    # Since #3443, the worker's guard no longer starts a back-off when it reaches the limit.
+    return guard.remaining() > 1
 
 
 class compress_in_flight:

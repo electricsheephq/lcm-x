@@ -1,0 +1,1 @@
+- Changed: Background merges can run when two calls remain, leaving one call for a leaf.

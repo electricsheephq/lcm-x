@@ -77,9 +77,12 @@ preparation off.
 
 When both `LCM_BACKGROUND_LEAF_PREP_ENABLED` and
 `LCM_BACKGROUND_MERGE_PREP_ENABLED` are on, turn ends that already enqueue a
-preparation job also plan summary merges. The worker runs the leaf step first.
-Merges use at most half the shared background call window, a merge call needs more than half of the limit left and at least two calls, so a limit of 1 allows none. The worker can prepare merges even when the leaf level rule prepares no
-leaves. A merge that returns a last-resort result is eligible again when its
+preparation job also plan summary merges.
+Leaves run first.
+Merge calls count against the same background call limit.
+A merge call needs at least two calls left, so one call always stays for a leaf
+and a limit of 1 allows no merge. The worker can prepare merges even when the
+leaf level rule prepares no leaves. A merge that returns a last-resort result is eligible again when its
 sources or summary route change. A threshold sweep can publish matching
 in-memory merges without a model call. A cached merge keeps its original focus
 hint.

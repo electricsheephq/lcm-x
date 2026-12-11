@@ -378,7 +378,7 @@ def test_merge_gates_after_leaf_step(make_engine, prep, worker, model, monkeypat
             monkeypatch.setattr(job.foreground_guard, "remaining", lambda: leaf_prep._MIN_FOREGROUND_SLOTS - 1)
         elif gate == "background-guard":
             guard = prep._guard(job)
-            assert guard.remaining() > guard.max_calls // 2
+            assert leaf_prep._merge_call_available(guard)
             monkeypatch.setattr(guard, "allows", lambda: False)
         elif gate == "call-slot":
             assert prep._call_slot.acquire(blocking=False)
@@ -444,8 +444,8 @@ def test_leaves_first_and_shared_limit(make_engine, worker, prep, model, caplog,
     assert prep.status()["prepared_merges"] == merge_count
 
 
-@pytest.mark.parametrize(("turns", "leaves", "merges"), [(0, 0, 4), (40, 3, 1)])
-def test_merge_keeps_half_of_eight_call_window(make_engine, worker, prep, model, turns, leaves, merges):
+@pytest.mark.parametrize(("turns", "leaves", "merges"), [(0, 0, 5), (40, 3, 4)])
+def test_merge_uses_available_calls_with_leaf_reserve(make_engine, worker, prep, model, turns, leaves, merges):
     engine = make_engine(summary_prefix_target_tokens=1)
     _add_nodes(engine, 10)
     history = _view(turns) if turns else []
@@ -454,14 +454,14 @@ def test_merge_keeps_half_of_eight_call_window(make_engine, worker, prep, model,
     job = worker(engine, history, start=False, current_tokens=39_500)
     assert len(job.merge_plan) == 4
     if not turns:
-        # A fifth fresh group would still have sources, but the worker must stop at the reserve.
+        # Include a fifth group with durable sources beyond the planner's four-group cap.
         fifth = tuple(leaf_prep._MergeSource(node.node_id, node.depth, node.summary, node.token_count)
                       for node in engine._summary_frontier_nodes()[-2:])
         assert not set(_ids(fifth)).intersection(node.node_id for group in job.merge_plan for node in group)
         job = replace(job, merge_plan=(*job.merge_plan, fifth))
     prep._prepare(job)
     assert [call[0] for call in model] == ["leaf"] * leaves + ["merge"] * merges
-    assert prep._guard(job).remaining() == 4
+    assert prep._guard(job).remaining() == 8 - leaves - merges
 
 
 @pytest.mark.parametrize("limit", [1, 2])
@@ -479,6 +479,77 @@ def test_merge_reserve_stops_escalated_attempts(make_engine, worker, prep, monke
     assert attempts == [MODEL] * (limit - 1)
     assert prep._guard(job).remaining() == 1
     assert prep.status()["failed"] == prep.status()["cached_merges"] == 0
+
+
+@pytest.mark.parametrize(
+    ("limit", "already_used", "merges"),
+    [
+        pytest.param(8, 5, 1, id="three-calls-left"),
+        pytest.param(8, 7, 0, id="one-call-left"),
+        pytest.param(1, 0, 0, id="limit-one"),
+        pytest.param(2, 0, 1, id="limit-two"),
+    ],
+)
+def test_planned_merge_respects_leaf_reserve(make_engine, worker, prep, model, limit, already_used, merges):
+    engine = make_engine(background_leaf_prep_max_calls=limit)
+    _add_nodes(engine, count=2)
+    job = worker(engine, start=False)
+    assert len(job.merge_plan) == 1
+    guard = prep._guard(job)
+    for _ in range(already_used):
+        assert guard.try_record_call()
+
+    prep._prepare(job)
+
+    assert [call[0] for call in model] == ["merge"] * merges
+    assert prep.status()["prepared_merges"] == merges
+    assert guard.remaining() == limit - already_used - merges
+
+
+def test_admitted_merge_cannot_retry_with_only_one_call_left(make_engine, worker, prep, monkeypatch):
+    engine = make_engine(background_leaf_prep_max_calls=8, summary_fallback_models=["fixture-fallback"])
+    _add_nodes(engine)
+    attempts = []
+
+    def no_summary(prompt, max_tokens, *, model, **kwargs):
+        attempts.append(model)
+        return ""
+
+    monkeypatch.setattr(escalation, "_invoke_summary_llm", no_summary)
+    job = worker(engine, start=False)
+    guard = prep._guard(job)
+    for _ in range(6):
+        assert guard.try_record_call()
+
+    prep._prepare(job)
+
+    assert attempts == [MODEL]
+    assert guard.remaining() == 1
+    assert prep.status()["failed"] == prep.status()["cached_merges"] == 0
+
+
+def test_admitted_merge_leaves_leaf_step_first_and_full_window_holds_job(make_engine, worker, prep, model):
+    engine = make_engine(background_leaf_prep_max_calls=8)
+    _add_nodes(engine)
+    history = _view(25)
+    engine.ingest(history)
+    job = worker(engine, history, start=False, current_tokens=38_500)
+    assert len(job.merge_plan) == 2
+    guard = prep._guard(job)
+    for _ in range(4):
+        assert guard.try_record_call()
+
+    prep._prepare(job)
+
+    assert [call[0] for call in model] == ["leaf", "leaf", "merge"]
+    assert prep.status()["held_by_spend_guard"] == 0
+    assert guard.remaining() == 1
+    assert guard.try_record_call()  # fill the reserved slot before another job
+    assert guard.remaining() == 0
+    prep._prepare(job)
+
+    assert [call[0] for call in model] == ["leaf", "leaf", "merge"]
+    assert prep.status()["held_by_spend_guard"] == 1
 
 
 def test_level_three_is_remembered_and_later_groups_continue(make_engine, worker, prep, monkeypatch):
