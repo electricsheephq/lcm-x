@@ -397,6 +397,8 @@ def build_in_subprocess(args, out):
         command.append("--p2-overlay")
     if args.p2_overlay_fault:
         command.append("--p2-overlay-fault")
+    if getattr(args, "system_row_predicate", False):
+        command.append("--system-row-predicate")
     if args.p2_baseline:
         command.append("--p2-baseline")
     subprocess.run(command, check=True)
@@ -601,6 +603,7 @@ def main(argv=None):
     parser.add_argument("--p2-shadow", action="store_true", help="compare P2 verdicts and check against a no-P2 run")
     parser.add_argument("--p2-overlay", action="store_true", help="compare P2 against its own resolved history")
     parser.add_argument("--p2-overlay-fault", action="store_true", help="inject failures in the overlay observer")
+    parser.add_argument("--system-row-predicate", action="store_true", help="exclude generated system rows in the overlay")
     parser.add_argument("--p2-baseline", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--turns", type=int, help=f"scored turns (default {scenario.TURNS})")
     parser.add_argument("--restart-after", help="restart after these turns, counting warm-up and scored turns "
@@ -669,7 +672,9 @@ def main(argv=None):
         args.stand_in_floor = 0.05
     if args.p2_overlay_fault and not args.p2_overlay:
         parser.error("--p2-overlay-fault requires --p2-overlay")
-    typed = overlay.Overlay(args.p2_overlay_fault) if args.p2_overlay else None
+    if args.system_row_predicate and not args.p2_overlay:
+        parser.error("--system-row-predicate requires --p2-overlay")
+    typed = overlay.Overlay(args.p2_overlay_fault, system_rows=args.system_row_predicate) if args.p2_overlay else None
     shadow = p2.Observation(args.p2_shadow) if args.p2_shadow or args.p2_baseline or typed else None
     if shadow:
         shadow.overlay = typed
@@ -684,7 +689,7 @@ def main(argv=None):
     if args.p2_shadow or typed:
         baseline = args.out / "p2-baseline"
         command = [sys.executable, "-B", "-m", "bench.instruments.quick_card.run"]
-        switches = ("--p2-shadow", "--p2-overlay", "--p2-overlay-fault")
+        switches = ("--p2-shadow", "--p2-overlay", "--p2-overlay-fault", "--system-row-predicate")
         command.extend(arg for arg in argv if not (arg.startswith("--") and any(flag.startswith(arg) for flag in switches)))
         command.extend(("--out", str(baseline), "--p2-baseline"))
         try:

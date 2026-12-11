@@ -123,6 +123,7 @@ The comparison uses synthetic host views without host UIDs.
 
 ## P2 overlay comparison
 
+Use `--system-row-predicate` with `--p2-overlay` to exclude generated system rows from the overlay view (default off).
 Add `--p2-overlay` to observe actual ingest calls, including any during session start,
 preflight, compaction and cold binds. Calls marked `no_view` by the engine are excluded.
 The observer keeps the last two resolved ingest vectors and the last two compaction
@@ -145,3 +146,20 @@ against the unobserved engine, including with `--p2-overlay-fault`. The syntheti
 adds timestamps to most fresh user, assistant and tool rows, and the classifier reads
 those timestamps. The cold-rebuilt list drops timestamps from assistant and tool rows.
 Live-host behavior and the effects of applying the write plan require separate evidence.
+
+## #3466 cold deliveries
+
+`python -B -m bench.instruments.quick_card.run_cases --tree "$TREE" --out "$OUT" --cases all`
+runs the synthetic occurrence probes. Each case cold-binds a fresh engine to a store left open
+without a session-end flush. The card reports new-row loss and replay copies separately by ID mode.
+It splits each loss by whether an equal product row digest exists in the same session and checks
+the new user row's stored host timestamp in stamped cases. KEYED means the row carries a host key
+(a timestamp or a `message_uid`), not that the keys were proven different or that the engine could
+use them: in uid mode `shadow`, the default, the engine does not recognise rows by `message_uid`, so
+read KEYED beside the cell's id mode. UNKEYED is the M2 limit.
+The overlay reads the classifier without applying its plan. Neutrality compares checkpoints,
+final stored rows (payload files by content without `created_at`, lineage keys by structure),
+host UID bindings and engine scores across the active, disabled and faulted runs. It requires no
+observer errors in the active run and at least one in the faulted run. It does not compare ledger
+tables or the ingest cursor. An engine content-level loss stops the matrix after neutrality is
+recorded. `--allow-engine-loss` is for the withdrawn-alias control.
