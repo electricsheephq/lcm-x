@@ -50,6 +50,8 @@ _THRESHOLDS = {
 
 _CITATION = re.compile(r"\(#([0-9]+)\)")
 _DATE = re.compile(r"\b(?:until|through|ends|ended)\s+(?:on\s+)?([0-9]{4}-[0-9]{2}-[0-9]{2})\b", re.I)
+_DATE_CLAUSE_BREAK = re.compile(r"[,;:(]| - ")
+_DATE_SUBORDINATOR = re.compile(r"\b(?:after|once|when|since|before|if|unless)\b", re.I)
 _BULLET = re.compile(r"^(\s*)(?:[-*+] |[0-9]+[.)] )")
 _SENTENCE = re.compile(r"[.!?](?:\s+\(#[0-9]+\))*(?P<separator>\s+)(?!\s|\(#[0-9]+\))")
 
@@ -74,11 +76,14 @@ class Candidate:
 
     def end_date(self) -> date | None:
         dates = []
-        for value in _DATE.findall(self.text):
-            try:
-                dates.append(date.fromisoformat(value))
-            except ValueError:
-                continue
+        for clause in _DATE_CLAUSE_BREAK.split(self.text):
+            subordinate = _DATE_SUBORDINATOR.search(clause)
+            end = subordinate.start() if subordinate else len(clause)
+            for match in _DATE.finditer(clause, 0, end):
+                try:
+                    dates.append(date.fromisoformat(match[1]))
+                except ValueError:
+                    continue
         return max(dates, default=None)
 
 

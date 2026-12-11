@@ -749,8 +749,11 @@ file-backed compaction publishes summaries. The background worker reads the summ
 advisory findings. Each compaction's new leaf summaries are evidence for the cited items in
 summaries that were live just before that compaction published. A pass that publishes only merges
 checks dates. A rule with an explicit end date can expire after that day ends in
-`LCM_SUMMARY_TIME_ZONE` (default UTC). Compaction, recalled context, and stored rows continue to
-use their existing content.
+`LCM_SUMMARY_TIME_ZONE` (default UTC). The date must bound the rule itself. Within a clause,
+a date following `after`, `once`, `when`, `since`, `before`, `if`, or `unless` leaves the rule
+eligible for the judge. A comma, semicolon, colon, opening parenthesis, or spaced hyphen starts
+a new clause for this check. Compaction, recalled context, and stored rows continue to use their
+existing content.
 
 With no `LCM_RULE_CHECK_MODEL`, the checker makes zero model calls. It records explicitly expired
 dates and emits each candidate once per text hash. Set an explicit model to use Hermes's auxiliary
@@ -811,7 +814,10 @@ hash. The other verdicts (`queued`, `uncertain`, and `ended_by_date`) are dedupl
 node ID, text hash, verdict, and evidence node ID. Run counts describe the work in that run.
 Check the reason and failed-batch count before interpreting the findings. Platforms without
 file locking record a `locking_unavailable` run and skip checking.
-When enabled, engine status exposes `rule_check` with the last run time, reason, counts, and error type.
+When the queue is full, the engine keeps up to 16 refused publication batches per conversation in
+memory and offers them in order before the next publishing compaction's batch. Engine status
+exposes `rule_check` with the last run time, reason, counts, error type, and
+`dropped_publication_batches`, the number of oldest batches evicted by that cap.
 
 ### Summary circuit breaker
 

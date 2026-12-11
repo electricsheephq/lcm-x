@@ -3627,8 +3627,16 @@ class LCMEngine(
                         run_rule_check(checker, database, session_id, batches, model, timeout, requests,
                                        summary_time_zone)
 
-                    job = maintenance_scheduler.RuleCheckJob(profile_bound(maintain), [node_ids])
-                    scheduler.schedule((str(database), session_id), job, owner=checker, handoff=True)
+                    key = (str(database), session_id)
+                    batches = [*checker.retained_publications.get(key, ()), node_ids]
+                    job = maintenance_scheduler.RuleCheckJob(profile_bound(maintain), deque(batches))
+                    if scheduler.schedule(key, job, owner=checker, handoff=True):
+                        checker.retained_publications.pop(key, None)
+                    else:
+                        cap = maintenance_scheduler.RULE_CHECK_MAX_RETAINED_BATCHES
+                        if len(batches) > cap:
+                            checker.dropped_publication_batches += len(batches) - cap
+                        checker.retained_publications[key] = batches[-cap:]
         except Exception as exc:
             logger.warning("LCM could not schedule the rule checker (%s)", type(exc).__name__)
 
@@ -7076,7 +7084,10 @@ class LCMEngine(
             latest = checker.status if checker is not None else {
                 "last_run_at": None, "counts": {}, "last_error_type": None,
             }
-            status["rule_check"] = {**latest, "counts": dict(latest["counts"])}
+            status["rule_check"] = {
+                **latest, "counts": dict(latest["counts"]),
+                "dropped_publication_batches": checker.dropped_publication_batches if checker is not None else 0,
+            }
         sidecar_failure_count, last_sidecar_failure_at = self._sidecar_recovery_failures
         if sidecar_failure_count:
             status["sidecar_recovery_failure_count"] = sidecar_failure_count
@@ -15138,6 +15149,7 @@ class LCMEngine(
         self._discard_prepared_leaves()
         self._retire_embedding_maintenance(wait=True)
         if (checker := getattr(self, "_rule_checker", None)) is not None:
+            checker.retained_publications.clear()
             checker.stop.set()
             scheduler = maintenance_scheduler._RULE_CHECK_SCHEDULER
             if scheduler is not None:

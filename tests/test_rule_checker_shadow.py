@@ -99,17 +99,18 @@ def _verdicts(records, verdict):
     return [record for record in records if record.get("verdict") == verdict]
 
 
+def _checker_threads():
+    return {thread for thread in threading.enumerate() if thread.name.startswith("lcm-rule-check")}
+
+
 def test_off_means_off(tmp_path, monkeypatch, fake_aux):
     monkeypatch.setattr(maintenance_scheduler, "_RULE_CHECK_SCHEDULER", None)
-    def worker_names():
-        return {thread.ident for thread in threading.enumerate() if thread.name.startswith("lcm-rule-check")}
-
-    before = worker_names()
+    before = _checker_threads()
     case = next(case for case in traces.SCENARIOS if case.name == "selection-pressure-sweep")
     golden = json.loads(traces.GOLDEN.read_text())[case.name]
     assert traces.observe(case, tmp_path) == golden
     assert maintenance_scheduler._RULE_CHECK_SCHEDULER is None
-    assert worker_names() == before
+    assert _checker_threads() <= before
     assert not list(tmp_path.rglob("lcm-rule-check"))
     assert not fake_aux[1]
     with engine_context(tmp_path / "status") as engine:
@@ -380,6 +381,47 @@ def test_invalid_date_does_not_hide_valid_dates(store, tmp_path):
     _run(store, [new], model="")
     [ended] = _verdicts(_records(tmp_path), "ended_by_date")
     assert ended["node_id"] == old
+
+
+def test_only_dates_that_end_the_rule_skip_the_judge(store, tmp_path, monkeypatch, fake_aux):
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz):
+            return datetime(2026, 3, 3, 12, tzinfo=timezone.utc).astimezone(tz)
+
+    monkeypatch.setattr(checker, "datetime", Clock)
+    candidates = [
+        "Retain audit logs after the support period ends on 2026-03-02 (#13).",
+        "After the freeze ends on 2026-03-02, resume pings (#5).",
+        "When the trial ends on 2026-03-02 cancel the subscription (#6).",
+        "Keep the notice once the review ends on 2026-03-02 (#14).",
+        "Keep the notice SINCE the trial ended on 2026-03-02 (#15).",
+        "Send a reminder before the acceptance period ends on 2026-03-02 (#16).",
+        "Renew if the waiver ends on 2026-03-02 (#17).",
+        "Keep the hold unless the trial ends on 2026-03-02 (#18).",
+    ]
+    ended = [
+        "No pings until 2026-03-02 (#7).",
+        "Quiet hours through 2026-03-02, after which pings resume (#8).",
+        "The freeze ended on 2026-03-02 (#9).",
+        "After the trial ends on 2026-04-02, no pings until 2026-03-02 (#10).",
+    ]
+    for text in candidates + ended:
+        _node(store, text)
+    new = _node(store, EVENT)
+    _run(store, [new], model="")
+    records = _records(tmp_path)
+    assert [record["text"] for record in _verdicts(records, "ended_by_date")] == ended
+    assert [record["text"] for record in _verdicts(records, "candidate")] == candidates + ended
+
+    def respond(data):
+        assert data["rule_items"] == candidates
+        return json.dumps([_reply(evidence=None, same=0.1, finished=0.1) for _ in candidates])
+
+    calls = _install_reply(fake_aux, respond)
+    _run(store, [new])
+    assert len(calls) == 1
+    assert _records(tmp_path)[-1]["reason"] is None
 
 
 def test_standing_rule_does_not_queue_when_related_one_off_finishes(store, tmp_path, fake_aux):
@@ -788,7 +830,7 @@ def test_compaction_uses_only_an_allowed_checker_route(
 ):
     monkeypatch.setattr(model_routing, "_provider_route_is_resolvable", {"p", "q"}.__contains__)
     monkeypatch.setattr(maintenance_scheduler, "_RULE_CHECK_SCHEDULER", None)
-    threads = {t.ident for t in threading.enumerate() if t.name.startswith("lcm-rule-check")}
+    threads = _checker_threads()
     calls = _install_reply(fake_aux, lambda data: json.dumps([
         _reply(evidence=None, same=0.1, finished=0.1) for _ in data["rule_items"]
     ]))
@@ -819,7 +861,7 @@ def test_compaction_uses_only_an_allowed_checker_route(
         assert caplog.text.count("LCM rule checker is off") == int(refusal is not None)
         assert bool(calls) is (bool(model) and refusal is None)
         if refusal:
-            assert {t.ident for t in threading.enumerate() if t.name.startswith("lcm-rule-check")} == threads
+            assert _checker_threads() <= threads
             assert not (tmp_path / "lcm-rule-check").exists()
         elif not model:
             assert _verdicts(_records(tmp_path), "candidate")
@@ -919,6 +961,83 @@ def test_replaced_waiting_job_keeps_all_published_nodes(store, monkeypatch, acti
     finally:
         release.set()
         assert scheduler.quiesce(2)
+
+
+@pytest.fixture
+def full_checker_queue(monkeypatch):
+    scheduler = maintenance_scheduler._RollupMaintenanceScheduler(
+        max_pending_jobs=1, kind="rule check", thread_name="lcm-rule-check-test", replace_pending=True,
+    )
+    monkeypatch.setattr(maintenance_scheduler, "_RULE_CHECK_SCHEDULER", scheduler)
+    active, release = threading.Event(), threading.Event()
+    blocker, waiting = ("store", "blocker"), ("store", "waiting")
+
+    def block():
+        active.set()
+        assert release.wait(10)
+
+    try:
+        assert scheduler.schedule(blocker, block)
+        assert active.wait(2)
+        assert scheduler.schedule(waiting, lambda: None)
+
+        def make_room():
+            release.set()
+            assert scheduler.drain({blocker, waiting}, timeout=2)
+
+        yield make_room
+    finally:
+        release.set()
+        assert scheduler.quiesce(2)
+
+
+def test_full_queue_retries_at_the_next_publishing_compaction(tmp_path, monkeypatch, full_checker_queue):
+    seen = []
+    monkeypatch.setattr(checker, "run_rule_check", lambda _s, _db, _sid, batches, *_: seen.extend(batches))
+    first_batch = []
+
+    def between(engine):
+        first_batch.extend(row[0] for row in engine._dag.connection.execute(
+            "SELECT node_id FROM summary_nodes WHERE session_id = ? ORDER BY node_id", (SESSION,),
+        ).fetchall()[1:])  # The first row is the seed, which predates both compactions.
+        assert first_batch
+        assert not seen
+        full_checker_queue()
+
+    _, _, rows, _ = _observe_compactions(tmp_path, monkeypatch, True, between, _drain, model="")
+    assert seen == [first_batch, [row[0] for row in rows if row[0] > first_batch[-1]]]
+
+
+@pytest.mark.parametrize("shutdown", [False, True])
+def test_full_queue_keeps_only_the_last_16_batches(store, monkeypatch, full_checker_queue, shutdown):
+    store._config.rule_check_enabled = True
+    seen = []
+    monkeypatch.setattr(checker, "run_rule_check", lambda _s, _db, _sid, batches, *_: seen.extend(batches))
+    database = store._dag.db_path
+
+    def publish(session, batch):
+        store._rollup_compaction.rule_check_publications = {(database, session): batch}
+        store._schedule_rule_check()
+
+    for node_id in range(1, 19):
+        publish(SESSION, [node_id])
+    assert not seen
+    assert store.get_status()["rule_check"]["dropped_publication_batches"] == 2
+    if shutdown:
+        started = time.monotonic()
+        store.shutdown()
+        assert time.monotonic() - started < 5
+        assert not store._rule_checker.retained_publications
+        assert not seen
+    else:
+        full_checker_queue()
+        publish("other-session", [20])
+        _drain(store)
+        assert seen == [[20]]
+        publish(SESSION, [19])
+        _drain(store)
+        assert seen == [[20], *[[node_id] for node_id in range(3, 20)]]
+        assert store.get_status()["rule_check"]["dropped_publication_batches"] == 2
 
 
 def test_judges_only_the_published_evidence_and_live_older_chain(store, fake_aux, tmp_path):

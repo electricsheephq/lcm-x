@@ -18,16 +18,16 @@ logger = logging.getLogger(f"{__package__}.engine" if __package__ else "engine")
 @dataclass
 class RuleCheckJob:
     run: Callable[[list[list[int]]], None]
-    publications: list[list[int]]
+    publications: deque[list[int]]
 
     def keep_waiting_publications(self, waiting: Callable[[], None] | None) -> None:
         if isinstance(waiting, RuleCheckJob):
             # Share the waiting batches with the other owners eligible for handoff.
-            waiting.publications.append(self.publications[0])
+            waiting.publications.extend(self.publications)
             self.publications = waiting.publications
 
     def __call__(self) -> None:
-        self.run(self.publications)
+        self.run(list(self.publications))
 
 
 class _RollupMaintenanceScheduler:
@@ -436,6 +436,7 @@ class _RollupMaintenanceScheduler:
 
 
 RULE_CHECK_DRAIN_TIMEOUT_S = 2.0
+RULE_CHECK_MAX_RETAINED_BATCHES = 16
 
 
 @dataclass(eq=False)
@@ -444,6 +445,9 @@ class RuleCheckState:
     status: dict = field(default_factory=lambda: {"last_run_at": None, "counts": {}, "last_error_type": None})
     failures: int = 0
     paused_until: float = 0.0
+    # Scheduling and shutdown own these fields. The worker only updates run status.
+    retained_publications: dict[tuple[str, str], list[list[int]]] = field(default_factory=dict)
+    dropped_publication_batches: int = 0
 
 
 _RULE_CHECK_SCHEDULER: _RollupMaintenanceScheduler | None = None
