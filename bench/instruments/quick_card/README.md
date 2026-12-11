@@ -145,3 +145,12 @@ against the unobserved engine, including with `--p2-overlay-fault`. The syntheti
 adds timestamps to most fresh user, assistant and tool rows, and the classifier reads
 those timestamps. The cold-rebuilt list drops timestamps from assistant and tool rows.
 Live-host behavior and the effects of applying the write plan require separate evidence.
+
+## #3466 cold deliveries
+
+`python -B -m bench.instruments.quick_card.run_cases --tree "$TREE" --out "$OUT" --cases all`
+runs the synthetic occurrence probes. Each case cold-binds a fresh engine to a store left open
+without a session-end flush. The card reports new-row loss and replay copies separately by ID mode.
+The overlay reads the classifier without applying its plan. Neutrality compares row keys and pass
+records with the overlay active, disabled and faulted. These ingest-only probes have no compaction
+passes. An engine loss stops the matrix. `--allow-engine-loss` is for the withdrawn-alias control.
