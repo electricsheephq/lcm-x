@@ -48,6 +48,7 @@ def drive(case, mode, root, modules, kit, observer):
                 receipts.append((inserted, stored))
                 if phase == "cold":
                     mapped = engine._get_store_id_map_for_messages(delivered, exclude_store_ids=set(inserted.values()))
+                    incoming_keys, stored_keys = truth.content_identities(engine, messages, stored)
             finally:
                 engine._store.close()  # No session-end or pending-tail flush.
     (original, before), (inserted, after) = receipts
@@ -56,13 +57,23 @@ def drive(case, mode, root, modules, kit, observer):
     expected = truth.expected(case, first, cold, original, before)
     bound = {i: mapped[id(row)] for i, row in enumerate(delivered)
              if i not in inserted and mapped.get(id(row)) in before}
-    result = {"engine": truth.score(expected, inserted, bound)}
+    engine_keys = set(stored_keys.values())
+    engine_copies = {i for i, key in enumerate(incoming_keys) if key in engine_keys}
+    result = {"engine": truth.score(expected, inserted, bound, engine_copies)}
+    if case.name.endswith("-stamped"):
+        new_user = next(i for i, row in enumerate(cold) if case.script[i] is None and row["role"] == "user")
+        prior_stamp = next(row["observed_at"] for row in before.values() if row["role"] == "user")
+        new_stamp = after.get(inserted.get(new_user), {}).get("observed_at")
+        result["host_time"] = {"phase1_observed_at": prior_stamp, "expected": cold[new_user]["timestamp"],
+                               "new_observed_at": new_stamp, "preserved": new_stamp == cold[new_user]["timestamp"]}
     if observer and hasattr(observer, "rows"):
         rows = observer.rows
         assert len(rows) == len(expected)
         writes = {i: f"new-{i}" for i, row in enumerate(rows) if row["verdict"] == "new"}
         binds = {i: row["store_id"] for i, row in enumerate(rows) if row["store_id"] is not None}
-        result["p2"] = truth.score(expected, writes, binds) | {"verdicts": dict(Counter(r["verdict"] for r in rows)),
+        candidate_keys = {stored_keys[store_id] for store_id in before} | {incoming_keys[i] for i in writes}
+        candidate_copies = {i for i, key in enumerate(incoming_keys) if key in candidate_keys}
+        result["p2"] = truth.score(expected, writes, binds, candidate_copies) | {"verdicts": dict(Counter(r["verdict"] for r in rows)),
             "readings": rows, "rank5": [i for i, row in enumerate(rows) if row["evidence"] == "rank5"
                                       and cold[i]["role"] == "user" and cold[i].get("timestamp") is None
                                       and (before.get(row["store_id"]) or {}).get("observed_at") is not None]}
@@ -72,14 +83,17 @@ def drive(case, mode, root, modules, kit, observer):
 
 
 def table(rows):
-    lines = ["| Case | Size (bytes) | ID mode | Engine B1/B2 | P2 new/skip/replay | P2 B1/B2 | B3 | Rank 5 |",
-             "| --- | ---: | --- | --- | --- | --- | --- | --- |"]
+    lines = ["| Case | Size (bytes) | ID mode | Engine B1 (occurrence/content) / B2 | P2 new/skip/replay | "
+             "P2 B1/B2 | B3 | Rank 5 | New user host time preserved |",
+             "| --- | ---: | --- | --- | --- | --- | --- | --- | --- |"]
     for row in rows:
         engine, candidate = row["engine"], row.get("p2", {})
         verdicts = "/".join(str(candidate["verdicts"].get(v, 0)) for v in p2.VERDICTS) if candidate else "—"
-        lines.append(f'| {row["case"]} | {row["size"] or "—"} | {row["id_mode"]} | {engine["B1"]}/{engine["B2"]} | '
+        split = f'{engine["B1"]} ({engine["B1_occurrence_only"]}/{engine["B1_content_level"]}) / {engine["B2"]}'
+        lines.append(f'| {row["case"]} | {row["size"] or "—"} | {row["id_mode"]} | {split} | '
                      f'{verdicts} | {candidate.get("B1", "—")}/{candidate.get("B2", "—")} | '
-                     f'{row.get("B3", "—")} | {candidate.get("rank5") or "—"} |')
+                     f'{row.get("B3", "—")} | {candidate.get("rank5") or "—"} | '
+                     f'{row.get("host_time", {}).get("preserved", "—")} |')
     return "\n".join(lines) + "\n"
 
 
@@ -113,7 +127,7 @@ def main(argv=None):
             os.environ["LCM_HOST_MESSAGE_UID"] = uid
             root = out / name / mode
             result, active = drive(case, mode, root / "on", modules, kit, Reading(uid_mode=uid))
-            stopped = result["engine"]["B1"] > 0 and not args.allow_engine_loss
+            stopped = result["engine"]["B1_content_level"] > 0 and not args.allow_engine_loss
             if not stopped:
                 _, baseline = drive(case, mode, root / "off", modules, kit, None)
                 fault, failing = drive(case, mode, root / "failing", modules, kit, Reading(True, uid_mode=uid))

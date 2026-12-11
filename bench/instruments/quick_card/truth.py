@@ -24,13 +24,38 @@ def expected(case, first, cold, inserted, stored):
     return [inserted.get(source) for source in case.script]
 
 
-def score(truth, writes, bindings):
+def content_identities(engine, incoming, stored):
+    """Use the product digest on original input and actual stored payloads."""
+    digest = import_module("hermes_lcm.ingest_ledger").identity_digest
+    externalize = import_module("hermes_lcm.externalize")
+    salt = engine._store.ingest_ledger_salt()
+    stored_keys = {}
+    for store_id, row in stored.items():
+        # Expand externalization only. A replay alias is not a content copy.
+        content = engine._restore_ingest_payload_placeholders_in_content_identity(
+            row["content"], session_id=row["session_id"],
+        )
+        if ref := externalize.extract_externalized_ref(content):
+            payload = externalize.load_externalized_payload(
+                ref, config=engine._config, hermes_home=engine._hermes_home,
+            )
+            if payload is not None and isinstance(payload.get("content"), str):
+                content = payload["content"]
+        stored_keys[store_id] = digest(salt, row | {"content": content})
+    return [digest(salt, row) for row in incoming], stored_keys
+
+
+def score(truth, writes, bindings, content_copies=()):
     rows = []
     for i, expected_id in enumerate(truth):
         stored_id, bound_id = writes.get(i), bindings.get(i)
         rows.append({"index": i, "expected": expected_id, "written": stored_id, "bound": bound_id,
                      "outcome": "new" if stored_id is not None else "bound" if bound_id is not None else "unstored"})
-    return {"B1": sum(row["expected"] is None and row["written"] is None for row in rows),
+        if expected_id is None and stored_id is None:
+            rows[-1]["B1_class"] = "OCCURRENCE-ONLY" if i in content_copies else "CONTENT-LEVEL"
+    occurrence = sum(row.get("B1_class") == "OCCURRENCE-ONLY" for row in rows)
+    content = sum(row.get("B1_class") == "CONTENT-LEVEL" for row in rows)
+    return {"B1": occurrence + content, "B1_occurrence_only": occurrence, "B1_content_level": content,
             "B2": sum(row["expected"] is not None and row["written"] is not None for row in rows),
             "wrong_bindings": [r["index"] for r in rows if r["bound"] is not None and r["bound"] != r["expected"]],
             "rows": rows}
