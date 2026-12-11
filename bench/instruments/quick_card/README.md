@@ -59,6 +59,11 @@ tool outputs but keeps every timestamp; `--same-reply` makes every final reply `
 starts the first host view with one system row. With any of them the JSON adds `real_compactions`
 (the turns whose pass stored a summary), `restarts` and, for `--leading-system`, each pass's and restart's head role and system-row index.
 
+`--id-mode shadow-keep|shadow-fresh|on-keep|on-fresh` adds host message IDs and sets the matching
+product UID mode. A durable-text screenshot replay retains its ID with `keep` and receives a new
+one with `fresh`. The seeded `kit` shape cannot use host IDs. `--in-place-boundary` sends a compression
+boundary before each driven cold restart and records the count of boundaries the engine kept.
+
 `default` leaves preparation off and uses the shipped threshold. `prep` enables background preparation
 with a 0.666 trigger and a 0.165 depth target. Both set isolated store and externalization paths and
 disable embeddings. `card.json` records the effective configuration, overrides, resolved token
