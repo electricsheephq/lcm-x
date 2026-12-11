@@ -68,8 +68,7 @@ def host_clearing(kit, reconcile):
     }}
 
 
-def restart_view(kit, view, *, shape_name, screenshot_turns=(), form="kit", id_mode=None,
-                 drop_assistant_after_screenshot=False):
+def restart_view(kit, view, *, shape_name, screenshot_turns=(), form="kit", id_mode=None):
     if form == "unchanged":
         reloaded = copy.deepcopy(view)
     elif form == "stamped-cleared":
@@ -97,16 +96,6 @@ def restart_view(kit, view, *, shape_name, screenshot_turns=(), form="kit", id_m
         item["form"] == SCREENSHOT_REPLAY[shape_name] for item in forms
     ):
         raise SystemExit(f"{shape_name}: restart replayed no uncleared screenshot with default turns {SCREENSHOT_TURNS}")
-    if drop_assistant_after_screenshot:
-        replayed = {item["call_id"] for item in forms if item["form"] != "cleared placeholder"}
-        kept, pending = [], False
-        for row in reloaded:
-            if pending and row["role"] == "assistant" and not row.get("tool_calls"):
-                pending = False
-                continue
-            pending = pending or row.get("tool_call_id") in replayed
-            kept.append(row)
-        reloaded = kept
     return reloaded, forms
 
 
