@@ -300,6 +300,13 @@ def test_screenshot_shapes_refuse_restart_options(monkeypatch, tmp_path, argv):
         parsed(monkeypatch, tmp_path, *argv)
 
 
+def test_system_row_predicate_requires_the_overlay(monkeypatch, tmp_path, capsys):
+    # Only the overlay reads the predicate, so the flag alone must not run a card that silently ignores it.
+    with pytest.raises(SystemExit, match="2"):
+        parsed(monkeypatch, tmp_path, "--system-row-predicate")
+    assert "--system-row-predicate requires --p2-overlay" in capsys.readouterr().err
+
+
 @pytest.mark.parametrize("shape_name", scenario.SCREENSHOT_REPLAY)
 def test_screenshot_shapes_require_kit_clearing(monkeypatch, tmp_path, capsys, shape_name):
     argv = ("--shape", shape_name)

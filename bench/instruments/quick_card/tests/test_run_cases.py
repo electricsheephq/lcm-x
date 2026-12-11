@@ -1,8 +1,10 @@
 import json
 import os
 import sqlite3
+import sys
 from contextlib import closing
-from types import SimpleNamespace
+from importlib import import_module
+from types import ModuleType, SimpleNamespace
 
 import pytest
 
@@ -44,6 +46,37 @@ def test_default_overlay_omits_system_row_predicate():
     observer = overlay.Overlay()
     observer.classifier = SimpleNamespace(build_view=lambda *_, **kwargs: kwargs)
     assert "never_stored" not in observer.build_view(b"salt", [], None)
+
+
+@pytest.fixture
+def product_engine():
+    # Load the product engine under its own package name, as the overlay tests load the codec, then remove the
+    # modules this adds under that name or for the host's base class, so other tests keep their own imports.
+    name = "_quick_card_predicate_tree"
+    before = set(sys.modules)
+    package = ModuleType(name)
+    package.__path__ = [str(overlay.rt.REPO)]
+    sys.modules[name] = package
+    try:
+        import_module("benchmarking.standalone").ensure_agent_context_engine_importable()
+        engine_class = import_module(f"{name}.engine").LCMEngine
+        # For system rows the rule reads no engine state (bound=False), so no __init__ is needed.
+        yield engine_class.__new__(engine_class)
+    finally:
+        for module in set(sys.modules) - before:
+            if module.split(".")[0] in (name, "agent"):
+                del sys.modules[module]
+
+
+def test_system_row_predicate_uses_the_engine_scaffold_rule(product_engine):
+    prompt = "You are a helpful assistant."
+    note = ("[Note: This conversation uses Lossless Context Management (LCM). "
+            "Earlier turns have been compacted into hierarchical summaries below.]")
+    notice = prompt + "\n\n[LCM survival fit: 3 earlier turns are summarized]"
+    assert not overlay.never_stored_system(product_engine, {"role": "system", "content": prompt})
+    assert overlay.never_stored_system(product_engine, {"role": "system", "content": note})
+    assert overlay.never_stored_system(product_engine, {"role": "system", "content": notice})
+    assert not overlay.never_stored_system(product_engine, {"role": "user", "content": note})
 
 
 @pytest.mark.parametrize("second, equal", [(b"same", True), (b"different", False), (None, False)])

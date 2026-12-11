@@ -672,6 +672,8 @@ def main(argv=None):
         args.stand_in_floor = 0.05
     if args.p2_overlay_fault and not args.p2_overlay:
         parser.error("--p2-overlay-fault requires --p2-overlay")
+    if args.system_row_predicate and not args.p2_overlay:
+        parser.error("--system-row-predicate requires --p2-overlay")
     typed = overlay.Overlay(args.p2_overlay_fault, system_rows=args.system_row_predicate) if args.p2_overlay else None
     shadow = p2.Observation(args.p2_shadow) if args.p2_shadow or args.p2_baseline or typed else None
     if shadow:
