@@ -1516,3 +1516,39 @@ def test_r5_reconcile_metadata_change_does_not_rewrite_prepared_rows(
     assert engine._message_replay_identity(changed[index]) != (
         engine._message_replay_identity(before[index], stored_row=True)
     )
+
+
+def test_worker_rescues_merge_append_as_one_unit(tmp_path, monkeypatch, capsys):
+    from hermes_lcm import engine as engine_module
+
+    requests = []
+
+    def summarize(**kwargs):
+        requests.append(kwargs["text"])
+        if len(requests) == 1:
+            kwargs["provenance"]["context_length_error"] = True
+            return "Shortened.", 3
+        return SUMMARY, 1
+
+    monkeypatch.setattr(engine_module, "summarize_with_escalation", summarize)
+    instance = _engine(tmp_path, window=200_000, leaf_chunk_tokens=24_000, summary_input_stamps=True)
+    original = " evidence" * 2500
+    view = [
+        {"role": "user", "content": original},
+        {"role": "user", "content": original + "\n\nAdded detail."},
+        {"role": "user", "content": " separate" * 8000},
+        {"role": "user", "content": "Fresh request."},
+        {"role": "assistant", "content": "Fresh reply."},
+    ]
+    try:
+        _turn_end(instance, view, tokens_now=instance.threshold_tokens)
+        chain = leaf_prep.ready_chain(instance._store.db_path, "conv", 0)
+        covered = [leaf.covered_store_ids for leaf in chain]
+        request_rows = [text.count(" · USER]: ") for text in requests]
+        with capsys.disabled():
+            print(f"worker refusal: request rows={request_rows}, prepared={covered}")
+        assert request_rows[:2] == [2, 2]
+        assert tokens.count_tokens(requests[1]) < tokens.count_tokens(requests[0])
+        assert covered[0] == (1, 2)
+    finally:
+        instance.shutdown()

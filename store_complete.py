@@ -580,7 +580,10 @@ class StoreCompleteMixin:
         def lifted_budget():
             cap = self._context_aware_leaf_cap()
             if cap is not None and stamped:
-                cap = stamped_leaf_transcript_cap(self._config, cap)
+                cache = self._active_leaf_budget_cache()
+                cap = stamped_leaf_transcript_cap(
+                    self._config, cap, focus_topic=cache.focus_topic if cache is not None else None,
+                )
             return cap or max(budget, 1) * _SCAN_EXTEND
 
         def position(message, ids=None) -> int:

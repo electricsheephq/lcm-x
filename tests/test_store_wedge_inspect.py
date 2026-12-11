@@ -511,3 +511,16 @@ def test_cli_emits_fixed_errors_without_payload_or_paths(tmp_path, capsys):
     code = inspector.main(["inspect", "--copy", str(tmp_path / "missing"), "--session-id", "private-scope",
                            "--conversation-id", "private-conversation", "--effective-config", str(bad), "--json"])
     assert code == 2 and capsys.readouterr().out == '{"error": "invalid_input"}\n'
+
+
+def test_stamped_capture_has_the_same_read_only_analysis(tmp_path, capsys):
+    messages = _messages()
+    path = _copy(tmp_path, messages)
+    inputs = _inputs(path, messages, leaf_chunk_tokens=1)
+    plain = _inspect(path, **inputs)
+    inputs["effective_config"]["lcm_config"]["summary_input_stamps"] = True
+    inputs["view_snapshot"]["effective_config"]["lcm_config"]["summary_input_stamps"] = True
+    stamped = _inspect(path, **inputs)
+    with capsys.disabled():
+        print(f"inspector: stamps off={plain['view_state']}, on={stamped.get('evidence_code', stamped['view_state'])}")
+    assert plain["healthy"] and stamped == plain

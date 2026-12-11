@@ -16,7 +16,6 @@ import re
 import sqlite3
 import threading
 import time
-import unicodedata
 import uuid
 from bisect import bisect_left, bisect_right
 from collections import Counter, defaultdict, deque
@@ -96,6 +95,7 @@ from .summary_stamps import (
     leaf_input_label,
     leaf_policy_context,
     origin_tags_enabled,
+    quote_summary_label_lines as _quote_summary_label_lines,
     record_summary_dates,
     stamp_label,
     stamped_leaf_cost,
@@ -469,6 +469,8 @@ def _next_leaf_rescue_chunk_for(
     current_chunk: List[Dict[str, Any]],
     current_source_tokens: int,
     final: bool = False,
+    *,
+    boundary: Callable[[list, int], bool] | None = None,
 ) -> List[Dict[str, Any]]:
     if len(current_chunk) <= 1:
         return []
@@ -489,15 +491,27 @@ def _next_leaf_rescue_chunk_for(
             max(floor_tokens, int(current_source_tokens * 0.50)),
         ]
 
+    def safe_prefix(end):
+        if boundary is not None:
+            while end and (not boundary(current_chunk, end) or tool_group_safe_end(current_chunk, end) != end):
+                end -= 1
+        return current_chunk[:end]
+
     for target in shrink_targets:
         if target >= current_source_tokens:
             continue
         smaller = (select_oldest(current_chunk, target) if cost is None
                    else select_leaf_by_cost(current_chunk, target, cost))
         if smaller and len(smaller) < len(current_chunk):
-            return smaller
+            if boundary is None:
+                return smaller
+            if prefix := safe_prefix(len(smaller)):
+                return prefix
 
-    return current_chunk[: tool_group_safe_end(current_chunk, len(current_chunk) - 1)]
+    end = tool_group_safe_end(current_chunk, len(current_chunk) - 1)
+    if boundary is not None and end == len(current_chunk):
+        return []  # the first tool group is indivisible
+    return safe_prefix(end)
 
 
 def _is_retry_worthy_leaf_summary_error(exc: Exception) -> bool:
@@ -523,55 +537,6 @@ def _primary_summary_route_for(config, circuit_breaker) -> str:
     """#605: the route key whose estimate an engine-level admission reads: the first one the circuit allows."""
     chain = _summary_model_chain(config.summary_model, config.summary_fallback_models)
     return next((model for model in chain if circuit_breaker.allows(model)), chain[0])
-
-
-_SUMMARY_LABEL_CUE = re.compile(r"·|#\d|\b(?:USER|ASSISTANT|TOOL|SYSTEM|SENDER|RECORDED)\b", re.IGNORECASE)
-_SUMMARY_LABEL_END = re.compile(r"\]\s*[:：]")
-_SUMMARY_LABEL_MARKER = re.compile(r"(?:[-*+•>]|[0-9]+[.)])\s*")
-# Characters that resemble the middle-dot stamp separator.
-_SUMMARY_LABEL_DOT_LOOKALIKES = (0x0387, 0x2022, 0x2219, 0x30FB)
-_SUMMARY_LABEL_LOOKALIKES = str.maketrans(
-    "АВЕКМНОРСТУХΑΒΕΚΜΝΟΡΤΥΧ" + "".join(map(chr, _SUMMARY_LABEL_DOT_LOOKALIKES)),
-    "ABEKMHOPCTYXABEKMNOPTYX····",
-)
-# Hangul fillers and the blank Braille pattern.
-_SUMMARY_LABEL_BLANK_CODEPOINTS = (0x3164, 0x2800, 0x115F, 0x1160, 0xFFA0)
-_SUMMARY_LABEL_BLANKS = frozenset(map(chr, _SUMMARY_LABEL_BLANK_CODEPOINTS))
-_SUMMARY_LABEL_INVISIBLE = {"Cf", "Mn", "Cc"}
-_SUMMARY_LABEL_PREFIX_CATEGORIES = _SUMMARY_LABEL_INVISIBLE | {"Zs"}
-
-
-def _quote_summary_label_lines(body: str) -> str:
-    lines = []
-    for line in body.splitlines(keepends=True):
-        offset = 0
-        for char in line:
-            if char not in _SUMMARY_LABEL_BLANKS and unicodedata.category(char) not in _SUMMARY_LABEL_PREFIX_CATEGORIES:
-                break
-            offset += 1
-        marker = _SUMMARY_LABEL_MARKER.match(line, offset)
-        if marker:
-            offset = marker.end()
-        if line.startswith("[", offset):
-            start = offset + 1
-            end = line.rfind("]", start)
-            for match in _SUMMARY_LABEL_END.finditer(line, start):
-                end = match.start()
-            label = line[start:end if end >= 0 else None]
-            label = "".join(
-                " " if char.isspace() else char for char in label
-                if char.isspace() or (
-                    char not in _SUMMARY_LABEL_BLANKS and unicodedata.category(char) not in _SUMMARY_LABEL_INVISIBLE
-                )
-            )
-            # Replace the number sign before NFKC expands it to "No".
-            normalized = unicodedata.normalize("NFKC", label.replace("№", "#"))
-            normalized = normalized.upper().translate(_SUMMARY_LABEL_LOOKALIKES)
-            # Keep word boundaries for ordinary labels and also check for split cues.
-            if _SUMMARY_LABEL_CUE.search(normalized) or _SUMMARY_LABEL_CUE.search(normalized.replace(" ", "")):
-                line = "> " + line
-        lines.append(line)
-    return "".join(lines)
 
 
 def _serialize_leaf_input(
@@ -3528,8 +3493,11 @@ class LCMEngine(
         final: bool = False,
     ) -> List[Dict[str, Any]]:
         # #2901: the plain charge; the rescue's rows are the summariser input, carriers already read as their remainder.
+        boundary = {}
+        if _stamped_rescue_cost.get() is not None:
+            boundary["boundary"] = lambda rows, end: not self._merged_pair_row(rows[end - 1], rows[end])
         return _next_leaf_rescue_chunk_for(
-            self._config, select_oldest_leaf_chunk, current_chunk, current_source_tokens, final=final)
+            self._config, select_oldest_leaf_chunk, current_chunk, current_source_tokens, final=final, **boundary)
 
     def _leaf_target_tokens(self, source_tokens: int) -> int:
         """Leaf summary target (#614); defaults give a fixed 2,000-token target: min(2000, max(2000, 20%))."""
@@ -11170,18 +11138,23 @@ class LCMEngine(
 
     def _with_merge_append_bases(
         self, ids: List[int], mapped: set, *, bases: dict[int, int] | None = None,
+        checked: set[int] | None = None,
     ) -> List[int]:
         """#535: a consumed row the host built by merging a new user row behind the previous lineage
         row B consumes B too when B is above F, owned as the publication requires (this session or a
         proven carry range, same conversation), no message of the full list maps it, and its bytes
         are inside the consumed row (the summarizer reads them there). With ``bases``, also trace stamp ancestry
-        through rows that have their own input occurrence."""
+        through rows that have their own input occurrence. A stamp walk can reuse edges already checked in this pass."""
         frontier, rows, carry, out = int(self._last_compacted_store_id or 0), self._store.get_batch(ids), None, []
         for store_id in ids:
             row = rows.get(store_id) or {}
             row_id = store_id
             ancestor_ids = []
             while row.get("role") == "user" and "\n\n" in str(row.get("content") or ""):
+                if checked is not None:
+                    if row_id in checked:
+                        break
+                    checked.add(row_id)
                 carry = self._load_compression_carry_ranges() if carry is None else carry  # a rotation child's parents
                 prior = self._store.get_session_rows_through(self._session_id, row_id - 1, 1) + [
                     r for sid, start, end in carry

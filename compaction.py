@@ -216,6 +216,9 @@ class _LeafBudgetCache:
     labels: dict = field(default_factory=dict)
     selection: dict = field(default_factory=dict)
     ancestry: dict = field(default_factory=dict)
+    merge_bases: dict[int, int] = field(default_factory=dict)
+    merge_checked: set[int] = field(default_factory=set)
+    focus_topic: str | None = None
     frontier: int = 0
     failed: bool = False
 
@@ -978,11 +981,12 @@ class CompactionMixin:
     def _working_leaf_chunk_tokens(self, raw_tokens_outside_tail: int) -> int:
         base = max(1, self._config.leaf_chunk_tokens)
         ctx_cap = self._context_aware_leaf_cap()
-        if ctx_cap is not None and getattr(self._config, "summary_input_stamps", False):
-            # The read-only store inspector also binds this method on its own facade.
-            owner, cache = _leaf_budget_scope.get()
-            if owner is not self or not cache.failed:
-                ctx_cap = stamped_leaf_transcript_cap(self._config, ctx_cap)
+        if (ctx_cap is not None and getattr(self._config, "summary_input_stamps", False)
+                and self._stamp_budget_enabled()):
+            cache = self._active_leaf_budget_cache()
+            ctx_cap = stamped_leaf_transcript_cap(
+                self._config, ctx_cap, focus_topic=cache.focus_topic if cache is not None else None,
+            )
         if ctx_cap is not None and base > ctx_cap:
             base = ctx_cap
         if not self._config.dynamic_leaf_chunk_enabled:
@@ -1189,10 +1193,11 @@ class CompactionMixin:
             _CompactionUidDropState(self, [], uid_binding) if uid_binding is not None else None
         )
         copy_sources_scope = _UID_COPY_SOURCES.set({} if uid_binding is not None else None)
-        leaf_budget_scope = (
-            _leaf_budget_scope.set((self, _LeafBudgetCache()))
-            if getattr(self._config, "summary_input_stamps", False) else None
-        )
+        leaf_budget_scope = None
+        if getattr(self._config, "summary_input_stamps", False):
+            leaf_budget_cache = _LeafBudgetCache()
+            leaf_budget_cache.focus_topic = focus_topic
+            leaf_budget_scope = _leaf_budget_scope.set((self, leaf_budget_cache))
         try:
             budget.pre_leaf = PhaseSqlTrace()  # #1127: timed until the first leaf call, or the stop before one
             budget.pre_leaf.install([(self._store, "_conn"), (self._store, "_write_lock"), (self._dag, "_conn"),
@@ -4833,11 +4838,17 @@ class CompactionMixin:
             if cache is not None:
                 if frontier < cache.frontier:
                     cache.ancestry.clear()
+                    cache.merge_bases.clear()
+                    cache.merge_checked.clear()
                 cache.frontier = frontier
                 ancestry = cache.ancestry
+                bases = cache.merge_bases
             missing = [sid for sid in candidates if sid not in ancestry]
             if missing:
-                self._with_merge_append_bases(missing, set(full_map.values()), bases=bases)
+                self._with_merge_append_bases(
+                    missing, set(full_map.values()), bases=bases,
+                    **({"checked": cache.merge_checked} if cache is not None else {}),
+                )
                 ancestry.update((sid, merge_append_source_ids(sid, bases)) for sid in missing)
         groups = {}
         for identity, source_id in direct.items():
@@ -5335,6 +5346,8 @@ class CompactionMixin:
         pressure_candidate_raw = state.pressure_messages[leaf.leading_anchor_count:leaf.fresh_tail_start]
         raw_tokens_outside_tail = count_messages_tokens(pressure_candidate_raw)
         stamped = self._stamp_budget_enabled()
+        if stamped and (cache := self._active_leaf_budget_cache()) is not None:
+            cache.focus_topic = state.focus_topic
         leaf_tokens = raw_tokens_outside_tail
         select = self._select_oldest_leaf_chunk
         cost = self._stamped_selection_cost(candidate_raw) if stamped and not leaf.hidden_backlog else None
@@ -5363,10 +5376,19 @@ class CompactionMixin:
                             and not self._merged_pair_row(previous, following)
                             and tool_group_safe_end(rows, end) == end)
 
-                end = leaf_prep.leaf_host_unit_end(0, len(selected), len(rows), unit_end)
-                if end is not None and end > len(selected):
+                end = len(selected)
+                while end and not unit_end(end):
+                    end -= 1
+                if end:
+                    return list(rows[:end])
+                # Without a backward host boundary, keep the budget's prefix.
+                # A cut through a merged user row still takes the pair together.
+                end = len(selected)
+                while end < len(rows) and self._merged_pair_row(rows[end - 1], rows[end]):
+                    end += 1
+                if end > len(selected):
                     leaf.stamped_budget = max(budget, sum(cost(row) for row in rows[:end]))
-                return selected if end is None else list(rows[:end])
+                return list(rows[:end])
 
         if leaf.hidden_backlog:
             leaf.to_compact = []
@@ -5394,7 +5416,7 @@ class CompactionMixin:
                         "raw backlog outside fresh tail is below leaf chunk threshold"
                     )
                     return "break", None
-            if state.force_overflow and not stamped:
+            if state.force_overflow:
                 leaf.to_compact = candidate_raw
             else:
                 leaf.to_compact = select(candidate_raw, working_leaf_chunk_tokens)
@@ -5416,12 +5438,14 @@ class CompactionMixin:
                         "raw backlog outside fresh tail is below leaf chunk threshold"
                     )
                     return "break", None
-            if state.force_overflow and not stamped:
+            if state.force_overflow:
                 leaf.to_compact = candidate_raw
             elif stamped:
                 budget = (
-                    self._working_leaf_chunk_tokens(leaf_tokens) if state.force_overflow or self._pressure_yield_tail_token_limit > 0
-                    else leaf_prep.stamped_static_leaf_ceiling(self._config, self._context_aware_leaf_cap())
+                    self._working_leaf_chunk_tokens(leaf_tokens) if self._pressure_yield_tail_token_limit > 0
+                    else leaf_prep.stamped_static_leaf_ceiling(
+                        self._config, self._context_aware_leaf_cap(), focus_topic=state.focus_topic,
+                    )
                 )
                 leaf.to_compact = select(candidate_raw, budget)
             elif self._pressure_yield_tail_token_limit > 0:
@@ -5435,6 +5459,8 @@ class CompactionMixin:
                 leaf.to_compact = select(
                     candidate_raw, max(1, min(ceiling, window_cap) if window_cap else ceiling))
 
+        if state.force_overflow and leaf.to_compact is candidate_raw and cost is not None:
+            leaf.stamped_budget = sum(cost(row) for row in candidate_raw)
         if not leaf.to_compact and not leaf.hidden_backlog:
             state.noop_reason = "no eligible leaf chunk selected"
             return "break", None

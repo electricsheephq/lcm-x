@@ -5,12 +5,16 @@ from dataclasses import dataclass
 import json
 import logging
 import re
+import unicodedata
 from datetime import date, datetime, timezone, tzinfo
 from threading import Lock
 from typing import Callable, Sequence
 from zoneinfo import ZoneInfo
 
 from . import tokens
+from .config import LCMConfig
+from .extraction import sanitize_pre_compaction_content, sanitize_pre_compaction_tool_arguments
+from .ingest_protection import redact_sensitive_value
 from .store import _EVENT_TIME_FLOOR, _EVENT_TIME_LATE_TOLERANCE_S
 
 
@@ -168,6 +172,15 @@ def _summary_now() -> datetime:
     return datetime.now(timezone.utc)
 
 
+def _leaf_stamp_policy(clock: str) -> str:
+    return (
+        clock + "\nEach message below starts with [time · #id · ROLE]. Times are in that time zone. "
+        "A time marked ~ is when the message was saved; the message was written at or before it. "
+        "When you write such a time, keep the ~ in front of it. "
+        "Take times only from these brackets and from dates written in the content. Never invent a date."
+    )
+
+
 def summary_policy_context(config, *, merge: bool) -> str:
     try:
         if not getattr(config, "summary_input_stamps", False):
@@ -180,12 +193,7 @@ def summary_policy_context(config, *, merge: bool) -> str:
         offset = now.strftime("%z")
         context = f"Now: {now:%Y-%m-%d %H:%M} ({name}, UTC{offset[:3]}:{offset[3:]})."
         if not merge:
-            return (
-                context + "\nEach message below starts with [time · #id · ROLE]. Times are in that time zone. "
-                "A time marked ~ is when the message was saved; the message was written at or before it. "
-                "When you write such a time, keep the ~ in front of it. "
-                "Take times only from these brackets and from dates written in the content. Never invent a date."
-            )
+            return _leaf_stamp_policy(context)
         if getattr(config, "summary_coverage_line", False):
             context += (
                 '\nA source summary may begin with a line "Covers: ..." written by the system. '
@@ -229,6 +237,89 @@ def leaf_input_label(role: str, tool_id: str, prefix: str, sender_recorded: bool
     return f"[{prefix}{role_label}]: "
 
 
+_SUMMARY_LABEL_CUE = re.compile(r"·|#\d|\b(?:USER|ASSISTANT|TOOL|SYSTEM|SENDER|RECORDED)\b", re.IGNORECASE)
+_SUMMARY_LABEL_END = re.compile(r"\]\s*[:：]")
+_SUMMARY_LABEL_MARKER = re.compile(r"(?:[-*+•>]|[0-9]+[.)])\s*")
+# Characters that resemble the middle-dot stamp separator.
+_SUMMARY_LABEL_DOT_LOOKALIKES = (0x0387, 0x2022, 0x2219, 0x30FB)
+_SUMMARY_LABEL_LOOKALIKES = str.maketrans(
+    "АВЕКМНОРСТУХΑΒΕΚΜΝΟΡΤΥΧ" + "".join(map(chr, _SUMMARY_LABEL_DOT_LOOKALIKES)),
+    "ABEKMHOPCTYXABEKMNOPTYX····",
+)
+# Hangul fillers and the blank Braille pattern.
+_SUMMARY_LABEL_BLANK_CODEPOINTS = (0x3164, 0x2800, 0x115F, 0x1160, 0xFFA0)
+_SUMMARY_LABEL_BLANKS = frozenset(map(chr, _SUMMARY_LABEL_BLANK_CODEPOINTS))
+_SUMMARY_LABEL_INVISIBLE = {"Cf", "Mn", "Cc"}
+_SUMMARY_LABEL_PREFIX_CATEGORIES = _SUMMARY_LABEL_INVISIBLE | {"Zs"}
+
+
+_LABEL_QUOTE_PREFIX = "> "
+
+
+def _is_summary_label_line(line: str) -> bool:
+    if "[" not in line:
+        return False
+    offset = 0
+    for char in line:
+        if char not in _SUMMARY_LABEL_BLANKS and unicodedata.category(char) not in _SUMMARY_LABEL_PREFIX_CATEGORIES:
+            break
+        offset += 1
+    marker = _SUMMARY_LABEL_MARKER.match(line, offset)
+    if marker:
+        offset = marker.end()
+    if line.startswith("[", offset):
+        start = offset + 1
+        end = line.rfind("]", start)
+        for match in _SUMMARY_LABEL_END.finditer(line, start):
+            end = match.start()
+        label = line[start:end if end >= 0 else None]
+        label = "".join(
+            " " if char.isspace() else char for char in label
+            if char.isspace() or (
+                char not in _SUMMARY_LABEL_BLANKS and unicodedata.category(char) not in _SUMMARY_LABEL_INVISIBLE
+            )
+        )
+        # Replace the number sign before NFKC expands it to "No".
+        normalized = unicodedata.normalize("NFKC", label.replace("№", "#"))
+        normalized = normalized.upper().translate(_SUMMARY_LABEL_LOOKALIKES)
+        # Keep word boundaries for ordinary labels and also check for split cues.
+        return bool(_SUMMARY_LABEL_CUE.search(normalized) or _SUMMARY_LABEL_CUE.search(normalized.replace(" ", "")))
+    return False
+
+
+def quote_summary_label_lines(body: str) -> str:
+    return "".join(_LABEL_QUOTE_PREFIX + line if _is_summary_label_line(line) else line
+                   for line in body.splitlines(keepends=True))
+
+
+def _summary_label_quote_tokens(body: str) -> int:
+    if "[" not in body:
+        return 0
+    prefix_tokens = tokens.count_tokens(_LABEL_QUOTE_PREFIX)
+    return sum(
+        max(prefix_tokens, tokens.count_tokens(_LABEL_QUOTE_PREFIX + line) - tokens.count_tokens(line))
+        for line in body.splitlines(keepends=True) if _is_summary_label_line(line)
+    )
+
+
+def _row_quote_tokens(row, config) -> int:
+    content = row.get("content") or ""
+    charge = 0
+    if not isinstance(content, str) or "[" in content:
+        content = redact_sensitive_value(content, config, parse_json_strings=False)
+        charge = _summary_label_quote_tokens(sanitize_pre_compaction_content(content))
+    if row.get("role") == "assistant":
+        for call in row.get("tool_calls") or ():
+            if isinstance(call, dict):
+                function = call.get("function", {})
+                name, arguments = function.get("name", "?"), function.get("arguments", "")
+                if not isinstance(arguments, str) or "[" in arguments or "[" in str(name):
+                    arguments = redact_sensitive_value(arguments, config, parse_json_strings=True)
+                    clean = sanitize_pre_compaction_tool_arguments(arguments)
+                    charge += _summary_label_quote_tokens(f"  {name}({clean})")
+    return charge
+
+
 def stamped_leaf_cost(
     config, stamps: dict[int, Stamp], *, reserve_user_tag=False, extra_label_tokens=0, label_charges=None,
 ):
@@ -259,7 +350,7 @@ def stamped_leaf_cost(
         if label_tokens is None:
             label_tokens = _leaf_label_tokens(role, tool_id, stamp, zone, variants)
             label_charges[key] = label_tokens
-        return tokens.count_message_tokens(row) + label_tokens + extra_label_tokens
+        return tokens.count_message_tokens(row) + label_tokens + _row_quote_tokens(row, config) + extra_label_tokens
 
     return cost
 
@@ -270,9 +361,23 @@ def _leaf_label_tokens(role, tool_id, stamp, zone, variants):
     return max(max(tokens.count_tokens(label), tokens.count_tokens(label + "\n\n")) for label in labels)
 
 
-def stamped_leaf_transcript_cap(config, cap: int) -> int:
-    """Leave room in a context-clamped leaf for the fixed policy and request envelope."""
-    return max(1, cap - 1024 - tokens.count_tokens(getattr(config, "custom_instructions", "")))
+def stamped_leaf_transcript_cap(config, cap: int, *, focus_topic: str | None = None) -> int:
+    """Reserve the measured prompt policy, request envelope and focus brief."""
+    from .escalation import _leaf_request_overhead_tokens, _normalized_focus_topic
+
+    name = getattr(config, "summary_time_zone", "UTC")
+    # The variable clock fields have the same widths as in a real request.
+    context = _leaf_stamp_policy(f"Now: 2000-12-31 23:59 ({name}, UTC+00:00).")
+    if origin_tags_enabled(config):
+        context += "\n" + _ORIGIN_POLICY  # any v5 selection can contain a user with sender evidence
+    target = getattr(config, "leaf_target_max_tokens", LCMConfig.leaf_target_max_tokens)
+    l2_ratio = getattr(config, "l2_budget_ratio", LCMConfig.l2_budget_ratio)
+    reserve = _leaf_request_overhead_tokens(
+        getattr(config, "summary_prompt_version", 1), getattr(config, "custom_instructions", ""),
+        context, _normalized_focus_topic(focus_topic or ""), target, int(target * l2_ratio),
+        (tokens.count_tokens, tokens._encoder_generation),
+    )
+    return max(1, cap - reserve)
 
 
 def _stamp_time(epoch: float, exact: bool, zone: tzinfo) -> str | None:

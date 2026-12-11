@@ -18,6 +18,7 @@ import secrets
 import threading
 import time
 from dataclasses import dataclass, field
+from functools import lru_cache
 from typing import Callable, Optional
 
 from . import tokens as _token_module
@@ -535,6 +536,7 @@ def _sanitize_reasoning_summary(text: str) -> str:
 
 
 _SUMMARY_CONTENT_SEPARATOR = "\n\nCONTENT:\n"
+_SUMMARY_NONCE_BYTES = 16
 _SUMMARY_EXPAND_HINT_RE = re.compile(r"(?i)^Expand for details about:\s+\S.*$")
 
 
@@ -554,7 +556,11 @@ def _summary_contract_messages(prompt: str) -> tuple[list[dict[str, str]], str]:
         # do not use the production prompt builders.
         return [{"role": "user", "content": prompt}], ""
 
-    nonce = secrets.token_hex(16)
+    nonce = secrets.token_hex(_SUMMARY_NONCE_BYTES)
+    return _frame_summary_request(trusted_policy, transcript, nonce), nonce
+
+
+def _frame_summary_request(trusted_policy: str, transcript: str, nonce: str) -> list[dict[str, str]]:
     opening_tag = f'<lcm-summary nonce="{nonce}">'
     contract_policy = (
         trusted_policy.rstrip()
@@ -576,7 +582,7 @@ def _summary_contract_messages(prompt: str) -> tuple[list[dict[str, str]], str]:
     return [
         {"role": "system", "content": contract_policy},
         {"role": "user", "content": transcript_message},
-    ], nonce
+    ]
 
 
 _SUMMARY_WRAPPER_RE = re.compile(r"^<summary>(?P<inner>.*)</summary>$", re.DOTALL)
@@ -1451,6 +1457,21 @@ Keep only: decisions made, files changed, errors hit, current state.
 
 CONTENT:
 {text}{untrusted_focus_data}"""
+
+
+@lru_cache(maxsize=256)
+def _leaf_request_overhead_tokens(version, custom, context, focus, l1_budget, l2_budget, _token_counter):
+    """Price the real L1/L2 request with the transcript empty. The counter keys the cache."""
+    l1 = _build_l1_prompt("", l1_budget, 0, focus, custom, version, policy_context=context)
+    l2 = _build_l2_prompt("", l2_budget, focus, custom, version, policy_context=context)
+    counts = []
+    for prompt in (l1, l2):
+        policy, _, focus_data = prompt.partition(_SUMMARY_CONTENT_SEPARATOR)
+        request = _frame_summary_request(policy, focus_data, "")
+        counts.append(_token_module.count_messages_tokens(request))
+    # Three hex nonce occurrences, at most one token per character. Leave two
+    # more tokens for the transcript edge, where adding text can split a token.
+    return max(counts) + 3 * (2 * _SUMMARY_NONCE_BYTES) + 2
 
 
 _L3_TRUNCATION_MARKER = (

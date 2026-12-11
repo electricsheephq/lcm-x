@@ -748,3 +748,227 @@ def test_prepared_leaf_uses_base_calls_when_stamps_off_or_unavailable(tmp_path, 
     finally:
         assert prep.wait_idle(10)
         instance.shutdown()
+
+
+def _capture_leaf_requests(monkeypatch):
+    requests = []
+    nonce = "f0" * 16
+    monkeypatch.setattr(escalation.secrets, "token_hex", lambda size: nonce)
+
+    def capture(*, messages, **_kwargs):
+        requests.append(messages)
+        content = (f'<lcm-summary nonce="{nonce}">\n'
+                   "The records were checked and the result was saved for the next turn.\n"
+                   "Expand for details about: turns\n</lcm-summary>")
+        return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content=content))])
+
+    monkeypatch.setitem(sys.modules, "agent.auxiliary_client", SimpleNamespace(call_llm=capture))
+    return requests
+
+
+def _budget_compaction(tmp_path, monkeypatch, view, *, window, current_tokens=None, focus=None, **config):
+    requests = _capture_leaf_requests(monkeypatch)
+    instance = _engine(tmp_path, window=window, fresh_tail_count=24, background_leaf_prep_enabled=False,
+                       leaf_chunk_tokens=LCMConfig.leaf_chunk_tokens, **config)
+    try:
+        instance.ingest(view)
+        if config.get("summary_prompt_version") == 5:
+            connection = instance._store.connection
+            connection.execute("UPDATE messages SET sender_source = 'gateway_principal' WHERE store_id = 1")
+            connection.commit()
+        instance.compress(view, current_tokens=current_tokens or instance.threshold_tokens + 1, focus_topic=focus)
+        leaf_ids = [tuple(node.source_ids) for node in instance._dag.get_session_nodes("S") if node.depth == 0]
+        return leaf_ids, requests
+    finally:
+        instance.shutdown()
+
+
+def test_stamped_foreground_does_not_extend_over_budget(tmp_path, monkeypatch, capsys):
+    rows = [{"role": "assistant", "content": f"entry {i} " + "x " * 620} for i in range(300)]
+    rows += [{"role": role, "content": f"turn {i} " + "x " * 620}
+             for i in range(60) for role in ("user", "assistant")]
+    proofs = []
+    for stamps in (False, True):
+        home = tmp_path / str(stamps)
+        home.mkdir()
+        leaves, requests = _budget_compaction(home, monkeypatch, rows, window=200_000, summary_input_stamps=stamps)
+        request = requests[0]
+        transcript = request[1]["content"].split("\n", 1)[1].rsplit("\n", 1)[0]
+        fixed = count_messages_tokens([request[0], {**request[1], "content": request[1]["content"].replace(transcript, "")}])
+        proofs.append((len(leaves[0]), count_messages_tokens(request), fixed))
+    with capsys.disabled():
+        print(f"foreground first leaf (rows, request, fixed): off={proofs[0]} on={proofs[1]}")
+    on_rows, on_request, fixed = proofs[1]
+    assert on_request <= LCMConfig.leaf_chunk_tokens + fixed + count_message_tokens(rows[0])
+    assert on_rows <= proofs[0][0]
+
+
+@pytest.mark.parametrize("dynamic", [False, True])
+@pytest.mark.parametrize("identity_anchor", [False, True])
+def test_stamped_forced_overflow_keeps_the_whole_backlog(tmp_path, monkeypatch, capsys, dynamic, identity_anchor):
+    if identity_anchor:
+        monkeypatch.setenv("LCM_IDENTITY_ANCHOR", "1")
+    rows = [{"role": role, "content": f"turn {i} " + "x " * 635}
+            for i in range(400) for role in ("user", "assistant")]
+    covered = []
+    for stamps in (False, True):
+        home = tmp_path / str(stamps)
+        home.mkdir()
+        leaves, _ = _budget_compaction(home, monkeypatch, rows, window=200_000, current_tokens=250_000,
+                                      max_assembly_tokens=150_000, summary_input_stamps=stamps,
+                                      dynamic_leaf_chunk_enabled=dynamic)
+        covered.append(leaves)
+    with capsys.disabled():
+        print(f"forced overflow dynamic={dynamic} id_anchor={identity_anchor}: "
+              f"off={list(map(len, covered[0]))}, on={list(map(len, covered[1]))}")
+    assert list(map(len, covered[0])) == [776]
+    assert covered[0] == covered[1]
+
+
+@pytest.mark.parametrize("version", [1, 2, 4, 5])
+def test_stamped_clamp_reserves_the_real_focused_request(tmp_path, monkeypatch, capsys, version):
+    requests = _capture_leaf_requests(monkeypatch)
+    instance = _engine(tmp_path, window=50_000, fresh_tail_count=24, background_leaf_prep_enabled=False,
+                       leaf_chunk_tokens=24_000, summary_input_stamps=True, summary_prompt_version=version,
+                       custom_instructions="Keep exact values.")
+    focus = "export"
+    row = {"role": "user", "content": "", "timestamp": EPOCH}
+    try:
+        # Size one eligible row to the cap this pass would use, including its focus.
+        cache = compaction._LeafBudgetCache()
+        cache.focus_topic = focus
+        scope = compaction._leaf_budget_scope.set((instance, cache))
+        try:
+            budget = instance._working_leaf_chunk_tokens(40_000)
+        finally:
+            compaction._leaf_budget_scope.reset(scope)
+        cost = summary_stamps.stamped_leaf_cost(instance._config, {id(row): (1, EPOCH, True)}, reserve_user_tag=True)
+        text = "word " * budget
+        low, high = 0, len(text)
+        while high - low > 1:
+            mid = (low + high) // 2
+            row["content"] = text[:mid]
+            if cost(row) <= budget:
+                low = mid
+            else:
+                high = mid
+        row["content"] = text[:low]
+        assert cost(row) == budget
+        view = [row] + [{"role": "user", "content": f"Fresh request {i}."} for i in range(24)]
+        instance.ingest(view)
+        connection = instance._store.connection
+        connection.execute("UPDATE messages SET sender_source = 'gateway_principal' WHERE store_id = 1")
+        connection.commit()
+        instance.compress(view, current_tokens=instance.threshold_tokens + 1, focus_topic=focus)
+        request = requests[0]
+        assert ("SENDER RECORDED" in request[1]["content"]) == (version == 5)
+        request_tokens = count_messages_tokens(request)
+        with capsys.disabled():
+            print(f"prompt v{version}: transcript budget={budget}, request={request_tokens}, cap=20000")
+        assert request_tokens <= 20_000
+    finally:
+        instance.shutdown()
+
+
+def test_stamped_foreground_charges_quoted_body_lines(tmp_path, monkeypatch, capsys):
+    rows = [{"role": "user", "content": f"entry {i}\n" + "[USER]: ok\n" * 68} for i in range(170)]
+    leaves, requests = _budget_compaction(tmp_path, monkeypatch, rows, window=272_000, summary_input_stamps=True)
+    transcript = requests[0][1]["content"].split("\n", 1)[1].rsplit("\n", 1)[0]
+    assert transcript.count("> [USER]: ok") == 68 * len(leaves[0])
+    transcript_tokens = count_tokens(transcript)
+    with capsys.disabled():
+        print(f"quoted transcript: rows={len(leaves[0])}, tokens={transcript_tokens}, budget=24000")
+    assert transcript_tokens <= 24_000
+
+
+@pytest.mark.parametrize(("role", "content"), [
+    ("user", "[USER]: ok\n" * 68),
+    ("tool", "[ASSISTANT]: shell output\n" * 2000),
+    ("user", "ordinary words\n[USER]: ok\n[short note] and more\n" * 100),
+    ("user", "ordinary words\n" * 100),
+], ids=["pasted-labels", "shell", "mixed", "ordinary"])
+def test_stamped_row_charge_covers_rendering(tmp_path, capsys, role, content):
+    row = {"role": role, "content": content, "tool_call_id": "call_1"}
+    config = LCMConfig(summary_input_stamps=True, large_output_externalization_enabled=False)
+    stamp = (1, EPOCH, True)
+    charge = summary_stamps.stamped_leaf_cost(config, {id(row): stamp})(row)
+    rendered, clipped = engine._serialize_leaf_input(
+        [row], config=config, hermes_home=str(tmp_path), session_id="S", stamps=[stamp],
+    )
+    assert not clipped
+    rendered_tokens = count_tokens(rendered)
+    with capsys.disabled():
+        print(f"{role} ({len(content.splitlines())} lines): charged={charge}, rendered={rendered_tokens}")
+    assert charge >= rendered_tokens
+
+
+def test_stamped_foreground_rescues_merge_append_as_one_unit(tmp_path, monkeypatch, capsys):
+    requests = []
+
+    def summarize(**kwargs):
+        requests.append(kwargs["text"])
+        if len(requests) == 1:
+            kwargs["provenance"]["context_length_error"] = True
+            return "Shortened.", 3
+        return "Earlier turns.", 1
+
+    monkeypatch.setattr(engine, "summarize_with_escalation", summarize)
+    instance = _engine(tmp_path, summary_input_stamps=True, background_leaf_prep_enabled=False,
+                       leaf_chunk_tokens=24_000)
+    original = " evidence" * 2_500
+    view = [
+        {"role": "user", "content": original},
+        {"role": "user", "content": original + "\n\nAdded detail."},
+        {"role": "user", "content": "Fresh request."},
+        {"role": "assistant", "content": "Fresh reply."},
+    ]
+    try:
+        instance.ingest(view)
+        instance.compress(view, current_tokens=instance.threshold_tokens + 1)
+        leaves = [node.source_ids for node in instance._dag.get_session_nodes("S") if node.depth == 0]
+        request_rows = [len(re.findall(r"^\[[^\n]* · USER\]:", text, re.MULTILINE)) for text in requests]
+        with capsys.disabled():
+            print(f"foreground refusal: request rows={request_rows}, leaves={leaves}")
+        assert request_rows == [2, 2]
+        assert count_tokens(requests[1]) < count_tokens(requests[0])
+        assert leaves == [[1, 2]]
+    finally:
+        instance.shutdown()
+
+
+def test_stamped_pricing_memoizes_merge_append_ancestry(tmp_path, capsys):
+    instance = _engine(tmp_path, summary_input_stamps=True)
+    view = [{"role": "user", "content": "\n\n".join(f"entry {n}" for n in range(i + 1))}
+            for i in range(128)]
+    try:
+        ids = instance._store.append_batch("S", view, conversation_id="conv")
+        direct = dict(zip(map(id, view), ids, strict=True))
+        instance._compress_run.store_ids_by_message_id = direct
+
+        def measure(cache):
+            scope = compaction._leaf_budget_scope.set((instance, cache))
+            queries = []
+            instance._store.connection.set_trace_callback(queries.append)
+            try:
+                stamps = instance._selected_leaf_stamps(compaction._LeafState(summary_input_chunk=view))
+                cost = instance._stamped_selection_cost(view)
+                charges = [cost(row) for row in view]
+                reads = sum(query.lstrip().startswith("SELECT") for query in queries)
+                return (stamps, charges), reads
+            finally:
+                instance._store.connection.set_trace_callback(None)
+                compaction._leaf_budget_scope.reset(scope)
+
+        uncached, before = measure(None)
+        cached, after = measure(compaction._LeafBudgetCache())
+        with capsys.disabled():
+            print(f"merge-append ancestry (128 rows): uncached SELECTs={before}, cached SELECTs={after}")
+        assert cached == uncached and cached[0][id(view[-1])][0] == tuple(ids)
+        assert before > len(view) * 8 and after <= len(view) * 2
+        instance._config.summary_input_stamps = False
+        queries = []
+        instance._store.connection.set_trace_callback(queries.append)
+        instance._select_oldest_leaf_chunk(view, 8_000)
+        assert queries == []
+    finally:
+        instance.shutdown()

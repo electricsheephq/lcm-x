@@ -211,6 +211,10 @@ class _Probe(StoreCompleteMixin, ReconcileMixin):
     _context_aware_leaf_cap = CompactionMixin._context_aware_leaf_cap
     _working_leaf_chunk_tokens = CompactionMixin._working_leaf_chunk_tokens
 
+    def _stamp_budget_enabled(self):
+        # The snapshot inspector infers wedges from text prices and the captured selection budget.
+        return False
+
     def __init__(self, connection, rows, session_id, frontier, config, covered, conversation_id):
         self._store = _ReadStore(connection, rows)
         self._session_id, self._last_compacted_store_id = session_id, frontier

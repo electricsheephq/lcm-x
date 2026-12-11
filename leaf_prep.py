@@ -236,12 +236,12 @@ def committed_user_origins(
     return user_origin_snapshot(user_groups, flags)
 
 
-def working_leaf_chunk_tokens(config, context_length: int, raw_tokens: int) -> int:
+def working_leaf_chunk_tokens(config, context_length: int, raw_tokens: int, *, focus_topic=None) -> int:
     """The foreground's sweep chunk (compaction.py ``_working_leaf_chunk_tokens``) from a snapshot."""
     base = max(1, config.leaf_chunk_tokens)
     ctx_cap = max(1, int(context_length * 0.4)) if context_length >= 50_000 else None
     if ctx_cap is not None and getattr(config, "summary_input_stamps", False):
-        ctx_cap = stamped_leaf_transcript_cap(config, ctx_cap)
+        ctx_cap = stamped_leaf_transcript_cap(config, ctx_cap, focus_topic=focus_topic)
     if ctx_cap is not None and base > ctx_cap:
         base = ctx_cap
     if not config.dynamic_leaf_chunk_enabled:
@@ -255,10 +255,12 @@ def working_leaf_chunk_tokens(config, context_length: int, raw_tokens: int) -> i
     return working
 
 
-def stamped_static_leaf_ceiling(config, context_cap: int | None) -> int:
+def stamped_static_leaf_ceiling(config, context_cap: int | None, *, focus_topic=None) -> int:
     """The one-pass static leaf ceiling shared by live compaction and preparation."""
     ceiling = max(1, int(config.leaf_chunk_tokens), int(config.dynamic_leaf_chunk_max))
-    return min(ceiling, stamped_leaf_transcript_cap(config, context_cap)) if context_cap is not None else ceiling
+    if context_cap is None:
+        return ceiling
+    return min(ceiling, stamped_leaf_transcript_cap(config, context_cap, focus_topic=focus_topic))
 
 
 _SUMMARY_SCAFFOLD = re.compile(
@@ -900,7 +902,10 @@ class _LeafPrep:
                 charges = {id(message): cost(message) for message in messages}
         raw_tokens = count_messages_tokens(messages) if charges is None else sum(charges.values())
         sizing_config = replace(config, summary_input_stamps=False) if config.summary_input_stamps and charges is None else config
-        chunk_tokens = working_leaf_chunk_tokens(sizing_config, job.context_length, raw_tokens)
+        chunk_tokens = working_leaf_chunk_tokens(
+            sizing_config, job.context_length, raw_tokens,
+            **({"focus_topic": job.focus_topic} if charges is not None else {}),
+        )
         bounds = levels(
             job.threshold_tokens, job.context_length, chunk_tokens,
             depth_target_ratio=config.depth_target_ratio if config.threshold_full_sweep_enabled else 0.0,
@@ -949,12 +954,12 @@ class _LeafPrep:
                 end = position + len(select_oldest_leaf_chunk(remaining, chunk_tokens))
             else:
                 remaining_tokens = sum(charges[id(message)] for message in remaining)
-                working = working_leaf_chunk_tokens(config, job.context_length, remaining_tokens)
+                working = working_leaf_chunk_tokens(config, job.context_length, remaining_tokens, focus_topic=job.focus_topic)
                 if remaining_tokens < working:
                     return
                 if not (config.dynamic_leaf_chunk_enabled or config.threshold_full_sweep_enabled):
                     context_cap = int(job.context_length * 0.4) if job.context_length >= 50_000 else None
-                    working = stamped_static_leaf_ceiling(config, context_cap)
+                    working = stamped_static_leaf_ceiling(config, context_cap, focus_topic=job.focus_topic)
                 end = position + len(select_leaf_by_cost(remaining, working, lambda row: charges[id(row)]))
 
             def unit_end(end: int) -> bool:
@@ -1032,7 +1037,8 @@ class _LeafPrep:
                         ),
                         next_rescue_chunk=lambda batch, tokens, final=False: (
                             _next_leaf_rescue_chunk_for(
-                                config, select_oldest_leaf_chunk, batch, tokens, final=final
+                                config, select_oldest_leaf_chunk, batch, tokens, final=final,
+                                **({"boundary": lambda _batch, end: unit_end(position + end)} if charges is not None else {}),
                             )
                         ),
                         primary_route=lambda: _primary_summary_route_for(
