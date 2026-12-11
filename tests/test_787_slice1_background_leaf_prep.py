@@ -279,6 +279,17 @@ def _second_crossing_view(engine, provider):
     pytest.fail("second crossing was never reached")
 
 
+def test_replayed_carrier_first_promotes_without_a_system_row(engine, provider, _isolated):
+    view = _second_crossing_view(engine, provider)
+    chain = leaf_prep.ready_chain(engine._store.db_path, "conv", _frontier(engine))
+    assert view[0]["role"] == "user" and chain
+
+    engine.compress(view, current_tokens=tokens.count_messages_tokens(view))
+
+    assert _isolated.counters["promoted"] >= 1
+    assert list(chain[0].covered_store_ids) in _leaf_sources(engine)
+
+
 def test_summary_carrier_with_unmapped_glued_row_rejects_prepared_chain(
     engine, provider, _isolated
 ):
