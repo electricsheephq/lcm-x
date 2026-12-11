@@ -98,7 +98,7 @@ provider timing and summary quality need their own measurements. Lane 2 covers k
 prompt validity.
 
 `default-no-prep` uses shipped defaults with `LCM_BACKGROUND_LEAF_PREP_ENABLED=0`. The card pairs
-refusal details with the following rejection and flags the tool-group refusal signature. Kept in
+refusal details with the rejection logged just before them and flags the tool-group refusal signature. Kept in
 reach counts stored messages covered by active summaries or raw host rows, with an all-leaves
 fallback when headers are absent. The `kit` shape's seeded windows are outside that measurement.
 
@@ -106,6 +106,12 @@ fallback when headers are absent. The `kit` shape's seeded windows are outside t
 
 Run `python -B -m bench.instruments.quick_card.cell_3255 --tree "$TREE" --out "$OUT" --arms noid`
 with a new output directory outside the tree. Omit `--arms noid` once the ID settings are frozen.
+
+Run `python -B -m bench.instruments.quick_card.history_3255 --tree "$TREE" --out "$OUT" --variant S --config prep --id-mode on --cycles 1`
+with a new output directory outside the tree. Variant S rewrites the replayed tool result under its existing UID.
+Variant P preserves its content. Both omit the same plain assistant row on each cold restart.
+Use `default` for the tree's preparation setting or `default-no-prep` to force preparation off.
+The runner writes passes, preparation counters, refusal chains, and store reach checkpoints to `history.json`.
 
 ## P2 shadow comparison
 
