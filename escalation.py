@@ -395,11 +395,16 @@ class SummarySpendGuard:
     calls clear(): automatic forced-overflow compaction deliberately keeps the
     guard (see the NOTE in compaction.py), and the level-3 repair command uses
     its own guard instance, so a tripped compaction guard never blocks it.
+
+    ``backoff_on_limit=False`` (#3443, background preparation's own guard)
+    makes it a plain rate limit: at the limit it refuses until the oldest call
+    leaves the window; it starts no backoff and keeps the window.
     """
 
     max_calls: int = 24
     window_seconds: float = 600.0
     backoff_seconds: float = 1800.0
+    backoff_on_limit: bool = True
     _calls: list[float] = field(default_factory=list)
     _backoff_until: float = 0.0
     _lock: threading.Lock = field(
@@ -439,6 +444,8 @@ class SummarySpendGuard:
 
     def _record_call_locked(self, current_time: float) -> None:
         self._calls.append(current_time)
+        if not self.backoff_on_limit:
+            return
         if len(self._calls) >= self.max_calls and self._backoff_until <= current_time:
             self._backoff_until = current_time + max(0.0, self.backoff_seconds)
             # Backoff is the penalty; start the window fresh so the guard allows

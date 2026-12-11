@@ -21,6 +21,7 @@ import copy
 import hashlib
 import json
 import logging
+import math
 import re
 import sqlite3
 import threading
@@ -30,7 +31,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from .config import hermes_auxiliary_compression_max_concurrency
+from .config import LCMConfig, hermes_auxiliary_compression_max_concurrency
 from .dag import SummaryNode
 from .db_bootstrap import select_conversation_range
 from .fresh_tail import resolve_fresh_tail_boundary
@@ -64,6 +65,7 @@ ROUTE_KEY_PREFIX = "prep:"
 _PER_CONVERSATION = 16
 _PER_PROCESS = 64
 _MERGES_PER_CONVERSATION = 4
+_MERGE_CONVERSATIONS_PER_PROCESS = 64
 _SCAN_LIMIT = 2000
 _MIN_FOREGROUND_SLOTS = 2
 _TURN_MARK_MAX_SECONDS = 3600
@@ -431,6 +433,7 @@ class _LeafPrep:
         self._merges: dict[tuple, dict[tuple[int, ...], PreparedMerge]] = {}
         self._merge_plans: dict[tuple, tuple[tuple, tuple[tuple[_MergeSource, ...], ...]]] = {}
         self._level_three_merges: dict[tuple, dict[tuple[int, ...], tuple[str, str]]] = {}
+        self._merge_recency: OrderedDict[tuple, None] = OrderedDict()
         self._generations: Dict[str, int] = {}
         self._worker: Optional[threading.Thread] = None
         self._running = False
@@ -440,6 +443,9 @@ class _LeafPrep:
         # one worker spend guard per profile (Hermes home, store), kept across other profiles' jobs
         self._spend_guards: "OrderedDict[tuple, tuple]" = OrderedDict()
         self._quota_until: dict[tuple[str, str], float] = {}  # same identities as _spend_guards
+        # #3443: (time, window) of each profile's last logged hold; kept across guard eviction, dropped a window later
+        self._held_logged: dict[tuple[str, str], tuple[float, float]] = {}
+        self._job_held = False  # the running job was held back by its own guard (counted once per job)
         self.counters: Counter = Counter()
 
     # -- turn thread ---------------------------------------------------------------------------------------
@@ -477,6 +483,10 @@ class _LeafPrep:
         with self._condition:
             if job.generation != self._generations.get(job.db_path, 0):
                 return False
+            remembered = self._merge_plans.get(job.key)
+            if job.merge_plan and (remembered is None or remembered[1] is not job.merge_plan):
+                # Caching an earlier merge can restore recency without restoring the plan.
+                job.merge_plan = ()
             if self._jobs.pop(job.key, None) is not None:
                 self.counters["jobs_superseded"] += 1
             self._jobs[job.key] = job
@@ -498,24 +508,45 @@ class _LeafPrep:
                 del self._jobs[key]
             for key in [key for key in self._cache if key[0] == db_path]:
                 self.counters["wasted"] += len(self._cache.pop(key))
-            for key in [key for key in self._merges if key[0] == db_path]:
-                self.counters["dropped_merges"] += len(self._merges.pop(key))
-            for memory in (self._merge_plans, self._level_three_merges):
-                for key in [key for key in memory if key[0] == db_path]:
-                    del memory[key]
+            for key in [key for key in self._merge_recency if key[0] == db_path]:
+                self._drop_merge_state_locked(key)
             self._condition.notify_all()
+
+    def _drop_merge_state_locked(self, key: tuple) -> None:
+        del self._merge_recency[key]
+        merges = self._merges.pop(key, None)
+        if merges:
+            self.counters["dropped_merges"] += len(merges)
+        self._merge_plans.pop(key, None)
+        self._level_three_merges.pop(key, None)
+        queued = self._jobs.get(key)
+        if queued is not None:
+            queued.merge_plan = ()
+
+    def _touch_merge_state_locked(self, key: tuple) -> None:
+        self._merge_recency[key] = None
+        self._merge_recency.move_to_end(key)
+        if len(self._merge_recency) > _MERGE_CONVERSATIONS_PER_PROCESS:
+            self._drop_merge_state_locked(next(iter(self._merge_recency)))
+
+    def _remove_empty_merges_locked(self, key: tuple) -> None:
+        del self._merges[key]
+        if key not in self._merge_plans and key not in self._level_three_merges:
+            del self._merge_recency[key]
 
     def cache_merge(self, db_path, conversation_id: str, generation: int, merge: PreparedMerge) -> bool:
         db_path = str(db_path)
         with self._condition:
             if merge.level == 3 or generation != self._generations.get(db_path, 0):
                 return False
-            merges = self._merges.setdefault((db_path, conversation_id), {})
+            key = (db_path, conversation_id)
+            merges = self._merges.setdefault(key, {})
             merges.pop(merge.source_ids, None)
             merges[merge.source_ids] = merge
             if len(merges) > _MERGES_PER_CONVERSATION:
                 del merges[next(iter(merges))]
                 self.counters["dropped_merges"] += 1
+            self._touch_merge_state_locked(key)
             return True
 
     def has_cached_merge(self, db_path, conversation_id: str) -> bool:
@@ -543,8 +574,11 @@ class _LeafPrep:
                     del merges[ids]
                     self.counters["dropped_merges"] += 1
             if not merges:
-                del self._merges[key]
-            return merges.get(selected)
+                self._remove_empty_merges_locked(key)
+            matched = merges.get(selected)
+            if matched is not None:
+                self._merge_recency.move_to_end(key)
+            return matched
 
     def merge_published(self, db_path, conversation_id: str, merge: PreparedMerge) -> None:
         key = (str(db_path), conversation_id)
@@ -553,7 +587,9 @@ class _LeafPrep:
             if merges is not None and merges.get(merge.source_ids) is merge:
                 del merges[merge.source_ids]
                 if not merges:
-                    del self._merges[key]
+                    self._remove_empty_merges_locked(key)
+            if key in self._merge_recency:
+                self._merge_recency.move_to_end(key)
             self.counters["published_merges"] += 1
 
     def has_cached_leaf(self, db_path: str, conversation_id: str, frontier: int | None) -> bool:
@@ -618,6 +654,7 @@ class _LeafPrep:
                         "wasted",
                         "failed",
                         "prep_guard_full",
+                        "held_by_spend_guard",
                         "prepared_merges",
                         "published_merges",
                         "dropped_merges",
@@ -694,9 +731,12 @@ class _LeafPrep:
 
     def _guard(self, job: _Job):
         config = job.config
+        window = float(config.background_leaf_prep_window_s)
+        if math.isnan(window) or window == math.inf:  # #3443: never pruned and no backoff: prep would stop for good
+            window = LCMConfig.background_leaf_prep_window_s
         shape = (
             int(config.background_leaf_prep_max_calls),
-            float(config.background_leaf_prep_window_s),
+            window,
             float(config.summary_spend_backoff_seconds),
         )
         identity = (job.hermes_home, job.db_path)
@@ -729,14 +769,34 @@ class _LeafPrep:
                 SummarySpendGuard(
                     max_calls=shape[0],
                     window_seconds=shape[1],
-                    backoff_seconds=shape[2],
+                    backoff_seconds=shape[2],  # read by the quota stop
+                    backoff_on_limit=False,  # #3443: a rate limit, not a breaker
                 ),
             )
             self._spend_guards[identity] = kept
         self._spend_guards.move_to_end(identity)
         return kept[1]
 
+    def _held_by_spend_guard(self, profile: tuple[str, str], conversation_id: str, guard) -> None:
+        """#3443: the job returns because its own guard has no room; the next enqueue tries again."""
+        now = time.monotonic()
+        with self._condition:
+            if not self._job_held:
+                self._job_held = True
+                self.counters["held_by_spend_guard"] += 1
+            for key, (at, window) in list(self._held_logged.items()):  # bounded: a stamp lives one window
+                if now - at >= window:
+                    del self._held_logged[key]
+            if profile in self._held_logged:
+                return  # one line per window while holding back
+            self._held_logged[profile] = (now, guard.window_seconds)
+        logger.info(
+            "LCM background preparation held by its spend guard: conversation=%s max_calls=%d window_seconds=%g",
+            conversation_id, guard.max_calls, guard.window_seconds,
+        )
+
     def _prepare(self, job: _Job) -> None:
+        self._job_held = False
         if self.generation(job.db_path) != job.generation:
             return
         if time.monotonic() < self._quota_until.get((job.hermes_home, job.db_path), 0):
@@ -770,6 +830,7 @@ class _LeafPrep:
                     if self._generations.get(job.db_path, 0) != job.generation:
                         return
                     merges[ids] = merges.pop(ids)
+                    self._merge_recency.move_to_end(job.key)
                     continue
                 if self._level_three_merges.get(job.key, {}).get(ids) == signature:
                     continue
@@ -783,8 +844,12 @@ class _LeafPrep:
             ):
                 return
             guard = self._guard(job)
-            if (guard is None or not guard.allows() or not _merge_call_available(guard)
-                    or not self._call_slot.acquire(blocking=False)):
+            if guard is None:
+                return
+            if not guard.allows():
+                self._held_by_spend_guard((job.hermes_home, job.db_path), job.conversation_id, guard)
+                return
+            if not _merge_call_available(guard) or not self._call_slot.acquire(blocking=False):
                 return
             provenance: dict[str, str] = {}
             try:
@@ -813,6 +878,8 @@ class _LeafPrep:
                     skipped[ids] = signature
                     if len(skipped) > _MERGES_PER_CONVERSATION:
                         del skipped[next(iter(skipped))]
+                    if job.key not in self._merge_recency:
+                        self._touch_merge_state_locked(job.key)
                 continue
             merge = PreparedMerge(ids, group[0].depth, digest, job.fingerprint, summary, level, provenance.get("model", ""))
             if self.cache_merge(job.db_path, job.conversation_id, job.generation, merge):
@@ -1005,10 +1072,10 @@ class _LeafPrep:
                 prune=False,  # a read of the live breaker, never a write
             ):
                 return
-            if (
-                job.foreground_guard.remaining() < _MIN_FOREGROUND_SLOTS
-                or not guard.allows()
-            ):
+            if job.foreground_guard.remaining() < _MIN_FOREGROUND_SLOTS:
+                return
+            if not guard.allows():
+                self._held_by_spend_guard((job.hermes_home, job.db_path), job.conversation_id, guard)
                 return
             if not self._call_slot.acquire(
                 blocking=False
@@ -1186,7 +1253,11 @@ class _PrepCall:
                 raise LeafPrepUnavailable("foreground turn in flight")
             if self.sources and not _merge_call_available(self.guard):
                 raise LeafPrepUnavailable("background merge call reserve reached")
-            return self.guard.try_record_call()
+            if self.guard.try_record_call():
+                return True
+        # #3443: a later attempt of an admitted call found no room: a hold, not a level-3 truncation
+        self.state._held_by_spend_guard(self.profile, self.conversation_id, self.guard)
+        raise LeafPrepUnavailable("background preparation spend guard full")
 
     def wrap_attempt(self, invoke, source_tokens, accepts_result):
         from .engine import LeafPrepUnavailable
@@ -1258,8 +1329,10 @@ def _plan_merges(engine, job: _Job) -> tuple[tuple[_MergeSource, ...], ...]:
             target,
         )
         remembered = _LEAF_PREP._merge_plans.get(job.key)
-        if remembered is not None and remembered[0] == inputs:
-            return remembered[1]
+        if remembered is not None:
+            _LEAF_PREP._merge_recency.move_to_end(job.key)
+            if remembered[0] == inputs:
+                return remembered[1]
     working.extend(
         SummaryNode(summary=leaf.summary, token_count=leaf.summary_tokens,
                     expand_hint=engine._extract_expand_hint(leaf.summary))
@@ -1283,6 +1356,7 @@ def _plan_merges(engine, job: _Job) -> tuple[tuple[_MergeSource, ...], ...]:
     with _LEAF_PREP._condition:
         if _LEAF_PREP.generation(job.db_path) == job.generation:
             _LEAF_PREP._merge_plans[job.key] = (inputs, result)
+            _LEAF_PREP._touch_merge_state_locked(job.key)
     return result
 
 

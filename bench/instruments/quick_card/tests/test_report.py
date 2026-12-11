@@ -124,8 +124,9 @@ def test_max_copies(limit, code):
 
 
 @pytest.mark.parametrize(("shape_name", "form"), scenario.SCREENSHOT_REPLAY.items())
-def test_screenshot_replay_follows_kit_clearing(shape_name, form):
-    content = scenario.screenshot_parts(400)
+@pytest.mark.parametrize("chars", [400, scenario.SCREENSHOT_CHARS])
+def test_screenshot_replay_follows_kit_clearing(shape_name, form, chars):
+    content = scenario.screenshot_parts(chars)
     view = [
         {"role": "tool", "tool_call_id": scenario.screenshot_call(turn), "content": content}
         for turn in (3, 10)
@@ -189,10 +190,17 @@ def test_refusal_receipt_tolerates_missing_fields():
     assert receipt["details"] == [{"hidden_in_slice": None, "line": detail}]
 
 
-def test_table_shows_smoke_limits_and_unbuilt_cells():
+@pytest.mark.parametrize(("clearing", "limits", "clearing_line"), [
+    ("host", {"restart_clearing_limits": {"min_chars": 200, "keep_recent_tools": 2}},
+     "Restart clearing · host (min_chars=200, keep_recent_tools=2)"),
+    ("kit", {}, "Restart clearing · kit"),
+])
+def test_table_shows_smoke_limits_and_unbuilt_cells(clearing, limits, clearing_line):
     rendered = table({
         "mode": "SMOKE",
         "config": "default",
+        "restart_clearing": clearing,
+        **limits,
         "smoke_overrides": {"floor_s": 0.05},
         "max_copies": 0,
         "product_overrides": {"embeddings_enabled": False, "database_path": "lcm.db"},
@@ -215,6 +223,7 @@ def test_table_shows_smoke_limits_and_unbuilt_cells():
         "passes_to_reach_target": None,
         "target_in_one_pass": False,
     })
+    assert clearing_line in rendered.splitlines()
     assert "waits, calls per pass and target in one pass are smoke figures" in rendered
     assert "database_path=lcm.db" in rendered
     assert "copy limit 0 exceeded (FAIL); restarts 1 (build 1, score start 0)" in rendered

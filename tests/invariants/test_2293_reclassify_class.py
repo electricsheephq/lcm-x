@@ -192,6 +192,18 @@ def _run(case, root, *, lazy, target=None):
     return result, points, classifications
 
 
+def _arm(case, tmp_path, label, **kwargs):
+    """Run one arm at the shared path ``tmp_path/'arm'``, then keep its files under ``label``. Every arm then sees the
+    same resolved state.db path, so the path-derived home tag (#836) and the uids minted from it match across arms,
+    and the comparison reads every stored value as it is, with nothing rewritten."""
+    work = tmp_path / 'arm'
+    try:
+        return _run(case, work, **kwargs)
+    finally:
+        if work.exists():
+            work.rename(tmp_path / label)
+
+
 def _diff(eager, lazy, path=''):
     if type(eager) is not type(lazy):
         return dict(path=path, eager=eager, lazy=lazy)
@@ -217,15 +229,15 @@ def _evidence(value):
                          ids=lambda case: case.name)
 def test_every_reclassify_window(case, tmp_path):
     _evidence(dict(scenario=case.name, inventory=reclassify_inventory()))
-    _, points, _ = _run(case, tmp_path / 'discover', lazy=True)
+    _, points, _ = _arm(case, tmp_path, 'discover', lazy=True)
     _evidence(dict(scenario=case.name, discovered=points))
     if not points:
         return  # no reachable reclassify: no admission, or foreign writer excluded by a held lock
-    eager, _, _ = _run(case, tmp_path / 'eager', lazy=False, target=0)
+    eager, _, _ = _arm(case, tmp_path, 'eager', lazy=False, target=0)
     if case.name == 'recovery-stamp-rewrite':
         assert len(eager['cold-state']['tables']['messages']) == 5
     for point in points:
-        lazy, observed, classifications = _run(case, tmp_path / f'lazy-{point["ordinal"]}', lazy=True, target=point['ordinal'])
+        lazy, observed, classifications = _arm(case, tmp_path, f'lazy-{point["ordinal"]}', lazy=True, target=point['ordinal'])
         assert observed[-1] == point, (case.name, 'boundary discovery changed', point, observed[-1])
         difference = _diff(eager, lazy)
         row_diff = {label: {table: dict(eager=eager[label]['tables'][table], lazy=lazy[label]['tables'].get(table))

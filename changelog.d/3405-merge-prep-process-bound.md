@@ -1,0 +1,1 @@
+- Fix: Prepared merges are now bounded across conversations in one process (#3405).
