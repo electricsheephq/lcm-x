@@ -19,6 +19,8 @@ Installer profile names must be canonical lowercase, unpadded ASCII (1–64
 letters/digits, `_` or `-` after the first character). Use `default` for `Default`
 and `work` for padded `Work`; other spellings are refused before links or host calls.
 
+On Windows, `scripts\install.ps1` (PowerShell 7.2+) does the same against `%LOCALAPPDATA%\hermes` (or `HERMES_HOME`), using symbolic links or, where those are not permitted, directory junctions.
+
 ## Why not pip-style packaging yet?
 
 The repository is a Hermes plugin, not a standalone Python application. Runtime discovery currently depends on:
