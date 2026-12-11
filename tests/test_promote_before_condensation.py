@@ -98,6 +98,20 @@ def test_two_slow_condensations_leave_no_call_budget_but_three_leaves_publish(
     assert result != view
 
 
+def test_priority_promotes_before_condensation_without_a_system_row(sweep, monkeypatch, provider, clock, _isolated):
+    engine = sweep()
+    view = _view(110)[1:]
+    chain = _prepare(engine, view, 3)
+    events = _trace(monkeypatch, provider, clock, seconds=(25, 40))
+    _seed_estimate(engine, 25)
+
+    engine.compress(view, current_tokens=55_000)
+
+    assert _isolated.counters["promoted"] == 3
+    assert _frontier(engine) == chain[-1].covered_end
+    assert events == ["promote", "promote", "promote", "condense", "condense"]
+
+
 def test_no_ready_chain_keeps_base_calls_and_result(sweep, monkeypatch, provider, clock):
     view = _view(110)
     outputs = []

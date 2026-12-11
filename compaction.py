@@ -4953,13 +4953,18 @@ class CompactionMixin:
         self._no_progress_hold, self._no_progress_candidate = None, False  # #651: hidden-only leaves too
         self._clear_persisted_no_progress_hold()
         state.leaf_passes += 1
+        # A carrier's summary prefix is rendered again after the leaf.
+        credited_source_tokens = 0
+        for row in leaf.source_lookup_chunk:
+            remainder = self._generated_context_carrier_remainder(row)
+            credited_source_tokens += count_message_tokens(row if remainder is None else {**row, "content": remainder})
+        freed = credited_source_tokens - leaf.summary_tokens
         if leaf.prepared is not None:  # #787: a promoted pass spends no summariser pass
             leaf_prep.promoted(str(self._store.db_path), self._conversation_id, leaf.prepared)
             state.promoted_leaves, state.max_leaf_passes = state.promoted_leaves + 1, state.max_leaf_passes + 1
-            state.prep_freed += count_messages_tokens(leaf.source_lookup_chunk) - count_tokens(leaf.summary_text)
+            state.prep_freed += freed
         state.level3_leaves += leaf.level == 3
         if state.depth_target_tokens:
-            freed = leaf.source_tokens - leaf.summary_tokens
             if freed > 0:
                 freed = int(round(freed * state.depth_token_scale))
             state.estimated_active_tokens = max(0, state.estimated_active_tokens - freed)
@@ -4968,7 +4973,7 @@ class CompactionMixin:
                 self._last_threshold_full_sweep["depth_target_met"] = True
                 return "break", None
         else:
-            state.estimated_active_tokens = max(0, state.estimated_active_tokens - leaf.source_tokens + leaf.summary_tokens)
+            state.estimated_active_tokens = max(0, state.estimated_active_tokens - freed)
         if leaf.prepared is not None:
             if not state.depth_target_tokens and state.estimated_active_tokens <= state.prep_low_water:
                 state.sweep_stop_reason = "prepared_leaves_promoted"
