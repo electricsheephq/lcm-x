@@ -3,11 +3,13 @@
 import argparse
 import json
 import os
+import re
 import sqlite3
 import subprocess
 from collections import Counter
 from contextlib import closing, nullcontext
 from copy import deepcopy
+from hashlib import sha256
 from pathlib import Path
 
 from bench.instruments.quick_card import cases_3466, overlay, p2, run, truth
@@ -26,15 +28,56 @@ class Reading(overlay.Overlay):
         return result, source
 
 
-def after_store(db):
+def payload_digest(data):
+    """Hash a payload file without its wall-clock ``created_at``, so separate runs of one case can compare equal."""
+    try:
+        payload = json.loads(data)
+    except ValueError:
+        payload = None
+    if isinstance(payload, dict):
+        data = json.dumps({k: v for k, v in payload.items() if k != "created_at"}, sort_keys=True).encode()
+    return sha256(data).hexdigest()
+
+
+def after_store(db, payload_dir):
+    payload_dir = payload_dir.resolve()
+    unresolved = False
+
+    def replace_ref(match):
+        nonlocal unresolved
+        prefix, name = match.groups()
+        try:
+            path = (payload_dir / name).resolve()
+            if path.is_relative_to(payload_dir):
+                return f"{prefix}sha256:{payload_digest(path.read_bytes())}"
+        except (OSError, RuntimeError):
+            pass
+        unresolved = True
+        return f"{prefix}UNRESOLVED:{name}"
+
+    def normalize(content):
+        return re.sub(r"\[(?:Externalized|GC'd externalized) (?:tool output|payload):[^\]\n]*\]",
+                      lambda stub: re.sub(r'(\bexternalized_ref="|\bref=)([^\s;"\]]+)',
+                                          replace_ref, stub[0]), content) if isinstance(content, str) else content
+
     with closing(sqlite3.connect(run.rt.ro_uri(db), uri=True)) as conn:
         rows = conn.execute("SELECT store_id, role, content, tool_call_id, observed_at FROM messages ORDER BY store_id")
+        messages = [(sid, role, normalize(content), call, stamp) for sid, role, content, call, stamp in rows]
         uids = None
         if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='host_uid_bindings'").fetchone():
             # Compare binding fields, excluding created_at (the wall-clock insertion time).
             uids = conn.execute("SELECT store_id, uid, lineage_key, kind, binding_version, proof_kind, first_check, "
                                 "disagree_seen FROM host_uid_bindings ORDER BY 1, 2, 3, 4, 5, 6, 7, 8").fetchall()
-        return rows.fetchall(), uids
+            lineages = {}
+            for i, (store_id, uid, lineage, *rest) in enumerate(uids):
+                prefix, sep, session = lineage.partition(":")
+                label = lineages.setdefault(prefix, f"L{len(lineages)}")
+                uids[i] = (store_id, uid, label + sep + session, *rest)
+        return messages, uids, unresolved
+
+
+def same_store_rows(*stores):
+    return all(rows == stores[0][0] and not unresolved for rows, _, unresolved in stores)
 
 
 def drive(case, mode, root, modules, kit, observer):
@@ -91,7 +134,7 @@ def drive(case, mode, root, modules, kit, observer):
                                       and (before.get(row["store_id"]) or {}).get("observed_at") is not None]}
     if observer:
         result["observer_errors"] = observer.errors
-    return result, checkpoints, after_store(db)
+    return result, checkpoints, after_store(db, Path(config.large_output_externalization_path))
 
 
 def table(rows):
@@ -149,7 +192,7 @@ def main(argv=None):
                                           Reading(True, uid_mode=uid, system_rows=True))
             checks = {
                 "checkpoints": active == baseline == failing,
-                "after-store rows": on[0] == off[0] == faulted[0],
+                "after-store rows": same_store_rows(on, off, faulted),
                 "host UID bindings": on[1] == off[1] == faulted[1],
                 "engine scores": result["engine"] == base["engine"] == fault["engine"],
                 "observed errors": not result["observer_errors"],

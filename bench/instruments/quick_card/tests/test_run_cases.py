@@ -29,7 +29,7 @@ def test_main_checks_b3_before_stopping(monkeypatch, tmp_path, part):
         writes = {0: 1} if observer is None and part == "engine scores" else {}
         result = {"engine": truth.score([None], writes, {}), "unreadable_payloads": 0}
         result["observer_errors"] = ["injected"] if observer and observer.fault else []
-        return result, [], run_cases.after_store(db)
+        return result, [], run_cases.after_store(db, root / "externalized")
 
     monkeypatch.setattr(run_cases, "drive", drive)
     assert run_cases.main(["--tree", str(tmp_path / "tree"), "--out", str(out), "--id-mode", "no-ids",
@@ -44,3 +44,55 @@ def test_default_overlay_omits_system_row_predicate():
     observer = overlay.Overlay()
     observer.classifier = SimpleNamespace(build_view=lambda *_, **kwargs: kwargs)
     assert "never_stored" not in observer.build_view(b"salt", [], None)
+
+
+@pytest.mark.parametrize("second, equal", [(b"same", True), (b"different", False), (None, False)])
+def test_after_store_compares_payload_bytes(tmp_path, second, equal):
+    stores = []
+    for arm, payload in (("on", b"same"), ("off", second)):
+        folder = tmp_path / arm
+        folder.mkdir()
+        name = f"{arm}.json"
+        if payload is not None:
+            (folder / name).write_bytes(payload)
+        db = folder / "store.db"
+        content = f'[Externalized tool output: lcm_expand(externalized_ref="{name}"); ref={name}]'
+        with closing(sqlite3.connect(db)) as conn, conn:
+            conn.execute("CREATE TABLE messages (store_id, role, content, tool_call_id, observed_at)")
+            conn.execute("INSERT INTO messages VALUES (1, 'tool', ?, 'call', 1)", (content,))
+        stores.append(run_cases.after_store(db, folder))
+    assert run_cases.same_store_rows(*stores) is equal
+    if second is None:
+        assert stores[1][0][0][2].count("UNRESOLVED:off.json") == 2
+        assert not run_cases.same_store_rows(stores[1], stores[1])
+
+
+@pytest.mark.parametrize("second, equal", [("b", True), ("c", False)])
+def test_after_store_compares_lineage_groups(tmp_path, second, equal):
+    bindings = []
+    for arm, prefixes in (("on", ("a", "a")), ("off", ("b", second))):
+        db = tmp_path / f"{arm}.db"
+        with closing(sqlite3.connect(db)) as conn, conn:
+            conn.execute("CREATE TABLE messages (store_id, role, content, tool_call_id, observed_at)")
+            conn.execute("CREATE TABLE host_uid_bindings (store_id, uid, lineage_key, kind, binding_version, "
+                         "proof_kind, first_check, disagree_seen)")
+            conn.executemany("INSERT INTO host_uid_bindings VALUES (?, ?, ?, 'turn', 1, 'proof', 0, 0)",
+                             [(i, f"uid-{i}", f"{p * 16}:session") for i, p in enumerate(prefixes)])
+        bindings.append(run_cases.after_store(db, tmp_path)[1])
+    assert (bindings[0] == bindings[1]) is equal
+
+
+@pytest.mark.parametrize("content, equal", [("x", True), ("y", False)])
+def test_after_store_ignores_payload_created_at(tmp_path, content, equal):
+    stores = []
+    for arm, payload in (("on", {"content": "x", "created_at": 1.0}), ("off", {"content": content, "created_at": 2.0})):
+        folder = tmp_path / arm
+        folder.mkdir()
+        (folder / "p.json").write_text(json.dumps(payload))
+        db = folder / "store.db"
+        with closing(sqlite3.connect(db)) as conn, conn:
+            conn.execute("CREATE TABLE messages (store_id, role, content, tool_call_id, observed_at)")
+            conn.execute("INSERT INTO messages VALUES (1, 'tool', ?, 'call', 1)",
+                         ('[Externalized tool output: lcm_expand(externalized_ref="p.json"); ref=p.json]',))
+        stores.append(run_cases.after_store(db, folder))
+    assert run_cases.same_store_rows(*stores) is equal
