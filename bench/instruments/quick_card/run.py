@@ -689,7 +689,7 @@ def main(argv=None):
     if args.p2_shadow or typed:
         baseline = args.out / "p2-baseline"
         command = [sys.executable, "-B", "-m", "bench.instruments.quick_card.run"]
-        switches = ("--p2-shadow", "--p2-overlay", "--p2-overlay-fault")
+        switches = ("--p2-shadow", "--p2-overlay", "--p2-overlay-fault", "--system-row-predicate")
         command.extend(arg for arg in argv if not (arg.startswith("--") and any(flag.startswith(arg) for flag in switches)))
         command.extend(("--out", str(baseline), "--p2-baseline"))
         try:
