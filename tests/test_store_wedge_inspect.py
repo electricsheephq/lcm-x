@@ -513,14 +513,37 @@ def test_cli_emits_fixed_errors_without_payload_or_paths(tmp_path, capsys):
     assert code == 2 and capsys.readouterr().out == '{"error": "invalid_input"}\n'
 
 
-def test_stamped_capture_has_the_same_read_only_analysis(tmp_path, capsys):
-    messages = _messages()
+@pytest.mark.parametrize("with_blocker", [False, True])
+def test_stamped_capture_leaves_budget_diagnoses_unassessed(tmp_path, monkeypatch, with_blocker):
+    messages = _messages(5)
     path = _copy(tmp_path, messages)
-    inputs = _inputs(path, messages, leaf_chunk_tokens=1)
+    view = messages[2:] + messages[1:2] if with_blocker else messages
+    inputs = _inputs(path, view, leaf_chunk_tokens=20, selection_budget=2000)
     plain = _inspect(path, **inputs)
+    assert plain["healthy"] is not with_blocker
+    assert plain["prefix_over_leaf_budget"] is with_blocker
+    assert plain["unreachable_source_ids"] == ([1] if with_blocker else [])
     inputs["effective_config"]["lcm_config"]["summary_input_stamps"] = True
     inputs["view_snapshot"]["effective_config"]["lcm_config"]["summary_input_stamps"] = True
-    stamped = _inspect(path, **inputs)
-    with capsys.disabled():
-        print(f"inspector: stamps off={plain['view_state']}, on={stamped.get('evidence_code', stamped['view_state'])}")
-    assert plain["healthy"] and stamped == plain
+
+    def select(*_args):
+        pytest.fail("stamped capture ran the text-only selection")
+
+    monkeypatch.setattr(inspector, "select_oldest_leaf_chunk", select)
+    for field in ("blocker_source_ids", "prefix_tokens", "prefix_rows", "selection_failed"):
+        del plain[field]
+    assert _inspect(path, **inputs) == dict(
+        plain, evidence_code="stamped_pricing_unassessed", healthy=False,
+        empty_input_kind="unknown", prefix_over_leaf_budget=None, blocker_in_fresh_tail=None,
+    )
+
+
+def test_stamped_capture_preserves_proven_noop(tmp_path):
+    messages = _messages(1)
+    path = _copy(tmp_path, messages)
+    inputs = _inputs(path, messages)
+    plain = _inspect(path, **inputs)
+    assert plain["healthy"] and plain["empty_input_kind"] == "none"
+    inputs["effective_config"]["lcm_config"]["summary_input_stamps"] = True
+    inputs["view_snapshot"]["effective_config"]["lcm_config"]["summary_input_stamps"] = True
+    assert _inspect(path, **inputs) == plain
