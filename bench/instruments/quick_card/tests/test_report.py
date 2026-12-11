@@ -175,7 +175,11 @@ def test_refusal_receipt_preserves_detail_and_counts_chains_separately():
         "diff_sides": {"slice_only": 1},
         "rejection_lines": [rejection],
         "details": [{"hidden_in_slice": 7, "line": detail}],
-        "chains": [{"reason": "host_unit_split", "leaves": 8, "details": []}],
+        "chains": [{"reason": "host_unit_split", "leaves": 8, "details": [{
+            "tried": "30:tool_group,29:unequal,+2more",
+            "consumed": None, "slice": None, "diff_side": "slice_only",
+        }]}],
+        "unpaired_details": 0,
         "signature_chains": 0, "signature_leaves": 0,
     }
 

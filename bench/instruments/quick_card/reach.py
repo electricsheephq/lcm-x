@@ -13,23 +13,27 @@ REJECTION = "LCM prepared leaf promotion rejected: "
 
 
 def pair_chains(lines):
-    chains, details, signatures = [], [], []
+    chains, signatures = [], []
+    unpaired_details = 0
     for line in lines:
         if not line.startswith((DETAIL, REJECTION)):
             continue
         fields = dict(field.split("=", 1) for field in line.partition(": ")[2].split() if "=" in field)
         if line.startswith(DETAIL):
+            if not chains or (details := chains[-1]["details"]):
+                unpaired_details += 1
+                continue
             details.append({name: fields.get(name) for name in ("tried", "consumed", "slice", "diff_side")})
+            if (chains[-1]["reason"] == "host_unit_split" and fields.get("consumed") == "none"
+                    and any(entry.partition(":")[2] == "tool_group"
+                            for entry in fields.get("tried", "").split(","))):
+                signatures.append(chains[-1]["leaves"])
             continue
         reason, leaves = fields.get("reason", "unknown"), fields.get("leaves", "")
         count = int(leaves) if leaves.isascii() and leaves.isdecimal() else 0
-        chains.append({"reason": reason, "leaves": count, "details": details})
-        if (reason == "host_unit_split" and any(detail["consumed"] == "none" for detail in details)
-                and any(entry.partition(":")[2] == "tool_group"
-                        for detail in details for entry in (detail["tried"] or "").split(","))):
-            signatures.append(count)
-        details = []
-    return {"chains": chains, "signature_chains": len(signatures), "signature_leaves": sum(signatures)}
+        chains.append({"reason": reason, "leaves": count, "details": []})
+    return {"chains": chains, "signature_chains": len(signatures), "signature_leaves": sum(signatures),
+            "unpaired_details": unpaired_details}
 
 
 def measure(db_path, conversation_id, host_rows, header_re):

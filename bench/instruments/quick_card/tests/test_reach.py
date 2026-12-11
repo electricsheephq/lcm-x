@@ -33,17 +33,26 @@ def test_reach(tmp_path):
 
 
 def test_pair_chains():
-    reject = reach.REJECTION + "reason=host_unit_split leaves=2"
-    detail = reach.DETAIL + "tried=30:tool_group consumed=none slice=11..30/5 diff_side=slice_only"
-    unequal = detail.replace("30:tool_group", "24:unequal")
-    result = reach.pair_chains([unequal, detail, reject, detail.replace("consumed=none", "consumed=3"), reject,
-                                unequal, reject, detail.replace("30:tool_group", "121:none:row_unrepresented"), reject])
-    assert result["chains"][0] == {"reason": "host_unit_split", "leaves": 2, "details": [
-        {"tried": tried, "consumed": "none", "slice": "11..30/5", "diff_side": "slice_only"}
-        for tried in ("24:unequal", "30:tool_group")
-    ]}
-    assert [len(chain["details"]) for chain in result["chains"]] == [2, 1, 1, 1]
-    assert (result["signature_chains"], result["signature_leaves"]) == (1, 2)
+    reject = "LCM prepared leaf promotion rejected: reason=host_unit_split leaves=3"
+    detail = (
+        "LCM prepared leaf refusal detail: site=match slice=1..6/6 frontier=0 candidate_rows=19 fresh_tail_start=19 "
+        "k_high=3 k_low=3 k_high_mapped_id=23 k_high_has_uid=1 tried=3:tool_group consumed=none lineage_n=na "
+        "first_diff=none diff_side=none diff_role=na diff_host_index=none diff_mapped=0 diff_has_uid=0 "
+        "unmapped_in_prefix=0 mapped_above_slice_in_prefix=1 hidden_in_slice=2 blocked=0 excluded=0 empty_reason=none hole=none"
+    )
+    unequal = detail.replace("3:tool_group", "24:unequal")
+    for lines, expected in (
+        ([reject, detail], (1, 1, 3, 0)),
+        ([reject, unequal], (1, 0, 0, 0)),
+        ([reject, detail.replace("consumed=none", "consumed=3")], (1, 0, 0, 0)),
+        ([reject, detail.replace("3:tool_group", "121:none:row_unrepresented")], (1, 0, 0, 0)),
+        ([reject], (1, 0, 0, 0)),
+        ([detail], (0, 0, 0, 1)),
+        ([reject, unequal, detail, reject], (2, 0, 0, 1)),
+    ):
+        result = reach.pair_chains(lines)
+        assert (len(result["chains"]), result["signature_chains"], result["signature_leaves"],
+                result["unpaired_details"]) == expected
 
 
 def test_default_no_prep_environment(monkeypatch, tmp_path):
