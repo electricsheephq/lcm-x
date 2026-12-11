@@ -123,6 +123,7 @@ The comparison uses synthetic host views without host UIDs.
 
 ## P2 overlay comparison
 
+Use `--system-row-predicate` with `--p2-overlay` to exclude generated system rows from the overlay view (default off).
 Add `--p2-overlay` to observe actual ingest calls, including any during session start,
 preflight, compaction and cold binds. Calls marked `no_view` by the engine are excluded.
 The observer keeps the last two resolved ingest vectors and the last two compaction
@@ -152,7 +153,9 @@ Live-host behavior and the effects of applying the write plan require separate e
 runs the synthetic occurrence probes. Each case cold-binds a fresh engine to a store left open
 without a session-end flush. The card reports new-row loss and replay copies separately by ID mode.
 It splits each loss by whether an equal product row digest exists in the same session and checks
-the new user row's stored host timestamp in stamped cases.
-The overlay reads the classifier without applying its plan. Neutrality compares row keys and pass
-records with the overlay active, disabled and faulted. These ingest-only probes have no compaction
-passes. An engine content-level loss stops the matrix. `--allow-engine-loss` is for the withdrawn-alias control.
+the new user row's stored host timestamp in stamped cases. KEYED means the row carries a host key,
+rather than a proven difference between keys. UNKEYED is the M2 limit.
+The overlay reads the classifier without applying its plan. Neutrality compares checkpoints,
+final stored rows and host UID bindings, and engine scores across the active, disabled and
+faulted runs, and checks for errors only in the faulted observer. An engine content-level loss
+stops the matrix after neutrality is recorded. `--allow-engine-loss` is for the withdrawn-alias control.

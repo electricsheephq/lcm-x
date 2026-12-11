@@ -70,9 +70,10 @@ class Emission(dict):
 
 
 class Overlay:
-    def __init__(self, fault=False, *, uid_mode=p2.UID_MODE):
+    def __init__(self, fault=False, *, uid_mode=p2.UID_MODE, system_rows=False):
         self.fault = fault
         self.uid_mode = uid_mode
+        self.system_rows = system_rows
         self.location = {"turn": 0, "phase": "build"}
         self.records, self.sources = defaultdict(list), {}
         self.turns, self.errors = [], []
@@ -122,6 +123,10 @@ class Overlay:
         if len(same_kind) > 2:
             records.remove(same_kind[0])
 
+    def build_view(self, salt, messages, engine):
+        predicate = {"never_stored": lambda row: never_stored_system(engine, row)} if self.system_rows else {}
+        return self.classifier.build_view(salt, messages, uid_mode=self.uid_mode, **predicate)
+
     def classify(self, event, engine, messages):
         self.classifier = import_module("hermes_lcm.ingest_classifier")
         self.ledger = import_module("hermes_lcm.ingest_ledger")
@@ -135,9 +140,7 @@ class Overlay:
             for r in sorted(self.records[snap.lineage], key=lambda r: r["view_seq"], reverse=True)
         )
         snap.emissions = tuple(Emission(e, event) for e in snap.emissions)
-        incoming = self.classifier.build_view(
-            snap.salt, messages, uid_mode=self.uid_mode, never_stored=lambda row: never_stored_system(engine, row),
-        )
+        incoming = self.build_view(snap.salt, messages, engine)
         result = self.classifier.classify(incoming, snap, oracle, uid_mode=self.uid_mode)
         event.update(head_rule=result.head.kind, run_found=result.run is not None)
         return result, source_vector(messages)
@@ -229,9 +232,7 @@ class Overlay:
             else:
                 original_entries = tuple(entries[i] if i is not None else None
                                          for i in source_positions(source, original))
-            incoming = self.classifier.build_view(
-                snap.salt, returned, uid_mode=self.uid_mode, never_stored=lambda row: never_stored_system(engine, row),
-            )
+            incoming = self.build_view(snap.salt, returned, engine)
             vector = []
             for row, i in zip(incoming, source_positions(original, source_vector(returned)), strict=True):
                 entry = self.ledger.ViewEntry(row.identity_digest, row.stamp_digest, row.uidset_digest, None)

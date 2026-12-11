@@ -3,9 +3,10 @@
 import argparse
 import json
 import os
+import sqlite3
 import subprocess
 from collections import Counter
-from contextlib import nullcontext
+from contextlib import closing, nullcontext
 from copy import deepcopy
 from pathlib import Path
 
@@ -23,6 +24,17 @@ class Reading(overlay.Overlay):
                 for row in result.rows
             ]
         return result, source
+
+
+def after_store(db):
+    with closing(sqlite3.connect(run.rt.ro_uri(db), uri=True)) as conn:
+        rows = conn.execute("SELECT store_id, role, content, tool_call_id, observed_at FROM messages ORDER BY store_id")
+        uids = None
+        if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='host_uid_bindings'").fetchone():
+            # Compare binding fields, excluding created_at (the wall-clock insertion time).
+            uids = conn.execute("SELECT store_id, uid, lineage_key, kind, binding_version, proof_kind, first_check, "
+                                "disagree_seen FROM host_uid_bindings ORDER BY 1, 2, 3, 4, 5, 6, 7, 8").fetchall()
+        return rows.fetchall(), uids
 
 
 def drive(case, mode, root, modules, kit, observer):
@@ -48,7 +60,7 @@ def drive(case, mode, root, modules, kit, observer):
                 receipts.append((inserted, stored))
                 if phase == "cold":
                     mapped = engine._get_store_id_map_for_messages(delivered, exclude_store_ids=set(inserted.values()))
-                    incoming_keys, stored_keys = truth.content_identities(engine, messages, stored)
+                    incoming_keys, stored_keys, unreadable = truth.content_identities(engine, messages, stored)
             finally:
                 engine._store.close()  # No session-end or pending-tail flush.
     (original, before), (inserted, after) = receipts
@@ -59,7 +71,7 @@ def drive(case, mode, root, modules, kit, observer):
              if i not in inserted and mapped.get(id(row)) in before}
     engine_keys = set(stored_keys.values())
     engine_copies = {i for i, key in enumerate(incoming_keys) if key in engine_keys}
-    result = {"engine": truth.score(expected, inserted, bound, engine_copies)}
+    result = {"engine": truth.score(expected, inserted, bound, engine_copies, cold), "unreadable_payloads": unreadable}
     if case.name.endswith("-stamped"):
         new_user = next(i for i, row in enumerate(cold) if case.script[i] is None and row["role"] == "user")
         prior_stamp = next(row["observed_at"] for row in before.values() if row["role"] == "user")
@@ -71,28 +83,30 @@ def drive(case, mode, root, modules, kit, observer):
         assert len(rows) == len(expected)
         writes = {i: f"new-{i}" for i, row in enumerate(rows) if row["verdict"] == "new"}
         binds = {i: row["store_id"] for i, row in enumerate(rows) if row["store_id"] is not None}
-        candidate_keys = {stored_keys[store_id] for store_id in before} | {incoming_keys[i] for i in writes}
+        candidate_keys = {stored_keys[sid] for sid in before if sid in stored_keys} | {incoming_keys[i] for i in writes}
         candidate_copies = {i for i, key in enumerate(incoming_keys) if key in candidate_keys}
-        result["p2"] = truth.score(expected, writes, binds, candidate_copies) | {"verdicts": dict(Counter(r["verdict"] for r in rows)),
+        result["p2"] = truth.score(expected, writes, binds, candidate_copies, cold) | {"verdicts": dict(Counter(r["verdict"] for r in rows)),
             "readings": rows, "rank5": [i for i, row in enumerate(rows) if row["evidence"] == "rank5"
                                       and cold[i]["role"] == "user" and cold[i].get("timestamp") is None
                                       and (before.get(row["store_id"]) or {}).get("observed_at") is not None]}
     if observer:
         result["observer_errors"] = observer.errors
-    return result, checkpoints
+    return result, checkpoints, after_store(db)
 
 
 def table(rows):
-    lines = ["| Case | Size (bytes) | ID mode | Engine B1 (occurrence/content) / B2 | P2 new/skip/replay | "
-             "P2 B1/B2 | B3 | Rank 5 | New user host time preserved |",
-             "| --- | ---: | --- | --- | --- | --- | --- | --- | --- |"]
+    lines = ["| Case | Size (bytes) | ID mode | Engine B1 (unkeyed/keyed/content) / B2 | P2 new/skip/replay | "
+             "P2 B1/B2 | B3 | Unreadable payloads | Rank 5 | New user host time preserved |",
+             "| --- | ---: | --- | --- | --- | --- | --- | --- | --- | --- |"]
     for row in rows:
         engine, candidate = row["engine"], row.get("p2", {})
         verdicts = "/".join(str(candidate["verdicts"].get(v, 0)) for v in p2.VERDICTS) if candidate else "—"
-        split = f'{engine["B1"]} ({engine["B1_occurrence_only"]}/{engine["B1_content_level"]}) / {engine["B2"]}'
+        unkeyed, keyed, content = (engine[f"B1_{kind}"] for kind in ("occurrence_unkeyed", "occurrence_keyed", "content_level"))
+        split = f'{engine["B1"]} ({unkeyed}/{keyed}/{content}) / {engine["B2"]}'
+        b3 = "True" if row["B3"] else "False (" + ", ".join(row["B3_failures"]) + ")"
         lines.append(f'| {row["case"]} | {row["size"] or "—"} | {row["id_mode"]} | {split} | '
                      f'{verdicts} | {candidate.get("B1", "—")}/{candidate.get("B2", "—")} | '
-                     f'{row.get("B3", "—")} | {candidate.get("rank5") or "—"} | '
+                     f'{b3} | {row["unreadable_payloads"]} | {candidate.get("rank5") or "—"} | '
                      f'{row.get("host_time", {}).get("preserved", "—")} |')
     return "\n".join(lines) + "\n"
 
@@ -113,7 +127,10 @@ def main(argv=None):
     if out.resolve().is_relative_to(tree):
         parser.error("--out must be outside the product tree")
     out.mkdir(parents=True)
-    run.isolate(Path(os.environ["HOME"]), {})
+    home = out / "home"
+    os.environ["TMPDIR"] = str(out)
+    os.environ["HOME"] = os.environ["HERMES_HOME"] = str(home)
+    run.isolate(home, {})
     commit = subprocess.check_output(["git", "-C", str(tree), "rev-parse", "HEAD"], text=True).strip()
     kit = run.rt.load_kit()
     kit["target"].update(session_id="payload-session", conversation_id="payload-conversation",
@@ -126,16 +143,24 @@ def main(argv=None):
             uid = cases_3466.ID_MODES[mode]
             os.environ["LCM_HOST_MESSAGE_UID"] = uid
             root = out / name / mode
-            result, active = drive(case, mode, root / "on", modules, kit, Reading(uid_mode=uid))
-            stopped = result["engine"]["B1_content_level"] > 0 and not args.allow_engine_loss
-            if not stopped:
-                _, baseline = drive(case, mode, root / "off", modules, kit, None)
-                fault, failing = drive(case, mode, root / "failing", modules, kit, Reading(True, uid_mode=uid))
-                result["B3"] = active == baseline == failing and bool(fault["observer_errors"])
+            result, active, on = drive(case, mode, root / "on", modules, kit, Reading(uid_mode=uid, system_rows=True))
+            base, baseline, off = drive(case, mode, root / "off", modules, kit, None)
+            fault, failing, faulted = drive(case, mode, root / "failing", modules, kit,
+                                          Reading(True, uid_mode=uid, system_rows=True))
+            checks = {
+                "checkpoints": active == baseline == failing,
+                "after-store rows": on[0] == off[0] == faulted[0],
+                "host UID bindings": on[1] == off[1] == faulted[1],
+                "engine scores": result["engine"] == base["engine"] == fault["engine"],
+                "observed errors": not result["observer_errors"],
+                "missing injected errors": bool(fault["observer_errors"]),
+            }
+            result["B3_failures"] = [part for part, passed in checks.items() if not passed]
+            result["B3"] = not result["B3_failures"]
             rows.append({"case": name, "size": case.size, "id_mode": mode, **result})
             (out / "card.json").write_text(json.dumps({"commit": commit, "rows": rows}, indent=2) + "\n")
             (out / "card.md").write_text(table(rows))
-            if stopped:
+            if result["engine"]["B1_content_level"] and not args.allow_engine_loss:
                 return 1
     return 0
 

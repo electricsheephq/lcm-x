@@ -30,6 +30,7 @@ def content_identities(engine, incoming, stored):
     externalize = import_module("hermes_lcm.externalize")
     salt = engine._store.ingest_ledger_salt()
     stored_keys = {}
+    unreadable = 0
     for store_id, row in stored.items():
         # Expand externalization only. A replay alias is not a content copy.
         content = engine._restore_ingest_payload_placeholders_in_content_identity(
@@ -39,13 +40,15 @@ def content_identities(engine, incoming, stored):
             payload = externalize.load_externalized_payload(
                 ref, config=engine._config, hermes_home=engine._hermes_home,
             )
-            if payload is not None and isinstance(payload.get("content"), str):
-                content = payload["content"]
+            if payload is None or not isinstance(payload.get("content"), str):
+                unreadable += 1
+                continue
+            content = payload["content"]
         stored_keys[store_id] = digest(salt, row | {"content": content})
-    return [digest(salt, row) for row in incoming], stored_keys
+    return [digest(salt, row) for row in incoming], stored_keys, unreadable
 
 
-def score(truth, writes, bindings, content_copies=()):
+def score(truth, writes, bindings, content_copies=(), incoming=None):
     rows = []
     for i, expected_id in enumerate(truth):
         stored_id, bound_id = writes.get(i), bindings.get(i)
@@ -53,9 +56,14 @@ def score(truth, writes, bindings, content_copies=()):
                      "outcome": "new" if stored_id is not None else "bound" if bound_id is not None else "unstored"})
         if expected_id is None and stored_id is None:
             rows[-1]["B1_class"] = "OCCURRENCE-ONLY" if i in content_copies else "CONTENT-LEVEL"
+            if i in content_copies:
+                host = incoming[i] if incoming is not None else {}
+                rows[-1]["B1_key"] = "KEYED" if any(host.get(k) is not None for k in ("timestamp", "message_uid")) else "UNKEYED"
     occurrence = sum(row.get("B1_class") == "OCCURRENCE-ONLY" for row in rows)
+    keyed = sum(row.get("B1_key") == "KEYED" for row in rows)
     content = sum(row.get("B1_class") == "CONTENT-LEVEL" for row in rows)
     return {"B1": occurrence + content, "B1_occurrence_only": occurrence, "B1_content_level": content,
+            "B1_occurrence_unkeyed": occurrence - keyed, "B1_occurrence_keyed": keyed,
             "B2": sum(row["expected"] is not None and row["written"] is not None for row in rows),
             "wrong_bindings": [r["index"] for r in rows if r["bound"] is not None and r["bound"] != r["expected"]],
             "rows": rows}
