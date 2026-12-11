@@ -351,7 +351,7 @@ def test_no_schema_change_or_stored_row_change(store, tmp_path, fake_aux):
 
 
 def test_no_model_records_each_candidate_once_and_explicit_dates(store, tmp_path, fake_aux):
-    _node(store, "- Rule ended on 2001-03-04 (#21).\n- Future rule until 2999-01-01 (#22).\n"
+    _node(store, "- Rule applies until 2001-03-04 (#21).\n- Future rule until 2999-01-01 (#22).\n"
                  "  Keep its continuation.\n- Uncited bullet.")
     _node(store, "A note without a citation.")
     _node(store, "A lead sentence. Next sentence cites a row. (#23)")
@@ -376,7 +376,7 @@ def test_no_model_records_each_candidate_once_and_explicit_dates(store, tmp_path
 
 
 def test_invalid_date_does_not_hide_valid_dates(store, tmp_path):
-    old = _node(store, "- Rule ended on 2001-02-31 and ended on 2001-03-04 (#21).")
+    old = _node(store, "- Rule applies until 2001-02-31 and until on 2001-03-04 (#21).")
     new = _node(store, EVENT)
     _run(store, [new], model="")
     [ended] = _verdicts(_records(tmp_path), "ended_by_date")
@@ -391,20 +391,24 @@ def test_only_dates_that_end_the_rule_skip_the_judge(store, tmp_path, monkeypatc
 
     monkeypatch.setattr(checker, "datetime", Clock)
     candidates = [
-        "Retain audit logs after the support period ends on 2026-03-02 (#13).",
-        "After the freeze ends on 2026-03-02, resume pings (#5).",
-        "When the trial ends on 2026-03-02 cancel the subscription (#6).",
-        "Keep the notice once the review ends on 2026-03-02 (#14).",
-        "Keep the notice SINCE the trial ended on 2026-03-02 (#15).",
-        "Send a reminder before the acceptance period ends on 2026-03-02 (#16).",
-        "Renew if the waiver ends on 2026-03-02 (#17).",
-        "Keep the hold unless the trial ends on 2026-03-02 (#18).",
+        "Submit the renewal as soon as the trial ends on 2026-03-02 (#13).",
+        "Retain audit logs; the support period ends on 2026-03-02 (#14).",
+        "Keep the contracts that ended on 2026-03-02 (#15).",
+        "The freeze ended on 2026-03-02 (#9).",
+        "Retain audit logs after the support plan runs through 2026-03-02 (#4).",
+        "When the trial is extended until 2026-03-02 cancel the subscription (#6).",
+        "Keep the notice once the review is extended until 2026-03-02 (#11).",
+        "Keep the notice SINCE the trial ran until 2026-03-02 (#12).",
+        "Send a reminder before they extend acceptance through 2026-03-02 (#16).",
+        "Renew if the waiver runs until 2026-03-02 (#17).",
+        "Keep the hold unless the trial runs through 2026-03-02 (#18).",
+        "Hold notices until 2026-04-02 and hold calls until 2026-03-02 (#19).",
+        "Hold calls until 2026-03-02 and hold notices until 2026-04-02 (#20).",
     ]
     ended = [
         "No pings until 2026-03-02 (#7).",
         "Quiet hours through 2026-03-02, after which pings resume (#8).",
-        "The freeze ended on 2026-03-02 (#9).",
-        "After the trial ends on 2026-04-02, no pings until 2026-03-02 (#10).",
+        "After the trial is extended through 2026-04-02, no pings until 2026-03-02 (#10).",
     ]
     for text in candidates + ended:
         _node(store, text)
@@ -1038,6 +1042,34 @@ def test_full_queue_keeps_only_the_last_16_batches(store, monkeypatch, full_chec
         _drain(store)
         assert seen == [[20], *[[node_id] for node_id in range(3, 20)]]
         assert store.get_status()["rule_check"]["dropped_publication_batches"] == 2
+
+
+def test_full_queue_keeps_only_64_conversations(store, monkeypatch, full_checker_queue):
+    store._config.rule_check_enabled = True
+    seen = []
+    monkeypatch.setattr(checker, "run_rule_check", lambda _s, _db, session, batches, *_: seen.append((session, batches)))
+    database = store._dag.db_path
+    sessions = [f"fixture-session-{index}" for index in range(65)]
+
+    def publish(session, batch):
+        store._rollup_compaction.rule_check_publications = {(database, session): batch}
+        store._schedule_rule_check()
+
+    for session in sessions[:64]:
+        publish(session, [1])
+    publish(sessions[0], [2])
+    publish(sessions[1], [2, 3])
+    publish(sessions[64], [4])
+
+    retained = store._rule_checker.retained_publications
+    assert list(retained) == [(str(database), session) for session in sessions[1:]]
+    assert not seen
+    assert store.get_status()["rule_check"]["dropped_publication_batches"] == 2
+
+    full_checker_queue()
+    publish(sessions[1], [5])
+    _drain(store)
+    assert seen == [(sessions[1], [[1], [2, 3], [5]])]
 
 
 def test_judges_only_the_published_evidence_and_live_older_chain(store, fake_aux, tmp_path):

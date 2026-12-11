@@ -5,8 +5,8 @@ import atexit
 import logging
 import threading
 import time
+from collections import OrderedDict, deque
 from dataclasses import dataclass, field
-from collections import deque
 from typing import Any, Callable
 
 from .embedding_maintenance import _STOP_EMBEDDING_MAINTENANCE
@@ -437,6 +437,7 @@ class _RollupMaintenanceScheduler:
 
 RULE_CHECK_DRAIN_TIMEOUT_S = 2.0
 RULE_CHECK_MAX_RETAINED_BATCHES = 16
+RULE_CHECK_MAX_RETAINED_CONVERSATIONS = 64
 
 
 @dataclass(eq=False)
@@ -446,7 +447,7 @@ class RuleCheckState:
     failures: int = 0
     paused_until: float = 0.0
     # Scheduling and shutdown own these fields. The worker only updates run status.
-    retained_publications: dict[tuple[str, str], list[list[int]]] = field(default_factory=dict)
+    retained_publications: OrderedDict[tuple[str, str], list[list[int]]] = field(default_factory=OrderedDict)
     dropped_publication_batches: int = 0
 
 

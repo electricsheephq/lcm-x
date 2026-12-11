@@ -49,7 +49,7 @@ _THRESHOLDS = {
 }
 
 _CITATION = re.compile(r"\(#([0-9]+)\)")
-_DATE = re.compile(r"\b(?:until|through|ends|ended)\s+(?:on\s+)?([0-9]{4}-[0-9]{2}-[0-9]{2})\b", re.I)
+_DATE = re.compile(r"\b(?:until|through)\s+(?:on\s+)?([0-9]{4}-[0-9]{2}-[0-9]{2})\b", re.I)
 _DATE_CLAUSE_BREAK = re.compile(r"[,;:(]| - ")
 _DATE_SUBORDINATOR = re.compile(r"\b(?:after|once|when|since|before|if|unless)\b", re.I)
 _BULLET = re.compile(r"^(\s*)(?:[-*+] |[0-9]+[.)] )")

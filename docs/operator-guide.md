@@ -748,12 +748,12 @@ The checker is off by default. Set `LCM_RULE_CHECK_ENABLED=true` to inspect cite
 file-backed compaction publishes summaries. The background worker reads the summaries and records
 advisory findings. Each compaction's new leaf summaries are evidence for the cited items in
 summaries that were live just before that compaction published. A pass that publishes only merges
-checks dates. A rule with an explicit end date can expire after that day ends in
-`LCM_SUMMARY_TIME_ZONE` (default UTC). The date must bound the rule itself. Within a clause,
-a date following `after`, `once`, `when`, `since`, `before`, `if`, or `unless` leaves the rule
-eligible for the judge. A comma, semicolon, colon, opening parenthesis, or spaced hyphen starts
-a new clause for this check. Compaction, recalled context, and stored rows continue to use their
-existing content.
+checks dates. A rule can expire after that day ends in `LCM_SUMMARY_TIME_ZONE` (default UTC) when
+it says `until [on] YYYY-MM-DD` or `through [on] YYYY-MM-DD`. Dates after `ends` or `ended`
+stay eligible for the judge. Within a clause, `after`, `once`, `when`, `since`, `before`, `if`,
+or `unless` prevents later dates in that clause from expiring the rule. A comma, semicolon, colon,
+opening parenthesis, or spaced hyphen starts a new clause for this check. Compaction, recalled
+context, and stored rows continue to use their existing content.
 
 With no `LCM_RULE_CHECK_MODEL`, the checker makes zero model calls. It records explicitly expired
 dates and emits each candidate once per text hash. Set an explicit model to use Hermes's auxiliary
@@ -814,10 +814,12 @@ hash. The other verdicts (`queued`, `uncertain`, and `ended_by_date`) are dedupl
 node ID, text hash, verdict, and evidence node ID. Run counts describe the work in that run.
 Check the reason and failed-batch count before interpreting the findings. Platforms without
 file locking record a `locking_unavailable` run and skip checking.
-When the queue is full, the engine keeps up to 16 refused publication batches per conversation in
-memory and offers them in order before the next publishing compaction's batch. Engine status
-exposes `rule_check` with the last run time, reason, counts, error type, and
-`dropped_publication_batches`, the number of oldest batches evicted by that cap.
+When the queue is full, the engine keeps up to 16 refused publication batches per conversation
+across at most 64 conversations. It offers the kept batches in order before the next publishing
+compaction's batch. If a new conversation needs space, the engine drops all batches from the
+conversation it has held longest. Engine status exposes `rule_check` with the last run time,
+reason, counts, error type, and `dropped_publication_batches`, which counts batches evicted by
+either cap.
 
 ### Summary circuit breaker
 

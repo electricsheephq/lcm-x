@@ -315,8 +315,8 @@ A leaf stored whole has no per-call code.
 
 `LCM_RULE_CHECK_ENABLED` defaults to false. When enabled, file-backed compactions enqueue an
 advisory check of older cited rule items. Leave `LCM_RULE_CHECK_MODEL` empty to keep checking local.
-Local date checks count only explicit dates that end the rule itself. Dates in clauses such as
-"after the trial ends" leave the rule eligible for judgment.
+Local date checks use `until [on] YYYY-MM-DD` and `through [on] YYYY-MM-DD` outside subordinate
+clauses. Dates after `ends` or `ended` leave the rule eligible for judgment.
 An explicitly configured model uses the Hermes auxiliary `rule_check` route. It receives summary
 node text and cited rule items. The two-pass thresholds are unmeasured for chat models on this route.
 

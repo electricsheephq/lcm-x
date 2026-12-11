@@ -833,8 +833,10 @@ describes index fallback and timestamp handling.
 | `LCM_CRITICAL_BUDGET_PRESSURE_RATIO` | `0.0` | Disabled at `0.0`; when set, permits critical-pressure bypasses for bounded deferred catch-up only |
 
 The opt-in rule checker writes cited rule text, evidence, verdicts and run outcomes to
-`lcm-rule-check/<store filename>/findings-YYYY-MM.jsonl` beside the store. Its chat-model thresholds
-are unmeasured starting values. The checker makes one request at a time. Hermes v1.0.0 controls
+`lcm-rule-check/<store filename>/findings-YYYY-MM.jsonl` beside the store. The local date check uses
+`until [on] YYYY-MM-DD` and `through [on] YYYY-MM-DD` outside subordinate clauses. Items with
+dates after `ends` or `ended` stay eligible for the judge. Its chat-model thresholds are unmeasured
+starting values. The checker makes one request at a time. Hermes v1.0.0 controls
 auxiliary retries with `auxiliary.transient_retries` (default `2`), so a transient failure can lead
 to three attempts by default. Hermes can also send selected summary text to a configured auxiliary
 fallback provider. A fallback provider that fails during a check is temporarily skipped by other

@@ -3628,15 +3628,22 @@ class LCMEngine(
                                        summary_time_zone)
 
                     key = (str(database), session_id)
-                    batches = [*checker.retained_publications.get(key, ()), node_ids]
+                    retained = checker.retained_publications
+                    batches = [*retained.get(key, ()), node_ids]
                     job = maintenance_scheduler.RuleCheckJob(profile_bound(maintain), deque(batches))
                     if scheduler.schedule(key, job, owner=checker, handoff=True):
-                        checker.retained_publications.pop(key, None)
+                        retained.pop(key, None)
                     else:
+                        if (
+                            key not in retained
+                            and len(retained) == maintenance_scheduler.RULE_CHECK_MAX_RETAINED_CONVERSATIONS
+                        ):
+                            _, evicted = retained.popitem(last=False)
+                            checker.dropped_publication_batches += len(evicted)
                         cap = maintenance_scheduler.RULE_CHECK_MAX_RETAINED_BATCHES
                         if len(batches) > cap:
                             checker.dropped_publication_batches += len(batches) - cap
-                        checker.retained_publications[key] = batches[-cap:]
+                        retained[key] = batches[-cap:]
         except Exception as exc:
             logger.warning("LCM could not schedule the rule checker (%s)", type(exc).__name__)
 
