@@ -104,8 +104,8 @@ fallback when headers are absent. The `kit` shape's seeded windows are outside t
 
 ## #3255-shaped cell
 
-Run `python -B -m bench.instruments.quick_card.cell_3255 --tree "$TREE" --out "$OUT" --arms noid`
-with a new output directory outside the tree. Omit `--arms noid` once the ID settings are frozen.
+Run `python -B -m bench.instruments.quick_card.cell_3255 --tree "$TREE" --out "$OUT"`
+with a new output directory outside the tree to run both arms.
 
 Run `python -B -m bench.instruments.quick_card.history_3255 --tree "$TREE" --out "$OUT" --variant S --config prep --id-mode on --cycles 1`
 with a new output directory outside the tree. Variant S rewrites the replayed tool result under its existing UID.
