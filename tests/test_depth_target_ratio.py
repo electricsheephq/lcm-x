@@ -37,7 +37,10 @@ from tests.test_issue_671_stub_first_exit import summaries as summaries
 
 WINDOW = 100_000
 SUMMARY = "Earlier turns.\nExpand for details about: turns"
-DEPTH_KEYS = {"depth_target_tokens", "fixed_load_tokens", "whole_prompt_tokens_after", "depth_target_met", "depth_token_scale"}
+DEPTH_KEYS = {
+    "depth_target_tokens", "fixed_load_tokens", "whole_prompt_tokens_after", "depth_target_met", "depth_token_scale",
+    "provider_prompt_tokens_next_request",
+}
 MAIN_SWEEP_KEYS = {
     "status", "leaf_passes", "condensation_passes", "pre_leaf_condensation_passes",
     "pre_leaf_condensation_stop_reason", "post_drain_condensation_skipped", "total_passes",

@@ -1016,6 +1016,7 @@ class CompactionMixin:
                             owned = self._claim_compress_owner(caller)
                             if not owned:
                                 return messages
+                    self._pending_after_pass_prompt = None
                     # Clear at foreground pass entry so even an early exit drops deferral for the host's overflow recheck.
                     self._turn_start_defer_mid_turn_id = None
                     self._end_turn_start_defer_episode()
@@ -1381,9 +1382,11 @@ class CompactionMixin:
                             sweep = self._last_threshold_full_sweep
                             whole_prompt = self._survival_measure(returned) + sweep["fixed_load_tokens"]
                             sweep["whole_prompt_tokens_after"] = whole_prompt
+                            sweep["provider_prompt_tokens_next_request"] = None
+                            self._pending_after_pass_prompt = (sweep, whole_prompt, sweep["depth_target_tokens"])
                             if not sweep["depth_target_met"]:
                                 logger.info(
-                                    "LCM depth target missed: target=%d whole_prompt_after=%d leaves=%d reason=%s",
+                                    "LCM depth target missed: target=%d whole_prompt_after=%d leaves=%d reason=%s figure=estimate",
                                     sweep["depth_target_tokens"], whole_prompt, sweep["leaf_passes"], sweep["stop_reason"],
                                 )
                         self._finish_foreground_budget(budget, returned, current_tokens if (current_tokens or 0) > 0 else messages,

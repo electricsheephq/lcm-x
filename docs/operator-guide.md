@@ -1187,10 +1187,14 @@ What the main knobs do:
   not enable deferred/background maintenance.
 - With depth targeting active, the `lcm_status` sweep block reports
   `depth_target_tokens`, `fixed_load_tokens`, `whole_prompt_tokens_after`,
-  `depth_target_met`, and `depth_token_scale`. The pass estimate determines
-  whether the target was met.
-  The reported size after compaction is measured from the returned context plus
-  fixed load.
+  `depth_target_met`, `depth_token_scale`, and `provider_prompt_tokens_next_request`.
+  The pass estimate determines whether the target was met. `whole_prompt_tokens_after`
+  is the plugin's estimate based on the returned context plus fixed load.
+  `provider_prompt_tokens_next_request` records the first positive provider prompt
+  count from a main-path response after the pass. A response without a positive
+  count leaves the field `null` while it waits for a later response. If another
+  compaction call, a reset or a conversation change comes first, the field stays
+  `null`.
 - Its time is one budget counted from `compress()` entry (#605). The progress
   call (a condensation pass when the summary frontier is over its target, else
   the first leaf) is tried while at least 15 s of usable time is left before
