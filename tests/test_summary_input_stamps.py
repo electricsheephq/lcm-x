@@ -1,15 +1,22 @@
 """Time and row IDs in the leaf summariser input, using synthetic conversations."""
 
+import json
 import re
+import sys
+from collections import Counter
 from datetime import datetime, timezone
 from types import SimpleNamespace
 from unittest.mock import Mock
+from zoneinfo import ZoneInfo, available_timezones
 
 import pytest
 
+from hermes_lcm import compaction
 from hermes_lcm import config as config_module
-from hermes_lcm import engine, escalation, leaf_prep, level3_repair, summary_stamps
+from hermes_lcm import engine, escalation, leaf_prep, level3_repair, summary_stamps, tokens
 from hermes_lcm.config import LCMConfig
+from hermes_lcm.fresh_tail import tool_group_safe_end
+from hermes_lcm.tokens import count_message_tokens, count_messages_tokens, count_tokens
 from tests.test_787_slice1_background_leaf_prep import _crossing_view, _engine, _turn_end
 from tests.test_issue_667_level3_repair import _rows
 
@@ -163,6 +170,295 @@ def test_stamps_preserve_roles_tool_ids_and_alignment(tmp_path, zone, local):
         hermes_home=str(tmp_path), session_id="S", stamps=[(13, EPOCH, True)],
     )
     assert text == f"[2026-11-24 {local} · #13 · TOOL RESULT call_1]: result"
+
+
+# 50K is the first window with a context-proportional leaf cap.
+@pytest.mark.parametrize("window", [50_000, 272_000])
+def test_summary_request_fits_with_maximum_stamp_overhead(tmp_path, monkeypatch, capsys, window):
+    now = datetime.fromtimestamp(EPOCH, timezone.utc)
+    zone = max(
+        (name for name in available_timezones() if now.astimezone(ZoneInfo(name)).utcoffset().seconds % 3600),
+        key=lambda name: (len(name), name),
+    )
+    instance = _engine(
+        tmp_path, window=window, leaf_chunk_tokens=LCMConfig.leaf_chunk_tokens,
+        summary_prompt_version=5, summary_coverage_line=True, summary_time_zone=zone,
+    )
+    monkeypatch.setattr(summary_stamps, "_summary_now", lambda: now)
+    nonce = "f0" * 16
+    monkeypatch.setattr(escalation.secrets, "token_hex", lambda size: nonce)
+
+    messages, stamps = [], {}
+    for index in range(LCMConfig.leaf_chunk_tokens):
+        row_id = 10**12 + 3 * index
+        if index % 20 == 0:
+            call_id = f"call_{index}_" + "q7v8z9" * 10
+            assistant = {"role": "assistant", "content": "", "tool_calls": [
+                {"id": call_id, "function": {"name": "lookup", "arguments": "0"}},
+            ]}
+            tool = {"role": "tool", "content": "x", "tool_call_id": call_id}
+            messages.extend([assistant, tool])
+            stamps[id(assistant)] = (row_id, EPOCH, False)
+            stamps[id(tool)] = (row_id + 1, EPOCH, False)
+        else:
+            user = {"role": "user", "content": "x"}
+            messages.append(user)
+            stamps[id(user)] = (
+                (row_id, row_id + 1, row_id + 2),
+                summary_stamps.StampTimeRange(EPOCH - 3600, EPOCH, False),
+                False, index % 2 == 0,
+            )
+    instance._compress_run.store_ids_by_message_id = {
+        id(message): index + 1 for index, message in enumerate(messages)
+    }
+    monkeypatch.setattr(compaction, "message_stamps", lambda conn, groups: {
+        identity: stamps[identity] for identity in groups
+    })
+    requests = []
+
+    def capture_request(*, messages, max_tokens, **_kwargs):
+        requests.append((messages, max_tokens))
+        content = (
+            f'<lcm-summary nonce="{nonce}">\n'
+            "The records were checked and the result was saved for the next turn.\n"
+            "Expand for details about: records\n</lcm-summary>"
+        )
+        return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content=content))])
+
+    monkeypatch.setitem(
+        sys.modules, "agent.auxiliary_client", SimpleNamespace(call_llm=capture_request)
+    )
+
+    def report(cell, rows, request, budget):
+        transcript = request[1]["content"].split("\n", 1)[1].rsplit("\n", 1)[0]
+        labels = [row.partition("]: ")[0] + "]: " for row in transcript.split("\n\n")]
+        text_tokens = sum(
+            count_tokens(row["content"]) + sum(
+                count_tokens(call["function"]["arguments"]) for call in row.get("tool_calls", ())
+            )
+            for row in rows
+        )
+        with capsys.disabled():
+            print(f"{cell} window={window}, rows={len(rows)}, text={text_tokens}, "
+                  f"labels={sum(map(count_tokens, labels))}, request={count_messages_tokens(request)}, "
+                  f"budget={budget}, cap={cap}")
+        return transcript, labels
+
+    def unstamped_control(cell, rows):
+        budget = instance._working_leaf_chunk_tokens(count_messages_tokens(rows))
+        # The base charged only the original row estimate, then cut at a safe tool boundary.
+        used = 0
+        for end, row in enumerate(rows):
+            used += count_message_tokens(row)
+            if used > legacy_budget:
+                break
+        assert used > legacy_budget
+        legacy = rows[:tool_group_safe_end(rows, end)]
+        selected = instance._select_oldest_leaf_chunk(rows, budget)
+        assert budget == legacy_budget and selected == legacy
+        level = instance._summarize_leaf_chunk_with_rescue(selected)[3]
+        report(cell, selected, requests[-1][0], budget)
+        return selected, level
+
+    try:
+        cap = instance._context_aware_leaf_cap()
+        raw = count_messages_tokens(messages)
+        legacy_budget = min(LCMConfig.leaf_chunk_tokens, cap)
+        unstamped, off_level = unstamped_control("off stress", messages)
+        assert off_level == 1
+        _, off_output = requests[-1]
+        short_chat = [
+            {"role": role, "content": content}
+            for _ in range(2_000)
+            for role, content in (
+                ("user", "Does the export include all of the latest account records?"),
+                ("assistant", "Yes, I checked it and all of the latest records are there."),
+            )
+        ]
+        unstamped_control("off short chat", short_chat)
+
+        instance._config.summary_input_stamps = True
+        budget = instance._working_leaf_chunk_tokens(raw)
+        selected = instance._select_oldest_leaf_chunk(messages, budget)
+        assert {call["id"] for row in selected for call in row.get("tool_calls", ())} == {
+            row["tool_call_id"] for row in selected if row["role"] == "tool"
+        }
+        selected_stamps = {id(row): stamps[id(row)] for row in selected}
+        context = summary_stamps.summary_policy_context(instance._config, merge=False)
+        assert instance._summarize_leaf_chunk_with_rescue(
+            selected, stamps=selected_stamps, policy_context=context,
+        )[3] == 1
+        on, on_output = requests[-1]
+        assert off_output == on_output
+        assert [message["role"] for message in on] == ["system", "user"]
+        assert zone in on[0]["content"]
+        transcript, labels = report("on stress", selected, on, budget)
+        assert " to ~" in transcript and "+#" in transcript
+        assert "USER(SENDER RECORDED)" in transcript and "USER(NO SENDER)" in transcript
+        assert "TOOL RESULT call_0_" in transcript
+        fixed = count_messages_tokens([on[0], {**on[1], "content": on[1]["content"].replace(transcript, "", 1)}])
+        request = count_messages_tokens(on)
+        one_row = max(count_message_tokens(row) + count_tokens(label + "\n\n")
+                      for row, label in zip(selected, labels, strict=True))
+        assert request <= budget + fixed + one_row
+        assert request <= min(cap, window - on_output)
+        assert len(selected) < len(unstamped)
+    finally:
+        instance.shutdown()
+
+
+def test_stamped_leaf_progress(tmp_path, monkeypatch):
+    monkeypatch.setattr(tokens, "count_tokens", tokens._fallback_token_estimate)
+    instance = _engine(tmp_path, summary_prompt_version=5)
+    row = " evidence" * 108
+    messages = [{"role": "user", "content": row} for _ in range(30)]
+    huge = {"role": "user", "content": row * 20}
+    monkeypatch.setattr(compaction, "message_stamps", lambda conn, groups: {
+        identity: (ids[0], EPOCH, False) for identity, ids in groups.items() if ids
+    })
+    instance._compress_run.store_ids_by_message_id = {
+        id(message): index + 1 for index, message in enumerate([huge, *messages])
+    }
+    try:
+        budget = instance._working_leaf_chunk_tokens(count_messages_tokens(messages))
+        off = len(instance._select_oldest_leaf_chunk(messages, budget))
+        instance._config.summary_input_stamps = True
+        on = len(instance._select_oldest_leaf_chunk(messages, budget))
+        print(f"ordinary rows: stamps off={off}, on={on}; oversized rows=1")
+        assert 0 < on < off and off - on <= 2
+        assert instance._select_oldest_leaf_chunk([huge, *messages], budget) == [huge]
+    finally:
+        instance.shutdown()
+
+
+def test_stamp_read_failure_keeps_text_only_selection(tmp_path, monkeypatch, caplog):
+    monkeypatch.setattr(summary_stamps, "_warned_annotations", set())
+    instance = _engine(tmp_path, window=50_000, leaf_chunk_tokens=24_000)
+    messages = [{"role": role, "content": "synthetic input " * 60}
+                for role in ["user", "assistant"] * 150]
+    monkeypatch.setattr(compaction, "message_stamps", Mock(side_effect=RuntimeError))
+    try:
+        budget = instance._working_leaf_chunk_tokens(count_messages_tokens(messages))
+        expected = instance._select_oldest_leaf_chunk(messages, budget)
+        assert 1 < len(expected) < len(messages)
+        instance._config.summary_input_stamps = True
+        assert instance._select_oldest_leaf_chunk(messages, budget) == expected
+        assert caplog.messages.count("LCM summary annotation fallback (selected leaf stamps): RuntimeError") == 1
+    finally:
+        instance.shutdown()
+
+
+def test_sweep_reads_each_stamp_once(tmp_path, monkeypatch):
+    label_prices = Counter()
+    price = summary_stamps._leaf_label_tokens
+
+    def count_price(role, tool_id, stamp, zone, variants):
+        label_prices[role, tool_id, stamp, variants] += 1
+        return price(role, tool_id, stamp, zone, variants)
+
+    monkeypatch.setattr(summary_stamps, "_leaf_label_tokens", count_price)
+
+    def run(name, *, stamps_on):
+        home = tmp_path / name
+        home.mkdir()
+        instance = _engine(
+            home, summary_input_stamps=stamps_on, background_leaf_prep_enabled=False,
+            summary_prefix_target_tokens=1, summary_coverage_line=False,
+        )
+        queries = []
+        requests = []
+        monkeypatch.setattr(escalation, "_invoke_summary_llm",
+                            lambda prompt, *_args, **_kwargs: requests.append(prompt) or "Earlier turns.")
+        instance._store.connection.set_trace_callback(queries.append)
+        try:
+            view = _crossing_view(instance)
+            for index, row in enumerate(view):
+                row["timestamp"] = EPOCH + 60 * index
+            instance.ingest(view)
+            result = instance.compress(view, current_tokens=instance.threshold_tokens + 1)
+            nodes = [(node.source_ids, node.summary) for node in instance._dag.get_session_nodes("S")
+                     if node.depth == 0]
+            assert len(nodes) > 2
+        finally:
+            instance.shutdown()
+
+        reads = Counter(
+            store_id
+            for query in queries if "SELECT store_id, timestamp, observed_at" in query
+            for payload in re.findall(r"json_each\('([^']*)'\)", query)
+            for store_id in json.loads(payload)
+        )
+        return reads, (result, nodes, requests)
+
+    reads, cached = run("cached", stamps_on=True)
+    assert reads and max(reads.values()) == 1
+    assert label_prices and max(label_prices.values()) == 1
+    label_prices.clear()
+    off_reads, off = run("off", stamps_on=False)
+    assert not off_reads
+    assert not label_prices
+
+    class Discard(dict):
+        def __setitem__(self, _key, _value):
+            pass
+
+        def update(self, _entries):
+            pass
+
+    cache = compaction._LeafBudgetCache
+    with monkeypatch.context() as without_cache:
+        without_cache.setattr(compaction, "_LeafBudgetCache",
+                              lambda: cache(rows=Discard(), labels=Discard(), selection=Discard()))
+        uncached_reads, uncached = run("uncached", stamps_on=True)
+    assert max(uncached_reads.values()) > 1
+    assert max(label_prices.values()) > 1
+    assert cached == uncached
+
+    monkeypatch.setattr(compaction, "message_stamps", Mock(side_effect=RuntimeError))
+    assert run("fallback", stamps_on=True) == (Counter(), off)
+
+
+def test_stamped_rescue_shrinks_by_rendered_label_size(tmp_path, monkeypatch):
+    instance = _engine(tmp_path, summary_input_stamps=True)
+    rows = [{"role": "user", "content": "x"} for _ in range(160)]
+    stamps = {
+        id(row): (tuple(10**12 + i * 8 + n for n in range(8)), EPOCH, False)
+        for i, row in enumerate(rows)
+    }
+    transcripts = []
+
+    def summarize(**kwargs):
+        transcripts.append(kwargs["text"])
+        if len(transcripts) == 1:
+            kwargs["provenance"]["context_length_error"] = True
+            return "Shortened.", 3
+        return "Earlier turns.", 1
+
+    monkeypatch.setattr(engine, "summarize_with_escalation", summarize)
+    try:
+        selected, _, _, level, attempts = instance._summarize_leaf_chunk_with_rescue(rows, stamps=stamps)
+        assert attempts == 2 and level == 1
+        assert 0 < len(selected) < len(rows) - 1
+        assert selected == rows[:len(selected)]
+        assert count_tokens(transcripts[1]) < count_tokens(transcripts[0])
+    finally:
+        instance.shutdown()
+
+
+def test_store_whole_counts_stamped_labels(tmp_path, monkeypatch):
+    instance = _engine(tmp_path, l3_truncate_tokens=32)
+    row = {"role": "user", "content": "x"}
+    stamps = {id(row): (tuple(range(10**12, 10**12 + 16)), EPOCH, False)}
+    provider = Mock(return_value="Earlier turns.")
+    monkeypatch.setattr(escalation, "_invoke_summary_llm", provider)
+    try:
+        assert instance._summarize_leaf_chunk_with_rescue([row])[3] == 3
+        provider.assert_not_called()
+        instance._config.summary_input_stamps = True
+        assert instance._summarize_leaf_chunk_with_rescue([row], stamps=stamps)[3] == 1
+        provider.assert_called_once()
+    finally:
+        instance.shutdown()
 
 
 @pytest.mark.parametrize("stamps_on", [False, True])

@@ -20,6 +20,7 @@ import hermes_lcm.escalation as escalation
 import hermes_lcm.leaf_prep as leaf_prep
 import hermes_lcm.survival_fit as survival_fit
 import hermes_lcm.tokens as tokens
+from hermes_lcm.compaction import select_oldest_leaf_chunk
 from hermes_lcm.config import LCMConfig
 from hermes_lcm.dag import SummaryNode
 from hermes_lcm.engine import LCMEngine
@@ -252,6 +253,40 @@ def test_prepared_leaves_publish_at_the_crossing_with_no_model_call(
     assert _frontier(engine) == leaves[-1][-1]
     status = engine.get_status()["background_leaf_prep"]
     assert status["promoted"] == len(leaves) and status["prepared"] == prepared
+
+
+def test_stamped_worker_and_foreground_cut_the_same_rows(tmp_path, monkeypatch, provider, _isolated):
+    instance = _engine(tmp_path, summary_input_stamps=True, summary_prompt_version=5)
+    view = [
+        {"role": "user", "content": f"entry {i} " + " evidence" * (36 + (i % 5) * 54)}
+        for i in range(220)
+    ]
+    first_selection = []
+    select = instance._select_oldest_leaf_chunk
+
+    def record_selection(rows, budget):
+        selected = select(rows, budget)
+        if selected and not first_selection:
+            first_selection.extend(instance._compress_run.store_ids_by_message_id[id(row)] for row in selected)
+        return selected
+
+    monkeypatch.setattr(instance, "_select_oldest_leaf_chunk", record_selection)
+    try:
+        _turn_end(instance, view, tokens_now=instance.threshold_tokens + 1)
+        stored = instance._store.get_session_messages("S")
+        chain = leaf_prep.ready_chain(instance._store.db_path, "conv", 0)
+        first = chain[0].covered_store_ids
+        base_count = len(select_oldest_leaf_chunk(view[:-2], CHUNK))
+        assert len(first) < base_count
+        instance.compress(view, current_tokens=instance.threshold_tokens + 1)
+        assert tuple(first_selection) == first
+        assert tuple(_leaf_sources(instance)[0]) == first
+        assert instance._store.get_session_messages("S") == stored
+        assert _isolated.counters["promoted"] > 0
+        assert provider.on("MainThread") == 0
+        print(f"mixed rows: stamps off={base_count}, foreground={len(first_selection)}, worker={len(first)}")
+    finally:
+        instance.shutdown()
 
 
 def _prepared(engine, _isolated, view) -> list:
@@ -940,6 +975,40 @@ def test_levels_turn_off_on_small_windows_and_low_thresholds():
         leaf_prep.levels(24_000, 60_000, 2_000) is None
     )  # P = 0.25 x window <= 0.30 x window
     assert leaf_prep.levels(204_000, 272_000, 24_000) == (163_200, 156_000)
+
+
+
+def test_prepare_advances_to_the_end_of_a_merge_append_pair(tmp_path, provider):
+    from hermes_lcm.compaction import select_oldest_leaf_chunk
+
+    original = " evidence" * 800
+    merged = original + "\n\nAdded detail."
+    view = [
+        {"role": "user", "content": original},
+        {"role": "user", "content": merged},
+        {"role": "user", "content": "Fresh request."},
+        {"role": "assistant", "content": "Fresh reply."},
+    ]
+    instance = _engine(tmp_path, summary_input_stamps=True)
+    try:
+        # The candidate pair is the whole prefix before the fresh tail. Each
+        # row fits by itself, so the natural cut leaves the merged row behind.
+        assert tokens.count_message_tokens(view[1]) < CHUNK
+        assert select_oldest_leaf_chunk(view[:2], CHUNK) == view[:1]
+        _turn_end(instance, view, tokens_now=instance.threshold_tokens)
+        stored = instance._store.get_batch([1, 2])
+        assert [stored[row_id]["content"] for row_id in (1, 2)] == [original, merged]
+
+        chain = leaf_prep.ready_chain(instance._store.db_path, "conv", 0)
+        covered = sum(len(leaf.covered_store_ids) for leaf in chain)
+        # Measured with the same fixture executing _LeafPrep._prepare_on
+        # from git show 9695137df:leaf_prep.py.
+        base_covered = 1
+        print(f"merge-append rows covered: candidate={covered}, base={base_covered}")
+        assert covered >= base_covered
+        assert [leaf.covered_store_ids for leaf in chain] == [(1, 2)]
+    finally:
+        instance.shutdown()
 
 
 def test_small_window_prepares_nothing(tmp_path, provider, _isolated):

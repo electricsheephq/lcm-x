@@ -10,6 +10,7 @@ from threading import Lock
 from typing import Callable, Sequence
 from zoneinfo import ZoneInfo
 
+from . import tokens
 from .store import _EVENT_TIME_FLOOR, _EVENT_TIME_LATE_TOLERANCE_S
 
 
@@ -218,6 +219,62 @@ def stamp_label(stamp: Stamp | None, zone: tzinfo) -> str:
     return "".join(f"{field} · " for field in fields)
 
 
+def leaf_input_label(role: str, tool_id: str, prefix: str, sender_recorded: bool | None) -> str:
+    if role == "tool":
+        role_label = f"TOOL RESULT {tool_id}"
+    elif role == "user" and sender_recorded is not None:
+        role_label = "USER(SENDER RECORDED)" if sender_recorded else "USER(NO SENDER)"
+    else:
+        role_label = role.upper()
+    return f"[{prefix}{role_label}]: "
+
+
+def stamped_leaf_cost(
+    config, stamps: dict[int, Stamp], *, reserve_user_tag=False, extra_label_tokens=0, label_charges=None,
+):
+    """Return a row charge using the same labels as the serializer.
+
+    Before selection, sender provenance may only be known for the final leaf.
+    Reserve the most expensive possible sender variant so both selectors can
+    size a prefix without changing which sender annotations are published.
+    """
+    zone = summary_zone(getattr(config, "summary_time_zone", "UTC"))
+    tag_origins = origin_tags_enabled(config)
+    if label_charges is None:
+        label_charges = {}
+
+    def cost(message, charged=None):
+        row = message if charged is None else charged
+        role = row.get("role", "unknown")
+        tool_id = str(row.get("tool_call_id") or "").strip() if role == "tool" else ""
+        stamp = stamps.get(id(message))
+        if reserve_user_tag and stamp is not None:
+            stamp = stamp[:3]
+        sender = stamp[3] if tag_origins and stamp is not None and len(stamp) == 4 else None
+        variants = (sender,)
+        if reserve_user_tag and tag_origins and role == "user":
+            variants = (None, False, True)
+        key = (role, tool_id, stamp, variants)
+        label_tokens = label_charges.get(key)
+        if label_tokens is None:
+            label_tokens = _leaf_label_tokens(role, tool_id, stamp, zone, variants)
+            label_charges[key] = label_tokens
+        return tokens.count_message_tokens(row) + label_tokens + extra_label_tokens
+
+    return cost
+
+
+def _leaf_label_tokens(role, tool_id, stamp, zone, variants):
+    prefix = stamp_label(stamp, zone)
+    labels = (leaf_input_label(role, tool_id, prefix, variant) for variant in variants)
+    return max(max(tokens.count_tokens(label), tokens.count_tokens(label + "\n\n")) for label in labels)
+
+
+def stamped_leaf_transcript_cap(config, cap: int) -> int:
+    """Leave room in a context-clamped leaf for the fixed policy and request envelope."""
+    return max(1, cap - 1024 - tokens.count_tokens(getattr(config, "custom_instructions", "")))
+
+
 def _stamp_time(epoch: float, exact: bool, zone: tzinfo) -> str | None:
     try:
         local = datetime.fromtimestamp(epoch, zone)
@@ -230,25 +287,36 @@ def _stamp_time(epoch: float, exact: bool, zone: tzinfo) -> str | None:
 def message_stamps(
     conn, ids_by_message: dict[int, Sequence[int]], *,
     user_origins: SenderOrigins | None = None, user_messages: set[int] | None = None,
+    row_cache: dict | None = None, include_sender: bool = False,
 ) -> dict[int, Stamp]:
     """Read the dates and, when needed, sender provenance for attributed rows in one query."""
     source_ids = sorted({source_id for ids in ids_by_message.values() for source_id in ids})
     if not source_ids:
         return {}
-    query = _STAMP_ROWS_WITH_SENDER if user_origins is not None else _COVERAGE_ROWS_BY_ID
-    times, sender_ids, non_user_ids = {}, set(), set()
-    for source_id, saved, observed, *origin in conn.execute(query, (json.dumps(source_ids),)):
-        times[source_id] = best_row_time(saved, observed)
-        if origin:
-            role, sender_source = origin
-            if role != "user":
-                non_user_ids.add(source_id)
-            elif sender_source:
-                sender_ids.add(source_id)
+    with_sender = include_sender or user_origins is not None
+    cached = {} if row_cache is None else {sid: row_cache[sid] for sid in source_ids if sid in row_cache}
+    missing = [sid for sid in source_ids if sid not in cached]
+    if missing:
+        fresh = dict.fromkeys(missing)
+        query = _STAMP_ROWS_WITH_SENDER if with_sender else _COVERAGE_ROWS_BY_ID
+        for sid, saved, observed, *origin in conn.execute(query, (json.dumps(missing),)):
+            fresh[sid] = (best_row_time(saved, observed), origin)
+        if row_cache is not None:
+            row_cache.update(fresh)
+        cached.update(fresh)
+    times = {sid: row[0] for sid, row in cached.items() if row is not None}
     source_groups = {identity: tuple(sorted(set(ids))) for identity, ids in ids_by_message.items()}
     stamps = stamps_from_row_times(source_groups, times)
     if user_origins is not None and user_messages:
         user_groups = {identity: source_groups[identity] for identity in user_messages}
+        sender_ids, non_user_ids = set(), set()
+        for sid, row in cached.items():
+            if row is not None:
+                role, sender_source = row[1]
+                if role != "user":
+                    non_user_ids.add(sid)
+                elif sender_source:
+                    sender_ids.add(sid)
         return tag_user_stamps(stamps, user_groups, sender_ids, non_user_ids, conn, user_origins)
     return stamps
 

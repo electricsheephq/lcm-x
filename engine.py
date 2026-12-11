@@ -21,6 +21,7 @@ import uuid
 from bisect import bisect_left, bisect_right
 from collections import Counter, defaultdict, deque
 from contextlib import contextmanager
+from contextvars import ContextVar
 from datetime import datetime
 from functools import cached_property, lru_cache, wraps
 from pathlib import Path
@@ -92,10 +93,12 @@ from .summary_stamps import (
     DateAudit,
     LeafPolicyContext,
     Stamp,
+    leaf_input_label,
     leaf_policy_context,
     origin_tags_enabled,
     record_summary_dates,
     stamp_label,
+    stamped_leaf_cost,
     summary_date_audit,
     summary_policy_context,
     summary_zone,
@@ -176,7 +179,7 @@ from .reconcile import (
     _has_lossy_redacted_identity, _host_row_key, _merge_append_cut, _proof_user_identity,
 )
 from . import compaction
-from .compaction import CompactionMixin, _strict_reset_attribution, select_oldest_leaf_chunk
+from .compaction import CompactionMixin, _strict_reset_attribution, select_leaf_by_cost, select_oldest_leaf_chunk
 from .stuck_window import load_keys as load_stuck_window_keys
 from . import leaf_prep
 from .compaction_request import CompactionRequest
@@ -444,6 +447,22 @@ def _leaf_target_tokens_for(config, source_tokens: int) -> int:
     return min(cap, max(floor, int(source_tokens * ratio)))
 
 
+_stamped_rescue_cost = ContextVar("_stamped_rescue_cost", default=None)
+
+
+@contextmanager
+def stamped_rescue_budget(config, stamps, *, cost=None):
+    """Keep row charges local to this summary attempt chain and its retry callbacks."""
+    if not getattr(config, "summary_input_stamps", False) or (not stamps and cost is None):
+        yield
+        return
+    scope = _stamped_rescue_cost.set(cost if cost is not None else stamped_leaf_cost(config, stamps))
+    try:
+        yield
+    finally:
+        _stamped_rescue_cost.reset(scope)
+
+
 def _next_leaf_rescue_chunk_for(
     config,
     select_oldest: Callable[[List[Dict[str, Any]], int], List[Dict[str, Any]]],
@@ -453,6 +472,10 @@ def _next_leaf_rescue_chunk_for(
 ) -> List[Dict[str, Any]]:
     if len(current_chunk) <= 1:
         return []
+
+    cost = _stamped_rescue_cost.get()
+    if cost is not None:
+        current_source_tokens = sum(cost(row) for row in current_chunk)
 
     # #1123: the rescue may shrink to the pre-v0.27.0 8,000-token chunk, and the last attempt goes straight to it,
     # so a 24,000-token default leaf reaches a small-context summariser within its three attempts
@@ -469,7 +492,8 @@ def _next_leaf_rescue_chunk_for(
     for target in shrink_targets:
         if target >= current_source_tokens:
             continue
-        smaller = select_oldest(current_chunk, target)
+        smaller = (select_oldest(current_chunk, target) if cost is None
+                   else select_leaf_by_cost(current_chunk, target, cost))
         if smaller and len(smaller) < len(current_chunk):
             return smaller
 
@@ -564,7 +588,8 @@ def _serialize_leaf_input(
 
     *session_id* names the session that owns the rows. A large tool result is externalized under that session.
     Message texts, tool arguments and previews share budget_tokens (#611), defaulting to leaf_chunk_tokens.
-    Stamps align with the original messages, including skipped rows, and are outside that text budget.
+    Stamps align with the original messages, including skipped rows. The leaf selectors charge
+    labels separately from the body clip budget.
     ``externalize_write=False`` (#787,
     background preparation) writes no payload file and raises LeafPrepUnavailable for a result whose file is not
     already on disk.
@@ -584,15 +609,17 @@ def _serialize_leaf_input(
     tag_origins = stamps is not None and origin_tags_enabled(config)
     for index, msg in enumerate(messages):
         stamp = stamps[index] if stamps is not None else None
-        label = stamp_label(stamp, zone) if zone is not None else ""
         role = msg.get("role", "unknown")
+        tool_id = str(msg.get("tool_call_id") or "").strip() if role == "tool" else ""
+        prefix = stamp_label(stamp, zone) if zone is not None else ""
+        sender = stamp[3] if tag_origins and stamp is not None and len(stamp) == 4 else None
+        label = leaf_input_label(role, tool_id, prefix, sender)
         content = redact_sensitive_value(
             msg.get("content") or "",
             config,
             parse_json_strings=False,
         )
         if role == "tool":
-            tool_id = str(msg.get("tool_call_id") or "").strip()
             externalized = maybe_externalize_tool_output(
                 content,
                 tool_call_id=tool_id,
@@ -606,9 +633,9 @@ def _serialize_leaf_input(
                 raise LeafPrepUnavailable("externalized tool result payload is not on disk")
             if externalized:
                 preview = externalized_preview(sanitize_pre_compaction_content(content))
-                parts.append([f"[{label}TOOL RESULT {tool_id}]: " + externalized["placeholder"], text(preview, "preview")])
+                parts.append([label + externalized["placeholder"], text(preview, "preview")])
             else:
-                parts.append([f"[{label}TOOL RESULT {tool_id}]: ", text(sanitize_pre_compaction_content(content))])
+                parts.append([label, text(sanitize_pre_compaction_content(content))])
             continue
 
         content = sanitize_pre_compaction_content(content)
@@ -627,7 +654,7 @@ def _serialize_leaf_input(
                 if not matched_tool_calls:
                     continue
                 content = ""
-            part: List[Any] = [f"[{label}ASSISTANT]: ", text(content)]
+            part: List[Any] = [label, text(content)]
             if matched_tool_calls:
                 part.append("\n[Tool calls:\n")
                 first = True
@@ -648,10 +675,7 @@ def _serialize_leaf_input(
             parts.append(part)
             continue
 
-        role_label = role.upper()
-        if tag_origins and role == "user" and stamp is not None and len(stamp) == 4:
-            role_label = "USER(SENDER RECORDED)" if stamp[3] else "USER(NO SENDER)"
-        parts.append([f"[{label}{role_label}]: ", text(content)])
+        parts.append([label, text(content)])
 
     clipped_texts = clip_to_budget(
         texts, config.leaf_chunk_tokens if budget_tokens is None else budget_tokens, kinds)
@@ -699,6 +723,7 @@ def summarize_leaf_chunk_with_rescue(
     clip_budget = config.leaf_chunk_tokens
     floor = min(clip_budget, _LEAF_RESCUE_FLOOR_TOKENS)
     prompt_version = getattr(config, "summary_prompt_version", 1)
+    cost = _stamped_rescue_cost.get()
 
     while attempt_chunk and attempt_number < max_attempts:
         attempt_number += 1
@@ -724,7 +749,8 @@ def summarize_leaf_chunk_with_rescue(
         # #1132: an indivisible chunk, or an oversized final shrink, can still use #611's floor clip.
         if (attempt_number < max_attempts and clip_budget > floor and count_tokens(serialized) > floor
                 and (not can_rescue or (attempt_number + 1 >= max_attempts
-                                       and count_messages_tokens(rescue_chunk) > floor))):
+                                       and (count_messages_tokens(rescue_chunk) if cost is None
+                                            else sum(cost(row) for row in rescue_chunk)) > floor))):
             if not can_rescue:
                 rescue_chunk = attempt_chunk
             rescue_budget = floor
@@ -3535,23 +3561,27 @@ class LCMEngine(
                 budget["stamps"] = [stamps.get(id(message)) for message in batch]
             return self._serialize_messages_with_clip(batch, **budget)
 
-        result = summarize_leaf_chunk_with_rescue(
-            initial_chunk,
-            config=self._config,
-            focus_topic=focus_topic,
-            circuit_breaker=self._summary_circuit_breaker,
-            spend_guard=self._summary_spend_guard,
-            serialize=serialize,
-            leaf_target_tokens=self._leaf_target_tokens,
-            next_rescue_chunk=self._next_leaf_rescue_chunk,
-            primary_route=self._primary_summary_route,
-            retry_worthy=self._is_retry_worthy_leaf_summary_error,
-            budget=self._foreground_call_budget(),
-            deadline=deadline,
-            admit_rescue=getattr(self, "_leaf_rescue_admit", None),
-            **({"policy_context": attempt_policy} if attempt_policy else {}),
-            **({"date_audit_out": date_audit_out} if date_audit_out is not None else {}),
-        )
+        cache = self._active_leaf_budget_cache() if stamps else None
+        cost = (stamped_leaf_cost(self._config, stamps, reserve_user_tag=True, label_charges=cache.labels)
+                if cache is not None else None)
+        with stamped_rescue_budget(self._config, stamps, cost=cost):
+            result = summarize_leaf_chunk_with_rescue(
+                initial_chunk,
+                config=self._config,
+                focus_topic=focus_topic,
+                circuit_breaker=self._summary_circuit_breaker,
+                spend_guard=self._summary_spend_guard,
+                serialize=serialize,
+                leaf_target_tokens=self._leaf_target_tokens,
+                next_rescue_chunk=self._next_leaf_rescue_chunk,
+                primary_route=self._primary_summary_route,
+                retry_worthy=self._is_retry_worthy_leaf_summary_error,
+                budget=self._foreground_call_budget(),
+                deadline=deadline,
+                admit_rescue=getattr(self, "_leaf_rescue_admit", None),
+                **({"policy_context": attempt_policy} if attempt_policy else {}),
+                **({"date_audit_out": date_audit_out} if date_audit_out is not None else {}),
+            )
         if not self._compress_binding_changed():
             self._last_leaf_summary_model = result.model
             self._last_leaf_content_filter_error = result.content_filter_error
