@@ -4954,11 +4954,11 @@ class CompactionMixin:
         self._clear_persisted_no_progress_hold()
         state.leaf_passes += 1
         # A carrier's summary prefix is rendered again after the leaf.
-        credited_source_tokens = 0
+        credited_rows = []
         for row in leaf.source_lookup_chunk:
             remainder = self._generated_context_carrier_remainder(row)
-            credited_source_tokens += count_message_tokens(row if remainder is None else {**row, "content": remainder})
-        freed = credited_source_tokens - leaf.summary_tokens
+            credited_rows.append(row if remainder is None else {**row, "content": remainder})
+        freed = count_messages_tokens(credited_rows) - leaf.summary_tokens
         if leaf.prepared is not None:  # #787: a promoted pass spends no summariser pass
             leaf_prep.promoted(str(self._store.db_path), self._conversation_id, leaf.prepared)
             state.promoted_leaves, state.max_leaf_passes = state.promoted_leaves + 1, state.max_leaf_passes + 1
