@@ -201,7 +201,8 @@ def test_refusal_receipt_tolerates_missing_fields():
      "Restart clearing · host (min_chars=200, keep_recent_tools=2)"),
     ("kit", {}, "Restart clearing · kit"),
 ])
-def test_table_shows_smoke_limits_and_unbuilt_cells(clearing, limits, clearing_line):
+@pytest.mark.parametrize("end_basis", ["summary headers", "all leaves"])
+def test_table_shows_smoke_limits_and_unbuilt_cells(clearing, limits, clearing_line, end_basis):
     card = {
         "mode": "SMOKE",
         "config": "default",
@@ -244,13 +245,14 @@ def test_table_shows_smoke_limits_and_unbuilt_cells(clearing, limits, clearing_l
     card["scenario"].update(shape="kit")
     windows = card["scenario"]["store_windows"]
     windows[-1]["reach"] = {"basis": "summary headers", "out_of_reach": 2}
-    windows.append(compare_store([], []) | {"window": "scored turns end", "reach": {"basis": "all leaves", "out_of_reach": 1}})
+    windows.append(compare_store([], []) | {"window": "scored turns end", "reach": {"basis": end_basis, "out_of_reach": 1}})
     summary = report.summarize_reach(windows)
-    assert summary == {"end": 1, "max": 2, "max_basis": "summary headers"}
+    assert summary == {"end": 1, "end_basis": end_basis, "max": 2, "max_basis": "summary headers"}
     new = table(card | {"config": "default-no-prep", "reach_summary": summary})
     assert ("| At shipped defaults | shipped defaults, except embeddings_enabled=False, database_path=lcm.db, "
             "LCM_BACKGROUND_LEAF_PREP_ENABLED=0 |") in new
-    assert "Kept in reach · out of reach at end 1, max 2 (summary headers) (seeded windows not measured)" in new
+    assert (f"Kept in reach · out of reach at end 1 ({end_basis}), max 2 (summary headers) "
+            "(seeded windows not measured)") in new
     assert "blocked seconds [0.215]; summary calls [4]; target per pass [no]" in rendered
     assert "target in one pass no; passes to reach target —;" in rendered
     assert "prepared 0, promoted 0, wasted 0; promoted of decided 0/0 (—); promoted of prepared 0/0 (—); rejected leaves none" in rendered

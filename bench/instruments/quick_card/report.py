@@ -58,7 +58,10 @@ def summarize_reach(windows):
     if not measured:
         return {}
     peak = max(measured, key=lambda reach: reach["out_of_reach"])
-    return {"end": measured[-1]["out_of_reach"], "max": peak["out_of_reach"], "max_basis": peak["basis"]}
+    return {
+        "end": measured[-1]["out_of_reach"], "end_basis": measured[-1]["basis"],
+        "max": peak["out_of_reach"], "max_basis": peak["basis"],
+    }
 
 
 def output_paths(config, out):
@@ -205,9 +208,10 @@ def table(card):
         "",
     ))
     if summary := card.get("reach_summary"):
-        basis = summary["max_basis"]
         seeded = " (seeded windows not measured)" if card["scenario"]["shape"] == "kit" else ""
-        rendered += f'\nKept in reach · out of reach at end {summary["end"]}, max {summary["max"]} ({basis}){seeded}\n'
+        rendered += (
+            f'\nKept in reach · out of reach at end {summary["end"]} ({summary["end_basis"]}), '
+            f'max {summary["max"]} ({summary["max_basis"]}){seeded}\n')
     shadow = card.get("p2_shadow")
     if shadow is not None:
         rendered += p2_table(shadow)
