@@ -1,5 +1,5 @@
 {
-  "core": "eafe8f314648e5cb786604a207fe3556a18667cd",
+  "core": "1c9ef0aed4923a07b5df2d5bba024918f79da781",
   "tools": [
     {
       "description": "Search the plugin-local LCM database for past conversation content using full-text, semantic, or hybrid retrieval. Default scope includes the active session and its delegated descendants, with raw messages and active-session summary nodes across all depths. Broader scopes ('all' or 'session') must be requested explicitly and exist for bounded archive recovery over rows already present in lcm.db, including externally backfilled rows that may carry source strings such as openclaw-lcm:* . In broader scopes only raw-message hits are returned; cross-session summary node expansion is intentionally deferred. Use lcm_expand(store_id=...) on a cross-session message hit to drill into its full content. Set content_scope='externalized' or 'both' to opt into bounded, active-session search over recoverable payload sidecars. For Hermes-tracked session history outside the LCM database, use session_search. For open-ended cross-conversation recall ('have we ever discussed\u2026'), prefer lcm_recall.",
@@ -57,7 +57,7 @@
             "type": "string"
           },
           "query": {
-            "description": "Indexed history full-text query: AND by default; uppercase OR/NOT, quoted phrases, and term* prefixes (at least 2 alphanumeric characters) are honoured. In mode='full_text', zero hits with multiple terms retry once as any-term matching (retried='any_term'), except top-level OR/NOT queries and CJK/emoji substring searches. content_scope='externalized' matches the query as typed or all its terms in any order (quoted phrases kept, uppercase OR honoured); a NOT query matches only as typed.",
+            "description": "Indexed history full-text query: AND by default; uppercase OR/NOT, quoted phrases, and term* prefixes (at least 2 alphanumeric characters) are honoured. In mode='full_text', zero hits with multiple terms retry once as any-term matching (retried='any_term'), except top-level OR/NOT queries and CJK/emoji substring searches. content_scope='externalized' matches the literal query text; operators and retry do not apply.",
             "type": "string"
           },
           "role": {
