@@ -61,8 +61,9 @@ def test_reach_pairs_occurrences_by_tool_identity(tmp_path):
     ]
     header_re = re.compile(r"\[Recent Summary \(d(\d+), node (\d+)\)\]\n")
     assert reach.measure(db, "target", host, header_re) == {
-        "out_of_reach": 5, "by_role": {"assistant": 5}, "ids": [2, 3, 4, 5, 7], "twins": 2, "basis": "no summary rows",
+        "out_of_reach": 5, "by_role": {"assistant": 5}, "ids": [2, 3, 4, 5, 7], "twins": 3, "basis": "no summary rows",
     }
+    assert reach.measure(db, "target", host[:1], header_re)["twins"] == 2
 
 
 def test_summary_covered_row_leaves_raw_occurrence_for_uncovered_twin(tmp_path):

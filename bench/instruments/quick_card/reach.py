@@ -93,6 +93,6 @@ def measure(db_path, conversation_id, host_rows, header_re):
                 in_reach[row_key] += 1
             else:
                 outside.append((sid, role, row_key))
-    twins = (in_reach & Counter(row_key for _, _, row_key in outside)).total()
+    twins = sum(in_reach[k] > 0 for _, _, k in outside)
     return {"out_of_reach": len(outside), "by_role": dict(Counter(role for _, role, _ in outside)),
             "ids": [sid for sid, _, _ in outside[:10]], "twins": twins, "basis": basis}

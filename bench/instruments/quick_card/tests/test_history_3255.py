@@ -61,6 +61,9 @@ def test_history_smoke(tmp_path, variant, mode, cycles, signature):
     assert refusals["unpaired_details"] == 0, refusals
     assert card["real_compactions"]
     assert [window["turn"] for window in card["store_windows"]] == ([0, 1, 2, 3] if cycles == 1 else [0, 1, 2, 3, 0, 4, 5, 6])
+    summary = card["reach_summary"]
+    first_max = next(window for window in card["store_windows"] if window["out_of_reach"] == summary["max"])
+    assert summary["max_basis"] == first_max["basis"]
 
 
 def test_summary_call_without_store_or_sweep_counts_as_pass():

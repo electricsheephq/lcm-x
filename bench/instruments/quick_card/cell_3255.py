@@ -179,6 +179,8 @@ def markdown(report):
         lines.append("| --- |" + " --- |" * len(fields))
         for name, row in runs.items():
             missing = "instrument error" if name in result["instrument_errors"] else "—"
+            if arm == "id" and isinstance(summary := row.get("reach_summary"), dict) and "max_basis" in summary:
+                row = row | {"reach_summary": f"end {summary['end']}, max {summary['max']} ({summary['max_basis']})"}
             lines.append(f"| {name} | " + " | ".join(str(row.get(key, missing)) for key in fields) + " |")
         if arm == "id":
             lines.extend(["", "P controls the rewrite cleanly only in cycle 1"])

@@ -61,6 +61,7 @@ def test_synthetic_cell(tmp_path, monkeypatch, leaves, prepared, promoted, short
                 "screenshot_rows": [{"pair_rows": [[21, "assistant"], [22, "tool"]]}],
             }]}
         else:
+            data["reach_summary"]["max_basis"] = "no summary rows"
             data["store_windows"] = [{}, reach_end]
         dest.mkdir()
         (dest / ("card.json" if arm == "noid" else "history.json")).write_text(json.dumps(data))
@@ -85,6 +86,7 @@ def test_synthetic_cell(tmp_path, monkeypatch, leaves, prepared, promoted, short
                if "control does not isolate" in line or "the two waste shares disagree" in line)
     assert md.count("PC1's place: 11..20/20\n") == 1
     assert md.count("Screenshot pair store IDs: [[21, 22]]") == int(fault != "unpaired")
+    assert md.count("end 1, max 2 (no summary rows)") == 6
     if fault == "verdict":
         assert md.splitlines()[2] == "- exit 1 from noid-S-default (the run's own verdict)"
     if fault in ("exit", "unpaired"):
