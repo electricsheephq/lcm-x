@@ -257,6 +257,9 @@ def stamp_label(stamp: Stamp | None, zone: tzinfo) -> str:
 
 _SUMMARY_LABEL_UNSAFE = re.compile(r"[^A-Za-z0-9_.:-]")
 STAMP_CODE_HEX_LENGTH = 6
+# The provider inserts " · k=<code>" before a label's closing bracket. Count the fixed
+# bytes and allow one token per code character plus two at the edges.
+_STAMP_CODE_RESERVE = len(" · k=".encode()) + STAMP_CODE_HEX_LENGTH + 2
 
 
 def leaf_input_label(
@@ -402,7 +405,9 @@ def stamped_leaf_cost(
             return tuple(leaf_input_label(role, tool_id, prefix, variant, stamped=True) for variant in variants)
 
         quote_delta, rendered = _row_quote_tokens(row, config, labels, quote_charges)
-        return max(tokens.count_message_tokens(row) + label_tokens + quote_delta, rendered)
+        # The rendered measure is taken on labels without the per-call code.
+        return max(tokens.count_message_tokens(row) + label_tokens + quote_delta,
+                   rendered + _STAMP_CODE_RESERVE if rendered else 0)
 
     return cost
 
@@ -410,11 +415,8 @@ def stamped_leaf_cost(
 def _leaf_label_tokens(role, tool_id, stamp, zone, variants):
     prefix = stamp_label(stamp, zone)
     labels = (leaf_input_label(role, tool_id, prefix, variant, stamped=True) for variant in variants)
-    # The provider inserts this suffix before the closing bracket. Count the
-    # fixed bytes and allow one token per candidate code character plus two at the edges.
-    code_reserve = len(" · k=".encode()) + STAMP_CODE_HEX_LENGTH + 2
     return max(max(tokens.count_tokens(label), tokens.count_tokens(label + "\n\n"))
-               for label in labels) + code_reserve
+               for label in labels) + _STAMP_CODE_RESERVE
 
 
 def stamped_leaf_transcript_cap(config, cap: int, *, focus_topic: str | None = None) -> int:

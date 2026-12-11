@@ -1314,3 +1314,14 @@ def test_stamped_pricing_memoizes_merge_append_ancestry(tmp_path, capsys):
         assert queries == []
     finally:
         instance.shutdown()
+
+
+def test_stamped_row_charge_reserves_the_code_when_the_rendered_measure_wins(monkeypatch):
+    # The rendered measure is taken on labels without the per-call code, so the charge adds its reserve.
+    rendered = 10_000
+    monkeypatch.setattr(summary_stamps, "_row_quote_tokens", lambda *_args: (0, rendered))
+    row = {"role": "user", "content": "short"}
+    config = LCMConfig(summary_input_stamps=True, large_output_externalization_enabled=False)
+    charge = summary_stamps.stamped_leaf_cost(config, {id(row): (1, EPOCH, True)})(row)
+    assert charge == rendered + summary_stamps._STAMP_CODE_RESERVE
+    assert summary_stamps._STAMP_CODE_RESERVE >= tokens.count_tokens(" · k=f0f0f0")
