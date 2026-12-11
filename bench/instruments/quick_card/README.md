@@ -102,6 +102,11 @@ refusal details with the following rejection and flags the tool-group refusal si
 reach counts stored messages covered by active summaries or raw host rows, with an all-leaves
 fallback when headers are absent. The `kit` shape's seeded windows are outside that measurement.
 
+## #3255-shaped cell
+
+Run `python -B -m bench.instruments.quick_card.cell_3255 --tree "$TREE" --out "$OUT" --arms noid`
+with a new output directory outside the tree. Omit `--arms noid` once the ID settings are frozen.
+
 ## P2 shadow comparison
 
 Add `--p2-shadow` to compare the tree's unwired ranked ingest classifier to the engine.
