@@ -1069,6 +1069,7 @@ class LCMEngine(
             "stop_reason": "",
             "budget_exhausted": False,
         }
+        self._pending_after_pass_prompt: Optional[tuple[dict[str, Any], int, int]] = None
         # #671: the latest stub-first exit (tokens before/after, target, backlog rows) and this compress()'s.
         self._last_stub_first_exit: Optional[dict[str, int]] = None
         self._stub_first_exit_now: Optional[dict[str, int]] = None
@@ -1490,6 +1491,7 @@ class LCMEngine(
         # R6-4: survival-fit warnings belong to the store they were raised on.
         self._survival_fit_pending_warning, self._survival_fit_warned = None, set()
         self._survival_overhead_observation = None  # #1012 F4: an overhead peak never crosses profile homes
+        self._pending_after_pass_prompt = None
         self.__dict__.pop("_retained_stop_backoffs", None)  # #2815: retained-stop holds never cross homes
         self.emit_automatic_compaction_status = False
         adaptive = self.__dict__.get("_adaptive_retrieval")
@@ -2044,7 +2046,19 @@ class LCMEngine(
                     if generation_matches:
                         self._auxiliary_last_prompt_tokens[auxiliary_session_id] = prompt_tokens
             return
-        self.last_prompt_tokens = int(usage.get("prompt_tokens", 0) or 0)
+        prompt_tokens = int(usage.get("prompt_tokens", 0) or 0)
+        self.last_prompt_tokens = prompt_tokens
+        # With a shared engine, a side channel's main-path response can fill this, as with the flags below.
+        pending = self._pending_after_pass_prompt
+        if pending is not None and prompt_tokens > 0:
+            sweep, estimate, depth_target = pending
+            if self._last_threshold_full_sweep is sweep:
+                sweep["provider_prompt_tokens_next_request"] = prompt_tokens
+                logger.info(
+                    "LCM after-pass prompt: provider_prompt_tokens=%d whole_prompt_after_estimate=%d depth_target=%d",
+                    prompt_tokens, estimate, depth_target,
+                )
+            self._pending_after_pass_prompt = None
         self.last_completion_tokens = int(usage.get("completion_tokens", 0) or 0)
         self.last_total_tokens = int(usage.get("total_tokens", 0) or 0)
         self._note_turn_start_defer_response(usage.get("stop_reason") or usage.get("finish_reason"))
