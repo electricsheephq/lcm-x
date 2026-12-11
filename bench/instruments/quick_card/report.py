@@ -39,12 +39,15 @@ def store_damage_totals(windows):
 class StoreWindows:
     """Compare every checkpoint against the immediately preceding store snapshot."""
 
-    def __init__(self, previous=(), windows=None):
+    def __init__(self, previous=(), windows=None, *, measure=None):
         self.previous = previous
         self.windows = [] if windows is None else windows
+        self.measure = measure
 
-    def record(self, name, current, **details):
+    def record(self, name, current, *, view=None, **details):
         window = {"window": name, **compare_store(self.previous, current), **details}
+        if self.measure is not None and view is not None:
+            window["reach"] = self.measure(view)
         self.windows.append(window)
         self.previous = current
         return window
@@ -155,6 +158,8 @@ def table(card):
         f"copy limit {copy_limit} exceeded (FAIL)" if copy_limit_exceeded(card) else f"copy limit {copy_limit} met"
     )
     defaults = f"shipped defaults, except {overrides}" if card["config"] == "default" else f"PREP · {overrides}"
+    if card["config"] == "default-no-prep":
+        defaults = "shipped defaults, except LCM_BACKGROUND_LEAF_PREP_ENABLED=0"
     clearing_line = f'Restart clearing · {card["restart_clearing"]}'
     limits = card.get("restart_clearing_limits")
     if limits is not None:
@@ -190,6 +195,10 @@ def table(card):
         f'tried {tried}; diff side {diff_sides}; hidden in slice [{hidden}] |',
         "",
     ))
+    if summary := card.get("reach_summary"):
+        basis = windows[-1]["reach"]["basis"]
+        seeded = " (seeded windows not measured)" if card["scenario"]["shape"] == "kit" else ""
+        rendered += f'\nKept in reach · out of reach at end {summary["end"]}, max {summary["max"]} ({basis}){seeded}\n'
     shadow = card.get("p2_shadow")
     if shadow is not None:
         rendered += p2_table(shadow)

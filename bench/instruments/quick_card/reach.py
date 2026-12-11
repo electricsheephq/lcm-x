@@ -1,0 +1,72 @@
+"""Measure quick-card reach and pair prepared-leaf refusal logs."""
+
+import json
+import sqlite3
+from collections import Counter
+from contextlib import closing
+
+from bench.instruments.gate_kit.live_rows.rt import ro_uri
+from bench.instruments.gate_kit.live_rows.run import digest, key
+
+DETAIL = "LCM prepared leaf refusal detail: "
+REJECTION = "LCM prepared leaf promotion rejected: "
+
+
+def pair_chains(lines):
+    chains, details, signatures = [], [], []
+    for line in lines:
+        if not line.startswith((DETAIL, REJECTION)):
+            continue
+        fields = dict(field.split("=", 1) for field in line.partition(": ")[2].split() if "=" in field)
+        if line.startswith(DETAIL):
+            details.append({name: fields.get(name) for name in ("tried", "consumed", "slice", "diff_side")})
+            continue
+        reason, leaves = fields.get("reason", "unknown"), fields.get("leaves", "")
+        count = int(leaves) if leaves.isascii() and leaves.isdecimal() else 0
+        chains.append({"reason": reason, "leaves": count, "details": details})
+        if (reason == "host_unit_split" and any(detail["consumed"] == "none" for detail in details)
+                and any(entry.partition(":")[2] == "tool_group"
+                        for detail in details for entry in (detail["tried"] or "").split(","))):
+            signatures.append(count)
+        details = []
+    return {"chains": chains, "signature_chains": len(signatures), "signature_leaves": sum(signatures)}
+
+
+def measure(db_path, conversation_id, host_rows, header_re):
+    active, raw = set(), set()
+    for row in host_rows:
+        content = row.get("content")
+        if not isinstance(content, str) or not header_re.match(content):
+            raw.add(digest(row))
+            continue
+        for part in content.split("\n\n---\n\n"):
+            if not (header := header_re.match(part)):
+                break
+            active.add(int(header.group(2)))
+
+    basis = "summary headers"
+    with closing(sqlite3.connect(ro_uri(db_path), uri=True)) as conn:
+        rows = [(sid, role, key(role, content, call)) for sid, role, content, call in conn.execute(
+            "SELECT store_id, role, content, tool_call_id FROM messages WHERE conversation_id = ? ORDER BY store_id",
+            (conversation_id,),
+        )]
+        if not active:
+            active = {node_id for node_id, in conn.execute(
+                "SELECT node_id FROM summary_nodes WHERE source_type = 'messages' AND session_id IN "
+                "(SELECT session_id FROM messages WHERE conversation_id = ?)", (conversation_id,),
+            )}
+            if active:
+                basis = "all leaves"
+        covered, visited = set(), set()
+        while active:
+            node_id = active.pop()
+            visited.add(node_id)
+            node = conn.execute("SELECT source_type, source_ids FROM summary_nodes WHERE node_id = ?", (node_id,)).fetchone()
+            if node and node[0] == "nodes":
+                active.update(set(json.loads(node[1])) - visited)
+            elif node and node[0] == "messages":
+                covered.update(json.loads(node[1]))
+    in_reach = {row_key for sid, _, row_key in rows if sid in covered or row_key in raw}
+    outside = [(sid, role, row_key) for sid, role, row_key in rows if sid not in covered and row_key not in raw]
+    return {"out_of_reach": len(outside), "by_role": dict(Counter(role for _, role, _ in outside)),
+            "ids": [sid for sid, _, _ in outside[:10]], "twins": sum(k in in_reach for _, _, k in outside), "basis": basis}

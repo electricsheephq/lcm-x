@@ -97,6 +97,11 @@ mode. The stand-in writes filler and the driver uses one synthetic seed, so live
 provider timing and summary quality need their own measurements. Lane 2 covers kept in view and
 prompt validity.
 
+`default-no-prep` uses shipped defaults with `LCM_BACKGROUND_LEAF_PREP_ENABLED=0`. The card pairs
+refusal details with the following rejection and flags the tool-group refusal signature. Kept in
+reach counts stored messages covered by active summaries or raw host rows, with an all-leaves
+fallback when headers are absent. The `kit` shape's seeded windows are outside that measurement.
+
 ## P2 shadow comparison
 
 Add `--p2-shadow` to compare the tree's unwired ranked ingest classifier to the engine.
