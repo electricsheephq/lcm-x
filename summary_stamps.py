@@ -5,12 +5,16 @@ from dataclasses import dataclass
 import json
 import logging
 import re
+import unicodedata
 from datetime import date, datetime, timezone, tzinfo
 from threading import Lock
 from typing import Callable, Sequence
 from zoneinfo import ZoneInfo
 
-from .config import DEFAULT_SUMMARY_SENDER_PLATFORMS
+from . import tokens
+from .config import DEFAULT_SUMMARY_SENDER_PLATFORMS, LCMConfig
+from .extraction import sanitize_pre_compaction_content, sanitize_pre_compaction_tool_arguments
+from .ingest_protection import redact_sensitive_value
 
 
 @dataclass(frozen=True)
@@ -196,6 +200,15 @@ def _summary_now() -> datetime:
     return datetime.now(timezone.utc)
 
 
+def _leaf_stamp_policy(clock: str) -> str:
+    return (
+        clock + "\nEach message below starts with [time · #id · ROLE]. Times are in that time zone. "
+        "A time marked ~ is when the message was saved; the message was written at or before it. "
+        "When you write such a time, keep the ~ in front of it. "
+        "Take times only from these brackets and from dates written in the content. Never invent a date."
+    )
+
+
 def summary_policy_context(config, *, merge: bool) -> str:
     try:
         if not getattr(config, "summary_input_stamps", False):
@@ -208,12 +221,7 @@ def summary_policy_context(config, *, merge: bool) -> str:
         offset = now.strftime("%z")
         context = f"Now: {now:%Y-%m-%d %H:%M} ({name}, UTC{offset[:3]}:{offset[3:]})."
         if not merge:
-            return (
-                context + "\nEach message below starts with [time · #id · ROLE]. Times are in that time zone. "
-                "A time marked ~ is when the message was saved; the message was written at or before it. "
-                "When you write such a time, keep the ~ in front of it. "
-                "Take times only from these brackets and from dates written in the content. Never invent a date."
-            )
+            return _leaf_stamp_policy(context)
         if getattr(config, "summary_coverage_line", False):
             context += (
                 '\nA source summary may begin with a line "Covers: ..." written by the system. '
@@ -247,6 +255,187 @@ def stamp_label(stamp: Stamp | None, zone: tzinfo) -> str:
     return "".join(f"{field} · " for field in fields)
 
 
+_SUMMARY_LABEL_UNSAFE = re.compile(r"[^A-Za-z0-9_.:-]")
+STAMP_CODE_HEX_LENGTH = 6
+
+
+def leaf_input_label(
+    role: str, tool_id: str, prefix: str, sender_recorded: bool | None, *, stamped: bool = False,
+) -> str:
+    if role == "tool":
+        display_id = _SUMMARY_LABEL_UNSAFE.sub("_", tool_id[:64]) if stamped else tool_id.strip()
+        role_label = f"TOOL RESULT {display_id}"
+    elif role == "user" and sender_recorded is not None:
+        role_label = "USER(SENDER RECORDED)" if sender_recorded else "USER(NO SENDER)"
+    else:
+        role_label = role.upper()
+        if stamped:
+            role_label = _SUMMARY_LABEL_UNSAFE.sub("_", role_label)
+    return f"[{prefix}{role_label}]: "
+
+
+_SUMMARY_LABEL_CUE = re.compile(r"·|#\d|\b(?:USER|ASSISTANT|TOOL|SYSTEM|SENDER|RECORDED)\b", re.IGNORECASE)
+_SUMMARY_LABEL_END = re.compile(r"\]\s*[:：]")
+_SUMMARY_LABEL_MARKER = re.compile(r"(?:[-*+•>]|[0-9]+[.)])\s*")
+# Characters that resemble the middle-dot stamp separator.
+_SUMMARY_LABEL_DOT_LOOKALIKES = (0x0387, 0x2022, 0x2219, 0x30FB)
+_SUMMARY_LABEL_LOOKALIKES = str.maketrans(
+    "АВЕКМНОРСТУХΑΒΕΚΜΝΟΡΤΥΧ" + "".join(map(chr, _SUMMARY_LABEL_DOT_LOOKALIKES)),
+    "ABEKMHOPCTYXABEKMNOPTYX····",
+)
+# Hangul fillers and the blank Braille pattern.
+_SUMMARY_LABEL_BLANK_CODEPOINTS = (0x3164, 0x2800, 0x115F, 0x1160, 0xFFA0)
+_SUMMARY_LABEL_BLANKS = frozenset(map(chr, _SUMMARY_LABEL_BLANK_CODEPOINTS))
+_SUMMARY_LABEL_INVISIBLE = {"Cf", "Mn", "Cc"}
+_SUMMARY_LABEL_PREFIX_CATEGORIES = _SUMMARY_LABEL_INVISIBLE | {"Zs"}
+
+
+_LABEL_QUOTE_PREFIX = "> "
+
+
+def _is_summary_label_line(line: str) -> bool:
+    if "[" not in line:
+        return False
+    offset = 0
+    for char in line:
+        if char not in _SUMMARY_LABEL_BLANKS and unicodedata.category(char) not in _SUMMARY_LABEL_PREFIX_CATEGORIES:
+            break
+        offset += 1
+    marker = _SUMMARY_LABEL_MARKER.match(line, offset)
+    if marker:
+        offset = marker.end()
+    if line.startswith("[", offset):
+        start = offset + 1
+        end = line.rfind("]", start)
+        for match in _SUMMARY_LABEL_END.finditer(line, start):
+            end = match.start()
+        label = line[start:end if end >= 0 else None]
+        label = "".join(
+            " " if char.isspace() else char for char in label
+            if char.isspace() or (
+                char not in _SUMMARY_LABEL_BLANKS and unicodedata.category(char) not in _SUMMARY_LABEL_INVISIBLE
+            )
+        )
+        # Replace the number sign before NFKC expands it to "No".
+        normalized = unicodedata.normalize("NFKC", label.replace("№", "#"))
+        normalized = normalized.upper().translate(_SUMMARY_LABEL_LOOKALIKES)
+        # Keep word boundaries for ordinary labels and also check for split cues.
+        return bool(_SUMMARY_LABEL_CUE.search(normalized) or _SUMMARY_LABEL_CUE.search(normalized.replace(" ", "")))
+    return False
+
+
+def quote_summary_label_lines(body: str) -> str:
+    return "".join(_LABEL_QUOTE_PREFIX + line if _is_summary_label_line(line) else line
+                   for line in body.splitlines(keepends=True))
+
+
+def _row_quote_tokens(row, config, labels, charges) -> tuple[int, int]:
+    content = row.get("content") or ""
+    tool_calls = row.get("tool_calls") or () if row.get("role") == "assistant" else ()
+    functions = [call.get("function", {}) for call in tool_calls if isinstance(call, dict)]
+    calls = [(function.get("name", "?"), function.get("arguments", "")) for function in functions]
+    if isinstance(content, str) and "[" not in content and not any(
+        not isinstance(args, str) or "[" in args or "[" in str(name) for name, args in calls
+    ):
+        return 0, 0
+
+    body = sanitize_pre_compaction_content(redact_sensitive_value(content, config, parse_json_strings=False))
+    call_lines = []
+    for name, args in calls:
+        args = redact_sensitive_value(args, config, parse_json_strings=True)
+        call_lines.append(f"  {name}({sanitize_pre_compaction_tool_arguments(args)})")
+    block = "\n".join(call_lines)
+    label_texts = labels()
+    key = (body, block, label_texts)
+    if key in charges:
+        return charges[key]
+
+    quoted_body, quoted_block = quote_summary_label_lines(body), quote_summary_label_lines(block)
+    if quoted_body == body and quoted_block == block:
+        return 0, 0
+    if block:
+        body += f"\n[Tool calls:\n{block}\n]"
+        quoted_body += f"\n[Tool calls:\n{quoted_block}\n]"
+
+    # Measure the whole rendered row. Neither the line costs nor the label and body costs are additive.
+    original = max(tokens.count_tokens(label + body) for label in label_texts)
+    rendered = max(tokens.count_tokens(label + quoted_body) for label in label_texts)
+    charges[key] = (rendered - original, rendered)
+    return charges[key]
+
+
+def stamped_leaf_cost(
+    config, stamps: dict[int, Stamp], *, reserve_user_tag=False, label_charges=None, quote_charges=None,
+):
+    """Return a row charge using the same labels as the serializer.
+
+    Before selection, sender provenance may only be known for the final leaf.
+    Reserve the most expensive possible sender variant so both selectors can
+    size a prefix without changing which sender annotations are published.
+    """
+    zone = summary_zone(getattr(config, "summary_time_zone", "UTC"))
+    tag_origins = origin_tags_enabled(config)
+    if label_charges is None:
+        label_charges = {}
+    if quote_charges is None:
+        quote_charges = {}
+
+    def cost(message, charged=None):
+        row = message if charged is None else charged
+        role = row.get("role", "unknown")
+        tool_id = str(row.get("tool_call_id") or "") if role == "tool" else ""
+        stamp = stamps.get(id(message))
+        if reserve_user_tag and stamp is not None:
+            stamp = stamp[:3]
+        sender = stamp[3] if tag_origins and stamp is not None and len(stamp) == 4 else None
+        variants = (sender,)
+        if reserve_user_tag and tag_origins and role == "user":
+            variants = (None, False, True)
+        key = (role, tool_id, stamp, variants)
+        label_tokens = label_charges.get(key)
+        if label_tokens is None:
+            label_tokens = _leaf_label_tokens(role, tool_id, stamp, zone, variants)
+            label_charges[key] = label_tokens
+
+        def labels():
+            prefix = stamp_label(stamp, zone)
+            return tuple(leaf_input_label(role, tool_id, prefix, variant, stamped=True) for variant in variants)
+
+        quote_delta, rendered = _row_quote_tokens(row, config, labels, quote_charges)
+        return max(tokens.count_message_tokens(row) + label_tokens + quote_delta, rendered)
+
+    return cost
+
+
+def _leaf_label_tokens(role, tool_id, stamp, zone, variants):
+    prefix = stamp_label(stamp, zone)
+    labels = (leaf_input_label(role, tool_id, prefix, variant, stamped=True) for variant in variants)
+    # The provider inserts this suffix before the closing bracket. Count the
+    # fixed bytes and allow one token per candidate code character plus two at the edges.
+    code_reserve = len(" · k=".encode()) + STAMP_CODE_HEX_LENGTH + 2
+    return max(max(tokens.count_tokens(label), tokens.count_tokens(label + "\n\n"))
+               for label in labels) + code_reserve
+
+
+def stamped_leaf_transcript_cap(config, cap: int, *, focus_topic: str | None = None) -> int:
+    """Reserve the measured prompt policy, request envelope and focus brief."""
+    from .escalation import _leaf_request_overhead_tokens, _normalized_focus_topic
+
+    name = getattr(config, "summary_time_zone", "UTC")
+    # The variable clock fields have the same widths as in a real request.
+    context = _leaf_stamp_policy(f"Now: 2000-12-31 23:59 ({name}, UTC+00:00).")
+    if origin_tags_enabled(config):
+        context += "\n" + _ORIGIN_POLICY  # any v5 selection can contain a user with sender evidence
+    target = getattr(config, "leaf_target_max_tokens", LCMConfig.leaf_target_max_tokens)
+    l2_ratio = getattr(config, "l2_budget_ratio", LCMConfig.l2_budget_ratio)
+    reserve = _leaf_request_overhead_tokens(
+        getattr(config, "summary_prompt_version", 1), getattr(config, "custom_instructions", ""),
+        context, _normalized_focus_topic(focus_topic or ""), target, int(target * l2_ratio),
+        (tokens.count_tokens, tokens._encoder_generation),
+    )
+    return max(1, cap - reserve)
+
+
 def _stamp_time(epoch: float, exact: bool, zone: tzinfo) -> str | None:
     try:
         local = datetime.fromtimestamp(epoch, zone)
@@ -259,25 +448,36 @@ def _stamp_time(epoch: float, exact: bool, zone: tzinfo) -> str | None:
 def message_stamps(
     conn, ids_by_message: dict[int, Sequence[int]], *,
     user_origins: SenderOrigins | None = None, user_messages: set[int] | None = None,
+    row_cache: dict | None = None, include_sender: bool = False,
 ) -> dict[int, Stamp]:
     """Read the dates and, when needed, sender provenance for attributed rows in one query."""
     source_ids = sorted({source_id for ids in ids_by_message.values() for source_id in ids})
     if not source_ids:
         return {}
-    query = _STAMP_ROWS_WITH_SENDER if user_origins is not None else _COVERAGE_ROWS_BY_ID
-    times, recorded_senders, non_user_ids = {}, {}, set()
-    for source_id, saved, observed, *origin in conn.execute(query, (json.dumps(source_ids),)):
-        times[source_id] = best_row_time(saved, observed)
-        if origin:
-            role, sender_source, sender_id = origin
-            if role != "user":
-                non_user_ids.add(source_id)
-            elif sender_source:
-                recorded_senders[source_id] = sender_id
+    with_sender = include_sender or user_origins is not None
+    cached = {} if row_cache is None else {sid: row_cache[sid] for sid in source_ids if sid in row_cache}
+    missing = [sid for sid in source_ids if sid not in cached]
+    if missing:
+        fresh = dict.fromkeys(missing)
+        query = _STAMP_ROWS_WITH_SENDER if with_sender else _COVERAGE_ROWS_BY_ID
+        for sid, saved, observed, *origin in conn.execute(query, (json.dumps(missing),)):
+            fresh[sid] = (best_row_time(saved, observed), origin)
+        if row_cache is not None:
+            row_cache.update(fresh)
+        cached.update(fresh)
+    times = {sid: row[0] for sid, row in cached.items() if row is not None}
     source_groups = {identity: tuple(sorted(set(ids))) for identity, ids in ids_by_message.items()}
     stamps = stamps_from_row_times(source_groups, times)
     if user_origins is not None and user_messages:
         user_groups = {identity: source_groups[identity] for identity in user_messages}
+        recorded_senders, non_user_ids = {}, set()
+        for sid, row in cached.items():
+            if row is not None:
+                role, sender_source, sender_id = row[1]
+                if role != "user":
+                    non_user_ids.add(sid)
+                elif sender_source:
+                    recorded_senders[sid] = sender_id
         return tag_user_stamps(stamps, user_groups, recorded_senders, non_user_ids, conn, user_origins)
     return stamps
 

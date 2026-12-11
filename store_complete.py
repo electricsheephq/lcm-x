@@ -39,6 +39,7 @@ from .message_analysis import _tool_call_id
 from .reconcile import _HERMES_PRUNED_TOOL_PLACEHOLDER, _emission_identity, _has_lossy_redacted_identity
 from .head_copy import is_known_head_copy
 from .store import _MESSAGE_SELECT_COLUMNS
+from .summary_stamps import stamped_leaf_transcript_cap
 from .tokens import count_message_tokens
 
 logger = logging.getLogger(__name__)
@@ -566,6 +567,25 @@ class StoreCompleteMixin:
         def ids_of(message, ids) -> list:
             return list(ids) + ([full_map[id(message)]] if id(message) in full_map else [])
 
+        stamped = getattr(self._config, "summary_input_stamps", False) and self._stamp_budget_enabled()
+        cost = None
+        if stamped and prepared_end is None:
+            direct = {id(message): full_map.get(id(message)) for message in chunk}
+            direct.update((id(message), sid) for sid, message in text.items())
+            cost = self._stamped_budget_cost(direct, claims)
+            if cost is None:
+                stamped = False
+                budget = max(budget, int(self._config.leaf_chunk_tokens))
+
+        def lifted_budget():
+            cap = self._context_aware_leaf_cap()
+            if cap is not None and stamped:
+                cache = self._active_leaf_budget_cache()
+                cap = stamped_leaf_transcript_cap(
+                    self._config, cap, focus_topic=cache.focus_topic if cache is not None else None,
+                )
+            return cap or max(budget, 1) * _SCAN_EXTEND
+
         def position(message, ids=None) -> int:
             return max(ids_of(message, claims.get(id(message), ()) if ids is None else ids), default=0)
 
@@ -597,7 +617,7 @@ class StoreCompleteMixin:
             if charged is None:
                 remainder = self._generated_context_carrier_remainder(message) if recognize else None
                 charged = message if remainder is None else {**message, "content": remainder}
-            tokens = count_message_tokens(charged)
+            tokens = count_message_tokens(charged) if cost is None else cost(message, charged)
             answers = message.get("role") == "tool" and group and \
                 str(message.get("tool_call_id") or "").strip() in group[0]
             if message.get("role") != "tool":
@@ -777,7 +797,7 @@ class StoreCompleteMixin:
             restore = hole is not None and before_pending is not None and not (
                 cut == 0 and allow_retained_escape and self._retained_escape_enabled and (
                     (self._store_complete_blocked and not escape_retained)
-                    or (lift_allowed and (self._context_aware_leaf_cap() or max(budget, 1) * _SCAN_EXTEND) > budget)))
+                    or (lift_allowed and lifted_budget() > budget)))
             if hole is None or restore:
                 if restore:
                     # The walk prefix lost a lower store ID carried by a later walk row.
@@ -820,7 +840,7 @@ class StoreCompleteMixin:
                                               prepared_end=prepared_end, fresh_tail_start=fresh_tail_start)
         if not out and allow_retained_escape and self._retained_escape_enabled:
             blocked_row = self._store_complete_blocked
-            lifted = self._context_aware_leaf_cap() or max(budget, 1) * _SCAN_EXTEND
+            lifted = lifted_budget()
             if (blocked_row and not escape_retained) or (not blocked_row and lift_allowed and
                     self._store_complete_empty_reason == "leaf input cannot form a contiguous stored prefix"
                     and lifted > budget):

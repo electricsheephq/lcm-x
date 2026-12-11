@@ -92,6 +92,8 @@ from .summary_stamps import (
     message_stamps,
     origin_tags_enabled,
     record_summary_dates,
+    stamped_leaf_cost,
+    stamped_leaf_transcript_cap,
     summary_policy_context,
     warn_summary_annotation,
     with_coverage_line,
@@ -106,6 +108,8 @@ _NO_LEAF_ASSEMBLY_SELECTION_ROOM = sys.maxsize
 logger = logging.getLogger(__name__)
 _strict_reset_attribution = ContextVar("_strict_reset_attribution", default=None)
 _compaction_binding_check = ContextVar("_compaction_binding_check", default=(None, None))
+_stamped_leaf_selection = ContextVar("_stamped_leaf_selection", default=(None, None))
+_leaf_budget_scope = ContextVar("_leaf_budget_scope", default=(None, None))
 
 _THRESHOLD_FULL_SWEEP_MAX_PASSES = 12
 _THRESHOLD_FULL_SWEEP_MAX_SECONDS = 120.0
@@ -240,6 +244,20 @@ def _reports_progress(operation):
 
 
 @dataclass
+class _LeafBudgetCache:
+    rows: dict = field(default_factory=dict)
+    labels: dict = field(default_factory=dict)
+    quotes: dict = field(default_factory=dict)
+    selection: dict = field(default_factory=dict)
+    ancestry: dict = field(default_factory=dict)
+    merge_bases: dict[int, int] = field(default_factory=dict)
+    merge_checked: set[int] = field(default_factory=set)
+    focus_topic: str | None = None
+    frontier: int = 0
+    failed: bool = False
+
+
+@dataclass
 class _CompressionState:
     """Per-invocation phase results; engine-owned state stays on the engine."""
 
@@ -335,6 +353,7 @@ class _LeafState:
     copy_lookup: List[Any] = field(default_factory=list)
     candidate_start: int = 0
     premapped_store_ids: Optional[Dict[int, int]] = None
+    stamped_budget: int | None = None
 
     summary_input_chunk: List[Dict[str, Any]] = field(default_factory=list)
     summary_order: Optional[Dict[int, int]] = None  # #2007: id(summary input row) -> store-order rank
@@ -408,13 +427,20 @@ def select_oldest_leaf_chunk(
     working_leaf_chunk_tokens: int,
     carrier_remainder: Optional[Callable[[Dict[str, Any]], Optional[str]]] = None,
 ) -> List[Dict[str, Any]]:
+    def cost(msg):
+        # #2901: charge a generated carrier at the row the summarizer reads.
+        remainder = carrier_remainder(msg) if carrier_remainder is not None else None
+        return count_message_tokens(msg if remainder is None else {**msg, "content": remainder})
+
+    return select_leaf_by_cost(candidate_raw, working_leaf_chunk_tokens, cost)
+
+
+def select_leaf_by_cost(candidate_raw, budget, row_cost):
     selected: list[Dict[str, Any]] = []
     used = 0
     for msg in candidate_raw:
-        # #2901: a generated summary carrier is charged at the row the summariser reads (_leaf_summary_input)
-        remainder = carrier_remainder(msg) if carrier_remainder is not None else None
-        msg_tokens = count_message_tokens(msg if remainder is None else {**msg, "content": remainder})
-        if used + msg_tokens > working_leaf_chunk_tokens and selected:
+        msg_tokens = row_cost(msg)
+        if used + msg_tokens > budget and selected:
             break
         selected.append(msg)
         used += msg_tokens
@@ -987,6 +1013,12 @@ class CompactionMixin:
     def _working_leaf_chunk_tokens(self, raw_tokens_outside_tail: int) -> int:
         base = max(1, self._config.leaf_chunk_tokens)
         ctx_cap = self._context_aware_leaf_cap()
+        if (ctx_cap is not None and getattr(self._config, "summary_input_stamps", False)
+                and self._stamp_budget_enabled()):
+            cache = self._active_leaf_budget_cache()
+            ctx_cap = stamped_leaf_transcript_cap(
+                self._config, ctx_cap, focus_topic=cache.focus_topic if cache is not None else None,
+            )
         if ctx_cap is not None and base > ctx_cap:
             base = ctx_cap
         if not self._config.dynamic_leaf_chunk_enabled:
@@ -1004,7 +1036,66 @@ class CompactionMixin:
         candidate_raw: List[Dict[str, Any]],
         working_leaf_chunk_tokens: int,
     ) -> List[Dict[str, Any]]:
+        if self._stamp_budget_enabled():
+            owner, cost = _stamped_leaf_selection.get()
+            if owner is not self:
+                cost = self._stamped_selection_cost(candidate_raw)
+            if cost is not None:
+                return select_leaf_by_cost(candidate_raw, working_leaf_chunk_tokens, cost)
         return select_oldest_leaf_chunk(candidate_raw, working_leaf_chunk_tokens, self._generated_context_carrier_remainder)
+
+    def _active_leaf_budget_cache(self):
+        owner, cache = _leaf_budget_scope.get()
+        return cache if owner is self else None
+
+    def _stamp_budget_enabled(self):
+        if not getattr(self._config, "summary_input_stamps", False):
+            return False
+        cache = self._active_leaf_budget_cache()
+        return cache is None or not cache.failed
+
+    def _stamped_selection_cost(self, messages):
+        full_map = self._compress_run.store_ids_by_message_id or {}
+        direct = {id(message): full_map.get(id(message)) for message in messages}
+        return self._stamped_budget_cost(direct, selection=True)
+
+    def _stamped_budget_cost(self, direct, claims=None, *, selection=False):
+        cache = self._active_leaf_budget_cache()
+        if cache is not None and cache.failed:
+            return None
+        charges = cache.selection if selection and cache is not None else {}
+        try:
+            groups = self._leaf_source_groups(direct, claims or {})
+            pending = {identity: ids for identity, ids in groups.items() if (identity, ids) not in charges}
+            stamps = {}
+            if pending:
+                stamps = message_stamps(
+                    self._store.connection, pending,
+                    **({"row_cache": cache.rows, "include_sender": origin_tags_enabled(self._config)} if cache else {}),
+                )
+        except Exception as exc:
+            warn_summary_annotation("selected leaf stamps", exc)
+            if cache is not None:
+                cache.failed = True
+            return None
+        cost = stamped_leaf_cost(self._config, stamps, reserve_user_tag=True,
+                                 label_charges=cache.labels if cache else None,
+                                 quote_charges=cache.quotes if cache else None)
+        if not selection:
+            return cost
+
+        def charge(message):
+            key = (id(message), groups[id(message)])
+            if key not in charges:
+                remainder = self._generated_context_carrier_remainder(message)
+                charged = None if remainder is None else {**message, "content": remainder}
+                # Retain the object so its id cannot be reused during the pass.
+                tokens = cost(message, charged)
+                charges[key] = (message, tokens)
+                return tokens
+            return charges[key][1]
+
+        return charge
 
     def _stop_pass_for_shutdown(self) -> None:
         """#2101: a pass that stops for shutdown leaves the state of an identity no-op."""
@@ -1109,6 +1200,11 @@ class CompactionMixin:
         )
         copy_sources_scope = _UID_COPY_SOURCES.set({} if uid_binding is not None else None)
         binding_scope = _compaction_binding_check.set((self, binding_changed))
+        leaf_budget_scope = None
+        if getattr(self._config, "summary_input_stamps", False):
+            leaf_budget_cache = _LeafBudgetCache()
+            leaf_budget_cache.focus_topic = focus_topic
+            leaf_budget_scope = _leaf_budget_scope.set((self, leaf_budget_cache))
         try:
             budget.pre_leaf = PhaseSqlTrace()  # #1127: timed until the first leaf call, or the stop before one
             budget.pre_leaf.install([(self._store, "_conn"), (self._store, "_write_lock"), (self._dag, "_conn"),
@@ -1413,6 +1509,8 @@ class CompactionMixin:
                 _compaction_binding_check.reset(binding_scope)
                 _UID_COPY_SOURCES.reset(copy_sources_scope)
                 _UID_DROP_INPUT.reset(uid_drop_scope)
+                if leaf_budget_scope is not None:
+                    _leaf_budget_scope.reset(leaf_budget_scope)
                 store_id_scope.__exit__(None, None, None)  # #2344: last, even if the cleanup above raises
 
     def _compress_bypassed(self, messages, current_tokens, focus_topic, force):
@@ -4729,29 +4827,56 @@ class CompactionMixin:
             id(message): full_map.get(id(leaf.sources.get(id(message), message)))
             for message in leaf.summary_input_chunk
         }
+        return self._leaf_source_groups(direct, leaf.anchor_claims)
+
+    def _leaf_source_groups(self, direct, claims):
+        full_map = self._compress_run.store_ids_by_message_id or {}
         bases = {}
+        ancestry = {}
+        frontier = int(self._last_compacted_store_id or 0)
         if _strict_reset_attribution.get() is not self:
-            claimed = [store_id for claims in leaf.anchor_claims.values() for store_id in claims]
+            claimed = [store_id for row_ids in claims.values() for store_id in row_ids]
             candidates = dict.fromkeys([*(source_id for source_id in direct.values() if source_id is not None), *claimed])
-            self._with_merge_append_bases(list(candidates), set(full_map.values()), bases=bases)
+            cache = self._active_leaf_budget_cache()
+            if cache is not None:
+                if frontier < cache.frontier:
+                    cache.ancestry.clear()
+                    cache.merge_bases.clear()
+                    cache.merge_checked.clear()
+                cache.frontier = frontier
+                ancestry = cache.ancestry
+                bases = cache.merge_bases
+            missing = [sid for sid in candidates if sid not in ancestry]
+            if missing:
+                self._with_merge_append_bases(
+                    missing, set(full_map.values()), bases=bases,
+                    **({"checked": cache.merge_checked} if cache is not None else {}),
+                )
+                ancestry.update((sid, merge_append_source_ids(sid, bases)) for sid in missing)
         groups = {}
         for identity, source_id in direct.items():
-            ids = set(leaf.anchor_claims.get(identity, ()))
+            ids = set(claims.get(identity, ()))
             if source_id is not None:
                 ids.add(source_id)
             groups[identity] = tuple(sorted({
-                ancestor for row_id in ids for ancestor in merge_append_source_ids(row_id, bases)
+                ancestor for row_id in ids for ancestor in ancestry.get(row_id, (row_id,))
+                if ancestor == row_id or ancestor > frontier
             }))
         return groups
 
     def _selected_leaf_stamps(self, leaf: _LeafState, *, user_origins: SenderOrigins | None = None):
         """Keep stamps with the input objects through sorting and rescue."""
+        cache = self._active_leaf_budget_cache()
+        if cache is not None and cache.failed:
+            return {}
         ids_by_message = self._selected_leaf_source_ids(leaf)
+        rows = {"row_cache": cache.rows} if cache is not None else {}
         if user_origins is None:
-            return message_stamps(self._store.connection, ids_by_message)
+            return message_stamps(self._store.connection, ids_by_message, **rows)
         return message_stamps(
             self._store.connection, ids_by_message, user_origins=user_origins,
             user_messages={id(message) for message in leaf.summary_input_chunk if message.get("role") == "user"},
+            **rows,
         )
 
     def _summarize_selected_leaf(
@@ -5157,6 +5282,10 @@ class CompactionMixin:
                 leaf.leading_anchor_count:remaining_fresh_tail_start
             ]
             remaining_raw_tokens = count_messages_tokens(pressure_remaining_raw)
+            if self._stamp_budget_enabled():
+                cost = self._stamped_selection_cost(remaining_raw)
+                if cost is not None:
+                    remaining_raw_tokens = sum(cost(row) for row in remaining_raw)
             remaining_threshold = self._working_leaf_chunk_tokens(remaining_raw_tokens)
             if remaining_raw_tokens < remaining_threshold:
                 if not (state.deferred_maintenance_active and state.critical_budget_pressure):
@@ -5220,23 +5349,50 @@ class CompactionMixin:
 
         pressure_candidate_raw = state.pressure_messages[leaf.leading_anchor_count:leaf.fresh_tail_start]
         raw_tokens_outside_tail = count_messages_tokens(pressure_candidate_raw)
+        stamped = self._stamp_budget_enabled()
+        if stamped and (cache := self._active_leaf_budget_cache()) is not None:
+            cache.focus_topic = state.focus_topic
+        leaf_tokens = raw_tokens_outside_tail
+        select = self._select_oldest_leaf_chunk
+        cost = self._stamped_selection_cost(candidate_raw) if stamped and not leaf.hidden_backlog else None
+        stamped = stamped and (leaf.hidden_backlog or cost is not None)
+        if cost is not None:
+            if self._config.dynamic_leaf_chunk_enabled or leaf_tokens < self._working_leaf_chunk_tokens(leaf_tokens):
+                leaf_tokens = sum(cost(row) for row in candidate_raw)
+
+            def select(rows, budget):
+                leaf.stamped_budget = budget
+                scope = _stamped_leaf_selection.set((self, cost))
+                try:
+                    selected = self._select_oldest_leaf_chunk(rows, budget)
+                finally:
+                    _stamped_leaf_selection.reset(scope)
+                if not selected or len(selected) == len(rows):
+                    return selected
+
+                # Defer a split merge-append pair to the next leaf unless it starts this one.
+                end = len(selected)
+                while end and self._merged_pair_row(rows[end - 1], rows[end]):
+                    end -= 1
+                if end:
+                    return selected[:end]
+                end = len(selected) + 1
+                while end < len(rows) and self._merged_pair_row(rows[end - 1], rows[end]):
+                    end += 1
+                leaf.stamped_budget = max(budget, sum(cost(row) for row in rows[:end]))
+                return list(rows[:end])
+
         if leaf.hidden_backlog:
             leaf.to_compact = []
         elif state.threshold_full_sweep_active:
-            working_leaf_chunk_tokens = self._working_leaf_chunk_tokens(
-                raw_tokens_outside_tail
-            )
-            leaf.to_compact = self._select_oldest_leaf_chunk(
-                candidate_raw,
-                working_leaf_chunk_tokens,
-            )
+            leaf.to_compact = select(candidate_raw, self._working_leaf_chunk_tokens(leaf_tokens))
         elif self._config.dynamic_leaf_chunk_enabled:
-            working_leaf_chunk_tokens = self._working_leaf_chunk_tokens(raw_tokens_outside_tail)
+            working_leaf_chunk_tokens = self._working_leaf_chunk_tokens(leaf_tokens)
             # An armed pressure yield waives the leaf-chunk minimum: the
             # whole point of the yield is progress, and the freed backlog
             # can legitimately be smaller than one configured chunk.
             if (
-                raw_tokens_outside_tail < working_leaf_chunk_tokens
+                leaf_tokens < working_leaf_chunk_tokens
                 and not state.force_overflow
                 and self._pressure_yield_tail_token_limit <= 0
                 and not state.fit_would_strand
@@ -5255,10 +5411,10 @@ class CompactionMixin:
             if state.force_overflow:
                 leaf.to_compact = candidate_raw
             else:
-                leaf.to_compact = self._select_oldest_leaf_chunk(candidate_raw, working_leaf_chunk_tokens)
+                leaf.to_compact = select(candidate_raw, working_leaf_chunk_tokens)
         else:
             if (
-                raw_tokens_outside_tail < self._working_leaf_chunk_tokens(raw_tokens_outside_tail)
+                leaf_tokens < self._working_leaf_chunk_tokens(leaf_tokens)
                 and not state.force_overflow
                 and self._pressure_yield_tail_token_limit <= 0
                 and not state.fit_would_strand
@@ -5276,17 +5432,27 @@ class CompactionMixin:
                     return "break", None
             if state.force_overflow:
                 leaf.to_compact = candidate_raw
+            elif stamped:
+                budget = (
+                    self._working_leaf_chunk_tokens(leaf_tokens) if self._pressure_yield_tail_token_limit > 0
+                    else leaf_prep.stamped_static_leaf_ceiling(
+                        self._config, self._context_aware_leaf_cap(), focus_topic=state.focus_topic,
+                    )
+                )
+                leaf.to_compact = select(candidate_raw, budget)
             elif self._pressure_yield_tail_token_limit > 0:
-                leaf.to_compact = self._select_oldest_leaf_chunk(
+                leaf.to_compact = select(
                     candidate_raw,
                     max(1, int(self._config.leaf_chunk_tokens)),
                 )
             else:  # #605 D2: one leaf is bounded, so its call fits the time budget (40% of a known window at most)
                 ceiling = max(int(self._config.leaf_chunk_tokens), int(self._config.dynamic_leaf_chunk_max))
                 window_cap = self._context_aware_leaf_cap()
-                leaf.to_compact = self._select_oldest_leaf_chunk(
+                leaf.to_compact = select(
                     candidate_raw, max(1, min(ceiling, window_cap) if window_cap else ceiling))
 
+        if state.force_overflow and leaf.to_compact is candidate_raw and cost is not None:
+            leaf.stamped_budget = sum(cost(row) for row in candidate_raw)
         if not leaf.to_compact and not leaf.hidden_backlog:
             state.noop_reason = "no eligible leaf chunk selected"
             return "break", None
@@ -5300,7 +5466,7 @@ class CompactionMixin:
             )
             match = self._match_prepared_leaf(candidate_raw, state.working_messages, leaf.publication_excluded_store_ids,
                                               dependent_reply_message_ids, state.estimated_active_tokens,
-                                              raw_tokens_outside_tail, depth_target_tokens=state.depth_target_tokens,
+                                              leaf_tokens, depth_target_tokens=state.depth_target_tokens,
                                               depth_load_addend=state.depth_load_addend, depth_recall_reserve=recall_reserve,
                                               fresh_tail_start=leaf.fresh_tail_start)
             if match is not None:
@@ -5373,9 +5539,13 @@ class CompactionMixin:
             self._store_complete_substitutes = {}
         step_started = time.monotonic() if state.threshold_full_sweep_active else 0.0
         witnesses = {} if leaf.prepared is not None else None
+        input_budget = leaf.stamped_budget
+        if input_budget is None:
+            input_budget = (self._working_leaf_chunk_tokens(0) if self._stamp_budget_enabled()
+                            else max(1, int(self._config.leaf_chunk_tokens)))
         leaf.anchored_input = self._identity_anchor_summary_input(
             selected_input, self._compress_run.store_ids_by_message_id, state.working_messages, leaf.selected_raw_chunk,
-            budget=max(1, int(self._config.leaf_chunk_tokens)), accounted_ids=leaf.publication_excluded_store_ids,
+            budget=input_budget, accounted_ids=leaf.publication_excluded_store_ids,
             copy_lookup=leaf.copy_lookup[0] if leaf.copy_lookup else None,
             **({"prepared_witnesses": witnesses, "prepared_end": leaf.prepared.covered_store_ids[-1],
                 "fresh_tail_start": leaf.fresh_tail_start or None} if leaf.prepared is not None else {}),

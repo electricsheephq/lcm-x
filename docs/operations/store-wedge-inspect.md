@@ -57,7 +57,7 @@ scope identifiers, UIDs, SQL parameters or paths. It makes no model calls.
 | `selection_failed` | The assessed selection cannot proceed, or the protected tail reaches the effective trigger. A no-backlog product no-op is not a selection failure. |
 | `unreachable_source_ids` | Sources neither covered by validated summary lineage nor represented in the view, including below the frontier. Preserve the copy and report IDs under #1598. `null` means unassessed. |
 | `view_state=complete` / `unknown` | Complete supported occurrence evidence / missing, mismatched, malformed or unsupported evidence. Unknown is never healthy. Preserve evidence; do not infer a blocker from the first source above the frontier. |
-| `evidence_code` | Optional fixed reason why view evidence could not be used; database findings remain available. See codes below. |
+| `evidence_code` | Optional fixed reason some or all view findings are unassessed. Database findings remain available. See codes below. |
 | `healthy=true` | Complete supported evidence has no identified failure for this snapshot; future summarizer success is unproven. |
 
 Unassessed view booleans (`prefix_over_leaf_budget`, `blocker_in_fresh_tail`) and
@@ -84,7 +84,7 @@ exit 2 using argparse's usage message. Inspection failures emit no traceback.
 | `input_changed` | Copy hash changed during inspection; preserve the evidence and stop. |
 | `invalid_input` | Other input failure or unexpected exception, including output serialization failure. |
 
-| Evidence code | Meaning (`view_state=unknown`, database findings retained) |
+| Evidence code | Meaning |
 | --- | --- |
 | `config_incomplete` | Effective config is absent, incomplete, malformed, has extra LCM fields or invalid required budgets, or captures an armed pressure-yield limit while yielding is disabled or the fresh-tail count is zero. These opt-outs contradict an armed limit in production. |
 | `token_counter_unavailable` | Captured counter cannot be reproduced without a download or global counter change. |
@@ -93,6 +93,7 @@ exit 2 using argparse's usage message. Inspection failures emit no traceback.
 | `source_time_unavailable` | Supported schema-v5 copy lacks optional source-time columns; database findings remain available, but view attribution is unassessed. |
 | `identity_anchor_unsupported` | A timestamped user message has an owned composite witness, or an unmapped user message is an exact join of stored replay-identity forms with a same-stamp user donor in the conversation and supported session scope (including alternate stamps). Mapped replays skip the candidate-composite guard. Engine claim resolution can write relations, so all view findings remain unassessed. |
 | `leaf_admission_unassessed` | Raw backlog is below the context-capped working leaf threshold without a captured pressure-yield waiver, or dynamic sizing is enabled. V1 lacks the force, fit, sweep and deferred-maintenance state needed to assess admission safely. |
+| `stamped_pricing_unassessed` | Input stamps are enabled and the inspector cannot reproduce stamped leaf pricing. Selection, attribution, and blocker findings stay unassessed and `healthy` is false. Captured budgets, view completeness, and source reachability are still reported. A proven no-backlog no-op requires no pricing. |
 | `copy_exclusions_unassessed` | Nonempty persisted host UID bindings require active host lineage and UID mode unavailable in V1, so view copy exclusions are unassessed. With bindings absent or empty, the production helper reproduces E1 byte-identical assistant tool-call/tool-result exclusions using selected-session ownership and node/leaf coverage. Database copy findings remain available. |
 | `ignore_patterns_unavailable` | Configured ignore patterns cannot all be compiled with the production engine in this process (including missing optional `regex`). View filtering and attribution remain unassessed. |
 | `unverified_ancestry` | Captured compaction carry ancestry, or the host ancestry of a same-stamp user donor outside the selected session, cannot be established. |

@@ -18,6 +18,7 @@ import secrets
 import threading
 import time
 from dataclasses import dataclass, field
+from functools import lru_cache
 from typing import Callable, Optional
 
 from . import tokens as _token_module
@@ -26,7 +27,7 @@ from .summary_attempt import SummaryAttempt, SummaryContentFilterError, SummaryT
 # Re-exported for existing callers.
 from .summary_attempt import is_summary_content_filter_error, is_summary_context_length_error, is_summary_route_config_error  # noqa: F401
 from .summary_outcome import SummaryOutcomeFacts, SummaryOutcomeKind, classify_summary_outcome, is_budget_cut
-from .summary_stamps import StampedLeafText
+from .summary_stamps import STAMP_CODE_HEX_LENGTH, StampedLeafText
 from .tokens import count_tokens
 
 logger = logging.getLogger(__name__)
@@ -536,6 +537,7 @@ def _sanitize_reasoning_summary(text: str) -> str:
 
 
 _SUMMARY_CONTENT_SEPARATOR = "\n\nCONTENT:\n"
+_SUMMARY_NONCE_BYTES = 16
 _SUMMARY_EXPAND_HINT_RE = re.compile(r"(?i)^Expand for details about:\s+\S.*$")
 
 
@@ -581,7 +583,14 @@ def _summary_contract_messages(prompt: str) -> tuple[list[dict[str, str]], str]:
         # do not use the production prompt builders.
         return [{"role": "user", "content": prompt}], ""
 
-    nonce = secrets.token_hex(16)
+    nonce = secrets.token_hex(_SUMMARY_NONCE_BYTES)
+    label_ends = prompt.label_ends if isinstance(prompt, StampedLeafText) else None
+    return _frame_summary_request(trusted_policy, transcript, nonce, label_ends=label_ends), nonce
+
+
+def _frame_summary_request(
+    trusted_policy: str, transcript: str, nonce: str, *, label_ends: tuple[int, ...] | None = None,
+) -> list[dict[str, str]]:
     opening_tag = f'<lcm-summary nonce="{nonce}">'
     contract_policy = (
         trusted_policy.rstrip()
@@ -598,11 +607,11 @@ def _summary_contract_messages(prompt: str) -> tuple[list[dict[str, str]], str]:
         "The body's final line is the required 'Expand for details about:' line. "
         "The nonce and both envelope tags are mandatory."
     )
-    if isinstance(prompt, StampedLeafText):
+    if label_ends is not None:
         try:
-            tag = f"k={nonce[:6]}"
+            tag = f"k={nonce[:STAMP_CODE_HEX_LENGTH]}"
             coded_transcript = _add_stamp_codes(
-                transcript, prompt.label_ends, len(trusted_policy) + len(separator), tag,
+                transcript, label_ends, len(trusted_policy) + len(_SUMMARY_CONTENT_SEPARATOR), tag,
             )
             coded_policy = f"{contract_policy}\nReal message labels end with {tag}. {_STAMP_CODE_POLICY_END}"
             transcript, contract_policy = coded_transcript, coded_policy
@@ -613,7 +622,7 @@ def _summary_contract_messages(prompt: str) -> tuple[list[dict[str, str]], str]:
     return [
         {"role": "system", "content": contract_policy},
         {"role": "user", "content": transcript_message},
-    ], nonce
+    ]
 
 
 _SUMMARY_WRAPPER_RE = re.compile(r"^<summary>(?P<inner>.*)</summary>$", re.DOTALL)
@@ -1510,6 +1519,21 @@ Drop all reasoning, alternatives considered, and process detail.
 {contract}End with: "Expand for details about: <what was compressed>"
 {context_block}{custom_block}"""
     return _surround_stamped_text(text, policy + _SUMMARY_CONTENT_SEPARATOR, untrusted_focus_data)
+
+
+@lru_cache(maxsize=256)
+def _leaf_request_overhead_tokens(version, custom, context, focus, l1_budget, l2_budget, _token_counter):
+    """Price the real L1/L2 request with the transcript empty. The counter keys the cache."""
+    l1 = _build_l1_prompt("", l1_budget, 0, focus, custom, version, policy_context=context)
+    l2 = _build_l2_prompt("", l2_budget, focus, custom, version, policy_context=context)
+    counts = []
+    for prompt in (l1, l2):
+        policy, _, focus_data = prompt.partition(_SUMMARY_CONTENT_SEPARATOR)
+        request = _frame_summary_request(policy, focus_data, "", label_ends=())
+        counts.append(_token_module.count_messages_tokens(request))
+    # Three nonce occurrences and one stamp code in the policy, at most one
+    # token per hex character, plus two tokens at the transcript edge.
+    return max(counts) + 3 * (2 * _SUMMARY_NONCE_BYTES) + STAMP_CODE_HEX_LENGTH + 2
 
 
 _L3_TRUNCATION_MARKER = (
