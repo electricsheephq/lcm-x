@@ -60,9 +60,14 @@ def run_one(arm, shape, config, tree, out):
         **{key: refusals[key] for key in ("chains_by_reason", "leaves_by_reason", "signature_chains",
                                          "signature_leaves", "unpaired_details")},
         "reach_summary": data.get("reach_summary"),
-        "reach_end": {key: reach_end[key] for key in ("out_of_reach", "by_role", "twins", "ids")}
+        "reach_end": {key: reach_end[key] for key in ("out_of_reach", "by_role", "twins", "ids", "basis")}
         if reach_end is not None else None,
         "pc1_slices": [detail["slice"] for chain in refusals["chains"] if chain["reason"] == SPLIT
+                       and (arm == "noid" or any(
+                           detail["consumed"] == "none" and any(entry.partition(":")[2] == "tool_group"
+                                                               for entry in (detail["tried"] or "").split(","))
+                           for detail in chain["details"]
+                       ))
                        for detail in chain["details"] if detail["slice"] is not None],
         **({"pair_rows": pair_rows} if pair_rows else {}),
         "waste_share": split / prep["prepared"] if prep["prepared"] else None,

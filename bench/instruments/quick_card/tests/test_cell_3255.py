@@ -19,7 +19,7 @@ from bench.instruments.quick_card import cell_3255 as cell
 def test_synthetic_cell(tmp_path, monkeypatch, leaves, prepared, promoted, short, fault, trigger):
     tree, out = tmp_path / "tree", tmp_path / "out"
     calls = []
-    reach_end = {"out_of_reach": 1, "by_role": {"tool": 1}, "twins": 0, "ids": [23]}
+    reach_end = {"out_of_reach": 1, "by_role": {"tool": 1}, "twins": 0, "ids": [23], "basis": "summary headers"}
 
     def run(command, *, check):
         dest = Path(command[-1])
@@ -39,28 +39,29 @@ def test_synthetic_cell(tmp_path, monkeypatch, leaves, prepared, promoted, short
         count = prepared if config == "default" else 4
         lines = [cell.reach.REJECTION + "reason=host_unit_split leaves=1",
                  cell.reach.DETAIL + "tried=1:tool_group consumed=none slice=11..20/20",
+                 cell.reach.REJECTION + "reason=host_unit_split leaves=1",
+                 cell.reach.DETAIL + "tried=1:unequal consumed=none diff_side=slice slice=21..30/30",
                  cell.reach.REJECTION + "reason=unequal leaves=2",
-                 cell.reach.DETAIL + "slice=21..30/30"] if split else []
+                 cell.reach.DETAIL + "slice=31..40/40"] if split else []
         data = {
             "passes": [{"summary_calls": count, "cycle": cycle, "refusal_lines": lines}
                        for count, cycle in zip((1, 0, 2), (1, 1, 2), strict=True)],
             "real_compactions": [0] * (3 if short and config == "prep" else 4),
             "preparation": {"prepared": count, "promoted": promoted if count else 0,
                             "rejected": {"a": 2, "b": 2} if count else {}, "wasted": int(bool(count))},
-            "prepared_refusals": {"chains_by_reason": {"host_unit_split": int(split)},
+            "prepared_refusals": {"chains_by_reason": {"host_unit_split": 2 * int(split)},
                                   "leaves_by_reason": {"host_unit_split": leaves if split else int(config == "default" and leaves == 3)},
                                   "chains": cell.reach.pair_chains(lines)["chains"],
                                   "signature_chains": int(split), "signature_leaves": int(split),
                                   "unpaired_details": int(fault == "unpaired" and dest.name == "noid-S-prep")},
             "reach_summary": {"end": 1, "max": 2}, "store": {"cold_bind_copies": 2},
         }
-        measured = reach_end | {"basis": "summary headers"}
         if arm == "noid":
-            data["scenario"] = {"store_windows": [{"reach": {}}, {"reach": measured}, {
+            data["scenario"] = {"store_windows": [{"reach": {}}, {"reach": reach_end}, {
                 "screenshot_rows": [{"pair_rows": [[21, "assistant"], [22, "tool"]]}],
             }]}
         else:
-            data["store_windows"] = [{}, measured]
+            data["store_windows"] = [{}, reach_end]
         dest.mkdir()
         (dest / ("card.json" if arm == "noid" else "history.json")).write_text(json.dumps(data))
         return SimpleNamespace(returncode=int(fault == "verdict" and dest.name == "noid-S-default"))
@@ -82,7 +83,7 @@ def test_synthetic_cell(tmp_path, monkeypatch, leaves, prepared, promoted, short
         assert (reading in md) == (leaves == 3 and not short)
     assert all(md.index(line) < md.index("- noid trigger:") for line in md.splitlines()
                if "control does not isolate" in line or "the two waste shares disagree" in line)
-    assert md.count("PC1's place: 11..20/20\n") == (1 if fault == "unpaired" else 2)
+    assert md.count("PC1's place: 11..20/20\n") == 1
     assert md.count("Screenshot pair store IDs: [[21, 22]]") == int(fault != "unpaired")
     if fault == "verdict":
         assert md.splitlines()[2] == "- exit 1 from noid-S-default (the run's own verdict)"
@@ -96,6 +97,8 @@ def test_synthetic_cell(tmp_path, monkeypatch, leaves, prepared, promoted, short
         row = result["runs"]["S-default"]
         failed = fault == "exit" and arm == "noid"
         error = fault == "unpaired" and arm == "noid"
+        slices = ["11..20/20", "21..30/30"] if arm == "noid" else ["11..20/20"]
+        assert result["runs"]["S-prep"]["pc1_slices"] == ("instrument error" if error else slices)
         assert result["failed_runs"] == (["S-default"] if failed else [])
         assert row["exit_code"] == int(arm == "noid" and fault in ("exit", "verdict"))
         if not failed:
