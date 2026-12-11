@@ -1,0 +1,3 @@
+- Changed: Give real message labels a fresh code on every stamped leaf summary call.
+- New: Configure which recorded sender platforms qualify for sender tags with `LCM_SUMMARY_SENDER_PLATFORMS`.
+- Fix: Preserve raw coverage-shaped lines when a leaf is stored whole with coverage enabled.

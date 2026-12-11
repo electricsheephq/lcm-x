@@ -24,7 +24,7 @@ import time
 from collections import Counter
 from contextlib import contextmanager, suppress
 from contextvars import ContextVar
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from decimal import Decimal
 from functools import lru_cache, partial, wraps
 from inspect import signature
@@ -84,6 +84,18 @@ from .sanitize import _clean_active_assistant_message, _contains_sensitive_redac
 from .sqlite_util import PhaseSqlTrace, _is_sqlite_locked_error
 from .store_complete import _UID_COPY_SOURCES, _UID_DROP_INPUT, _UidDropState
 from .summary_prefix import _LCM_SUMMARY_PART_HEADER_RE
+from .summary_stamps import (
+    DateAudit,
+    SenderOrigins,
+    committed_stamp_times,
+    merge_append_source_ids,
+    message_stamps,
+    origin_tags_enabled,
+    record_summary_dates,
+    summary_policy_context,
+    warn_summary_annotation,
+    with_coverage_line,
+)
 from .survival_fit import _RECOVERY_THRESHOLD_SHARE
 from .tokens import count_message_tokens, count_messages_tokens, count_tokens
 
@@ -244,6 +256,7 @@ class _CompressionState:
     sweep_stop_reason: str = ""
     sweep_raw_drained: bool = False
     no_call_only: bool = False
+    sender_origins: SenderOrigins | None = None
     refused_input: Optional[tuple[List[Dict[str, Any]], List[Dict[str, Any]], bool]] = None
 
     leaf_passes: int = 0
@@ -303,6 +316,7 @@ class _LeafState:
     summary_text: str = ""
     level: int = 0
     rescue_attempts: int = 0
+    date_audit: DateAudit | None = None
 
     summary_tokens: int = 0
     anchored_input: Any = None
@@ -2551,13 +2565,56 @@ class CompactionMixin:
             return chunk, count_messages_tokens(chunk), leaf.summary, leaf.level, 0
         return summarize
 
+    def _prepared_leaf_for_publication(self, selected):
+        prepared = selected.prepared
+        if origin_tags_enabled(self._config) and isinstance(prepared, leaf_prep._AnnotatedPreparedLeaf):
+            try:
+                groups = self._selected_leaf_source_ids(selected)
+                user_groups = {
+                    id(message): groups[id(message)] for message in selected.summary_input_chunk
+                    if message.get("role") == "user"
+                } if any(groups.values()) else {}
+                return replace(prepared, promotion_user_groups=user_groups)
+            except Exception as exc:
+                warn_summary_annotation("selected leaf stamps", exc)
+        return prepared
+
     def _prepared_leaf_revalidation(self, leaf):
-        """#787 (D-4): inside the publication transaction the covered rows and the route must be unchanged."""
+        """#787 (D-4): check covered rows, route, sender tags and times in the publication transaction."""
         def revalidate(conn) -> None:
             if leaf_prep.route_fingerprint(self._config) != leaf.route_fingerprint:
                 raise leaf_prep.PromotionRejected("route_fingerprint_mismatch")
             if leaf_prep.committed_coverage_digest(conn, leaf.covered_store_ids) != leaf.coverage_digest:
                 raise leaf_prep.PromotionRejected("coverage_digest_mismatch")
+            if origin_tags_enabled(self._config):
+                user_groups = getattr(leaf, "promotion_user_groups", None)
+                if user_groups is None:
+                    raise leaf_prep.PromotionRejected("origin_changed")
+                try:
+                    database = str(self._store.db_path)
+                    origins = SenderOrigins(
+                        conn if database == ":memory:" else database, leaf.conversation_id,
+                        platforms=self._config.summary_sender_platforms,
+                    )
+                    current_origins = leaf_prep.committed_user_origins(conn, user_groups, origins)
+                    if current_origins and not summary_policy_context(self._config, merge=False):
+                        current_origins = ()
+                except Exception as exc:
+                    warn_summary_annotation("selected leaf stamps", exc)
+                    raise leaf_prep.PromotionRejected("origin_changed") from exc
+                if current_origins != getattr(leaf, "user_origins", ()):
+                    raise leaf_prep.PromotionRejected("origin_changed")
+            if getattr(self._config, "summary_input_stamps", False):
+                prepared_times = getattr(leaf, "stamp_times", None)
+                if prepared_times is not None:
+                    try:
+                        source_ids = [store_id for store_id, _, _ in prepared_times]
+                        current_times = committed_stamp_times(conn, source_ids)
+                    except Exception as exc:
+                        warn_summary_annotation("prepared stamp revalidation", exc)
+                        raise leaf_prep.PromotionRejected("stamps_changed") from exc
+                    if current_times != prepared_times:
+                        raise leaf_prep.PromotionRejected("stamps_changed")
         return revalidate
 
     def _other_window_publication_backoff(
@@ -4663,6 +4720,38 @@ class CompactionMixin:
 
         return compressed
 
+    def _selected_leaf_source_ids(self, leaf: _LeafState) -> dict[int, tuple[int, ...]]:
+        """Return the durable source IDs for each input object, including merged rows."""
+        full_map = self._compress_run.store_ids_by_message_id or {}
+        direct = {
+            id(message): full_map.get(id(leaf.sources.get(id(message), message)))
+            for message in leaf.summary_input_chunk
+        }
+        bases = {}
+        if _strict_reset_attribution.get() is not self:
+            claimed = [store_id for claims in leaf.anchor_claims.values() for store_id in claims]
+            candidates = dict.fromkeys([*(source_id for source_id in direct.values() if source_id is not None), *claimed])
+            self._with_merge_append_bases(list(candidates), set(full_map.values()), bases=bases)
+        groups = {}
+        for identity, source_id in direct.items():
+            ids = set(leaf.anchor_claims.get(identity, ()))
+            if source_id is not None:
+                ids.add(source_id)
+            groups[identity] = tuple(sorted({
+                ancestor for row_id in ids for ancestor in merge_append_source_ids(row_id, bases)
+            }))
+        return groups
+
+    def _selected_leaf_stamps(self, leaf: _LeafState, *, user_origins: SenderOrigins | None = None):
+        """Keep stamps with the input objects through sorting and rescue."""
+        ids_by_message = self._selected_leaf_source_ids(leaf)
+        if user_origins is None:
+            return message_stamps(self._store.connection, ids_by_message)
+        return message_stamps(
+            self._store.connection, ids_by_message, user_origins=user_origins,
+            user_messages={id(message) for message in leaf.summary_input_chunk if message.get("role") == "user"},
+        )
+
     def _summarize_selected_leaf(
         self, state: _CompressionState, leaf: _LeafState,
         sweep_step_done: Callable[[str, float], float],
@@ -4679,8 +4768,35 @@ class CompactionMixin:
             leaf.level = 0
             leaf.rescue_attempts = 0
         else:
+            stamps = None
+            policy_context = ""
+            if getattr(self._config, "summary_input_stamps", False):
+                try:
+                    if origin_tags_enabled(self._config):
+                        if state.sender_origins is None:
+                            database = str(self._store.db_path)
+                            if database == ":memory:":
+                                database = self._store.connection
+                            state.sender_origins = SenderOrigins(
+                                database, self._conversation_id, platforms=self._config.summary_sender_platforms,
+                            )
+                        stamps = self._selected_leaf_stamps(leaf, user_origins=state.sender_origins)
+                    else:
+                        stamps = self._selected_leaf_stamps(leaf)
+                except Exception as exc:
+                    warn_summary_annotation("selected leaf stamps", exc)
+                if stamps:
+                    policy_context = summary_policy_context(self._config, merge=False)
+                    if not policy_context:
+                        stamps = None
             if state.no_call_only:
-                serialized, clipped = self._serialize_messages_with_clip(leaf.summary_input_chunk)
+                batch = leaf.summary_input_chunk
+                order = leaf.summary_order
+                if stamps and order and all(id(message) in order for message in batch):
+                    batch = sorted(batch, key=lambda message: order[id(message)])
+                serialized, clipped = self._serialize_messages_with_clip(
+                    batch, **({"stamps": [stamps.get(id(message)) for message in batch]} if stamps else {}),
+                )
                 if self._summary_route_stop_applies(state.force_overflow, None if clipped else serialized):
                     state.sweep_stop_reason = "summary_route_unavailable"
                     return "break", None
@@ -4726,8 +4842,13 @@ class CompactionMixin:
                     self._get_store_ids_for_messages([sources.get(id(m), m) for m in chunk], full_map))
                 self._leaf_summary_order = leaf.summary_order  # #2007: the serializer reads this leaf in store order
                 summary_kwargs: dict[str, Any] = {"focus_topic": state.focus_topic}
+                if leaf.prepared is None and stamps and policy_context:
+                    summary_kwargs.update(stamps=stamps, policy_context=policy_context)
                 if state.threshold_full_sweep_active:
                     summary_kwargs["deadline"] = state.sweep_deadline
+                date_audits: list[DateAudit] = []
+                if leaf.prepared is None and getattr(self._config, "summary_prompt_version", 1) == 5:
+                    summary_kwargs["date_audit_out"] = date_audits
                 (
                     leaf.compacted_chunk,
                     leaf.source_tokens,
@@ -4739,6 +4860,7 @@ class CompactionMixin:
                     leaf.summary_input_chunk,
                     **summary_kwargs,
                 )
+                leaf.date_audit = date_audits[0] if date_audits else getattr(leaf.prepared, "date_audit", None)
             except Exception as exc:
                 if self._compress_binding_changed():
                     return "return", state.host_messages
@@ -4804,6 +4926,16 @@ class CompactionMixin:
                 leaf.selected_raw_len = end if end <= first_unproved else 0
         leaf.remaining_messages = state.working_messages[leaf.leading_anchor_count + leaf.selected_raw_len:]
         earliest_at, latest_at = self._store.get_time_bounds(leaf.source_store_ids)
+        unannotated_summary = leaf.summary_text
+        if getattr(self._config, "summary_coverage_line", False) and leaf.summary_input_chunk:
+            try:
+                leaf.summary_text = with_coverage_line(
+                    self._store.connection, leaf.source_store_ids, "messages", leaf.summary_text,
+                    getattr(self._config, "summary_time_zone", "UTC"),
+                    **({"deterministic": True} if leaf.level == 3 else {}),
+                )
+            except Exception as exc:
+                warn_summary_annotation("leaf coverage line", exc)
         leaf.summary_tokens = count_tokens(leaf.summary_text)
 
         leaf.node = SummaryNode(
@@ -4817,7 +4949,7 @@ class CompactionMixin:
             created_at=time.time(),
             earliest_at=earliest_at,
             latest_at=latest_at,
-            expand_hint=self._extract_expand_hint(leaf.summary_text),
+            expand_hint=self._extract_expand_hint(unannotated_summary),
         )
         leaf.published_frontier = (
             max(leaf.consumed_store_ids) if leaf.consumed_store_ids else 0
@@ -4858,7 +4990,8 @@ class CompactionMixin:
                 filter_exclusion_proofs=leaf.filter_exclusion_proofs,
                 carried_ranges=leaf.carried_ranges,
                 store_complete=bool(leaf.summary_input_chunk),
-                before_publication=None if leaf.prepared is None else self._prepared_leaf_revalidation(leaf.prepared),
+                before_publication=None if leaf.prepared is None else self._prepared_leaf_revalidation(
+                    self._prepared_leaf_for_publication(leaf)),
                 **({"window_reset": state.window_reset} if state.window_reset is not None else {}),
             )
         except Exception as exc:
@@ -4907,6 +5040,11 @@ class CompactionMixin:
                 leaf_passes=state.leaf_passes,
                 condensation_passes=state.pre_leaf_condensation_passes,  # #653: completed pre-leaf passes
                 context_is_assembled=context_is_assembled,
+            )
+        if leaf.date_audit is not None:
+            record_summary_dates(
+                leaf.date_audit, depth=leaf.node.depth, time_zone=getattr(self._config, "summary_time_zone", "UTC"),
+                earliest_at=leaf.node.earliest_at, latest_at=leaf.node.latest_at,
             )
         return "next", None
 
