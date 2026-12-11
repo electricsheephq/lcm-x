@@ -129,10 +129,13 @@ def _compact(engine, view):
     return engine.compress(view, current_tokens=4000, force=True)
 
 
-def _observe_compactions(root, monkeypatch, enabled, between, after, *, model=MODEL, summary="fixture-summary"):
+def _observe_compactions(
+    root, monkeypatch, enabled, between, after, *, model=MODEL, summary="fixture-summary", fallbacks=(),
+):
     pin_char_counter(monkeypatch)
     with engine_context(
         root, window=200_000, rule_check_enabled=enabled, rule_check_model=model, summary_model=summary,
+        summary_fallback_models=list(fallbacks),
         rule_check_timeout_ms=300, fresh_tail_count=2, leaf_chunk_tokens=120,
         threshold_full_sweep_enabled=False, incremental_max_depth=0, embeddings_enabled=False,
         temporal_rollups_enabled=False, large_output_externalization_enabled=False,
@@ -566,25 +569,34 @@ def test_two_consecutive_failed_batches_end_the_run(
     assert state.failures == 1
 
 
-def test_oversize_single_item_is_skipped_before_the_next_batch(store, tmp_path, monkeypatch, fake_aux):
-    oversized = "Oversize fixture (#10)."
-    _node(store, oversized)
+def test_oversize_candidates_are_counted_in_both_passes(store, tmp_path, monkeypatch, fake_aux):
+    first_oversize = ("Oversize fixture A (#10).", "Oversize fixture B (#20).")
+    second_oversize = "Oversize second opinion (#30)."
+    for item in (*first_oversize, second_oversize):
+        _node(store, item)
     _node(store, TASK)
     new = _node(store, EVENT)
 
     def counter(text):
-        if "\nDATA\n" in text and oversized in text:
-            return 100_000
+        if "\nDATA\n" in text:
+            data = json.loads(text.split("\nDATA\n", 1)[1])
+            if any(item in data["rule_items"] for item in first_oversize) or second_oversize in data["summary_nodes"]:
+                return 100_000
         return len(text)
 
     monkeypatch.setattr(checker, "count_tokens", counter)
-    calls = _install_reply(fake_aux, lambda data: json.dumps([_reply(evidence=len(data["summary_nodes"]))]))
+    calls = _install_reply(fake_aux, lambda data: json.dumps([
+        _reply(evidence=len(data["summary_nodes"])) for _ in data["rule_items"]
+    ]))
     _run(store, [new])
     records = _records(tmp_path)
     assert len(calls) == 2
     [finding] = _verdicts(records, "queued")
     assert finding["cited_message_ids"] == [11]
-    assert records[-1]["counts"]["skipped_oversize"] == 1
+    [uncertain] = _verdicts(records, "uncertain")
+    assert uncertain["cited_message_ids"] == [30]
+    assert uncertain["tier_2_failure_reason"] == "oversize"
+    assert records[-1]["counts"]["skipped_oversize"] == 3
 
 
 def test_tier_one_bounds_complete_prompts_with_plugin_token_counter(store, monkeypatch, fake_aux):
@@ -758,10 +770,23 @@ def test_shared_summary_model_route_is_refused(monkeypatch, enabled, model, summ
     assert settings.rule_check_model == (model or "")
 
 
-@pytest.mark.parametrize("model,summary,refused", [
-    (MODEL, MODEL, True), (MODEL, "fixture-summary", False), ("", MODEL, False),
+@pytest.mark.parametrize("summary,model,fallbacks,refusal", [
+    ("", "m", (), None),
+    ("", "p/m", (), "R1"),
+    ("m", "m", (), "R2"),
+    ("p/m", "m", (), "R2"),
+    ("m", "p/m", (), "R2"),
+    ("p/m", "p/m", (), "R2"),
+    ("p/m", "q/m", (), None),
+    ("a", "m", ("m",), "R2"),
+    ("x", "m", (), None),
+    ("M", "m", (), None),
+    ("m", "", (), None),
 ])
-def test_compaction_uses_only_an_allowed_checker_route(tmp_path, monkeypatch, caplog, fake_aux, model, summary, refused):
+def test_compaction_uses_only_an_allowed_checker_route(
+    tmp_path, monkeypatch, caplog, fake_aux, summary, model, fallbacks, refusal,
+):
+    monkeypatch.setattr(model_routing, "_provider_route_is_resolvable", {"p", "q"}.__contains__)
     monkeypatch.setattr(maintenance_scheduler, "_RULE_CHECK_SCHEDULER", None)
     threads = {t.ident for t in threading.enumerate() if t.name.startswith("lcm-rule-check")}
     calls = _install_reply(fake_aux, lambda data: json.dumps([
@@ -769,7 +794,18 @@ def test_compaction_uses_only_an_allowed_checker_route(tmp_path, monkeypatch, ca
     ]))
 
     def after(engine):
-        if refused:
+        warnings = [w for w in engine._config.config_source_warnings if w.startswith("LCM rule checker is off")]
+        assert len(warnings) == int(refusal is not None)
+        if refusal:
+            [warning] = warnings
+            if refusal == "R1":
+                assert "names a provider while LCM_SUMMARY_MODEL is unset" in warning
+                assert "cannot be compared" in warning
+                assert "Set LCM_SUMMARY_MODEL" in warning
+                assert "without a provider" in warning
+                assert "leave LCM_RULE_CHECK_MODEL unset for local checks" in warning
+            else:
+                assert "shares the summariser's model route" in warning
             assert maintenance_scheduler._RULE_CHECK_SCHEDULER is None
             assert not hasattr(engine, "_rule_checker")
             assert "rule_check" not in engine.get_status()
@@ -777,18 +813,31 @@ def test_compaction_uses_only_an_allowed_checker_route(tmp_path, monkeypatch, ca
             _drain(engine)
 
     try:
-        _observe_compactions(tmp_path, monkeypatch, True, lambda _: None, after, model=model, summary=summary)
-        assert caplog.text.count("shares the summariser's model route") == int(refused)
-        assert bool(calls) is (bool(model) and not refused)
-        if refused:
+        _observe_compactions(
+            tmp_path, monkeypatch, True, lambda _: None, after, model=model, summary=summary, fallbacks=fallbacks,
+        )
+        assert caplog.text.count("LCM rule checker is off") == int(refusal is not None)
+        assert bool(calls) is (bool(model) and refusal is None)
+        if refusal:
             assert {t.ident for t in threading.enumerate() if t.name.startswith("lcm-rule-check")} == threads
             assert not (tmp_path / "lcm-rule-check").exists()
         elif not model:
             assert _verdicts(_records(tmp_path), "candidate")
+        else:
+            assert _records(tmp_path)
     finally:
         scheduler = maintenance_scheduler._RULE_CHECK_SCHEDULER
         if scheduler is not None:
             assert scheduler.quiesce(2)
+
+
+@pytest.mark.parametrize("fallbacks", [None, []])
+def test_rule_checker_route_handles_missing_fallbacks(fallbacks):
+    settings = config.LCMConfig(
+        rule_check_enabled=True, rule_check_model="m", summary_model="x", summary_fallback_models=fallbacks,
+    )
+    settings._disable_shared_rule_check_route()
+    assert settings.rule_check_enabled
 
 
 @pytest.mark.parametrize("value", [0, -5])
@@ -809,7 +858,7 @@ def test_nonpositive_timeout_and_request_limit_keep_defaults(monkeypatch, value,
 
 
 def test_source_has_no_unicode_or_hex_escapes():
-    for module in (checker, judge):
+    for module in (config, checker, judge):
         assert not escaped_literals(Path(module.__file__))
 
 

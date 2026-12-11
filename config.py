@@ -1790,15 +1790,26 @@ class LCMConfig:
         from .model_routing import parse_lcm_model_override
 
         checker_route = parse_lcm_model_override(self.rule_check_model)
-        if any(checker_route == parse_lcm_model_override(model)
-               for model in (self.summary_model, *self.summary_fallback_models)):
-            self.rule_check_enabled = False
+        if checker_route.provider and not (self.summary_model or "").strip():
+            warning = (
+                "LCM rule checker is off because LCM_RULE_CHECK_MODEL names a provider while LCM_SUMMARY_MODEL is unset. "
+                "The two routes cannot be compared. Set LCM_SUMMARY_MODEL, name the checker's model without a provider, "
+                "or leave LCM_RULE_CHECK_MODEL unset for local checks."
+            )
+        elif any(
+            route.model == checker_route.model
+            and (not route.provider or not checker_route.provider or route.provider == checker_route.provider)
+            for route in map(parse_lcm_model_override, (self.summary_model, *(self.summary_fallback_models or ())))
+        ):
             warning = (
                 "LCM rule checker is off because LCM_RULE_CHECK_MODEL shares the summariser's model route. "
                 "Use a different model for the checker or leave LCM_RULE_CHECK_MODEL unset for local checks."
             )
-            self.config_source_warnings.append(warning)
-            logger.warning(warning)
+        else:
+            return
+        self.rule_check_enabled = False
+        self.config_source_warnings.append(warning)
+        logger.warning(warning)
 
     @classmethod
     def from_env(cls) -> "LCMConfig":

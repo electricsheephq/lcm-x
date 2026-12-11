@@ -782,8 +782,12 @@ The whole run has a 120-second limit. Three consecutive failed runs pause checki
 In `config.yaml`, the equivalent keys under `lcm` are `rule_check_enabled`, `rule_check_model`,
 `rule_check_timeout_ms`, and `rule_check_max_requests`. Environment values take precedence.
 
-The checker turns off and logs a warning if its route matches the configured summary model or any
-summary fallback model. Use a different model or leave the model unset for local checks.
+The checker turns off with a warning when it cannot tell its model route apart from the
+summariser's. This happens if the checker names a provider and `LCM_SUMMARY_MODEL` is unset, or if
+the checker uses the exact same model name as the summary model or any summary fallback and either
+route omits the provider or both name the same provider. Leave `LCM_RULE_CHECK_MODEL` unset for
+local checks. Keep the host's `rule_check` and `compression` task routes distinct because pinning
+both tasks to the same provider and model shares a client in a way LCM-X cannot see.
 
 Findings are appended by UTC month to `lcm-rule-check/<store filename>/findings-YYYY-MM.jsonl`
 beside the store. The directory uses the full filename, including its extension. Keep these files
@@ -794,7 +798,7 @@ resumes writing when there is room. Each line contains `type`, `time`, `plugin_v
 | Line type | Other fields |
 | --- | --- |
 | `finding` (including `candidate` verdicts) | `verdict`, `node_id`, `position`, `text`, `text_hash`, `cited_message_ids`, `evidence_node_id`, `superseded_by_node_id`, `tier_1_evidence_node_id`, `tier_2_evidence_node_id`, `tier_1_probabilities`, `tier_2_probabilities`, `tier_1_request_fingerprint`, `tier_2_request_fingerprint`, `tier_2_failed`, `tier_2_failure_reason` |
-| `run` | `reason`, `error_type`, `duration_ms`, and `counts` with `candidates`, `skipped_nodes`, `skipped_oversize`, `requests`, `failed_batches`, `queued`, `uncertain`, `unjudged`, and `evidence_clipped` |
+| `run` | `reason`, `error_type`, `duration_ms`, and `counts` with `candidates`, `skipped_nodes`, `skipped_oversize` (candidates skipped for size in the first or second pass), `requests`, `failed_batches`, `queued`, `uncertain`, `unjudged`, and `evidence_clipped` |
 
 Each probability object contains `same_matter`, `withdrawn_or_replaced`, `finished`, and
 `one_time_task`. The evidence, probabilities, fingerprints and failure reason are null when unused.

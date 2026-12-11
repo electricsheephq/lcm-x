@@ -591,7 +591,7 @@ def _judge_candidates(
             items = items[:len(items) // 2]
         offset += len(items)
         if prepared is None:
-            limit.skipped_oversize += 1
+            limit.skipped_oversize += len(items)
             continue
         state, prompt = prepared
         requests = limit.requests
