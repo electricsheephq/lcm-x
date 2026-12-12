@@ -964,12 +964,12 @@ def test_post_kill_check_requires_the_witnessed_row(tmp_path, change):
 def test_invalid_overrides_scored_verdict_and_preserves_earlier_error(tmp_path, verdict):
     _, held, _ = fixture(tmp_path)
     held.invalid('test witness')
-    rec = dict(verdict=verdict, reason='earlier failure ' + 'x' * 330, failed_bars={'B1': {}})
+    rec = dict(verdict=verdict, reason='earlier failure ' + 'x' * 1600, failed_bars={'B1': {}})
     old = rec['reason']
     held.verdict(rec, 'done')
     assert rec['verdict'] == 'ERROR' and rec['reply_fault']['valid'] is False
     assert rec['reason'] == 'reply-held fault INVALID: test witness' + (
-        '; earlier: ' + old[:300] if verdict == 'ERROR' else '')
+        '; earlier: ' + old[:1500] if verdict == 'ERROR' else '')
 
 
 @pytest.mark.parametrize('failure', ['phase-A death before turn 5', 'network STOP'])

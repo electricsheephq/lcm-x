@@ -570,14 +570,16 @@ upstream-main and upstream-uid should FAIL the first three with B1/B2, classifie
 KNOWN under #2624: `rotation-turn` lacks the T12 reply (B1 `reply T12`, B2 deficit
 1), and in some runs also the T12 user row (B1 `T12` and `reply T12`, B2 deficit
 2), because at a run's first rotation the plugin sometimes stores the user row
-only together with the reply; `plain-turn` lacks the T15 user row and reply
-(B1 `T15` and `reply T15`, B2 deficit 2); `multi-hop` lacks the T22 user row and
+only together with the reply; `plain-turn` lacks the T15 reply (B1 `reply T15`, B2
+deficit 1), and in a first-level child also the T15 user row (B1 `T15` and `reply
+T15`, B2 deficit 2); `multi-hop` lacks the T22 user row and
 reply (B1 `T22` and `reply T22`, B2 deficit 2). Both controls should PASS.
 All five should PASS on r34.10-0.21.5.
 The two additional cells use turn/depth 15/1 and two distinct `read_file` paths.
 On upstream-main and upstream-uid, KNOWN under #2624: `tool-turn` should FAIL B1
-(`T15`, `reply T15`), B2 deficit 2 and `tool_missing_rows` 4; `tool-loop` should
-FAIL B1 (`T15`), B2 deficit 1 and `tool_missing_rows` 4. Both should PASS on every
+(`reply T15`), B2 deficit 1 and `tool_missing_rows` 4; `tool-loop` should FAIL B2
+with `tool_missing_rows` 4 only. In a first-level child both also lack the T15 user
+row (B1 `T15`, B2 deficit one higher). Both should PASS on every
 other host. The opt-in `reply-held-crash-control/tool-loop-in-place` (15/0) should
 PASS on every host; it is excluded from `--cells all` and the nightly matrix.
 B6 is judged when a tool group is stored or a split, orphan drop, or tool execution
