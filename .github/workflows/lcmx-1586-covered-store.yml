@@ -84,7 +84,7 @@ jobs:
             --lcmx-repo "$GITHUB_WORKSPACE/product" --hermes-source "$GITHUB_WORKSPACE/host" \
             --model-cache "$GITHUB_WORKSPACE/model-cache" --scratch "$RUNNER_TEMP/calibration-scratch" \
             --out "$GITHUB_WORKSPACE/evidence/calibration" --cgroup /sys/fs/cgroup/lcmx-floor
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         if: inputs.previous_stage != ''
         with:
           name: lcmx-1586-covered-${{ inputs.previous_stage }}
