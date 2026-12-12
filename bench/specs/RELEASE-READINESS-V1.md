@@ -251,7 +251,7 @@ when the train's pinned kit contains its tool; until then its rows run as before
 - the upgrade and rollback roundtrip, the reliability matrix on all supported host builds, and D9 to D12.
 
 *The mini rows* M1 to M3 are tripwires for D1, D4/D8 and the compaction rows. A mini row runs only when its full row has
-to run in whole.
+to run in whole; if that is known only after the comparison, the mini row is skipped.
 
 *The base* is the newest published GA, in the chain of GAs this release upgrades from, for which the row's raw verdict
 was PASS, by a run or by these steps. A run on that GA's tree after its publication counts. The base is never an rc of
@@ -263,6 +263,7 @@ respin these steps apply when the carry-forward rules make one of these rows run
 reads.
 
 1. Run the retrieval part with the row's own questions and settings: once on the base, and twice on the rc (A and A′).
+   When D4 and D8 have different bases, run it once on each, and read each row against its own base.
 2. Compare every question of the row in the three runs. A question is the same when its health flags, its returned rows
    in their order, and the text for the answer model are equal. The values of `timestamp` (when a row was stored) and
    `score` may differ, because they also differ between two runs of one version. A field that one run has must be in all
@@ -273,13 +274,13 @@ reads.
    | A against A′ | Base against A | What happens |
    |---|---|---|
    | all the same | all the same | The paired difference is zero, the placebo's too, and no answer model is called. The row's own rules for health, completeness and validity are applied to the rc's run and give the raw verdict; PASS needs all of them. A gain gate still needs a run with answers |
-   | all the same | some questions differ | The answer model answers and grades only those questions: on the base, on A, and on A′ as the placebo. Every other question counts as the same result on both versions, in the denominators and in D8's category sizes. D4's 5% for the placebo applies to the answered questions of each dataset separately. A single flip can reject so small a placebo; then the whole row runs against the base, as a first attempt |
+   | all the same | some questions differ | The answer model answers and grades only those questions: on the base, on A, and on A′ as the placebo. Every other question counts as the same result on both versions, in the denominators and in D8's category sizes. D4's 5% for the placebo applies to the answered questions of each dataset separately. A single flip can reject so small a placebo; then the whole row runs against the base, as a first attempt. If all questions had been answered already, that was the first attempt |
    | some questions differ, or one is missing in any of the three runs | any | The comparison proves nothing. The whole row runs against the base, with its usual A and A′ |
 
 4. The receipt names both commits, the number of questions and of rows, the questions that differ, and the comparison's
    output.
 
-*D1* calls no answer model. It runs under its own rules; only the next step applies to it.
+*D1* calls no answer model. It runs under its own rules, against the base; of these steps, only the next one applies to it.
 
 *Embeddings, in every recall row.* Most of a recall row's time goes into the embeddings of the stored texts. A run may
 load vectors that another version or another repeat computed for the same texts, with the same model files, the same
@@ -292,7 +293,7 @@ changed vector, the row computes all of them. The receipt names the reviewer's r
 
 *Compaction rows (D7, D2/D3).* Such a row is left out only when all of these hold; otherwise it runs:
 
-- The base's receipt for the row was taken on the summary route, the kit and the baseline that the rc would use.
+- The base's receipt for the row was taken on the summary route and the kit that the rc would use.
 - No `*_trace.json` in `tests/fixtures/` changed between the base and the rc, and the trace tests pass on the rc.
 - The release manager lists every changed product function, constant, default and prompt. For each one the list says why
   it cannot change what the summary model gets, what a compaction leaves in context, when a compaction starts, how often
