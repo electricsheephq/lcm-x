@@ -68,7 +68,7 @@ HOST_ATTRS = (
 )
 # Engine-generated values a replay cannot reproduce, recorded once per engine (engine.py:921).
 SEED_ATTRS = ("_compaction_telemetry_counter_epoch",)
-SET_ONLY_NAMES = frozenset({"api_key", "base_url", "session_db"})
+SET_ONLY_NAMES = frozenset({"api_key", "base_url", "session_db", "persistence"})
 _SECRET_MARKS = ("KEY", "TOKEN", "SECRET", "PASSWORD", "CREDENTIAL", "AUTH")
 AUX_FIELDS = ("session_id", "_parent_session_id", "_delegate_role", "_subagent_id", "_parent_subagent_id",
               "_delegate_depth", "_memory_write_origin", "_memory_write_context", "log_prefix", "enabled_toolsets",
