@@ -455,7 +455,7 @@ The release manager updates the pins in `hosts.ci.json` with every minor release
 On Hermes v0.23.6 and v1.0.2, `hermes-acp` is only a viewer: the agent and the plugin run in a gateway daemon. The
 `acp-process` cells neither kill that daemon at a crash nor end it after a cell, so on upstream-v1.0.2 they are
 UNSUPPORTED with that reason. The in-process cells cover the other crashes there, but not a crash between the reply and
-its storage (`continuity/reply-held-crash`). Bar B9 is not scored there either: its hook does not know the new store yet.
+its storage (the `reply-held-crash/*` cells). Bar B9 is not scored there either: its hook does not know the new store yet.
 floor-0.21.3 is upstream v2026.9.14 (345cd2b0), the oldest host the plugin declares (`requires_hermes: ">=0.21.3"`).
 It replaced customer-0.21.2 in the nightly matrix. Hermes skips the plugin below the declared floor, so every cell
 on that host errors by design.
@@ -481,7 +481,7 @@ bootstrap night publishes tables while red. Later nights publish after a clean c
 whose alarm job succeeded. A fresh failure that passes one retry is FLAKE. The comparison retries at most 20
 fresh failures within 60 minutes. A second FLAKE for the same host, round and cell in seven comparable nights is NEW.
 The open `nightly-regression` issue records NEW cells and their run links, and a tracked cell stays NEW while it fails.
-A new host name has no earlier night: each of its failing cells is NEW once, also a known one. Judge them on the alarm.
+A new host name has no earlier night: each of its failing cells, also a known one, is NEW until the alarm is closed.
 A clean comparison leaves a comment on an open alarm. Review the recorded verdicts and failed bars, link the fix or accepted
 disposition, and close the alarm after every tracked cell is dispositioned. For a release respin, dispatch
 `gh workflow run reliability-nightly.yml --ref <candidate-ref> -f baseline_run=<GA run id>`.
