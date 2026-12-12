@@ -168,7 +168,7 @@ from .compaction_request import CompactionRequest
 from .compress_run import CompressRun
 from .identity_anchor import IdentityAnchorMixin, _ROTATION_LINEAGE_UNRECORDED, _raw_remainder, _trip_key
 from .host_uid import HostUidShadowMixin, _uid_recognition_pass, _valid_uid
-from .host_row_recovery import HostRowRecoveryMixin
+from .host_row_recovery import HostPersistenceReader, HostRowRecoveryMixin
 from .unended_catchup import UnendedCatchupMixin
 from .host_uid_emit import (
     ADDRESS_KEYS, IDENTITY_KEYS, carry_identity, identity_emit_enabled, record_absorbed_message,
@@ -5164,8 +5164,9 @@ class LCMEngine(
             and commit_proof
             and commit_proof.get("session_id") == source_session_id
             and commit_proof.get("conversation_id") == self._conversation_id
-            # Hermes passes ``session_db`` only to an agent that it moves onto another agent's child.
+            # Hermes passes a store handle only when moving this agent onto another agent's child.
             and "session_db" not in kwargs
+            and "persistence" not in kwargs
             # The gateway's /compress sends this start before the end; it has stored the list by then (#3506, #3513).
             and (commit_proof.get("end_consumed") or self._compress_commit_call == self._compress_calls)
             and not self._ingest_cursor_needs_reconcile
@@ -5235,7 +5236,7 @@ class LCMEngine(
             "reset_epoch": state.last_reset_at if state is not None else None,
         }
 
-    def bind_session_state(self, session_db: Any = None, session_id: str = "") -> None:
+    def bind_session_state(self, session_db: Any = None, session_id: str = "", persistence: Any = None) -> None:
         """Handle Hermes' reset-only switch after an end or an empty /new.
 
         CLI /new omits on_session_start, but reset_session_state supplies the
@@ -5249,6 +5250,10 @@ class LCMEngine(
                 "keep compression off on this fork"
             )
         with self._exclusive_lifecycle("rebind"):
+            with contextlib.suppress(Exception):  # a closed store can raise on attribute lookup
+                if (callable(getattr(getattr(persistence, "messages", None), "read_conversation", None))
+                        and callable(getattr(getattr(persistence, "lineage", None), "tip", None))):
+                    session_db = HostPersistenceReader(persistence)
             if session_db is not None:  # a call without a handle keeps the one already held
                 self._host_session_db = session_db
             if not self._session_id and not self._stable_use_closed:
