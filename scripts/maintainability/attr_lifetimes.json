@@ -7,6 +7,10 @@
     "lifetime": "session",
     "why": "Cleared on a new foreground pass, session reset, conversation change, or profile rebind."
   },
+  "_recovery_streak": {
+    "lifetime": "session",
+    "why": "Counts rejected requests for one binding until a new message is stored or a regular pass starts."
+  },
   "_survival_counter_write_lost": {
     "lifetime": "process",
     "why": "Per-store map keyed by the database file identity the store fixed when it opened, set by a failed survival-fit counter write and cleared by that store's next successful write; a profile rebind neither leaks the marker into another store nor loses it."
