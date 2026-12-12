@@ -4142,7 +4142,7 @@ class CompactionMixin:
         elif state.sweep_stop_reason == "summary_result_rejected":
             warn_rejected()
             if not state.leaf_compacted_this_turn:
-                state.noop_reason = "summary result rejected"
+                state.noop_reason = state.budget.summary_rejection_reason()
 
         if state.budget.hung_route is not None:
             first_hang = (
@@ -5426,10 +5426,14 @@ class CompactionMixin:
             nonlocal rejection_warned
             if not rejection_warned:
                 rejection_warned = True
-                logger.warning(
-                    "LCM compaction stopped: summary result rejected at level 3; %d leaves written, backlog kept",
-                    leaf_passes,
-                )
+                if budget.summary_failure:
+                    logger.warning("LCM compaction stopped: %s; %d leaves written, backlog kept",
+                                   budget.summary_rejection_reason(), leaf_passes)
+                else:
+                    logger.warning(
+                        "LCM compaction stopped: summary result rejected at level 3; %d leaves written, backlog kept",
+                        leaf_passes,
+                    )
 
         # #3240: with both switches on, finish the prepared leaf chain before trying prepared merges.
         prep_enabled = bool(getattr(self._config, "background_leaf_prep_enabled", False)) and not (

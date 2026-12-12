@@ -4540,7 +4540,7 @@
 "attr _compress_occurrences=null",
 "attr _compress_run=sha12/len=a24b4be2c166/300",
 "attr _dag=sha12/len=75ff85e39f12/344",
-"attr _foreground_budget=sha12/len=f2b94961a62e/415",
+"attr _foreground_budget=sha12/len=fa8ea11b90f2/445",
 "attr _ingest_cursor=14",
 "attr _last_compacted_store_id=5",
 "attr _last_compression_status=\"compacted\"",
@@ -4563,7 +4563,7 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr compression_count=1",
-"attrs count=155 sha256=62a0d0b76f0fe8ff33d0a5816c7a85545228d57c7802b8bc63b3e747d1c6072c"
+"attrs count=155 sha256=71399b3c351ff135fd9f6acefaaa61e03dcb7f0967dbcb117db00da7d77b0c5d"
 ],
 "escalation-rejected-keeps-backlog": [
 "compress attempt=1",
@@ -6186,7 +6186,7 @@
 "attr _compress_occurrences=null",
 "attr _compress_run=sha12/len=06590a0b0a65/97",
 "attr _dag=sha12/len=f37778fc1200/6880",
-"attr _foreground_budget=sha12/len=686c2d76ebd4/438",
+"attr _foreground_budget=sha12/len=61cf4145d171/468",
 "attr _ingest_cursor=4",
 "attr _last_compacted_store_id=15",
 "attr _last_compression_status=\"compacted\"",
@@ -6211,7 +6211,7 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr compression_count=1",
-"attrs count=155 sha256=f25217813f52ff8d30a41a79bc7e6fc236c1f0f294c9b1ff926b3a92484b43ae"
+"attrs count=155 sha256=021b7f6d2f1af20b9521278ee3199b217f56c54240b7fb2d36bda36d0e31bcf9"
 ],
 "forced-overflow": [
 "compress attempt=1",
@@ -19062,7 +19062,7 @@
 "attr _compress_occurrences=null",
 "attr _compress_run=sha12/len=9fb15f13ba20/266",
 "attr _dag=sha12/len=1c5a446e5d0a/339",
-"attr _foreground_budget=sha12/len=6756689b3609/418",
+"attr _foreground_budget=sha12/len=2cc084c9643d/448",
 "attr _ingest_cursor=16",
 "attr _last_compacted_store_id=3",
 "attr _last_compression_status=\"compacted\"",
@@ -19086,7 +19086,7 @@
 "attr _store_complete_order={}",
 "attr _survival_pass_observed=true",
 "attr compression_count=1",
-"attrs count=155 sha256=97f14fe5467b0dd869b3cc162de580c02c51172aba3bb87e751e7ec13d1cd6ab"
+"attrs count=155 sha256=5243582ded80ffe37d2e2be748c6f36984032a4bf838310d6df770ff7128cd74"
 ],
 "stop-resumed-anchor": [
 "compress attempt=1",
