@@ -807,6 +807,7 @@ describes index fallback and timestamp handling.
 | Variable | Default | Use |
 |----------|---------|-----|
 | `LCM_SUMMARY_MODEL` | auxiliary | Override summarization model |
+| `LCM_SUMMARY_THINKING` | `auto` | Summary thinking control; YAML key: `lcm.summary_thinking`. `auto` sends no thinking hint and retries a reply cut at the output ceiling once with a larger ceiling; `off` asks every summary call for no reasoning (`chat_template_kwargs.enable_thinking=false`), which is what template-driven providers (Qwen, vLLM, llama.cpp) honor |
 | `LCM_SUMMARY_REASONING_EFFORT` | task/provider default | Summary reasoning override: `none`, `minimal`, `low`, `medium`, `high`, or `xhigh`; YAML key: `lcm.summary_reasoning_effort`. An unsupported value is ignored (falling back to this default) and reported by `/lcm status` and `/lcm doctor` |
 | `LCM_SUMMARY_FALLBACK_MODELS` | empty | Comma-separated summarization models tried after `LCM_SUMMARY_MODEL` or the auxiliary task default fails |
 | `LCM_SUMMARY_CIRCUIT_BREAKER_FAILURE_THRESHOLD` | `2` | Consecutive failed summarization calls before a route is skipped temporarily |

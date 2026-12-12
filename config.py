@@ -1412,6 +1412,9 @@ class LCMConfig:
     summary_model: str = ""       # empty = use Hermes auxiliary model
     # Optional reasoning override for summary LLM calls. Empty = use task/default routing.
     summary_reasoning_effort: str = ""
+    # Thinking control for summary calls: "auto" sends nothing (a truncated reply is retried once),
+    # "off" asks every summary call for no reasoning. YAML: lcm.summary_thinking.
+    summary_thinking: str = "auto"  # auto | off
     # Optional fallback summary models tried after summary_model/task default.
     summary_fallback_models: list[str] = field(default_factory=list)
     # Consecutive failed summary calls before a route is skipped temporarily.
@@ -1973,6 +1976,18 @@ class LCMConfig:
             "LCM_SUMMARY_REASONING_EFFORT", "summary_reasoning_effort", c.summary_reasoning_effort, env=env
         )
         _record("summary_reasoning_effort", source, warning)
+        thinking_raw, source = _lcm_config_string_with_source(
+            "LCM_SUMMARY_THINKING", "summary_thinking", c.summary_thinking, env=env
+        )
+        thinking_norm = str(thinking_raw or "").strip().lower()
+        if thinking_norm in {"off", "false", "0", "no"}:
+            c.summary_thinking, warning = "off", None
+        elif thinking_norm in {"", "auto"}:
+            c.summary_thinking, warning = "auto", None
+        else:
+            c.summary_thinking, source = "auto", "default"
+            warning = f"invalid summary_thinking={thinking_raw!r} ignored; using auto"
+        _record("summary_thinking", source, warning)
         c.expansion_reasoning_effort, source, warning = _lcm_reasoning_effort_with_source(
             "LCM_EXPANSION_REASONING_EFFORT", "expansion_reasoning_effort", c.expansion_reasoning_effort, env=env
         )
