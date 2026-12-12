@@ -9,7 +9,7 @@ import pytest
 from hermes_lcm import engine as engine_module
 from hermes_lcm import escalation, leaf_prep, summary_input_clip, tokens
 from hermes_lcm.config import LCMConfig
-from hermes_lcm.engine import LCMEngine, LeafPrepUnavailable, _serialize_leaf_input
+from hermes_lcm.engine import LCMEngine, LeafPrepUnavailable, _serialize_leaf_input, restore_saved_media
 from hermes_lcm.externalize import (
     build_transcript_gc_placeholder,
     extract_externalized_ref,
@@ -65,10 +65,14 @@ def _stored(engine):
 
 
 def _serialize(engine, rows, *, saved=False, budget=None):
+    saved_tools = {}
     if saved:
         rows = leaf_prep._summary_input(rows, engine._config, engine._hermes_home, "S")
+        rows = [restore_saved_media(row, config=engine._config, hermes_home=engine._hermes_home,
+                                    session_id="S", saved_tool_payloads=saved_tools) for row in rows]
     return _serialize_leaf_input(rows, config=engine._config, hermes_home=engine._hermes_home,
-                                 session_id="S", externalize_write=not saved, budget_tokens=budget)
+                                 session_id="S", externalize_write=not saved, budget_tokens=budget,
+                                 saved_tool_payloads=saved_tools)
 
 
 RESULTS = {
@@ -297,11 +301,15 @@ def _worker_case(monkeypatch, results):
     return rows, prompts
 
 
-def test_worker_stops_at_missing_file_and_turn_finishes(worker_engine, monkeypatch):
+@pytest.mark.parametrize("lookahead", [False, True])
+def test_worker_stops_at_missing_file_and_turn_finishes(worker_engine, monkeypatch, lookahead):
     engine = worker_engine
-    view, prompts = _worker_case(monkeypatch, {3: _large(3)})
+    index = 1 if lookahead else 3
+    view, prompts = _worker_case(monkeypatch, {index: _large(index)})
+    if lookahead:
+        engine._config.leaf_chunk_tokens = tokens.count_messages_tokens(view[1:6]) + 1
     engine.ingest(view)
-    row = next(row for row in _stored(engine) if row.get("tool_call_id") == "c3")
+    row = next(row for row in _stored(engine) if row.get("tool_call_id") == f"c{index}")
     directory = get_large_output_storage_dir(engine._config, engine._hermes_home, create=False)
     path = directory / extract_externalized_ref(row["content"])
     path.replace(path.with_suffix(".absent"))
@@ -311,7 +319,7 @@ def test_worker_stops_at_missing_file_and_turn_finishes(worker_engine, monkeypat
     assert max(prepared[-1].covered_store_ids) < row["store_id"]
     assert [thread for thread, _ in prompts] == ["lcm-leaf-prep"] * len(prepared)
     engine.compress(view, current_tokens=tokens.count_messages_tokens(view))
-    assert any(thread != "lcm-leaf-prep" and "start-result-3" in prompt for thread, prompt in prompts)
+    assert any(thread != "lcm-leaf-prep" and f"start-result-{index}" in prompt for thread, prompt in prompts)
     assert any(row["store_id"] in sources for sources in _leaf_sources(engine))
 
 
@@ -452,3 +460,87 @@ def test_worker_media_is_promoted_without_turn_call(worker_engine, monkeypatch):
     published = [list(leaf.covered_store_ids) for leaf in prepared if leaf.covered_store_ids[-1] <= _frontier(engine)]
     assert published and before[1]["store_id"] in published[0] and _leaf_sources(engine) == published
     assert _stored(engine) == before
+
+
+def _record_payload_reads(monkeypatch):
+    reads = []
+    load = engine_module.load_externalized_payload
+
+    def record(ref, **kwargs):
+        reads.append(ref)
+        return load(ref, **kwargs)
+
+    monkeypatch.setattr(engine_module, "load_externalized_payload", record)
+    return reads
+
+
+@pytest.mark.parametrize("role", ["user", "tool", "plain"])
+def test_worker_chooses_chunks_on_restored_media(worker_engine, monkeypatch, role):
+    engine = worker_engine
+    budget = engine._config.leaf_chunk_tokens = 8_000
+    view, prompts = _worker_case(monkeypatch, {})
+    if role != "plain":
+        rows = [msg for msg in view if msg["role"] == role]
+        for i in range(0, len(rows), 4):
+            rows[i]["content"] = _picture(f"picture-{i} {MEDIA_CAPTION} end-{i}", IMAGE_BYTES)
+    reads = _record_payload_reads(monkeypatch)
+    at_call = []
+    summarize = escalation._invoke_summary_llm
+
+    def record(*args, **kwargs):
+        at_call.append(tuple(reads))
+        return summarize(*args, **kwargs)
+
+    monkeypatch.setattr(escalation, "_invoke_summary_llm", record)
+    _turn_end(engine, view)
+    prepared = leaf_prep.ready_chain(engine._store.db_path, "conv", _frontier(engine))
+    assert len(prepared) == len(prompts) >= 2
+    stored = _stored(engine)
+    assert len(stored) == len(view)
+    host = {row["store_id"]: msg for row, msg in zip(stored, view)}
+    if role == "plain":
+        assert [leaf.covered_store_ids for leaf in prepared] == [tuple(range(i, i + 21)) for i in (2, 23, 44, 65)]
+        return
+    refs = {row["store_id"]: extract_externalized_ref(row["content"]) for row in stored}
+    covered_refs = set()
+    for leaf, (thread, prompt), loaded in zip(prepared, prompts, at_call):
+        chunk = [host[id_] for id_ in leaf.covered_store_ids]
+        assert thread == "lcm-leaf-prep"
+        for msg in chunk:
+            if isinstance(msg["content"], list):
+                caption = msg["content"][0]["text"]
+                words = set(caption.split())
+                missing = words - set(prompt.split())
+                assert not missing, f"{len(missing)} of {len(words)} caption words missing in {role} chunk"
+                assert caption in prompt
+        assert tokens.count_messages_tokens(chunk) <= budget
+        covered_refs.update(refs[id_] for id_ in leaf.covered_store_ids if refs[id_])
+        assert covered_refs <= set(loaded) and len(loaded) <= len(covered_refs) + 1
+    assert len(reads) == len(set(reads))
+
+
+def test_worker_restores_media_at_extended_unit_end(worker_engine, monkeypatch):
+    engine = worker_engine
+    budget = engine._config.leaf_chunk_tokens = 8_000
+    view, prompts = _worker_case(monkeypatch, {})
+    view[1:4] = [
+        {"role": "user", "content": [MEDIA_PICTURE] * 5},
+        {"role": "assistant", "content": _picture("First part of reply", IMAGE_BYTES)},
+        {"role": "assistant", "content": _picture("Picture at the unit end", IMAGE_BYTES)},
+    ]
+    assert tokens.count_messages_tokens(view[1:2]) <= budget < tokens.count_messages_tokens(view[1:3])
+    _turn_end(engine, view)
+    first, *_ = leaf_prep.ready_chain(engine._store.db_path, "conv", _frontier(engine))
+    assert first.covered_store_ids == tuple(row["store_id"] for row in _stored(engine)[1:4])
+    assert first.source_tokens == tokens.count_messages_tokens(view[1:4])
+    assert "Picture at the unit end" in prompts[0][1]
+
+
+def test_held_worker_reads_no_payload(worker_engine, monkeypatch):
+    view, prompts = _worker_case(monkeypatch, {0: RESULTS["large_picture"]})
+    view[1]["content"] = MEDIA_SHAPES["text_first"]
+    reads = _record_payload_reads(monkeypatch)
+    monkeypatch.setattr(escalation.SummarySpendGuard, "allows", lambda _: False)
+    _turn_end(worker_engine, view, tokens_now=50_000)
+    assert leaf_prep._LEAF_PREP.counters["held_by_spend_guard"] == 1
+    assert not reads and not prompts

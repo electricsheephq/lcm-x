@@ -34,7 +34,7 @@ from typing import Any, Dict, List, Optional
 from .config import LCMConfig, hermes_auxiliary_compression_max_concurrency
 from .dag import SummaryNode
 from .db_bootstrap import select_conversation_range
-from .fresh_tail import resolve_fresh_tail_boundary
+from .fresh_tail import resolve_fresh_tail_boundary, tool_group_safe_end
 from .message_content import canonical_value, text_content_for_pattern_matching
 from .ingest_protection import (
     quarantine_suspicious_assistant_messages,
@@ -42,7 +42,7 @@ from .ingest_protection import (
 )
 from .sidecar_ingest import SIDECAR_SESSION_PREFIX
 from .summary_attempt import is_summary_quota_error
-from .tokens import count_messages_tokens, count_tokens
+from .tokens import count_message_tokens, count_messages_tokens, count_tokens
 
 logger = logging.getLogger(__name__)
 
@@ -813,6 +813,7 @@ class _LeafPrep:
             _next_leaf_rescue_chunk_for,
             _primary_summary_route_for,
             _serialize_leaf_input,
+            restore_saved_media,
             summarize_leaf_chunk_with_rescue,
         )
         from .escalation import summary_route_available
@@ -886,30 +887,43 @@ class _LeafPrep:
         guard = self._guard(job)
         if guard is None:
             return
+
+        restored_end = position
+        unavailable = None
+        saved_tools: dict[int, str | None] = {}  # reuse reads for saved previews and retries
+
+        def restore_through(end: int) -> None:
+            nonlocal restored_end, unavailable
+            while restored_end < end and unavailable is None:
+                try:
+                    messages[restored_end] = restore_saved_media(
+                        messages[restored_end], config=config, hermes_home=job.hermes_home,
+                        session_id=job.session_id, saved_tool_payloads=saved_tools,
+                    )
+                except LeafPrepUnavailable as exc:
+                    unavailable = exc  # a failed lookahead may be outside the chosen leaf
+                    return
+                restored_end += 1
+
+        def unit_end(end: int) -> bool:
+            return host_unit_boundary(rows[end - 1], following.get(int(rows[end - 1]["store_id"])))
+
+        def align_end(end: int) -> int:
+            while end > position and not unit_end(end):  # back to a host-unit boundary,
+                end -= 1
+            if end == position:  # else forward to the next one inside the eligible rows
+                end += 1
+                while end < len(rows) and not unit_end(end):
+                    end += 1
+                if not unit_end(end):
+                    return position
+            return end
+
         while freed < need and len(chain) < _PER_CONVERSATION and position < len(rows):
             if self._foreground_active():
                 return
             if _is_stored_preserved_context(rows[position]):
                 return  # the foreground decides whether to exclude or cover a preserved row at the head
-            remaining = messages[position:]
-            if count_messages_tokens(remaining) < chunk_tokens:
-                return  # never a partial chunk: the next turn brings more rows
-            end = position + len(select_oldest_leaf_chunk(remaining, chunk_tokens))
-
-            def unit_end(end: int) -> bool:
-                return host_unit_boundary(
-                    rows[end - 1], following.get(int(rows[end - 1]["store_id"]))
-                )
-
-            while end > position and not unit_end(end):  # back to a host-unit boundary,
-                end -= 1
-            if end == position:  # else forward to the next one inside the eligible rows
-                end = position + 1
-                while end < len(rows) and not unit_end(end):
-                    end += 1
-                if not unit_end(end):
-                    return
-            chunk = messages[position:end]
             # D-6: skip while the live route is open, the foreground guard is short or the own guard is spent
             if not summary_route_available(
                 config.summary_model,
@@ -921,7 +935,10 @@ class _LeafPrep:
             if job.foreground_guard.remaining() < _MIN_FOREGROUND_SLOTS:
                 return
             if not guard.allows():
-                self._held_by_spend_guard((job.hermes_home, job.db_path), job.conversation_id, guard)
+                remaining = messages[position:]
+                if (count_messages_tokens(remaining) >= chunk_tokens
+                        and align_end(position + len(select_oldest_leaf_chunk(remaining, chunk_tokens))) > position):
+                    self._held_by_spend_guard((job.hermes_home, job.db_path), job.conversation_id, guard)
                 return
             if not self._call_slot.acquire(
                 blocking=False
@@ -930,8 +947,25 @@ class _LeafPrep:
             try:
                 if self.generation(job.db_path) != job.generation:
                     return
+                used, end = 0, position
+                while end < len(messages):
+                    restore_through(end + 1)
+                    used += count_message_tokens(messages[end])
+                    if used > chunk_tokens and end > position:
+                        break
+                    end += 1
+                    if used >= chunk_tokens:
+                        break
+                if used < chunk_tokens:
+                    return  # never a partial chunk: the next turn brings more rows
+                end = align_end(position + tool_group_safe_end(messages[position:], end - position))
+                if end == position:
+                    return
+                restore_through(end)
+                if unavailable is not None and end > restored_end:
+                    raise unavailable
                 result = summarize_leaf_chunk_with_rescue(
-                    chunk,
+                    messages[position:end],
                     config=config,
                     focus_topic=job.focus_topic,
                     circuit_breaker=job.breaker,
@@ -943,6 +977,7 @@ class _LeafPrep:
                         session_id=job.session_id,
                         externalize_write=False,
                         budget_tokens=budget_tokens,
+                        saved_tool_payloads=saved_tools,
                     ),
                     leaf_target_tokens=lambda tokens: _leaf_target_tokens_for(
                         config, tokens
@@ -994,6 +1029,8 @@ class _LeafPrep:
                 return  # D-9: the binding or frontier moved while the call ran
             if not self._cache_leaf(job, leaf):
                 return
+            for message in result.chunk:
+                saved_tools.pop(id(message), None)
             chain.append(leaf)
             position += len(covered_rows)
             freed += leaf.source_tokens - leaf.summary_tokens

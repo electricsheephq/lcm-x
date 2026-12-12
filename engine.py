@@ -501,6 +501,27 @@ def _read_leaf_payload(content: str, config, hermes_home: str, *, kind: str, **o
     return None
 
 
+def restore_saved_media(message, *, config, hermes_home, session_id, saved_tool_payloads=None):
+    """Restore owned media in one stored message; leave other tool results as placeholders."""
+    content = message.get("content")
+    if not isinstance(content, str):
+        return message
+    role = message.get("role", "unknown")
+    if role == "tool" and content.lstrip().startswith("[Externalized tool output:") and _is_standalone_externalized_placeholder(content):
+        saved = _read_leaf_payload(content, config, hermes_home, kind="tool_result",
+                                   tool_call_id=str(message.get("tool_call_id") or "").strip(), session_id=session_id)
+        restored = decode_stored_picture(saved) if saved is not None else None
+        if restored is None and saved_tool_payloads is not None:
+            saved_tool_payloads[id(message)] = saved
+    elif role != "tool" and content.startswith("[Externalized payload: kind=media_payload;") and _is_standalone_externalized_placeholder(content):
+        saved = _read_leaf_payload(content, config, hermes_home, kind="media_payload", role=role, session_id=session_id)
+        decoded = decode_canonical_content(saved) if saved is not None else None
+        restored = saved if decoded is None else decoded
+    else:
+        restored = decode_stored_picture(content)
+    return message if restored is None else {**message, "content": restored}
+
+
 def _serialize_leaf_input(
     messages: List[Dict[str, Any]],
     *,
@@ -509,14 +530,14 @@ def _serialize_leaf_input(
     session_id: str,
     externalize_write: bool = True,
     budget_tokens: Optional[int] = None,
+    saved_tool_payloads: Optional[Dict[int, Optional[str]]] = None,
 ) -> Tuple[str, bool]:
     """Serialize messages into labeled text for the summarizer.
 
     *session_id* names the session that owns the rows. A large tool result is externalized under that session.
     Message texts, tool arguments and previews share budget_tokens (#611), defaulting to leaf_chunk_tokens.
-    ``externalize_write=False`` (#787,
-    background preparation) writes no payload file and raises LeafPrepUnavailable when a required file cannot
-    be read. Preparation recovers message text and tool result previews from saved payloads and decodes stored pictures.
+    Background preparation restores saved media before choosing a chunk.
+    ``externalize_write=False`` previews saved tool results without writing payload files.
     """
     parts: List[List[Any]] = []  # per message: literal strings and indexes into texts
     texts: List[str] = []
@@ -532,15 +553,6 @@ def _serialize_leaf_input(
     for index, msg in enumerate(messages):
         role = msg.get("role", "unknown")
         content = msg.get("content") or ""
-        if not externalize_write and role != "tool" and isinstance(content, str):
-            if content.startswith("[Externalized payload: kind=media_payload;") and _is_standalone_externalized_placeholder(content):
-                saved = _read_leaf_payload(content, config, hermes_home, kind="media_payload",
-                                           role=role, session_id=session_id)
-                if saved is not None:
-                    decoded = decode_canonical_content(saved)
-                    content = saved if decoded is None else decoded
-            elif (picture := decode_stored_picture(content)) is not None:
-                content = picture
         content = redact_sensitive_value(
             content,
             config,
@@ -548,21 +560,17 @@ def _serialize_leaf_input(
         )
         if role == "tool":
             tool_id = str(msg.get("tool_call_id") or "").strip()
-            # #611: keep the turn's prompt byte-for-byte unchanged until measured.
-            if not externalize_write and isinstance(content, str):
-                if content.lstrip().startswith("[Externalized tool output:") and _is_standalone_externalized_placeholder(content):
+            if not externalize_write and isinstance(content, str) and content.lstrip().startswith("[Externalized tool output:") and _is_standalone_externalized_placeholder(content):
+                if saved_tool_payloads is not None and id(msg) in saved_tool_payloads:
+                    saved = saved_tool_payloads[id(msg)]
+                else:
                     saved = _read_leaf_payload(content, config, hermes_home, kind="tool_result",
                                                tool_call_id=tool_id, session_id=session_id)
-                    if saved is not None:
-                        picture = decode_stored_picture(saved)
-                        if picture is None:
-                            saved = redact_sensitive_value(saved, config, parse_json_strings=False)
-                            preview = externalized_preview(sanitize_pre_compaction_content(saved))
-                            parts.append([f"[TOOL RESULT {tool_id}]: " + content, text(preview, "saved_preview")])
-                            continue
-                        content = redact_sensitive_value(picture, config, parse_json_strings=False)
-                elif (picture := decode_stored_picture(content)) is not None:
-                    content = redact_sensitive_value(picture, config, parse_json_strings=False)
+                if saved is not None:
+                    saved = redact_sensitive_value(saved, config, parse_json_strings=False)
+                    preview = externalized_preview(sanitize_pre_compaction_content(saved))
+                    parts.append([f"[TOOL RESULT {tool_id}]: " + content, text(preview, "saved_preview")])
+                    continue
             externalized = maybe_externalize_tool_output(
                 content,
                 tool_call_id=tool_id,
