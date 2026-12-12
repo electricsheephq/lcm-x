@@ -11966,6 +11966,7 @@ class LCMEngine(
                         self._dag.connection, source_ids, "nodes", summary_text,
                         getattr(self._config, "summary_time_zone", "UTC"),
                         **({"deterministic": True} if level == 3 else {}),
+                        **({"citation_dates": True} if getattr(self._config, "summary_citation_dates", False) else {}),
                     )
             except Exception as exc:
                 warn_summary_annotation("merged coverage line", exc)
