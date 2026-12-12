@@ -65,7 +65,7 @@ def _uid_resume_scope(compress):
         try:
             refusals = self.__dict__.setdefault("_uid_resume_refusals", {})
             covered = self._interrupted_commit(messages, current_tokens)
-            if not covered:
+            if covered is not None and not covered:  # checked, and the state is gone
                 refusals.pop(binding, None)
             if covered and refusals.get(binding, 0) < 2:
                 _UID_RESUME.set(binding)

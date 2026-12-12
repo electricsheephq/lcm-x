@@ -669,8 +669,12 @@ def test_interrupted_commit_rewrites_once(scenario, event):
         engine.shutdown()
 
 
-@pytest.mark.parametrize("event", ["already-stuck", "overflow-first", "check-raises", "tail-moves"])
-def test_late_interrupted_commit_rewrites_once(scenario, monkeypatch, event):
+@pytest.mark.parametrize("event,told", [
+    ("already-stuck", True), ("overflow-first", True), ("overflow-first", False), ("check-raises", True),
+    ("check-raises", False), ("tail-moves", True),
+])
+def test_late_interrupted_commit_rewrites_once(scenario, monkeypatch, event, told):
+    """``told``: the host reports that it did not take a list. A stopped compaction says nothing."""
     _, engine = scenario("late")
     try:
         old, node, _ = _interrupt(engine, _view(11)[:-3], "screenshot", lose="stopped")
@@ -708,7 +712,7 @@ def test_late_interrupted_commit_rewrites_once(scenario, monkeypatch, event):
                     patch.setattr(engine._config, "fresh_tail_count", len(old))
                 early = _retry(engine, old)
                 assert active == [False]
-                if capture(early) != capture(old):
+                if told and capture(early) != capture(old):
                     engine.record_rejected_compaction()
                 engine.note_turn_complete()
                 engine._no_progress_hold = None

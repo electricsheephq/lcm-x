@@ -50,8 +50,11 @@ def _sources(engine, nodes):
 
 
 def assert_visible(engine, view):
+    """Every stored row stands in the list or under a shown summary. A second copy without an id counts as its original."""
     nodes = visible_nodes(engine, view)
     shown = _sources(engine, nodes)
+    bound = {row[0] for row in _bindings(engine)}
+    originals = {row[1:3] + row[4:] for row in _rows(engine) if row[0] in shown & bound}
     present = Counter(engine._message_replay_identity(row, strip_carrier=False) for row in view)
     texts = [row["content"] for row in view if isinstance(row.get("content"), str)]
     stubs = {row.get("tool_call_id") for row in view if row["role"] == "tool"
@@ -69,6 +72,8 @@ def assert_visible(engine, view):
         elif (row["role"] in ("user", "assistant") and isinstance(text := row["content"], str)
               and (proof := engine._verified_lcm_summary_prefix(text))[0] == len(text)
               and (sources := _sources(engine, proof[1])) and sources <= shown):
+            continue
+        elif row["store_id"] not in bound and (row["role"], row["content"], row.get("tool_call_id")) in originals:
             continue
         elif row["role"] in ("user", "assistant") and row["content"] and any(row["content"] in text for text in texts):
             continue
@@ -490,6 +495,35 @@ def test_eight_refusals(scenario, monkeypatch, summaries):
     assert counts["repair"][0] == [0, 1]
     assert counts["base"][1] == counts["repair"][1] == 0
     assert passes["repair"][2:] == passes["base"][2:]
+
+
+@pytest.mark.parametrize("between", ["overflow", "check-raises"])
+def test_unchecked_pass_does_not_renew_the_limit(scenario, monkeypatch, between):
+    _, engine = scenario("unchecked")
+    try:
+        old, _, _ = _interrupt(engine, _view(11)[:-3], "screenshot")
+        eligible, repairs = _eligible_uids(engine, old), []
+        for i in range(8):
+            with monkeypatch.context() as patch:
+                if i % 3 == 2 and between == "overflow":
+                    patch.setattr(engine._config, "max_assembly_tokens", count_messages_tokens(old))
+                elif i % 3 == 2:
+                    frontier = engine._summary_frontier_nodes
+
+                    def raise_once():
+                        patch.setattr(engine, "_summary_frontier_nodes", frontier)
+                        raise sqlite3.OperationalError("synthetic read failure")
+
+                    patch.setattr(engine, "_summary_frontier_nodes", raise_once)
+                result = _retry(engine, old)
+            if eligible.isdisjoint(row.get("message_uid") for row in result):
+                repairs.append(i)
+            engine.record_rejected_compaction()
+            engine.note_turn_complete()
+            engine._no_progress_hold = None
+        assert repairs == [0, 1]
+    finally:
+        engine.shutdown()
 
 
 def test_fallback_does_not_spend_resume_attempts(scenario, monkeypatch):

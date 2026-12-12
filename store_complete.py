@@ -162,13 +162,13 @@ class StoreCompleteMixin:
         return self._verified_lcm_summary_prefix(text)[1]
 
     def _interrupted_commit(self, messages, current_tokens):
-        """Host IDs still present from an interrupted commit, or an empty set without proof."""
+        """Host IDs an interrupted commit left in the list; empty if there is none, None if it cannot be checked."""
         try:
             if (not (self._last_compacted_store_id or self._store_complete_frontier())
                     or not self._uid_recognition_allowed()
                     or self._should_force_overflow_recovery(observed_tokens=current_tokens, messages=messages)
                     or not (frontier := self._summary_frontier_nodes())):
-                return set()
+                return None
             resolved, _, _, candidates = self._rows_covered_by_summaries(messages)
             if not candidates:
                 return set()
@@ -180,6 +180,7 @@ class StoreCompleteMixin:
                 return {messages[i]["message_uid"] for i in candidates}
         except Exception:
             logger.debug("LCM interrupted commit check failed", exc_info=True)
+            return None
         return set()
 
     def _uid_replay_holds_leaf(self, covered):
