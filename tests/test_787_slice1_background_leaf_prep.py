@@ -1400,8 +1400,12 @@ def test_r5_changed_focus_would_require_a_new_foreground_summary(
     assert _isolated.counters["promoted"] == 0
 
 
-@pytest.mark.parametrize("sweep", [True, False], ids=["sweep", "ordinary"])
-def test_explicit_topic_matches_both_preparation_switches_off(tmp_path, provider, _isolated, monkeypatch, sweep):
+@pytest.mark.parametrize("topic", ["marina", ""], ids=["topic", "empty_topic"])
+@pytest.mark.parametrize(("sweep", "target", "turns"), [(True, 1100, 0), (True, 2010, 10), (False, 1100, 0)],
+                         ids=["sweep", "sweep_merges_after_the_leaves", "ordinary"])
+def test_explicit_topic_matches_both_preparation_switches_off(
+    tmp_path, provider, _isolated, monkeypatch, sweep, target, turns, topic,
+):
     monkeypatch.setattr(time, "time", lambda: 1_800_000_000.0)
     calls = []
 
@@ -1416,11 +1420,11 @@ def test_explicit_topic_matches_both_preparation_switches_off(tmp_path, provider
     for enabled in (False, True):
         instance = _engine(
             tmp_path / str(enabled), background_leaf_prep_enabled=enabled,
-            background_merge_prep_enabled=enabled, summary_prefix_target_tokens=1100,
+            background_merge_prep_enabled=enabled, summary_prefix_target_tokens=target,
             condensation_fanin=2, incremental_max_depth=1,
         )
         try:
-            view = _crossing_view(instance)
+            view = _view(turns) if turns else _crossing_view(instance)
             for index in range(2):
                 instance._dag.add_node(SummaryNode(
                     session_id="S", summary=f"Earlier source {index}. " * 150, token_count=1000,
@@ -1433,7 +1437,7 @@ def test_explicit_topic_matches_both_preparation_switches_off(tmp_path, provider
                 assert _isolated.has_cached_merge(instance._store.db_path, "conv")
             instance._config.threshold_full_sweep_enabled = sweep
             calls.clear()
-            result = instance.compress(view, current_tokens=instance.threshold_tokens + CHUNK, focus_topic="marina")
+            result = instance.compress(view, current_tokens=instance.threshold_tokens + CHUNK, focus_topic=topic)
             nodes = instance._dag.get_session_nodes("S", limit=100_000)
             provenance = [instance._dag.get_node_provenance(node.node_id) for node in nodes]
             rows = list(map(tuple, instance._store.connection.execute("SELECT * FROM messages ORDER BY store_id")))
@@ -1443,7 +1447,7 @@ def test_explicit_topic_matches_both_preparation_switches_off(tmp_path, provider
 
     assert arms[0][4] == arms[1][4]
     assert any(node.depth > 0 for node in arms[0][2])
-    assert any("Primary focus: marina" in prompt for prompt in arms[0][0])
+    assert any("Primary focus: marina" in prompt for prompt in arms[0][0]) == bool(topic)
     assert arms[0][:4] == arms[1][:4]
 
 
