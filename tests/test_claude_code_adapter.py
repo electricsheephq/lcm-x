@@ -6,7 +6,10 @@ session-file capture off until its own proof.
 """
 from __future__ import annotations
 
-import fcntl
+try:
+    import fcntl
+except ModuleNotFoundError:  # Windows: fcntl is POSIX-only (#3178)
+    fcntl = None
 import hashlib
 import importlib.util
 import io
@@ -21,6 +24,9 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+
+if fcntl is None:  # Windows: cross-process locking under fcntl is POSIX-only (#3178).
+    pytest.skip("fcntl is POSIX-only; this whole module's tests need it (#3178)", allow_module_level=True)
 
 from hermes_lcm.claude_code_capture import (
     PROJECTED,
