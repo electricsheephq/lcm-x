@@ -85,7 +85,9 @@ def _candidate_text(candidate):
 def command(engine, *, apply=False):
     """Dry run reads just the refusal record. Apply also fences the current binding."""
     session, conversation = _binding(engine)
-    if not getattr(engine, "_stuck_window_reset_enabled", False) or not session or not conversation:
+    if not session or not conversation:
+        return "No session is loaded for this chat. Send one message, then run this again."
+    if not getattr(engine, "_stuck_window_reset_enabled", False):
         return _candidate_text(None)
     store = engine._bound_store_unopened()
     if store is None:

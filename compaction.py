@@ -996,6 +996,12 @@ class CompactionMixin:
                  bypass_cooldown: bool = False, *, host_pairs=(), caller_messages=None, _lcm_admission=None) -> List[Dict[str, Any]]:
         """Run compaction and leave a terminal public status on every failure. ``bypass_cooldown`` is the
         host's mark of a recovery attempt (#608): the returned list fits under the compaction threshold."""
+        if self._pending_host_session_id and not self._session_id and not self._bypasses_lcm_context_management():
+            if reason := self._bind_cold_compress_session():
+                self._last_compression_status = "noop"
+                self._last_compression_noop_reason = reason
+                logger.info('LCM compaction stop: reason=noop leaves=0 progress=none refused="%s"', reason)
+                return messages
         caller = get_ident()
         # Bypass detection can inspect the auxiliary registry. Keep it outside the compaction gate.
         owned = not self._bypasses_lcm_context_management()

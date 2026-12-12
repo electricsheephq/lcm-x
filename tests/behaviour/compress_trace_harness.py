@@ -506,6 +506,7 @@ OBSERVED_ATTRIBUTES = (
     "_overflow_recovery_assembly_cap",
     "_pending_context_anchor_messages",
     "_pending_emission_candidates",
+    "_pending_host_session_id",
     "_prepare_retained_user_anchor",
     "_pressure_yield_invocation_verdict",
     "_pressure_yield_tail_token_limit",
@@ -887,8 +888,8 @@ def state(engine: Any, canonical: Canonical) -> dict[str, Any]:
         value = observed_attribute(engine, name)
         if name == "_stuck_window_reset_enabled" and value is True:
             continue  # The trace records changes from the default switch position.
-        if name in {"_session_owner_backoff", "_session_owner_warning_keys"} and not value:
-            continue  # No competing-window state before an ownership refusal.
+        if name in {"_pending_host_session_id", "_session_owner_backoff", "_session_owner_warning_keys"} and not value:
+            continue
         if name == REFUSED_INPUT and value is None:
             continue
         if name == "_store":
