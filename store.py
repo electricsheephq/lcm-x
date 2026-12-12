@@ -33,6 +33,7 @@ from .db_bootstrap import (
     configure_connection,
     ensure_external_content_fts,
     ensure_message_stem_fts,
+    held_checkpoint,
     mark_migration_step_complete,
     refuse_schema_version_too_new,
     run_versioned_migrations,
@@ -3867,7 +3868,7 @@ class MessageStore:
             # releasing the connection.  This does not run on crash/kill, and
             # PASSIVE can leave frames behind when another reader is active.
             try:
-                conn.execute("PRAGMA wal_checkpoint(PASSIVE)")
+                held_checkpoint(conn)
             except sqlite3.Error:
                 pass  # best-effort only; don't let this mask the real close()
             conn.close()

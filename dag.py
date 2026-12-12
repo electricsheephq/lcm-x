@@ -26,6 +26,7 @@ from .db_bootstrap import (
     add_column_if_missing,
     configure_connection,
     ensure_external_content_fts,
+    held_checkpoint,
     refuse_schema_version_too_new,
     run_versioned_migrations,
 )
@@ -1217,7 +1218,7 @@ class SummaryDAG:
         conn = getattr(self, "_conn", None)
         if conn:
             try:
-                conn.execute("PRAGMA wal_checkpoint(PASSIVE)")
+                held_checkpoint(conn)
             except sqlite3.Error:
                 pass
             conn.close()

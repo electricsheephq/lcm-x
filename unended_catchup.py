@@ -10,6 +10,7 @@ from collections import Counter
 from contextlib import closing
 from pathlib import Path
 
+from .db_bootstrap import writer_connection
 from .engine_registry import live_bound_session_ids
 from .host_row_recovery import _valid_suffix
 from .host_uid import _is_fork_child
@@ -100,7 +101,7 @@ def _store_candidate(engine_cls, config, home, db_path, row, messages, window):
 
 def _catch_up(engine_cls, config, home, db_path, state_path, bound, platform, window, handle, profile, bind_time):
     try:
-        with closing(sqlite3.connect(db_path, timeout=1.0)) as store, closing(sqlite3.connect(
+        with closing(writer_connection(db_path, timeout=1.0)) as store, closing(sqlite3.connect(
                 Path(state_path).resolve().as_uri() + '?mode=ro', uri=True, timeout=1.0)) as host:
             marker_key = 'unended_catchup_since:' + hashlib.sha256(home.encode()).hexdigest()[:16]
             key = (str(Path(db_path).resolve()), home)
