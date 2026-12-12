@@ -711,8 +711,27 @@ A summary call that raises or times out is a failure and counts toward
 follows a line that names the kind (`LCM summary discarded empty output`, `... reasoning-only output` or
 `... output that violated the integrity contract`); `reason=not_shorter` means the result was not shorter than its
 source. A route opens with `LCM summary route circuit opened for <route> after N failure(s)` or
-`... after N rejected result(s)`. Contract rejections append `contract=<check>` to `reason=no_content` and emit
-the content-free INFO line `LCM summary contract shape: check=<check> last_line=<list|heading|bold|trailing|missing|other>`.
+`... after N rejected result(s)`. For a contract rejection, the result line adds `contract=<check> fault=<code>`
+after `reason=no_content`. The warning includes `check`, `fault`, and `reply_tokens`, the token count of the
+reply checked against the contract. It adds `finish=length` if the host reports that it reached its length limit.
+The INFO line remains `LCM summary contract shape: check=<check> last_line=<list|heading|bold|trailing|missing|other>`.
+For empty and reasoning-only replies, the result line adds only `fault=<code>` after `reason=no_content`.
+These diagnostics omit reply text and tag names.
+
+| Fault | Meaning |
+|---|---|
+| `no_opener` | The reply did not start with the required opening tag. |
+| `wrong_nonce` | The reply started with an envelope opener that did not match this call. |
+| `text_after_closer` | The envelope closed before the end of the reply. |
+| `summary_tag` | A reply without its closing tag contained a summary wrapper tag. |
+| `second_opener` | This call's opening tag appeared more than once. |
+| `reasoning_tag` | A reply without its closing tag contained a reasoning marker or reserved tag name. |
+| `unknown_tag` | A reply without its closing tag contained a tag that could not be matched to the source as a quote. |
+| `reasoning_header` | A line in a reply without its closing tag began with a reasoning header. |
+| `short_body` | The body contained too few tokens. |
+| `no_hint` | The final line did not have a recognized expansion hint. |
+| `empty_reply` | The model returned no text. |
+| `reasoning_only` | No summary text remained after removing reasoning. |
 
 A budget-bound call that hangs after receiving at least 90% of the full usable window opens its route's
 circuit immediately (#1137). That window is the smaller of the configured summary timeout and the hard

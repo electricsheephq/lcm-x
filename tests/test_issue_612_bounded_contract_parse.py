@@ -148,8 +148,9 @@ def test_t3_violating_reply_logs_the_warning_with_the_check(monkeypatch, caplog)
     assert _summarize(caplog) == ""
     # #931: the shape line is a separate INFO record
     messages = [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING]
-    assert messages == ["LCM summary discarded output that violated the integrity contract "
-                        "(model=tier-x, check=envelope); escalating"]
+    assert len(messages) == 1 and re.fullmatch(
+        r"LCM summary discarded output that violated the integrity contract "
+        r"\(model=tier-x, check=envelope, fault=unknown_tag, reply_tokens=\d+\); escalating", messages[0])
     assert all(SECRET not in m and "Decision" not in m for m in messages)
 
 
@@ -157,9 +158,10 @@ def test_t3_short_and_hintless_replies_name_their_checks(monkeypatch, caplog):
     _install_call_llm(monkeypatch, lambda opening: f"{opening}\n{LINES} {SECRET}\n{CLOSE}")
     assert _summarize(caplog) == ""
     # #931: the shape line is a separate INFO record
-    assert [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING] == [
-        "LCM summary discarded output that violated the integrity contract (model=tier-x, check=closing_hint); "
-        "escalating"]
+    messages = [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING]
+    assert len(messages) == 1 and re.fullmatch(
+        r"LCM summary discarded output that violated the integrity contract "
+        r"\(model=tier-x, check=closing_hint, fault=no_hint, reply_tokens=\d+\); escalating", messages[0])
 
 
 # -- #1163: a missing closer is tolerated only when all remaining checks pass --------------------------------
@@ -227,9 +229,10 @@ def test_1163_unclosed_reply_logs_one_info_line(monkeypatch, caplog):
 def test_1163_unclosed_reasoning_inside_the_envelope_is_discarded(monkeypatch, caplog):
     _install_call_llm(monkeypatch, lambda opening: f"{opening}\n<think>\nThe system prompt says to summarise.\n{PLAIN_BODY}")
     assert _summarize(caplog) == ""
-    assert [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING] == [
-        "LCM summary discarded output that violated the integrity contract (model=tier-x, check=envelope); "
-        "escalating"]
+    messages = [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING]
+    assert len(messages) == 1 and re.fullmatch(
+        r"LCM summary discarded output that violated the integrity contract "
+        r"\(model=tier-x, check=envelope, fault=reasoning_tag, reply_tokens=\d+\); escalating", messages[0])
 
 
 def test_1163_closer_quoted_inside_a_closed_reasoning_block_is_not_a_close(monkeypatch, caplog):

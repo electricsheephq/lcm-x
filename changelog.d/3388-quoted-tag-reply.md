@@ -1,0 +1,2 @@
+- Fix: A quoted tag from the source no longer discards an otherwise valid summary that is missing its closing tag.
+- Changed: Summary rejection logs give the exact fault without showing the reply text.
