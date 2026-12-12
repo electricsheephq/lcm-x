@@ -52,9 +52,11 @@ ANCHORS = {  # shape -> (host file, text on the cited line)
     "gateway_key_rotation": ("agent/conversation_compression.py", 'conversation_id=getattr(agent, "_gateway_session_key", None)'),
     "engine_tool_dispatch": ("agent/tool_executor.py", "agent.context_compressor.handle_tool_call(function_name"),
 }
+# Hermes v0.23 moved these places. The text is the same; the file is read where the old one no longer has it.
+MOVED = {"orphan_drop": "session_rules/turns.py", "tool_dispatch": "tools/calls.py"}
 # Host modules whose executed file must lie in the verified host tree (import provenance).
 HOST_PREFIXES = ("run_agent", "hermes_state", "hermes_cli", "hermes_constants", "agent", "model_tools", "tools",
-                 "acp_adapter", "gateway", "cron")
+                 "acp_adapter", "gateway", "cron", "session_rules")
 FAULT_CITES = {  # the host code path each fault or scenario relies on; uncitable -> the cell is UNSUPPORTED
     "crash_after_compaction_before_reply": ["user_merge"],
     "crash_mid_tool_call": ["user_merge"],
@@ -289,13 +291,16 @@ def check_result(name, args, result):
     return True, "", len(text)
 
 
-def cite(key):
-    rel, needle = ANCHORS[key]
-    try:
-        lines = Path(rel).read_text(encoding="utf-8").splitlines()
-    except OSError:
-        return None
-    return next((f"{rel}:{i}" for i, line in enumerate(lines, 1) if needle in line), None)
+def cite(key, src="", anchors=ANCHORS):
+    first, needle = anchors[key]
+    for rel in filter(None, (first, MOVED.get(key))):
+        try:
+            lines = (Path(src) / rel).read_text(encoding="utf-8").splitlines()
+        except OSError:
+            continue
+        if found := next((f"{rel}:{i}" for i, line in enumerate(lines, 1) if needle in line), None):
+            return found
+    return None
 
 
 def refusal(cell_dir):
@@ -609,7 +614,7 @@ def main():
     needed += ["acp_compress"] if cell.get("final_compaction_check", True) else []
     needed += ["cron_agent", "cron_close"] if cell.get("cron_every") else []
     needed += ["tool_dispatch", "engine_tool_dispatch"] if cell.get("tool_plan") else []
-    cited_modules += sorted({ANCHORS[k][0][:-3].replace("/", ".") for k in needed})
+    cited_modules += sorted({(out["citations"][k] or ANCHORS[k][0]).partition(":")[0][:-3].replace("/", ".") for k in needed})
     if "crash_after_host_reply_before_store" in faults:
         finish("unsupported", reason="acp-process only: the held-reply crash needs a real host process")
         return
@@ -812,12 +817,13 @@ def main():
             finish("crash", next_turn=cur["turn"] + 1, turn=cur["turn"])
         return dispatched(lambda: orig_tool(self, name, args, **kwargs), name, args, None, out["citations"]["engine_tool_dispatch"])
     etype.handle_tool_call = traced_tool
-    orig_hfc = model_tools.handle_function_call
+    call_module = sys.modules[model_tools.handle_function_call.__module__]  # where the agent looks it up
+    orig_hfc = call_module.handle_function_call
 
     def traced_hfc(*a, **kw):
         name, args = (a[0] if a else kw.get("function_name")), (a[1] if len(a) > 1 else kw.get("function_args"))
         return dispatched(lambda: orig_hfc(*a, **kw), name, args, kw.get("tool_call_id"), out["citations"]["tool_dispatch"])
-    model_tools.handle_function_call = traced_hfc
+    call_module.handle_function_call = traced_hfc
 
     def traced_start(self, session_id, *args, **kwargs):
         rotation = kwargs.get("boundary_reason") == "compression"
@@ -848,6 +854,8 @@ def main():
             return orig_native(self, *args, **kwargs)
         native_cls.compress = counted_native
     import agent.agent_runtime_helpers as helpers
+    if not getattr(helpers, "_SEQUENCE_REPAIR_PASSES", None) and out["citations"]["orphan_drop"]:
+        import session_rules.turns as helpers  # the repair passes moved there
     out["merge_occurrence_hook"] = trace_user_merges(
         helpers, event, lambda: {"turn": cur["turn"], "session_prefix": cur["prefix"], "session": cur.get("session")})
     try:  # the host's dangling-tail notices (tool_seen host_wire_notice); absent at a host sha: nothing is licensed
