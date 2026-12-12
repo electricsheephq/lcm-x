@@ -260,8 +260,10 @@ so small changes cannot add up unseen.
 
 4. The receipt names both commits, the number of questions and of rows, and the comparison's output.
 
-*D1 and M1* are that comparison already: they call no answer model. Their time goes into embeddings. A version may load
-embeddings that another version computed when the text, the model files and the runtime are the same. The tool then
+*D1 and M1* are that comparison already: they call no answer model.
+
+*Embeddings, in every recall row.* Most of a recall row's time goes into embeddings. A run may load embeddings that
+another version or another repeat computed when the text, the model files and the runtime are the same. The tool then
 re-embeds a seeded sample of calls with the version's own code. If one byte differs, it computes all of them.
 
 *Compaction rows (D7, M3, D2/D3).* Such a row does not run when both of these hold; otherwise it runs:
@@ -274,9 +276,10 @@ re-embeds a seeded sample of calls with the version's own code. If one byte diff
 *Never left out by these steps:* a row that the release's milestone names, the rows that measure a changed default, the
 L1 checks, the upgrade and rollback roundtrip, the real-host matrix, and D9 to D12.
 
-Until a step's tool is merged, its rows run as before. v0.32.0 is the reason for this rule. Both versions returned the
-same rows for all 2,486 questions of D4/D8, so about two days of answers and grades could not show a difference. And 62
-of D1's 63 hours computed embeddings that both versions share.
+Until a step's tool is merged, its rows run as before. v0.32.0 is the reason for this rule. 62 of D1's 63 hours
+computed embeddings that both versions share. D4/D8 spent about 36 hours on its retrieval part, where each version and
+each repeat computed its embeddings again, and about 9 on answers and grades. Those could not show a difference: both
+versions had returned the same rows for all 2,486 questions.
 
 **Before a candidate is tagged (from v0.33.0).** Every script that the selected rows need has run once on the previous
 GA on the machine that will run it. The kit log then carries one line, `kit ready`, with the time. On the candidate, the
