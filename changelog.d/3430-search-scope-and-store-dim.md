@@ -1,0 +1,2 @@
+- Fix: Search by meaning now explains whether a session has no summaries or its summaries still need vectors.
+- Fix: Search by meaning now works when embeddings are stored at a smaller width than the provider returns.

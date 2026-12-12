@@ -256,7 +256,7 @@ def test_real_anchor_receipt_after_floor(recall_engine, monkeypatch, delivery_un
 
     monkeypatch.setattr(tools, '_lcm_recall_fts_arm', fts)
     monkeypatch.setattr(tools, '_lcm_recall_summary_arm',
-                        lambda *args, **kwargs: (list(summary_hits), 'full', 8, 8, []))
+                        lambda *args, **kwargs: (list(summary_hits), 'full', 8, 8, [], None))
     original_fuse = tools.fuse_candidates
 
     def fuse(arms, weights):

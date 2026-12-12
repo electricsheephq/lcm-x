@@ -316,17 +316,37 @@ def test_semantic_capacity_degrades_using_independent_full_text_workers(
 
 
 @pytest.mark.parametrize("mode", ["semantic", "hybrid"])
-def test_none_vector_coverage_degrades_to_fts(
+@pytest.mark.parametrize(
+    ("sessions", "has_summary", "reason"),
+    [
+        (None, False, "semantic vectors are unavailable (coverage=none)"),
+        (["session-a"], False, "this session has no summaries yet, so search by meaning "
+         "has nothing to look at here; these are full-text matches"),
+        (["session-a"], True, "summaries in this session have no vectors yet "
+         "(run /lcm embed backfill); these are full-text matches"),
+        (["session-a", "session-b"], False, "these sessions have no summaries yet, so search "
+         "by meaning has nothing to look at here; these are full-text matches"),
+        (["session-a", "session-b"], True, "summaries in these sessions have no vectors yet "
+         "(run /lcm embed backfill); these are full-text matches"),
+    ],
+)
+def test_empty_vector_search_degrades_to_same_fts_hits(
     semantic_engine,
     monkeypatch,
     mode,
+    sessions,
+    has_summary,
+    reason,
 ):
-    semantic_engine._store.append(
-        "session-a",
-        {"role": "user", "content": "coverage fallback marker"},
-    )
+    for text in ("coverage fallback marker", "another coverage fallback marker"):
+        semantic_engine._store.append("session-a", {"role": "user", "content": text})
+    if has_summary:
+        _add_summary(semantic_engine, "unembedded summary", created_at=1.0)
+    if sessions is None or len(sessions) > 1:
+        monkeypatch.setattr(lcm_tools, "_resolve_semantic_conversation_scope", lambda *a, **k: sessions)
     monkeypatch.setattr(lcm_tools, "resolve_provider", lambda _config: MockProvider())
 
+    full_text = json.loads(lcm_tools.lcm_grep({"query": "coverage"}, engine=semantic_engine))
     payload = json.loads(
         lcm_tools.lcm_grep(
             {"query": "coverage", "mode": mode},
@@ -337,8 +357,9 @@ def test_none_vector_coverage_degrades_to_fts(
     assert payload["mode"] == mode
     assert payload["coverage"] == "none"
     assert payload["degraded_to_fts"] is True
-    assert payload["results"][0]["type"] == "message"
-    assert "coverage=none" in payload["degraded_reason"]
+    assert len(full_text["results"]) == 2
+    assert payload["results"] == full_text["results"]
+    assert payload["degraded_reason"] == reason
 
 
 def test_provider_is_cached_until_provider_or_model_changes(

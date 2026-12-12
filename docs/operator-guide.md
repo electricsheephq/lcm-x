@@ -1722,7 +1722,7 @@ some exactness for full-corpus reach at much lower query cost:
   applies an optional Matryoshka truncation to newly-registered profiles. When
   set to a value less than the provider's native dimension, vectors are
   truncated to that many leading dimensions and renormalized before
-  storage/quantization. The stored dimension is also part of the profile
+  storage/quantization and before scoring search queries. The stored dimension is also part of the profile
   identity hash, so truncated vectors never mix with full-dimension ones.
 - `LCM_EMBEDDING_BINARY_PRESCREEN` (default `false`) writes the sign-bit
   Hamming prescreen for float32 identities too (int8 identities always write
