@@ -37,8 +37,11 @@ from .ingest_protection import quarantine_suspicious_assistant_messages
 from .lifecycle_state import provisional_publication_owners, select_unpublished_provisional_rows
 from .message_analysis import _tool_call_id
 from .head_copy import is_known_head_copy
-from .reconcile import _HERMES_PRUNED_TOOL_PLACEHOLDER, _emission_identity, _has_lossy_redacted_identity
+from .reconcile import (
+    _HERMES_PRUNED_TOOL_PLACEHOLDER, _PRESERVED_OBJECTIVE_CONTEXT_PREFIX, _emission_identity, _has_lossy_redacted_identity,
+)
 from .store import _MESSAGE_SELECT_COLUMNS
+from .summary_prefix import complete_summary_coverage
 from .tokens import count_message_tokens
 
 logger = logging.getLogger(__name__)
@@ -147,27 +150,37 @@ class StoreCompleteMixin:
         ).fetchall()
         return {int(row[0]) for row in found}
 
+    def _uid_shown_summary_nodes(self, row):
+        if row.get("role") not in ("user", "assistant") or not isinstance(text := row.get("content"), str):
+            return ()
+        if text.startswith(_PRESERVED_OBJECTIVE_CONTEXT_PREFIX + "\n"):
+            separator = "\n\n---\n\n"
+            for header in self._LCM_SUMMARY_PART_HEADER_RE.finditer(text):
+                start = header.start()
+                if text.endswith(separator, 0, start) and (nodes := self._verified_lcm_summary_prefix(text[start:])[1]):
+                    return nodes
+        return self._verified_lcm_summary_prefix(text)[1]
+
     def _interrupted_commit(self, messages, current_tokens):
-        """Whether the host's list still holds rows that a committed summary covers, with that summary missing or
-        most of one leaf beside it, where exact replay adopts nothing. Any failure means no."""
+        """Host IDs still present from an interrupted commit, or an empty set without proof."""
         try:
             if (not (self._last_compacted_store_id or self._store_complete_frontier())
                     or not self._uid_recognition_allowed()
                     or self._should_force_overflow_recovery(observed_tokens=current_tokens, messages=messages)
                     or not (frontier := self._summary_frontier_nodes())):
-                return False
-            _, _, _, candidates = self._uid_covered_candidates(messages)
+                return set()
+            resolved, _, _, candidates = self._rows_covered_by_summaries(messages)
             if not candidates:
-                return False
-            shown = {node for row in messages if row.get("role") in ("user", "assistant")
-                     and isinstance(text := row.get("content"), str)
-                     for node in self._verified_lcm_summary_prefix(text)[1]}
-            return ((any(node.node_id not in shown for node in frontier)
-                     or self._uid_replay_holds_leaf(set(candidates.values())))
-                    and not self._uid_pretrim_replay_drops(messages, False)[3])
+                return set()
+            shown = {node for i, row in enumerate(messages) if i not in resolved
+                     for node in self._uid_shown_summary_nodes(row)}
+            if ((any(node.node_id not in shown for node in frontier)
+                 or self._uid_replay_holds_leaf(set(candidates.values())))
+                    and not self._uid_pretrim_replay_drops(messages, False)[3]):
+                return {messages[i]["message_uid"] for i in candidates}
         except Exception:
             logger.debug("LCM interrupted commit check failed", exc_info=True)
-            return False
+        return set()
 
     def _uid_replay_holds_leaf(self, covered):
         return bool(self._store.connection.execute(
@@ -177,7 +190,11 @@ class StoreCompleteMixin:
             (self._session_id, str(sorted(covered))),
         ).fetchone())
 
-    def _uid_covered_candidates(self, messages):
+    def _rows_covered_by_summaries(self, messages, leaves=None):
+        """Map indices to covered store IDs by host ID and stored bytes, for whole tool groups.
+        Skip leading anchors, the fresh tail, and rows kept by default. Limit coverage to
+        the given summary node IDs when supplied. Return the resolution and bounds alongside the map.
+        """
         resolved = self._host_uid_resolve(messages)
         frontier = self._store_complete_frontier()
         folded = self._load_folded_tail_lineage(messages)
@@ -185,7 +202,8 @@ class StoreCompleteMixin:
         leading, tail = self._leading_anchor_count(messages), self._fresh_tail_start(messages)
         candidates = {i: row["store_id"] for i, row in resolved.items()
                       if row["store_id"] <= frontier and row["store_id"] not in keep and leading <= i < tail}
-        covered = self._store_complete_node_covered(set(candidates.values()))
+        covered = (self._store_complete_node_covered(set(candidates.values())) if leaves is None
+                   else complete_summary_coverage(self._store.connection, list(leaves), list(candidates.values()))[1])
         drop = {i for i, sid in candidates.items() if sid in covered}
         owners, groups = {}, {}
         for i, message in enumerate(messages):
@@ -203,7 +221,7 @@ class StoreCompleteMixin:
     def _drop_uid_covered_live_rows(self, messages):
         if not uid_recognition_enabled(self):
             return messages
-        resolved, leading, tail, candidates = self._uid_covered_candidates(messages)
+        resolved, leading, tail, candidates = self._rows_covered_by_summaries(messages)
         drop = set(candidates)
         scope = _UID_DROP_INPUT.get()
         owned = scope is not None and scope.owner is self

@@ -34,15 +34,24 @@ def visible_nodes(engine, view):
         text = row.get("content")
         if row["role"] in ("user", "assistant") and isinstance(text, str):
             if text.startswith(engine_module._PRESERVED_OBJECTIVE_CONTEXT_PREFIX + "\n"):
-                text = text.partition("\n\n---\n\n")[2]
+                separator = "\n\n---\n\n"
+                for header in engine._LCM_SUMMARY_PART_HEADER_RE.finditer(text):
+                    if text[:header.start()].endswith(separator):
+                        if parts := engine._verified_lcm_summary_prefix(text[header.start():])[1]:
+                            nodes.extend(parts)
+                            break
+                continue
             nodes.extend(engine._verified_lcm_summary_prefix(text)[1])
     return nodes
 
 
+def _sources(engine, nodes):
+    return {sid for node in nodes for sid in engine._dag.source_message_ids(node, limit=2**63 - 1)}
+
+
 def assert_visible(engine, view):
     nodes = visible_nodes(engine, view)
-    shown = {sid for node in nodes
-             for sid in engine._dag.source_message_ids(node, limit=2**63 - 1)}
+    shown = _sources(engine, nodes)
     present = Counter(engine._message_replay_identity(row, strip_carrier=False) for row in view)
     texts = [row["content"] for row in view if isinstance(row.get("content"), str)]
     stubs = {row.get("tool_call_id") for row in view if row["role"] == "tool"
@@ -57,6 +66,10 @@ def assert_visible(engine, view):
             present[identity] -= 1
         elif identity[0] == "tool" and row.get("tool_call_id") in stubs:
             stubs.remove(row.get("tool_call_id"))
+        elif (row["role"] in ("user", "assistant") and isinstance(text := row["content"], str)
+              and (proof := engine._verified_lcm_summary_prefix(text))[0] == len(text)
+              and (sources := _sources(engine, proof[1])) and sources <= shown):
+            continue
         elif row["role"] in ("user", "assistant") and row["content"] and any(row["content"] in text for text in texts):
             continue
         else:
@@ -184,6 +197,10 @@ def test_first_retry(scenario, monkeypatch, caplog, lose, mode, later, kind, sma
                 outcomes[arm] = output, _rows(engine), _bindings(engine), _counts(engine)
                 if arm == "repair":
                     ids = visible_nodes(engine, output)
+                    shown = _sources(engine, ids)
+                    changed = GATEWAY_TEXT if kind == "screenshot" else "host changed this result"
+                    changed_covered = any(sid in shown and role == "tool" and text == changed
+                                          for sid, role, text, *_ in outcomes[arm][1])
                 if arm != "base":
                     assert_visible(engine, output)
                     engine.note_turn_complete()
@@ -214,7 +231,7 @@ def test_first_retry(scenario, monkeypatch, caplog, lose, mode, later, kind, sma
             print(f"bindings/counters differ in {mode}/{lose}/{later}/{kind}/{small}/{background}")
         if kind in ("text", "screenshot"):
             changed = GATEWAY_TEXT if kind == "screenshot" else "host changed this result"
-            assert any(row["content"] == changed for row in repair[0])
+            assert any(row["content"] == changed for row in repair[0]) or changed_covered
 
 def _retry(engine, old):
     return _compress(engine, old, current_tokens=THRESHOLD + 1)
@@ -304,6 +321,14 @@ def test_visibility_control(scenario):
         changed = dict(old[-1], content="Changed text that the store never saw")
         with pytest.raises(AssertionError):
             assert_visible(engine, [*old[:-1], changed])
+        ids = [row[0] for row in _rows(engine)]
+        _stage(engine, 0, ids[:4])
+        copy = {"role": "user", "content": _summary_part_text(engine._dag.get_node(1))}
+        copied_id = engine._store.append("S", copy, conversation_id="conv")
+        # Raw sources alone do not account for a missing copy of the summary.
+        with pytest.raises(AssertionError, match=rf"\(\[\s*{copied_id}\]"):
+            assert_visible(engine, old)
+        assert_visible(engine, [copy, *old[4:]])
     finally:
         engine.shutdown()
 
@@ -417,23 +442,75 @@ def test_fault_fallback(scenario, monkeypatch, summaries, failure, depth):
         assert repair[0] == base[0]
 
 
-def test_eight_refusals(scenario):
-    _, engine = scenario("refusals")
+def test_eight_refusals(scenario, monkeypatch, summaries):
+    passes, counts = {}, {}
+    for arm in ("base", "repair"):
+        _, engine = scenario(arm)
+        try:
+            old, node, _ = _interrupt(engine, _view(11)[:-3], "screenshot")
+            engine.ingest(deepcopy(old))
+            stored, eligible = _rows(engine), _eligible_uids(engine, old)
+            assert eligible
+            start = len(summaries)
+            outputs, repairs = [], []
+            with monkeypatch.context() as patch:
+                if arm == "base":
+                    patch.setattr(engine, "_interrupted_commit", lambda *_: False)
+                for i in range(8):
+                    if arm == "repair":
+                        assert _check(engine, old) == eligible
+                    result = _retry(engine, old)
+                    outputs.append(result)
+                    if eligible.isdisjoint(row.get("message_uid") for row in result):
+                        assert Counter(visible_nodes(engine, result))[node] == 1
+                        assert_visible(engine, result)
+                        repairs.append(i)
+                    assert _rows(engine) == stored
+                    engine.record_rejected_compaction()
+                    engine.note_turn_complete()
+                    engine._no_progress_hold = None
+            counts[arm] = repairs, len(summaries) - start
+            passes[arm] = outputs
+            if arm == "repair":
+                accepted = outputs[0]
+                assert not _check(engine, accepted)
+                _compress(engine, accepted)
+                engine.note_turn_complete()
+                old, node, _ = _interrupt(engine, [*accepted, *_view(24)[44:]], "text", lose="stopped")
+                eligible = _eligible_uids(engine, old)
+                assert eligible and _check(engine, old)
+                recovered = _retry(engine, old)
+                assert eligible.isdisjoint(row.get("message_uid") for row in recovered)
+                assert Counter(visible_nodes(engine, recovered))[node] == 1
+                assert_visible(engine, recovered)
+        finally:
+            engine.shutdown()
+    print(f"eight refusals (resume indices, summary calls): {counts}")
+    assert counts["base"][0] == []
+    assert counts["repair"][0] == [0, 1]
+    assert counts["base"][1] == counts["repair"][1] == 0
+    assert passes["repair"][2:] == passes["base"][2:]
+
+
+def test_fallback_does_not_spend_resume_attempts(scenario, monkeypatch):
+    _, engine = scenario("fallback-attempts")
     try:
         old, node, _ = _interrupt(engine, _view(11)[:-3], "screenshot")
-        engine.ingest(deepcopy(old))
-        stored = _rows(engine)
-        for _ in range(8):
-            before = len(engine._dag.get_session_nodes("S"))
-            _retry(engine, old)
-            assert len(engine._dag.get_session_nodes("S")) - before <= 1
-            assert _rows(engine) == stored
-            engine.record_rejected_compaction()
-            engine.note_turn_complete()
-            engine._no_progress_hold = None
+        eligible = _eligible_uids(engine, old)
+        assert eligible
+        with monkeypatch.context() as patch:
+            patch.setattr(engine, "_guard_uid_covered_drop", list)
+            for _ in range(2):
+                result = _retry(engine, old)
+                assert eligible.intersection(row.get("message_uid") for row in result)
+                if result != old:
+                    engine.record_rejected_compaction()
+                engine.note_turn_complete()
+                engine._no_progress_hold = None
+        assert _check(engine, old)
         result = _retry(engine, old)
+        assert eligible.isdisjoint(row.get("message_uid") for row in result)
         assert Counter(visible_nodes(engine, result))[node] == 1
-        assert len(result) < len(old)
         assert_visible(engine, result)
     finally:
         engine.shutdown()
@@ -491,7 +568,7 @@ def _check(engine, view):
 def _eligible_uids(engine, view):
     token = _UID_RECOGNITION.set((engine._uid_recognition_binding(), True))
     try:
-        return {view[index]["message_uid"] for index in engine._uid_covered_candidates(view)[3]}
+        return {view[index]["message_uid"] for index in engine._rows_covered_by_summaries(view)[3]}
     finally:
         _UID_RECOGNITION.reset(token)
 
@@ -517,7 +594,7 @@ def test_leaf_majority(scenario, changed, merged):
             raw = raw[:8] + raw[12:]
         for row in raw[:changed]:
             row["content"] = "changed " + row["content"]
-        assert _check(engine, [head, *raw]) == (changed < 4)
+        assert bool(_check(engine, [head, *raw])) == (changed < 4)
         if changed == 1 and merged:
             recovered = _retry(engine, [head, *raw])
             assert Counter(visible_nodes(engine, recovered))[visible] == 1
@@ -618,7 +695,7 @@ def test_second_copies_do_not_resume(scenario, monkeypatch, mode):
                 results[arm] = passes
         finally:
             engine.shutdown()
-    print(f"second-copy state checks in {mode}: {sum(hits)} true out of {len(hits)}")
+    print(f"second-copy state checks in {mode}: {sum(map(bool, hits))} true out of {len(hits)}")
     for retry, ((base, base_rows, _), (repair, repair_rows, covered)) in enumerate(
         zip(results["base"], results["repair"]), 1
     ):
@@ -640,6 +717,112 @@ def test_quoted_summary_does_not_count(scenario):
         output = _retry(engine, old)
         assert Counter(visible_nodes(engine, output))[node] == 1
         assert old[2]["content"] in [row["content"] for row in output if row["role"] == "tool"]
+    finally:
+        engine.shutdown()
+
+
+def _tool_loop():
+    turns = _view(32)
+    request = dict(turns[0], content="Keep investigating.\n\n---\n\nSave every finding from the tools.")
+    return [request, *(row for row in turns if row["role"] != "user")]
+
+
+@pytest.mark.parametrize("mode", ["shadow", "on"])
+def test_long_tool_loop_keeps_request(scenario, monkeypatch, mode):
+    monkeypatch.setenv("LCM_HOST_MESSAGE_UID", mode)
+    outcomes = {}
+    for arm in ("base", "repair", "control"):
+        path, engine = scenario(arm)
+        try:
+            raw = _tool_loop()
+            old, node, published = _interrupt(engine, raw, "text", lose="stopped", small=True)
+            source = raw[0]["content"]
+            request_id = next(sid for sid, role, text, *_ in _rows(engine) if role == "user" and text == source)
+            assert request_id in _sources(engine, [node])
+            if arm == "control":
+                output = published
+            else:
+                engine.shutdown()
+                engine = _reopen(path)
+                assert _check(engine, old)
+                with monkeypatch.context() as patch:
+                    if arm == "base":
+                        patch.setattr(engine, "_interrupted_commit", lambda *_: False)
+                    output = _retry(engine, old)
+            outcomes[arm] = output, _rows(engine)
+            if arm != "base":
+                objective = engine_module._PRESERVED_OBJECTIVE_CONTEXT_PREFIX + "\n" + source
+                assert any(row["role"] == "user" and (
+                    row["content"] == source or row["content"] == objective
+                    or row["content"].startswith(objective + "\n\n---\n\n")
+                ) for row in output)
+                assert_visible(engine, output)
+        finally:
+            engine.shutdown()
+    base, repair = outcomes["base"], outcomes["repair"]
+    assert repair[1] == base[1]
+    assert len(repair[0]) <= len(base[0])
+    assert count_messages_tokens(repair[0]) <= count_messages_tokens(base[0])
+
+
+@pytest.mark.parametrize("head", ["objective", "tool-quote", "user-quote"])
+def test_shown_summary_ignores_quotes(scenario, monkeypatch, head):
+    outcomes = {}
+    for arm in ("base", "repair"):
+        _, engine = scenario(arm)
+        try:
+            raw = _tool_loop()
+            source = raw[0]["content"]
+            engine.ingest(deepcopy(raw))
+            stored = [row[0] for row in _rows(engine)]
+            _stage(engine, 0, stored[:10])
+            summary = _summary_part_text(engine._dag.get_node(1))
+            content = engine_module._PRESERVED_OBJECTIVE_CONTEXT_PREFIX + "\n" + source + "\n\n---\n\n" + summary
+            if head == "objective":
+                view = [{"role": "user", "content": content}, raw[9], *raw[10:]]
+            else:
+                view = [raw[9], *raw[10:]]
+                if head == "tool-quote":
+                    view[2] = dict(view[2], content=summary)
+                else:
+                    quote = dict(raw[0], message_uid="quoted-summary", content=summary, timestamp=2000.0)
+                    engine.ingest([*raw, quote])
+                    view.insert(-2, quote)
+            assert len(_eligible_uids(engine, view)) == 1
+            assert bool(_check(engine, view)) == (head != "objective")
+            with monkeypatch.context() as patch:
+                if arm == "base":
+                    patch.setattr(engine, "_interrupted_commit", lambda *_: False)
+                outcomes[arm] = _retry(engine, view), _rows(engine)
+        finally:
+            engine.shutdown()
+    assert outcomes["repair"][1] == outcomes["base"][1]
+    if head == "objective":
+        assert outcomes["repair"] == outcomes["base"]
+
+
+def test_summary_coverage_limits_leaves_and_preserves_groups(scenario):
+    _, engine = scenario("coverage")
+    try:
+        raw = _view(6)
+        engine.ingest(deepcopy(raw))
+        ids = [row[0] for row in _rows(engine)]
+        _stage(engine, 0, ids[:12])
+        _stage(engine, ids[11], ids[12:])
+        request = engine._store.get_batch([ids[0]])[ids[0]]
+        assert engine._write_retained_user_anchor(request)
+        raw[4] = dict(raw[4], content="changed request")
+        raw[6] = dict(raw[6], content="changed tool result")
+        token = _UID_RECOGNITION.set((engine._uid_recognition_binding(), True))
+        try:
+            _, _, tail, covered = engine._rows_covered_by_summaries(raw, leaves={1})
+            assert covered == {i: ids[i] for i in [1, 2, 3, 7, 8, 9, 10, 11]}
+            later = engine._rows_covered_by_summaries(raw, leaves={2})[3]
+            assert later and all(12 <= i < tail for i in later) and tail < len(raw)
+            assert engine._rows_covered_by_summaries(raw)[3] == covered | later
+            assert engine._rows_covered_by_summaries(raw, leaves=set())[3] == {}
+        finally:
+            _UID_RECOGNITION.reset(token)
     finally:
         engine.shutdown()
 

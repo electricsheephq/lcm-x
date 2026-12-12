@@ -58,6 +58,8 @@ recognise an interrupted commit if a frontier summary is missing or the list
 still holds more than half of a covered leaf. A retry can leave a row out only
 when its message ID and bytes match the stored row and a returned summary
 covers it.
+After two proven repairs for the same binding, further calls use the ordinary
+path until a check finds the interrupted state gone.
 
 While the depth target is active, the sweep scales positive token savings using
 the host prompt figure minus the booked fixed load, divided by the LCM-X count

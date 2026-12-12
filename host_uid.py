@@ -63,10 +63,19 @@ def _uid_resume_scope(compress):
         outer, binding = _UID_RECOGNITION.get(), self._uid_recognition_binding()
         token, resume = _UID_RECOGNITION.set((binding, True)), _UID_RESUME.set(None)
         try:
-            if self._interrupted_commit(messages, current_tokens):
+            refusals = self.__dict__.setdefault("_uid_resume_refusals", {})
+            covered = self._interrupted_commit(messages, current_tokens)
+            if not covered:
+                refusals.pop(binding, None)
+            if covered and refusals.get(binding, 0) < 2:
                 _UID_RESUME.set(binding)
-            else:
-                _UID_RECOGNITION.set(outer)
+                result = compress(self, messages, current_tokens, *args, **kwargs)
+                if (self._last_compression_status == "compacted" and binding == self._uid_recognition_binding()
+                        and covered.isdisjoint(uid for row in result
+                                               for uid in (row.get("message_uid"), *(row.get("_absorbed_message_uids") or ())))):
+                    refusals[binding] = refusals.get(binding, 0) + 1
+                return result
+            _UID_RECOGNITION.set(outer)
             return compress(self, messages, current_tokens, *args, **kwargs)
         finally:
             _UID_RESUME.reset(resume)
