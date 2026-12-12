@@ -15,6 +15,8 @@ corruptions live in embedding-metrics.jsonl; d1-receipt.json aggregates each arm
 A partitioned role is sealed only after its partition_proof passes: a plan log
 equal to the parts' dispatch logs, merged entries equal to the plan's units, a
 seeded re-embed of sampled calls with no byte mismatch, and no A-prime dispatch.
+Use --donor ROLE=RUN_DIR:DONOR_ROLE to reuse exact calls from a proved role
+with matching embedding runtime, followed by a seeded re-embed of 32 of the loaded calls.
 """
 import argparse
 import hashlib
@@ -144,6 +146,38 @@ def embedding_path_fingerprint(product, reports, model_files):
     return {**path, "sha256": hashlib.sha256(json.dumps(path, sort_keys=True, separators=(",", ":")).encode()).hexdigest()}
 
 
+def admit_donor(binding, product, model_files):
+    directory, sep, role = binding.rpartition(":")
+    if not directory or not sep or not role.isidentifier():
+        raise ValueError("donor binding must be ROLE=RUN_DIR:DONOR_ROLE")
+    run = Path(directory).resolve()
+    receipt = run / "d1-receipt.json"
+    plan = run / f"{role}-preembed-plan-dispatch.jsonl"
+    if not plan.is_file():
+        raise ValueError("donor plan log is missing")
+    raw = receipt.read_bytes()
+    data = json.loads(raw)
+    pin = data["products"][role]
+    record = sealed_record(run / role, role, pin, receipt)
+    if record["receipt_sha256"] != hashlib.sha256(raw).hexdigest():
+        raise ValueError("donor receipt changed during admission")
+    proof = data.get("partition_proof", {}).get(role, {})
+    load = data.get("sealed_roles", {}).get(role, {}).get("load_proof", {})
+    if data.get("interrupted") or not (proof.get("sealed") is True and proof["failure"] is None
+                                       or load.get("file_unchanged") is True and load["failure"] is None):
+        raise ValueError("donor role has no passed partition or load proof")
+    source = data["embedding_path"][role]
+    current = embedding_path_fingerprint(product, [], model_files)
+    if source["runtime"] != current["runtime"]:
+        raise ValueError("donor runtime differs (package versions or model files)")
+    worker = {key: record[key] for key in ("path", "identity", "manifest_sha256")}
+    worker.update(plan=str(plan), plan_sha256=file_sha256(plan), effective_ort_threads=source["effective_ort_threads"])
+    reuse = {"run_dir": str(run), "role": role, "product_sha": pin, "receipt_sha256": record["receipt_sha256"],
+             "calls_loaded": None, "calls_computed": None,
+             "modules_equal": {name: source["modules"][name] == digest for name, digest in current["modules"].items()}}
+    return worker, reuse
+
+
 def pin(tree):
     if subprocess.check_output(["git", "-C", str(tree), "status", "--porcelain"], timeout=60):
         raise ValueError("D1 requires clean product and instrument trees")
@@ -237,6 +271,7 @@ def _main(argv, interrupt):
     parser.add_argument("--build-threads", type=int, default=None)
     parser.add_argument("--sealed-cache", action="append", default=[], help="ROLE=sealed-cache-directory")
     parser.add_argument("--sealed-receipt", action="append", default=[], help="ROLE=source-d1-receipt.json")
+    parser.add_argument("--donor", action="append", default=[], help="ROLE=RUN_DIR:DONOR_ROLE")
     parser.add_argument("--thread-budget", type=int, default=8)
     parser.add_argument("--worker-timeout", type=float, default=14400)
     args = parser.parse_args(argv)
@@ -254,19 +289,22 @@ def _main(argv, interrupt):
     products = dict(item.split("=", 1) for item in args.product)
     if len(products) != 2 or any(not role.isidentifier() for role in products):
         parser.error("require two distinct identifier role names")
-    def bindings(items, kind):
+    def bindings(items, kind, label="sealed"):
         found = {}
         for item in items:
             role, sep, path = item.partition("=")
             if not sep or not path:
-                parser.error("sealed binding must be ROLE=PATH")
+                parser.error(f"{label} binding must be ROLE=PATH")
             if role not in products:
-                parser.error("sealed role is not a --product role")
+                parser.error(f"{label} role is not a --product role")
             if role in found:
-                parser.error(f"one sealed {kind} per role")
+                parser.error(f"one {label} {kind} per role")
             found[role] = path
         return found
     loaded, receipts = bindings(args.sealed_cache, "cache"), bindings(args.sealed_receipt, "receipt")
+    donor_bindings = bindings(args.donor, "binding", "donor")
+    if donor_bindings.keys() & loaded.keys():
+        parser.error("a donor role cannot also use --sealed-cache")
     if receipts.keys() - loaded.keys():
         parser.error("sealed receipt requires a sealed cache role")
     for role in loaded:
@@ -284,6 +322,14 @@ def _main(argv, interrupt):
         sealed_roles = {role: sealed_record(path, role, pins[role], receipts.get(role)) for role, path in loaded.items()}
     except (OSError, ValueError, KeyError, TypeError, IndexError, AttributeError) as exc:
         parser.error(f"sealed admission: {exc}")
+    donors, embedding_reuse = {}, {}
+    if donor_bindings:
+        try:
+            model_files = model_files_sha256(os.environ)
+            for role, binding in donor_bindings.items():
+                donors[role], embedding_reuse[role] = admit_donor(binding, products[role], model_files)
+        except (OSError, ValueError, KeyError, TypeError, IndexError, AttributeError) as exc:
+            parser.error(f"donor admission: {exc}")
     shards = sorted(args.shards_dir.glob("shard-*/manifest.json"))
     if len(shards) != 6:
         parser.error("require six prepared shard manifests")
@@ -307,7 +353,7 @@ def _main(argv, interrupt):
     env.pop("LCM_D1_BUILD_PARTITION", None)  # Only parallel build workers get a partition.
     env.pop("LCM_D1_DISPATCH_LOG", None)
     env.pop("LCM_D1_LOOKUP_LOG", None)  # Only the A-prime pre-embed records its lookups.
-    for name in PROOF_ENV:
+    for name in (*PROOF_ENV, "LCM_D1_DONOR"):
         env.pop(name, None)
     build_env = {"LCM_D1_ORT_THREADS": str(build_threads_requested), "OMP_NUM_THREADS": str(build_threads_requested), "PYTHONHASHSEED": "0"}
     common = ["--dataset-label", "m", "--provider", "fastembed", "--model", "BAAI/bge-small-en-v1.5"]
@@ -336,6 +382,8 @@ def _main(argv, interrupt):
             # Plan and verify children write only their own scratch DB, never the merge target.
             label, extra = own_cache
             child_env.update(extra, LCM_LONGMEMEVAL_EMBED_CACHE=str(caches[role].parent / "parts" / f"{label}.sqlite"))
+        if role in donors and (part is not None or name == "preembed-verify"):
+            child_env["LCM_D1_DONOR"] = json.dumps(donors[role])
         with (args.output / f"{role}-{name}.log").open("w") as log:
             return run_child([sys.executable, str(Path(__file__).resolve()), "--worker", products[role], pins[role], instrument, *command], cwd=products[role], env=child_env, stdout=log, stderr=subprocess.STDOUT, timeout=args.worker_timeout, interrupt=interrupt)
 
@@ -419,7 +467,7 @@ def _main(argv, interrupt):
             break
     load_ok = all(record.get("load_proof", {}).get("file_unchanged") and not record["load_proof"]["failure"] for record in sealed_roles.values())
     if args.build_workers == 1:
-        for role in building:
+        for role in (role for role in building if role not in donors):
             if interrupt[0]:
                 break
             caches[role].parent.mkdir()
@@ -437,9 +485,10 @@ def _main(argv, interrupt):
             if preembed[-1]["exit_code"]:
                 continue
             manifests[role] = seal(caches[role])
-    else:
+    if args.build_workers > 1 or donors:
+        proved_roles = [role for role in building if args.build_workers > 1 or role in donors]
         compare = importlib.import_module("bench.tools.d1-shard-check.compare_d1_caches")
-        for role in building:
+        for role in proved_roles:
             (caches[role].parent / "parts").mkdir(parents=True)
         out = args.output.resolve()
         command = ["prewarm-cache", "--prepared-dir", str(args.prepared_dir.resolve()), "--shards-manifest", str(args.prepared_dir.resolve()), *common]
@@ -460,11 +509,12 @@ def _main(argv, interrupt):
             return {"role": role, "part": part, "arm": arm, **result, "elapsed_s": time.monotonic() - began}
 
         # One plan worker per role runs beside the parts; it enumerates only and embeds nothing.
-        tasks = [(role, part) for role in building for part in range(args.build_workers)] + [(role, None) for role in building]
+        tasks = [(role, part) for role in proved_roles for part in range(args.build_workers)] + [(role, None) for role in proved_roles]
         launch_errors = {}
-        preembed += run_pool(tasks, max(1, len(building) * (args.build_workers + 1)), build)
+        jobs = max(1, len(proved_roles) * (args.build_workers + 1)) if args.build_workers > 1 else 1
+        preembed += run_pool(tasks, jobs, build)
         merged_entries, duplicate_keys = {}, {}
-        for role in building:
+        for role in proved_roles:
             rows = [row for row in preembed if row["role"] == role]
             proof = partition_proof[role] = {"workers": args.build_workers, "build_threads": build_threads_requested, "env": dict(build_env),
                                              "plan_calls": None, "plan_units": None, "dispatch_compare": None, "verify_calls": None,
@@ -483,6 +533,16 @@ def _main(argv, interrupt):
                 proof.update(plan_calls=len(plan), plan_units=sum(row["sent"] for row in plan))
                 part_logs = [path for part in range(args.build_workers) for path in [out / f"{role}-preembed-part-{part}-dispatch.jsonl"] if path.exists()]
                 found, equal = compare.dispatch(plan_log, *part_logs)
+                loaded = set()
+                if role in donors:
+                    calls = [row for path in part_logs for row in compare.jsonl(path)]
+                    planned = {row["call"]: row["sent"] for row in plan}
+                    found["count_mismatches"] = sum(row["sent"] + row.get("loaded", 0) != planned[row["call"]]
+                                                    for row in calls if row["call"] in planned)
+                    equal = not any(found.values())
+                    loaded = {row["call"] for row in calls if "loaded" in row}
+                    embedding_reuse[role].update(calls_loaded=len(loaded),
+                                                 calls_computed=sum(row["sent"] > 0 for row in calls))
                 proof["dispatch_compare"] = {"exit": int(not equal), "only_serial": found["only_serial"], "only_parts": found["only_parts"],
                                              "count_mismatch": found["count_mismatches"], "hash_mismatch": found["hash_mismatches"],
                                              "duplicate_plan_calls": found["duplicate_serial_calls"], "duplicate_part_calls": found["duplicate_part_calls"]}
@@ -492,7 +552,9 @@ def _main(argv, interrupt):
                     raise PartitionProofError("the plan logged no calls")
                 if merged_entries[role] != proof["plan_units"]:
                     raise PartitionProofError("merged entries differ from the plan's unique units")
-                proof["verify_calls"] = verify_sample([row["call"] for row in plan], args.build_workers)
+                # Only a re-embedded loaded call can show that this version computes the donor's bytes, so they get their own sample.
+                computed = [row["call"] for row in plan if row["call"] not in loaded]
+                proof["verify_calls"] = sorted({*verify_sample(computed, args.build_workers), *verify_sample(loaded, 1, k=32)})
                 verify_log = out / f"{role}-preembed-verify-verify.jsonl"
                 began = time.monotonic()
                 result = invoke(role, "preembed-verify", command, "build", own_cache=("verify", {
@@ -595,12 +657,14 @@ def _main(argv, interrupt):
                "ort_threads_per_shard_cap": threads, "thread_budget": args.thread_budget,
                "wall_seconds": time.monotonic() - started, "arms": arms,
                "not_proven": "Eight-hour acceptance requires the complete quiet-window run; recall equivalence is a separate gate."}
-    if args.build_workers > 1:
+    if args.build_workers > 1 or donors:
         receipt.update(build_workers=args.build_workers, build_threads_requested=build_threads_requested, merged_entries=merged_entries, duplicate_keys=duplicate_keys, build_threads=build_threads, partition_proof=partition_proof)
     elif args.build_threads is not None:
         receipt["build_threads_requested"] = build_threads_requested
     if sealed_roles:
         receipt["sealed_roles"] = sealed_roles
+    if donors:
+        receipt["embedding_reuse"] = embedding_reuse
     (args.output / "d1-receipt.json").write_text(json.dumps(receipt, indent=2) + "\n")
     return 128 + interrupt[0] if interrupt[0] else int(not load_ok or not budget_ok or any(row["exit_code"] for row in preembed) or any(proof["failure"] for proof in partition_proof.values())
                                                          or any(arm["exit_code"] or arm["parse_error"] for arm in arms))

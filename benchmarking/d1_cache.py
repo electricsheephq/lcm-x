@@ -10,6 +10,10 @@ from pathlib import Path
 from .longmemeval import ContentHashEmbeddingCache
 
 
+def dispatch_digest(keys):
+    return hashlib.sha256("\n".join(keys).encode()).hexdigest()
+
+
 def seal(path):
     """Publish the identity and ordered entry hashes after the sole writer exits."""
     path = Path(path)
@@ -92,6 +96,21 @@ class D1Cache(ContentHashEmbeddingCache):
             [provider.provider_id, provider.model_id, options], sort_keys=True,
             separators=(",", ":"),
         )
+        self.donor = json.loads(env["LCM_D1_DONOR"]) if not readonly and "LCM_D1_DONOR" in env else None
+        if self.donor:
+            report = json.loads(Path(env["LCM_D1_THREAD_REPORT"]).read_text())
+            if [report["effective_intra_op_threads"]] != self.donor["effective_ort_threads"]:
+                raise ValueError("D1 donor effective ORT threads differ")
+            if self.verify_calls is None:
+                self.donor_uri = (Path(self.donor["path"]) / "embeddings.sqlite").as_uri() + "?mode=ro"
+                raw = Path(self.donor["plan"]).read_bytes()
+                if hashlib.sha256(raw).hexdigest() != self.donor["plan_sha256"]:
+                    raise ValueError("D1 donor plan log changed")
+                self.donor_calls = {(row["keys_sha256"], row["sent"]) for row in map(json.loads, raw.splitlines())}
+                raw = (Path(self.donor["path"]) / "embeddings.manifest.json").read_bytes()
+                if hashlib.sha256(raw).hexdigest() != self.donor["manifest_sha256"]:
+                    raise ValueError("D1 donor manifest changed")
+                self.donor_expected = dict(json.loads(raw)["entries"])
         self.wall_ms = 0.0
         self.corruptions = 0
         self.manifest_hash = None
@@ -172,6 +191,8 @@ class D1Cache(ContentHashEmbeddingCache):
                         self._log_dispatch(call, fresh)
                     found.update((key, [0.0] * self.dim) for key in fresh)
             missing = dict((key, text) for key, text in zip(keys, texts) if key not in found)
+            if missing and self.donor and self.verify_calls is None and self._load_call(call, missing, found):
+                missing.clear()
             if missing:
                 self.provider_dispatches += 1
                 self._log_dispatch(call, missing)
@@ -194,10 +215,34 @@ class D1Cache(ContentHashEmbeddingCache):
         finally:
             self.wall_ms += (time.perf_counter() - start) * 1000
 
-    def _log_dispatch(self, call, keys):
+    def _load_call(self, call, missing, found):
+        prefix = self.donor["identity"] + "\0"
+        keys = [hashlib.sha256((prefix + text).encode()).hexdigest() for text in missing.values()]
+        if (dispatch_digest(keys), len(keys)) not in self.donor_calls:
+            return False
+        with closing(sqlite3.connect(self.donor_uri, uri=True)) as source, closing(self._connect()) as target, target:
+            for key, donor_key in zip(missing, keys):
+                row = source.execute("SELECT dim, payload, checksum FROM entries WHERE key=?", (donor_key,)).fetchone()
+                if row is None:
+                    raise ValueError(f"D1 donor row missing for call {call}")
+                dim, payload, checksum = row
+                if (dim != self.dim or not isinstance(payload, bytes) or len(payload) != self.dim * 8
+                        or hashlib.sha256(donor_key.encode() + payload).hexdigest() != checksum
+                        or self.donor_expected.get(donor_key) != checksum):
+                    raise ValueError(f"D1 donor row damaged for call {call}")
+                target.execute("INSERT INTO entries VALUES (?,?,?,?)",
+                               (key, dim, payload, hashlib.sha256(key.encode() + payload).hexdigest()))
+                found[key] = self._decode_vector(dim, payload)
+        self._log_dispatch(call, missing, loaded=True)
+        return True
+
+    def _log_dispatch(self, call, keys, *, loaded=False):
         if self.dispatch_log:
+            row = {"call": call, "sent": 0 if loaded else len(keys), "keys_sha256": dispatch_digest(keys)}
+            if loaded:
+                row["loaded"] = len(keys)
             with Path(self.dispatch_log).open("a") as log:
-                log.write(json.dumps({"call": call, "sent": len(keys), "keys_sha256": hashlib.sha256("\n".join(keys).encode()).hexdigest()}, separators=(",", ":")) + "\n")
+                log.write(json.dumps(row, separators=(",", ":")) + "\n")
 
     def _verify(self, call, rows):
         with closing(sqlite3.connect(Path(self.verify_against).resolve().as_uri() + "?mode=ro", uri=True)) as db:
