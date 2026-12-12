@@ -238,42 +238,48 @@ not depend on judgment:
   code. A train records the instrument commit it ran the selector from. Until the selector
   merges, the release manager applies these rules by hand and records the same output.
 
-**Long rows: compare first (from v0.32.1).** These rows take more than an hour: D1, D2/D3, D4/D8, D7, M1, M2 and M3.
-The selection above decides which rows a release needs. These steps then decide how much of such a row has to run. They
-change no bar, no validity rule and no comparison arm. A step applies to a release when the train's pinned kit contains
-its tool; until then its rows run as before. The compaction step needs no tool.
+**Long rows: compare first (from v0.32.1).** These rows take more than an hour: D1, D2/D3, D4/D8 and D7. The selection
+above decides which rows a release needs. These steps then decide how much of such a row has to run. They change no bar
+and no validity rule. Where a bar of these rows says "previous GA", it means the base below. A step applies to a release
+when the train's pinned kit contains its tool; until then its rows run as before. The compaction step needs no tool.
 
-*Protected rows run in full.* Neither these steps nor item 8 of `test-impact-map.md` shortens or skips:
+*Protected rows run in full,* but they may load embeddings by the step below. Neither these steps nor item 8 of
+`test-impact-map.md` shortens or skips:
 
 - a row that the release's milestone names, and the rows that measure a changed default;
-- the L1 checks other than M1 to M3;
+- the L1 checks other than the mini rows M1 to M3;
 - the upgrade and rollback roundtrip, the reliability matrix on all supported host builds, and D9 to D12.
 
-*The base* is the newest published GA, on the line this release upgrades from, for which the row's raw verdict was PASS,
-by a run or by these steps. It is never an rc of the same release or a weekly run on `main`. So the small losses of two
-candidates cannot add up unseen, and a row that failed or did not run on the last GA is compared with an older one. On a
-respin these steps replace the carry-forward rules for these rows.
+*The mini rows* M1 to M3 are tripwires for D1, D4/D8 and the compaction rows. A mini row runs only when its full row has
+to run in whole.
 
-*Recall rows with an answer model (D4/D8, M2).* The plugin's part of such a row ends with the text that the answer model
+*The base* is the newest published GA, in the chain of GAs this release upgrades from, for which the row's raw verdict
+was PASS, by a run or by these steps. A run on that GA's tree after its publication counts. The base is never an rc of
+the same release or a weekly run on `main`. So the small losses of two candidates cannot add up unseen, and a row that
+failed or did not run on the last GA is compared with an older one. If there is no such GA, the row runs as written. On a
+respin these steps apply when the carry-forward rules make one of these rows run again.
+
+*Recall rows with an answer model (D4/D8).* The plugin's part of such a row ends with the text that the answer model
 reads.
 
 1. Run the retrieval part with the row's own questions and settings: once on the base, and twice on the rc (A and A′).
 2. Compare every question of the row in the three runs. A question is the same when its health flags, its returned rows
    in their order, and the text for the answer model are equal. The values of `timestamp` (when a row was stored) and
-   `score` may differ, because they also differ between two runs of one version; both fields must be there. When the diff
-   changes how the score is computed, or the text that the benchmark's bridge builds, every question counts as different.
+   `score` may differ, because they also differ between two runs of one version. A field that one run has must be in all
+   three, and a time must not be empty or 0. When the diff changes how the score is computed, or the text that the
+   benchmark's bridge builds, every question counts as different.
 3. Read the result from this table:
 
    | A against A′ | Base against A | What happens |
    |---|---|---|
-   | all the same | all the same | The paired difference is zero, and no answer model is called. The row's own rules for health, completeness and validity are applied to the rc's run and give the raw verdict; PASS needs all of them. A gain gate still needs a run with answers |
-   | all the same | some questions differ | The answer model answers and grades only those questions: on the base, on A, and on A′ as the placebo. Every other question counts as the same result on both versions, in the denominators and in D8's category sizes. The placebo's 5% is counted over the answered questions only. If the placebo is rejected, the whole row runs |
-   | some questions differ, or one is missing in any of the three runs | any | The comparison proves nothing. The whole row runs against its own arm, with its usual A and A′ |
+   | all the same | all the same | The paired difference is zero, the placebo's too, and no answer model is called. The row's own rules for health, completeness and validity are applied to the rc's run and give the raw verdict; PASS needs all of them. A gain gate still needs a run with answers |
+   | all the same | some questions differ | The answer model answers and grades only those questions: on the base, on A, and on A′ as the placebo. Every other question counts as the same result on both versions, in the denominators and in D8's category sizes. D4's 5% for the placebo applies to the answered questions of each dataset separately. A single flip can reject so small a placebo; then the whole row runs against the base, as a first attempt |
+   | some questions differ, or one is missing in any of the three runs | any | The comparison proves nothing. The whole row runs against the base, with its usual A and A′ |
 
 4. The receipt names both commits, the number of questions and of rows, the questions that differ, and the comparison's
    output.
 
-*D1 and M1* call no answer model. They run under their own rules; only the next step applies to them.
+*D1* calls no answer model. It runs under its own rules; only the next step applies to it.
 
 *Embeddings, in every recall row.* Most of a recall row's time goes into the embeddings of the stored texts. A run may
 load vectors that another version or another repeat computed for the same texts, with the same model files, the same
@@ -284,8 +290,9 @@ the version that computed the vectors and the version that loads them, in `embed
 that choose the model, the mode (query or document), the prefix and the grouping. If the reviewer cannot rule out a
 changed vector, the row computes all of them. The receipt names the reviewer's result.
 
-*Compaction rows (D7, M3, D2/D3).* Such a row is left out only when all of these hold; otherwise it runs:
+*Compaction rows (D7, D2/D3).* Such a row is left out only when all of these hold; otherwise it runs:
 
+- The base's receipt for the row was taken on the summary route, the kit and the baseline that the rc would use.
 - No `*_trace.json` in `tests/fixtures/` changed between the base and the rc, and the trace tests pass on the rc.
 - The release manager lists every changed product function, constant, default and prompt. For each one the list says why
   it cannot change what the summary model gets, what a compaction leaves in context, when a compaction starts, how often
@@ -324,7 +331,7 @@ attribution, so recall returns the wrong historical state. The ingest→D1/D4 pr
 covers this defect class.
 
 **Full tier:** all phases and rows, at least every third minor and at every default flip.
-Its recall rows use the comparison above; its compaction rows always run.
+Its recall rows use the comparison above unless they are protected; its compaction rows always run.
 v0.30.0 runs the full tier. Each rc records elapsed hours and machine-exclusive hours
 separately.
 
@@ -1111,7 +1118,7 @@ This amendment is final before window 3 opens. Its wording was final at commit b
 ## Receipts
 
 Each phase writes `PHASE-{A,B,C,D}-RECEIPT.md`: rc tag + tree sha, exact commands, matrix results
-(per-row pass/fail), findings + dispositions, and the claim class per the gate-closeout
+(each row's raw verdict, `UNRUN` included), findings + dispositions, and the claim class per the gate-closeout
 discipline (a phase receipt claims what it measured, never "customer ready"). The receipts are
 published as assets of the GA release, redacted (no local paths, host names or people), with a
 `SHA256SUMS` file, and the GA release notes link each asset.
