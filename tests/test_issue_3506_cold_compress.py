@@ -169,12 +169,7 @@ def test_cold_compress_then_a_normal_turn(make, route, identity):
     assert ended.current_session_id is None
     assert ended.last_finalized_session_id == session
     assert expected.keys() <= stored.keys()
-    if identity == "uid-and-time":
-        assert stored == expected
-    else:
-        # Base excess in this replay fixture, in addition to the 65 originals.
-        max_extra = {"in-place": 120 if identity == "bare" else 60, "rotated": 60, "no-commit": 0, "late-refusal": 0}
-        assert sum(stored.values()) - len(expected) <= max_extra[route]
+    assert stored == expected
     assert_summary(output)
 
 
