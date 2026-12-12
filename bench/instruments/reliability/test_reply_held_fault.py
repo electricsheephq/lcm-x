@@ -30,7 +30,7 @@ def stub_host_group(monkeypatch):
     monkeypatch.setattr(RF.os, 'killpg', signal_group)
 
 
-def fixture(tmp_path, depth=0, expected=None):
+def fixture(tmp_path, depth=0, expected=None, deeper=False):
     run = object.__new__(PC.ProcessCell)
     run.home, run.d, run.transcript = tmp_path, tmp_path, tmp_path / 'transcript.jsonl'
     run.sid, run.phase, run.fired, run.log_mark = 'root', 'A', set(), 0
@@ -49,7 +49,7 @@ def fixture(tmp_path, depth=0, expected=None):
     store = sqlite3.connect(tmp_path / 'lcm.db')
     store.execute('CREATE TABLE messages(store_id INTEGER PRIMARY KEY, session_id TEXT, role TEXT, content TEXT)')
     store.close()
-    held = RF.HeldReply(run, dict(kind=RF.KIND, turn=5, depth=depth if expected is None else expected),
+    held = RF.HeldReply(run, dict(kind=RF.KIND, turn=5, depth=depth if expected is None else expected, deeper=deeper),
                         PC.reply_text(run.cell, 'T', 5), timeout=0.01)
     run.reply_fault = held
     return run, held, f'child{depth}' if depth else 'root'
@@ -176,9 +176,9 @@ def test_blocked_writer_cannot_commit_before_confirmed_exit(tmp_path, delayed):
             held.finish()
 
 
-@pytest.mark.parametrize('depth', [0, 1, 2])
-def test_valid_depth_and_crash_records(tmp_path, depth):
-    run, held, session = fixture(tmp_path, depth)
+@pytest.mark.parametrize('depth,expected,deeper', [(0, 0, False), (1, 1, False), (2, 2, True), (2, 1, True), (4, 2, True)])
+def test_valid_depth_and_crash_records(tmp_path, depth, expected, deeper):
+    run, held, session = fixture(tmp_path, depth, expected=expected, deeper=deeper)
     held.before_release()
     insert(run, held.text, session)
     held.after_release()
@@ -203,10 +203,11 @@ def test_valid_depth_and_crash_records(tmp_path, depth):
     assert rec['verdict'] == 'ERROR' and rec['reason'].startswith('reply-held fault INVALID: restart')
 
 
-@pytest.mark.parametrize('shape,reason', [('root', 'wrong root'), ('depth', 'depth mismatch'),
+@pytest.mark.parametrize('shape,reason', [
+    ('root', 'wrong root'),
     ('cycle', 'lineage cycle'), ('missing', 'lineage missing parent'), ('store', 'post-kill')])
 def test_invalid_witnesses(tmp_path, shape, reason):
-    run, held, session = fixture(tmp_path, 1, expected=2 if shape == 'depth' else 1)
+    run, held, session = fixture(tmp_path, 1)
     con = sqlite3.connect(tmp_path / 'state.db')
     if shape == 'root':
         run.sid = 'another-root'
@@ -224,6 +225,19 @@ def test_invalid_witnesses(tmp_path, shape, reason):
     rec = {'verdict': 'PASS'}
     held.verdict(rec, 'done')
     assert rec['verdict'] == 'ERROR' and reason in rec['reason']
+
+
+@pytest.mark.parametrize('depth,expected,deeper', [
+    (1, 0, False), (2, 1, False), (0, 1, False), (0, 1, True), (1, 2, True)])
+def test_another_depth_is_no_result(tmp_path, depth, expected, deeper):
+    run, held, session = fixture(tmp_path, depth, expected=expected, deeper=deeper)
+    held.before_release()
+    insert(run, held.text, session)
+    held.after_release()
+    rec = {'verdict': 'PASS'}
+    held.verdict(rec, 'done')
+    wanted = f"depth mismatch: found {depth}, expected {expected}{' or more' if deeper else ''}"
+    assert rec['verdict'] == 'ERROR' and rec['reason'].endswith(wanted)
 
 
 @pytest.mark.parametrize('shape', ['old', 'timeout', 'exception', 'busy', 'reservation'])
@@ -432,6 +446,7 @@ def test_registry_unchanged_and_r1_rejects_early(tmp_path, monkeypatch):
     for c, (name, turn, depth, ip, targets) in zip(new, expected):
         assert c['id'] == 'reply-held-crash/' + name
         assert c['faults'] == [dict(kind=RF.KIND, turn=turn, depth=depth,
+                                  **({'deeper': True} if targets and name != 'rotation-turn' else {}),
                                   **({'at': 'tool_results'} if name == 'tool-loop' else {}))]
         assert (c['in_place'], c['transport'], c['targets']) == (ip, 'acp', targets)
         assert c['bars'] == list(cells.BARS)
@@ -962,12 +977,12 @@ def test_post_kill_check_requires_the_witnessed_row(tmp_path, change):
 def test_invalid_overrides_scored_verdict_and_preserves_earlier_error(tmp_path, verdict):
     _, held, _ = fixture(tmp_path)
     held.invalid('test witness')
-    rec = dict(verdict=verdict, reason='earlier failure ' + 'x' * 330, failed_bars={'B1': {}})
+    rec = dict(verdict=verdict, reason='earlier failure ' + 'x' * 1600, failed_bars={'B1': {}})
     old = rec['reason']
     held.verdict(rec, 'done')
     assert rec['verdict'] == 'ERROR' and rec['reply_fault']['valid'] is False
     assert rec['reason'] == 'reply-held fault INVALID: test witness' + (
-        '; earlier: ' + old[:300] if verdict == 'ERROR' else '')
+        '; earlier: ' + old[:1500] if verdict == 'ERROR' else '')
 
 
 @pytest.mark.parametrize('failure', ['phase-A death before turn 5', 'network STOP'])
