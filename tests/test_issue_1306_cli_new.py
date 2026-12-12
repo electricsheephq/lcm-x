@@ -28,6 +28,8 @@ def engine(tmp_path, monkeypatch, request):
                         lambda *args, **kwargs: "Earlier turns retained. Expand for details about: turns")
     instance = LCMEngine(config=LCMConfig(database_path=str(tmp_path / "lcm.db"),
                                          fresh_tail_count=2, leaf_chunk_tokens=64,
+                                         # The warm-up thread writes to the store: a session end waits only 50 ms for it.
+                                         embeddings_enabled=False,
                                          **getattr(request, "param", {})),
                          hermes_home=str(tmp_path / "home"))
     instance.on_session_start("old", platform="cli", context_length=8192)
