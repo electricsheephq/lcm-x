@@ -22,11 +22,16 @@ def committed(view, tag):
              "timestamp": row.get("timestamp") or 1_700_050_000 + i} for i, row in enumerate(view)]
 
 
-def chat(engine, view, new):
-    """Hermes passes the whole list after every turn."""
+def chat(engine, view, new, typed=""):
+    """Hermes passes the whole list after every turn. It trims a question only in the lists after that turn."""
     for end in range(2, len(new) + 1, 2):
-        engine.ingest(copy.deepcopy(held_by_the_agent([*view, *new[:end]])))
+        question = {**new[end - 2], "content": new[end - 2]["content"] + (typed if end == 4 else "")}
+        engine.ingest(copy.deepcopy(held_by_the_agent([*view, *new[:end - 2], question, new[end - 1]])))
     return [*view, *new]
+
+
+def trimmed_turns(count, tag, at):
+    return [{**row, "content": row["content"].strip()} for row in turns(count, tag, at)]
 
 
 def compress(engine, view, session, target, order, *, end_view=None):
@@ -46,25 +51,27 @@ def compress(engine, view, session, target, order, *, end_view=None):
 
 
 def stored(engine):
-    return Counter(row[0] for row in rows(engine, "messages", "content"))
+    return Counter(row[0].strip() for row in rows(engine, "messages", "content"))
 
 
+@pytest.mark.parametrize("typed", ["", " ", "\n"], ids=["plain", "space", "newline"])
 @pytest.mark.parametrize("order", ["gateway", "automatic"])
 @pytest.mark.parametrize("rotated", [False, True], ids=["in-place", "rotated"])
-def test_each_message_is_stored_once(make, rotated, order):  # noqa: F811
+def test_each_message_is_stored_once(make, rotated, order, typed):  # noqa: F811
+    """One question that was typed with a space at its end was enough to store all earlier replies again."""
     targets = ("s2", "s3") if rotated else (SESSION, SESSION)
     sent, view, session = [], [], SESSION
     engine = make()
     start(engine, context_length=128_000)
     for number, target in enumerate(targets):
-        new = turns(12, f"part-{number}", 1_700_000_000 + 100_000 * number)
-        view, sent = chat(engine, view, new), [*sent, *new]
+        new = trimmed_turns(12, f"part-{number}", 1_700_000_000 + 100_000 * number)
+        view, sent = chat(engine, view, new, typed), [*sent, *new]
         view = compress(engine, view, session, target, order)
         assert stored(engine) == Counter(row["content"] for row in sent), "after /compress"
         engine.shutdown()  # Hermes drops the agent; the next turn builds one
         engine, session = make(), target
         start(engine, session)
-    new = turns(1, "last", 1_700_900_000)
+    new = trimmed_turns(1, "last", 1_700_900_000)
     chat(engine, view, new)
     assert stored(engine) == Counter(row["content"] for row in [*sent, *new])
 
