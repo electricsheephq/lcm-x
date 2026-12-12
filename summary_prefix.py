@@ -22,6 +22,23 @@ def _summary_part_text(node) -> str:
     )
 
 
+def _short_summary_part_text(node) -> str | None:
+    """The same part without the repeated hint line in its body."""
+    lines = node.summary.rstrip().splitlines(keepends=True)
+    if not node.expand_hint or len(lines) < 2:
+        return None
+    marker = "Expand for details about:"
+    hint_line = lines[-1].strip()
+    if not hint_line.startswith(marker) or hint_line[len(marker):].strip() != node.expand_hint:
+        return None
+    # Drop only the line ending immediately before the hint, including CRLF.
+    body = "".join(lines[:-2]) + lines[-2].splitlines()[0]
+    if not body.strip():
+        return None
+    header = _summary_part_text(node).partition("\n")[0]
+    return f"{header}\n{body}\n[Expand for details: {node.expand_hint}]"
+
+
 def verify_summary_prefix(content, get_node, owns_session, header_re=_LCM_SUMMARY_PART_HEADER_RE):
     pos = 0
     node_ids: list[int] = []
@@ -38,7 +55,9 @@ def verify_summary_prefix(content, get_node, owns_session, header_re=_LCM_SUMMAR
             return None, []
         part = _summary_part_text(node)
         if not content.startswith(part, pos):
-            return None, []
+            part = _short_summary_part_text(node)
+            if part is None or not content.startswith(part, pos):
+                return None, []
         pos += len(part)
         node_ids.append(int(node.node_id))
         if content.startswith("\n\n---\n\n", pos) and header_re.match(content, pos + 7):
