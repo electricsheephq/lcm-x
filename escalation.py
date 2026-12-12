@@ -674,7 +674,8 @@ def _check_summary_contract(
     ``failed_check`` is "" when accepted, else ``envelope``, ``nonce_count``, ``short_body`` or ``closing_hint``.
     ``tolerated`` names the known formatting mistakes that were accepted (#612): the ``</summary>`` closer, one
     ``<summary>`` wrapper around the whole body, one layer of quotes or emphasis on the closing hint,
-    ``unclosed_envelope`` (#1163) and ``repeated_closer`` (a run of ``</lcm-summary>`` closers at the very end).
+    ``unclosed_envelope`` (#1163), ``repeated_closer`` (a run of ``</lcm-summary>`` closers at the very end),
+    and ``hint_after_closer`` (a single closing hint after the only ``</lcm-summary>``).
     A missing closer is safe because it carries no nonce and the closing-hint check still anchors the body. It is not
     accepted when a closer appears anywhere after the opener (text written past a closed envelope), or when the body
     holds a reasoning header line or a tag that is not a quote from ``source`` (an unclosed reasoning block). The nonce
@@ -692,6 +693,14 @@ def _check_summary_contract(
     closing_tag = "</lcm-summary>"
     tolerated: list[str] = []
     stripped = content.strip()
+    trailing_hint = ""
+    if not stripped.endswith(closing_tag) and stripped.count(closing_tag) == 1:
+        before, _, after = stripped.partition(closing_tag)
+        hint = after.strip()
+        if len(hint.splitlines()) == 1 and _normalize_expand_hint(hint)[0]:
+            stripped = before + closing_tag
+            trailing_hint = hint
+            tolerated.append("hint_after_closer")
     if not stripped.endswith(closing_tag) and stripped.endswith("</summary>"):
         closing_tag = "</summary>"
         tolerated.append("summary_closer")
@@ -733,6 +742,10 @@ def _check_summary_contract(
     if wrapper and "<summary>" not in wrapper.group("inner") and "</summary>" not in wrapper.group("inner"):
         body = wrapper.group("inner").strip()
         tolerated.append("summary_wrapper")
+    if trailing_hint:
+        last_line = body.splitlines()[-1].strip() if body else ""
+        if not _normalize_expand_hint(last_line)[0]:
+            body = f"{body}\n{trailing_hint}" if body else trailing_hint
     if unclosed_envelope:
         tag_check = _unclosed_body_tags(body, source)
         if tag_check == "quoted_tags":

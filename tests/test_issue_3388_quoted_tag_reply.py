@@ -116,7 +116,6 @@ def test_forms_accepted_before_stay_accepted(text, source):
     (f'{OPEN}\n{LINES}\nNotes: < Thinking >\n{HINT}', "reasoning_tag"),
     (f'{OPEN}\n{LINES}\nThen <| think |> it went on\n{HINT}', "reasoning_tag"),
     (f'{OPEN}\n{LINES}\nDone. </ think> and more\n{HINT}', "reasoning_tag"),
-    (f"{OPEN}\n{OPEN}\n<summary>\n{PLAIN_BODY}\n{CLOSE}\n{HINT}", "text_after_closer"),
     (f"{OPEN}\n{OPEN}\n<summary>\n{PLAIN_BODY}", "summary_tag"),
 ])
 def test_previously_rejected_unclosed_replies_still_reject(reply, fault):
@@ -132,6 +131,8 @@ def test_previously_rejected_unclosed_replies_still_reject(reply, fault):
     (f"{WRONG_OPEN}\n{PLAIN_BODY}\n{CLOSE}", "envelope", "wrong_nonce"),
     (f'preamble\n{OPEN}\n{PLAIN_BODY}\n{CLOSE}', "envelope", "no_opener"),
     (f'{OPEN}\n{OPEN}\n{PLAIN_BODY}\n{CLOSE}', "nonce_count", "second_opener"),
+    pytest.param(f"{OPEN}\n{OPEN}\n<summary>\n{PLAIN_BODY}\n{CLOSE}\n{HINT}",
+                 "nonce_count", "second_opener", id="second-opener-with-after-closer-hint"),
     (f'{OPEN}\n{PLAIN_BODY}\n</lcm>', "envelope", "no_hint"),
     (f'{OPEN}\n{PLAIN_BODY}\n</summary>trailing', "envelope", "summary_tag"),
     (f'{OPEN}\nExpand for details about: x\n{CLOSE}', "short_body", "short_body"),
@@ -175,6 +176,72 @@ def test_previously_rejected_replies_keep_their_checks(reply, check, fault):
     faults = []
     assert escalation._check_summary_contract(reply, NONCE, MAX_TOKENS, reply, faults) == ("", check, ())
     assert faults == [fault]
+
+
+AFTER_CLOSER_BODY = "- The entry point is in <path>src/x.py</path>; keep its old location in the migration notes."
+
+
+@pytest.mark.parametrize(("inside", "after", "newline", "body", "tags"), [
+    pytest.param(AFTER_CLOSER_BODY, HINT, "\n", f"{AFTER_CLOSER_BODY}\n{HINT}", (), id="quoted-tag"),
+    pytest.param(LINES, f"**{HINT}**", "\n", PLAIN_BODY, ("hint_decoration",), id="bold"),
+    pytest.param(LINES, f"- {HINT}", "\n", PLAIN_BODY, ("hint_list",), id="list"),
+    pytest.param(PLAIN_BODY, HINT, "\n", PLAIN_BODY, (), id="same-inner-hint"),
+    pytest.param(PLAIN_BODY, "Expand for details about: other topic", "\n", PLAIN_BODY, (), id="different-inner-hint"),
+    pytest.param(LINES, f"\n \n{HINT}", "\n", PLAIN_BODY, (), id="blank-lines"),
+    pytest.param(AFTER_CLOSER_BODY, HINT, "\r\n", f"{AFTER_CLOSER_BODY}\n{HINT}", (), id="crlf"),
+    pytest.param(f"<summary>\n{LINES}\n</summary>", HINT, "\n", PLAIN_BODY, ("summary_wrapper",), id="wrapper"),
+    pytest.param(f"<summary>\n{PLAIN_BODY}\n</summary>", "Expand for details about: other topic", "\n",
+                 PLAIN_BODY, ("summary_wrapper",), id="wrapper-with-inner-hint"),
+])
+def test_hint_after_closer_accepted(inside, after, newline, body, tags):
+    reply = f"{OPEN}\n{inside}\n{CLOSE}\n{after}".replace("\n", newline)
+    faults = []
+    actual = escalation._check_summary_contract(reply, NONCE, MAX_TOKENS, "Ordinary source text.", faults)
+    assert actual == (body, "", ("hint_after_closer", *tags))
+    assert faults == []
+
+
+@pytest.mark.parametrize(("reply", "fault"), [
+    pytest.param(f"{OPEN}\n{LINES}\n{CLOSE}\nExtra text.\n{HINT}", "text_after_closer", id="text-before"),
+    pytest.param(f"{OPEN}\n{LINES}\n{CLOSE}\n{HINT}\nExtra text.", "text_after_closer", id="text-after"),
+    pytest.param(f"{OPEN}\n{LINES}\n{CLOSE}\n{HINT}\n{HINT}", "text_after_closer", id="two-hints"),
+    pytest.param(f"{OPEN}\n{LINES}\nThe example showed `{CLOSE}`.\n{CLOSE}\n{HINT}",
+                 "text_after_closer", id="quoted-closer"),
+    pytest.param(f"{OPEN}\n{LINES}\n</summary>\n{HINT}", "summary_tag", id="summary-closer"),
+    pytest.param(f"{OPEN}\n{LINES}\n{CLOSE}\n{PLACEHOLDER}", "text_after_closer", id="placeholder"),
+    pytest.param(f"{WRONG_OPEN}\n{LINES}\n{CLOSE}\n{HINT}", "wrong_nonce", id="wrong-nonce"),
+    pytest.param(f"{LINES}\n{CLOSE}\n{HINT}", "no_opener", id="no-opener"),
+])
+def test_hint_after_closer_rejects_near_misses(reply, fault):
+    faults = []
+    assert escalation._check_summary_contract(reply, NONCE, MAX_TOKENS, faults=faults) == ("", "envelope", ())
+    assert faults == [fault]
+    # The same contract accepts a single hint after the correct envelope.
+    valid = f"{OPEN}\n{LINES}\n{CLOSE}\n{HINT}"
+    assert escalation._check_summary_contract(valid, NONCE, MAX_TOKENS) == (PLAIN_BODY, "", ("hint_after_closer",))
+
+
+def test_hint_after_closer_still_checks_minimum_body():
+    reply = f"{OPEN}\n{CLOSE}\nExpand for details about: x"
+    faults = []
+    assert escalation._check_summary_contract(reply, NONCE, MAX_TOKENS, faults=faults) == ("", "short_body", ())
+    assert faults == ["short_body"]
+
+
+def test_escalation_accepts_hint_after_closer_on_first_call(monkeypatch, caplog):
+    calls = []
+
+    def make_reply(opening):
+        calls.append(opening)
+        return f"{opening}\n{LINES}\n{CLOSE}\n{HINT}"
+
+    _install_call_llm(monkeypatch, make_reply)
+    source = "Historical data remains available for exact recovery. " * 100
+    with caplog.at_level(logging.INFO, logger="hermes_lcm"):
+        result = escalation.summarize_with_escalation(source, escalation.count_tokens(source), token_budget=80)
+    assert len(calls) == 1
+    assert result == (PLAIN_BODY, 1)
+    assert any("tolerated hint_after_closer" in record.getMessage() for record in caplog.records)
 
 
 def test_host_quoted_reply_logs_tolerance(monkeypatch, caplog):
