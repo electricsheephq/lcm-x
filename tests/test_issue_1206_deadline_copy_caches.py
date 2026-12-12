@@ -83,12 +83,12 @@ def test_regression_repeated_deadline_knn_reuses_float_matrix(store, monkeypatch
     assert tuple(store._matrix_cache) == keys
 
 
-def test_control_normal_close_clears_caches_and_checkpoints(store):
+def test_control_normal_close_clears_caches_and_checkpoints(store, monkeypatch):
     _seed_caches(store)
-    statements = []
-    store.connection.set_trace_callback(statements.append)
+    connection, checkpointed = store.connection, []
+    monkeypatch.setattr(vector_store_module, "held_checkpoint", checkpointed.append)
     store.close()
-    assert "PRAGMA wal_checkpoint(PASSIVE)" in statements
+    assert checkpointed == [connection]
     assert store._conn is None
     assert all(not getattr(store, name) for name in _CACHE_NAMES)
 

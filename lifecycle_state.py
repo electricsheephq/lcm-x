@@ -25,6 +25,7 @@ from .config import identity_anchor_enabled
 from .db_bootstrap import (
     configure_connection,
     conversation_owns_stored_id,
+    held_checkpoint,
     owned_conversation_clause,
     refuse_schema_version_too_new,
     rotation_predecessor_session_ids,
@@ -214,7 +215,7 @@ class LifecycleStateStore:
         conn = getattr(self, "_conn", None)
         if conn is not None:
             try:
-                conn.execute("PRAGMA wal_checkpoint(PASSIVE)")
+                held_checkpoint(conn)
             except sqlite3.Error:
                 pass
             conn.close()

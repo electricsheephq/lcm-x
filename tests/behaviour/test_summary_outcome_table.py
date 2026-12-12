@@ -33,17 +33,18 @@ class Outcome:
     error: str = ""
     classification: str | None = None
     contract: str = ""
+    fault: str = ""
     result: str = L3
     level: int | None = 3
 
 
 OUTCOMES = [
     Outcome("valid", (1, 1, 1, 1), result=SUMMARY, level=1),
-    Outcome("empty", (2, 2, 2, 0), classification="rejected"),
-    Outcome("contract-rejected", (2, 2, 2, 0), classification="rejected", contract="closing_hint"),
+    Outcome("empty", (2, 2, 2, 0), classification="rejected", fault="empty_reply"),
+    Outcome("contract-rejected", (2, 2, 2, 0), classification="rejected", contract="closing_hint", fault="no_hint"),
     # Current behavior accepts a reply above max_tokens if it is shorter than the source.
     Outcome("over-budget-text", (1, 1, 1, 1), result=OVER_BUDGET, level=1),
-    Outcome("truncated-envelope", (2, 2, 2, 0), classification="rejected", contract="envelope"),
+    Outcome("truncated-envelope", (2, 2, 2, 0), classification="rejected", contract="envelope", fault="no_hint"),
     Outcome("provider-exception", (2, 0, 0, 0), "provider unavailable", "provider_failure"),
     Outcome("configured-timeout", (2, 0, 0, 0), "configured timeout expired", "provider_failure"),
     Outcome("config-error", (1, 0, 0, 0), "Error code: 404 - unknown model", "config_error"),
@@ -77,12 +78,12 @@ def _attempt_logs(outcome, model):
     if outcome.contract:
         lines = [
             ("WARNING", "LCM summary discarded output that violated the integrity contract "
-             f"(model={display}, check={outcome.contract}); escalating"),
+             f"(model={display}, check={outcome.contract}, fault={outcome.fault}, reply_tokens=<n>); escalating"),
             ("INFO", f"LCM summary contract shape: check={outcome.contract} last_line=missing"),
         ]
     else:
         lines = [("WARNING", f"LCM summary discarded empty output (model={display}); escalating")]
-    reason = "no_content" + (f" contract={outcome.contract}" if outcome.contract else "")
+    reason = "no_content" + (f" contract={outcome.contract}" if outcome.contract else "") + f" fault={outcome.fault}"
     return lines + [("WARNING", f"LCM summary result rejected (reason={reason}, "
                      f"source_tokens=<n>, result_tokens=<n>, model={route})")]
 

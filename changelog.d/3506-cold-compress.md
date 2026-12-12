@@ -1,0 +1,1 @@
+- Fix: `/compress` now compacts a chat that has no agent loaded, for example after an hour without a message or after a restart. Before, it compacted nothing and could take the summary block out of the chat.

@@ -224,7 +224,7 @@ def test_present_model_with_complete_receipt_keeps_semantic_path(recall_engine, 
     monkeypatch.setattr(tools, "probe_provider_availability", lambda config: {"available": True})
     monkeypatch.setattr(tools, "_resolve_recall_provider", lambda *a, **k: provider)
     monkeypatch.setattr(tools, "_lcm_grep_embed_query", lambda *a, **k: [1.0, 0.0])
-    monkeypatch.setattr(tools, "_lcm_recall_summary_arm", lambda *a, **k: ([], "full", 0, 0, []))
+    monkeypatch.setattr(tools, "_lcm_recall_summary_arm", lambda *a, **k: ([], "full", 0, 0, [], None))
     result = json.loads(tools.lcm_recall({"query": "cobalt", "include": "summaries"}, engine=engine))
     assert result["degraded"] is False
     assert result["provenance"]["coverage"]["summary"] == "full"

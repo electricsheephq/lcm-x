@@ -14,6 +14,11 @@ from bench.instruments.gate_kit.live_rows import rt
 from bench.instruments.quick_card import p2
 
 
+def never_stored_system(engine, row):
+    """Keep ordinary system prompts in the view, excluding generated system scaffolding."""
+    return row.get("role") == "system" and engine._is_replayed_context_scaffold_message(row, bound=False)
+
+
 def resolved_entries(classifier, plan, inserted, bindings, emissions):
     descriptors = {(e["view_seq"], e["output_index"]): e["emission_id"] for e in emissions}
     result = []
@@ -65,8 +70,10 @@ class Emission(dict):
 
 
 class Overlay:
-    def __init__(self, fault=False):
+    def __init__(self, fault=False, *, uid_mode=p2.UID_MODE, system_rows=False):
         self.fault = fault
+        self.uid_mode = uid_mode
+        self.system_rows = system_rows
         self.location = {"turn": 0, "phase": "build"}
         self.records, self.sources = defaultdict(list), {}
         self.turns, self.errors = [], []
@@ -116,6 +123,10 @@ class Overlay:
         if len(same_kind) > 2:
             records.remove(same_kind[0])
 
+    def build_view(self, salt, messages, engine):
+        predicate = {"never_stored": lambda row: never_stored_system(engine, row)} if self.system_rows else {}
+        return self.classifier.build_view(salt, messages, uid_mode=self.uid_mode, **predicate)
+
     def classify(self, event, engine, messages):
         self.classifier = import_module("hermes_lcm.ingest_classifier")
         self.ledger = import_module("hermes_lcm.ingest_ledger")
@@ -129,8 +140,8 @@ class Overlay:
             for r in sorted(self.records[snap.lineage], key=lambda r: r["view_seq"], reverse=True)
         )
         snap.emissions = tuple(Emission(e, event) for e in snap.emissions)
-        incoming = self.classifier.build_view(snap.salt, messages, uid_mode=p2.UID_MODE)
-        result = self.classifier.classify(incoming, snap, oracle, uid_mode=p2.UID_MODE)
+        incoming = self.build_view(snap.salt, messages, engine)
+        result = self.classifier.classify(incoming, snap, oracle, uid_mode=self.uid_mode)
         event.update(head_rule=result.head.kind, run_found=result.run is not None)
         return result, source_vector(messages)
 
@@ -221,7 +232,7 @@ class Overlay:
             else:
                 original_entries = tuple(entries[i] if i is not None else None
                                          for i in source_positions(source, original))
-            incoming = self.classifier.build_view(snap.salt, returned, uid_mode=p2.UID_MODE)
+            incoming = self.build_view(snap.salt, returned, engine)
             vector = []
             for row, i in zip(incoming, source_positions(original, source_vector(returned)), strict=True):
                 entry = self.ledger.ViewEntry(row.identity_digest, row.stamp_digest, row.uidset_digest, None)
@@ -344,7 +355,7 @@ class Overlay:
             *p2.BUCKETS, "unresolved_retained", "next_occ_fallback_empty", "skipped_views", "divergence_affected",
         )}
         return {key: value for key, value in neutrality.items() if key in ("neutral", "first_difference", "baseline_error")} | {
-            "uid_mode": p2.UID_MODE, "turns": self.turns, "totals": totals, "errors": self.errors,
+            "uid_mode": self.uid_mode, "turns": self.turns, "totals": totals, "errors": self.errors,
             "views": len(views), "runs_found": sum(t["run_found"] is True for t in views),
             "head_rules": {rule: heads[rule] for rule in ("h1", "h2", "h3", "h4", "unclassified")},
         }

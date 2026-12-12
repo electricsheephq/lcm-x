@@ -379,7 +379,9 @@ def _assert_health(responses, rows, nodes):
     assert EXPECTED_DOCTOR_WARNINGS.keys() <= checks.keys()
     assert checks["database_integrity"]["status"] == checks["embedding_provider_health"]["status"] == "pass"
     assert checks["config_validation"]["detail"] == ["runtime context_threshold < 0.3 triggers compaction very early"]
-    assert checks["context_pressure"]["detail"].endswith("compaction triggers at 0.1%")
+    assert checks["context_pressure"]["detail"].endswith(
+        "compaction triggers at 200 tokens (0.1% of the context window)"
+    )
     assert {item["check"]: item["status"] for item in doctor["guidance"]} == dict.fromkeys(
         EXPECTED_DOCTOR_WARNINGS, "warn",
     )

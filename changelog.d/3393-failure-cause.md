@@ -1,0 +1,1 @@
+- Fix: when a compaction stops because the summary calls failed, its reason names the error, and says when it was a rate or quota limit. It no longer reads as if the model had written a bad summary.

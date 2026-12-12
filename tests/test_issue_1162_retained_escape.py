@@ -191,7 +191,9 @@ def test_the_first_retained_stop_names_the_blocking_row(tmp_path, summaries, lin
         if name == "reorder":
             assert named == f"{RETAINED} (store_id={_r_id(engine)} role=user kind=shown)"
         store_id, role = named.split("(store_id=", 1)[1].split(" kind=", 1)[0].split(" role=")
-        line = trace[-1]["line"]  # reason= exactly as on base (sweep on: the #581 text); the row is its own field
+        line, _, refusal = trace[-1]["line"].rpartition(" refused=")
+        assert refusal == json.dumps(named)
+        # The preceding reason= and blocked= fields retain their legacy text.
         assert trace[-1]["leaves"] == 0 and line.endswith(f" blocked=store_id:{store_id},role:{role},kind:shown")
         assert re.search(f"reason={RETAINED} leaves=0 progress=" if sweep else "reason=(noop|sanitized) leaves=0 "
                          "progress=", line) and "(store_id=" not in line, line
@@ -430,8 +432,10 @@ def test_no_source_stop_reaches_log_status_and_doctor(tmp_path, summaries, lines
             line = next(msg for _, msg in lines[start:] if msg.startswith("LCM compaction stop:"))
             assert re.search(f"reason={reason} leaves=0 " if sweep else "reason=(noop|sanitized) leaves=0 ", line), line
             assert f" empty_input=no_source,rows:{0 if empty else 1}" in line, line
-            assert "(input_rows_without_source=" not in line and "blocked=" not in line and RETAINED not in line, line
             full_reason = f"{reason} (input_rows_without_source={0 if empty else 1})"
+            prefix, _, refusal = line.rpartition(" refused=")
+            assert refusal == json.dumps(full_reason)
+            assert "(input_rows_without_source=" not in prefix and "blocked=" not in prefix and RETAINED not in prefix, line
             assert f"LCM compression no-op: {full_reason}" in [msg for _, msg in lines[start:]]
         status = json.loads(lcm_tools.lcm_status({}, engine=engine))
         assert status["last_compression_noop_reason"] == full_reason
@@ -488,7 +492,8 @@ def test_contiguity_cut_does_not_claim_a_retained_blocker(tmp_path, monkeypatch,
         engine._finish_foreground_budget(budget, [], 10_000)
         line = next(msg for _, msg in lines if msg.startswith("LCM compaction stop:"))
         assert f"reason={reason if sweep else 'noop'} leaves=0 " in line, line
-        assert line.endswith(" empty_input=contiguity") and "blocked=" not in line, line
+        suffix = " empty_input=contiguity" if sweep else f" empty_input=contiguity refused={json.dumps(reason)}"
+        assert line.endswith(suffix) and "blocked=" not in line, line
     finally:
         engine.shutdown()
 

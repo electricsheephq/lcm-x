@@ -264,7 +264,7 @@ def test_successful_rerun_without_other_degradation_is_not_degraded(recall_case,
     case.make_fts()
     monkeypatch.setattr(lcm_tools, "resolve_provider", lambda _config: MockProvider())
     monkeypatch.setattr(lcm_tools, "_lcm_recall_catchup_reason", lambda *_a, **_k: None)
-    monkeypatch.setattr(lcm_tools, "_lcm_recall_summary_arm", lambda *_a, **_k: ([], "full", 1, 1, []))
+    monkeypatch.setattr(lcm_tools, "_lcm_recall_summary_arm", lambda *_a, **_k: ([], "full", 1, 1, [], None))
     monkeypatch.setattr(lcm_tools, "_lcm_recall_chunk_arm", lambda *_a, **_k: ([], "full", 1, 1))
     payload = _recall(case)
     _assert_reran_once_under_remaining_deadline(case)
@@ -298,7 +298,7 @@ def test_no_rerun_when_semantic_arm_returns_hits(recall_case, monkeypatch):
         [{"kind": "summary", "node_id": case.node, "session_id": "session-s",
           "timestamp": 1.0, "snippet": "semantic hit lands while full-text is fenced",
           "from_current_session": False, "expand_hint": f"lcm_expand(node_id={case.node})"}],
-        "full", 1, 1, [],
+        "full", 1, 1, [], None,
     ))
     monkeypatch.setattr(lcm_tools, "_lcm_recall_chunk_arm", lambda *_a, **_k: ([], "none", 0, 0))
     payload = _recall(case)

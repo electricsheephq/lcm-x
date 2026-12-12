@@ -403,7 +403,9 @@ def test_d17_input_refusal_logs_unmapped_rows_in_prefix_order(engine, provider, 
     # the prepared leaf accounts for every host row it would remove.
     _log_synthetic_refusal(engine, provider, stored, host, [None, 2, None], caplog, site="input")
 
-    messages = [record.getMessage() for record in caplog.records]
+    # The background embedding pass can log between these lines (#3455).
+    messages = [message for message in (record.getMessage() for record in caplog.records)
+                if not message.startswith("LCM incremental embedding pass")]
     detail, = [message for message in messages if message.startswith(_DETAIL)]
     assert detail.startswith(f"{_DETAIL}site=input slice=1..2/2 ")
     assert " unmapped_in_prefix=2 " in detail

@@ -22,7 +22,7 @@ def check_golden(name, raw):
 def set_arms(monkeypatch, *, fts=(), summary=(), chunk=(), leads=()):
     monkeypatch.setattr(tools, "_lcm_recall_fts_arm", lambda *a, **kw: (deepcopy(fts), None))
     monkeypatch.setattr(tools, "_lcm_recall_summary_arm", lambda *a, **kw: (
-        deepcopy(summary), "full", len(summary), len(summary), deepcopy(leads),
+        deepcopy(summary), "full", len(summary), len(summary), deepcopy(leads), None,
     ))
     monkeypatch.setattr(tools, "_lcm_recall_chunk_arm", lambda *a, **kw: (
         deepcopy(chunk), "full", len(chunk), len(chunk),
