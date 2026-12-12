@@ -6,17 +6,20 @@ from pathlib import Path
 import sqlite3
 import subprocess
 import sys
+import threading
 import time
 from types import SimpleNamespace
 
 import pytest
 
 from hermes_lcm import db_bootstrap as bootstrap
+from hermes_lcm.entity_store import EntityStore
 from hermes_lcm.sqlite_session import TransactionOwner
 from hermes_lcm.sqlite_util import _sqlite_savepoint
 from tests.test_connection_recipes import construct
 
 CORE = ("store", "dag", "lifecycle", "rollup", "vector", "query_view")
+CONNECT = sqlite3.connect
 
 
 @pytest.fixture
@@ -26,8 +29,8 @@ def affected(monkeypatch):
     monkeypatch.setattr(bootstrap, "dispatch_background_stem_backfill", lambda *a, **k: None)
 
 
-def writer(path):
-    conn = bootstrap.writer_connection(str(path))
+def writer(path, **kwargs):
+    conn = bootstrap.writer_connection(str(path), **kwargs)
     bootstrap.configure_connection(conn)
     conn.execute("CREATE TABLE IF NOT EXISTS rows(value TEXT)")
     conn.commit()
@@ -35,10 +38,10 @@ def writer(path):
 
 
 def lock_probe(path, events):
-    """At every checkpoint statement, ask a third connection whether somebody holds the write lock."""
+    """At every checkpoint statement, ask another connection whether somebody holds the write lock."""
     def trace(sql):
         if "wal_checkpoint" in sql.lower():
-            with closing(sqlite3.connect(path, timeout=0, isolation_level=None)) as probe:
+            with closing(CONNECT(path, timeout=0, isolation_level=None)) as probe:
                 try:
                     probe.execute("BEGIN IMMEDIATE")
                 except sqlite3.OperationalError:
@@ -47,6 +50,21 @@ def lock_probe(path, events):
                     probe.execute("ROLLBACK")
                     events.append("UNLOCKED")
     return trace
+
+
+@pytest.fixture
+def checkpoints(tmp_path, monkeypatch):
+    """What the probe found at every checkpoint that a connection opened during the test ran."""
+    events = []
+    probe = lock_probe(tmp_path / "lcm.db", events)
+
+    def connect(*args, **kwargs):
+        conn = CONNECT(*args, **kwargs)
+        conn.set_trace_callback(probe)
+        return conn
+
+    monkeypatch.setattr(sqlite3, "connect", connect)
+    return events
 
 
 def test_fixed_sqlite_keeps_its_own_checkpoints(tmp_path, monkeypatch):
@@ -60,30 +78,27 @@ def test_fixed_sqlite_keeps_its_own_checkpoints(tmp_path, monkeypatch):
         assert events == ["PRAGMA wal_checkpoint(PASSIVE)"]
 
 
-@pytest.mark.parametrize("kind", [*CORE, "assertion", "trajectory"])
-def test_every_store_writes_and_closes_under_the_rule(tmp_path, affected, kind):
+@pytest.mark.parametrize("kind", [*CORE, "assertion", "trajectory", "entity"])
+def test_every_store_writes_and_closes_under_the_rule(tmp_path, affected, checkpoints, kind):
     path = tmp_path / "lcm.db"
     for base in ("store", "dag"):
         construct(base, path).close()
-    store = construct(kind, path)
+    store = EntityStore(path, profile_key="profile") if kind == "entity" else construct(kind, path)
     conn = store.connection
     assert isinstance(conn, bootstrap.HeldCheckpointConnection)
     assert conn.execute("PRAGMA wal_autocheckpoint").fetchone()[0] == 0
-    events = []
-    conn.set_trace_callback(lock_probe(path, events))
+    checkpoints.clear()
     store.close()
-    assert events == (["held"] if kind in CORE else [])
+    assert checkpoints == (["held"] if kind in CORE else [])
 
 
 @pytest.mark.parametrize("how", ["commit", "with", "COMMIT", "owner", "savepoint"])
-def test_a_large_wal_is_checkpointed_after_a_commit(tmp_path, affected, how):
+def test_a_large_wal_is_checkpointed_after_a_commit(tmp_path, affected, checkpoints, how):
     path = tmp_path / "lcm.db"
     with closing(writer(path)) as conn:
-        events = []
-        conn.set_trace_callback(lock_probe(path, events))
         rows = [(f"{n}:" + "x" * 80,) for n in range(100)]
         largest = 0
-        owner = TransactionOwner(__import__("threading").RLock())
+        owner = TransactionOwner(threading.RLock())
         for _ in range(200):
             if how == "with":
                 with conn:
@@ -99,8 +114,8 @@ def test_a_large_wal_is_checkpointed_after_a_commit(tmp_path, affected, how):
                 conn.executemany("INSERT INTO rows VALUES (?)", rows)
                 conn.commit() if how == "commit" else conn.execute("COMMIT")
             largest = max(largest, os.path.getsize(f"{path}-wal"))
-        assert set(events) == {"held"}
-        assert 1 <= len(events) <= 3  # about 1,000 pages in 200 commits: once per 500 pages, not once per commit
+        assert set(checkpoints) == {"held"}
+        assert 1 <= len(checkpoints) <= 3  # about 1,000 pages in 200 commits: once per 500 pages, not once per commit
         assert largest < 2 * bootstrap.WAL_AUTOCHECKPOINT_PAGES * (4096 + 24)
         assert conn.execute("SELECT count(*) FROM rows").fetchone()[0] == 20_000
         assert conn.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
@@ -124,17 +139,16 @@ def test_the_rule_counts_the_pages_since_the_wal_started_over(tmp_path, affected
         assert frames() < 5 and os.path.getsize(f"{path}-wal") == size  # the file keeps its length
 
 
-def test_a_busy_write_lock_skips_and_the_next_commit_catches_up(tmp_path, affected, monkeypatch):
+def test_a_busy_write_lock_skips_and_the_next_commit_catches_up(tmp_path, affected, checkpoints, monkeypatch):
     path = tmp_path / "lcm.db"
     monkeypatch.setattr(bootstrap, "WAL_AUTOCHECKPOINT_PAGES", 1)
     with closing(writer(path)) as conn, closing(sqlite3.connect(path, isolation_level=None)) as other:
         conn.execute("INSERT INTO rows VALUES (?)", ("x" * 50_000,))
-        events = []
+        checkpoints.clear()
         real = bootstrap.held_checkpoint
 
         def while_busy(target, wait=0.2):
             other.execute("BEGIN IMMEDIATE")
-            conn.set_trace_callback(lock_probe(path, events))
             try:
                 real(target, wait)
             finally:
@@ -143,52 +157,86 @@ def test_a_busy_write_lock_skips_and_the_next_commit_catches_up(tmp_path, affect
         monkeypatch.setattr(bootstrap, "held_checkpoint", while_busy)
         started = time.monotonic()
         conn.commit()
-        assert events == [] and time.monotonic() - started < 0.15  # a commit never waits for the lock
+        assert checkpoints == [] and time.monotonic() - started < 0.15  # a commit never waits for the lock
         started = time.monotonic()
         with pytest.raises(sqlite3.OperationalError, match="locked"):
             while_busy(conn)  # a close waits a moment, then leaves the WAL as it is
-        assert events == [] and time.monotonic() - started < 1
+        assert checkpoints == [] and time.monotonic() - started < 1
         monkeypatch.setattr(bootstrap, "held_checkpoint", real)
         conn.execute("INSERT INTO rows VALUES ('next')")
         conn.commit()
-        assert events == ["held"]
+        assert checkpoints == ["held"]
 
 
-def test_leaving_wal_mode_never_checkpoints_without_the_lock(tmp_path, affected):
+def test_leaving_wal_mode_never_checkpoints_without_the_lock(tmp_path, affected, checkpoints):
     from hermes_lcm.claude_code_store import to_rollback_journal
 
     path = tmp_path / "lcm.db"
     with closing(writer(path)) as conn, closing(sqlite3.connect(path, isolation_level=None)) as other:
         conn.execute("PRAGMA busy_timeout=0")
-        events = []
-        conn.set_trace_callback(lock_probe(path, events))
         other.execute("BEGIN IMMEDIATE")
         assert not to_rollback_journal(conn, attempts=1)
-        assert events == []  # a TRUNCATE would go on without the lock here
+        assert checkpoints == []  # a TRUNCATE would go on without the lock here
         other.execute("ROLLBACK")
         other.close()
         assert to_rollback_journal(conn)
-        assert events == ["held"]
+        assert checkpoints == ["held"]
         assert conn.execute("PRAGMA journal_mode").fetchone()[0] == "delete"
 
 
-def test_no_checkpoint_inside_a_transaction_and_no_lock_left_behind(tmp_path, affected):
+def test_no_checkpoint_inside_a_transaction_and_no_lock_left_behind(tmp_path, affected, checkpoints):
     path = tmp_path / "lcm.db"
     with closing(writer(path)) as conn:
-        events = []
-        conn.set_trace_callback(lock_probe(path, events))
         conn.execute("INSERT INTO rows VALUES ('open')")
         bootstrap.held_checkpoint(conn)
-        assert events == [] and conn.in_transaction
+        assert checkpoints == [] and conn.in_transaction
         conn.rollback()
         bootstrap.held_checkpoint(conn)
-        assert events == ["held"]
-        conn.set_trace_callback(None)
-        monkey = sqlite3.connect(path)  # a connection that is not ours is never checkpointed
-        bootstrap.held_checkpoint(monkey)
-        monkey.close()
+        assert checkpoints == ["held"]
+        with closing(sqlite3.connect(path)) as foreign:  # a connection that is not ours is never checkpointed
+            bootstrap.held_checkpoint(foreign)
+        assert checkpoints == ["held"]
         with closing(sqlite3.connect(path, timeout=0)) as probe:
             probe.execute("BEGIN IMMEDIATE")
+
+
+def test_another_thread_can_write_on_the_same_connection_during_a_checkpoint(tmp_path, affected, monkeypatch):
+    """Threads share a store's connection, and not every caller takes the store's lock first."""
+    result = []
+
+    def write():
+        try:
+            conn.execute("INSERT INTO rows VALUES ('second thread')")
+            result.append("written")
+        except sqlite3.OperationalError as exc:
+            result.append(str(exc))
+
+    class Holder(sqlite3.Connection):
+        def execute(self, sql, *args):
+            cursor = super().execute(sql, *args)
+            if sql == "BEGIN IMMEDIATE":
+                thread.start()
+                time.sleep(0.3)  # the other thread's write now waits for the lock that this connection holds
+            return cursor
+
+    with closing(writer(tmp_path / "lcm.db", check_same_thread=False)) as conn:
+        conn.execute("PRAGMA busy_timeout=3000")
+        thread = threading.Thread(target=write)
+        monkeypatch.setattr(sqlite3, "connect", lambda *a, **k: CONNECT(*a, factory=Holder, **k))
+        started = time.monotonic()
+        bootstrap.held_checkpoint(conn)
+        thread.join()
+        assert result == ["written"] and time.monotonic() - started < 2
+        conn.rollback()
+
+
+def test_a_store_that_was_moved_away_is_not_created_again(tmp_path, affected):
+    path = tmp_path / "lcm.db"
+    with closing(writer(path)) as conn:
+        path.rename(tmp_path / "moved.db")
+        with pytest.raises(sqlite3.OperationalError, match="unable to open"):
+            bootstrap.held_checkpoint(conn)
+        assert not path.exists()
 
 
 def test_every_direct_writer_follows_the_rule(tmp_path, monkeypatch):
@@ -201,19 +249,17 @@ def test_every_direct_writer_follows_the_rule(tmp_path, monkeypatch):
         setup.setattr(bootstrap, "dispatch_background_stem_backfill", lambda *a: None)
         setup.setattr(bootstrap, "_dispatch_background_integrity_scan", lambda *a, **k: True)
         store = MessageStore(tmp_path / "lcm.db")
-    path, original, wrote, checkpoints = str(store.db_path), sqlite3.connect, [], []
+    path, wrote, checkpoints = str(store.db_path), [], []
+    probe = lock_probe(path, checkpoints)
 
     def connect(database, *args, **kwargs):
-        conn = original(database, *args, **kwargs)
-        if str(database) == path:
-            probe = lock_probe(path, checkpoints)
+        conn = CONNECT(database, *args, **kwargs)
 
-            def trace(sql):
-                if sql.lstrip().upper().startswith(("INSERT", "UPDATE", "DELETE", "CREATE", "DROP")):
-                    wrote.append(type(conn))
-                probe(sql)
-            if kwargs.get("timeout") != 0:  # not the probe itself
-                conn.set_trace_callback(trace)
+        def trace(sql):
+            if str(database) == path and sql.lstrip().upper().startswith(("INSERT", "UPDATE", "DELETE", "CREATE", "DROP")):
+                wrote.append(type(conn))
+            probe(sql)
+        conn.set_trace_callback(trace)
         return conn
 
     monkeypatch.setattr(sqlite3, "connect", connect)
@@ -241,7 +287,7 @@ def test_every_direct_writer_follows_the_rule(tmp_path, monkeypatch):
         bootstrap.dispatch_background_stem_backfill(store.connection, build_message_stem_fts_spec())
         bootstrap.join_background_stem_backfills(5)
         host_path = tmp_path / "state.db"
-        original(host_path).close()
+        CONNECT(host_path).close()
         unended_catchup._catch_up(None, LCMConfig(), str(tmp_path), path, str(host_path),
                                   "bound", "cli", 1000, None, "default", 100)
         assert len(wrote) >= 10 and set(wrote) == {bootstrap.HeldCheckpointConnection}

@@ -18,6 +18,7 @@ import threading
 import time
 import uuid
 from contextlib import closing, contextmanager
+from pathlib import Path
 from typing import Iterable, Sequence
 
 from .config import _parse_bool_env, lcm_env_get, sqlite_mmap_size
@@ -160,9 +161,11 @@ class HeldCheckpointConnection(sqlite3.Connection):
 
     There, a checkpoint that starts while another connection commits can skip part of the WAL, and the
     database is damaged. So SQLite's automatic checkpoint is off for this connection. A commit that leaves
-    a large WAL behind runs the checkpoint here, at the same size and in the same thread, but only while a
-    second connection holds the write lock, so that nobody can commit.
+    a large WAL behind runs the checkpoint here, at the same size and in the same thread, but only while
+    nobody can commit: see ``held_checkpoint``.
     """
+
+    _lcm_path = ""
 
     def commit(self) -> None:
         super().commit()
@@ -182,10 +185,7 @@ class HeldCheckpointConnection(sqlite3.Connection):
 
     def _checkpoint_large_wal(self) -> None:
         try:
-            wal = getattr(self, "_lcm_wal", None)
-            if wal is None:
-                wal = self._lcm_wal = _database_path_for_connection(self) + "-wal"
-            if _wal_holds(wal, WAL_AUTOCHECKPOINT_PAGES):
+            if self._lcm_path and _wal_holds(self._lcm_path + "-wal", WAL_AUTOCHECKPOINT_PAGES):
                 held_checkpoint(self, wait=0)
         except (OSError, sqlite3.Error):
             pass  # No WAL file yet, or no checkpoint possible now. The next commit or close tries again.
@@ -212,25 +212,32 @@ def writer_connection(database: str, **kwargs) -> sqlite3.Connection:
         return sqlite3.connect(database, **kwargs)
     conn = sqlite3.connect(database, factory=HeldCheckpointConnection, **kwargs)
     conn.execute("PRAGMA wal_autocheckpoint=0")
+    conn._lcm_path = _database_path_for_connection(conn)
     return conn
 
 
 def held_checkpoint(conn: sqlite3.Connection, wait: float = 0.2, mode: str = "PASSIVE") -> None:
-    """Checkpoint. With the WAL-reset bug: PASSIVE, and only while a second connection holds the write lock.
+    """Checkpoint. With the WAL-reset bug: PASSIVE, and only while a private connection holds the write lock.
 
     A busy write lock skips the checkpoint. It never runs without the lock, as a TRUNCATE could after its wait.
+    The checkpoint has a private connection too. Another thread may be writing on ``conn``: that write would
+    wait for the lock, and a checkpoint on ``conn`` would wait for that write.
     """
     if not sqlite_wal_reset_affected():
         conn.execute(f"PRAGMA wal_checkpoint({mode})")
         return
-    path = _database_path_for_connection(conn)
-    if conn.in_transaction or not path or not isinstance(conn, HeldCheckpointConnection):
+    path = getattr(conn, "_lcm_path", "")
+    if conn.in_transaction or not path:
         return
-    with closing(sqlite3.connect(path, timeout=wait, isolation_level=None)) as holder:
+
+    def private() -> sqlite3.Connection:  # mode=rw: never creates a file where the store used to be
+        return sqlite3.connect(f"{Path(path).as_uri()}?mode=rw", uri=True, timeout=wait, isolation_level=None)
+
+    with closing(private()) as holder, closing(private()) as checkpointer:
         holder.execute("PRAGMA wal_autocheckpoint=0")
         holder.execute("BEGIN IMMEDIATE")
         try:
-            conn.execute("PRAGMA wal_checkpoint(PASSIVE)")
+            checkpointer.execute("PRAGMA wal_checkpoint(PASSIVE)")
         finally:
             holder.execute("ROLLBACK")
 
