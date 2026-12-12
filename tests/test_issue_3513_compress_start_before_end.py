@@ -109,3 +109,46 @@ def test_a_rotation_takes_only_the_record_of_the_latest_pass(make):  # noqa: F81
     engine._compress_calls += 1  # a pass that left no record of its own
     start(engine, "s2", boundary_reason="compression", old_session_id=SESSION)
     assert engine._compress_commit_proof is None and engine._ingest_cursor_needs_reconcile
+
+
+def continued(make):  # noqa: F811
+    """A chat whose compaction was continued in place and whose old list has not ended yet."""
+    engine = make()
+    start(engine, context_length=128_000)
+    view = chat(engine, [], trimmed_turns(12, "first", 1_700_000_000))
+    assert_summary(force(engine, copy.deepcopy(view)))
+    start(engine, boundary_reason="compression", old_session_id=SESSION)
+    assert engine._replaced_list_proof
+    return engine, held_by_the_agent(view)
+
+
+@pytest.mark.parametrize("by", ["this engine", "another engine"])
+def test_a_reset_ends_the_kept_record(make, caplog, by):  # noqa: F811
+    engine, old_list = continued(make)
+    resetting = engine if by == "this engine" else make()
+    if resetting is not engine:
+        start(resetting)
+    resetting.on_session_reset()
+    with caplog.at_level("INFO"):
+        engine.on_session_end(SESSION, copy.deepcopy(old_list))
+    assert "as a compaction commit" not in caplog.text
+
+
+def test_the_kept_record_does_not_count_for_another_store(make, tmp_path):  # noqa: F811
+    """The same ids in another profile, whose store is empty: the end must store its list."""
+    engine, old_list = continued(make)
+    record, other = engine._replaced_list_proof, tmp_path / "other-profile"
+    other.mkdir()
+    engine.on_session_start(SESSION, conversation_id="agent:main:telegram:1", platform="telegram", hermes_home=str(other))
+    engine._replaced_list_proof = record  # also when something forgot to drop it
+    engine.on_session_end(SESSION, copy.deepcopy(old_list))
+    assert stored(engine) == Counter(row["content"] for row in old_list)
+
+
+def test_an_end_with_another_text_takes_the_normal_way(make, caplog):  # noqa: F811
+    engine, old_list = continued(make)
+    old_list[-1]["content"] += " and one thing more"
+    with caplog.at_level("INFO"):
+        engine.on_session_end(SESSION, copy.deepcopy(old_list))
+    assert "as a compaction commit" not in caplog.text
+    assert old_list[-1]["content"] in stored(engine)

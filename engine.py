@@ -6428,7 +6428,10 @@ class LCMEngine(
         else:
             self._compress_refusal = None
         with self._attribution_span("classifier"):
-            proof = getattr(self, "_compress_commit_proof", None) or getattr(self, "_replaced_list_proof", None)
+            proof, replaced = getattr(self, "_compress_commit_proof", None), getattr(self, "_replaced_list_proof", None)
+            # Its rows are stored only where compress() stored them: in that store and reset epoch.
+            if not proof and replaced and self._emission_proof_matches_binding(replaced, self._emission_binding(session_id)):
+                proof = replaced
             reason = next((reason for reason, gate in (
                 ("no_proof", lambda: proof),
                 ("session_mismatch", lambda: proof.get("session_id") == session_id),
