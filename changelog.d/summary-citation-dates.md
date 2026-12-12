@@ -1,1 +1,1 @@
-- New: Opt-in `LCM_SUMMARY_CITATION_DATES` adds source days beside message numbers on undated lines in summaries that cover multiple local days.
+- New: With `LCM_SUMMARY_CITATION_DATES=true`, a summary that covers more than one local day shows the day beside a cited message number where the line has no date, for example `(#12 on 12-04)`. Off by default; it needs `LCM_SUMMARY_COVERAGE_LINE=true`.
