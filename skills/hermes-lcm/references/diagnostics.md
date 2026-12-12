@@ -34,6 +34,8 @@ restore both together. Recorder snapshots exclude records. See
 
 If optional slash commands are enabled, `/lcm status` and `/lcm doctor` expose the corresponding operator views.
 
+From the first missing-lineage refusal, `compaction stuck` shows the streak, when it began and how many tokens are waiting, when those details are available.
+
 For repeated `selected leaf chunk lacks raw store lineage` refusals, the status
 hint points to `/lcm doctor repair stuck-window`. That preview shows only the
 match count, the first and last stored IDs, and the boundary ID, or why the
