@@ -210,6 +210,7 @@
     "embedding_content_policy": "conversational",
     "embedding_document_prefix": "",
     "embedding_max_batch_items": 1000,
+    "embedding_max_input_tokens": 1024,
     "embedding_model": "",
     "embedding_privacy_enabled": false,
     "embedding_provider": "fastembed",

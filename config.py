@@ -916,6 +916,9 @@ _ENV_RANGES = {
     "survival_reserve": (0.0, 0.9, True),
     "leaf_chunk_tokens": (1, None, True),
     "summary_timeout_ms": (0, None, False),
+    # 0 is a valid value (it disables the client-side input bound); a negative
+    # budget is nonsense and is reported like any other out-of-range env.
+    "embedding_max_input_tokens": (0, None, True),
 }
 
 
@@ -937,6 +940,8 @@ def _warn_env_range(name: str, value: Any, warnings: list[str]) -> None:
         effect += f"; treated as {minimum} for leaf sizing"
     elif name == "summary_timeout_ms":
         effect += "; summary calls receive a timeout of <=0 s; only pre-compaction extraction is floored at 0.001 s"
+    elif name == "embedding_max_input_tokens":
+        effect += "; a non-positive input budget disables the bound and sends inputs whole"
     warnings.append(f"out-of-range env {key}={repr(raw)[:40]} (must be {bounds}); {effect}")
 
 
@@ -969,6 +974,16 @@ EMBEDDING_PROVIDER_SPELLINGS: dict[str, tuple[str, ...]] = {
 }
 PREANSWER_EVIDENCE_MODES = ("off", "legacy_selective", "requirements_v1")
 EMBEDDING_STORAGE_DTYPES = ("float32", "int8")
+# Client-side ceiling on ONE embedding input, in `hermes_lcm.tokens.count_tokens`
+# units. An HTTP embed route answers 400 for any input above its context window
+# and refuses to truncate server-side, so an unbounded summary is simply lost.
+# The route's window is NOT the model card's window: the deployed bge-m3 route
+# trains 8,192 positions but is served through a 2,048-token embedder context,
+# and `count_tokens` is a char/4 estimate rather than the route's tokenizer.
+# Measured on the deployed route (2026-11-28): real summaries were accepted up
+# to 5,881-7,479 chars and rejected from 6,478 chars, so the default sits below
+# the smallest observed accept boundary. 0 disables the bound (send whole).
+DEFAULT_EMBEDDING_MAX_INPUT_TOKENS = 1024
 
 
 def normalize_embedding_provider(spelling: str) -> str:
@@ -1185,6 +1200,9 @@ ENV_FIELD_SPECS: tuple[_EnvFieldSpec, ...] = (
     _EnvFieldSpec("embedding_max_batch_items", "LCM_EMBEDDING_MAX_BATCH_ITEMS", int),
     _EnvFieldSpec("embedding_request_fill", "LCM_EMBEDDING_REQUEST_FILL", float),
     _EnvFieldSpec("embedding_auto_catchup_enabled", "LCM_EMBEDDING_AUTO_CATCHUP_ENABLED", bool),
+    _EnvFieldSpec(
+        "embedding_max_input_tokens", "LCM_EMBEDDING_MAX_INPUT_TOKENS", int
+    ),
     _EnvFieldSpec("embedding_query_spend_max_calls", "LCM_EMBEDDING_QUERY_SPEND_MAX_CALLS", int),
     _EnvFieldSpec("embedding_query_spend_window_seconds", "LCM_EMBEDDING_QUERY_SPEND_WINDOW_SECONDS", float),
     _EnvFieldSpec("embedding_query_spend_backoff_seconds", "LCM_EMBEDDING_QUERY_SPEND_BACKOFF_SECONDS", float),
@@ -1622,6 +1640,12 @@ class LCMConfig:
     embedding_max_batch_items: int = 1000
     # Share of Voyage's request limits for manual chunk backfill (0 = off).
     embedding_request_fill: float = 0.0
+    # Largest single input the HTTP embed providers will send, in count_tokens
+    # units. Anything bigger is cut to this window before dispatch (and the
+    # window halves itself if the route still refuses the input, because the
+    # char/4 estimate under-counts some scripts). Bounds summaries, chunks and
+    # queries alike; 0 sends inputs whole. See DEFAULT_EMBEDDING_MAX_INPUT_TOKENS.
+    embedding_max_input_tokens: int = DEFAULT_EMBEDDING_MAX_INPUT_TOKENS
     # Sliding-window spend guard for the latency-sensitive QUERY embedding path
     # (resolve_provider(for_backfill=False)). The historical hardcoded default
     # was 60 calls / 60s window / 60s backoff -- a backfill-economy control that
