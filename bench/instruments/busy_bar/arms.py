@@ -14,6 +14,7 @@ import sys
 import threading
 import time
 from unittest.mock import patch
+from urllib.parse import unquote, urlsplit
 
 
 def nonnegative(value: str) -> int:
@@ -103,6 +104,8 @@ class HoldRecorder:
             def __init__(self, *args, **kwargs):
                 super().__init__(*args, **kwargs)
                 self.database = os.fsdecode(args[0] if args else kwargs["database"])
+                if kwargs.get("uri") and "mode=rw" in self.database:  # the plugin's private connections (#1085)
+                    self.database = unquote(urlsplit(self.database).path)
                 self.record_holds = bool(
                     recorder.database and self.database and self.database != ":memory:"
                     and Path(self.database).resolve() == Path(recorder.database).resolve())

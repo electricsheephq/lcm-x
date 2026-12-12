@@ -230,11 +230,15 @@ def test_another_thread_can_write_on_the_same_connection_during_a_checkpoint(tmp
         conn.rollback()
 
 
-def test_a_store_that_was_moved_away_is_not_created_again(tmp_path, affected):
+def test_a_store_that_was_moved_away_is_not_created_again(tmp_path, affected, monkeypatch):
     path = tmp_path / "lcm.db"
+    monkeypatch.setattr(bootstrap, "WAL_AUTOCHECKPOINT_PAGES", 1)
     with closing(writer(path)) as conn:
         path.rename(tmp_path / "moved.db")
-        bootstrap.held_checkpoint(conn)
+        with pytest.raises(sqlite3.OperationalError, match="unable to open"):
+            bootstrap.held_checkpoint(conn)
+        conn.execute("INSERT INTO rows VALUES ('after the move')")
+        conn.commit()  # tries a checkpoint too, and ignores the error
         assert not path.exists()
 
 
