@@ -222,7 +222,7 @@ adds `lcm_retrieve`, and `LCM_ENTITIES_ENABLED` adds `lcm_memory`: 16 with all t
 unless `LCM_DISABLED_TOOLS` hides tools.
 
 Every compaction LCM-X starts today runs on the turn thread, so the user waits
-for it. Since v0.31.0, LCM-X can prepare summaries in the background and publish them
+for it. LCM-X can also prepare summaries in the background and publish them
 at the threshold (#787); this is off by default (`LCM_BACKGROUND_LEAF_PREP_ENABLED`).
 See [VISION.md](VISION.md), the [roadmap](ROADMAP.md), the tracker
 [#658](https://github.com/electricsheephq/lcm-x/issues/658),

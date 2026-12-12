@@ -344,11 +344,18 @@ The current stable release is the one marked **Latest** on the
 [releases page](https://github.com/electricsheephq/lcm-x/releases/latest). The notes of each
 release name the release to go back to and what changes on the way. Take a SQLite-safe backup
 first, reinstall the earlier release and keep the database as it is: restoring the backup instead
-drops the rows stored since. Compare ordered raw messages and summary provenance through
+drops the rows stored since. One exception: a release before v0.27.0 may need the database moved
+aside, see [Rollback](#rollback). Compare ordered raw messages and summary provenance through
 upgrade, rollback and re-upgrade.
 
-These points apply when you go back past the release they name:
+These points apply when you go back past the release they name. The notes of the releases in between
+can add more:
 
+- **v0.31.1.** After a rollback to v0.31.0 a compaction stall that v0.31.1 ended can form again; nothing is
+  lost ([#2819](https://github.com/electricsheephq/lcm-x/issues/2819)).
+- **v0.31.0.** After a rollback to v0.30.4, a chat window under the old session id can store a copy of
+  already moved rows at each restart; nothing is lost
+  ([#3136](https://github.com/electricsheephq/lcm-x/issues/3136)).
 - **v0.30.4.** It and later releases store recall-only rows for user messages that reach LCM-X only as a
   sidecar ([#3089](https://github.com/electricsheephq/lcm-x/pull/3089)), in a companion
   session whose id starts with `lcm-sidecar:`. An earlier release keeps them as an ordinary

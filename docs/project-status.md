@@ -18,7 +18,7 @@ The rename is a breaking change with a documented migration path; see the operat
 
 ## Released product and development source
 
-Each release has its own notes on the [releases page](https://github.com/electricsheephq/lcm-x/releases) and in [`.github/release-notes/`](../.github/release-notes): what changed, the known issues, how to go back and what was tested. The [changelog](../CHANGELOG.md) lists every release.
+Each release since v0.27.0 has its own notes on the [releases page](https://github.com/electricsheephq/lcm-x/releases) and in [`.github/release-notes/`](../.github/release-notes): what changed, the known issues, how to go back and what was tested. The [changelog](../CHANGELOG.md) goes back to v0.16.
 
 The rest of this section is the summary of v0.30.0, kept from its GA (2026-11-12, `6260c31fbce11e4cd542878f1f6a37410d678ae8`). The stable release before it was `v0.29.2` at `261d41ea928eec3dc5b8db13c70f044392adf124`.
 
