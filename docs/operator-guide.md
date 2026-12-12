@@ -343,10 +343,13 @@ the latest release.
 The current stable release is the one marked **Latest** on the
 [releases page](https://github.com/electricsheephq/lcm-x/releases/latest). The notes of each
 release name the release to go back to and what changes on the way. Take a SQLite-safe backup
-first, reinstall the earlier release and keep the database as it is: restoring the backup instead
-drops the rows stored since. One exception: a release before v0.27.0 may need the database moved
-aside, see [Rollback](#rollback). Compare ordered raw messages and summary provenance through
-upgrade, rollback and re-upgrade.
+first, reinstall the earlier release (`--force --ref <its commit>`) and keep the database as it is:
+restoring the backup instead drops the rows stored since. Compare ordered raw messages and summary
+provenance through upgrade, rollback and re-upgrade.
+
+- **If `scripts/install.sh` linked the plugin to a checkout,** Hermes refuses to replace it. Run
+  `git checkout <tag>` in that checkout instead, then restart Hermes.
+- **A release before v0.27.0** may need the database moved aside, see [Rollback](#rollback).
 
 These points apply when you go back past the release they name. The notes of the releases in between
 can add more:

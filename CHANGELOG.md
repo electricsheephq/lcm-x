@@ -8,10 +8,11 @@ including the `v1.0.0-beta.*` prereleases, have none. GitHub Releases are publis
 
 - Fix: Ollama embeddings default to `http://127.0.0.1:11434` to avoid IPv6 connection delays on Windows (#2126, PR #2162 by @phatloi0010).
 
-## v0.31.5 (the remaining summary-head stall shapes compact again)
+## v0.31.5 (more summary-head stall shapes compact again)
 A patch release on v0.31.4.
-- The remaining summary-head shapes of the #3248 stall pass its skip, so a session stalled in one of them compacts
-  again (Refs #3360; #3423). Two shapes with the host's uid matching off or unavailable stay known issues.
+- Two more summary-head shapes of the #3248 stall pass its skip, so a session stalled in one of them compacts
+  again (Refs #3360; #3423). Known issues that stay: heads with the host's uid matching off or unavailable (#3360), and
+  a head led by an objective whose proof is not exactly one plain stored row (#3437).
 - A pass that publishes no leaf after a skipped summary head returns the cleaned replay, not the host's raw list
   (Refs #3382; #3423).
 
