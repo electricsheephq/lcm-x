@@ -63,6 +63,7 @@ from .ingest_policy import embedding_prefix_suffix, split_prefix_revision, embed
 from .ingest_protection import (
     EmbeddingIdentityStaleError,
     EmbeddingPrivacyPolicyError,
+    EmbeddingPrivacyResidualRefused,
     embedding_privacy_revision,
     embedding_provider_requires_privacy,
     externalized_payload_stats,
@@ -106,7 +107,7 @@ from .retrieval_core import (
     run_knn,
 )
 from .search_query import (
-    AGE_DECAY_RATE, build_recall_or_query, contains_emoji, is_identifier_shaped_query,
+    AGE_DECAY_RATE, LIKE_TERM_LIMIT, build_recall_or_query, contains_emoji, is_identifier_shaped_query,
     normalize_search_sort, recall_content_terms,
     requires_like_fallback, agent_grep_operands,
 )
@@ -1514,6 +1515,7 @@ def _lcm_grep_full_text(args: Dict[str, Any], **kwargs) -> str:
     results: list[Dict[str, Any]] = []
     message_search_error: str | None = None
     summary_search_error: str | None = None
+    term_notes: dict = {}
 
     if content_scope in {"history", "both"}:
         try:
@@ -1544,6 +1546,7 @@ def _lcm_grep_full_text(args: Dict[str, Any], **kwargs) -> str:
                     time_to=time_to,
                     exclude_session_ids=excluded_session_ids,
                     allow_operators=bool(args.get("_allow_operators", False)),
+                    term_notes=term_notes,
                     **({"stemmed": True} if args.get("_stemmed") else {}),
                     **({"_include_like_excerpt": True} if args.get("mode") == "recall" else {}),
                     **({"agent_operators": True} if args.get("_agent_operators") else {}),
@@ -1592,6 +1595,7 @@ def _lcm_grep_full_text(args: Dict[str, Any], **kwargs) -> str:
                 source=source,
                 time_from=time_from,
                 time_to=time_to,
+                term_notes=term_notes,
                 **({"agent_operators": True} if args.get("_agent_operators") else {}),
                 **({"allow_operators": True} if args.get("_grep_any_term") else {}),
             )
@@ -1952,6 +1956,11 @@ def _lcm_grep_full_text(args: Dict[str, Any], **kwargs) -> str:
         response["message_search_error"] = message_search_error
     if summary_search_error is not None:
         response["summary_search_error"] = summary_search_error
+    if skipped := term_notes.get("skipped"):
+        response["search_terms_skipped"] = skipped
+        response["search_terms_note"] = (
+            f"This question has more than {LIKE_TERM_LIMIT} different words. The {skipped} shortest were not searched."
+        )
     if stashed_any_term:
         response["_payload_any_term"] = stashed_any_term  # private: the dispatch pops it (#2586)
     return json.dumps(response)
@@ -2873,6 +2882,9 @@ def lcm_grep(args: Dict[str, Any], **kwargs) -> str:
             retried_payload = json.loads(_lcm_grep_full_text(retry_args, **kwargs))
             if "summary_search_error" in payload:
                 retried_payload.setdefault("summary_search_error", payload["summary_search_error"])
+            if payload.get("search_terms_skipped", 0) > retried_payload.get("search_terms_skipped", 0):
+                retried_payload["search_terms_skipped"] = payload["search_terms_skipped"]
+                retried_payload["search_terms_note"] = payload["search_terms_note"]
             if _reader_any_session(engine):
                 for key in ("partial", "externalized_scan", "externalized_results_omitted", "content_scope", "externalized_refs"):
                     if key in payload:
@@ -3900,7 +3912,7 @@ def _lcm_recall_approx_reason(arm: str) -> str:
 
 
 class _RecallFtsHits(list):
-    """Keep the served index with this arm's rows, including an empty result."""
+    """Keep search details with this arm's rows, including an empty result."""
     fts_index = "plain"
 
 
@@ -3961,6 +3973,9 @@ def _lcm_recall_fts_arm(
         return [], {"error": f"full-text message search failed: {message_search_error}"}
     hits = _RecallFtsHits()
     hits.fts_index = payload.get("fts_index", "plain")
+    hits.term_disclosure = {
+        key: payload[key] for key in ("search_terms_skipped", "search_terms_note") if key in payload
+    }
     for row in payload.get("results", []):
         store_id = row.get("store_id")
         if store_id is None:
@@ -4427,7 +4442,13 @@ def _lcm_recall_rerank(
     the true top-N rather than the raw RRF order (RERANK-1). Any failure (no
     provider, non-voyage, network, deadline) skips silently back to the incoming
     order with a ``skipped: <reason>`` status. Privacy-policy failures remain
-    loud, matching the cloud query-embedding path.
+    loud, matching the cloud query-embedding path: a refused query, a policy
+    revision mismatch and any dispatch-time validation failure raise (#370).
+
+    One exception (#3122): when the residual detector refuses a candidate
+    snippet's provider-bound copy, nothing is sent and the whole rerank is
+    skipped with a ``skipped: privacy-withheld candidate`` status, keeping the
+    incoming order. One refused candidate must not fail the whole recall.
     """
     if not bool(getattr(config, "rerank_enabled", False)):
         return ordered, "disabled", []
@@ -4446,15 +4467,30 @@ def _lcm_recall_rerank(
     if embedding_provider_requires_privacy(
         str(getattr(provider, "provider_id", "") or "")
     ):
+        # A refused query raises here, before any candidate is prepared.
         outbound_query, privacy_revision, _changed = protect_embedding_text(
             outbound_query, config
         )
-        documents = [
-            protect_embedding_text(
-                document, config, expected_revision=privacy_revision
-            )[0]
-            for document in documents
-        ]
+        protected_documents: list[str] = []
+        withheld = 0
+        for document in documents:
+            # Catch only the per-candidate residual refusal (#3122). A revision
+            # mismatch raises the base class and stays loud (#370).
+            try:
+                protected_documents.append(
+                    protect_embedding_text(
+                        document, config, expected_revision=privacy_revision
+                    )[0]
+                )
+            except EmbeddingPrivacyResidualRefused:
+                withheld += 1
+        if withheld:
+            return (
+                ordered,
+                f"skipped: privacy-withheld candidate ({withheld} of {len(head)})",
+                [],
+            )
+        documents = protected_documents
 
     def invoke() -> list[tuple[int, float]]:
         if privacy_revision is not None:
@@ -5298,7 +5334,7 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
     # relevance through the source messages, so the nodes themselves are surfaced
     # here as non-evidence drill-down leads instead of as hits.
     summary_leads: list[dict[str, Any]] = []
-    coverage: dict[str, str] = {}
+    coverage: dict[str, Any] = {}
     degraded_reasons: list[str] = (["cpu_limited"] if cpu_limited else []) + local_fallback_reasons
     embedding_query_metrics: list[dict[str, Any]] = []
     timed_out = False
@@ -5397,6 +5433,7 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
             served_fts_index = getattr(hits, "fts_index", "plain")
             arm_hits["fts"] = hits
             coverage["fts"] = "ok"
+            coverage.update(getattr(hits, "term_disclosure", {}))
 
     if run_fts:
         _run_fts_arm()

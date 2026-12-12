@@ -46,6 +46,7 @@ from .search_query import (
     escape_like,
     extract_quoted_phrases,
     extract_search_terms,
+    limit_like_terms,
     normalize_search_sort,
     requires_like_fallback,
     sanitize_fts5_query,
@@ -788,7 +789,8 @@ class SummaryDAG:
                agent_operators: bool = False,
                allow_operators: bool = False,
                time_from: float | None = None,
-               time_to: float | None = None) -> List[SummaryNode]:
+               time_to: float | None = None,
+               term_notes: dict | None = None) -> List[SummaryNode]:
         """FTS5 search across summary nodes.
 
         Retrieval contract:
@@ -814,6 +816,7 @@ class SummaryDAG:
             return self._search_like(
                 query, session_id=session_id, limit=limit, sort=sort, source=source,
                 time_from=time_from, time_to=time_to,
+                **({"term_notes": term_notes} if term_notes is not None else {}),
             )
 
         overlap_clauses, overlap_params = self._summary_search_overlap(time_from, time_to)
@@ -859,6 +862,7 @@ class SummaryDAG:
                 return self._search_like(
                     query, session_id=session_id, limit=limit, sort=sort, source=source,
                     time_from=time_from, time_to=time_to,
+                    **({"term_notes": term_notes} if term_notes is not None else {}),
                 )
 
             raw_nodes = [self._row_to_node(r) for r in rows]
@@ -900,12 +904,16 @@ class SummaryDAG:
                      limit: int = 20, sort: str | None = None,
                      source: str | None = None, *,
                      time_from: float | None = None,
-                     time_to: float | None = None) -> List[SummaryNode]:
+                     time_to: float | None = None,
+                     term_notes: dict | None = None) -> List[SummaryNode]:
         # LIKE keeps every character the index cannot spell (emoji, punctuation)
         # because substring matching is the only way to find those rows.
         safe_query = sanitize_like_query(query)
-        terms = extract_search_terms(safe_query)
-        phrases = extract_quoted_phrases(safe_query)
+        terms, skipped = limit_like_terms(extract_search_terms(safe_query))
+        kept_terms = set(terms)
+        phrases, _ = limit_like_terms([phrase for phrase in extract_quoted_phrases(safe_query) if phrase in kept_terms])
+        if skipped and term_notes is not None:
+            term_notes["skipped"] = max(skipped, term_notes.get("skipped", 0))
         if not terms:
             return []
         fetch_limit = compute_search_fetch_limit(limit, terms, phrases)

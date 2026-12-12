@@ -229,7 +229,7 @@ def _commit_group(engine, rows, group, new) -> str:
 
 
 def repair_level3_fragments(engine) -> dict[str, Any]:
-    """#667 apply: re-summarise each connected group in place, backup first; refuse while no route is available."""
+    """Re-summarise each connected group in place, backing up before the first save."""
     scan = scan_level3_fragments(engine)
     flagged = {item["node_id"] for item in scan["flagged"]}
     conn = engine._dag.connection
@@ -257,21 +257,30 @@ def repair_level3_fragments(engine) -> dict[str, Any]:
                                        route_key_prefix="repair:"):  # the keys the repair dispatches on
             return {**result, "status": "refused", "groups": [],
                     "reason": "every summary route is refused; nothing was changed"}
-        result["backup"] = backup_database(engine)
-        if not result["backup"]["ok"]:
-            return {**result, "status": "error", "groups": [],
-                    "reason": f"backup failed: {result['backup']['error']}; nothing was changed"}
     # The repair's own call budget, with the configured limits: a large repair never uses up the live compaction's.
     cfg = engine._config
     spend_guard = SummarySpendGuard(max_calls=int(cfg.summary_spend_max_calls),
                                     window_seconds=float(cfg.summary_spend_window_seconds),
                                     backoff_seconds=float(cfg.summary_spend_backoff_seconds))
     affected_sessions: set[str] = set()
-    for entry, group in todo:
+    for index, (entry, group) in enumerate(todo):
         new, refusal = _summarise_group(engine, rows, group, result, spend_guard)
         if refusal:
             entry.update(outcome="skipped", reason=refusal)
             continue
+        if result["backup"] is None:
+            backup = result["backup"] = backup_database(engine)
+            if not backup["ok"]:
+                for pending, _ in todo[index:]:
+                    pending.update(outcome="skipped", reason="not saved: the backup failed")
+                reason = f"backup failed: {backup['error']}; nothing was changed"
+                calls = result["calls"]
+                if calls == 1:
+                    reason += "; 1 summary call had already been made"
+                elif calls:
+                    reason += f"; {calls} summary calls had already been made"
+                result.update(status="error", reason=reason)
+                return result
         try:
             rollback = _commit_group(engine, rows, group, new)
         except sqlite3.Error as exc:

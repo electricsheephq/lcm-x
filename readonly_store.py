@@ -342,13 +342,14 @@ class ReadOnlyMessageStore(_CloseWithoutCheckpoint, MessageStore):
                     exclude_session_ids: Any = None, allow_operators: bool = False,
                     agent_operators: bool = False, stemmed: bool = False,
                     matching_names: Any = None, _include_like_excerpt: bool = False,
-                    _memory: Any = None) -> list[dict[str, Any]]:
+                    _memory: Any = None, *, term_notes: dict | None = None) -> list[dict[str, Any]]:
         if self._fts_usable:
             return super()._search_fts(
                 query, session_id, limit, sort, source, conversation_id, role, time_from, time_to,
                 exclude_session_ids, allow_operators=allow_operators,
                 agent_operators=agent_operators, stemmed=stemmed, matching_names=matching_names,
                 _include_like_excerpt=_include_like_excerpt, _memory=_memory,
+                **({"term_notes": term_notes} if term_notes is not None else {}),
             )
         # A structurally stale index cannot be repaired from here; LIKE answers instead.
         self._last_fts_index = "plain"
@@ -357,6 +358,7 @@ class ReadOnlyMessageStore(_CloseWithoutCheckpoint, MessageStore):
             conversation_id=conversation_id, role=role, time_from=time_from, time_to=time_to,
             exclude_session_ids=exclude_session_ids,
             **({"matching_names": matching_names} if matching_names is not None else {}),
+            **({"term_notes": term_notes} if term_notes is not None else {}),
             _include_excerpt=_include_like_excerpt, _memory=_memory,
         )
 
@@ -403,16 +405,19 @@ class ReadOnlySummaryDAG(_CloseWithoutCheckpoint, SummaryDAG):
     def search(self, query: str, session_id: str | None = None, limit: int = 20,
                sort: str | None = None, source: str | None = None, *,
                agent_operators: bool = False, allow_operators: bool = False,
-               time_from: float | None = None, time_to: float | None = None) -> list[Any]:
+               time_from: float | None = None, time_to: float | None = None,
+               term_notes: dict | None = None) -> list[Any]:
         if self._fts_usable:
             return super().search(
                 query, session_id, limit, sort, source,
                 agent_operators=agent_operators, allow_operators=allow_operators,
                 time_from=time_from, time_to=time_to,
+                **({"term_notes": term_notes} if term_notes is not None else {}),
             )
         return self._search_like(
             query, session_id=session_id, limit=limit, sort=sort, source=source,
             time_from=time_from, time_to=time_to,
+            **({"term_notes": term_notes} if term_notes is not None else {}),
         )
 
     def get_node_provenance(self, node_id: int) -> dict[str, Any] | None:
