@@ -141,12 +141,14 @@ def historical_cases():
     return [objective, oversized, progress]
 
 
-def host_turns(n, tools, result):
+def host_turns(n, tools, result, *, mid_turn=False):
     steps = []
     for t in range(n):
         steps.append([{"role": "user", "content": f"Continue record {t}. " + body(400)}])
-        steps.append([*pairs(tools, 200, result, f"t{t}c"),
-                      {"role": "assistant", "content": f"Done with record {t}. " + body(400)}])
+        steps.append(pairs(tools, 200, result, f"t{t}c"))
+        if mid_turn:
+            steps.append([])
+        steps[-1].append({"role": "assistant", "content": f"Done with record {t}. " + body(400)})
     return steps
 
 
@@ -157,10 +159,12 @@ def host_view_cases():
     assembly.update(id="i3482_assembly_host_view", family="i3482")
     del assembly["steps"][0][0]
     return [
-        public_case("i3482_prepared_host_view", [], steps=host_turns(80, 2, 6000), **settings, promotes=True,
+        public_case("i3482_prepared_host_view", [], steps=host_turns(80, 2, 5000, mid_turn=True), promotes=True,
+                    **dict(settings, turn_ends=list(range(2, 240, 3))),
                     overrides=dict(background_leaf_prep_enabled=True, background_merge_prep_enabled=True,
                                    background_leaf_prep_max_calls=16)),
-        public_case("i3482_foreground_host_view", [], steps=host_turns(80, 2, 6000), **settings),
+        public_case("i3482_foreground_host_view", [], steps=host_turns(80, 2, 6000), **settings,
+                    overrides=dict(background_leaf_prep_enabled=False, background_merge_prep_enabled=False)),
         assembly,
     ]
 

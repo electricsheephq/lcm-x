@@ -88,10 +88,14 @@ def compare(case, ga, cand, baseline=DEFAULT_BASELINE):
                     if decision["stop"] == "prepared_leaves_promoted":
                         check("A4", sent <= decision["low_water"] + ESTIMATE_TOLERANCE, dict(call=i, **decision))
         if case.get("pass_records"):
-            if case.get("promotes"):
-                ga_promoted, cand_promoted = (
-                    any(p["promoted"] for call in side["calls"] for p in call["passes"]) for side in (ga, cand))
-                check("CASE", ga_promoted and cand_promoted, dict(ga=ga_promoted, candidate=cand_promoted))
+            ga_passes, cand_passes = ([p for call in side["calls"] for p in call["passes"]] for side in (ga, cand))
+            ga_stops, cand_stops = (
+                sum(p["stop"] == "prepared_leaves_promoted" for p in passes) for passes in (ga_passes, cand_passes))
+            check("CASE", min(len(ga_passes), len(cand_passes)) >= 2
+                  and (not case.get("promotes") or min(ga_stops, cand_stops) >= 1),
+                  dict(ga=len(ga_passes), candidate=len(cand_passes), ga_stops=ga_stops, candidate_stops=cand_stops))
+            ga_low, cand_low = (max((p["low_water"] for p in passes), default=0) for passes in (ga_passes, cand_passes))
+            check("A4", cand_low <= ga_low, dict(metric="low_water", ga=ga_low, candidate=cand_low))
             a, b = (sum(call.get("worker_calls", 0) for call in side["calls"]) for side in (ga, cand))
             check("R3", b <= a * 1.10 + 2, dict(metric="worker_calls", ga=a, candidate=b))
         for metric in ("compress_runs", "summarizer_calls"):

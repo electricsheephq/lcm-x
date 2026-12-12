@@ -12,7 +12,6 @@ import re
 import socket
 import sys
 import tempfile
-import threading
 import time
 from types import SimpleNamespace
 
@@ -173,11 +172,10 @@ def _run_case(case, modules, directory, initial_missing, baseline_config, side, 
         if module_name.startswith("hermes_lcm.") and hasattr(module, "time"):
             if hasattr(module.time, "monotonic"):
                 patch(module, "time", clock)
-    calls = dict(foreground=0, worker=0)
+    calls = [0]
 
     def provider(*args, **kwargs):
-        route = "worker" if threading.current_thread().name == "lcm-leaf-prep" else "foreground"
-        calls[route] += 1
+        calls[0] += 1
         now[0] += 1
         if case["summarizer"] == "outage":
             raise RuntimeError("synthetic summary route outage")
@@ -283,6 +281,7 @@ def _run_case(case, modules, directory, initial_missing, baseline_config, side, 
                         input_mutated=mutated, missing_seams=missing)
         view, produced, sent_calls = [], [], []
         for index, new_rows in enumerate(case["steps"]):
+            start_calls, runs, passes = calls[0], 0, []
             now[0] += case["call_seconds"]
             view.extend(deepcopy(new_rows))
             produced.extend(deepcopy(new_rows))
@@ -307,7 +306,6 @@ def _run_case(case, modules, directory, initial_missing, baseline_config, side, 
                     source_type="messages", expand_hint="synthetic history", created_at=30.0))
                 engine._last_compacted_store_id = history[-1]["store_id"]
                 engine._pending_context_anchor_messages = view[1:] if view[0]["role"] == "system" else view[:]
-            start_calls, runs, passes = calls["foreground"], 0, []
             overhead = case.get("host_overhead", 0)
             prompt = tokens.count_messages_tokens(view) + overhead
             diagnostic = None
@@ -336,7 +334,7 @@ def _run_case(case, modules, directory, initial_missing, baseline_config, side, 
             if not hasattr(engine, "_last_overflow_recovery_failed"):
                 missing.append("_last_overflow_recovery_failed")
             visible = visible_sentinels(view, produced)
-            sent_calls.append(dict(input_tokens=prompt, tokens=sent, rows=len(view), compress_runs=runs, summarizer_calls=calls["foreground"] - start_calls,
+            sent_calls.append(dict(input_tokens=prompt, tokens=sent, rows=len(view), compress_runs=runs, summarizer_calls=calls[0] - start_calls,
                                    overflow_recovery_failed=failed, sentinels=sorted(visible), user_marks=marks(view),
                                    user_rows=user_rows(view, produced),
                                    pair_errors=pair_errors(view)))
@@ -357,14 +355,14 @@ def _run_case(case, modules, directory, initial_missing, baseline_config, side, 
                 missing.append("update_from_response")
             if index in case.get("turn_ends", ()):
                 require(("_prepare_leaves_after_turn",))
+                worker_start = calls[0]
                 engine.ingest(view)
                 if hasattr(engine, "note_turn_complete"):
                     engine.note_turn_complete()
-                worker_start = calls["worker"]
                 engine._prepare_leaves_after_turn(view)
                 if not sys.modules["hermes_lcm.leaf_prep"]._LEAF_PREP.wait_idle(60):
                     raise RuntimeError("lcm-leaf-prep did not become idle")
-                sent_calls[-1]["worker_calls"] = calls["worker"] - worker_start
+                sent_calls[-1]["worker_calls"] = calls[0] - worker_start
         if not hasattr(engine, "_store"):
             raise RuntimeError("store census unavailable")
         stored = engine._store.get_session_messages("S", limit=1000000)

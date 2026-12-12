@@ -51,7 +51,7 @@ def test_host_view(case, outputs):
                          ids=lambda case: case["id"])
 def test_v0315_host_view_regression(case, outputs):
     try:
-        result = run([case], outputs / "v0315" / case["id"], PREVIOUS_GA, "v0.31.5")
+        result = run([case], outputs / "v0315" / case["id"], "v0.31.5", "v0.31.5")
     except PrerequisiteUnavailable as exc:
         skip_or_fail(str(exc))
     expected = {"A3", "A4"} if case.get("promotes") else {"A3"}
@@ -134,7 +134,7 @@ def pass_comparison():
     decision = dict(estimate=1200, sent=1200, promoted=1, leaves=1, low_water=1000,
                     stop="prepared_leaves_promoted")
     call = dict(tokens=1200, sentinels=[], pair_errors=[], compress_runs=1, summarizer_calls=0,
-                worker_calls=1, passes=[decision])
+                worker_calls=1, passes=[decision, decision.copy()])
     ga = dict(uncovered_rows=0, calls=[call], produced=[], stored=[])
     return case, ga, deepcopy(ga)
 
@@ -161,9 +161,24 @@ def test_host_view_promotion_low_water(pass_comparison, sent, stop, expected):
 
 
 @pytest.mark.parametrize("side", [1, 2])
-def test_host_view_requires_promotions_on_both_sides(pass_comparison, side):
-    pass_comparison[side]["calls"][0]["passes"][0]["promoted"] = 0
+@pytest.mark.parametrize("promotes", [False, True])
+def test_host_view_requires_two_passes_on_both_sides(pass_comparison, side, promotes):
+    pass_comparison[0]["promotes"] = promotes
+    pass_comparison[side]["calls"][0]["passes"].pop()
     assert [failure["oracle"] for failure in compare(*pass_comparison)] == ["CASE"]
+
+
+@pytest.mark.parametrize("side", [1, 2])
+def test_host_view_requires_prepared_stop_on_both_sides(pass_comparison, side):
+    for decision in pass_comparison[side]["calls"][0]["passes"]:
+        decision["stop"] = "under_threshold"
+    assert [failure["oracle"] for failure in compare(*pass_comparison)] == ["CASE"]
+
+
+@pytest.mark.parametrize("low_water,expected", [(1000, []), (1001, ["A4"])])
+def test_host_view_low_water_does_not_rise(pass_comparison, low_water, expected):
+    pass_comparison[2]["calls"][0]["passes"][1]["low_water"] = low_water
+    assert [failure["oracle"] for failure in compare(*pass_comparison)] == expected
 
 
 @pytest.mark.parametrize("worker_calls,expected", [(3, []), (4, ["R3"])])
