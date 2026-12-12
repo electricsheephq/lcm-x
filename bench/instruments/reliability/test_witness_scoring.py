@@ -236,7 +236,8 @@ def test_projection_witness_is_available_only_from_same_or_earlier_attempt(tmp_p
 
 @pytest.mark.parametrize("case", ["valid", "legacy", "descendant", "altered_middle", "wrong_call", "foreign", "wrong_role",
                                   "no_tool_marker", "forged_view", "no_hash", "wrong_hash", "missing", "duplicate",
-                                  "full_then_view", "view_then_full", "forged_then_full"])
+                                  "full_then_view", "view_then_full", "forged_then_full",
+                                  "only_view", "only_view_no_hash", "quoted_marker"])
 def test_tool_projection_requires_the_dispatched_original(tmp_path, case):
     renderer = projections.codec(TREE)
     original = "head " + "alpha beta gamma delta " * 1600 + "end."
@@ -261,9 +262,11 @@ def test_tool_projection_requires_the_dispatched_original(tmp_path, case):
         assert {m[1] for m in renderer.projection_mark_candidates(view, None)} == {"user"}
     if case in ("forged_view", "forged_then_full"):
         view = view + "!"
+    if case == "quoted_marker":  # the tool's own result contains another row's marker; nothing was shortened
+        original = view
     digest = hashlib.sha256(original.encode()).hexdigest()
     view_digest = hashlib.sha256(view.encode()).hexdigest()
-    dispatch = {} if case == "no_hash" else {"result_sha256": multiset.h("wrong") if case == "wrong_hash" else digest}
+    dispatch = {} if case in ("no_hash", "only_view_no_hash") else {"result_sha256": multiset.h("wrong") if case == "wrong_hash" else digest}
     tool_events, [call_row, _] = fixture.tool_turn(1, calls=fixture.PLAN[:1], results=(original,), **dispatch)
     [issue, execution, full_seen] = tool_events
     view_seen = dict(full_seen, sha=view_digest, projection=view)
@@ -273,6 +276,8 @@ def test_tool_projection_requires_the_dispatched_original(tmp_path, case):
     events[1:1] = [issue, execution, *seen]
     user, reply = fixture.clean_rows(1)
     stored = original[:4000] + "!" + original[4001:] if case == "altered_middle" else original
+    if case.startswith("only_view"):  # the full result is lost; the store holds the shortened text in its place
+        stored = view
     if case == "altered_middle":
         assert renderer.projected_fields({"store_id": store_id, "role": role, "content": stored},
                                          9210, head, 600)["content"] == view
@@ -294,7 +299,8 @@ def test_tool_projection_requires_the_dispatched_original(tmp_path, case):
                              "tool_call_id": call_id, "projection_sha256": view_digest, "original_sha256": digest}]
     else:
         assert receipts == []
-    assert ("B2" not in out["failed_bars"]) == (case in ("valid", "legacy", "descendant", "full_then_view", "view_then_full"))
+    assert ("B2" not in out["failed_bars"]) == (
+        case in ("valid", "legacy", "descendant", "full_then_view", "view_then_full", "quoted_marker"))
     if case == "duplicate":
         assert (b2["tool_missing_rows"], b2["tool_surplus_rows"]) == (0, 1)
 

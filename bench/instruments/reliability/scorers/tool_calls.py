@@ -102,11 +102,13 @@ def bind(atts: list[dict], lineage_of=lambda a: "chat", *, license_wire_notices:
                 expected[(g, "tool", c["id"], d["result_sha256"])] += 1
                 wire_notices.append({"id": c["id"], "notice_sha256": seen[c["id"]]["sha"], "result_sha256": d["result_sha256"]})
             elif c["id"] in seen:
-                observation = seen[c["id"]]
-                receipt = verify_projection(a["tag"], g, observation, d.get("result_sha256")) if verify_projection else None
-                if receipt:
-                    projections.append(receipt)
-                expected[(g, "tool", c["id"], receipt["original_sha256"] if receipt else observation["sha"])] += 1
+                observation, result = seen[c["id"]], d.get("result_sha256")
+                key = observation["sha"]
+                if "projection" in observation and key != result:  # the plugin shortened it: never a stored row
+                    receipt = verify_projection and verify_projection(a["tag"], g, observation, result)
+                    projections += [receipt] if receipt else []
+                    key = result if receipt else f"unverified projection {key}"
+                expected[(g, "tool", c["id"], key)] += 1
             else:
                 failures.append(f"{a['tag']}: the result of {c['id']} never reached the next provider request")
     return {"gaps": gaps, "failures": failures, "expected": expected, "loose": loose, "wire_notices": wire_notices,

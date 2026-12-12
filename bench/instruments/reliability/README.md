@@ -330,7 +330,8 @@ uses each ref's shipped defaults. No LCM tuning override is injected.
   is injected and no final forced `/compress` is used. Only **B1, B2, B6 and F4**
   gate this cell. B2 credits a shortened tool result only when the plugin codec
   reproduces the request text from a stored tool row in the same lineage with
-  the same call ID and the full result hash matches the host dispatch.
+  the same call ID and the full result hash matches the host dispatch. Otherwise the
+  shortened text matches no stored row, not even a stored copy of itself.
   B6 confirms the window pressure is real: all eleven reads
   return their records as stored tool groups, with no split group, orphan drop
   or tool failure. B8 is excluded because survival fitting is the designed fallback.
