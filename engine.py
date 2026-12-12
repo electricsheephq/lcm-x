@@ -189,6 +189,7 @@ from .lifecycle_state import HOST_OCCURRENCE_SNAPSHOT_PREFIX, LifecycleStateStor
 from .message_content import (
     canonical_text,
     canonical_value,
+    decode_canonical_content,
     decode_stored_picture,
     normalize_content_value,
     stored_text_content_for_pattern_matching,
@@ -486,6 +487,20 @@ def _primary_summary_route_for(config, circuit_breaker) -> str:
     return next((model for model in chain if circuit_breaker.allows(model)), chain[0])
 
 
+def _read_leaf_payload(content: str, config, hermes_home: str, *, kind: str, **owner: str) -> str | None:
+    try:
+        payload = load_externalized_payload(
+            extract_externalized_ref(content) or "", config=config, hermes_home=hermes_home)
+    except (OSError, ValueError, TypeError, AttributeError, RecursionError):
+        payload = None
+    if payload is None:
+        label = kind.removesuffix("_payload").replace("_", " ")
+        raise LeafPrepUnavailable(f"externalized {label} payload is missing or unreadable")
+    if payload["kind"] == kind and all(payload[key] == value for key, value in owner.items()):
+        return payload["content"]
+    return None
+
+
 def _serialize_leaf_input(
     messages: List[Dict[str, Any]],
     *,
@@ -500,9 +515,8 @@ def _serialize_leaf_input(
     *session_id* names the session that owns the rows. A large tool result is externalized under that session.
     Message texts, tool arguments and previews share budget_tokens (#611), defaulting to leaf_chunk_tokens.
     ``externalize_write=False`` (#787,
-    background preparation) writes no payload file and raises LeafPrepUnavailable for a result whose file is not
-    already on disk.
-    Preparation reads owned previews and decodes stored tool pictures for the same text as the turn.
+    background preparation) writes no payload file and raises LeafPrepUnavailable when a required file cannot
+    be read. Preparation recovers message text and tool result previews from saved payloads and decodes stored pictures.
     """
     parts: List[List[Any]] = []  # per message: literal strings and indexes into texts
     texts: List[str] = []
@@ -517,8 +531,18 @@ def _serialize_leaf_input(
     tool_result_names = _tool_result_names(messages)
     for index, msg in enumerate(messages):
         role = msg.get("role", "unknown")
+        content = msg.get("content") or ""
+        if not externalize_write and role != "tool" and isinstance(content, str):
+            if content.startswith("[Externalized payload: kind=media_payload;") and _is_standalone_externalized_placeholder(content):
+                saved = _read_leaf_payload(content, config, hermes_home, kind="media_payload",
+                                           role=role, session_id=session_id)
+                if saved is not None:
+                    decoded = decode_canonical_content(saved)
+                    content = saved if decoded is None else decoded
+            elif (picture := decode_stored_picture(content)) is not None:
+                content = picture
         content = redact_sensitive_value(
-            msg.get("content") or "",
+            content,
             config,
             parse_json_strings=False,
         )
@@ -527,17 +551,12 @@ def _serialize_leaf_input(
             # #611: keep the turn's prompt byte-for-byte unchanged until measured.
             if not externalize_write and isinstance(content, str):
                 if content.lstrip().startswith("[Externalized tool output:") and _is_standalone_externalized_placeholder(content):
-                    try:
-                        payload = load_externalized_payload(
-                            extract_externalized_ref(content) or "", config=config, hermes_home=hermes_home)
-                    except (OSError, ValueError, TypeError, AttributeError, RecursionError):
-                        payload = None
-                    if payload is None:
-                        raise LeafPrepUnavailable("externalized tool result payload is missing or unreadable")
-                    if (payload["kind"], payload["tool_call_id"], payload["session_id"]) == ("tool_result", tool_id, session_id):
-                        picture = decode_stored_picture(payload["content"])
+                    saved = _read_leaf_payload(content, config, hermes_home, kind="tool_result",
+                                               tool_call_id=tool_id, session_id=session_id)
+                    if saved is not None:
+                        picture = decode_stored_picture(saved)
                         if picture is None:
-                            saved = redact_sensitive_value(payload["content"], config, parse_json_strings=False)
+                            saved = redact_sensitive_value(saved, config, parse_json_strings=False)
                             preview = externalized_preview(sanitize_pre_compaction_content(saved))
                             parts.append([f"[TOOL RESULT {tool_id}]: " + content, text(preview, "saved_preview")])
                             continue

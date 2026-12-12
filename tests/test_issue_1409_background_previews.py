@@ -14,6 +14,7 @@ from hermes_lcm.externalize import (
     build_transcript_gc_placeholder,
     extract_externalized_ref,
     get_large_output_storage_dir,
+    maybe_externalize_payload,
     maybe_externalize_tool_output,
 )
 from hermes_lcm.summary_input_clip import CLIP_MARKER, clip_to_budget, externalized_preview
@@ -333,4 +334,121 @@ def test_worker_previews_are_promoted_without_turn_call(worker_engine, monkeypat
     assert all(thread == "lcm-leaf-prep" for thread, _ in prompts)
     published = [list(leaf.covered_store_ids) for leaf in prepared if leaf.covered_store_ids[-1] <= _frontier(engine)]
     assert published and _leaf_sources(engine) == published
+    assert _stored(engine) == before
+
+
+MEDIA_WORDS = [f"word{i}" for i in range(1_500)]
+MEDIA_CAPTION = " ".join(MEDIA_WORDS)
+MEDIA_TEXT = {"type": "text", "text": MEDIA_CAPTION}
+MEDIA_URI = "data:image/png;base64," + IMAGE_BYTES
+MEDIA_PICTURE = {"type": "image_url", "image_url": {"url": MEDIA_URI}}
+MEDIA_SHAPES = {
+    "picture_first": [MEDIA_PICTURE, MEDIA_TEXT],
+    "text_first": [MEDIA_TEXT, MEDIA_PICTURE],
+    "two_pictures": [{"type": "text", "text": " ".join(MEDIA_WORDS[:800])}, MEDIA_PICTURE,
+                     {"type": "text", "text": " ".join(MEDIA_WORDS[800:])}, MEDIA_PICTURE],
+    "image_source": [MEDIA_TEXT, {"type": "image", "source": {"type": "base64", "data": IMAGE_BYTES}}],
+    "file": [{"type": "file", "file": {"filename": "fixture.pdf",
+              "file_data": "data:application/pdf;base64," + IMAGE_BYTES}}, MEDIA_TEXT],
+    "audio": [{"type": "input_audio", "input_audio": {"data": IMAGE_BYTES, "format": "wav"}}, MEDIA_TEXT],
+    "inline_uri": f"Before ![shot]({MEDIA_URI}) after {MEDIA_CAPTION}",
+}
+
+
+@pytest.mark.parametrize("role", ["user", "assistant"])
+@pytest.mark.parametrize("shape", MEDIA_SHAPES)
+def test_large_media_matches_turn(engine, role, shape):
+    host = [{"role": role, "content": MEDIA_SHAPES[shape]}]
+    engine.ingest(host)
+    rows = _stored(engine)
+    assert rows[-1]["content"].startswith("[Externalized payload: kind=media_payload;")
+    background = _serialize(engine, rows, saved=True)
+    assert background == _serialize(engine, host)
+    assert set(MEDIA_WORDS) <= set(background[0].split())
+    assert "xY4z" not in background[0]
+
+
+@pytest.mark.parametrize("role", ["user", "assistant"])
+@pytest.mark.parametrize("caption", [False, True], ids=["picture_only", "caption"])
+def test_small_media_matches_turn(engine, role, caption):
+    parts = _picture("Small picture caption", "xY4z" * 15)
+    host = [{"role": role, "content": parts if caption else parts[1:]}]
+    engine.ingest(host)
+    rows = _stored(engine)
+    assert not extract_externalized_ref(rows[-1]["content"])
+    assert _serialize(engine, rows, saved=True) == _serialize(engine, host)
+
+
+@pytest.mark.parametrize(("role", "session", "kind"), [
+    ("assistant", "S", "media_payload"), ("user", "foreign", "media_payload"), ("user", "S", "raw_payload"),
+], ids=["other_role", "other_session", "other_kind"])
+def test_foreign_media_is_literal(engine, role, session, kind):
+    payload = maybe_externalize_payload(MEDIA_SHAPES["inline_uri"], kind=kind, role=role,
+                                        session_id=session, config=engine._config, hermes_home=engine._hermes_home)
+    placeholder = payload["placeholder"].replace("kind=raw_payload;", "kind=media_payload;")
+    engine.ingest([{"role": "user", "content": placeholder}])
+    assert _serialize(engine, _stored(engine), saved=True) == (f"[USER]: {placeholder}", False)
+
+
+def _remove_payload_file(engine, row):
+    directory = get_large_output_storage_dir(engine._config, engine._hermes_home, create=False)
+    path = directory / extract_externalized_ref(row["content"])
+    path.replace(path.with_suffix(".absent"))
+    return path
+
+
+@pytest.mark.parametrize("unreadable", [False, True], ids=["absent", "unreadable"])
+def test_missing_media_refuses_serialization(engine, unreadable):
+    engine.ingest([{"role": "user", "content": MEDIA_SHAPES["text_first"]}])
+    path = _remove_payload_file(engine, _stored(engine)[0])
+    if unreadable:
+        path.write_bytes(b"\xff")
+    with pytest.raises(LeafPrepUnavailable):
+        _serialize(engine, _stored(engine), saved=True)
+
+
+def test_turn_media_placeholder_is_literal(engine):
+    engine.ingest([{"role": "user", "content": MEDIA_SHAPES["text_first"]}])
+    placeholder = _stored(engine)[0]["content"]
+    assert _serialize(engine, [{"role": "user", "content": placeholder}]) == (f"[USER]: {placeholder}", False)
+
+
+def test_raw_payload_stays_literal_even_without_file(engine):
+    payload = maybe_externalize_payload("ordinary text " * 1_000, role="user", session_id="S",
+                                        config=engine._config, hermes_home=engine._hermes_home)
+    engine.ingest([{"role": "user", "content": payload["placeholder"]}])
+    rows = _stored(engine)
+    placeholder = rows[0]["content"]
+    assert placeholder.startswith("[Externalized payload: kind=raw_payload;")
+    assert _serialize(engine, rows, saved=True) == (f"[USER]: {placeholder}", False)
+    _remove_payload_file(engine, rows[0])
+    assert _serialize(engine, rows, saved=True) == (f"[USER]: {placeholder}", False)
+
+
+def test_worker_stops_at_missing_first_media(worker_engine, monkeypatch):
+    view, prompts = _worker_case(monkeypatch, {})
+    view[1]["content"] = MEDIA_SHAPES["text_first"]
+    worker_engine.ingest(view)
+    _remove_payload_file(worker_engine, _stored(worker_engine)[1])
+    _turn_end(worker_engine, view)
+    assert not prompts
+    assert not leaf_prep.ready_chain(worker_engine._store.db_path, "conv", _frontier(worker_engine))
+
+
+def test_worker_media_is_promoted_without_turn_call(worker_engine, monkeypatch):
+    engine = worker_engine
+    view, prompts = _worker_case(monkeypatch, {})
+    caption = " ".join(MEDIA_WORDS[:300])
+    view[1]["content"] = _picture(caption, IMAGE_BYTES)
+    engine.ingest(view)
+    before = _stored(engine)
+    assert before[1]["content"].startswith("[Externalized payload: kind=media_payload;")
+    _turn_end(engine, view)
+    assert any(thread == "lcm-leaf-prep" and caption in prompt and "xY4z" not in prompt
+               for thread, prompt in prompts)
+    prepared = leaf_prep.ready_chain(engine._store.db_path, "conv", _frontier(engine))
+    engine.compress(view, current_tokens=tokens.count_messages_tokens(view))
+    assert all(thread == "lcm-leaf-prep" for thread, _ in prompts)
+    published = [list(leaf.covered_store_ids) for leaf in prepared if leaf.covered_store_ids[-1] <= _frontier(engine)]
+    assert published and before[1]["store_id"] in published[0] and _leaf_sources(engine) == published
     assert _stored(engine) == before

@@ -79,8 +79,9 @@ publish them without a model call. A prepared leaf is used only when the pass
 would have built the same leaf itself. Otherwise the whole prepared chain is
 dropped and the pass summarises that range in the foreground, as it does with
 preparation off.
-For saved tool results, the worker reads the beginning and end of the payload
-or the caption of a picture. Saved previews take at most an eighth of
+The worker recovers text from messages with media attachments, including
+picture captions. For saved tool results, it reads the beginning and end of
+the payload or the caption of a picture. Saved previews take at most an eighth of
 `LCM_LEAF_CHUNK_TOKENS` together, newest first. The worker stops before a row
 whose payload file is missing.
 
