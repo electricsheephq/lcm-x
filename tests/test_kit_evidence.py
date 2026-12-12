@@ -886,6 +886,12 @@ def test_doctor_signature_ignores_identifier_samples(tmp_path):
 
 @pytest.mark.parametrize("first,second,verdict", [
     ("72.6% used, compaction triggers at 50.0%", "56% used, compaction triggers at 50%", "MATCHED"),
+    ("81.6% used (320,000 tokens), compaction triggers at 300,000 tokens (75.0% of the context window)",
+     "82.7% used (324,000 tokens), compaction triggers at 300,000 tokens (75.0% of the context window)", "MATCHED"),
+    ("81.6% used, compaction triggers at 75.0%",  # the text of earlier versions
+     "82.7% used (324,000 tokens), compaction triggers at 300,000 tokens (75.0% of the context window)", "MATCHED"),
+    ("99.2% used (127,000 tokens), compaction triggers at 130,000 tokens (101.6% of the context window)",
+     "99.2% used (127,000 tokens), compaction triggers at 120,000 tokens (93.8% of the context window)", "UNMATCHED"),
     ("72.6 elapsed", "56.2 elapsed", "UNMATCHED"),
 ])
 def test_doctor_signature_masks_measurements(tmp_path, first, second, verdict):
