@@ -335,51 +335,51 @@ Provider Plugins:
 
 Older `v0.23.x` stable tags report `hermes-lcm v0.23.x (15 tools)` and
 engine `lcm`. Version text alone is not release proof; verify the loaded commit
-and tag. `0.30.0` is the forward identity of the next minor release: the `v0.30.0-rc1`
-tag carries it first, the gauntlet runs at the last rc tag, and the GA tree must be
-that rc tree plus the GA release-notes file. The rollback target for this candidate
-is the latest stable release (`v0.29.2`); take a SQLite-safe backup and verify ordered messages and summary
-provenance through rollback and re-upgrade. A rollback to v0.29.2 loses no rows; a tool result Hermes saved
-to a file is stored once more, with its tool call, at the first v0.29.2 replay, and the copy does not grow
-([#2552](https://github.com/electricsheephq/lcm-x/issues/2552)). This tree also stores
-recall-only rows for user messages that reach it only as a sidecar ([#3089](https://github.com/electricsheephq/lcm-x/pull/3089)), in a companion
-session whose id starts with `lcm-sidecar:`. A rollback target without that support keeps them as an ordinary
-stored session: before any cleanup there, check that no ignore or stateless session pattern you set matches that id,
-and take the backup first. With proactive recall or pre-answer evidence turned on there (both off by default), its
-rows can also come back as recall hits in a prompt. The current stable release is
-[v0.29.2](https://github.com/electricsheephq/lcm-x/releases/tag/v0.29.2)
-at `261d41ea928eec3dc5b8db13c70f044392adf124` (2026-11-09); see [project status](project-status.md).
-The rollback target for v0.29.2 is `v0.29.1`; it adds no schema change. Take a
-SQLite-safe backup first, and compare ordered raw messages and summary provenance
-through upgrade, rollback and re-upgrade.
+and tag. A `main` checkout reports the version in its `plugin.yaml`, which can be older than
+the latest release.
 
-For the previous release,
-[v0.29.1](https://github.com/electricsheephq/lcm-x/releases/tag/v0.29.1)
-at `3a4a08ff501347a79669fab51444c471b09b551d` (2026-11-03),
-the rollback target is `v0.29.0`; it adds no schema change. Take a SQLite-safe backup first, and
-compare ordered raw messages and summary provenance through upgrade, rollback and re-upgrade.
-v0.29.0 does not read the compaction escape record that v0.29.1 and later keep in the existing
-session metadata.
+### Going back to an earlier release
 
-For the release before that,
-[v0.29.0](https://github.com/electricsheephq/lcm-x/releases/tag/v0.29.0)
-at `c13dea3783bdbd1aab52d83dff5d009bfade0bd2` (2026-10-28),
-the rollback target is `v0.28.1`. Take a SQLite-safe backup first, and
-compare ordered raw messages and summary provenance through upgrade, rollback and
-re-upgrade. After a rollback to v0.28.1, the three chunk embedding triggers stay in
-the database and SQLite keeps running them; prefixed vectors use their own task names
-(`summary+prefix`, `chunk+prefix`), which v0.28.1 ignores (#1942); and v0.28.1
-ignores the `sender_id` and `sender_source` columns: values v0.29.0 stored stay in place, and rows
-v0.28.1 writes leave them empty.
+The current stable release is the one marked **Latest** on the
+[releases page](https://github.com/electricsheephq/lcm-x/releases/latest). The notes of each
+release name the release to go back to and what changes on the way. Take a SQLite-safe backup
+first, reinstall the earlier release (`--force --ref <its commit>`) and keep the database as it is:
+restoring the backup instead drops the rows stored since. Compare ordered raw messages and summary
+provenance through upgrade, rollback and re-upgrade.
 
-For the previous release,
-[v0.28.1](https://github.com/electricsheephq/lcm-x/releases/tag/v0.28.1)
-at `77b2b4f795fb6a4f84c55abf6d0441da4469971e` (2026-10-20),
-the rollback target is `v0.28.0`. Chunk gap-fill bookkeeping
-is additive metadata, not a SQL schema migration. An old reader ignores the new
-coverage and scan records; re-upgrade revalidates short-turn coverage (#1536, #1548).
-Raw rows and FTS remain available during rollback. Keep a SQLite-safe backup and
-verify ordered messages and the summary DAG through rollback and re-upgrade.
+- **If `scripts/install.sh` linked the plugin to a checkout,** Hermes refuses to replace it. Run
+  `git checkout <tag>` in that checkout instead.
+- **Restart every process** that runs Hermes or LCM-X afterwards, as after an
+  [update](#errors-in-one-process-after-hermes-update-or-an-lcm-x-update).
+- **A release before v0.27.0** may need the database moved aside, see [Rollback](#rollback).
+
+These points apply when you go back past the release they name. The notes of the releases in between
+can add more:
+
+- **v0.31.1.** After a rollback to v0.31.0 a compaction stall that v0.31.1 ended can form again; nothing is
+  lost ([#2819](https://github.com/electricsheephq/lcm-x/issues/2819)).
+- **v0.31.0.** After a rollback to v0.30.4, a chat window under the old session id can store a copy of
+  already moved rows at each restart; nothing is lost
+  ([#3136](https://github.com/electricsheephq/lcm-x/issues/3136)).
+- **v0.30.4.** It and later releases store recall-only rows for user messages that reach LCM-X only as a
+  sidecar ([#3089](https://github.com/electricsheephq/lcm-x/pull/3089)), in a companion
+  session whose id starts with `lcm-sidecar:`. An earlier release keeps them as an ordinary
+  stored session: before any cleanup there, check that no ignore or stateless session pattern you set
+  matches that id, and take the backup first. With proactive recall or pre-answer evidence turned on
+  there (both off by default), its rows can also come back as recall hits in a prompt.
+- **v0.30.0.** A rollback to v0.29.2 loses no rows; a tool result Hermes saved to a file is stored once more,
+  with its tool call, at the first v0.29.2 replay, and the copy does not grow
+  ([#2552](https://github.com/electricsheephq/lcm-x/issues/2552)).
+- **v0.29.1.** v0.29.0 does not read the compaction escape record that v0.29.1 and later keep in the existing
+  session metadata.
+- **v0.29.0.** After a rollback to v0.28.1, the three chunk embedding triggers stay in
+  the database and SQLite keeps running them; prefixed vectors use their own task names
+  (`summary+prefix`, `chunk+prefix`), which v0.28.1 ignores (#1942); and v0.28.1
+  ignores the `sender_id` and `sender_source` columns: values v0.29.0 stored stay in place, and rows
+  v0.28.1 writes leave them empty.
+- **v0.28.1.** Chunk gap-fill bookkeeping is additive metadata, not a SQL schema migration. v0.28.0 ignores the new
+  coverage and scan records; re-upgrade revalidates short-turn coverage (#1536, #1548).
+  Raw rows and FTS remain available during rollback.
 
 **Embedding prefixes and rollback (#1942).** After warming up on the updated build,
 prefixed identities are isolated from v0.28.1: old recall and incremental maintenance
@@ -718,11 +718,14 @@ The INFO line remains `LCM summary contract shape: check=<check> last_line=<list
 For empty and reasoning-only replies, the result line adds only `fault=<code>` after `reason=no_content`.
 These diagnostics omit reply text and tag names.
 
+`hint_after_closer` is logged when the only `</lcm-summary>` is followed by a single recognized expansion hint.
+The hint becomes the last line of the summary body. If the body already ends with a hint, that hint is kept.
+
 | Fault | Meaning |
 |---|---|
 | `no_opener` | The reply did not start with the required opening tag. |
 | `wrong_nonce` | The reply started with an envelope opener that did not match this call. |
-| `text_after_closer` | The envelope closed before the end of the reply. |
+| `text_after_closer` | Text followed `</lcm-summary>` outside the single-hint exception above. |
 | `summary_tag` | A reply without its closing tag contained a summary wrapper tag. |
 | `second_opener` | This call's opening tag appeared more than once. |
 | `reasoning_tag` | A reply without its closing tag contained a reasoning marker or reserved tag name. |
