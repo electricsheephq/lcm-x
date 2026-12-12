@@ -61,9 +61,10 @@ def test_readonly_open_defers_index_creation(unindexed_store, monkeypatch):
     connect = sqlite3.connect
 
     def readonly_connect(database, **kwargs):
-        assert database == str(path)
+        # The store's own connection, or a private one of close() on an SQLite with the WAL-reset bug.
+        assert database in (str(path), f"{path.as_uri()}?mode=rw")
         # Enforce read-only even when pytest runs as root.
-        return connect(f"{path.as_uri()}?mode=ro", uri=True, **kwargs)
+        return connect(f"{path.as_uri()}?mode=ro", **{**kwargs, "uri": True})
 
     monkeypatch.setattr(sqlite3, "connect", readonly_connect)
     with closing(MessageStore(path)) as store:
