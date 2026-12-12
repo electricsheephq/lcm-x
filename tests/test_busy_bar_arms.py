@@ -18,7 +18,6 @@ import pytest
 
 from bench.instruments.busy_bar import arms, driver, gate, orchestrate
 
-pytestmark = pytest.mark.usefixtures("fixed_sqlite")  # #1085: this file looks at plain connections
 
 TREE = Path(__file__).resolve().parents[1]
 BASE_SHA = "e0b6d0ae7be3795a84547d77aa55efe923ebb91f"
@@ -544,7 +543,7 @@ def test_hold_recorder_excludes_other_databases(tmp_path):
 
 
 def test_unconfigured_connection_pragmas(tmp_path):
-    from hermes_lcm.db_bootstrap import configure_connection
+    from hermes_lcm.db_bootstrap import configure_connection, sqlite_wal_reset_affected
 
     path = tmp_path / "pragmas.db"
     configured = sqlite3.connect(path)
@@ -553,7 +552,8 @@ def test_unconfigured_connection_pragmas(tmp_path):
     values = {name: private.execute(f"PRAGMA {name}").fetchone()[0]
               for name in ("wal_autocheckpoint", "synchronous")}
     assert values == {"wal_autocheckpoint": 1000, "synchronous": 2}
-    assert configured.execute("PRAGMA wal_autocheckpoint").fetchone()[0] == 500
+    pages = 0 if sqlite_wal_reset_affected() else 500  # #1085: see HeldCheckpointConnection
+    assert configured.execute("PRAGMA wal_autocheckpoint").fetchone()[0] == pages
     (tmp_path / "pragmas.json").write_text(json.dumps({"sqlite_version": sqlite3.sqlite_version, **values}))
     private.close()
     configured.close()

@@ -453,6 +453,8 @@ def observe(case: Scenario, root: Path, *, payloads: list[str] | None = None) ->
         patch.setattr(vectors, "time", clock)
         patch.setattr(vectors, "datetime", FrozenDateTime)
         patch.setattr(importlib.import_module("hermes_lcm.db_bootstrap"), "time", clock)
+        # The golden holds the statements for an SQLite without the WAL-reset bug (#1085).
+        patch.setattr(importlib.import_module("hermes_lcm.db_bootstrap"), "sqlite_wal_reset_affected", lambda: False)
         patch.setattr(command.uuid, "uuid4", clock.nonce)
         patch.setattr(vectors.VectorStore, "_now", staticmethod(lambda: "2023-11-14T22:13:20+00:00"))
         patch.setattr(command, "count_tokens", lambda text: len(str(text)))

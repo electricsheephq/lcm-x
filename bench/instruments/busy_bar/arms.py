@@ -96,10 +96,10 @@ class HoldRecorder:
         finally:
             self.local.writer = previous
 
-    def connection_class(self):
+    def connection_class(self, base=None):
         recorder = self
 
-        class Connection(sqlite3.Connection):
+        class Connection(base or sqlite3.Connection):
             def __init__(self, *args, **kwargs):
                 super().__init__(*args, **kwargs)
                 self.database = os.fsdecode(args[0] if args else kwargs["database"])
@@ -310,11 +310,15 @@ class StorageArms:
         self.bootstrap = bootstrap
         if self.args.record_holds:
             original_connect = sqlite3.connect
-            factory = self.recorder.connection_class()
+            factories = {}
 
             def connect(*args, **kwargs):
-                if len(args) < 6 and "factory" not in kwargs:
-                    kwargs["factory"] = factory
+                if len(args) < 6:
+                    # The plugin passes its own class on an SQLite with the WAL-reset bug (#1085).
+                    base = kwargs.get("factory")
+                    if base not in factories:
+                        factories[base] = self.recorder.connection_class(base)
+                    kwargs["factory"] = factories[base]
                 return original_connect(*args, **kwargs)
 
             self.stack.enter_context(patch.object(sqlite3, "connect", connect))

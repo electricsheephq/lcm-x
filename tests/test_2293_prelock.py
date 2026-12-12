@@ -27,8 +27,6 @@ from hermes_lcm.config import LCMConfig
 from hermes_lcm.engine import LCMEngine
 from hermes_lcm.store import MessageStore
 
-pytestmark = pytest.mark.usefixtures("fixed_sqlite")  # #1085: this file looks at plain connections
-
 SESSION = "s-2293-prelock"
 OTHER = "s-2293-other"
 PAD = " lorem ipsum dolor" * 12

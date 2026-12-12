@@ -21,8 +21,6 @@ from hermes_lcm.embedding_provider import VoyageError
 from hermes_lcm.store import MessageStore
 from hermes_lcm.vector_store import KNNResult, VectorStore
 
-pytestmark = pytest.mark.usefixtures("fixed_sqlite")  # #1085: this file looks at plain connections
-
 
 class MockProvider:
     provider_id = "mock"
@@ -818,6 +816,7 @@ def test_hybrid_does_not_start_semantic_arm_after_fts_exhausts_deadline(semantic
         assert provider_calls == 0
 
 
+@pytest.mark.usefixtures("fixed_sqlite")  # no connection may open here, not even for a checkpoint (#1085)
 def test_full_text_setup_expiry_does_not_start_search(semantic_engine, monkeypatch):
     semantic_engine._config.embedding_query_timeout_s = 0.02
     search_calls = 0
@@ -932,6 +931,7 @@ def test_result_hydration_is_inside_request_deadline_latency(semantic_engine, mo
                 thread.join(timeout=0.2)
 
 
+@pytest.mark.usefixtures("fixed_sqlite")  # no connection may open here, not even for a checkpoint (#1085)
 def test_result_hydration_path_expiry_never_starts_database_connection(
     semantic_engine, monkeypatch
 ):

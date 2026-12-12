@@ -491,6 +491,8 @@ def observe(case: Scenario, root: Path) -> Trace:
         uid_module = importlib.import_module('hermes_lcm.host_uid_emit')
         patch.setattr(uid_module, '_host_uid_capability', True)
         patch.setattr(sqlite3, 'connect', traced_connect)
+        # The golden holds the statements for an SQLite without the WAL-reset bug (#1085).
+        patch.setattr(importlib.import_module("hermes_lcm.db_bootstrap"), "sqlite_wal_reset_affected", lambda: False)
         host = ModuleType('agent.context_compressor')
         if case.metadata:
             host.MODEL_ONLY_DISPLAY_METADATA_KEY = 'model_only'  # type: ignore[attr-defined]

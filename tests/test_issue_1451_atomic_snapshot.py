@@ -12,8 +12,6 @@ from hermes_lcm import engine as engine_module
 from tests.test_host_uid_engine_uids import _compress, _host
 from tests.test_host_uid_shadow import _engine, _m, _state_db
 
-pytestmark = pytest.mark.usefixtures("fixed_sqlite")  # #1085: this file looks at plain connections
-
 
 class FaultConnection(sqlite3.Connection):
     fail_commit = False
@@ -26,7 +24,7 @@ class FaultConnection(sqlite3.Connection):
 
 
 @pytest.fixture
-def published(tmp_path, monkeypatch):
+def published(tmp_path, monkeypatch, fixed_sqlite):  # it swaps the connection's class (#1085)
     original = sqlite3.connect
     monkeypatch.setattr(sqlite3, "connect", lambda *a, **kw: original(*a, **kw, factory=FaultConnection))
     _state_db(tmp_path, [("S", None, None)])

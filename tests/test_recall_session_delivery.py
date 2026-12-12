@@ -8,8 +8,6 @@ from hermes_lcm import recall_delivery, recall_session, tokens, tools
 from hermes_lcm.config import LCMConfig
 from tests import test_lcm_recall
 
-pytestmark = pytest.mark.usefixtures("fixed_sqlite")  # #1085: this file looks at plain connections
-
 recall_engine = test_lcm_recall.recall_engine
 
 
@@ -533,6 +531,7 @@ def test_fix2_nonconvergence_omission(session_engine, monkeypatch):
     assert observed, "fixture must exercise the fallback estimator discontinuity"
 
 
+@pytest.mark.usefixtures("fixed_sqlite")  # no connection may open here, not even for a checkpoint (#1085)
 def test_fix3_memory_store(session_engine, monkeypatch):
     from hermes_lcm.store import MessageStore
     from hermes_lcm.dag import SummaryDAG

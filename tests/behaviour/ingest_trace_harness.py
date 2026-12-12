@@ -881,6 +881,8 @@ def observe(case: Scenario, root: Path, *, payloads: list[str] | None = None) ->
             return conn
 
         patch.setattr(sqlite3, "connect", connect)
+        # The golden holds the statements for an SQLite without the WAL-reset bug (#1085).
+        patch.setattr(importlib.import_module("hermes_lcm.db_bootstrap"), "sqlite_wal_reset_affected", lambda: False)
         token_module = importlib.import_module("hermes_lcm.tokens")
         counter = token_module._count_tokens_cached
 

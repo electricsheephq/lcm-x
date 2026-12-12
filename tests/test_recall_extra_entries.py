@@ -13,8 +13,6 @@ from hermes_lcm import config, recall_delivery, schemas, tools
 from hermes_lcm.engine import LCMEngine
 from tests import test_recall_snippet_windows as windows
 
-pytestmark = pytest.mark.usefixtures("fixed_sqlite")  # #1085: this file looks at plain connections
-
 make_delivery = windows.make_delivery
 recall_engine = windows.recall_engine
 ranked = windows.ranked
@@ -152,6 +150,7 @@ def test_window_uses_hit_span_and_not_alternate(length, span):
     )["content"]
 
 
+@pytest.mark.usefixtures("fixed_sqlite")  # no connection may open here, not even for a checkpoint (#1085)
 @pytest.mark.parametrize("missing", [False, True])
 def test_summary_and_missing_row_fallback_without_dag(recall_engine, missing, monkeypatch):
     d = make_delivery((80,) * 3)
