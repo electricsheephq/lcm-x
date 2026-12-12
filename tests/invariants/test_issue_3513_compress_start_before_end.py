@@ -1,4 +1,4 @@
-"""The gateway's /compress announces the compacted list before it ends the loaded agent's session (#3513)."""
+"""I1: the gateway's /compress announces the compacted list before it ends the loaded agent's session (#3513)."""
 
 from collections import Counter
 import copy
