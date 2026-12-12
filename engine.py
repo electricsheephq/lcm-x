@@ -493,7 +493,7 @@ def _read_leaf_payload(content: str, config, hermes_home: str, *, kind: str, **o
             extract_externalized_ref(content) or "", config=config, hermes_home=hermes_home)
     except (OSError, ValueError, TypeError, AttributeError, RecursionError):
         payload = None
-    if payload is None:
+    if payload is None or not payload["content"]:
         label = kind.removesuffix("_payload").replace("_", " ")
         raise LeafPrepUnavailable(f"externalized {label} payload is missing or unreadable")
     if payload["kind"] == kind and all(payload[key] == value for key, value in owner.items()):

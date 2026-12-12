@@ -7,7 +7,7 @@ import threading
 import pytest
 
 from hermes_lcm import engine as engine_module
-from hermes_lcm import escalation, leaf_prep, summary_input_clip, tokens
+from hermes_lcm import escalation, leaf_prep, message_content, summary_input_clip, tokens
 from hermes_lcm.config import LCMConfig
 from hermes_lcm.engine import LCMEngine, LeafPrepUnavailable, _serialize_leaf_input, restore_saved_media
 from hermes_lcm.externalize import (
@@ -146,15 +146,26 @@ def test_turn_placeholder_has_no_preview(engine):
     assert serialized.endswith(f"[TOOL RESULT c0]: {placeholder}") and not clipped
 
 
-@pytest.mark.parametrize("unreadable", [False, True], ids=["absent", "unreadable"])
-def test_missing_payload_refuses_serialization(engine, unreadable):
+def _damage(path, damage):
+    if damage == "absent":
+        path.replace(path.with_suffix(".absent"))
+    elif damage == "unreadable":
+        path.write_bytes(b"\xff")
+    else:
+        saved = json.loads(path.read_text(encoding="utf-8"))
+        del saved["content"]
+        path.write_text(json.dumps(saved), encoding="utf-8")
+
+
+DAMAGES = ["absent", "unreadable", "no_content"]
+
+
+@pytest.mark.parametrize("damage", DAMAGES)
+def test_missing_payload_refuses_serialization(engine, damage):
     payload = _payload(engine)
     host = _group(0, payload["placeholder"])
     engine.ingest(host)
-    if unreadable:
-        payload["path"].write_bytes(b"\xff")
-    else:
-        payload["path"].replace(payload["path"].with_suffix(".absent"))
+    _damage(payload["path"], damage)
     with pytest.raises(LeafPrepUnavailable):
         _serialize(engine, _stored(engine), saved=True)
 
@@ -244,17 +255,38 @@ def test_clip_to_budget_keeps_whole_saved_previews_within_retry_eighth(monkeypat
      ("Hilltop", "Riverbank", "hill.png", "river.png")),
     ([{"type": "image_url", "image_url": {"url": "https://example.test/fixture.png"}},
       {"path": "src", "type": "directory"}], ("fixture.png", "src")),
-], ids=["listing", "image_search", "image_with_directory"])
-def test_tool_json_stays_literal_text(engine, value, markers):
-    host = _group(0, json.dumps(value, sort_keys=True))
+    ([{"title": "Hilltop", "source": "example.test", "url": "https://example.test/hill.png", "type": "image"}],
+     ("Hilltop", "hill.png")),
+    ([{"source": "https://example.test/hill.png", "type": "image"}], ("hill.png",)),
+    ([{"title": "Hilltop", "type": "image_url", "image_url": {"url": "https://example.test/hill.png"}}],
+     ("Hilltop", "hill.png")),
+    ([{"title": "Hilltop", "type": "text", "text": "A view"},
+      {"type": "image_url", "image_url": {"url": "https://example.test/hill.png"}}], ("Hilltop", "A view", "hill.png")),
+], ids=["listing", "image_search", "image_with_directory", "search_with_source", "source_address", "titled_picture",
+        "titled_text"])
+@pytest.mark.parametrize("large", [False, True], ids=["small", "large"])
+def test_tool_json_stays_literal_text(engine, value, markers, large):
+    host = _group(0, json.dumps(value * (400 if large else 1), sort_keys=True))
     engine.ingest(host)
+    rows = _stored(engine)
+    assert bool(extract_externalized_ref(rows[-1]["content"])) == large
     turn, _ = _serialize(engine, host)
-    background, _ = _serialize(engine, _stored(engine), saved=True)
+    background, _ = _serialize(engine, rows, saved=True)
     assert background == turn
     assert all(marker in background for marker in markers)
 
 
-@pytest.mark.parametrize("form", ["image_url", "source", "data", "multimodal"])
+def test_json_that_cannot_be_encoded_again_stays_text(monkeypatch):
+    def too_deep(_value):
+        raise RecursionError
+
+    text = json.dumps([{"type": "image", "data": "xY4z"}], sort_keys=True)
+    assert message_content.decode_stored_picture(message_content.normalize_content_value(json.loads(text)))
+    monkeypatch.setattr(message_content, "normalize_content_value", too_deep)
+    assert message_content.decode_canonical_content(text) is None
+
+
+@pytest.mark.parametrize("form", ["image_url", "source", "data", "multimodal", "plain_string"])
 @pytest.mark.parametrize("large", [False, True], ids=["small", "large"])
 def test_real_pictures_match_turn_at_both_sizes(engine, form, large):
     caption = "A caption for this picture"
@@ -265,8 +297,9 @@ def test_real_pictures_match_turn_at_both_sizes(engine, form, large):
         "source": {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": data}},
         "data": {"type": "image", "data": data, "mimeType": "image/png"},
         "multimodal": url,
+        "plain_string": url,
     }[form]
-    parts = [{"type": "text", "text": caption}, image]
+    parts = [caption if form == "plain_string" else {"type": "text", "text": caption}, image]
     picture = {"_multimodal": True, "text_summary": caption, "content": parts} if form == "multimodal" else parts
     host = _group(0, picture)
     engine.ingest(host)
@@ -407,12 +440,11 @@ def _remove_payload_file(engine, row):
     return path
 
 
-@pytest.mark.parametrize("unreadable", [False, True], ids=["absent", "unreadable"])
-def test_missing_media_refuses_serialization(engine, unreadable):
+@pytest.mark.parametrize("damage", DAMAGES)
+def test_missing_media_refuses_serialization(engine, damage):
     engine.ingest([{"role": "user", "content": MEDIA_SHAPES["text_first"]}])
-    path = _remove_payload_file(engine, _stored(engine)[0])
-    if unreadable:
-        path.write_bytes(b"\xff")
+    directory = get_large_output_storage_dir(engine._config, engine._hermes_home, create=False)
+    _damage(directory / extract_externalized_ref(_stored(engine)[0]["content"]), damage)
     with pytest.raises(LeafPrepUnavailable):
         _serialize(engine, _stored(engine), saved=True)
 
@@ -543,9 +575,19 @@ def test_held_worker_reads_no_payload(worker_engine, monkeypatch):
     view[1]["content"] = MEDIA_SHAPES["text_first"]
     reads = _record_payload_reads(monkeypatch)
     monkeypatch.setattr(escalation.SummarySpendGuard, "allows", lambda _: False)
+    _turn_end(worker_engine, view[:4], tokens_now=50_000)  # no full chunk yet, so nothing is held
+    assert leaf_prep._LEAF_PREP.counters["held_by_spend_guard"] == 0
     _turn_end(worker_engine, view, tokens_now=50_000)
     assert leaf_prep._LEAF_PREP.counters["held_by_spend_guard"] == 1
     assert not reads and not prompts
+
+
+def test_worker_takes_a_chunk_that_is_exactly_full(worker_engine, monkeypatch):
+    view, _ = _worker_case(monkeypatch, {})
+    worker_engine._config.leaf_chunk_tokens = sum(tokens.count_message_tokens(row) for row in view[1:7])
+    _turn_end(worker_engine, view, tokens_now=37_000)
+    prepared = leaf_prep.ready_chain(worker_engine._store.db_path, "conv", _frontier(worker_engine))
+    assert prepared and len(prepared[0].covered_store_ids) == 6
 
 
 @pytest.mark.parametrize("role", ["tool", "user"])

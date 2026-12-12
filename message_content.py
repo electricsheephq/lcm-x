@@ -15,6 +15,9 @@ from typing import Any
 _TEXT_PART_TYPES = {"text", "input_text", "output_text"}
 _IMAGE_PART_TYPES = {"image", "image_url", "input_image"}
 _MULTIMODAL_IMAGE_PART_TYPES = {"image", "image_url"}
+_TEXT_PART_FIELDS = {"type", "text", "content", "annotations", "cache_control"}
+_IMAGE_PART_FIELDS = {"type", "image_url", "source", "data", "detail", "file_id", "cache_control",
+                      "mimeType", "mime_type", "media_type"}
 _SURROGATES = re.compile(r"[\ud800-\udfff]")
 
 
@@ -196,24 +199,33 @@ def decode_canonical_content(text: str) -> list | dict | None:
     """Recover structured content from its canonical stored JSON."""
     try:
         decoded = json.loads(text)
+        canonical = isinstance(decoded, (list, dict)) and normalize_content_value(decoded) == text
     except (ValueError, RecursionError):
         return None
-    if not isinstance(decoded, (list, dict)) or normalize_content_value(decoded) != text:
-        return None
-    return decoded
+    return decoded if canonical else None
 
 
 def decode_stored_picture(text: str) -> list | dict | None:
-    """Recover canonical stored pictures for the structured content cleaner."""
+    """Recover canonical stored pictures for the structured content cleaner.
+
+    A tool can return JSON about images as its text. One field that a host's part does not have
+    (``title``, ``url``) or a ``source`` that is no object marks such a list, and it stays text.
+    """
     if "image" not in text or (decoded := decode_canonical_content(text)) is None:
         return None
     if isinstance(decoded, dict):
         return decoded if split_image_parts(decoded)[1] else None
     has_image = False
     for part in decoded:
+        if isinstance(part, str):
+            continue
         kind = _part_type(part)
-        if kind in _IMAGE_PART_TYPES and any(key in part for key in ("image_url", "source", "data")):
+        if kind in _IMAGE_PART_TYPES:
+            if not (_IMAGE_PART_FIELDS.issuperset(part) and (
+                    "image_url" in part or "data" in part or isinstance(part.get("source"), dict))):
+                return None
             has_image = True
-        elif kind not in _TEXT_PART_TYPES or not ("text" in part or "content" in part):
+        elif not (kind in _TEXT_PART_TYPES and _TEXT_PART_FIELDS.issuperset(part)
+                  and ("text" in part or "content" in part)):
             return None
     return decoded if has_image else None

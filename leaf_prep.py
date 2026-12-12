@@ -919,7 +919,8 @@ class _LeafPrep:
                 self._saved_sizes.pop(saved_key(index), None)
 
         def size(index: int) -> int:
-            """The message's tokens as the turn counts them; a saved file is opened once for this, over all jobs."""
+            """Tokens of one message: saved media as the turn counts it, a saved tool text as its placeholder.
+            A saved file is opened once for this, over all jobs."""
             key = saved_key(index)
             stored = count_message_tokens(messages[index]) if key else 0
             if key in self._saved_sizes:
