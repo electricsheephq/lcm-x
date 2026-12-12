@@ -659,6 +659,20 @@ def test_arguments_are_parameters_only(recorded):
 
 
 @needs312
+def test_the_host_store_handles_are_recorded_as_set_only(lab):
+    module, ctx = lab.load(lab.home())
+    rec, engine = _recorder(), ctx.offered
+    engine.bind_session_state(session_id="s1", persistence=object())
+    rec.writer.drain(5)
+    reader = importlib.import_module(module.__name__ + ".recorder_read")
+    reading = reader.read(rec.proc)
+    bind = next(e for e in reading["roots"] if e["name"] == "bind_session_state")
+    assert bind["args"]["persistence"] == reader.Ref("set", True)
+    assert bind["args"]["session_db"] == reader.Ref("set", False)
+    assert not reading["status"]["marks"] or not any(m.get("unsupported") for m in reading["status"]["marks"].values())
+
+
+@needs312
 def test_summary_attempt_fields_and_classifier_parity(lab):
     class Overloaded(Exception):
         status = 429
