@@ -5,7 +5,7 @@ from unittest.mock import Mock
 
 import pytest
 
-from hermes_lcm import compaction, escalation, leaf_prep, level3_repair, summary_stamps
+from hermes_lcm import compaction, escalation, leaf_prep, level3_repair, summary_prefix, summary_stamps
 from hermes_lcm.config import LCMConfig
 from hermes_lcm.tokens import count_tokens
 from tests.test_787_slice1_background_leaf_prep import _crossing_view, _engine, _turn_end
@@ -55,6 +55,7 @@ BACKGROUND = "An invented observation about a bell and a door. " * 16
     ("Covers: 2031-04-01 10:00Z to 2031-04-03 10:00Z (#11 to #19).",
      "Covers: 2031-04-01 10:00Z to 2031-04-03 10:00Z (#11 to #19)."),
     ("Expand for details about: the bell (#11)", "Expand for details about: the bell (#11)"),
+    ("  Expand for details about: the bell (#11)", "  Expand for details about: the bell (#11)"),
     ("Expand for details about: the bell (#11 on 04-09)", "Expand for details about: the bell (#11 on 04-09)"),
 ])
 def test_undated_lines_get_the_cited_day(line, expected):
@@ -102,6 +103,22 @@ def test_heading_speaks_only_for_its_own_day():
     both_ends = "## 04-01 to 04-03\n- Ring (#11, #19)."
     assert annotate(both_ends, DAYS, BOUNDS) == both_ends
     assert annotate("## 04-01\n- Ring (#11, #19).", DAYS, BOUNDS) == "## 04-01\n- Ring (#11, #19 on 04-01 to 04-03)."
+
+
+def test_bold_heading_with_crlf_speaks_for_its_day():
+    text = "**1 April**\r\n- Ring (#11).\r"
+    assert summary_stamps._annotate_citation_dates(text, DAYS, BOUNDS) == text
+
+
+def test_heading_requires_year_when_sources_span_years():
+    annotate = summary_stamps._annotate_citation_dates
+    days = {11: ("2031-04-01", True), 12: ("2032-04-01", True)}
+    bounds = ("2031-04-01", "2032-04-01")
+    assert annotate("## 04-01\n- Ring (#11, #12).", days, bounds) == (
+        "## 04-01\n- Ring (#11, #12 on 2031-04-01 to 2032-04-01)."
+    )
+    full_date = "## 2031-04-01\n- Ring (#11)."
+    assert annotate(full_date, days, bounds) == full_date
 
 
 def test_line_endings_and_whitespace_are_preserved():
@@ -181,20 +198,23 @@ def _assert_stored(node, expected):
     assert node.token_count == count_tokens(expected)
 
 
-@pytest.mark.parametrize("enabled", [True, False], ids=["on", "off"])
-def test_leaf_stores_citation_dates_and_replays_warm_and_cold(tmp_path, monkeypatch, enabled):
-    settings = dict(SETTINGS, summary_citation_dates=enabled, background_leaf_prep_enabled=False)
+@pytest.mark.parametrize(("enabled", "version"), [(True, 4), (False, 4), (True, 5)], ids=["on", "off", "prompt-v5"])
+def test_leaf_stores_citation_dates_and_replays_warm_and_cold(tmp_path, monkeypatch, enabled, version):
+    settings = dict(SETTINGS, summary_citation_dates=enabled, summary_prompt_version=version,
+                    background_leaf_prep_enabled=False)
     instance = _engine(tmp_path, **settings)
     try:
         view = _dated_view(instance)[:32]
         instance.ingest(view)
-        first = instance._store.connection.execute("SELECT MIN(store_id) FROM messages WHERE role='user'").fetchone()[0]
-        reply = f"- Ring (#{first})." + HINT
+        first, second = (row[0] for row in instance._store.connection.execute(
+            "SELECT store_id FROM messages WHERE role='user' ORDER BY store_id LIMIT 2"
+        ))
+        reply = f"- Ring (#{first}).\n- Knock (#{second})." + HINT
         monkeypatch.setattr(escalation, "_invoke_summary_llm", lambda *a, **k: reply)
         out = _compress(instance, view)
         leaf = _nodes(instance)[0]
-        assert first in leaf.source_ids
-        expected = f"- Ring (#{first} on 11-24)." + HINT if enabled else reply
+        assert {first, second} <= set(leaf.source_ids)
+        expected = f"- Ring (#{first} on 11-24).\n- Knock (#{second} on 11-25)." + HINT if enabled else reply
         _assert_stored(leaf, f"Covers: 2026-11-24 23:00Z to 2026-11-25 23:00Z "
                              f"(#{min(leaf.source_ids)} to #{max(leaf.source_ids)}).\n{expected}")
         assert leaf.expand_hint == "synthetic turns"
@@ -213,11 +233,12 @@ def test_leaf_stores_citation_dates_and_replays_warm_and_cold(tmp_path, monkeypa
 
 
 @pytest.mark.parametrize("case", [
-    "one-day-children", "copied-dates", "copied-date-beside-other-date", "off", "stamps-off", "prompt-v1",
+    "one-day-children", "copied-dates", "copied-date-beside-other-date", "off", "stamps-off", "prompt-v1", "prompt-v5",
 ])
 def test_merge_stores_expected_citation_dates(tmp_path, monkeypatch, case):
+    version = {"prompt-v1": 1, "prompt-v5": 5}.get(case, 4)
     settings = dict(SETTINGS, summary_citation_dates=case != "off",
-                    summary_input_stamps=case != "stamps-off", summary_prompt_version=1 if case == "prompt-v1" else 4)
+                    summary_input_stamps=case != "stamps-off", summary_prompt_version=version)
     instance = _engine(tmp_path, **settings)
     try:
         first, second = _append_rows(instance, (FIRST, True), (SECOND, False))
@@ -244,7 +265,7 @@ def test_merge_stores_expected_citation_dates(tmp_path, monkeypatch, case):
         low, high, merged = _nodes(instance)
         assert [low, high] == children
         expected = reply
-        if case in ("one-day-children", "copied-dates"):
+        if case in ("one-day-children", "copied-dates", "prompt-v5"):
             expected = f"- Ring (#{first} on 11-24).\n- Knock (#{second} on ~11-25)."
         high_id = max(left_sources + right_sources)
         _assert_stored(merged, f"Covers: 2026-11-24 23:00Z to ~2026-11-25 23:00Z (#{first} to #{high_id}).\n"
@@ -253,11 +274,35 @@ def test_merge_stores_expected_citation_dates(tmp_path, monkeypatch, case):
         instance.shutdown()
 
 
-def test_merge_dates_citations_when_uncited_rows_span_other_days(tmp_path, monkeypatch):
+def test_merge_keeps_indented_cited_hint_and_short_form(tmp_path, monkeypatch):
     instance = _engine(tmp_path, **SETTINGS, summary_citation_dates=True)
     try:
+        first, second = _append_rows(instance, (FIRST, True), (SECOND, True))
+        children = [instance._dag.get_node(_node(instance, "S", 0, BACKGROUND, [i])) for i in (first, second)]
+        hint = f"synthetic turns (#{second})"
+        closing = f"  Expand for details about: {hint}"
+        reply = f"- Ring (#{first}).\n{closing}"
+        monkeypatch.setattr(escalation, "_invoke_summary_llm", lambda *a, **k: reply)
+        assert instance._condense_summary_nodes(children) is not None
+        merged = _nodes(instance)[-1]
+        assert merged.expand_hint == hint
+        assert summary_prefix._short_summary_part_text(merged) is not None
+        _assert_stored(merged, f"Covers: 2026-11-24 23:00Z to 2026-11-25 23:00Z (#{first} to #{second}).\n"
+                               f"- Ring (#{first} on 11-24).\n{closing}")
+    finally:
+        instance.shutdown()
+
+
+@pytest.mark.parametrize(("first_day", "last_day", "citation_day"), [
+    ("2026-11-24", "2026-11-26", "11-24"),
+    ("2026-12-31", "2027-01-02", "2026-12-31"),
+], ids=["same-year", "across-years"])
+def test_merge_dates_citations_when_uncited_rows_span_other_days(tmp_path, monkeypatch, first_day, last_day, citation_day):
+    instance = _engine(tmp_path, **SETTINGS, summary_citation_dates=True)
+    try:
+        start = datetime.fromisoformat(f"{first_day}T23:00:00+00:00").timestamp()
         first, same_day, second_day, third_day = _append_rows(
-            instance, (FIRST, True), (FIRST + 60, True), (SECOND, True), (SECOND + 86400, True),
+            instance, (start, True), (start + 60, True), (start + 86400, True), (start + 2 * 86400, True),
         )
         children = [instance._dag.get_node(_node(instance, "S", 0, BACKGROUND, sources))
                     for sources in ([first, same_day], [second_day, third_day])]
@@ -265,8 +310,8 @@ def test_merge_dates_citations_when_uncited_rows_span_other_days(tmp_path, monke
         monkeypatch.setattr(escalation, "_invoke_summary_llm", lambda *a, **k: reply)
         assert instance._condense_summary_nodes(children) is not None
         _assert_stored(_nodes(instance)[-1],
-                       f"Covers: 2026-11-24 23:00Z to 2026-11-26 23:00Z (#{first} to #{third_day}).\n"
-                       f"- Ring (#{first}, #{same_day} on 11-24).")
+                       f"Covers: {first_day} 23:00Z to {last_day} 23:00Z (#{first} to #{third_day}).\n"
+                       f"- Ring (#{first}, #{same_day} on {citation_day}).")
     finally:
         instance.shutdown()
 

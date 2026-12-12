@@ -589,7 +589,7 @@ _CITATION = re.compile(
     rf"(?: on ({_CITATION_DAY})(?: to ({_CITATION_DAY}))?)?\)"
 )
 _CITATION_NUMBER = re.compile(r"[0-9]+")
-_CITATION_HEADING = re.compile(r"[ \t]*(?:#{1,6}[ \t]|\*\*[^*]+\*\*:?[ \t]*$)")
+_CITATION_HEADING = re.compile(r"[ \t]*(?:#{1,6}[ \t]|\*\*[^*]+\*\*:?[ \t\r]*$)")
 _CITATION_SHORT_DATE = re.compile(r"(?<![0-9./-])#?[0-9]{1,2}[-/][0-9]{1,2}(?:st|nd|rd|th)?(?![0-9/-])", re.IGNORECASE)
 _CITATION_PADDED_DATE = re.compile(r"[0-9]{2}-[0-9]{2}")
 
@@ -622,7 +622,7 @@ def _annotate_citation_dates(
     lines = []
     heading_days: set[tuple[int | None, int, int]] = set()
     for line in summary.split("\n"):
-        if line.startswith(("Covers:", "Expand for details about:")):
+        if line.startswith("Covers:") or line.lstrip().startswith("Expand for details about:"):
             lines.append(line)
             continue
         # A known citation like (#11-12) is a range, even if it looks like a date.
@@ -647,8 +647,8 @@ def _annotate_citation_dates(
             last = max(days)
             endpoints = {first[0], last[0]}
             heading_has_days = all(
-                (None, int(day[5:7]), int(day[8:])) in heading_days
-                or (int(day[:4]), int(day[5:7]), int(day[8:])) in heading_days
+                (int(day[:4]), int(day[5:7]), int(day[8:])) in heading_days
+                or (cut and (None, int(day[5:7]), int(day[8:])) in heading_days)
                 for day in endpoints
             )
             if not match[2] and (prose_days or endpoints <= shown or heading_has_days):
