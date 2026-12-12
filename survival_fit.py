@@ -379,7 +379,7 @@ class SurvivalFitMixin:
         return min(window // 2, previous[1]) if window > 0 else previous[1]
 
     def _survival_fit_args(self, messages, observed_tokens, reason: str, recovery: bool, *,
-                           automatic: bool = False, attempt: int = 1) -> Dict[str, Any]:
+                           automatic: bool = False, attempt: Optional[int] = None) -> Dict[str, Any]:
         """#608: the fit's reason and caps. A recovery attempt (the host's ``bypass_cooldown``) fits under the
         rejected request's size (``observed_tokens``, else the input's measure) and under the threshold."""
         threshold = int(getattr(self, "threshold_tokens", 0) or 0)
@@ -392,7 +392,7 @@ class SurvivalFitMixin:
                 "window_cap": observed_tokens if _positive_int(observed_tokens) else self._survival_measure(messages),
                 "request_cap": int(threshold * _RECOVERY_THRESHOLD_SHARE) if threshold > 0 else None,
                 **({"retry": (attempt, self._survival_measure(messages[_survival_list_start(messages):]) // 2
-                              if attempt == 2 else None)} if attempt > 1 else {})}
+                              if attempt == 2 else None)} if attempt is not None else {})}
 
     def _survival_generated(self, message, store_id=None, *, carrier_cache=None) -> bool:
         """LCM's own regenerated context (summaries, carriers): derived from stored rows, never a row."""
@@ -436,7 +436,7 @@ class SurvivalFitMixin:
         if budget is None or not isinstance(result, list) or not result:
             return result
         before = self._survival_measure(result)
-        if before <= budget and (retry is None or (
+        if before <= budget and (retry is None or retry[0] == 1 or (
                 retry[1] is not None and self._survival_measure(result[_survival_list_start(result):]) <= retry[1])):
             return result
         if exit_fit and window_budget is not None and before > window_budget:
@@ -452,10 +452,24 @@ class SurvivalFitMixin:
                                           **({"refit_without_omission": refit_without_omission} if refit_without_omission else {}))
             exit_fit = False
         else:
+            first = retry == (1, None)
             plan, persisted = self._plan_survival_fit(
                 messages, result, observed_tokens, before, budget, reason, exit_fit=exit_fit,
                 after_exception=after_exception, window_cap=window_cap, request_cap=request_cap,
-                **({"retry": retry} if retry else {}))
+                **({"retry": retry} if retry and not first else {}))
+            if first:
+                if self._survival_measure(plan.fitted if plan else result) > budget:
+                    carrier = self._survival_cut_carrier
+                    steps, _ = self._plan_survival_fit(
+                        messages, result, observed_tokens, before, budget, reason, exit_fit=False,
+                        after_exception=after_exception, window_cap=window_cap, request_cap=request_cap, retry=retry)
+                    if steps is not None:
+                        plan = steps
+                    else:
+                        self._survival_cut_carrier = carrier
+                        retry = None
+                else:
+                    retry = None
         if plan is None:
             return result
         if refit_without_omission is not None and (restored := refit_without_omission(plan.fitted)) is not None:
@@ -790,10 +804,12 @@ class SurvivalFitMixin:
                     cut, retained = end, body[users[-1]]
                     kept = [retained, *body[cut:]]
                     start = end
-                    if attempt == 2:
+                    if attempt < 3:
                         fitted, count, ids, notice = build(cut, kept)
                         if fits(fitted):
                             return accepted(fitted, count, ids, kept, notice)
+            if attempt == 1 and retained is None:
+                return None
             fitted, count, ids, notice = build(cut, kept)
             if fits(fitted):
                 return accepted(fitted, count, ids, kept, notice)
@@ -979,7 +995,7 @@ class SurvivalFitMixin:
         return any(_normalize_observed_at(rel.get("observed_at")) == stamp for rel in aliases)
 
     def _survival_record(self, reason, count, ids, before, after, budget, projected, notice, *, shortened=True,
-                         warn_user=True, summary_failure: str = "", fit_cause: str = "", attempt: int = 1) -> None:
+                         warn_user=True, summary_failure: str = "", fit_cause: str = "", attempt: Optional[int] = None) -> None:
         """Log the fit, update the doctor counter and warn the user once per conversation."""
         # Evidence travels with this pass, independent of its final status or the engine-wide budget.
         summary_failed = bool(summary_failure)
@@ -994,7 +1010,7 @@ class SurvivalFitMixin:
         if shortened:
             line = ("LCM survival fit applied (reason=%s, conversation=%s, dropped_rows=%d, store_ids=%s..%s, "
                     "uncovered_rows=%s, projected=%s, tokens=%d->%d, budget=%d)")
-            if attempt > 1:
+            if attempt is not None:
                 line += f" attempt={attempt}"
             logger.log(
                 logging.INFO if reason.startswith("exit_fit:") else logging.WARNING,
@@ -1065,16 +1081,16 @@ class SurvivalFitMixin:
 
     def _apply_survival_fit(self, result, plan: FitPlan, before: int, budget: int, reason: str, *,
                             after_exception: bool, persisted: bool, exit_fit: bool,
-                            summary_failure: str = "", fit_cause: str = "", attempt: int = 1):
+                            summary_failure: str = "", fit_cause: str = "", attempt: Optional[int] = None):
         """Apply the selected fit's diagnostics, cursor updates and carrier registration."""
         fitted, count, ids, projected, notice = plan.fitted, plan.count, plan.ids, plan.projected, plan.notice
         emergency = plan.emergency
         evidence = {"summary_failure": summary_failure, "fit_cause": fit_cause} if summary_failure or fit_cause else {}
-        if attempt > 1:
+        if attempt is not None:
             evidence["attempt"] = attempt
         after = self._survival_measure(fitted)
-        if after >= before and not (attempt > 1 and len(fitted) < len(result)):
-            if attempt > 1 and before <= budget:
+        if after >= before and not (attempt is not None and len(fitted) < len(result)):
+            if attempt is not None and before <= budget:
                 return result
             logger.warning("LCM survival fit could not shorten the list (before=%d, budget=%d, reason=%s)",
                            before, budget, reason)

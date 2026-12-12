@@ -3,11 +3,14 @@
 import hashlib
 import json
 import re
+import sqlite3
 from collections import Counter
 from copy import deepcopy
 
 import pytest
 
+from hermes_lcm.dag import SummaryNode
+from hermes_lcm.engine import _summary_part_text
 from hermes_lcm.tools import lcm_load_session
 from tests.harness.engine import engine_context, stored_rows
 from tests.harness.messages import assistant, call, prose, tool, user
@@ -143,25 +146,149 @@ def test_first_attempt_matches_base(tmp_path, parallel, expected):
         assert fingerprint == expected
 
 
-@pytest.mark.parametrize("reset", ["new_row", "normal_call"])
-def test_recovery_restarts_after_progress(tmp_path, reset, monkeypatch, caplog):
+def test_first_attempt_with_summary_prefix_matches_base(tmp_path, monkeypatch):
     with engine_context(tmp_path, window=WINDOW) as engine:
+        source_id = engine._store.append(engine._session_id, user("Earlier work."), conversation_id=engine._conversation_id)
+        node_id = engine._dag.add_node(SummaryNode(
+            session_id=engine._session_id, summary="Earlier work is done.", token_count=5,
+            source_ids=[source_id], expand_hint="earlier work",
+        ))
+        summary = user(_summary_part_text(engine._dag.get_node(node_id)))
+        view = _view(chars=6_000)
+        view[1:1] = [summary, *_stamp([user(prose(70_000, seed=903)), assistant("Previous reply.")], start=-2)]
+        monkeypatch.setattr(engine, "_compress_impl", lambda messages, **kwargs: messages)
+        engine.ingest([view[0], *view[2:]])
+        assert engine._survival_scaffold(summary, {})
+        observed = engine._survival_measure(view) + TOOLS
+        budget = engine._survival_fit_budget(view, observed, observed, int(engine.threshold_tokens * .95))
+        out = _recover(engine, view)
+        assert out[1]["content"] == summary["content"]
+        assert engine._survival_measure(out) <= budget
+        serialized = PAYLOAD_REF.sub(r"payload_\1.json", json.dumps(out, sort_keys=True))
+        assert hashlib.sha256(serialized.encode()).hexdigest() == "ac9c2e9e418003a5209e84913cfbcad1d9d05d8d4c1f2735ca27c9d91fd19ec2"
+
+
+def _fit_attempts(engine, monkeypatch):
+    attempts = []
+    original = engine._survival_fit_args
+
+    def trace(*args, **kwargs):
+        attempts.append(kwargs.get("attempt") or 1)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(engine, "_survival_fit_args", trace)
+    return attempts
+
+
+def test_normal_call_spends_the_second_attempt(tmp_path, monkeypatch):
+    with engine_context(tmp_path, window=WINDOW) as engine:
+        attempts = _fit_attempts(engine, monkeypatch)
+        first = _recover(engine, _view())
+        second = engine.compress(deepcopy(first), current_tokens=engine._survival_measure(first) + TOOLS)
+        third = _recover(engine, second)
+        assert attempts == [1, 2, 3]
+        assert engine._survival_measure(second[1:]) <= engine._survival_measure(first[1:]) // 2
+        assert _positions(third) == _positions(first[:2] + first[-2:])
+
+
+@pytest.mark.parametrize("growth", ["stored", "incoming", "locked", "same_length"])
+def test_recovery_restarts_after_progress(tmp_path, growth, monkeypatch):
+    with engine_context(tmp_path, window=WINDOW) as engine:
+        attempts = _fit_attempts(engine, monkeypatch)
+        second = _attempt_two(engine, _view())
+        extra = _stamp([assistant("Next call", calls=[call("new")]), tool("new", "New result.")], start=100)
+        incoming = [*second, *extra]
+        if growth == "stored":
+            engine.ingest(deepcopy(incoming))
+        elif growth == "locked":
+            def locked(*args, **kwargs):
+                raise sqlite3.OperationalError("database is locked")
+
+            monkeypatch.setattr(engine, "_append_ingest_batch", locked)
+        elif growth == "same_length":
+            incoming = [*second[:-2], *extra]
+        before = len(stored_rows(engine))
+        _recover(engine, incoming)
+        assert attempts == [1, 2, 1]
+        assert len(stored_rows(engine)) == before + (2 if growth in {"incoming", "same_length"} else 0)
+
+
+def test_unreadable_store_cannot_extend_the_count(tmp_path, monkeypatch):
+    with engine_context(tmp_path, window=WINDOW) as engine:
+        first = _recover(engine, _view())
+        seen = []
+        original = engine._survival_fit_args
+
+        def trace(*args, **kwargs):
+            seen.append((args[3], kwargs.get("attempt") or 1))
+            return original(*args, **kwargs)
+
+        monkeypatch.setattr(engine, "_survival_fit_args", trace)
+        with monkeypatch.context() as patch:
+            patch.setattr(engine, "_recovery_store_mark", lambda: None, raising=False)
+            second = engine.compress(deepcopy(first), current_tokens=engine._survival_measure(first) + TOOLS)
+        _recover(engine, second)
+        assert seen == [(True, 1), (True, 1)]
+
+
+def test_manual_compress_leaves_the_count_alone(tmp_path, monkeypatch):
+    with engine_context(tmp_path, window=WINDOW) as engine:
+        first = _recover(engine, _view())
+        attempts = _fit_attempts(engine, monkeypatch)
+        normal_budget = engine._survival_fit_budget(first, 1)
+        assert engine._survival_measure(first) <= normal_budget
+        with monkeypatch.context() as patch:
+            patch.setattr(engine, "_compress_impl", lambda messages, **kwargs: messages)
+            assert engine.compress(deepcopy(first), current_tokens=1, force=True) == first
+        _recover(engine, first)
+        assert attempts == [1, 2]
+
+
+@pytest.mark.parametrize(("session", "boundary", "attempt"), [
+    ("S", "compression", 2),
+    ("child", "compression", 2),
+    ("S", "resume", 1),
+    ("child", "resume", 1),
+])
+def test_recovery_across_session_start(tmp_path, monkeypatch, session, boundary, attempt):
+    with engine_context(tmp_path, window=WINDOW) as engine:
+        attempts = _fit_attempts(engine, monkeypatch)
         rows = _view()
-        second = _attempt_two(engine, rows)
-        assert len(second) < len(rows)
-        if reset == "new_row":
-            extra = _stamp([assistant("The request succeeded.")], start=100)
-            engine.ingest(deepcopy([*second, *extra]))
-            assert stored_rows(engine)[-1]["content"] == extra[0]["content"]
-            second += extra
-        else:
-            with monkeypatch.context() as patch:
-                patch.setattr(engine, "_compress_impl", lambda messages, **kwargs: messages)
-                engine.compress(deepcopy(second), current_tokens=1)
-        caplog.clear()
-        out = _recover(engine, second)
-        assert _positions(out) == _positions(second)
-        assert not any("attempt=2" in rec.message or "attempt=3" in rec.message for rec in caplog.records)
+        first = _recover(engine, rows)
+        engine.on_session_end("S", rows)
+        engine.on_session_start(session, old_session_id="S", conversation_id="S",
+                                boundary_reason=boundary, context_length=WINDOW, platform="cli")
+        _recover(engine, first)
+        assert attempts == [1, attempt]
+
+
+def test_first_attempt_small_steps_fit_and_replay_once(tmp_path, caplog):
+    raw = [{"role": "system", "content": prose(89_000)}, user("Run the probes.")]
+    for i in range(650):
+        key = f"small-{i}"
+        raw.extend([assistant(f"Step {i}", calls=[call(key)]), tool(key, prose(800, seed=i))])
+    rows = _stamp(raw)
+    with engine_context(tmp_path, window=WINDOW) as engine:
+        observed = engine._survival_measure(rows) + TOOLS
+        budget = engine._survival_fit_budget(rows, observed, observed, int(engine.threshold_tokens * .95))
+        first = _recover(engine, rows)
+        assert engine._survival_measure(first) <= budget
+        assert len(first) < len(rows)
+        assert first[1] == rows[1]
+        _assert_groups(first)
+        assert any("LCM survival fit applied" in rec.message and "attempt=1" in rec.message for rec in caplog.records)
+        before = stored_rows(engine)
+        assert len(before) == len(rows)
+        extra = _stamp([assistant("Finished.")], start=2000)
+        engine.ingest(deepcopy([*first, *extra]))
+        assert stored_rows(engine)[:len(before)] == before
+        assert [row["content"] for row in stored_rows(engine)[len(before):]] == ["Finished."]
+
+    last = _stamp([user("Check again.")], start=2001)
+    with engine_context(tmp_path, window=WINDOW) as restarted:
+        restarted.ingest(deepcopy([*first, *extra, *last]))
+        assert stored_rows(restarted)[:len(before)] == before
+        assert [row["content"] for row in stored_rows(restarted)[len(before):]] == ["Finished.", "Check again."]
 
 
 def test_replay_of_cut_view_stores_each_occurrence_once(tmp_path):
@@ -190,20 +317,26 @@ def _dropped(engine, source, fitted):
             if live["message_uid"] in omitted}
 
 
-def test_normal_passes_cover_steps_removed_from_the_prompt(tmp_path, summary_outage):
+def test_normal_passes_cover_steps_removed_from_the_prompt(tmp_path, summary_outage, caplog):
     with engine_context(tmp_path, window=WINDOW) as engine:
         rows = _view()
         second = _attempt_two(engine, rows)
         dropped = _dropped(engine, rows, second)
+        assert second[1]["message_uid"] == rows[1]["message_uid"]
         summary_outage.mode = "healthy"
         engine._summary_circuit_breaker.record_success(engine.summary_model)
         # Move the recovered turn out of the fresh tail and supply a normal leaf's worth of backlog.
         later = [row for i in range(20) for row in (user(f"New turn {i}."), assistant(prose(10_000, seed=i)))]
         view = [*second, *_stamp(later, start=100)]
+        caplog.clear()
         statuses = []
         for _ in range(4):
-            view = engine.compress(view, force=True)
+            view = engine.compress(view, current_tokens=engine._survival_measure(view) + TOOLS)
             statuses.append((engine._last_compression_status, engine._last_compression_noop_reason))
+            assert not engine._retained_stop_hold_active()
+            assert engine._no_progress_hold is None
+        assert "unresolved retained occurrence" not in caplog.text
+        assert any(status == "compacted" for status, _ in statuses), statuses
         coverage = Counter(store_id for node in engine._dag.get_session_nodes(engine._session_id)
                            if node.source_type == "messages" for store_id in node.source_ids)
         assert {store_id: coverage[store_id] for store_id in dropped} == dict.fromkeys(dropped, 1), statuses

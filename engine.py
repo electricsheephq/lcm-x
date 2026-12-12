@@ -4747,6 +4747,7 @@ class LCMEngine(
         state = self._lifecycle.rebind_own_finalized(self._session_id, state.conversation_id)
         if state is None:
             return  # another session holds the row now: nothing written, the frontier unchanged
+        self._recovery_streak = None
         self._session_owner_backoff = None
         self._ledger_count("ledger.emission_boundary_unadopted")
         frontier = int(state.current_frontier_store_id or 0)
@@ -5128,6 +5129,13 @@ class LCMEngine(
             self._log_session_filter_diagnostics()
             return
 
+        if streak := getattr(self, "_recovery_streak", None):
+            # Raw rows stay in the parent. The next attempt checks the new segment.
+            self._recovery_streak = (
+                (conversation_id, 0, *streak[2:])
+                if source_session_id == previous_session_id and conversation_id == streak[0]
+                and self._recovery_store_mark() == streak[1] else None
+            )
         self._apply_session_start_metadata(session_id, kwargs)
         self._bind_lifecycle_state(session_id, conversation_id=conversation_id)
         if session_id != previous_session_id:
@@ -5379,6 +5387,9 @@ class LCMEngine(
                     )
 
     def _on_session_start_unlocked(self, session_id: str, **kwargs) -> None:
+        if kwargs.get("boundary_reason") != "compression" or (
+                kwargs.get("conversation_id") and kwargs["conversation_id"] != self._conversation_id):
+            self._recovery_streak = None
         if not (getattr(self, "_compress_refusal", None) or {}).get("refused"):
             self._compress_refusal = None
         sender_capture.retire(self)

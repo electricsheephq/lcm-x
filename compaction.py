@@ -1011,7 +1011,6 @@ class CompactionMixin:
             if owned and not (getattr(self, "_compress_refusal", None) or {}).get("refused"):
                 self._compress_refusal = None
             self._compaction_inflight += 1
-        recovery_binding, attempt = None, 1
         try:
             self._maybe_reclassify_late_auxiliary_before_compaction_write()
             with self._bypass_compression_binding() as bypassed:
@@ -1023,13 +1022,6 @@ class CompactionMixin:
                             owned = self._claim_compress_owner(caller)
                             if not owned:
                                 return messages
-                    if bypass_cooldown and self._session_id:
-                        recovery_binding = (self._session_id, self._conversation_id, self._pressure_yield_reset_epoch)
-                        previous = getattr(self, "_recovery_streak", None)
-                        if previous and previous[0] == recovery_binding and previous[1] == self._recovery_store_mark():
-                            attempt = previous[2] + 1
-                    else:
-                        self._recovery_streak = None
                     self._pending_after_pass_prompt = None
                     # Clear at foreground pass entry so even an early exit drops deferral for the host's overflow recheck.
                     self._turn_start_defer_mid_turn_id = None
@@ -1056,12 +1048,8 @@ class CompactionMixin:
                     # #1931: store a delegated child's rows before the host rewrites its view.
                     return self._compress_delegate_child_bypassed(messages, current_tokens, focus_topic, force)
             return self._compress_owned(messages, current_tokens, focus_topic, force, bypass_cooldown,
-                                        host_pairs=host_pairs, caller_messages=caller_messages, attempt=attempt)
+                                        host_pairs=host_pairs, caller_messages=caller_messages)
         finally:
-            if recovery_binding and recovery_binding == (
-                    self._session_id, self._conversation_id, self._pressure_yield_reset_epoch):
-                mark = self._recovery_store_mark()
-                self._recovery_streak = (recovery_binding, mark, attempt) if mark is not None else None
             # Keep the store open and the owner held through the pass's finalizers.
             with self._compaction_gate:
                 if owned:
@@ -1075,9 +1063,19 @@ class CompactionMixin:
         except sqlite3.Error:
             return None
 
+    def _recovery_attempt(self, messages, bypass_cooldown):
+        previous = getattr(self, "_recovery_streak", None)
+        same_conversation = previous and previous[0] == self._conversation_id
+        if not self._session_id or not (bypass_cooldown or same_conversation):
+            return None, None
+        mark = self._recovery_store_mark()
+        if same_conversation and mark is not None and mark == previous[1] and len(messages) <= previous[2]:
+            return previous[3] + 1, mark
+        return (1 if bypass_cooldown or mark is None else None), mark
+
     @_uid_recognition_pass
     def _compress_owned(self, messages, current_tokens, focus_topic, force, bypass_cooldown, *,
-                        host_pairs, caller_messages, attempt=1):
+                        host_pairs, caller_messages):
         handle = self._emission_handle
         if handle is not None and handle.session_id == self._session_id:
             self._emission_handle = None
@@ -1100,6 +1098,7 @@ class CompactionMixin:
         if thread_context is not None:
             thread_context.foreground_budget = budget
         returned = None
+        attempt, mark = None, None
         exit_capture = None
         # #2344: the pass maps id() of its own working copies to store ids; those copies die with the pass, so the
         # map must too, or a later ingest can match a reused address and store a carried ignored placeholder.
@@ -1221,6 +1220,8 @@ class CompactionMixin:
                 )
             ):
                 result = messages
+            if not force:
+                attempt, mark = self._recovery_attempt(caller_messages, bypass_cooldown)
             reason = self._survival_fit_reason or str(self._last_compression_status or "unknown")
             def restore_escape_leaves(rows):
                 if not binding_changed() and (omission := getattr(budget, "escape_omission", None)):
@@ -1239,7 +1240,7 @@ class CompactionMixin:
                 return self._survival_fit(messages, candidate, current_tokens,
                     summary_failure=budget.summary_failure if not self._survival_fit_reason else "",
                     fit_cause=self._last_compression_noop_reason if not self._survival_fit_reason else "",
-                    **self._survival_fit_args(messages, current_tokens, reason, bypass_cooldown,
+                    **self._survival_fit_args(messages, current_tokens, reason, bypass_cooldown or attempt is not None,
                                              attempt=attempt,
                                              automatic=not force and not self._compress_forced_overflow
                                              and self._last_compression_status != "error"), **kwargs)
@@ -1341,11 +1342,14 @@ class CompactionMixin:
                 try:
                     self._store.rollback_pending_write()
                     rolled_back = True
+                    if not force and attempt is None:
+                        attempt, mark = self._recovery_attempt(caller_messages, bypass_cooldown)
                     reason = self._survival_fit_reason
                     fitted = self._survival_fit(messages, messages, current_tokens, after_exception=True,
                                                 summary_failure=budget.summary_failure,
                                                 **self._survival_fit_args(messages, current_tokens, reason,
-                                                                          bypass_cooldown, attempt=attempt))
+                                                                          bypass_cooldown or attempt is not None,
+                                                                          attempt=attempt))
                 except Exception:
                     logger.debug("LCM survival fit after a compress exception failed", exc_info=True)
                     fitted = messages
@@ -1391,6 +1395,11 @@ class CompactionMixin:
                     self._ingest_cursor_needs_reconcile = True
                     logger.info("LCM compaction stopped because the session binding changed")
                 else:
+                    if not force:
+                        self._recovery_streak = (
+                            (self._conversation_id, mark, len(returned), attempt)
+                            if mark is not None and attempt is not None and returned is not None else None
+                        )
                     self._last_compress_leaves = (self._hold_conversation_key(), budget.leaves)
                     automatic = not force and not bypass_cooldown and not self._compress_forced_overflow
                     self._compress_forced_overflow = False

@@ -8,8 +8,8 @@
     "why": "Cleared on a new foreground pass, session reset, conversation change, or profile rebind."
   },
   "_recovery_streak": {
-    "lifetime": "session",
-    "why": "Counts rejected requests for one binding until a new message is stored or a regular pass starts."
+    "lifetime": "conversation",
+    "why": "Counts automatic retries for one request across compression boundaries."
   },
   "_survival_counter_write_lost": {
     "lifetime": "process",
