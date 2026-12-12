@@ -1670,6 +1670,7 @@ class CompactionMixin:
                 "conversation_id": self._conversation_id,
                 # Full identities: the multiplicity witness (F4); output_effective is the projection.
                 "input": [self._proof_replay_identity(m, strip_carrier=False) for m in messages],
+                "input_stamps": [self._host_occurrence_metadata(m) for m in messages],  # in memory only (#3513)
                 "output": [self._proof_replay_identity(m, strip_carrier=False) for m in result],
                 "end_consumed": False,
                 "carry_ranges": self._coalesce_compression_carry_ranges(

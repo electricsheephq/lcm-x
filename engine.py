@@ -6453,6 +6453,9 @@ class LCMEngine(
                 ("length_mismatch", lambda: len(messages) == len(proof["input"])),
                 ("identity_mismatch", lambda: [self._proof_replay_identity(m, strip_carrier=False)
                                               for m in messages] == proof["input"]),
+                # A new message can repeat an old text: its own time or id shows it, and only the ordinary path reads those.
+                ("occurrence_mismatch", lambda: proof is not replaced or not any(
+                    self._host_occurrence_changed(m, old) for m, old in zip(messages, proof["input_stamps"], strict=True))),
                 # Last, because it reads the store: the replaced list is stored only where compress() stored it.
                 ("binding_mismatch", lambda: proof is not replaced or replaced_binding_matches()),
             ) if not gate()), "fast")

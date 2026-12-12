@@ -164,6 +164,21 @@ def test_an_end_of_the_same_length_with_another_text_is_stored(make, caplog, cha
     assert not {row["content"] for row in new} - set(stored(engine))
 
 
+def test_a_new_message_with_an_old_text_takes_the_ordinary_path(make, caplog):  # noqa: F811
+    """Same length, same texts, but the last reply is another message: it has its own id and its own time."""
+    engine = make()
+    start(engine, context_length=128_000)
+    view = chat(engine, [], trimmed_turns(12, "first", 1_700_000_000), " ")
+    assert_summary(force(engine, copy.deepcopy(view)))
+    start(engine, boundary_reason="compression", old_session_id=SESSION)
+    old_list, before = held_by_the_agent(view), stored(engine)
+    new = {**old_list[-1], "timestamp": 1_700_090_000, "message_uid": "new-reply"}
+    with caplog.at_level("INFO"):
+        engine.on_session_end(SESSION, copy.deepcopy([*old_list[:-1], new]))
+    assert "as a compaction commit" not in caplog.text
+    assert stored(engine)[new["content"].strip()] == before[new["content"].strip()] + 1
+
+
 def test_a_locked_binding_read_uses_the_bounded_end_and_saves_sidecars(make, monkeypatch):  # noqa: F811
     # A rollback journal lets the writer block the binding SELECT itself.
     monkeypatch.setattr(db_bootstrap, "_execute_wal_conversion_with_lock_retry", lambda conn: None)
