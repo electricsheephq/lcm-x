@@ -177,6 +177,8 @@ def test_held_reply_known_loss_is_covered_as_measured(cell, b1, b2):
     ({"reply {own}": TWICE}, {"deficit_rows": 0}, "B1 reply "),
     ({}, {"deficit_rows": 3}, "B2 deficit_rows"),
     ({}, {"deficit_rows": 1}, "B2 deficit_rows"),
+    ({}, {"deficit_rows": 0}, "B2 deficit_rows"),
+    ({"continue": {"missing": {"0": 1}, "extra": {}}}, {}, "B1 continue"),
     ({}, {"externalized": {"deficit_rows": 1}}, "B2 externalized"),
     ({}, {"surplus_rows": 1}, "B2 surplus_rows"),
     ({}, {"duplicated_keys": 1}, "B2 duplicated_keys"),
