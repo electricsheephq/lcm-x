@@ -69,7 +69,7 @@ jobs:
                   row = json.loads(line); fault = row.get("reply_fault") or {}
                   print("CELL", arm, row["host"], row["cell"], row["verdict"], "depth", fault.get("depth"), "valid", fault.get("valid"),
                         "keys", {k: v for k, v in row.items() if k in ("failed", "failed_bars", "findings", "reason", "numbers")} and
-                        json.dumps({k: row.get(k) for k in ("failed", "failed_bars", "reason") if row.get(k)})[:300])
+                        json.dumps({k: row.get(k) for k in ("failed", "failed_bars", "reason") if row.get(k)})[:9000])
           EOF
 
       - name: Gate (ERROR, or a G-REL-1 FAIL without an open targeted issue)
