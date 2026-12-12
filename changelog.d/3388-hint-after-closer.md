@@ -1,0 +1,1 @@
+- Fix: A summary reply that writes its `Expand for details about:` line below the closing `</lcm-summary>` tag is accepted. Such replies were rejected, so a compaction could end without storing a summary (#3388).
