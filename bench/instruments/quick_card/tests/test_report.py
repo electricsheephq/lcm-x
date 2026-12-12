@@ -175,6 +175,12 @@ def test_refusal_receipt_preserves_detail_and_counts_chains_separately():
         "diff_sides": {"slice_only": 1},
         "rejection_lines": [rejection],
         "details": [{"hidden_in_slice": 7, "line": detail}],
+        "chains": [{"reason": "host_unit_split", "leaves": 8, "details": [{
+            "tried": "30:tool_group,29:unequal,+2more",
+            "consumed": None, "slice": None, "diff_side": "slice_only",
+        }]}],
+        "unpaired_details": 0,
+        "signature_chains": 0, "signature_leaves": 0,
     }
 
 
@@ -195,8 +201,9 @@ def test_refusal_receipt_tolerates_missing_fields():
      "Restart clearing · host (min_chars=200, keep_recent_tools=2)"),
     ("kit", {}, "Restart clearing · kit"),
 ])
-def test_table_shows_smoke_limits_and_unbuilt_cells(clearing, limits, clearing_line):
-    rendered = table({
+@pytest.mark.parametrize("end_basis", ["summary headers", "all leaves"])
+def test_table_shows_smoke_limits_and_unbuilt_cells(clearing, limits, clearing_line, end_basis):
+    card = {
         "mode": "SMOKE",
         "config": "default",
         "restart_clearing": clearing,
@@ -222,7 +229,8 @@ def test_table_shows_smoke_limits_and_unbuilt_cells(clearing, limits, clearing_l
         "promotion_shares": promotion_shares({}),
         "passes_to_reach_target": None,
         "target_in_one_pass": False,
-    })
+    }
+    rendered = table(card)
     assert clearing_line in rendered.splitlines()
     assert "waits, calls per pass and target in one pass are smoke figures" in rendered
     assert "database_path=lcm.db" in rendered
@@ -234,6 +242,17 @@ def test_table_shows_smoke_limits_and_unbuilt_cells(clearing, limits, clearing_l
     assert "| Used correctly | empty on a quick run |" in rendered
     assert "| Any harness | empty in version 1 |" in rendered
     assert "shipped defaults, except embeddings_enabled=False" in rendered
+    card["scenario"].update(shape="kit")
+    windows = card["scenario"]["store_windows"]
+    windows[-1]["reach"] = {"basis": "summary headers", "out_of_reach": 2}
+    windows.append(compare_store([], []) | {"window": "scored turns end", "reach": {"basis": end_basis, "out_of_reach": 1}})
+    summary = report.summarize_reach(windows)
+    assert summary == {"end": 1, "end_basis": end_basis, "max": 2, "max_basis": "summary headers"}
+    new = table(card | {"config": "default-no-prep", "reach_summary": summary})
+    assert ("| At shipped defaults | shipped defaults, except embeddings_enabled=False, database_path=lcm.db, "
+            "LCM_BACKGROUND_LEAF_PREP_ENABLED=0 |") in new
+    assert (f"Kept in reach · out of reach at end 1 ({end_basis}), max 2 (summary headers) "
+            "(seeded windows not measured)") in new
     assert "blocked seconds [0.215]; summary calls [4]; target per pass [no]" in rendered
     assert "target in one pass no; passes to reach target —;" in rendered
     assert "prepared 0, promoted 0, wasted 0; promoted of decided 0/0 (—); promoted of prepared 0/0 (—); rejected leaves none" in rendered

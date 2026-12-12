@@ -23,13 +23,14 @@ from typing import Any
 from bench.instruments.gate_kit.live_rows import build, rt
 from bench.instruments.gate_kit.live_rows.cells import host_turn
 from bench.instruments.gate_kit.live_rows.run import digest, key, pressure
-from bench.instruments.quick_card import overlay, p2, report, scenario
+from bench.instruments.quick_card import cases_3466, overlay, p2, reach, report, scenario
 
 PREP = {
     "LCM_BACKGROUND_LEAF_PREP_ENABLED": "1",
     "LCM_DEPTH_TARGET_RATIO": "0.165",
     "LCM_CONTEXT_THRESHOLD": "0.666",
 }
+ARMS = {"default": {}, "prep": PREP, "default-no-prep": {"LCM_BACKGROUND_LEAF_PREP_ENABLED": "0"}}
 SMOKE_GUARDS = {"LCM_BACKGROUND_LEAF_PREP_MAX_CALLS": "64", "LCM_SUMMARY_SPEND_MAX_CALLS": "96"}
 KIT_OVERRIDES = ("database_path", "embeddings_enabled", "large_output_externalization_path")
 REAL_PASS = ("leaf_passes", "condensation_passes", "prepared_promoted")
@@ -117,17 +118,17 @@ class CompactionLogs(logging.Handler):
     def __init__(self):
         super().__init__(logging.INFO)
         self.spend_refusals = 0
-        self.rejections = []
-        self.details = []
+        self.in_place_boundaries = 0
+        self.refusal_lines = []
 
     def emit(self, record):
         message = record.getMessage()
         if message.startswith("LCM summary spend guard active; skipping LLM summarization"):
             self.spend_refusals += 1
-        elif message.startswith("LCM prepared leaf promotion rejected: "):
-            self.rejections.append(message)
-        elif message.startswith("LCM prepared leaf refusal detail: "):
-            self.details.append(message)
+        elif message.startswith((reach.REJECTION, reach.DETAIL)):
+            self.refusal_lines.append(message)
+        elif message.startswith("LCM in-place compression boundary kept"):
+            self.in_place_boundaries += 1
 
     def preparation_receipt(self):
         def fields(line):
@@ -137,14 +138,17 @@ class CompactionLogs(logging.Handler):
             return int(value) if value.isascii() and value.isdecimal() else None
 
         reasons, leaves, tried, diff_sides = Counter(), Counter(), Counter(), Counter()
-        for line in self.rejections:
+        rejections = [line for line in self.refusal_lines if line.startswith(reach.REJECTION)]
+        for line in rejections:
             values = fields(line)
             reason = values.get("reason", "unknown")
             reasons[reason] += 1
             if (count := number(values.get("leaves", ""))) is not None:
                 leaves[reason] += count
         details = []
-        for line in self.details:
+        for line in self.refusal_lines:
+            if not line.startswith(reach.DETAIL):
+                continue
             values = fields(line)
             for entry in values.get("tried", "").split(","):
                 _, sep, verdict = entry.partition(":")
@@ -159,7 +163,7 @@ class CompactionLogs(logging.Handler):
         return {
             "chains_by_reason": dict(reasons), "leaves_by_reason": dict(leaves),
             "tried_verdicts": dict(tried), "diff_sides": dict(diff_sides),
-            "rejection_lines": self.rejections, "details": details,
+            "rejection_lines": rejections, "details": details, **reach.pair_chains(self.refusal_lines),
         }
 
 
@@ -299,11 +303,18 @@ def replay_restart(engine_module, config, kit, home, view, args, windows, *, pha
     db = home.parent / "lcm.db"
     view, screenshot_rows = scenario.restart_view(
         kit, view, shape_name=args.shape, screenshot_turns=args.screenshot_turns, form=args.restart_form,
+        id_mode=getattr(args, "id_mode", None),
     )
     for row in screenshot_rows:
         pair = screenshot_store_ids(db, row["call_id"])
         row["original_store_id"] = next((row_id for row_id, role in pair if role == "tool"), None)
     if previous_engine is not None:
+        if getattr(args, "in_place_boundary", False):
+            target = kit["target"]
+            sid = target["session_id"]
+            previous_engine.on_session_start(
+                sid, old_session_id=sid, boundary_reason="compression", conversation_id=target["conversation_id"],
+            )
         previous_engine.shutdown()
     dropped = drop_row(db, kit["target"]["conversation_id"]) if inject else None
     engine = rt.engine(engine_module, config, kit, home)
@@ -324,7 +335,7 @@ def replay_restart(engine_module, config, kit, home, view, args, windows, *, pha
         if args.restart_form != "kit":
             details["form"] = args.restart_form  # windows without a form used the kit's restart form
         windows.record(name, current, phase=window_phase or phase, after_turn=after_turn,
-                       screenshot_rows=screenshot_rows, **details)
+                       screenshot_rows=screenshot_rows, view=view, **details)
     except BaseException:
         engine.shutdown()
         raise
@@ -339,6 +350,8 @@ def build_session(engine_module, config, kit, home, args, leaf_prep, turns, warm
 
     rt.host_state_db(home, [kit["target"]["session_id"]])
     view = [dict(scenario.SYSTEM_ROW)] if args.leading_system else []
+    if view and getattr(args, "id_mode", None):
+        view[0]["message_uid"] = "quick-card-system"
     engine, dropped = rt.engine(engine_module, config, kit, home), None
     inject_at_restart = args.inject == "drop-row-at-restart"
     try:
@@ -351,12 +364,12 @@ def build_session(engine_module, config, kit, home, args, leaf_prep, turns, warm
                 dropped = change_user_row(db, kit["target"]["conversation_id"], second_warmup_user)
             current = rt.stored_identity(db)
             if number == 1:
-                windows.record("first warm-up ingest", current)
+                windows.record("first warm-up ingest", current, view=view)
             restarting = number in args.restart_after
             if restarting or number == warmup:
-                windows.record(f"warm-up through turn {number}", current)
+                windows.record(f"warm-up through turn {number}", current, view=view)
             else:
-                windows.record(f"warm-up turn {number}", current)
+                windows.record(f"warm-up turn {number}", current, view=view)
             if number == 1 and args.inject == "drop-row-in-warmup":
                 dropped = drop_row(db, kit["target"]["conversation_id"])
             if restarting:
@@ -386,6 +399,11 @@ def build_in_subprocess(args, out):
     if args.inject in {"drop-row-in-warmup", "change-warmup-row"}:
         command.extend(("--inject", args.inject))
     command.extend(shape_argv(args))
+    if id_mode := getattr(args, "id_mode", None):
+        command.extend(("--id-mode", id_mode))
+    if (getattr(args, "in_place_boundary", False) and args.shape != "kit"
+            and any(turn <= scenario.WARMUP_TURNS for turn in args.restart_after)):
+        command.append("--in-place-boundary")
     command.extend(("--restart-clearing", args.restart_clearing))
     if args.smoke:
         command.extend(("--smoke", "--stand-in-floor", str(args.stand_in_floor)))
@@ -417,7 +435,9 @@ def run(args, shadow=None) -> dict[str, Any]:
     handoff = build_in_subprocess(args, out) if args.build_tree is not None else None
     if handoff is None:
         out.mkdir(parents=True)
-    arm = dict(PREP) if args.config == "prep" else {}
+    arm = dict(ARMS[args.config])
+    if args.id_mode:
+        arm["LCM_HOST_MESSAGE_UID"] = cases_3466.ID_MODES[args.id_mode]
     seeded = args.shape == "kit"
     warmup = 0 if seeded else scenario.WARMUP_TURNS
     smoke_env = smoke_guards(warmup + args.turns if args.turns_given else None) if args.smoke else {}
@@ -445,14 +465,18 @@ def run(args, shadow=None) -> dict[str, Any]:
         smoke_settings = {"floor_s": args.stand_in_floor, "rate_tps": 1e9}
         rt.aux.configure(**smoke_settings)
     db = out / "lcm.db"
+    measure = None
+    if engine_module is not None:
+        header_re = import_module("hermes_lcm.summary_prefix")._LCM_SUMMARY_PART_HEADER_RE
+        measure = partial(reach.measure, db, kit["target"]["conversation_id"], header_re=header_re)
     config = rt.config_for(config_module, db)
     logs = CompactionLogs()
     logging.getLogger("hermes_lcm").addHandler(logs)
     turns = iter(scenario.turns(
         kit, warmup + args.turns, screenshot_turns=args.screenshot_turns, screenshot_chars=args.screenshot_chars,
-        same_reply=args.same_reply,
+        same_reply=args.same_reply, id_mode=args.id_mode,
     ))
-    windows = report.StoreWindows()
+    windows = report.StoreWindows(measure=measure)
     if handoff is None:
         engine, view, generated, dropped = build_session(
             engine_module, config, kit, home, args, leaf_prep, turns, warmup, windows, shadow,
@@ -464,6 +488,7 @@ def run(args, shadow=None) -> dict[str, Any]:
                 "generated": generated, "injected_store_id": dropped,
                 "before_shutdown": [(row_id, value.hex()) for row_id, value in windows.previous],
                 "build_seconds": time.monotonic() - started,
+                **({"in_place_boundaries": logs.in_place_boundaries} if args.in_place_boundary else {}),
                 **({"p2_observations": shadow.state()} if shadow else {}),
             }
         build_commit, build_tree = commit, tree_identity
@@ -476,6 +501,7 @@ def run(args, shadow=None) -> dict[str, Any]:
         generated = handoff["generated"]
         windows = report.StoreWindows(
             [(row_id, bytes.fromhex(value)) for row_id, value in handoff["before_shutdown"]], handoff["store_windows"],
+            measure=measure,
         )
         for _ in range(warmup):
             next(turns)
@@ -492,7 +518,7 @@ def run(args, shadow=None) -> dict[str, Any]:
     try:
         observe_passes(engine, kit, passes, logs)
         before = rt.stored_identity(db)
-        windows.record("scored turns start", before)
+        windows.record("scored turns start", before, view=view)
         before_keys = scored_row_keys(db)
         starts = start_rows(db, kit, view, copies)
         initial_host_tokens = pressure(kit, view)
@@ -511,7 +537,7 @@ def run(args, shadow=None) -> dict[str, Any]:
                     dropped = drop_row(db, kit["target"]["conversation_id"])
                 elif args.inject == "change-scored-row":
                     dropped = change_user_row(db, kit["target"]["conversation_id"], first_scored_user)
-            windows.record(f"scored turn {scored_turn}", rt.stored_identity(db))
+            windows.record(f"scored turn {scored_turn}", rt.stored_identity(db), view=view)
             if number in args.restart_after and number > warmup:
                 prior = {row_id for row_id, _ in windows.previous}
                 engine, view, _ = replay_restart(
@@ -529,7 +555,8 @@ def run(args, shadow=None) -> dict[str, Any]:
         engine.shutdown()
     prep = leaf_prep.status() if prep_enabled else {}
     after = rt.stored_identity(db)
-    windows.record("scored turns end", after)
+    windows.record("scored turns end", after, view=view)
+    reach_summary = report.summarize_reach(windows.windows)
     store = report.compare_store(before, after) | report.store_damage_totals(windows.windows)
     after_keys = scored_row_keys(db)
     restarts = report.restart_accounting(windows.windows)
@@ -573,11 +600,15 @@ def run(args, shadow=None) -> dict[str, Any]:
         "target_in_one_pass": target_checks[0] if target_checks else None,
         "passes_to_reach_target": next((i for i, reached in enumerate(target_checks, 1) if reached), None),
         "prepared_refusals": logs.preparation_receipt(),
+        **({"reach_summary": reach_summary} if reach_summary else {}),
         "preparation_before_shutdown": prep_before_shutdown,
         "promoted_share": shares["decided"]["share"], "promotion_shares": shares,
         "summary_spend_refusals": logs.spend_refusals, "store": store, "injected_store_id": dropped,
         "max_copies": args.max_copies,
         "wall_seconds": time.monotonic() - started, **shape_fields(args, passes, windows.windows),
+        **({"id_mode": args.id_mode} if args.id_mode else {}),
+        **({"in_place_boundaries": logs.in_place_boundaries + (handoff or {}).get("in_place_boundaries", 0)}
+           if args.id_mode or args.in_place_boundary else {}),
     }
 
 
@@ -586,7 +617,7 @@ def main(argv=None):
     parser.add_argument("--tree", required=True)
     parser.add_argument("--build-tree", help="build on this tree, then cold-bind and score on --tree")
     parser.add_argument("--build-only", action="store_true", help=argparse.SUPPRESS)
-    parser.add_argument("--config", choices=("default", "prep"), required=True)
+    parser.add_argument("--config", choices=ARMS, required=True)
     parser.add_argument("--out", type=Path, required=True, help="new directory for the synthetic store and receipts")
     parser.add_argument("--smoke", action="store_true")
     parser.add_argument("--shape", choices=("aligned", "restart", "kit", *scenario.SCREENSHOT_REPLAY), default="restart")
@@ -613,6 +644,8 @@ def main(argv=None):
                         help="tool-output clearing rules (default host; screenshot shapes require kit)")
     parser.add_argument("--same-reply", action="store_true", help="every final reply reads Done.")
     parser.add_argument("--leading-system", action="store_true", help="the first host view starts with a system row")
+    parser.add_argument("--id-mode", choices=tuple(mode for mode in cases_3466.ID_MODES if mode != "no-ids"))
+    parser.add_argument("--in-place-boundary", action="store_true")
     argv = sys.argv[1:] if argv is None else argv
     args = parser.parse_args(argv)
     if not args.smoke and (args.stand_in_floor is not None or args.soft_seconds is not None):
@@ -643,6 +676,10 @@ def main(argv=None):
         if not all(1 <= turn <= total for turn in args.restart_after):
             parser.error("--restart-after must be within the driven session")
     warm_restart = any(turn <= total - args.turns for turn in args.restart_after)
+    if args.id_mode and args.shape == "kit":
+        parser.error("--id-mode requires a driven shape; kit history has no ids")
+    if args.in_place_boundary and (not args.restart_after or (args.build_only and not warm_restart)):
+        parser.error("--in-place-boundary requires a driven restart")
     if args.inject == "drop-row-at-restart" and args.build_tree is None and not warm_restart:
         parser.error("drop-row-at-restart requires a warm-up restart or --build-tree")
     # A two-tree run hands the form to its build child; the parent's score-start restart uses it.
@@ -711,7 +748,10 @@ def main(argv=None):
         if typed:
             card["p2_overlay"] = typed.result(comparison)
     (args.out / "card.json").write_text(json.dumps(card, indent=2, sort_keys=True) + "\n")
-    (args.out / "card.md").write_text(report.table(card))
+    markdown = report.table(card)
+    if args.id_mode or args.in_place_boundary:
+        markdown += f'Host ids · {args.id_mode or "none"}; in-place boundaries {card["in_place_boundaries"]}\n'
+    (args.out / "card.md").write_text(markdown)
     print(f'{args.out / "card.json"} ({card["wall_seconds"]:.2f} s)')
     return report.exit_code(card)
 
