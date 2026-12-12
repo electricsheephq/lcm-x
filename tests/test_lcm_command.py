@@ -676,6 +676,25 @@ def test_context_pressure_uses_effective_token_trigger(engine, override):
     }
 
 
+@pytest.mark.parametrize(("settings", "window", "used", "fires", "trigger"), [
+    # The README's example of a fixed limit, then a switch to a 128K model.
+    ({"absolute_threshold_tokens": 130_000}, 128_000, 127_000, False, "130,000 tokens (101.6%"),
+    ({"absolute_threshold_tokens": 130_000, "reserve_tokens_floor": 20_000}, 128_000, 110_000, True, "108,000 tokens (84.4%"),
+    ({"absolute_threshold_tokens": 400_000, "max_assembly_tokens": 200_000}, 1_000_000, 250_000, True, "200,000 tokens (20.0%"),
+])
+def test_context_pressure_names_the_limit_that_fires_first(engine, settings, window, used, fires, trigger):
+    for name, value in settings.items():
+        setattr(engine._config, name, value)
+    engine.update_model("gpt-test", window, provider="openai-codex")
+    assert engine.should_compress(used) is fires
+
+    doctor = json.loads(lcm_tools.lcm_doctor({}, engine=engine))
+    pressure = next(check for check in doctor["checks"] if check["check"] == "context_pressure")
+    assert pressure["status"] == "warn"
+    assert f"compaction triggers at {trigger} of the context window)" in pressure["detail"]
+    assert ("set the limit below the window" in pressure["detail"]) is not fires
+
+
 @pytest.mark.parametrize(("window", "first_early_warning"), [
     (4_096, 3_070), (32_768, 24_560), (200_000, 149_900),
     (272_000, 203_864), (400_001, 299_801), (1_000_000, 749_500),

@@ -1556,7 +1556,9 @@ class CompactionMixin:
             refused = ""
             if budget.selected and not budget.leaves and not bypassed and reason != "error":
                 noop_reason = self._last_compression_noop_reason
-                if noop_reason and noop_reason not in reason:
+                # The pass starts with this text. It is false here, because a chunk was chosen.
+                untouched = noop_reason == "no eligible raw backlog outside fresh tail"
+                if noop_reason and noop_reason not in reason and not untouched:
                     refused = f" refused={json.dumps(noop_reason, ensure_ascii=False)}"
             logger.info("LCM compaction stop: reason=%s leaves=%d progress=%s elapsed=%.1fs pre=%.1fs calls=%.1fs "
                         "finalize=%.1fs backlog_tokens=%d%s%s%s%s%s%s", reason, budget.leaves, progress, elapsed,

@@ -7088,10 +7088,14 @@ def lcm_doctor(args: Dict[str, Any], **kwargs) -> str:
         usage_pct = round(used_tokens / engine.context_length * 100, 1) if engine.context_length else 0
         trigger = getattr(engine, "threshold_tokens", 0) or 0
         if trigger > 0:
+            trigger = engine._effective_threshold_tokens(trigger)  # an assembly cap below a fixed limit fires first
             threshold_pct = trigger / engine.context_length * 100
             below_trigger = used_tokens < trigger
             detail = (f"{usage_pct:.1f}% used ({used_tokens:,} tokens), compaction triggers at "
                       f"{trigger:,} tokens ({threshold_pct:.1f}% of the context window)")
+            if trigger >= engine.context_length:
+                below_trigger = False
+                detail += "; set the limit below the window, or the window fills before compaction starts"
         else:
             runtime_threshold = float(getattr(engine, "context_threshold", c.context_threshold))
             threshold_pct = round(runtime_threshold * 100, 1)
