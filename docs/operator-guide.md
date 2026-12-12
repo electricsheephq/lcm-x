@@ -746,9 +746,8 @@ date gets none, and neither does a line under a heading that shows that very day
 a day beside a message number, LCM-X checks it against the stored message and corrects it. A tilde marks
 a day known only from the save time. The year appears only when the summary covers more than one year.
 The setting has an effect only with the coverage line, input stamps and prompt version `4` or `5`:
-without stamps the model never sees a message number. For the same reason a leaf rewritten by level-3
-repair gets no days. Existing summaries keep their text; a merged one gets its days when that repair
-rewrites it.
+without stamps the model never sees a message number. For the same reason a summary
+rewritten by level-3 repair gets no days. Existing summaries keep their text.
 In a store with few messages, an issue number written as `(#12)` can be taken for message 12.
 
 Versions `4` and `5` use their own merge contracts in the first temporal rollup prompt and their level-2
