@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import argparse
-from contextlib import ExitStack, contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager
 import hashlib
 import importlib
 import json
@@ -111,17 +111,6 @@ class HoldRecorder:
                     self.connection_id = recorder.next_id
                 self.hold = None
                 self.scan_hold = None
-                self.release_at = None
-
-            @contextmanager
-            def releasing(self, at):
-                # The plugin's own class can checkpoint after the commit, inside the same call (#1085).
-                # Its statements must not move the end of the hold.
-                self.release_at = at
-                try:
-                    yield
-                finally:
-                    self.release_at = None
 
             def begin_hold(self, start, writer=None, basis="call_entry"):
                 if self.record_holds and self.hold is None:
@@ -131,7 +120,7 @@ class HoldRecorder:
                 hold = self.scan_hold if scan else self.hold
                 if hold is not None:
                     start, writer, basis = hold
-                    end = self.release_at or end or time.monotonic()
+                    end = time.monotonic() if end is None else end
                     row = {"writer": writer, "connection_id": self.connection_id,
                            "database": self.database, "start_basis": basis,
                            "start": start, "end": end,
@@ -151,11 +140,9 @@ class HoldRecorder:
                 text = sql.strip().upper()
                 write = text.startswith(("INSERT", "UPDATE", "DELETE", "REPLACE", "CREATE", "DROP", "ALTER", "REINDEX"))
                 integrity = "'INTEGRITY-CHECK'" in text
-                release = text.startswith(("COMMIT", "END", "ROLLBACK", "RELEASE"))
                 before = time.monotonic()
                 try:
-                    with self.releasing(before) if release else nullcontext():
-                        result = call()
+                    result = call()
                 except sqlite3.Error as exc:
                     if (getattr(exc, "sqlite_errorcode", 0) & 0xff in (5, 6)
                             and (write or text.startswith("BEGIN") or self.hold is not None)):
@@ -181,6 +168,7 @@ class HoldRecorder:
                 if text.startswith("ROLLBACK") and self.scan_hold is not None:
                     self.end_hold("rollback", before, scan=True)
                 if not self.in_transaction:
+                    release = text.startswith(("COMMIT", "END", "ROLLBACK", "RELEASE"))
                     self.end_hold("rollback" if text.startswith("ROLLBACK") else "commit",
                                   before if release else after)
                 return result
@@ -221,8 +209,7 @@ class HoldRecorder:
 
             def commit(self):
                 end = time.monotonic()
-                with self.releasing(end):
-                    result = super().commit()
+                result = super().commit()
                 self.end_hold("commit", end)
                 return result
 
@@ -242,8 +229,7 @@ class HoldRecorder:
                 # sqlite3's C context manager bypasses overridden commit/rollback.
                 end = time.monotonic()
                 try:
-                    with self.releasing(end):
-                        result = super().__exit__(kind, value, traceback)
+                    result = super().__exit__(kind, value, traceback)
                 except BaseException:
                     self.end_hold("rollback", end)
                     raise

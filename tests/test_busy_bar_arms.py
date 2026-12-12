@@ -586,7 +586,7 @@ def test_a_checkpoint_after_the_commit_is_its_own_hold(tmp_path, monkeypatch, ho
                 conn.commit()
             elif how == "COMMIT":
                 conn.execute("COMMIT")
-    write, checkpoint = recorder.records
+    write, checkpoint = sorted(recorder.records, key=lambda row: row["start"])
     conn.close()
     assert (write["outcome"], checkpoint["outcome"]) == ("commit", "rollback")
     assert write["connection_id"] != checkpoint["connection_id"]

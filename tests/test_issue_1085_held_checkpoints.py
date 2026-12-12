@@ -234,8 +234,7 @@ def test_a_store_that_was_moved_away_is_not_created_again(tmp_path, affected):
     path = tmp_path / "lcm.db"
     with closing(writer(path)) as conn:
         path.rename(tmp_path / "moved.db")
-        with pytest.raises(sqlite3.OperationalError, match="unable to open"):
-            bootstrap.held_checkpoint(conn)
+        bootstrap.held_checkpoint(conn)
         assert not path.exists()
 
 

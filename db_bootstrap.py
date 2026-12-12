@@ -18,7 +18,6 @@ import threading
 import time
 import uuid
 from contextlib import closing, contextmanager
-from pathlib import Path
 from typing import Iterable, Sequence
 
 from .config import _parse_bool_env, lcm_env_get, sqlite_mmap_size
@@ -227,13 +226,10 @@ def held_checkpoint(conn: sqlite3.Connection, wait: float = 0.2, mode: str = "PA
         conn.execute(f"PRAGMA wal_checkpoint({mode})")
         return
     path = getattr(conn, "_lcm_path", "")
-    if conn.in_transaction or not path:
+    if conn.in_transaction or not os.path.exists(path):  # a store that was moved away is not created again
         return
-
-    def private() -> sqlite3.Connection:  # mode=rw: never creates a file where the store used to be
-        return sqlite3.connect(f"{Path(path).as_uri()}?mode=rw", uri=True, timeout=wait, isolation_level=None)
-
-    with closing(private()) as holder, closing(private()) as checkpointer:
+    options = {"timeout": wait, "isolation_level": None}
+    with closing(sqlite3.connect(path, **options)) as holder, closing(sqlite3.connect(path, **options)) as checkpointer:
         holder.execute("PRAGMA wal_autocheckpoint=0")
         holder.execute("BEGIN IMMEDIATE")
         try:
