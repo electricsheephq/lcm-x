@@ -5159,17 +5159,15 @@ class LCMEngine(
         self._compression_boundary_ingest_pending = can_reassign
         self._compression_boundary_active_placeholder_digest_budget = boundary_placeholder_budget
         self._compression_boundary_active_placeholder_digest_ordinals = boundary_placeholder_ordinals
-        child_record = self._replay_snapshot_metadata_key(_COMPACTION_COMMIT_PROOF_METADATA_PREFIX, session_id)
         if (
             can_reassign
             and commit_proof
             and commit_proof.get("session_id") == source_session_id
             and commit_proof.get("conversation_id") == self._conversation_id
             # The gateway's /compress sends this start before the end; it has stored the list by then (#3506, #3513).
-            # A child with a record was made by another agent's compaction: Hermes dropped this engine's.
-            and (commit_proof.get("end_consumed") or (
-                self._compress_commit_call == self._compress_calls
-                and not self._store.read_metadata_json_many([child_record]).get(child_record)))
+            # With ``session_db`` Hermes moves this engine onto a child of another agent, and drops its own compaction.
+            and (commit_proof.get("end_consumed")
+                 or (self._compress_commit_call == self._compress_calls and "session_db" not in kwargs))
             and not self._ingest_cursor_needs_reconcile
             and self._ingest_cursor == len(commit_proof.get("output") or ())
         ):

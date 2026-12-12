@@ -157,6 +157,11 @@ def test_an_end_of_the_same_length_with_another_text_is_stored(make, caplog, cha
     assert not {row["content"] for row in new} - set(stored(engine))
 
 
+def adopt(engine, child):
+    """Hermes moves an agent onto a child that another agent made (``_adopt_live_compression_child``)."""
+    start(engine, child, boundary_reason="compression", old_session_id=SESSION, session_db=object())
+
+
 @pytest.mark.parametrize("order", ["gateway", "automatic"])
 def test_a_dropped_compaction_does_not_claim_a_child_of_another_agent(make, order):  # noqa: F811
     """Two agents on one chat: Hermes dropped this one's compaction, and the other one's made the new session."""
@@ -167,10 +172,32 @@ def test_a_dropped_compaction_does_not_claim_a_child_of_another_agent(make, orde
     start(other)
     view = chat(other, view, trimmed_turns(2, "later", 1_700_100_000))
     child = compress(other, view, SESSION, "s2", order)
-    start(engine, "s2", boundary_reason="compression", old_session_id=SESSION)
+    adopt(engine, "s2")
     last = trimmed_turns(1, "last", 1_700_900_000)
     chat(engine, child, last)
     assert stored(engine) == Counter(row["content"] for row in [*view, *last])
+
+
+@pytest.mark.parametrize("order", ["gateway", "automatic"])
+def test_the_other_agent_adopts_before_the_winner_is_told(make, order):  # noqa: F811
+    """The new session is visible in Hermes before the agent that made it gets its start call."""
+    loser, winner = make(), make()
+    start(loser, context_length=128_000)
+    view = chat(loser, [], trimmed_turns(12, "first", 1_700_000_000), typed=" ")
+    assert_summary(force(loser, copy.deepcopy(view)))
+    start(winner)
+    view = chat(winner, view, trimmed_turns(2, "later", 1_700_100_000), typed=" ")
+    result, old_list = force(winner, copy.deepcopy(view)), copy.deepcopy(held_by_the_agent(view))
+    assert_summary(result)
+    if order == "automatic":
+        winner.on_session_end(SESSION, old_list)
+    adopt(loser, "s2")
+    start(winner, "s2", boundary_reason="compression", old_session_id=SESSION)
+    if order == "gateway":
+        winner.on_session_end(SESSION, old_list)
+    last = trimmed_turns(1, "last", 1_700_900_000)
+    chat(winner, committed(result, "s2"), last)
+    assert stored(winner) == Counter(row["content"] for row in [*view, *last])
 
 
 @pytest.mark.parametrize("restart", [False, True], ids=["same-engine", "new-engine"])

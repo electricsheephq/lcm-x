@@ -1,5 +1,6 @@
 """Drive the real Hermes gateway /compress callbacks with LCM-X: no agent loaded, and a loaded one."""
 
+import json
 from pathlib import Path
 import subprocess
 import textwrap
@@ -178,3 +179,50 @@ def test_real_gateway_compress(tmp_path, agent):
     if completed.returncode == 77:
         pytest.skip(completed.stdout.strip())
     assert completed.returncode == 0, completed.stdout + completed.stderr
+
+
+_START_CALLS = textwrap.dedent(
+    """
+    import json
+    from types import SimpleNamespace
+
+    from agent import conversation_compression as host
+
+    calls = []
+    engine = SimpleNamespace(on_session_start=lambda session, **kwargs: calls.append([session, sorted(kwargs)]))
+
+    class Sessions:
+        def get_compression_tip(self, session):
+            return "s2"
+
+        def get_session(self, session):
+            return {"ended_at": None, "system_prompt": None}
+
+        def get_messages_as_conversation(self, session):
+            return [{"role": "user", "content": "hi"}]
+
+    agent = SimpleNamespace(context_compressor=engine, session_id="s1", platform="cli", _gateway_session_key="c1",
+                            _memory_manager=None)
+    host._notify_context_engine_compression_complete(agent, new_session_id="s2", old_session_id="s1")
+    assert host._adopt_live_compression_child(agent, Sessions(), "s1")
+    print(json.dumps(calls))
+    """
+)
+
+
+def test_only_the_adopting_agent_gets_a_session_db(tmp_path):
+    """The engine tells its own compaction from another agent's by this argument (``_continue_compression_boundary``)."""
+    host = _hermes_python()
+    if host is None:
+        pytest.skip("no real Hermes runtime available")
+    python, source = host
+    completed = subprocess.run(
+        [python, "-B", "-c", _START_CALLS], cwd=source or None, capture_output=True, text=True, timeout=60, check=False,
+        env={"HOME": str(tmp_path), "PATH": "/usr/bin:/bin", "HERMES_HOME": str(tmp_path), "TMPDIR": str(tmp_path),
+             "HERMES_DISABLE_LAZY_INSTALLS": "1"},
+    )
+    assert completed.returncode == 0, completed.stdout + completed.stderr
+    (own, own_args), (adopted, adopted_args) = json.loads(completed.stdout.strip().splitlines()[-1])
+    assert own == adopted == "s2"
+    assert {"boundary_reason", "old_session_id"} <= set(own_args) & set(adopted_args)
+    assert "session_db" in adopted_args and "session_db" not in own_args
