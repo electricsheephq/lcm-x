@@ -205,6 +205,7 @@ def test_hint_after_closer_accepted(inside, after, newline, body, tags):
     pytest.param(f"{OPEN}\n{LINES}\n{CLOSE}\nExtra text.\n{HINT}", "text_after_closer", id="text-before"),
     pytest.param(f"{OPEN}\n{LINES}\n{CLOSE}\n{HINT}\nExtra text.", "text_after_closer", id="text-after"),
     pytest.param(f"{OPEN}\n{LINES}\n{CLOSE}\n{HINT}\n{HINT}", "text_after_closer", id="two-hints"),
+    pytest.param(f"{OPEN}\n{LINES}\n{CLOSE}\n{HINT} and {OPEN}", "text_after_closer", id="opener-in-hint"),
     pytest.param(f"{OPEN}\n{LINES}\nThe example showed `{CLOSE}`.\n{CLOSE}\n{HINT}",
                  "text_after_closer", id="quoted-closer"),
     pytest.param(f"{OPEN}\n{LINES}\n</summary>\n{HINT}", "summary_tag", id="summary-closer"),

@@ -697,7 +697,7 @@ def _check_summary_contract(
     if not stripped.endswith(closing_tag) and stripped.count(closing_tag) == 1:
         before, _, after = stripped.partition(closing_tag)
         hint = after.strip()
-        if len(hint.splitlines()) == 1 and _normalize_expand_hint(hint)[0]:
+        if len(hint.splitlines()) == 1 and opening_tag not in hint and _normalize_expand_hint(hint)[0]:
             stripped = before + closing_tag
             trailing_hint = hint
             tolerated.append("hint_after_closer")
