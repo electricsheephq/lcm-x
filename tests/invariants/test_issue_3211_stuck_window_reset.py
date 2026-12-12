@@ -11,6 +11,8 @@ import pytest
 
 from hermes_lcm import stuck_window
 from hermes_lcm.command import handle_lcm_command
+from hermes_lcm.config import LCMConfig
+from hermes_lcm.engine import LCMEngine
 from hermes_lcm.host_uid_emit import identity_emit_enabled
 from hermes_lcm.stuck_window import _candidate_text
 from tests.invariants import test_issue_2819_escape_memo_eviction as field
@@ -93,6 +95,58 @@ def test_refusal_status_tracks_first_time_and_latest_backlog(tmp_path, summaries
         assert (first["backlog_tokens"], third["backlog_tokens"]) == (first_size, third_size)
     finally:
         engine.shutdown()
+
+
+def test_repeated_compress_on_a_healthy_session_is_not_called_stuck(tmp_path, summaries, lines):
+    engine = LCMEngine(config=LCMConfig(database_path=str(tmp_path / "lcm.db")), hermes_home=str(tmp_path))
+    try:
+        engine.on_session_start("S", platform="cli", context_length=200_000, conversation_id="conv")
+        view = [{"role": "system", "content": "sys"}]
+        for i in range(200):
+            body = " ".join(f"w{i}x{j}" for j in range(60))
+            view += [{"role": "user", "content": f"ask {i} {body}", "timestamp": 100.0 + i},
+                     {"role": "assistant", "content": f"answer {i} {body}"}]
+        engine.ingest(view)
+        view = engine.compress(view, current_tokens=160_000)
+        engine.note_turn_complete()
+        assert len(view) < 40
+        for streak in (1, 2, 3):
+            view = engine.compress(view, force=True)
+            engine.note_turn_complete()
+            record = engine._store.read_metadata_json("stuck_window_candidate:S")
+            assert (record["streak"], record["backlog_tokens"]) == (streak, 0)
+            status = handle_lcm_command("status", engine)
+            assert "compaction stuck:" not in status and COMMAND not in status
+    finally:
+        engine.shutdown()
+
+
+def test_refusal_series_starts_again_after_a_pass_without_one(stalled, lines, monkeypatch):
+    engine, view = stalled
+    first = _metadata(engine, CANDIDATE)
+    with monkeypatch.context() as patch:
+        patch.setattr(engine, "_select_leaf_candidate", lambda *_: ("break", None))
+        engine.compress(view, force=True)
+    assert _metadata(engine, CANDIDATE)["streak"] == 0
+    _, step = _pass(engine, view, lines)
+    assert step["reason"] == LINEAGE
+    again = _metadata(engine, CANDIDATE)
+    assert again["streak"] == 1 and again["first_time"] == again["time"] > first["first_time"]
+
+
+@pytest.mark.parametrize("streak", [1, 3])
+def test_older_record_gives_the_series_start_only_when_it_is_the_first(stalled, lines, streak):
+    engine, view = stalled
+    old = _metadata(engine, CANDIDATE)
+    for field in ("first_time", "backlog_tokens"):
+        old.pop(field, None)
+    old.update(streak=streak, time=1_700_000_000)
+    engine._store.write_metadata_json([CANDIDATE], json.dumps(old))
+    _, step = _pass(engine, view, lines)
+    assert step["reason"] == LINEAGE
+    current = _metadata(engine, CANDIDATE)
+    assert current["streak"] == streak + 1
+    assert current.get("first_time") == (1_700_000_000 if streak == 1 else None)
 
 
 def test_refusal_status_reads_old_record(stalled):

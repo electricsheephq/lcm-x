@@ -141,7 +141,9 @@ def status_lines(engine):
         if _belongs(reset, session, conversation):
             history = ", ".join(item["state"] for item in reset.get("history", []))
             lines.append(f"stuck-window reset: {reset['state']}" + (f"; previous: {history}" if history else ""))
+        # A pass with nothing to compact also ends in this refusal. Only a waiting backlog is stuck.
         if (_belongs(candidate, session, conversation) and candidate["streak"] >= 1
+                and candidate.get("backlog_tokens") != 0
                 and candidate["frontier"] == engine._store_complete_frontier()):
             streak = candidate["streak"]
             unit = "time" if streak == 1 else "times"
