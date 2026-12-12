@@ -1,0 +1,1 @@
+- Changed: LCM-X now also recognises its summary block when the topics stand there only once. A later release will print them once; this one still prints both lines. It makes the step back from that release safe.

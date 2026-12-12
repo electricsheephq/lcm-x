@@ -83,7 +83,7 @@ from .reconcile import (
 from .sanitize import _clean_active_assistant_message, _contains_sensitive_redaction
 from .sqlite_util import PhaseSqlTrace, _is_sqlite_locked_error
 from .store_complete import _UID_COPY_SOURCES, _UID_DROP_INPUT, _UidDropState
-from .summary_prefix import _LCM_SUMMARY_PART_HEADER_RE
+from .summary_prefix import _LCM_SUMMARY_PART_HEADER_RE, _short_summary_part_text, _summary_part_text
 from .survival_fit import _RECOVERY_THRESHOLD_SHARE
 from .tokens import count_message_tokens, count_messages_tokens, count_tokens
 
@@ -4227,8 +4227,6 @@ class CompactionMixin:
         return working, True, bool(resumed), resumed[0] - start if resumed else 0
 
     def _replayed_head_covers_frontier(self, state: _CompressionState) -> bool:
-        from .engine import _summary_part_text
-
         occurrences = getattr(self, "_compress_occurrences", None)
         if not occurrences or not self._emission_proof_matches_binding(
             self._active_emission_proof(), self._emission_binding(),
@@ -4245,10 +4243,14 @@ class CompactionMixin:
                     or entry.kind not in {"summary", "objective"}):
                 return False
             spans.append(separator + entry.generated_span + separator)
-        return all(
-            any(separator + part + separator in span for span in spans)
-            for part in map(_summary_part_text, self._summary_frontier_nodes())
-        )
+        for node in self._summary_frontier_nodes():
+            part = _summary_part_text(node)
+            if any(separator + part + separator in span for span in spans):
+                continue
+            short = _short_summary_part_text(node)
+            if short is None or not any(separator + short + separator in span for span in spans):
+                return False
+        return True
 
     def _finish_without_leaf(
         self, state: _CompressionState, messages: List[Dict[str, Any]],
