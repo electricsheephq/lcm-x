@@ -1,0 +1,1 @@
+- Fix: `/compress` in the CLI, TUI or Desktop no longer stores the chat's earlier replies a second time. It could happen when a message was sent with a space or line break at its end, and always with `compression.in_place: false`.

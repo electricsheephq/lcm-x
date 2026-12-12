@@ -1760,7 +1760,7 @@ class CompactionMixin:
                 **emission_binding,
                 "emissions": copy.deepcopy(emissions),
             }
-            self._compress_commit_proof = proof
+            self._compress_commit_proof, self._compress_commit_call = proof, self._compress_calls
             self._prepare_compress_commit_proof(proof, result)
             if any(d.get("kind") == "recovery" for d in getattr(self, "_pending_emission_candidates", ())):
                 self._identity_anchor_record_recovery(result, emissions, messages)
