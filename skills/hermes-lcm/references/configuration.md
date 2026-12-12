@@ -438,7 +438,7 @@ comma-separated values. Keep their existing source tracking and parsing rules.
 
 Explicit `openai-codex/<model>` summary, fallback, and expansion overrides select
 the Hermes Codex provider when it is registered. For example,
-`LCM_SUMMARY_FALLBACK_MODELS=openai-codex/gpt-5.4-mini` leaves the primary route
+`LCM_SUMMARY_FALLBACK_MODELS=openai-codex/gpt-5.6-luna` leaves the primary route
 unchanged. Existing Hermes Codex authentication is required.
 `custom:openai-codex/<model>` normalizes to that same built-in provider; it does
 not select a separate custom endpoint. Other canonical provider namespaces

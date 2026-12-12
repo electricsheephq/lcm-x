@@ -813,7 +813,7 @@ describes index fallback and timestamp handling.
 
 Explicit `openai-codex/<model>` overrides select the registered Hermes Codex
 provider rather than sending the entire string to the auxiliary task's default
-endpoint. For example, `LCM_SUMMARY_FALLBACK_MODELS=openai-codex/gpt-5.4-mini`
+endpoint. For example, `LCM_SUMMARY_FALLBACK_MODELS=openai-codex/gpt-5.6-luna`
 keeps the primary summary route and tries Codex only after it fails or is rejected.
 Hermes must expose `openai-codex` in its provider registry and have working Codex
 authentication; LCM does not provision credentials. `custom:openai-codex/<model>`
