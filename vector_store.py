@@ -1062,7 +1062,7 @@ class VectorStore:
         the leading ``dim`` components and renormalized before encoding.
         """
         dim = int(profile["dim"])
-        normalized = self._normalized_profile_vector(vec, dim)
+        normalized = VectorStore._normalized_profile_vector(vec, dim)
         if str(profile["dtype"]) == _INT8_DTYPE:
             return (
                 normalized,
