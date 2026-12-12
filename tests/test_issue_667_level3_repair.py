@@ -221,18 +221,24 @@ def test_backup_is_omitted_when_all_groups_are_skipped(engine, monkeypatch):
     assert "backup_path:" not in rendered
 
 
-@pytest.mark.parametrize("first_level", [3, 1], ids=["first-refused", "both-saved"])
-def test_backup_copies_old_texts_before_the_first_save(engine, monkeypatch, first_level):
+@pytest.mark.parametrize("first_outcome", ["skipped", "rolled back", "repaired"])
+def test_backup_copies_old_texts_before_the_first_save(engine, monkeypatch, first_outcome):
     fragment = _deterministic_truncate(LONG_SOURCE, 512)
     nodes = [_node(engine, "s1", 0, fragment, [row]) for row in _rows(engine, "s1", 2)]
     old_texts = {node: engine._dag.get_node(node).summary for node in nodes}
     calls = []
+    commits = []
     backup_at = []
     backup_database = level3_repair.backup_database
+    commit_group = level3_repair._commit_group
 
     def summarize(**_kwargs):
         calls.append(True)
-        return f"Repaired text {len(calls)}.", first_level if len(calls) == 1 else 1
+        return f"Repaired text {len(calls)}.", 3 if first_outcome == "skipped" and len(calls) == 1 else 1
+
+    def commit(*args):
+        commits.append(True)
+        return "changed" if first_outcome == "rolled back" and len(commits) == 1 else commit_group(*args)
 
     def backup(current_engine):
         backup_at.append(len(calls))
@@ -240,11 +246,11 @@ def test_backup_copies_old_texts_before_the_first_save(engine, monkeypatch, firs
 
     monkeypatch.setattr(level3_repair, "summarize_with_escalation", summarize)
     monkeypatch.setattr(level3_repair, "backup_database", backup)
+    monkeypatch.setattr(level3_repair, "_commit_group", commit)
     result = level3_repair.repair_level3_fragments(engine)
 
-    first_outcome = "skipped" if first_level == 3 else "repaired"
     assert [group["outcome"] for group in result["groups"]] == [first_outcome, "repaired"]
-    assert backup_at == [2 if first_level == 3 else 1]
+    assert backup_at == [2 if first_outcome == "skipped" else 1]
     path = result["backup"]["backup_path"]
     assert list(engine.backup_dir().glob("*.sqlite3")) == [path]
     with sqlite3.connect(path) as copy:
@@ -513,15 +519,17 @@ def test_m2_a_group_a_live_condensation_selected_is_rolled_back(engine, monkeypa
     assert "groups_repaired: 1" in rerun and "nodes_repaired: 2" in rerun and "second_scan: flagged_leaves=0" in rerun
 
 
-def test_m3_the_backup_flush_waits_for_an_open_dag_transaction(engine):
+@pytest.mark.parametrize("owner, lock", [("_dag", "_db_lock"), ("_lifecycle", "_lock")])
+def test_m3_the_backup_flush_waits_for_an_open_transaction(engine, owner, lock):
     done = threading.Event()
-    with engine._dag._db_lock:
-        engine._dag.connection.execute("BEGIN IMMEDIATE")
-        engine._dag.connection.execute("INSERT INTO metadata(key, value) VALUES('lcm_667_probe', 'x')")
+    owner = getattr(engine, owner)
+    with getattr(owner, lock):
+        owner.connection.execute("BEGIN IMMEDIATE")
+        owner.connection.execute("INSERT INTO metadata(key, value) VALUES('lcm_667_probe', 'x')")
         flusher = threading.Thread(target=lambda: (flush_engine_connections(engine), done.set()))
         flusher.start()
         assert not done.wait(0.3)  # the flush does not commit the transaction this thread owns
-        engine._dag.connection.rollback()
+        owner.connection.rollback()
     flusher.join(5)
     assert done.is_set()
     assert engine._dag.connection.execute("SELECT 1 FROM metadata WHERE key = 'lcm_667_probe'").fetchone() is None
