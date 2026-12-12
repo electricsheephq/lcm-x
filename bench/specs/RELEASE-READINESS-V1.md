@@ -178,7 +178,8 @@ never wait for it.
    release.yml reads curated notes from the tagged tree, the GA commit may differ from the rc
    tree by EXACTLY the release-notes addition and nothing else — verified mechanically:
    `git diff --name-status rcN..GA` must show ONLY `A` (added) entries under `.github/release-notes/` — modifying or deleting existing notes is not the exception. GA notes =
-   rc notes + gauntlet summary + receipt links.
+   rc notes + gauntlet summary + receipt links. From v0.33.0 a minor's GA attaches its receipts to the release, with
+   local paths removed and a `SHA256SUMS` file.
 
 ## Tiers (from v0.31.0; patch releases from v0.29.1)
 
@@ -233,10 +234,57 @@ not depend on judgment:
   table entry or the import chain) and the selected rows. The output is committed in the
   train's kit at rc1 and at every respin, and quoted in the receipts. The release manager may
   add rows, with a reason. Removing a selected row needs a release-manager decision in the
-  table below.
+  table below, unless "Long rows: compare first" leaves it out.
 - **Review:** changes to the class table or the selector need an independent review, like
   code. A train records the instrument commit it ran the selector from. Until the selector
   merges, the release manager applies these rules by hand and records the same output.
+
+**Long rows: compare first (from v0.32.1).** A long row is one expected to take more than an hour: today D1, D4/D8,
+D7, M1, M2 and M3. The selection above still decides which rows a release needs. These steps decide how much of a
+selected long row has to run. The base is the commit on which the row last ran, or was last compared by these steps,
+so small changes cannot add up unseen.
+
+*Recall rows with an answer model (D4/D8, M2).* The plugin's part of such a row ends when it has returned its rows.
+
+1. Run the retrieval part on the base and on the rc, with the row's own questions and settings. Run it twice on the
+   base (A and A′).
+2. Compare each question. It is the same when its health flags are equal and every returned row is equal, in order, in
+   every field except `timestamp` (the ingest clock) and `score`. A row's `date`, role, source and session are compared.
+3. Read the result from this table:
+
+   | A against A′ | Base against rc | What happens |
+   |---|---|---|
+   | all the same | all the same | The raw verdict is PASS. No answer model is called |
+   | all the same | some questions differ | The answer model answers and grades only those questions, on both versions, and once more on the base as the placebo. Every other question counts as the same result on both versions. The row's bars do not change |
+   | some differ, or a question is missing | any | The comparison proves nothing. The whole row runs |
+
+4. The receipt names both commits, the number of questions and of rows, and the comparison's output.
+
+*D1 and M1* are that comparison already: they call no answer model. Their time goes into embeddings. A version may load
+embeddings that another version computed when the text, the model files and the runtime are the same. The tool then
+re-embeds a seeded sample of calls with the version's own code. If one byte differs, it computes all of them.
+
+*Compaction rows (D7, M3, D2/D3).* Such a row does not run when both of these hold; otherwise it runs:
+
+- No ingest or compress trace in `tests/fixtures/` changed between the base and the rc, and the trace tests pass on
+  the rc.
+- The release manager names each changed product function and why it cannot change what the summary model gets or what
+  a compaction leaves in context. The second reviewer agrees.
+
+*Never left out by these steps:* a row that the release's milestone names, the rows that measure a changed default, the
+L1 checks, the upgrade and rollback roundtrip, the real-host matrix, and D9 to D12.
+
+Until a step's tool is merged, its rows run as before. v0.32.0 is the reason for this rule. Both versions returned the
+same rows for all 2,486 questions of D4/D8, so about two days of answers and grades could not show a difference. And 62
+of D1's 63 hours computed embeddings that both versions share.
+
+**Before a candidate is tagged (from v0.33.0).** Every script that the selected rows need has run once on the previous
+GA on the machine that will run it. The kit log then carries one line, `kit ready`, with the time. On the candidate, the
+short rows that can stop it run before any long row.
+
+**Quick card.** One card of about an hour, on demand for a pull request and once for each rc: the loss and duplicate
+probes, the quick scorecard and, when compaction timing changed, one compaction at real speed. It is for daily work and
+replaces no selected row.
 
 **Conditional promotions.** When D5 uses its integrity-only path (b), or the patch-only
 integrity-only alternative in the release-manager decisions below, D7 and D5-B are promoted
@@ -254,6 +302,7 @@ attribution, so recall returns the wrong historical state. The ingest→D1/D4 pr
 covers this defect class.
 
 **Full tier:** all phases and rows, at least every third minor and at every default flip.
+Its recall rows use the comparison above.
 v0.30.0 runs the full tier. Each rc records elapsed hours and machine-exclusive hours
 separately.
 
