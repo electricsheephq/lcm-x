@@ -111,9 +111,9 @@ def test_a_rotation_takes_only_the_record_of_the_latest_pass(make):  # noqa: F81
     assert engine._compress_commit_proof is None and engine._ingest_cursor_needs_reconcile
 
 
-def continued(make):  # noqa: F811
+def continued(make, **config):  # noqa: F811
     """A chat whose compaction was continued in place and whose old list has not ended yet."""
-    engine = make()
+    engine = make(**config)
     start(engine, context_length=128_000)
     view = chat(engine, [], trimmed_turns(12, "first", 1_700_000_000))
     assert_summary(force(engine, copy.deepcopy(view)))
@@ -136,10 +136,10 @@ def test_a_reset_ends_the_kept_record(make, caplog, by):  # noqa: F811
 
 def test_the_kept_record_does_not_count_for_another_store(make, tmp_path):  # noqa: F811
     """The same ids in another profile, whose store is empty: the end must store its list."""
-    engine, old_list = continued(make)
-    record, other = engine._replaced_list_proof, tmp_path / "other-profile"
-    other.mkdir()
-    engine.on_session_start(SESSION, conversation_id="agent:main:telegram:1", platform="telegram", hermes_home=str(other))
+    engine, old_list = continued(make, database_path="")  # the store follows the profile
+    record = engine._replaced_list_proof
+    start(engine, hermes_home=str(tmp_path / "other-profile"))
+    assert not stored(engine)
     engine._replaced_list_proof = record  # also when something forgot to drop it
     engine.on_session_end(SESSION, copy.deepcopy(old_list))
     assert stored(engine) == Counter(row["content"] for row in old_list)
