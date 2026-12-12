@@ -1958,3 +1958,344 @@ def test_sealed_r4_abstention_only_arm_allows_zero_hits(tmp_path, monkeypatch, r
     arm = next(arm for arm in result["arms"] if (arm["role"], arm["arm"]) == (role, arm_name))
     assert arm["questions"] == 2 and arm["scored_questions"] == 0
     assert arm["cache_hits"] == arm["cache_misses"] == arm["cache_corruptions"] == 0
+
+
+DONOR_BATCHES = [(f"donor {i}", f"partner {i}") for i in range(40)]
+
+
+def donor_driver(tmp_path, monkeypatch):
+    """Run the CLI against two pinned fake products, recording provider calls and arm reads."""
+    cli, launches, vectors, batches, providers, threads = driver(), {}, {}, {}, {}, {}
+    monkeypatch.setattr(cli, "pin", lambda tree: hashlib.sha1(str(tree).encode()).hexdigest())
+    monkeypatch.setenv("LCM_LONGMEMEVAL_FASTEMBED_CACHE", str(tmp_path / "models"))
+
+    def run(command, *, env, stdout, **kwargs):
+        scratch = Path(env["TMPDIR"])
+        run_dir, role, name = scratch.parents[2].name, env["LCM_D1_ROLE"], scratch.name
+        selected = batches.get((run_dir, role), batches.get(run_dir, DONOR_BATCHES))
+        provider = providers.get((run_dir, role, name), BatchFake)()
+        options = {**OPTIONS, "role": role, "product_sha": env["LCM_D1_PRODUCT_SHA"]}
+        readonly = env["LCM_D1_CACHE_MODE"] == "read"
+        launches[run_dir, role, name] = (env, provider.calls)
+        report = {"effective_intra_op_threads": threads.get((run_dir, name), int(env["LCM_D1_ORT_THREADS"]))}
+        Path(env["LCM_D1_THREAD_REPORT"]).write_text(json.dumps(report))
+        try:
+            cache = D1Cache(provider, env[lme.EMBED_CACHE_ENV], options=options, readonly=readonly, env=env)
+            if not readonly:
+                drive(cache, selected[:1] if name == "preembed-aa" else selected)
+            else:
+                vectors[run_dir, role, name] = [cache.embed_documents(batch) for batch in selected]
+                out = Path(command[command.index("--output") + 1])
+                out.mkdir(parents=True)
+                (out / "per_question_checkpoint.jsonl").write_text('{"question_id":"q0"}\n')
+                (out / "embedding-metrics.jsonl").write_text(json.dumps({
+                    "wall_ms": cache.wall_ms, "hits": cache.hits, "misses": cache.misses, "corruptions": cache.corruptions}))
+        except ValueError as exc:
+            stdout.write(str(exc))
+            return {"exit_code": 1, "timed_out": False}
+        return {"exit_code": 0, "timed_out": False}
+
+    def args(name, *, source_base=False):
+        argv = driver_args(tmp_path / name)
+        for i, role in enumerate(("base", "candidate")):
+            if source_base and role == "base":
+                argv[1] = f"base={tmp_path / 'source/base'}"
+                continue
+            tree = tmp_path / name / role
+            tree.mkdir()
+            (tree / "config.py").write_text(f"# {name} {role}\n")
+            argv[2 * i + 1] = f"{role}={tree}"
+        return argv
+
+    monkeypatch.setattr(cli, "run_child", run)
+    return SimpleNamespace(cli=cli, args=args, launches=launches, vectors=vectors, batches=batches,
+                           providers=providers, threads=threads, root=tmp_path)
+
+
+def donor_receipt(fake, name):
+    return json.loads((fake.root / name / "out" / "d1-receipt.json").read_text())
+
+
+@pytest.fixture
+def donor_run(tmp_path, monkeypatch):
+    fake = donor_driver(tmp_path, monkeypatch)
+    assert fake.cli.main([*fake.args("source"), "--build-workers", "2"]) == 0
+    fake.source = tmp_path / "source" / "out"
+    fake.binding = ["--donor", f"candidate={fake.source}:base"]
+    return fake
+
+
+def donor_part_calls(fake):
+    return [batch for (run, role, name), (_, calls) in fake.launches.items()
+            if run == "target" and role == "candidate" and name.startswith("preembed-part-") for batch in calls]
+
+
+def test_donor_same_calls_reuse_bytes_and_receipt(donor_run):
+    fake = donor_run
+    assert fake.cli.main([*fake.args("target"), *fake.binding]) == 0
+    assert not donor_part_calls(fake)
+    receipt = donor_receipt(fake, "target")
+    assert receipt["embedding_reuse"] == {"candidate": {
+        "run_dir": str(fake.source), "role": "base", "product_sha": donor_receipt(fake, "source")["products"]["base"],
+        "receipt_sha256": hashlib.sha256((fake.source / "d1-receipt.json").read_bytes()).hexdigest(),
+        "calls_loaded": 40, "calls_computed": 0, "module_hashes_equal": False}}
+    proof = receipt["partition_proof"]["candidate"]
+    assert proof["sealed"] and len(proof["verify_calls"]) == 32
+    assert len(fake.launches["target", "candidate", "preembed-verify"][1]) == 32
+    assert receipt["aprime_dispatches"]["candidate"] == 0
+    arms = [arm["arm"] for arm in receipt["arms"] if arm["role"] == "candidate"]
+    assert len(arms) == 8
+    for arm in arms:
+        assert fake.vectors["target", "candidate", arm] == fake.vectors["source", "base", arm]
+        assert not fake.launches["target", "candidate", arm][1]
+
+
+def test_donor_one_changed_text_only_computes_its_call(donor_run):
+    fake = donor_run
+    changed = ("changed text", DONOR_BATCHES[3][1])
+    fake.batches["target"] = [*DONOR_BATCHES[:3], changed, *DONOR_BATCHES[4:]]
+    assert fake.cli.main([*fake.args("target"), *fake.binding]) == 0
+    assert donor_part_calls(fake) == [changed]
+    reuse = donor_receipt(fake, "target")["embedding_reuse"]["candidate"]
+    assert (reuse["calls_loaded"], reuse["calls_computed"]) == (39, 1)
+
+
+@pytest.mark.parametrize("reshape", ["rebatched", "reordered"])
+def test_donor_requires_whole_ordered_call(donor_run, reshape):
+    fake = donor_run
+    if reshape == "rebatched":
+        fake.batches["target"] = [a + b for a, b in zip(DONOR_BATCHES[::2], DONOR_BATCHES[1::2])]
+    else:
+        fake.batches["target"] = [batch[::-1] for batch in DONOR_BATCHES]
+    assert fake.cli.main([*fake.args("target"), *fake.binding]) == 0
+    assert donor_part_calls(fake) == fake.batches["target"]
+    reuse = donor_receipt(fake, "target")["embedding_reuse"]["candidate"]
+    assert (reuse["calls_loaded"], reuse["calls_computed"]) == (0, len(fake.batches["target"]))
+
+
+def test_donor_digest_alone_does_not_match(donor_run):
+    fake = donor_run
+    plan = fake.source / "base-preembed-plan-dispatch.jsonl"
+    rows = [json.loads(line) for line in plan.read_text().splitlines()]
+    rows[0]["sent"] += 1
+    plan.write_text("".join(json.dumps(row) + "\n" for row in rows))
+    assert fake.cli.main([*fake.args("target"), *fake.binding]) == 0
+    assert donor_part_calls(fake) == DONOR_BATCHES[:1]
+
+
+def test_donor_reembed_rejects_changed_provider_bytes(donor_run):
+    fake = donor_run
+    fake.providers["target", "candidate", "preembed-verify"] = SaltedFake
+    fake.providers["target", "candidate", "preembed-part-0"] = SaltedFake
+    assert fake.cli.main([*fake.args("target"), *fake.binding]) == 1
+    receipt = donor_receipt(fake, "target")
+    proof = receipt["partition_proof"]["candidate"]
+    assert proof["failure"] == "the verify re-embed differs from the merged cache"
+    assert proof["verify_mismatches"] > 0 and not proof["sealed"]
+    assert not any(arm["role"] == "candidate" for arm in receipt["arms"])
+
+
+@pytest.mark.parametrize("fault", ["payload", "updated_checksum", "missing"])
+def test_donor_row_integrity(donor_run, monkeypatch, fault):
+    fake = donor_run
+    path = fake.source / "base" / "embeddings.sqlite"
+    sealed_record = fake.cli.sealed_record
+
+    def damage_after_admission(*args):
+        record = sealed_record(*args)
+        path.chmod(0o644)
+        text = DONOR_BATCHES[0][0]
+        key = hashlib.sha256((record["identity"] + "\0" + text).encode()).hexdigest()
+        with closing(sqlite3.connect(path)) as db, db:
+            if fault == "missing":
+                db.execute("DELETE FROM entries WHERE key=?", (key,))
+            else:
+                payload, checksum = db.execute("SELECT payload, checksum FROM entries WHERE key=?", (key,)).fetchone()
+                payload = bytes([payload[0] ^ 1]) + payload[1:]
+                if fault == "updated_checksum":
+                    checksum = hashlib.sha256(key.encode() + payload).hexdigest()
+                db.execute("UPDATE entries SET payload=?, checksum=? WHERE key=?", (payload, checksum, key))
+        return record
+
+    monkeypatch.setattr(fake.cli, "sealed_record", damage_after_admission)
+    assert fake.cli.main([*fake.args("target"), *fake.binding]) == 1
+    wanted = "row missing" if fault == "missing" else "row damaged"
+    assert f"D1 donor {wanted} for call 0" in (fake.root / "target/out/candidate-preembed-part-0.log").read_text()
+    assert not donor_part_calls(fake)
+
+
+@pytest.mark.parametrize("fault,reason", [
+    ("manifest", "sealed manifest differs from database"),
+    ("proof", "donor role has no passed partition or load proof"),
+    ("receipt_hash", "sealed receipt manifest hash differs"),
+    ("pin", "sealed identity product_sha differs from pin"),
+    ("missing_receipt", "d1-receipt.json"),
+    ("missing_cache", "sealed cache files missing"),
+    ("missing_manifest", "sealed cache files missing"),
+    ("missing_plan", "donor plan log is missing"),
+    ("packages", "donor runtime differs"),
+    ("model", "donor runtime differs"),
+])
+def test_donor_admission_refuses_before_output(donor_run, monkeypatch, capsys, fault, reason):
+    fake = donor_run
+    source_receipt = fake.source / "d1-receipt.json"
+    manifest = fake.source / "base" / "embeddings.manifest.json"
+    missing = {"missing_receipt": source_receipt, "missing_manifest": manifest,
+               "missing_cache": manifest.with_name("embeddings.sqlite"),
+               "missing_plan": fake.source / "base-preembed-plan-dispatch.jsonl"}
+    if fault == "manifest":
+        data = json.loads(manifest.read_text())
+        data["entries"][0][1] = "0" * 64
+        manifest.chmod(0o644)
+        manifest.write_text(json.dumps(data, separators=(",", ":")))
+    elif fault in missing:
+        # Point at an incomplete copy of the run without deleting any files.
+        import shutil
+        incomplete = fake.root / "incomplete"
+        omitted = missing[fault].name
+        shutil.copytree(fake.source, incomplete, ignore=lambda directory, names: {omitted} & set(names))
+        fake.binding[-1] = f"candidate={incomplete}:base"
+    elif fault == "model":
+        model = fake.root / "models" / "bge-small-en-v1.5" / "model.onnx"
+        model.parent.mkdir(parents=True)
+        model.write_bytes(b"fake staged model")
+    elif fault == "packages":
+        from importlib import metadata
+        version = metadata.version
+        monkeypatch.setattr(metadata, "version", lambda name: "0.fake" if name == "fastembed" else version(name))
+    else:
+        data = donor_receipt(fake, "source")
+        if fault == "proof":
+            data["partition_proof"]["base"]["sealed"] = False
+        elif fault == "pin":
+            data["products"]["base"] = "0" * 40
+        else:
+            data["cache_manifests"]["base"] = "0" * 64
+        source_receipt.write_text(json.dumps(data))
+    with pytest.raises(SystemExit) as exc:
+        fake.cli.main([*fake.args("target"), *fake.binding])
+    assert exc.value.code == 2 and reason in capsys.readouterr().err
+    assert not (fake.root / "target/out").exists()
+    assert not (fake.root / "target/scratch").exists()
+
+
+@pytest.mark.parametrize("extra,reason", [
+    (["--donor", "absent=path:base"], "donor role is not a --product role"),
+    (["--donor", "candidate=path:base"], "one donor binding per role"),
+    (["--sealed-cache", "candidate=path"], "cannot also use --sealed-cache"),
+])
+def test_donor_binding_refuses_before_output(donor_run, capsys, extra, reason):
+    fake = donor_run
+    with pytest.raises(SystemExit) as exc:
+        fake.cli.main([*fake.args("target"), *fake.binding, *extra])
+    assert exc.value.code == 2 and reason in capsys.readouterr().err
+    assert not (fake.root / "target/out").exists()
+
+
+@pytest.mark.parametrize("phase", ["preembed-part-0", "preembed-verify"])
+def test_donor_effective_threads_fail_before_dispatch(donor_run, phase):
+    fake = donor_run
+    fake.threads["target", phase] = 3
+    assert fake.cli.main([*fake.args("target"), *fake.binding]) == 1
+    assert "D1 donor effective ORT threads differ" in (fake.root / f"target/out/candidate-{phase}.log").read_text()
+    assert not fake.launches["target", "candidate", phase][1]
+    assert not donor_receipt(fake, "target")["partition_proof"]["candidate"]["sealed"]
+
+
+@pytest.mark.parametrize("filename,reason", [
+    ("base-preembed-plan-dispatch.jsonl", "donor plan log changed"),
+    ("base/embeddings.manifest.json", "donor manifest changed"),
+    ("d1-receipt.json", "donor receipt changed during admission"),
+])
+def test_donor_admitted_inputs_cannot_change(donor_run, monkeypatch, capsys, filename, reason):
+    fake = donor_run
+    path = fake.source / filename
+
+    def append_space():
+        path.chmod(0o644)
+        path.write_bytes(path.read_bytes().rstrip() + b" \n")
+
+    if filename == "d1-receipt.json":
+        sealed_record = fake.cli.sealed_record
+
+        def change_during_admission(*args):
+            append_space()
+            return sealed_record(*args)
+
+        monkeypatch.setattr(fake.cli, "sealed_record", change_during_admission)
+        with pytest.raises(SystemExit) as exc:
+            fake.cli.main([*fake.args("target"), *fake.binding])
+        assert exc.value.code == 2 and reason in capsys.readouterr().err
+        assert not (fake.root / "target/out").exists()
+    else:
+        run = fake.cli.run_child
+
+        def change_before_build(command, *, env, **kwargs):
+            if "LCM_D1_DONOR" in env:
+                append_space()
+            return run(command, env=env, **kwargs)
+
+        monkeypatch.setattr(fake.cli, "run_child", change_before_build)
+        assert fake.cli.main([*fake.args("target"), *fake.binding]) == 1
+        assert reason in (fake.root / "target/out/candidate-preembed-part-0.log").read_text()
+
+
+def test_donor_multiworker_plan_covers_loaded_and_sent_once(donor_run):
+    fake = donor_run
+    changed = ("new text", DONOR_BATCHES[4][1])
+    # Move whole calls as well, so donor and target call indices no longer match.
+    fake.batches["target", "candidate"] = [changed, *DONOR_BATCHES[:4], *DONOR_BATCHES[5:]]
+    assert fake.cli.main([*fake.args("target", source_base=True), *fake.binding, "--build-workers", "3", "--build-threads", "2",
+                          "--jobs", "2", "--thread-budget", "8",
+                          "--sealed-cache", f"base={fake.source / 'base'}",
+                          "--sealed-receipt", f"base={fake.source / 'd1-receipt.json'}"]) == 0
+    out = fake.root / "target/out"
+    calls = [json.loads(line) for path in out.glob("candidate-preembed-part-*-dispatch.jsonl")
+             for line in path.read_text().splitlines()]
+    assert len(calls) == 40 and {row["call"] for row in calls} == set(range(40))
+    assert [(row["call"], row["sent"]) for row in calls if row["sent"]] == [(0, 2)]
+    assert all(row["sent"] == 0 and row["loaded"] == 2 for row in calls if row["call"] != 0)
+    assert donor_part_calls(fake) == [changed]
+    proof = donor_receipt(fake, "target")["partition_proof"]["candidate"]
+    assert proof["sealed"] and proof["workers"] == 3 and not any(proof["dispatch_compare"].values())
+
+
+def test_donor_proof_rejects_bad_loaded_count(donor_run, monkeypatch):
+    fake = donor_run
+    dispatch = D1Cache._log_dispatch
+
+    def short_log(self, call, keys, *, loaded=False):
+        dispatch(self, call, keys, loaded=loaded)
+        if loaded and call == 0:
+            path = Path(self.dispatch_log)
+            row = json.loads(path.read_text())
+            row["loaded"] -= 1
+            path.write_text(json.dumps(row) + "\n")
+
+    monkeypatch.setattr(D1Cache, "_log_dispatch", short_log)
+    assert fake.cli.main([*fake.args("target"), *fake.binding]) == 1
+    proof = donor_receipt(fake, "target")["partition_proof"]["candidate"]
+    assert proof["failure"] == "the parts' dispatch logs differ from the plan log"
+    assert proof["dispatch_compare"]["count_mismatch"] == 1
+
+
+def test_donor_accepts_passed_sealed_load(donor_run):
+    fake = donor_run
+    loaded = fake.root / "loaded/out"
+    assert fake.cli.main([*fake.args("loaded", source_base=True), "--sealed-cache", f"base={fake.source / 'base'}",
+                          "--sealed-receipt", f"base={fake.source / 'd1-receipt.json'}"]) == 0
+    assert "partition_proof" not in donor_receipt(fake, "loaded")
+    assert fake.cli.main([*fake.args("target"), "--donor", f"candidate={loaded}:base"]) == 0
+    assert donor_receipt(fake, "target")["embedding_reuse"]["candidate"]["calls_loaded"] == 40
+
+
+def test_without_donor_keeps_legacy_build_and_log(donor_run):
+    fake = donor_run
+    assert fake.cli.main(fake.args("target")) == 0
+    receipt = donor_receipt(fake, "target")
+    assert "embedding_reuse" not in receipt and "partition_proof" not in receipt
+    assert all("LCM_D1_DONOR" not in env for env, _ in fake.launches.values())
+    for role in ("base", "candidate"):
+        assert fake.launches["target", role, "preembed"][1] == DONOR_BATCHES
+        log = fake.root / "target/out" / f"{role}-preembed-dispatch.jsonl"
+        assert all(set(json.loads(line)) == {"call", "sent", "keys_sha256"} for line in log.read_text().splitlines())
