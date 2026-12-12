@@ -6477,6 +6477,53 @@ def _lcm_status_embeddings(engine) -> dict[str, Any]:
     return result
 
 
+def _lcm_status_config(engine) -> dict[str, Any]:
+    return {
+        "fresh_tail_count": engine._config.fresh_tail_count,
+        "fresh_tail_max_tokens": engine._config.fresh_tail_max_tokens,
+        "leaf_chunk_tokens": engine._config.leaf_chunk_tokens,
+        "recall_delivery_unit": getattr(engine._config, "recall_delivery_unit", "hits"),
+        "leaf_target_ratio": getattr(
+            engine._config, "leaf_target_ratio", LCMConfig.leaf_target_ratio
+        ),
+        "leaf_target_min_tokens": getattr(
+            engine._config, "leaf_target_min_tokens", LCMConfig.leaf_target_min_tokens
+        ),
+        "leaf_target_max_tokens": getattr(
+            engine._config, "leaf_target_max_tokens", LCMConfig.leaf_target_max_tokens
+        ),
+        "stub_first_exit_target_ratio": getattr(
+            engine._config, "stub_first_exit_target_ratio", LCMConfig.stub_first_exit_target_ratio
+        ),
+        "dynamic_leaf_chunk_enabled": engine._config.dynamic_leaf_chunk_enabled,
+        "dynamic_leaf_chunk_max": engine._config.dynamic_leaf_chunk_max,
+        "cache_friendly_condensation_enabled": engine._config.cache_friendly_condensation_enabled,
+        "cache_friendly_min_debt_groups": engine._config.cache_friendly_min_debt_groups,
+        "deferred_maintenance_enabled": engine._config.deferred_maintenance_enabled,
+        "deferred_maintenance_max_passes": engine._config.deferred_maintenance_max_passes,
+        "critical_budget_pressure_ratio": engine._config.critical_budget_pressure_ratio,
+        "threshold_full_sweep_enabled": engine._config.threshold_full_sweep_enabled,
+        "depth_target_ratio": engine._config.depth_target_ratio,
+        "summary_prefix_target_tokens": engine._config.summary_prefix_target_tokens,
+        "summary_prefix_target_ratio": engine._config.summary_prefix_target_ratio,
+        "threshold_full_sweep_max_passes": 12,
+        "threshold_full_sweep_max_seconds": engine._foreground_budget_seconds()[1],
+        "foreground_soft_seconds": engine._foreground_budget_seconds()[0],
+        "context_threshold": engine._config.context_threshold,
+        "max_depth": engine._config.incremental_max_depth,
+        "condensation_fanin": engine._config.condensation_fanin,
+        "summary_model": engine._config.summary_model or "(auxiliary)",
+        "summary_reasoning_effort": engine._config.summary_reasoning_effort or "(task default)",
+        "summary_timeout_ms": engine._config.summary_timeout_ms,
+        "summary_prompt_version": getattr(engine._config, "summary_prompt_version", 1),
+        "summary_spend_max_calls": engine._config.summary_spend_max_calls,
+        "summary_spend_window_seconds": engine._config.summary_spend_window_seconds,
+        "summary_spend_backoff_seconds": engine._config.summary_spend_backoff_seconds,
+        "expansion_model": engine._config.expansion_model or "(summary model)",
+        "expansion_reasoning_effort": engine._config.expansion_reasoning_effort or "(task default)",
+    }
+
+
 def lcm_status(args: Dict[str, Any], **kwargs) -> str:
     """Quick health overview of the LCM engine for the current session."""
     from .tokens import token_counter_status
@@ -6506,6 +6553,8 @@ def lcm_status(args: Dict[str, Any], **kwargs) -> str:
             "identity_migration": getattr(engine, "identity_migration", None),
             **inactive_payload,
             "embeddings": _lcm_status_embeddings(engine),
+            "config": _lcm_status_config(engine),
+            "config_sources": dict(getattr(engine._config, "config_sources", {}) or {}),
         })
 
     # Store stats
@@ -6587,50 +6636,7 @@ def lcm_status(args: Dict[str, Any], **kwargs) -> str:
                 f"d{depth}": info for depth, info in sorted(depths.items())
             },
         },
-        "config": {
-            "fresh_tail_count": engine._config.fresh_tail_count,
-            "fresh_tail_max_tokens": engine._config.fresh_tail_max_tokens,
-            "leaf_chunk_tokens": engine._config.leaf_chunk_tokens,
-            "recall_delivery_unit": getattr(engine._config, "recall_delivery_unit", "hits"),
-            "leaf_target_ratio": getattr(
-                engine._config, "leaf_target_ratio", LCMConfig.leaf_target_ratio
-            ),
-            "leaf_target_min_tokens": getattr(
-                engine._config, "leaf_target_min_tokens", LCMConfig.leaf_target_min_tokens
-            ),
-            "leaf_target_max_tokens": getattr(
-                engine._config, "leaf_target_max_tokens", LCMConfig.leaf_target_max_tokens
-            ),
-            "stub_first_exit_target_ratio": getattr(
-                engine._config, "stub_first_exit_target_ratio", LCMConfig.stub_first_exit_target_ratio
-            ),
-            "dynamic_leaf_chunk_enabled": engine._config.dynamic_leaf_chunk_enabled,
-            "dynamic_leaf_chunk_max": engine._config.dynamic_leaf_chunk_max,
-            "cache_friendly_condensation_enabled": engine._config.cache_friendly_condensation_enabled,
-            "cache_friendly_min_debt_groups": engine._config.cache_friendly_min_debt_groups,
-            "deferred_maintenance_enabled": engine._config.deferred_maintenance_enabled,
-            "deferred_maintenance_max_passes": engine._config.deferred_maintenance_max_passes,
-            "critical_budget_pressure_ratio": engine._config.critical_budget_pressure_ratio,
-            "threshold_full_sweep_enabled": engine._config.threshold_full_sweep_enabled,
-            "depth_target_ratio": engine._config.depth_target_ratio,
-            "summary_prefix_target_tokens": engine._config.summary_prefix_target_tokens,
-            "summary_prefix_target_ratio": engine._config.summary_prefix_target_ratio,
-            "threshold_full_sweep_max_passes": 12,
-            "threshold_full_sweep_max_seconds": engine._foreground_budget_seconds()[1],
-            "foreground_soft_seconds": engine._foreground_budget_seconds()[0],
-            "context_threshold": engine._config.context_threshold,
-            "max_depth": engine._config.incremental_max_depth,
-            "condensation_fanin": engine._config.condensation_fanin,
-            "summary_model": engine._config.summary_model or "(auxiliary)",
-            "summary_reasoning_effort": engine._config.summary_reasoning_effort or "(task default)",
-            "summary_timeout_ms": engine._config.summary_timeout_ms,
-            "summary_prompt_version": getattr(engine._config, "summary_prompt_version", 1),
-            "summary_spend_max_calls": engine._config.summary_spend_max_calls,
-            "summary_spend_window_seconds": engine._config.summary_spend_window_seconds,
-            "summary_spend_backoff_seconds": engine._config.summary_spend_backoff_seconds,
-            "expansion_model": engine._config.expansion_model or "(summary model)",
-            "expansion_reasoning_effort": engine._config.expansion_reasoning_effort or "(task default)",
-        },
+        "config": _lcm_status_config(engine),
         "proactive_recall": {
             "enabled": bool(getattr(engine._config, "proactive_recall_enabled", False)),
             "min_score": getattr(engine._config, "proactive_recall_min_score", 0.0),
@@ -7080,12 +7086,25 @@ def lcm_doctor(args: Dict[str, Any], **kwargs) -> str:
     if engine.context_length > 0:
         used_tokens = max(int(engine.last_prompt_tokens or 0), int(getattr(engine, "_last_gate_tokens", 0) or 0))
         usage_pct = round(used_tokens / engine.context_length * 100, 1) if engine.context_length else 0
-        runtime_threshold = float(getattr(engine, "context_threshold", c.context_threshold))
-        threshold_pct = round(runtime_threshold * 100, 1)
+        trigger = getattr(engine, "threshold_tokens", 0) or 0
+        if trigger > 0:
+            trigger = engine._effective_threshold_tokens(trigger)  # an assembly cap below a fixed limit fires first
+            threshold_pct = trigger / engine.context_length * 100
+            below_trigger = used_tokens < trigger
+            detail = (f"{usage_pct:.1f}% used ({used_tokens:,} tokens), compaction triggers at "
+                      f"{trigger:,} tokens ({threshold_pct:.1f}% of the context window)")
+            if trigger >= engine.context_length:
+                below_trigger = False
+                detail += "; set the limit below the window, or the window fills before compaction starts"
+        else:
+            runtime_threshold = float(getattr(engine, "context_threshold", c.context_threshold))
+            threshold_pct = round(runtime_threshold * 100, 1)
+            below_trigger = usage_pct < threshold_pct
+            detail = f"{usage_pct}% used, compaction triggers at {threshold_pct}%"
         checks.append({
             "check": "context_pressure",
-            "status": "pass" if usage_pct < threshold_pct else "warn",
-            "detail": f"{usage_pct}% used, compaction triggers at {threshold_pct}%",
+            "status": "pass" if below_trigger else "warn",
+            "detail": detail,
         })
 
     # #1162: expose the same survival-fit counter (including last_cause) as /lcm doctor.

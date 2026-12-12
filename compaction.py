@@ -1553,6 +1553,13 @@ class CompactionMixin:
             if yielded:
                 reason = self._last_compression_status = "deadline_yield"
             progress = "leaf" if getattr(budget, "prioritized_leaf_first", False) else budget.progress or "none"
+            refused = ""
+            if budget.selected and not budget.leaves and not bypassed and reason != "error":
+                noop_reason = self._last_compression_noop_reason
+                # The pass starts with this text. It is false here, because a chunk was chosen.
+                untouched = noop_reason == "no eligible raw backlog outside fresh tail"
+                if noop_reason and noop_reason not in reason and not untouched:
+                    refused = f" refused={json.dumps(noop_reason, ensure_ascii=False)}"
             logger.info("LCM compaction stop: reason=%s leaves=%d progress=%s elapsed=%.1fs pre=%.1fs calls=%.1fs "
                         "finalize=%.1fs backlog_tokens=%d%s%s%s%s%s%s", reason, budget.leaves, progress, elapsed,
                         pre, calls, finalize,
@@ -1564,7 +1571,8 @@ class CompactionMixin:
                         " walk=%.2fs reruns=%d" % walk if (walk := getattr(budget, "walk", None)) else "",
                         " blocked=store_id:%d,role:%s,kind:%s" % blocked[:3] if blocked else empty_input,  # #1162
                         f" failure={self._survival_fit_reason}" if reason == "error" and self._survival_fit_reason else "",
-                        " escaped=store_id:%d,role:%s,kind:%s,n:%d" % (*escaped[0], len(escaped)) if escaped else "")
+                        (" escaped=store_id:%d,role:%s,kind:%s,n:%d" % (*escaped[0], len(escaped))
+                         if escaped else "") + refused)
         except Exception:
             logger.debug("LCM compaction stop line failed", exc_info=True)
         if yielded or self._bypasses_lcm_context_management():
