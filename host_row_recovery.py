@@ -33,6 +33,21 @@ _COUNTS = Counter(dict.fromkeys((
 _MAX_SESSIONS = 4096
 
 
+class HostPersistenceReader:
+    def __init__(self, persistence):
+        self._persistence = persistence
+
+    def get_messages_as_conversation(self, session_id, include_ancestors=False, include_inactive=False,
+                                     repair_alternation=False, include_row_ids=False, include_compacted=False):
+        if any((include_ancestors, include_inactive, repair_alternation, include_row_ids, include_compacted)):
+            raise NotImplementedError("Host recovery only reads the active session")
+        # Hermes' SessionDB stand-in uses this projection with the same defaults.
+        return [message.as_openai_message() for message in self._persistence.messages.read_conversation(session_id)]
+
+    def get_compression_tip(self, session_id):
+        return self._persistence.lineage.tip(session_id)
+
+
 def host_row_recovery_counts() -> dict:
     with _LOCK:
         return dict(_COUNTS)

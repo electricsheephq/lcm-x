@@ -132,7 +132,7 @@ _PROBE = textwrap.dedent(
                         authority, live, {"focus": "turns"}, {"snapshot": snapshot})
                     owner = prepared["engine_owner"]
                     engine = owner.context_compressor
-                    db = None if loaded else engine._host_session_db
+                    db = None if loaded else owner._context_engine_session_db
                     receipt = {"target_session_id": session, "previous_target_session_id": session}
                     await gateway_compress.finish_compress_engine(authority, prepared, receipt)
                     if loaded:  # the eviction that follows ends the session with the agent's own list

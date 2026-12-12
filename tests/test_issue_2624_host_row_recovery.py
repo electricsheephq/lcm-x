@@ -54,7 +54,7 @@ def case(tmp_path, monkeypatch, caplog):
     for engine in made:
         engine._close_storage()
 
-def _make_case(tmp_path, monkeypatch, caplog, live_engines, recover=True):
+def _make_case(tmp_path, monkeypatch, caplog, live_engines, recover=True, *, persistence_factory=None):
     from tests import test_issue_519_replaced_tail as rotation_module
     config = rotation_module._config
     if recover:  # the control reuses the wrapped config
@@ -82,11 +82,15 @@ def _make_case(tmp_path, monkeypatch, caplog, live_engines, recover=True):
     def start(sid=P, conversation=False):
         live = LCMEngine(config=copy.deepcopy(r.engine._config), hermes_home=str(home))
         live_engines.append(live)
-        live._host_session_db = host
         if sid:
-            live.bind_session_state(host, sid)
+            if persistence_factory is None:
+                live.bind_session_state(host, sid)
+            else:
+                live.bind_session_state(session_id=sid, persistence=persistence_factory(host))
             live.on_session_start(sid, platform="acp", context_length=200_000,
                                   **({"conversation_id": P} if conversation else {}))
+        else:
+            live._host_session_db = host
         return live
 
     def run(job=None):
