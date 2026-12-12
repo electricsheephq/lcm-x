@@ -3,14 +3,20 @@
 from copy import deepcopy
 import json
 import logging
+import re
 import sqlite3
+from types import SimpleNamespace
 
 import pytest
 
+from hermes_lcm import stuck_window
 from hermes_lcm.command import handle_lcm_command
+from hermes_lcm.config import LCMConfig
+from hermes_lcm.engine import LCMEngine
 from hermes_lcm.host_uid_emit import identity_emit_enabled
 from hermes_lcm.stuck_window import _candidate_text
 from tests.invariants import test_issue_2819_escape_memo_eviction as field
+from tests.invariants import test_issue_2819_trimmed_store as trimmed_store
 from tests.invariants.test_issue_2819_escape_memo_eviction import (
     ESCAPED, SETTINGS, TAIL, _field, _later_budget, _retained,
 )
@@ -59,6 +65,145 @@ def test_compaction_stop_names_selected_leaf_refusal(stalled, lines):
     for stop in refusals:
         assert stop.startswith("LCM compaction stop: reason=noop leaves=0 ")
         assert stop.endswith(f' refused="{LINEAGE}"')
+
+
+def test_refusal_status_tracks_first_time_and_latest_backlog(tmp_path, summaries, lines, monkeypatch):
+    times = iter((1_700_000_000, 1_700_000_010, 1_700_000_020))
+    monkeypatch.setattr(stuck_window, "time", SimpleNamespace(time=lambda: next(times)))
+    seen = []
+
+    def observe(engine, view, logs):
+        out, step = _pass(engine, view, logs)
+        stop = next(text for _, text in reversed(logs) if text.startswith("LCM compaction stop:"))
+        size = int(re.search(r"\bbacklog_tokens=(\d+)", stop)[1])
+        seen.append((_metadata(engine, CANDIDATE), size, handle_lcm_command("status", engine)))
+        return out, step
+
+    monkeypatch.setattr(trimmed_store, "_pass", observe)
+    engine, _, trace = _stalled(tmp_path, lines)
+    try:
+        assert all(reason == LINEAGE for reason, _ in trace)
+        (first, first_size, first_status), _, (third, third_size, third_status) = seen
+        assert third_size > first_size > 0
+        since = "since 2023-11-14T22:13:20Z"
+        assert f"compaction stuck: refused 1 time in a row {since}, about {first_size} tokens wait ({LINEAGE})" in first_status
+        assert COMMAND not in first_status
+        assert f"compaction stuck: refused 3 times in a row {since}, about {third_size} tokens wait ({LINEAGE})" in third_status
+        assert COMMAND in third_status
+        assert first["first_time"] == third["first_time"] == 1_700_000_000
+        assert third["time"] == 1_700_000_020
+        assert (first["backlog_tokens"], third["backlog_tokens"]) == (first_size, third_size)
+    finally:
+        engine.shutdown()
+
+
+def test_repeated_compress_on_a_healthy_session_is_not_called_stuck(tmp_path, summaries, lines):
+    engine = LCMEngine(config=LCMConfig(database_path=str(tmp_path / "lcm.db")), hermes_home=str(tmp_path))
+    try:
+        engine.on_session_start("S", platform="cli", context_length=200_000, conversation_id="conv")
+        view = [{"role": "system", "content": "sys"}]
+        for i in range(200):
+            body = " ".join(f"w{i}x{j}" for j in range(60))
+            view += [{"role": "user", "content": f"ask {i} {body}", "timestamp": 100.0 + i},
+                     {"role": "assistant", "content": f"answer {i} {body}"}]
+        engine.ingest(view)
+        view = engine.compress(view, current_tokens=160_000)
+        engine.note_turn_complete()
+        assert len(view) < 40
+        for streak in (1, 2, 3):
+            view = engine.compress(view, force=True)
+            engine.note_turn_complete()
+            record = engine._store.read_metadata_json("stuck_window_candidate:S")
+            assert (record["streak"], record["backlog_tokens"]) == (streak, 0)
+            status = handle_lcm_command("status", engine)
+            assert "compaction stuck:" not in status and COMMAND not in status
+    finally:
+        engine.shutdown()
+
+
+def test_refusal_series_starts_again_after_a_pass_without_one(stalled, lines, monkeypatch):
+    engine, view = stalled
+    first = _metadata(engine, CANDIDATE)
+    with monkeypatch.context() as patch:
+        patch.setattr(engine, "_select_leaf_candidate", lambda *_: ("break", None))
+        engine.compress(view, force=True)
+    assert _metadata(engine, CANDIDATE)["streak"] == 0
+    _, step = _pass(engine, view, lines)
+    assert step["reason"] == LINEAGE
+    again = _metadata(engine, CANDIDATE)
+    assert again["streak"] == 1 and again["first_time"] == again["time"] > first["first_time"]
+
+
+@pytest.mark.parametrize("streak", [1, 3])
+def test_older_record_gives_the_series_start_only_when_it_is_the_first(stalled, lines, streak):
+    engine, view = stalled
+    old = _metadata(engine, CANDIDATE)
+    old.pop("first_time", None)
+    old.pop("backlog_tokens", None)
+    old.update(streak=streak, time=1_700_000_000)
+    engine._store.write_metadata_json([CANDIDATE], json.dumps(old))
+    _, step = _pass(engine, view, lines)
+    assert step["reason"] == LINEAGE
+    current = _metadata(engine, CANDIDATE)
+    assert current["streak"] == streak + 1
+    assert current.get("first_time") == (1_700_000_000 if streak == 1 else None)
+
+
+def test_refusal_status_reads_old_record(stalled):
+    engine, _ = stalled
+    old = _metadata(engine, CANDIDATE)
+    old.pop("first_time", None)
+    old.pop("backlog_tokens", None)
+    engine._store.write_metadata_json([CANDIDATE], json.dumps(old))
+    expected = f"compaction stuck: refused 3 times in a row ({LINEAGE})"
+    for command in ("status", "doctor"):
+        output = handle_lcm_command(command, engine).splitlines()
+        assert expected in output
+        assert f"stuck-window repair: run /lcm {COMMAND} to inspect this window" in output
+
+
+@pytest.mark.parametrize("field", ["session", "conversation", "frontier"])
+def test_refusal_status_resets_on_binding_change(stalled, lines, field):
+    engine, view = stalled
+    assert "compaction stuck: refused 3 times" in handle_lcm_command("status", engine)
+    previous = _metadata(engine, CANDIDATE)
+    previous[field] = previous[field] - 1 if field == "frontier" else "other"
+    previous["first_time"] = 1
+    engine._store.write_metadata_json([CANDIDATE], json.dumps(previous))
+    hidden = handle_lcm_command("status", engine)
+    assert "compaction stuck:" not in hidden and COMMAND not in hidden
+
+    _, step = _pass(engine, view, lines)
+    assert step["reason"] == LINEAGE
+    current = _metadata(engine, CANDIDATE)
+    assert current["streak"] == 1
+    assert current["first_time"] == current["time"] > previous["first_time"]
+
+
+def test_refusal_status_omits_failed_backlog_estimate(stalled, lines, monkeypatch):
+    engine, view = stalled
+    remember = engine._remember_stuck_window_refusal
+
+    def unavailable(messages):
+        raise ValueError("synthetic token count failure")
+
+    def remember_without_size(state):
+        with monkeypatch.context() as patch:
+            patch.setattr(engine, "_raw_backlog_tokens", unavailable)
+            remember(state)
+
+    monkeypatch.setattr(engine, "_remember_stuck_window_refusal", remember_without_size)
+    _, step = _pass(engine, view, lines)
+    assert step["reason"] == LINEAGE
+    stop = next(text for _, text in reversed(lines) if text.startswith("LCM compaction stop:"))
+    assert stop.startswith("LCM compaction stop: reason=noop leaves=0 ")
+    assert stop.endswith(f' refused="{LINEAGE}"')
+    current = _metadata(engine, CANDIDATE)
+    assert current["streak"] == 4
+    assert "backlog_tokens" not in current
+    [line] = [line for line in handle_lcm_command("status", engine).splitlines() if line.startswith("compaction stuck:")]
+    assert line.startswith("compaction stuck: refused 4 times in a row since ")
+    assert "tokens wait" not in line
 
 
 @pytest.mark.parametrize("reason", [None, "publication conflict"])
@@ -129,10 +274,15 @@ def test_reset_trimmed_store(stalled, tmp_path, lines):
     assert "707" in dry and "endpoints" in dry
     assert f"{r_ids[1]}..{r_ids[-1]}" in dry and f"boundary={boundary}" in dry
     assert _snapshot(engine) == (rows, metadata)
-    assert COMMAND in handle_lcm_command("status", engine)
+    status = handle_lcm_command("status", engine)
+    assert COMMAND in status
+    assert "compaction stuck: refused 3 times" in status
     _arm(engine)
     view, step = _pass(engine, view, lines)
     assert step["frontier"] > frontier
+    status = handle_lcm_command("status", engine)
+    assert "compaction stuck:" not in status and COMMAND not in status
+    assert _metadata(engine, CANDIDATE) is None
     assert engine._last_compress_leaves[1] >= 1
     assert view[0]["content"].count("[R0001]") == 1
     assert not any("[R0002]" in m.get("content", "") for m in view)

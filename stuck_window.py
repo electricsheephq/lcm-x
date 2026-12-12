@@ -2,6 +2,7 @@
 
 from collections import defaultdict
 from dataclasses import dataclass
+from datetime import UTC, datetime
 import json
 import logging
 import sqlite3
@@ -140,9 +141,21 @@ def status_lines(engine):
         if _belongs(reset, session, conversation):
             history = ", ".join(item["state"] for item in reset.get("history", []))
             lines.append(f"stuck-window reset: {reset['state']}" + (f"; previous: {history}" if history else ""))
-        if (_belongs(candidate, session, conversation) and candidate["streak"] >= 3
+        # A pass with nothing to compact also ends in this refusal. Only a waiting backlog is stuck.
+        if (_belongs(candidate, session, conversation) and candidate["streak"] >= 1
+                and candidate.get("backlog_tokens") != 0
                 and candidate["frontier"] == engine._store_complete_frontier()):
-            lines.append(f"stuck-window repair: run {_COMMAND} to inspect this window")
+            streak = candidate["streak"]
+            unit = "time" if streak == 1 else "times"
+            line = f"compaction stuck: refused {streak} {unit} in a row"
+            if (first_time := candidate.get("first_time")) is not None:
+                since = datetime.fromtimestamp(first_time, UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+                line += f" since {since}"
+            if (backlog_tokens := candidate.get("backlog_tokens")) is not None:
+                line += f", about {backlog_tokens} tokens wait"
+            lines.append(f"{line} (selected leaf chunk lacks raw store lineage)")
+            if streak >= 3:
+                lines.append(f"stuck-window repair: run {_COMMAND} to inspect this window")
         return lines
     except Exception:
         logger.debug("LCM stuck-window status read failed", exc_info=True)
@@ -509,7 +522,7 @@ class ResetPass:
         if self._save(terminal="cancelled"):
             logger.info("LCM stuck-window reset cancelled: the window no longer matches the recorded refusal (%s)", field)
 
-    def remember_refusal(self):
+    def remember_refusal(self, *, backlog_tokens=None):
         if self.refused or self.terminal or self.published or self.masked or not self._active():
             return
         self.refused = True
@@ -529,9 +542,19 @@ class ResetPass:
                     return
                 old = _read(self.store, key) or {}
                 streak = old.get("streak", 0) if _belongs(old, self.session, self.conversation) and old.get("frontier") == current else 0
-                _write(conn, key, {**window, "session": self.session, "conversation": self.conversation,
-                                   "frontier": current, "time": time.time(), "streak": streak + 1,
-                                   "stop_reason": reason, "stop_position": position if reason else None})
+                now = time.time()
+                first_time = old.get("first_time") if streak else now
+                if streak == 1 and first_time is None:
+                    first_time = old.get("time")  # The only refusal in an older record.
+                record = {**window, "session": self.session, "conversation": self.conversation,
+                          "frontier": current, "time": now, "streak": streak + 1,
+                          "stop_reason": reason, "stop_position": position if reason else None}
+                for field, value in (("first_time", first_time), ("backlog_tokens", backlog_tokens)):
+                    if value is None:
+                        record.pop(field, None)
+                    else:
+                        record[field] = value
+                _write(conn, key, record)
             self.store._stuck_window_keys[key] = True
         except Exception:
             logger.debug("LCM stuck-window candidate could not be recorded", exc_info=True)

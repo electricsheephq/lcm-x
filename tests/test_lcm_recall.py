@@ -27,6 +27,7 @@ from hermes_lcm.embedding_provider import (
 )
 from hermes_lcm.ingest_protection import (
     EmbeddingPrivacyPolicyError,
+    EmbeddingPrivacyResidualRefused,
     embedding_privacy_revision,
     embedding_provider_requires_privacy,
 )
@@ -1719,6 +1720,184 @@ def test_rerank_privacy_policy_error_propagates(recall_engine, monkeypatch):
             scope_bias=0.0,
             limit=5,
         )
+
+
+# #3122: two commit-id-shaped hex lines trip the markerless orphan-line check of
+# the embedding privacy residual detector (random values, not real commits).
+_REFUSED_HEX_LINES = (
+    "eface7551ffb2535d958a3a3bb477b37108ed872\n"
+    "0df693e947b292326e99b68e5c9c67f948ddb67f"
+)
+
+
+class _RecordingRerankProvider(MockProvider):
+    """Voyage-shaped rerank double that records every outbound call."""
+
+    provider_id = "voyage"
+
+    def __init__(self):
+        super().__init__()
+        self.rerank_calls: list[tuple[str, list[str]]] = []
+
+    def rerank(self, query, documents, *, top_k=None, timeout, model="rerank-2.5-lite"):
+        self.rerank_calls.append((query, list(documents)))
+        # Reverse the window, so an applied rerank would visibly change the order.
+        return [(i, float(i)) for i in reversed(range(len(documents)))]
+
+
+def _privacy_rerank_config(**overrides):
+    values = {
+        "sensitive_patterns": ["api_key", "bearer_token", "password_assignment", "private_key"],
+        "embedding_privacy_enabled": True,
+        "rerank_enabled": True,
+        "rerank_model": "rerank-2.5-lite",
+        "rerank_margin": 0.0,
+    }
+    values.update(overrides)
+    return SimpleNamespace(**values)
+
+
+def _rerank_head(*snippets):
+    return [
+        {"hit": {"snippet": snippet, "session_id": f"session-{index}"}}
+        for index, snippet in enumerate(snippets)
+    ]
+
+
+@pytest.mark.parametrize("rerank_margin", [0.0, 0.3])
+def test_rerank_skips_when_a_candidate_is_privacy_withheld(
+    recall_engine, monkeypatch, rerank_margin
+):
+    """#3122: one refused candidate skips the rerank instead of failing the recall."""
+    recall_engine._config.rerank_enabled = True
+    recall_engine._config.embedding_privacy_enabled = True
+    recall_engine._config.rerank_margin = rerank_margin
+    refused = _add_summary(
+        recall_engine,
+        f"kanban deploy log\n{_REFUSED_HEX_LINES}",
+        session_id="session-a",
+        created_at=5.0,
+    )
+    clean = _add_summary(
+        recall_engine, "kanban harmless note", session_id="session-b", created_at=5.0
+    )
+    _seed_summary_vectors(
+        recall_engine, [(refused, [1.0, 0.0]), (clean, [0.95, 0.312])], provider="voyage"
+    )
+    provider = _RecordingRerankProvider()
+    query = "kanban dashboard sprint"
+
+    payload = _recall(
+        recall_engine,
+        monkeypatch,
+        provider=provider,
+        query=query,
+        include="summaries",
+        scope_bias=0.0,
+        limit=5,
+    )
+
+    assert payload["provenance"]["rerank"] == "skipped: privacy-withheld candidate (1 of 2)"
+    assert not payload["provenance"].get("rerank_scores")
+    # Query embedding already ran; no candidate went to the reranker.
+    assert provider.queries == [query]
+    assert provider.rerank_calls == []
+    # The incoming order is kept and the refused candidate stays in the local results.
+    assert [hit["node_id"] for hit in payload["hits"][:2]] == [refused, clean]
+    assert _REFUSED_HEX_LINES in payload["hits"][0]["snippet"]
+
+
+def test_rerank_skip_keeps_incoming_order_without_sending():
+    """#3122: direct call; every candidate's text stays local and order is unchanged."""
+    provider = _RecordingRerankProvider()
+    ordered = _rerank_head("an unrelated harmless candidate", _REFUSED_HEX_LINES, "another one")
+    ordered.append({"hit": {"snippet": "outside the window", "session_id": "tail"}})
+    incoming = [entry["hit"]["session_id"] for entry in ordered]
+
+    result, status, scores = lcm_tools._lcm_recall_rerank(
+        provider,
+        "which commit is the branch on",
+        ordered,
+        window=3,
+        deadline=time.monotonic() + 5,
+        config=_privacy_rerank_config(),
+    )
+
+    assert status == "skipped: privacy-withheld candidate (1 of 3)"
+    assert [entry["hit"]["session_id"] for entry in result] == incoming
+    assert scores == []
+    assert provider.rerank_calls == []
+
+
+@pytest.mark.parametrize("candidate", ["an unrelated harmless candidate", _REFUSED_HEX_LINES])
+def test_rerank_refused_query_still_raises(candidate):
+    """#3122 keeps #370: a refused rerank query is never sent and fails the call."""
+    provider = _RecordingRerankProvider()
+    with pytest.raises(EmbeddingPrivacyResidualRefused, match="residual detector"):
+        lcm_tools._lcm_recall_rerank(
+            provider,
+            _REFUSED_HEX_LINES,
+            _rerank_head(candidate),
+            window=1,
+            deadline=time.monotonic() + 5,
+            config=_privacy_rerank_config(),
+        )
+    assert provider.rerank_calls == []
+
+
+def test_rerank_candidate_revision_mismatch_still_raises(monkeypatch):
+    """#3122 keeps #370: a policy revision mismatch while preparing candidates stays loud."""
+    real_protect = lcm_tools.protect_embedding_text
+
+    def protect_with_stale_query_revision(text, config, *, expected_revision=None):
+        protected, revision, changed = real_protect(
+            text, config, expected_revision=expected_revision
+        )
+        if expected_revision is None:  # the query: hand back a revision the policy no longer has
+            return protected, "stale-revision", changed
+        return protected, revision, changed
+
+    monkeypatch.setattr(lcm_tools, "protect_embedding_text", protect_with_stale_query_revision)
+    provider = _RecordingRerankProvider()
+
+    with pytest.raises(EmbeddingPrivacyPolicyError, match="differs from registered vector identity") as raised:
+        lcm_tools._lcm_recall_rerank(
+            provider,
+            "which commit is the branch on",
+            _rerank_head("an unrelated harmless candidate"),
+            window=1,
+            deadline=time.monotonic() + 5,
+            config=_privacy_rerank_config(),
+        )
+    assert not isinstance(raised.value, EmbeddingPrivacyResidualRefused)
+    assert provider.rerank_calls == []
+
+
+def test_rerank_dispatch_time_residual_still_raises(monkeypatch):
+    """#3122 keeps #370: the dispatch-time check stays loud even if preparation let text through.
+
+    Candidate preparation is replaced with a pass-through, so the real
+    ``validate_embedding_privacy_dispatch`` is the only guard left; it must
+    raise the base class (not the skippable subclass) and nothing is sent.
+    """
+
+    def pass_through(text, config, *, expected_revision=None):
+        return str(text), embedding_privacy_revision(config), False
+
+    monkeypatch.setattr(lcm_tools, "protect_embedding_text", pass_through)
+    provider = _RecordingRerankProvider()
+
+    with pytest.raises(EmbeddingPrivacyPolicyError, match="residual detector") as raised:
+        lcm_tools._lcm_recall_rerank(
+            provider,
+            "which commit is the branch on",
+            _rerank_head("an unrelated harmless candidate", _REFUSED_HEX_LINES),
+            window=2,
+            deadline=time.monotonic() + 5,
+            config=_privacy_rerank_config(),
+        )
+    assert not isinstance(raised.value, EmbeddingPrivacyResidualRefused)
+    assert provider.rerank_calls == []
 
 
 def test_rerank_margin_holds_incumbent_and_reports_scores(recall_engine, monkeypatch):

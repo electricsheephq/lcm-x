@@ -5328,7 +5328,12 @@ class CompactionMixin:
         if state.window_reset is None:
             state.window_reset = ResetPass.for_view(self, *state.window_reset_input)
         if state.window_reset is not None:
-            state.window_reset.remember_refusal()
+            try:
+                backlog_tokens = self._raw_backlog_tokens(state.working_messages)
+            except Exception:
+                logger.debug("LCM stuck-window backlog size unavailable", exc_info=True)
+                backlog_tokens = None
+            state.window_reset.remember_refusal(backlog_tokens=backlog_tokens)
 
     def _compress_impl(self, messages: List[Dict[str, Any]],
                        current_tokens: int = None,
