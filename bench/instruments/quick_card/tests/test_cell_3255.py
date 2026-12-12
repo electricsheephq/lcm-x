@@ -128,6 +128,49 @@ def test_synthetic_cell(tmp_path, monkeypatch, leaves, prepared, promoted, short
         assert row.get("signature_chains_by_cycle") == (("too few passes" if short else {"1": 2, "2": 1}) if arm == "id" else None)
 
 
+@pytest.mark.parametrize("arm", ["id", "noid"])
+def test_cell_reports_void_run(tmp_path, monkeypatch, arm):
+    end = {"out_of_reach": 1, "by_role": {"tool": 1}, "twins": 0, "ids": [23], "basis": "summary headers"}
+    summary = {"end": 1, "end_basis": "summary headers", "max": 2, "max_basis": "all leaves"}
+    void = {"void_windows": 1, "composite_rows": 2}
+    monkeypatch.setattr(cell.subprocess, "run", lambda *_args, **_kwargs: SimpleNamespace(returncode=0))
+    data = {
+        "preparation": {"prepared": 4, "promoted": 1, "rejected": {}, "wasted": 2},
+        "prepared_refusals": {"chains": [], "chains_by_reason": {}, "leaves_by_reason": {},
+                              "signature_chains": 0, "signature_leaves": 0, "unpaired_details": 0},
+        "passes": [{"summary_calls": 3, "cycle": 1, "refusal_lines": []}],
+        "real_compactions": [1, 2, 3, 4], "store": {"cold_bind_copies": 2},
+    }
+
+    def run_one(name, reach_summary, windows):
+        out = tmp_path / name
+        out.mkdir()
+        if arm == "id":
+            filename, receipt = "history.json", {"store_windows": windows}
+        else:
+            filename, receipt = "card.json", {"scenario": {"store_windows": [{"reach": window} for window in windows]}}
+        (out / filename).write_text(json.dumps(data | receipt | {"reach_summary": reach_summary}))
+        return cell.run_one(arm, "S", "default", tmp_path, out)
+
+    good = run_one("good", summary, [end])
+    composite = {"composite_rows": 2}
+    row = run_one("void", void, [end, composite] if arm == "id" else [composite, end])
+    assert good["reach_end"] == end and good["reach_summary"] == summary
+    assert row == good | {"reach_end": "void", "reach_summary": void}
+    runs = {f"{shape}-{config}": good for shape in cell.SHAPES for config in cell.CONFIGS}
+    baseline = cell.score(arm, runs)
+    assert baseline["reach_void"] == []
+    result = cell.score(arm, runs | {"S-default": row})
+    assert result == baseline | {"runs": runs | {"S-default": row}, "reach_void": ["S-default"]}
+    md = cell.markdown({"arms": {arm: result}}).splitlines()
+    assert md[2] == f"- reach void: S-default ({arm}); composite summary rows, so no reach figure is reported"
+    rendered = next(line for line in md if line.startswith("| S-default |"))
+    assert "| void (2 composite rows in 1 windows) | void |" in rendered
+    assert "out_of_reach" not in rendered and "max" not in rendered
+    ordinary = str(summary) if arm == "noid" else "end 1, max 2 (all leaves)"
+    assert sum(f"| {ordinary} | {end} |" in line for line in md) == 5
+
+
 def test_refusals(tmp_path, capsys):
     for out, reason in [(tmp_path / "tree/out", "OUT must be new and outside TREE")]:
         with pytest.raises(SystemExit, match="2"):

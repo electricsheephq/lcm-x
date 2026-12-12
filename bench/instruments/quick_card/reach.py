@@ -51,17 +51,24 @@ def _reach_key(role, content, call_id, tool_calls):
 def measure(db_path, conversation_id, host_rows, header_re):
     active, raw = set(), Counter()
     has_summary = False
+    composite_rows = 0
     for row in host_rows:
         content = row.get("content")
-        if not isinstance(content, str) or not SUMMARY_TITLE.match(content):
+        parts = content.split("\n\n---\n\n") if isinstance(content, str) else []
+        if not parts or not all(SUMMARY_TITLE.match(part) for part in parts):
+            items = content if isinstance(content, list) else [content]
+            texts = (item.get("text") if isinstance(item, dict) else item for item in items)
+            if any(isinstance(text, str) and (header_re.search(text) or SUMMARY_TITLE.search(text)) for text in texts):
+                composite_rows += 1
+                continue
             raw[_reach_key(row.get("role"), content, row.get("tool_call_id"), row.get("tool_calls"))] += 1
             continue
         has_summary = True
-        for part in content.split("\n\n---\n\n"):
-            if not SUMMARY_TITLE.match(part):
-                break
+        for part in parts:
             if header := header_re.match(part):
                 active.add(int(header.group(2)))
+    if composite_rows:
+        return {"composite_rows": composite_rows}
 
     basis = "summary headers" if active else "all leaves" if has_summary else "no summary rows"
     in_reach, outside = Counter(), []
@@ -96,3 +103,13 @@ def measure(db_path, conversation_id, host_rows, header_re):
     twins = sum(in_reach[k] > 0 for _, _, k in outside)
     return {"out_of_reach": len(outside), "by_role": dict(Counter(role for _, role, _ in outside)),
             "ids": [sid for sid, _, _ in outside[:10]], "twins": twins, "basis": basis}
+
+
+def summarize(measured):
+    if not measured:
+        return {}
+    if void := [window["composite_rows"] for window in measured if "composite_rows" in window]:
+        return {"void_windows": len(void), "composite_rows": sum(void)}
+    end, peak = measured[-1], max(measured, key=lambda window: window["out_of_reach"])
+    return {"end": end["out_of_reach"], "end_basis": end["basis"],
+            "max": peak["out_of_reach"], "max_basis": peak["basis"]}

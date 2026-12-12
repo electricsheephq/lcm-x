@@ -4,7 +4,68 @@ import re
 import sqlite3
 from contextlib import closing
 
+import pytest
+
 from bench.instruments.quick_card import reach, run
+
+
+SUMMARY_PART = "[Recent Summary (d0, node 1)]\ncovered"
+SEPARATOR = "\n\n---\n\n"
+HEADER_RE = re.compile(r"\[Recent Summary \(d(\d+), node (\d+)\)\]\n")
+RAW_PARTS = ["message", {"type": "image", "text": None}]
+
+
+@pytest.fixture
+def reach_store(tmp_path):
+    db = tmp_path / "store.db"
+    with closing(sqlite3.connect(db)) as conn:
+        conn.executescript("""
+            CREATE TABLE messages (store_id, conversation_id, session_id, role, content, tool_call_id, tool_calls);
+            CREATE TABLE summary_nodes (node_id, session_id, source_type, source_ids);
+            INSERT INTO messages VALUES (1,'target','s','user','covered',NULL,NULL),
+                (2,'target','s','tool','raw','raw-parts',NULL);
+            INSERT INTO summary_nodes VALUES (1,'s','messages','[1]'), (2,'s','messages','[2]');
+        """)
+    return db
+
+
+@pytest.mark.parametrize("content", [
+    "objective" + SEPARATOR + SUMMARY_PART,
+    SUMMARY_PART + SEPARATOR + "message",
+    [{"type": "text", "text": SUMMARY_PART}, *RAW_PARTS],
+    {"type": "text", "text": SUMMARY_PART},
+    [*RAW_PARTS, {"type": "text", "text": "quote: " + SUMMARY_PART}],
+    [*RAW_PARTS, SUMMARY_PART],
+    "quote: " + SUMMARY_PART,
+    {"text": "[Durable Summary]\ncovered"},
+    "objective" + SEPARATOR + "[Durable Summary]\ncovered",
+], ids=["objective-first", "string-carrier", "list-carrier", "dict-carrier", "later-part", "list-string",
+        "quoted-header", "unnumbered-title", "unnumbered-later-part"])
+def test_composite_summary_voids_measure(reach_store, content):
+    assert reach.measure(reach_store, "target", [{"role": "user", "content": content}], HEADER_RE) == {"composite_rows": 1}
+
+
+def test_composite_count_and_ordinary_rows(reach_store):
+    pure = SUMMARY_PART + SEPARATOR + "[Recent Summary (d0, node 2)]\nsecond"
+    assert reach.measure(reach_store, "target", [{"role": "assistant", "content": pure}], HEADER_RE) == {
+        "out_of_reach": 0, "by_role": {}, "ids": [], "twins": 0, "basis": "summary headers",
+    }
+    raw = {"role": "tool", "content": RAW_PARTS, "tool_call_id": "raw-parts"}
+    assert reach.measure(reach_store, "target", [raw], HEADER_RE) == {
+        "out_of_reach": 1, "by_role": {"user": 1}, "ids": [1], "twins": 0, "basis": "no summary rows",
+    }
+    composite = {"role": "user", "content": SUMMARY_PART + SEPARATOR + "message"}
+    assert reach.measure(reach_store, "target", [composite, raw, composite], HEADER_RE) == {"composite_rows": 2}
+    missing = reach_store.with_name("missing.db")
+    assert reach.measure(missing, "target", [composite], HEADER_RE) == {"composite_rows": 1}
+
+
+def test_summarize_voids_run_with_good_windows_on_both_sides():
+    measured = [{"out_of_reach": 2, "basis": "all leaves"}, {"composite_rows": 3},
+                {"out_of_reach": 1, "basis": "summary headers"}, {"composite_rows": 2},
+                {"out_of_reach": 0, "basis": "summary headers"}]
+    assert reach.summarize(measured) == {"void_windows": 2, "composite_rows": 5}
+    assert reach.summarize([]) == {}
 
 
 def test_reach(tmp_path):

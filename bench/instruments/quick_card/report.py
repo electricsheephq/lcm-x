@@ -3,6 +3,8 @@
 from collections import Counter
 from pathlib import Path
 
+from bench.instruments.quick_card import reach
+
 
 def promotion_shares(prep):
     promoted = prep.get("promoted", 0)
@@ -54,14 +56,7 @@ class StoreWindows:
 
 
 def summarize_reach(windows):
-    measured = [window["reach"] for window in windows if "reach" in window]
-    if not measured:
-        return {}
-    peak = max(measured, key=lambda reach: reach["out_of_reach"])
-    return {
-        "end": measured[-1]["out_of_reach"], "end_basis": measured[-1]["basis"],
-        "max": peak["out_of_reach"], "max_basis": peak["basis"],
-    }
+    return reach.summarize([window["reach"] for window in windows if "reach" in window])
 
 
 def output_paths(config, out):
@@ -207,7 +202,10 @@ def table(card):
         f'tried {tried}; diff side {diff_sides}; hidden in slice [{hidden}] |',
         "",
     ))
-    if summary := card.get("reach_summary"):
+    if (summary := card.get("reach_summary")) and "void_windows" in summary:
+        rendered += (f'\nKept in reach · VOID: {summary["composite_rows"]} composite summary rows in '
+                     f'{summary["void_windows"]} windows; no figure is reported\n')
+    elif summary:
         seeded = " (seeded windows not measured)" if card["scenario"]["shape"] == "kit" else ""
         rendered += (
             f'\nKept in reach · out of reach at end {summary["end"]} ({summary["end_basis"]}), '

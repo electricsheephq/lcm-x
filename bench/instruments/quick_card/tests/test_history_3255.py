@@ -66,6 +66,28 @@ def test_history_smoke(tmp_path, variant, mode, cycles, signature):
     assert summary["max_basis"] == first_max["basis"]
 
 
+def test_history_voids_reach_with_one_composite_window(tmp_path):
+    tree, out = history.rt.REPO, tmp_path / "out"
+    script = """
+import sys
+from unittest.mock import patch
+from bench.instruments.quick_card import history_3255 as history
+
+good = {"out_of_reach": 2, "basis": "summary headers"}
+with patch.object(history.reach, "measure", side_effect=[good, {"composite_rows": 2}, good, good]):
+    history.main(sys.argv[1:])
+"""
+    completed = subprocess.run(
+        [sys.executable, "-B", "-c", script, *_args(tree, out)],
+        cwd=tree, capture_output=True, text=True, timeout=60,
+    )
+    assert completed.returncode == 0, completed.stderr
+    card = json.loads((out / "history.json").read_text())
+    assert card["reach_summary"] == {"void_windows": 1, "composite_rows": 2}
+    assert card["store_windows"][1] == {"cycle": 1, "turn": 1, "composite_rows": 2}
+    assert card["real_compactions"]
+
+
 def test_summary_call_without_store_or_sweep_counts_as_pass():
     calls = []
     engine = Mock(threshold_tokens=100)

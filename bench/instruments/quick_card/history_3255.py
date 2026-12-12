@@ -173,13 +173,12 @@ def run(args, out):
                 windows.append(window(engine, view, cycle, turn))
                 fill_prefix = f"h{index}" if cycle == 1 else f"cycle{cycle}-h{index}"
                 view = [*view, *_fill(fill_prefix)]
-    peak = max(windows, key=lambda entry: entry["out_of_reach"])
     return {
         "config": args.config, "variant": args.variant, "id_mode": args.id_mode, "cycles": args.cycles,
         "commit": commit, "passes": passes, "real_compactions": real, "preparation": leaf_prep.status(),
         "prepared_refusals": logs.preparation_receipt(),
         "store_windows": windows,
-        "reach_summary": {"end": windows[-1]["out_of_reach"], "max": peak["out_of_reach"], "max_basis": peak["basis"]},
+        "reach_summary": reach.summarize(windows),
     }
 
 

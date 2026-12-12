@@ -103,7 +103,8 @@ reach counts stored messages covered by active summaries or raw host rows, with 
 fallback when summary rows are present but none identifies a node. Kept in reach keys a tool row by
 its call ID, so a pruned or rewritten host result with the same call ID still counts the stored
 original toward what compaction keeps in reach regardless of what the host shows. The `kit` shape's
-seeded windows are outside that measurement.
+seeded windows are outside that measurement. If a measured window contains a composite summary row,
+such as a summary mixed with an objective or other message content, the run's reach is void.
 
 ## #3255-shaped cell
 
