@@ -7,11 +7,13 @@ import sqlite3
 import subprocess
 import sys
 import time
+from types import SimpleNamespace
 
 import pytest
 
 from hermes_lcm import db_bootstrap as bootstrap
 from hermes_lcm.sqlite_session import TransactionOwner
+from hermes_lcm.sqlite_util import _sqlite_savepoint
 from tests.test_connection_recipes import construct
 
 CORE = ("store", "dag", "lifecycle", "rollup", "vector", "query_view")
@@ -73,7 +75,7 @@ def test_every_store_writes_and_closes_under_the_rule(tmp_path, affected, kind):
     assert events == (["held"] if kind in CORE else [])
 
 
-@pytest.mark.parametrize("how", ["commit", "with", "COMMIT", "owner"])
+@pytest.mark.parametrize("how", ["commit", "with", "COMMIT", "owner", "savepoint"])
 def test_a_large_wal_is_checkpointed_after_a_commit(tmp_path, affected, how):
     path = tmp_path / "lcm.db"
     with closing(writer(path)) as conn:
@@ -85,6 +87,9 @@ def test_a_large_wal_is_checkpointed_after_a_commit(tmp_path, affected, how):
         for _ in range(200):
             if how == "with":
                 with conn:
+                    conn.executemany("INSERT INTO rows VALUES (?)", rows)
+            elif how == "savepoint":
+                with _sqlite_savepoint(conn), _sqlite_savepoint(conn):
                     conn.executemany("INSERT INTO rows VALUES (?)", rows)
             elif how == "owner":
                 with owner.atomic(conn):
@@ -149,6 +154,24 @@ def test_a_busy_write_lock_skips_and_the_next_commit_catches_up(tmp_path, affect
         assert events == ["held"]
 
 
+def test_leaving_wal_mode_never_checkpoints_without_the_lock(tmp_path, affected):
+    from hermes_lcm.claude_code_store import to_rollback_journal
+
+    path = tmp_path / "lcm.db"
+    with closing(writer(path)) as conn, closing(sqlite3.connect(path, isolation_level=None)) as other:
+        conn.execute("PRAGMA busy_timeout=0")
+        events = []
+        conn.set_trace_callback(lock_probe(path, events))
+        other.execute("BEGIN IMMEDIATE")
+        assert not to_rollback_journal(conn, attempts=1)
+        assert events == []  # a TRUNCATE would go on without the lock here
+        other.execute("ROLLBACK")
+        other.close()
+        assert to_rollback_journal(conn)
+        assert events == ["held"]
+        assert conn.execute("PRAGMA journal_mode").fetchone()[0] == "delete"
+
+
 def test_no_checkpoint_inside_a_transaction_and_no_lock_left_behind(tmp_path, affected):
     path = tmp_path / "lcm.db"
     with closing(writer(path)) as conn:
@@ -197,6 +220,14 @@ def test_every_direct_writer_follows_the_rule(tmp_path, monkeypatch):
     try:
         command._record_embedding_catchup(path, "summary", "probe", 1)
         command._record_embedding_catchup(path, "chunk", "probe", 1, scan_state={})
+        with monkeypatch.context() as repair:  # the schema stamp repair, up to its first write
+            def first_write(conn, apply):
+                wrote.append(type(conn))
+                raise sqlite3.Error("stop here")
+            repair.setattr(command, "_classify_schema_stamp", lambda _path: {"status": "dry-run"})
+            repair.setattr(command, "backup_database", lambda _engine: {"ok": True, "db_path": path, "backup_path": "none"})
+            repair.setattr(command, "remediate_interim_schema_stamp", first_write)
+            assert "stop here" in command._doctor_repair_schema_stamp_apply_text(SimpleNamespace(_store=store))
         bootstrap._record_scan_started(store.connection, build_message_fts_spec(), now=1)
         store.connection.commit()
         bootstrap._run_background_integrity_scan(path, build_message_fts_spec(), 1)

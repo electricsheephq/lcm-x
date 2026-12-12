@@ -92,6 +92,18 @@ def _check_real_host_environment(request):
 
 
 @pytest.fixture
+def fixed_sqlite(monkeypatch):
+    """Run as on an SQLite without the WAL-reset bug (#1085), whatever this Python links.
+
+    For tests that replace ``sqlite3.connect``, look at the connection's class or compare its statements.
+    test_issue_1085_held_checkpoints.py covers the other case.
+    """
+    from hermes_lcm import db_bootstrap
+
+    monkeypatch.setattr(db_bootstrap, "sqlite_wal_reset_affected", lambda: False)
+
+
+@pytest.fixture
 def rollup_clock(monkeypatch):
     from hermes_lcm import rollup_builder, rollup_store
 

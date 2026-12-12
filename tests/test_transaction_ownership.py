@@ -19,6 +19,8 @@ import pytest
 from hermes_lcm import db_bootstrap  # type: ignore[import-not-found]
 from hermes_lcm.store import MessageStore, build_message_fts_spec  # type: ignore[import-not-found]
 
+pytestmark = pytest.mark.usefixtures("fixed_sqlite")  # #1085: this file looks at plain connections
+
 
 GOLDEN = Path(__file__).with_name("fixtures") / "transaction_ownership.json"
 CASES = (

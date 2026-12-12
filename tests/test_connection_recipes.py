@@ -23,17 +23,13 @@ from hermes_lcm.store import MessageStore
 from hermes_lcm.trajectory_store import CorpusIdentity, TrajectoryStore
 from hermes_lcm.vector_store import VectorStore
 
+pytestmark = pytest.mark.usefixtures("fixed_sqlite")  # #1085: this file looks at plain connections
+
 
 CORE_CASES = ("store", "dag")
 WRITABLE_CASES = ("trajectory", "assertion", "rollup", "query_view", "lifecycle", "vector", *CORE_CASES)
 CASES = ("trajectory", "trajectory_ro", "assertion", "assertion_ro", "rollup", "query_view", "lifecycle", "vector", *CORE_CASES)
 GOLDEN = Path(__file__).with_name("fixtures") / "connection_recipes.json"
-
-
-@pytest.fixture(autouse=True)
-def fixed_sqlite(monkeypatch):
-    """The golden holds the statements for a fixed SQLite. test_issue_1085_held_checkpoints.py has the other case."""
-    monkeypatch.setattr(db_bootstrap, "sqlite_wal_reset_affected", lambda: False)
 
 
 def recipe_trace(events):

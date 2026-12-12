@@ -21,6 +21,8 @@ from hermes_lcm.embedding_provider import VoyageError
 from hermes_lcm.store import MessageStore
 from hermes_lcm.vector_store import KNNResult, VectorStore
 
+pytestmark = pytest.mark.usefixtures("fixed_sqlite")  # #1085: this file looks at plain connections
+
 
 class MockProvider:
     provider_id = "mock"

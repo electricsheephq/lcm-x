@@ -175,7 +175,8 @@ class HeldCheckpointConnection(sqlite3.Connection):
 
     def execute(self, sql, *args):
         cursor = super().execute(sql, *args)
-        if sql == "COMMIT":
+        # Releasing the outermost savepoint commits too.
+        if sql.startswith(("COMMIT", "RELEASE")) and not self.in_transaction:
             self._checkpoint_large_wal()
         return cursor
 
@@ -214,13 +215,13 @@ def writer_connection(database: str, **kwargs) -> sqlite3.Connection:
     return conn
 
 
-def held_checkpoint(conn: sqlite3.Connection, wait: float = 0.2) -> None:
-    """PASSIVE checkpoint. With the WAL-reset bug: only while a second connection holds the write lock.
+def held_checkpoint(conn: sqlite3.Connection, wait: float = 0.2, mode: str = "PASSIVE") -> None:
+    """Checkpoint. With the WAL-reset bug: PASSIVE, and only while a second connection holds the write lock.
 
-    A busy write lock skips the checkpoint. It never runs without the lock.
+    A busy write lock skips the checkpoint. It never runs without the lock, as a TRUNCATE could after its wait.
     """
     if not sqlite_wal_reset_affected():
-        conn.execute("PRAGMA wal_checkpoint(PASSIVE)")
+        conn.execute(f"PRAGMA wal_checkpoint({mode})")
         return
     path = _database_path_for_connection(conn)
     if conn.in_transaction or not path or not isinstance(conn, HeldCheckpointConnection):

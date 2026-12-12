@@ -12,6 +12,8 @@ from hermes_lcm import engine as engine_module
 from tests.test_host_uid_engine_uids import _compress, _host
 from tests.test_host_uid_shadow import _engine, _m, _state_db
 
+pytestmark = pytest.mark.usefixtures("fixed_sqlite")  # #1085: this file looks at plain connections
+
 
 class FaultConnection(sqlite3.Connection):
     fail_commit = False

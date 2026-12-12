@@ -14,6 +14,8 @@ from hermes_lcm import config, recall_delivery, tools
 from hermes_lcm.engine import LCMEngine
 from tests import test_lcm_recall
 
+pytestmark = pytest.mark.usefixtures("fixed_sqlite")  # #1085: this file looks at plain connections
+
 recall_engine = test_lcm_recall.recall_engine
 
 

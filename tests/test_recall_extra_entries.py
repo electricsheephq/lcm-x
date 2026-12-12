@@ -13,6 +13,8 @@ from hermes_lcm import config, recall_delivery, schemas, tools
 from hermes_lcm.engine import LCMEngine
 from tests import test_recall_snippet_windows as windows
 
+pytestmark = pytest.mark.usefixtures("fixed_sqlite")  # #1085: this file looks at plain connections
+
 make_delivery = windows.make_delivery
 recall_engine = windows.recall_engine
 ranked = windows.ranked

@@ -18,6 +18,8 @@ import pytest
 
 from bench.instruments.busy_bar import arms, driver, gate, orchestrate
 
+pytestmark = pytest.mark.usefixtures("fixed_sqlite")  # #1085: this file looks at plain connections
+
 TREE = Path(__file__).resolve().parents[1]
 BASE_SHA = "e0b6d0ae7be3795a84547d77aa55efe923ebb91f"
 BASE_GATE_SHA256 = "5dd2a2303cb9dd7bea2477c159ecffd6d6904c136e967e123dab7e84587c123d"  # gate.py at 48081b7c

@@ -5,6 +5,8 @@ from pathlib import Path
 
 import pytest
 
+pytestmark = pytest.mark.usefixtures("fixed_sqlite")  # #1085: this file looks at plain connections
+
 
 def test_symlinked_in_repository_test_is_audited(tmp_path, monkeypatch):
     from types import SimpleNamespace
