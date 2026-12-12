@@ -73,6 +73,8 @@ When `/lcm` runs with session context, it compares the task-local session profil
 
 `/lcm status`, `/lcm doctor`, and `lcm_doctor` warn under `sqlite_wal_reset` when Python links an affected SQLite version (#1085). In WAL mode with several connections, whole recently committed transactions can vanish. Upgrade to a Python with SQLite 3.51.3 or newer, 3.50.7+ on the 3.50 branch, or 3.44.6+ on the 3.44 branch.
 
+On those versions the plugin switches off SQLite's automatic checkpoint and checkpoints by itself: at the same size (500 pages) and at close, and only while a second connection holds the write lock. If the lock is busy, it skips the checkpoint and the next commit tries again, so the WAL file can grow a little longer. Every process that writes to the store needs this version, so restart all of them after an update. An upgrade to a Python with a fixed SQLite is still the better repair, because other programs that write to the file do not follow the rule.
+
 ## SQLite connections and file descriptors
 
 In `engine.py`, `_ensure_storage` opens storage lazily;

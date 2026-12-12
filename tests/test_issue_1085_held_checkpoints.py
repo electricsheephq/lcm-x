@@ -94,10 +94,29 @@ def test_a_large_wal_is_checkpointed_after_a_commit(tmp_path, affected, how):
                 conn.executemany("INSERT INTO rows VALUES (?)", rows)
                 conn.commit() if how == "commit" else conn.execute("COMMIT")
             largest = max(largest, os.path.getsize(f"{path}-wal"))
-        assert events and set(events) == {"held"}
-        assert largest < 2 * bootstrap.WAL_AUTOCHECKPOINT_PAGES * bootstrap.WAL_PAGE_BYTES
+        assert set(events) == {"held"}
+        assert 1 <= len(events) <= 3  # about 1,000 pages in 200 commits: once per 500 pages, not once per commit
+        assert largest < 2 * bootstrap.WAL_AUTOCHECKPOINT_PAGES * (4096 + 24)
         assert conn.execute("SELECT count(*) FROM rows").fetchone()[0] == 20_000
         assert conn.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+
+
+def test_the_rule_counts_the_pages_since_the_wal_started_over(tmp_path, affected, monkeypatch):
+    path = tmp_path / "lcm.db"
+    with closing(writer(path)) as conn:
+        bootstrap.held_checkpoint(conn)
+
+        def frames():
+            return next(n for n in range(1, 99) if not bootstrap._wal_holds(f"{path}-wal", n)) - 1
+
+        conn.execute("INSERT INTO rows VALUES (?)", ("x" * 100_000,))  # more than 20 pages
+        conn.commit()
+        grown, size = frames(), os.path.getsize(f"{path}-wal")
+        assert grown > 20
+        bootstrap.held_checkpoint(conn)
+        conn.execute("INSERT INTO rows VALUES ('small')")
+        conn.commit()
+        assert frames() < 5 and os.path.getsize(f"{path}-wal") == size  # the file keeps its length
 
 
 def test_a_busy_write_lock_skips_and_the_next_commit_catches_up(tmp_path, affected, monkeypatch):

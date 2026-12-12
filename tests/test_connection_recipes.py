@@ -30,6 +30,12 @@ CASES = ("trajectory", "trajectory_ro", "assertion", "assertion_ro", "rollup", "
 GOLDEN = Path(__file__).with_name("fixtures") / "connection_recipes.json"
 
 
+@pytest.fixture(autouse=True)
+def fixed_sqlite(monkeypatch):
+    """The golden holds the statements for a fixed SQLite. test_issue_1085_held_checkpoints.py has the other case."""
+    monkeypatch.setattr(db_bootstrap, "sqlite_wal_reset_affected", lambda: False)
+
+
 def recipe_trace(events):
     # The core stores retain SQLite's tuple rows, with no row_factory assignment.
     if not any(event[:2] == ["set", "row_factory"] for event in events):

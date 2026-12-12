@@ -98,7 +98,6 @@ class SchemaVersionTooNewError(RuntimeError):
 SCHEMA_VERSION = 5
 SQLITE_BUSY_TIMEOUT_MS = 30_000
 WAL_AUTOCHECKPOINT_PAGES = 500  # about 2 MB
-WAL_PAGE_BYTES = 4096 + 24  # SQLite's default page plus its WAL frame header
 _MIN_DISK_SPACE_BYTES = 50 * 1024 * 1024
 REQUIRED_CORE_TABLES = (
     "messages",
@@ -185,10 +184,25 @@ class HeldCheckpointConnection(sqlite3.Connection):
             wal = getattr(self, "_lcm_wal", None)
             if wal is None:
                 wal = self._lcm_wal = _database_path_for_connection(self) + "-wal"
-            if os.path.getsize(wal) > WAL_AUTOCHECKPOINT_PAGES * WAL_PAGE_BYTES:
+            if _wal_holds(wal, WAL_AUTOCHECKPOINT_PAGES):
                 held_checkpoint(self, wait=0)
         except (OSError, sqlite3.Error):
             pass  # No WAL file yet, or no checkpoint possible now. The next commit or close tries again.
+
+
+def _wal_holds(wal: str, pages: int) -> bool:
+    """Whether at least ``pages`` pages were written since the WAL last started over.
+
+    That is when SQLite's automatic checkpoint runs. The file size cannot tell, because a checkpoint does not
+    shorten the file. Pages written since the last start carry the two salts of the file's header.
+    SQLite never locks this file. Do not read the -shm file or the database this way: closing them here
+    would drop the locks that SQLite holds on them for this process.
+    """
+    with open(wal, "rb", buffering=0) as file:
+        header = file.read(32)
+        file.seek(32 + (pages - 1) * (24 + int.from_bytes(header[8:12], "big")))
+        page = file.read(24)
+    return len(page) == 24 and page[8:16] == header[16:24]
 
 
 def writer_connection(database: str, **kwargs) -> sqlite3.Connection:
