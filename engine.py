@@ -11117,15 +11117,18 @@ class LCMEngine(
             direct = full_map if full_map is not None else self._compress_run.store_ids_by_message_id or {}
             return [direct[id(message)] for message in messages if id(message) in direct]
         ids_by_message_id = self._get_store_id_map_for_messages(messages)
-        taken = set(full_map.values()) if full_map is not None else set()
-        if any(id(msg) not in full_map for msg in messages if ids_by_message_id.get(id(msg)) in taken):
-            # #1555: the whole list gave that stored row to a later message. A copy that a summary already covers took
-            # it here, and the rows behind the copy would be skipped. Match again without such copies.
-            messages = [msg for msg in messages if id(msg) in full_map
-                        or ids_by_message_id.get(id(msg)) not in {None, *taken}]
+        if full_map is None:
+            return [ids_by_message_id[id(msg)] for msg in messages if id(msg) in ids_by_message_id]
+        taken = set(full_map.values())
+        loose = {id(msg): ids_by_message_id.get(id(msg)) for msg in messages if id(msg) not in full_map}
+        if taken.intersection(loose.values()):
+            # #1555: a copy that a summary already covers matches nothing in the whole list. On its own it took the stored
+            # row of a later message with the same text, and the rows behind it were skipped. Match without such copies.
+            keep = {key for key, store_id in loose.items() if store_id is not None and store_id not in taken}
+            messages = [msg for msg in messages if id(msg) in full_map or id(msg) in keep]
             ids_by_message_id = self._get_store_id_map_for_messages(messages)
         ids = [ids_by_message_id[id(msg)] for msg in messages if id(msg) in ids_by_message_id]
-        return ids if full_map is None else self._with_merge_append_bases(ids, taken)
+        return self._with_merge_append_bases(ids, taken)
 
     def _with_merge_append_bases(self, ids: List[int], mapped: set) -> List[int]:
         """#535: a consumed row the host built by merging a new user row behind the previous lineage
