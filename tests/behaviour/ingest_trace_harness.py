@@ -110,6 +110,7 @@ OBSERVED_ATTRIBUTES = frozenset({
     "_ingest_lock_guard", "_ingest_lock_records", "_ingest_lock_totals", "_ingest_lock_warned",
     "_ledger_rollback_failures_published", "_ledger_adopted", "_ledger_rebind_too_large", "_frozen_ledger_prepared", "_frozen_tail_reached",
     "_compress_calls", "_compress_refusal", "_emission_handle", "_pressure_yield_reset_epoch",
+    "_compress_commit_call", "_replaced_list_proof",
 }) | DIAGNOSTIC_ATTRIBUTES
 Trace = list[str]
 Message = dict[str, Any]
@@ -406,6 +407,8 @@ def snapshot(engine: Any, canonical: IngestCanonical) -> dict[str, Any]:
                                             "_frozen_ledger_prepared",  # Transient attempt, cleared before return.
                                             "_frozen_tail_reached",  # Queue-decision flag; pending tails retain the outcome.
                                             "_compress_calls", "_emission_handle",
+                                            # #3513: kept for a start or an end; every ingest clears the record.
+                                            "_compress_commit_call", "_replaced_list_proof",
                                             "_pressure_yield_reset_epoch",  # Binding check for the pending refusal.
                                             "_ledger_rollback_failures_published",
                                             "_ledger_adopted",  # Commit-only optimization; observed in the attribute stream.
