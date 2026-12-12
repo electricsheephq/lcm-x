@@ -9,10 +9,12 @@ import json
 import os
 import re
 import shutil
+from contextlib import nullcontext
 from pathlib import Path
 import sqlite3
 import subprocess
 import sys
+import time
 
 import pytest
 
@@ -557,6 +559,38 @@ def test_unconfigured_connection_pragmas(tmp_path):
     (tmp_path / "pragmas.json").write_text(json.dumps({"sqlite_version": sqlite3.sqlite_version, **values}))
     private.close()
     configured.close()
+
+
+@pytest.mark.parametrize("how", ["commit", "with", "COMMIT"])
+def test_a_checkpoint_after_the_commit_is_its_own_hold(tmp_path, monkeypatch, how):
+    """On an SQLite with the WAL-reset bug the plugin passes its own class, which checkpoints after a commit (#1085)."""
+    from hermes_lcm import db_bootstrap as bootstrap
+
+    path, committed = str(tmp_path / "held.db"), []
+    recorder = arms.HoldRecorder(path)
+    original = sqlite3.connect
+    monkeypatch.setattr(bootstrap, "sqlite_wal_reset_affected", lambda: True)
+    monkeypatch.setattr(bootstrap, "_wal_holds", lambda *_: committed.append(time.monotonic()) or True)
+    monkeypatch.setattr(sqlite3, "connect", lambda *a, **k: original(
+        *a, **{**k, "factory": recorder.connection_class(k.get("factory"))}))
+    conn = bootstrap.writer_connection(path, isolation_level=None)
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("CREATE TABLE rows(value TEXT)")
+    for value in ("first", "second"):
+        recorder.records.clear()
+        committed.clear()
+        with conn if how == "with" else nullcontext():
+            conn.execute("BEGIN IMMEDIATE")
+            conn.execute("INSERT INTO rows VALUES (?)", (value,))
+            if how == "commit":
+                conn.commit()
+            elif how == "COMMIT":
+                conn.execute("COMMIT")
+    write, checkpoint = recorder.records
+    conn.close()
+    assert (write["outcome"], checkpoint["outcome"]) == ("commit", "rollback")
+    assert write["connection_id"] != checkpoint["connection_id"]
+    assert write["end"] <= committed[0] <= checkpoint["start"]
 
 
 def test_integrity_insert_blocks_second_writer(tmp_path):
