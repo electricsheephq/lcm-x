@@ -1672,6 +1672,7 @@ class CompactionMixin:
                 "input": [self._proof_replay_identity(m, strip_carrier=False) for m in messages],
                 "output": [self._proof_replay_identity(m, strip_carrier=False) for m in result],
                 "end_consumed": False,
+                "compress_call": self._compress_calls,  # in memory only: the call whose list a boundary can commit
                 "carry_ranges": self._coalesce_compression_carry_ranges(
                     (str(row["session_id"]), store_id - 1, store_id)
                     for store_id, row in sorted(carried_rows.items())

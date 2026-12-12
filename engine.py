@@ -4762,6 +4762,14 @@ class LCMEngine(
             self._session_id, frontier,
         )
 
+    def _boundary_commits(self, proof) -> bool:
+        """Whether a compression start commits this proof's list.
+
+        Hermes sends that start only after it stored the compacted list. An automatic pass ends the session first.
+        The gateway's ``/compress`` sends the start first and the end, with the old list, when it evicts the agent."""
+        return bool(proof.get("end_consumed")
+                    or (proof.get("compress_call") == self._compress_calls and not proof.get("consulted")))
+
     def _continue_in_place_compression_boundary(
         self,
         session_id: str,
@@ -4820,7 +4828,7 @@ class LCMEngine(
             proof
             and proof.get("session_id") == session_id
             and proof.get("conversation_id") == self._conversation_id
-            and proof.get("end_consumed")
+            and self._boundary_commits(proof)
             and not self._ingest_cursor_needs_reconcile
             and self._ingest_cursor == len(proof.get("output") or ())
         )
@@ -5158,8 +5166,7 @@ class LCMEngine(
             and commit_proof
             and commit_proof.get("session_id") == source_session_id
             and commit_proof.get("conversation_id") == self._conversation_id
-            # The gateway announces a cold commit before its only end callback.
-            and (commit_proof.get("end_consumed") or self._cold_compress_binding)
+            and self._boundary_commits(commit_proof)
             and not self._ingest_cursor_needs_reconcile
             and self._ingest_cursor == len(commit_proof.get("output") or ())
         ):
