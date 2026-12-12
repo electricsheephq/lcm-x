@@ -6441,6 +6441,17 @@ class LCMEngine(
             except Exception:  # no answer in time is no proof: the end takes the ordinary, bounded path
                 return False
 
+        def newest_row_exchanged():
+            # A new message can repeat an old text; its own time or id shows it. compress() hands the newest rows back
+            # as they were, and the proof holds their times and ids.
+            for message, old, given, returned in zip(*map(reversed, (
+                    messages, proof.get("output_metadata") or (), proof["input"], proof["output"]))):
+                if given != returned:
+                    return False
+                if self._host_occurrence_changed(message, old):
+                    return True
+            return False
+
         with self._attribution_span("classifier"):
             replaced = getattr(self, "_replaced_list_proof", None)
             proof = getattr(self, "_compress_commit_proof", None) or replaced
@@ -6453,9 +6464,7 @@ class LCMEngine(
                 ("length_mismatch", lambda: len(messages) == len(proof["input"])),
                 ("identity_mismatch", lambda: [self._proof_replay_identity(m, strip_carrier=False)
                                               for m in messages] == proof["input"]),
-                # A new message can repeat an old text: its own time or id shows it, and only the ordinary path reads those.
-                ("occurrence_mismatch", lambda: proof is not replaced or not any(
-                    self._host_occurrence_changed(m, old) for m, old in zip(messages, proof["input_stamps"], strict=True))),
+                ("occurrence_mismatch", lambda: proof is not replaced or not newest_row_exchanged()),
                 # Last, because it reads the store: the replaced list is stored only where compress() stored it.
                 ("binding_mismatch", lambda: proof is not replaced or replaced_binding_matches()),
             ) if not gate()), "fast")

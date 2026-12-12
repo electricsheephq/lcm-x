@@ -179,6 +179,21 @@ def test_a_new_message_with_an_old_text_takes_the_ordinary_path(make, caplog):  
     assert stored(engine)[new["content"].strip()] == before[new["content"].strip()] + 1
 
 
+def test_a_reply_saved_after_compress_is_still_the_old_one(make, caplog):  # noqa: F811
+    """Hermes writes a message's id and time into it when it saves it: that does not make it a new message."""
+    engine = make()
+    start(engine, context_length=128_000)
+    view = chat(engine, [], trimmed_turns(12, "first", 1_700_000_000), " ")
+    unsaved = {key: value for key, value in view[-1].items() if key not in ("timestamp", "message_uid")}
+    assert_summary(force(engine, copy.deepcopy([*view[:-1], unsaved])))
+    start(engine, boundary_reason="compression", old_session_id=SESSION)
+    before = stored(engine)
+    with caplog.at_level("INFO"):
+        engine.on_session_end(SESSION, held_by_the_agent(view))
+    assert "as a compaction commit" in caplog.text
+    assert stored(engine) == before
+
+
 def test_a_locked_binding_read_uses_the_bounded_end_and_saves_sidecars(make, monkeypatch):  # noqa: F811
     # A rollback journal lets the writer block the binding SELECT itself.
     monkeypatch.setattr(db_bootstrap, "_execute_wal_conversion_with_lock_retry", lambda conn: None)
