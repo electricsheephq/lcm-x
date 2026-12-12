@@ -713,7 +713,7 @@ follows a line that names the kind (`LCM summary discarded empty output`, `... r
 source. A route opens with `LCM summary route circuit opened for <route> after N failure(s)` or
 `... after N rejected result(s)`. Contract rejections append `contract=<check>` to `reason=no_content` and emit
 the content-free INFO line `LCM summary contract shape: check=<check> last_line=<list|heading|bold|trailing|missing|other>`.
-When summary calls failed in a pass that stops this way, the stop warning and `/lcm status` name the error class instead, and say when it was a rate or quota limit: `LCM compaction stopped: summary call failed: RateLimitError, rate or quota limit; 0 leaves written, backlog kept`. If a reply was rejected in the same pass, both are named.
+When summary calls failed in a pass that stops this way, the stop warning names the error class instead, and says when it was a rate or quota limit: `LCM compaction stopped: summary call failed: RateLimitError, rate or quota limit; 0 leaves written, backlog kept`. If a reply was rejected in the same pass, both are named. `/lcm status` shows the same reason when the pass stored nothing.
 
 A budget-bound call that hangs after receiving at least 90% of the full usable window opens its route's
 circuit immediately (#1137). That window is the smaller of the configured summary timeout and the hard

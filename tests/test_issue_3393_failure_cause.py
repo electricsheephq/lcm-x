@@ -77,6 +77,7 @@ def _stop_lines(caplog):
     pytest.param(("error",), OTHER_CAUSE, OTHER_CAUSE, False, id="other-error"),
     pytest.param(("reject",), REJECTED, f"{REJECTED} at level 3", True, id="rejected-only"),
     pytest.param(("rate", "reject"), f"{REJECTED}; {RATE_CAUSE}", f"{REJECTED}; {RATE_CAUSE}", True, id="both"),
+    pytest.param(("reject", "rate"), f"{REJECTED}; {RATE_CAUSE}", f"{REJECTED}; {RATE_CAUSE}", True, id="both-other-order"),
 ])
 def test_leaf_stop(tmp_path, monkeypatch, caplog, replies, reason, warning, route_available):
     pin_char_counter(monkeypatch)
