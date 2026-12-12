@@ -213,7 +213,7 @@ def test_recovery_restarts_after_progress(tmp_path, growth, monkeypatch):
         assert len(stored_rows(engine)) == before + (2 if growth in {"incoming", "same_length"} else 0)
 
 
-def test_unreadable_store_cannot_extend_the_count(tmp_path, monkeypatch):
+def test_unreadable_store_neither_extends_nor_starts_the_count(tmp_path, monkeypatch):
     with engine_context(tmp_path, window=WINDOW) as engine:
         first = _recover(engine, _view())
         seen = []
@@ -228,7 +228,8 @@ def test_unreadable_store_cannot_extend_the_count(tmp_path, monkeypatch):
             patch.setattr(engine, "_recovery_store_mark", lambda: None, raising=False)
             second = engine.compress(deepcopy(first), current_tokens=engine._survival_measure(first) + TOOLS)
         _recover(engine, second)
-        assert seen == [(True, 1), (True, 1)]
+        assert len(second) == len(first)  # a normal call stays a normal call when that one read fails
+        assert seen == [(False, 1), (True, 1)]
 
 
 def test_manual_compress_leaves_the_count_alone(tmp_path, monkeypatch):

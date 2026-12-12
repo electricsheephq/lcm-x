@@ -84,3 +84,21 @@ ACCEPTED_DELTAS.append(AcceptedDelta(
     i1123_40k_compress_trade,
     baselines=("v0.26.2",),
 ))
+
+
+def i3448_fits_after_a_rejection(case, ga, cand, failure):
+    """#3448: every request GA ends over the window, the candidate ends inside it, and every row stays stored."""
+    over = [(a, b) for a, b in zip(ga["calls"], cand["calls"]) if a["tokens"] > case["window"]]
+    return (bool(over) and len(over) == len(ga["calls"])
+            and all(b["tokens"] <= case["window"] for _a, b in over)
+            and not set(cand["produced"]) - set(cand["stored"]))
+
+
+ACCEPTED_DELTAS.append(AcceptedDelta(
+    "D3448_FITS_AFTER_A_REJECTION", "https://github.com/electricsheephq/lcm-x/issues/3448",
+    ("public",), "C1",
+    "#3448: one turn alone is over the window. GA sends it again too large; the candidate leaves out its oldest "
+    "finished tool steps, which stay stored.",
+    i3448_fits_after_a_rejection,
+    baselines=("v0.28.0",),
+))

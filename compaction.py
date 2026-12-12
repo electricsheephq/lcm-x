@@ -1071,7 +1071,7 @@ class CompactionMixin:
         mark = self._recovery_store_mark()
         if same_conversation and mark is not None and mark == previous[1] and len(messages) <= previous[2]:
             return previous[3] + 1, mark
-        return (1 if bypass_cooldown or mark is None else None), mark
+        return (1 if bypass_cooldown else None), mark
 
     @_uid_recognition_pass
     def _compress_owned(self, messages, current_tokens, focus_topic, force, bypass_cooldown, *,
