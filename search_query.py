@@ -6,6 +6,9 @@ import re
 import unicodedata
 from typing import Callable, List
 
+# Each term is a nested SQL expression: SQLite refuses a query with about 1,000 of them.
+LIKE_TERM_LIMIT = 256
+
 _CJK_RE = re.compile(
     r"["
     r"\u3400-\u4dbf"
@@ -317,6 +320,16 @@ def extract_search_terms(query: str) -> List[str]:
 
 def extract_quoted_phrases(query: str) -> List[str]:
     return [phrase.strip() for phrase in _QUOTED_PHRASE_RE.findall(query or "") if phrase.strip()]
+
+
+def limit_like_terms(terms: list[str]) -> tuple[list[str], int]:
+    """Keep the longest terms, in their order, and say how many were left out."""
+    skipped = len(terms) - LIKE_TERM_LIMIT
+    if skipped <= 0:
+        return terms, 0
+    # Stable sorting gives earlier terms priority when lengths tie.
+    longest = sorted(range(len(terms)), key=lambda index: len(terms[index]), reverse=True)
+    return [terms[index] for index in sorted(longest[:LIKE_TERM_LIMIT])], skipped
 
 
 def recall_content_terms(query: str) -> list[str]:

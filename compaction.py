@@ -83,7 +83,7 @@ from .reconcile import (
 from .sanitize import _clean_active_assistant_message, _contains_sensitive_redaction
 from .sqlite_util import PhaseSqlTrace, _is_sqlite_locked_error
 from .store_complete import _UID_COPY_SOURCES, _UID_DROP_INPUT, _UidDropState
-from .summary_prefix import _LCM_SUMMARY_PART_HEADER_RE
+from .summary_prefix import _LCM_SUMMARY_PART_HEADER_RE, _short_summary_part_text, _summary_part_text
 from .survival_fit import _RECOVERY_THRESHOLD_SHARE
 from .tokens import count_message_tokens, count_messages_tokens, count_tokens
 
@@ -996,6 +996,12 @@ class CompactionMixin:
                  bypass_cooldown: bool = False, *, host_pairs=(), caller_messages=None, _lcm_admission=None) -> List[Dict[str, Any]]:
         """Run compaction and leave a terminal public status on every failure. ``bypass_cooldown`` is the
         host's mark of a recovery attempt (#608): the returned list fits under the compaction threshold."""
+        if self._pending_host_session_id and not self._session_id and not self._bypasses_lcm_context_management():
+            if reason := self._bind_cold_compress_session():
+                self._last_compression_status = "noop"
+                self._last_compression_noop_reason = reason
+                logger.info('LCM compaction stop: reason=noop leaves=0 progress=none refused="%s"', reason)
+                return messages
         caller = get_ident()
         # Bypass detection can inspect the auxiliary registry. Keep it outside the compaction gate.
         owned = not self._bypasses_lcm_context_management()
@@ -4142,7 +4148,7 @@ class CompactionMixin:
         elif state.sweep_stop_reason == "summary_result_rejected":
             warn_rejected()
             if not state.leaf_compacted_this_turn:
-                state.noop_reason = "summary result rejected"
+                state.noop_reason = state.budget.summary_rejection_reason()
 
         if state.budget.hung_route is not None:
             first_hang = (
@@ -4221,8 +4227,6 @@ class CompactionMixin:
         return working, True, bool(resumed), resumed[0] - start if resumed else 0
 
     def _replayed_head_covers_frontier(self, state: _CompressionState) -> bool:
-        from .engine import _summary_part_text
-
         occurrences = getattr(self, "_compress_occurrences", None)
         if not occurrences or not self._emission_proof_matches_binding(
             self._active_emission_proof(), self._emission_binding(),
@@ -4239,10 +4243,14 @@ class CompactionMixin:
                     or entry.kind not in {"summary", "objective"}):
                 return False
             spans.append(separator + entry.generated_span + separator)
-        return all(
-            any(separator + part + separator in span for span in spans)
-            for part in map(_summary_part_text, self._summary_frontier_nodes())
-        )
+        for node in self._summary_frontier_nodes():
+            part = _summary_part_text(node)
+            if any(separator + part + separator in span for span in spans):
+                continue
+            short = _short_summary_part_text(node)
+            if short is None or not any(separator + short + separator in span for span in spans):
+                return False
+        return True
 
     def _finish_without_leaf(
         self, state: _CompressionState, messages: List[Dict[str, Any]],
@@ -5328,7 +5336,12 @@ class CompactionMixin:
         if state.window_reset is None:
             state.window_reset = ResetPass.for_view(self, *state.window_reset_input)
         if state.window_reset is not None:
-            state.window_reset.remember_refusal()
+            try:
+                backlog_tokens = self._raw_backlog_tokens(state.working_messages)
+            except Exception:
+                logger.debug("LCM stuck-window backlog size unavailable", exc_info=True)
+                backlog_tokens = None
+            state.window_reset.remember_refusal(backlog_tokens=backlog_tokens)
 
     def _compress_impl(self, messages: List[Dict[str, Any]],
                        current_tokens: int = None,
@@ -5426,10 +5439,14 @@ class CompactionMixin:
             nonlocal rejection_warned
             if not rejection_warned:
                 rejection_warned = True
-                logger.warning(
-                    "LCM compaction stopped: summary result rejected at level 3; %d leaves written, backlog kept",
-                    leaf_passes,
-                )
+                if budget.summary_failure:
+                    logger.warning("LCM compaction stopped: %s; %d leaves written, backlog kept",
+                                   budget.summary_rejection_reason(), leaf_passes)
+                else:
+                    logger.warning(
+                        "LCM compaction stopped: summary result rejected at level 3; %d leaves written, backlog kept",
+                        leaf_passes,
+                    )
 
         # #3240: with both switches on, finish the prepared leaf chain before trying prepared merges.
         prep_enabled = bool(getattr(self._config, "background_leaf_prep_enabled", False)) and not (

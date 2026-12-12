@@ -1057,7 +1057,7 @@ def _doctor_repair_level3_text(engine) -> str:
 
 
 def _doctor_repair_level3_apply_text(engine) -> str:
-    """#667: backup-first in-place repair; one line per group, totals, then a second scan."""
+    """Report in-place repair outcomes, totals, and a second scan."""
     join_background_integrity_scans()
     result = repair_level3_fragments(engine)
     lines = ["LCM doctor repair level3 apply", f"status: {result['status']}"]
@@ -1066,6 +1066,8 @@ def _doctor_repair_level3_apply_text(engine) -> str:
     backup = result["backup"]
     if backup and backup["ok"]:
         lines += [f"backup_path: {backup['backup_path']}", f"backup_size: {_fmt_size(int(backup['backup_size']))}"]
+    elif backup is None and result["groups"]:
+        lines.append("backup: none (no repaired text was saved)")
     for number, group in enumerate(result["groups"], 1):
         head = f"group {number} (session {group['session_id']}, top node {group['top']}): {group['outcome']}"
         if group["outcome"] == "repaired":

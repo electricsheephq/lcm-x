@@ -711,8 +711,29 @@ A summary call that raises or times out is a failure and counts toward
 follows a line that names the kind (`LCM summary discarded empty output`, `... reasoning-only output` or
 `... output that violated the integrity contract`); `reason=not_shorter` means the result was not shorter than its
 source. A route opens with `LCM summary route circuit opened for <route> after N failure(s)` or
-`... after N rejected result(s)`. Contract rejections append `contract=<check>` to `reason=no_content` and emit
-the content-free INFO line `LCM summary contract shape: check=<check> last_line=<list|heading|bold|trailing|missing|other>`.
+`... after N rejected result(s)`. For a contract rejection, the result line adds `contract=<check> fault=<code>`
+after `reason=no_content`. The warning includes `check`, `fault`, and `reply_tokens`, the token count of the
+reply checked against the contract. It adds `finish=length` if the host reports that it reached its length limit.
+The INFO line remains `LCM summary contract shape: check=<check> last_line=<list|heading|bold|trailing|missing|other>`.
+For empty and reasoning-only replies, the result line adds only `fault=<code>` after `reason=no_content`.
+These diagnostics omit reply text and tag names.
+
+| Fault | Meaning |
+|---|---|
+| `no_opener` | The reply did not start with the required opening tag. |
+| `wrong_nonce` | The reply started with an envelope opener that did not match this call. |
+| `text_after_closer` | The envelope closed before the end of the reply. |
+| `summary_tag` | A reply without its closing tag contained a summary wrapper tag. |
+| `second_opener` | This call's opening tag appeared more than once. |
+| `reasoning_tag` | A reply without its closing tag contained a reasoning marker or reserved tag name. |
+| `unknown_tag` | A reply without its closing tag contained a tag that could not be matched to the source as a quote. |
+| `reasoning_header` | A line in a reply without its closing tag began with a reasoning header. |
+| `short_body` | The body contained too few tokens. |
+| `no_hint` | The final line did not have a recognized expansion hint. |
+| `empty_reply` | The model returned no text. |
+| `reasoning_only` | No summary text remained after removing reasoning. |
+
+When summary calls failed in a pass that stops this way, the stop warning names the error class instead, and says when it was a rate or quota limit: `LCM compaction stopped: summary call failed: RateLimitError, rate or quota limit; 0 leaves written, backlog kept`. If a reply was rejected in the same pass, both are named. `/lcm status` shows the same reason when the pass stored nothing.
 
 A budget-bound call that hangs after receiving at least 90% of the full usable window opens its route's
 circuit immediately (#1137). That window is the smaller of the configured summary timeout and the hard
@@ -1514,7 +1535,7 @@ Available commands:
 - `/lcm doctor repair stuck-window` - preview the current session's recorded lineage refusal, including the number of matched copies, their first and last stored IDs, and the boundary ID. The preview writes nothing.
 - `/lcm doctor repair stuck-window apply` - arm the recorded reset for the next compaction pass in this session. A pending reset cannot be armed again.
 - `/lcm doctor repair level3` - read-only scan for level 3 truncation fragments and the condensed nodes built on them (also `lcm_doctor` with `action: repair_level3`)
-- `/lcm doctor repair level3 apply` - backup-first repair of those nodes in place: each connected group (fragments plus the nodes built on them) is re-summarised bottom-up by the configured summary route and committed in one transaction; ids, links and raw rows are kept. Refused before the backup while no summary route is available; a group with missing raw rows, a level 3 result or a concurrent change is left untouched and reported. Slash command only; the `lcm_doctor` tool refuses `apply`. Run it while the agent is idle: a group a condensation in this process has selected is rolled back, but a condensation in another process that finishes during the apply can still build a parent on the old fragment text (no data is lost; that parent is as it would have been without the repair). Without the `summary_node_provenance` table the scan's detection is a heuristic (the truncation marker within the truncation bound): a short model summary that quotes the marker is flagged, and a fragment written under a larger bound is missed.
+- `/lcm doctor repair level3 apply` - repairs those nodes in place. Each connected group (fragments plus the nodes built on them) is re-summarised bottom-up by the configured summary route. The command backs up the store once, just before it first tries to save a group. If the backup fails, it stops without saving any repairs. Each group is saved in one transaction, with ids, links and raw rows kept. The command refuses to run when no summary route is available. A group with missing raw rows, a level 3 result or a concurrent change is left untouched and reported. Slash command only; the `lcm_doctor` tool refuses `apply`. Run it while the agent is idle: a group a condensation in this process has selected is rolled back, but a condensation in another process that finishes during the apply can still build a parent on the old fragment text (no data is lost; that parent is as it would have been without the repair). Without the `summary_node_provenance` table the scan's detection is a heuristic (the truncation marker within the truncation bound): a short model summary that quotes the marker is flagged, and a fragment written under a larger bound is missed.
 - `/lcm doctor source` - read-only scan for legacy blank-source rows
 - `/lcm doctor source apply` - backup-first normalization of legacy blank-source rows to `unknown`
 - `/lcm doctor retention` - read-only retention analysis
@@ -1535,6 +1556,8 @@ Start with diagnostics before cleanup or repair. The stuck-window reset records 
 selection change and keeps all stored originals.
 
 ### Reset a stuck compaction window
+
+If the chat has no loaded session, send one message before running the stuck-window repair.
 
 After three consecutive `selected leaf chunk lacks raw store lineage` refusals
 at the same frontier, `/lcm status` points to the preview. If the preview finds

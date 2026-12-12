@@ -69,6 +69,7 @@ jobs:
             tests/invariants/test_issue_1438_cli_new.py \
             tests/test_real_plugin_manager_identity.py \
             tests/test_real_host_bypass_cooldown_wire.py \
+            tests/test_real_host_cold_compress.py \
             tests/test_real_host_config_resolution.py \
             tests/test_real_turn_loop_acp_override.py \
             tests/test_session_end_attribution_host.py \
