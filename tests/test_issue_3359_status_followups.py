@@ -9,6 +9,7 @@ from types import SimpleNamespace
 import pytest
 
 from hermes_lcm import command, tools
+from tests.status_text import stable_status
 from tests.test_issue_3359_recall_diagnostics import _register_profiles
 from tests.test_issue_3359_recall_diagnostics import status_engine  # noqa: F401 - shared pytest fixture
 
@@ -146,7 +147,7 @@ def test_slash_status_inflight_failure_bytes_control(store, inflight_read_failur
     # A missing table and a failed count both contributed zero on the base.
     expected = command._status_text(store[0])
     _create_inflight_table(store)
-    assert command._status_text(store[0]).encode() == expected.encode()
+    assert stable_status(command._status_text(store[0])).encode() == stable_status(expected).encode()
     assert "embedding_backlog_summaries: 0" in expected
     assert "embedding_backlog_chunks: 1" in expected
     assert len(inflight_read_failure) == 2

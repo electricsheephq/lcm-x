@@ -19,6 +19,7 @@ from hermes_lcm.engine import LCMEngine
 from hermes_lcm.dag import SummaryNode
 from hermes_lcm.ingest_protection import embedding_privacy_revision
 from hermes_lcm.vector_store import VectorStore
+from tests.status_text import stable_status
 
 
 @pytest.fixture
@@ -70,7 +71,7 @@ def test_explicit_off_identity(make_engine, monkeypatch):
     assert not calls
     assert tools._embedding_provider_health_check(engine) == before
     assert health() == recall_before
-    assert command.handle_lcm_command("doctor", engine) == doctor_before
+    assert stable_status(command.handle_lcm_command("doctor", engine)) == stable_status(doctor_before)
     assert "embedding_readiness:" not in doctor_before
 
 

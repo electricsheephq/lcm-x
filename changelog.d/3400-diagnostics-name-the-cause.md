@@ -1,0 +1,4 @@
+- Fix: The doctor shows the token count that actually triggers compaction.
+- Fix: `lcm_status` shows the active settings and where each came from before a session starts, not only `No active session`.
+- Fix: The compaction stop line names the refusal when a selected chunk produces no leaf.
+- Fix: Stuck-window repair explains which refusals it can repair, and ownership warnings direct operators to the active chat.
