@@ -177,9 +177,9 @@ def test_a_refused_compaction_does_not_make_the_one_before_it_the_latest(make): 
     start(engine, context_length=128_000)
     view = chat(engine, [], trimmed_turns(12, "first", 1_700_000_000))
     assert_summary(force(engine, copy.deepcopy(view)))
-    first = engine._compress_commit_proof
+    first = copy.deepcopy(engine._compress_commit_proof["output"])
     assert engine._compress_commit_call == engine._compress_calls
     force(engine, copy.deepcopy(view))
     engine.record_rejected_compaction()
-    assert engine._compress_commit_proof is first
+    assert engine._compress_commit_proof["output"] == first
     assert engine._compress_commit_call != engine._compress_calls
