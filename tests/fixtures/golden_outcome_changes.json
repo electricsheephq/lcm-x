@@ -1135,8 +1135,8 @@
       "reason": "R3a: event-span columns written at publication (#3333)"
     },
     "selection-prepared-input-price-change": {
-      "outcome_sha": "c437bd09bb110b6aff5358e1b315036b68e0a7bcc4928632b5705a5f4d9ff9fd",
-      "reason": "R3a: event-span columns written at publication (#3333); then #3191: Image repricing between matching and recheck no longer cuts a prepared slice, so the existing summary publishes without a rerun; then #1409: the background puts saved pictures back before it chooses a chunk, so a chunk is as large as in the turn (6 of 6 leaves prepared and used)."
+      "outcome_sha": "ec9476a1ad9cec99be3ff28e1943bff3fef36c18d2c629e34fc672aa1beaa60d",
+      "reason": "R3a: event-span columns written at publication (#3333); then #3191: Image repricing between matching and recheck no longer cuts a prepared slice, so the existing summary publishes without a rerun."
     },
     "selection-prepared-match": {
       "outcome_sha": "c9d21c53382b450e6f74cf7fed8e6af5fc937e9b2fcc6edef4429bdbe0cf7585",

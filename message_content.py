@@ -15,14 +15,6 @@ from typing import Any
 _TEXT_PART_TYPES = {"text", "input_text", "output_text"}
 _IMAGE_PART_TYPES = {"image", "image_url", "input_image"}
 _MULTIMODAL_IMAGE_PART_TYPES = {"image", "image_url"}
-# The address of a picture part that can hold no words: a picture's bytes, or exactly the stand-in that ingest wrote at
-# this place of a host's list. (For a tool's string ingest writes ``field=content``.)
-_PICTURE_ADDRESS = re.compile(
-    r"data:image/(?i:png|jpe?g|gif|webp|bmp|tiff|heic|heif|avif|svg\+xml);base64,[A-Za-z0-9+/]*={0,2}"
-    r"|\[Externalized LCM ingest payload: kind=ingest_payload; field=PLACE; chars=\d+; bytes=\d+; "
-    r"ref=\d{8}_\d{6}_ingest_payload_PLACE_[0-9a-f]+_[0-9a-f]+\.json\]".replace(
-        "PLACE", r"content(?:\.content)?-\d+-\.image_url\.url")
-)
 _SURROGATES = re.compile(r"[\ud800-\udfff]")
 
 
@@ -208,39 +200,3 @@ def decode_canonical_content(text: str) -> list | dict | None:
     except (ValueError, RecursionError):
         return None
     return decoded if canonical else None
-
-
-def _is_host_picture(part: dict) -> bool:
-    """A picture part in the one form that hosts store."""
-    image = part.get("image_url")
-    return (
-        part.keys() == {"type", "image_url"} and part["type"] == "image_url" and isinstance(image, dict)
-        and image.keys() <= {"url", "detail"} and image.get("detail", "auto") in ("auto", "low", "high", "original")
-        and isinstance(image.get("url"), str) and _PICTURE_ADDRESS.fullmatch(image["url"]) is not None
-    )
-
-
-def decode_stored_picture(text: str) -> list | dict | None:
-    """Recover canonical stored pictures for the structured content cleaner, which keeps only their texts.
-
-    A tool can return JSON about images as its text. So each part must be a plain string, a text part with its
-    text alone, or a picture that can hold no words. Otherwise the whole value stays text.
-    """
-    if "image_url" not in text or (decoded := decode_canonical_content(text)) is None:
-        return None
-    parts = decoded
-    if isinstance(decoded, dict):
-        parts = decoded.get("content")
-        if (decoded.keys() != {"_multimodal", "content", "text_summary"} or decoded["_multimodal"] is not True
-                or not isinstance(parts, list)
-                # A host repeats one of the texts there, and the cleaner does not show it.
-                or decoded["text_summary"] not in [part.get("text") for part in parts if isinstance(part, dict)]):
-            return None
-    has_image = False
-    for part in parts:
-        if isinstance(part, dict) and _is_host_picture(part):
-            has_image = True
-        elif not (isinstance(part, str) or _part_type(part) in _TEXT_PART_TYPES
-                  and part.keys() == {"type", "text"} and isinstance(part["text"], str)):
-            return None
-    return decoded if has_image else None

@@ -190,7 +190,6 @@ from .message_content import (
     canonical_text,
     canonical_value,
     decode_canonical_content,
-    decode_stored_picture,
     normalize_content_value,
     stored_text_content_for_pattern_matching,
     text_content_for_pattern_matching,
@@ -502,7 +501,7 @@ def _read_leaf_payload(content: str, config, hermes_home: str, *, kind: str, **o
 
 
 def restore_saved_media(message, *, config, hermes_home, session_id, saved_tool_payloads=None):
-    """Restore owned media in one stored message; leave other tool results as placeholders."""
+    """Restore media that was saved whole in a user or assistant message; read a saved tool result for its preview."""
     content = message.get("content")
     if not isinstance(content, str):
         return message
@@ -510,16 +509,14 @@ def restore_saved_media(message, *, config, hermes_home, session_id, saved_tool_
     if role == "tool" and content.lstrip().startswith("[Externalized tool output:") and _is_standalone_externalized_placeholder(content):
         saved = _read_leaf_payload(content, config, hermes_home, kind="tool_result",
                                    tool_call_id=str(message.get("tool_call_id") or "").strip(), session_id=session_id)
-        restored = decode_stored_picture(saved) if saved is not None else None
-        if restored is None and saved_tool_payloads is not None:
+        if saved_tool_payloads is not None:
             saved_tool_payloads[id(message)] = saved
     elif role != "tool" and content.startswith("[Externalized payload: kind=media_payload;") and _is_standalone_externalized_placeholder(content):
         saved = _read_leaf_payload(content, config, hermes_home, kind="media_payload", role=role, session_id=session_id)
-        decoded = decode_canonical_content(saved) if saved is not None else None
-        restored = saved if decoded is None else decoded
-    else:
-        restored = decode_stored_picture(content)
-    return message if restored is None else {**message, "content": restored}
+        if saved is not None:
+            decoded = decode_canonical_content(saved)
+            return {**message, "content": saved if decoded is None else decoded}
+    return message
 
 
 def _serialize_leaf_input(

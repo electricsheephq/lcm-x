@@ -83,22 +83,15 @@ RESULTS = {
     "lines": "".join(f"line {i:04d} result\n" for i in range(1_500)),
     "json": json.dumps({"result": _large(0)}, sort_keys=True),
     "small": "a small result",
-    "small_picture": _picture("small landscape", "xY4z" * 15),
-    "large_picture": _picture("large landscape", IMAGE_BYTES),
 }
 
 
-@pytest.mark.parametrize("names", [[name] for name in RESULTS] + [list(RESULTS) + list(RESULTS)[:4]],
-                         ids=[*RESULTS, "mixed_ten"])
+@pytest.mark.parametrize("names", [[name] for name in RESULTS] + [list(RESULTS) * 3], ids=[*RESULTS, "mixed"])
 def test_same_text_from_host_and_store(engine, names):
     host = [row for i, name in enumerate(names) for row in _group(i, RESULTS[name], user=f"Read {i}")]
     engine.ingest(host)
     turn = _serialize(engine, host)
     background = _serialize(engine, _stored(engine), saved=True)
-    for serialized, _ in (turn, background):
-        for caption in ("small landscape", "large landscape"):
-            if caption.replace(" landscape", "_picture") in names:
-                assert caption in serialized and "xY4z" not in serialized
     assert background == turn
 
 
@@ -310,7 +303,7 @@ def _envelope(*parts, summary="A view", mark=True):
 A_VIEW = {"type": "text", "text": "A view"}
 STAND_IN = ("[Externalized LCM ingest payload: kind=ingest_payload; field=content-1-.image_url.url; chars=6022; bytes=6022; "
             "ref=20261212_214003_ingest_payload_content-1-.image_url.url_abc5bd07309b_18f09f7b53247d50.json]")
-# One case for every value that the rule for a picture compares: words may stand there, and then the JSON stays text.
+# A tool's JSON about pictures is text: nothing in it is read as a picture, so every word stays.
 PICTURE_LOOKALIKES = {
     "letters_as_data": ([A_VIEW, {"type": "image", "mimeType": "image/png", "data": "RestartTheBackupAfterTheThirdBell"}],
                         "RestartTheBackupAfterTheThirdBell"),
@@ -348,7 +341,7 @@ def test_json_that_cannot_be_encoded_again_stays_text(monkeypatch):
         raise RecursionError
 
     text = json.dumps([SMALL_PICTURE], sort_keys=True)
-    assert message_content.decode_stored_picture(text) == [SMALL_PICTURE]
+    assert message_content.decode_canonical_content(text) == [SMALL_PICTURE]
     monkeypatch.setattr(message_content, "normalize_content_value", too_deep)
     assert message_content.decode_canonical_content(text) is None
 
@@ -359,7 +352,9 @@ def test_json_that_cannot_be_encoded_again_stays_text(monkeypatch):
 ])
 @pytest.mark.parametrize("size", [60, 6_000, 16_000], ids=["inline", "middle", "large"])
 @pytest.mark.parametrize("saving", [True, False], ids=["saving_on", "saving_off"])
-def test_host_pictures_match_turn_in_every_storage_form(engine, monkeypatch, role, form, size, saving):
+def test_every_stored_picture_keeps_its_caption(engine, monkeypatch, role, form, size, saving):
+    """The store keeps a host's picture and a tool's text about pictures as the same JSON, so it is not read as a
+    picture. The input then holds that JSON: the caption is there, the bytes are not."""
     monkeypatch.setattr(engine._config, "large_output_externalization_enabled", saving)
     caption = "A caption for this picture"
     url = {"url": f"data:image/{'PNG' if form == 'upper_case' else 'png'};base64," + "xY4z" * (size // 4)}
@@ -370,18 +365,15 @@ def test_host_pictures_match_turn_in_every_storage_form(engine, monkeypatch, rol
     host = _group(0, content) if role == "tool" else [{"role": role, "content": content}]
     engine.ingest(host)
     rows = _stored(engine)
-    stored = rows[-1]["content"]
     whole = saving and size == 16_000
-    assert (stored.startswith("[Externalized "), "field=content" in stored) == (whole, size > 60 and not whole)
-    turn, _ = _serialize(engine, host)
+    assert rows[-1]["content"].startswith("[Externalized ") == whole
     background, _ = _serialize(engine, rows, saved=True)
-    assert background == turn
-    assert caption in background and "xY4z" not in background
-    restored = restore_saved_media(rows[-1], config=engine._config, hermes_home=engine._hermes_home, session_id="S")
-    assert tokens.count_message_tokens(restored) == tokens.count_message_tokens(host[-1])
+    assert caption in background and "xY4zxY4z" not in background
+    if whole and role != "tool":
+        assert background == _serialize(engine, host)[0]
 
 
-# A tool's text in exactly the form of a host's list or envelope is read as pictures, so the JSON around its words goes.
+# A tool's text in exactly the form of a host's list or envelope.
 PICTURE_STRINGS = {
     "list": ([A_VIEW, SMALL_PICTURE], ["A view"]),
     "middle_picture": (_picture("A view", "xY4z" * 1_500), ["A view"]),
@@ -400,22 +392,11 @@ def test_tool_text_in_picture_form_keeps_every_word_of_the_turn(engine, name, la
     value, words = PICTURE_STRINGS[name]
     if large:
         value = {**value, "content": value["content"] + [SMALL_PICTURE] * 400} if isinstance(value, dict) else value * 400
-    text = message_content.normalize_content_value(value)
-    assert message_content.decode_stored_picture(text) == value
-    host = _group(0, text)
+    host = _group(0, message_content.normalize_content_value(value))
     engine.ingest(host)
     turn, _ = _serialize(engine, host)
     background, _ = _serialize(engine, _stored(engine), saved=True)
     assert [word for word in words if word in turn and word not in background] == []
-
-
-def test_ingest_names_the_place_of_a_picture_only_in_a_host_list(engine):
-    assert message_content.decode_stored_picture(message_content.normalize_content_value(_at(STAND_IN))) == _at(STAND_IN)
-    parts = _picture("A caption", "xY4z" * 1_500)
-    envelope = {"_multimodal": True, "text_summary": "A caption", "content": parts}
-    engine.ingest(_group(0, json.dumps(parts, sort_keys=True)) + _group(1, parts) + _group(2, envelope))
-    places = [row["content"].partition("field=")[2].partition(";")[0] for row in _stored(engine) if row["role"] == "tool"]
-    assert places == ["content", "content-1-.image_url.url", "content.content-1-.image_url.url"]
 
 
 @pytest.fixture
@@ -465,7 +446,7 @@ def test_worker_stops_at_missing_file_and_turn_finishes(worker_engine, monkeypat
 
 def test_worker_previews_are_promoted_without_turn_call(worker_engine, monkeypatch):
     engine = worker_engine
-    view, prompts = _worker_case(monkeypatch, {0: _large(0), 1: _large(1), 2: RESULTS["large_picture"]})
+    view, prompts = _worker_case(monkeypatch, {0: _large(0), 1: _large(1), 2: _picture("large landscape", IMAGE_BYTES)})
     engine.ingest(view)
     before = _stored(engine)
     reads = _record_payload_reads(monkeypatch)
@@ -516,17 +497,6 @@ def test_large_media_matches_turn(engine, role, shape):
     assert background == _serialize(engine, host)
     assert set(MEDIA_WORDS) <= set(background[0].split())
     assert "xY4z" not in background[0]
-
-
-@pytest.mark.parametrize("role", ["user", "assistant"])
-@pytest.mark.parametrize("caption", [False, True], ids=["picture_only", "caption"])
-def test_small_media_matches_turn(engine, role, caption):
-    parts = _picture("Small picture caption", "xY4z" * 15)
-    host = [{"role": role, "content": parts if caption else parts[1:]}]
-    engine.ingest(host)
-    rows = _stored(engine)
-    assert not extract_externalized_ref(rows[-1]["content"])
-    assert _serialize(engine, rows, saved=True) == _serialize(engine, host)
 
 
 @pytest.mark.parametrize(("role", "session", "kind"), [
@@ -615,7 +585,7 @@ def _record_payload_reads(monkeypatch):
     return reads
 
 
-@pytest.mark.parametrize("role", ["user", "tool", "plain"])
+@pytest.mark.parametrize("role", ["user", "plain"])
 def test_worker_chooses_chunks_on_restored_media(worker_engine, monkeypatch, role):
     engine = worker_engine
     budget = engine._config.leaf_chunk_tokens = 8_000
@@ -678,7 +648,7 @@ def test_worker_restores_media_at_extended_unit_end(worker_engine, monkeypatch):
 
 
 def test_held_worker_reads_no_payload(worker_engine, monkeypatch):
-    view, prompts = _worker_case(monkeypatch, {0: RESULTS["large_picture"]})
+    view, prompts = _worker_case(monkeypatch, {0: _picture("large landscape", IMAGE_BYTES)})
     view[1]["content"] = MEDIA_SHAPES["text_first"]
     reads = _record_payload_reads(monkeypatch)
     monkeypatch.setattr(escalation.SummarySpendGuard, "allows", lambda _: False)
