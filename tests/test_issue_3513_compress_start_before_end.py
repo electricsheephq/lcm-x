@@ -2,6 +2,7 @@
 
 from collections import Counter
 import copy
+import sqlite3
 
 import pytest
 
@@ -170,6 +171,39 @@ def test_a_dropped_compaction_does_not_claim_a_child_of_another_agent(make, orde
     last = trimmed_turns(1, "last", 1_700_900_000)
     chat(engine, child, last)
     assert stored(engine) == Counter(row["content"] for row in [*view, *last])
+
+
+@pytest.mark.parametrize("restart", [False, True], ids=["same-engine", "new-engine"])
+def test_another_agent_that_only_opened_the_child_does_not_spoil_the_record(make, restart):  # noqa: F811
+    engine, other = make(), make()
+    start(engine, context_length=128_000)
+    view = chat(engine, [], trimmed_turns(12, "first", 1_700_000_000), typed=" ")
+    result = force(engine, copy.deepcopy(view))
+    assert_summary(result)
+    start(other, "s2")
+    start(engine, "s2", boundary_reason="compression", old_session_id=SESSION)
+    engine.on_session_end(SESSION, copy.deepcopy(held_by_the_agent(view)))
+    if restart:
+        engine.shutdown()
+        engine = make()
+        start(engine, "s2")
+    last = trimmed_turns(1, "last", 1_700_900_000)
+    chat(engine, committed(result, "s2"), last)
+    assert stored(engine) == Counter(row["content"] for row in [*view, *last])
+
+
+def test_a_failed_store_check_costs_no_message(make, monkeypatch):  # noqa: F811
+    """The check of the kept record reads the store; an end with a turn nobody saw must not depend on it."""
+    engine, old_list = continued(make)
+
+    def busy(*_args):
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(engine, "_emission_binding", busy)
+    late = trimmed_turns(1, "late", 1_700_100_000)
+    engine.on_session_end(SESSION, copy.deepcopy(held_by_the_agent([*old_list, *late])))
+    monkeypatch.undo()
+    assert not {row["content"] for row in late} - set(stored(engine))
 
 
 def test_a_refused_compaction_does_not_make_the_one_before_it_the_latest(make):  # noqa: F811

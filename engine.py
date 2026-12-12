@@ -4859,7 +4859,6 @@ class LCMEngine(
         requested_conversation_id = kwargs.get("conversation_id")
         session_state = self._lifecycle.get_by_session(old_session_id)
         conversation_state = self._lifecycle.get_by_conversation(old_session_id)
-        child_is_known = self._lifecycle.get_by_session(session_id) is not None
 
         def _state_conversation_matches(state: Any) -> bool:
             return bool(
@@ -5160,15 +5159,17 @@ class LCMEngine(
         self._compression_boundary_ingest_pending = can_reassign
         self._compression_boundary_active_placeholder_digest_budget = boundary_placeholder_budget
         self._compression_boundary_active_placeholder_digest_ordinals = boundary_placeholder_ordinals
+        child_record = self._replay_snapshot_metadata_key(_COMPACTION_COMMIT_PROOF_METADATA_PREFIX, session_id)
         if (
             can_reassign
             and commit_proof
             and commit_proof.get("session_id") == source_session_id
             and commit_proof.get("conversation_id") == self._conversation_id
             # The gateway's /compress sends this start before the end; it has stored the list by then (#3506, #3513).
-            # A child that another agent made does not hold this engine's list: Hermes dropped that compaction.
-            and (commit_proof.get("end_consumed")
-                 or (self._compress_commit_call == self._compress_calls and not child_is_known))
+            # A child with a record was made by another agent's compaction: Hermes dropped this engine's.
+            and (commit_proof.get("end_consumed") or (
+                self._compress_commit_call == self._compress_calls
+                and not self._store.read_metadata_json_many([child_record]).get(child_record)))
             and not self._ingest_cursor_needs_reconcile
             and self._ingest_cursor == len(commit_proof.get("output") or ())
         ):
@@ -6433,10 +6434,8 @@ class LCMEngine(
         else:
             self._compress_refusal = None
         with self._attribution_span("classifier"):
-            proof, replaced = getattr(self, "_compress_commit_proof", None), getattr(self, "_replaced_list_proof", None)
-            # Its rows are stored only where compress() stored them: in that store and reset epoch.
-            if not proof and replaced and self._emission_proof_matches_binding(replaced, self._emission_binding(session_id)):
-                proof = replaced
+            replaced = getattr(self, "_replaced_list_proof", None)
+            proof = getattr(self, "_compress_commit_proof", None) or replaced
             reason = next((reason for reason, gate in (
                 ("no_proof", lambda: proof),
                 ("session_mismatch", lambda: proof.get("session_id") == session_id),
@@ -6446,6 +6445,9 @@ class LCMEngine(
                 ("length_mismatch", lambda: len(messages) == len(proof["input"])),
                 ("identity_mismatch", lambda: [self._proof_replay_identity(m, strip_carrier=False)
                                               for m in messages] == proof["input"]),
+                # Last, because it reads the store: the replaced list is stored only where compress() stored it.
+                ("binding_mismatch", lambda: proof is not replaced or self._emission_proof_matches_binding(
+                    proof, self._emission_binding(session_id))),
             ) if not gate()), "fast")
             if self._end_attribution is not None:
                 self._end_attribution["reason"] = reason
