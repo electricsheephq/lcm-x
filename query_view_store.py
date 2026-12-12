@@ -24,6 +24,7 @@ import uuid
 from .sqlite_session import ConnectionPolicy, open_connection
 from .db_bootstrap import (
     configure_connection,
+    held_checkpoint,
     mark_migration_step_complete,
     refuse_schema_version_too_new,
     run_versioned_migrations,
@@ -1270,7 +1271,7 @@ class QueryViewStore:
             conn = getattr(self, "_conn", None)
             if conn is not None:
                 try:
-                    conn.execute("PRAGMA wal_checkpoint(PASSIVE)")
+                    held_checkpoint(conn)
                 except sqlite3.Error:
                     pass
                 conn.close()

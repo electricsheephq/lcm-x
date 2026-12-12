@@ -9,14 +9,17 @@ import json
 import os
 import re
 import shutil
+from contextlib import nullcontext
 from pathlib import Path
 import sqlite3
 import subprocess
 import sys
+import time
 
 import pytest
 
 from bench.instruments.busy_bar import arms, driver, gate, orchestrate
+
 
 TREE = Path(__file__).resolve().parents[1]
 BASE_SHA = "e0b6d0ae7be3795a84547d77aa55efe923ebb91f"
@@ -542,7 +545,7 @@ def test_hold_recorder_excludes_other_databases(tmp_path):
 
 
 def test_unconfigured_connection_pragmas(tmp_path):
-    from hermes_lcm.db_bootstrap import configure_connection
+    from hermes_lcm.db_bootstrap import configure_connection, sqlite_wal_reset_affected
 
     path = tmp_path / "pragmas.db"
     configured = sqlite3.connect(path)
@@ -551,10 +554,44 @@ def test_unconfigured_connection_pragmas(tmp_path):
     values = {name: private.execute(f"PRAGMA {name}").fetchone()[0]
               for name in ("wal_autocheckpoint", "synchronous")}
     assert values == {"wal_autocheckpoint": 1000, "synchronous": 2}
-    assert configured.execute("PRAGMA wal_autocheckpoint").fetchone()[0] == 500
+    pages = 0 if sqlite_wal_reset_affected() else 500  # #1085: see HeldCheckpointConnection
+    assert configured.execute("PRAGMA wal_autocheckpoint").fetchone()[0] == pages
     (tmp_path / "pragmas.json").write_text(json.dumps({"sqlite_version": sqlite3.sqlite_version, **values}))
     private.close()
     configured.close()
+
+
+@pytest.mark.parametrize("how", ["commit", "with", "COMMIT"])
+def test_a_checkpoint_after_the_commit_is_its_own_hold(tmp_path, monkeypatch, how):
+    """On an SQLite with the WAL-reset bug the plugin passes its own class, which checkpoints after a commit (#1085)."""
+    from hermes_lcm import db_bootstrap as bootstrap
+
+    path, committed = str(tmp_path / "held.db"), []
+    monkeypatch.setattr(bootstrap, "sqlite_wal_reset_affected", lambda: True)
+    monkeypatch.setattr(bootstrap, "_wal_holds", lambda *_: committed.append(time.monotonic()) or True)
+    with arms.StorageArms(parse("--record-holds")) as storage:
+        recorder = storage.recorder
+        recorder.database = path
+        conn = bootstrap.writer_connection(path, isolation_level=None)
+        assert isinstance(conn, bootstrap.HeldCheckpointConnection)
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("CREATE TABLE rows(value TEXT)")
+        for value in ("first", "second"):
+            recorder.records.clear()
+            committed.clear()
+            with conn if how == "with" else nullcontext():
+                conn.execute("BEGIN IMMEDIATE")
+                conn.execute("INSERT INTO rows VALUES (?)", (value,))
+                if how == "commit":
+                    conn.commit()
+                elif how == "COMMIT":
+                    conn.execute("COMMIT")
+        write, checkpoint = sorted(recorder.records, key=lambda row: row["start"])
+        conn.close()
+    assert (write["outcome"], checkpoint["outcome"]) == ("commit", "rollback")
+    assert write["connection_id"] != checkpoint["connection_id"]
+    assert write["database"] == checkpoint["database"] == path
+    assert write["end"] <= committed[0] <= checkpoint["start"]
 
 
 def test_integrity_insert_blocks_second_writer(tmp_path):

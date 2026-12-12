@@ -39,7 +39,7 @@ from .claude_code_capture import (
     session_dir,
 )
 from .dag import SummaryDAG
-from .db_bootstrap import mark_migration_step_complete
+from .db_bootstrap import held_checkpoint, mark_migration_step_complete
 from .config import embedding_provider_id
 from .embedding_maintenance import run_incremental_embedding_pass
 from .embedding_provider import FastembedProvider
@@ -258,7 +258,7 @@ def to_rollback_journal(conn: Optional[sqlite3.Connection], attempts: int = 5) -
         if attempt:
             time.sleep(0.1)
         try:
-            conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            held_checkpoint(conn, mode="TRUNCATE")
             if str(conn.execute("PRAGMA journal_mode=DELETE").fetchone()[0]).lower() == "delete":
                 return True
         except sqlite3.OperationalError:

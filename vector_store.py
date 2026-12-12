@@ -32,6 +32,7 @@ from .db_bootstrap import (
     configure_connection,
     ensure_chunk_tables,
     ensure_embedding_tables,
+    held_checkpoint,
     mark_migration_step_complete,
     refuse_schema_version_too_new,
     run_versioned_migrations,
@@ -3244,7 +3245,7 @@ class VectorStore:
         conn = getattr(self, "_conn", None)
         if conn is not None:
             try:
-                conn.execute("PRAGMA wal_checkpoint(PASSIVE)")
+                held_checkpoint(conn)
             except sqlite3.Error:
                 pass
             conn.close()

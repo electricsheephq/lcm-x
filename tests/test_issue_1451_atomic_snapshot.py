@@ -24,7 +24,7 @@ class FaultConnection(sqlite3.Connection):
 
 
 @pytest.fixture
-def published(tmp_path, monkeypatch):
+def published(tmp_path, monkeypatch, fixed_sqlite):  # it swaps the connection's class (#1085)
     original = sqlite3.connect
     monkeypatch.setattr(sqlite3, "connect", lambda *a, **kw: original(*a, **kw, factory=FaultConnection))
     _state_db(tmp_path, [("S", None, None)])

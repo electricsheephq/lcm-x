@@ -317,6 +317,7 @@ def test_window_read_error_preserves_switch_off_items(ranked, monkeypatch, caplo
     assert "database is locked" not in caplog.text
 
 
+@pytest.mark.usefixtures("fixed_sqlite")  # no connection may open here, not even for a checkpoint (#1085)
 def test_expired_window_step_never_opens_database(ranked, monkeypatch):
     e, _ = ranked
     d = make_delivery()

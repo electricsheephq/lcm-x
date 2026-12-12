@@ -531,6 +531,7 @@ def test_fix2_nonconvergence_omission(session_engine, monkeypatch):
     assert observed, "fixture must exercise the fallback estimator discontinuity"
 
 
+@pytest.mark.usefixtures("fixed_sqlite")  # no connection may open here, not even for a checkpoint (#1085)
 def test_fix3_memory_store(session_engine, monkeypatch):
     from hermes_lcm.store import MessageStore
     from hermes_lcm.dag import SummaryDAG

@@ -18,6 +18,7 @@ import threading
 import time
 import uuid
 from contextlib import closing, contextmanager
+from pathlib import Path
 from typing import Iterable, Sequence
 
 from .config import _parse_bool_env, lcm_env_get, sqlite_mmap_size
@@ -97,6 +98,7 @@ class SchemaVersionTooNewError(RuntimeError):
 # counter free for the temporal train so neither collides on a v6.
 SCHEMA_VERSION = 5
 SQLITE_BUSY_TIMEOUT_MS = 30_000
+WAL_AUTOCHECKPOINT_PAGES = 500  # about 2 MB
 _MIN_DISK_SPACE_BYTES = 50 * 1024 * 1024
 REQUIRED_CORE_TABLES = (
     "messages",
@@ -154,6 +156,90 @@ def _is_sqlite_lock_error(exc: BaseException) -> bool:
     return False
 
 
+class HeldCheckpointConnection(sqlite3.Connection):
+    """A writer on an SQLite with the WAL-reset bug (#1085).
+
+    There, a checkpoint that starts while another connection commits can skip part of the WAL, and the
+    database is damaged. So SQLite's automatic checkpoint is off for this connection. A commit that leaves
+    a large WAL behind runs the checkpoint here, at the same size and in the same thread, but only while
+    nobody can commit: see ``held_checkpoint``.
+    """
+
+    _lcm_path = ""
+
+    def commit(self) -> None:
+        super().commit()
+        self._checkpoint_large_wal()
+
+    def __exit__(self, *exc_info):
+        result = super().__exit__(*exc_info)
+        self._checkpoint_large_wal()
+        return result
+
+    def execute(self, sql, *args):
+        cursor = super().execute(sql, *args)
+        # Releasing the outermost savepoint commits too.
+        if sql.startswith(("COMMIT", "RELEASE")) and not self.in_transaction:
+            self._checkpoint_large_wal()
+        return cursor
+
+    def _checkpoint_large_wal(self) -> None:
+        try:
+            if self._lcm_path and _wal_holds(self._lcm_path + "-wal", WAL_AUTOCHECKPOINT_PAGES):
+                held_checkpoint(self, wait=0)
+        except (OSError, sqlite3.Error):
+            pass  # No WAL file yet, or no checkpoint possible now. The next commit or close tries again.
+
+
+def _wal_holds(wal: str, pages: int) -> bool:
+    """Whether at least ``pages`` pages were written since the WAL last started over.
+
+    That is when SQLite's automatic checkpoint runs. The file size cannot tell, because a checkpoint does not
+    shorten the file. Pages written since the last start carry the two salts of the file's header.
+    SQLite never locks this file. Do not read the -shm file or the database this way: closing them here
+    would drop the locks that SQLite holds on them for this process.
+    """
+    with open(wal, "rb", buffering=0) as file:
+        header = file.read(32)
+        file.seek(32 + (pages - 1) * (24 + int.from_bytes(header[8:12], "big")))
+        page = file.read(24)
+    return len(page) == 24 and page[8:16] == header[16:24]
+
+
+def writer_connection(database: str, **kwargs) -> sqlite3.Connection:
+    """``sqlite3.connect`` for a connection that can write to the store."""
+    if not sqlite_wal_reset_affected():
+        return sqlite3.connect(database, **kwargs)
+    conn = sqlite3.connect(database, factory=HeldCheckpointConnection, **kwargs)
+    conn.execute("PRAGMA wal_autocheckpoint=0")
+    conn._lcm_path = _database_path_for_connection(conn)
+    return conn
+
+
+def held_checkpoint(conn: sqlite3.Connection, wait: float = 0.2, mode: str = "PASSIVE") -> None:
+    """Checkpoint. With the WAL-reset bug: PASSIVE, and only while a private connection holds the write lock.
+
+    A busy write lock skips the checkpoint. It never runs without the lock, as a TRUNCATE could after its wait.
+    The checkpoint has a private connection too. Another thread may be writing on ``conn``: that write would
+    wait for the lock, and a checkpoint on ``conn`` would wait for that write.
+    """
+    if not sqlite_wal_reset_affected():
+        conn.execute(f"PRAGMA wal_checkpoint({mode})")
+        return
+    path = getattr(conn, "_lcm_path", "")
+    if conn.in_transaction or not path:
+        return
+    # mode=rw: a store that was moved away is not created again.
+    uri, options = f"{Path(path).as_uri()}?mode=rw", {"uri": True, "timeout": wait, "isolation_level": None}
+    with closing(sqlite3.connect(uri, **options)) as holder, closing(sqlite3.connect(uri, **options)) as checkpointer:
+        holder.execute("PRAGMA wal_autocheckpoint=0")
+        holder.execute("BEGIN IMMEDIATE")
+        try:
+            checkpointer.execute("PRAGMA wal_checkpoint(PASSIVE)")
+        finally:
+            holder.execute("ROLLBACK")
+
+
 def configure_connection(conn: sqlite3.Connection) -> None:
     """Configure SQLite connection for WAL durability and hygiene.
 
@@ -175,6 +261,8 @@ def configure_connection(conn: sqlite3.Connection) -> None:
                                an automatic passive checkpoint.  This is a
                                best-effort hint — it is silently skipped when
                                another connection holds a read transaction.
+                               On an SQLite with the WAL-reset bug it is 0:
+                               see ``HeldCheckpointConnection``.
                                Under checkpoint starvation WAL can grow well
                                beyond this trigger.
     - journal_size_limit=67108864 (64 MiB) : limits the WAL file size after
@@ -192,11 +280,13 @@ def configure_connection(conn: sqlite3.Connection) -> None:
     if not _wal_reset_warned and sqlite_wal_reset_affected():
         _wal_reset_warned = True
         logger.warning(
-            "LCM-X: %s %s See https://sqlite.org/wal.html#walresetbug.",
+            "LCM-X: %s %s See https://github.com/electricsheephq/lcm-x/issues/1085 "
+            "and https://sqlite.org/wal.html#walresetbug.",
             sqlite_wal_reset_warning(sqlite3.sqlite_version), SQLITE_WAL_RESET_ACTION,
         )
     conn.execute("PRAGMA synchronous=FULL")
-    conn.execute("PRAGMA wal_autocheckpoint=500")
+    pages = 0 if sqlite_wal_reset_affected() else WAL_AUTOCHECKPOINT_PAGES
+    conn.execute(f"PRAGMA wal_autocheckpoint={pages}")
     conn.execute("PRAGMA journal_size_limit=67108864")
     conn.execute(f"PRAGMA mmap_size={sqlite_mmap_size()}")
 
@@ -3031,7 +3121,7 @@ def _run_background_integrity_scan(
     try:
         if not os.path.exists(db_path):
             return
-        scan_conn = sqlite3.connect(db_path, timeout=timeout, check_same_thread=False)
+        scan_conn = writer_connection(db_path, timeout=timeout, check_same_thread=False)
         try:
             scan_conn.execute(f"PRAGMA busy_timeout={SQLITE_BUSY_TIMEOUT_MS}")
             # Dispatch committed the claim in this database before starting the
@@ -3060,7 +3150,7 @@ def _run_background_integrity_scan(
         finally:
             scan_conn.close()
 
-        meta_conn = sqlite3.connect(db_path, timeout=timeout, check_same_thread=False)
+        meta_conn = writer_connection(db_path, timeout=timeout, check_same_thread=False)
         try:
             meta_conn.execute(f"PRAGMA busy_timeout={SQLITE_BUSY_TIMEOUT_MS}")
             status = result.get("status")
@@ -3111,7 +3201,7 @@ def _run_background_integrity_scan(
             "Background FTS integrity-check for '%s' failed", spec.table_name
         )
         try:
-            cleanup = sqlite3.connect(db_path, timeout=timeout, check_same_thread=False)
+            cleanup = writer_connection(db_path, timeout=timeout, check_same_thread=False)
             try:
                 _clear_scan_started(cleanup, spec, expected=started_at)
                 cleanup.commit()
@@ -3162,7 +3252,7 @@ def _dispatch_background_integrity_scan(
         # a running deep scan) holds the lock, skip the check for this open; the
         # marker stays due and a later open runs it.
         try:
-            claim_conn = sqlite3.connect(
+            claim_conn = writer_connection(
                 db_path,
                 timeout=INTEGRITY_SCAN_CLAIM_BUSY_TIMEOUT_MS / 1000.0,
                 check_same_thread=False,
@@ -3437,7 +3527,7 @@ _stem_lock = threading.Lock()
 
 def _run_stem_backfill(db_path: str, spec: ExternalContentFtsSpec, stamp: str) -> None:
     try:
-        with closing(sqlite3.connect(db_path, timeout=30)) as conn:
+        with closing(writer_connection(db_path, timeout=30)) as conn:
             def disk_available() -> bool:
                 if _check_disk_space(db_path):
                     return True
@@ -3489,7 +3579,7 @@ def _run_stem_backfill(db_path: str, spec: ExternalContentFtsSpec, stamp: str) -
         logger.exception("Background stem backfill failed; leaving state backfilling")
     finally:
         try:
-            with closing(sqlite3.connect(db_path, timeout=0.05)) as cleanup:
+            with closing(writer_connection(db_path, timeout=0.05)) as cleanup:
                 cleanup.execute("DELETE FROM metadata WHERE key='fts_stem_claim' AND value=?", (stamp,))
                 cleanup.commit()
         except sqlite3.Error:
@@ -3508,7 +3598,7 @@ def dispatch_background_stem_backfill(conn: sqlite3.Connection, spec: ExternalCo
             return
         stamp = str(time.time())
         try:
-            with closing(sqlite3.connect(db_path, timeout=INTEGRITY_SCAN_CLAIM_BUSY_TIMEOUT_MS / 1000)) as claim:
+            with closing(writer_connection(db_path, timeout=INTEGRITY_SCAN_CLAIM_BUSY_TIMEOUT_MS / 1000)) as claim:
                 claim.execute("BEGIN IMMEDIATE")
                 previous = _stem_metadata(claim, "fts_stem_claim")
                 if previous and float(stamp) - float(previous) < INTEGRITY_SCAN_STALE_SECONDS:

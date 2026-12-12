@@ -44,6 +44,7 @@ from .db_bootstrap import (
     remediate_interim_schema_stamp,
     repair_external_content_fts,
     sqlite_wal_reset_affected as sqlite_wal_reset_affected,
+    writer_connection,
 )
 from .diagnostics import (
     _has_lifecycle_fragmentation as _has_lifecycle_fragmentation,
@@ -1214,7 +1215,7 @@ def _doctor_repair_schema_stamp_apply_text(engine) -> str:
             "note: schema-stamp apply aborted before any schema change",
         ])
 
-    conn = sqlite3.connect(str(db_path))
+    conn = writer_connection(str(db_path))
     try:
         result = remediate_interim_schema_stamp(conn, apply=True)
     except sqlite3.Error as exc:
@@ -3683,7 +3684,7 @@ def _record_embedding_catchup(db_path, task: str, identity: str, remaining: int 
                               scan_state=None) -> None:
     """Best-effort advisory state after publication; never fail embedding work."""
     try:
-        conn = sqlite3.connect(db_path, timeout=5.0)
+        conn = writer_connection(db_path, timeout=5.0)
         try:
             with conn:
                 if scan_state is None:
