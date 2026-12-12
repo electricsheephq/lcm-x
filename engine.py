@@ -11124,13 +11124,19 @@ class LCMEngine(
         loose = {id(msg): ids_by_message_id.get(id(msg)) for msg in messages if id(msg) not in full_map}
         if taken.intersection(loose.values()):
             # #1555: a copy that a summary already covers matches nothing in the whole list. On its own it took the stored
-            # row of a later message with the same text, and the rows behind it were skipped. Match without such copies.
+            # row of a later message with the same text, and the rows behind it were skipped. Match again without such
+            # copies, and keep the match that skips fewer rows of the whole list. The first match stays where nothing else
+            # is left: the list can show one uncovered row twice (#563), and then a copy stands for it.
             keep = {key for key, store_id in loose.items() if store_id is not None and store_id not in taken}
             kept = [msg for msg in messages if id(msg) in full_map or id(msg) in keep]
             kept_map = self._get_store_id_map_for_messages(kept)
             kept_ids = [kept_map[id(msg)] for msg in kept if id(msg) in kept_map]
-            # A list can also show one uncovered row twice. Then nothing is skipped, and the first copy stands for the row.
-            if kept_ids or any(store_id < max(ids) for store_id in taken.difference(ids)):
+
+            def skipped(matched):
+                last = max(matched, default=0)
+                return sum(store_id < last for store_id in taken.difference(matched))
+
+            if skipped(kept_ids) < skipped(ids) + bool(kept_ids):
                 ids = kept_ids
         return self._with_merge_append_bases(ids, taken)
 
