@@ -739,13 +739,14 @@ Rollups strip any exact coverage lines copied to the start of their output.
 `LCM_SUMMARY_CITATION_DATES=true` writes the day beside a cited message number, for example
 `(#12 on 12-04)` or `(#12, #15 on 12-04 to 12-05)`. It applies to new summaries that cover more than one
 local day, because the coverage line already shows the day of the others. A line that already shows a
-date gets none, and neither does a line under a heading that shows that very day. When the model copied
-a day beside a message number, LCM-X checks it against the stored message and corrects it. A tilde marks
-a day known only from the save time. The year appears only when the summary covers more than one year.
+date such as `2026-12-04`, `12-04` or `4 December` gets none, and neither does a line whose nearest
+heading shows that very day. When the model copied a day beside a message number, LCM-X checks it
+against the stored message and corrects it. A tilde marks a day known only from the save time. The year
+appears only when the summary covers more than one year.
 The setting has an effect only with the coverage line, input stamps and prompt version `4` or `5`:
-without stamps the model never sees a message number. For the same reason a summary
-rewritten by level-3 repair gets no days. Existing summaries keep their text.
-In a store with few messages, an issue number written as `(#12)` can be taken for message 12.
+without stamps the model never sees a message number. For the same reason LCM-X adds no days to a
+summary rewritten by level-3 repair. Existing summaries keep their text.
+An issue or pull request number written as `(#12)` also gets a day when the summary covers message 12.
 
 Versions `4` and `5` use their own merge contracts in the first temporal rollup prompt and their level-2
 contracts on retry. Level-3 repair uses version `1` prompts at the node's depth. Both paths use plain input
