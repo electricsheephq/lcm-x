@@ -2127,9 +2127,12 @@ class LCMConfig:
                 "LCM_SUMMARY_PROMPT_VERSION 4 and 5 expect LCM_SUMMARY_INPUT_STAMPS=true; "
                 "without it the summariser is not told the current date"
             )
-        if c.summary_citation_dates and not c.summary_coverage_line:
+        if c.summary_citation_dates and (
+            not c.summary_coverage_line or not c.summary_input_stamps or c.summary_prompt_version not in (4, 5)
+        ):
             config_source_warnings.append(
-                "LCM_SUMMARY_CITATION_DATES has no effect unless LCM_SUMMARY_COVERAGE_LINE=true"
+                "LCM_SUMMARY_CITATION_DATES has no effect unless LCM_SUMMARY_COVERAGE_LINE=true, "
+                "LCM_SUMMARY_INPUT_STAMPS=true and LCM_SUMMARY_PROMPT_VERSION is 4 or 5"
             )
 
         # Validate after the scalar loop so the configured survival reserve is available.

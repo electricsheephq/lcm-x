@@ -14,7 +14,10 @@ from tests.test_summary_coverage_line import (
     SMALL_VIEW, _assert_replay, _compress, _nodes, _open_circuit, _small_engine, _stored_row_signature,
 )
 
-DAYS = {11: ("2031-04-01", True), 12: ("2031-04-01", True), 15: ("2031-04-02", False), 19: ("2031-04-03", True)}
+DAYS = {
+    11: ("2031-04-01", True), 12: ("2031-04-01", True), 15: ("2031-04-02", False),
+    19: ("2031-04-03", True), 20: ("2031-04-03", False), 30: None,
+}
 BOUNDS = ("2031-04-01", "2031-04-03")
 FIRST = datetime(2026, 11, 24, 23, 0, tzinfo=timezone.utc).timestamp()
 SECOND = FIRST + 86400
@@ -30,18 +33,29 @@ BACKGROUND = "An invented observation about a bell and a door. " * 16
     ("- Both (#19, #15).", "- Both (#19, #15 on ~04-02 to 04-03)."),
     ("- Twice (#11) and (#12) and (#19).", "- Twice (#11 on 04-01) and (#12) and (#19 on 04-03)."),
     ("- On 2 April (#19).", "- On 2 April (#19)."),
-    ("- Open 24/7 (#11).", "- Open 24/7 (#11 on 04-01)."),
-    ("- A range is no date (#11-12).", "- A range is no date (#11-12 on 04-01)."),
     ("- Due 04-02 (#11).", "- Due 04-02 (#11)."),
-    ("- Model date (#11; 2031-04-02) and (#19).", "- Model date (#11; 2031-04-02) and (#19)."),
-    ("- Short date (#11, 04-02) and (#19).", "- Short date (#11, 04-02) and (#19)."),
+    ("- Open 24/7, 3/4 pass, retry 3-5 times (#11).", "- Open 24/7, 3/4 pass, retry 3-5 times (#11 on 04-01)."),
+    ("- A range is no date (#11-12).", "- A range is no date (#11-12 on 04-01)."),
+    ("- Items #10-12 and (#10-12) are done (#11).", "- Items #10-12 and (#10-12) are done (#11 on 04-01)."),
     ("- Not ours (#77).", "- Not ours (#77)."),
     ("- Mixed (#11, #77).", "- Mixed (#11, #77)."),
-    ("- A list (#11; 12-14).", "- A list (#11; 12-14)."),
-    ("- A copied wrong date (#11 on 04-09).", "- A copied wrong date (#11 on 04-01)."),
+    ("- A link [step](#11).", "- A link [step](#11)."),
+    ("- A list or a day (#11; 12-14).", "- A list or a day (#11; 12-14)."),
+    ("- The model's own form (#11; 2031-04-02) and (#19).", "- The model's own form (#11; 2031-04-02) and (#19)."),
+    ("- The model's short form (#11, 04-02) and (#19).", "- The model's short form (#11, 04-02) and (#19)."),
     ("- Not ours, dated (#77 on 04-09).", "- Not ours, dated (#77 on 04-09)."),
+    ("- A copied wrong day (#11 on 04-09).", "- A copied wrong day (#11 on 04-01)."),
+    ("- Rule X (#11 on 04-01), withdrawn 2031-04-03 (#19).", "- Rule X (#11 on 04-01), withdrawn 2031-04-03 (#19)."),
+    ("- Rule X (#11 on 04-02), withdrawn 2031-04-03 (#19).", "- Rule X (#11 on 04-01), withdrawn 2031-04-03 (#19)."),
+    ("- In full (#11 on 2031-04-01).", "- In full (#11 on 04-01)."),
+    ("- One exact, one saved (#20, #19).", "- One exact, one saved (#20, #19 on 04-03)."),
+    ("- One exact, one saved (#19, #20).", "- One exact, one saved (#19, #20 on 04-03)."),
+    ("- No time (#30).", "- No time (#30)."),
+    ("- No time (#30 on 04-02) and (#11, #30 on 04-01).", "- No time (#30) and (#11, #30)."),
     ("Covers: 2031-04-01 10:00Z to 2031-04-03 10:00Z (#11 to #19).",
      "Covers: 2031-04-01 10:00Z to 2031-04-03 10:00Z (#11 to #19)."),
+    ("Expand for details about: the bell (#11)", "Expand for details about: the bell (#11)"),
+    ("Expand for details about: the bell (#11 on 04-09)", "Expand for details about: the bell (#11 on 04-09)"),
 ])
 def test_undated_lines_get_the_cited_day(line, expected):
     annotate = summary_stamps._annotate_citation_dates
@@ -58,26 +72,36 @@ def test_message_number_separators(separator):
 def test_one_day_strips_copied_dates_without_adding_them():
     day = "2031-04-01"
     text = "- Ring (#11 on 04-01)."
-    assert summary_stamps._annotate_citation_dates(text, {11: (day, True)}, (day, day)) == "- Ring (#11)."
+    one_day = {11: (day, True), 12: (day, False)}
+    assert summary_stamps._annotate_citation_dates(text, one_day, (day, day)) == "- Ring (#11)."
 
 
 def test_year_is_based_on_all_source_days():
-    text = "- Ring (#11)."
     bounds = ("2031-12-31", "2032-01-02")
+    assert summary_stamps._annotate_citation_dates(
+        "- Ring (#11) (#19).", {11: (bounds[0], True), 19: (bounds[1], True)}, bounds,
+    ) == "- Ring (#11 on 2031-12-31) (#19 on 2032-01-02)."
+    text = "- Ring (#11)."
     assert summary_stamps._annotate_citation_dates(text, {11: (bounds[0], True)}, bounds) == (
         "- Ring (#11 on 2031-12-31)."
     )
 
 
-def test_dated_heading_gives_its_lines_a_date():
-    text = "## 2031-04-01\n- Ring (#11).\n**Open**\n- Knock (#19).\n### More\n- Wait (#12)."
-    assert summary_stamps._annotate_citation_dates(text, DAYS, BOUNDS) == (
-        "## 2031-04-01\n- Ring (#11).\n**Open**\n- Knock (#19 on 04-03).\n### More\n- Wait (#12 on 04-01)."
+def test_heading_speaks_only_for_its_own_day():
+    annotate = summary_stamps._annotate_citation_dates
+    text = (
+        "## 2031-04-01\n- Ring (#11).\n- Knock (#19).\nOpen items:\n- Wait (#19).\n"
+        "**3 April**\n- Paint (#19).\n## Phase 1-2\n- Go (#11)."
     )
-    text = "**2 April**:\n- Ring (#11).\n## Open\n- Knock (#19)."
-    assert summary_stamps._annotate_citation_dates(text, DAYS, BOUNDS) == (
-        "**2 April**:\n- Ring (#11).\n## Open\n- Knock (#19 on 04-03)."
+    assert annotate(text, DAYS, BOUNDS) == (
+        "## 2031-04-01\n- Ring (#11).\n- Knock (#19 on 04-03).\nOpen items:\n- Wait (#19 on 04-03).\n"
+        "**3 April**\n- Paint (#19).\n## Phase 1-2\n- Go (#11 on 04-01)."
     )
+    assert annotate("## 2030-04-01\n- Ring (#11).", DAYS, BOUNDS) == "## 2030-04-01\n- Ring (#11 on 04-01)."
+    assert annotate("## 2031-04-01\n- Kept (#11 on 04-01).", DAYS, BOUNDS) == "## 2031-04-01\n- Kept (#11 on 04-01)."
+    both_ends = "## 04-01 to 04-03\n- Ring (#11, #19)."
+    assert annotate(both_ends, DAYS, BOUNDS) == both_ends
+    assert annotate("## 04-01\n- Ring (#11, #19).", DAYS, BOUNDS) == "## 04-01\n- Ring (#11, #19 on 04-01 to 04-03)."
 
 
 def test_line_endings_and_whitespace_are_preserved():
@@ -87,9 +111,10 @@ def test_line_endings_and_whitespace_are_preserved():
     assert summary_stamps._annotate_citation_dates(result, DAYS, (BOUNDS[0], BOUNDS[0])) == text
 
 
-def test_full_date_does_not_become_a_list_of_own_numbers():
-    times = {i: (BOUNDS[int(i == 2031)], True) for i in (1, 4, 11, 2031)}
-    text = "- Ring (#11; 2031-04-01)."
+@pytest.mark.parametrize("listed_date", ["; 2031-04-01", ", 04-02", "; 12-14"])
+def test_dates_do_not_become_a_list_of_own_numbers(listed_date):
+    times = {i: (BOUNDS[int(i == 2031)], True) for i in (1, 2, 4, 11, 12, 14, 2031)}
+    text = f"- Ring (#11{listed_date})."
     assert summary_stamps._annotate_citation_dates(text, times, BOUNDS) == text
     assert summary_stamps._annotate_citation_dates("- Ring (#4-11).", times, BOUNDS) == "- Ring (#4-11 on 04-01)."
 
@@ -120,6 +145,25 @@ def test_citation_uses_local_day_of_each_source_row(tmp_path):
         assert summary_stamps.with_coverage_line(conn, ids, "messages", text, "Asia/Tokyo", citation_dates=True) == (
             f"Covers: 2026-11-24 20:00+09 to 2026-11-25 08:30+09 (#{first} to #{unknown}).\n"
             f"- Ring (#{late} on 11-25) and (#{late}, #{unknown})."
+        )
+    finally:
+        instance.shutdown()
+
+
+def test_own_rows_without_usable_times_lose_invented_dates(tmp_path):
+    instance = _engine(tmp_path, **SETTINGS)
+    try:
+        first, second, unknown, unrenderable = _append_rows(
+            instance, (FIRST, True), (SECOND, True), (FIRST, False), (1e20, False),
+        )
+        conn = instance._store.connection
+        conn.execute("UPDATE messages SET timestamp='unknown' WHERE store_id=?", (unknown,))
+        text = f"- Ring (#{unknown} on 11-27) and (#{first}, #{unrenderable} on 11-27)."
+        assert summary_stamps.with_coverage_line(
+            conn, [first, second, unknown, unrenderable], "messages", text, "UTC", citation_dates=True,
+        ) == (
+            f"Covers: 2026-11-24 23:00Z to 2026-11-25 23:00Z (#{first} to #{unrenderable}).\n"
+            f"- Ring (#{unknown}) and (#{first}, #{unrenderable})."
         )
     finally:
         instance.shutdown()
@@ -168,29 +212,40 @@ def test_leaf_stores_citation_dates_and_replays_warm_and_cold(tmp_path, monkeypa
         restarted.shutdown()
 
 
-@pytest.mark.parametrize("case", ["one-day-children", "copied-dates", "off"])
+@pytest.mark.parametrize("case", [
+    "one-day-children", "copied-dates", "copied-date-beside-other-date", "off", "stamps-off", "prompt-v1",
+])
 def test_merge_stores_expected_citation_dates(tmp_path, monkeypatch, case):
-    instance = _engine(tmp_path, **SETTINGS, summary_citation_dates=case != "off")
+    settings = dict(SETTINGS, summary_citation_dates=case != "off",
+                    summary_input_stamps=case != "stamps-off", summary_prompt_version=1 if case == "prompt-v1" else 4)
+    instance = _engine(tmp_path, **settings)
     try:
         first, second = _append_rows(instance, (FIRST, True), (SECOND, False))
         if case == "copied-dates":
             left = f"- Ring (#{first} on 11-29)."
             right = f"- Knock (#{second} on ~11-25)."
+        elif case == "copied-date-beside-other-date":
+            left = f"- Ring (#{first} on 11-24)."
+            right = f"- Knock (#{second})."
         else:
             left, right = f"- Ring (#{first}).", f"- Knock (#{second})."
         left_sources, right_sources = [first], [second]
-        if case == "copied-dates":
+        if case in ("copied-dates", "copied-date-beside-other-date"):
             later, earlier = _append_rows(instance, (SECOND, False), (FIRST, True))
             left_sources.append(later)
             right_sources.append(earlier)
         children = [instance._dag.get_node(_node(instance, "S", 0, f"{text}\n{BACKGROUND}", sources))
                     for text, sources in ((left, left_sources), (right, right_sources))]
         reply = f"{left}\n{right}"
+        if case == "copied-date-beside-other-date":
+            reply = f"{left[:-1]}, withdrawn 2026-11-25 (#{second})."
         monkeypatch.setattr(escalation, "_invoke_summary_llm", lambda *a, **k: reply)
         assert instance._condense_summary_nodes(children) is not None
         low, high, merged = _nodes(instance)
         assert [low, high] == children
-        expected = reply if case == "off" else f"- Ring (#{first} on 11-24).\n- Knock (#{second} on ~11-25)."
+        expected = reply
+        if case in ("one-day-children", "copied-dates"):
+            expected = f"- Ring (#{first} on 11-24).\n- Knock (#{second} on ~11-25)."
         high_id = max(left_sources + right_sources)
         _assert_stored(merged, f"Covers: 2026-11-24 23:00Z to ~2026-11-25 23:00Z (#{first} to #{high_id}).\n"
                                f"{expected}")
@@ -198,22 +253,44 @@ def test_merge_stores_expected_citation_dates(tmp_path, monkeypatch, case):
         instance.shutdown()
 
 
+def test_merge_dates_citations_when_uncited_rows_span_other_days(tmp_path, monkeypatch):
+    instance = _engine(tmp_path, **SETTINGS, summary_citation_dates=True)
+    try:
+        first, same_day, second_day, third_day = _append_rows(
+            instance, (FIRST, True), (FIRST + 60, True), (SECOND, True), (SECOND + 86400, True),
+        )
+        children = [instance._dag.get_node(_node(instance, "S", 0, BACKGROUND, sources))
+                    for sources in ([first, same_day], [second_day, third_day])]
+        reply = f"- Ring (#{first}, #{same_day})."
+        monkeypatch.setattr(escalation, "_invoke_summary_llm", lambda *a, **k: reply)
+        assert instance._condense_summary_nodes(children) is not None
+        _assert_stored(_nodes(instance)[-1],
+                       f"Covers: 2026-11-24 23:00Z to 2026-11-26 23:00Z (#{first} to #{third_day}).\n"
+                       f"- Ring (#{first}, #{same_day} on 11-24).")
+    finally:
+        instance.shutdown()
+
+
 @pytest.mark.parametrize("enabled", [True, False], ids=["on", "off"])
-def test_level3_repair_stores_expected_citation_dates(tmp_path, monkeypatch, enabled):
+def test_level3_repair_leaves_undated_citations_in_leaf_and_condensed_node(tmp_path, monkeypatch, enabled):
     instance = _engine(tmp_path, **SETTINGS, summary_citation_dates=enabled, l3_truncate_tokens=512)
     try:
         first, second = _append_rows(instance, (FIRST, True), (SECOND, False))
         text = f"Fragment.{escalation._L3_TRUNCATION_MARKER}More text."
         fragment = _node(instance, "S", 0, text, [first, second])
-        reply = f"- Ring (#{first}+#{second})." + HINT
-        monkeypatch.setattr(escalation, "_invoke_summary_llm", lambda *a, **k: reply)
+        condensed = _node(instance, "S", 1, "Old condensed text.", [fragment], "nodes")
+        leaf_reply = f"- Ring (#{second}). A short step in the invented story about the bell." + HINT
+        condensed_reply = f"- Knock (#{second})." + HINT
+        replies = iter((leaf_reply, condensed_reply))
+        monkeypatch.setattr(escalation, "_invoke_summary_llm", lambda *a, **k: next(replies))
         result = level3_repair.repair_level3_fragments(instance)
         assert [group["outcome"] for group in result["groups"]] == ["repaired"]
-        expected = f"- Ring (#{first}+#{second} on 11-24 to ~11-25)." + HINT if enabled else reply
-        repaired = instance._dag.get_node(fragment)
-        _assert_stored(repaired, f"Covers: 2026-11-24 23:00Z to ~2026-11-25 23:00Z (#{first} to #{second}).\n"
-                                 f"{expected}")
-        assert repaired.expand_hint == "synthetic turns"
+        assert result["calls"] == 2
+        for node_id, reply in ((fragment, leaf_reply), (condensed, condensed_reply)):
+            repaired = instance._dag.get_node(node_id)
+            _assert_stored(repaired, f"Covers: 2026-11-24 23:00Z to ~2026-11-25 23:00Z (#{first} to #{second}).\n"
+                                     f"{reply}")
+            assert repaired.expand_hint == "synthetic turns"
     finally:
         instance.shutdown()
 
@@ -298,7 +375,7 @@ def test_prepared_leaf_is_reused_after_enabling_citation_dates(tmp_path, monkeyp
         instance.shutdown()
 
 
-def test_env_only_config_and_warning(tmp_path, monkeypatch):
+def test_citation_dates_config_is_env_only(tmp_path, monkeypatch):
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     assert not LCMConfig.from_env().summary_citation_dates
     (tmp_path / "config.yaml").write_text("lcm:\n  summary_citation_dates: true\n", encoding="utf-8")
@@ -307,12 +384,22 @@ def test_env_only_config_and_warning(tmp_path, monkeypatch):
     assert "summary_citation_dates" in yaml_only.ignored_config_yaml_lcm_keys
 
     monkeypatch.setenv("LCM_SUMMARY_CITATION_DATES", "true")
-    missing_coverage = LCMConfig.from_env()
-    assert missing_coverage.summary_citation_dates
-    assert [w for w in missing_coverage.config_source_warnings if "LCM_SUMMARY_CITATION_DATES" in w] == [
-        "LCM_SUMMARY_CITATION_DATES has no effect unless LCM_SUMMARY_COVERAGE_LINE=true",
-    ]
-    monkeypatch.setenv("LCM_SUMMARY_COVERAGE_LINE", "true")
+    assert LCMConfig.from_env().summary_citation_dates
+
+
+@pytest.mark.parametrize(("coverage", "stamps", "version", "warn"), [
+    ("false", "true", "4", True), ("true", "false", "4", True), ("true", "true", "1", True),
+    ("false", "false", "1", True), ("true", "true", "4", False), ("true", "true", "5", False),
+], ids=["coverage-off", "stamps-off", "prompt-v1", "all-missing", "prompt-v4", "prompt-v5"])
+def test_citation_dates_warn_once_when_requirements_are_missing(tmp_path, monkeypatch, coverage, stamps, version, warn):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.setenv("LCM_SUMMARY_CITATION_DATES", "true")
+    monkeypatch.setenv("LCM_SUMMARY_COVERAGE_LINE", coverage)
+    monkeypatch.setenv("LCM_SUMMARY_INPUT_STAMPS", stamps)
+    monkeypatch.setenv("LCM_SUMMARY_PROMPT_VERSION", version)
     configured = LCMConfig.from_env()
-    assert configured.summary_citation_dates and configured.summary_coverage_line
-    assert not any("LCM_SUMMARY_CITATION_DATES" in w for w in configured.config_source_warnings)
+    warnings = [w for w in configured.config_source_warnings if "LCM_SUMMARY_CITATION_DATES" in w]
+    assert warnings == ([
+        "LCM_SUMMARY_CITATION_DATES has no effect unless LCM_SUMMARY_COVERAGE_LINE=true, "
+        "LCM_SUMMARY_INPUT_STAMPS=true and LCM_SUMMARY_PROMPT_VERSION is 4 or 5",
+    ] if warn else [])
