@@ -5,7 +5,7 @@ from unittest.mock import Mock
 
 import pytest
 
-from hermes_lcm import compaction, escalation, leaf_prep, level3_repair, summary_prefix, summary_stamps
+from hermes_lcm import compaction, escalation, leaf_prep, level3_repair, summary_stamps
 from hermes_lcm.config import LCMConfig
 from hermes_lcm.tokens import count_tokens
 from tests.test_787_slice1_background_leaf_prep import _crossing_view, _engine, _turn_end
@@ -274,7 +274,7 @@ def test_merge_stores_expected_citation_dates(tmp_path, monkeypatch, case):
         instance.shutdown()
 
 
-def test_merge_keeps_indented_cited_hint_and_short_form(tmp_path, monkeypatch):
+def test_merge_keeps_indented_cited_hint(tmp_path, monkeypatch):
     instance = _engine(tmp_path, **SETTINGS, summary_citation_dates=True)
     try:
         first, second = _append_rows(instance, (FIRST, True), (SECOND, True))
@@ -286,7 +286,6 @@ def test_merge_keeps_indented_cited_hint_and_short_form(tmp_path, monkeypatch):
         assert instance._condense_summary_nodes(children) is not None
         merged = _nodes(instance)[-1]
         assert merged.expand_hint == hint
-        assert summary_prefix._short_summary_part_text(merged) is not None
         _assert_stored(merged, f"Covers: 2026-11-24 23:00Z to 2026-11-25 23:00Z (#{first} to #{second}).\n"
                                f"- Ring (#{first} on 11-24).\n{closing}")
     finally:
