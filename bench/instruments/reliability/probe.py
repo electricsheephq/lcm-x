@@ -932,8 +932,9 @@ def main():
                 if cid in cur["issued"] and cid not in cur["seen"]:
                     cur["seen"].add(cid)
                     body = m.get("content") if isinstance(m.get("content"), str) else json.dumps(m.get("content"))
+                    evidence = {"projection": body} if "[LCM survival fit: this " in body else {}
                     event(turn=t, event="tool_seen", id=cid, sha=hashlib.sha256(body.encode()).hexdigest(), chars=len(body),
-                          **({"host_wire_notice": True} if body in wire_notices else {}))  # tool_calls.bind
+                          **evidence, **({"host_wire_notice": True} if body in wire_notices else {}))  # tool_calls.bind
             if set(cell.get("bars", [])) & {"C1", "F4"}:
                 # Opt-in R1 continuity: only synthetic tags and a literal-presence boolean escape.
                 current = user_text(cell, prefix, t).strip()
