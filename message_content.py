@@ -15,9 +15,17 @@ from typing import Any
 _TEXT_PART_TYPES = {"text", "input_text", "output_text"}
 _IMAGE_PART_TYPES = {"image", "image_url", "input_image"}
 _MULTIMODAL_IMAGE_PART_TYPES = {"image", "image_url"}
-_TEXT_PART_FIELDS = {"type", "text", "content", "annotations", "cache_control"}
-_IMAGE_PART_FIELDS = {"type", "image_url", "source", "data", "detail", "file_id", "cache_control",
-                      "mimeType", "mime_type", "media_type"}
+# The canonical JSON of the parts with which hosts send a picture's bytes. No field in them can hold words.
+_HOST_PICTURE = re.compile("|".join(
+    form.replace("BYTES", "[A-Za-z0-9+/]{32,}={0,2}").replace("KIND", "image/[a-z0-9.+-]+")
+    .replace("DETAIL", '(?:"detail": "(?:auto|low|high|original)", )?')
+    for form in (
+        r'\{"image_url": \{DETAIL"url": "data:KIND;base64,BYTES"\}, "type": "image_url"\}',
+        r'\{DETAIL"image_url": "data:KIND;base64,BYTES", "type": "input_image"\}',
+        r'\{"source": \{"data": "BYTES", "media_type": "KIND", "type": "base64"\}, "type": "image"\}',
+        r'\{"data": "BYTES", "mimeType": "KIND", "type": "image"\}',
+    )
+))
 _SURROGATES = re.compile(r"[\ud800-\udfff]")
 
 
@@ -206,26 +214,21 @@ def decode_canonical_content(text: str) -> list | dict | None:
 
 
 def decode_stored_picture(text: str) -> list | dict | None:
-    """Recover canonical stored pictures for the structured content cleaner.
+    """Recover canonical stored pictures for the structured content cleaner, which keeps only their texts.
 
-    A tool can return JSON about images as its text. One field that a host's part does not have
-    (``title``, ``url``) or a ``source`` that is no object marks such a list, and it stays text.
+    A tool can return JSON about images as its text. So each part must be exactly a host's: a plain string, a
+    text part with its text alone, or a picture's bytes. Otherwise the whole value stays text.
     """
     if "image" not in text or (decoded := decode_canonical_content(text)) is None:
         return None
     if isinstance(decoded, dict):
-        return decoded if split_image_parts(decoded)[1] else None
+        envelope = decoded.keys() == {"_multimodal", "content", "text_summary"}
+        return decoded if envelope and split_image_parts(decoded)[1] else None
     has_image = False
     for part in decoded:
-        if isinstance(part, str):
-            continue
-        kind = _part_type(part)
-        if kind in _IMAGE_PART_TYPES:
-            if not (_IMAGE_PART_FIELDS.issuperset(part) and (
-                    "image_url" in part or "data" in part or isinstance(part.get("source"), dict))):
-                return None
+        if isinstance(part, dict) and _HOST_PICTURE.fullmatch(normalize_content_value(part) or ""):
             has_image = True
-        elif not (kind in _TEXT_PART_TYPES and _TEXT_PART_FIELDS.issuperset(part)
-                  and ("text" in part or "content" in part)):
+        elif not (isinstance(part, str) or _part_type(part) in _TEXT_PART_TYPES
+                  and part.keys() == {"type", "text"} and isinstance(part["text"], str)):
             return None
     return decoded if has_image else None

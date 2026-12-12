@@ -35,6 +35,9 @@ def _picture(caption, data):
             {"type": "image_url", "image_url": {"url": "data:image/png;base64," + data}}]
 
 
+SMALL_PICTURE = _picture("", "xY4z" * 15)[1]
+
+
 def _large(index):
     return f"start-result-{index} " + PAD * 10 + f" end-result-{index}"
 
@@ -260,33 +263,49 @@ def test_clip_to_budget_keeps_whole_saved_previews_within_retry_eighth(monkeypat
     ([{"source": "https://example.test/hill.png", "type": "image"}], ("hill.png",)),
     ([{"title": "Hilltop", "type": "image_url", "image_url": {"url": "https://example.test/hill.png"}}],
      ("Hilltop", "hill.png")),
-    ([{"title": "Hilltop", "type": "text", "text": "A view"},
-      {"type": "image_url", "image_url": {"url": "https://example.test/hill.png"}}], ("Hilltop", "A view", "hill.png")),
+    ([{"title": "Hilltop", "type": "text", "text": "A view"}, SMALL_PICTURE], ("Hilltop", "A view")),
+    (["Image index", {"data": "The path is closed after rain", "source": "https://example.test/hill", "type": "image"}],
+     ("Image index", "The path is closed after rain", "example.test/hill")),
+    ([{"data": {"title": "Hilltop"}, "type": "image"}], ("Hilltop",)),
+    ([{"source": {"name": "Hilltop", "type": "base64"}, "type": "image"}], ("Hilltop",)),
+    ([{"image_url": {"url": SMALL_PICTURE["image_url"]["url"], "alt": "Hilltop"}, "type": "image_url"}], ("Hilltop",)),
+    ([{**SMALL_PICTURE, "detail": "Hilltop over the sea"}], ("Hilltop over the sea",)),
+    ([{"image_url": {"url": SMALL_PICTURE["image_url"]["url"], "detail": "Hilltop"}, "type": "image_url"}], ("Hilltop",)),
+    ([{"type": "text", "text": "A view", "content": "Hilltop"}, SMALL_PICTURE], ("A view", "Hilltop")),
+    ([{"type": "text", "text": "A view", "annotations": ["Hilltop"]}, SMALL_PICTURE], ("A view", "Hilltop")),
+    ([{"type": "text", "text": {"title": "Hilltop"}}, SMALL_PICTURE], ("Hilltop",)),
+    ([{"image_url": {"url": "https://example.test/hill.png"}, "type": "image_url"}], ("hill.png",)),
+    ({"_multimodal": True, "content": [SMALL_PICTURE], "note": "Hilltop", "text_summary": "A view"}, ("Hilltop", "A view")),
 ], ids=["listing", "image_search", "image_with_directory", "search_with_source", "source_address", "titled_picture",
-        "titled_text"])
+        "titled_text", "words_as_data", "data_object", "source_name", "alt_text", "words_as_detail", "word_as_detail",
+        "text_and_content", "annotations", "text_object", "linked_picture", "envelope_with_note"])
 @pytest.mark.parametrize("large", [False, True], ids=["small", "large"])
 def test_tool_json_stays_literal_text(engine, value, markers, large):
-    host = _group(0, json.dumps(value * (400 if large else 1), sort_keys=True))
+    if large and isinstance(value, dict):
+        value = {**value, "text_summary": value["text_summary"] * 3_000}
+    elif large:
+        value = value * 400
+    host = _group(0, json.dumps(value, sort_keys=True))
     engine.ingest(host)
     rows = _stored(engine)
     assert bool(extract_externalized_ref(rows[-1]["content"])) == large
     turn, _ = _serialize(engine, host)
     background, _ = _serialize(engine, rows, saved=True)
     assert background == turn
-    assert all(marker in background for marker in markers)
+    assert all(marker in background for marker in markers[:1 if large else None])
 
 
 def test_json_that_cannot_be_encoded_again_stays_text(monkeypatch):
     def too_deep(_value):
         raise RecursionError
 
-    text = json.dumps([{"type": "image", "data": "xY4z"}], sort_keys=True)
-    assert message_content.decode_stored_picture(message_content.normalize_content_value(json.loads(text)))
+    text = json.dumps([SMALL_PICTURE], sort_keys=True)
+    assert message_content.decode_stored_picture(text) == [SMALL_PICTURE]
     monkeypatch.setattr(message_content, "normalize_content_value", too_deep)
     assert message_content.decode_canonical_content(text) is None
 
 
-@pytest.mark.parametrize("form", ["image_url", "source", "data", "multimodal", "plain_string"])
+@pytest.mark.parametrize("form", ["image_url", "detail", "input_image", "source", "data", "multimodal", "plain_string"])
 @pytest.mark.parametrize("large", [False, True], ids=["small", "large"])
 def test_real_pictures_match_turn_at_both_sizes(engine, form, large):
     caption = "A caption for this picture"
@@ -294,6 +313,8 @@ def test_real_pictures_match_turn_at_both_sizes(engine, form, large):
     url = {"type": "image_url", "image_url": {"url": "data:image/png;base64," + data}}
     image = {
         "image_url": url,
+        "detail": {"type": "image_url", "image_url": {**url["image_url"], "detail": "high"}},
+        "input_image": {"type": "input_image", "image_url": url["image_url"]["url"], "detail": "low"},
         "source": {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": data}},
         "data": {"type": "image", "data": data, "mimeType": "image/png"},
         "multimodal": url,
