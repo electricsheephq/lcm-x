@@ -11116,7 +11116,9 @@ class LCMEngine(
         if _strict_reset_attribution.get() is self:
             direct = full_map if full_map is not None else self._compress_run.store_ids_by_message_id or {}
             return [direct[id(message)] for message in messages if id(message) in direct]
-        ids_by_message_id = self._get_store_id_map_for_messages(messages)
+        # A part of a list keeps the list's own match. Matched alone, an already summarised copy of a short text
+        # takes the place of a later one, and every row behind it is skipped.
+        ids_by_message_id = full_map if full_map is not None else self._get_store_id_map_for_messages(messages)
         ids = [ids_by_message_id[id(msg)] for msg in messages if id(msg) in ids_by_message_id]
         return ids if full_map is None else self._with_merge_append_bases(ids, set(full_map.values()))
 
