@@ -838,6 +838,26 @@ def _budget_compaction(tmp_path, monkeypatch, view, *, window, current_tokens=No
         instance.shutdown()
 
 
+@pytest.mark.parametrize(("listing", "accepted"), [("<path>/srv/app/main.py</path>", True), ("/srv/app/main.py", False)])
+def test_echoed_code_and_quoted_source_tag_in_one_unclosed_reply(monkeypatch, caplog, listing, accepted):
+    nonce = "3f9a2c" + "0" * 26
+    label = "[#11 · USER"
+    prompt = escalation._build_l1_prompt(
+        summary_stamps.StampedLeafText(f"{label}]: File listing: {listing}", (len(label),)), 80, 0,
+    )
+    body = (f"The listing {label} · k=3f9a2c] used <path> before the service entry point.\n"
+            "Expand for details about: turns")
+    reply = SimpleNamespace(choices=[SimpleNamespace(
+        message=SimpleNamespace(content=f'<lcm-summary nonce="{nonce}">\n{body}'))])
+    monkeypatch.setattr(escalation, "secrets", SimpleNamespace(token_hex=lambda _size: nonce))
+    _stub_summary_provider(monkeypatch, lambda **_kwargs: reply)
+    with caplog.at_level("INFO", logger="hermes_lcm"):
+        result = escalation._call_llm_for_summary(prompt, 160)
+    assert result == (body.replace(" · k=3f9a2c", "") if accepted else "")
+    assert any("unclosed_envelope+quoted_tags+stamp_code_removed=1" in line for line in caplog.messages) is accepted
+    assert not any("3f9a2c" in line for line in caplog.messages)
+
+
 @pytest.mark.parametrize("detail", ["provider unavailable", "unknown model"])
 def test_provider_error_logs_text_without_stamp_code(monkeypatch, caplog, detail):
     nonce = "3f9a2c" + "0" * 26
