@@ -328,7 +328,9 @@ def test_worker_previews_are_promoted_without_turn_call(worker_engine, monkeypat
     view, prompts = _worker_case(monkeypatch, {0: _large(0), 1: _large(1), 2: RESULTS["large_picture"]})
     engine.ingest(view)
     before = _stored(engine)
+    reads = _record_payload_reads(monkeypatch)
     _turn_end(engine, view)
+    assert len(reads) == len(set(reads)) == 3  # each saved file once per job
     prepared = leaf_prep.ready_chain(engine._store.db_path, "conv", _frontier(engine))
     covered = {row_id for leaf in prepared for row_id in leaf.covered_store_ids}
     assert [row["tool_call_id"] for row in before if row["store_id"] in covered and row["role"] == "tool"][:3] == [
