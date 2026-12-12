@@ -157,6 +157,10 @@ def test_knn_scope_distinguishes_empty_sessions_and_missing_vectors(tmp_path, pr
         assert (filtered, filtered.coverage, filtered.reason) == ([], "none", None)
         missing = search(["empty", "unembedded"])
         assert (missing, missing.coverage, missing.reason) == ([], "none", "vectors_missing_in_scope")
+        # Vectors of another model do not count: the backfill still has this summary to do.
+        store.register_profile("other", "mock", 2)
+        changed_model = store.knn([1.0, 0.0], model="other", conversation_ids=["embedded"])
+        assert (changed_model, changed_model.coverage, changed_model.reason) == ([], "none", "vectors_missing_in_scope")
         # After /new a session can hold only merged summaries. The backfill embeds none of them.
         for session, depth, text in (("merged", 2, "merged summary"), ("blank", 0, " \u3000\n")):
             dag.add_node(SummaryNode(session_id=session, depth=depth, summary=text, created_at=1.0))
