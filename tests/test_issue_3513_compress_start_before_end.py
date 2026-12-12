@@ -145,10 +145,41 @@ def test_the_kept_record_does_not_count_for_another_store(make, tmp_path):  # no
     assert stored(engine) == Counter(row["content"] for row in old_list)
 
 
-def test_an_end_with_another_text_takes_the_normal_way(make, caplog):  # noqa: F811
+@pytest.mark.parametrize("changed_rows", [1, 2], ids=["another-reply", "another-turn"])
+def test_an_end_of_the_same_length_with_another_text_is_stored(make, caplog, changed_rows):  # noqa: F811
     engine, old_list = continued(make)
-    old_list[-1]["content"] += " and one thing more"
+    new = [{**row, "content": row["content"] + " and one thing more", "message_uid": f"new-{row['role']}",
+            "timestamp": 1_700_090_000 + i} for i, row in enumerate(old_list[-changed_rows:])]
     with caplog.at_level("INFO"):
-        engine.on_session_end(SESSION, copy.deepcopy(old_list))
+        engine.on_session_end(SESSION, copy.deepcopy([*old_list[:-changed_rows], *new]))
     assert "as a compaction commit" not in caplog.text
-    assert old_list[-1]["content"] in stored(engine)
+    assert not {row["content"] for row in new} - set(stored(engine))
+
+
+@pytest.mark.parametrize("order", ["gateway", "automatic"])
+def test_a_dropped_compaction_does_not_claim_a_child_of_another_agent(make, order):  # noqa: F811
+    """Two agents on one chat: Hermes dropped this one's compaction, and the other one's made the new session."""
+    engine, other = make(), make()
+    start(engine, context_length=128_000)
+    view = chat(engine, [], trimmed_turns(12, "first", 1_700_000_000))
+    assert_summary(force(engine, copy.deepcopy(view)))
+    start(other)
+    view = chat(other, view, trimmed_turns(2, "later", 1_700_100_000))
+    child = compress(other, view, SESSION, "s2", order)
+    start(engine, "s2", boundary_reason="compression", old_session_id=SESSION)
+    last = trimmed_turns(1, "last", 1_700_900_000)
+    chat(engine, child, last)
+    assert stored(engine) == Counter(row["content"] for row in [*view, *last])
+
+
+def test_a_refused_compaction_does_not_make_the_one_before_it_the_latest(make):  # noqa: F811
+    engine = make()
+    start(engine, context_length=128_000)
+    view = chat(engine, [], trimmed_turns(12, "first", 1_700_000_000))
+    assert_summary(force(engine, copy.deepcopy(view)))
+    first = engine._compress_commit_proof
+    assert engine._compress_commit_call == engine._compress_calls
+    force(engine, copy.deepcopy(view))
+    engine.record_rejected_compaction()
+    assert engine._compress_commit_proof is first
+    assert engine._compress_commit_call != engine._compress_calls

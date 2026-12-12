@@ -2715,6 +2715,7 @@ class LCMEngine(
         snapshot.update(metadata={}, uids=[], pending_uids={},
                         cursor=self._ingest_cursor, reconcile=self._ingest_cursor_needs_reconcile,
                         proof=self._compress_commit_proof, descriptors=self._last_emission_descriptors,
+                        commit_call=self._compress_commit_call,
                         reason=self._compress_commit_reason, publication=self._compress_commit_publication,
                         identities=getattr(self, "_last_active_replay_source_identities", None),
                         watch={key: (identity, content, list(objects))
@@ -2772,6 +2773,7 @@ class LCMEngine(
         self._ingest_cursor_needs_reconcile = snapshot["reconcile"] or self._ingest_cursor_needs_reconcile
         self._frontier_holder().refused_input = snapshot["identities"]
         self._compress_commit_proof, self._last_emission_descriptors = snapshot["proof"], snapshot["descriptors"]
+        self._compress_commit_call = snapshot["commit_call"]
         self._compress_commit_reason = snapshot["reason"]
         self._compress_commit_publication = snapshot["publication"]
         self._host_rewrite_watch = snapshot["watch"]
@@ -4857,6 +4859,7 @@ class LCMEngine(
         requested_conversation_id = kwargs.get("conversation_id")
         session_state = self._lifecycle.get_by_session(old_session_id)
         conversation_state = self._lifecycle.get_by_conversation(old_session_id)
+        child_is_known = self._lifecycle.get_by_session(session_id) is not None
 
         def _state_conversation_matches(state: Any) -> bool:
             return bool(
@@ -5163,7 +5166,9 @@ class LCMEngine(
             and commit_proof.get("session_id") == source_session_id
             and commit_proof.get("conversation_id") == self._conversation_id
             # The gateway's /compress sends this start before the end; it has stored the list by then (#3506, #3513).
-            and (commit_proof.get("end_consumed") or self._compress_commit_call == self._compress_calls)
+            # A child that another agent made does not hold this engine's list: Hermes dropped that compaction.
+            and (commit_proof.get("end_consumed")
+                 or (self._compress_commit_call == self._compress_calls and not child_is_known))
             and not self._ingest_cursor_needs_reconcile
             and self._ingest_cursor == len(commit_proof.get("output") or ())
         ):
