@@ -162,13 +162,16 @@ def adopt(engine, child):
     start(engine, child, boundary_reason="compression", old_session_id=SESSION, session_db=object())
 
 
+@pytest.mark.parametrize("ended", [False, True], ids=["not-ended", "ended"])
 @pytest.mark.parametrize("order", ["gateway", "automatic"])
-def test_a_dropped_compaction_does_not_claim_a_child_of_another_agent(make, order):  # noqa: F811
+def test_a_dropped_compaction_does_not_claim_a_child_of_another_agent(make, order, ended):  # noqa: F811
     """Two agents on one chat: Hermes dropped this one's compaction, and the other one's made the new session."""
     engine, other = make(), make()
     start(engine, context_length=128_000)
     view = chat(engine, [], trimmed_turns(12, "first", 1_700_000_000))
     assert_summary(force(engine, copy.deepcopy(view)))
+    if ended:
+        engine.on_session_end(SESSION, copy.deepcopy(held_by_the_agent(view)))
     start(other)
     view = chat(other, view, trimmed_turns(2, "later", 1_700_100_000))
     child = compress(other, view, SESSION, "s2", order)

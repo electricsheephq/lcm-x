@@ -5164,10 +5164,10 @@ class LCMEngine(
             and commit_proof
             and commit_proof.get("session_id") == source_session_id
             and commit_proof.get("conversation_id") == self._conversation_id
+            # Hermes passes ``session_db`` only to an agent that it moves onto another agent's child.
+            and "session_db" not in kwargs
             # The gateway's /compress sends this start before the end; it has stored the list by then (#3506, #3513).
-            # With ``session_db`` Hermes moves this engine onto a child of another agent, and drops its own compaction.
-            and (commit_proof.get("end_consumed")
-                 or (self._compress_commit_call == self._compress_calls and "session_db" not in kwargs))
+            and (commit_proof.get("end_consumed") or self._compress_commit_call == self._compress_calls)
             and not self._ingest_cursor_needs_reconcile
             and self._ingest_cursor == len(commit_proof.get("output") or ())
         ):
