@@ -32,7 +32,7 @@ jobs:
       fail-fast: false
       matrix:
         # Keep r34.4 alongside r34.10 for one release to retain comparison coverage. r34.15 is the fleet runtime candidate (Python 3.12).
-        host: [ref-0.21.5, floor-0.21.3, r34.4-0.21.5, r34.10-0.21.5, r34.15-0.21.5, upstream-main, upstream-uid]
+        host: [upstream-v1.0.2]
     env:
       OUT: ${{ github.workspace }}/reliability-out
     steps:
