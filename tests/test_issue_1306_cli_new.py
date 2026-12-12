@@ -139,16 +139,25 @@ def test_finalized_foreground_rejects_unregistered_child_frame(engine):
     assert engine.bound_session_id == "old"
 
 
+def in_process_source():
+    """Source of a Hermes whose CLI holds the agent. In newer versions (v0.23.6, v1.0.2) the CLI only shows the chat:
+    the gateway ends the session at /new and builds a new agent, so no bound engine gets this reset."""
+    source = os.environ.get("LCM_REAL_HERMES_SRC")
+    if not source:
+        pytest.skip("set LCM_REAL_HERMES_SRC for the real reset contract")
+    setup = Path(source) / "hermes_cli/cli_agent_setup_mixin.py"
+    if setup.exists() and "import GatewayAgent as AIAgent" in setup.read_text():
+        pytest.skip("this Hermes runs /new, /resume and /branch in its gateway, with a new agent")
+    return source
+
+
 def test_real_hermes_bare_reset_supplies_new_id(engine):
     """Execute the installed host's two reset methods without booting services.
 
     Only their AST is loaded: no Hermes source writes, agent construction,
     credentials, provider requests, or imports with host-side boot effects.
     """
-    source = os.environ.get("LCM_REAL_HERMES_SRC")
-    if not source:
-        pytest.skip("set LCM_REAL_HERMES_SRC for the real reset contract")
-    path = Path(source) / "run_agent.py"
+    path = Path(in_process_source()) / "run_agent.py"
     tree = ast.parse(path.read_text(), filename=str(path))
     agent = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "AIAgent")
     methods = {"reset_session_state", "_transition_context_engine_session"}
@@ -275,6 +284,7 @@ def test_real_hermes_construction_after_finalization_uses_fresh_engine(engine, m
 
 
 def real_reset(engine, target):
+    in_process_source()
     namespace = host_namespace("run_agent.py", {"AIAgent", "_call_engine_hook"})
     host = namespace["AIAgent"]()
     host.context_compressor, host.session_id = engine, target
@@ -349,10 +359,7 @@ def test_real_reset_without_engine_end_preserves_live_guard(engine, target):
 
 def test_real_cli_consecutive_new_stores_under_second_id(engine, monkeypatch):
     """Run the installed CLI's /new and boundary flush, then its real agent reset."""
-    source = os.environ.get("LCM_REAL_HERMES_SRC")
-    if not source:
-        pytest.skip("set LCM_REAL_HERMES_SRC for the real CLI contract")
-    path = Path(source) / "hermes_cli/cli_session_mixin.py"
+    path = Path(in_process_source()) / "hermes_cli/cli_session_mixin.py"
     tree = ast.parse(path.read_text(), filename=str(path))
     cli = next(node for node in tree.body if isinstance(node, ast.ClassDef)
                and node.name == "CLISessionMixin")
