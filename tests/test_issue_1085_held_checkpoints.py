@@ -225,7 +225,7 @@ def test_every_direct_writer_follows_the_rule(tmp_path, monkeypatch):
                 wrote.append(type(conn))
                 raise sqlite3.Error("stop here")
             repair.setattr(command, "_classify_schema_stamp", lambda _path: {"status": "dry-run"})
-            repair.setattr(command, "backup_database", lambda _engine: {"ok": True, "db_path": path, "backup_path": "none"})
+            repair.setattr(command, "backup_database", lambda _engine: {"ok": True, "db_path": path, "backup_path": "none", "backup_size": 0})
             repair.setattr(command, "remediate_interim_schema_stamp", first_write)
             assert "stop here" in command._doctor_repair_schema_stamp_apply_text(SimpleNamespace(_store=store))
         bootstrap._record_scan_started(store.connection, build_message_fts_spec(), now=1)
