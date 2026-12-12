@@ -563,9 +563,11 @@ that count is diagnostic only and is not final when read.
 
 The five cells use provisional turn/depth pairs: `rotation-turn` (12/1),
 `plain-turn` (15/1), `multi-hop` (22/2), `pre-rotation` (5/0), and `in-place`
-(15/0). A depth above 0 is a minimum: larger prompts or tool descriptions make the
-host compress earlier, and the crash window is the same in a deeper child. Depth 0
-is exact. The first three target #2624; the controls gate every host. On main,
+(15/0). `plain-turn`, `multi-hop` and the two tool cells below accept a deeper child:
+larger prompts or tool descriptions make the host compress earlier, and their crash
+window is the same there. `rotation-turn` needs the first child, and the controls need
+the root, so their depth is exact. The first three target #2624; the controls gate
+every host. #2624 covers the interrupted turn only: any other turn in B1 gates. On main,
 upstream-main and upstream-uid should FAIL the first three with B1/B2, classified
 KNOWN under #2624: `rotation-turn` lacks the T12 reply (B1 `reply T12`, B2 deficit
 1), and in some runs also the T12 user row (B1 `T12` and `reply T12`, B2 deficit

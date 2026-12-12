@@ -174,9 +174,9 @@ class HeldReply:
                 break
             current = row[0]
         r.update(root=current[:12], depth=len(seen) - 1)
-        # How often the host compresses before the turn depends on prompt and tool-description sizes, so a cell that
-        # needs a compressed child also accepts a deeper one. The controls (0) need the root session itself.
-        expected = self.fault["depth"]
+        # How often the host compresses before the turn depends on prompt and tool-description sizes. A cell about a
+        # later turn also accepts a deeper child; rotation-turn needs the first child, and the controls the root.
+        expected, deeper = self.fault["depth"], self.fault.get("deeper", False)
         if self.ids:
             marks = ','.join('?' for _ in self.ids)
             rows = self.host.execute("SELECT id, session_id, tool_call_id FROM messages WHERE id > ? AND role = 'tool' "
@@ -206,8 +206,8 @@ class HeldReply:
             store.close()
         if current != self.run.sid:
             self.invalid("wrong root")
-        elif r["depth"] < expected or (r["depth"] and not expected):
-            self.invalid(f"depth mismatch: found {r['depth']}, expected {expected}{' or more' if expected else ''}")
+        elif r["depth"] < expected or (r["depth"] > expected and not deeper):
+            self.invalid(f"depth mismatch: found {r['depth']}, expected {expected}{' or more' if deeper else ''}")
         elif not r["host_has_row"] or r["store_has_row"]:
             self.invalid("post-kill host/store check")
         elif not r["invalid_reason"]:

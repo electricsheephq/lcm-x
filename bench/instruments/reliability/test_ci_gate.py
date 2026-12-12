@@ -143,6 +143,18 @@ def test_held_reply_uncovered_bar_gates(cell, host, bar):
     assert len(problems) == 1 and f"uncovered bars ['{bar}']" in problems[0]
 
 
+@pytest.mark.parametrize("cell", HELD_TARGETS)
+def test_held_reply_known_loss_covers_the_interrupted_turn_only(cell):
+    rows = rows_for(cell, "upstream-main", "acp-process", ["B1", "B2"])
+    row = next(row for row in rows if row["cell"] == cell)
+    row["reply_fault"] = {"turn": 15}
+    row["failed_bars"]["B1"] = {"T15": {"expected": 1, "stored": 0}, "reply T15": {"expected": 1, "stored": 0}}
+    assert ci.gate(rows, {2624}) == []
+    row["failed_bars"]["B1"]["reply T09"] = {"expected": 1, "stored": 0}
+    problems = ci.gate(rows, {2624})
+    assert len(problems) == 1 and "uncovered bars ['B1 reply T09']" in problems[0]
+
+
 @pytest.mark.parametrize("cell", HELD_CONTROLS)
 @pytest.mark.parametrize("host", CI_HOST_NAMES)
 def test_held_reply_controls_gate_every_host(cell, host):
