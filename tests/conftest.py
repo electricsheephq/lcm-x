@@ -24,6 +24,14 @@ repo_root = str(Path(__file__).resolve().parent.parent.parent.parent)
 if repo_root not in sys.path:
     sys.path.insert(0, repo_root)
 
+# Hermes has a top-level package `tools`. With this checkout first on sys.path, its tools.py would hide that package.
+_host_tools = Path(os.environ.get("LCM_REAL_HERMES_SRC") or "/nonexistent") / "tools" / "__init__.py"
+if _host_tools.is_file() and "tools" not in sys.modules:
+    _host_spec = importlib.util.spec_from_file_location(
+        "tools", _host_tools, submodule_search_locations=[str(_host_tools.parent)])
+    sys.modules["tools"] = importlib.util.module_from_spec(_host_spec)
+    _host_spec.loader.exec_module(sys.modules["tools"])
+
 # Register the plugin directory as a proper package
 plugin_dir = Path(__file__).resolve().parent.parent
 pkg_name = "hermes_lcm"
