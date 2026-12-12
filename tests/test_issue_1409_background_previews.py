@@ -192,7 +192,8 @@ def test_many_large_results_cap_whole_previews_newest_first(engine, monkeypatch)
     tool_ids = [row["tool_call_id"] for row in rows if row["role"] == "tool"]
     count = 3_000 // tokens.count_tokens(preview)
     assert 0 < count < len(tool_ids)
-    serialized, _ = _serialize(engine, rows, saved=True)
+    serialized, clipped = _serialize(engine, rows, saved=True)
+    assert not clipped  # a preview without room leaves its placeholder, which still names the file
     monkeypatch.setattr(engine_module, "externalized_preview", lambda _: "")
     without, _ = _serialize(engine, rows, saved=True)
     preview_parts = [part for part in serialized.split("\n\n") if "\n[preview:" in part]
