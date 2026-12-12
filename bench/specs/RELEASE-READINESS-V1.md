@@ -178,8 +178,7 @@ never wait for it.
    release.yml reads curated notes from the tagged tree, the GA commit may differ from the rc
    tree by EXACTLY the release-notes addition and nothing else — verified mechanically:
    `git diff --name-status rcN..GA` must show ONLY `A` (added) entries under `.github/release-notes/` — modifying or deleting existing notes is not the exception. GA notes =
-   rc notes + gauntlet summary + receipt links. From v0.33.0 a minor's GA attaches its receipts to the release, with
-   local paths removed and a `SHA256SUMS` file.
+   rc notes + gauntlet summary + receipt links.
 
 ## Tiers (from v0.31.0; patch releases from v0.29.1)
 
@@ -239,63 +238,81 @@ not depend on judgment:
   code. A train records the instrument commit it ran the selector from. Until the selector
   merges, the release manager applies these rules by hand and records the same output.
 
-**Long rows: compare first (from v0.32.1).** A long row is one expected to take more than an hour: today D1, D4/D8,
-D7, M1, M2 and M3. The selection above still decides which rows a release needs. These steps decide how much of a
-selected long row has to run. The base is the commit on which the row last ran, or was last compared by these steps,
-so small changes cannot add up unseen.
+**Long rows: compare first (from v0.32.1).** These rows take more than an hour: D1, D2/D3, D4/D8, D7, M1, M2 and M3.
+The selection above decides which rows a release needs. These steps then decide how much of such a row has to run. They
+change no bar, no validity rule and no comparison arm. A step applies to a release when the train's pinned kit contains
+its tool; until then its rows run as before. The compaction step needs no tool.
 
-*Recall rows with an answer model (D4/D8, M2).* The plugin's part of such a row ends when it has returned its rows.
+*Protected rows run in full.* Neither these steps nor item 8 of `test-impact-map.md` shortens or skips:
 
-1. Run the retrieval part on the base and on the rc, with the row's own questions and settings. Run it twice on the
-   base (A and A′).
-2. Compare each question. It is the same when its health flags are equal and every returned row is equal, in order, in
-   every field except `timestamp` (the ingest clock) and `score`. A row's `date`, role, source and session are compared.
+- a row that the release's milestone names, and the rows that measure a changed default;
+- the L1 checks other than M1 to M3;
+- the upgrade and rollback roundtrip, the reliability matrix on all supported host builds, and D9 to D12.
+
+*The base* is the newest published GA, on the line this release upgrades from, for which the row's raw verdict was PASS,
+by a run or by these steps. It is never an rc of the same release or a weekly run on `main`. So the small losses of two
+candidates cannot add up unseen, and a row that failed or did not run on the last GA is compared with an older one. On a
+respin these steps replace the carry-forward rules for these rows.
+
+*Recall rows with an answer model (D4/D8, M2).* The plugin's part of such a row ends with the text that the answer model
+reads.
+
+1. Run the retrieval part with the row's own questions and settings: once on the base, and twice on the rc (A and A′).
+2. Compare every question of the row in the three runs. A question is the same when its health flags, its returned rows
+   in their order, and the text for the answer model are equal. The values of `timestamp` (when a row was stored) and
+   `score` may differ, because they also differ between two runs of one version; both fields must be there. When the diff
+   changes how the score is computed, or the text that the benchmark's bridge builds, every question counts as different.
 3. Read the result from this table:
 
-   | A against A′ | Base against rc | What happens |
+   | A against A′ | Base against A | What happens |
    |---|---|---|
-   | all the same | all the same | The raw verdict is PASS. No answer model is called |
-   | all the same | some questions differ | The answer model answers and grades only those questions, on both versions, and once more on the base as the placebo. Every other question counts as the same result on both versions. The row's bars do not change |
-   | some differ, or a question is missing | any | The comparison proves nothing. The whole row runs |
+   | all the same | all the same | The paired difference is zero, and no answer model is called. The row's own rules for health, completeness and validity are applied to the rc's run and give the raw verdict; PASS needs all of them. A gain gate still needs a run with answers |
+   | all the same | some questions differ | The answer model answers and grades only those questions: on the base, on A, and on A′ as the placebo. Every other question counts as the same result on both versions, in the denominators and in D8's category sizes. The placebo's 5% is counted over the answered questions only. If the placebo is rejected, the whole row runs |
+   | some questions differ, or one is missing in any of the three runs | any | The comparison proves nothing. The whole row runs against its own arm, with its usual A and A′ |
 
-4. The receipt names both commits, the number of questions and of rows, and the comparison's output.
+4. The receipt names both commits, the number of questions and of rows, the questions that differ, and the comparison's
+   output.
 
-*D1 and M1* are that comparison already: they call no answer model.
+*D1 and M1* call no answer model. They run under their own rules; only the next step applies to them.
 
-*Embeddings, in every recall row.* Most of a recall row's time goes into embeddings. A run may load embeddings that
-another version or another repeat computed when the text, the model files and the runtime are the same. The tool then
-re-embeds a seeded sample of the loaded calls with the version's own code. If one byte differs, the row computes all of
-them. The sample can miss a change that touches few texts. So when `embedding_provider.py` differs between the two
-versions, a reviewer reads that file's diff before the row starts, and the receipt names the result.
+*Embeddings, in every recall row.* Most of a recall row's time goes into the embeddings of the stored texts. A run may
+load vectors that another version or another repeat computed for the same texts, with the same model files, the same
+versions of the embedding libraries and the same thread setting. The questions are always embedded anew. The tool then
+embeds a seeded sample of the loaded calls again with the version's own code. If one byte differs, the row computes all
+of them. A sample can miss a change that touches few texts. So before the row starts, a reviewer reads the diff between
+the version that computed the vectors and the version that loads them, in `embedding_provider.py` and in the settings
+that choose the model, the mode (query or document), the prefix and the grouping. If the reviewer cannot rule out a
+changed vector, the row computes all of them. The receipt names the reviewer's result.
 
-*Compaction rows (D7, M3, D2/D3).* Such a row does not run when both of these hold; otherwise it runs:
+*Compaction rows (D7, M3, D2/D3).* Such a row is left out only when all of these hold; otherwise it runs:
 
-- No ingest or compress trace in `tests/fixtures/` changed between the base and the rc, and the trace tests pass on
-  the rc.
-- The release manager names each changed product function and why it cannot change what the summary model gets or what
-  a compaction leaves in context. The second reviewer agrees.
+- No `*_trace.json` in `tests/fixtures/` changed between the base and the rc, and the trace tests pass on the rc.
+- The release manager lists every changed product function, constant, default and prompt. For each one the list says why
+  it cannot change what the summary model gets, what a compaction leaves in context, when a compaction starts, how often
+  it runs, or how long it takes.
+- The second reviewer reads the whole diff between the base and the rc, checks the list against every bar of the row, and
+  records that they agree.
 
-*Never left out by these steps:* a row that the release's milestone names, the rows that measure a changed default, the
-L1 checks, the upgrade and rollback roundtrip, the real-host matrix, and D9 to D12.
+A row that is left out leaves the selection with the raw verdict `UNRUN`, and the release notes name it and its base.
 
-Until a step's tool is merged, its rows run as before. v0.32.0 is the reason for this rule. 62 of D1's 63 hours
-computed embeddings that both versions share. D4/D8 spent about 36 hours on its retrieval part, where each version and
-each repeat computed its embeddings again, and about 9 on answers and grades. Those could not show a difference: both
-versions had returned the same rows for all 2,486 questions.
+v0.32.0 is the reason for these steps. 62 of D1's 63 hours computed embeddings that both versions share. D4/D8 spent
+about 36 hours on its retrieval part, where each version and each repeat computed its embeddings again, and about 9 on
+answers and grades. Those could not show a difference: both versions had returned the same rows for all 2,486 questions.
 
-**Before a candidate is tagged (from v0.33.0).** Every script that the selected rows need has run once on the previous
-GA on the machine that will run it. The kit log then carries one line, `kit ready`, with the time. On the candidate, the
-short rows that can stop it run before any long row.
+**Before a candidate is tagged (from v0.33.0).** Every script that the selected rows need has finished a short rehearsal
+without an error, on the previous GA and on the machine that will run it. The kit log then carries one line,
+`kit ready`, with the time. On the candidate, the short rows that can stop it run before any long row.
 
-**Quick card.** One card of about an hour, on demand for a pull request and once for each rc: the loss and duplicate
-probes, the quick scorecard and, when compaction timing changed, one compaction at real speed. It is for daily work and
-replaces no selected row.
+**Quick card.** One card of about an hour: the loss and duplicate probes, the quick scorecard and, when compaction
+timing changed, one compaction at real speed. It runs when a pull request asks for it, and once for each rc. It replaces
+no selected row.
 
 **Conditional promotions.** When D5 uses its integrity-only path (b), or the patch-only
 integrity-only alternative in the release-manager decisions below, D7 and D5-B are promoted
 into that rc: those paths gate on latency receipts bound to the same rc, which a weekly M
 receipt cannot supply. From v0.29.2 the D5 clone run takes path (b)'s latency rule, so D7 and
-D5-B are promoted into every rc that runs D5.
+D5-B are promoted into every rc that runs D5. When the compaction step above leaves D7 out, nothing that D7 measures
+has changed, and D5's latency rule reads the base's D7 receipt instead.
 
 **Blockers follow selection.** A row's GA blocker applies when the row is selected for the
 rc (R, the release's T rows, a promotion or the full tier). In particular, D2's rule that an
@@ -307,7 +324,7 @@ attribution, so recall returns the wrong historical state. The ingest→D1/D4 pr
 covers this defect class.
 
 **Full tier:** all phases and rows, at least every third minor and at every default flip.
-Its recall rows use the comparison above.
+Its recall rows use the comparison above; its compaction rows always run.
 v0.30.0 runs the full tier. Each rc records elapsed hours and machine-exclusive hours
 separately.
 
