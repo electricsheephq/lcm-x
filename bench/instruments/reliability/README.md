@@ -452,6 +452,9 @@ names its hosts in its own matrix (adding a `hosts.ci.json` entry alone adds no 
 | upstream-main, upstream-uid, upstream-v1.0.2 | 3.14 |
 
 The release manager updates the pins in `hosts.ci.json` with every minor release and at least monthly.
+On Hermes v0.23.6 and v1.0.2, `hermes-acp` is only a viewer: the agent and the plugin run in a gateway daemon. The
+`acp-process` cells neither kill that daemon at a crash nor end it after a cell, so on upstream-v1.0.2 they are
+UNSUPPORTED with that reason. The in-process cells cover the crashes there.
 floor-0.21.3 is upstream v2026.9.14 (345cd2b0), the oldest host the plugin declares (`requires_hermes: ">=0.21.3"`).
 It replaced customer-0.21.2 in the nightly matrix. Hermes skips the plugin below the declared floor, so every cell
 on that host errors by design.

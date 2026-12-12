@@ -71,6 +71,14 @@ def graceful_exit(returncode: int | None, killed: bool, sent_term: bool) -> bool
     anywhere else (the host had already ended before close()) or any other code is not clean."""
     return not killed and (returncode == 0 or (returncode == -signal.SIGTERM and sent_term))
 
+
+def viewer_only(src: str) -> str | None:
+    """Newer hosts run the agent and the plugin in a gateway daemon; ``hermes-acp`` only shows it."""
+    line = cite_all(src, {"viewer": ("acp_adapter/server.py", "return GatewayACPAgent()")})["viewer"]
+    return line and (f"hermes-acp is only a viewer at this host sha ({line}): the agent runs in a gateway daemon, "
+                     "which this transport neither kills at a crash nor ends after the cell")
+
+
 def gateway_unsupported(src: str) -> str:
     c = cite_all(src, GATEWAY_ANCHORS)
     return (f"no local TurnRunner-backed platform holds one chat across turns at this host sha: the webhook platform "
@@ -684,6 +692,8 @@ def run_cell_process(cell: dict, host_name: str, host: dict, plugin: dict, out: 
         return done(verdict="UNSUPPORTED", reason=why)
     if transport == "gateway-process":
         return done(verdict="UNSUPPORTED", reason=gateway_unsupported(host["src"]))
+    if why := viewer_only(host["src"]):
+        return done(verdict="UNSUPPORTED", reason=why)
     if cell.get("api") == "anthropic" and not has_dist(host["python"], "anthropic"):
         return done(verdict="UNSUPPORTED", reason="the host venv has no anthropic SDK (hermes-agent[anthropic] not installed)")
     s = RM.scratch_dir(scratch_root)
