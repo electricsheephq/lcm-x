@@ -6431,6 +6431,16 @@ class LCMEngine(
                 return
         else:
             self._compress_refusal = None
+
+        def replaced_binding_matches():
+            try:
+                with _temporary_sqlite_busy_timeout(
+                    [getattr(self._lifecycle, "_conn", None)], _SESSION_END_BUSY_TIMEOUT_MS
+                ):
+                    return self._emission_proof_matches_binding(proof, self._emission_binding(session_id))
+            except Exception:  # no answer in time is no proof: the end takes the ordinary, bounded path
+                return False
+
         with self._attribution_span("classifier"):
             replaced = getattr(self, "_replaced_list_proof", None)
             proof = getattr(self, "_compress_commit_proof", None) or replaced
@@ -6444,8 +6454,7 @@ class LCMEngine(
                 ("identity_mismatch", lambda: [self._proof_replay_identity(m, strip_carrier=False)
                                               for m in messages] == proof["input"]),
                 # Last, because it reads the store: the replaced list is stored only where compress() stored it.
-                ("binding_mismatch", lambda: proof is not replaced or self._emission_proof_matches_binding(
-                    proof, self._emission_binding(session_id))),
+                ("binding_mismatch", lambda: proof is not replaced or replaced_binding_matches()),
             ) if not gate()), "fast")
             if self._end_attribution is not None:
                 self._end_attribution["reason"] = reason
