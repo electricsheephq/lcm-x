@@ -170,6 +170,14 @@ def test_cell_reports_void_run(tmp_path, monkeypatch, arm):
     ordinary = str(summary) if arm == "noid" else "end 1, max 2 (all leaves)"
     assert sum(f"| {ordinary} | {end} |" in line for line in md) == 5
 
+    data["prepared_refusals"]["unpaired_details"] = 1
+    fault = run_one("void-error", void, [composite])
+    error = cell.score(arm, runs | {"S-default": fault})
+    assert error["instrument_errors"] == error["reach_void"] == ["S-default"]
+    assert error["runs"]["S-default"] == dict.fromkeys(fault, "instrument error") | {
+        "exit_code": 0, "unpaired_details": 1, "reach_end": "void", "reach_summary": void,
+    }
+
 
 def test_refusals(tmp_path, capsys):
     for out, reason in [(tmp_path / "tree/out", "OUT must be new and outside TREE")]:

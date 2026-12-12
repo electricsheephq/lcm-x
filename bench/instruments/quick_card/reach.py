@@ -5,6 +5,7 @@ import re
 import sqlite3
 from collections import Counter
 from contextlib import closing
+from types import SimpleNamespace
 
 from bench.instruments.gate_kit.live_rows.rt import ro_uri
 from bench.instruments.gate_kit.live_rows.run import key
@@ -48,36 +49,35 @@ def _reach_key(role, content, call_id, tool_calls):
     return base, calls
 
 
-def measure(db_path, conversation_id, host_rows, header_re):
-    active, raw = set(), Counter()
-    has_summary = False
+def measure(db_path, conversation_id, host_rows, verify):
+    """Count stored rows out of reach. ``verify`` is the product's ``verify_summary_prefix``: only a row it accepts
+    to the last character is a summary row. Any other row that carries a summary title withholds the figure."""
+    active, raw, in_reach, outside = set(), Counter(), Counter(), []
     composite_rows = 0
-    for row in host_rows:
-        content = row.get("content")
-        parts = content.split("\n\n---\n\n") if isinstance(content, str) else []
-        if not parts or not all(SUMMARY_TITLE.match(part) for part in parts):
+    with closing(sqlite3.connect(ro_uri(db_path), uri=True)) as conn:
+        def get_node(node_id):  # by column name: the physical order differs between stores
+            cursor = conn.execute("SELECT * FROM summary_nodes WHERE node_id = ?", (node_id,))
+            if (values := cursor.fetchone()) is None:
+                return None
+            node = dict(zip((column[0] for column in cursor.description), values))
+            return SimpleNamespace(**node | {"expand_hint": node["expand_hint"] or ""})
+
+        for row in host_rows:
+            content = row.get("content")
+            end, node_ids = verify(content, get_node, lambda _session_id: True) if isinstance(content, str) else (None, [])
+            if node_ids and end == len(content):
+                active.update(node_ids)
+                continue
             items = content if isinstance(content, list) else [content]
             texts = (item.get("text") if isinstance(item, dict) else item for item in items)
-            if any(isinstance(text, str) and (header_re.search(text) or SUMMARY_TITLE.search(text)) for text in texts):
+            if any(isinstance(text, str) and SUMMARY_TITLE.search(text) for text in texts):
                 composite_rows += 1
                 continue
             raw[_reach_key(row.get("role"), content, row.get("tool_call_id"), row.get("tool_calls"))] += 1
-            continue
-        has_summary = True
-        for part in parts:
-            if header := header_re.match(part):
-                active.add(int(header.group(2)))
-    if composite_rows:
-        return {"composite_rows": composite_rows}
+        if composite_rows:
+            return {"composite_rows": composite_rows}
 
-    basis = "summary headers" if active else "all leaves" if has_summary else "no summary rows"
-    in_reach, outside = Counter(), []
-    with closing(sqlite3.connect(ro_uri(db_path), uri=True)) as conn:
-        if has_summary and not active:
-            active = {node_id for node_id, in conn.execute(
-                "SELECT node_id FROM summary_nodes WHERE source_type = 'messages' AND session_id IN "
-                "(SELECT session_id FROM messages WHERE conversation_id = ?)", (conversation_id,),
-            )}
+        basis = "summary headers" if active else "no summary rows"
         covered, visited = set(), set()
         while active:
             node_id = active.pop()

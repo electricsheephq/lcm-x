@@ -467,8 +467,8 @@ def run(args, shadow=None) -> dict[str, Any]:
     db = out / "lcm.db"
     measure = None
     if engine_module is not None:
-        header_re = import_module("hermes_lcm.summary_prefix")._LCM_SUMMARY_PART_HEADER_RE
-        measure = partial(reach.measure, db, kit["target"]["conversation_id"], header_re=header_re)
+        verify = import_module("hermes_lcm.summary_prefix").verify_summary_prefix
+        measure = partial(reach.measure, db, kit["target"]["conversation_id"], verify=verify)
     config = rt.config_for(config_module, db)
     logs = CompactionLogs()
     logging.getLogger("hermes_lcm").addHandler(logs)

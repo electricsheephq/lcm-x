@@ -143,13 +143,13 @@ def run(args, out):
 
     import_module("hermes_lcm.escalation")._invoke_summary_llm = summarize
     leaf_prep._LEAF_PREP = leaf_prep._LeafPrep()
-    header_re = import_module("hermes_lcm.summary_prefix")._LCM_SUMMARY_PART_HEADER_RE
+    verify = import_module("hermes_lcm.summary_prefix").verify_summary_prefix
     logs = CompactionLogs()
     logging.getLogger("hermes_lcm").addHandler(logs)
 
     def window(engine, host, cycle, turn):
         return {"cycle": cycle, "turn": turn,
-                **reach.measure(engine._store.db_path, CONVERSATION, host, header_re)}
+                **reach.measure(engine._store.db_path, CONVERSATION, host, verify)}
 
     view, passes, real, windows = HEAD, [], [], []
     for cycle in range(1, args.cycles + 1):
