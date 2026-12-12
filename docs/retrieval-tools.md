@@ -285,6 +285,7 @@ it returns only raw message hits and reports `summary_results_omitted`.
 `full_text` uses the historical FTS path without changing its serialized result.
 The existing `sort` argument still controls ordering inside that full-text arm;
 it is separate from the retrieval `mode`.
+When `lcm_grep` or `lcm_recall` falls back to substring search, it keeps up to 256 of the longest terms and reports how many it skipped.
 
 If full-text search raises while searching raw messages or summary nodes, the
 response includes `message_search_error` or `summary_search_error`, respectively.

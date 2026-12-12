@@ -8,7 +8,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from hermes_lcm import recall_session, tokens
+from hermes_lcm import recall_session, store, tokens
 from hermes_lcm.dag import SummaryDAG
 from hermes_lcm.store import MessageStore
 
@@ -92,6 +92,8 @@ def fits_addition(result, hit, cap):
 @pytest.fixture
 def refit_fixture(monkeypatch):
     monkeypatch.setattr(tokens, "_get_encoder", lambda: None)
+    # The caps below count characters, and an answer prints each row's time: keep its length fixed.
+    monkeypatch.setattr(store, "time", SimpleNamespace(time=lambda: 1_797_000_000.123456, perf_counter=time.perf_counter))
     fixtures = []
 
     def make(sizes):

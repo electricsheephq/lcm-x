@@ -1,0 +1,1 @@
+- Fix: Large searches now return results when full-text search falls back to matching words, and report how many words were skipped.
