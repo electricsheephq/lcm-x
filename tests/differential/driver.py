@@ -12,6 +12,7 @@ import re
 import socket
 import sys
 import tempfile
+import threading
 import time
 from types import SimpleNamespace
 
@@ -172,10 +173,11 @@ def _run_case(case, modules, directory, initial_missing, baseline_config, side, 
         if module_name.startswith("hermes_lcm.") and hasattr(module, "time"):
             if hasattr(module.time, "monotonic"):
                 patch(module, "time", clock)
-    calls = [0]
+    calls = dict(foreground=0, worker=0)
 
     def provider(*args, **kwargs):
-        calls[0] += 1
+        route = "worker" if threading.current_thread().name == "lcm-leaf-prep" else "foreground"
+        calls[route] += 1
         now[0] += 1
         if case["summarizer"] == "outage":
             raise RuntimeError("synthetic summary route outage")
@@ -210,6 +212,28 @@ def _run_case(case, modules, directory, initial_missing, baseline_config, side, 
         if absent:
             missing.extend(absent)
             raise RuntimeError(f"historical seam unavailable: {absent}")
+
+    settled = None
+    if case.get("pass_records"):
+        require(("_settle_leaf_stop",))
+        settle = engine._settle_leaf_stop
+
+        def record_settlement(state, warn_rejected):
+            nonlocal settled
+            settle(state, warn_rejected)
+            settled = dict(estimate=state.estimated_active_tokens, promoted=state.promoted_leaves,
+                           leaves=state.leaf_passes, low_water=int(state.prep_low_water or 0))
+
+        patch(engine, "_settle_leaf_stop", record_settlement)
+
+    def compress(current_tokens, **kwargs):
+        nonlocal settled
+        settled = None
+        out = engine.compress(view, current_tokens=current_tokens, **kwargs)
+        if settled is not None:
+            passes.append(dict(settled, stop=engine._last_threshold_full_sweep.get("stop_reason"),
+                               sent=tokens.count_messages_tokens(out) + overhead))
+        return out
 
     if case.get("fixture_summarizer"):
         require(("_summarize_leaf_chunk_with_rescue",))
@@ -282,8 +306,8 @@ def _run_case(case, modules, directory, initial_missing, baseline_config, side, 
                     source_token_count=tokens.count_messages_tokens(history), source_ids=[row["store_id"] for row in history],
                     source_type="messages", expand_hint="synthetic history", created_at=30.0))
                 engine._last_compacted_store_id = history[-1]["store_id"]
-                engine._pending_context_anchor_messages = view[1:]
-            start_calls, runs = calls[0], 0
+                engine._pending_context_anchor_messages = view[1:] if view[0]["role"] == "system" else view[:]
+            start_calls, runs, passes = calls["foreground"], 0, []
             overhead = case.get("host_overhead", 0)
             prompt = tokens.count_messages_tokens(view) + overhead
             diagnostic = None
@@ -298,23 +322,26 @@ def _run_case(case, modules, directory, initial_missing, baseline_config, side, 
                                   pressure_streak=engine._pressure_yield_blocked_streak)
             if "assembly_tail" in case:
                 require(("_assemble_context", "_survival_fit"))
-                assembled = engine._assemble_context(view[0], view[-case["assembly_tail"]:], include_lcm_note=False)
+                system = view[0] if view and view[0]["role"] == "system" else None
+                assembled = engine._assemble_context(system, view[-case["assembly_tail"]:], include_lcm_note=False)
                 view = engine._survival_fit(view, assembled, prompt, case["id"])
             elif engine.should_compress(prompt):
-                view = engine.compress(view, current_tokens=prompt)
+                view = compress(prompt)
                 runs += 1
             if "assembly_tail" not in case and tokens.count_messages_tokens(view) + overhead > case["window"]:
-                view = engine.compress(view, current_tokens=tokens.count_messages_tokens(view) + overhead, bypass_cooldown=True)
+                view = compress(tokens.count_messages_tokens(view) + overhead, bypass_cooldown=True)
                 runs += 1
             sent = tokens.count_messages_tokens(view) + overhead
             failed = getattr(engine, "_last_overflow_recovery_failed", None)
             if not hasattr(engine, "_last_overflow_recovery_failed"):
                 missing.append("_last_overflow_recovery_failed")
             visible = visible_sentinels(view, produced)
-            sent_calls.append(dict(input_tokens=prompt, tokens=sent, rows=len(view), compress_runs=runs, summarizer_calls=calls[0] - start_calls,
+            sent_calls.append(dict(input_tokens=prompt, tokens=sent, rows=len(view), compress_runs=runs, summarizer_calls=calls["foreground"] - start_calls,
                                    overflow_recovery_failed=failed, sentinels=sorted(visible), user_marks=marks(view),
                                    user_rows=user_rows(view, produced),
                                    pair_errors=pair_errors(view)))
+            if case.get("pass_records"):
+                sent_calls[-1]["passes"] = passes
             if diagnostic is not None:
                 diagnostic.update(reason=engine._last_compression_noop_reason,
                                   leaves=(engine._last_compress_leaves or (None, 0))[1],
@@ -328,6 +355,16 @@ def _run_case(case, modules, directory, initial_missing, baseline_config, side, 
                 engine.update_from_response({"prompt_tokens": sent, "completion_tokens": 50})
             else:
                 missing.append("update_from_response")
+            if index in case.get("turn_ends", ()):
+                require(("_prepare_leaves_after_turn",))
+                engine.ingest(view)
+                if hasattr(engine, "note_turn_complete"):
+                    engine.note_turn_complete()
+                worker_start = calls["worker"]
+                engine._prepare_leaves_after_turn(view)
+                if not sys.modules["hermes_lcm.leaf_prep"]._LEAF_PREP.wait_idle(60):
+                    raise RuntimeError("lcm-leaf-prep did not become idle")
+                sent_calls[-1]["worker_calls"] = calls["worker"] - worker_start
         if not hasattr(engine, "_store"):
             raise RuntimeError("store census unavailable")
         stored = engine._store.get_session_messages("S", limit=1000000)

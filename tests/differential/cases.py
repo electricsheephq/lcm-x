@@ -141,6 +141,30 @@ def historical_cases():
     return [objective, oversized, progress]
 
 
+def host_turns(n, tools, result):
+    steps = []
+    for t in range(n):
+        steps.append([{"role": "user", "content": f"Continue record {t}. " + body(400)}])
+        steps.append([*pairs(tools, 200, result, f"t{t}c"),
+                      {"role": "assistant", "content": f"Done with record {t}. " + body(400)}])
+    return steps
+
+
+def host_view_cases():
+    settings = dict(window=128000, host_overhead=4000, summary_tokens=2000,
+                    turn_ends=list(range(1, 160, 2)), pass_records=True)
+    assembly = historical_cases()[0]
+    assembly.update(id="i3482_assembly_host_view", family="i3482")
+    del assembly["steps"][0][0]
+    return [
+        public_case("i3482_prepared_host_view", [], steps=host_turns(80, 2, 6000), **settings, promotes=True,
+                    overrides=dict(background_leaf_prep_enabled=True, background_merge_prep_enabled=True,
+                                   background_leaf_prep_max_calls=16)),
+        public_case("i3482_foreground_host_view", [], steps=host_turns(80, 2, 6000), **settings),
+        assembly,
+    ]
+
+
 def generated_cases(n, seed):
     rng = random.Random(seed)
     result = []

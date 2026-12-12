@@ -8,9 +8,9 @@ if os.environ.get("LCM_DIFFERENTIAL") != "1":
 
 from pathlib import Path
 
-from .cases import exact_cases, generated_cases, projection_cases
+from .cases import exact_cases, generated_cases, host_view_cases, projection_cases
 from .run import run
-from .trees import BASELINE_CONFIG, BASELINES, DEFAULT_BASELINE, PrerequisiteUnavailable, skip_or_fail
+from .trees import BASELINE_CONFIG, BASELINES, DEFAULT_BASELINE, PREVIOUS_GA, PrerequisiteUnavailable, skip_or_fail
 
 
 def test_default_baseline_is_v028_with_native_defaults():
@@ -25,9 +25,9 @@ def outputs(tmp_path_factory):
     return Path(root) if root else tmp_path_factory.mktemp("differential")
 
 
-def evaluate(cases, output):
+def evaluate(cases, output, baseline=None):
     try:
-        result = run(cases, output, os.environ.get("LCM_DIFFERENTIAL_BASELINE", DEFAULT_BASELINE),
+        result = run(cases, output, baseline or os.environ.get("LCM_DIFFERENTIAL_BASELINE", DEFAULT_BASELINE),
                      os.environ.get("LCM_DIFFERENTIAL_CANDIDATE", "worktree"), int(os.environ.get("LCM_DIFFERENTIAL_SEED", "1227")))
     except PrerequisiteUnavailable as exc:
         skip_or_fail(str(exc))
@@ -40,6 +40,28 @@ def evaluate(cases, output):
                                  and case["id"] != "i1225_objective_exceeds_room_32k"], ids=lambda case: case["id"])
 def test_exact_shape(case, outputs):
     evaluate([case], outputs / case["id"])
+
+
+@pytest.mark.parametrize("case", host_view_cases(), ids=lambda case: case["id"])
+def test_host_view(case, outputs):
+    evaluate([case], outputs / case["id"], baseline=PREVIOUS_GA)
+
+
+@pytest.mark.parametrize("case", [case for case in host_view_cases() if case.get("pass_records")],
+                         ids=lambda case: case["id"])
+def test_v0315_host_view_regression(case, outputs):
+    try:
+        result = run([case], outputs / "v0315" / case["id"], PREVIOUS_GA, "v0.31.5")
+    except PrerequisiteUnavailable as exc:
+        skip_or_fail(str(exc))
+    expected = {"A3", "A4"} if case.get("promotes") else {"A3"}
+    assert {failure["oracle"] for failure in result["unexplained"]} == expected
+
+
+def test_previous_ga_pin():
+    assert PREVIOUS_GA == "v0.31.5"
+    assert BASELINES[PREVIOUS_GA] == "1c9ef0aed4923a07b5df2d5bba024918f79da781"
+    assert BASELINE_CONFIG[PREVIOUS_GA] == "bare"
 
 
 def test_generated_sample(outputs):
@@ -104,6 +126,62 @@ from copy import deepcopy
 
 from .driver import pair_errors
 from .oracles import compare
+
+
+@pytest.fixture
+def pass_comparison():
+    case = dict(layer="public", window=10000, steps=[[]], pass_records=True, promotes=True)
+    decision = dict(estimate=1200, sent=1200, promoted=1, leaves=1, low_water=1000,
+                    stop="prepared_leaves_promoted")
+    call = dict(tokens=1200, sentinels=[], pair_errors=[], compress_runs=1, summarizer_calls=0,
+                worker_calls=1, passes=[decision])
+    ga = dict(uncovered_rows=0, calls=[call], produced=[], stored=[])
+    return case, ga, deepcopy(ga)
+
+
+@pytest.mark.parametrize("estimate,expected", [(1000, set()), (999, {"A3"}), (9000, set())])
+def test_host_view_estimate_tolerance(pass_comparison, estimate, expected):
+    case, ga, cand = pass_comparison
+    cand["calls"][0]["passes"][0]["estimate"] = estimate
+    failures = compare(case, ga, cand)
+    assert {failure["oracle"] for failure in failures} == expected
+    if failures:
+        assert failures[0]["detail"] == dict(call=0, estimate=estimate, sent=1200, ga=ga["calls"][0]["passes"])
+
+
+@pytest.mark.parametrize("sent,stop,expected", [
+    (1200, "prepared_leaves_promoted", set()),
+    (1201, "prepared_leaves_promoted", {"A4"}),
+    (1201, "under_threshold", set()),
+])
+def test_host_view_promotion_low_water(pass_comparison, sent, stop, expected):
+    case, ga, cand = pass_comparison
+    cand["calls"][0]["passes"][0].update(sent=sent, stop=stop)
+    assert {failure["oracle"] for failure in compare(case, ga, cand)} == expected
+
+
+@pytest.mark.parametrize("side", [1, 2])
+def test_host_view_requires_promotions_on_both_sides(pass_comparison, side):
+    pass_comparison[side]["calls"][0]["passes"][0]["promoted"] = 0
+    assert [failure["oracle"] for failure in compare(*pass_comparison)] == ["CASE"]
+
+
+@pytest.mark.parametrize("worker_calls,expected", [(3, []), (4, ["R3"])])
+def test_host_view_worker_uses_r3_allowance(pass_comparison, worker_calls, expected):
+    case, ga, cand = pass_comparison
+    cand["calls"][0]["worker_calls"] = worker_calls
+    failures = compare(case, ga, cand)
+    assert [failure["oracle"] for failure in failures] == expected
+    if failures:
+        assert failures[0]["detail"] == dict(metric="worker_calls", ga=1, candidate=worker_calls)
+
+
+def test_host_view_checks_require_pass_records_flag(pass_comparison):
+    case, ga, cand = pass_comparison
+    del case["pass_records"]
+    cand["calls"][0]["passes"][0].update(estimate=0, low_water=0, promoted=0)
+    cand["calls"][0]["worker_calls"] = 4
+    assert not compare(case, ga, cand)
 
 
 def test_projection_delta_is_only_fit_with_ga_user_marks():

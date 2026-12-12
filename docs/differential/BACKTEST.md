@@ -10,6 +10,23 @@ The absolute zero-gap expectation is retained as a dedicated strict xfail. Two e
 separately: 40K compress runs and 64K provider calls. No production code changed.
 This is advisory synthetic evidence. It is not a release gate or proof of runtime readiness.
 
+## Host-view cases (#3482)
+
+Three cases replay history without a system row, including seeded assembly and two-step turns with and without background preparation.
+A3 requires the settled estimate to be at least the sent prompt size minus 200 tokens, including host overhead.
+A4 requires a pass stopped by `prepared_leaves_promoted` to send at most its low water plus 200 tokens.
+These cases compare with v0.31.5 (`bare`). At each GA, move `PREVIOUS_GA`, add its pin and config in `trees.py`, and fetch the pin in CI. The default sample keeps its own baseline.
+`LCM_DIFFERENTIAL=1 python -m tests.differential.run --baseline v0.31.5 --layers public --cases 0 --only i3482_prepared_host_view,i3482_foreground_host_view,i3482_assembly_host_view --out differential-results/host-view`
+
+| Case and tree | Passes | Promoted | Turn / worker calls | Estimate − sent (tokens) | Sent above low water at promotion stop |
+|---|---:|---:|---:|---|---|
+| Prepared, v0.31.5 and pre-fix `347b7f5fe` | 4 | 9 | 2 / 9 | −46, −6,088, −14,091, −18,109 | Pass 3 +7,597, pass 4 +8,263 |
+| Prepared, `c553bb606` | 3 | 7 | 3 / 8 | −46, −63, −47 | None |
+| Foreground, v0.31.5 and pre-fix `347b7f5fe` | 3 | 0 | 11 / 0 | −61, −8,096, −16,116 | n/a |
+| Foreground, `c553bb606` | 3 | 0 | 11 / 0 | −61, −63, −48 | n/a |
+
+Seeded assembly passed in all runs. The cases use a stub summariser and a scripted clock.
+
 ## Repinned to v0.28.0 (2026-10-19)
 
 The default is `DEFAULT_BASELINE = "v0.28.0"`, pinned to
