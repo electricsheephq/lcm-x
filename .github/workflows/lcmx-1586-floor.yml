@@ -133,7 +133,7 @@ jobs:
             --out "$GITHUB_WORKSPACE/evidence/cell" --cgroup /sys/fs/cgroup/lcmx-floor \
             --cell "$CELL" --rows "$ROWS" --shape "$SHAPE" --baseline "$BASELINE" --max-minutes "$MINUTES" \
             --block "$BLOCK" --covered-store "$GITHUB_WORKSPACE/covered-store"
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
           name: lcmx-1586-floor-surrogate-${{ inputs.cell }}-${{ inputs.shape }}-${{ inputs.baseline }}
