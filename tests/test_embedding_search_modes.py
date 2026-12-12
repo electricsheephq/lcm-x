@@ -320,14 +320,15 @@ def test_semantic_capacity_degrades_using_independent_full_text_workers(
     ("sessions", "has_summary", "reason"),
     [
         (None, False, "semantic vectors are unavailable (coverage=none)"),
+        ([""], False, "semantic retrieval returned no vector candidates"),  # no active session
         (["session-a"], False, "this session has no summaries yet, so search by meaning "
          "has nothing to look at here; these are full-text matches"),
         (["session-a"], True, "summaries in this session have no vectors yet "
-         "(run /lcm embed backfill); these are full-text matches"),
+         "(run /lcm embed backfill --apply); these are full-text matches"),
         (["session-a", "session-b"], False, "these sessions have no summaries yet, so search "
          "by meaning has nothing to look at here; these are full-text matches"),
         (["session-a", "session-b"], True, "summaries in these sessions have no vectors yet "
-         "(run /lcm embed backfill); these are full-text matches"),
+         "(run /lcm embed backfill --apply); these are full-text matches"),
     ],
 )
 def test_empty_vector_search_degrades_to_same_fts_hits(
@@ -342,7 +343,7 @@ def test_empty_vector_search_degrades_to_same_fts_hits(
         semantic_engine._store.append("session-a", {"role": "user", "content": text})
     if has_summary:
         _add_summary(semantic_engine, "unembedded summary", created_at=1.0)
-    if sessions is None or len(sessions) > 1:
+    if sessions != ["session-a"]:
         monkeypatch.setattr(lcm_tools, "_resolve_semantic_conversation_scope", lambda *a, **k: sessions)
     monkeypatch.setattr(lcm_tools, "resolve_provider", lambda _config: MockProvider())
 

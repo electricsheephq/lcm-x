@@ -157,6 +157,11 @@ def test_knn_scope_distinguishes_empty_sessions_and_missing_vectors(tmp_path, pr
         assert (filtered, filtered.coverage, filtered.reason) == ([], "none", None)
         missing = search(["empty", "unembedded"])
         assert (missing, missing.coverage, missing.reason) == ([], "none", "vectors_missing_in_scope")
+        # After /new a session can hold only merged summaries. The backfill embeds none of them.
+        for session, depth, text in (("merged", 2, "merged summary"), ("blank", 0, " \u3000\n")):
+            dag.add_node(SummaryNode(session_id=session, depth=depth, summary=text, created_at=1.0))
+            not_embeddable = search([session])
+            assert (not_embeddable, not_embeddable.coverage, not_embeddable.reason) == ([], "none", None)
         with_no_profile = search(["empty"], provider="unknown")
         assert (with_no_profile.coverage, with_no_profile.reason) == ("full", "no_summaries_in_scope")
     finally:

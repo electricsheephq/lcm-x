@@ -2583,7 +2583,7 @@ def _lcm_grep_semantic(
     except Exception as exc:
         return degraded(f"semantic vector search failed: {exc}")
 
-    if knn_conversation_ids:
+    if knn_conversation_ids and all(knn_conversation_ids):
         scope = "this session" if len(knn_conversation_ids) == 1 else "these sessions"
         empty_reason = getattr(knn_results, "reason", None)
         if empty_reason == "no_summaries_in_scope":
@@ -2594,7 +2594,7 @@ def _lcm_grep_semantic(
             )
         if empty_reason == "vectors_missing_in_scope":
             return degraded(
-                f"summaries in {scope} have no vectors yet (run /lcm embed backfill); "
+                f"summaries in {scope} have no vectors yet (run /lcm embed backfill --apply); "
                 "these are full-text matches"
             )
     if coverage == "none":

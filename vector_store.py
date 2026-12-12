@@ -2072,15 +2072,17 @@ class VectorStore:
     def _empty_knn_result(
         self, conversation_ids, *, chunk=False, probe_window=None, identity=None,
     ) -> KNNResult:
+        # The characters str.strip() removes.
+        blank = ("\t\n\v\f\r\x1c\x1d\x1e\x1f \x85\xa0\u1680\u2000\u2001\u2002\u2003"
+                 "\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000")
         if conversation_ids is not None:
             table = "messages" if chunk else "summary_nodes"
             predicate = ""
             args = [json.dumps([str(value) for value in conversation_ids])]
             if chunk and "content" in self._table_columns(table):
-                # Match the chunker's str.strip() check. Any role can be chunked in full mode.
+                # Match the chunker's check. Any role can be chunked in full mode.
                 predicate = "AND trim(content, ?) <> ''"
-                args.append("\t\n\v\f\r\x1c\x1d\x1e\x1f \x85\xa0\u1680\u2000\u2001\u2002\u2003"
-                            "\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000")
+                args.append(blank)
             elif not chunk and "suppressed_at" in self._table_columns(table):
                 predicate = "AND suppressed_at IS NULL"
             row = self._conn.execute(
@@ -2100,6 +2102,12 @@ class VectorStore:
             if find(identity, since=None, until=None, conversation_ids=conversation_ids,
                     source=None, limit=1, require_vector=True):
                 return KNNResult(coverage="none")
+        if not chunk and self._conn.execute(
+            "SELECT 1 FROM summary_nodes WHERE session_id IN (SELECT value FROM json_each(?)) "
+            f"{predicate} AND depth = 0 AND trim(summary, ?) <> '' LIMIT 1", (args[0], blank),
+        ).fetchone() is None:
+            # Only merged summaries here, as after /new. The backfill does not embed those.
+            return KNNResult(coverage="none")
         return KNNResult(coverage="none", reason="vectors_missing_in_scope")
 
     def _unbackfilled_knn_result(self, conversation_ids, deadline, *, chunk=False) -> KNNResult:
