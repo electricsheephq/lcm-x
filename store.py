@@ -51,6 +51,7 @@ from .search_query import (
     escape_like,
     extract_quoted_phrases,
     extract_search_terms,
+    limit_like_terms,
     normalize_search_sort,
     requires_like_fallback,
     sanitize_fts5_query,
@@ -3261,12 +3262,15 @@ class MessageStore:
             return ""
         return str(row[0]) if row else ""
 
-    def search(self, query: str, *args: Any, stemmed: bool = False, **kwargs: Any) -> List[Dict[str, Any]]:
+    def search(self, query: str, *args: Any, stemmed: bool = False,
+               term_notes: dict | None = None, **kwargs: Any) -> List[Dict[str, Any]]:
         """FTS5 search across raw messages; ``_search_fts`` holds the retrieval contract.
 
         A stem answer stands only if the stem index is still ``ready`` after the query: a repair
         or reset can clear it between the readiness read and the query, and a partial index must
         not answer as complete, so the plain index answers instead."""
+        if term_notes is not None:
+            kwargs["term_notes"] = term_notes
         results = self._search_fts(query, *args, stemmed=stemmed, **kwargs)
         if self._last_fts_index == "stem" and self._stem_state() != "ready":
             results = self._search_fts(query, *args, stemmed=False, **kwargs)
@@ -3286,7 +3290,8 @@ class MessageStore:
                     stemmed: bool = False,
                     matching_names: Collection[str] | None = None,
                     _include_like_excerpt: bool = False, _memory=None, *, hide_copies: bool = False,
-                    hide_copies_same_observed_at: bool = False, _copy_ids=None) -> List[Dict[str, Any]]:
+                    hide_copies_same_observed_at: bool = False, _copy_ids=None,
+                    term_notes: dict | None = None) -> List[Dict[str, Any]]:
         """FTS5 search across raw messages.
 
         Retrieval contract:
@@ -3326,6 +3331,7 @@ class MessageStore:
                 time_to=time_to,
                 exclude_session_ids=exclude_session_ids,
                 **({"matching_names": matching_names} if matching_names is not None else {}),
+                **({"term_notes": term_notes} if term_notes is not None else {}),
                 **({"hide_copies": True} if hide_copies else {}),
                 **({"hide_copies_same_observed_at": True} if hide_copies_same_observed_at else {}),
                 _include_excerpt=_include_like_excerpt, _memory=_memory,
@@ -3476,8 +3482,9 @@ class MessageStore:
                     time_to=time_to,
                     exclude_session_ids=exclude_session_ids,
                     **({"matching_names": matching_names} if matching_names is not None else {}),
+                    **({"term_notes": term_notes} if term_notes is not None else {}),
                     **({"hide_copies": True} if hide_copies else {}),
-                **({"hide_copies_same_observed_at": True} if hide_copies_same_observed_at else {}),
+                    **({"hide_copies_same_observed_at": True} if hide_copies_same_observed_at else {}),
                     _include_excerpt=_include_like_excerpt, _memory=_memory,
                 )
 
@@ -3524,14 +3531,18 @@ class MessageStore:
                      exclude_session_ids: Collection[str] | None = None, *,
                      matching_names: Collection[str] | None = None,
                      _include_excerpt: bool = False, _memory=None, hide_copies: bool = False,
-                     hide_copies_same_observed_at: bool = False, _copy_ids=None) -> List[Dict[str, Any]]:
+                     hide_copies_same_observed_at: bool = False, _copy_ids=None,
+                     term_notes: dict | None = None) -> List[Dict[str, Any]]:
         # LIKE keeps every character the index cannot spell (emoji, punctuation)
         # because substring matching is the only way to find those rows.
         if _memory is not None:
             _memory['like'] = True
         safe_query = sanitize_like_query(query)
-        terms = extract_search_terms(safe_query)
-        phrases = extract_quoted_phrases(safe_query)
+        terms, skipped = limit_like_terms(extract_search_terms(safe_query))
+        kept_terms = set(terms)
+        phrases, _ = limit_like_terms([phrase for phrase in extract_quoted_phrases(safe_query) if phrase in kept_terms])
+        if skipped and term_notes is not None:
+            term_notes["skipped"] = max(skipped, term_notes.get("skipped", 0))
         if not terms:
             return []
 
@@ -3727,8 +3738,8 @@ class MessageStore:
                     score_exprs.append(expr)
                     order_args.extend(expr_args)
             score_expr = " + ".join(score_exprs) if score_exprs else "0"
-            exact_query = (query or "").strip()
-            exact_expr = "CASE WHEN LOWER(content) = LOWER(?) THEN 1 ELSE 0 END" if exact_query else "0"
+            exact_query = (query or "").strip() if not skipped else ""
+            exact_expr = "CASE WHEN LOWER(content) = LOWER(?) THEN 1 ELSE 0 END" if exact_query else "0.0"
             exact_args: list[Any] = [exact_query] if exact_query else []
             directness_expr = "0.0 + 0"
 
