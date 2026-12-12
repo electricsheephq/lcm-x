@@ -119,5 +119,6 @@ def test_tables_are_assembled_from_one_shard_or_several(tmp_path, hosts):
         (folder / "results.jsonl").write_text(json.dumps(row) + "\n")
     subprocess.run(["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", script],
                    env={**os.environ, "RUNNER_TEMP": str(tmp_path)}, check=True)
+    assert {path.name for path in (tmp_path / "current").iterdir()} == {f"reliability-{host}" for host in hosts}
     rows, _ = load_tables(tmp_path / "current")
     assert {key.split("/")[0] for key in rows} == set(hosts)

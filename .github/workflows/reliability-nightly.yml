@@ -158,7 +158,10 @@ jobs:
           done
           # A download that finds exactly one artifact puts its files straight into the folder.
           single=("$RUNNER_TEMP/shards"/*/results.jsonl)
-          if ((${#single[@]})); then mv "$RUNNER_TEMP/shards" "$RUNNER_TEMP/current/reliability-only-host"; fi
+          if ((${#single[@]})); then
+            host=$(head -n 1 "${single[0]}" | jq -r .host)
+            mv "$RUNNER_TEMP/shards" "$RUNNER_TEMP/current/reliability-$host"
+          fi
 
       - name: Download comparison baselines
         id: baseline
