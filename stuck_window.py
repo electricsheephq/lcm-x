@@ -72,7 +72,11 @@ def _belongs(record, session, conversation):
 def _candidate_text(candidate):
     if not candidate or not candidate.get("originals"):
         reason = candidate.get("stop_reason") if candidate else None
-        return "Nothing to reset." + (f" Recorded refusal: {reason}." if reason else "")
+        return (
+            "Nothing to reset. This repair covers refusals about missing row lineage. "
+            "It does not cover a publication conflict (source coverage is not contiguous)."
+            + (f" Recorded refusal: {reason}." if reason else "")
+        )
     count = len(candidate["originals"])
     return (f"{count} matched copies, stored originals {candidate['first']}..{candidate['last']} (endpoints), "
             f"boundary={candidate['boundary']}. To arm this window, run {_COMMAND} apply.")
