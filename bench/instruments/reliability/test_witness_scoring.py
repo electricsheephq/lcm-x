@@ -234,6 +234,77 @@ def test_projection_witness_is_available_only_from_same_or_earlier_attempt(tmp_p
     assert bool(out["numbers"]["B2"]["verified_survival_projections"]) == accepted
 
 
+@pytest.mark.parametrize("case", ["valid", "legacy", "descendant", "altered_middle", "wrong_call", "foreign", "wrong_role",
+                                  "no_tool_marker", "forged_view", "no_hash", "wrong_hash", "missing", "duplicate",
+                                  "full_then_view", "view_then_full", "forged_then_full",
+                                  "only_view", "only_view_no_hash", "quoted_marker"])
+def test_tool_projection_requires_the_dispatched_original(tmp_path, case):
+    renderer = projections.codec(TREE)
+    original = "head " + "alpha beta gamma delta " * 1600 + "end."
+    call_id, store_id = "call_T01_0_0", 3
+    head = 1200
+    role = "user" if case == "wrong_role" else "tool"
+    if case == "legacy":
+        original = "short tool result"
+    if case == "wrong_role":
+        decoy = renderer.projected_fields({"store_id": store_id, "role": "tool", "content": "short"},
+                                          9210, head, 600, legacy=True)["content"]
+        original = decoy + "\n" + original
+    if case == "no_tool_marker":
+        # Four pasted user markers fill the codec's scan before a non-standard head position.
+        head = 1100
+        decoy = renderer.projected_fields({"store_id": store_id, "role": "user", "content": "short"},
+                                          9210, head, 600, legacy=True)["content"]
+        original = (decoy + "\n") * 4 + original
+    view = renderer.projected_fields({"store_id": store_id, "role": role, "content": original,
+                                      "tool_call_id": call_id}, 9210, head, 600, legacy=case == "legacy")["content"]
+    if case == "no_tool_marker":
+        assert {m[1] for m in renderer.projection_mark_candidates(view, None)} == {"user"}
+    if case in ("forged_view", "forged_then_full"):
+        view = view + "!"
+    if case == "quoted_marker":  # the tool's own result contains another row's marker; nothing was shortened
+        original = view
+    digest = hashlib.sha256(original.encode()).hexdigest()
+    view_digest = hashlib.sha256(view.encode()).hexdigest()
+    dispatch = {} if case in ("no_hash", "only_view_no_hash") else {"result_sha256": multiset.h("wrong") if case == "wrong_hash" else digest}
+    tool_events, [call_row, _] = fixture.tool_turn(1, calls=fixture.PLAN[:1], results=(original,), **dispatch)
+    [issue, execution, full_seen] = tool_events
+    view_seen = dict(full_seen, sha=view_digest, projection=view)
+    seen = {"full_then_view": [full_seen, view_seen], "view_then_full": [view_seen, full_seen],
+            "forged_then_full": [view_seen, full_seen]}.get(case, [view_seen])
+    events = fixture.turn_events(1)
+    events[1:1] = [issue, execution, *seen]
+    user, reply = fixture.clean_rows(1)
+    stored = original[:4000] + "!" + original[4001:] if case == "altered_middle" else original
+    if case.startswith("only_view"):  # the full result is lost; the store holds the shortened text in its place
+        stored = view
+    if case == "altered_middle":
+        assert renderer.projected_fields({"store_id": store_id, "role": role, "content": stored},
+                                         9210, head, 600)["content"] == view
+    result_row = (role, stored, None, "other_call" if case == "wrong_call" else call_id)
+    rows = [user, call_row, result_row, reply]
+    if case == "missing":
+        rows.pop(2)
+    if case == "duplicate":
+        rows.append(result_row)
+    other_session = {"foreign": "cron", "descendant": "child"}.get(case)
+    out = fixture.make(tmp_path, rows=rows, events=events,
+                       sids=["S0", "S0", other_session, "S0"] if other_session else None,
+                       parents={"S0": None, "child": "S0"} if case == "descendant" else None,
+                       plugin={"tree": TREE}, bars=["B2"])
+    b2 = out["numbers"]["B2"]
+    receipts = b2["verified_survival_projections"]
+    if case in ("valid", "legacy", "descendant", "duplicate", "view_then_full"):
+        assert receipts == [{"tag": "T01", "session": "chat", "store_id": store_id, "role": "tool",
+                             "tool_call_id": call_id, "projection_sha256": view_digest, "original_sha256": digest}]
+    else:
+        assert receipts == []
+    assert ("B2" not in out["failed_bars"]) == (
+        case in ("valid", "legacy", "descendant", "full_then_view", "view_then_full", "quoted_marker"))
+    if case == "duplicate":
+        assert (b2["tool_missing_rows"], b2["tool_surplus_rows"]) == (0, 1)
+
+
 def test_complete_missing_and_resolved_mismatch_lists(tmp_path):
     events = fixture.clean_events(55)
     rows = [("user", "wrong " + str(i)) for i in range(55)]

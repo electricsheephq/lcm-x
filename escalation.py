@@ -653,19 +653,47 @@ _UNCLOSED_BODY_TAG_RE = re.compile(
     # Spaced spellings that _REASONING_START_RE accepts only at a line start, found anywhere in the body.
     r"|<\s*(?:/\s*)?(?:think|thinking|reasoning|thought|REASONING_SCRATCHPAD)\b[^<>]*>"
     r"|<\|\s*(?:start_of_)?(?:think|thinking|reasoning|thought)\s*\|>", re.IGNORECASE)
+_PLAIN_TAG_RE = re.compile(r"</?([A-Za-z][\w:.-]*)(?:\s[^<>]*)?/?>")
+# Never taken for a quote: our own tags and the names models give to reasoning or channels.
+_RESERVED_TAG_NAME_RE = re.compile(
+    r"^summary$|lcm-|think|thought|reason|scratchpad|reflect|analysis|channel", re.IGNORECASE)
 
 
-def _check_summary_contract(content: str, nonce: str, max_tokens: int) -> tuple[str, str, tuple[str, ...]]:
+def _unclosed_body_tags(body: str, source: str) -> str:
+    """Name what the tags in an unclosed reply are: "" (none), quoted_tags, unknown_tag or reasoning_tag."""
+    tags = [_PLAIN_TAG_RE.fullmatch(match[0]) for match in _UNCLOSED_BODY_TAG_RE.finditer(body)]
+    if not all(tag and not _RESERVED_TAG_NAME_RE.search(tag[1]) for tag in tags):
+        return "reasoning_tag"
+    names = {tag[1].lower() for tag in tags}
+    if not names:
+        return ""
+    for match in _PLAIN_TAG_RE.finditer(source):  # can be long: stop when every name was found
+        names.discard(match[1].lower())
+        if not names:
+            return "quoted_tags"
+    return "unknown_tag"
+
+
+def _check_summary_contract(
+    content: str, nonce: str, max_tokens: int, source: str = "", faults: list[str] | None = None,
+) -> tuple[str, str, tuple[str, ...]]:
     """Return ``(body, failed_check, tolerated)`` for a reply under the nonce contract.
 
     ``failed_check`` is "" when accepted, else ``envelope``, ``nonce_count``, ``short_body`` or ``closing_hint``.
     ``tolerated`` names the known formatting mistakes that were accepted (#612): the ``</summary>`` closer, one
     ``<summary>`` wrapper around the whole body, one layer of quotes or emphasis on the closing hint,
-    ``unclosed_envelope`` (#1163) and ``repeated_closer`` (a run of ``</lcm-summary>`` closers at the very end). A missing closer is safe because it carries no nonce and the closing-hint check
-    still anchors the body; it is not accepted when a closer appears anywhere after the opener (text written past
-    a closed envelope) or when the body holds any tag-like token or a reasoning header line (an unclosed reasoning block). The
-    nonce opening tag, its uniqueness, the body minimum and a recognised closing hint are still required.
+    ``unclosed_envelope`` (#1163) and ``repeated_closer`` (a run of ``</lcm-summary>`` closers at the very end).
+    A missing closer is safe because it carries no nonce and the closing-hint check still anchors the body. It is not
+    accepted when a closer appears anywhere after the opener (text written past a closed envelope), or when the body
+    holds a reasoning header line or a tag that is not a quote from ``source`` (an unclosed reasoning block). The nonce
+    opening tag, its uniqueness, the body minimum and a recognised closing hint are still required.
+    A rejection appends one code to ``faults`` when supplied.
     """
+    def reject(check: str, fault: str) -> tuple[str, str, tuple[str, ...]]:
+        if faults is not None:
+            faults.append(fault)
+        return "", check, ()
+
     if not nonce:
         return content, "", ()
     opening_tag = f'<lcm-summary nonce="{nonce}">'
@@ -694,34 +722,37 @@ def _check_summary_contract(content: str, nonce: str, max_tokens: int) -> tuple[
     # is kept because it is nonce-bearing, so a second occurrence is genuinely
     # anomalous rather than ordinary transcript content.
     if not stripped.startswith(opening_tag):
-        return "", "envelope", ()
+        return reject("envelope", "wrong_nonce" if stripped.startswith("<lcm-summary") else "no_opener")
     unclosed_envelope = not stripped.endswith(closing_tag)
     if unclosed_envelope:
         # #1163: tolerate a missing closer only if every remaining check passes. A closer anywhere after the
         # opener means the envelope was closed and text followed it, which is not a missing closer; an unmatched
         # <summary> opener is not a tolerated shape and would hide a reasoning marker from the check below.
-        if "</lcm-summary>" in stripped or "</summary>" in stripped or "<summary>" in stripped:
-            return "", "envelope", ()
+        if "</lcm-summary>" in stripped:
+            return reject("envelope", "text_after_closer")
+        if "</summary>" in stripped or "<summary>" in stripped:
+            return reject("envelope", "summary_tag")
         tolerated.append("unclosed_envelope")
     if stripped.count(opening_tag) != 1:
-        return "", "envelope" if unclosed_envelope else "nonce_count", ()
+        return reject("envelope" if unclosed_envelope else "nonce_count", "second_opener")
     body = stripped[len(opening_tag) :].strip() if unclosed_envelope else (
         stripped[len(opening_tag) : -len(closing_tag)].strip())
     wrapper = _SUMMARY_WRAPPER_RE.match(body)
     if wrapper and "<summary>" not in wrapper.group("inner") and "</summary>" not in wrapper.group("inner"):
         body = wrapper.group("inner").strip()
         tolerated.append("summary_wrapper")
-    if unclosed_envelope and (_UNCLOSED_BODY_TAG_RE.search(body) or any(
-        _REASONING_START_RE.match(re.sub(r"^(?:\s*(?:[>*_`]+|[-•]|\d+\.)\s*)+", "", line)) for line in body.splitlines()
-    )):
-        # The opener hides an unclosed reasoning block from _sanitize_reasoning_summary. The missing-closer tolerance
-        # therefore applies only to a body with no tag-like token (any <name>, </name>, <|name|> or [think]: reasoning
-        # tags of any provider, a second envelope opener) and no reasoning header line, also behind Markdown emphasis,
-        # quote or list prefixes. Any other reply keeps the base result, envelope.
-        return "", "envelope", ()
+    if unclosed_envelope:
+        tag_check = _unclosed_body_tags(body, source)
+        if tag_check == "quoted_tags":
+            tolerated.append(tag_check)
+        elif tag_check:
+            return reject("envelope", tag_check)
+        if any(_REASONING_START_RE.match(re.sub(r"^(?:\s*(?:[>*_`]+|[-•]|\d+\.)\s*)+", "", line))
+               for line in body.splitlines()):
+            return reject("envelope", "reasoning_header")
     minimum_body_tokens = max(4, min(16, max(1, int(max_tokens) // 16)))
     if count_tokens(body) < minimum_body_tokens:
-        return "", "envelope" if unclosed_envelope else "short_body", ()
+        return reject("envelope" if unclosed_envelope else "short_body", "short_body")
     lines = body.splitlines()
     nonempty = [i for i, line in enumerate(lines) if line.strip()]
     controls = 0
@@ -739,14 +770,14 @@ def _check_summary_contract(content: str, nonce: str, max_tokens: int) -> tuple[
         if not plain:
             plain, hint_tags = _normalize_expand_hint(raw_last_line.strip())
         if not plain:
-            return "", "envelope" if unclosed_envelope else "closing_hint", ()
+            return reject("envelope" if unclosed_envelope else "closing_hint", "no_hint")
         body = body[: len(body) - len(raw_last_line)] + plain
         if count_tokens(body) < minimum_body_tokens:
             # Accept a decorated reply only if its plain form would be accepted.
-            return "", "envelope" if unclosed_envelope else "short_body", ()
+            return reject("envelope" if unclosed_envelope else "short_body", "short_body")
         tolerated.extend(hint_tags)
     if count_tokens(body) < minimum_body_tokens:
-        return "", "envelope" if unclosed_envelope else "short_body", ()
+        return reject("envelope" if unclosed_envelope else "short_body", "short_body")
     return body, "", tuple(tolerated)
 
 
@@ -762,7 +793,7 @@ def _call_llm_for_summary(prompt: str, max_tokens: int,
     """Call the Hermes auxiliary LLM with transcript/output integrity guards."""
     route_info: dict = {}
     _summary_call.route, _summary_call.error = route_info, None
-    _summary_call.contract = ""
+    _summary_call.contract = _summary_call.fault = ""
     try:
         from agent.auxiliary_client import call_llm
         messages, contract_nonce = _summary_contract_messages(prompt)
@@ -780,26 +811,33 @@ def _call_llm_for_summary(prompt: str, max_tokens: int,
             call_kwargs["route_info"] = route_info
         with _host_stream_deadline_scope(getattr(_summary_call, "stream_deadline", None)):
             response = call_llm(**call_kwargs)
-        if getattr(response.choices[0], "finish_reason", None) == "content_filter":
+        finish_reason = getattr(response.choices[0], "finish_reason", None)
+        if finish_reason == "content_filter":
             raise SummaryContentFilterError("content_filter")
         content = response.choices[0].message.content
         if not isinstance(content, str):
             content = str(content) if content else ""
         if not content.strip():
+            _summary_call.fault = "empty_reply"
             logger.warning("LCM summary discarded empty output (model=%s); escalating", model or "<default>")
         sanitized = _sanitize_reasoning_summary(content)
         if content.strip() and not sanitized:
+            _summary_call.fault = "reasoning_only"
             logger.warning(
                 "LCM summary discarded reasoning-only output (model=%s); escalating",
                 model or "<default>",
             )
-        validated, failed_check, tolerated = _check_summary_contract(sanitized, contract_nonce, max_tokens)
+        faults: list[str] = []
+        source = prompt.partition(_SUMMARY_CONTENT_SEPARATOR)[2] if contract_nonce else ""
+        validated, failed_check, tolerated = _check_summary_contract(sanitized, contract_nonce, max_tokens, source, faults)
         if sanitized and contract_nonce and not validated:
             _summary_call.contract = failed_check
+            _summary_call.fault = faults[0]
             logger.warning(
                 "LCM summary discarded output that violated the integrity contract "
-                "(model=%s, check=%s); escalating",
-                model or "<default>", failed_check,
+                "(model=%s, check=%s, fault=%s, reply_tokens=%d%s); escalating",
+                model or "<default>", failed_check, _summary_call.fault, count_tokens(sanitized),
+                ", finish=length" if finish_reason == "length" else "",
             )
             logger.info("LCM summary contract shape: check=%s last_line=%s", failed_check, _summary_contract_shape(sanitized))
         elif validated and tolerated:
@@ -834,7 +872,7 @@ def _invoke_summary_attempt(
 ) -> SummaryAttempt:
     """Collect one invocation without changing the provider or invocation seams."""
     _summary_call.route, _summary_call.error = {}, None  # #682: filled by _call_llm_for_summary
-    _summary_call.contract = ""
+    _summary_call.contract = _summary_call.fault = ""
     _summary_call.stream_deadline = budget.usable_deadline if budget is not None else None
     catchup_deadline = getattr(budget, "catchup_call_deadline", None)
     if catchup_deadline is not None:
@@ -859,7 +897,7 @@ def _invoke_summary_attempt(
     ended = time.monotonic() if budget is not None else None
     return SummaryAttempt(
         text=result, error=error, route=route, contract=_summary_call.contract,
-        timing=SummaryTiming(started, ended, deadline_installed),
+        timing=SummaryTiming(started, ended, deadline_installed), fault=_summary_call.fault,
     )
 
 
@@ -1286,7 +1324,8 @@ def _invoke_summary_llm_routes(
             logger.warning(
                 "LCM summary result rejected (reason=%s, source_tokens=%s, result_tokens=%d, model=%s)",
                 "not_shorter" if result else "no_content" + (
-                    f" contract={attempt.contract}" if attempt.contract else ""),
+                    f" contract={attempt.contract}" if attempt.contract else "") + (
+                    f" fault={attempt.fault}" if attempt.fault else ""),
                 "unknown" if source_tokens is None else source_tokens,
                 count_tokens(result) if result else 0,
                 candidate_model or _DEFAULT_ROUTE_KEY,

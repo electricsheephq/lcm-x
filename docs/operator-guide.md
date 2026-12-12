@@ -650,7 +650,7 @@ Useful environment variables:
 | `LCM_EMBEDDING_STORE_DIM` | `0` | Optional Matryoshka truncation dimension for newly-registered profiles (`0` = full profile dim); truncated vectors are renormalized and are also a distinct profile identity |
 | `LCM_EMBEDDING_BINARY_PRESCREEN` | `false` | Write the sign-bit prescreen for float32 identities too (int8 identities always write it), unlocking the full-corpus two-stage KNN; flipping it on an already-populated identity mints a new, distinct identity rather than mutating the existing one |
 | `LCM_KNN_PRESCREEN_MULTIPLIER` | `4` | Stage-1 prescreen breadth for two-stage KNN: `M = multiplier × k` lowest-Hamming-distance survivors are exact-rescored |
-| `LCM_RERANK_ENABLED` | `false` | Let `lcm_recall` ask Voyage to rerank its bounded fused candidate window. Ordinary rerank failures preserve the incoming RRF order; an embedding privacy-policy error fails the `lcm_recall` call instead. `lcm_grep` is unaffected. `LCM_EMBEDDING_PRIVACY_ENABLED` also governs the query and the candidate snippets that optional cloud rerank (`LCM_RERANK_ENABLED=true`, Voyage only, off by default) sends to Voyage. The privacy transform is off by default, so they are sent unfiltered unless it is `true`. |
+| `LCM_RERANK_ENABLED` | `false` | Let `lcm_recall` ask Voyage to rerank its bounded fused candidate window. Ordinary rerank failures preserve the incoming RRF order. When the embedding privacy residual detector refuses a candidate snippet, no rerank request is sent to Voyage (query embedding may already have run). The rerank stage keeps the incoming order and reports `provenance.rerank` as `skipped: privacy-withheld candidate (N of M)` (N refused snippets in a window of M); any other embedding privacy-policy error (a refused query, a policy revision mismatch, a dispatch-time check) fails the `lcm_recall` call instead. `lcm_grep` is unaffected. `LCM_EMBEDDING_PRIVACY_ENABLED` also governs the query and the candidate snippets that optional cloud rerank (`LCM_RERANK_ENABLED=true`, Voyage only, off by default) sends to Voyage. The privacy transform is off by default, so they are sent unfiltered unless it is `true`. |
 | `LCM_RERANK_MODEL` | `rerank-2.5-lite` | Voyage reranker model used by `lcm_recall`; set `rerank-2.5` for the quality-oriented model |
 | `LCM_RECALL_DELIVERY_ORDER` | `score` | Config field `recall_delivery_order`; `time` delivers the same selected hits oldest to newest by host observation time, then untimed hits and summaries in score order. Ties keep score order. Applies only to model-called hits delivery; session delivery and internal recall keep their existing order. Unknown values warn and use `score`. |
 | `LCM_RECALL_HIDE_COPIES` | `off` | Config field `recall_hide_copies`. Set `all` to group marked copies after fusion in agent-called `lcm_recall` with default delivery. Use `/lcm doctor dedupe mark` to populate markers. Grouping does not refill an arm's candidate slots. Unknown values use `off`. See [retrieval tools](retrieval-tools.md#grouping-marked-copies). |
@@ -711,8 +711,28 @@ A summary call that raises or times out is a failure and counts toward
 follows a line that names the kind (`LCM summary discarded empty output`, `... reasoning-only output` or
 `... output that violated the integrity contract`); `reason=not_shorter` means the result was not shorter than its
 source. A route opens with `LCM summary route circuit opened for <route> after N failure(s)` or
-`... after N rejected result(s)`. Contract rejections append `contract=<check>` to `reason=no_content` and emit
-the content-free INFO line `LCM summary contract shape: check=<check> last_line=<list|heading|bold|trailing|missing|other>`.
+`... after N rejected result(s)`. For a contract rejection, the result line adds `contract=<check> fault=<code>`
+after `reason=no_content`. The warning includes `check`, `fault`, and `reply_tokens`, the token count of the
+reply checked against the contract. It adds `finish=length` if the host reports that it reached its length limit.
+The INFO line remains `LCM summary contract shape: check=<check> last_line=<list|heading|bold|trailing|missing|other>`.
+For empty and reasoning-only replies, the result line adds only `fault=<code>` after `reason=no_content`.
+These diagnostics omit reply text and tag names.
+
+| Fault | Meaning |
+|---|---|
+| `no_opener` | The reply did not start with the required opening tag. |
+| `wrong_nonce` | The reply started with an envelope opener that did not match this call. |
+| `text_after_closer` | The envelope closed before the end of the reply. |
+| `summary_tag` | A reply without its closing tag contained a summary wrapper tag. |
+| `second_opener` | This call's opening tag appeared more than once. |
+| `reasoning_tag` | A reply without its closing tag contained a reasoning marker or reserved tag name. |
+| `unknown_tag` | A reply without its closing tag contained a tag that could not be matched to the source as a quote. |
+| `reasoning_header` | A line in a reply without its closing tag began with a reasoning header. |
+| `short_body` | The body contained too few tokens. |
+| `no_hint` | The final line did not have a recognized expansion hint. |
+| `empty_reply` | The model returned no text. |
+| `reasoning_only` | No summary text remained after removing reasoning. |
+
 When summary calls failed in a pass that stops this way, the stop warning names the error class instead, and says when it was a rate or quota limit: `LCM compaction stopped: summary call failed: RateLimitError, rate or quota limit; 0 leaves written, backlog kept`. If a reply was rejected in the same pass, both are named. `/lcm status` shows the same reason when the pass stored nothing.
 
 A budget-bound call that hangs after receiving at least 90% of the full usable window opens its route's
@@ -1515,7 +1535,7 @@ Available commands:
 - `/lcm doctor repair stuck-window` - preview the current session's recorded lineage refusal, including the number of matched copies, their first and last stored IDs, and the boundary ID. The preview writes nothing.
 - `/lcm doctor repair stuck-window apply` - arm the recorded reset for the next compaction pass in this session. A pending reset cannot be armed again.
 - `/lcm doctor repair level3` - read-only scan for level 3 truncation fragments and the condensed nodes built on them (also `lcm_doctor` with `action: repair_level3`)
-- `/lcm doctor repair level3 apply` - backup-first repair of those nodes in place: each connected group (fragments plus the nodes built on them) is re-summarised bottom-up by the configured summary route and committed in one transaction; ids, links and raw rows are kept. Refused before the backup while no summary route is available; a group with missing raw rows, a level 3 result or a concurrent change is left untouched and reported. Slash command only; the `lcm_doctor` tool refuses `apply`. Run it while the agent is idle: a group a condensation in this process has selected is rolled back, but a condensation in another process that finishes during the apply can still build a parent on the old fragment text (no data is lost; that parent is as it would have been without the repair). Without the `summary_node_provenance` table the scan's detection is a heuristic (the truncation marker within the truncation bound): a short model summary that quotes the marker is flagged, and a fragment written under a larger bound is missed.
+- `/lcm doctor repair level3 apply` - repairs those nodes in place. Each connected group (fragments plus the nodes built on them) is re-summarised bottom-up by the configured summary route. The command backs up the store once, just before it first tries to save a group. If the backup fails, it stops without saving any repairs. Each group is saved in one transaction, with ids, links and raw rows kept. The command refuses to run when no summary route is available. A group with missing raw rows, a level 3 result or a concurrent change is left untouched and reported. Slash command only; the `lcm_doctor` tool refuses `apply`. Run it while the agent is idle: a group a condensation in this process has selected is rolled back, but a condensation in another process that finishes during the apply can still build a parent on the old fragment text (no data is lost; that parent is as it would have been without the repair). Without the `summary_node_provenance` table the scan's detection is a heuristic (the truncation marker within the truncation bound): a short model summary that quotes the marker is flagged, and a fragment written under a larger bound is missed.
 - `/lcm doctor source` - read-only scan for legacy blank-source rows
 - `/lcm doctor source apply` - backup-first normalization of legacy blank-source rows to `unknown`
 - `/lcm doctor retention` - read-only retention analysis
