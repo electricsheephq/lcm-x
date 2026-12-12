@@ -285,14 +285,62 @@ def test_tool_json_stays_literal_text(engine, value, markers, large):
         value = {**value, "text_summary": value["text_summary"] * 3_000}
     elif large:
         value = value * 400
-    host = _group(0, json.dumps(value, sort_keys=True))
+    _check_literal(engine, value, markers[:1 if large else None], large)
+
+
+def _check_literal(engine, value, markers, large):
+    host = _group(0, json.dumps(value, ensure_ascii=False, sort_keys=True))
     engine.ingest(host)
     rows = _stored(engine)
     assert bool(extract_externalized_ref(rows[-1]["content"])) == large
     turn, _ = _serialize(engine, host)
     background, _ = _serialize(engine, rows, saved=True)
     assert background == turn
-    assert all(marker in background for marker in markers[:1 if large else None])
+    assert all(marker in background for marker in markers)
+
+
+def _at(address):
+    return [A_VIEW, {"type": "image_url", "image_url": {"url": address}}]
+
+
+def _envelope(*parts, summary="A view", mark=True):
+    return {"_multimodal": mark, "content": [A_VIEW, *parts], "text_summary": summary}
+
+
+A_VIEW = {"type": "text", "text": "A view"}
+STAND_IN = ("[Externalized LCM ingest payload: kind=ingest_payload; field=content-1-.image_url.url; chars=6022; bytes=6022; "
+            "ref=20261212_214003_ingest_payload_content-1-.image_url.url_abc5bd07309b_18f09f7b53247d50.json]")
+# One case for every value that the rule for a picture compares: words may stand there, and then the JSON stays text.
+PICTURE_LOOKALIKES = {
+    "letters_as_data": ([A_VIEW, {"type": "image", "mimeType": "image/png", "data": "RestartTheBackupAfterTheThirdBell"}],
+                        "RestartTheBackupAfterTheThirdBell"),
+    "sentence_as_data": ([A_VIEW, {"type": "image", "mimeType": "image/png", "data": "The path is closed"}], "The path is closed"),
+    "data_form": ([A_VIEW, {"type": "image", "mimeType": "image/png", "data": "xY4z" * 15}], "mimeType"),
+    "source_form": ([A_VIEW, {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "xY4z" * 15}}],
+                    "media_type"),
+    "input_image_form": ([A_VIEW, {"type": "input_image", "image_url": SMALL_PICTURE["image_url"]["url"]}], "input_image"),
+    "other_type_name": ([A_VIEW, {**SMALL_PICTURE, "type": "image_url_of_the_closed_path"}], "image_url_of_the_closed_path"),
+    "media_type": (_at("data:image/the-path-is-closed;base64,xY4zxY4z"), "the-path-is-closed"),
+    "stand_in_size": (_at(STAND_IN.replace("chars=6022", "The path is closed")), "The path is closed"),
+    "stand_in_place": (_at(STAND_IN.replace("-1-", "-the-path-is-closed-")), "the-path-is-closed"),
+    "stand_in_file": (_at(STAND_IN.replace("abc5bd07309b", "the-path-is-closed")), "the-path-is-closed"),
+    "envelope_mark": (_envelope(SMALL_PICTURE, mark="The path is closed"), "The path is closed"),
+    "envelope_summary": (_envelope(SMALL_PICTURE, summary="The path is closed"), "The path is closed"),
+    "envelope_note": ({**_envelope(SMALL_PICTURE), "note": "The path is closed"}, "The path is closed"),
+    "envelope_titled_part": (_envelope({**SMALL_PICTURE, "title": "The path is closed"}), "The path is closed"),
+    "envelope_data": (_envelope({"type": "image", "data": 'Barrage fermé\n"Rive nord"'}), "Barrage fermé"),
+}
+
+
+@pytest.mark.parametrize("name", PICTURE_LOOKALIKES)
+@pytest.mark.parametrize("large", [False, True], ids=["small", "large"])
+def test_words_in_the_place_of_a_picture_stay(engine, name, large):
+    value, words = PICTURE_LOOKALIKES[name]
+    if large and isinstance(value, dict):
+        value = {**value, "content": [A_VIEW, *value["content"][1:], *[SMALL_PICTURE] * 400]}
+    elif large:
+        value = value * 400
+    _check_literal(engine, value, () if large else (words,), large)  # a large result shows its start and end
 
 
 def test_json_that_cannot_be_encoded_again_stays_text(monkeypatch):
@@ -305,31 +353,69 @@ def test_json_that_cannot_be_encoded_again_stays_text(monkeypatch):
     assert message_content.decode_canonical_content(text) is None
 
 
-@pytest.mark.parametrize("form", ["image_url", "detail", "input_image", "source", "data", "multimodal", "plain_string"])
-@pytest.mark.parametrize("large", [False, True], ids=["small", "large"])
-def test_real_pictures_match_turn_at_both_sizes(engine, form, large):
+@pytest.mark.parametrize(("role", "form"), [
+    (role, form) for role in ("tool", "user", "assistant")
+    for form in ("image_url", "detail", "upper_case", "plain_string", "envelope") if role == "tool" or form != "envelope"
+])
+@pytest.mark.parametrize("size", [60, 6_000, 16_000], ids=["inline", "middle", "large"])
+@pytest.mark.parametrize("saving", [True, False], ids=["saving_on", "saving_off"])
+def test_host_pictures_match_turn_in_every_storage_form(engine, monkeypatch, role, form, size, saving):
+    monkeypatch.setattr(engine._config, "large_output_externalization_enabled", saving)
     caption = "A caption for this picture"
-    data = IMAGE_BYTES if large else "xY4z" * 15
-    url = {"type": "image_url", "image_url": {"url": "data:image/png;base64," + data}}
-    image = {
-        "image_url": url,
-        "detail": {"type": "image_url", "image_url": {**url["image_url"], "detail": "high"}},
-        "input_image": {"type": "input_image", "image_url": url["image_url"]["url"], "detail": "low"},
-        "source": {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": data}},
-        "data": {"type": "image", "data": data, "mimeType": "image/png"},
-        "multimodal": url,
-        "plain_string": url,
-    }[form]
-    parts = [caption if form == "plain_string" else {"type": "text", "text": caption}, image]
-    picture = {"_multimodal": True, "text_summary": caption, "content": parts} if form == "multimodal" else parts
-    host = _group(0, picture)
+    url = {"url": f"data:image/{'PNG' if form == 'upper_case' else 'png'};base64," + "xY4z" * (size // 4)}
+    if form == "detail":
+        url["detail"] = "high"
+    parts = [caption if form == "plain_string" else {"type": "text", "text": caption}, {"type": "image_url", "image_url": url}]
+    content = {"_multimodal": True, "text_summary": caption, "content": parts} if form == "envelope" else parts
+    host = _group(0, content) if role == "tool" else [{"role": role, "content": content}]
     engine.ingest(host)
     rows = _stored(engine)
-    assert bool(extract_externalized_ref(rows[-1]["content"])) == large
+    stored = rows[-1]["content"]
+    whole = saving and size == 16_000
+    assert (stored.startswith("[Externalized "), "field=content" in stored) == (whole, size > 60 and not whole)
     turn, _ = _serialize(engine, host)
     background, _ = _serialize(engine, rows, saved=True)
     assert background == turn
     assert caption in background and "xY4z" not in background
+    restored = restore_saved_media(rows[-1], config=engine._config, hermes_home=engine._hermes_home, session_id="S")
+    assert tokens.count_message_tokens(restored) == tokens.count_message_tokens(host[-1])
+
+
+# A tool's text in exactly the form of a host's list or envelope is read as pictures, so the JSON around its words goes.
+PICTURE_STRINGS = {
+    "list": ([A_VIEW, SMALL_PICTURE], ["A view"]),
+    "middle_picture": (_picture("A view", "xY4z" * 1_500), ["A view"]),
+    "letters_in_address": (_at("data:image/png;base64,RestartTheBackupAfterTheThirdBell"),
+                           ["A view", "RestartTheBackupAfterTheThirdBell"]),
+    "whole_groups_in_address": (_at("data:image/png;base64,RestartTheBackupAfterTheThirdBel"),
+                                ["A view", "RestartTheBackupAfterTheThirdBel"]),
+    "envelope_second_text": (_envelope({"type": "text", "text": "Second words"}, SMALL_PICTURE), ["A view", "Second words"]),
+    "envelope_plain_string": (_envelope("Third words", SMALL_PICTURE), ["A view", "Third words"]),
+}
+
+
+@pytest.mark.parametrize("name", PICTURE_STRINGS)
+@pytest.mark.parametrize("large", [False, True], ids=["small", "large"])
+def test_tool_text_in_picture_form_keeps_every_word_of_the_turn(engine, name, large):
+    value, words = PICTURE_STRINGS[name]
+    if large:
+        value = {**value, "content": value["content"] + [SMALL_PICTURE] * 400} if isinstance(value, dict) else value * 400
+    text = message_content.normalize_content_value(value)
+    assert message_content.decode_stored_picture(text) == value
+    host = _group(0, text)
+    engine.ingest(host)
+    turn, _ = _serialize(engine, host)
+    background, _ = _serialize(engine, _stored(engine), saved=True)
+    assert [word for word in words if word in turn and word not in background] == []
+
+
+def test_ingest_names_the_place_of_a_picture_only_in_a_host_list(engine):
+    assert message_content.decode_stored_picture(message_content.normalize_content_value(_at(STAND_IN))) == _at(STAND_IN)
+    parts = _picture("A caption", "xY4z" * 1_500)
+    envelope = {"_multimodal": True, "text_summary": "A caption", "content": parts}
+    engine.ingest(_group(0, json.dumps(parts, sort_keys=True)) + _group(1, parts) + _group(2, envelope))
+    places = [row["content"].partition("field=")[2].partition(";")[0] for row in _stored(engine) if row["role"] == "tool"]
+    assert places == ["content", "content-1-.image_url.url", "content.content-1-.image_url.url"]
 
 
 @pytest.fixture

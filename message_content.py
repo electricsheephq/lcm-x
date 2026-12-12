@@ -15,17 +15,14 @@ from typing import Any
 _TEXT_PART_TYPES = {"text", "input_text", "output_text"}
 _IMAGE_PART_TYPES = {"image", "image_url", "input_image"}
 _MULTIMODAL_IMAGE_PART_TYPES = {"image", "image_url"}
-# The canonical JSON of the parts with which hosts send a picture's bytes. No field in them can hold words.
-_HOST_PICTURE = re.compile("|".join(
-    form.replace("BYTES", "[A-Za-z0-9+/]{32,}={0,2}").replace("KIND", "image/[a-z0-9.+-]+")
-    .replace("DETAIL", '(?:"detail": "(?:auto|low|high|original)", )?')
-    for form in (
-        r'\{"image_url": \{DETAIL"url": "data:KIND;base64,BYTES"\}, "type": "image_url"\}',
-        r'\{DETAIL"image_url": "data:KIND;base64,BYTES", "type": "input_image"\}',
-        r'\{"source": \{"data": "BYTES", "media_type": "KIND", "type": "base64"\}, "type": "image"\}',
-        r'\{"data": "BYTES", "mimeType": "KIND", "type": "image"\}',
-    )
-))
+# The address of a picture part that can hold no words: a picture's bytes, or exactly the stand-in that ingest wrote at
+# this place of a host's list. (For a tool's string ingest writes ``field=content``.)
+_PICTURE_ADDRESS = re.compile(
+    r"data:image/(?i:png|jpe?g|gif|webp|bmp|tiff|heic|heif|avif|svg\+xml);base64,[A-Za-z0-9+/]*={0,2}"
+    r"|\[Externalized LCM ingest payload: kind=ingest_payload; field=PLACE; chars=\d+; bytes=\d+; "
+    r"ref=\d{8}_\d{6}_ingest_payload_PLACE_[0-9a-f]+_[0-9a-f]+\.json\]".replace(
+        "PLACE", r"content(?:\.content)?-\d+-\.image_url\.url")
+)
 _SURROGATES = re.compile(r"[\ud800-\udfff]")
 
 
@@ -213,20 +210,35 @@ def decode_canonical_content(text: str) -> list | dict | None:
     return decoded if canonical else None
 
 
+def _is_host_picture(part: dict) -> bool:
+    """A picture part in the one form that hosts store."""
+    image = part.get("image_url")
+    return (
+        part.keys() == {"type", "image_url"} and part["type"] == "image_url" and isinstance(image, dict)
+        and image.keys() <= {"url", "detail"} and image.get("detail", "auto") in ("auto", "low", "high", "original")
+        and isinstance(image.get("url"), str) and _PICTURE_ADDRESS.fullmatch(image["url"]) is not None
+    )
+
+
 def decode_stored_picture(text: str) -> list | dict | None:
     """Recover canonical stored pictures for the structured content cleaner, which keeps only their texts.
 
-    A tool can return JSON about images as its text. So each part must be exactly a host's: a plain string, a
-    text part with its text alone, or a picture's bytes. Otherwise the whole value stays text.
+    A tool can return JSON about images as its text. So each part must be a plain string, a text part with its
+    text alone, or a picture that can hold no words. Otherwise the whole value stays text.
     """
-    if "image" not in text or (decoded := decode_canonical_content(text)) is None:
+    if "image_url" not in text or (decoded := decode_canonical_content(text)) is None:
         return None
+    parts = decoded
     if isinstance(decoded, dict):
-        envelope = decoded.keys() == {"_multimodal", "content", "text_summary"}
-        return decoded if envelope and split_image_parts(decoded)[1] else None
+        parts = decoded.get("content")
+        if (decoded.keys() != {"_multimodal", "content", "text_summary"} or decoded["_multimodal"] is not True
+                or not isinstance(parts, list)
+                # A host repeats one of the texts there, and the cleaner does not show it.
+                or decoded["text_summary"] not in [part.get("text") for part in parts if isinstance(part, dict)]):
+            return None
     has_image = False
-    for part in decoded:
-        if isinstance(part, dict) and _HOST_PICTURE.fullmatch(normalize_content_value(part) or ""):
+    for part in parts:
+        if isinstance(part, dict) and _is_host_picture(part):
             has_image = True
         elif not (isinstance(part, str) or _part_type(part) in _TEXT_PART_TYPES
                   and part.keys() == {"type", "text"} and isinstance(part["text"], str)):
