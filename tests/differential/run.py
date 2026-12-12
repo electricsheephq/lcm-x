@@ -10,7 +10,7 @@ import sys
 import time
 
 from .ACCEPTED_DELTAS import ACCEPTED_DELTAS
-from .cases import exact_cases, generated_cases, projection_cases
+from .cases import exact_cases, generated_cases, host_view_cases, projection_cases
 from .oracles import compare
 from .trees import BASELINE_CONFIG, BASELINES, DEFAULT_BASELINE, ROOT, PrerequisiteUnavailable, check_host, materialize, resolve
 
@@ -74,6 +74,12 @@ def run(cases, out, baseline=DEFAULT_BASELINE, candidate="worktree", seed=1227, 
                                                           mean_case_seconds=sum(r["seconds"] for r in records) / len(records))
             summary["missing_seams"][f"{layer}/{label}"] = sorted({seam for record in records for seam in record["missing_seams"]})
         for case, ga, cand in zip(sample, results["ga"], results["candidate"]):
+            if case.get("pass_records"):
+                summary.setdefault("pass_decisions", {})[case["id"]] = {
+                    label: [dict(call=i, **decision) for i, call in enumerate(record.get("calls", []))
+                            for decision in call["passes"]]
+                    for label, record in (("ga", ga), ("candidate", cand))
+                }
             if layer == "projection" and baseline != "v0.26.2" and "error" not in ga and "error" not in cand:
                 inherited = set(cand["user_marks"]) & set(ga["user_marks"])
                 summary["inherited_user_marks"]["cases"] += bool(inherited)
@@ -132,6 +138,8 @@ def main():
         parser.error("layers must be public and/or projection")
     if "public" in layers:
         sample += exact_cases() + generated_cases(args.cases, args.seed)
+        if args.only:
+            sample += host_view_cases()
     if "projection" in layers:
         sample += projection_cases(args.cases, args.seed)
     if args.only:
