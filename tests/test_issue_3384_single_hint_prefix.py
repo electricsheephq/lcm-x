@@ -23,8 +23,8 @@ SHORT_HEAD = "[Recent Summary (d0, node 1)]\nEarlier turns.\n[Expand for details
 HEADER = re.compile(r"\[(?:Recent|Session Arc|Durable|Depth-\d+) Summary \(d\d+, node (\d+)\)\]\n")
 
 
-def _node(summary=f"Earlier turns.\n{HINT_LINE}", *, hint="turns", node_id=1, session="S"):
-    return SummaryNode(node_id=node_id, session_id=session, summary=summary, expand_hint=hint)
+def _node(summary=f"Earlier turns.\n{HINT_LINE}", *, hint="turns", node_id=1, session="S", depth=0):
+    return SummaryNode(node_id=node_id, session_id=session, depth=depth, summary=summary, expand_hint=hint)
 
 
 def test_short_form():
@@ -39,6 +39,10 @@ def test_short_form():
         (_node(f"Earlier turns.\n\n{HINT_LINE}"), SHORT_HEAD.replace("turns.\n", "turns.\n\n")),
         (_node(f"Earlier turns.  \r\n\t\r\n  {HINT_LINE} \t\r\n \t\r\n"),
          SHORT_HEAD.replace("turns.\n", "turns.  \r\n\t\n")),
+        (_node(f"Earlier turns.\n{HINT_LINE}\n{HINT_LINE}"),  # only the last line repeats the bracket
+         SHORT_HEAD.replace("turns.\n", f"turns.\n{HINT_LINE}\n")),
+        (_node(depth=1), SHORT_HEAD.replace("Recent Summary (d0", "Session Arc Summary (d1")),
+        (_node(depth=4), SHORT_HEAD.replace("Recent Summary (d0", "Depth-4 Summary (d4")),
     )
     shorten = getattr(summary_prefix, "_short_summary_part_text", lambda node: None)
     assert [shorten(node) for node, _ in cases] == [expected for _, expected in cases]
@@ -163,6 +167,9 @@ def test_replayed_frontier_accepts_short_span(tmp_path, monkeypatch, summaries):
         long_covered = engine._replayed_head_covers_frontier(state)
         entry.generated_span = span.replace(f"\n{HINT_LINE}", "")
         short_covered = engine._replayed_head_covers_frontier(state)
-        entry.generated_span = entry.generated_span.replace("Earlier", "earlier")
+        short = entry.generated_span
+        entry.generated_span = short.replace("Earlier", "earlier")
         changed_covered = engine._replayed_head_covers_frontier(state)
-        assert (long_covered, short_covered, changed_covered) == (True, True, False)
+        entry.generated_span = f"A quote: {short}"
+        quoted_covered = engine._replayed_head_covers_frontier(state)
+        assert (long_covered, short_covered, changed_covered, quoted_covered) == (True, True, False, False)
