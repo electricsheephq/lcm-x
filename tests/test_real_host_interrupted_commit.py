@@ -27,8 +27,7 @@ _PROBE = textwrap.dedent(
     from unittest.mock import patch
 
     import hermes_state
-    from agent import conversation_compression as host
-    from agent.auxiliary_client import AuxiliaryExplicitCancellation
+    from agent import auxiliary_client, conversation_compression as host
 
     root = Path(os.environ["PROBE_REPO"])
     spec = importlib.util.spec_from_file_location(
@@ -83,7 +82,7 @@ _PROBE = textwrap.dedent(
                 SimpleNamespace(context_compressor=engine, session_id=sid), messages, compress,
                 {"current_tokens": count_messages_tokens(messages), "force": True},
                 commit_fence=fence, attempt_generation=generation, hard_cancel_event=stop)
-        except AuxiliaryExplicitCancellation:
+        except auxiliary_client.AuxiliaryExplicitCancellation:
             assert stopped
 
     def uids(messages):

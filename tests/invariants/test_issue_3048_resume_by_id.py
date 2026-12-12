@@ -3,6 +3,7 @@ import logging
 import sqlite3
 import time
 from collections import Counter
+from contextlib import contextmanager, nullcontext
 from copy import deepcopy
 from hashlib import sha256
 from types import SimpleNamespace
@@ -49,12 +50,9 @@ def _sources(engine, nodes):
     return {sid for node in nodes for sid in engine._dag.source_message_ids(node, limit=2**63 - 1)}
 
 
-def assert_visible(engine, view):
-    """Every stored row stands in the list or under a shown summary. A second copy without an id counts as its original."""
-    nodes = visible_nodes(engine, view)
-    shown = _sources(engine, nodes)
-    bound = {row[0] for row in _bindings(engine)}
-    originals = {row[1:3] + row[4:] for row in _rows(engine) if row[0] in shown & bound}
+def out_of_view(engine, view):
+    """Stored rows that stand neither in the list nor under a summary that the list shows."""
+    shown = _sources(engine, visible_nodes(engine, view))
     present = Counter(engine._message_replay_identity(row, strip_carrier=False) for row in view)
     texts = [row["content"] for row in view if isinstance(row.get("content"), str)]
     stubs = {row.get("tool_call_id") for row in view if row["role"] == "tool"
@@ -73,13 +71,16 @@ def assert_visible(engine, view):
               and (proof := engine._verified_lcm_summary_prefix(text))[0] == len(text)
               and (sources := _sources(engine, proof[1])) and sources <= shown):
             continue
-        elif row["store_id"] not in bound and (row["role"], row["content"], row.get("tool_call_id")) in originals:
-            continue
         elif row["role"] in ("user", "assistant") and row["content"] and any(row["content"] in text for text in texts):
             continue
         else:
             missing.append(sid)
-    assert not missing, (missing, nodes, [str(row.get("content"))[:75] for row in view])
+    return missing
+
+
+def assert_visible(engine, view):
+    missing = out_of_view(engine, view)
+    assert not missing, (missing, visible_nodes(engine, view), [str(row.get("content"))[:75] for row in view])
 
 
 def _compress(engine, view, *, current_tokens=None, **kwargs):
@@ -497,24 +498,31 @@ def test_eight_refusals(scenario, monkeypatch, summaries):
     assert passes["repair"][2:] == passes["base"][2:]
 
 
-@pytest.mark.parametrize("between", ["overflow", "check-raises"])
-def test_unchecked_pass_does_not_renew_the_limit(scenario, monkeypatch, between):
+@contextmanager
+def _unchecked(monkeypatch, engine, view, how):
+    """A pass that cannot check for an interrupted commit: a forced overflow, or a failing read."""
+    with monkeypatch.context() as patch:
+        if how == "overflow":
+            patch.setattr(engine._config, "max_assembly_tokens", count_messages_tokens(view))
+        else:
+            frontier = engine._summary_frontier_nodes
+
+            def raise_once():
+                patch.setattr(engine, "_summary_frontier_nodes", frontier)
+                raise sqlite3.OperationalError("synthetic read failure")
+
+            patch.setattr(engine, "_summary_frontier_nodes", raise_once)
+        yield
+
+
+@pytest.mark.parametrize("how", ["overflow", "check-raises"])
+def test_unchecked_pass_does_not_renew_the_limit(scenario, monkeypatch, how):
     _, engine = scenario("unchecked")
     try:
         old, _, _ = _interrupt(engine, _view(11)[:-3], "screenshot")
         eligible, repairs = _eligible_uids(engine, old), []
         for i in range(8):
-            with monkeypatch.context() as patch:
-                if i % 3 == 2 and between == "overflow":
-                    patch.setattr(engine._config, "max_assembly_tokens", count_messages_tokens(old))
-                elif i % 3 == 2:
-                    frontier = engine._summary_frontier_nodes
-
-                    def raise_once():
-                        patch.setattr(engine, "_summary_frontier_nodes", frontier)
-                        raise sqlite3.OperationalError("synthetic read failure")
-
-                    patch.setattr(engine, "_summary_frontier_nodes", raise_once)
+            with _unchecked(monkeypatch, engine, old, how) if i % 3 == 2 else nullcontext():
                 result = _retry(engine, old)
             if eligible.isdisjoint(row.get("message_uid") for row in result):
                 repairs.append(i)
@@ -524,6 +532,35 @@ def test_unchecked_pass_does_not_renew_the_limit(scenario, monkeypatch, between)
         assert repairs == [0, 1]
     finally:
         engine.shutdown()
+
+
+@pytest.mark.parametrize("how", ["overflow", "check-raises"])
+def test_list_dropped_without_a_word_stores_fewer_copies(scenario, monkeypatch, how):
+    """A host that drops a returned list without saying so gets its first message stored again (the trigger of #3460).
+    Before, that happened at every call. The repair stores one copy, and nothing else is out of view."""
+    copies = {}
+    for arm in ("base", "repair"):
+        _, engine = scenario(arm)
+        try:
+            with monkeypatch.context() as patch:
+                if arm == "base":
+                    patch.setattr(engine, "_interrupted_commit", lambda *_: set())
+                old, _, _ = _interrupt(engine, _view(11)[:-3], "screenshot", lose="stopped")
+                with _unchecked(monkeypatch, engine, old, how):
+                    _retry(engine, old)
+                per_call = copies[arm] = []
+                for i in range(3):
+                    engine.note_turn_complete()
+                    engine._no_progress_hold = None
+                    result = _retry(engine, old)
+                    bound = {row[0] for row in _bindings(engine)}
+                    again = [row[0] for row in _rows(engine) if row[0] not in bound and row[1:3] == ("user", old[0]["content"])]
+                    per_call.append(len(again))
+                    repaired = arm == "repair" and i < 2
+                    assert out_of_view(engine, result) == (again if repaired else [])
+        finally:
+            engine.shutdown()
+    assert copies == {"base": [1, 2, 3], "repair": [1, 1, 1]}
 
 
 def test_fallback_does_not_spend_resume_attempts(scenario, monkeypatch):
