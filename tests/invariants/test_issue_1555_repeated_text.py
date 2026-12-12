@@ -133,6 +133,30 @@ def test_a_chunk_of_covered_messages_alone_costs_no_summary_call(tmp_path, lines
         engine.shutdown()
 
 
+@pytest.mark.parametrize("turns_between", [0, 2])
+def test_an_uncovered_message_shown_twice_still_counts(tmp_path, lines, summaries, turns_between):
+    """The list shows one stored "continue" twice and no summary covers it. The whole list gives its row to the second copy.
+    A chunk with the first copy alone stands for that row, unless rows between the two copies would be skipped."""
+    _state_db(tmp_path, [("S", None, None)])
+    engine = _engine(tmp_path, False, fresh_tail_count=2, leaf_chunk_tokens=1, dynamic_leaf_chunk_max=1)
+    try:
+        twice = {"role": "user", "content": TEXT, "message_uid": "twice", "timestamp": 100.0}
+        between = [row for i in range(turns_between) for row in _turn(f"B{i}", 50.0 + i)]
+        tail = [row for i in range(5) for row in _turn(f"T{i}", 200.0 + 10 * i)]
+        engine.ingest([*between, twice, *tail])
+        view = [dict(twice), *between, twice, *tail]
+        engine._ingest_cursor = len(view)
+        whole = engine._get_store_id_map_for_messages(view)
+        row = len(between) + 1
+        assert id(view[0]) not in whole and whole[id(twice)] == row
+        assert engine._get_store_ids_for_messages(view[:1], whole) == ([] if between else [row])
+        if not between:
+            _view, step = _pass(engine, view, lines)
+            assert (step["reason"], step["frontier"]) == ("", row)
+    finally:
+        engine.shutdown()
+
+
 def test_a_chunk_takes_its_rows_from_the_whole_list(tmp_path, lines, summaries):
     engine, view = _field_chat(tmp_path, lines, chunk_tokens=12_000)
     try:
