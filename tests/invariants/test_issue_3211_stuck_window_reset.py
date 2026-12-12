@@ -9,6 +9,7 @@ import pytest
 
 from hermes_lcm.command import handle_lcm_command
 from hermes_lcm.host_uid_emit import identity_emit_enabled
+from hermes_lcm.stuck_window import _candidate_text
 from tests.invariants import test_issue_2819_escape_memo_eviction as field
 from tests.invariants.test_issue_2819_escape_memo_eviction import (
     ESCAPED, SETTINGS, TAIL, _field, _later_budget, _retained,
@@ -49,6 +50,24 @@ def stalled(tmp_path, summaries, lines):
 
 def _metadata(engine, key):
     return engine._store.read_metadata_json(key)
+
+
+def test_compaction_stop_names_selected_leaf_refusal(stalled, lines):
+    successful, *refusals = [text for _, text in lines if text.startswith("LCM compaction stop:")]
+    assert " leaves=1 " in successful and " refused=" not in successful
+    assert len(refusals) == 3
+    for stop in refusals:
+        assert stop.startswith("LCM compaction stop: reason=noop leaves=0 ")
+        assert stop.endswith(f' refused="{LINEAGE}"')
+
+
+@pytest.mark.parametrize("reason", [None, "publication conflict"])
+def test_stuck_window_no_candidate_explains_repair_scope(reason):
+    assert _candidate_text({"stop_reason": reason} if reason else None) == (
+        "Nothing to reset. This repair covers refusals about missing row lineage. "
+        "It does not cover a publication conflict (source coverage is not contiguous)."
+        + (f" Recorded refusal: {reason}." if reason else "")
+    )
 
 
 def _snapshot(engine):
@@ -578,10 +597,14 @@ def test_k_session_isolation(stalled, lines, tmp_path):
     engine, view = stalled
     _arm(engine)
     pending = _metadata(engine, RESET)
-    assert "could not prove ownership" in handle_lcm_command(
+    refusal = handle_lcm_command(
         COMMAND + " apply", engine, session_context_present=True,
         session_profile="profile", engine_profile="profile", context_session_id="S2",
         context_conversation_id="conv",
+    )
+    assert refusal == (
+        "The command could not prove ownership of this session's LCM engine; retry after the session has started. "
+        "Run the command inside the chat itself; a separate process is not bound to the session."
     )
     _state_db(tmp_path, [("S", None, None), ("S2", None, None)])
     engine.on_session_start("S2", platform="cli", context_length=200_000, conversation_id="conv")

@@ -16,7 +16,8 @@ PROFILE_REFUSAL = (
 )
 OWNERSHIP_REFUSAL = (
     "The command could not prove ownership of this session's LCM engine; "
-    "retry after the session has started."
+    "retry after the session has started. "
+    "Run the command inside the chat itself; a separate process is not bound to the session."
 )
 # The expected access column is deliberately independent of READ_LCM_SUBCOMMANDS.
 COMMANDS = [
