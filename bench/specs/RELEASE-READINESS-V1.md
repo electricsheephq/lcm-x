@@ -264,7 +264,9 @@ so small changes cannot add up unseen.
 
 *Embeddings, in every recall row.* Most of a recall row's time goes into embeddings. A run may load embeddings that
 another version or another repeat computed when the text, the model files and the runtime are the same. The tool then
-re-embeds a seeded sample of calls with the version's own code. If one byte differs, it computes all of them.
+re-embeds a seeded sample of the loaded calls with the version's own code. If one byte differs, the row computes all of
+them. The sample can miss a change that touches few texts. So when `embedding_provider.py` differs between the two
+versions, a reviewer reads that file's diff before the row starts, and the receipt names the result.
 
 *Compaction rows (D7, M3, D2/D3).* Such a row does not run when both of these hold; otherwise it runs:
 
