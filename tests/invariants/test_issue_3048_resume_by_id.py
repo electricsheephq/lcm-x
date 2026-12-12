@@ -244,28 +244,34 @@ def test_visibility_control(scenario):
         engine.shutdown()
 
 
-@pytest.mark.parametrize("failure", ["guard", "after-drop"])
-def test_failed_retry_restores_host_list(scenario, monkeypatch, failure):
-    _, engine = scenario(failure)
-    try:
-        old, node, _ = _interrupt(engine, _view(11)[:-3], "screenshot")
-        with monkeypatch.context() as patch:
-            guard = engine._guard_uid_covered_drop
-            seen = []
+@pytest.mark.parametrize("failure", ["proof-refuses", "proof-raises"])
+def test_an_unproven_resume_gives_the_base_result(scenario, monkeypatch, failure):
+    outcomes, seen = {}, []
+    for arm in ("base", "repair"):
+        _, engine = scenario(arm)
+        try:
+            old, node, _ = _interrupt(engine, _view(11)[:-3], "screenshot")
+            with monkeypatch.context() as patch:
+                if arm == "base":
+                    patch.setattr(type(engine), "_interrupted_commit", lambda *_: False, raising=False)
+                else:
+                    guard = engine._guard_uid_covered_drop
 
-            def fail(result):
-                seen.append(True)
-                if failure == "after-drop":
-                    raise RuntimeError("synthetic failure after trimming")
-                return guard([row for row in result if not visible_nodes(engine, [row])])
+                    def fail(result):
+                        seen.append(True)
+                        if failure == "proof-raises":
+                            raise RuntimeError("synthetic failure of the proof")
+                        return guard([row for row in result if not visible_nodes(engine, [row])])
 
-            patch.setattr(engine, "_guard_uid_covered_drop", fail)
-            assert _retry(engine, old) == old
-            assert seen
-        engine.note_turn_complete()
-        assert Counter(visible_nodes(engine, _retry(engine, old)))[node] == 1
-    finally:
-        engine.shutdown()
+                    patch.setattr(engine, "_guard_uid_covered_drop", fail)
+                outcomes[arm] = _retry(engine, old), _rows(engine)
+            if arm == "repair":
+                assert seen
+                engine.note_turn_complete()
+                assert Counter(visible_nodes(engine, _retry(engine, old)))[node] == 1
+        finally:
+            engine.shutdown()
+    assert outcomes["repair"] == outcomes["base"]
 
 
 def test_eight_refusals(scenario):
@@ -300,14 +306,14 @@ def test_check_statements(scenario, monkeypatch, n):
         else:
             view = _view(n)
         engine.ingest(deepcopy(view))
-        check = getattr(engine, "_interrupted_commit", lambda _: False)
+        check = getattr(engine, "_interrupted_commit", lambda *_: False)
         statements, sizes = [], []
 
-        def observed(messages):
+        def observed(messages, tokens):
             conn = engine._store.connection
             conn.set_trace_callback(statements.append)
             try:
-                return check(messages)
+                return check(messages, tokens)
             finally:
                 conn.set_trace_callback(None)
                 sizes.append(len(messages))
@@ -323,7 +329,7 @@ def test_check_statements(scenario, monkeypatch, n):
 def _check(engine, view):
     token = _UID_RECOGNITION.set((engine._uid_recognition_binding(), True))
     try:
-        return getattr(engine, "_interrupted_commit", lambda _: False)(view)
+        return getattr(engine, "_interrupted_commit", lambda *_: False)(view, count_messages_tokens(view))
     finally:
         _UID_RECOGNITION.reset(token)
 
@@ -402,8 +408,8 @@ def test_normal_session(scenario, monkeypatch, mode, case):
                     setattr(engine._config, field, value)
                 check = getattr(type(engine), "_interrupted_commit", lambda *_: False)
 
-                def observe(engine, messages):
-                    active = arm == "repair" and check(engine, messages)
+                def observe(engine, messages, tokens):
+                    active = arm == "repair" and check(engine, messages, tokens)
                     if active:
                         hits.append(len(messages))
                     return active

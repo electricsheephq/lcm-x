@@ -147,9 +147,14 @@ class StoreCompleteMixin:
         ).fetchall()
         return {int(row[0]) for row in found}
 
-    def _interrupted_commit(self, messages):
+    def _interrupted_commit(self, messages, current_tokens):
+        """Whether the host's list still holds rows that a committed summary covers, with that summary missing or
+        most of one leaf beside it, where exact replay adopts nothing. Any failure means no."""
         try:
-            if not (self._last_compacted_store_id or self._store_complete_frontier()) or not (frontier := self._summary_frontier_nodes()):
+            if (not (self._last_compacted_store_id or self._store_complete_frontier())
+                    or not self._uid_recognition_allowed()
+                    or self._should_force_overflow_recovery(observed_tokens=current_tokens, messages=messages)
+                    or not (frontier := self._summary_frontier_nodes())):
                 return False
             _, _, _, candidates = self._uid_covered_candidates(messages)
             if not candidates:
@@ -173,13 +178,7 @@ class StoreCompleteMixin:
         ).fetchone())
 
     def _uid_covered_candidates(self, messages):
-        scope = self._uid_resume_pass()
-        if scope is not None and scope.resolution is not None and scope.resolution[0] == messages:
-            resolved = scope.resolution[1]
-        else:
-            resolved = self._host_uid_resolve(messages)
-            if scope is not None:
-                scope.resolution = messages, resolved
+        resolved = self._host_uid_resolve(messages)
         frontier = self._store_complete_frontier()
         folded = self._load_folded_tail_lineage(messages)
         keep = {(self._load_retained_user_anchor_row() or {}).get("store_id"), folded[1]["store_id"] if folded else None}

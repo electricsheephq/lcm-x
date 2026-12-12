@@ -49,8 +49,10 @@ from tests.behaviour.test_ingest_trace import reopen
 from tests.harness import pin_char_counter
 from tests.invariants.test_issue_1540_prefix_proof import CLEARED
 from tests.invariants.test_issue_3006_post_refusal import _host_flush
-from tests.invariants.test_issue_3048_resume_by_id import _interrupt, _reopen, _retry, scenario as scenario
 from tests.invariants.test_issue_2815_uid_restart import _view
+from tests.invariants.test_issue_3048_resume_by_id import (
+    _interrupt, _reopen, _retry, scenario as scenario, summaries as summaries,
+)
 from tests.test_issue_671_stub_first_exit import STUB, payload_of, run, stop_line, text_view, tool_pair, tool_view
 
 WINDOW = 1_200_000

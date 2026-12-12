@@ -33,7 +33,7 @@ from threading import get_ident
 from types import SimpleNamespace
 from typing import Any, Callable, Dict, List, Literal, Optional
 
-from .config import host_uid_recognition_enabled, uid_recognition_enabled
+from .config import uid_recognition_enabled
 from .dag import SummaryNode
 from .config import ingest_ledger_mode
 from .escalation import (
@@ -52,7 +52,7 @@ from .externalize import (
     payload_lookup_scope,
 )
 from .fresh_tail import tool_group_safe_end
-from .host_uid import _UID_RECOGNITION, _uid_recognition_pass
+from .host_uid import _UID_RECOGNITION, _uid_recognition_pass, _uid_resume_scope
 from .ingest_protection import redact_sensitive_value
 from . import ingest_ledger, leaf_prep
 from .stuck_window import ResetPass
@@ -1057,6 +1057,7 @@ class CompactionMixin:
                 self._compaction_inflight -= 1
                 self._compaction_gate.notify_all()
 
+    @_uid_resume_scope
     @_uid_recognition_pass
     def _compress_owned(self, messages, current_tokens, focus_topic, force, bypass_cooldown, *,
                         host_pairs, caller_messages):
@@ -1089,8 +1090,9 @@ class CompactionMixin:
         store_id_scope.__enter__()
         uid_binding = self._uid_recognition_binding() if uid_recognition_enabled(self) else None
         binding_scope = _compaction_binding_check.set((self, binding_changed))
-        uid_drop = _CompactionUidDropState(self, [], uid_binding) if uid_binding is not None else None
-        uid_drop_scope = _UID_DROP_INPUT.set(uid_drop)
+        uid_drop_scope = _UID_DROP_INPUT.set(
+            _CompactionUidDropState(self, [], uid_binding) if uid_binding is not None else None
+        )
         copy_sources_scope = _UID_COPY_SOURCES.set({} if uid_binding is not None else None)
         try:
             budget.pre_leaf = PhaseSqlTrace()  # #1127: timed until the first leaf call, or the stop before one
@@ -1321,10 +1323,6 @@ class CompactionMixin:
                 try:
                     self._store.rollback_pending_write()
                     rolled_back = True
-                    if (resume := self._uid_resume_pass()) is not None and resume.active:
-                        self._ingest_cursor_needs_reconcile = True
-                        returned = messages
-                        return messages
                     reason = self._survival_fit_reason
                     fitted = self._survival_fit(messages, messages, current_tokens, after_exception=True,
                                                 summary_failure=budget.summary_failure,
@@ -1375,15 +1373,6 @@ class CompactionMixin:
                     self._ingest_cursor_needs_reconcile = True
                     logger.info("LCM compaction stopped because the session binding changed")
                 else:
-                    if (resume := self._uid_resume_pass()) is not None and resume.active:
-                        present = {uid for row in returned or () for uid in
-                                   (row.get("message_uid"), *(row.get("_absorbed_message_uids") or ()))}
-                        left = sum(uid_drop.removed.get(id(row), (None, False, False))[1]
-                                   and row.get("message_uid") not in present for row in uid_drop.before)
-                        shown = sum(len(self._verified_lcm_summary_prefix(row["content"])[1])
-                                    for row in returned or () if row.get("role") in ("user", "assistant")
-                                    and isinstance(row.get("content"), str))
-                        logger.info("LCM interrupted commit resumed by UID: rows_omitted=%d summaries_shown=%d", left, shown)
                     self._last_compress_leaves = (self._hold_conversation_key(), budget.leaves)
                     automatic = not force and not bypass_cooldown and not self._compress_forced_overflow
                     self._compress_forced_overflow = False
@@ -2821,8 +2810,6 @@ class CompactionMixin:
         min(threshold - leaf chunk, 0.95 x threshold), lowered to int(ratio x threshold) by a set
         ``stub_first_exit_target_ratio`` or further capped by the active depth target; else None. No row is
         deleted: the rows no leaf summarised stay stored and are recorded as backlog."""
-        if (resume := self._uid_resume_pass()) is not None and resume.active:
-            return None
         if not (self._config.large_output_active_replay_stubbing_enabled
                 and self._config.large_output_externalization_enabled):
             return None
@@ -2861,7 +2848,7 @@ class CompactionMixin:
         overhead = self._survival_host_overhead(messages, observed_tokens)
         # Prefer a splice that fits the depth target. If the regular rendering fits there instead,
         # it can exit now. Otherwise keep the existing, less restrictive zero-leaf fallback.
-        trial_target = min(target, depth_target_tokens) if fallback_state is not None else target
+        trial_target = min(target, depth_target_tokens) if depth_target_tokens else target
         candidate = self._assemble_committed_compaction_context(
             rows, anchor_source_messages, override, persist=False,
             choose_stub_replay=partial(self._choose_stub_replay, messages, cap, overhead, trial_target, recall),
@@ -2881,7 +2868,7 @@ class CompactionMixin:
                 {"uid_first": False} if uid_recognition_enabled(self) else {}))[0]  # #457
         ):
             return None
-        if fallback_state is not None and depth_target_tokens < target:
+        if fallback_state is not None and 0 < depth_target_tokens < target:
             # Keep the validated free cuts; write their assembly only if no leaf lands.
             fallback_state.stub_first_fallback = partial(
                 self._finalize_stub_first_exit, rows, anchor_source_messages, observed_tokens, cap, overhead, target,
@@ -2890,9 +2877,14 @@ class CompactionMixin:
             if trial_tokens > depth_target_tokens:
                 return None
             target = depth_target_tokens
-        return self._finalize_stub_first_exit(
+        finish = partial(
+            self._finalize_stub_first_exit,
             rows, anchor_source_messages, observed_tokens, cap, overhead, target, messages=messages,
         )
+        if self._uid_resuming():  # today's exit, for a resume that is not proven
+            fallback_state.stub_first_fallback = finish
+            return None
+        return finish()
 
     @payload_lookup_scope()
     def _finalize_stub_first_exit(self, rows, anchor_source_messages, observed_tokens, cap, overhead, target, *,
@@ -3371,9 +3363,7 @@ class CompactionMixin:
         # or provider context after the durable row has been written.
         span_started = time.monotonic()
         prior_carry = self._load_compression_carry_ranges() if self._compression_boundary_ingest_pending else ()
-        resume = self._uid_resume_pass()
-        token = (_UID_RECOGNITION.set((resume.binding, False))
-                 if resume is not None and resume.active and not host_uid_recognition_enabled() else None)
+        token = _UID_RECOGNITION.set(None) if self._uid_resuming() else None  # what is stored stays the mode's decision
         try:
             state.working_messages = self._ingest_messages(messages, **({"host_pairs": host_pairs} if host_pairs else {}))
             state.replay_messages = state.working_messages
@@ -3653,7 +3643,7 @@ class CompactionMixin:
                 messages, state.working_messages, state.anchor_source_messages, state.pressure_messages,
                 state.observed_prompt_tokens,
                 **({"depth_target_tokens": state.depth_target_tokens, "fallback_state": state}
-                   if state.depth_target_tokens else {}),
+                   if state.depth_target_tokens or self._uid_resuming() else {}),
             )
             if exited is not None:
                 if state.threshold_full_sweep_active:
@@ -4271,6 +4261,14 @@ class CompactionMixin:
                 return False
         return True
 
+    def _uid_resume_trimmed(self, state: _CompressionState) -> bool:
+        """Whether this pass took covered rows out by id to adopt an interrupted commit."""
+        scope = _UID_DROP_INPUT.get()
+        return (self._uid_resuming() and scope is not None and scope.owner is self and scope.uid_trimmed
+                and scope.matches_binding() and not state.force_overflow
+                and not (state.window_reset is not None and state.window_reset.masked)
+                and any(by_id for _, by_id, _ in scope.removed.values()))
+
     def _finish_without_leaf(
         self, state: _CompressionState, messages: List[Dict[str, Any]],
         warn_rejected: Callable[[], None],
@@ -4287,10 +4285,7 @@ class CompactionMixin:
             uid_base = restored_uid_trim = False
             if (scope := _UID_DROP_INPUT.get()) is not None and scope.owner is not self:
                 scope = None
-            resume = self._uid_resume_pass()
-            resume_uid = (resume is not None and resume.active and scope is not None and scope.uid_trimmed
-                          and not state.force_overflow and scope.matches_binding()
-                          and any(row[1] for row in scope.removed.values()))
+            resume_uid = self._uid_resume_trimmed(state)
             if keep_host_view and not resume_uid:
                 # The retry never published a leaf. Clean the ingest replay
                 # with its summary head still attached.
@@ -4419,7 +4414,13 @@ class CompactionMixin:
                     self._ingest_cursor = len(sanitized_messages)
             if uid_base:
                 if not kept_host_view:
-                    guarded = self._guard_uid_covered_drop(sanitized_messages)
+                    try:
+                        guarded = self._guard_uid_covered_drop(sanitized_messages)
+                    except Exception:
+                        if not resume_uid:
+                            raise
+                        logger.debug("LCM interrupted commit proof failed", exc_info=True)
+                        guarded = None
                     # The assembly cap cannot drop uncovered tail rows in a no-leaf pass.
                     tail_uids = {uid for row in state.working_messages[leading_anchor_count:]
                                  if isinstance(uid := row.get("message_uid"), str) and uid}
@@ -4430,7 +4431,9 @@ class CompactionMixin:
                             or (adopted_assembly_cap is not None
                                 and count_messages_tokens(sanitized_messages) > adopted_assembly_cap)):
                         if resume_uid:
-                            self._no_progress_candidate = False
+                            logger.info("LCM interrupted commit: the resumed list is not proven, rows kept")
+                            if (exited := self._use_stub_first_fallback(state)) is not None:
+                                return "return", exited
                         sanitized_messages = self._sanitize_active_context_messages(
                             scope.before, insert_missing_tool_stubs=True,
                         )
@@ -5559,6 +5562,9 @@ class CompactionMixin:
                 scope.uid_trimmed = True
                 working_messages = pressure_messages = trimmed
                 dropped_replayed_scaffold_messages = True
+                if self._uid_resuming():
+                    logger.info("LCM interrupted commit: %d rows left out by message id",
+                                sum(by_id for _, by_id, _ in scope.removed.values()))
         max_leaf_passes = state.max_leaf_passes
 
         if condensation_pending:
@@ -5858,7 +5864,7 @@ class CompactionMixin:
         state.max_leaf_passes = max_leaf_passes
         state.noop_reason = noop_reason
         state.force_overflow = force_overflow
-        exited = self._use_stub_first_fallback(state)
+        exited = None if self._uid_resume_trimmed(state) else self._use_stub_first_fallback(state)
         if exited is not None:
             return exited
         if self._compress_binding_changed():
