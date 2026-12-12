@@ -12,6 +12,7 @@ _REPO = Path(__file__).resolve().parents[1]
 _PROBE = textwrap.dedent(
     """
     import importlib.util
+    import inspect
     import os
     import sys
     import warnings
@@ -45,8 +46,9 @@ _PROBE = textwrap.dedent(
             db = hermes_state.SessionDB(home / "state.db")
             try:
                 db.create_session(sid, source="cli")
+                accepted = inspect.signature(db.append_message).parameters  # older hosts take no message_uid
                 for row in rows:
-                    db.append_message(sid, **row)
+                    db.append_message(sid, **{k: v for k, v in row.items() if k in accepted})
                 engine.bind_session_state(db, sid)
                 assert engine._host_session_db is db
                 assert [row["role"] for row in db.get_messages_as_conversation(sid)] == [row["role"] for row in rows]
