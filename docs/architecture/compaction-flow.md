@@ -53,6 +53,9 @@ compaction call, a reset or a conversation change comes first, the field stays
 
 A retry can stop as soon as it adopts a committed prefix that meets the depth
 target. It then returns the adopted summary and skips post-leaf condensation.
+If exact replay finds no committed run, a retry can use stored host message IDs
+to adopt an interrupted commit. The returned summary must cover each omitted
+row, and its identity and payload must match the binding.
 
 While the depth target is active, the sweep scales positive token savings using
 the host prompt figure minus the booked fixed load, divided by the LCM-X count

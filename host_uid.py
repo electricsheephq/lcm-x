@@ -18,6 +18,7 @@ import os
 import sqlite3
 from collections import Counter, defaultdict
 from contextvars import ContextVar
+from dataclasses import dataclass
 from functools import wraps
 from pathlib import Path
 from typing import Any, Optional
@@ -33,22 +34,45 @@ from .reconcile import _has_lossy_redacted_identity as _lossy_identity
 logger = logging.getLogger(__name__)
 
 _UID_RECOGNITION = ContextVar("_UID_RECOGNITION", default=None)
+_UID_RESUME = ContextVar("_UID_RESUME", default=None)
+
+
+@dataclass
+class _UidResumePass:
+    binding: tuple
+    active: bool = False
+    resolution: tuple | None = None
 
 
 def _uid_recognition_pass(operation):
     @wraps(operation)
     def wrapped(self, *args, **kwargs):
         binding = getattr(self, "_uid_recognition_binding", None)
-        if binding is None or not host_uid_recognition_enabled():
+        mode = host_message_uid_mode()
+        resume = operation.__name__ == "_compress_owned" and _UID_RESUME.get() is None
+        messages = (args[0] if args else kwargs["messages"]) if resume else ()
+        resume = resume and any(_valid_uid(row.get("message_uid")) for row in messages)
+        if binding is None or mode == "off" or (mode == "shadow" and not resume):
             return operation(self, *args, **kwargs)
         key = binding()
         current = _UID_RECOGNITION.get()
-        if current is not None and current[0] == key:
+        if current is not None and current[0] == key and not resume:
             return operation(self, *args, **kwargs)
-        token = _UID_RECOGNITION.set((key, self._uid_recognition_allowed()))
+        allowed = current[1] if current is not None and current[0] == key else self._uid_recognition_allowed()
+        token = _UID_RECOGNITION.set((key, allowed))
+        scope = _UidResumePass(key) if resume else None
+        resume_token = _UID_RESUME.set(scope) if scope is not None else None
         try:
+            if scope is not None and allowed and not self._should_force_overflow_recovery(
+                args[1] if len(args) > 1 else kwargs["current_tokens"], messages,
+            ):
+                scope.active = self._interrupted_commit(messages)
+            if mode == "shadow" and not scope.active:
+                _UID_RECOGNITION.set((key, False))
             return operation(self, *args, **kwargs)
         finally:
+            if resume_token is not None:
+                _UID_RESUME.reset(resume_token)
             _UID_RECOGNITION.reset(token)
     return wrapped
 
@@ -104,6 +128,10 @@ class HostUidShadowMixin:
 
     def _uid_recognition_binding(self):
         return id(self), id(self._store), self._session_id, self._conversation_id
+
+    def _uid_resume_pass(self):
+        scope = _UID_RESUME.get()
+        return scope if scope is not None and scope.binding == self._uid_recognition_binding() else None
 
     def _uid_recognition_allowed(self):
         return not (self._config.ignore_message_patterns or self._load_generated_ignored_dependent_reply_records())

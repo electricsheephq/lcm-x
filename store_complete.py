@@ -147,10 +147,39 @@ class StoreCompleteMixin:
         ).fetchall()
         return {int(row[0]) for row in found}
 
-    def _drop_uid_covered_live_rows(self, messages):
-        if not uid_recognition_enabled(self):
-            return messages
-        resolved = self._host_uid_resolve(messages)
+    def _interrupted_commit(self, messages):
+        try:
+            if not (self._last_compacted_store_id or self._store_complete_frontier()) or not (frontier := self._summary_frontier_nodes()):
+                return False
+            _, _, _, candidates = self._uid_covered_candidates(messages)
+            if not candidates:
+                return False
+            shown = {node for row in messages if row.get("role") in ("user", "assistant")
+                     and isinstance(text := row.get("content"), str)
+                     for node in self._verified_lcm_summary_prefix(text)[1]}
+            return ((any(node.node_id not in shown for node in frontier)
+                     or self._uid_replay_holds_leaf(set(candidates.values())))
+                    and not self._uid_pretrim_replay_drops(messages, False)[3])
+        except Exception:
+            logger.debug("LCM interrupted commit check failed", exc_info=True)
+            return False
+
+    def _uid_replay_holds_leaf(self, covered):
+        return bool(self._store.connection.execute(
+            "SELECT 1 FROM summary_nodes AS n, json_each(n.source_ids) AS source "
+            "WHERE n.session_id = ? AND n.source_type = 'messages' GROUP BY n.node_id "
+            "HAVING 2 * SUM(source.value IN (SELECT value FROM json_each(?))) > COUNT(*) LIMIT 1",
+            (self._session_id, str(sorted(covered))),
+        ).fetchone())
+
+    def _uid_covered_candidates(self, messages):
+        scope = self._uid_resume_pass()
+        if scope is not None and scope.resolution is not None and scope.resolution[0] == messages:
+            resolved = scope.resolution[1]
+        else:
+            resolved = self._host_uid_resolve(messages)
+            if scope is not None:
+                scope.resolution = messages, resolved
         frontier = self._store_complete_frontier()
         folded = self._load_folded_tail_lineage(messages)
         keep = {(self._load_retained_user_anchor_row() or {}).get("store_id"), folded[1]["store_id"] if folded else None}
@@ -170,6 +199,13 @@ class StoreCompleteMixin:
             elif role == "tool" and (owner := owners.get(str(message.get("tool_call_id") or "").strip())) is not None:
                 groups[owner].add(i)
         drop.difference_update(*(group for group in groups.values() if not group <= drop))
+        return resolved, leading, tail, {i: candidates[i] for i in drop}
+
+    def _drop_uid_covered_live_rows(self, messages):
+        if not uid_recognition_enabled(self):
+            return messages
+        resolved, leading, tail, candidates = self._uid_covered_candidates(messages)
+        drop = set(candidates)
         scope = _UID_DROP_INPUT.get()
         owned = scope is not None and scope.owner is self
         if owned and not scope.matches_binding():
