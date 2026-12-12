@@ -91,14 +91,14 @@ jobs:
 
       - name: Upload catalog scanner receipts
         if: always() && (matrix.host == 'upstream-main' || matrix.host == 'ref-0.21.5')
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: catalog-scanner-on-${{ matrix.host }}
           path: scanner-source/catalog-scanner-1946/
 
       - name: Upload test results
         if: always()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: real-host-${{ matrix.host }}
           path: real-host-results.xml
@@ -106,7 +106,7 @@ jobs:
 
       - name: Upload failure-only structural capture
         if: failure()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: diag-1753-${{ matrix.host }}
           path: diag-1753-captures/*.json
@@ -180,7 +180,7 @@ jobs:
 
       - name: Upload raw qualification receipts even on failure
         if: always()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: dependency-1186-${{ matrix.host }}-${{ matrix.route }}
           path: 1186-qualification/
