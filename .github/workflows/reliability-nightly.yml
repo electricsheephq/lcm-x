@@ -156,6 +156,9 @@ jobs:
             host=${shard##*reliability-table-shard-}
             mv "$shard" "$RUNNER_TEMP/current/reliability-$host"
           done
+          # A download that finds exactly one artifact puts its files straight into the folder.
+          single=("$RUNNER_TEMP/shards"/*/results.jsonl)
+          if ((${#single[@]})); then mv "$RUNNER_TEMP/shards" "$RUNNER_TEMP/current/reliability-only-host"; fi
 
       - name: Download comparison baselines
         id: baseline

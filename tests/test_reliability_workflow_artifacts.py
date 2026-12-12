@@ -1,8 +1,16 @@
 """Keep hosted reliability cells usable by the standalone re-scorer."""
 
+import json
+import os
 from pathlib import Path
 import re
 import shlex
+import subprocess
+from textwrap import dedent
+
+import pytest
+
+from bench.instruments.reliability.ci import load_tables
 
 
 WORKFLOW = Path(__file__).resolve().parents[1] / ".github/workflows/reliability-nightly.yml"
@@ -97,3 +105,19 @@ def test_scheduled_tables_publish_only_after_judgment_or_bootstrap():
     assert "bootstrap: ${{ steps.bootstrap.outcome }}" in compare
     assert "name: reliability-tables-pending" in compare and "name: reliability-tables-pending" in publish
     assert "name: reliability-tables\n" in publish
+
+
+@pytest.mark.parametrize("hosts", [("ref-0.21.5",), ("ref-0.21.5", "upstream-main")])
+def test_tables_are_assembled_from_one_shard_or_several(tmp_path, hosts):
+    """actions/download-artifact v5 and newer puts a single match straight into the folder, without its name."""
+    workflow = WORKFLOW.read_text(encoding="utf-8")
+    script = dedent(re.search(r"(?ms)name: Assemble nightly tables\n        shell: bash\n        run: \|\n(.*?)\n\n", workflow).group(1))
+    for host in hosts:
+        folder = tmp_path / "shards" / (f"reliability-table-shard-{host}" if len(hosts) > 1 else "") / "r1"
+        folder.mkdir(parents=True)
+        row = {"host": host, "host_sha": "a" * 40, "cell": "reply-held-crash/in-place", "verdict": "PASS"}
+        (folder / "results.jsonl").write_text(json.dumps(row) + "\n")
+    subprocess.run(["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", script],
+                   env={**os.environ, "RUNNER_TEMP": str(tmp_path)}, check=True)
+    rows, _ = load_tables(tmp_path / "current")
+    assert {key.split("/")[0] for key in rows} == set(hosts)
