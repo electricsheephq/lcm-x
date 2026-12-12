@@ -445,7 +445,7 @@ def _runner(
     if use_real_resolver:
         monkeypatch.setattr(embedding_provider, "_default_http_transport", transport)
     else:
-        provider = VoyageProvider(_MODEL, transport=transport, timeout=15.0)
+        provider = VoyageProvider(_MODEL, transport=transport, timeout=_OWN_TIME)
         monkeypatch.setattr(command, "resolve_provider", lambda *_args, **_kwargs: provider)
     return engine, chunks, transport
 
