@@ -348,7 +348,9 @@ restoring the backup instead drops the rows stored since. Compare ordered raw me
 provenance through upgrade, rollback and re-upgrade.
 
 - **If `scripts/install.sh` linked the plugin to a checkout,** Hermes refuses to replace it. Run
-  `git checkout <tag>` in that checkout instead, then restart Hermes.
+  `git checkout <tag>` in that checkout instead.
+- **Restart every process** that runs Hermes or LCM-X afterwards, as after an
+  [update](#errors-in-one-process-after-hermes-update-or-an-lcm-x-update).
 - **A release before v0.27.0** may need the database moved aside, see [Rollback](#rollback).
 
 These points apply when you go back past the release they name. The notes of the releases in between
