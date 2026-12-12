@@ -2,7 +2,6 @@
 
 import importlib.util
 from pathlib import Path
-import re
 import sqlite3
 import sys
 import types
@@ -14,6 +13,7 @@ from hermes_lcm import command, engine as engine_module, engine_registry
 from hermes_lcm.config import LCMConfig
 from hermes_lcm.engine import LCMEngine
 from hermes_lcm.vector_store import VectorStore
+from tests.status_text import stable_status
 
 
 REFUSAL = (
@@ -86,11 +86,6 @@ def _handler(plugin, monkeypatch, prototype, context, resolved=None):
         return resolved
 
     return plugin._make_command_handler(command.handle_lcm_command, prototype, resolve), calls
-
-
-def _stable_status(text):
-    # database_size is the main file's st_size, raced by WAL checkpoints and background maintenance.
-    return re.sub(r"(?m)^database_size: (?!missing$).*$", "database_size: <size>", text)
 
 
 @pytest.mark.parametrize("raw_args", ["embed backfill --apply", "embed warmup"])
@@ -193,7 +188,7 @@ def test_cold_start_same_profile_matches_resolved_output(
     expected = resolved(raw_args)
     fallback, _ = _handler(plugin, monkeypatch, prototype, context)
 
-    assert _stable_status(fallback(raw_args)) == _stable_status(expected)
+    assert stable_status(fallback(raw_args)) == stable_status(expected)
     if raw_args == "embed warmup":
         assert _snapshot(prototype)["lcm_embedding_profile"] == 2
 
@@ -249,7 +244,7 @@ def test_unresolved_other_bound_session_refuses_write_allows_read(
 
     assert handler(raw_args) == OWNERSHIP_REFUSAL
     # Session start creates the shadow ingest ledger (#2055), so a checkpoint between reads grows the file.
-    assert _stable_status(handler("status")) == _stable_status(expected)
+    assert stable_status(handler("status")) == stable_status(expected)
     assert prototype._session_id == "bound-session"
     assert _snapshot(prototype) == before
 
@@ -393,7 +388,7 @@ def test_store_line_names_opened_database(plugin, engines, monkeypatch, config_p
     expected = command.handle_lcm_command("status", prototype)
     handler, _ = _handler(plugin, monkeypatch, prototype, {"HERMES_SESSION_KEY": "fresh"})
 
-    assert _stable_status(handler("status")) == _stable_status(expected + f"\nstore: {prototype._store.db_path}")
+    assert stable_status(handler("status")) == stable_status(expected + f"\nstore: {prototype._store.db_path}")
 
 
 def test_engine_profile_seam_uses_captured_home(plugin, engines, monkeypatch):
