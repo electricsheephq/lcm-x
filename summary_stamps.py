@@ -583,13 +583,23 @@ _STAMP_ROWS_WITH_SENDER = _COVERAGE_ROWS_BY_ID.replace(
 
 _CITATION_SEPARATOR = r"[ ]*(?:,|;|–|-|to|and|&|\+)[ ]*"
 _CITATION_DAY = r"~?(?:[0-9]{4}-)?[0-9]{2}-[0-9]{2}"
-# A full ISO date cannot be a list of message numbers.
+# A listed number cannot start a date, and a Markdown link is not a citation.
 _CITATION = re.compile(
-    rf"\((#[0-9]+(?:{_CITATION_SEPARATOR}(?!~?[0-9]{{4}}-[0-9]{{2}}-[0-9]{{2}})#?[0-9]+)*)"
-    rf"(?: on {_CITATION_DAY}(?: to {_CITATION_DAY})?)?\)"
+    rf"(?<!\])\((#[0-9]+(?:{_CITATION_SEPARATOR}(?!{_CITATION_DAY}(?![0-9]))#?[0-9]+)*)"
+    rf"(?: on ({_CITATION_DAY})(?: to ({_CITATION_DAY}))?)?\)"
 )
 _CITATION_NUMBER = re.compile(r"[0-9]+")
 _CITATION_HEADING = re.compile(r"[ \t]*(?:#{1,6}[ \t]|\*\*[^*]+\*\*:?[ \t]*$)")
+_CITATION_SHORT_DATE = re.compile(r"(?<![0-9./-])#?[0-9]{1,2}[-/][0-9]{1,2}(?:st|nd|rd|th)?(?![0-9/-])", re.IGNORECASE)
+_CITATION_PADDED_DATE = re.compile(r"[0-9]{2}-[0-9]{2}")
+
+
+def citation_dates_enabled(config) -> bool:
+    return (
+        getattr(config, "summary_citation_dates", False)
+        and getattr(config, "summary_input_stamps", False)
+        and getattr(config, "summary_prompt_version", 1) in (4, 5)
+    )
 
 
 def _citation_numbers(match: re.Match[str]) -> list[int]:
@@ -597,42 +607,51 @@ def _citation_numbers(match: re.Match[str]) -> list[int]:
 
 
 def _annotate_citation_dates(
-    summary: str, cited_days: dict[int, tuple[str, bool]], day_bounds: tuple[str, str] | None,
+    summary: str, cited_days: dict[int, tuple[str, bool] | None], day_bounds: tuple[str, str] | None,
 ) -> str:
     """Date known citations using the bounds of all source rows."""
     def own(match: re.Match[str]) -> bool:
         return all(number in cited_days for number in _citation_numbers(match))
 
-    summary = _CITATION.sub(lambda match: f"({match[1]})" if own(match) else match[0], summary)
-    if day_bounds is None or day_bounds[0] == day_bounds[1]:
-        return summary
-    cut = 5 if day_bounds[0][:4] == day_bounds[1][:4] else 0
+    many_days = day_bounds is not None and day_bounds[0] != day_bounds[1]
+    cut = 5 if day_bounds is not None and day_bounds[0][:4] == day_bounds[1][:4] else 0
 
     def format_day(day: str, exact: bool) -> str:
         return ("" if exact else "~") + day[cut:]
 
     lines = []
-    dated_heading = False
+    heading_days: set[tuple[int | None, int, int]] = set()
     for line in summary.split("\n"):
-        # A known citation like (#11-12) is a range, even if it looks like a date.
-        prose = _CITATION.sub(lambda match: "()" if own(match) else match[0], line)
-        dated = any(1 <= month <= 12 and 1 <= day <= 31 for _, month, day in _source_date_keys(prose))
-        if _CITATION_HEADING.match(line):
-            dated_heading = dated
-        if line.startswith("Covers:") or dated or dated_heading:
+        if line.startswith(("Covers:", "Expand for details about:")):
             lines.append(line)
             continue
+        # A known citation like (#11-12) is a range, even if it looks like a date.
+        prose = _CITATION.sub(lambda match: "()" if own(match) else match[0], line)
+        prose = _CITATION_SHORT_DATE.sub(
+            lambda match: match[0] if _CITATION_PADDED_DATE.fullmatch(match[0]) else " ", prose,
+        )
+        prose_days = {(year, month, day) for year, month, day in _source_date_keys(prose)
+                      if 1 <= month <= 12 and 1 <= day <= 31}
+        if _CITATION_HEADING.match(line):
+            heading_days = prose_days
         shown: set[str] = set()
 
         def annotate(match: re.Match[str]) -> str:
             numbers = _citation_numbers(match)
             if not all(number in cited_days for number in numbers):
                 return match[0]
-            days = [cited_days[number] for number in numbers]
-            first = min(days, key=lambda day: day[0])
-            last = max(days, key=lambda day: day[0])
+            days = [day for number in numbers if (day := cited_days[number]) is not None]
+            if not many_days or len(days) != len(numbers):
+                return f"({match[1]})"
+            first = min(days, key=lambda day: (day[0], not day[1]))
+            last = max(days)
             endpoints = {first[0], last[0]}
-            if endpoints <= shown:
+            heading_has_days = all(
+                (None, int(day[5:7]), int(day[8:])) in heading_days
+                or (int(day[:4]), int(day[5:7]), int(day[8:])) in heading_days
+                for day in endpoints
+            )
+            if not match[2] and (prose_days or endpoints <= shown or heading_has_days):
                 return match[0]
             shown.update(endpoints)
             span = format_day(*first)
@@ -653,7 +672,7 @@ def with_coverage_line(
     low_id = high_id = None
     earliest = latest = None
     cited_ids: set[int] = set()
-    cited_days: dict[int, tuple[str, bool]] = {}
+    cited_days: dict[int, tuple[str, bool] | None] = {}
     if citation_dates and not deterministic:
         try:
             cited_ids = {number for match in _CITATION.finditer(summary) for number in _citation_numbers(match)}
@@ -664,11 +683,13 @@ def with_coverage_line(
         low_id = store_id if low_id is None else min(low_id, store_id)
         high_id = store_id if high_id is None else max(high_id, store_id)
         epoch, exact = best_row_time(saved, observed)
+        cited = store_id in cited_ids
+        if cited:
+            cited_days[store_id] = None
         if epoch is None:
             continue
         first = earliest is None or (epoch, not exact) < (earliest[0], not earliest[1])
         last = latest is None or (epoch, exact) > latest[:2]
-        cited = store_id in cited_ids
         if first or last or cited:
             rendered = _coverage_time(epoch, exact, zone)
             if rendered is not None:
