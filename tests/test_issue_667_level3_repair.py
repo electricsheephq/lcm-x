@@ -9,6 +9,7 @@ from pathlib import Path
 
 import pytest
 
+import hermes_lcm.command as command_mod
 import hermes_lcm.engine as engine_mod
 import hermes_lcm.escalation as escalation_mod
 import hermes_lcm.level3_repair as level3_repair
@@ -201,6 +202,91 @@ def _read_no_progress_holds(engine):
             for session in ("s1", "s2")}
 
 
+def test_backup_is_omitted_when_all_groups_are_skipped(engine, monkeypatch):
+    rows = _rows(engine, "s1", 1)
+    fragment = _deterministic_truncate(LONG_SOURCE, 512)
+    _node(engine, "s1", 0, fragment, rows)
+    _node(engine, "s1", 0, fragment, [999_999])
+    calls = _fake_route(monkeypatch, level=3)
+
+    result = level3_repair.repair_level3_fragments(engine)
+
+    assert [group["outcome"] for group in result["groups"]] == ["skipped", "skipped"]
+    assert len(calls) == 1
+    assert result["backup"] is None
+    assert not list(engine.backup_dir().glob("*"))
+    monkeypatch.setattr(command_mod, "repair_level3_fragments", lambda _engine: result)
+    rendered = handle_lcm_command("doctor repair level3 apply", engine)
+    assert "backup: none (no repaired text was saved)" in rendered.splitlines()
+    assert "backup_path:" not in rendered
+
+
+@pytest.mark.parametrize("first_level", [3, 1], ids=["first-refused", "both-saved"])
+def test_backup_copies_old_texts_before_the_first_save(engine, monkeypatch, first_level):
+    fragment = _deterministic_truncate(LONG_SOURCE, 512)
+    nodes = [_node(engine, "s1", 0, fragment, [row]) for row in _rows(engine, "s1", 2)]
+    old_texts = {node: engine._dag.get_node(node).summary for node in nodes}
+    calls = []
+    backup_at = []
+    backup_database = level3_repair.backup_database
+
+    def summarize(**_kwargs):
+        calls.append(True)
+        return f"Repaired text {len(calls)}.", first_level if len(calls) == 1 else 1
+
+    def backup(current_engine):
+        backup_at.append(len(calls))
+        return backup_database(current_engine)
+
+    monkeypatch.setattr(level3_repair, "summarize_with_escalation", summarize)
+    monkeypatch.setattr(level3_repair, "backup_database", backup)
+    result = level3_repair.repair_level3_fragments(engine)
+
+    first_outcome = "skipped" if first_level == 3 else "repaired"
+    assert [group["outcome"] for group in result["groups"]] == [first_outcome, "repaired"]
+    assert backup_at == [2 if first_level == 3 else 1]
+    path = result["backup"]["backup_path"]
+    assert list(engine.backup_dir().glob("*.sqlite3")) == [path]
+    with sqlite3.connect(path) as copy:
+        assert dict(copy.execute("SELECT node_id, summary FROM summary_nodes")) == old_texts
+    assert engine._dag.get_node(nodes[1]).summary == "Repaired text 2."
+
+
+def test_backup_failure_keeps_outcomes_and_stops_later_calls(engine, monkeypatch):
+    fragment = _deterministic_truncate(LONG_SOURCE, 512)
+    rows = _rows(engine, "s1", 3)
+    refused = _node(engine, "s1", 0, fragment, rows[:1])
+    missing = _node(engine, "s1", 0, fragment, [999_999])
+    ready = _node(engine, "s1", 0, fragment, rows[1:2])
+    parent = _node(engine, "s1", 1, "Old parent text.", [ready], "nodes")
+    later = _node(engine, "s1", 0, fragment, rows[2:])
+    db_path = Path(engine._store.db_path)
+    before = _file_state(db_path)
+    calls = []
+
+    def summarize(**_kwargs):
+        calls.append(True)
+        return "Would replace old text.", 3 if len(calls) == 1 else 1
+
+    monkeypatch.setattr(level3_repair, "summarize_with_escalation", summarize)
+    monkeypatch.setattr(level3_repair, "backup_database", lambda _: {"ok": False, "error": "disk full"})
+
+    result = level3_repair.repair_level3_fragments(engine)
+
+    assert result["status"] == "error"
+    assert result["reason"] == "backup failed: disk full; nothing was changed; 3 summary calls had already been made"
+    assert result["calls"] == len(calls) == 3
+    assert [(group["top"], group["outcome"]) for group in result["groups"]] == [
+        (node, "skipped") for node in (refused, missing, parent, later)
+    ]
+    reasons = [group["reason"] for group in result["groups"]]
+    assert reasons[0] == f"summary route refused at node {refused} (level 3)"
+    assert reasons[1].startswith("sources missing:")
+    assert reasons[2:] == ["not saved: the backup failed"] * 2
+    assert _file_state(db_path) == before
+    assert not engine._store.connection.in_transaction and not engine._dag.connection.in_transaction
+
+
 def test_apply_repairs_leaf_and_ancestors_in_place(engine, monkeypatch):
     ids = _build_store(engine)
     holds = _seed_no_progress_holds(engine)
@@ -275,7 +361,8 @@ def test_a_level3_result_leaves_the_group_untouched(engine, monkeypatch):
     result = handle_lcm_command("doctor repair level3 apply", engine)
 
     assert f"skipped — summary route refused at node {ids['truncated']} (level 3)" in result
-    assert "status: partial" in result and "summariser_calls: 1" in result and "backup_path: " in result
+    assert "status: partial" in result and "summariser_calls: 1" in result
+    assert "backup: none (no repaired text was saved)" in result and not any(engine.backup_dir().glob("*"))
     assert _texts(engine) == before
     assert _read_no_progress_holds(engine) == holds
     assert "second_scan: flagged_leaves=1 flagged_nodes=0 affected_ancestors=2" in result
@@ -488,8 +575,10 @@ def test_a_failed_backup_writes_nothing(engine, monkeypatch):
 
     result = handle_lcm_command("doctor repair level3 apply", engine)
 
-    assert "status: error" in result and "backup failed: disk full; nothing was changed" in result
-    assert calls == [] and _texts(engine) == before
+    assert "status: error" in result
+    assert "backup failed: disk full; nothing was changed; 3 summary calls had already been made" in result
+    assert "skipped — not saved: the backup failed" in result and "backup: none" not in result
+    assert len(calls) == 3 and _texts(engine) == before
 
 
 def test_a_text_changed_between_read_and_commit_rolls_back(engine, monkeypatch):
