@@ -62,9 +62,11 @@ def flush_engine_connections(engine) -> None:
     # #667: never commit a DAG transaction another thread holds open (the level 3 repair)
     with getattr(engine._dag, "_db_lock", nullcontext()):
         engine._dag._conn.commit()
-    lifecycle_conn = getattr(getattr(engine, "_lifecycle", None), "_conn", None)
+    lifecycle = getattr(engine, "_lifecycle", None)
+    lifecycle_conn = getattr(lifecycle, "_conn", None)
     if lifecycle_conn is not None:
-        lifecycle_conn.commit()
+        with getattr(lifecycle, "_lock", nullcontext()):  # nor a session binding another thread is writing
+            lifecycle_conn.commit()
     assertion_store = getattr(engine, "_assertions", None)
     if assertion_store is not None:
         # AssertionStore owns a multi-statement publication transaction. Its
