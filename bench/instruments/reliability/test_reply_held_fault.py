@@ -176,9 +176,9 @@ def test_blocked_writer_cannot_commit_before_confirmed_exit(tmp_path, delayed):
             held.finish()
 
 
-@pytest.mark.parametrize('depth', [0, 1, 2])
-def test_valid_depth_and_crash_records(tmp_path, depth):
-    run, held, session = fixture(tmp_path, depth)
+@pytest.mark.parametrize('depth,expected', [(0, 0), (1, 1), (2, 2), (2, 1), (4, 2)])
+def test_valid_depth_and_crash_records(tmp_path, depth, expected):
+    run, held, session = fixture(tmp_path, depth, expected=expected)
     held.before_release()
     insert(run, held.text, session)
     held.after_release()
@@ -203,10 +203,12 @@ def test_valid_depth_and_crash_records(tmp_path, depth):
     assert rec['verdict'] == 'ERROR' and rec['reason'].startswith('reply-held fault INVALID: restart')
 
 
-@pytest.mark.parametrize('shape,reason', [('root', 'wrong root'), ('depth', 'depth mismatch'),
+@pytest.mark.parametrize('shape,reason', [
+    ('root', 'wrong root'), ('depth', 'depth mismatch: found 1, expected 2 or more'),
+    ('control', 'depth mismatch: found 1, expected 0'),
     ('cycle', 'lineage cycle'), ('missing', 'lineage missing parent'), ('store', 'post-kill')])
 def test_invalid_witnesses(tmp_path, shape, reason):
-    run, held, session = fixture(tmp_path, 1, expected=2 if shape == 'depth' else 1)
+    run, held, session = fixture(tmp_path, 1, expected={'depth': 2, 'control': 0}.get(shape, 1))
     con = sqlite3.connect(tmp_path / 'state.db')
     if shape == 'root':
         run.sid = 'another-root'
