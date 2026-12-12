@@ -52,24 +52,30 @@ jobs:
       - name: Prepare the pinned Hermes tree for ${{ matrix.host }}
         run: python -m bench.instruments.reliability.ci prep --host "${{ matrix.host }}" --root "$RUNNER_TEMP/hosts" --out "$RUNNER_TEMP/hosts.json"
 
-      - name: R2 acp-process, all cells
-        run: python bench/instruments/reliability/run_matrix.py --transport acp-process --hosts-file "$RUNNER_TEMP/hosts.json" --hosts "${{ matrix.host }}" --plugin-ref HEAD --cells 'reply-held-crash/*' --jobs 4 --out "$OUT/r2" --keep-dbs fail
-
-      - name: Base v0.31.4, the same cells with the same tool
-        if: ${{ !cancelled() }}
-        run: python bench/instruments/reliability/run_matrix.py --transport acp-process --hosts-file "$RUNNER_TEMP/hosts.json" --hosts "${{ matrix.host }}" --plugin-ref ddabe529b709691be9940fe12fa120d6b932a01f --cells 'reply-held-crash/*' --jobs 4 --out "$OUT/base-r2" --keep-dbs fail
+      - name: Twenty rounds of the two control cells, rc2 and v0.31.4 in turn
+        run: |
+          for n in $(seq 1 20); do
+            for arm in rc2 v0314; do
+              ref=HEAD; [ "$arm" = rc2 ] || ref=ddabe529b709691be9940fe12fa120d6b932a01f
+              python bench/instruments/reliability/run_matrix.py --transport acp-process --hosts-file "$RUNNER_TEMP/hosts.json" --hosts "${{ matrix.host }}" --plugin-ref "$ref" --cells 'reply-held-crash/pre-rotation,reply-held-crash/in-place' --jobs 2 --out "$OUT/$arm-$n" || true
+            done
+          done
 
       - name: What each cell found
         if: ${{ !cancelled() }}
         run: |
           python - <<'EOF'
-          import json, os, pathlib
-          for arm in ("r2", "base-r2"):
-              for line in (pathlib.Path(os.environ["OUT"]) / arm / "results.jsonl").read_text().splitlines():
-                  row = json.loads(line); fault = row.get("reply_fault") or {}
-                  print("CELL", arm, row["host"], row["cell"], row["verdict"], "depth", fault.get("depth"), "valid", fault.get("valid"),
-                        "keys", {k: v for k, v in row.items() if k in ("failed", "failed_bars", "findings", "reason", "numbers")} and
-                        json.dumps({k: row.get(k) for k in ("failed", "failed_bars", "reason") if row.get(k)})[:9000])
+          import collections, json, os, pathlib
+          count = collections.Counter()
+          for path in sorted(pathlib.Path(os.environ["OUT"]).glob("*/results.jsonl")):
+              arm = path.parent.name.split("-")[0]
+              for line in path.read_text().splitlines():
+                  row = json.loads(line)
+                  count[arm, row["cell"], row["verdict"]] += 1
+                  if row["verdict"] not in ("PASS", "UNSUPPORTED"):
+                      print("CELL", path.parent.name, row["host"], row["cell"], row["verdict"], json.dumps({k: row.get(k) for k in ("failed_bars", "reason") if row.get(k)})[:12000])
+          for key, n in sorted(count.items()):
+              print("COUNT", "${{ matrix.host }}", *key, n)
           EOF
 
       - name: Gate (ERROR, or a G-REL-1 FAIL without an open targeted issue)

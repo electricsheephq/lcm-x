@@ -16,7 +16,7 @@ def readonly(path):
 def invalid_verdict(rec, reason):
     earlier = rec.get("reason") if rec.get("verdict") == "ERROR" else None
     rec.update(verdict="ERROR", reason="reply-held fault INVALID: " + reason +
-               ("; earlier: " + earlier[:300] if earlier else ""))
+               ("; earlier: " + earlier[:8000] if earlier else ""))
 
 
 class HeldReply:
@@ -47,7 +47,7 @@ class HeldReply:
             self.record["reservation_result"] = "ok"
         except Exception as exc:
             self.record["reservation_result"] = type(exc).__name__
-            self.invalid("reservation: " + type(exc).__name__)
+            self.invalid(f"reservation: {type(exc).__name__}: {exc}; after {time.time() - self.record['reservation_wall'] if self.record.get('reservation_wall') else -1:.2f} s")
             self.finish()
         self.record["release_wall"] = time.time()
 
