@@ -30,6 +30,7 @@ class SummaryAttempt:
     route: dict[str, object]
     contract: str
     timing: SummaryTiming
+    fault: str = ""
     error_log_text: str | None = None
 
 

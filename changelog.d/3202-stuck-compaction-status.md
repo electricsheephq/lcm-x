@@ -1,0 +1,1 @@
+- Fix: Show when compaction gets stuck and how many tokens are waiting in `/lcm status` and `/lcm doctor`.

@@ -621,6 +621,24 @@ def test_e_a_121s_finalize_step_shows_in_the_stop_line_and_the_next_reserve_is_2
 
 # -- the INFO stop line ------------------------------------------------------------------------------------------
 
+def test_the_stop_line_names_no_refusal_when_the_soft_target_cuts_the_first_leaf(tmp_path, monkeypatch, clock, caplog):
+    engine = _engine(tmp_path, temporal_rollups_enabled=False)
+    _provider(monkeypatch, clock, default=10.0)
+    _depth_0_nodes(engine, 6)
+
+    def spent(*_args, **_kwargs):
+        raise escalation.SweepBudgetExhausted(reason="soft_target_reached")
+
+    monkeypatch.setattr(engine, "_summarize_leaf_chunk_with_rescue", spent)
+    try:
+        _compress(engine, _view(), caplog)
+        stop, = [r.getMessage() for r in caplog.records if STOP_LINE.search(r.getMessage())]
+        assert "reason=soft_target_reached leaves=0 progress=condensation" in stop
+        assert "refused=" not in stop  # "no eligible raw backlog" would be false: a chunk was chosen
+    finally:
+        engine.shutdown()
+
+
 def test_one_info_stop_line_per_compaction_whose_seconds_add_up(tmp_path, monkeypatch, clock, caplog):
     # Count simulated time, with positive bookkeeping ticks independent of serialization CPU time.
     ticks = iter(i / 100_000 for i in range(100_000))

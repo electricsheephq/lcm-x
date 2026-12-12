@@ -144,6 +144,28 @@ def test_cli_keeps_both_cards_when_baseline_is_unavailable(monkeypatch, tmp_path
     assert "Neutral against the no-P2 run: unavailable." in (tmp_path / "card.md").read_text()
 
 
+def test_overlay_baseline_child_accepts_its_command_with_the_system_row_predicate(monkeypatch, tmp_path):
+    # The no-P2 baseline drops the overlay switches, so it must also drop the predicate that needs the overlay.
+    launched = []
+
+    def capture(command, *, check):
+        launched.append(command)
+        raise OSError("captured")
+
+    monkeypatch.setattr(run, "run", lambda *_: {"wall_seconds": 0.1})
+    monkeypatch.setattr(run.subprocess, "run", capture)
+    monkeypatch.setattr(report, "table", lambda _: "")
+    monkeypatch.setattr(report, "exit_code", lambda _: 0)
+    out = tmp_path / "card"
+    out.mkdir()
+    run.main(["--tree", ".", "--config", "default", "--out", str(out), "--p2-overlay", "--system-row-predicate"])
+    command, = launched
+    assert "--p2-baseline" in command and "--system-row-predicate" not in command
+    (out / "p2-baseline").mkdir()
+    assert run.main(command[4:]) == 0
+    assert (out / "p2-baseline" / "p2-checkpoints.json").exists()
+
+
 def test_cli_default_writes_only_the_existing_report(monkeypatch, tmp_path):
     card = {"wall_seconds": 0.1}
 

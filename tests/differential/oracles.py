@@ -4,6 +4,7 @@ import re
 from .ACCEPTED_DELTAS import ACCEPTED_DELTAS
 from .trees import DEFAULT_BASELINE
 
+ESTIMATE_TOLERANCE = 200
 
 PROJECTED = re.compile(r"\[LCM survival fit: this user message \((\d+) tokens\) is stored verbatim as store id "
                        r"(\d+); lcm_expand / lcm_grep reach the full text\. \(projection (\d+)/(\d+)\)\]")
@@ -78,6 +79,25 @@ def compare(case, ga, cand, baseline=DEFAULT_BASELINE):
             for sentinel in ("⟦objective⟧", "⟦newest⟧"):
                 check("R2", sentinel not in a["sentinels"] or sentinel in b["sentinels"], dict(call=i, sentinel=sentinel))
             check("A2", not b["pair_errors"], dict(call=i, errors=b["pair_errors"]))
+            if case.get("pass_records"):
+                for decision in b["passes"]:
+                    estimate, sent = decision["estimate"], decision["sent"]
+                    # One-sided: older summaries can merge after the estimate, making it higher than sent.
+                    check("A3", estimate >= sent - ESTIMATE_TOLERANCE,
+                          dict(call=i, estimate=estimate, sent=sent, ga=a["passes"]))
+                    if decision["stop"] == "prepared_leaves_promoted":
+                        check("A4", sent <= decision["low_water"] + ESTIMATE_TOLERANCE, dict(call=i, **decision))
+        if case.get("pass_records"):
+            ga_passes, cand_passes = ([p for call in side["calls"] for p in call["passes"]] for side in (ga, cand))
+            ga_stops, cand_stops = (
+                sum(p["stop"] == "prepared_leaves_promoted" for p in passes) for passes in (ga_passes, cand_passes))
+            check("CASE", min(len(ga_passes), len(cand_passes)) >= 2
+                  and (not case.get("promotes") or min(ga_stops, cand_stops) >= 1),
+                  dict(ga=len(ga_passes), candidate=len(cand_passes), ga_stops=ga_stops, candidate_stops=cand_stops))
+            ga_low, cand_low = (max((p["low_water"] for p in passes), default=0) for passes in (ga_passes, cand_passes))
+            check("A4", cand_low <= ga_low, dict(metric="low_water", ga=ga_low, candidate=cand_low))
+            a, b = (sum(call.get("worker_calls", 0) for call in side["calls"]) for side in (ga, cand))
+            check("R3", b <= a * 1.10 + 2, dict(metric="worker_calls", ga=a, candidate=b))
         for metric in ("compress_runs", "summarizer_calls"):
             a = sum(call[metric] for call in ga["calls"])
             b = sum(call[metric] for call in cand["calls"])

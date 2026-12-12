@@ -59,6 +59,11 @@ tool outputs but keeps every timestamp; `--same-reply` makes every final reply `
 starts the first host view with one system row. With any of them the JSON adds `real_compactions`
 (the turns whose pass stored a summary), `restarts` and, for `--leading-system`, each pass's and restart's head role and system-row index.
 
+`--id-mode shadow-keep|shadow-fresh|on-keep|on-fresh` adds host message IDs and sets the matching
+product UID mode. A durable-text screenshot replay retains its ID with `keep` and receives a new
+one with `fresh`. The seeded `kit` shape cannot use host IDs. `--in-place-boundary` sends a compression
+boundary before each driven cold restart and records the count of boundaries the engine kept.
+
 `default` leaves preparation off and uses the shipped threshold. `prep` enables background preparation
 with a 0.666 trigger and a 0.165 depth target. Both set isolated store and externalization paths and
 disable embeddings. `card.json` records the effective configuration, overrides, resolved token
@@ -92,6 +97,26 @@ mode. The stand-in writes filler and the driver uses one synthetic seed, so live
 provider timing and summary quality need their own measurements. Lane 2 covers kept in view and
 prompt validity.
 
+`default-no-prep` uses shipped defaults with `LCM_BACKGROUND_LEAF_PREP_ENABLED=0`. The card pairs
+refusal details with the rejection logged just before them and flags the tool-group refusal
+signature. Kept in reach counts stored messages covered by active summaries or raw host rows. A host
+row counts as a summary only when the product's own prefix verifier accepts all of it; any other row
+that carries a summary title, such as a summary mixed with an objective or a message, voids the
+run's reach. Kept in reach keys a tool row by its call ID, so a pruned or rewritten host result with
+the same call ID still counts the stored original toward what compaction keeps in reach regardless
+of what the host shows. The `kit` shape's seeded windows are outside that measurement.
+
+## #3255-shaped cell
+
+Run `python -B -m bench.instruments.quick_card.cell_3255 --tree "$TREE" --out "$OUT"`
+with a new output directory outside the tree to run both arms.
+
+Run `python -B -m bench.instruments.quick_card.history_3255 --tree "$TREE" --out "$OUT" --variant S --config prep --id-mode on --cycles 1`
+with a new output directory outside the tree. Variant S rewrites the replayed tool result under its existing UID.
+Variant P preserves its content. Both omit the same plain assistant row on each cold restart.
+Use `default` for the tree's preparation setting or `default-no-prep` to force preparation off.
+The runner writes passes, preparation counters, refusal chains, and store reach checkpoints to `history.json`.
+
 ## P2 shadow comparison
 
 Add `--p2-shadow` to compare the tree's unwired ranked ingest classifier to the engine.
@@ -123,6 +148,7 @@ The comparison uses synthetic host views without host UIDs.
 
 ## P2 overlay comparison
 
+Use `--system-row-predicate` with `--p2-overlay` to exclude generated system rows from the overlay view (default off).
 Add `--p2-overlay` to observe actual ingest calls, including any during session start,
 preflight, compaction and cold binds. Calls marked `no_view` by the engine are excluded.
 The observer keeps the last two resolved ingest vectors and the last two compaction
@@ -145,3 +171,20 @@ against the unobserved engine, including with `--p2-overlay-fault`. The syntheti
 adds timestamps to most fresh user, assistant and tool rows, and the classifier reads
 those timestamps. The cold-rebuilt list drops timestamps from assistant and tool rows.
 Live-host behavior and the effects of applying the write plan require separate evidence.
+
+## #3466 cold deliveries
+
+`python -B -m bench.instruments.quick_card.run_cases --tree "$TREE" --out "$OUT" --cases all`
+runs the synthetic occurrence probes. Each case cold-binds a fresh engine to a store left open
+without a session-end flush. The card reports new-row loss and replay copies separately by ID mode.
+It splits each loss by whether an equal product row digest exists in the same session and checks
+the new user row's stored host timestamp in stamped cases. KEYED means the row carries a host key
+(a timestamp or a `message_uid`), not that the keys were proven different or that the engine could
+use them: in uid mode `shadow`, the default, the engine does not recognise rows by `message_uid`, so
+read KEYED beside the cell's id mode. UNKEYED is the M2 limit.
+The overlay reads the classifier without applying its plan. Neutrality compares checkpoints,
+final stored rows (payload files by content without `created_at`, lineage keys by structure),
+host UID bindings and engine scores across the active, disabled and faulted runs. It requires no
+observer errors in the active run and at least one in the faulted run. It does not compare ledger
+tables or the ingest cursor. An engine content-level loss stops the matrix after neutrality is
+recorded. `--allow-engine-loss` is for the withdrawn-alias control.

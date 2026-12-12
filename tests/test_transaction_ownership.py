@@ -60,7 +60,9 @@ class TraceConnection(sqlite3.Connection):
 
 
 @pytest.fixture
-def message_store(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Any]:
+def message_store(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fixed_sqlite: None,  # it swaps the connection's class (#1085)
+) -> Iterator[Any]:
     original = sqlite3.connect
 
     def connect(*args: Any, **kwargs: Any) -> TraceConnection:

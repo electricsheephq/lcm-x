@@ -1,6 +1,7 @@
 """Synthetic event-span publication and rollback probes for R3a."""
 
 import json
+import re
 import sqlite3
 import subprocess
 import time
@@ -369,7 +370,8 @@ def test_exposed_tool_bytes_are_independent_of_event_span_columns(tmp_path, monk
 
         def capture(name, arguments):
             answer = raw_tool(name, arguments)
-            answers.append((name, answer.encode()))
+            # How long SQLite's log file is depends on when a background pass last copied it.
+            answers.append((name, re.sub(r'"wal_size_bytes": \d+', '"wal_size_bytes": 0', answer)))
             return answer
 
         monkeypatch.setattr(engine, "handle_tool_call", capture)
@@ -383,4 +385,6 @@ def test_exposed_tool_bytes_are_independent_of_event_span_columns(tmp_path, monk
             with conn:
                 conn.execute("UPDATE summary_nodes SET event_earliest_at = NULL, event_latest_at = NULL, event_span_state = NULL")
         _run_tools(engine, leaf, parent, row, chunk)
-        assert [name for (name, answer), (_, previous) in zip(answers, before, strict=True) if answer != previous] == []
+        changed = [(name, previous, answer) for (name, answer), (_, previous) in zip(answers, before, strict=True)
+                   if answer != previous]
+        assert [name for name, _, _ in changed] == [], changed

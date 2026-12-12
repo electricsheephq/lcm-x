@@ -44,6 +44,7 @@ class ResetStateMixin:
         self._last_compression_status = "idle"
         self._last_compression_noop_reason = ""
         self._last_stub_first_exit = None  # #671: the record describes the latest compaction of this binding
+        self._pending_after_pass_prompt = None
         self._last_survival_fit = None  # #1162: status must not expose the previous binding's fit
         self._last_boundary_skip_time = 0
         self._compaction_telemetry_counter_rebaseline_pending = True

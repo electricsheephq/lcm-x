@@ -128,6 +128,7 @@ from .ingest_policy import (
     sensitive_pattern_status as sensitive_pattern_status,
     _configured_sensitive_pattern_names as _configured_sensitive_pattern_names,
     EmbeddingPrivacyPolicyError as EmbeddingPrivacyPolicyError,
+    EmbeddingPrivacyResidualRefused as EmbeddingPrivacyResidualRefused,
     EmbeddingIdentityStaleError as EmbeddingIdentityStaleError,
     embedding_provider_requires_privacy as embedding_provider_requires_privacy,
     embedding_privacy_revision as embedding_privacy_revision,
@@ -345,7 +346,7 @@ def protect_embedding_text(
             )
     residual = _embedding_privacy_residual_patterns(protected, active)
     if residual:
-        raise EmbeddingPrivacyPolicyError(
+        raise EmbeddingPrivacyResidualRefused(
             "cloud embedding privacy residual detector blocked pattern names: "
             + ", ".join(sorted(set(residual)))
         )
@@ -358,7 +359,13 @@ def validate_embedding_privacy_dispatch(
     *,
     expected_revision: str,
 ) -> str:
-    """Revalidate policy identity and exact outbound text before a cloud call."""
+    """Revalidate policy identity and exact outbound text before a cloud call.
+
+    Every failure here raises the base ``EmbeddingPrivacyPolicyError``, never
+    ``EmbeddingPrivacyResidualRefused``: the texts were already protected, so a
+    residual match at dispatch is a broken transform or policy drift, not one
+    refused text, and it must stay loud (#370).
+    """
     revision = embedding_privacy_revision(config)
     if revision != str(expected_revision):
         raise EmbeddingPrivacyPolicyError(
