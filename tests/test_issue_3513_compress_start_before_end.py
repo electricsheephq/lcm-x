@@ -79,16 +79,26 @@ def test_a_turn_that_only_the_end_brings_is_stored(make, rotated):  # noqa: F811
     assert {row["content"] for row in [*view, *late]} <= stored(engine).keys()
 
 
-def test_a_later_pass_does_not_commit_an_older_list(make):  # noqa: F811
-    """Only the list of the latest compress() can be the one Hermes stored."""
+def test_the_replaced_list_is_known_only_until_the_next_one(make, caplog):  # noqa: F811
+    """In place: the end right after the start is recognised; after another list it takes the normal way."""
+    engine = make()
+    start(engine, context_length=128_000)
+    view = chat(engine, [], turns(12, "first", 1_700_000_000))
+    result = force(engine, copy.deepcopy(view))
+    start(engine, boundary_reason="compression", old_session_id=SESSION)
+    assert engine._replaced_list_proof and engine._compress_commit_proof is None
+    engine.ingest(committed(result, SESSION))
+    assert engine._replaced_list_proof is None
+    with caplog.at_level("INFO"):
+        engine.on_session_end(SESSION, copy.deepcopy(held_by_the_agent(view)))
+    assert "as a compaction commit" not in caplog.text
+
+
+def test_a_rotation_takes_only_the_record_of_the_latest_pass(make):  # noqa: F811
     engine = make()
     start(engine, context_length=128_000)
     view = chat(engine, [], turns(12, "first", 1_700_000_000))
     assert_summary(force(engine, copy.deepcopy(view)))
-    proof = engine._compress_commit_proof
-    assert engine._boundary_commits(proof)
-    engine._compress_calls += 1
-    assert not engine._boundary_commits(proof)
-    engine._compress_calls -= 1
-    proof["consulted"] = True  # an ingest has already compared the host's list with it
-    assert not engine._boundary_commits(proof)
+    engine._compress_calls += 1  # a pass that left no record of its own
+    start(engine, "s2", boundary_reason="compression", old_session_id=SESSION)
+    assert engine._compress_commit_proof is None and engine._ingest_cursor_needs_reconcile

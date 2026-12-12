@@ -924,6 +924,8 @@ class LCMEngine(
         # and output identities, so the host's commit end call and the first
         # post-compaction ingest can be verified instead of trusted by position.
         self._compress_commit_proof: Optional[Dict[str, Any]] = None
+        self._compress_commit_call = 0  # the compress() that made the proof above
+        self._replaced_list_proof: Optional[Dict[str, Any]] = None  # #3513: for the end that follows a boundary
         self._compress_refusal = None
         self._emission_handle = None
         self._emission_handle_salt = None
@@ -4762,14 +4764,6 @@ class LCMEngine(
             self._session_id, frontier,
         )
 
-    def _boundary_commits(self, proof) -> bool:
-        """Whether a compression start commits this proof's list.
-
-        Hermes sends that start only after it stored the compacted list. An automatic pass ends the session first.
-        The gateway's ``/compress`` sends the start first and the end, with the old list, when it evicts the agent."""
-        return bool(proof.get("end_consumed")
-                    or (proof.get("compress_call") == self._compress_calls and not proof.get("consulted")))
-
     def _continue_in_place_compression_boundary(
         self,
         session_id: str,
@@ -4828,7 +4822,7 @@ class LCMEngine(
             proof
             and proof.get("session_id") == session_id
             and proof.get("conversation_id") == self._conversation_id
-            and self._boundary_commits(proof)
+            and proof.get("end_consumed")
             and not self._ingest_cursor_needs_reconcile
             and self._ingest_cursor == len(proof.get("output") or ())
         )
@@ -4837,6 +4831,8 @@ class LCMEngine(
             # that ingested and finalized): the cursor does not index the list
             # the host adopts. Reconcile it against the store (#259).
             self._frontier_holder().invalidate(drop_proof=True)
+            # The gateway's /compress ends the session after this start, with the list compress() got (#3513).
+            self._replaced_list_proof = proof
         self._clear_pending_reset_boundary()
         self._log_session_filter_diagnostics()
         logger.info(
@@ -5166,7 +5162,8 @@ class LCMEngine(
             and commit_proof
             and commit_proof.get("session_id") == source_session_id
             and commit_proof.get("conversation_id") == self._conversation_id
-            and self._boundary_commits(commit_proof)
+            # The gateway's /compress sends this start before the end; it has stored the list by then (#3506, #3513).
+            and (commit_proof.get("end_consumed") or self._compress_commit_call == self._compress_calls)
             and not self._ingest_cursor_needs_reconcile
             and self._ingest_cursor == len(commit_proof.get("output") or ())
         ):
@@ -6431,7 +6428,7 @@ class LCMEngine(
         else:
             self._compress_refusal = None
         with self._attribution_span("classifier"):
-            proof = getattr(self, "_compress_commit_proof", None)
+            proof = getattr(self, "_compress_commit_proof", None) or getattr(self, "_replaced_list_proof", None)
             reason = next((reason for reason, gate in (
                 ("no_proof", lambda: proof),
                 ("session_mismatch", lambda: proof.get("session_id") == session_id),
@@ -8626,6 +8623,7 @@ class LCMEngine(
                 self._restore_refused_compaction(snapshot, store, deferred=True)
             else:
                 self._compress_refusal = None
+            self._replaced_list_proof = None  # The end it waits for comes before any other list.
             self._no_progress_replay = None  # A failed/unfinished ingest cannot reuse an older proof.
             self._no_progress_ingest_generation = self._ingest_failure_count
             self._ingest_replay_redaction_changes = {}
