@@ -18,6 +18,54 @@ def codec(tree):
     return importlib.import_module(name + ".survival_codec")
 
 
+def _available_codec(tree):
+    try:
+        return codec(tree) if tree else None
+    except (ImportError, OSError, SyntaxError):
+        return None
+
+
+def _candidates(text, role, renderer, by_id):
+    for match in renderer.projection_mark_candidates(text, None):
+        marked_role, tokens, sid, head, tail = match.groups()
+        if marked_role != role or any(len(value) > 19 for value in (tokens, sid, head, tail)):
+            continue  # SQLite store ids fit signed 64-bit; malformed markers remain ordinary expectations
+        row = by_id.get(int(sid))
+        if row is not None:
+            yield row, (int(tokens), int(head), int(tail))
+
+
+def _renders(text, row, sizes, renderer):
+    source = dict(zip(("store_id", "session_id", "role", "content", "tool_calls", "tool_call_id"), row))
+    return any(renderer.projected_fields(source, *sizes, legacy=legacy)["content"] == text
+               for legacy in (False, True))
+
+
+def tool_verifier(rows, group, tree):
+    renderer = _available_codec(tree)
+    if renderer is None:
+        return None
+    by_id = {r[0]: r for r in rows}
+
+    def verify_tool(tag, session, seen, dispatch_sha):
+        text = seen.get("projection")
+        if not isinstance(text, str):
+            return None
+        call_id = seen["id"]
+        for row, sizes in _candidates(text, "tool", renderer, by_id):
+            if row[2] != "tool" or row[5] != call_id or group(row[1]) != session:
+                continue
+            digest = hashlib.sha256((row[3] or "").encode()).hexdigest()
+            if digest != dispatch_sha:
+                continue  # The head and tail cannot witness an altered middle.
+            if _renders(text, row, sizes, renderer):
+                return {"tag": tag, "session": session, "store_id": row[0], "role": "tool", "tool_call_id": call_id,
+                        "projection_sha256": seen["sha"], "original_sha256": digest}
+        return None
+
+    return verify_tool
+
+
 def verify(atts, rows, events, group, tree):
     """Only map an exactly regenerated view to an original witnessed in this or an earlier attempt.
 
@@ -27,11 +75,8 @@ def verify(atts, rows, events, group, tree):
     from .bars import attempt_group
 
     receipts = []
-    if not tree:
-        return receipts
-    try:
-        renderer = codec(tree)
-    except (ImportError, OSError, SyntaxError):
+    renderer = _available_codec(tree)
+    if renderer is None:
         return receipts
     ingress = {}
     attempt_index = -1
@@ -51,22 +96,15 @@ def verify(atts, rows, events, group, tree):
         held = a.get("held")
         if not isinstance(held, str):
             continue
-        for match in renderer.projection_mark_candidates(held, None):
-            role, tokens, sid, head, tail = match.groups()
-            if any(len(value) > 19 for value in (tokens, sid, head, tail)):
-                continue  # SQLite store ids fit signed 64-bit; malformed markers remain ordinary expectations
-            row = by_id.get(int(sid))
-            g = attempt_group(a, group)
-            if role != "user" or row is None or row[2] != role or group(row[1]) != g:
+        for row, sizes in _candidates(held, "user", renderer, by_id):
+            if row[2] != "user" or group(row[1]) != g:
                 continue
             digest = hashlib.sha256(row[3].encode()).hexdigest()
             if digest not in originals.get(g, set()):
                 continue
-            source = dict(zip(("store_id", "session_id", "role", "content", "tool_calls", "tool_call_id"), row))
-            if any(renderer.projected_fields(source, int(tokens), int(head), int(tail), legacy=legacy)["content"]
-                   == held for legacy in (False, True)):
+            if _renders(held, row, sizes, renderer):
                 a["held"] = row[3]
-                receipts.append({"tag": a["tag"], "session": g, "store_id": row[0],
+                receipts.append({"tag": a["tag"], "session": g, "store_id": row[0], "role": "user",
                                  "projection_sha256": hashlib.sha256(held.encode()).hexdigest(),
                                  "original_sha256": digest})
                 break

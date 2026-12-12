@@ -447,7 +447,6 @@ def score(cell: dict, cell_dir: Path, db_dir: Path | None = None) -> dict:
     keys = ("expected_items", "missing_keys", "deficit_rows", "duplicated_keys", "surplus_rows",
             "stored_rows_not_expected", "split_keys")
     numbers["B2"] = {k: sum(m[k] for m in b2_parts.values()) for k in keys}
-    numbers["B2"]["verified_survival_projections"] = projection_receipts
     numbers["B2"]["embedded_span_credits"] = [dict(c, session=g) for g, m in b2_parts.items()
                                                for c in m["embedded_span_credits"]]
     numbers["B2"]["held_composites_as_parts"] = [dict(c, session=g) for g, m in b2_parts.items()
@@ -458,7 +457,9 @@ def score(cell: dict, cell_dir: Path, db_dir: Path | None = None) -> dict:
     if host_held:
         numbers["B2"]["host_held_inflight_replies"] = host_held
     bound = tool_calls.bind(atts, lambda a: attempt_group(a, group),  # no host_sha in the cell: no licence
-                            license_wire_notices=cell.get("host_sha") in tool_calls.HOSTS_WITHOUT_POST_TOOL_REANCHOR)
+                            license_wire_notices=cell.get("host_sha") in tool_calls.HOSTS_WITHOUT_POST_TOOL_REANCHOR,
+                            verify_projection=projections.tool_verifier(b2_full, group, plugin.get("tree")))
+    numbers["B2"]["verified_survival_projections"] = projection_receipts + bound["projections"]
     held_turns = {f["turn"] for f in cell.get("faults", []) if f["kind"] == RF.KIND} if cell.get("tool_plan") else set()
     held_tools_unavailable = None
     held_tool_rows_proven = False

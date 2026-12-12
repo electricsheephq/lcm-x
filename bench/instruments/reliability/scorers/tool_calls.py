@@ -73,7 +73,8 @@ def _dispatches(a, gaps, failures):
     failures += [f"{a['tag']}: unplanned host dispatch of {d['name']}" for d in free]
 
 
-def bind(atts: list[dict], lineage_of=lambda a: "chat", *, license_wire_notices: bool = False) -> dict:
+def bind(atts: list[dict], lineage_of=lambda a: "chat", *, license_wire_notices: bool = False,
+         verify_projection=None) -> dict:
     """Per completed attempt: gaps (dispatch never happened -> UNSUPPORTED), failures (wrong/failed/incomplete/unseen
     result, unplanned dispatch -> FAIL) and the expected keys. Calls of unfinished attempts may be stored at most once.
 
@@ -83,7 +84,7 @@ def bind(atts: list[dict], lineage_of=lambda a: "chat", *, license_wire_notices:
     flagged (``host_wire_notice``) is the expected key the dispatch's result, and only with ``license_wire_notices``
     (a host in HOSTS_WITHOUT_POST_TOOL_REANCHOR); each such call is recorded. The licence does not depend on the
     result's semantic validity (``ok``, #1098): a failed result is its own failure above."""
-    gaps, failures, expected, loose, wire_notices = [], [], Counter(), set(), []
+    gaps, failures, expected, loose, wire_notices, projections = [], [], Counter(), set(), [], []
     for a in atts:
         issues, g = a.get("tool_issues", []), lineage_of(a)
         if not completed(a):
@@ -91,7 +92,9 @@ def bind(atts: list[dict], lineage_of=lambda a: "chat", *, license_wire_notices:
                 loose |= {(g, "call", c["id"], c["name"], canon(c["args"]))}
                 loose |= {k for k in [(g, "tool", c["id"], s["sha"]) for s in a.get("tool_seen", []) if s["id"] == c["id"]]}
             continue
-        seen = {s["id"]: s for s in a.get("tool_seen", [])}
+        seen = {}
+        for s in a.get("tool_seen", []):
+            seen.setdefault(s["id"], s)  # Only the next request witnesses this dispatch.
         for c, d in _dispatches(a, gaps, failures):
             expected[(g, "call", c["id"], c["name"], canon(c["args"]))] += 1
             if license_wire_notices and c["id"] in seen and seen[c["id"]].get("host_wire_notice") \
@@ -99,10 +102,15 @@ def bind(atts: list[dict], lineage_of=lambda a: "chat", *, license_wire_notices:
                 expected[(g, "tool", c["id"], d["result_sha256"])] += 1
                 wire_notices.append({"id": c["id"], "notice_sha256": seen[c["id"]]["sha"], "result_sha256": d["result_sha256"]})
             elif c["id"] in seen:
-                expected[(g, "tool", c["id"], seen[c["id"]]["sha"])] += 1
+                observation = seen[c["id"]]
+                receipt = verify_projection(a["tag"], g, observation, d.get("result_sha256")) if verify_projection else None
+                if receipt:
+                    projections.append(receipt)
+                expected[(g, "tool", c["id"], receipt["original_sha256"] if receipt else observation["sha"])] += 1
             else:
                 failures.append(f"{a['tag']}: the result of {c['id']} never reached the next provider request")
-    return {"gaps": gaps, "failures": failures, "expected": expected, "loose": loose, "wire_notices": wire_notices}
+    return {"gaps": gaps, "failures": failures, "expected": expected, "loose": loose, "wire_notices": wire_notices,
+            "projections": projections}
 
 
 def stored_keys(rows, lineage=lambda sid: "chat", *, store_ids=None) -> Counter:
