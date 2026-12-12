@@ -198,11 +198,10 @@ copy-paste setups per agent type. Externalization and temporal rollups are on by
 ## Project status
 
 The latest stable release is
-[`v0.29.2`](https://github.com/electricsheephq/lcm-x/releases/tag/v0.29.2)
-at `261d41ea928eec3dc5b8db13c70f044392adf124`, released 2026-11-09 (plugin `hermes-lcm-x`, engine `lcm-x`).
-Compaction retries past a contiguity stop at the scan limit and keeps its exit
-headroom, shutdown waits for a running compaction, and a profile's storage opens
-only when that profile is used. See [project status](docs/project-status.md) for the release summary,
+[`v0.31.1`](https://github.com/electricsheephq/lcm-x/releases/tag/v0.31.1)
+at `d29c565eb60fa3fbe55397882622ff6c58c0b36f`, released 2026-12-03 (plugin `hermes-lcm-x`, engine `lcm-x`).
+Compaction no longer stalls after a large escape, skipped rows are covered before
+it moves on, and a stuck window can be reset. See [project status](docs/project-status.md) for the release summary,
 the disclosed qualification decisions and current work.
 It requires Hermes 0.21.3 or newer (#1080). It carries
 the v0.23.2 lossless
@@ -217,10 +216,8 @@ Stable release identity and the continuing `main` development line are
 separate proof planes; do not describe an arbitrary `main` checkout as the
 installed stable product.
 
-v0.29.1 was cut from the `release/v0.29.x` maintenance branch, not from `main`; v0.29.x
-patch releases are cut from that branch. The `main` line carries the forward identity
-`hermes-lcm-x v0.30.0` — nothing lost — which the `v0.30.0-rc1` tag carries first.
-That tag is cut from `main`, while `v0.29.2` comes from `release/v0.29.x`.
+v0.31.x patch releases are cut from the `release/v0.31.0` branch, not from `main`;
+`main` carries the next minor's work.
 An identity is never a restamp of any past commit's own recorded identity
 (#385 fixed the earlier drift).
 The manifest declares 16 tools; runtime discovery advertises 13 by default.
@@ -228,13 +225,12 @@ The manifest declares 16 tools; runtime discovery advertises 13 by default.
 adds `lcm_retrieve`, and `LCM_ENTITIES_ENABLED` adds `lcm_memory`: 16 with all three on,
 unless `LCM_DISABLED_TOOLS` hides tools.
 
-Every compaction LCM-X starts today runs on the turn thread, so the user waits
-for it. v0.25.0 makes a hidden backlog drain at turn pace (#597); v0.31.0
-removes the wait by preparing summaries in the background and publishing them
-at the threshold (#787). Recall is re-baselined on the shipped default
-configuration.
-See [VISION.md](VISION.md), the [roadmap](ROADMAP.md), the tracker
-[#658](https://github.com/electricsheephq/lcm-x/issues/658),
+At default settings, compaction runs on the turn thread, so the user waits
+for it. v0.25.0 made a hidden backlog drain at turn pace (#597); v0.31.0 added
+background leaf preparation, which prepares summaries between turns and publishes
+them at the threshold (#787). It stays off by default until a paired measurement
+supports it (roadmap row D1).
+See [VISION.md](VISION.md), the [roadmap](ROADMAP.md),
 [Current project state](docs/project-status.md) and
 [Benchmark methodology](benchmarks/METHODOLOGY.md) for current identities,
 gaps, and proof boundaries.
