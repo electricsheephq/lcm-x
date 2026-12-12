@@ -340,9 +340,9 @@ def registry() -> list[dict]:
               for name, ip, targets, fault, proof in (
                   ("rotation-turn", False, [2624], {"kind": "crash_after_host_reply_before_store", "turn": 12, "depth": 1},
                    "First rotation child reply survives a crash and reload."),
-                  ("plain-turn", False, [2624], {"kind": "crash_after_host_reply_before_store", "turn": 15, "depth": 1},
+                  ("plain-turn", False, [2624], {"kind": "crash_after_host_reply_before_store", "turn": 15, "depth": 1, "deeper": True},
                    "A later reply in the first child survives a crash and reload."),
-                  ("multi-hop", False, [2624], {"kind": "crash_after_host_reply_before_store", "turn": 22, "depth": 2},
+                  ("multi-hop", False, [2624], {"kind": "crash_after_host_reply_before_store", "turn": 22, "depth": 2, "deeper": True},
                    "A reply two compression hops from the ACP root survives reload."),
                   ("pre-rotation", False, [], {"kind": "crash_after_host_reply_before_store", "turn": 5, "depth": 0},
                    "Root-session crash control before rotation."),
@@ -357,7 +357,7 @@ def held_tool_cell(name, *, in_place=False):
     return cell("reply-held-crash-control/tool-loop-in-place" if in_place else "reply-held-crash/" + name,
                 [] if in_place else [2624], in_place=in_place, user={"trailing_ws": True}, big_lines=8,
                 faults=[dict(kind="crash_after_host_reply_before_store", turn=15, depth=0 if in_place else 1,
-                             **({"at": "tool_results"} if loop else {}))],
+                             **({} if in_place else {"deeper": True}), **({"at": "tool_results"} if loop else {}))],
                 tool_plan=[{"turns": [15], "calls": [
                     {"name": "read_file", "args": {"path": "{files}/small.txt"}},
                     {"name": "read_file", "args": {"path": "{files}/big.txt"}}]}],

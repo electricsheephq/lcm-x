@@ -652,23 +652,85 @@ def test_lcm_doctor_context_pressure_uses_runtime_threshold(tmp_path):
         pressure = next(check for check in doctor["checks"] if check["check"] == "context_pressure")
 
         assert pressure["status"] == "pass"
-        assert pressure["detail"] == "82.7% used, compaction triggers at 85.0%"
+        assert pressure["detail"] == (
+            "82.7% used (225,000 tokens), compaction triggers at 231,200 tokens (85.0% of the context window)"
+        )
     finally:
         engine.shutdown()
 
 
-def test_issue_1175_lcm_doctor_context_pressure_uses_gate_tokens(tmp_path):
+@pytest.mark.parametrize("override", [
+    "absolute_threshold_tokens", "max_assembly_tokens", "reserve_tokens_floor",
+])
+def test_context_pressure_uses_effective_token_trigger(engine, override):
+    setattr(engine._config, override, 600_000 if override == "reserve_tokens_floor" else 400_000)
+    engine.update_model("gpt-test", 1_000_000, provider="openai-codex")
+    engine.last_prompt_tokens = 450_000
+    assert engine.threshold_tokens == 400_000
+
+    doctor = json.loads(lcm_tools.lcm_doctor({}, engine=engine))
+    pressure = next(check for check in doctor["checks"] if check["check"] == "context_pressure")
+    assert pressure == {
+        "check": "context_pressure", "status": "warn",
+        "detail": "45.0% used (450,000 tokens), compaction triggers at 400,000 tokens (40.0% of the context window)",
+    }
+
+
+@pytest.mark.parametrize(("settings", "window", "used", "fires", "trigger"), [
+    # The README's example of a fixed limit, then a switch to a 128K model.
+    ({"absolute_threshold_tokens": 130_000}, 128_000, 127_000, False, "130,000 tokens (101.6%"),
+    ({"absolute_threshold_tokens": 130_000, "reserve_tokens_floor": 20_000}, 128_000, 110_000, True, "108,000 tokens (84.4%"),
+    ({"absolute_threshold_tokens": 400_000, "max_assembly_tokens": 200_000}, 1_000_000, 250_000, True, "200,000 tokens (20.0%"),
+])
+def test_context_pressure_names_the_limit_that_fires_first(engine, settings, window, used, fires, trigger):
+    for name, value in settings.items():
+        setattr(engine._config, name, value)
+    engine.update_model("gpt-test", window, provider="openai-codex")
+    assert engine.should_compress(used) is fires
+
+    doctor = json.loads(lcm_tools.lcm_doctor({}, engine=engine))
+    pressure = next(check for check in doctor["checks"] if check["check"] == "context_pressure")
+    assert pressure["status"] == "warn"
+    assert f"compaction triggers at {trigger} of the context window)" in pressure["detail"]
+    assert ("set the limit below the window" in pressure["detail"]) is not fires
+
+
+@pytest.mark.parametrize(("window", "first_early_warning"), [
+    (4_096, 3_070), (32_768, 24_560), (200_000, 149_900),
+    (272_000, 203_864), (400_001, 299_801), (1_000_000, 749_500),
+])
+def test_context_pressure_default_trigger_boundaries(engine, window, first_early_warning):
+    engine.update_model("gpt-test", window, provider="openai-codex")
+    assert engine.context_threshold == LCMConfig.context_threshold == 0.75
+    trigger = engine.threshold_tokens
+    assert trigger == int(window * 0.75)
+    old_mismatches = [
+        used for used in range(window + 1)
+        if (round(used / window * 100, 1) < 75.0) != (used < trigger)
+    ]
+    assert old_mismatches == list(range(first_early_warning, trigger))
+    for used in (0, first_early_warning - 1, first_early_warning, trigger - 1, trigger, trigger + 1, window):
+        engine.last_prompt_tokens = used
+        doctor = json.loads(lcm_tools.lcm_doctor({}, engine=engine))
+        pressure = next(check for check in doctor["checks"] if check["check"] == "context_pressure")
+        assert pressure["status"] == ("pass" if used < trigger else "warn"), used
+
+
+@pytest.mark.parametrize("missing_trigger", [False, True], ids=["zero-trigger", "missing-trigger"])
+def test_issue_1175_lcm_doctor_context_pressure_uses_gate_tokens(tmp_path, missing_trigger):
     engine = LCMEngine(config=LCMConfig(database_path=str(tmp_path / "doctor-gate-pressure.db")))
     try:
         engine.context_length = 400_000
         engine.last_prompt_tokens = 100_000
         engine._last_gate_tokens = 380_000
+        if missing_trigger:
+            del engine.threshold_tokens
 
         doctor = json.loads(lcm_tools.lcm_doctor({}, engine=engine))
         pressure = next(check for check in doctor["checks"] if check["check"] == "context_pressure")
 
         assert pressure["status"] == "warn"
-        assert pressure["detail"].startswith("95.0% used")
+        assert pressure["detail"] == "95.0% used, compaction triggers at 75.0%"
     finally:
         engine.shutdown()
 

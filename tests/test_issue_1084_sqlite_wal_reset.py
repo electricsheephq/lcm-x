@@ -70,7 +70,8 @@ def test_warning_once_per_process(tmp_path, monkeypatch, caplog, affected, concu
             "In WAL mode with several connections, whole recently committed transactions can vanish. "
             "Fixed in SQLite 3.51.3. Upgrade to a Python whose SQLite is 3.51.3 or newer "
             "(or 3.50.7+ on the 3.50 branch, 3.44.6+ on the 3.44 branch). "
-            "See https://sqlite.org/wal.html#walresetbug."
+            "See https://github.com/electricsheephq/lcm-x/issues/1085 "
+            "and https://sqlite.org/wal.html#walresetbug."
         )
     else:
         assert caplog.records == []

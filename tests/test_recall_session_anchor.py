@@ -373,13 +373,13 @@ def test_rollover_hint_uses_anchor_owner(orchard, monkeypatch, kind):
     def summary(*args, **kw):
         if kind == 'summary':
             return [{'kind': 'summary', 'node_id': node_id, 'session_id': 'rollover',
-                     'store_id': store_id, 'snippet': 'orchard', 'timestamp': 1}], 'full', 1, 1, []
+                     'store_id': store_id, 'snippet': 'orchard', 'timestamp': 1}], 'full', 1, 1, [], None
         hits, leads = tools._lcm_recall_summary_source_hits(
             e, [(e._dag.get_node(node_id), 1.0)], current='session-cur',
             candidate_limit=kw['candidate_limit'], lead_limit=kw['lead_limit'], deadline=kw['deadline'])
         if kind == 'excerpt':
             hits[0]['session_id'] = 'rollover'
-        return hits, 'full', 1, 1, leads
+        return hits, 'full', 1, 1, leads, None
     monkeypatch.setattr(tools, '_lcm_recall_summary_arm', summary)
     result = json.loads(tools.lcm_recall({'query': 'orchard', 'detail': 'answer_ready',
                                        'include': 'summaries'}, engine=e))

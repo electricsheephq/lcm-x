@@ -486,6 +486,7 @@ def test_status_does_not_expose_scan_keys(indexed_store, tmp_path, monkeypatch):
     engine._store = indexed_store.engine._store
     engine._config = indexed_store.engine._config
     engine.get_runtime_identity = dict
+    engine._foreground_budget_seconds = lambda: (0.0, 0.0)  # lcm_status shows the settings without a session (#3401)
     raw_receipt = _record(indexed_store)
     api = tools.lcm_status({}, engine=engine)
     cli = command.handle_lcm_command("status", engine)

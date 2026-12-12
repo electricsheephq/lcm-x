@@ -603,7 +603,7 @@ def test_summaries_only_recall_without_summary_vectors_falls_back_to_fts(engine,
         calls.append(kwargs["deadline"])
         return fts(*args, **kwargs)
 
-    monkeypatch.setattr(tools, "_lcm_recall_summary_arm", lambda *args, **kwargs: ([], "none", 0, 0, []))
+    monkeypatch.setattr(tools, "_lcm_recall_summary_arm", lambda *args, **kwargs: ([], "none", 0, 0, [], None))
     monkeypatch.setattr(tools, "_lcm_recall_fts_arm", capture_fts)
     payload = json.loads(tools.lcm_recall({"query": "Zebrawood", "include": "summaries"}, engine=engine))
     assert engine.store_id in [hit["store_id"] for hit in payload["hits"]]

@@ -31,7 +31,7 @@ flowchart TD
   FB --> OUT
   CN --> ASM["Assembly: summary block, raw rows, fresh tail"]
   ASM --> FIT["Exit fit, counter A': window and exit cap only, never the depth target; drops only rows a summary covers"]
-  FIT --> OUT["Return the list; the host commits; status reports target, fixed load, whole prompt after, met or not"]
+  FIT --> OUT["Return the list; the host commits; status reports target, fixed load, after-pass estimate, met or not"]
 ```
 
 | Counter | What it measures | Where |
@@ -43,8 +43,13 @@ flowchart TD
 
 The depth check adds the proactive recall budget when recall is enabled. It
 also adds the observed fixed load when the host supplied no prompt figure for
-this pass. Status measures the final list, including any recall block, and adds
-fixed load.
+this pass. `whole_prompt_tokens_after` is the plugin's estimate of the final
+list, including any recall block, plus fixed load.
+`provider_prompt_tokens_next_request` records the first positive provider prompt
+count from a main-path response after the pass. A response without a positive
+count leaves the field `null` while it waits for a later response. If another
+compaction call, a reset or a conversation change comes first, the field stays
+`null`.
 
 A retry can stop as soon as it adopts a committed prefix that meets the depth
 target. It then returns the adopted summary and skips post-leaf condensation.

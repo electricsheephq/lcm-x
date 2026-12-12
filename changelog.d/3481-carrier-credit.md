@@ -1,0 +1,1 @@
+- Fix: Compaction no longer counts an earlier summary as freed space when it shares a message with a user turn.

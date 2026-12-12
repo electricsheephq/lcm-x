@@ -63,6 +63,7 @@ from .ingest_policy import embedding_prefix_suffix, split_prefix_revision, embed
 from .ingest_protection import (
     EmbeddingIdentityStaleError,
     EmbeddingPrivacyPolicyError,
+    EmbeddingPrivacyResidualRefused,
     embedding_privacy_revision,
     embedding_provider_requires_privacy,
     externalized_payload_stats,
@@ -106,7 +107,7 @@ from .retrieval_core import (
     run_knn,
 )
 from .search_query import (
-    AGE_DECAY_RATE, build_recall_or_query, contains_emoji, is_identifier_shaped_query,
+    AGE_DECAY_RATE, LIKE_TERM_LIMIT, build_recall_or_query, contains_emoji, is_identifier_shaped_query,
     normalize_search_sort, recall_content_terms,
     requires_like_fallback, agent_grep_operands,
 )
@@ -1514,6 +1515,7 @@ def _lcm_grep_full_text(args: Dict[str, Any], **kwargs) -> str:
     results: list[Dict[str, Any]] = []
     message_search_error: str | None = None
     summary_search_error: str | None = None
+    term_notes: dict = {}
 
     if content_scope in {"history", "both"}:
         try:
@@ -1544,6 +1546,7 @@ def _lcm_grep_full_text(args: Dict[str, Any], **kwargs) -> str:
                     time_to=time_to,
                     exclude_session_ids=excluded_session_ids,
                     allow_operators=bool(args.get("_allow_operators", False)),
+                    term_notes=term_notes,
                     **({"stemmed": True} if args.get("_stemmed") else {}),
                     **({"_include_like_excerpt": True} if args.get("mode") == "recall" else {}),
                     **({"agent_operators": True} if args.get("_agent_operators") else {}),
@@ -1592,6 +1595,7 @@ def _lcm_grep_full_text(args: Dict[str, Any], **kwargs) -> str:
                 source=source,
                 time_from=time_from,
                 time_to=time_to,
+                term_notes=term_notes,
                 **({"agent_operators": True} if args.get("_agent_operators") else {}),
                 **({"allow_operators": True} if args.get("_grep_any_term") else {}),
             )
@@ -1952,6 +1956,11 @@ def _lcm_grep_full_text(args: Dict[str, Any], **kwargs) -> str:
         response["message_search_error"] = message_search_error
     if summary_search_error is not None:
         response["summary_search_error"] = summary_search_error
+    if skipped := term_notes.get("skipped"):
+        response["search_terms_skipped"] = skipped
+        response["search_terms_note"] = (
+            f"This question has more than {LIKE_TERM_LIMIT} different words. The {skipped} shortest were not searched."
+        )
     if stashed_any_term:
         response["_payload_any_term"] = stashed_any_term  # private: the dispatch pops it (#2586)
     return json.dumps(response)
@@ -2583,6 +2592,20 @@ def _lcm_grep_semantic(
     except Exception as exc:
         return degraded(f"semantic vector search failed: {exc}")
 
+    if knn_conversation_ids and all(knn_conversation_ids):
+        scope = "this session" if len(knn_conversation_ids) == 1 else "these sessions"
+        empty_reason = getattr(knn_results, "reason", None)
+        if empty_reason == "no_summaries_in_scope":
+            verb = "has" if len(knn_conversation_ids) == 1 else "have"
+            return degraded(
+                f"{scope} {verb} no summaries yet, so search by meaning has nothing "
+                "to look at here; these are full-text matches"
+            )
+        if empty_reason == "vectors_missing_in_scope":
+            return degraded(
+                f"summaries in {scope} have no vectors yet (run /lcm embed backfill --apply); "
+                "these are full-text matches"
+            )
     if coverage == "none":
         return degraded("semantic vectors are unavailable (coverage=none)")
     if not ranked_rows:
@@ -2859,6 +2882,9 @@ def lcm_grep(args: Dict[str, Any], **kwargs) -> str:
             retried_payload = json.loads(_lcm_grep_full_text(retry_args, **kwargs))
             if "summary_search_error" in payload:
                 retried_payload.setdefault("summary_search_error", payload["summary_search_error"])
+            if payload.get("search_terms_skipped", 0) > retried_payload.get("search_terms_skipped", 0):
+                retried_payload["search_terms_skipped"] = payload["search_terms_skipped"]
+                retried_payload["search_terms_note"] = payload["search_terms_note"]
             if _reader_any_session(engine):
                 for key in ("partial", "externalized_scan", "externalized_results_omitted", "content_scope", "externalized_refs"):
                     if key in payload:
@@ -3886,7 +3912,7 @@ def _lcm_recall_approx_reason(arm: str) -> str:
 
 
 class _RecallFtsHits(list):
-    """Keep the served index with this arm's rows, including an empty result."""
+    """Keep search details with this arm's rows, including an empty result."""
     fts_index = "plain"
 
 
@@ -3947,6 +3973,9 @@ def _lcm_recall_fts_arm(
         return [], {"error": f"full-text message search failed: {message_search_error}"}
     hits = _RecallFtsHits()
     hits.fts_index = payload.get("fts_index", "plain")
+    hits.term_disclosure = {
+        key: payload[key] for key in ("search_terms_skipped", "search_terms_note") if key in payload
+    }
     for row in payload.get("results", []):
         store_id = row.get("store_id")
         if store_id is None:
@@ -4258,7 +4287,7 @@ def _lcm_recall_summary_arm(
     time_from: float | None = None,
     time_to: float | None = None,
     timing: _RecallTiming | None = None,
-) -> tuple[list[dict[str, Any]], str, int | None, int | None, list[dict[str, Any]]]:
+) -> tuple[list[dict[str, Any]], str, int | None, int | None, list[dict[str, Any]], str | None]:
     """Summary KNN arm: embedded summaries across all eligible sessions."""
     knn_results = _run_within_deadline(
         lambda: run_knn(
@@ -4284,7 +4313,7 @@ def _lcm_recall_summary_arm(
     coverage = knn_results.coverage
     ranked_rows = list(knn_results)
     if coverage == "none" or not ranked_rows:
-        return [], coverage, knn_results.scanned, knn_results.total, []
+        return [], coverage, knn_results.scanned, knn_results.total, [], getattr(knn_results, "reason", None)
     nodes = _run_within_deadline(
         lambda: hydrate_semantic_nodes(
             engine,
@@ -4311,7 +4340,7 @@ def _lcm_recall_summary_arm(
             reference_strict=reference_strict,
         )
         if reference_strict:
-            return source_hits, coverage, knn_results.scanned, knn_results.total, leads
+            return source_hits, coverage, knn_results.scanned, knn_results.total, leads, None
         source_anchors = {lead["node_id"]: lead.get("store_id") for lead in leads}
     hits: list[dict[str, Any]] = []
     for node, _score in nodes:
@@ -4331,7 +4360,7 @@ def _lcm_recall_summary_arm(
         }
         hit["expand_hint"] = _lcm_recall_summary_expand_hint(hit)
         hits.append(hit)
-    return hits, coverage, knn_results.scanned, knn_results.total, []
+    return hits, coverage, knn_results.scanned, knn_results.total, [], None
 
 
 def _lcm_recall_chunk_arm(
@@ -4413,7 +4442,13 @@ def _lcm_recall_rerank(
     the true top-N rather than the raw RRF order (RERANK-1). Any failure (no
     provider, non-voyage, network, deadline) skips silently back to the incoming
     order with a ``skipped: <reason>`` status. Privacy-policy failures remain
-    loud, matching the cloud query-embedding path.
+    loud, matching the cloud query-embedding path: a refused query, a policy
+    revision mismatch and any dispatch-time validation failure raise (#370).
+
+    One exception (#3122): when the residual detector refuses a candidate
+    snippet's provider-bound copy, nothing is sent and the whole rerank is
+    skipped with a ``skipped: privacy-withheld candidate`` status, keeping the
+    incoming order. One refused candidate must not fail the whole recall.
     """
     if not bool(getattr(config, "rerank_enabled", False)):
         return ordered, "disabled", []
@@ -4432,15 +4467,30 @@ def _lcm_recall_rerank(
     if embedding_provider_requires_privacy(
         str(getattr(provider, "provider_id", "") or "")
     ):
+        # A refused query raises here, before any candidate is prepared.
         outbound_query, privacy_revision, _changed = protect_embedding_text(
             outbound_query, config
         )
-        documents = [
-            protect_embedding_text(
-                document, config, expected_revision=privacy_revision
-            )[0]
-            for document in documents
-        ]
+        protected_documents: list[str] = []
+        withheld = 0
+        for document in documents:
+            # Catch only the per-candidate residual refusal (#3122). A revision
+            # mismatch raises the base class and stays loud (#370).
+            try:
+                protected_documents.append(
+                    protect_embedding_text(
+                        document, config, expected_revision=privacy_revision
+                    )[0]
+                )
+            except EmbeddingPrivacyResidualRefused:
+                withheld += 1
+        if withheld:
+            return (
+                ordered,
+                f"skipped: privacy-withheld candidate ({withheld} of {len(head)})",
+                [],
+            )
+        documents = protected_documents
 
     def invoke() -> list[tuple[int, float]]:
         if privacy_revision is not None:
@@ -5284,7 +5334,7 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
     # relevance through the source messages, so the nodes themselves are surfaced
     # here as non-evidence drill-down leads instead of as hits.
     summary_leads: list[dict[str, Any]] = []
-    coverage: dict[str, str] = {}
+    coverage: dict[str, Any] = {}
     degraded_reasons: list[str] = (["cpu_limited"] if cpu_limited else []) + local_fallback_reasons
     embedding_query_metrics: list[dict[str, Any]] = []
     timed_out = False
@@ -5383,6 +5433,7 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
             served_fts_index = getattr(hits, "fts_index", "plain")
             arm_hits["fts"] = hits
             coverage["fts"] = "ok"
+            coverage.update(getattr(hits, "term_disclosure", {}))
 
     if run_fts:
         _run_fts_arm()
@@ -5540,7 +5591,7 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
                     if reason:
                         degraded_reasons.append(reason)
                     try:
-                        hits, cov, scanned, total, summary_leads = _lcm_recall_summary_arm(
+                        hits, cov, scanned, total, summary_leads, empty_reason = _lcm_recall_summary_arm(
                             engine,
                             query_vector=query_vector,
                             provider=provider,
@@ -5556,6 +5607,7 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
                         coverage["summary"] = cov
                         if cov == "none":
                             degraded_reasons.append("summary vectors are unavailable")
+                        if cov == "none" or empty_reason == "no_summaries_in_scope":
                             summary_fts_fallback = not run_fts and run_summary
                         elif cov == "bounded":
                             degraded_reasons.append(
@@ -6477,6 +6529,53 @@ def _lcm_status_embeddings(engine) -> dict[str, Any]:
     return result
 
 
+def _lcm_status_config(engine) -> dict[str, Any]:
+    return {
+        "fresh_tail_count": engine._config.fresh_tail_count,
+        "fresh_tail_max_tokens": engine._config.fresh_tail_max_tokens,
+        "leaf_chunk_tokens": engine._config.leaf_chunk_tokens,
+        "recall_delivery_unit": getattr(engine._config, "recall_delivery_unit", "hits"),
+        "leaf_target_ratio": getattr(
+            engine._config, "leaf_target_ratio", LCMConfig.leaf_target_ratio
+        ),
+        "leaf_target_min_tokens": getattr(
+            engine._config, "leaf_target_min_tokens", LCMConfig.leaf_target_min_tokens
+        ),
+        "leaf_target_max_tokens": getattr(
+            engine._config, "leaf_target_max_tokens", LCMConfig.leaf_target_max_tokens
+        ),
+        "stub_first_exit_target_ratio": getattr(
+            engine._config, "stub_first_exit_target_ratio", LCMConfig.stub_first_exit_target_ratio
+        ),
+        "dynamic_leaf_chunk_enabled": engine._config.dynamic_leaf_chunk_enabled,
+        "dynamic_leaf_chunk_max": engine._config.dynamic_leaf_chunk_max,
+        "cache_friendly_condensation_enabled": engine._config.cache_friendly_condensation_enabled,
+        "cache_friendly_min_debt_groups": engine._config.cache_friendly_min_debt_groups,
+        "deferred_maintenance_enabled": engine._config.deferred_maintenance_enabled,
+        "deferred_maintenance_max_passes": engine._config.deferred_maintenance_max_passes,
+        "critical_budget_pressure_ratio": engine._config.critical_budget_pressure_ratio,
+        "threshold_full_sweep_enabled": engine._config.threshold_full_sweep_enabled,
+        "depth_target_ratio": engine._config.depth_target_ratio,
+        "summary_prefix_target_tokens": engine._config.summary_prefix_target_tokens,
+        "summary_prefix_target_ratio": engine._config.summary_prefix_target_ratio,
+        "threshold_full_sweep_max_passes": 12,
+        "threshold_full_sweep_max_seconds": engine._foreground_budget_seconds()[1],
+        "foreground_soft_seconds": engine._foreground_budget_seconds()[0],
+        "context_threshold": engine._config.context_threshold,
+        "max_depth": engine._config.incremental_max_depth,
+        "condensation_fanin": engine._config.condensation_fanin,
+        "summary_model": engine._config.summary_model or "(auxiliary)",
+        "summary_reasoning_effort": engine._config.summary_reasoning_effort or "(task default)",
+        "summary_timeout_ms": engine._config.summary_timeout_ms,
+        "summary_prompt_version": getattr(engine._config, "summary_prompt_version", 1),
+        "summary_spend_max_calls": engine._config.summary_spend_max_calls,
+        "summary_spend_window_seconds": engine._config.summary_spend_window_seconds,
+        "summary_spend_backoff_seconds": engine._config.summary_spend_backoff_seconds,
+        "expansion_model": engine._config.expansion_model or "(summary model)",
+        "expansion_reasoning_effort": engine._config.expansion_reasoning_effort or "(task default)",
+    }
+
+
 def lcm_status(args: Dict[str, Any], **kwargs) -> str:
     """Quick health overview of the LCM engine for the current session."""
     from .tokens import token_counter_status
@@ -6506,6 +6605,8 @@ def lcm_status(args: Dict[str, Any], **kwargs) -> str:
             "identity_migration": getattr(engine, "identity_migration", None),
             **inactive_payload,
             "embeddings": _lcm_status_embeddings(engine),
+            "config": _lcm_status_config(engine),
+            "config_sources": dict(getattr(engine._config, "config_sources", {}) or {}),
         })
 
     # Store stats
@@ -6587,50 +6688,7 @@ def lcm_status(args: Dict[str, Any], **kwargs) -> str:
                 f"d{depth}": info for depth, info in sorted(depths.items())
             },
         },
-        "config": {
-            "fresh_tail_count": engine._config.fresh_tail_count,
-            "fresh_tail_max_tokens": engine._config.fresh_tail_max_tokens,
-            "leaf_chunk_tokens": engine._config.leaf_chunk_tokens,
-            "recall_delivery_unit": getattr(engine._config, "recall_delivery_unit", "hits"),
-            "leaf_target_ratio": getattr(
-                engine._config, "leaf_target_ratio", LCMConfig.leaf_target_ratio
-            ),
-            "leaf_target_min_tokens": getattr(
-                engine._config, "leaf_target_min_tokens", LCMConfig.leaf_target_min_tokens
-            ),
-            "leaf_target_max_tokens": getattr(
-                engine._config, "leaf_target_max_tokens", LCMConfig.leaf_target_max_tokens
-            ),
-            "stub_first_exit_target_ratio": getattr(
-                engine._config, "stub_first_exit_target_ratio", LCMConfig.stub_first_exit_target_ratio
-            ),
-            "dynamic_leaf_chunk_enabled": engine._config.dynamic_leaf_chunk_enabled,
-            "dynamic_leaf_chunk_max": engine._config.dynamic_leaf_chunk_max,
-            "cache_friendly_condensation_enabled": engine._config.cache_friendly_condensation_enabled,
-            "cache_friendly_min_debt_groups": engine._config.cache_friendly_min_debt_groups,
-            "deferred_maintenance_enabled": engine._config.deferred_maintenance_enabled,
-            "deferred_maintenance_max_passes": engine._config.deferred_maintenance_max_passes,
-            "critical_budget_pressure_ratio": engine._config.critical_budget_pressure_ratio,
-            "threshold_full_sweep_enabled": engine._config.threshold_full_sweep_enabled,
-            "depth_target_ratio": engine._config.depth_target_ratio,
-            "summary_prefix_target_tokens": engine._config.summary_prefix_target_tokens,
-            "summary_prefix_target_ratio": engine._config.summary_prefix_target_ratio,
-            "threshold_full_sweep_max_passes": 12,
-            "threshold_full_sweep_max_seconds": engine._foreground_budget_seconds()[1],
-            "foreground_soft_seconds": engine._foreground_budget_seconds()[0],
-            "context_threshold": engine._config.context_threshold,
-            "max_depth": engine._config.incremental_max_depth,
-            "condensation_fanin": engine._config.condensation_fanin,
-            "summary_model": engine._config.summary_model or "(auxiliary)",
-            "summary_reasoning_effort": engine._config.summary_reasoning_effort or "(task default)",
-            "summary_timeout_ms": engine._config.summary_timeout_ms,
-            "summary_prompt_version": getattr(engine._config, "summary_prompt_version", 1),
-            "summary_spend_max_calls": engine._config.summary_spend_max_calls,
-            "summary_spend_window_seconds": engine._config.summary_spend_window_seconds,
-            "summary_spend_backoff_seconds": engine._config.summary_spend_backoff_seconds,
-            "expansion_model": engine._config.expansion_model or "(summary model)",
-            "expansion_reasoning_effort": engine._config.expansion_reasoning_effort or "(task default)",
-        },
+        "config": _lcm_status_config(engine),
         "proactive_recall": {
             "enabled": bool(getattr(engine._config, "proactive_recall_enabled", False)),
             "min_score": getattr(engine._config, "proactive_recall_min_score", 0.0),
@@ -7080,12 +7138,25 @@ def lcm_doctor(args: Dict[str, Any], **kwargs) -> str:
     if engine.context_length > 0:
         used_tokens = max(int(engine.last_prompt_tokens or 0), int(getattr(engine, "_last_gate_tokens", 0) or 0))
         usage_pct = round(used_tokens / engine.context_length * 100, 1) if engine.context_length else 0
-        runtime_threshold = float(getattr(engine, "context_threshold", c.context_threshold))
-        threshold_pct = round(runtime_threshold * 100, 1)
+        trigger = getattr(engine, "threshold_tokens", 0) or 0
+        if trigger > 0:
+            trigger = engine._effective_threshold_tokens(trigger)  # an assembly cap below a fixed limit fires first
+            threshold_pct = trigger / engine.context_length * 100
+            below_trigger = used_tokens < trigger
+            detail = (f"{usage_pct:.1f}% used ({used_tokens:,} tokens), compaction triggers at "
+                      f"{trigger:,} tokens ({threshold_pct:.1f}% of the context window)")
+            if trigger >= engine.context_length:
+                below_trigger = False
+                detail += "; set the limit below the window, or the window fills before compaction starts"
+        else:
+            runtime_threshold = float(getattr(engine, "context_threshold", c.context_threshold))
+            threshold_pct = round(runtime_threshold * 100, 1)
+            below_trigger = usage_pct < threshold_pct
+            detail = f"{usage_pct}% used, compaction triggers at {threshold_pct}%"
         checks.append({
             "check": "context_pressure",
-            "status": "pass" if usage_pct < threshold_pct else "warn",
-            "detail": f"{usage_pct}% used, compaction triggers at {threshold_pct}%",
+            "status": "pass" if below_trigger else "warn",
+            "detail": detail,
         })
 
     # #1162: expose the same survival-fit counter (including last_cause) as /lcm doctor.

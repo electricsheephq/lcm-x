@@ -74,7 +74,7 @@ def corpus(tmp_path, monkeypatch):
     monkeypatch.setattr(tools, "_resolve_recall_chunk_provider", lambda *a, **kw: provider)
     monkeypatch.setattr(tools, "_lcm_grep_embed_query", lambda *a, **kw: [1.0, 0.0])
     monkeypatch.setattr(tools, "_lcm_recall_summary_arm", lambda *a, **kw: (
-        deepcopy(summaries), "full", len(summaries), len(summaries), [],
+        deepcopy(summaries), "full", len(summaries), len(summaries), [], None,
     ))
     monkeypatch.setattr(tools, "_lcm_recall_chunk_arm", lambda *a, **kw: (
         deepcopy(chunks), "full", len(chunks), len(chunks),

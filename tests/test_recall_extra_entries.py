@@ -150,6 +150,7 @@ def test_window_uses_hit_span_and_not_alternate(length, span):
     )["content"]
 
 
+@pytest.mark.usefixtures("fixed_sqlite")  # no connection may open here, not even for a checkpoint (#1085)
 @pytest.mark.parametrize("missing", [False, True])
 def test_summary_and_missing_row_fallback_without_dag(recall_engine, missing, monkeypatch):
     d = make_delivery((80,) * 3)

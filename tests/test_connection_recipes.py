@@ -23,6 +23,8 @@ from hermes_lcm.store import MessageStore
 from hermes_lcm.trajectory_store import CorpusIdentity, TrajectoryStore
 from hermes_lcm.vector_store import VectorStore
 
+pytestmark = pytest.mark.usefixtures("fixed_sqlite")  # the golden holds the statements for a fixed SQLite (#1085)
+
 
 CORE_CASES = ("store", "dag")
 WRITABLE_CASES = ("trajectory", "assertion", "rollup", "query_view", "lifecycle", "vector", *CORE_CASES)

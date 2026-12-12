@@ -68,7 +68,7 @@ def host_clearing(kit, reconcile):
     }}
 
 
-def restart_view(kit, view, *, shape_name, screenshot_turns=(), form="kit"):
+def restart_view(kit, view, *, shape_name, screenshot_turns=(), form="kit", id_mode=None):
     if form == "unchanged":
         reloaded = copy.deepcopy(view)
     elif form == "stamped-cleared":
@@ -89,6 +89,8 @@ def restart_view(kit, view, *, shape_name, screenshot_turns=(), form="kit"):
             if replay == "durable text":
                 # Hermes's _durable_content projects each image to this marker.
                 row["content"] = f"{SCREENSHOT_CAPTION}\n[screenshot]"
+                if id_mode and id_mode.endswith("-fresh") and not row["message_uid"].endswith("-text"):
+                    row["message_uid"] += "-text"
         forms.append({"turn": screenshot_ids[call_id], "call_id": call_id, "form": replay})
     if screenshot_turns == SCREENSHOT_TURNS and not any(
         item["form"] == SCREENSHOT_REPLAY[shape_name] for item in forms
@@ -97,7 +99,7 @@ def restart_view(kit, view, *, shape_name, screenshot_turns=(), form="kit"):
     return reloaded, forms
 
 
-def turns(kit, count, *, screenshot_turns=(), screenshot_chars=SCREENSHOT_CHARS, same_reply=False):
+def turns(kit, count, *, screenshot_turns=(), screenshot_chars=SCREENSHOT_CHARS, same_reply=False, id_mode=None):
     rng = random.Random(kit["seed"] + 2_000)
     for number in range(1, count + 1):
         stamp = kit["start_epoch"] + 200_000 + 30 * number
@@ -107,6 +109,9 @@ def turns(kit, count, *, screenshot_turns=(), screenshot_chars=SCREENSHOT_CHARS,
         pairs = small_pairs(rng, f"turn-{number}", TURN_PAIRS, stamp + 1)
         if number in screenshot_turns:
             screenshot_reply(pairs, screenshot_chars)
+        if id_mode:
+            for index, row in enumerate([user, *pairs, reply]):
+                row["message_uid"] = f"quick-card-{number}-{index}"
         yield user, [*pairs, reply]
 
 

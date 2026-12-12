@@ -1,5 +1,6 @@
 """#1916: config values agree with YAML even on minimal Hermes installs."""
 
+import math
 from types import SimpleNamespace
 
 import pytest
@@ -48,6 +49,8 @@ def _typed(value):
     elif isinstance(value, list):
         value = [_typed(item) for item in value]
     else:
+        if isinstance(value, float) and math.isnan(value):
+            return "float", "nan"
         return type(value).__name__, value
     return kind, value
 
@@ -248,3 +251,42 @@ def test_quotes_only_at_scalar_boundaries(yaml_config, selected_loader, text, ex
     except ImportError:
         return
     assert _typed(expected) == _typed(yaml.safe_load(text))
+
+
+@pytest.mark.parametrize("text,expected", [
+    ("v: .inf\n", {"v": math.inf}),
+    ("v: +.inf\n", {"v": math.inf}),
+    ("v: -.inf\n", {"v": -math.inf}),
+    ("v: .Inf # unlimited\n", {"v": math.inf}),
+    ("v: +.INF\n", {"v": math.inf}),
+    ("v: -.INF\n", {"v": -math.inf}),
+    ("v: .nan\n", {"v": math.nan}),
+    ("v: .NaN\n", {"v": math.nan}),
+    ("v: .NAN\n", {"v": math.nan}),
+    ("v: .iNf\n", {"v": ".iNf"}),
+    ("v: .nAn\n", {"v": ".nAn"}),
+    ("v: -.nan\n", {"v": "-.nan"}),
+    ("v: +.nan\n", {"v": "+.nan"}),
+    ('v: ".inf"\n', {"v": ".inf"}),
+    ("v: '.nan'\n", {"v": ".nan"}),
+    ('items: [.inf, -.Inf, .NAN, ".inf"]\n', {"items": [math.inf, -math.inf, math.nan, ".inf"]}),
+])
+def test_yaml_special_float_loader_parity(yaml_config, selected_loader, text, expected):
+    yaml_config.write_text(text)
+    assert _typed(config._load_hermes_config_yaml(yaml_config)) == _typed(expected)
+    try:
+        import yaml
+    except ImportError:
+        return
+    assert _typed(expected) == _typed(yaml.safe_load(text))
+
+
+@pytest.mark.parametrize("token", [".inf", "+.inf", ".Inf", ".INF", "-.inf", ".nan", ".NaN"])
+def test_context_timeout_special_float_parity(tmp_path, monkeypatch, selected_loader, token):
+    (tmp_path / "config.yaml").write_text(f"compression:\n  context_timeout_seconds: {token}\n")
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.setattr(config, "_hermes_config_path", lambda: tmp_path / "config.yaml")
+    assert config._hermes_context_timeout_seconds_with_source() == (
+        0.0, "config_yaml:compression.context_timeout_seconds"
+    )
+    assert config.LCMConfig.from_env().hermes_context_timeout_seconds == 0.0

@@ -147,7 +147,7 @@ def test_a_held_write_lock_is_attributed_to_the_slow_statement(tmp_path, summari
         assert "user turn" not in line and "alpha" not in line  # a template and figures, never content
         # The timing wrapper is gone once the phase ends.
         for part in (engine._store, engine._dag, engine._lifecycle):
-            assert type(part._conn) is sqlite3.Connection
+            assert isinstance(part._conn, sqlite3.Connection)
     finally:
         engine.shutdown()
 
@@ -160,7 +160,7 @@ def test_a_pre_leaf_phase_inside_the_bound_logs_nothing(tmp_path, summaries, cap
         with caplog.at_level(logging.WARNING, logger="hermes_lcm"):
             engine.compress([*view, *_turn("N1", 100.0)], current_tokens=engine.threshold_tokens + 1)
         assert summaries and _lines(caplog) == []
-        assert type(engine._store._conn) is sqlite3.Connection
+        assert isinstance(engine._store._conn, sqlite3.Connection)
     finally:
         engine.shutdown()
 
@@ -216,7 +216,7 @@ def test_an_ingest_that_raises_on_the_lock_still_records_its_span(tmp_path, summ
         assert re.search(r"slow_sql=1/1\.\ds", line), line
         assert _seconds(line, "ingest") >= 1.0 and _seconds(line, "pre_loop") >= _seconds(line, "ingest"), line
         assert _seconds(line, "unaccounted") >= 0.0
-        assert type(engine._store._conn) is sqlite3.Connection
+        assert isinstance(engine._store._conn, sqlite3.Connection)
     finally:
         engine.shutdown()
 
