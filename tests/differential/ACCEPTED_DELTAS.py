@@ -88,9 +88,10 @@ ACCEPTED_DELTAS.append(AcceptedDelta(
 
 def i3448_fits_after_a_rejection(case, ga, cand, failure):
     """#3448: only without a summary model, where every request GA ends over the window ends inside it, at half or more."""
+    if case.get("summarizer") != "outage" or not ga["calls"]:  # some cases name no summary model
+        return False
     window = case["window"]
-    return (case["summarizer"] == "outage" and bool(ga["calls"])
-            and all(a["tokens"] > window >= b["tokens"] >= window // 2 for a, b in zip(ga["calls"], cand["calls"], strict=True))
+    return (all(a["tokens"] > window >= b["tokens"] >= window // 2 for a, b in zip(ga["calls"], cand["calls"], strict=True))
             and not set(cand["produced"]) - set(cand["stored"]))
 
 
