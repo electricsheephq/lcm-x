@@ -140,6 +140,16 @@ class EmbeddingPrivacyPolicyError(RuntimeError):
     """Cloud embedding input cannot be proven safe under the active policy."""
 
 
+class EmbeddingPrivacyResidualRefused(EmbeddingPrivacyPolicyError):
+    """The residual detector refused one text's provider-bound copy (#3122).
+
+    A content outcome for that one text, not a policy fault: the policy is valid
+    and the text is simply never sent. Only ``protect_embedding_text`` raises
+    it. Whether to go on without that text is the caller's decision; existing
+    ``except EmbeddingPrivacyPolicyError`` sites still match it.
+    """
+
+
 class EmbeddingIdentityStaleError(EmbeddingPrivacyPolicyError):
     """The configured cloud privacy revision has no matching active vector identity (re-register with warmup)."""
 
