@@ -92,6 +92,7 @@ jobs:
             summary_input_clip.py
             summary_outcome.py
             summary_prefix.py
+            summary_stamps.py
             survival_codec.py
             survival_fit.py
             tokens.py

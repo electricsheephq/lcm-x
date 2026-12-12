@@ -20,6 +20,28 @@ are overwritten on each run. `--seed` selects the deployment IDs.
 | L | Local date as inclusive zoned bounds | `lcm_grep`, `lcm_recall` |
 | S | User time-zone setting, tracked in issue #3280 | Pending |
 
+The cell guards against time-zone configuration fields that would require
+an arm S design decision. It exempts only `summary_time_zone` because that
+setting formats summary stamps, the coverage line and the date audit. Setting
+`LCM_SUMMARY_TIME_ZONE`, `LCM_SUMMARY_INPUT_STAMPS` or
+`LCM_SUMMARY_COVERAGE_LINE` can change a normal run. The JSON and Markdown
+reports record the three values passed to the engines.
+The tests compare an unset zone with `Asia/Tokyo` at defaults and with stamps
+and the coverage line enabled. Both check failures, pending cells, build
+identities and role counts, cell identities and reference limits and truncation.
+They also compare the verdict, which uses summary flags, and replay results,
+which include outcomes for the replay cells. The day windows come from the
+fixture's zone and UTC. The evidence comes from the raw rows, the by-day
+tool's `served`, `reasons` and `coverage` fields, which show how a rollup or
+fallback served the answer. At defaults every arm's outcome is evidence too.
+Reference node IDs, per-arm summary lists and the listed summary diagnostics
+vary even between identical runs, including before the summary zone existed.
+With stamps and the coverage line enabled, a zone with an offset makes stored
+summaries a few characters longer. This changes how near-identical summaries
+rank in the capped reference lists and adds a merge in one synthetic store, so
+the tests omit individual arm outcomes in that comparison. Arm S is still
+unbuilt pending a design decision.
+
 The recent tool is also run with rollups off. The report records whether a
 ready rollup or fallback served each answer, along with any reported fallback
 reason. If the result includes textless raw handles, the cell reads the

@@ -12,6 +12,7 @@ import os
 import sys
 import threading
 import time
+from unittest.mock import Mock
 
 import pytest
 
@@ -19,6 +20,7 @@ import hermes_lcm.escalation as escalation
 import hermes_lcm.leaf_prep as leaf_prep
 import hermes_lcm.survival_fit as survival_fit
 import hermes_lcm.tokens as tokens
+from hermes_lcm.compaction import select_oldest_leaf_chunk
 from hermes_lcm.config import LCMConfig
 from hermes_lcm.dag import SummaryNode
 from hermes_lcm.engine import LCMEngine
@@ -251,6 +253,29 @@ def test_prepared_leaves_publish_at_the_crossing_with_no_model_call(
     assert _frontier(engine) == leaves[-1][-1]
     status = engine.get_status()["background_leaf_prep"]
     assert status["promoted"] == len(leaves) and status["prepared"] == prepared
+
+
+def test_stamped_worker_leaf_promotes_without_another_call(tmp_path, provider, _isolated):
+    instance = _engine(tmp_path, summary_input_stamps=True, summary_prompt_version=5)
+    view = [
+        {"role": "user" if i % 4 == 0 else "assistant", "content": f"entry {i} " + " evidence" * (36 + (i % 5) * 54)}
+        for i in range(220)
+    ]
+    try:
+        _turn_end(instance, view, tokens_now=instance.threshold_tokens + 1)
+        stored = instance._store.get_session_messages("S")
+        chain = leaf_prep.ready_chain(instance._store.db_path, "conv", 0)
+        first = chain[0].covered_store_ids
+        base_count = len(select_oldest_leaf_chunk(view[:-2], CHUNK))
+        assert len(first) < base_count
+        calls = len(provider.calls)
+        instance.compress(view, current_tokens=instance.threshold_tokens + 1)
+        assert tuple(_leaf_sources(instance)[0]) == first
+        assert instance._store.get_session_messages("S") == stored
+        assert _isolated.counters["promoted"] > 0
+        assert len(provider.calls) == calls and provider.on("MainThread") == 0
+    finally:
+        instance.shutdown()
 
 
 def _prepared(engine, _isolated, view) -> list:
@@ -820,6 +845,45 @@ def test_worker_job_runs_in_the_enqueue_time_context(engine, provider, _isolated
     assert seen and set(seen) == {("lcm-leaf-prep", "profile-a")}
 
 
+def test_stamps_add_no_queries_or_history_walk_at_enqueue(engine, monkeypatch, _isolated):
+    class CountedHistory(list):
+        walks = 0
+
+        def __iter__(self):
+            self.walks += 1
+            return super().__iter__()
+
+    view = _crossing_view(engine)
+    view[1]["content"] += "\n\nAppended request."
+    engine.ingest(view)
+    engine.last_prompt_tokens = engine.threshold_tokens + 1
+    enqueue = Mock(return_value=True)
+    mapping = Mock(wraps=engine._get_store_id_map_for_messages)
+    bases = Mock(wraps=engine._with_merge_append_bases)
+    monkeypatch.setattr(_isolated, "enqueue", enqueue)
+    monkeypatch.setattr(engine, "_get_store_id_map_for_messages", mapping)
+    monkeypatch.setattr(engine, "_with_merge_append_bases", bases)
+
+    def capture(stamps_on):
+        engine._config.summary_input_stamps = stamps_on
+        history = CountedHistory(view)
+        statements = []
+        engine._store.connection.set_trace_callback(statements.append)
+        try:
+            assert leaf_prep.enqueue_after_turn(engine, history)
+        finally:
+            engine._store.connection.set_trace_callback(None)
+        return history.walks, statements
+
+    legacy = capture(False)
+    stamped = capture(True)
+    assert stamped == legacy
+    assert legacy[0] == 1
+    assert enqueue.call_count == 2
+    mapping.assert_not_called()
+    bases.assert_not_called()
+
+
 def test_post_llm_call_hook_enqueues_after_ingest_and_skips_interrupted_turns(
     tmp_path, monkeypatch, provider, _isolated
 ):
@@ -911,6 +975,40 @@ def test_levels_turn_off_on_small_windows_and_low_thresholds():
         leaf_prep.levels(24_000, 60_000, 2_000) is None
     )  # P = 0.25 x window <= 0.30 x window
     assert leaf_prep.levels(204_000, 272_000, 24_000) == (163_200, 156_000)
+
+
+
+def test_prepare_advances_to_the_end_of_a_merge_append_pair(tmp_path, provider):
+    from hermes_lcm.compaction import select_oldest_leaf_chunk
+
+    original = " evidence" * 800
+    merged = original + "\n\nAdded detail."
+    view = [
+        {"role": "user", "content": original},
+        {"role": "user", "content": merged},
+        {"role": "user", "content": "Fresh request."},
+        {"role": "assistant", "content": "Fresh reply."},
+    ]
+    instance = _engine(tmp_path, summary_input_stamps=True)
+    try:
+        # The candidate pair is the whole prefix before the fresh tail. Each
+        # row fits by itself, so the natural cut leaves the merged row behind.
+        assert tokens.count_message_tokens(view[1]) < CHUNK
+        assert select_oldest_leaf_chunk(view[:2], CHUNK) == view[:1]
+        _turn_end(instance, view, tokens_now=instance.threshold_tokens)
+        stored = instance._store.get_batch([1, 2])
+        assert [stored[row_id]["content"] for row_id in (1, 2)] == [original, merged]
+
+        chain = leaf_prep.ready_chain(instance._store.db_path, "conv", 0)
+        covered = sum(len(leaf.covered_store_ids) for leaf in chain)
+        # Measured with the same fixture executing _LeafPrep._prepare_on
+        # from git show 9695137df:leaf_prep.py.
+        base_covered = 1
+        print(f"merge-append rows covered: candidate={covered}, base={base_covered}")
+        assert covered >= base_covered
+        assert [leaf.covered_store_ids for leaf in chain] == [(1, 2)]
+    finally:
+        instance.shutdown()
 
 
 def test_small_window_prepares_nothing(tmp_path, provider, _isolated):
@@ -1418,3 +1516,69 @@ def test_r5_reconcile_metadata_change_does_not_rewrite_prepared_rows(
     assert engine._message_replay_identity(changed[index]) != (
         engine._message_replay_identity(before[index], stored_row=True)
     )
+
+
+def test_worker_rescues_merge_append_as_one_unit(tmp_path, monkeypatch, capsys):
+    from hermes_lcm import engine as engine_module
+
+    requests = []
+
+    def summarize(**kwargs):
+        requests.append(kwargs["text"])
+        if len(requests) == 1:
+            kwargs["provenance"]["context_length_error"] = True
+            return "Shortened.", 3
+        return SUMMARY, 1
+
+    monkeypatch.setattr(engine_module, "summarize_with_escalation", summarize)
+    instance = _engine(tmp_path, window=200_000, leaf_chunk_tokens=24_000, summary_input_stamps=True)
+    # Each four-character repeat is one cl100k token. The pair exceeds the
+    # 8,000-token rescue floor, and the separate row fills the worker backlog
+    # without fitting in the initial leaf.
+    original = " box" * 5_000
+    view = [
+        {"role": "user", "content": original},
+        {"role": "user", "content": original + "\n\nAdded detail."},
+        {"role": "user", "content": " red" * 18_000},
+        {"role": "user", "content": "Fresh request."},
+        {"role": "assistant", "content": "Fresh reply."},
+    ]
+    try:
+        _turn_end(instance, view, tokens_now=instance.threshold_tokens)
+        chain = leaf_prep.ready_chain(instance._store.db_path, "conv", 0)
+        covered = [leaf.covered_store_ids for leaf in chain]
+        request_rows = [text.count(" · USER]: ") for text in requests]
+        with capsys.disabled():
+            print(f"worker refusal: request rows={request_rows}, prepared={covered}")
+        assert request_rows[:2] == [2, 2]
+        assert tokens.count_tokens(requests[1]) < tokens.count_tokens(requests[0])
+        assert covered[0] == (1, 2)
+    finally:
+        instance.shutdown()
+
+
+def test_worker_small_leaf_retry_prepares_both_merge_rows(tmp_path, monkeypatch, capsys):
+    from tests.test_summary_input_stamps import _capture_leaf_requests
+
+    requests = _capture_leaf_requests(monkeypatch, limit=2_500)
+    instance = _engine(tmp_path, summary_input_stamps=True)
+    original = " evidence" * 500
+    view = [
+        {"role": "user", "content": original},
+        {"role": "user", "content": original + "\n\nAdded detail."},
+        {"role": "user", "content": "separate " * 500},
+        {"role": "user", "content": "Fresh request."},
+        {"role": "assistant", "content": "Fresh reply."},
+    ]
+    try:
+        _turn_end(instance, view, tokens_now=instance.threshold_tokens)
+        chain = leaf_prep.ready_chain(instance._store.db_path, "conv", 0)
+        covered = [leaf.covered_store_ids for leaf in chain]
+        request_sizes = list(map(tokens.count_messages_tokens, requests))
+        with capsys.disabled():
+            print(f"worker 2500-token refusal: requests={request_sizes}, prepared={covered}")
+        assert covered[:2] == [(1,), (2,)]
+        assert request_sizes[0] > 2_500
+        assert all(size <= 2_500 for size in request_sizes[-2:])
+    finally:
+        instance.shutdown()

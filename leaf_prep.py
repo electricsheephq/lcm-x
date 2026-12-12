@@ -9,9 +9,9 @@ summariser with that snapshot, its own breaker keys (``prep:``), its own spend g
 Stored preserved context can appear inside a leaf. At a leaf head the worker stops and lets the foreground decide.
 
 Prepared leaves live in a bounded in-memory cache. At the crossing, compress() promotes the longest chain that
-starts at the durable frontier through the fenced publication, re-checking each leaf's coverage digest and route
-fingerprint inside the publication transaction; a rejected leaf ends the chain and the foreground path runs as
-before. A restart, a shutdown or a storage rebind loses the cache; nothing durable is written off-turn.
+starts at the durable frontier through the fenced publication, re-checking each leaf's coverage digest, route
+fingerprint and any stamp times and sender tags inside the publication transaction; a rejected leaf ends the chain and the foreground
+path runs as before. A restart, a shutdown or a storage rebind loses the cache; nothing durable is written off-turn.
 """
 
 from __future__ import annotations
@@ -27,7 +27,7 @@ import sqlite3
 import threading
 import time
 from collections import Counter, OrderedDict
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -42,6 +42,10 @@ from .ingest_protection import (
 )
 from .sidecar_ingest import SIDECAR_SESSION_PREFIX
 from .summary_attempt import is_summary_quota_error
+from .summary_stamps import (
+    DateAudit, SenderOrigins, TimeStamp, UserOriginTags, merge_append_source_ids,
+    stamped_leaf_cost, stamped_leaf_transcript_cap, user_origin_flags, user_origin_snapshot, warn_summary_annotation,
+)
 from .tokens import count_messages_tokens, count_tokens
 
 logger = logging.getLogger(__name__)
@@ -51,6 +55,8 @@ REJECT_REASONS = (
     "binding_changed",
     "coverage_digest_mismatch",
     "route_fingerprint_mismatch",
+    "origin_changed",
+    "stamps_changed",
     "host_unit_split",
     "fence_conflict",
     "stale_evicted",
@@ -96,6 +102,14 @@ class PreparedLeaf:
     @property
     def covered_end(self) -> int:
         return max(self.start_frontier, max(self.covered_store_ids))
+
+
+@dataclass(frozen=True)
+class _AnnotatedPreparedLeaf(PreparedLeaf):
+    date_audit: DateAudit | None = field(kw_only=True, default=None)
+    user_origins: UserOriginTags = field(kw_only=True, default=())
+    stamp_times: tuple[TimeStamp, ...] | None = field(kw_only=True, default=None)
+    promotion_user_groups: dict[int, tuple[int, ...]] | None = field(kw_only=True, default=None)
 
 
 @dataclass(frozen=True)
@@ -173,6 +187,10 @@ def route_fingerprint(config) -> str:
             "sensitive_patterns",
         )
     ]
+    if getattr(config, "summary_input_stamps", False):
+        values.extend((True, getattr(config, "summary_time_zone", "UTC")))
+    if getattr(config, "summary_coverage_line", False):
+        values.append("summary_coverage_line")
     payload = json.dumps(values, ensure_ascii=False, separators=(",", ":"), default=str)
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
@@ -198,10 +216,34 @@ def committed_coverage_digest(conn: sqlite3.Connection, store_ids) -> Optional[s
     return coverage_digest(rows)
 
 
-def working_leaf_chunk_tokens(config, context_length: int, raw_tokens: int) -> int:
+def committed_user_origins(
+    conn: sqlite3.Connection, user_groups: dict[int, tuple[int, ...]], origins: SenderOrigins,
+) -> UserOriginTags:
+    """Compute the current tag state for the same source groups the foreground would stamp."""
+    if not user_groups:
+        return ()
+    store_ids = sorted({source_id for ids in user_groups.values() for source_id in ids})
+    rows = conn.execute(
+        "SELECT m.store_id, m.role, m.sender_source FROM json_each(?) AS source CROSS JOIN messages AS m "
+        "WHERE m.store_id = source.value",
+        (json.dumps(store_ids),),
+    )
+    sender_ids, non_user_ids = set(), set()
+    for store_id, role, sender_source in rows:
+        if role != "user":
+            non_user_ids.add(store_id)
+        elif sender_source:
+            sender_ids.add(store_id)
+    flags = user_origin_flags(user_groups, sender_ids, non_user_ids, conn, origins)
+    return user_origin_snapshot(user_groups, flags)
+
+
+def working_leaf_chunk_tokens(config, context_length: int, raw_tokens: int, *, focus_topic=None) -> int:
     """The foreground's sweep chunk (compaction.py ``_working_leaf_chunk_tokens``) from a snapshot."""
     base = max(1, config.leaf_chunk_tokens)
     ctx_cap = max(1, int(context_length * 0.4)) if context_length >= 50_000 else None
+    if ctx_cap is not None and getattr(config, "summary_input_stamps", False):
+        ctx_cap = stamped_leaf_transcript_cap(config, ctx_cap, focus_topic=focus_topic)
     if ctx_cap is not None and base > ctx_cap:
         base = ctx_cap
     if not config.dynamic_leaf_chunk_enabled:
@@ -213,6 +255,14 @@ def working_leaf_chunk_tokens(config, context_length: int, raw_tokens: int) -> i
     while working < ceiling and raw_tokens > working * 2:
         working = min(ceiling, working * 2)
     return working
+
+
+def stamped_static_leaf_ceiling(config, context_cap: int | None, *, focus_topic=None) -> int:
+    """The one-pass static leaf ceiling shared by live compaction and preparation."""
+    ceiling = max(1, int(config.leaf_chunk_tokens), int(config.dynamic_leaf_chunk_max))
+    if context_cap is None:
+        return ceiling
+    return min(ceiling, stamped_leaf_transcript_cap(config, context_cap, focus_topic=focus_topic))
 
 
 _SUMMARY_SCAFFOLD = re.compile(
@@ -286,6 +336,19 @@ def host_unit_boundary(
     )
 
 
+def leaf_host_unit_end(position, end, limit, unit_end):
+    """Keep the budget's prefix at a host boundary, extending only the first unit."""
+    while end > position and not unit_end(end):
+        end -= 1
+    if end == position:
+        end += 1
+        while end < limit and not unit_end(end):
+            end += 1
+        if not unit_end(end):
+            return None
+    return end
+
+
 def levels(
     threshold_tokens: int, context_length: int, chunk_tokens: int, *,
     depth_target_ratio: float = 0.0,
@@ -311,6 +374,24 @@ def _decode_row(row) -> Dict[str, Any]:
     return MessageStore._row_to_dict(
         None, row
     )  # stateless decoder (store.py); no live store is touched
+
+
+def _stored_merge_append_bases(rows) -> dict[int, int]:
+    """Recognize plain adjacent user merge-appends in the worker's own row snapshot."""
+    bases = {}
+    for base, row in zip(rows, rows[1:]):
+        if base["role"] != "user" or row["role"] != "user":
+            continue
+        if base["session_id"] != row["session_id"]:
+            continue
+        earlier, merged = base.get("content"), row.get("content")
+        if not isinstance(earlier, str) or not isinstance(merged, str) or not earlier.strip():
+            continue
+        for prefix in (earlier, earlier.rstrip()):
+            if merged.startswith(prefix + "\n\n") and merged[len(prefix) + 2:].strip():
+                bases[row["store_id"]] = base["store_id"]
+                break
+    return bases
 
 
 def _summary_input(
@@ -805,7 +886,7 @@ class _LeafPrep:
                 self._count("prepared_merges")
 
     def _prepare_on(self, job: _Job, conn: sqlite3.Connection) -> None:
-        from .compaction import select_oldest_leaf_chunk
+        from .compaction import select_leaf_by_cost, select_oldest_leaf_chunk
         from .engine import (
             LeafPrepUnavailable,
             _is_retry_worthy_leaf_summary_error,
@@ -813,30 +894,50 @@ class _LeafPrep:
             _next_leaf_rescue_chunk_for,
             _primary_summary_route_for,
             _serialize_leaf_input,
+            stamped_rescue_budget,
             summarize_leaf_chunk_with_rescue,
         )
         from .escalation import summary_route_available
         from .head_copy import is_known_head_copy
+        from .summary_stamps import (
+            best_row_time,
+            leaf_policy_context,
+            origin_tags_enabled,
+            stamps_from_row_times,
+            summary_policy_context,
+            tag_user_stamps,
+        )
 
         config = job.config
         if not self._current(job, conn):
             return
-        raw = select_conversation_range(
-            conn,
-            _ROW_COLUMNS,
-            job.session_id,
-            job.conversation_id,
-            job.frontier,
-            None,
-            _SCAN_LIMIT,
-        )
+        use_origins = origin_tags_enabled(config)
+        origins = SenderOrigins(job.db_path, job.conversation_id) if use_origins else None
+
+        def read_rows(columns):
+            return select_conversation_range(
+                conn, columns, job.session_id, job.conversation_id, job.frontier, None, _SCAN_LIMIT,
+            )
+
+        if use_origins:
+            try:
+                raw = read_rows(_ROW_COLUMNS + ", sender_source")
+            except Exception as exc:
+                warn_summary_annotation("prepared leaf stamps", exc)
+                origins = None
+                raw = read_rows(_ROW_COLUMNS)
+        else:
+            raw = read_rows(_ROW_COLUMNS)
         if len(raw) >= _SCAN_LIMIT:
             return  # the newest rows (the fresh tail) were not read
         rows = [row for raw_row in raw if not is_known_head_copy(conn, row := _decode_row(raw_row))]
+        sender_ids = {row[0] for row in raw if row[3] == "user" and row[-1]} if origins is not None else set()
         following = {  # the next stored row, tail included: what the host could merge a chunk end with
             int(row["store_id"]): rows[index + 1] if index + 1 < len(rows) else None
             for index, row in enumerate(rows)
         }
+        merge_append_bases = _stored_merge_append_bases(rows) if config.summary_input_stamps else {}
+        stamp_rows = {row["store_id"]: row for row in rows} if config.summary_input_stamps else {}
         messages = _summary_input(rows, config, job.hermes_home, job.session_id)
         tail = resolve_fresh_tail_boundary(
             messages,
@@ -847,8 +948,30 @@ class _LeafPrep:
         anchors, rows, messages = self._eligible_prefix(conn, job, rows, messages)
         if not rows:
             return
+        stamp_groups, times, budget_stamps = {}, {}, {}
+        charges = None
+        if config.summary_input_stamps and (not use_origins or origins is not None):
+            try:
+                stamp_groups = {
+                    id(message): merge_append_source_ids(row["store_id"], merge_append_bases)
+                    for message, row in zip(messages, rows)
+                }
+                times = {
+                    source_id: best_row_time(stamp_rows[source_id].get("timestamp"),
+                                             stamp_rows[source_id].get("observed_at"))
+                    for source_id in {sid for ids in stamp_groups.values() for sid in ids}
+                }
+                budget_stamps = stamps_from_row_times(stamp_groups, times)
+            except Exception as exc:
+                warn_summary_annotation("prepared leaf stamps", exc)
+            else:
+                cost = stamped_leaf_cost(config, budget_stamps, reserve_user_tag=True)
+                charges = {id(message): cost(message) for message in messages}
+        raw_tokens = count_messages_tokens(messages) if charges is None else sum(charges.values())
+        sizing_config = replace(config, summary_input_stamps=False) if config.summary_input_stamps and charges is None else config
         chunk_tokens = working_leaf_chunk_tokens(
-            config, job.context_length, count_messages_tokens(messages)
+            sizing_config, job.context_length, raw_tokens,
+            **({"focus_topic": job.focus_topic} if charges is not None else {}),
         )
         bounds = levels(
             job.threshold_tokens, job.context_length, chunk_tokens,
@@ -892,24 +1015,55 @@ class _LeafPrep:
             if _is_stored_preserved_context(rows[position]):
                 return  # the foreground decides whether to exclude or cover a preserved row at the head
             remaining = messages[position:]
-            if count_messages_tokens(remaining) < chunk_tokens:
-                return  # never a partial chunk: the next turn brings more rows
-            end = position + len(select_oldest_leaf_chunk(remaining, chunk_tokens))
-
-            def unit_end(end: int) -> bool:
-                return host_unit_boundary(
-                    rows[end - 1], following.get(int(rows[end - 1]["store_id"]))
-                )
-
-            while end > position and not unit_end(end):  # back to a host-unit boundary,
-                end -= 1
-            if end == position:  # else forward to the next one inside the eligible rows
-                end = position + 1
-                while end < len(rows) and not unit_end(end):
-                    end += 1
-                if not unit_end(end):
+            if charges is None:
+                if count_messages_tokens(remaining) < chunk_tokens:
+                    return  # never a partial chunk: the next turn brings more rows
+                end = position + len(select_oldest_leaf_chunk(remaining, chunk_tokens))
+            else:
+                remaining_tokens = sum(charges[id(message)] for message in remaining)
+                working = working_leaf_chunk_tokens(config, job.context_length, remaining_tokens, focus_topic=job.focus_topic)
+                if remaining_tokens < working:
                     return
+                if not (config.dynamic_leaf_chunk_enabled or config.threshold_full_sweep_enabled):
+                    context_cap = int(job.context_length * 0.4) if job.context_length >= 50_000 else None
+                    working = stamped_static_leaf_ceiling(config, context_cap, focus_topic=job.focus_topic)
+                end = position + len(select_leaf_by_cost(remaining, working, lambda row: charges[id(row)]))
+
+            def starts_next_merge(previous, next_row):
+                return next_row is not None and merge_append_bases.get(next_row["store_id"]) == previous["store_id"]
+
+            def unit_end(end: int, *, keep_merge_pair: bool = True) -> bool:
+                previous = rows[end - 1]
+                previous_id = previous["store_id"]
+                next_row = following.get(previous_id)
+                if keep_merge_pair and starts_next_merge(previous, next_row):
+                    return False
+                return host_unit_boundary(previous, next_row)
+
+            end = leaf_host_unit_end(position, end, len(rows), unit_end)
+            if end is None:
+                return
             chunk = messages[position:end]
+            has_annotations = not config.summary_input_stamps or (charges is not None and budget_stamps)
+            policy_context = (
+                summary_policy_context(config, merge=False) if has_annotations and (not use_origins or origins) else ""
+            )
+            stamps = {}
+            source_groups = {}
+            if policy_context:
+                try:
+                    source_groups = {id(message): stamp_groups[id(message)] for message in chunk}
+                    stamps = {identity: budget_stamps[identity] for identity in source_groups}
+                    if origins is not None:
+                        groups = {id(message): source_groups[id(message)] for message in chunk
+                                  if message.get("role") == "user"}
+                        stamps = tag_user_stamps(stamps, groups, sender_ids, set(), conn, origins)
+                        policy_context = leaf_policy_context(policy_context, stamps)
+                except Exception as exc:
+                    warn_summary_annotation("prepared leaf stamps", exc)
+                    stamps = {}
+                    policy_context = ""
+
             # D-6: skip while the live route is open, the foreground guard is short or the own guard is spent
             if not summary_route_available(
                 config.summary_model,
@@ -927,37 +1081,46 @@ class _LeafPrep:
                 blocking=False
             ):  # D-7: one worker model call per process
                 return
+            date_audits: list[DateAudit] = []
             try:
                 if self.generation(job.db_path) != job.generation:
                     return
-                result = summarize_leaf_chunk_with_rescue(
-                    chunk,
-                    config=config,
-                    focus_topic=job.focus_topic,
-                    circuit_breaker=job.breaker,
-                    spend_guard=_PrepCall(self, guard, job.conversation_id, len(chain) + 1, (job.hermes_home, job.db_path)),
-                    serialize=lambda batch, budget_tokens=None: _serialize_leaf_input(
-                        batch,
+                rescue_cost = (lambda row: charges[id(row)]) if charges is not None else None
+                with stamped_rescue_budget(config, stamps, cost=rescue_cost):
+                    result = summarize_leaf_chunk_with_rescue(
+                        chunk,
                         config=config,
-                        hermes_home=job.hermes_home,
-                        session_id=job.session_id,
-                        externalize_write=False,
-                        budget_tokens=budget_tokens,
-                    ),
-                    leaf_target_tokens=lambda tokens: _leaf_target_tokens_for(
-                        config, tokens
-                    ),
-                    next_rescue_chunk=lambda batch, tokens, final=False: (
-                        _next_leaf_rescue_chunk_for(
-                            config, select_oldest_leaf_chunk, batch, tokens, final=final
-                        )
-                    ),
-                    primary_route=lambda: _primary_summary_route_for(
-                        config, job.breaker
-                    ),
-                    retry_worthy=_is_retry_worthy_leaf_summary_error,
-                    route_key_prefix=ROUTE_KEY_PREFIX,
-                )
+                        focus_topic=job.focus_topic,
+                        circuit_breaker=job.breaker,
+                        spend_guard=_PrepCall(self, guard, job.conversation_id, len(chain) + 1, (job.hermes_home, job.db_path)),
+                        serialize=lambda batch, budget_tokens=None: _serialize_leaf_input(
+                            batch,
+                            config=config,
+                            hermes_home=job.hermes_home,
+                            session_id=job.session_id,
+                            externalize_write=False,
+                            budget_tokens=budget_tokens,
+                            **({"stamps": [stamps.get(id(message)) for message in batch]} if stamps else {}),
+                        ),
+                        leaf_target_tokens=lambda tokens: _leaf_target_tokens_for(
+                            config, tokens
+                        ),
+                        next_rescue_chunk=lambda batch, tokens, final=False: (
+                            _next_leaf_rescue_chunk_for(
+                                config, select_oldest_leaf_chunk, batch, tokens, final=final,
+                                **({"boundary": lambda _batch, end: unit_end(position + end)} if charges is not None else {}),
+                            )
+                        ),
+                        primary_route=lambda: _primary_summary_route_for(
+                            config, job.breaker
+                        ),
+                        retry_worthy=_is_retry_worthy_leaf_summary_error,
+                        route_key_prefix=ROUTE_KEY_PREFIX,
+                        **({"policy_context": policy_context} if policy_context else {}),
+                        **({"date_audit_out": date_audits} if getattr(config, "summary_prompt_version", 1) == 5 else {}),
+                        **({"starts_with_merge_pair": lambda _batch: starts_next_merge(rows[position], rows[position + 1])}
+                           if charges is not None else {}),
+                    )
             except LeafPrepUnavailable:
                 return
             except Exception:
@@ -971,10 +1134,28 @@ class _LeafPrep:
             if result.level == 3 and not result.level_3_verbatim:
                 return  # a truncation is never prepared; the foreground decides about level 3 (#652)
             covered_rows = rows[position : position + len(result.chunk)]
-            if not unit_end(position + len(covered_rows)):
+            # The stamped rescue can split a leading merge-append pair after a size refusal.
+            # Its prefix must still end at a host boundary before it can be promoted.
+            if not unit_end(position + len(covered_rows), keep_merge_pair=charges is None):
                 return  # a rescue prefix that ends inside a host unit could never be promoted
             start = chain[-1].covered_end if chain else job.frontier
-            leaf = PreparedLeaf(
+            user_origins = user_origin_snapshot(source_groups, {
+                id(message): stamp[3] for message in result.chunk
+                if len(stamp := stamps.get(id(message), ())) == 4
+            }) if origins is not None else ()
+            annotations = {}
+            if config.summary_input_stamps or date_audits:
+                stamp_times = None
+                if stamps:
+                    stamped_ids = {source_id for message in result.chunk for source_id in source_groups[id(message)]}
+                    stamp_times = tuple((source_id, *times[source_id]) for source_id in sorted(stamped_ids))
+                annotations = {
+                    "date_audit": date_audits[0] if date_audits else None,
+                    "user_origins": user_origins,
+                    "stamp_times": stamp_times,
+                }
+            leaf_type = _AnnotatedPreparedLeaf if annotations else PreparedLeaf
+            leaf = leaf_type(
                 session_id=job.session_id,
                 conversation_id=job.conversation_id,
                 start_frontier=start,
@@ -989,6 +1170,7 @@ class _LeafPrep:
                 model=result.model,
                 source_tokens=result.source_tokens,
                 summary_tokens=count_tokens(result.summary),
+                **annotations,
             )
             if not self._current(job, conn):
                 return  # D-9: the binding or frontier moved while the call ran
@@ -1255,5 +1437,9 @@ def promoted(db_path, conversation_id: str, leaf: PreparedLeaf) -> None:
     _LEAF_PREP.promoted(str(db_path), conversation_id, leaf)
 
 
-def status() -> Dict[str, Any]:
-    return _LEAF_PREP.status()
+def status(*, include_stamp_rejections: bool = True) -> Dict[str, Any]:
+    result = _LEAF_PREP.status()
+    if not include_stamp_rejections:
+        rejected = result["rejected"]
+        del rejected["origin_changed"], rejected["stamps_changed"]
+    return result
