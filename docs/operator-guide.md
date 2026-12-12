@@ -1181,7 +1181,15 @@ What the main knobs do:
   pressure falls below the trigger. `LCM_DEPTH_TARGET_RATIO` can stop the leaf passes
   early based on the whole-prompt estimate, including the host's fixed load.
   The sweep then condenses an oversized summary frontier toward the configured
-  prefix budget. The whole invocation is bounded to 12 summary calls,
+  prefix budget. A sweep that promotes prepared leaves stops leaf work at the
+  shallower of the ordinary low-water mark and the depth target once no more prepared
+  leaves can be promoted. When ordinary low water is the shallower line, reaching it
+  through prepared leaves or prepared merges ends model calls for the sweep. Prepared
+  merges can still publish. The sweep reports `prepared_leaves_promoted`
+  for a low-water stop while the depth target remains unmet, and `depth_target_reached`
+  when the target is met. A budget or route stop retains its own reason. When depth is
+  the shallower line, the sweep uses its usual prefix condensation schedule.
+  The whole invocation is bounded to 12 summary calls,
   persists each completed DAG pass,
   and publishes one active context at the end. It remains synchronous and does
   not enable deferred/background maintenance.

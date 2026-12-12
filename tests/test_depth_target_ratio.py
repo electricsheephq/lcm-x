@@ -701,8 +701,12 @@ def _seed_prepared_chain(engine, view, monkeypatch, count):
     cache._cache[(str(engine._store.db_path), engine._conversation_id)] = chain
 
 
-@pytest.mark.parametrize("trigger, start, prepared", [(0.50, 62_500, 16), (0.75, 80_000, 30), (0.75, 80_000, 24)])
-def test_t12_prepared_leaves_continue_to_depth(make_engine, summaries, monkeypatch, trigger, start, prepared):
+@pytest.mark.parametrize("trigger, start, prepared, stops_at_low_water", [
+    (0.50, 62_500, 16, False), (0.75, 80_000, 30, False), (0.75, 80_000, 24, True),
+])
+def test_t12_prepared_leaves_continue_to_depth(make_engine, summaries, monkeypatch, trigger, start, prepared,
+                                              stops_at_low_water):
+    # Matching prepared leaves continue to depth. Foreground work stops at ordinary low water.
     view = _view(31)
     engine = _sweep_engine(make_engine, view, depth_target_ratio=0.40, background_leaf_prep_enabled=True)
     engine.threshold_tokens = int(trigger * WINDOW)
@@ -713,11 +717,16 @@ def test_t12_prepared_leaves_continue_to_depth(make_engine, summaries, monkeypat
     engine.compress(view, current_tokens=start)
 
     status = _sweep(engine)
-    assert status["leaf_passes"] == expected
     assert status["promoted_leaves"] == min(expected, prepared)
-    assert len(summaries) == expected - status["promoted_leaves"]
     assert status["whole_prompt_tokens_after"] < engine.threshold_tokens
-    assert status["depth_target_met"] is True
+    if stops_at_low_water:
+        assert status["leaf_passes"] == prepared and not summaries
+        assert status["stop_reason"] == "prepared_leaves_promoted"
+        assert status["depth_target_met"] is False
+    else:
+        assert status["leaf_passes"] == expected
+        assert len(summaries) == expected - status["promoted_leaves"]
+        assert status["depth_target_met"] is True
 
 
 def test_t13_hold_fingerprint_includes_each_ratio_only_when_set(make_engine, monkeypatch):
