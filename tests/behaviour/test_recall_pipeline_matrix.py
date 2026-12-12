@@ -74,7 +74,7 @@ def arms(monkeypatch, engine, *, fts=(), summary=(), chunk=(), leads=(), rerank=
     monkeypatch.setattr(tools, "_lcm_recall_has_usable_vector_corpus", lambda *a, **k: False)
     monkeypatch.setattr(tools, "_lcm_recall_fts_arm", lambda *a, **k: (deepcopy(fts), None))
     monkeypatch.setattr(tools, "_lcm_recall_summary_arm", lambda *a, **k: (
-        deepcopy(summary), "full", len(summary), len(summary), deepcopy(leads),
+        deepcopy(summary), "full", len(summary), len(summary), deepcopy(leads), None,
     ))
     monkeypatch.setattr(tools, "_lcm_recall_chunk_arm", lambda *a, **k: (
         deepcopy(chunk), "full", len(chunk), len(chunk),

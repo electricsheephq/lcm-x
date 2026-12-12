@@ -1506,6 +1506,24 @@ def test_lcm_tool_status_reports_runtime_identity_before_session_binding(tmp_pat
     assert payload["runtime_identity"]["database_path_source"] == "config.database_path"
 
 
+def test_lcm_tool_status_shows_the_settings_before_session_binding(tmp_path, monkeypatch):
+    monkeypatch.setenv("LCM_FRESH_TAIL_COUNT", "13")
+    config = LCMConfig.from_env()
+    config.database_path = str(tmp_path / "unbound-tool-status.db")
+    engine = LCMEngine(config=config, hermes_home=str(tmp_path / "hermes-home"))
+    try:
+        before = json.loads(lcm_tools.lcm_status({}, engine=engine))
+        engine.on_session_start("bound-session")
+        after = json.loads(lcm_tools.lcm_status({}, engine=engine))
+    finally:
+        engine.shutdown()
+
+    assert before["error"] == "No active session"
+    assert before["config"]["fresh_tail_count"] == 13
+    assert before["config_sources"]["fresh_tail_count"] == "env:LCM_FRESH_TAIL_COUNT"
+    assert before["config"] == after["config"]
+
+
 
 
 def test_get_status_exposes_runtime_identity_for_loaded_plugin_tree(tmp_path):
