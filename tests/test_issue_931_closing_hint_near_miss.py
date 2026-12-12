@@ -110,11 +110,10 @@ def test_shape_info_is_content_free_and_warning_is_unchanged(monkeypatch, caplog
         prompt = escalation._build_l1_prompt(SOURCE, token_budget=80, depth=0)
         assert escalation._call_llm_for_summary(prompt, 160, model="tier-x") == ""
     messages = [record.getMessage() for record in caplog.records]
-    assert messages == [
-        "LCM summary discarded output that violated the integrity contract "
-        "(model=tier-x, check=closing_hint); escalating",
-        f"LCM summary contract shape: check=closing_hint last_line={shape}",
-    ]
+    assert len(messages) == 2 and re.fullmatch(
+        r"LCM summary discarded output that violated the integrity contract "
+        r"\(model=tier-x, check=closing_hint, fault=no_hint, reply_tokens=\d+\); escalating", messages[0])
+    assert messages[1] == f"LCM summary contract shape: check=closing_hint last_line={shape}"
     assert caplog.records[1].levelno == logging.INFO
     assert all("PRIVATE" not in message and LINES not in message for message in messages)
 
