@@ -10,6 +10,30 @@ The absolute zero-gap expectation is retained as a dedicated strict xfail. Two e
 separately: 40K compress runs and 64K provider calls. No production code changed.
 This is advisory synthetic evidence. It is not a release gate or proof of runtime readiness.
 
+## Host-view cases (#3482)
+
+Three cases replay history without a system row, including seeded assembly and turns with and without background preparation.
+The three-step prepared case first compacts on tool-result lists, then compacts once on a user row.
+The two-step foreground case compacts on final-reply lists with both background preparation options disabled.
+In the prepared and the foreground case, CASE requires at least two recorded passes on each side. Seeded assembly records none.
+The prepared case also requires a `prepared_leaves_promoted` stop on each side.
+A3 requires the settled estimate to be at least the sent prompt size minus 200 tokens, including host overhead.
+A4 requires a pass stopped by `prepared_leaves_promoted` to send at most its low water plus 200 tokens.
+A4 also requires the candidate's highest low water to be at most the previous GA's highest, with no tolerance.
+The estimate runs about 15 tokens per leaf below the sent size. A pass with 13 or more leaves needs a wider estimate tolerance.
+At each stable release, move `PREVIOUS_GA`, add its pin and configuration in `trees.py`, fetch the pin in CI, and update `test_previous_ga_pin`.
+Keep the v0.31.5 pin for the regression test. The default sample keeps its own baseline.
+`LCM_DIFFERENTIAL=1 python -m tests.differential.run --baseline v0.31.5 --layers public --cases 0 --only i3482_prepared_host_view,i3482_foreground_host_view,i3482_assembly_host_view --out differential-results/host-view`
+
+| Case and tree | Passes | Promoted | Turn / worker calls | Estimate − sent (tokens) | Sent above low water at promotion stop |
+|---|---:|---:|---:|---|---|
+| Prepared, v0.31.5 and pre-fix `347b7f5fe` | 3 | 8 | 0 / 8 | −46, −6,072, −12,082 | 3 promotion stops, pass 3 +6,402 |
+| Prepared, `c553bb606` | 3 | 8 | 1 / 8 | −46, −47, −52 | 2 promotion stops, neither above low water |
+| Foreground, v0.31.5 and pre-fix `347b7f5fe` | 3 | 0 | 11 / 0 | −61, −8,096, −16,116 | n/a |
+| Foreground, `c553bb606` | 3 | 0 | 11 / 0 | −61, −63, −48 | n/a |
+
+Seeded assembly passed in all runs. The cases use a stub summariser and a scripted clock.
+
 ## Repinned to v0.28.0 (2026-10-19)
 
 The default is `DEFAULT_BASELINE = "v0.28.0"`, pinned to
