@@ -546,3 +546,107 @@ def test_held_worker_reads_no_payload(worker_engine, monkeypatch):
     _turn_end(worker_engine, view, tokens_now=50_000)
     assert leaf_prep._LEAF_PREP.counters["held_by_spend_guard"] == 1
     assert not reads and not prompts
+
+
+@pytest.mark.parametrize("role", ["tool", "user"])
+def test_worker_reads_saved_files_once_for_sizing(worker_engine, monkeypatch, role):
+    engine = worker_engine
+    view, prompts = _worker_case(monkeypatch, {i: _large(i) for i in range(3)} if role == "tool" else {})
+    if role == "user":
+        for i in (1, 4, 7):
+            view[i]["content"] = _picture(f"saved user picture {i}", IMAGE_BYTES)
+    engine._config.leaf_chunk_tokens = 8_000
+    reads = _record_payload_reads(monkeypatch)
+    loads = []
+    for turns in (2, 3, 4, 5):
+        _turn_end(engine, view[:1 + 3 * turns], tokens_now=37_000)
+        loads.append(len(reads) - sum(loads))
+        assert not prompts
+    assert loads == ([1, 1, 1, 0] if role == "tool" else [2, 1, 0, 0])
+    warmed = reads[:]
+    assert len(set(warmed)) == len(warmed)
+    _turn_end(engine, view, tokens_now=37_000)
+    assert reads == warmed + warmed
+    assert prompts and ("start-result-0" if role == "tool" else "saved user picture 1") in prompts[0][1]
+
+
+def test_worker_remembers_sizes_without_changing_chunks(worker_engine, monkeypatch):
+    engine = worker_engine
+    view, prompts = _worker_case(monkeypatch, {0: _large(0), 2: _picture(MEDIA_CAPTION, IMAGE_BYTES)})
+    view[4]["content"] = _picture(f"User picture {MEDIA_CAPTION}", IMAGE_BYTES)
+    engine._config.leaf_chunk_tokens = 20_000
+    warm = leaf_prep._LEAF_PREP
+    for turns in (3, 4, 5, 47):
+        results = []
+        for worker in (warm, leaf_prep._LeafPrep()):
+            monkeypatch.setattr(leaf_prep, "_LEAF_PREP", worker)
+            _turn_end(engine, view[:1 + 3 * turns], tokens_now=37_000)
+            prepared = leaf_prep.ready_chain(engine._store.db_path, "conv", _frontier(engine))
+            results.append(([leaf.covered_store_ids for leaf in prepared], prompts[:]))
+            prompts.clear()
+        assert results[0] == results[1]
+        assert bool(prepared) == (turns == 47)
+
+
+def test_worker_checks_warm_file_before_preparing(worker_engine, monkeypatch):
+    engine = worker_engine
+    view, prompts = _worker_case(monkeypatch, {0: _large(0)})
+    engine._config.leaf_chunk_tokens = 8_000
+    _turn_end(engine, view[:10], tokens_now=37_000)
+    row = _stored(engine)[3]
+    path = _remove_payload_file(engine, row)
+    reads = _record_payload_reads(monkeypatch)
+    engine._config.leaf_chunk_tokens = 2_000
+    _turn_end(engine, view[:10], tokens_now=40_000)
+    assert not prompts and not leaf_prep.ready_chain(engine._store.db_path, "conv", _frontier(engine))
+    engine._config.leaf_chunk_tokens = 8_000
+    _turn_end(engine, view[:10], tokens_now=37_000)
+    assert reads == [path.name, path.name]
+    engine.ingest(view)
+    engine.compress(view, current_tokens=tokens.count_messages_tokens(view))
+    assert any(thread != "lcm-leaf-prep" and "start-result-0" in prompt for thread, prompt in prompts)
+    assert any(row["store_id"] in sources for sources in _leaf_sources(engine))
+
+
+def test_worker_opens_only_the_missing_file_again(worker_engine, monkeypatch):
+    engine = worker_engine
+    view, prompts = _worker_case(monkeypatch, {i: _large(i) for i in range(3)})
+    engine._config.leaf_chunk_tokens = 8_000
+    _turn_end(engine, view[:16], tokens_now=37_000)
+    path = _remove_payload_file(engine, _stored(engine)[9])
+    engine._config.leaf_chunk_tokens = 5_000
+    reads = _record_payload_reads(monkeypatch)
+    _turn_end(engine, view[:16], tokens_now=40_000)
+    assert len(reads) == 3 and reads[-1] == path.name  # sized before the file went away
+    for _ in range(2):
+        reads.clear()
+        _turn_end(engine, view[:16], tokens_now=40_000)
+        assert reads == [path.name] and not prompts
+
+
+def test_worker_retries_a_failed_size_read(worker_engine, monkeypatch):
+    engine = worker_engine
+    view, prompts = _worker_case(monkeypatch, {0: _large(0)})
+    engine._config.leaf_chunk_tokens = 8_000
+    engine.ingest(view[:10])
+    path = _remove_payload_file(engine, _stored(engine)[3])
+    reads = _record_payload_reads(monkeypatch)
+    _turn_end(engine, view[:10], tokens_now=37_000)
+    assert reads == [path.name] and not prompts
+    path.with_suffix(".absent").replace(path)
+    _turn_end(engine, view[:10], tokens_now=37_000)
+    assert reads == [path.name, path.name] and not prompts
+
+
+def test_worker_resizes_when_image_price_changes(worker_engine, monkeypatch):
+    engine = worker_engine
+    view, prompts = _worker_case(monkeypatch, {})
+    engine._config.leaf_chunk_tokens = 8_000
+    view[1]["content"] = _picture("Repriced picture", IMAGE_BYTES)
+    monkeypatch.setattr(tokens, "image_token_cost", lambda: 100)
+    _turn_end(engine, view[:10], tokens_now=37_000)
+    assert not prompts
+    monkeypatch.setattr(tokens, "image_token_cost", lambda: 10_000)
+    _turn_end(engine, view[:10], tokens_now=37_000)
+    prepared = leaf_prep.ready_chain(engine._store.db_path, "conv", _frontier(engine))
+    assert prepared and prepared[0].source_tokens > 10_000 and "Repriced picture" in prompts[0][1]
