@@ -16,7 +16,7 @@ A partitioned role is sealed only after its partition_proof passes: a plan log
 equal to the parts' dispatch logs, merged entries equal to the plan's units, a
 seeded re-embed of sampled calls with no byte mismatch, and no A-prime dispatch.
 Use --donor ROLE=RUN_DIR:DONOR_ROLE to reuse exact calls from a proved role
-with matching embedding runtime, followed by a 32-call seeded re-embed.
+with matching embedding runtime, followed by a seeded re-embed of 32 of the loaded calls.
 """
 import argparse
 import hashlib
@@ -173,7 +173,8 @@ def admit_donor(binding, product, model_files):
     worker = {key: record[key] for key in ("path", "identity", "manifest_sha256")}
     worker.update(plan=str(plan), plan_sha256=file_sha256(plan), effective_ort_threads=source["effective_ort_threads"])
     reuse = {"run_dir": str(run), "role": role, "product_sha": pin, "receipt_sha256": record["receipt_sha256"],
-             "calls_loaded": None, "calls_computed": None, "module_hashes_equal": source["modules"] == current["modules"]}
+             "calls_loaded": None, "calls_computed": None,
+             "modules_equal": {name: source["modules"][name] == digest for name, digest in current["modules"].items()}}
     return worker, reuse
 
 
@@ -532,13 +533,15 @@ def _main(argv, interrupt):
                 proof.update(plan_calls=len(plan), plan_units=sum(row["sent"] for row in plan))
                 part_logs = [path for part in range(args.build_workers) for path in [out / f"{role}-preembed-part-{part}-dispatch.jsonl"] if path.exists()]
                 found, equal = compare.dispatch(plan_log, *part_logs)
+                loaded = set()
                 if role in donors:
                     calls = [row for path in part_logs for row in compare.jsonl(path)]
                     planned = {row["call"]: row["sent"] for row in plan}
                     found["count_mismatches"] = sum(row["sent"] + row.get("loaded", 0) != planned[row["call"]]
                                                     for row in calls if row["call"] in planned)
                     equal = not any(found.values())
-                    embedding_reuse[role].update(calls_loaded=sum("loaded" in row for row in calls),
+                    loaded = {row["call"] for row in calls if "loaded" in row}
+                    embedding_reuse[role].update(calls_loaded=len(loaded),
                                                  calls_computed=sum(row["sent"] > 0 for row in calls))
                 proof["dispatch_compare"] = {"exit": int(not equal), "only_serial": found["only_serial"], "only_parts": found["only_parts"],
                                              "count_mismatch": found["count_mismatches"], "hash_mismatch": found["hash_mismatches"],
@@ -549,8 +552,9 @@ def _main(argv, interrupt):
                     raise PartitionProofError("the plan logged no calls")
                 if merged_entries[role] != proof["plan_units"]:
                     raise PartitionProofError("merged entries differ from the plan's unique units")
-                proof["verify_calls"] = verify_sample([row["call"] for row in plan], args.build_workers,
-                                                      k=32 if role in donors else VERIFY_CALLS)
+                # Only a re-embedded loaded call can show that this version computes the donor's bytes, so they get their own sample.
+                computed = [row["call"] for row in plan if row["call"] not in loaded]
+                proof["verify_calls"] = sorted({*verify_sample(computed, args.build_workers), *verify_sample(loaded, 1, k=32)})
                 verify_log = out / f"{role}-preembed-verify-verify.jsonl"
                 began = time.monotonic()
                 result = invoke(role, "preembed-verify", command, "build", own_cache=("verify", {

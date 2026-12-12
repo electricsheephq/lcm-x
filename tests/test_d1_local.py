@@ -2038,7 +2038,8 @@ def test_donor_same_calls_reuse_bytes_and_receipt(donor_run):
     assert receipt["embedding_reuse"] == {"candidate": {
         "run_dir": str(fake.source), "role": "base", "product_sha": donor_receipt(fake, "source")["products"]["base"],
         "receipt_sha256": hashlib.sha256((fake.source / "d1-receipt.json").read_bytes()).hexdigest(),
-        "calls_loaded": 40, "calls_computed": 0, "module_hashes_equal": False}}
+        "calls_loaded": 40, "calls_computed": 0,
+        "modules_equal": {"config.py": False, "embedding_provider.py": True}}}
     proof = receipt["partition_proof"]["candidate"]
     assert proof["sealed"] and len(proof["verify_calls"]) == 32
     assert len(fake.launches["target", "candidate", "preembed-verify"][1]) == 32
@@ -2095,6 +2096,27 @@ def test_donor_reembed_rejects_changed_provider_bytes(donor_run):
     assert not any(arm["role"] == "candidate" for arm in receipt["arms"])
 
 
+def test_donor_reembeds_loaded_calls_when_few_match(donor_run):
+    fake = donor_run
+    calls = range(200)
+    picked = set(fake.cli.verify_sample(calls, 1, k=32))
+    few = [call for call in calls if call not in picked][:3]
+    batches = [(f"new {i}", f"other {i}") for i in calls]
+    for call, batch in zip(few, DONOR_BATCHES):
+        batches[call] = batch
+    fake.batches["target", "candidate"] = batches
+    # This version computes other bytes for every text: its own calls agree with each other, only the loaded ones do not.
+    for name in ("preembed-part-0", "preembed-verify"):
+        fake.providers["target", "candidate", name] = SaltedFake
+    assert fake.cli.main([*fake.args("target"), *fake.binding]) == 1
+    receipt = donor_receipt(fake, "target")
+    assert receipt["embedding_reuse"]["candidate"]["calls_loaded"] == 3
+    proof = receipt["partition_proof"]["candidate"]
+    assert set(few) <= set(proof["verify_calls"]) and len(proof["verify_calls"]) == 3 + fake.cli.VERIFY_CALLS
+    assert proof["failure"] == "the verify re-embed differs from the merged cache"
+    assert not any(arm["role"] == "candidate" for arm in receipt["arms"])
+
+
 @pytest.mark.parametrize("fault", ["payload", "updated_checksum", "missing"])
 def test_donor_row_integrity(donor_run, monkeypatch, fault):
     fake = donor_run
@@ -2127,6 +2149,8 @@ def test_donor_row_integrity(donor_run, monkeypatch, fault):
 @pytest.mark.parametrize("fault,reason", [
     ("manifest", "sealed manifest differs from database"),
     ("proof", "donor role has no passed partition or load proof"),
+    ("proof_failure", "donor role has no passed partition or load proof"),
+    ("interrupted", "donor role has no passed partition or load proof"),
     ("receipt_hash", "sealed receipt manifest hash differs"),
     ("pin", "sealed identity product_sha differs from pin"),
     ("missing_receipt", "d1-receipt.json"),
@@ -2167,6 +2191,10 @@ def test_donor_admission_refuses_before_output(donor_run, monkeypatch, capsys, f
         data = donor_receipt(fake, "source")
         if fault == "proof":
             data["partition_proof"]["base"]["sealed"] = False
+        elif fault == "proof_failure":
+            data["partition_proof"]["base"]["failure"] = "the verify re-embed differs from the merged cache"
+        elif fault == "interrupted":
+            data["interrupted"] = True
         elif fault == "pin":
             data["products"]["base"] = "0" * 40
         else:
@@ -2260,23 +2288,25 @@ def test_donor_multiworker_plan_covers_loaded_and_sent_once(donor_run):
     assert proof["sealed"] and proof["workers"] == 3 and not any(proof["dispatch_compare"].values())
 
 
-def test_donor_proof_rejects_bad_loaded_count(donor_run, monkeypatch):
+@pytest.mark.parametrize("fault,count", [
+    ("loaded", "count_mismatch"), ("keys_sha256", "hash_mismatch"), ("call", "only_serial")])
+def test_donor_proof_rejects_a_log_that_differs_from_the_plan(donor_run, monkeypatch, fault, count):
     fake = donor_run
     dispatch = D1Cache._log_dispatch
 
-    def short_log(self, call, keys, *, loaded=False):
+    def wrong_log(self, call, keys, *, loaded=False):
         dispatch(self, call, keys, loaded=loaded)
         if loaded and call == 0:
             path = Path(self.dispatch_log)
             row = json.loads(path.read_text())
-            row["loaded"] -= 1
+            row[fault] = {"loaded": row["loaded"] - 1, "keys_sha256": "0" * 64, "call": 999}[fault]
             path.write_text(json.dumps(row) + "\n")
 
-    monkeypatch.setattr(D1Cache, "_log_dispatch", short_log)
+    monkeypatch.setattr(D1Cache, "_log_dispatch", wrong_log)
     assert fake.cli.main([*fake.args("target"), *fake.binding]) == 1
     proof = donor_receipt(fake, "target")["partition_proof"]["candidate"]
     assert proof["failure"] == "the parts' dispatch logs differ from the plan log"
-    assert proof["dispatch_compare"]["count_mismatch"] == 1
+    assert proof["dispatch_compare"][count] == 1
 
 
 def test_donor_accepts_passed_sealed_load(donor_run):
