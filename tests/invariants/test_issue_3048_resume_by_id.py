@@ -4,11 +4,13 @@ import sqlite3
 import time
 from collections import Counter
 from copy import deepcopy
+from hashlib import sha256
 from types import SimpleNamespace
 
 import pytest
 
-from hermes_lcm import externalize, host_uid_emit
+from hermes_lcm import escalation, externalize, host_uid_emit, leaf_prep
+from hermes_lcm import engine as engine_module
 from hermes_lcm.dag import SummaryNode
 from hermes_lcm.externalize import is_externalized_placeholder
 from hermes_lcm.host_uid import _UID_RECOGNITION
@@ -18,6 +20,8 @@ from hermes_lcm.tokens import count_messages_tokens
 from tests.invariants.test_issue_2815_uid_restart import _open, _view
 from tests.test_host_uid_shadow import _bindings, _counts, _rows, _state_db
 from tests.test_issue_581_582_store_complete_survival import _stage, summaries as summaries
+from tests.test_issue_671_stub_first_exit import THRESHOLD as STUB_THRESHOLD
+from tests.test_issue_671_stub_first_exit import tool_view
 
 PIXELS = [{"type": "text", "text": "settings screenshot"},
           {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}}]
@@ -25,13 +29,19 @@ GATEWAY_TEXT = "settings screenshot\n[screenshot]"
 
 
 def visible_nodes(engine, view):
-    return [node for row in view if row["role"] in ("user", "assistant")
-            and isinstance(text := row.get("content"), str)
-            for node in engine._verified_lcm_summary_prefix(text)[1]]
+    nodes = []
+    for row in view:
+        text = row.get("content")
+        if row["role"] in ("user", "assistant") and isinstance(text, str):
+            if text.startswith(engine_module._PRESERVED_OBJECTIVE_CONTEXT_PREFIX + "\n"):
+                text = text.partition("\n\n---\n\n")[2]
+            nodes.extend(engine._verified_lcm_summary_prefix(text)[1])
+    return nodes
 
 
 def assert_visible(engine, view):
-    shown = {sid for node in visible_nodes(engine, view)
+    nodes = visible_nodes(engine, view)
+    shown = {sid for node in nodes
              for sid in engine._dag.source_message_ids(node, limit=2**63 - 1)}
     present = Counter(engine._message_replay_identity(row, strip_carrier=False) for row in view)
     texts = [row["content"] for row in view if isinstance(row.get("content"), str)]
@@ -51,7 +61,7 @@ def assert_visible(engine, view):
             continue
         else:
             missing.append(sid)
-    assert not missing, missing
+    assert not missing, (missing, nodes, [str(row.get("content"))[:75] for row in view])
 
 
 def _compress(engine, view, *, current_tokens=None, **kwargs):
@@ -90,8 +100,8 @@ SETTINGS = dict(fresh_tail_count=2, leaf_chunk_tokens=3000, survival_fit=False, 
 THRESHOLD = 20_000
 
 
-def _reopen(path):
-    engine = _open(path, **SETTINGS)
+def _reopen(path, session="S", **overrides):
+    engine = _open(path, session=session, **(SETTINGS | overrides))
     engine.threshold_tokens = THRESHOLD
     return engine
 
@@ -100,31 +110,49 @@ def _reopen(path):
 def scenario(tmp_path, monkeypatch, summaries):
     monkeypatch.delenv("LCM_HOST_MESSAGE_UID", raising=False)
     monkeypatch.setattr(host_uid_emit, "_host_uid_capability", True)
+
+    def summarize(**kwargs):
+        source = kwargs["text"]
+        summaries.append(source)
+        digest = sha256(source.encode()).hexdigest()[:12]
+        return f"Earlier turns {digest}.\nExpand for details about: turns", 1
+
+    monkeypatch.setattr(engine_module, "summarize_with_escalation", summarize)
     monkeypatch.setattr(externalize, "time", SimpleNamespace(
         time=lambda: 1_000, time_ns=lambda: 1_000_000_000_000,
         gmtime=lambda: time.gmtime(1_000), strftime=time.strftime,
     ))
-    _state_db(tmp_path, [("S", None, None)])
+    _state_db(tmp_path, [("S", None, "compression"), ("child", "S", None),
+                         ("fork", "S", None, "cli", '{"_branched_from":"S"}')])
 
-    def start(arm):
+    def start(arm, session="S", **overrides):
         path = tmp_path / arm
         path.mkdir()
         (path / "state.db").symlink_to(tmp_path / "state.db")
-        return path, _reopen(path)
+        return path, _reopen(path, session, **overrides)
 
     return start
 
 
 @pytest.mark.parametrize("lose", ["stopped", "refused"])
-@pytest.mark.parametrize("later,kind,small", [
-    (later, kind, False) for later in (False, True) for kind in ("screenshot", "text", "merged", "exact")
-] + [(False, "screenshot", True)])
-def test_first_retry(scenario, monkeypatch, caplog, lose, later, kind, small):
+@pytest.mark.parametrize("mode,later,kind,small,background", [
+    (mode, later, kind, small, False) for mode in ("shadow", "on") for later, kind, small in (
+        [(later, kind, False) for later in (False, True) for kind in ("screenshot", "text", "merged", "exact")]
+        + [(False, "screenshot", True)]
+    )
+] + [("shadow", True, "screenshot", False, True)])
+def test_first_retry(scenario, monkeypatch, caplog, lose, mode, later, kind, small, background):
     caplog.set_level(logging.DEBUG, logger="hermes_lcm.compaction")
     caplog.set_level(logging.DEBUG, logger="hermes_lcm.store_complete")
-    outcomes = {}
-    for arm in ("base", "repair"):
-        path, engine = scenario(arm)
+    monkeypatch.setenv("LCM_HOST_MESSAGE_UID", mode)
+    settings = dict(background_leaf_prep_enabled=background, background_merge_prep_enabled=background,
+                    threshold_full_sweep_enabled=background)
+    if background:
+        monkeypatch.setattr(escalation, "_invoke_summary_llm",
+                            lambda *args, **kwargs: "Earlier turns.\nExpand for details about: turns")
+    outcomes, progress = {}, {}
+    for arm in ("base", "repair", "control"):
+        path, engine = scenario(arm, **settings)
         with monkeypatch.context() as patch:
             if arm == "base":
                 patch.setattr(type(engine), "_interrupted_commit", lambda *_: False, raising=False)
@@ -138,30 +166,55 @@ def test_first_retry(scenario, monkeypatch, caplog, lose, later, kind, small):
                     view = first + view[17:]
                     engine.note_turn_complete()
                     engine._config.leaf_chunk_tokens = SETTINGS["leaf_chunk_tokens"]
-                old, node, _ = _interrupt(engine, view, kind, lose=lose, small=small)
-                if lose == "stopped":
+                old, node, published = _interrupt(
+                    engine, view, kind, lose="stopped" if arm == "control" else lose, small=small,
+                )
+                if lose == "stopped" and arm != "control":
                     engine.shutdown()
-                    engine = _reopen(path)
-                output = _compress(engine, old, current_tokens=THRESHOLD + 1)
+                    engine = _reopen(path, **settings)
+                if background:
+                    engine.last_prompt_tokens = THRESHOLD - 1
+                    engine._prepare_leaves_after_turn(published if arm == "control" else old)
+                    assert leaf_prep._LEAF_PREP.wait_idle(3)
+                if arm == "repair" and kind != "exact":
+                    interrupted = _check(engine, old)
+                    assert interrupted or kind == "merged"
+                    eligible = _eligible_uids(engine, old)
+                output = published if arm == "control" else _retry(engine, old)
                 outcomes[arm] = output, _rows(engine), _bindings(engine), _counts(engine)
                 if arm == "repair":
                     ids = visible_nodes(engine, output)
-                    if Counter(ids)[node] == 1 and len(output) < len(old):
+                if arm != "base":
+                    assert_visible(engine, output)
+                    engine.note_turn_complete()
+                    before = len(engine._dag.get_session_nodes("S"))
+                    extension = _view(17)
+                    for i in range(44, 68, 4):
+                        output = [*output, *extension[i:i + 4]]
+                        engine.ingest(deepcopy(output))
+                        output = _compress(engine, output, force=True)
                         assert_visible(engine, output)
+                        engine.note_turn_complete()
+                    progress[arm] = len(engine._dag.get_session_nodes("S")) - before
             finally:
                 engine.shutdown()
-    base, repair = outcomes.values()
+    base, repair = outcomes["base"], outcomes["repair"]
     assert repair[1] == base[1]
-    if kind == "exact":
+    assert count_messages_tokens(repair[0]) <= count_messages_tokens(base[0])
+    assert progress["control"] > 0
+    assert progress["repair"] >= progress["control"] - 1
+    if kind == "exact" or (kind == "merged" and not interrupted):
         assert repair == base
     else:
         assert Counter(ids)[node] == 1
         assert len(repair[0]) < len(old)
+        assert eligible
+        assert eligible.isdisjoint(row.get("message_uid") for row in repair[0])
+        if repair[2:] != base[2:]:
+            print(f"bindings/counters differ in {mode}/{lose}/{later}/{kind}/{small}/{background}")
         if kind in ("text", "screenshot"):
             changed = GATEWAY_TEXT if kind == "screenshot" else "host changed this result"
             assert any(row["content"] == changed for row in repair[0])
-
-
 
 def _retry(engine, old):
     return _compress(engine, old, current_tokens=THRESHOLD + 1)
@@ -183,9 +236,8 @@ def test_already_stuck(scenario, monkeypatch, save):
                 engine.note_turn_complete()
         # The host can request another compaction once its refusal cooldown ends.
         engine._no_progress_hold = None
-        if save and node not in visible_nodes(engine, old):
-            # A host may have saved the summary beside its raw rows before upgrading.
-            old = [{"role": "user", "content": _summary_part_text(engine._dag.get_node(node))}, *old]
+        if save:
+            assert node in visible_nodes(engine, old) and _eligible_uids(engine, old)
         result = _retry(engine, old)
         assert Counter(visible_nodes(engine, result))[node] == 1
         assert len(result) < len(old)
@@ -194,7 +246,8 @@ def test_already_stuck(scenario, monkeypatch, save):
         engine.shutdown()
 
 
-@pytest.mark.parametrize("case", ["check-error", "no-ids", "only-new-ids", "off", "all-changed", "recent-tail"])
+@pytest.mark.parametrize("case", ["check-error", "no-ids", "only-new-ids", "off", "all-changed", "recent-tail",
+                                  "ignore-pattern", "forced-overflow"])
 def test_legacy_exit(scenario, monkeypatch, case):
     outcomes = {}
     for arm in ("base", "repair"):
@@ -210,6 +263,10 @@ def test_legacy_exit(scenario, monkeypatch, case):
                     m["content"] = "changed " + str(m["content"])
             if case == "recent-tail":
                 engine._config.fresh_tail_count = 100
+            if case == "ignore-pattern":
+                engine._config.ignore_message_patterns = ["unmatched synthetic pattern"]
+            if case == "forced-overflow":
+                engine._config.max_assembly_tokens = THRESHOLD
             with monkeypatch.context() as patch:
                 if case == "off":
                     patch.setenv("LCM_HOST_MESSAGE_UID", "off")
@@ -224,6 +281,13 @@ def test_legacy_exit(scenario, monkeypatch, case):
 
                     patch.setattr(engine, "_summary_frontier_nodes", once)
                 outcomes[arm] = _retry(engine, old), _rows(engine), _counts(engine)
+            if arm == "repair" and case == "recent-tail":
+                engine.note_turn_complete()
+                grown = [*old, *_view(40)[44:]]
+                assert _check(engine, grown)
+                recovered = _retry(engine, grown)
+                assert Counter(visible_nodes(engine, recovered))[node] == 1
+                assert_visible(engine, recovered)
         finally:
             engine.shutdown()
     assert outcomes["repair"] == outcomes["base"]
@@ -244,34 +308,113 @@ def test_visibility_control(scenario):
         engine.shutdown()
 
 
-@pytest.mark.parametrize("failure", ["proof-refuses", "proof-raises"])
-def test_an_unproven_resume_gives_the_base_result(scenario, monkeypatch, failure):
-    outcomes, seen = {}, []
+def test_resume_scope_and_ingest(scenario, monkeypatch):
+    _, engine = scenario("scope")
+    try:
+        old, _, _ = _interrupt(engine, _view(11)[:-3], "screenshot")
+        ingest = engine._ingest_messages
+        observed = []
+
+        def capture(*args, **kwargs):
+            observed.append((engine._uid_resuming(), engine._uid_recognition_enabled()))
+            return ingest(*args, **kwargs)
+
+        monkeypatch.setattr(engine, "_ingest_messages", capture)
+        recovered = _retry(engine, old)
+        assert observed == [(True, False)]
+        assert not engine._uid_resuming()
+        assert not engine._uid_recognition_enabled()
+        engine.note_turn_complete()
+        _compress(engine, recovered)
+        assert observed[-1] == (False, False)
+    finally:
+        engine.shutdown()
+
+
+@pytest.mark.parametrize("depth", [False, True], ids=["no-depth", "depth"])
+@pytest.mark.parametrize("failure", ["route-closed", "first-call-raises", "publication-locked",
+                                    "proof-refuses", "proof-raises"])
+def test_fault_fallback(scenario, monkeypatch, summaries, failure, depth):
+    outcomes, seen = {}, Counter()
     for arm in ("base", "repair"):
-        _, engine = scenario(arm)
+        _, engine = scenario(arm, threshold_full_sweep_enabled=True, leaf_chunk_tokens=1000, survival_fit=True,
+                             fresh_tail_pressure_yield_enabled=False, large_output_externalization_enabled=True,
+                             large_output_active_replay_stubbing_enabled=True,
+                             depth_target_ratio=120 / 200_000 if depth else 0)
         try:
-            old, node, _ = _interrupt(engine, _view(11)[:-3], "screenshot")
+            engine.threshold_tokens = STUB_THRESHOLD
+            old = tool_view(prefix=({"role": "user", "content": "earlier ask"},
+                                    {"role": "assistant", "content": "earlier answer"}))[1:]
+            for i, row in enumerate(old):
+                row.update(message_uid=f"tool-view-{i}", timestamp=1_000.0 + i)
+            engine.ingest(deepcopy(old))
+            covered = [sid for sid, _, text, *_ in _rows(engine) if text in {"earlier ask", "earlier answer"}]
+            _stage(engine, 0, covered)
+            node = engine._dag.get_session_nodes("S")[0].node_id
+            old[0]["content"] += " edited by the host"
+            assert _check(engine, old)
+            calls_before = len(summaries)
             with monkeypatch.context() as patch:
                 if arm == "base":
                     patch.setattr(type(engine), "_interrupted_commit", lambda *_: False, raising=False)
-                else:
-                    guard = engine._guard_uid_covered_drop
-
-                    def fail(result):
-                        seen.append(True)
+                if failure == "route-closed":
+                    patch.setattr(engine, "_summary_route_available", lambda: False)
+                    outcome = _compress(engine, old)
+                elif failure in {"proof-refuses", "proof-raises"}:
+                    def fail_proof(result):
+                        seen[arm] += 1
                         if failure == "proof-raises":
                             raise RuntimeError("synthetic failure of the proof")
-                        return guard([row for row in result if not visible_nodes(engine, [row])])
+                        return list(result)
 
-                    patch.setattr(engine, "_guard_uid_covered_drop", fail)
-                outcomes[arm] = _retry(engine, old), _rows(engine)
+                    patch.setattr(engine, "_summary_route_available", lambda: False)
+                    if arm == "repair":
+                        patch.setattr(engine, "_guard_uid_covered_drop", fail_proof)
+                    outcome = _compress(engine, old)
+                else:
+                    summarize_leaf = engine._summarize_leaf_chunk_with_rescue
+
+                    def fail_call(*args, **kwargs):
+                        if seen[arm]:
+                            return summarize_leaf(*args, **kwargs)
+                        summaries.append("first leaf attempt")
+                        seen[arm] += 1
+                        raise RuntimeError("synthetic first summary call failure")
+
+                    def locked(*args, **kwargs):
+                        seen[arm] += 1
+                        raise sqlite3.OperationalError("database is locked")
+
+                    if failure == "first-call-raises":
+                        patch.setattr(engine, "_summarize_leaf_chunk_with_rescue", fail_call)
+                    else:
+                        patch.setattr(engine, "_publish_leaf_node", locked)
+                    outcome = _compress(engine, old)
+                outcomes[arm] = outcome, _rows(engine), len(summaries) - calls_before
             if arm == "repair":
-                assert seen
+                # Check the result before the next successful pass changes summary coverage.
+                visibility_failure = None
+                try:
+                    assert_visible(engine, outcome)
+                except AssertionError as exc:
+                    visibility_failure = exc
                 engine.note_turn_complete()
-                assert Counter(visible_nodes(engine, _retry(engine, old)))[node] == 1
+                next_output = _compress(engine, old)
+                recovered_nodes = visible_nodes(engine, next_output)
         finally:
             engine.shutdown()
-    assert outcomes["repair"] == outcomes["base"]
+    base, repair = outcomes.values()
+    sizes = [f"{len(rows)} / {count_messages_tokens(rows)}" for rows, _, _ in (base, repair)]
+    print(f"| {failure} / {'depth' if depth else 'no depth'} | {sizes[0]} | {sizes[1]} | {base[2]} / {repair[2]} |")
+    assert repair[1] == base[1]
+    assert count_messages_tokens(repair[0]) <= count_messages_tokens(base[0])
+    assert visibility_failure is None, visibility_failure
+    assert recovered_nodes.count(node) == 1
+    if failure == "route-closed":
+        assert all(row.get("content") != "earlier answer" for row in repair[0])
+    else:
+        assert seen["repair"] > 0
+        assert repair[0] == base[0]
 
 
 def test_eight_refusals(scenario):
@@ -307,9 +450,17 @@ def test_check_statements(scenario, monkeypatch, n):
             view = _view(n)
         engine.ingest(deepcopy(view))
         check = getattr(engine, "_interrupted_commit", lambda *_: False)
-        statements, sizes = [], []
+        resolve = engine._host_uid_resolve
+        statements, sizes, checked = [], [], []
+        uncached = Counter()
+
+        def observe_resolve(messages, *args, **kwargs):
+            if engine._uid_recognition_enabled() and kwargs.get("fetched") is None:
+                uncached[tuple(map(id, messages))] += 1
+            return resolve(messages, *args, **kwargs)
 
         def observed(messages, tokens):
+            checked.append(tuple(map(id, messages)))
             conn = engine._store.connection
             conn.set_trace_callback(statements.append)
             try:
@@ -319,8 +470,11 @@ def test_check_statements(scenario, monkeypatch, n):
                 sizes.append(len(messages))
 
         monkeypatch.setattr(engine, "_interrupted_commit", observed, raising=False)
+        monkeypatch.setattr(engine, "_host_uid_resolve", observe_resolve)
         _compress(engine, view)
-        assert len(sizes) == 1
+        assert sizes == [len(view)]
+        assert uncached[checked[0]] <= 1
+        print(f"interrupted-commit check: {sizes[0]} rows, {len(statements)} SQL statements")
         assert len(statements) <= (len(view) // 3 if n > 8 else 0)
     finally:
         engine.shutdown()
@@ -330,6 +484,14 @@ def _check(engine, view):
     token = _UID_RECOGNITION.set((engine._uid_recognition_binding(), True))
     try:
         return getattr(engine, "_interrupted_commit", lambda *_: False)(view, count_messages_tokens(view))
+    finally:
+        _UID_RECOGNITION.reset(token)
+
+
+def _eligible_uids(engine, view):
+    token = _UID_RECOGNITION.set((engine._uid_recognition_binding(), True))
+    try:
+        return {view[index]["message_uid"] for index in engine._uid_covered_candidates(view)[3]}
     finally:
         _UID_RECOGNITION.reset(token)
 
@@ -356,25 +518,117 @@ def test_leaf_majority(scenario, changed, merged):
         for row in raw[:changed]:
             row["content"] = "changed " + row["content"]
         assert _check(engine, [head, *raw]) == (changed < 4)
+        if changed == 1 and merged:
+            recovered = _retry(engine, [head, *raw])
+            assert Counter(visible_nodes(engine, recovered))[visible] == 1
+            assert len(recovered) < len(raw) + 1
+            assert_visible(engine, recovered)
     finally:
         engine.shutdown()
 
 
-def test_second_copies_do_not_resume(scenario):
-    _, engine = scenario("second-copies")
+def test_half_of_two_row_leaf_does_not_resume(scenario):
+    _, engine = scenario("half-of-two")
     try:
-        raw = _view(8)
+        raw = [_view(1)[3], *_view(4)[4:]]
         engine.ingest(deepcopy(raw))
-        first = [row[0] for row in _rows(engine)]
-        _stage(engine, 0, first[:8])
-        engine._last_compacted_store_id = first[7]
+        _stage(engine, 0, [sid for sid, *_ in _rows(engine)[:2]])
         head = {"role": "user", "content": _summary_part_text(engine._dag.get_node(1))}
-        engine._store.append_batch("S", deepcopy(raw[:8]), conversation_id="conv")
-        retry = [head, raw[7], *raw[8:]]
+        retry = [head, *raw[:1], *raw[2:]]
+        assert _eligible_uids(engine, retry) == {raw[0]["message_uid"]}
         assert not _check(engine, retry)
-        assert not _check(engine, [head, *[dict(row, content="edited " + row["content"]) for row in raw[:8]], *raw[8:]])
     finally:
         engine.shutdown()
+
+
+@pytest.mark.parametrize("session", ["child", "fork", "S"], ids=["compression-child", "fork", "two-engines"])
+def test_store_boundary(scenario, session):
+    path, first = scenario("shared-store", session if session == "child" else "S")
+    second = None
+    try:
+        raw = _view(11)[:-3]
+        raw[2]["content"] = deepcopy(PIXELS)
+        if session == "S":
+            first.ingest(deepcopy(raw[:-1]))
+            second = _reopen(path)
+        elif session == "fork":
+            old, node, _ = _interrupt(first, raw, "screenshot", small=True)
+            second = _reopen(path, "fork")
+            assert not _check(second, old)
+            assert not _eligible_uids(second, old)
+            result = _compress(second, old)
+            assert node not in visible_nodes(second, result)
+            assert_visible(second, result)
+            return
+        old, node, _ = _interrupt(second or first, raw, "screenshot", small=True)
+        assert _check(first, old)
+        recovered = _retry(first, old)
+        assert Counter(visible_nodes(first, recovered))[node] == 1
+        emitted = [row["message_uid"] for row in recovered if row.get("message_uid")]
+        assert len(emitted) == len(set(emitted))
+        assert len(recovered) < len(old)
+        assert_visible(first, recovered)
+    finally:
+        if second is not None:
+            second.shutdown()
+        first.shutdown()
+
+
+@pytest.mark.parametrize("mode", ["shadow", "on", "off"])
+def test_second_copies_do_not_resume(scenario, monkeypatch, mode):
+    results, hits = {}, []
+    for arm in ("base", "repair"):
+        path, engine = scenario(arm)
+        try:
+            monkeypatch.setenv("LCM_HOST_MESSAGE_UID", "shadow")
+            raw = _view(8)
+            engine.ingest(deepcopy(raw))
+            first = [row[0] for row in _rows(engine)]
+            _stage(engine, 0, first[:8])
+            # Seed the durable result of the older cold-ingest copy path in both arms.
+            engine._store.append_batch("S", [dict(raw[0], content="edited user row"), *deepcopy(raw[1:8])],
+                                       conversation_id="conv")
+            engine.shutdown()
+            engine = _reopen(path)
+            head = {"role": "user", "content": _summary_part_text(engine._dag.get_node(1))}
+            retry = [head, raw[7], *raw[8:]]
+            with monkeypatch.context() as patch:
+                check = engine._interrupted_commit
+                patch.setenv("LCM_HOST_MESSAGE_UID", mode)
+
+                def observe(*args):
+                    interrupted = arm == "repair" and check(*args)
+                    if arm == "repair":
+                        hits.append(interrupted)
+                    return interrupted
+
+                patch.setattr(engine, "_interrupted_commit", observe)
+                passes = []
+                for i in range(32, 48, 4):
+                    retry = _retry(engine, retry)
+                    coverage = {sid for node in visible_nodes(engine, retry)
+                                for sid in engine._dag.source_message_ids(node, limit=2**63 - 1)}
+                    bindings = engine._store.host_uid_bindings_for(
+                        engine._host_uid_lineage_key()[0], {row["message_uid"] for row in raw},
+                    )
+                    covered = {uid for uid, matches in bindings.items() if any(sid in coverage for sid, _ in matches)}
+                    passes.append((retry, _rows(engine), covered))
+                    engine.note_turn_complete()
+                    retry = [*retry, *_view(12)[i:i + 4]]
+                results[arm] = passes
+        finally:
+            engine.shutdown()
+    print(f"second-copy state checks in {mode}: {sum(hits)} true out of {len(hits)}")
+    for retry, ((base, base_rows, _), (repair, repair_rows, covered)) in enumerate(
+        zip(results["base"], results["repair"]), 1
+    ):
+        sizes = [(len(rows), count_messages_tokens(rows)) for rows in (base, repair)]
+        emitted = {row.get("message_uid") for row in repair}
+        base_uids = {uid for row in base if (uid := row.get("message_uid")) in {r["message_uid"] for r in raw}}
+        assert repair_rows == base_rows, (retry, sizes)
+        assert base_uids <= emitted | covered, (retry, sizes, base_uids - emitted - covered)
+        assert repair == base, (retry, sizes)
+    assert not any(hits)
 
 
 def test_quoted_summary_does_not_count(scenario):
