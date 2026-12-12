@@ -275,7 +275,8 @@ def configure_connection(conn: sqlite3.Connection) -> None:
     if not _wal_reset_warned and sqlite_wal_reset_affected():
         _wal_reset_warned = True
         logger.warning(
-            "LCM-X: %s %s See https://sqlite.org/wal.html#walresetbug.",
+            "LCM-X: %s %s See https://github.com/electricsheephq/lcm-x/issues/1085 "
+            "and https://sqlite.org/wal.html#walresetbug.",
             sqlite_wal_reset_warning(sqlite3.sqlite_version), SQLITE_WAL_RESET_ACTION,
         )
     conn.execute("PRAGMA synchronous=FULL")
