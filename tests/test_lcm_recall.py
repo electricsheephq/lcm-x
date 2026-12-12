@@ -768,6 +768,26 @@ def _seed_chunk_vectors(engine, rows):
         store.close()
 
 
+@pytest.mark.parametrize("include", ["all", "summaries"])
+def test_recall_empty_summary_scope_preserves_full_text_order(recall_engine, monkeypatch, include):
+    engine = recall_engine
+    for session in (CURRENT, "session-other"):
+        engine._store.append(session, {"role": "user", "content": "unique recall marker"})
+    # Excluding the nonmatching session sends a real session filter to both KNNs.
+    engine._store.append("excluded", {"role": "user", "content": "unrelated text"})
+    _seed_summary_vectors(engine, [])
+    _seed_chunk_vectors(engine, [])
+    monkeypatch.setattr(lcm_tools, "resolve_provider", lambda _config: MockProvider())
+    args = {"query": "unique recall marker", "exclude_session_ids": ["excluded"], "limit": 5}
+    baseline = json.loads(lcm_tools.lcm_recall({**args, "include": "verbatim"}, engine=engine))
+    result = json.loads(lcm_tools.lcm_recall({**args, "include": include}, engine=engine))
+
+    assert len(baseline["hits"]) == 2
+    assert result["hits"] == baseline["hits"]
+    assert result["provenance"]["coverage"]["summary"] == "full"
+    assert "summary vectors are unavailable" not in result.get("degraded_reason", "")
+
+
 def _freeze_vector_store_clock(monkeypatch, clock):
     """Put the vector store on the same synthetic clock as the tool.
 
@@ -836,7 +856,7 @@ def _patch_summary_arm(monkeypatch, hits):
     monkeypatch.setattr(
         lcm_tools,
         "_lcm_recall_summary_arm",
-        lambda *_args, **_kwargs: (list(hits), "full", len(hits), len(hits), []),
+        lambda *_args, **_kwargs: (list(hits), "full", len(hits), len(hits), [], None),
     )
 
 
@@ -1820,7 +1840,7 @@ def test_rerank_window_limit_clamps_provider_documents(recall_engine, monkeypatc
     monkeypatch.setattr(
         lcm_tools,
         "_lcm_recall_summary_arm",
-        lambda *_args, **_kwargs: (list(hits), "full", len(hits), len(hits), []),
+        lambda *_args, **_kwargs: (list(hits), "full", len(hits), len(hits), [], None),
     )
 
     lcm_tools.lcm_recall(
@@ -1911,7 +1931,7 @@ def test_answer_ready_delta_is_opt_in_and_returns_only_novel_exact_refs(
         "session-b", {"role": "user", "content": "kanban dashboard sprint beta"}
     )
     monkeypatch.setattr(lcm_tools, "resolve_provider", lambda _config: MockProvider())
-    monkeypatch.setattr(lcm_tools, "_lcm_recall_summary_arm", lambda *_a, **_k: ([], "none", 0, 0, []))
+    monkeypatch.setattr(lcm_tools, "_lcm_recall_summary_arm", lambda *_a, **_k: ([], "none", 0, 0, [], None))
     monkeypatch.setattr(lcm_tools, "_lcm_recall_chunk_arm", lambda *_a, **_k: ([], "none", 0, 0))
 
     primary = _recall(
@@ -1971,7 +1991,7 @@ def test_answer_ready_delta_refs_match_hits_after_response_cap_eviction(
     monkeypatch.setattr(
         lcm_tools,
         "_lcm_recall_summary_arm",
-        lambda *_a, **_k: ([], "none", 0, 0, []),
+        lambda *_a, **_k: ([], "none", 0, 0, [], None),
     )
     monkeypatch.setattr(
         lcm_tools,
@@ -2018,6 +2038,7 @@ def test_answer_ready_response_cap_evicts_summary_leads_without_delta_refs(
             len(summary_leads),
             len(summary_leads),
             list(summary_leads),
+            None,
         ),
     )
     monkeypatch.setattr(
@@ -3383,6 +3404,7 @@ def test_slow_fts_arm_cannot_starve_semantic_recall_and_rerank(recall_engine, mo
             1,
             1,
             [],
+            None,
         )
 
     monkeypatch.setattr(lcm_tools.time, "monotonic", lambda: clock[0])
@@ -3485,6 +3507,7 @@ def test_capped_fts_expiry_reports_coverage_not_request_timeout(
             1,
             1,
             [],
+            None,
         )
 
     monkeypatch.setattr(lcm_tools.time, "monotonic", lambda: clock[0])

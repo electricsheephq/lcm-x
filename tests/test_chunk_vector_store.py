@@ -77,6 +77,24 @@ def _write(store, chunk_id, store_id, chunk_index, vec):
     )
 
 
+def test_knn_chunks_scope_distinguishes_blank_messages_and_missing_vectors(store):
+    _seed_messages(store.db_path, [(15, "blank", "history", "user", " \t\u00a0\n", 100.0)])
+    _write(store, "10:0", 10, 0, [1.0, 0.0, 0.0, 0.0])
+
+    def search(sessions, **kwargs):
+        return store.knn_chunks([1.0, 0.0, 0.0, 0.0], conversation_ids=sessions, **kwargs)
+
+    assert [row[0] for row in search(["empty", "sess-a"])] == ["10:0"]
+    outside = search(["sess-a"], since=500.0)
+    assert (outside.coverage, outside.reason) == ("full", "no_candidates_in_window")
+    empty = search(["empty", "blank"], since=500.0)
+    assert (empty, empty.coverage, empty.reason) == ([], "full", "no_messages_in_scope")
+    filtered = search(["sess-a"], source="another-source")
+    assert (filtered, filtered.coverage, filtered.reason) == ([], "none", None)
+    missing = search(["empty", "sess-b"])
+    assert (missing, missing.coverage, missing.reason) == ([], "none", "vectors_missing_in_scope")
+
+
 @pytest.mark.parametrize("loader", ["numpy", "python"])
 def test_selected_chunk_load_cost_does_not_follow_identity_size(tmp_path, loader):
     """The same 16 selected IDs must not scan thousands of unrelated rows."""

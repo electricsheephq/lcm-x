@@ -82,6 +82,9 @@ def _fingerprint(entry, *, measurements=True):
     if not measurements:
         return _sha(re.sub(r"\d{4,}", "#", text))[:12]  # Keep the trace fingerprint contract.
     text = GITHUB_RELEASE_REF.sub(r"\1<ref>", text)
+    # The context pressure check names token counts beside its percentages. Only the percentages are compared.
+    text = re.sub(r"% used \([\d,]+ tokens\)", "% used", text)
+    text = re.sub(r"triggers at [\d,]+ tokens \(([\d.]+%) of the context window\)", r"triggers at \1", text)
     text = re.sub(r"(\d+(?:\.\d+)?)%", lambda m: _measurement_class(Decimal(m[1]), 100) + "%", text)
     text = re.sub(r"\b(\d+)/(\d+)\b", lambda m: _measurement_class(Decimal(m[1]), Decimal(m[2])) + "/#", text)
     text = re.sub(r"(\b(?:pid|in process)\s+)\d+\b", r"\1#", text)  # Not "(process N)": a count in host_uid.
