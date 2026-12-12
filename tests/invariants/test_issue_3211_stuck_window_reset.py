@@ -138,8 +138,8 @@ def test_refusal_series_starts_again_after_a_pass_without_one(stalled, lines, mo
 def test_older_record_gives_the_series_start_only_when_it_is_the_first(stalled, lines, streak):
     engine, view = stalled
     old = _metadata(engine, CANDIDATE)
-    for field in ("first_time", "backlog_tokens"):
-        old.pop(field, None)
+    old.pop("first_time", None)
+    old.pop("backlog_tokens", None)
     old.update(streak=streak, time=1_700_000_000)
     engine._store.write_metadata_json([CANDIDATE], json.dumps(old))
     _, step = _pass(engine, view, lines)
