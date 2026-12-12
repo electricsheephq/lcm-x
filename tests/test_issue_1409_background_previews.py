@@ -6,6 +6,7 @@ import threading
 
 import pytest
 
+from hermes_lcm import engine as engine_module
 from hermes_lcm import escalation, leaf_prep, summary_input_clip, tokens
 from hermes_lcm.config import LCMConfig
 from hermes_lcm.engine import LCMEngine, LeafPrepUnavailable, _serialize_leaf_input
@@ -153,41 +154,122 @@ def test_missing_payload_refuses_serialization(engine, unreadable):
         _serialize(engine, _stored(engine), saved=True)
 
 
-def test_full_leaf_budget_does_not_change_other_texts_or_clipped(engine, monkeypatch):
+def _one_stored_chunk(engine, *, many_large):
+    large = _large(0)
+    host = []
+    for i in range(340 if many_large else 120):
+        group = _group(i, large if many_large or i % 5 == 0 else PAD, user=f"Read {i}")
+        host.extend(group[1:] if many_large and i else group)
+    engine.ingest(host)
+    stored = _stored(engine)
+    chunk, end, size = [], 0, 0
+    for i, row in enumerate(stored):
+        if row["role"] != "tool":
+            continue
+        group = stored[end:i + 1]
+        size += tokens.count_messages_tokens(group)
+        if size > 24_000:
+            break
+        chunk.extend(group)
+        end = i + 1
+    assert 23_000 <= tokens.count_messages_tokens(chunk) <= 24_000
+    return chunk, externalized_preview(large)
+
+
+def test_ordinary_chunk_keeps_every_whole_saved_preview(engine):
+    rows, preview = _one_stored_chunk(engine, many_large=False)
+    expected_ids = [row["tool_call_id"] for row in rows if row["role"] == "tool"
+                    and int(row["tool_call_id"][1:]) % 5 == 0]
+    assert len(expected_ids) > 1
+    serialized, _ = _serialize(engine, rows, saved=True)
+    preview_parts = [part for part in serialized.split("\n\n") if "\n[preview:" in part]
+    assert [part.split("]: ", 1)[0] for part in preview_parts] == [f"[TOOL RESULT {i}" for i in expected_ids]
+    assert all(part.endswith(preview) for part in preview_parts)
+
+
+def test_many_large_results_cap_whole_previews_newest_first(engine, monkeypatch):
+    rows, preview = _one_stored_chunk(engine, many_large=True)
+    tool_ids = [row["tool_call_id"] for row in rows if row["role"] == "tool"]
+    count = 3_000 // tokens.count_tokens(preview)
+    assert 0 < count < len(tool_ids)
+    serialized, _ = _serialize(engine, rows, saved=True)
+    monkeypatch.setattr(engine_module, "externalized_preview", lambda _: "")
+    without, _ = _serialize(engine, rows, saved=True)
+    preview_parts = [part for part in serialized.split("\n\n") if "\n[preview:" in part]
+    assert sum(tokens.count_tokens(part[part.index("\n[preview:"):]) for part in preview_parts) <= 3_000
+    assert serialized.replace(preview, "") == without
+    assert [part.split("]: ", 1)[0] for part in preview_parts] == [f"[TOOL RESULT {i}" for i in tool_ids[-count:]]
+    assert tokens.count_tokens(serialized) <= tokens.count_tokens(without) + 3_100
+
+
+def test_long_message_clips_other_texts_the_same_with_saved_previews(engine, monkeypatch):
     monkeypatch.setattr(summary_input_clip, "count_tokens", len)
-    engine.ingest(_group(0, _large(0), user="u" * 3_900))
+    large = _large(0)
+    engine.ingest(_group(0, large, user="u" * 9_000) + _group(1, large))
     rows = _stored(engine)
-    without = _serialize(engine, rows, saved=True, budget=3_902)
-    partial = _serialize(engine, rows, saved=True, budget=4_300)
-    roomy = _serialize(engine, rows, saved=True, budget=5_000)
-    assert not any(result[1] for result in (without, partial, roomy))
-    assert without[0] + externalized_preview(_large(0)) == roomy[0]
-    assert partial[0].startswith(without[0]) and CLIP_MARKER in partial[0]
+    serialized, clipped = _serialize(engine, rows, saved=True, budget=8_000)
+    monkeypatch.setattr(engine_module, "externalized_preview", lambda _: "")
+    without, clipped_without = _serialize(engine, rows, saved=True, budget=8_000)
+    assert clipped == clipped_without is True
+    assert serialized == without + externalized_preview(large)
 
 
-def test_saved_previews_get_only_the_remaining_room(monkeypatch):
+def test_clip_to_budget_keeps_whole_saved_previews_within_retry_eighth(monkeypatch):
     monkeypatch.setattr(summary_input_clip, "count_tokens", len)
-    ordinary = ["u" * 3_000, "a" * 300, "p" * 400]
     kinds = ["message", "arguments", "preview"]
-    previews = ["h" * 600 + "t" * 300, "i" * 600 + "j" * 300]
-    all_texts, all_kinds = ordinary + previews, kinds + ["saved_preview"] * 2
-    assert clip_to_budget(all_texts, 5_500, all_kinds) == all_texts
-    assert clip_to_budget(ordinary, 3_300, kinds) == ordinary[:2] + ["p" * 254 + CLIP_MARKER + "p" * 102]
-    assert clip_to_budget(all_texts, 3_300, all_kinds) == clip_to_budget(ordinary, 3_300, kinds) + ["", ""]
-    assert clip_to_budget(all_texts, 4_000, all_kinds) == ordinary + ["", ""]
-    kept = clip_to_budget(all_texts, 4_500, all_kinds)
-    assert kept[:3] == ordinary
-    assert kept[3:] == [preview[:259] + CLIP_MARKER + preview[-130:] for preview in previews]
-    assert sum(map(len, kept[3:])) <= 800 * 1.02
+    today = ["u" * 3_000, "a" * 300, "p" * 400]
+    assert clip_to_budget(today, 3_300, kinds) == today[:2] + ["p" * 254 + CLIP_MARKER + "p" * 102]
+    ordinary = ["u" * 7_000, "a" * 300, "p" * 400]
+    short, older, newest = "s" * 100, "o" * 900, "n" * 900
+    texts = [short, *ordinary, older, newest]
+    mixed_kinds = ["saved_preview", *kinds, "saved_preview", "saved_preview"]
+    assert clip_to_budget(texts, 15_200, mixed_kinds) == texts
+    assert clip_to_budget(texts, 8_000, mixed_kinds) == [short, *ordinary, "", newest]
+    assert clip_to_budget(texts, 7_999, mixed_kinds) == ["", *ordinary, "", newest]
+    assert clip_to_budget(texts, 7_199, mixed_kinds) == [short, *clip_to_budget(ordinary, 7_199, kinds), "", ""]
+    assert clip_to_budget(texts, 799, mixed_kinds) == ["", *clip_to_budget(ordinary, 799, kinds), "", ""]
 
 
-def test_saved_preview_token_density_stays_in_budget(monkeypatch):
-    monkeypatch.setattr(summary_input_clip, "count_tokens", lambda text: len(text) + text.count("漢") * 3)
-    preview = "漢" * 240 + "x" * 540 + "漢" * 120
-    kept, = clip_to_budget([preview], 900, ["saved_preview"])
-    retained = kept.replace(CLIP_MARKER, "")
-    assert len(retained) >= 200
-    assert len(kept) + kept.count("漢") * 3 <= 918
+@pytest.mark.parametrize(("value", "markers"), [
+    ([{"path": "a.png", "type": "image"}, {"path": "notes.txt", "type": "text"},
+      {"path": "src", "type": "directory"}], ("a.png", "notes.txt", "src")),
+    ([{"title": "Hilltop", "url": "https://example.test/hill.png", "type": "image"},
+      {"title": "Riverbank", "url": "https://example.test/river.png", "type": "image"}],
+     ("Hilltop", "Riverbank", "hill.png", "river.png")),
+    ([{"type": "image_url", "image_url": {"url": "https://example.test/fixture.png"}},
+      {"path": "src", "type": "directory"}], ("fixture.png", "src")),
+], ids=["listing", "image_search", "image_with_directory"])
+def test_tool_json_stays_literal_text(engine, value, markers):
+    host = _group(0, json.dumps(value, sort_keys=True))
+    engine.ingest(host)
+    turn, _ = _serialize(engine, host)
+    background, _ = _serialize(engine, _stored(engine), saved=True)
+    assert background == turn
+    assert all(marker in background for marker in markers)
+
+
+@pytest.mark.parametrize("form", ["image_url", "source", "data", "multimodal"])
+@pytest.mark.parametrize("large", [False, True], ids=["small", "large"])
+def test_real_pictures_match_turn_at_both_sizes(engine, form, large):
+    caption = "A caption for this picture"
+    data = IMAGE_BYTES if large else "xY4z" * 15
+    url = {"type": "image_url", "image_url": {"url": "data:image/png;base64," + data}}
+    image = {
+        "image_url": url,
+        "source": {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": data}},
+        "data": {"type": "image", "data": data, "mimeType": "image/png"},
+        "multimodal": url,
+    }[form]
+    parts = [{"type": "text", "text": caption}, image]
+    picture = {"_multimodal": True, "text_summary": caption, "content": parts} if form == "multimodal" else parts
+    host = _group(0, picture)
+    engine.ingest(host)
+    rows = _stored(engine)
+    assert bool(extract_externalized_ref(rows[-1]["content"])) == large
+    turn, _ = _serialize(engine, host)
+    background, _ = _serialize(engine, rows, saved=True)
+    assert background == turn
+    assert caption in background and "xY4z" not in background
 
 
 @pytest.fixture

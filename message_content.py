@@ -194,10 +194,21 @@ def stored_text_content_for_pattern_matching(content: Any) -> str | None:
 
 def decode_stored_picture(text: str) -> list | dict | None:
     """Recover a canonical stored image result for the structured content cleaner."""
+    if "image" not in text:
+        return None
     try:
         decoded = json.loads(text)
     except (ValueError, RecursionError):
         return None
-    if isinstance(decoded, (list, dict)) and normalize_content_value(decoded) == text:
+    if not isinstance(decoded, (list, dict)) or normalize_content_value(decoded) != text:
+        return None
+    if isinstance(decoded, dict):
         return decoded if split_image_parts(decoded)[1] else None
-    return None
+    has_image = False
+    for part in decoded:
+        kind = _part_type(part)
+        if kind in _IMAGE_PART_TYPES and any(key in part for key in ("image_url", "source", "data")):
+            has_image = True
+        elif kind not in _TEXT_PART_TYPES or not ("text" in part or "content" in part):
+            return None
+    return decoded if has_image else None
