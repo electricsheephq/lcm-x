@@ -12,6 +12,7 @@ import pytest
 from hermes_lcm import db_bootstrap
 from hermes_lcm.config import LCMConfig
 from hermes_lcm.dag import SummaryDAG, SummaryNode
+from hermes_lcm.store import MessageStore
 from hermes_lcm.vector_store import EmbeddingIdentity, VectorStore
 import hermes_lcm.vector_store as vector_store_module
 
@@ -79,6 +80,98 @@ def _record_embedding(
     store.record_embedding(
         embedded_id, kind, model, vec, identity=identity
     )
+
+
+@pytest.mark.parametrize("task", ["summary", "chunk"])
+@pytest.mark.parametrize("dtype", ["float32", "int8"])
+@pytest.mark.parametrize("prescreen", [False, True])
+def test_store_dim_query_matches_caller_truncation(tmp_path, task, dtype, prescreen):
+    pytest.importorskip("numpy")
+    db_path = tmp_path / "store-dim.db"
+    config = LCMConfig(embedding_store_dim=2, embedding_binary_prescreen=prescreen)
+    dag = SummaryDAG(db_path)
+    messages = MessageStore(db_path)
+    store = VectorStore(db_path, config=config)
+    try:
+        profile_hash = store.register_profile("reduced", "mock", 2, dtype=dtype, task=task)
+        profile = store.connection.execute(
+            "SELECT revision FROM lcm_embedding_profile WHERE identity_hash = ?", (profile_hash,)
+        ).fetchone()
+        identity = EmbeddingIdentity.canonical(
+            "mock", "reduced", profile["revision"], 2, dtype, "little", task
+        )
+        ids = []
+        for index, vector in enumerate(([1.0, 0.1, -8.0], [0.2, 1.0, 9.0]), 1):
+            if task == "summary":
+                node = _add_summary(dag, created_at=float(index))
+                _record_embedding(store, node, task, "reduced", vector, identity=identity)
+                ids.append(str(node))
+            else:
+                msg = messages.append("conversation-a", {"role": "user", "content": "synthetic"})
+                chunk_id = f"{msg}:0"
+                store.record_chunk_embedding(
+                    chunk_id, "reduced", vector, identity=identity, store_id=msg,
+                    chunk_index=0, char_start=0, char_end=9, token_estimate=1,
+                )
+                ids.append(chunk_id)
+        knn = store.knn if task == "summary" else store.knn_chunks
+        # Int8 always writes sign bits. A scan bound selects its exact path.
+        options = {"k": 2, "model": "reduced", "scan_max_rows": 0 if prescreen else 10}
+        with pytest.raises(ValueError, match="embedding dimension mismatch: expected 2, got 1"):
+            knn([1.0], **options)
+        truncated = knn([3.0, 1.0], **options)
+        assert [row[0] for row in truncated] == ids
+        assert truncated.coverage == ("full_approx" if prescreen else "full")
+        full = knn([3.0, 1.0, 100.0], **options)
+        assert full == truncated
+        assert full.coverage == truncated.coverage
+    finally:
+        store.close()
+        messages.close()
+        dag.close()
+
+
+@pytest.mark.parametrize("prescreen", [False, True])
+def test_knn_scope_distinguishes_empty_sessions_and_missing_vectors(tmp_path, prescreen):
+    pytest.importorskip("numpy")
+    db_path = tmp_path / "summary-scope.db"
+    dag = SummaryDAG(db_path)
+    messages = MessageStore(db_path)
+    store = VectorStore(db_path, config=LCMConfig(embedding_binary_prescreen=prescreen))
+    try:
+        _add_summary(dag, session_id="unembedded", created_at=1.0)
+        embedded = _add_summary(dag, session_id="embedded", created_at=1.0)
+        store.register_profile("scope", "mock", 2)
+        _record_embedding(store, embedded, "summary", "scope", [1.0, 0.0])
+
+        def search(sessions, **kwargs):
+            return store.knn([1.0, 0.0], model="scope", conversation_ids=sessions, **kwargs)
+
+        assert [row[0] for row in search(["empty", "embedded"])] == [str(embedded)]
+        outside = search(["embedded"], since=2.0)
+        assert (outside.coverage, outside.reason) == ("full", "no_candidates_in_window")
+        empty = search(["empty", "another-empty"], since=2.0)
+        assert (empty, empty.coverage, empty.reason) == ([], "full", "no_summaries_in_scope")
+        # Vectors exist here, only none from this source: "run the backfill" would be wrong advice.
+        filtered = search(["embedded"], source="another-source")
+        assert (filtered, filtered.coverage, filtered.reason) == ([], "none", None)
+        missing = search(["empty", "unembedded"])
+        assert (missing, missing.coverage, missing.reason) == ([], "none", "vectors_missing_in_scope")
+        # Vectors of another model do not count: the backfill still has this summary to do.
+        store.register_profile("other", "mock", 2)
+        changed_model = store.knn([1.0, 0.0], model="other", conversation_ids=["embedded"])
+        assert (changed_model, changed_model.coverage, changed_model.reason) == ([], "none", "vectors_missing_in_scope")
+        # After /new a session can hold only merged summaries. The backfill embeds none of them.
+        for session, depth, text in (("merged", 2, "merged summary"), ("blank", 0, " \u3000\n")):
+            dag.add_node(SummaryNode(session_id=session, depth=depth, summary=text, created_at=1.0))
+            not_embeddable = search([session])
+            assert (not_embeddable, not_embeddable.coverage, not_embeddable.reason) == ([], "none", None)
+        with_no_profile = search(["empty"], provider="unknown")
+        assert (with_no_profile.coverage, with_no_profile.reason) == ("full", "no_summaries_in_scope")
+    finally:
+        store.close()
+        messages.close()
+        dag.close()
 
 
 def test_core_migrations_omit_embedding_tables(tmp_path):

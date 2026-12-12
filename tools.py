@@ -2583,6 +2583,20 @@ def _lcm_grep_semantic(
     except Exception as exc:
         return degraded(f"semantic vector search failed: {exc}")
 
+    if knn_conversation_ids and all(knn_conversation_ids):
+        scope = "this session" if len(knn_conversation_ids) == 1 else "these sessions"
+        empty_reason = getattr(knn_results, "reason", None)
+        if empty_reason == "no_summaries_in_scope":
+            verb = "has" if len(knn_conversation_ids) == 1 else "have"
+            return degraded(
+                f"{scope} {verb} no summaries yet, so search by meaning has nothing "
+                "to look at here; these are full-text matches"
+            )
+        if empty_reason == "vectors_missing_in_scope":
+            return degraded(
+                f"summaries in {scope} have no vectors yet (run /lcm embed backfill --apply); "
+                "these are full-text matches"
+            )
     if coverage == "none":
         return degraded("semantic vectors are unavailable (coverage=none)")
     if not ranked_rows:
@@ -4258,7 +4272,7 @@ def _lcm_recall_summary_arm(
     time_from: float | None = None,
     time_to: float | None = None,
     timing: _RecallTiming | None = None,
-) -> tuple[list[dict[str, Any]], str, int | None, int | None, list[dict[str, Any]]]:
+) -> tuple[list[dict[str, Any]], str, int | None, int | None, list[dict[str, Any]], str | None]:
     """Summary KNN arm: embedded summaries across all eligible sessions."""
     knn_results = _run_within_deadline(
         lambda: run_knn(
@@ -4284,7 +4298,7 @@ def _lcm_recall_summary_arm(
     coverage = knn_results.coverage
     ranked_rows = list(knn_results)
     if coverage == "none" or not ranked_rows:
-        return [], coverage, knn_results.scanned, knn_results.total, []
+        return [], coverage, knn_results.scanned, knn_results.total, [], getattr(knn_results, "reason", None)
     nodes = _run_within_deadline(
         lambda: hydrate_semantic_nodes(
             engine,
@@ -4311,7 +4325,7 @@ def _lcm_recall_summary_arm(
             reference_strict=reference_strict,
         )
         if reference_strict:
-            return source_hits, coverage, knn_results.scanned, knn_results.total, leads
+            return source_hits, coverage, knn_results.scanned, knn_results.total, leads, None
         source_anchors = {lead["node_id"]: lead.get("store_id") for lead in leads}
     hits: list[dict[str, Any]] = []
     for node, _score in nodes:
@@ -4331,7 +4345,7 @@ def _lcm_recall_summary_arm(
         }
         hit["expand_hint"] = _lcm_recall_summary_expand_hint(hit)
         hits.append(hit)
-    return hits, coverage, knn_results.scanned, knn_results.total, []
+    return hits, coverage, knn_results.scanned, knn_results.total, [], None
 
 
 def _lcm_recall_chunk_arm(
@@ -5540,7 +5554,7 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
                     if reason:
                         degraded_reasons.append(reason)
                     try:
-                        hits, cov, scanned, total, summary_leads = _lcm_recall_summary_arm(
+                        hits, cov, scanned, total, summary_leads, empty_reason = _lcm_recall_summary_arm(
                             engine,
                             query_vector=query_vector,
                             provider=provider,
@@ -5556,6 +5570,7 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
                         coverage["summary"] = cov
                         if cov == "none":
                             degraded_reasons.append("summary vectors are unavailable")
+                        if cov == "none" or empty_reason == "no_summaries_in_scope":
                             summary_fts_fallback = not run_fts and run_summary
                         elif cov == "bounded":
                             degraded_reasons.append(

@@ -236,7 +236,7 @@ def test_voyage_summaries_only_requires_built_summary_coverage(voyage_store, que
 
     store = voyage_store()
     assert store.build(question) == "built"
-    monkeypatch.setattr(tools, "_lcm_recall_summary_arm", Mock(return_value=([], "none", 0, 0, [])))
+    monkeypatch.setattr(tools, "_lcm_recall_summary_arm", Mock(return_value=([], "none", 0, 0, [], None)))
     with store.engine(question) as (engine, _):
         args = {"query": question.question, "include": "summaries"}
         with pytest.raises(delivery.VoyageRecallUnavailable, match="^voyage_recall_semantic_unavailable$") as run:
