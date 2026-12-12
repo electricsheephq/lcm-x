@@ -864,6 +864,8 @@ class LCMEngine(
         self._storage_open_warning_logged = False
 
         self._session_id: str = ""
+        self._pending_host_session_id = ""
+        self._cold_compress_binding = False
         self._session_platform: str = ""
         # Tracks the most recent non-ignored, non-stateless binding so that
         # user-facing tools (lcm_status, lcm_grep default scope, lcm_describe,
@@ -1499,6 +1501,7 @@ class LCMEngine(
             adaptive.clear()
         self._unregister_active_engine_binding()
         self._host_session_db = None  # #2624: a host reader never crosses profile homes
+        self._pending_host_session_id = ""
         self._session_id = ""
         self._session_platform = ""
         self._foreground_session_id = ""
@@ -3804,6 +3807,9 @@ class LCMEngine(
                 scopes.add(scope)
 
     def _register_active_engine_binding(self) -> None:
+        # A gateway compression clone must not replace a resident tool engine.
+        if self._cold_compress_binding:
+            return
         session_id = str(self._session_id or "")
         conversation_id = str(self._conversation_id or "")
         if not session_id:
@@ -5152,7 +5158,8 @@ class LCMEngine(
             and commit_proof
             and commit_proof.get("session_id") == source_session_id
             and commit_proof.get("conversation_id") == self._conversation_id
-            and commit_proof.get("end_consumed")
+            # The gateway announces a cold commit before its only end callback.
+            and (commit_proof.get("end_consumed") or self._cold_compress_binding)
             and not self._ingest_cursor_needs_reconcile
             and self._ingest_cursor == len(commit_proof.get("output") or ())
         ):
@@ -5236,6 +5243,9 @@ class LCMEngine(
         with self._exclusive_lifecycle("rebind"):
             if session_db is not None:  # a call without a handle keeps the one already held
                 self._host_session_db = session_db
+            if not self._session_id and not self._stable_use_closed:
+                # Normal agent init follows this with on_session_start.
+                self._pending_host_session_id = session_id
             if (
                 self._stable_use_closed
                 or not self._session_id
@@ -5302,13 +5312,57 @@ class LCMEngine(
                 self._foreground_session_platform = self._session_platform
                 self._foreground_conversation_id = self._conversation_id
 
+    def _bind_cold_compress_session(self) -> str:
+        """Bind the chat the host named for a one-off compaction without a session start (#3506).
+
+        Return a refusal reason, or an empty string when the pass can proceed."""
+        try:
+            with self._exclusive_lifecycle("rebind"):
+                session_id = self._pending_host_session_id
+                if self._session_id or not session_id or self._bypasses_lcm_context_management():
+                    return ""
+                if self._stable_use_closed:
+                    return "engine is closed"
+                if (
+                    self._thread_context_has_auxiliary_session(session_id)
+                    or self._is_live_auxiliary_child_session(session_id, self._session_id, {})
+                ):
+                    return "session is auxiliary"
+                row = self._store.connection.execute(
+                    "SELECT source FROM messages WHERE session_id = ? ORDER BY store_id DESC LIMIT 1",
+                    (session_id,),
+                ).fetchone()
+                if row is None:
+                    return "session has no stored messages"
+                position = self._lifecycle.get_by_session(session_id)
+                if position is None:
+                    return "session has no compaction position"
+                if position.current_session_id not in (None, session_id):
+                    return "another session holds the compaction position"
+                self._cold_compress_binding = True
+                try:
+                    self._on_session_start_unlocked(session_id, conversation_id=position.conversation_id, platform=row[0])
+                except Exception:
+                    self._session_id = self._foreground_session_id = ""
+                    self._conversation_id = self._foreground_conversation_id = ""
+                    raise
+                self._pending_host_session_id = ""
+        except Exception as exc:
+            logger.warning("LCM could not bind the chat for this compaction", exc_info=True)
+            return f"could not bind the session ({type(exc).__name__})"
+        return ""
+
     def on_session_start(self, session_id: str, **kwargs) -> None:
         with self._exclusive_lifecycle("rebind"):
             if self._stable_use_closed:
                 raise RuntimeError("LCM engine is closed")
+            if kwargs.get("boundary_reason") != "compression":
+                self._cold_compress_binding = False
             self._on_session_start_unlocked(session_id, **kwargs)
-            self._enqueue_host_row_recovery(session_id, kwargs)
-            self._enqueue_unended_catchup(session_id, kwargs)
+            self._pending_host_session_id = ""
+            if not self._cold_compress_binding:
+                self._enqueue_host_row_recovery(session_id, kwargs)
+                self._enqueue_unended_catchup(session_id, kwargs)
             binding = self._emission_binding()
             for name in ("_compress_commit_proof", "_last_emission_descriptors"):
                 if not self._emission_proof_matches_binding(getattr(self, name), binding):
@@ -5699,6 +5753,7 @@ class LCMEngine(
         sender_capture.retire(self)
         admission_started = time.perf_counter()
         with self._exclusive_lifecycle("end"):
+            self._pending_host_session_id = ""
             if self._stable_use_closed:
                 return
             with self._session_end_diagnostic(messages, started, time.perf_counter(), admission_started):
@@ -6557,6 +6612,7 @@ class LCMEngine(
             self._on_session_reset_unlocked()
 
     def _on_session_reset_unlocked(self) -> None:
+        self._pending_host_session_id = ""
         for state in self._host_fallback_states():
             if state.get("_host_fallback_compressor") is not None:
                 compressor = state.get("_host_fallback_compressor")
@@ -14903,6 +14959,7 @@ class LCMEngine(
             self._compaction_closing = True
         sender_capture.retire(self)
         with self._exclusive_lifecycle("shutdown"):
+            self._pending_host_session_id = ""
             if self._stable_use_closed:
                 return
             wait_s = _shutdown_compaction_wait_s()

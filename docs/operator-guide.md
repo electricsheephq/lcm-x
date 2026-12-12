@@ -1555,6 +1555,8 @@ selection change and keeps all stored originals.
 
 ### Reset a stuck compaction window
 
+If the chat has no loaded session, send one message before running the stuck-window repair.
+
 After three consecutive `selected leaf chunk lacks raw store lineage` refusals
 at the same frontier, `/lcm status` points to the preview. If the preview finds
 matches, the user can run `apply`. The next compaction pass rechecks the
