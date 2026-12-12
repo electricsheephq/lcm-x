@@ -1,0 +1,1 @@
+- New: Opt-in `LCM_SUMMARY_CITATION_DATES` adds source days beside message numbers on undated lines in summaries that cover multiple local days.

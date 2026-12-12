@@ -581,11 +581,84 @@ _STAMP_ROWS_WITH_SENDER = _COVERAGE_ROWS_BY_ID.replace(
 )
 
 
-def with_coverage_line(conn, source_ids, source_type: str, summary: str, time_zone: str, *, deterministic=False) -> str:
+_CITATION_SEPARATOR = r"[ ]*(?:,|;|–|-|to|and|&|\+)[ ]*"
+_CITATION_DAY = r"~?(?:[0-9]{4}-)?[0-9]{2}-[0-9]{2}"
+# A full ISO date cannot be a list of message numbers.
+_CITATION = re.compile(
+    rf"\((#[0-9]+(?:{_CITATION_SEPARATOR}(?!~?[0-9]{{4}}-[0-9]{{2}}-[0-9]{{2}})#?[0-9]+)*)"
+    rf"(?: on {_CITATION_DAY}(?: to {_CITATION_DAY})?)?\)"
+)
+_CITATION_NUMBER = re.compile(r"[0-9]+")
+_CITATION_HEADING = re.compile(r"[ \t]*(?:#{1,6}[ \t]|\*\*[^*]+\*\*:?[ \t]*$)")
+
+
+def _citation_numbers(match: re.Match[str]) -> list[int]:
+    return [int(number) for number in _CITATION_NUMBER.findall(match[1])]
+
+
+def _annotate_citation_dates(
+    summary: str, cited_days: dict[int, tuple[str, bool]], day_bounds: tuple[str, str] | None,
+) -> str:
+    """Date known citations using the bounds of all source rows."""
+    def own(match: re.Match[str]) -> bool:
+        return all(number in cited_days for number in _citation_numbers(match))
+
+    summary = _CITATION.sub(lambda match: f"({match[1]})" if own(match) else match[0], summary)
+    if day_bounds is None or day_bounds[0] == day_bounds[1]:
+        return summary
+    cut = 5 if day_bounds[0][:4] == day_bounds[1][:4] else 0
+
+    def format_day(day: str, exact: bool) -> str:
+        return ("" if exact else "~") + day[cut:]
+
+    lines = []
+    dated_heading = False
+    for line in summary.split("\n"):
+        # A known citation like (#11-12) is a range, even if it looks like a date.
+        prose = _CITATION.sub(lambda match: "()" if own(match) else match[0], line)
+        dated = any(1 <= month <= 12 and 1 <= day <= 31 for _, month, day in _source_date_keys(prose))
+        if _CITATION_HEADING.match(line):
+            dated_heading = dated
+        if line.startswith("Covers:") or dated or dated_heading:
+            lines.append(line)
+            continue
+        shown: set[str] = set()
+
+        def annotate(match: re.Match[str]) -> str:
+            numbers = _citation_numbers(match)
+            if not all(number in cited_days for number in numbers):
+                return match[0]
+            days = [cited_days[number] for number in numbers]
+            first = min(days, key=lambda day: day[0])
+            last = max(days, key=lambda day: day[0])
+            endpoints = {first[0], last[0]}
+            if endpoints <= shown:
+                return match[0]
+            shown.update(endpoints)
+            span = format_day(*first)
+            if first[0] != last[0]:
+                span += f" to {format_day(*last)}"
+            return f"({match[1]} on {span})"
+
+        lines.append(_CITATION.sub(annotate, line))
+    return "\n".join(lines)
+
+
+def with_coverage_line(
+    conn, source_ids, source_type: str, summary: str, time_zone: str, *,
+    deterministic=False, citation_dates: bool = False,
+) -> str:
     """Replace the coverage line using durable raw rows under the new node."""
     query = _COVERAGE_ROWS_BY_NODE if source_type == "nodes" else _COVERAGE_ROWS_BY_ID
     low_id = high_id = None
     earliest = latest = None
+    cited_ids: set[int] = set()
+    cited_days: dict[int, tuple[str, bool]] = {}
+    if citation_dates and not deterministic:
+        try:
+            cited_ids = {number for match in _CITATION.finditer(summary) for number in _citation_numbers(match)}
+        except Exception as exc:
+            warn_summary_annotation("citation dates", exc)
     zone = summary_zone(time_zone)
     for store_id, saved, observed in conn.execute(query, (json.dumps(source_ids),)):
         low_id = store_id if low_id is None else min(low_id, store_id)
@@ -595,13 +668,16 @@ def with_coverage_line(conn, source_ids, source_type: str, summary: str, time_zo
             continue
         first = earliest is None or (epoch, not exact) < (earliest[0], not earliest[1])
         last = latest is None or (epoch, exact) > latest[:2]
-        if first or last:
+        cited = store_id in cited_ids
+        if first or last or cited:
             rendered = _coverage_time(epoch, exact, zone)
             if rendered is not None:
                 if first:
                     earliest = (epoch, exact, rendered)
                 if last:
                     latest = (epoch, exact, rendered)
+                if cited:
+                    cited_days[store_id] = (rendered.removeprefix("~").split(" ", 1)[0], exact)
     if low_id is None:
         return summary
     span = "time unknown"
@@ -612,6 +688,15 @@ def with_coverage_line(conn, source_ids, source_type: str, summary: str, time_zo
     if source_type == "nodes":
         summary = "".join(line for line in summary.splitlines(keepends=True)
                           if not _COVERAGE_LINE.fullmatch(line.rstrip("\r\n")))
+    if cited_days:
+        try:
+            day_bounds = None if earliest is None else (
+                earliest[2].removeprefix("~").split(" ", 1)[0],
+                latest[2].removeprefix("~").split(" ", 1)[0],
+            )
+            summary = _annotate_citation_dates(summary, cited_days, day_bounds)
+        except Exception as exc:
+            warn_summary_annotation("citation dates", exc)
     return f"Covers: {span} (#{low_id} to #{high_id}).\n" + summary
 
 

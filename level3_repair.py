@@ -188,6 +188,7 @@ def _commit_group(engine, rows, group, new) -> str:
                     source_ids, source_type = rows[node_id][5:7]
                     annotated = with_coverage_line(
                         conn, json.loads(source_ids), source_type, text, getattr(cfg, "summary_time_zone", "UTC"),
+                        **({"citation_dates": True} if getattr(cfg, "summary_citation_dates", False) else {}),
                     )
                     tokens = count_tokens(annotated)
                     text = annotated
