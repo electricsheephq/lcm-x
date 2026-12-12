@@ -143,16 +143,28 @@ def test_held_reply_uncovered_bar_gates(cell, host, bar):
     assert len(problems) == 1 and f"uncovered bars ['{bar}']" in problems[0]
 
 
+LOST, TWICE = {"expected": 1, "stored": 0}, {"expected": 1, "stored": 2}
+
+
 @pytest.mark.parametrize("cell", HELD_TARGETS)
-def test_held_reply_known_loss_covers_the_interrupted_turn_only(cell):
+@pytest.mark.parametrize("b1,b2,uncovered", [
+    ({}, {"tool_missing_rows": 4}, None),
+    ({"T09": LOST}, {}, "B1 T09"),
+    ({"reply T09": LOST}, {}, "B1 reply T09"),
+    ({"reply T09": TWICE}, {}, "B1 reply T09"),
+    ({"own": TWICE}, {}, "B1 reply "),
+    ({}, {"surplus_rows": 1}, "B2 surplus_rows"),
+    ({}, {"tool_surplus_rows": 1}, "B2 tool_surplus_rows")])
+def test_held_reply_known_loss_is_the_interrupted_turns_only(cell, b1, b2, uncovered):
+    turn = f"T{next(c for c in cells.registry() if c['id'] == cell)['faults'][0]['turn']:02d}"
     rows = rows_for(cell, "upstream-main", "acp-process", ["B1", "B2"])
     row = next(row for row in rows if row["cell"] == cell)
-    row["reply_fault"] = {"turn": 15}
-    row["failed_bars"]["B1"] = {"T15": {"expected": 1, "stored": 0}, "reply T15": {"expected": 1, "stored": 0}}
-    assert ci.gate(rows, {2624}) == []
-    row["failed_bars"]["B1"]["reply T09"] = {"expected": 1, "stored": 0}
+    row["reply_fault"] = {"turn": int(turn[1:])}
+    row["failed_bars"] = {"B1": {turn: LOST, f"reply {turn}": b1.get("own", LOST),
+                                 **{tag: n for tag, n in b1.items() if tag != "own"}},
+                          "B2": {"surplus_rows": 0, "tool_surplus_rows": 0, **b2}}
     problems = ci.gate(rows, {2624})
-    assert len(problems) == 1 and "uncovered bars ['B1 reply T09']" in problems[0]
+    assert len(problems) == bool(uncovered) and all(uncovered in problem for problem in problems)
 
 
 @pytest.mark.parametrize("cell", HELD_CONTROLS)

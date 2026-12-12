@@ -566,8 +566,10 @@ The five cells use provisional turn/depth pairs: `rotation-turn` (12/1),
 (15/0). `plain-turn`, `multi-hop` and the two tool cells below accept a deeper child:
 larger prompts or tool descriptions make the host compress earlier, and their crash
 window is the same there. `rotation-turn` needs the first child, and the controls need
-the root, so their depth is exact. The first three target #2624; the controls gate
-every host. #2624 covers the interrupted turn only: any other turn in B1 gates. On main,
+the root, so their depth is exact. (Depth 1 does not prove that T12 is the first reply
+of that child.) The first three target #2624; the controls gate every host. #2624
+covers rows lost from the interrupted turn only: another turn in B1, a second copy or
+a changed row gates. On main,
 upstream-main and upstream-uid should FAIL the first three with B1/B2, classified
 KNOWN under #2624: `rotation-turn` lacks the T12 reply (B1 `reply T12`, B2 deficit
 1), and in some runs also the T12 user row (B1 `T12` and `reply T12`, B2 deficit

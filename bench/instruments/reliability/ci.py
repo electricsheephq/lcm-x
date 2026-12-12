@@ -165,9 +165,11 @@ def gate(results: list[dict], open_issues: set[int], per_file: dict[str, list[di
                     if not failed:
                         continue
             uncovered = sorted(failed - declared)
-            if turn := (r.get("reply_fault") or {}).get("turn"):  # the known loss is the interrupted turn's, no other's
-                uncovered += [f"B1 {tag}" for tag in sorted(r["failed_bars"].get("B1") or {})
-                              if tag.split()[-1] != f"T{turn:02d}"]
+            if turn := (r.get("reply_fault") or {}).get("turn"):  # known: rows lost from the interrupted turn, no more
+                b1, b2 = ((r.get("failed_bars") or {}).get(bar) or {} for bar in ("B1", "B2"))
+                uncovered += [f"B1 {tag}" for tag, n in sorted(b1.items())
+                              if tag.split()[-1] != f"T{turn:02d}" or n["stored"] >= n["expected"]]
+                uncovered += [f"B2 {key}" for key in ("surplus_rows", "tool_surplus_rows") if b2.get(key)]
             if not failed or uncovered:
                 detail = f"uncovered bars {uncovered}" if failed else "empty or missing failed_bars; nothing attributable"
                 problems.append(f"{where}: G-REL-1 cell fails: {detail} "
