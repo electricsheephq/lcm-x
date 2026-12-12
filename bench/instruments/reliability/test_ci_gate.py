@@ -144,27 +144,48 @@ def test_held_reply_uncovered_bar_gates(cell, host, bar):
 
 
 LOST, TWICE = {"expected": 1, "stored": 0}, {"expected": 1, "stored": 2}
+CLEAN_B2 = {"expected_items": 120, "missing_keys": 0, "deficit_rows": 0, "duplicated_keys": 0, "surplus_rows": 0,
+            "stored_rows_not_expected": 0, "split_keys": 0, "externalized": {"deficit_rows": 0},
+            "tool_items": 0, "tool_missing_rows": 0, "tool_surplus_rows": 0}
+
+
+def held_gate(cell, b1, b2):
+    turn = next(c for c in cells.registry() if c["id"] == cell)["faults"][0]["turn"]
+    rows = rows_for(cell, "upstream-main", "acp-process", ["B1", "B2"])
+    row = next(row for row in rows if row["cell"] == cell)
+    row["reply_fault"] = {"turn": turn}
+    row["failed_bars"] = {"B1": {tag.format(own=f"T{turn:02d}"): n for tag, n in b1.items()}, "B2": {**CLEAN_B2, **b2}}
+    return ci.gate(rows, {2624})
+
+
+@pytest.mark.parametrize("cell,b1,b2", [  # as measured on both upstream hosts (runs 48986558766 and 48987573762)
+    ("plain-turn", {"reply {own}": LOST}, {"missing_keys": 1, "deficit_rows": 1}),
+    ("multi-hop", {"{own}": LOST, "reply {own}": LOST}, {"missing_keys": 2, "deficit_rows": 2}),
+    ("rotation-turn", {"{own}": LOST, "reply {own}": LOST}, {"missing_keys": 2, "deficit_rows": 2}),
+    ("tool-turn", {"reply {own}": LOST},
+     {"missing_keys": 1, "deficit_rows": 1, "tool_items": 4, "tool_missing_rows": 4}),
+    ("tool-loop", {}, {"tool_items": 4, "tool_missing_rows": 4})])
+def test_held_reply_known_loss_is_covered_as_measured(cell, b1, b2):
+    assert held_gate("reply-held-crash/" + cell, b1, b2) == []
 
 
 @pytest.mark.parametrize("cell", HELD_TARGETS)
 @pytest.mark.parametrize("b1,b2,uncovered", [
-    ({}, {"tool_missing_rows": 4}, None),
-    ({"T09": LOST}, {}, "B1 T09"),
-    ({"reply T09": LOST}, {}, "B1 reply T09"),
-    ({"reply T09": TWICE}, {}, "B1 reply T09"),
-    ({"own": TWICE}, {}, "B1 reply "),
+    ({"T09": LOST}, {"deficit_rows": 3}, "B1 T09"),
+    ({"reply T09": LOST}, {"deficit_rows": 3}, "B1 reply T09"),
+    ({"reply T09": TWICE}, {"deficit_rows": 1}, "B1 reply T09"),
+    ({"reply {own}": TWICE}, {"deficit_rows": 0}, "B1 reply "),
+    ({}, {"deficit_rows": 3}, "B2 deficit_rows"),
+    ({}, {"deficit_rows": 1}, "B2 deficit_rows"),
+    ({}, {"externalized": {"deficit_rows": 1}}, "B2 externalized"),
     ({}, {"surplus_rows": 1}, "B2 surplus_rows"),
+    ({}, {"duplicated_keys": 1}, "B2 duplicated_keys"),
+    ({}, {"stored_rows_not_expected": 1}, "B2 stored_rows_not_expected"),
+    ({}, {"split_keys": 1}, "B2 split_keys"),
     ({}, {"tool_surplus_rows": 1}, "B2 tool_surplus_rows")])
 def test_held_reply_known_loss_is_the_interrupted_turns_only(cell, b1, b2, uncovered):
-    turn = f"T{next(c for c in cells.registry() if c['id'] == cell)['faults'][0]['turn']:02d}"
-    rows = rows_for(cell, "upstream-main", "acp-process", ["B1", "B2"])
-    row = next(row for row in rows if row["cell"] == cell)
-    row["reply_fault"] = {"turn": int(turn[1:])}
-    row["failed_bars"] = {"B1": {turn: LOST, f"reply {turn}": b1.get("own", LOST),
-                                 **{tag: n for tag, n in b1.items() if tag != "own"}},
-                          "B2": {"surplus_rows": 0, "tool_surplus_rows": 0, **b2}}
-    problems = ci.gate(rows, {2624})
-    assert len(problems) == bool(uncovered) and all(uncovered in problem for problem in problems)
+    problems = held_gate(cell, {"{own}": LOST, "reply {own}": LOST, **b1}, {"missing_keys": 2, "deficit_rows": 2, **b2})
+    assert len(problems) == 1 and f"['{uncovered}" in problems[0]
 
 
 @pytest.mark.parametrize("cell", HELD_CONTROLS)

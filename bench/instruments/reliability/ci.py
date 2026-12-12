@@ -167,9 +167,13 @@ def gate(results: list[dict], open_issues: set[int], per_file: dict[str, list[di
             uncovered = sorted(failed - declared)
             if turn := (r.get("reply_fault") or {}).get("turn"):  # known: rows lost from the interrupted turn, no more
                 b1, b2 = ((r.get("failed_bars") or {}).get(bar) or {} for bar in ("B1", "B2"))
-                uncovered += [f"B1 {tag}" for tag, n in sorted(b1.items())
-                              if tag.split()[-1] != f"T{turn:02d}" or n["stored"] >= n["expected"]]
-                uncovered += [f"B2 {key}" for key in ("surplus_rows", "tool_surplus_rows") if b2.get(key)]
+                lost = {tag: n["expected"] - n["stored"] for tag, n in b1.items()}
+                uncovered += [f"B1 {tag}" for tag in sorted(lost) if tag.split()[-1] != f"T{turn:02d}" or lost[tag] < 1]
+                # B2 may miss exactly the rows B1 names and tool rows (only that turn calls tools); nothing else counts.
+                known = {"expected_items", "missing_keys", "tool_items", "tool_missing_rows",
+                         *(["deficit_rows"] if b2.get("deficit_rows", 0) == sum(lost.values()) else [])}
+                counts = {**b2, "externalized": (b2.get("externalized") or {}).get("deficit_rows")}
+                uncovered += [f"B2 {key}" for key, n in sorted(counts.items()) if type(n) is int and n and key not in known]
             if not failed or uncovered:
                 detail = f"uncovered bars {uncovered}" if failed else "empty or missing failed_bars; nothing attributable"
                 problems.append(f"{where}: G-REL-1 cell fails: {detail} "
