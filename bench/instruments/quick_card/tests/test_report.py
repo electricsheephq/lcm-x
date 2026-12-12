@@ -159,6 +159,29 @@ def test_card_paths(tmp_path):
     assert tree_path(str(tmp_path / "main"), "abc") == "main@abc"
 
 
+def test_table_shows_void_reach():
+    windows = StoreWindows()
+    windows.record("start", [], reach={"out_of_reach": 0, "basis": "no summary rows"})
+    windows.record("end", [], reach={"composite_rows": 2})
+    card = {
+        "mode": "REAL TIME", "config": "default", "restart_clearing": "kit",
+        "max_copies": None, "product_overrides": {}, "preparation": {},
+        "store": compare_store([], []) | scored_growth({}, {}, 0) | {"cold_bind_copies": 0},
+        "scenario": {
+            "shape": "kit", "restarts_by_phase": {"build": 0, "score": 0}, "store_windows": windows.windows,
+            "start_of_scored_turns": dict.fromkeys(("target_store_rows", "host_list_rows", "hidden_rows", "cold_bind_copies"), 0),
+        },
+        "passes": [], "prepared_refusals": CompactionLogs().preparation_receipt(),
+        "summary_spend_refusals": 0, "promotion_shares": promotion_shares({}),
+        "passes_to_reach_target": None, "target_in_one_pass": None,
+        "reach_summary": {"void_windows": 1, "composite_rows": 2},
+    }
+    (line,) = [line for line in table(card).splitlines() if line.startswith("Kept in reach")]
+    assert line == "Kept in reach · VOID: 2 composite summary rows in 1 windows; no figure is reported"
+    assert "at end" not in line and "max" not in line
+    assert report.summarize_reach(windows.windows) == card["reach_summary"]
+
+
 def test_refusal_receipt_preserves_detail_and_counts_chains_separately():
     logs = CompactionLogs()
     rejection = "LCM prepared leaf promotion rejected: reason=host_unit_split leaves=8"

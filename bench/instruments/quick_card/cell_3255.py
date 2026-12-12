@@ -36,14 +36,16 @@ def run_one(arm, shape, config, tree, out):
     data = json.loads(receipt.read_text())
     prep, refusals = data["preparation"], data["prepared_refusals"]
     store = data.get("store", {}) if arm == "noid" else {}
+    summary = data.get("reach_summary")
+    void = "void_windows" in (summary or {})
     pair_rows = []
     if arm == "noid":
         windows = data["scenario"]["store_windows"]
-        reach_end = next((window["reach"] for window in reversed(windows) if "reach" in window), None)
+        reach_end = None if void else next((window["reach"] for window in reversed(windows) if "reach" in window), None)
         pair_rows = [[store_id for store_id, _ in row["pair_rows"]]
                      for window in windows for row in window.get("screenshot_rows", []) if "pair_rows" in row]
     else:
-        reach_end = data["store_windows"][-1]
+        reach_end = None if void else data["store_windows"][-1]
     decided = prep["promoted"] + sum(prep["rejected"].values()) + prep["wasted"]
     split = refusals["leaves_by_reason"].get(SPLIT, 0)
     calls = [step["summary_calls"] for step in data["passes"]]
@@ -59,9 +61,9 @@ def run_one(arm, shape, config, tree, out):
         **{key: prep[key] for key in ("prepared", "promoted")},
         **{key: refusals[key] for key in ("chains_by_reason", "leaves_by_reason", "signature_chains",
                                          "signature_leaves", "unpaired_details")},
-        "reach_summary": data.get("reach_summary"),
+        "reach_summary": summary,
         "reach_end": {key: reach_end[key] for key in ("out_of_reach", "by_role", "twins", "ids", "basis")}
-        if reach_end is not None else None,
+        if reach_end is not None else ("void" if void else None),
         "pc1_slices": [detail["slice"] for chain in refusals["chains"] if chain["reason"] == SPLIT
                        and (arm == "noid" or any(
                            detail["consumed"] == "none" and any(entry.partition(":")[2] == "tool_group"
@@ -92,6 +94,7 @@ def positive_control(arm, runs):
 def score(arm, runs):
     failed = [name for name, row in runs.items() if "real_passes" not in row]
     errors = [name for name, row in runs.items() if row.get("unpaired_details", 0) > 0]
+    reach_void = [name for name, row in runs.items() if "void_windows" in (row.get("reach_summary") or {})]
     minimum = all(row["real_passes"] >= 4 for name, row in runs.items() if name not in failed)
 
     def withheld(*names, require_minimum=True):
@@ -106,7 +109,8 @@ def score(arm, runs):
     runs = dict(sorted(runs.items(), key=lambda item: item[0] not in failed))
     for name, row in runs.items():
         if name in errors:
-            runs[name] = {key: value if key in ("exit_code", "unpaired_details") else "instrument error"
+            keep = ("exit_code", "unpaired_details", "reach_summary", "reach_end") if name in reach_void else ("exit_code", "unpaired_details")
+            runs[name] = {key: value if key in keep else "instrument error"
                           for key, value in row.items()}
         elif status := withheld(name):
             runs[name] = row | dict.fromkeys(figures, status)
@@ -123,7 +127,7 @@ def score(arm, runs):
         if isinstance(s, (int, float)) and isinstance(p, (int, float)):
             excess[config] = s - p
     return {"pass_minimum": minimum and not failed, "runs": runs, "failed_runs": failed,
-            "instrument_errors": errors, "positive_control": control, "trigger": trigger,
+            "instrument_errors": errors, "reach_void": reach_void, "positive_control": control, "trigger": trigger,
             "gain_information_only": gain, "excess_over_p": excess}
 
 
@@ -144,6 +148,9 @@ def markdown(report):
         for arm, result in report["arms"].items():
             if result[key]:
                 lines.append(f"- {label}: {', '.join(result[key])} ({arm})")
+    for arm, result in report["arms"].items():
+        if names := result.get("reach_void"):
+            lines.append(f"- reach void: {', '.join(names)} ({arm}); composite summary rows, so no reach figure is reported")
     for arm, result in report["arms"].items():
         runs = result["runs"]
         share, decided = (runs["S-default"][key] for key in ("waste_share", "decided_waste_share"))
@@ -179,7 +186,9 @@ def markdown(report):
         lines.append("| --- |" + " --- |" * len(fields))
         for name, row in runs.items():
             missing = "instrument error" if name in result["instrument_errors"] else "—"
-            if arm == "id" and isinstance(summary := row.get("reach_summary"), dict) and "max_basis" in summary:
+            if isinstance(summary := row.get("reach_summary"), dict) and "void_windows" in summary:
+                row = row | {"reach_summary": f"void ({summary['composite_rows']} composite rows in {summary['void_windows']} windows)"}
+            elif arm == "id" and isinstance(summary, dict) and "max_basis" in summary:
                 row = row | {"reach_summary": f"end {summary['end']}, max {summary['max']} ({summary['max_basis']})"}
             lines.append(f"| {name} | " + " | ".join(str(row.get(key, missing)) for key in fields) + " |")
         if arm == "id":
