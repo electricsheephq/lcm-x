@@ -824,6 +824,15 @@ describes index fallback and timestamp handling.
 | `LCM_EXPANSION_TIMEOUT_MS` | `120000` | Timeout for one `lcm_expand_query` synthesis call |
 | `LCM_CRITICAL_BUDGET_PRESSURE_RATIO` | `0.0` | Disabled at `0.0`; when set, permits critical-pressure bypasses for bounded deferred catch-up only |
 
+Explicit `openai-codex/<model>` overrides select the registered Hermes Codex
+provider rather than sending the entire string to the auxiliary task's default
+endpoint. For example, `LCM_SUMMARY_FALLBACK_MODELS=openai-codex/gpt-5.6-luna`
+keeps the primary summary route and tries Codex only after it fails or is rejected.
+Hermes must expose `openai-codex` in its provider registry and have working Codex
+authentication; LCM does not provision credentials. `custom:openai-codex/<model>`
+normalizes to the same built-in provider, not a separate custom endpoint.
+OpenRouter namespaces such as `anthropic/...` and `google/...` remain model-only.
+
 Advanced compaction, assembly, and extraction knobs are defined in `config.py`.
 
 ### Sensitive-pattern redaction
