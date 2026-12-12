@@ -343,6 +343,8 @@ class ProcessCell:
         env = {"HOME": str(self.scratch / "home"), "PATH": "/usr/bin:/bin", "HERMES_HOME": str(self.home),
                "TMPDIR": str(self.scratch / "home"), "PYTHONDONTWRITEBYTECODE": "1", "PYTHONPYCACHEPREFIX": str(self.d / "pycache"), "PYTHONUNBUFFERED": "1",
                "PYTHONPATH": str(OBSERVER), "REL_OBSERVER_DIR": str(self.d), "REL_PHASE": self.phase,
+               # Hermes v1.0.2 fetches its default plugins from a detached process at every start of a new home.
+               "HERMES_DISABLE_LAZY_INSTALLS": "1",
                "HERMES_ACP_SKIP_CONFIGURED_MCP": "1", "NO_PROXY": "127.0.0.1,localhost", "no_proxy": "127.0.0.1,localhost",
                "LCM_SUMMARY_MODEL": "rel/lcm-summary",
                # Time compression: a cell runs 60 turns in ~20 s, which trips the per-window summary spend guard
