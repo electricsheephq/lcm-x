@@ -190,3 +190,14 @@ def stored_text_content_for_pattern_matching(content: Any) -> str | None:
         if isinstance(decoded, (list, dict)) and normalize_content_value(decoded) == content:
             return text_content_for_pattern_matching(decoded)
     return text_content_for_pattern_matching(content)
+
+
+def decode_stored_picture(text: str) -> list | dict | None:
+    """Recover a canonical stored image result for the structured content cleaner."""
+    try:
+        decoded = json.loads(text)
+    except (ValueError, RecursionError):
+        return None
+    if isinstance(decoded, (list, dict)) and normalize_content_value(decoded) == text:
+        return decoded if split_image_parts(decoded)[1] else None
+    return None
