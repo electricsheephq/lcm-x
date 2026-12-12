@@ -1223,7 +1223,7 @@ What the main knobs do:
   `compression.context_timeout_seconds` keeps the Hermes default, which is enabled. An enabled limit is raised to at
   least the greater of `auxiliary.compression.timeout` and 300 seconds (a NaN auxiliary value raises nothing). A zero
   or negative value disables the limit, and LCM-X then uses its own hard bound, as it does when the profile's
-  `config.yaml` is missing or cannot be read, when the limit is infinite, or when it is NaN (Hermes then times out at once, whatever LCM-X does).
+  `config.yaml` is missing or cannot be read, when the limit is infinite (unquoted `.inf`, `+.inf`, `-.inf`, `.Inf`, `+.Inf`, `-.Inf`, `.INF`, `+.INF`, or `-.INF` across all YAML loaders; quoted values such as `".inf"` remain strings), or when it is NaN (unquoted `.nan`/`.NaN`/`.NAN`; Hermes then times out at once, whatever LCM-X does).
   An auxiliary timeout written as an environment reference uses the 300-second floor. When ingest reaches the
   deadline on an identified automatic pre-API pass, the pass reports `deadline_yield`, keeps the committed ingest and
   takes the ordinary no-leaf exit: no summary call starts, and it returns the list an ordinary pass returns. It adds
