@@ -230,6 +230,18 @@ def test_another_thread_can_write_on_the_same_connection_during_a_checkpoint(tmp
         conn.rollback()
 
 
+def test_a_store_behind_a_link_is_checkpointed(tmp_path, affected, checkpoints, monkeypatch):
+    """SQLite keeps the WAL beside the real file, not beside the link."""
+    monkeypatch.setattr(bootstrap, "WAL_AUTOCHECKPOINT_PAGES", 1)
+    (tmp_path / "real").mkdir()
+    (tmp_path / "lcm.db").symlink_to(tmp_path / "real" / "store.db")
+    with closing(writer(tmp_path / "lcm.db")) as conn:
+        checkpoints.clear()
+        conn.execute("INSERT INTO rows VALUES ('x')")
+        conn.commit()
+        assert checkpoints == ["held"]
+
+
 def test_a_store_that_was_moved_away_is_not_created_again(tmp_path, affected, monkeypatch):
     path = tmp_path / "lcm.db"
     monkeypatch.setattr(bootstrap, "WAL_AUTOCHECKPOINT_PAGES", 1)

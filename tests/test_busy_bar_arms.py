@@ -567,29 +567,30 @@ def test_a_checkpoint_after_the_commit_is_its_own_hold(tmp_path, monkeypatch, ho
     from hermes_lcm import db_bootstrap as bootstrap
 
     path, committed = str(tmp_path / "held.db"), []
-    recorder = arms.HoldRecorder(path)
-    original = sqlite3.connect
     monkeypatch.setattr(bootstrap, "sqlite_wal_reset_affected", lambda: True)
     monkeypatch.setattr(bootstrap, "_wal_holds", lambda *_: committed.append(time.monotonic()) or True)
-    monkeypatch.setattr(sqlite3, "connect", lambda *a, **k: original(
-        *a, **{**k, "factory": recorder.connection_class(k.get("factory"))}))
-    conn = bootstrap.writer_connection(path, isolation_level=None)
-    conn.execute("PRAGMA journal_mode=WAL")
-    conn.execute("CREATE TABLE rows(value TEXT)")
-    for value in ("first", "second"):
-        recorder.records.clear()
-        committed.clear()
-        with conn if how == "with" else nullcontext():
-            conn.execute("BEGIN IMMEDIATE")
-            conn.execute("INSERT INTO rows VALUES (?)", (value,))
-            if how == "commit":
-                conn.commit()
-            elif how == "COMMIT":
-                conn.execute("COMMIT")
-    write, checkpoint = sorted(recorder.records, key=lambda row: row["start"])
-    conn.close()
+    with arms.StorageArms(parse("--record-holds")) as storage:
+        recorder = storage.recorder
+        recorder.database = path
+        conn = bootstrap.writer_connection(path, isolation_level=None)
+        assert isinstance(conn, bootstrap.HeldCheckpointConnection)
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("CREATE TABLE rows(value TEXT)")
+        for value in ("first", "second"):
+            recorder.records.clear()
+            committed.clear()
+            with conn if how == "with" else nullcontext():
+                conn.execute("BEGIN IMMEDIATE")
+                conn.execute("INSERT INTO rows VALUES (?)", (value,))
+                if how == "commit":
+                    conn.commit()
+                elif how == "COMMIT":
+                    conn.execute("COMMIT")
+        write, checkpoint = sorted(recorder.records, key=lambda row: row["start"])
+        conn.close()
     assert (write["outcome"], checkpoint["outcome"]) == ("commit", "rollback")
     assert write["connection_id"] != checkpoint["connection_id"]
+    assert write["database"] == checkpoint["database"] == path
     assert write["end"] <= committed[0] <= checkpoint["start"]
 
 
