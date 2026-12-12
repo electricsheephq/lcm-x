@@ -13,6 +13,7 @@ from hermes_lcm.config import LCMConfig
 from hermes_lcm.dag import SummaryDAG, SummaryNode
 from hermes_lcm.ingest_protection import (
     EmbeddingPrivacyPolicyError,
+    EmbeddingPrivacyResidualRefused,
     embedding_privacy_revision,
     protect_embedding_text,
     redact_sensitive_text,
@@ -648,6 +649,31 @@ def test_embedding_privacy_residual_flags_orphaned_end_marker(tmp_path):
     revision = embedding_privacy_revision(cfg)
     with pytest.raises(EmbeddingPrivacyPolicyError):
         validate_embedding_privacy_dispatch([orphaned], cfg, expected_revision=revision)
+
+
+def test_residual_refusal_is_a_subclass_and_policy_faults_keep_the_base_class(tmp_path):
+    """#3122: only a per-text residual refusal raises the skippable subclass."""
+    cfg = _config(tmp_path)
+    revision = embedding_privacy_revision(cfg)
+    # Two commit-id-shaped hex lines (random values) trip the markerless orphan-line check.
+    refused = "eface7551ffb2535d958a3a3bb477b37108ed872\n0df693e947b292326e99b68e5c9c67f948ddb67f"
+
+    with pytest.raises(EmbeddingPrivacyResidualRefused, match="residual detector") as residual:
+        protect_embedding_text(refused, cfg, expected_revision=revision)
+    # Existing `except EmbeddingPrivacyPolicyError` sites keep matching it.
+    assert isinstance(residual.value, EmbeddingPrivacyPolicyError)
+
+    with pytest.raises(EmbeddingPrivacyPolicyError, match="differs from registered") as mismatch:
+        protect_embedding_text("harmless", cfg, expected_revision="stale-revision")
+    assert not isinstance(mismatch.value, EmbeddingPrivacyResidualRefused)
+
+    with pytest.raises(EmbeddingPrivacyPolicyError, match="residual detector") as dispatch:
+        validate_embedding_privacy_dispatch([refused], cfg, expected_revision=revision)
+    assert not isinstance(dispatch.value, EmbeddingPrivacyResidualRefused)
+
+    with pytest.raises(EmbeddingPrivacyPolicyError, match="changed before provider dispatch") as drift:
+        validate_embedding_privacy_dispatch(["harmless"], cfg, expected_revision="stale-revision")
+    assert not isinstance(drift.value, EmbeddingPrivacyResidualRefused)
 
 
 def test_embedding_privacy_control_and_plain_secrets_still_redact(tmp_path):

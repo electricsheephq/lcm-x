@@ -63,6 +63,7 @@ from .ingest_policy import embedding_prefix_suffix, split_prefix_revision, embed
 from .ingest_protection import (
     EmbeddingIdentityStaleError,
     EmbeddingPrivacyPolicyError,
+    EmbeddingPrivacyResidualRefused,
     embedding_privacy_revision,
     embedding_provider_requires_privacy,
     externalized_payload_stats,
@@ -4427,7 +4428,13 @@ def _lcm_recall_rerank(
     the true top-N rather than the raw RRF order (RERANK-1). Any failure (no
     provider, non-voyage, network, deadline) skips silently back to the incoming
     order with a ``skipped: <reason>`` status. Privacy-policy failures remain
-    loud, matching the cloud query-embedding path.
+    loud, matching the cloud query-embedding path: a refused query, a policy
+    revision mismatch and any dispatch-time validation failure raise (#370).
+
+    One exception (#3122): when the residual detector refuses a candidate
+    snippet's provider-bound copy, nothing is sent and the whole rerank is
+    skipped with a ``skipped: privacy-withheld candidate`` status, keeping the
+    incoming order. One refused candidate must not fail the whole recall.
     """
     if not bool(getattr(config, "rerank_enabled", False)):
         return ordered, "disabled", []
@@ -4446,15 +4453,30 @@ def _lcm_recall_rerank(
     if embedding_provider_requires_privacy(
         str(getattr(provider, "provider_id", "") or "")
     ):
+        # A refused query raises here, before any candidate is prepared.
         outbound_query, privacy_revision, _changed = protect_embedding_text(
             outbound_query, config
         )
-        documents = [
-            protect_embedding_text(
-                document, config, expected_revision=privacy_revision
-            )[0]
-            for document in documents
-        ]
+        protected_documents: list[str] = []
+        withheld = 0
+        for document in documents:
+            # Catch only the per-candidate residual refusal (#3122). A revision
+            # mismatch raises the base class and stays loud (#370).
+            try:
+                protected_documents.append(
+                    protect_embedding_text(
+                        document, config, expected_revision=privacy_revision
+                    )[0]
+                )
+            except EmbeddingPrivacyResidualRefused:
+                withheld += 1
+        if withheld:
+            return (
+                ordered,
+                f"skipped: privacy-withheld candidate ({withheld} of {len(head)})",
+                [],
+            )
+        documents = protected_documents
 
     def invoke() -> list[tuple[int, float]]:
         if privacy_revision is not None:
