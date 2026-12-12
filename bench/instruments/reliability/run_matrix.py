@@ -190,7 +190,8 @@ def run_cell(cell: dict, host_name: str, host: dict, plugin: dict, out: Path, ti
         start = cell.get("from_plugin") or plugin  # native-on-off: an older ref runs until the plugin_switch fault
         (home / "plugins" / start["dir"]).symlink_to(start["tree"])
         (home / "config.yaml").write_text(config_yaml(cell, start))
-        env = {"HOME": str(s / "home"), "PATH": "/usr/bin:/bin", "HERMES_HOME": str(home), "PYTHONDONTWRITEBYTECODE": "1", "PYTHONPYCACHEPREFIX": str(d / "pycache"),
+        env = {"HOME": str(s / "home"), "PATH": "/usr/bin:/bin", "HERMES_HOME": str(home),
+               "PYTHONPATH": host["src"], "PYTHONDONTWRITEBYTECODE": "1", "PYTHONPYCACHEPREFIX": str(d / "pycache"),
                "OPENROUTER_API_KEY": "test-key", "TMPDIR": str(s / "home"),
                **cell["lcm_env"], "LCM_NATIVE_RECOVERY": "true" if cell["native_recovery"] else "false"}
         started, start_turn, last, phases_run = time.time(), 1, {}, []
