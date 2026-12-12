@@ -129,7 +129,7 @@ def test_t2_a_chunk_no_attempt_fits_keeps_level_3_and_the_652_stop(tmp_path, mon
         assert len(calls) == 6, calls  # three attempts, level 1 and level 2 each
         assert calls[0] > calls[2] > calls[4], calls  # each attempt offers a smaller oldest chunk
         assert engine._dag.get_session_nodes("S", limit=1000) == []
-        assert engine._last_compression_noop_reason == "summary result rejected"
+        assert engine._last_compression_noop_reason == "summary call failed: RuntimeError"
         assert len(engine._store.get_session_messages("S", limit=1000)) == len(view)
         # the first two attempts record no route failure; the last one counts as before, so the circuit opens
         assert CIRCUIT_LINE in caplog.text and not engine._summary_route_available()
@@ -162,7 +162,7 @@ def test_t3_other_provider_errors_still_count_and_get_no_rescue(tmp_path, monkey
         assert len(calls) == 2, calls  # level 1 and level 2 of the first chunk, as before
         assert RETRY_LINE not in caplog.text
         assert CIRCUIT_LINE in caplog.text and not engine._summary_route_available()
-        assert engine._last_compression_noop_reason == "summary result rejected"
+        assert engine._last_compression_noop_reason == "summary call failed: RuntimeError"
     finally:
         engine.shutdown()
 

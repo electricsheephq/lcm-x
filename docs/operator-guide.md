@@ -733,6 +733,8 @@ These diagnostics omit reply text and tag names.
 | `empty_reply` | The model returned no text. |
 | `reasoning_only` | No summary text remained after removing reasoning. |
 
+When summary calls failed in a pass that stops this way, the stop warning names the error class instead, and says when it was a rate or quota limit: `LCM compaction stopped: summary call failed: RateLimitError, rate or quota limit; 0 leaves written, backlog kept`. If a reply was rejected in the same pass, both are named. `/lcm status` shows the same reason when the pass stored nothing.
+
 A budget-bound call that hangs after receiving at least 90% of the full usable window opens its route's
 circuit immediately (#1137). That window is the smaller of the configured summary timeout and the hard
 foreground budget minus the finalize and leaf reserves. It logs one WARNING per opening naming the route

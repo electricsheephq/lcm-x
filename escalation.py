@@ -138,6 +138,7 @@ class ForegroundBudget:
     compaction ("leaf" or "condensation"; empty before it); ``slot_taken`` its one spend-guard slot."""
 
     catchup_open = catchup_ended = False
+    summary_reply_rejected = False
 
     def __init__(self, *, soft: float, hard: float, configured_timeout: float, estimates: ForegroundEstimates,
                  host_hard: float = float("inf")):
@@ -155,6 +156,13 @@ class ForegroundBudget:
         self.host = 0.0  # D5: seconds inside the host's native compressor (a bypassed session), not LCM work
         self.selected = False  # #1162: this compaction selected a leaf chunk (its zero-leaf pass counts)
         self.summary_failure = ""  # #1162: sticky across every summary call/route in this pass
+
+    def summary_rejection_reason(self) -> str:
+        if not self.summary_failure:
+            return "summary result rejected"
+        if self.summary_reply_rejected:
+            return f"summary result rejected; {self.summary_failure}"
+        return self.summary_failure
 
     @property
     def usable_deadline(self) -> float:
@@ -1139,6 +1147,8 @@ def _invoke_summary_llm_chain(
             context_length_handoff = True
         else:
             chain_error = type(error).__name__
+            if is_summary_quota_error(error):
+                chain_error += ", rate or quota limit"
 
     try:
         result = _invoke_summary_llm_routes(
@@ -1309,6 +1319,8 @@ def _invoke_summary_llm_routes(
                 provenance["model"] = "deterministic"
             return result
         if outcome.kind in (SummaryOutcomeKind.REJECTED, SummaryOutcomeKind.REJECTION):
+            if budget is not None:
+                budget.summary_reply_rejected = True
             logger.warning(
                 "LCM summary result rejected (reason=%s, source_tokens=%s, result_tokens=%d, model=%s)",
                 "not_shorter" if result else "no_content" + (
