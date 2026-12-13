@@ -495,7 +495,10 @@ def lcm_recent(args: Dict[str, Any], **kwargs: Any) -> str:
     requested_limit = parsed_limit
     limit = min(requested_limit, _tools._LCM_RECENT_HARD_LIMIT_CAP)
 
-    return _read_recent_snapshot(engine, window, now, requested_limit, limit, deadline)
+    return _read_recent_snapshot(
+        engine, window, now, requested_limit, limit, deadline,
+        require_summary_leads=kwargs.get("require_summary_leads", False),
+    )
 
 
 def _legacy_response(engine, window, requested_limit, limit, rollups, fallback_reason, sessions):
@@ -924,7 +927,7 @@ def _unread_recent(window, now, newest, count, requested_limit, limit, failure):
     return _encode_recent(result)
 
 
-def _read_recent_snapshot(engine, window, now, requested_limit, limit, deadline):
+def _read_recent_snapshot(engine, window, now, requested_limit, limit, deadline, *, require_summary_leads=False):
     scope = str(engine.current_session_id or "")
     enabled = engine._config.temporal_rollups_enabled and not window.subday
     event_time_dates = getattr(engine._config, "event_time_dates", True)
@@ -953,6 +956,8 @@ def _read_recent_snapshot(engine, window, now, requested_limit, limit, deadline)
                 rollups, reason = _snapshot_legacy_rollups(
                     store, window, scope, family, enabled,
                 )
+                if require_summary_leads and rollups:
+                    rollups, reason = [], "rollups_without_summary_leads"
                 leaf_family_error = None
                 if not rollups:
                     # Main resolves the family again on the leaf path, including
@@ -984,6 +989,9 @@ def _read_recent_snapshot(engine, window, now, requested_limit, limit, deadline)
                                 queries, family, max(window.start, start), min(now, end),
                                 end <= now, enabled, family_known, event_time_dates,
                             )
+                            if require_summary_leads:
+                                # Keep the miss status for maintenance seeding.
+                                day.rollup = None
                             days.append(day)
                         write_probes_complete = True
                         if event_time_dates:
@@ -995,7 +1003,8 @@ def _read_recent_snapshot(engine, window, now, requested_limit, limit, deadline)
                         if not floor:
                             sections = _coarsen_recent(
                                 queries, window, now, days, legacy_sections, scope,
-                                enabled, requested_limit, limit, newest, count, deadline,
+                                enabled and not require_summary_leads,
+                                requested_limit, limit, newest, count, deadline,
                             )
                 except _RecentQueryDeadline:
                     if not days and rollups:
