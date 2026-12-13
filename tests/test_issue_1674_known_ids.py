@@ -625,6 +625,23 @@ def test_the_hosts_own_rewrite_is_no_new_message(tmp_path):
     assert [row[:3] for row in started(path, [new, *loaded(turn)])] == keys([new])
 
 
+def test_a_rewrite_that_brings_new_words_is_stored(tmp_path):
+    """Here the engine itself records the prompt with the host's list and the words behind it as a mere rewrite."""
+    chat, path = Chat(), tmp_path / "chat"
+    path.mkdir()
+    _state_db(path, [("S", None, None)])
+    turn = chat.turn("asked", texts=("a question\n", None, None))
+    with opened(path) as engine:
+        engine.ingest(turn[:1])
+        turn[0]["content"] = "a question\n\n" + TASKS + "\nand words that no other row holds"
+        engine.ingest(turn)
+        row = engine._store.get_session_messages("S")[0]
+        assert row["content"] == "a question\n" and engine._host_rewrite_override_content(row) == turn[0]["content"]
+    new = chat.row("new", "user")
+    again = [dict(row, timestamp=1_795_000_000.0) for row in loaded(turn)]
+    assert [row[:3] for row in started(path, [new, *again])] == keys([new, again[0]])
+
+
 def test_a_late_result_behind_a_new_message_brings_its_call(tmp_path):
     """Alone the result would stand behind the new message, away from its call."""
     chat, path = Chat(), tmp_path / "chat"

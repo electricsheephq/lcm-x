@@ -449,16 +449,21 @@ class HostUidShadowMixin:
         content = normalize_content_value(row.get("content")) or ""
         if row.get("role") == "tool" and _is_hermes_persisted_output_marker(content):
             content = self._message_replay_identity(row, strip_carrier=False)[1]  # Hermes' pointer to a file: the file's text
-        rewritten = self._host_rewrite_override_content(stored) if row.get("role") == "user" else None
-        for text in (stored, *([{**stored, "content": rewritten}] if rewritten is not None else [])):
-            text = self._host_uid_restored(text, "content") or ""
-            if row.get("role") == "tool" and content != text and (ref := extract_externalized_ref(text)):
-                # A large result is stored as a pointer to a file of ours.
-                text = (load_externalized_payload(ref, config=self._config, hermes_home=self._hermes_home) or {}).get("content")
-            if content == text or (row.get("role") == "user" and text and content.startswith(text + "\n\n")
-                                   and _WHOLE_TASK_LIST_RE.fullmatch(content, len(text) + 2)):
-                return True
-        return False
+        text = self._host_uid_restored(stored, "content") or ""
+        if content == text:
+            return True
+        if row.get("role") == "tool":  # a large result is stored as a pointer to a file of ours
+            ref = extract_externalized_ref(text)
+            payload = load_externalized_payload(ref, config=self._config, hermes_home=self._hermes_home) if ref else None
+            return payload is not None and content == payload["content"]
+        if row.get("role") != "user":
+            return False
+        texts, rewritten = [text], self._host_rewrite_override_content(stored)
+        if rewritten is not None:  # what the host made of the prompt later (#498): the same words, edge whitespace apart
+            rewritten = self._host_uid_restored({**stored, "content": rewritten}, "content") or ""
+            texts += [rewritten] if rewritten.strip() == text.strip() else []
+        return any(content == text or text and content.startswith(text + "\n\n")
+                   and _WHOLE_TASK_LIST_RE.fullmatch(content, len(text) + 2) for text in texts)
 
     def _host_uid_own_block(self, message) -> bool:
         """LCM's own summary block and nothing else: no row of the host in it, no summary twice (then one is quoted).
