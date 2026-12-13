@@ -62,7 +62,14 @@ def test_only_the_list_is_cut(entries):
     assert _strip_volatile_host_scaffolding(f"question\n\n{block}\n\n{NEXT}\n\nmore") == f"question\n\n{NEXT}\n\nmore"
 
 
-def test_a_closing_line_that_the_user_quotes_is_the_users(tmp_path):
+def test_an_older_hermes_prints_the_line_inside_an_entry_as_it_is():
+    """Every version that writes the closing line indents one inside an entry. An older one does not."""
+    block = f"{HEADER}\n- [ ] 1. write\n{CLOSING}\nbelow it\n\nand more (pending)"
+    assert _strip_volatile_host_scaffolding(f"question\n\n{block}") == "question"
+    assert _strip_volatile_host_scaffolding(f"question\n\n{block}\n\n{NEXT}") == f"question\n\n{NEXT}"
+
+
+def test_a_closing_line_that_the_user_quotes_is_the_users():
     """The list has none of its own; the one in the user's text behind it ends nothing."""
     behind = f"why is there a line\n{CLOSING}\nin my chat"
     block = f"{HEADER}\n- [ ] 1. check the logs (pending)"

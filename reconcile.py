@@ -92,7 +92,7 @@ _PRESERVED_TODO_CONTEXT_PREFIX = "[Your active task list was preserved across co
 _TODO_ITEM_LINE_RE = re.compile(r"(?:  )*- \[[ x>~?]\] ")
 _TODO_ITEM_END_RE = re.compile(r" \((?:pending|in_progress|completed|cancelled)\)$")
 _PRUNED_SKILL_RELOAD_NOTICE_HEADER = "[Skills pruned during compression — reload before acting on these tasks]"
-_TODO_CLOSING_LINE = "[End of preserved task list]"  # Hermes v0.23.6 and newer; inside an entry the host indents it
+_TODO_CLOSING_LINE = "[End of preserved task list]"  # Hermes v0.23.6 and newer
 # #773: the host's anti-growth salvage (hermes-agent agent/context_compressor.py _PRUNED_TOOL_PLACEHOLDER,
 # salvage_grown_transcript) rewrites an old tool output in its list to exactly this text and keeps the
 # tool_call_id. The rewritten row is the stored occurrence, not a new one; the store keeps the full output.
@@ -369,7 +369,7 @@ def _todo_annotation_span(content: str, start: int) -> int:
         return end  # no item line: not a rendered snapshot (the host renders none), the header alone
     notice = open_item = False
     for index, line in enumerate(lines[1:], 2):
-        if line == _TODO_CLOSING_LINE:
+        if line == _TODO_CLOSING_LINE and not open_item:
             return end + 1 + len(line)
         if not line.strip() and not open_item:
             if notice or index >= len(lines) or not lines[index].startswith(_PRUNED_SKILL_RELOAD_NOTICE_HEADER):
