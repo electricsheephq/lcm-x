@@ -13,6 +13,7 @@ import pytest
 from hermes_lcm import escalation, externalize, host_uid_emit, leaf_prep
 from hermes_lcm import engine as engine_module
 from hermes_lcm.dag import SummaryNode
+from hermes_lcm.emission_projection import _emission_identity
 from hermes_lcm.externalize import is_externalized_placeholder
 from hermes_lcm.host_uid import _UID_RECOGNITION
 from hermes_lcm.message_analysis import _merge_adjacent_assistant_messages
@@ -970,6 +971,69 @@ def test_shown_summary_ignores_quotes(scenario, monkeypatch, head):
     assert outcomes["repair"][1] == outcomes["base"][1]
     if head == "objective":
         assert outcomes["repair"] == outcomes["base"]
+
+
+def test_resume_behind_an_old_summary_that_fills_a_chunk(scenario, monkeypatch):
+    """#3248: an old summary at the head can fill a chunk by itself, and a pass that skips it keeps the host's list. A
+    resumed pass never meets it: the head leaves the list with the covered rows and is shown again once."""
+    _, engine = scenario("old-head")
+    try:
+        view = _view(14)
+        engine.ingest(deepcopy(view))
+        ids, frontier = [row[0] for row in _rows(engine)], 0
+        for start in (0, 8):
+            source = ids[start:start + 8]
+            node = SummaryNode(session_id="S", source_ids=source, summary=f"Earlier turns {start}." + " alpha beta" * 1800,
+                               token_count=3600)
+            engine._dag.add_node(node, before_commit=lambda conn, node_id, expected=frontier, covered=source: (
+                engine._lifecycle.stage_compaction_publication(conn, "conv", "S", node_id, expected, covered)))
+            frontier = source[-1]
+        engine._last_compacted_store_id = frontier
+        head = {"role": "user", "content": "\n\n---\n\n".join(_summary_part_text(engine._dag.get_node(node)) for node in (1, 2))}
+        engine._mint_engine_uids([(head, "summary", None, "summary")])
+        engine._host_uid_record_engine([head])
+        assert count_messages_tokens([head]) > engine._config.leaf_chunk_tokens
+        short = {"role": "user", "content": _summary_part_text(engine._dag.get_node(2))}
+        engine._ingest_cursor = len(view) - 15
+        engine._pending_emission_candidates = [
+            {"kind": "summary", "span": short["content"], "row": short, "full_identity": _emission_identity(short)}]
+        engine._record_compress_commit_proof(view, [short, *view[16:]])  # the last proof describes another head
+        engine._persist_compress_commit_proof(engine._compress_commit_proof)
+        _stage(engine, frontier, ids[16:48])  # the commit that the host never took over
+        view[18]["content"] = "host changed this result"
+        saved = [head, *view[16:]]
+        covered = _check(engine, saved)
+        assert covered
+        skipped = []
+        with monkeypatch.context() as patch:
+            patch.setattr(engine, "_skip_unprojected_summary_head", lambda row: skipped.append(row) or False)
+            result = _retry(engine, saved)
+        assert not skipped
+        assert engine._last_compression_status == "compacted", engine._last_compression_noop_reason
+        assert covered.isdisjoint(row.get("message_uid") for row in result)
+        assert Counter(visible_nodes(engine, result)) == Counter({1: 1, 2: 1, 3: 1})
+        assert_visible(engine, result)
+    finally:
+        engine.shutdown()
+
+
+def test_leading_system_message_never_leaves(scenario):
+    """The system message stays in front of the list, also if a committed summary covers its stored row."""
+    _, engine = scenario("leading")
+    try:
+        system = {"role": "system", "content": "Standing instructions.", "message_uid": "system-row", "timestamp": 999.0}
+        view = [system, *_view(8)]
+        engine.ingest(deepcopy(view))
+        _stage(engine, 0, [row[0] for row in _rows(engine)][:9])
+        resolved = engine._store.host_uid_bindings_for(engine._host_uid_lineage_key()[0], {"system-row"})
+        assert resolved  # the host's id leads to a stored row, so only its place protects it
+        eligible = _eligible_uids(engine, view)
+        assert eligible and "system-row" not in eligible
+        result = _retry(engine, view)
+        assert result[0]["role"] == "system" and "Standing instructions." in str(result[0]["content"])
+        assert_visible(engine, result)
+    finally:
+        engine.shutdown()
 
 
 def test_summary_coverage_limits_leaves_and_preserves_groups(scenario):

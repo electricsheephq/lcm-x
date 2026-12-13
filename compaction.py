@@ -4286,14 +4286,13 @@ class CompactionMixin:
             if (scope := _UID_DROP_INPUT.get()) is not None and scope.owner is not self:
                 scope = None
             resume_uid = self._uid_resume_trimmed(state)
-            if keep_host_view and not resume_uid:
+            if keep_host_view:
                 # The retry never published a leaf. Clean the ingest replay
                 # with its summary head still attached.
                 state.working_messages = state.pressure_messages = state.replay_messages
                 state.dropped_replayed_scaffold_messages = state.resumed_prefix = False
             elif scope is not None and scope.uid_trimmed:
                 if resume_uid:
-                    keep_host_view = False
                     state.dropped_replayed_scaffold_messages = state.resumed_prefix = True
                     state.pressure_messages = state.working_messages
                     uid_base = True
