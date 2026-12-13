@@ -820,6 +820,38 @@ def test_second_copies_do_not_resume(scenario, monkeypatch, mode):
     assert not any(hits)
 
 
+@pytest.mark.parametrize("case", ["shown-twice", "same-text"])
+def test_uncovered_message_is_not_taken_for_a_covered_one(scenario, monkeypatch, case):
+    """A host can show one message twice (#563), and a short text can come again later (#1555)."""
+    stored = {}
+    for arm in ("base", "repair"):
+        _, engine = scenario(arm)
+        try:
+            old, node, _ = _interrupt(engine, _view(11)[:-3], "screenshot", lose="stopped")
+            more = _view(14)[41:]
+            covered = [row for row in old if row["role"] == "user"][1]
+            late = next(row for row in more if row["role"] == "user")
+            if case == "same-text":
+                late["content"] = covered["content"]
+            view = [*old, *more]
+            if case == "shown-twice":
+                view.insert(view.index(late) + 1, deepcopy(late))
+            engine.ingest(deepcopy(view))
+            leaving = _check(engine, view)
+            assert covered["message_uid"] in leaving and late["message_uid"] not in leaving
+            if arm == "base":
+                monkeypatch.setattr(engine, "_interrupted_commit", lambda *_: set())
+            result = _retry(engine, view)
+            assert_visible(engine, result)
+            if arm == "repair":
+                assert visible_nodes(engine, result).count(node) == 1
+                assert len(result) < len(old)
+            stored[arm] = _rows(engine)
+        finally:
+            engine.shutdown()
+    assert stored["repair"] == stored["base"]
+
+
 def test_quoted_summary_does_not_count(scenario):
     _, engine = scenario("quote")
     try:

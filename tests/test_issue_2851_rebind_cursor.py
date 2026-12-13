@@ -467,11 +467,12 @@ def test_rebind_inside_trimming_survival_fit(tmp_path, monkeypatch, first, uid_m
 @pytest.mark.parametrize("uid_mode", [None, "on"], ids=["unset", "on"])
 @pytest.mark.parametrize(("where", "expected_cursors", "status"), [
     # UID replay trims the leaf's working view, with the original host length restored on reset.
-    ("leaf-gap", (24, 4), "idle"),
+    # The staged leaf is an interrupted commit, so the default recognises it by ID too (#3048).
+    ("leaf-gap", (4, 4), "idle"),
     ("no-leaf-gap", (3, 3), "sanitized"),
     ("stub-first-gap", (18, 18), "sanitized"),
-    ("nonempty-gap", (24, 4), "idle"),
-    ("reset-gap", (24, 28), "idle"),
+    ("nonempty-gap", (4, 4), "idle"),
+    ("reset-gap", (28, 28), "idle"),
 ], ids=CURSOR_WRITERS)
 def test_rebind_before_cursor_write(tmp_path, monkeypatch, where, uid_mode, expected_cursors, status):
     raced, control = _assert_gap_rows(tmp_path, monkeypatch, where, uid_mode=uid_mode)
