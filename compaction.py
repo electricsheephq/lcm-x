@@ -3740,7 +3740,7 @@ class CompactionMixin:
         """#909: what a merge before the leaves must leave: the usual time of one call. #3450: on a slow route the rest
         can be too short for a merge. Once one was cut there, or when none can start, the two take turns. The leaf
         goes first, because it frees several times as much. The merge gets a whole pass after that, once the list is
-        less than half a leaf over its threshold, and at once in a pass that asked for no leaf."""
+        less than half a leaf over its threshold or no full leaf waits, and at once in a pass that asked for no leaf."""
         budget = state.budget
         estimate, left = budget.estimate(self._primary_summary_route()), budget.usable_deadline - time.monotonic()
         if 2 * estimate <= left or budget.progress or state.promoted_leaves:
@@ -3748,11 +3748,11 @@ class CompactionMixin:
         estimates, state.slow_leaf = budget.estimates, estimate
         if not state.merge_waits and estimates.merge_estimate() <= left - estimate:
             return estimate
-        conversation = self._hold_conversation_key()
-        if state.merge_waits or (
-            estimates.merge_waited == conversation
-            and 2 * (state.estimated_active_tokens - self.threshold_tokens) < self._working_leaf_chunk_tokens(0)
-        ):
+        conversation, leaf = self._hold_conversation_key(), self._working_leaf_chunk_tokens(0)
+        if state.merge_waits or (estimates.merge_waited == conversation and (
+            2 * (state.estimated_active_tokens - self.threshold_tokens) < leaf
+            or self._raw_backlog_tokens(state.working_messages) - state.sweep_summary_prefix_before < leaf
+        )):
             state.merge_waits, estimates.merge_waited = False, ""
             return 0.0
         state.merge_waits, estimates.merge_waited = True, conversation

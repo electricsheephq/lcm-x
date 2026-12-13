@@ -191,8 +191,8 @@ def _take_turns(c):
         assert _kinds(c.compact()) == expected
 
 
-def test_far_above_the_threshold_every_pass_is_the_leafs(chat):
-    """A leaf frees several times as much as a merge, so a merge waits until half a leaf would be enough."""
+def test_far_above_the_threshold_a_full_leaf_goes_first(chat):
+    """A full leaf frees several times as much as a merge, so a merge waits until half a leaf would be enough."""
     c = chat(65.0)
     _take_turns(c)
     half = c.engine._config.leaf_chunk_tokens // 2
@@ -201,6 +201,19 @@ def test_far_above_the_threshold_every_pass_is_the_leafs(chat):
         assert _kinds(c.compact(tokens=c.engine.threshold_tokens + half)) == ["leaf"]
     c.write(3)
     assert _kinds(c.compact(tokens=c.engine.threshold_tokens + half - 1)) == ["merge"]
+
+
+def test_a_large_fixed_load_does_not_keep_the_merge_away(chat):
+    """Tools and instructions alone hold this chat far over its threshold, and less than a full leaf waits."""
+    c = chat(65.0)
+    _take_turns(c)
+    far, kinds, areas = c.engine.threshold_tokens + 10 * c.engine._config.leaf_chunk_tokens, [], []
+    for _ in range(16):
+        c.write(1)
+        kinds += _kinds(c.compact(tokens=far))
+        areas.append(c.engine._summary_frontier_tokens())
+    assert kinds.count("merge") >= 5 and kinds.count("leaf") >= 5, kinds
+    assert areas[-1] <= areas[7], areas  # the old summaries do not pile up
 
 
 @pytest.mark.parametrize("merge_seconds", [16.0, 65.0])
