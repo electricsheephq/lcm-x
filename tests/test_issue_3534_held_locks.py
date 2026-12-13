@@ -148,6 +148,30 @@ def test_the_last_close_gives_the_locks_back(tmp_path):
     third.close()
 
 
+def test_a_close_that_fails_halfway_counts_once(tmp_path):
+    class Stubborn:
+        def __init__(self, conn):
+            self._conn = conn
+
+        def __getattr__(self, name):
+            return getattr(self._conn, name)
+
+        def close(self):
+            raise sqlite3.OperationalError("not now")
+
+    path = tmp_path / "lcm.db"
+    first, second = _open(path), _open(path)
+    conn, first._conn = first._conn, Stubborn(first._conn)
+    with pytest.raises(sqlite3.OperationalError, match="not now"):
+        first.close()
+    first._conn = conn
+    first.close()
+    _read_directly(path)
+    assert _free(path) == NONE  # the other engine still has them
+    second.close()
+    assert _free(path) == BOTH
+
+
 def test_the_engine_holds_them_until_all_its_stores_are_closed(tmp_path, monkeypatch):
     path = tmp_path / "lcm.db"
     engine = LCMEngine(config=LCMConfig(database_path=str(path)), hermes_home=str(tmp_path))
