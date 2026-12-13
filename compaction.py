@@ -238,6 +238,7 @@ class _CompressionState:
     pre_leaf_condensation_reason: str = ""
     dropped_replayed_scaffold_messages: bool = False
     skipped_unprojected_summary_head: bool = False
+    head_in_order: bool = False  # #3548: the leaf loop chose again, without a late row for the first message's text
     resumed_prefix: bool = False
     resumed_ahead: int = 0
     noop_reason: str = ""
@@ -286,6 +287,7 @@ class _LeafState:
     leading_anchor_count: int = 0
     publication_excluded_store_ids: List[int] = field(default_factory=list)
     filter_exclusion_proofs: Dict[int, Any] = field(default_factory=dict)
+    can_be_stored: Any = None  # #3548: set for the second choice; asked before every call
     hidden_backlog: Any = False
     copy_lookup: List[Any] = field(default_factory=list)
     candidate_start: int = 0
@@ -4053,8 +4055,10 @@ class CompactionMixin:
                 state.window_reset.direct_map(state.working_messages)
                 if state.window_reset is not None and state.window_reset.masked
                 else leaf.premapped_store_ids
-                if leaf.premapped_store_ids is not None
-                else self._get_store_id_map_for_messages(state.working_messages[leaf.leading_anchor_count:])
+                if leaf.premapped_store_ids is not None and not state.head_in_order
+                else self._get_store_id_map_for_messages(
+                    state.working_messages[leaf.leading_anchor_count:],
+                    **({"head_in_order": True} if state.head_in_order else {}))
             )
             if state.threshold_full_sweep_active and sweep_step_done("store_id_map", step_started) >= state.budget.step_deadline:
                 state.sweep_stop_reason = "time_budget_exhausted"
@@ -4803,8 +4807,8 @@ class CompactionMixin:
             self._last_leaf_content_filter_error = False
             try:
                 full_map = self._compress_run.store_ids_by_message_id  # #1147 r1: use the full pass lineage.
-                self._leaf_rescue_admit = lambda chunk: any(anchor_claims.get(id(m)) for m in chunk) or bool(
-                    self._get_store_ids_for_messages([sources.get(id(m), m) for m in chunk], full_map))
+                self._leaf_rescue_admit = leaf.can_be_stored or (lambda chunk: any(anchor_claims.get(id(m)) for m in chunk) or bool(
+                    self._get_store_ids_for_messages([sources.get(id(m), m) for m in chunk], full_map)))
                 self._leaf_summary_order = leaf.summary_order  # #2007: the serializer reads this leaf in store order
                 summary_kwargs: dict[str, Any] = {"focus_topic": state.focus_topic}
                 if state.threshold_full_sweep_active:
@@ -4854,13 +4858,9 @@ class CompactionMixin:
                 return "break", None
         return "next", None
 
-    def _build_leaf_publication(
-        self, state: _CompressionState, leaf: _LeafState,
-        dependent_reply_message_ids: set[int],
-    ) -> tuple[Literal["next", "break", "continue", "return"], Optional[List[Dict[str, Any]]]]:
-        """Build publication inputs only after confirming durable leaf coverage."""
-        arguments = (leaf.selected_raw_chunk, leaf.compacted_chunk, leaf.sources, leaf.anchored_input, leaf.anchor_claims,
-                     dependent_reply_message_ids)
+    def _matched_leaf_consumption(self, leaf: _LeafState, compacted_chunk, dependents: set[int]):
+        """What the leaf consumes, and whether it was matched a second time without the unplaced messages."""
+        arguments = (leaf.selected_raw_chunk, compacted_chunk, leaf.sources, leaf.anchored_input, leaf.anchor_claims, dependents)
         consumption = self._leaf_consumption(*arguments)
         placed = self._compress_run.store_ids_by_message_id or {}
         rematched = (leaf.prepared is None and bool(leaf.summary_input_chunk)
@@ -4870,6 +4870,19 @@ class CompactionMixin:
             # #1555: the chunk alone is matched a second time, and a copy that a summary already covers can take the row of
             # a later message with the same text. The rows behind it are then skipped, and the publication refuses the leaf.
             consumption = self._leaf_consumption(*arguments, placed_only=True)
+        return consumption, rematched
+
+    def _leaf_can_be_stored(self, leaf: _LeafState, chunk, dependents: set[int]) -> bool:
+        """Ask before a call what the publication asks after it."""
+        (_, _, _, sources, consumed), rematched = self._matched_leaf_consumption(leaf, chunk, dependents)
+        return bool(consumed) and not (rematched and not sources) and not self._leaf_leaves_a_gap(leaf, consumed)
+
+    def _build_leaf_publication(
+        self, state: _CompressionState, leaf: _LeafState,
+        dependent_reply_message_ids: set[int],
+    ) -> tuple[Literal["next", "break", "continue", "return"], Optional[List[Dict[str, Any]]]]:
+        """Build publication inputs only after confirming durable leaf coverage."""
+        consumption, rematched = self._matched_leaf_consumption(leaf, leaf.compacted_chunk, dependent_reply_message_ids)
         leaf.compacted_chunk, leaf.compacted_positions, leaf.source_lookup_chunk, leaf.source_store_ids, leaf.consumed_store_ids = consumption
         leaf.selected_raw_len = len(leaf.source_lookup_chunk)
         leaf.source_tokens = count_messages_tokens(leaf.source_lookup_chunk)
@@ -5009,6 +5022,7 @@ class CompactionMixin:
         """Advance the committed leaf and choose the next loop transfer."""
         if self._compress_binding_changed():
             return "return", state.host_messages
+        state.head_in_order = False  # #3548: the second choice was for this leaf only
         self._last_compacted_store_id = leaf.published_frontier
         published_ids = set(leaf.source_store_ids)
         escaped = [row for row in leaf.pending_escapes if row[0] in published_ids]
@@ -5313,6 +5327,14 @@ class CompactionMixin:
         logger.info("LCM skipped a DAG-verified summary head without an emission descriptor")
         return True
 
+    def _head_waits_for_a_late_row(self, state: _CompressionState, leaf: _LeafState) -> bool:
+        """#3548: the text behind our own summary is tied to a stored row behind the rows of later messages, and the
+        whole list waits for that row."""
+        working = state.working_messages[leaf.leading_anchor_count:]
+        late = (self._compress_run.store_ids_by_message_id or {}).get(id(working[0])) if working else None
+        return (late is not None and self._generated_context_carrier_remainder(working[0]) is not None
+                and self._get_store_id_map_for_messages(working, head_in_order=True).get(id(working[0])) != late)
+
     def _prepare_leaf_input(
         self, state: _CompressionState, leaf: _LeafState,
         dependent_reply_message_ids: set[int], sweep_step_done: Callable[[str, float], float],
@@ -5341,6 +5363,9 @@ class CompactionMixin:
             state.sweep_stop_reason = "time_budget_exhausted"
             return "break", None
         if leaf.anchored_input == []:
+            if leaf.prepared is None and not state.head_in_order and self._head_waits_for_a_late_row(state, leaf):
+                state.head_in_order = True
+                return "continue", None
             blocked = self._store_complete_blocked
             state.noop_reason = (_RETAINED_NOOP_REASON + " (store_id=%d role=%s kind=%s)" % blocked[:3]
                                  if blocked else self._store_complete_empty_reason or "leaf input is empty")
@@ -5399,6 +5424,13 @@ class CompactionMixin:
                         detail,
                     )
             return "continue", None
+        if state.head_in_order:
+            # #3548: the second choice never pays for a summary that the publication would refuse, in no try.
+            leaf.can_be_stored = lambda chunk: self._leaf_can_be_stored(leaf, chunk, dependent_reply_message_ids)
+            if not leaf.can_be_stored(leaf.summary_input_chunk):
+                state.noop_reason, state.unattributed_leaf_refused = "selected leaf chunk lacks raw store lineage", True
+                self._remember_stuck_window_refusal(state)
+                return "break", None
         return "next", None
 
 

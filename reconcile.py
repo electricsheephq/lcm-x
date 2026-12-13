@@ -5031,6 +5031,7 @@ class ReconcileMixin:
 
     def _get_store_id_map_for_messages(
         self, messages: List[Dict[str, Any]], occurrences=None, *, exclude_store_ids=frozenset(), uid_first=True,
+        head_in_order=False,
     ) -> dict[int, int]:
         """Map current raw message objects back to store_ids in stable order.
 
@@ -5046,8 +5047,12 @@ class ReconcileMixin:
         the compaction frontier. It is admitted only when exactly one active
         message has its durable identity, so content duplication cannot make the
         old row hijack another occurrence.
+
+        ``head_in_order`` (#3548): the text behind our own summary at the top stands before every later message, so
+        it does not take a stored row that lies behind one of theirs (a copy, or a head that was stored again).
         """
         candidates: list[Dict[str, Any]] = []
+        head = self._leading_carrier_index(messages) if head_in_order else None
         active_lineage_identities = self._active_folded_tail_identity_overrides(
             messages
         )
@@ -5097,13 +5102,18 @@ class ReconcileMixin:
             ordered = {}
             excluded = set(exclude_store_ids) | held.keys()
             fallback = [i for i in range(len(messages)) if i not in resolved]
+            in_order = {"head_in_order": True} if head_in_order else {}
             if fallback:
                 ordered = self._get_store_id_map_for_messages(
                     [messages[i] for i in fallback], [occurrences[i] for i in fallback] if occurrences else None,
                     exclude_store_ids=excluded.union(row["store_id"] for row in resolved.values()),
-                    uid_first=False)
-            return _UidStoreMap({**ordered, **uid_map}, lambda: self._get_store_id_map_for_messages(
-                messages, occurrences, exclude_store_ids=excluded, uid_first=False), held)
+                    uid_first=False, **in_order)
+            found = {**ordered, **uid_map}
+            late = found.get(id(messages[head])) if head is not None else None
+            if late is not None and any(found.get(id(m), late) < late for m in messages[head + 1:]):
+                del found[id(messages[head])]
+            return _UidStoreMap(found, lambda: self._get_store_id_map_for_messages(
+                messages, occurrences, exclude_store_ids=excluded, uid_first=False, **in_order), held)
         next_candidate_after = self._last_compacted_store_id
         while True:
             page = self._store.get_session_messages_after(
@@ -5392,8 +5402,17 @@ class ReconcileMixin:
                 active_surplus_skips[message_identity] = surplus - 1
                 continue
             match_idx = find_message_match_index(msg, store_idx)
+            if msg_idx == head and match_idx is not None and match_idx > store_idx and not (
+                    matched_remaining_message_ids(msg_idx + 1, store_idx, active_surplus_skips)
+                    <= matched_remaining_message_ids(msg_idx + 1, match_idx + 1, active_surplus_skips)):
+                continue
             if match_idx is not None:
                 ids_by_message_id[id(msg)] = candidates[match_idx]["store_id"]
                 store_idx = match_idx + 1
 
         return ids_by_message_id
+
+    def _leading_carrier_index(self, messages) -> Optional[int]:
+        """The place of the first message behind the system prompt when it is our own summary with a text behind it."""
+        head = next((i for i, m in enumerate(messages) if isinstance(m, dict) and m.get("role") != "system"), None)
+        return head if head is not None and self._generated_context_carrier_remainder(messages[head]) is not None else None
