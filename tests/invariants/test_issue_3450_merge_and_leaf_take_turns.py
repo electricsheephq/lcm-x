@@ -332,6 +332,18 @@ def test_a_merge_that_always_fails_does_not_keep_the_leaf_away(chat, clock, answ
     assert sum(leaves) >= 4 and all(a + b for a, b in zip(leaves, leaves[1:])), leaves
 
 
+@pytest.mark.parametrize("soft, both", [(160, True), (60, False)], ids=["both-bounds", "hard-bound-alone"])
+def test_the_operators_advice_for_a_slow_route(chat, soft, both):
+    """docs/operator-guide.md: which settings let a merge and a leaf of 65 seconds run in one pass."""
+    c = chat(65.0, foreground_hard_seconds=160, foreground_soft_seconds=soft)
+    _grow_past_target(c)
+    passes = []
+    for _ in range(4):
+        c.write(3)
+        passes.append(_kinds(c.compact()))
+    assert passes == ([["merge", "leaf"]] * 4 if both else [["merge"], ["leaf"]] * 2)
+
+
 def test_a_dead_route_is_still_closed(chat):
     """A call that is cut before the usual time of a call proves nothing, so the next pass may ask at once. There the
     leaf gets a whole pass, and its silence closes the route."""
