@@ -104,6 +104,8 @@ def write(out: Path, results: list[dict], wall: float, lcm_env: dict | None = No
     transports = sorted({r["transport"] for r in results if r.get("transport")})
     boundary = BOUNDARY_R2.format(t="/".join(transports)) if transports else BOUNDARY
     lines = ["# Reliability matrix", "", boundary, "", env, f"Wall clock: {wall:.0f} s for {len(results)} cells.", ""]
+    if retries := sum(r.get("host_start_retries", 0) for r in results):
+        lines += [f"Retried host starts: {retries}.", ""]
     for ref, sha in refs:
         rs = [r for r in results if r["plugin_ref"] == ref and r["plugin_sha"][:12] == sha]
         by = {(r["cell"], r["host"]): r for r in rs}

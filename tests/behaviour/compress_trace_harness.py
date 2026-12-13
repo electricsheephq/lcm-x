@@ -513,6 +513,7 @@ OBSERVED_ATTRIBUTES = (
     "_primary_summary_route",
     "_rebind_after_unadopted_compaction_commit",
     "_record_successful_compaction_telemetry",
+    "_recovery_streak",
     "_refresh_raw_backlog_debt",
     "_remember_generated_ignored_dependent_reply",
     "_replay_occurrences",
@@ -884,6 +885,8 @@ def state(engine: Any, canonical: Canonical) -> dict[str, Any]:
         if name == "_store_complete_substitutes" and not config.host_uid_recognition_enabled():
             continue  # Only UID-recognition passes can populate this scratch map.
         if name in THREAD_LOCAL_ATTRIBUTES:
+            continue
+        if name == "_recovery_streak" and not getattr(engine, name, None):
             continue
         value = observed_attribute(engine, name)
         if name == "_stuck_window_reset_enabled" and value is True:

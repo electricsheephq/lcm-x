@@ -197,13 +197,10 @@ copy-paste setups per agent type. Externalization and temporal rollups are on by
 
 ## Project status
 
-The latest stable release is
-[`v0.29.2`](https://github.com/electricsheephq/lcm-x/releases/tag/v0.29.2)
-at `261d41ea928eec3dc5b8db13c70f044392adf124`, released 2026-11-09 (plugin `hermes-lcm-x`, engine `lcm-x`).
-Compaction retries past a contiguity stop at the scan limit and keeps its exit
-headroom, shutdown waits for a running compaction, and a profile's storage opens
-only when that profile is used. See [project status](docs/project-status.md) for the release summary,
-the disclosed qualification decisions and current work.
+The latest stable release is the one marked **Latest** on the
+[releases page](https://github.com/electricsheephq/lcm-x/releases/latest) (plugin
+`hermes-lcm-x`, engine `lcm-x`). Its notes say what changed, what is still open and how
+to go back. See [project status](docs/project-status.md) for how releases are made and qualified.
 It requires Hermes 0.21.3 or newer (#1080). It carries
 the v0.23.2 lossless
 default (durable sensitive-pattern redaction is opt-in; cloud-embedding privacy
@@ -217,22 +214,16 @@ Stable release identity and the continuing `main` development line are
 separate proof planes; do not describe an arbitrary `main` checkout as the
 installed stable product.
 
-v0.29.1 was cut from the `release/v0.29.x` maintenance branch, not from `main`; v0.29.x
-patch releases are cut from that branch. The `main` line carries the forward identity
-`hermes-lcm-x v0.30.0` — nothing lost — which the `v0.30.0-rc1` tag carries first.
-That tag is cut from `main`, while `v0.29.2` comes from `release/v0.29.x`.
-An identity is never a restamp of any past commit's own recorded identity
-(#385 fixed the earlier drift).
+Releases are cut from a `release/*` branch, so the version a `main` checkout reports
+(`plugin.yaml`) can be older than the latest release. Verify a release by its tag and commit.
 The manifest declares 16 tools; runtime discovery advertises 13 by default.
 `LCM_ASSERTIONS_ENABLED` adds `lcm_query_state`, `LCM_ADAPTIVE_RETRIEVAL_ENABLED`
 adds `lcm_retrieve`, and `LCM_ENTITIES_ENABLED` adds `lcm_memory`: 16 with all three on,
 unless `LCM_DISABLED_TOOLS` hides tools.
 
 Every compaction LCM-X starts today runs on the turn thread, so the user waits
-for it. v0.25.0 makes a hidden backlog drain at turn pace (#597); v0.31.0
-removes the wait by preparing summaries in the background and publishing them
-at the threshold (#787). Recall is re-baselined on the shipped default
-configuration.
+for it. LCM-X can also prepare summaries in the background and publish them
+at the threshold (#787); this is off by default (`LCM_BACKGROUND_LEAF_PREP_ENABLED`).
 See [VISION.md](VISION.md), the [roadmap](ROADMAP.md), the tracker
 [#658](https://github.com/electricsheephq/lcm-x/issues/658),
 [Current project state](docs/project-status.md) and
@@ -471,7 +462,9 @@ Before upgrading to v0.23.1, resolve the effective database path from
 `LCM_ENABLE_SLASH_COMMAND=true` in the old runtime's launch environment,
 restart that runtime so `/lcm` is registered, then run `/lcm backup`.
 Otherwise stop every SQLite writer and copy that configured database with its
-WAL/SHM companions as one cold set. Check out the exact stable tag/SHA, restart
+WAL/SHM companions as one cold set. While Hermes runs, a script or plugin inside
+a Hermes process must not open, copy or hash these files itself
+([why](docs/operator-guide.md#while-hermes-runs-leave-the-stores-files-alone)). Check out the exact stable tag/SHA, restart
 Hermes, and verify the loaded path, version, database path, schema 5, and the
 tools advertised by that release and its enabled flags. No manual core migration
 is required for the upgrade itself. Existing cloud vectors from a pre-v0.23.1 identity require privacy-policy warmup, an
@@ -1501,8 +1494,8 @@ See [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md) for project conduct expectations
 and [SECURITY.md](SECURITY.md) for vulnerability reporting.
 See the [releases page](https://github.com/electricsheephq/lcm-x/releases),
 [tags page](https://github.com/electricsheephq/lcm-x/tags), and
-[CHANGELOG](CHANGELOG.md) for version history. `v0.29.2` is the latest stable
-GitHub Release; verify its exact SHA before installation.
+[CHANGELOG](CHANGELOG.md) for version history. The release marked **Latest** is the current
+stable one; verify its exact SHA before installation.
 
 ## License
 

@@ -5195,6 +5195,13 @@ class LCMEngine(
             self._log_session_filter_diagnostics()
             return
 
+        if streak := getattr(self, "_recovery_streak", None):
+            # Raw rows stay in the parent. The next attempt checks the new segment.
+            self._recovery_streak = (
+                (conversation_id, 0, *streak[2:])
+                if source_session_id == previous_session_id and conversation_id == streak[0]
+                and self._recovery_store_mark() == streak[1] else None
+            )
         self._apply_session_start_metadata(session_id, kwargs)
         self._bind_lifecycle_state(session_id, conversation_id=conversation_id)
         if session_id != previous_session_id:
@@ -5735,6 +5742,9 @@ class LCMEngine(
                 previous_session_id,
             )
             return
+        if boundary_reason != "compression" or (
+                kwargs.get("conversation_id") and kwargs["conversation_id"] != self._conversation_id):
+            self._recovery_streak = None  # #3448: a helper chat's start, above, leaves the count alone
         start_platform = str(kwargs.get("platform") or "")
         side_channel_rebind = self._session_id_matches_lcm_bypass_filters(
             session_id,
@@ -6503,6 +6513,27 @@ class LCMEngine(
                 return
         else:
             self._compress_refusal = None
+
+        def replaced_binding_matches():
+            try:
+                with _temporary_sqlite_busy_timeout(
+                    [getattr(self._lifecycle, "_conn", None)], _SESSION_END_BUSY_TIMEOUT_MS
+                ):
+                    return self._emission_proof_matches_binding(proof, self._emission_binding(session_id))
+            except Exception:  # no answer in time is no proof: the end takes the ordinary, bounded path
+                return False
+
+        def newest_row_exchanged():
+            # A new message can repeat an old text; its own time or id shows it. compress() hands the newest rows back
+            # as they were, and the proof holds their times and ids.
+            for message, old, given, returned in zip(*map(reversed, (
+                    messages, proof.get("output_metadata") or (), proof["input"], proof["output"]))):
+                if given != returned:
+                    return False
+                if self._host_occurrence_changed(message, old):
+                    return True
+            return False
+
         with self._attribution_span("classifier"):
             replaced = getattr(self, "_replaced_list_proof", None)
             proof = getattr(self, "_compress_commit_proof", None) or replaced
@@ -6515,9 +6546,9 @@ class LCMEngine(
                 ("length_mismatch", lambda: len(messages) == len(proof["input"])),
                 ("identity_mismatch", lambda: [self._proof_replay_identity(m, strip_carrier=False)
                                               for m in messages] == proof["input"]),
+                ("occurrence_mismatch", lambda: proof is not replaced or not newest_row_exchanged()),
                 # Last, because it reads the store: the replaced list is stored only where compress() stored it.
-                ("binding_mismatch", lambda: proof is not replaced or self._emission_proof_matches_binding(
-                    proof, self._emission_binding(session_id))),
+                ("binding_mismatch", lambda: proof is not replaced or replaced_binding_matches()),
             ) if not gate()), "fast")
             if self._end_attribution is not None:
                 self._end_attribution["reason"] = reason
