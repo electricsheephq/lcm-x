@@ -590,8 +590,6 @@ def test_survival_carrier_1000_is_already_fixed(tmp_path, monkeypatch):
     tokens._count_tokens_cached.cache_clear()
     monkeypatch.setattr(escalation, "_call_llm_for_summary", lambda *args, **kwargs:
                         "Earlier turns." + " summary" * 150 + "\nExpand for details about: turns")
-    # The construction needs a trim at one exact place. Larger blocks (#3081) leave the list too short for it.
-    monkeypatch.setattr(LCMEngine, "_larger_hidden_leaf_tokens", lambda self, budget: 0)
     engine, fitted, _remainder = _held_fit_after_inplace_boundary(tmp_path, _rough, monkeypatch)
     try:
         expected = deepcopy(engine._store.get_session_messages("S"))

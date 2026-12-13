@@ -348,6 +348,30 @@ def test_masked_budget_cut_leaves_route_usable_and_next_pass_normal(make_engine,
     hang.assert_not_called()
 
 
+@pytest.mark.parametrize("cut", [True, False], ids=["cut", "answered"])
+def test_the_chat_changes_during_the_larger_call(make_engine, cut):
+    """Whatever the call brings back belongs to the first chat: the second one gets no summary and keeps its messages."""
+    make, prompts = make_engine
+    engine = make()
+    host, ids = _seed(engine, _rows(150), hidden=115)
+    other = _rows(40)
+
+    def summary(*args, **kwargs):
+        if _prompt_sizes(prompts) == [80]:
+            engine.on_session_start("second", conversation_id="second", context_length=200_000)
+            engine._ingest_messages(other)
+            if cut:
+                raise TimeoutError("timed out")
+        return SUMMARY
+
+    prompts.side_effect = summary
+    engine.compress(host, current_tokens=tokens.count_messages_tokens(host))
+    assert engine._session_id == "second" and _sources(engine) == []
+    assert [row["content"] for row in engine._store.get_session_messages("second")] == [row["content"] for row in other]
+    covered = [sid for node in engine._dag.get_session_nodes("session") for sid in node.source_ids]
+    assert covered == ids[:len(covered)]
+
+
 @pytest.mark.parametrize("phase", ["selection", "serialization"])
 def test_budget_ends_before_request_and_next_pass_stores_normal_leaf(make_engine, clock, monkeypatch, phase):
     make, prompts = make_engine
