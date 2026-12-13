@@ -199,8 +199,9 @@ def test_saved_file_removed_stores_each_row_once(shape, variant, replay_setup):
 
 
 # Today's shape of the #2703 duplicate, pinned so that a growth in extra rows is caught while the strict xfail
-# above stays an xfail. Each list is the per-turn extra-row count (equal on v0.30.0 and v0.30.1-rc2); the fix for
-# #2703 turns every list into zeros, and then this test and the xfail above change together.
+# above stays an xfail. Each list is the per-turn extra-row count (equal on v0.30.0 and v0.30.1-rc2, except temp_data_uri
+# on V1, see there); the fix for #2703 turns every list into zeros, and then this test and the xfail above change
+# together.
 REMOVED_EXTRA_TODAY = {
     ('temp_plain_lf', 'V1'): [2, 2, 2, 2, 2, 3, 3, 3],
     # #3006: this chat stopped compacting at turn 5 and stayed at 2. It goes on now, and then has the same third row as
