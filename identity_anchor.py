@@ -1721,7 +1721,7 @@ class IdentityAnchorMixin:
 
     def _identity_anchor_summary_input(self, chunk, full_map, view=(), raw_chunk=(), budget=None,
                                        accounted_ids=(), copy_lookup=None, prepared_witnesses=None, *,
-                                       prepared_end=None, fresh_tail_start=None) -> Optional[list]:
+                                       prepared_end=None, fresh_tail_start=None, carrier_sources=None) -> Optional[list]:
         """The summarizer input for ``chunk`` built TOGETHER with what each input row may claim:
         ``[(input_row, [store_id, ...]), ...]``, ``[]`` (no leaf can start), or None (today's input).
         - A live composite LCM recorded (R2 witness) claims its constituents: their text is in it.
@@ -1738,8 +1738,9 @@ class IdentityAnchorMixin:
         def owned(row) -> bool:
             return self._identity_anchor_owned(row, carry)
 
-        claimed: set[int] = set()
-        claims: dict[int, list] = {}
+        carrier_sources = carrier_sources or {}
+        claims = {id(row): [sid] for row in chunk if (sid := carrier_sources.get(id(row)))}
+        claimed = {sid for ids in claims.values() for sid in ids}
         shown: Optional[Counter] = None  # the view's unmapped occurrences, built once on first need
         in_view: set[int] = set()  # id() of the view objects, built with ``shown``
         self._identity_anchor_text_memo = {}
@@ -1760,6 +1761,8 @@ class IdentityAnchorMixin:
                     if self._identity_anchor_group_matches(content, group)] if donors else []
 
         for message in chunk:
+            if carrier_sources.get(id(message)):
+                continue
             stamp = _normalize_observed_at(message.get("timestamp"))
             if id(message) in full_map:
                 if prepared_witnesses is not None and message.get("role") == "user":

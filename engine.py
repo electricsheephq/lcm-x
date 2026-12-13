@@ -13286,10 +13286,13 @@ class LCMEngine(
                 budget_head_ids=budget_head_ids,
                 discard_leading_assistant_witnesses=leading_msg is None and not result,
             )
-        carried_tail, tail_selected = self._emit_summary_carrier(
-            summary_message, leading_msg, result, tail_selected, summary_candidate, carried_tail,
-            source_id if tail_selected and tail_selected[0] is unwrapped else None,
-        )
+        # Keep survivor fields when a leaf advances past already-covered rows.
+        aside = getattr(getattr(self._thread_context, "foreground_budget", None), "committed_aside", None)
+        if aside is None:
+            carried_tail, tail_selected = self._emit_summary_carrier(
+                summary_message, leading_msg, result, tail_selected, summary_candidate, carried_tail,
+                source_id if tail_selected and tail_selected[0] is unwrapped else None,
+            )
         self._mint_assembled_engine_uids(result, emission_candidates, summary_message, carried_tail,
                                          proactive_msg, generated_context_row, tail_selected)
         if omitted:
@@ -13334,6 +13337,7 @@ class LCMEngine(
         if stub_replay is None:
             result = self._sanitize_active_context_messages(
                 result, generated_rows=generated_rows, preserve_head_carriers=True,
+                **({"merge_adjacent_assistants": False} if aside else {}),
             )
         if leading_msg is None:
             while result and result[0].get("role") in {"assistant", "tool"}:
