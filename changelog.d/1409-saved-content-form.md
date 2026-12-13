@@ -1,0 +1,1 @@
+- Fix: A saved content file notes whether the content was a list or an object, so background summaries read it in the same form as a turn does (#1409).
