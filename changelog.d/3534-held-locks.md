@@ -3,4 +3,5 @@
   an export or a full clone of a profile, or a script that copies the files. The next other program that closed the store
   then deleted its log, and the store was damaged. LCM-X now holds the two long-lived locks itself as well, where no other
   code can drop them (Linux and macOS). Restart every Hermes process after the update: one that still runs an older LCM-X
-  has no such protection. A read at the very moment of a write is still a danger, so the rules in the operator guide stay.
+  has no such protection. A direct read during a write or a search can still do harm, so the rules in the operator guide
+  stay.

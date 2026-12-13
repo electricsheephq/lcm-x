@@ -26,6 +26,7 @@ from pathlib import Path
 from typing import Any, Callable, Collection, Dict, Iterable, List, Optional
 
 from .db_bootstrap import (
+    close_idle_file_locks,
     owned_conversation_clause,
     select_conversation_range,
     ExternalContentFtsSpec,
@@ -1009,7 +1010,7 @@ class MessageStore:
     """SQLite-backed immutable message store."""
 
     _ingest_prelock = True
-    _holds_store_locks = False
+    _file_locks = ()
 
     def __init__(self, db_path: str | Path, *, ingest_protection_config=None, hermes_home: str = "",
                  event_time_dates: bool | None = None):
@@ -1050,7 +1051,11 @@ class MessageStore:
         put_store_on_host_list(self.db_identity)  # first: opening can wait for another writer
         self._init_db()
         put_store_on_host_list(self.db_identity)  # a new store has its file only now
-        self._holds_store_locks = hold_store_locks(self._conn, self.db_identity)
+
+    def hold_locks(self) -> None:
+        """For a process in which other code may open the store's files: see ``hold_store_locks``. ``close`` ends it."""
+        if not self._file_locks:
+            self._file_locks = hold_store_locks(self._conn, self.db_identity)
 
     def _init_db(self):
         # #1159: reserve the write lock before FTS5 can read during re-prepare.
@@ -3889,11 +3894,10 @@ class MessageStore:
                 held_checkpoint(conn)
             except sqlite3.Error:
                 pass  # best-effort only; don't let this mask the real close()
-            if self._holds_store_locks:
-                self._holds_store_locks = False
-                release_store_locks(self.db_identity)
+            release_store_locks(self._file_locks)
             conn.close()
             self._conn = None
+            close_idle_file_locks()
 
     def __del__(self) -> None:  # pragma: no cover - defensive resource cleanup
         try:

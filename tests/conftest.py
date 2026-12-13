@@ -161,18 +161,6 @@ def _isolate_product_environment(monkeypatch, request, tmp_path_factory):
 
 
 @pytest.fixture(autouse=True)
-def _close_store_lock_files():
-    """#3534: a process keeps two files per store open until it ends. This one opens thousands of stores."""
-    yield
-    stores = getattr(sys.modules.get("hermes_lcm.db_bootstrap"), "_held_store_locks", {})
-    for path, held in list(stores.items()):
-        if not held["stores"]:
-            del stores[path]
-            for suffix in {"", "-shm"} & held.keys():
-                os.close(held[suffix][0])
-
-
-@pytest.fixture(autouse=True)
 def _host_aux_client_resolves_through_sys_modules(monkeypatch):
     """Tests fake the host with monkeypatch.setitem(sys.modules, "agent.auxiliary_client", ...). The product reads it
     with ``from agent import auxiliary_client``, which prefers an ``auxiliary_client`` attribute that an earlier test's

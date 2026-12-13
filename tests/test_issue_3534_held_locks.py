@@ -1,28 +1,41 @@
-"""#3534: a message store keeps SQLite's two long-lived locks where no other code in its process can drop them."""
+"""#3534: an engine keeps SQLite's two long-lived locks on its store where no other code in its process can drop them."""
 from __future__ import annotations
 
 import os
 import sqlite3
 import subprocess
 import sys
+import threading
+import traceback
 
 import pytest
 
 import hermes_lcm.db_bootstrap as bootstrap
+from hermes_lcm.config import LCMConfig
+from hermes_lcm.dag import SummaryDAG
+from hermes_lcm.engine import LCMEngine
 from hermes_lcm.store import MessageStore
 
-fcntl = pytest.importorskip("fcntl")
+pytest.importorskip("fcntl")
+forks = [
+    pytest.mark.skipif(not hasattr(os, "fork"), reason="needs fork"),
+    pytest.mark.filterwarnings("ignore:.*multi-threaded.*:DeprecationWarning"),
+]
 
-# SQLite asks for this lock when it closes a store. It gets it only when nobody else has the store open, and deletes the
-# log then. The exit code says whether another process would get it now.
-LAST_ONE = """import fcntl, os, sys
-for suffix, start, length in (("", 0x40000002, 510), ("-shm", 128, 1)):
+# SQLite asks for these two locks when it closes a store. It gets them only when nobody else has the store open, and then
+# deletes the log. The exit code says which of the two another process would get now.
+PROBE = """import fcntl, os, sys
+free = 0
+for bit, suffix, start, length in ((1, "", 0x40000002, 510), (2, "-shm", 128, 1)):
     if os.path.exists(sys.argv[1] + suffix):
         try:
             fcntl.lockf(os.open(sys.argv[1] + suffix, os.O_RDWR), fcntl.LOCK_EX | fcntl.LOCK_NB, length, start)
         except OSError:
-            sys.exit(3)
+            continue
+    free |= bit
+sys.exit(free)
 """
+NONE, BOTH = 0, 3
 OTHER_PROGRAM = """import sqlite3, sys
 store = sqlite3.connect(sys.argv[1], timeout=30)
 store.execute("INSERT INTO metadata VALUES (?, ?)", (sys.argv[2], "x" * 9000))  # enough to need new pages
@@ -35,8 +48,8 @@ def _run(code, *args):
     return subprocess.run([sys.executable, "-I", "-c", code, *map(str, args)], timeout=60).returncode
 
 
-def _would_be_last(path):
-    return {0: True, 3: False}[_run(LAST_ONE, path)]
+def _free(path):
+    return _run(PROBE, path)
 
 
 def _read_directly(path):
@@ -46,20 +59,48 @@ def _read_directly(path):
             file.read(100)
 
 
+def _open(path):
+    store = MessageStore(path)
+    store.hold_locks()
+    assert len(store._file_locks) == 2
+    return store
+
+
 def _append(store, text):
     return store.append("s", {"role": "user", "content": text})
 
 
+def _open_files():
+    return len(os.listdir("/dev/fd" if sys.platform == "darwin" else "/proc/self/fd"))
+
+
+def _in_fork(function):
+    """The exit code of a forked process: 0 when the function ended without an error."""
+    child = os.fork()
+    if not child:
+        code = 1
+        try:
+            function()
+            code = 0
+        except BaseException:
+            traceback.print_exc()
+        finally:
+            os._exit(code)
+    return child
+
+
+def _ended(child):
+    return os.waitstatus_to_exitcode(os.waitpid(child, 0)[1])
+
+
 def test_after_a_direct_read_another_program_does_not_take_itself_for_the_last_one(tmp_path):
     path = tmp_path / "lcm.db"
-    store = MessageStore(path)
-    try:
-        assert store._holds_store_locks is True
-        assert not _would_be_last(path)
-        _read_directly(path)
-        assert not _would_be_last(path)
-    finally:
-        store.close()
+    store = _open(path)
+    assert _free(path) == NONE
+    _read_directly(path)
+    assert _free(path) == NONE
+    store.close()
+    assert _free(path) == BOTH
 
 
 def test_the_store_stays_whole_when_another_program_comes_and_goes(tmp_path):
@@ -69,7 +110,7 @@ def test_the_store_stays_whole_when_another_program_comes_and_goes(tmp_path):
     (Apple's SQLite never deletes the log, so there this test passes either way.)
     """
     path = tmp_path / "lcm.db"
-    store = MessageStore(path)
+    store = _open(path)
     expected = []
     for turn in range(12):
         expected.append(_append(store, f"turn {turn} " * 200))
@@ -85,30 +126,68 @@ def test_the_store_stays_whole_when_another_program_comes_and_goes(tmp_path):
 
 def test_the_last_close_gives_the_locks_back(tmp_path):
     path = tmp_path / "lcm.db"
-    first, second = MessageStore(path), MessageStore(path)
+    first, second = _open(path), _open(path)
+    first.hold_locks()
     _append(first, "hello")
     first.close()
     first.close()  # counted once
-    assert not _would_be_last(path)
+    _read_directly(path)
+    assert _free(path) == NONE
     second.close()
-    assert _would_be_last(path)
-    third = MessageStore(path)  # opens again, also when SQLite made new files
-    try:
-        _read_directly(path)
-        assert not _would_be_last(path)
-        assert _append(third, "again") == 2
-    finally:
-        third.close()
+    assert _free(path) == BOTH
+    third = _open(path)  # again, also when SQLite made new files
+    _read_directly(path)
+    assert _free(path) == NONE
+    assert _append(third, "again") == 2
+    third.close()
 
 
-def test_many_openings_keep_at_most_two_files_open(tmp_path):
+def test_the_engine_holds_them_until_all_its_stores_are_closed(tmp_path, monkeypatch):
     path = tmp_path / "lcm.db"
-    fds = "/dev/fd" if sys.platform == "darwin" else "/proc/self/fd"
-    MessageStore(path).close()
-    before = len(os.listdir(fds))
-    for _ in range(10):
-        MessageStore(path).close()
-    assert len(os.listdir(fds)) <= before
+    engine = LCMEngine(config=LCMConfig(database_path=str(path)), hermes_home=str(tmp_path))
+    engine.on_session_start("s", platform="cli", context_length=200_000)
+    engine.ingest([{"role": "user", "content": "hello"}])
+    _read_directly(path)
+    seen = []
+    for store in (engine._dag, engine._lifecycle):
+        close = store.close
+        monkeypatch.setattr(store, "close", lambda close=close: (seen.append(_free(path)), close()))
+    engine.shutdown()
+    assert seen == [NONE, NONE]
+    assert _free(path) == BOTH
+
+
+def test_closed_stores_leave_no_file_open(tmp_path):
+    before = _open_files()
+    for number in range(20):
+        _open(tmp_path / f"{number % 12}.db").close()
+    assert _open_files() <= before
+
+
+def test_a_handle_stays_open_while_another_connection_uses_the_file(tmp_path):
+    """Closing it would drop that connection's own locks."""
+    path = tmp_path / "lcm.db"
+    before = _open_files()
+    store, dag = _open(path), SummaryDAG(path)
+    store.close()
+    assert _free(path) == NONE
+    dag.close()
+    assert _free(path) == BOTH
+    MessageStore(tmp_path / "other.db").close()  # the next close of any store tries again
+    assert _open_files() <= before
+
+
+def test_a_garbage_collection_can_close_a_store_at_any_moment(tmp_path):
+    store = _open(tmp_path / "lcm.db")
+
+    def collect():
+        with bootstrap._file_locks_guard:
+            store.close()
+
+    thread = threading.Thread(target=collect, daemon=True)
+    thread.start()
+    thread.join(30)
+    assert not thread.is_alive()
 
 
 def test_not_outside_wal_mode(tmp_path):
@@ -116,7 +195,7 @@ def test_not_outside_wal_mode(tmp_path):
     path = str(tmp_path / "plain.db")
     conn = sqlite3.connect(path)
     conn.execute("CREATE TABLE t(x)")
-    assert bootstrap.hold_store_locks(conn, path) is False
+    assert bootstrap.hold_store_locks(conn, path) == []
     conn.execute("INSERT INTO t VALUES (1)")
     conn.commit()
     conn.close()
@@ -129,29 +208,61 @@ def test_without_such_locks_the_store_works_as_before(tmp_path, monkeypatch, sta
     elif state == "not supported":
         def refuse(*args):
             raise OSError(22, "Invalid argument")
-        monkeypatch.setattr(bootstrap, "_set_store_lock", refuse)
+        monkeypatch.setattr(bootstrap._FileLock, "set", refuse)
     store = MessageStore(":memory:" if state == "in memory" else tmp_path / "lcm.db")
-    assert store._holds_store_locks is False
+    store.hold_locks()
+    assert not store._file_locks
     assert _append(store, "hello") == 1
     store.close()
 
 
-@pytest.mark.skipif(not hasattr(os, "fork"), reason="needs fork")
-@pytest.mark.filterwarnings("ignore:.*multi-threaded.*:DeprecationWarning")
-def test_a_forked_process_leaves_the_locks_to_its_parent(tmp_path):
-    path = tmp_path / "lcm.db"
-    store = MessageStore(path)
-    child = os.fork()
-    if not child:
-        code = 1
-        try:
-            store.close()
-            code = 0
-        finally:
-            os._exit(code)
-    try:
-        assert os.waitstatus_to_exitcode(os.waitpid(child, 0)[1]) == 0
+class TestFork:
+    pytestmark = forks
+
+    def test_it_leaves_the_locks_to_its_parent(self, tmp_path):
+        path = tmp_path / "lcm.db"
+        store = _open(path)
+        assert _ended(_in_fork(store.close)) == 0
         _read_directly(path)
-        assert not _would_be_last(path)
-    finally:
+        assert _free(path) == NONE
         store.close()
+
+    def test_it_has_locks_of_its_own(self, tmp_path):
+        path = tmp_path / "lcm.db"
+        store = _open(path)
+        opened, closed = os.pipe(), os.pipe()
+
+        def child():
+            own = _open(path)
+            os.close(closed[1])
+            os.close(opened[1])
+            os.read(closed[0], 1)  # until the parent has closed its store
+            store.close()
+            _read_directly(path)
+            assert _free(path) == NONE
+            own.close()
+
+        process = _in_fork(child)
+        os.close(opened[1])
+        os.read(opened[0], 1)  # until the child has opened its own
+        store.close()
+        os.close(closed[1])
+        assert _ended(process) == 0
+        os.close(opened[0])
+        os.close(closed[0])
+
+    def test_it_does_not_keep_them_after_its_parent_crashed(self, tmp_path):
+        path = tmp_path / "lcm.db"
+        read, write = os.pipe()
+
+        def parent():
+            _open(path)
+            if not os.fork():
+                os.close(write)
+                os.read(read, 1)  # an idle process that lives on
+            os._exit(0)
+
+        assert _ended(_in_fork(parent)) == 0
+        assert _free(path) == BOTH
+        os.close(write)
+        os.close(read)
