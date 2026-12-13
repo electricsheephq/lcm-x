@@ -36,6 +36,7 @@ from .fresh_tail import tool_group_safe_end
 from .ingest_protection import quarantine_suspicious_assistant_messages
 from .lifecycle_state import provisional_publication_owners, select_unpublished_provisional_rows
 from .message_analysis import _tool_call_id
+from .message_content import _TEXT_PART_TYPES, _part_type, text_content_for_pattern_matching
 from .head_copy import is_known_head_copy
 from .reconcile import (
     _HERMES_PRUNED_TOOL_PLACEHOLDER, _PRESERVED_OBJECTIVE_CONTEXT_PREFIX, _emission_identity, _has_lossy_redacted_identity,
@@ -151,7 +152,10 @@ class StoreCompleteMixin:
         return {int(row[0]) for row in found}
 
     def _uid_shown_summary_nodes(self, row):
-        if row.get("role") not in ("user", "assistant") or not isinstance(text := row.get("content"), str):
+        text = row.get("content")
+        if isinstance(text, list) and all(_part_type(part) in _TEXT_PART_TYPES for part in text):
+            text = text_content_for_pattern_matching(text)
+        if row.get("role") not in ("user", "assistant") or not isinstance(text, str):
             return ()
         if text.startswith(_PRESERVED_OBJECTIVE_CONTEXT_PREFIX + "\n"):
             separator = "\n\n---\n\n"
@@ -171,7 +175,7 @@ class StoreCompleteMixin:
                 return None
             resolved, _, _, candidates = self._rows_covered_by_summaries(messages)
             if not candidates:
-                return set()
+                return set() if resolved else None  # a failed lookup resolves nothing
             shown = {node for i, row in enumerate(messages) if i not in resolved
                      for node in self._uid_shown_summary_nodes(row)}
             covered, all_shown = set(candidates.values()), all(node.node_id in shown for node in frontier)
