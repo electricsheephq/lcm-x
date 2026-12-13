@@ -84,6 +84,11 @@ def test_a_quoted_gap_line_in_any_other_note_is_text(tmp_path, lead):
     assert recover_hermes_persisted_output(note, hermes_home=tmp_path) is None
 
 
+def test_a_quoted_gap_line_with_a_number_too_long_to_read_is_text():
+    shown = f"{LEAD}start\n[... {'9' * 5_000} chars elided ...]\nend"
+    assert not ingest_persisted._starts_with_persisted_preview(f"{LEAD}start and something else", shown)
+
+
 def _chat(note, stamped, turns=2):
     call = {"id": "call_1", "type": "function", "function": {"name": "terminal", "arguments": "{}"}}
     rows = [{"role": "user", "content": "run the build"}, {"role": "assistant", "content": "", "tool_calls": [call]},
@@ -160,7 +165,7 @@ def test_redaction_that_cuts_the_shown_text_keeps_the_note(tmp_path, monkeypatch
     chat = _chat(note, stamped)
     config = LCMConfig(database_path=str(tmp_path / "lcm.db"), sensitive_patterns_enabled=True, sensitive_patterns=["all"])
     late = [{"role": "assistant", "content": text} for text in ("a late reply", "one more")]
-    for start in range(1 + stamped):  # without message times a restart stores the note again (#2941), as before
+    for start in range(1 + stamped):  # without message times a restart can store the note again (#2941), as before
         engine = LCMEngine(config=config, hermes_home=str(tmp_path))
         try:
             engine.on_session_start("S", platform="telegram", context_length=200_000, conversation_id="conv")

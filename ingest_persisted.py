@@ -21,7 +21,7 @@ _PERSISTED_OUTPUT_PREVIEW_RE = re.compile(
 )
 # Hermes v0.23.4 and newer preview a result with an exit code (a command, the code tool) as its start and its end
 # (tools/results.py _head_tail_preview).
-_PERSISTED_OUTPUT_ELISION_RE = re.compile(r"\n\[\.\.\. (?P<count>\d[\d,]*) chars elided \.\.\.\]\n")
+_PERSISTED_OUTPUT_ELISION_RE = re.compile(r"\n\[\.\.\. (?P<count>\d[\d,]{0,19}) chars elided \.\.\.\]\n")
 _PERSISTED_OUTPUT_CHAR_COUNT_RE = re.compile(r"too large\s*\((?P<count>[\d,]+)\s+characters\b", re.IGNORECASE)
 _PERSISTED_OUTPUT_INLINE_PREVIEW_SHA256_RE = re.compile(
     r"\r?\n\[LCM persisted-output marker identity: preview_sha256=(?P<sha256>[0-9a-f]{64})\]"

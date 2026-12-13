@@ -18,9 +18,9 @@ _PROBE = textwrap.dedent('''
     from pathlib import Path
 
     try:
-        from tools.results import maybe_persist_tool_result
+        from tools import results as host
     except ImportError:
-        from tools.tool_result_storage import maybe_persist_tool_result  # Hermes v0.23.5 and older
+        from tools import tool_result_storage as host  # Hermes v0.23.5 and older
 
     root, home = Path(os.environ["PROBE_REPO"]), os.environ["HERMES_HOME"]
     spec = importlib.util.spec_from_file_location(
@@ -39,14 +39,15 @@ _PROBE = textwrap.dedent('''
         "file": json.dumps({"content": text, "total_lines": 4_000, "truncated": False}),
         "MCP": json.dumps({"result": text, "structuredContent": {"rows": [1, 2]}}),
     }
-    answer = {}
+    answer, gaps = {}, []
     for number, (kind, result) in enumerate(results.items()):
-        note = maybe_persist_tool_result(result, "terminal", f"call_{number}", threshold=1_000)
+        note = host.maybe_persist_tool_result(result, "terminal", f"call_{number}", threshold=1_000)
+        gaps += [kind] if " chars elided ...]" in note else []
         path = _persisted_output_saved_path(note)
         saved = Path(path).read_text(encoding="utf-8") if path else None
         answer[kind] = "not saved" if saved is None else (
             "whole" if recover_hermes_persisted_output(note, hermes_home=home) == saved else "refused: " + note[:80])
-    print("ANSWER " + json.dumps(answer))
+    print("ANSWER " + json.dumps([answer, gaps, hasattr(host, "_head_tail_preview")]))
 ''')
 
 
@@ -64,5 +65,7 @@ def test_every_kind_of_saved_result_is_recovered(tmp_path):
     )
     line = next((line for line in run.stdout.splitlines() if line.startswith("ANSWER ")), None)
     assert line, run.stdout[-2_000:] + run.stderr[-2_000:]
-    answer = json.loads(line[len("ANSWER "):])
+    answer, gaps, shows_the_end = json.loads(line[len("ANSWER "):])
     assert len(answer) == 7 and set(answer.values()) == {"whole"}, answer
+    # Hermes v0.23.4 and newer: the note of a command or of the code tool shows the start and the end.
+    assert gaps == (["command", "failed command", "code"] if shows_the_end else [])
