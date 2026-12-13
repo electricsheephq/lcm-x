@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import errno
+import gc
+import json
 import os
 import sqlite3
 import subprocess
@@ -16,6 +18,7 @@ import hermes_lcm.db_bootstrap as bootstrap
 from hermes_lcm.config import LCMConfig
 from hermes_lcm.dag import SummaryDAG
 from hermes_lcm.engine import LCMEngine
+from hermes_lcm.retrieval_context import RetrievalContext
 from hermes_lcm.store import MessageStore
 
 fcntl = pytest.importorskip("fcntl")
@@ -184,6 +187,23 @@ def test_the_engine_holds_them_until_it_ends(tmp_path, monkeypatch):
         monkeypatch.setattr(store, "close", lambda close=close: (seen.append(_free(path)), close()))
     engine.shutdown()
     assert seen == [NONE, NONE]
+    assert _free(path) == BOTH
+
+
+def test_a_recall_does_not_give_them_back(tmp_path, monkeypatch):
+    """It works on a copy of the store object, with a connection of its own, and throws that away."""
+    path = tmp_path / "lcm.db"
+    engine = LCMEngine(config=LCMConfig(database_path=str(path)), hermes_home=str(tmp_path))
+    engine.on_session_start("s", platform="cli", context_length=200_000)
+    engine.ingest([{"role": "user", "content": "a garden path"}])
+    binds, bind = [], RetrievalContext.bind
+    monkeypatch.setattr(RetrievalContext, "bind", lambda *args: (binds.append(None), bind(*args))[1])
+    assert json.loads(engine.handle_tool_call("lcm_recall", {"query": "garden"}))["total_results"] == 1
+    assert binds, "the copy is gone: this test can go too"
+    gc.collect()
+    _read_directly(path)
+    assert _free(path) == NONE
+    engine.shutdown()
     assert _free(path) == BOTH
 
 
