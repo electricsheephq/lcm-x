@@ -5377,8 +5377,9 @@ class CompactionMixin:
         if (leaf.prepared is None and not (state.window_reset is not None and state.window_reset.masked)
                 and self._hold_conversation_key() not in self.__dict__.get("_large_hidden_leaf_refusals", ())):
             target = self._larger_hidden_leaf_tokens(budget)
-            cap = self._context_aware_leaf_cap()
-            target = target if cap is None else min(target, cap)
+            window = getattr(self, "context_length", 0) or 0
+            # 40% of any known window; _context_aware_leaf_cap() sets no limit below 50,000 tokens.
+            target = min(target, int(window * 0.4)) if window else target
             if target > budget:
                 hidden_budget = target
         leaf.anchored_input = self._identity_anchor_summary_input(
