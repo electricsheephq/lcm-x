@@ -794,7 +794,9 @@ def protect_message_for_ingest(
                 and _starts_with_persisted_preview(recovered_persisted_output, raw_preview)
                 and not _starts_with_persisted_preview(normalized_recovered_content, raw_preview)
                 and persisted_output_source_path
-                and _safe_hermes_spillover_file(Path(persisted_output_source_path), hermes_home) is not None
+                # #3560: a preview with a gap was always stored as the marker, whatever the folder.
+                and (not recovered_persisted_output.startswith(raw_preview) or _safe_hermes_spillover_file(
+                    Path(persisted_output_source_path), hermes_home) is not None)
             )
         if normalized_recovered_content and not preview_cut_by_redaction:
             recovered_externalized = maybe_externalize_payload(

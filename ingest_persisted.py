@@ -78,7 +78,8 @@ def _starts_with_persisted_preview(text: str, preview: str) -> bool:
     behind the gap must stand in ``text`` exactly that many characters further on."""
     if text.startswith(preview):
         return True
-    return any(
+    lead = preview.partition("</tool-result-metadata>")[0]
+    return lead.startswith("<tool-result-metadata>") and '"exit_code"' in lead and any(
         text.startswith(preview[:gap.start()])
         and text.startswith(preview[gap.end():], gap.start() + int(gap["count"].replace(",", "")))
         for gap in _PERSISTED_OUTPUT_ELISION_RE.finditer(preview)

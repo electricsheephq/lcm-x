@@ -1,5 +1,6 @@
 """#3560: Hermes v0.23.4 and newer show the saved output of a command or of the code tool as its start and its end. Its
 full text is still taken into the store, and a restart stores nothing twice."""
+import tempfile
 from copy import deepcopy
 
 import pytest
@@ -19,9 +20,17 @@ LEAD = '<tool-result-metadata>\n{\n "exit_code": 1,\n "text_field": "output"\n}\
 TRAIL = '\n\n<tool-result-metadata>\n{\n "files": [\n  "a.txt"\n ]\n}\n</tool-result-metadata>\n'
 
 
+def _note(path, full, preview):
+    """tools/results.py: _build_persisted_message."""
+    return (f"<persisted-output>\nThis tool result was too large ({len(full):,} characters, {len(full) / 1024:.1f} KB).\n"
+            f"Full output saved to: {path}\n"
+            "Use the read_file tool with offset and limit to access specific sections of this output.\n\n"
+            f"Preview (first {len(preview)} chars):\n{preview}\n...\n</persisted-output>")
+
+
 def _saved(home, output=OUTPUT, *, trail="", newline="\n", path=None):
-    """The file, its text and the note, as Hermes v1.0.2 writes them (tools/results.py: _head_tail_preview and
-    _build_persisted_message)."""
+    """The file, its text and the note, as Hermes v1.0.2 writes them for a result with an exit code (tools/results.py:
+    _head_tail_preview)."""
     path = path or home / "cache" / "spillover" / "call_1.txt"
     path.parent.mkdir(parents=True, exist_ok=True)
     full = LEAD + output + trail
@@ -31,12 +40,7 @@ def _saved(home, output=OUTPUT, *, trail="", newline="\n", path=None):
     head = output[:1_500 - len(LEAD) - len(tail) - 96]
     head = head[:head.rfind("\n") + 1]
     hidden = len(output) - len(head) - len(tail)
-    preview = f"{LEAD}{head}\n[... {hidden:,} chars elided ...]\n{tail}"
-    return path, full, (
-        f"<persisted-output>\nThis tool result was too large ({len(full):,} characters, {len(full) / 1024:.1f} KB).\n"
-        f"Full output saved to: {path}\n"
-        "Use the read_file tool with offset and limit to access specific sections of this output.\n\n"
-        f"Preview (first {len(preview)} chars):\n{preview}\n...\n</persisted-output>")
+    return path, full, _note(path, full, f"{LEAD}{head}\n[... {hidden:,} chars elided ...]\n{tail}")
 
 
 @pytest.mark.parametrize("output, trail, newline", [
@@ -64,6 +68,19 @@ def test_a_file_that_the_note_does_not_show_is_refused(tmp_path, change):
     else:  # the same length, the end one character further on
         path.write_text(full[:5_000] + "x" + full[5_000:-1], encoding="utf-8")
     assert len(path.read_text(encoding="utf-8")) == len(full)
+    assert recover_hermes_persisted_output(note, hermes_home=tmp_path) is None
+
+
+@pytest.mark.parametrize("lead", ["", LEAD.replace('"exit_code": 1,\n ', "")], ids=["plain text", "no exit code"])
+def test_a_quoted_gap_line_in_any_other_note_is_text(tmp_path, lead):
+    """Only a result with an exit code is shown with a gap. Every other note shows the start of the file as it is."""
+    path, quoted = tmp_path / "cache" / "spillover" / "call_1.txt", "\n[... 27 chars elided ...]\n"
+    path.parent.mkdir(parents=True)
+    full = f"{lead}a report{quoted}its next line\n" + "more\n" * 5_000
+    note = _note(path, full, full[:len(lead) + 1_000])
+    path.write_text(full, encoding="utf-8")
+    assert recover_hermes_persisted_output(note, hermes_home=tmp_path) == full
+    path.write_text(full.replace(quoted, "x" * 27), encoding="utf-8")
     assert recover_hermes_persisted_output(note, hermes_home=tmp_path) is None
 
 
@@ -131,20 +148,29 @@ def test_a_delegated_child_stores_the_result_once(host, monkeypatch, tmp_path, g
 
 
 @pytest.mark.parametrize("stamped", [True, False], ids=["message times", "no message times"])
-def test_redaction_that_moves_the_shown_end_keeps_the_note(tmp_path, stamped):
-    """As before this fix: the stored text would no longer be the one that the host's note shows."""
-    secret = "synthetic1234567890abcdef0123456789"
-    _, _, note = _saved(tmp_path, OUTPUT.replace("build line 900:", f"build line 900: api_key={secret}"))
-    chat = _chat(note, stamped, 3)
+@pytest.mark.parametrize("folder", ["spillover", "tempdir"])
+@pytest.mark.parametrize("line", [0, 900, 1_999], ids=["secret in the start", "in the gap", "in the end"])
+def test_redaction_that_cuts_the_shown_text_keeps_the_note(tmp_path, monkeypatch, line, folder, stamped):
+    """As before this fix. The redacted text would no longer be the one that the host's note shows, and the compare at the
+    end of an older session would miss the row and the replies behind it."""
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    secret, path = "synthetic1234567890abcdef0123456789", tmp_path / "hermes-results" / "call_1.txt"
+    _, _, note = _saved(tmp_path, OUTPUT.replace(f"build line {line}:", f"build line {line}: api_key={secret}"),
+                        path=path if folder == "tempdir" else None)
+    chat = _chat(note, stamped)
     config = LCMConfig(database_path=str(tmp_path / "lcm.db"), sensitive_patterns_enabled=True, sensitive_patterns=["all"])
-    for _start in range(2):
+    late = [{"role": "assistant", "content": text} for text in ("a late reply", "one more")]
+    for start in range(1 + stamped):  # without message times a restart stores the note again (#2941), as before
         engine = LCMEngine(config=config, hermes_home=str(tmp_path))
         try:
             engine.on_session_start("S", platform="telegram", context_length=200_000, conversation_id="conv")
             engine.ingest(deepcopy(chat))
-            stored = engine._store.get_session_messages("S", limit=100)
+            if start == stamped:
+                engine.on_session_start("S2", platform="telegram", context_length=200_000, conversation_id="conv2")
+                engine.on_session_end("S", deepcopy(chat + late[:1]))
+                engine.on_session_end("S", deepcopy(chat + late))
+            stored = [row["content"] or "" for row in engine._store.get_session_messages("S", limit=100)]
         finally:
             engine.shutdown()
-        assert stored[2]["content"] == note and not any(secret in (row["content"] or "") for row in stored)
-        if _start == 0 or stamped:  # without message times every restart stores the note again (#2941), as on main
-            assert len(stored) == len(chat)
+    assert stored[2].startswith("<persisted-output>") and not any(secret in text for text in stored)
+    assert stored[len(chat):] == ["a late reply", "one more"]
