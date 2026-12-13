@@ -42,6 +42,7 @@ from .escalation import (
     ForegroundEstimates,
     SweepBudgetExhausted,
     UnattributedRescueRefused,
+    _p90,
     _summary_call,
 )
 from .externalize import (
@@ -98,6 +99,7 @@ _compaction_binding_check = ContextVar("_compaction_binding_check", default=(Non
 _THRESHOLD_FULL_SWEEP_MAX_PASSES = 12
 _THRESHOLD_FULL_SWEEP_MAX_SECONDS = 120.0
 _EXTRACTION_HEADROOM_SECONDS = 2.0  # overhead between the extraction timeout and the next admit
+_HIDDEN_LEAF_MAX_TOKENS = 80_000  # Upper target for a leaf made entirely of hidden rows.
 _DEFAULT_SWEEP_TARGET_THRESHOLD_SHARE = 0.25
 # Bound host row savings between the local count and four times that count.
 _DEPTH_TOKEN_SCALE_MIN = 1.0
@@ -292,6 +294,7 @@ class _LeafState:
     premapped_store_ids: Optional[Dict[int, int]] = None
 
     summary_input_chunk: List[Dict[str, Any]] = field(default_factory=list)
+    hidden_summary_budget: int | None = None
     summary_order: Optional[Dict[int, int]] = None  # #2007: id(summary input row) -> store-order rank
     selected_raw_chunk: List[Dict[str, Any]] = field(default_factory=list)
     prepared: Any = None
@@ -4761,7 +4764,10 @@ class CompactionMixin:
             leaf.rescue_attempts = 0
         else:
             if state.no_call_only:
-                serialized, clipped = self._serialize_messages_with_clip(leaf.summary_input_chunk)
+                serialized, clipped = self._serialize_messages_with_clip(
+                    leaf.summary_input_chunk,
+                    **({"budget_tokens": leaf.hidden_summary_budget} if leaf.hidden_summary_budget else {}),
+                )
                 if self._summary_route_stop_applies(state.force_overflow, None if clipped else serialized):
                     state.sweep_stop_reason = "summary_route_unavailable"
                     return "break", None
@@ -4807,6 +4813,8 @@ class CompactionMixin:
                     self._get_store_ids_for_messages([sources.get(id(m), m) for m in chunk], full_map))
                 self._leaf_summary_order = leaf.summary_order  # #2007: the serializer reads this leaf in store order
                 summary_kwargs: dict[str, Any] = {"focus_topic": state.focus_topic}
+                if leaf.hidden_summary_budget is not None:
+                    summary_kwargs["hidden_summary_budget"] = leaf.hidden_summary_budget
                 if state.threshold_full_sweep_active:
                     summary_kwargs["deadline"] = state.sweep_deadline
                 (
@@ -5313,6 +5321,18 @@ class CompactionMixin:
         logger.info("LCM skipped a DAG-verified summary head without an emission descriptor")
         return True
 
+    def _larger_hidden_leaf_tokens(self, budget: int) -> int:
+        """#3081: how many tokens a leaf of hidden rows may take beyond the normal ``budget``; 0: no more than that.
+        Only after a call of the normal size showed this engine the route's pace, and only what fits in four fifths of
+        the time left even if the time grows with the text. Else a slow model loses the pass, and an engine that the
+        host builds anew for every turn would lose each one."""
+        run = self._foreground_call_budget()
+        walls = self._foreground_estimates.calls.get(self._primary_summary_route()) if run is not None else None
+        if not walls:
+            return 0
+        left = min(run.configured_timeout, run.usable_deadline - time.monotonic())
+        return min(_HIDDEN_LEAF_MAX_TOKENS, budget * 10 // 3, int(budget * 0.8 * left / max(1.0, _p90(walls, 0.0))))
+
     def _prepare_leaf_input(
         self, state: _CompressionState, leaf: _LeafState,
         dependent_reply_message_ids: set[int], sweep_step_done: Callable[[str, float], float],
@@ -5330,9 +5350,18 @@ class CompactionMixin:
             self._store_complete_substitutes = {}
         step_started = time.monotonic() if state.threshold_full_sweep_active else 0.0
         witnesses = {} if leaf.prepared is not None else None
+        budget = max(1, int(self._config.leaf_chunk_tokens))
+        hidden_budget = None
+        if (leaf.prepared is None and not (state.window_reset is not None and state.window_reset.masked)
+                and self._hold_conversation_key() not in self.__dict__.get("_large_hidden_leaf_refusals", ())):
+            target = self._larger_hidden_leaf_tokens(budget)
+            cap = self._context_aware_leaf_cap()
+            target = target if cap is None else min(target, cap)
+            if target > budget:
+                hidden_budget = target
         leaf.anchored_input = self._identity_anchor_summary_input(
             selected_input, self._compress_run.store_ids_by_message_id, state.working_messages, leaf.selected_raw_chunk,
-            budget=max(1, int(self._config.leaf_chunk_tokens)), accounted_ids=leaf.publication_excluded_store_ids,
+            budget=budget, accounted_ids=leaf.publication_excluded_store_ids, hidden_budget=hidden_budget,
             copy_lookup=leaf.copy_lookup[0] if leaf.copy_lookup else None,
             **({"prepared_witnesses": witnesses, "prepared_end": leaf.prepared.covered_store_ids[-1],
                 "fresh_tail_start": leaf.fresh_tail_start or None} if leaf.prepared is not None else {}),
@@ -5363,6 +5392,11 @@ class CompactionMixin:
             self._remember_stuck_window_refusal(state)
             return "break", None
         leaf.summary_input_chunk, leaf.sources, leaf.anchor_claims = self._leaf_summary_input(leaf.anchored_input, selected_input)
+        if hidden_budget is not None and leaf.anchored_input and not leaf.pending_escapes:
+            shown_rows = {id(message) for message in selected_input}
+            if (not any(id(message) in shown_rows for message, _ in leaf.anchored_input)
+                    and len(self._select_oldest_leaf_chunk(leaf.summary_input_chunk, budget)) < len(leaf.summary_input_chunk)):
+                leaf.hidden_summary_budget = hidden_budget
         rank = self._store_complete_order  # #2007: carrier rows are new dicts; rank their source rows
         order = {id(m): rank.get(id(leaf.sources.get(id(m), m))) for m in leaf.summary_input_chunk}
         leaf.summary_order = order if rank and None not in order.values() else None

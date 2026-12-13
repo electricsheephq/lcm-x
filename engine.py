@@ -60,6 +60,7 @@ from .escalation import (
     _THRESHOLD_FULL_SWEEP_MIN_CALL_SECONDS,
     ForegroundBudget,
     ForegroundEstimates,
+    LargeSummaryInputRejected,
     SummaryCircuitBreaker,
     SummarySpendGuard,
     SweepBudgetExhausted,  # re-exported: compaction and tests import it from .engine
@@ -88,6 +89,7 @@ from .extraction import (
     sanitize_pre_compaction_tool_arguments,
     strip_injected_context_blocks,
 )
+from .summary_attempt import is_summary_context_length_error
 from .summary_input_clip import (
     clip_to_budget,
     externalized_preview,
@@ -648,6 +650,8 @@ def summarize_leaf_chunk_with_rescue(
     deadline: Optional[float] = None,
     route_key_prefix: str = "",
     admit_rescue: Optional[Callable[[list], bool]] = None,
+    hidden_summary_budget: int | None = None,
+    disable_large_leaf: Optional[Callable[[], None]] = None,
 ) -> LeafSummaryResult:
     """#787 D-2: the leaf summariser with its adaptive rescue (#751), every input explicit, the provenance and the
     level 3 flags returned. The foreground passes its live values; a background preparation passes a snapshot,
@@ -655,11 +659,21 @@ def summarize_leaf_chunk_with_rescue(
     attempt_chunk = list(initial_chunk)
     max_attempts = 3
     attempt_number = 0
-    clip_budget = config.leaf_chunk_tokens
-    floor = min(clip_budget, _LEAF_RESCUE_FLOOR_TOKENS)
+    normal_budget = config.leaf_chunk_tokens
+    clip_budget = hidden_summary_budget if hidden_summary_budget is not None else normal_budget
+    floor = min(normal_budget, _LEAF_RESCUE_FLOOR_TOKENS)
+
+    def retry_large_input(error: Exception) -> bool:
+        if not (isinstance(error, LargeSummaryInputRejected) or retry_worthy(error)
+                or is_summary_context_length_error(error)):
+            return False
+        if disable_large_leaf is not None:
+            disable_large_leaf()
+        return True
 
     while attempt_chunk and attempt_number < max_attempts:
         attempt_number += 1
+        large_attempt = attempt_number == 1 and hidden_summary_budget is not None
         source_tokens = count_messages_tokens(attempt_chunk)
         serialized, clipped = (
             serialize(attempt_chunk)
@@ -675,12 +689,16 @@ def summarize_leaf_chunk_with_rescue(
         # #751: a size refusal is excused only when a smaller chunk can still be tried
         rescue_chunk = (
             next_rescue_chunk(attempt_chunk, source_tokens, final=attempt_number + 1 >= max_attempts)
-            if attempt_number < max_attempts else []
+            if not large_attempt and attempt_number < max_attempts else []
         )
         can_rescue = bool(rescue_chunk) and len(rescue_chunk) < len(attempt_chunk)
         rescue_budget = clip_budget
         # #1132: an indivisible chunk, or an oversized final shrink, can still use #611's floor clip.
-        if (attempt_number < max_attempts and clip_budget > floor and count_tokens(serialized) > floor
+        if large_attempt:
+            rescue_chunk = select_oldest_leaf_chunk(attempt_chunk, normal_budget)
+            rescue_budget = normal_budget
+            can_rescue = True  # An indivisible first group can still use the normal clip budget.
+        elif (attempt_number < max_attempts and clip_budget > floor and count_tokens(serialized) > floor
                 and (not can_rescue or (attempt_number + 1 >= max_attempts
                                        and count_messages_tokens(rescue_chunk) > floor))):
             if not can_rescue:
@@ -720,6 +738,7 @@ def summarize_leaf_chunk_with_rescue(
                 verbatim_small_source=not clipped,  # #605 F2; #947: clipped input is not whole
                 # #751: a refusal for size reaches the rescue below; without a smaller chunk it counts as before
                 context_length_rescue=can_rescue,
+                **({"retry_large_input": retry_large_input} if large_attempt else {}),
             )
             if level == 3 and provenance.get("context_length_error") and summary_text != serialized and can_rescue:
                 if admit_rescue is not None and not admit_rescue(rescue_chunk):  # #1147 r1: refuse before retry.
@@ -742,9 +761,8 @@ def summarize_leaf_chunk_with_rescue(
         except Exception as exc:
             if isinstance(exc, (SweepBudgetExhausted, UnattributedRescueRefused)):
                 raise  # #1147 r1: budget and lineage refusals cannot be retried.
-            if attempt_number >= max_attempts or not retry_worthy(exc):
-                raise
-            if not can_rescue:
+            if (not can_rescue
+                    or not (retry_large_input(exc) if large_attempt else retry_worthy(exc))):
                 raise
             if admit_rescue is not None and not admit_rescue(rescue_chunk):  # #1147 r1: refuse before retry.
                 raise UnattributedRescueRefused()
@@ -3492,6 +3510,8 @@ class LCMEngine(
         initial_chunk: List[Dict[str, Any]],
         focus_topic: Optional[str] = None,
         deadline: Optional[float] = None,
+        *,
+        hidden_summary_budget: int | None = None,
     ) -> tuple[List[Dict[str, Any]], int, str, int, int]:
         """The foreground leaf summariser: the live values in, the provenance written back (#441, #652)."""
         order = getattr(self, "_leaf_summary_order", None)
@@ -3500,6 +3520,10 @@ class LCMEngine(
             if order and all(id(m) in order for m in batch):
                 batch = sorted(batch, key=lambda m: order[id(m)])
             return self._serialize_messages_with_clip(batch, **budget)
+
+        def disable_large_leaf():
+            if not self._compress_binding_changed():
+                self.__dict__.setdefault("_large_hidden_leaf_refusals", set()).add(self._hold_conversation_key())
 
         result = summarize_leaf_chunk_with_rescue(
             initial_chunk,
@@ -3515,6 +3539,8 @@ class LCMEngine(
             budget=self._foreground_call_budget(),
             deadline=deadline,
             admit_rescue=getattr(self, "_leaf_rescue_admit", None),
+            hidden_summary_budget=hidden_summary_budget,
+            disable_large_leaf=disable_large_leaf,
         )
         if not self._compress_binding_changed():
             self._last_leaf_summary_model = result.model

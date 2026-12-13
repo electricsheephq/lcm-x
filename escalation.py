@@ -1149,6 +1149,7 @@ def _invoke_summary_llm_chain(
     budget: ForegroundBudget | None = None,
     verbatim_small_source: bool = False,
     context_length_rescue: bool = False,
+    retry_large_input: Callable[[Exception], bool] | None = None,
 ) -> Optional[str]:
     """Record failures only when the whole route chain ends without a usable result."""
     chain_error = None
@@ -1170,10 +1171,10 @@ def _invoke_summary_llm_chain(
             accepts_result=accepts_result, source_tokens=source_tokens, provenance=provenance,
             deadline=deadline, route_key_prefix=route_key_prefix, budget=budget,
             verbatim_small_source=verbatim_small_source, context_length_rescue=context_length_rescue,
-            note_error=note_error,
+            note_error=note_error, retry_large_input=retry_large_input,
         )
     except Exception:
-        if budget is not None and chain_error:
+        if budget is not None and chain_error and not (retry_large_input is not None and context_length_handoff):
             budget.summary_failure = f"summary call failed: {chain_error}"
         raise
     if result is None and budget is not None and chain_error and not context_length_handoff:
@@ -1200,6 +1201,7 @@ def _invoke_summary_llm_routes(
     budget: ForegroundBudget | None = None,
     verbatim_small_source: bool = False,
     context_length_rescue: bool = False,
+    retry_large_input: Callable[[Exception], bool] | None = None,
 ) -> Optional[str]:
     """``deadline`` (absolute ``time.monotonic()``) bounds every route attempt (#666); a foreground ``budget``
     (#605) replaces it: it admits each attempt and caps its timeout at the usable time left.
@@ -1263,12 +1265,14 @@ def _invoke_summary_llm_routes(
                 del budget.catchup_call_deadline
         result, route, error = attempt.text, attempt.route, attempt.error
         started, ended = attempt.timing.started, attempt.timing.ended
-        if error is not None and not catchup_refusal:
+        retry_large = (result is None and isinstance(error, Exception) and retry_large_input is not None
+                       and retry_large_input(error))
+        if retry_large:
+            note_error(None)
+        elif error is not None and not catchup_refusal:
             note_error(error)
-        if catchup_refusal:
-            budget.record_call(route_key, started, ended, sample=False)
-        elif budget is not None:
-            budget.record_call(route_key, started, ended)
+        if budget is not None:  # #3081: a larger call says nothing about the pace of a normal one
+            budget.record_call(route_key, started, ended, sample=not catchup_refusal and retry_large_input is None)
         # Non-empty results consult the acceptance callback after route bookkeeping.
         # A missing result may be a budget cut, which must stop before note_route.
         if result is not None and circuit_breaker is not None and route:
@@ -1308,12 +1312,14 @@ def _invoke_summary_llm_routes(
             if error is not None:
                 note_error(error)
         if outcome.kind is SummaryOutcomeKind.BUDGET_CUT:
-            if outcome.record_hang:
+            if outcome.record_hang and not retry_large:
                 circuit_breaker.record_hang(route_key)
                 if not circuit_breaker.allows(route_key):
                     budget.hung_route = route_key
             # #605 F4: still stop this compaction, with no time left for a fallback.
             raise budget.stop("summariser call cut by the foreground budget")
+        if retry_large:
+            raise error  # Retry the oldest normal-sized prefix before more route or L2 calls.
         if result is None and circuit_breaker is not None and route:
             circuit_breaker.note_route(route_key, route)
         if outcome.kind is SummaryOutcomeKind.ACCEPTED:
@@ -1533,6 +1539,10 @@ def verbatim_source(text: str, l3_truncate_tokens: int) -> bool:
     return count_tokens(text) <= l3_truncate_tokens
 
 
+class LargeSummaryInputRejected(RuntimeError):
+    """#3081: the larger first input brought no accepted summary. The caller goes on with the normal size."""
+
+
 def summarize_with_escalation(
     text: str,
     source_tokens: int,
@@ -1556,6 +1566,7 @@ def summarize_with_escalation(
     budget: ForegroundBudget | None = None,
     verbatim_small_source: bool = False,
     context_length_rescue: bool = False,
+    retry_large_input: Callable[[Exception], bool] | None = None,
 ) -> tuple[str, int]:
     """Run 3-level escalation. Returns (summary, level_used).
 
@@ -1603,6 +1614,7 @@ def summarize_with_escalation(
         budget=budget,
         verbatim_small_source=whole_if_not_shorter,
         context_length_rescue=context_length_rescue,
+        retry_large_input=retry_large_input,
     )
 
     if l1_result:
@@ -1610,6 +1622,9 @@ def summarize_with_escalation(
             return text, 3
         logger.debug("L1 summarization succeeded (%d tokens)", count_tokens(l1_result))
         return l1_result, 1
+
+    if retry_large_input is not None:
+        raise LargeSummaryInputRejected("no accepted summary of the larger input")  # #3081: never level 2 or 3 for it
 
     # Level 2: aggressive bullets at reduced budget
     l2_budget = int(token_budget * l2_budget_ratio)
@@ -1634,6 +1649,7 @@ def summarize_with_escalation(
         budget=budget,
         verbatim_small_source=whole_if_not_shorter,
         context_length_rescue=context_length_rescue,
+        retry_large_input=retry_large_input,
     )
 
     if l2_result:

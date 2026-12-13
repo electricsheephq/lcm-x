@@ -1229,6 +1229,13 @@ What the main knobs do:
   starts. With the default `LCM_DYNAMIC_LEAF_CHUNK_ENABLED=false`, one leaf takes
   the oldest non-tail raw backlog up to max(`LCM_LEAF_CHUNK_TOKENS`,
   `LCM_DYNAMIC_LEAF_CHUNK_MAX`), capped at 40% of a known window (see below).
+  When old messages are still stored but no longer shown in the chat, a recovery
+  summary that covers only those messages can use up to 80,000 input tokens by
+  default, capped at 40% of a known window and never below the configured chunk
+  size. It is tried only after a request of the configured size has shown how long
+  the model takes, and only as large as fits the time that is left. If it fails for
+  size, times out or brings no usable summary, compaction uses the configured
+  chunk size for that chat until the engine restarts.
 - `LCM_DYNAMIC_LEAF_CHUNK_ENABLED=true` changes leaf passes into chunk-sized
   work. In that mode `LCM_LEAF_CHUNK_TOKENS` is the base target and
   `LCM_DYNAMIC_LEAF_CHUNK_MAX` is the upper bound for a dynamic chunk target.
