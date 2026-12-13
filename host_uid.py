@@ -70,9 +70,9 @@ def _uid_resume_scope(compress):
             if covered and refusals.get(binding, 0) < 2:
                 _UID_RESUME.set(binding)
                 result = compress(self, messages, current_tokens, *args, **kwargs)
-                if binding == self._uid_recognition_binding() and covered.isdisjoint(
-                        uid for row in result
-                        for uid in (row.get("message_uid"), *(row.get("_absorbed_message_uids") or ()))):
+                before, after = (sum(uid in covered for row in rows for uid in (
+                    row.get("message_uid"), *(row.get("_absorbed_message_uids") or ()))) for rows in (messages, result))
+                if after < before and binding == self._uid_recognition_binding():
                     refusals[binding] = refusals.get(binding, 0) + 1
                 return result
             _UID_RECOGNITION.set(outer)

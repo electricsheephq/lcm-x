@@ -267,9 +267,11 @@ def test_no_leaf_exit_preserves_host_rows(cell, paired_passes):
             assert [row["message_uid"] for row in result.output] == expected_uids
             assert result.status == "sanitized"
         else:
-            # #3048: the saved double list has a covered majority, but the copies defeat exact replay.
-            assert [row["message_uid"] for row in result.output][-20:] == expected_uids[-20:]
-            assert len(result.output) == len(result.input_rows) - 6
+            # #3048: the saved double list has a covered majority, but the copies (rows 2 and 3) defeat exact replay.
+            kept = [uid for i, uid in enumerate(expected_uids) if i not in {1, 4, 5, 6, 7, 8}]
+            head, *rest = [row["message_uid"] for row in result.output]
+            assert rest == kept[1:]
+            assert (head == kept[0]) is (cell != "soft-after-condensation")  # there a merged summary replaces the head
         if cell == "stub-first":
             assert any(row["role"] == "tool" and row["content"].startswith(STUB) for row in result.output)
         if cell == "cold-bind":

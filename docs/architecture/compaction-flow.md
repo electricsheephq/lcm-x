@@ -56,14 +56,16 @@ target. It then returns the adopted summary and skips post-leaf condensation.
 In `shadow` and `on`, when exact replay finds no committed run, a retry can
 recognise an interrupted commit if a frontier summary is missing from the list,
 or if the list shows every summary and still holds more than half of a covered
-leaf. A retry leaves a row out only when its message ID and bytes match the
-stored row and a returned summary covers it.
+leaf. A retry leaves a row out only when its message ID and content match the
+stored row and a returned summary covers it. The host's own placeholder for a
+cleared tool result also matches.
 An escape (#1162) also keeps copies of covered rows in the list, on purpose, and
 records them for ordinary selection. The check leaves the list alone if that
 record names every covered row in it, or any of them while every summary is
 shown, or if the record cannot be read.
 After two proven repairs for the same binding, further calls use the ordinary
-path until a check finds that state gone.
+path until a check finds that state gone. If the proof fails after the pass has
+saved a new summary, the host gets its whole list back.
 
 While the depth target is active, the sweep scales positive token savings using
 the host prompt figure minus the booked fixed load, divided by the LCM-X count

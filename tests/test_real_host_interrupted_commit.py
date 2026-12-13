@@ -119,6 +119,11 @@ _PROBE = textwrap.dedent(
             assert engine._last_compression_status == "compacted", engine._last_compression_noop_reason
             heads = re.findall(r"\\[Recent Summary \\(d\\d+, node (\\d+)\\)", " ".join(str(row.get("content")) for row in resumed))
             assert heads and len(heads) == len(set(heads)), heads  # each summary once
+            gone = uids(held) - uids(resumed)
+            left = {row["store_id"] for row, host in zip(engine._store.get_session_messages(sid, limit=10_000), held)
+                    if host["message_uid"] in gone}
+            shown = {store_id for node in heads for store_id in engine._dag.source_message_ids(int(node), limit=2**63 - 1)}
+            assert left and left <= shown, left - shown  # the shown summaries cover every message that left
             assert uids(resumed).isdisjoint(uids(held[:covered]) - stays)
             assert uids(held[covered:]) | stays <= uids(resumed)
             emitted = [row["message_uid"] for row in resumed if row.get("message_uid")]

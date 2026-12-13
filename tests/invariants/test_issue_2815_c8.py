@@ -278,12 +278,13 @@ def test_stub_first_exit_uses_the_base_replay_boundary(tmp_path, monkeypatch, su
                 return engine.compress(view, current_tokens=count_messages_tokens(view)), engine._last_stub_first_exit
 
     base, base_exit = run(None)
+    assert len(summaries) == 1  # #3048: after resuming, each mode can publish one leaf
     output, on_exit = run("on")
     # #3048: the frontier summary is missing and the exact boundary check cannot adopt it.
     assert base_exit is None
     assert on_exit == base_exit
     assert output == base
-    assert len(summaries) == 2  # Each mode can publish one leaf after resuming #3048.
+    assert len(summaries) == 2
 
 
 def test_restored_list_runs_through_survival_fit(tmp_path, monkeypatch, caplog, summaries):  # noqa: F811

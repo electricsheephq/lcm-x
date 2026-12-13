@@ -312,7 +312,7 @@ def host_message_uid_mode() -> str:
     proof (#1403, ``identity_anchor``): bindings left from an earlier ``shadow`` run can still prove an
     occurrence there after a switch to ``off``. ``shadow`` (default) writes bindings and reads them as evidence
     for the checks above. After a process stops or the host refuses the result of a compaction, a later pass
-    can use matching IDs and bytes to leave rows covered by the committed summary out of the returned list,
+    can use matching IDs and content to leave rows covered by the committed summary out of the returned list,
     while keeping the stored rows. In every mode, an incoming
     ``message_uid`` on the row vetoes the stamp-tail rewind. ``on`` also recognises replay by a byte-proven
     UID binding, maps live rows to their bound store rows first, removes node-covered live rows from

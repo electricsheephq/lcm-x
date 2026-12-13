@@ -56,17 +56,22 @@ def _sources(engine, nodes):
 
 
 def out_of_view(engine, view):
-    """Stored rows that stand neither in the list nor under a summary that the list shows."""
+    """Stored rows that stand neither in the list nor under a summary that the list shows.
+    One message in the list stands for one stored row: first by identity, then as a part of a longer text."""
     shown = _sources(engine, visible_nodes(engine, view))
+    stored = [row for row in engine._store.get_session_messages(engine._session_id) if row["store_id"] not in shown]
     present = Counter(engine._message_replay_identity(row, strip_carrier=False) for row in view)
-    texts = [row["content"] for row in view if isinstance(row.get("content"), str)]
+    spare = present - Counter(engine._message_replay_identity(row, stored_row=True) for row in stored)
+    texts, used = [], Counter()
+    for row in view:
+        identity = engine._message_replay_identity(row, strip_carrier=False)
+        if spare[identity] and isinstance(row.get("content"), str):
+            spare[identity] -= 1
+            texts.append(row["content"])
     stubs = {row.get("tool_call_id") for row in view if row["role"] == "tool"
              and isinstance(row.get("content"), str) and is_externalized_placeholder(row["content"])}
     missing = []
-    for row in engine._store.get_session_messages(engine._session_id):
-        sid = row["store_id"]
-        if sid in shown:
-            continue
+    for row in stored:
         identity = engine._message_replay_identity(row, stored_row=True)
         if present[identity]:
             present[identity] -= 1
@@ -76,10 +81,11 @@ def out_of_view(engine, view):
               and (proof := engine._verified_lcm_summary_prefix(text))[0] == len(text)
               and (sources := _sources(engine, proof[1])) and sources <= shown):
             continue
-        elif row["role"] in ("user", "assistant") and row["content"] and any(row["content"] in text for text in texts):
-            continue
+        elif row["role"] in ("user", "assistant") and (text := row["content"]) and (
+                sum(longer.count(text) for longer in texts) > used[text]):
+            used[text] += 1
         else:
-            missing.append(sid)
+            missing.append(row["store_id"])
     return missing
 
 
@@ -543,7 +549,8 @@ def test_unchecked_pass_does_not_renew_the_limit(scenario, monkeypatch, how):
 @pytest.mark.parametrize("how", ["overflow", "check-raises"])
 def test_list_dropped_without_a_word_stores_fewer_copies(scenario, monkeypatch, how):
     """A host that drops a returned list without saying so gets its first message stored again (the trigger of #3460).
-    Before, that happened at every call. The repair stores one copy, and nothing else is out of view."""
+    Before, that happened at every call; the repair stores one copy. The old list shows this message once, so the first
+    copy has a place there. Nothing but the other copies is out of view."""
     copies = {}
     for arm in ("base", "repair"):
         _, engine = scenario(arm)
@@ -562,11 +569,86 @@ def test_list_dropped_without_a_word_stores_fewer_copies(scenario, monkeypatch, 
                     bound = {row[0] for row in _bindings(engine)}
                     again = [row[0] for row in _rows(engine) if row[0] not in bound and row[1:3] == ("user", old[0]["content"])]
                     per_call.append(len(again))
-                    repaired = arm == "repair" and i < 2
-                    assert out_of_view(engine, result) == (again if repaired else [])
+                    assert out_of_view(engine, result) == (again if arm == "repair" and i < 2 else again[1:])
         finally:
             engine.shutdown()
     assert copies == {"base": [1, 2, 3], "repair": [1, 1, 1]}
+
+
+@pytest.mark.parametrize("case", ["repeated-id", "failed-lookup"])
+def test_limit_of_two_holds(scenario, monkeypatch, case):
+    """A covered message that also stands in the recent part, and an ID lookup that fails without an error."""
+    _, engine = scenario(case)
+    try:
+        old, _, _ = _interrupt(engine, _view(11)[:-3], "screenshot")
+        if case == "repeated-id":
+            covered = _check(engine, old)
+            old.append(deepcopy(next(row for row in old if row["role"] == "user" and row["message_uid"] in covered)))
+        engine.ingest(deepcopy(old))
+        repairs, run, read = [], engine._compress_impl, engine._store.host_uid_bindings_for
+        monkeypatch.setattr(
+            engine, "_compress_impl", lambda *args, **kwargs: (repairs.append(engine._uid_resuming()), run(*args, **kwargs))[1])
+        for turn in range(7):
+            with monkeypatch.context() as patch:
+                def locked(*args, **kwargs):
+                    patch.setattr(engine._store, "host_uid_bindings_for", read)
+                    raise sqlite3.OperationalError("database is locked")
+
+                if case == "failed-lookup" and turn in (2, 5):
+                    patch.setattr(engine._store, "host_uid_bindings_for", locked)
+                _retry(engine, old)
+            engine.record_rejected_compaction()
+            engine.note_turn_complete()
+            engine._no_progress_hold = None
+        assert repairs == [True, True, False, False, False, False, False]
+    finally:
+        engine.shutdown()
+
+
+@pytest.mark.parametrize("proof", ["raises", "refuses"])
+def test_unproven_list_after_a_new_summary(scenario, monkeypatch, proof):
+    """The pass has saved a new summary when its proof fails: the host gets its whole list back, and the next pass repairs."""
+    _, engine = scenario(proof, threshold_full_sweep_enabled=True, leaf_chunk_tokens=1000, survival_fit=True,
+                         fresh_tail_pressure_yield_enabled=False, large_output_externalization_enabled=True,
+                         large_output_active_replay_stubbing_enabled=True)
+    try:
+        engine.threshold_tokens = STUB_THRESHOLD
+        old = tool_view(prefix=({"role": "user", "content": "earlier ask"}, {"role": "assistant", "content": "earlier answer"}))[1:]
+        for i, row in enumerate(old):
+            row.update(message_uid=f"tool-view-{i}", timestamp=1_000.0 + i)
+        engine.ingest(deepcopy(old))
+        _stage(engine, 0, [sid for sid, _, text, *_ in _rows(engine) if text in {"earlier ask", "earlier answer"}])
+        old[0]["content"] += " edited by the host"
+        assert _check(engine, old)
+        leaves, guard = [], engine._guard_uid_covered_drop
+
+        def unread(*args, **kwargs):
+            if proof == "refuses":
+                return []
+            raise sqlite3.OperationalError("disk I/O error")
+
+        def fail(result):
+            leaves.append(engine._foreground_budget.leaves)
+            with monkeypatch.context() as patch:
+                patch.setattr(engine._dag, "source_message_ids", unread)
+                return guard(result)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(engine, "_guard_uid_covered_drop", fail)
+            result = _compress(engine, old)
+        assert leaves and leaves[0], "the proof has to fail after a summary was saved"
+        assert [row.get("message_uid") for row in result] == [row["message_uid"] for row in old]
+        assert (engine._ingest_cursor, engine._compress_host_rows_consumed) == (len(result), 0)
+        assert engine._last_compression_status != "error"
+        stored = _rows(engine)
+        engine.note_turn_complete()
+        engine._no_progress_hold = None
+        recovered = _compress(engine, result)
+        assert _rows(engine) == stored
+        assert set(Counter(visible_nodes(engine, recovered)).values()) == {1}
+        assert_visible(engine, recovered)
+    finally:
+        engine.shutdown()
 
 
 def test_fallback_does_not_spend_resume_attempts(scenario, monkeypatch):
@@ -744,13 +826,15 @@ def test_leaf_majority(scenario, changed, merged):
         engine.shutdown()
 
 
-def test_half_of_two_row_leaf_does_not_resume(scenario):
+@pytest.mark.parametrize("parts", [False, True], ids=["text", "text-parts"])
+def test_half_of_two_row_leaf_does_not_resume(scenario, parts):
     _, engine = scenario("half-of-two")
     try:
         raw = [_view(1)[3], *_view(4)[4:]]
         engine.ingest(deepcopy(raw))
         _stage(engine, 0, [sid for sid, *_ in _rows(engine)[:2]])
-        head = {"role": "user", "content": _summary_part_text(engine._dag.get_node(1))}
+        text = _summary_part_text(engine._dag.get_node(1))
+        head = {"role": "user", "content": [{"type": "text", "text": text}] if parts else text}
         retry = [head, *raw[:1], *raw[2:]]
         assert _eligible_uids(engine, retry) == {raw[0]["message_uid"]}
         assert not _check(engine, retry)
@@ -975,7 +1059,7 @@ def test_shown_summary_ignores_quotes(scenario, monkeypatch, head):
 
 def test_resume_behind_an_old_summary_that_fills_a_chunk(scenario, monkeypatch):
     """#3248: an old summary at the head can fill a chunk by itself, and a pass that skips it keeps the host's list. A
-    resumed pass never meets it: the head leaves the list with the covered rows and is shown again once."""
+    resumed pass does not meet it: the head leaves the list with the covered rows and is shown again once."""
     _, engine = scenario("old-head")
     try:
         view = _view(14)
@@ -1013,6 +1097,26 @@ def test_resume_behind_an_old_summary_that_fills_a_chunk(scenario, monkeypatch):
         assert covered.isdisjoint(row.get("message_uid") for row in result)
         assert Counter(visible_nodes(engine, result)) == Counter({1: 1, 2: 1, 3: 1})
         assert_visible(engine, result)
+    finally:
+        engine.shutdown()
+
+
+def test_kept_host_list_counts_no_row_as_taken_out(scenario, monkeypatch):
+    """A pass that keeps the host's list for another reason (#3248, the flag is forged here) took nothing out."""
+    _, engine = scenario("kept-list")
+    try:
+        old, _, _ = _interrupt(engine, _view(11)[:-3], "screenshot")
+        finish = engine._finish_without_leaf
+
+        def keep(state, *args):
+            assert engine._uid_resume_trimmed(state) and engine._compress_host_rows_consumed
+            state.skipped_unprojected_summary_head = True
+            return finish(state, *args)
+
+        monkeypatch.setattr(engine, "_finish_without_leaf", keep)
+        result = _retry(engine, old)
+        assert [row["message_uid"] for row in result] == [row["message_uid"] for row in old]
+        assert (engine._ingest_cursor, engine._compress_host_rows_consumed) == (len(result), 0)
     finally:
         engine.shutdown()
 

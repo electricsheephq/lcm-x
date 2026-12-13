@@ -1167,7 +1167,13 @@ class CompactionMixin:
             if scope is not None and scope.matches_binding():
                 restore_trimmed = False
                 if budget.leaves:
-                    guarded = self._guard_uid_covered_drop(result)
+                    try:
+                        guarded = self._guard_uid_covered_drop(result)
+                    except Exception:
+                        if not self._uid_resuming():
+                            raise
+                        logger.debug("LCM interrupted commit proof failed", exc_info=True)
+                        guarded = scope.before
                     restore_trimmed = scope.uid_trimmed and guarded is not result
                     if restore_trimmed:
                         guarded_restore = guarded
@@ -4291,6 +4297,8 @@ class CompactionMixin:
                 # with its summary head still attached.
                 state.working_messages = state.pressure_messages = state.replay_messages
                 state.dropped_replayed_scaffold_messages = state.resumed_prefix = False
+                if resume_uid:
+                    self._compress_host_rows_consumed = 0
             elif scope is not None and scope.uid_trimmed:
                 if resume_uid:
                     state.dropped_replayed_scaffold_messages = state.resumed_prefix = True
