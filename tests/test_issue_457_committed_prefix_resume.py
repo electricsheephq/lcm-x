@@ -129,7 +129,7 @@ def test_default_tuning_late_cancel_then_retry_resumes(tmp_path, monkeypatch, ca
             r[f"retry{n}"] = dict(
                 provider_calls=len(calls) - before, returned_rows=len(out),
                 summary_rows=sum(SUMMARY_HEADER in str(m.get("content") or "") for m in out),
-                same_as_committed_output=out == committed["out"], tail_kept=_tail_kept(out, original[-32:]),
+                same_as_committed_output=out == committed["out"], tail_kept=_tail_kept(out, original[-24:]),
                 frontier=frontier(), leaves=len(leaves()), store_rows=engine._store.get_session_count(SID),
                 status=engine._last_compression_status, noop=engine._last_compression_noop_reason,
                 resumes=list(resumes))
@@ -138,18 +138,19 @@ def test_default_tuning_late_cancel_then_retry_resumes(tmp_path, monkeypatch, ca
         r["input_preserved"] = messages == original
         print("ISSUE457_DEFAULTS=" + json.dumps(r, sort_keys=True, default=str))
         assert r["first_attempt_calls"] == 1
-        assert r["leaves_after_cancel"] == 1 and r["frontier_after_cancel"] == 110
+        # 118 is the last store ID covered by the leaf: 142 input rows minus the default 24-row fresh tail.
+        assert r["leaves_after_cancel"] == 1 and r["frontier_after_cancel"] == 118
         for n in (1, 2):
             got = r[f"retry{n}"]
             assert got["provider_calls"] == 0, "FREEZE: the retry re-summarized committed rows"
-            assert [(x["k"], x["start"]) for x in got["resumes"]] == [(110, 0)]
+            assert [(x["k"], x["start"]) for x in got["resumes"]] == [(118, 0)]
             assert got["status"] == "compacted"
-            assert (got["frontier"], got["leaves"], got["store_rows"]) == (110, 1, 142)
-            # Output = the committed attempt's own output: the summary + the whole 32-row
+            assert (got["frontier"], got["leaves"], got["store_rows"]) == (118, 1, 142)
+            # Output = the committed attempt's own output: the summary + the whole 24-row
             # protected tail (the assembler folds the summary into the leading user turn and
-            # the tool-call assistant into the assistant turn before it: 31 rows).
+            # the tool-call assistant into the assistant turn before it: 23 rows).
             assert got["same_as_committed_output"] and got["tail_kept"]
-            assert got["returned_rows"] == 31 and got["summary_rows"] == 1
+            assert got["returned_rows"] == 23 and got["summary_rows"] == 1
             assert SUMMARY_HEADER in str(outs[n][0].get("content") or "")
         assert r["conflict_log_lines"] == 0
         assert r["input_preserved"]
