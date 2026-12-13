@@ -106,6 +106,27 @@ def test_a_tool_on_an_unreadable_store_names_the_way_out(tmp_path, caplog, tool)
     assert "LCM-X cannot read its store" in caplog.text
 
 
+@pytest.mark.parametrize("tool", ["lcm_recall", "lcm_grep"])
+def test_a_search_names_the_way_out_when_the_store_breaks_while_hermes_runs(tmp_path, monkeypatch, caplog, tool):
+    """The search goes on with what it can still read, so no error reaches the engine."""
+    engine = _engine(_store(tmp_path / "lcm.db", rows=3))
+    engine.on_session_start("S", platform="cli", context_length=200_000)
+    assert json.loads(engine.handle_tool_call(tool, {"query": "garden"}))["total_results"] > 0
+    with sqlite3.connect(tmp_path / "lcm.db") as conn:
+        page = conn.execute("SELECT rootpage FROM sqlite_master WHERE name = 'messages'").fetchone()[0]
+        size = conn.execute("PRAGMA page_size").fetchone()[0]
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    conn.close()
+    _overwrite(tmp_path / "lcm.db", (page - 1) * size, b"\xff" * size)
+    try:
+        answer = json.loads(engine.handle_tool_call(tool, {"query": "garden"}))
+    finally:
+        engine.shutdown()
+    said = answer["degraded_reason"] if tool == "lcm_recall" else answer["message_search_error"]
+    assert "malformed" in said and NAME in said, answer
+    assert "LCM-X cannot read its store" in caplog.text
+
+
 def test_other_database_errors_still_raise(plugin, tmp_path, monkeypatch):
     engine = _engine(_store(tmp_path / "lcm.db", rows=1))
 

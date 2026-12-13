@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from contextlib import closing
 import logging
-from sqlite3 import DatabaseError, connect
+from sqlite3 import connect
 from pathlib import Path
 from typing import Any
 
@@ -27,23 +27,24 @@ def _is_damage(exc: BaseException) -> bool:
     return name.startswith("SQLITE_CORRUPT") or name == "SQLITE_NOTADB"
 
 
+DAMAGED_STORE = "LCM-X cannot read its store"
 DAMAGED_INDEX_STEP = "only a search index is damaged; `/lcm doctor repair apply` makes a backup and rebuilds it"
 
 
 def damaged_store_step() -> str:
-    page = plugin_docs_url("docs/operations/recover-damaged-store.md", _plugin_metadata()["version"])
+    page = plugin_docs_url("docs/operations/recover-damaged-store.md", "")  # on main: it exists, and is the newest advice
     return f"the user stops every Hermes process, then follows {page}"
 
 
-def damaged_store_answer(engine: Any, exc: DatabaseError) -> str | None:
-    """What a tool or a ``/lcm`` command says when it fails on a damaged store; None for any other database error.
+def damaged_store_answer(engine: Any, exc: BaseException) -> str | None:
+    """What a tool or a ``/lcm`` command says when it fails on a damaged store; None for any other error.
 
     Hermes logs the error of a plugin command and shows the user nothing, so LCM-X has to answer itself.
     """
     if not _is_damage(exc):
         return None
     logger.warning("LCM-X cannot read its store %s: %s", engine._db_path, exc)
-    return (f"LCM-X cannot read its store: {exc}\ndatabase_path: {engine._db_path}\n"
+    return (f"{DAMAGED_STORE}: {exc}\ndatabase_path: {engine._db_path}\n"
             f"next step: {damaged_store_step()}")
 
 

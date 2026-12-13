@@ -14,8 +14,9 @@ Hermes keeps its own history in `state.db`. That is another file, and a damaged 
 ## 1. Stop Hermes and put the damaged files aside
 
 Stop every Hermes process that uses the store: Desktop, gateway, dashboard, terminal chats and backfills. Go to the
-folder of the store (your Hermes folder, unless you set `LCM_DATABASE_PATH`). There, `lsof lcm.db` must print nothing.
-Then move all files of the store together, and keep them until everything works again:
+folder of the store. That is your Hermes folder, unless you set `LCM_DATABASE_PATH`. If that setting gives the file
+another name, use it wherever this page says `lcm.db`. There, `lsof lcm.db` must print nothing. Then move all files of
+the store together, and keep them until everything works again:
 
 ```bash
 mkdir damaged && mv lcm.db* damaged/
@@ -68,6 +69,7 @@ SQL
 ```
 
 - `no such table` for a name that starts with `lcm_` only means that you do not use that kind of embeddings. For
+  `messages_fts_stem` it means that your store has no second search index; LCM-X makes one when it needs it. For
   `lost_and_found` it means that nothing more was found.
 - The check must say `ok`.
 - LCM-X numbers its messages. So there should be nearly as many messages as the last number given out. If you have deleted
@@ -85,7 +87,15 @@ If it worked, put the recovered store in place:
 chmod 600 recovered.db && mv recovered.db lcm.db
 ```
 
-Some stores have a second file, `lcm.db.records`. If it is in the folder `damaged`, copy it back too.
+Some stores have a second file, `lcm.db.records`, with notes on some messages. If it is in the folder `damaged`, copy it
+back too, together with its journal, and check the copy. It must print `ok`:
+
+```bash
+cp damaged/lcm.db.records* .
+sqlite3 lcm.db.records "PRAGMA integrity_check;"
+```
+
+**Not `ok`?** Delete the copies (`rm lcm.db.records*`) and go on without them. The messages themselves are in `lcm.db`.
 
 ## 3. Start Hermes and check
 
