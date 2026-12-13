@@ -665,6 +665,18 @@ def test_a_late_result_behind_a_joined_follow_up_brings_its_call(tmp_path, follo
     assert [row[:3] for row in started(path, turn[:3])] == [("user", kept, None), *keys(turn[1:3])]
 
 
+def _in_hermes_file(path, text):
+    """Hermes keeps a very large result in a file of its own and sends a pointer to it."""
+    file = path / "cache" / "spillover" / "read-call.txt"
+    file.parent.mkdir(parents=True, exist_ok=True)
+    file.write_text(text, encoding="utf-8")
+    return (f"<persisted-output>\nThis tool result was too large ({len(text):,} characters, 40.0 KB).\n"
+            f"Full output saved to: {file}\n\nPreview (first 200 chars):\n{text[:200]}\n...\n</persisted-output>")
+
+
+LARGE = "".join(f"line {number} of the file\n" for number in range(2_000))
+
+
 @pytest.mark.parametrize("pointer", [False, True], ids=["whole-text", "hermes-own-file"])
 @pytest.mark.parametrize("changed", [False, True], ids=["same", "changed"])
 def test_a_large_result_that_is_stored_in_a_file(tmp_path, pointer, changed):
@@ -672,24 +684,38 @@ def test_a_large_result_that_is_stored_in_a_file(tmp_path, pointer, changed):
     chat, path = Chat(), tmp_path / "chat"
     path.mkdir()
     _state_db(path, [("S", None, None)])
-    turn, text = loaded(chat.turn("read")), "".join(f"line {number} of the file\n" for number in range(2_000))
-    kept = path / "cache" / "spillover" / "read-call.txt"
-    kept.parent.mkdir(parents=True)
-
-    def result(text):
-        if not pointer:
-            return text
-        kept.write_text(text, encoding="utf-8")
-        return (f"<persisted-output>\nThis tool result was too large ({len(text):,} characters, 40.0 KB).\n"
-                f"Full output saved to: {kept}\n\nPreview (first 200 chars):\n{text[:200]}\n...\n</persisted-output>")
-
-    turn[2]["content"] = result(text)
+    turn = loaded(chat.turn("read"))
+    turn[2]["content"] = _in_hermes_file(path, LARGE) if pointer else LARGE
     first = started(path, turn)
     assert len(first) == 4 and first[2][1].startswith("[Externalized tool output") and len(first[2][1]) < 1_000
     if changed:
-        turn[2]["content"] = result(text.replace("line 3 ", "line three "))
+        text = LARGE.replace("line 3 ", "line three ")
+        turn[2]["content"] = _in_hermes_file(path, text) if pointer else text
     new = chat.row("new", "user")
     assert [row[0] for row in started(path, [new, *turn])] == ["user", *(["assistant", "tool"] if changed else [])]
+
+
+@pytest.mark.parametrize("quoted_by", ["the-stored-row", "a-stored-row-that-is-nothing-else", "the-new-file"])
+def test_a_quoted_reference_to_a_file_proves_nothing(tmp_path, quoted_by):
+    """An agent can read a log that names a file of ours. Only a row that is nothing but the reference of its own call
+    stands for the text in that file."""
+    chat, path = Chat(), tmp_path / "chat"
+    path.mkdir()
+    _state_db(path, [("S", None, None)])
+    other, turn = loaded(chat.turn("other")), loaded(chat.turn("read"))
+    other[2]["content"] = turn[2]["content"] = LARGE
+    reference = started(path, other)[2][1]
+    assert reference.startswith("[Externalized tool output")
+    if quoted_by != "the-new-file":
+        turn[2]["content"] = f"the log mentions {reference} at the end" if quoted_by == "the-stored-row" else reference
+        assert [row[1] for row in started(path, [*other, *turn])][2] == turn[2]["content"]
+        turn[2]["content"] = LARGE
+    else:
+        own = [row[1] for row in started(path, [*other, *turn])][2]
+        assert own.startswith("[Externalized tool output") and own != reference
+        turn[2]["content"] = _in_hermes_file(path, f"the log mentions {own}\nand a new line\n" + LARGE)
+    new = chat.row("new", "user")
+    assert [row[0] for row in started(path, [new, *turn])] == ["user", "assistant", "tool"]
 
 
 def test_a_late_result_in_a_child_session_brings_its_call(tmp_path, summaries):

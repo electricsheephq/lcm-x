@@ -25,9 +25,9 @@ from pathlib import Path
 from typing import Any, Optional
 
 from .config import host_message_uid_mode, host_uid_recognition_enabled
-from .externalize import extract_externalized_ref, load_externalized_payload
+from .externalize import _is_standalone_externalized_placeholder, extract_externalized_ref, load_externalized_payload
 from .host_uid_emit import engine_uid, identity_emit_enabled
-from .ingest_persisted import _is_hermes_persisted_output_marker
+from .ingest_persisted import _is_hermes_persisted_output_marker, recover_hermes_persisted_output_with_file_stat
 from .message_analysis import _tool_call_id
 from .message_content import normalize_content_value
 from .reconcile import (
@@ -447,15 +447,18 @@ class HostUidShadowMixin:
                 self._host_uid_restored(stored, "tool_calls")):
             return False
         content = normalize_content_value(row.get("content")) or ""
-        if row.get("role") == "tool" and _is_hermes_persisted_output_marker(content):
-            content = self._message_replay_identity(row, strip_carrier=False)[1]  # Hermes' pointer to a file: the file's text
         text = self._host_uid_restored(stored, "content") or ""
         if content == text:
             return True
-        if row.get("role") == "tool":  # a large result is stored as a pointer to a file of ours
-            ref = extract_externalized_ref(text)
+        if row.get("role") == "tool":  # a large result is stored as nothing but a pointer to a file of ours
+            ref = extract_externalized_ref(text) if _is_standalone_externalized_placeholder(text) else None
             payload = load_externalized_payload(ref, config=self._config, hermes_home=self._hermes_home) if ref else None
-            return payload is not None and content == payload["content"]
+            if payload is None or payload["tool_call_id"] != row.get("tool_call_id"):
+                return False
+            if _is_hermes_persisted_output_marker(content):  # Hermes sends a pointer too: what its file holds counts
+                recovered = recover_hermes_persisted_output_with_file_stat(content, hermes_home=self._hermes_home)
+                content = recovered[0] if recovered else content
+            return content == payload["content"]
         if row.get("role") != "user":
             return False
         texts, rewritten = [text], self._host_rewrite_override_content(stored)
