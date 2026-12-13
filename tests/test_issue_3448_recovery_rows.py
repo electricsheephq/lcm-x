@@ -294,6 +294,20 @@ def test_helper_chat_leaves_the_count_alone(tmp_path, monkeypatch):
         assert attempts == [1, 2]
 
 
+def test_another_engines_end_leaves_the_count_alone(tmp_path, monkeypatch):
+    """A second agent on the same chat (a background review, a deferred cleanup) ends it between two attempts. The next
+    attempt binds the chat again; the rejected request is still the same one."""
+    with engine_context(tmp_path, window=WINDOW) as engine:
+        attempts = _fit_attempts(engine, monkeypatch)
+        first = _recover(engine, _view())
+        bound = engine._lifecycle.get_by_session("S")
+        engine._lifecycle.finalize_session(bound.conversation_id, "S", bound.current_frontier_store_id)
+        assert engine._lifecycle.get_by_conversation(bound.conversation_id).current_session_id is None
+        _recover(engine, first)
+        assert engine._lifecycle.get_by_conversation(bound.conversation_id).current_session_id == "S"
+        assert attempts == [1, 2]
+
+
 def test_first_attempt_small_steps_fit_and_replay_once(tmp_path, caplog):
     raw = [{"role": "system", "content": prose(89_000)}, user("Run the probes.")]
     for i in range(650):
