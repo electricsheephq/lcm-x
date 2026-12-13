@@ -580,7 +580,6 @@ def test_survival_carrier_1000_is_already_fixed(tmp_path, monkeypatch):
     held-fit construction and apply the same complete-row oracle to its replay.
     """
     from hermes_lcm import escalation, tokens
-    from hermes_lcm.engine import LCMEngine
     from tests.test_issue_650_survival_fit_keeps_summary import _held_fit_after_inplace_boundary, _rough
 
     module = types.ModuleType("agent.model_metadata")
