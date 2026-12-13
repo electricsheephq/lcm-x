@@ -192,7 +192,8 @@ def doctor_guidance_for_check(check: dict[str, Any]) -> dict[str, Any] | None:
     elif name == "sqlite_storage":
         command = ("rerun on a fresh connection or after a restart; restore only if that check also fails"
                    if "long-lived connection; unconfirmed" in str(detail) else
-                   "inspect journal/quick_check output and database/WAL size; restore from backup if SQLite reports corruption")
+                   "inspect journal/quick_check output and database/WAL size; if SQLite reports corruption, "
+                   + damaged_store_step())
     elif name == "payload_storage":
         missing_refs = 0
         heartbeat_rows = 0
