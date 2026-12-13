@@ -107,15 +107,15 @@ def test_the_field_shape_compacts(tmp_path, lines, summaries):
         engine.shutdown()
 
 
-def test_a_chunk_of_covered_messages_alone_costs_no_summary_call(tmp_path, lines, summaries):
-    """Nothing in this chunk needs a summary. The pass says so before the call, and the recorded refusal lets
-    ``/lcm doctor repair stuck-window`` reach the chat (#3211)."""
+def test_a_chunk_of_covered_messages_alone_can_be_repaired(tmp_path, lines, summaries):
+    """Nothing in this chunk needs a summary. The pass still pays for one, as before the fix, but now it names the state, and
+    the recorded refusal lets ``/lcm doctor repair stuck-window`` reach the chat (#3211)."""
     engine, view = _field_chat(tmp_path, lines, chunk_tokens=0)
     try:
         calls, stored = len(summaries), len(_rows(engine))
         view, step = _pass(engine, view, lines)
         assert step["reason"] == LINEAGE
-        assert len(summaries) == calls
+        assert len(summaries) == calls + 1 and _sources(engine)[-1:] != [[]]
         assert engine._store.connection.execute(
             "SELECT count(*) FROM metadata WHERE key LIKE 'stuck_window_candidate:%'").fetchone()[0] == 1
         assert len(_rows(engine)) == stored
@@ -173,22 +173,24 @@ def test_a_message_shown_twice_is_covered_as_before(
         engine.shutdown()
 
 
-def test_a_copy_far_in_front_costs_no_call(tmp_path, lines, summaries, monkeypatch):
-    """Two turns lie between the copies. The first copy alone would jump over their rows: no summary is paid for."""
+def test_a_copy_far_in_front_stores_nothing(tmp_path, lines, summaries, monkeypatch):
+    """Two turns lie between the copies. The first copy alone would jump over their rows, so nothing is stored."""
     front = [row for i in range(2) for row in _turn(f"B{i}", 50.0 + i)]
     engine, view = _shown_twice(tmp_path, monkeypatch, front=front, chunk_tokens=1, copy_in_front=True)
     try:
         _view, step = _pass(engine, view, lines)
-        assert (step["reason"], step["frontier"], len(summaries), _sources(engine)) == (LINEAGE, 0, 0, [])
+        assert (step["reason"], step["frontier"], _sources(engine)) == (LINEAGE, 0, [])
     finally:
         engine.shutdown()
 
 
-def test_a_part_that_a_rescue_can_shorten_is_not_refused_before_the_call(tmp_path, lines, summaries, monkeypatch):
-    """The host shows "first" and "last" twice, once in front of the rows between them. Together they skip those rows, but the
+@pytest.mark.parametrize("copies", [("first", "last"), ("first", "last", "first")], ids=["two", "three"])
+def test_a_part_that_a_rescue_can_shorten_is_not_refused_before_the_call(tmp_path, lines, summaries, monkeypatch, copies):
+    """The host shows "first" and "last" once more in front of the rows between them. Together they skip those rows, but the
     summariser refuses the two together, and "first" alone can be stored: as before the fix."""
     _state_db(tmp_path, [("S", None, None)])
-    engine = _engine(tmp_path, False, fresh_tail_count=2, leaf_chunk_tokens=20, dynamic_leaf_chunk_max=20)
+    tokens = {2: 20, 3: 32}[len(copies)]  # the part holds all the copies and nothing else
+    engine = _engine(tmp_path, False, fresh_tail_count=2, leaf_chunk_tokens=tokens, dynamic_leaf_chunk_max=tokens)
     real = engine_module.summarize_with_escalation
 
     def limited(**kwargs):
@@ -202,7 +204,7 @@ def test_a_part_that_a_rescue_can_shorten_is_not_refused_before_the_call(tmp_pat
                        for name, at in (("first", 100.0), ("last", 300.0)))
         stored = [first, *_turn("M", 200.0), last, *[row for i in range(3) for row in _turn(f"N{i}", 500.0 + 10 * i)]]
         engine.ingest(stored)
-        view = [dict(first), dict(last), *stored]
+        view = [*(dict({"first": first, "last": last}[name]) for name in copies), *stored]
         engine._ingest_cursor = len(view)
         _view, step = _pass(engine, view, lines)
         assert (step["frontier"], _sources(engine)[:1]) == (1, [[1]]), step

@@ -5306,9 +5306,7 @@ class CompactionMixin:
         leaf_map = self._compress_run.store_ids_by_message_id or {}
         if not any(claims for _message, claims in leaf.anchored_input or ()) and not any(
             id(message) in leaf_map for message in leaf.selected_raw_chunk
-        ) and (not (own_ids := self._get_store_ids_for_messages(leaf.selected_raw_chunk, leaf_map))
-               # #1555: copies alone. The first row is enough: a rescue can shorten the leaf to its oldest part.
-               or (selected_input and self._leaf_leaves_a_gap(leaf, own_ids[:1]))):
+        ) and not self._get_store_ids_for_messages(leaf.selected_raw_chunk, leaf_map):
             # #3248: retry selection only when the old head fills a leaf by itself.
             if (len(leaf.selected_raw_chunk) == 1
                     and leaf.leading_anchor_count + 1 < leaf.fresh_tail_start
