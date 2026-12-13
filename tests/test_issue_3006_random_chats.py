@@ -5,6 +5,7 @@ In some chats the host shows early messages again: at the end, or in the middle 
 600 seeds these 31 changed with the fix. The table holds what they did without it. 27 of them threw paid summaries
 away; the other four (166, 175, 241, 252) only take the same messages in other steps."""
 
+import json
 import random
 from collections import Counter
 
@@ -33,6 +34,13 @@ BEFORE = {
 }
 
 
+def _message(row):
+    """What makes a message the same one; a tool call has no text of its own."""
+    calls = row.get("tool_calls") or []
+    calls = json.loads(calls) if isinstance(calls, str) else calls
+    return row["role"], row["content"] or "", row.get("tool_call_id") or "", tuple(call["id"] for call in calls)
+
+
 def _turn(rng, chat):
     out = []
 
@@ -45,7 +53,7 @@ def _turn(rng, chat):
         if chat["ids"]:
             row["message_uid"] = f"u{chat['n']}"
         out.append(row)
-        chat["sent"].append((role, content))
+        chat["sent"].append(_message(row))
 
     message("user", rng.choice(SHORT) if rng.random() < .4 else f"[q{chat['n']}]" + PAD)
     if rng.random() < .3:
@@ -95,7 +103,7 @@ def test_random_chat_does_not_end_worse(tmp_path, lines, summaries, seed, monkey
         covered = [sid for node in engine._dag.get_session_nodes("S") if node.source_type == "messages" for sid in node.source_ids]
         assert len(covered) == len(set(covered))
         sent = Counter(row for row in chat["sent"] if not (ignores and row[1] == "thanks"))
-        stored = Counter((row["role"], row["content"] or "") for row in _rows(engine))
+        stored = Counter(_message(row) for row in _rows(engine))
         assert not sent - stored
         wasted_before, covered_before, refused_before, copies_before = BEFORE[seed]
         assert sum((stored - sent).values()) <= copies_before

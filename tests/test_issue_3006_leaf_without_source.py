@@ -47,6 +47,7 @@ def test_messages_without_a_stored_row_are_no_leaf(tmp_path, summaries, lines, m
             first, *ids = [0] * (not stored) + [int(row["store_id"]) for row in _rows(engine)]
             chunk = [*old, question]
             view, mapping, claims = [*chunk, reply, later], {id(question): ids[1], id(later): ids[2]}, {}
+            behind = [reply, question]
         else:  # the host shows the newest chosen message before the call it follows in the store
             monkeypatch.setattr(store_complete, "_SCAN_LIMIT", 4 + len(stored))  # every row but the question
             call, result, question = _call("call_1", 1.0), _res("call_1", "ok", 2.0), _user("next", 5.0)
@@ -54,6 +55,7 @@ def test_messages_without_a_stored_row_are_no_leaf(tmp_path, summaries, lines, m
             first, *ids = [0] * (not stored) + [int(row["store_id"]) for row in _rows(engine)]
             chunk = [*old, question, call, result]
             view, mapping, claims = chunk, {id(question): ids[-1]}, {id(call): [ids[0]], id(result): [ids[1]]}
+            behind = [call, result]
         mapping.update((id(message), first) for message in stored)
         room = 3 if route == "shown" else 8 if stored else 1  # for the shown message, or for the rows behind the gap
         budget = count_messages_tokens(chunk) * room
@@ -61,7 +63,8 @@ def test_messages_without_a_stored_row_are_no_leaf(tmp_path, summaries, lines, m
         covered = sorted(sid for message, sids in out or () for sid in [*sids, *([mapping[id(message)]] if id(message) in mapping else [])])
         expected = [first] if stored else ids[:2]  # the shown reply and the question; the call and its result
         assert covered == expected, (out, engine._store_complete_empty_reason)
-        assert [message for message, _ in out if message in old] == old
+        assert [(row["role"], row["content"], row.get("tool_call_id")) for row, _ in out] == [
+            (row["role"], row["content"], row.get("tool_call_id")) for row in (*old, *(behind if not stored else ()))]
     finally:
         engine.shutdown()
 
