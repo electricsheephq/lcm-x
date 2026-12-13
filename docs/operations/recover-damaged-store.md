@@ -54,14 +54,19 @@ in that case. Plan for free disk space of the size of the store.
 sqlite3 -readonly damaged/lcm.db ".recover" | sqlite3 recovered.db > /dev/null
 ```
 
-Then rebuild the search index, which the recovery does not bring back in full. Also remove the entries of embeddings whose
-vector is gone, so that LCM-X can embed these texts again:
+Then rebuild the search index, which the recovery does not bring back in full. LCM-X makes its second index (`…_stem`) anew
+when it opens the store. Also remove the entries of embeddings whose vector is gone, so that LCM-X can embed these texts
+again:
 
 ```bash
 sqlite3 recovered.db <<'SQL'
 INSERT INTO messages_fts(messages_fts) VALUES('rebuild');
-INSERT INTO messages_fts_stem(messages_fts_stem) VALUES('rebuild');
 INSERT INTO nodes_fts(nodes_fts) VALUES('rebuild');
+DROP TABLE IF EXISTS messages_fts_stem;
+DROP TABLE IF EXISTS messages_fts_stem_config;
+DROP TABLE IF EXISTS messages_fts_stem_data;
+DROP TABLE IF EXISTS messages_fts_stem_docsize;
+DROP TABLE IF EXISTS messages_fts_stem_idx;
 DELETE FROM lcm_chunk_meta WHERE NOT EXISTS (SELECT 1 FROM lcm_chunk_vectors v
   WHERE v.chunk_id = lcm_chunk_meta.chunk_id AND v.identity_hash = lcm_chunk_meta.identity_hash);
 DELETE FROM lcm_embedding_meta WHERE NOT EXISTS (SELECT 1 FROM lcm_embedding_vectors v
@@ -73,17 +78,17 @@ SELECT count(*) || ' rows without a table' FROM lost_and_found;
 SQL
 ```
 
-- `no such table` is fine for these names. `lcm_chunk_meta` or `lcm_embedding_meta`: you do not use that kind of embeddings.
-  `messages_fts_stem`: your store has no second search index; LCM-X makes one when it needs it. `lost_and_found`: nothing
-  more was found.
+- `no such table` is fine for these names. `lcm_chunk_meta` or `lcm_embedding_meta`: you do not use that kind of
+  embeddings, or their list is lost; step 3 then shows what has to be embedded again. `lost_and_found`: nothing more was
+  found.
 - `no such table` for `lcm_chunk_vectors` or `lcm_embedding_vectors` means that the recovery lost all vectors of that kind.
   Then empty the list that belongs to them, so that LCM-X embeds these texts again:
   `sqlite3 recovered.db "DELETE FROM lcm_chunk_meta;"` or `sqlite3 recovered.db "DELETE FROM lcm_embedding_meta;"`.
 - The check must say `ok`.
 - LCM-X numbers its messages. So there should be nearly as many messages as the last number given out. If you have deleted
   sessions, their messages are missing too, and that is fine.
-- **Stop if far more are missing than you have deleted, if there are none, or if you see `no such table: messages`,**
-  although the check says `ok`. Do not use this store. Keep the folder `damaged`, whose files are unchanged, and write to us
+- **Stop if far more are missing than you have deleted, if there are none, or if you see any other error,** although the
+  check says `ok`. Do not use this store. Keep the folder `damaged`, whose files are unchanged, and write to us
   in [#3534](https://github.com/electricsheephq/lcm-x/issues/3534). If there are many rows without a table, the missing
   messages are probably among them and can usually be brought back. (Messages that you deleted can be among them too.)
 - **The first command says `file is not a database`?** Then the beginning of the file is gone, and `.recover` cannot read it.

@@ -184,6 +184,9 @@ def test_the_pages_statements_rebuild_what_the_recovery_leaves_open(tmp_path):
     assert conn.execute(found).fetchone()[0] == 0
     conn.execute("CREATE TABLE lost_and_found(rootpgno, pgno, nfield, id, c0)")  # .recover makes it when something is left over
     conn.execute("INSERT INTO lost_and_found VALUES(1, 1, 1, 1, 'x')")
+    conn.execute("PRAGMA writable_schema = ON")  # the second index is lost, but its inner tables came back
+    assert conn.execute("DELETE FROM sqlite_master WHERE name = 'messages_fts_stem'").rowcount == 1
+    conn.execute("PRAGMA writable_schema = RESET")
 
     statements = re.search(r"<<'SQL'\n(.*?)^SQL$", PAGE.read_text(), re.S | re.M).group(1)
     results = [conn.execute(one).fetchall() for one in statements.split(";\n") if one.strip()]
@@ -193,6 +196,10 @@ def test_the_pages_statements_rebuild_what_the_recovery_leaves_open(tmp_path):
     for table in ("lcm_chunk_meta", "lcm_embedding_meta"):
         assert conn.execute(f"SELECT count(*) FROM {table}").fetchone()[0] == 1
     conn.close()
+    store = MessageStore(path)  # with those left over it would not open
+    assert store.search("garden")
+    assert store.connection.execute("SELECT 1 FROM sqlite_master WHERE name = 'messages_fts_stem'").fetchone()
+    store.close()
 
 
 @pytest.mark.parametrize("kind", ["chunk", "embedding"])
