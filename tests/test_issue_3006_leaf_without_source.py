@@ -56,8 +56,8 @@ def test_messages_without_a_stored_row_are_no_leaf(tmp_path, summaries, lines, m
         budget = count_messages_tokens(chunk) * (3 if route == "shown" else 1)  # room for the shown message
         out = engine._store_complete_input(chunk, claims, mapping, view, chunk, 0, [], budget, allow_retained_escape=True)
         covered = sorted(sid for message, sids in out or () for sid in [*sids, *([mapping[id(message)]] if id(message) in mapping else [])])
-        expected = [first] if stored else ids[:len(covered)]
-        assert covered and covered == expected, (out, engine._store_complete_empty_reason)
+        expected = [first] if stored else ids[:2]  # the shown reply and the question; the call and its result
+        assert covered == expected, (out, engine._store_complete_empty_reason)
     finally:
         engine.shutdown()
 
@@ -171,11 +171,13 @@ def _summary_fails(engine, opened, monkeypatch, calls, failure):
             breaker.record_failure(engine._config.summary_model)
 
 
+@pytest.mark.parametrize("fit", [True, False], ids=["default", "no-survival-fit"])
 @pytest.mark.parametrize("failure", ["model-hangs", "locked", "other-window", "model-down", "call-refused"])
-def test_the_list_changes_only_with_a_saved_summary(tmp_path, monkeypatch, failure):
-    """The leaf takes in the messages that are still shown, and then its summary fails. If the model is down or the
-    call is refused, the pass saves the shortened text instead, as in every chat."""
+def test_the_list_changes_only_with_a_saved_summary(tmp_path, monkeypatch, failure, fit):
+    """The leaf takes in the messages that are still shown, and then its summary fails: the list comes back as sent.
+    Without the survival fit, a pass whose model is down or whose call is refused saves the shortened text instead."""
     with _untaken_summary(tmp_path, monkeypatch) as (engine, view, calls, opened):
+        engine._config.survival_fit = fit
         view = [*view, *_turn(8, True)]
         sent, before, paid = deepcopy(view), {node.node_id for node in engine._dag.get_session_nodes("S")}, len(calls)
         engine.ingest(deepcopy(view))
@@ -184,13 +186,13 @@ def test_the_list_changes_only_with_a_saved_summary(tmp_path, monkeypatch, failu
         assert engine._store_complete_escaped, "the leaf did not take in a message that is still shown"
         assert len(calls) - paid == (0 if failure == "call-refused" else 2 if failure == "model-down" else 1)
         new = [node for node in engine._dag.get_session_nodes("S") if node.node_id not in before]
-        if failure in ("model-down", "call-refused"):
+        if failure in ("model-down", "call-refused") and not fit:
             assert engine._last_compression_status == "compacted" and len(new) == 1 and len(new[0].source_ids) > 4
             covered = {row["content"] for row in _rows(engine) if row["store_id"] <= engine._store_complete_frontier()}
             changed = next(row["content"] for row in sent if row["content"].startswith("[cleared]"))
             assert {row["content"] for row in sent} - {row["content"] for row in result} - covered <= {changed}
         else:
-            assert engine._last_compression_status == ("noop" if failure == "model-hangs" else "error")
+            assert engine._last_compression_status == ("error" if failure in ("locked", "other-window") else "noop"), engine._last_compression_status
             assert engine._last_compression_failure_reason == {"other-window": "session_owned_by_other_window",
                                                                "locked": "sqlite_publication_locked"}.get(failure, "")
             assert not new and not engine._retained_escape_memo()

@@ -20,14 +20,16 @@ summaries = _shared_summaries
 SHORT = ["continue", "ok", "yes", "go on", "thanks"]
 PAD = " alpha beta gamma delta" * 20
 REFUSED = "selected leaf chunk lacks raw store lineage"
-# seed: (summaries paid for and thrown away, stored messages under a summary at the end, the last pass was refused)
+# seed: (summaries paid for and thrown away, stored messages under a summary at the end, the last pass was refused,
+#        messages stored once more than they were sent)
 BEFORE = {
-    0: (5, 9, True), 7: (6, 6, True), 11: (6, 4, True), 13: (4, 11, True), 39: (4, 19, True), 42: (4, 9, True),
-    57: (5, 25, True), 79: (6, 4, True), 112: (6, 8, True), 165: (1, 11, True), 166: (0, 64, False),
-    175: (0, 46, False), 209: (6, 2, True), 241: (0, 75, False), 252: (0, 44, False), 268: (5, 11, True),
-    299: (6, 8, True), 338: (6, 6, True), 339: (4, 7, True), 341: (4, 5, True), 374: (6, 2, True), 376: (6, 3, True),
-    413: (4, 7, True), 449: (6, 2, True), 458: (6, 2, True), 459: (3, 13, True), 461: (6, 4, True),
-    469: (6, 6, True), 500: (4, 42, True), 519: (5, 13, True), 537: (4, 7, True),
+    0: (5, 9, True, 1), 7: (6, 6, True, 1), 11: (6, 4, True, 0), 13: (4, 11, True, 1), 39: (4, 19, True, 1),
+    42: (4, 9, True, 2), 57: (5, 25, True, 1), 79: (6, 4, True, 0), 112: (6, 8, True, 0), 165: (1, 11, True, 1),
+    166: (0, 64, False, 0), 175: (0, 46, False, 0), 209: (6, 2, True, 0), 241: (0, 75, False, 0),
+    252: (0, 44, False, 0), 268: (5, 11, True, 1), 299: (6, 8, True, 0), 338: (6, 6, True, 0), 339: (4, 7, True, 0),
+    341: (4, 5, True, 1), 374: (6, 2, True, 0), 376: (6, 3, True, 0), 413: (4, 7, True, 1), 449: (6, 2, True, 0),
+    458: (6, 2, True, 0), 459: (3, 13, True, 3), 461: (6, 4, True, 0), 469: (6, 6, True, 0), 500: (4, 42, True, 7),
+    519: (5, 13, True, 2), 537: (4, 7, True, 1),
 }
 
 
@@ -93,8 +95,10 @@ def test_random_chat_does_not_end_worse(tmp_path, lines, summaries, seed, monkey
         covered = [sid for node in engine._dag.get_session_nodes("S") if node.source_type == "messages" for sid in node.source_ids]
         assert len(covered) == len(set(covered))
         sent = Counter(row for row in chat["sent"] if not (ignores and row[1] == "thanks"))
-        assert not sent - Counter((row["role"], row["content"] or "") for row in _rows(engine))
-        wasted_before, covered_before, refused_before = BEFORE[seed]
+        stored = Counter((row["role"], row["content"] or "") for row in _rows(engine))
+        assert not sent - stored
+        wasted_before, covered_before, refused_before, copies_before = BEFORE[seed]
+        assert sum((stored - sent).values()) <= copies_before
         assert wasted < wasted_before or wasted == wasted_before == 0
         assert len(covered) >= covered_before and refused <= refused_before
     finally:
