@@ -227,6 +227,33 @@ def test_it_opens_no_file_of_its_own(tmp_path):
     assert _open_files() == before
 
 
+def test_it_works_when_the_process_can_open_no_more_files(tmp_path):
+    """And behind many other open files."""
+    resource = pytest.importorskip("resource")
+    closed = {}
+    for name in ("without", "with"):
+        (tmp_path / name).mkdir()
+        others = [os.open(os.devnull, os.O_RDONLY) for _ in range(300)]
+        store = MessageStore(tmp_path / name / "lcm.db")
+        _append(store, "hello")
+        limits = resource.getrlimit(resource.RLIMIT_NOFILE)
+        try:
+            resource.setrlimit(resource.RLIMIT_NOFILE, (max(others) + 50, limits[1]))
+            with pytest.raises(OSError, match="Too many open files"):
+                while True:
+                    others.append(os.open(os.devnull, os.O_RDONLY))
+            if name == "with":
+                store.hold_locks()
+                assert len(store._file_locks) == 2
+            store.close()
+        finally:
+            resource.setrlimit(resource.RLIMIT_NOFILE, limits)
+            for handle in others:
+                os.close(handle)
+        closed[name] = sorted(os.listdir(tmp_path / name))
+    assert closed["with"] == closed["without"]
+
+
 def test_the_connection_is_never_without_a_lock(tmp_path):
     """``close`` gives the extra locks back before SQLite closes. A direct read has dropped SQLite's own before that."""
     path = tmp_path / "lcm.db"

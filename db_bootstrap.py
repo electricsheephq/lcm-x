@@ -281,8 +281,7 @@ def _lock_handles(locks: _StoreLocks, kind: int, *, for_process: bool = False) -
 
     It belongs to the open handle and ends with it, or ``for_process``, like SQLite's own, to the process.
     """
-    folder = "/proc/self/fd" if os.path.isdir("/proc/self/fd") else "/dev/fd"
-    for handle in map(int, os.listdir(folder)):
+    for handle in range(8192):  # they are given out lowest first, and Hermes allows itself 4,096 open files
         try:
             file = os.fstat(handle)
             place = locks.get((file.st_dev, file.st_ino))
@@ -295,7 +294,7 @@ def _lock_handles(locks: _StoreLocks, kind: int, *, for_process: bool = False) -
                 command, record = 37, struct.pack("hhqqi4x", kind, 0, *place, 0)
             fcntl.fcntl(handle, fcntl.F_SETLK if for_process else command, record)
         except OSError as exc:
-            if exc.errno != errno.EBADF:  # closed in the meantime, or open for writing only
+            if exc.errno != errno.EBADF:  # not open, closed in the meantime, or open for writing only
                 raise
 
 
