@@ -466,7 +466,7 @@ class HostUidShadowMixin:
         about to be stored, a stored row with the same host id already says literally. The host keeps a message's id
         when it writes the row anew with another time. Any doubt and any fault stores the row, as before."""
         try:
-            if host_message_uid_mode() != "shadow" or not self._uid_recognition_allowed():
+            if host_message_uid_mode() != "shadow":
                 return set()
             wanted = {uid for idx, _row in rows if _valid_uid(uid := messages[idx].get("message_uid"))}
             if not wanted or (lineage := self._host_uid_lineage_key()[0]) is None:
@@ -474,9 +474,12 @@ class HostUidShadowMixin:
             pending = self.__dict__.get("_engine_uids_pending", {})
             ours = {uid for uid in wanted if pending.get(uid, (None,))[0] == lineage}
             ours.update(self._store.host_uid_bindings_for(lineage, wanted, ("engine",)))
+            bound = self._store.host_uid_bindings_for(lineage, wanted)
+            if not (ours or bound) or not self._uid_recognition_allowed():
+                return set()
             known = {idx for idx, _row in rows
                      if messages[idx].get("message_uid") in ours and self._host_uid_own_block(messages[idx])}
-            if not self._store.host_uid_bindings_for(lineage, wanted):
+            if not bound:
                 return known
             token = _UID_RECOGNITION.set((self._uid_recognition_binding(), True))
             try:
