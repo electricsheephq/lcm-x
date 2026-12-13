@@ -6999,6 +6999,7 @@ class LCMEngine(
                 "delivery_unit", "delivery_order", "adjacent_reply", "summary_event_time",
                 "snippet_window_hits", "extra_entries",
                 "later_statements", "min_sessions", "session_hints", "recall_guidance", "recency_floor",
+                "require_summary_leads",
             }}
             # Native and registered agent calls share this dispatch. Internal
             # recall through dispatch explicitly pins summary event time off.
