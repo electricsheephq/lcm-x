@@ -147,9 +147,11 @@ gateway next to Desktop, a terminal chat or a backfill, the store can be damaged
   gateway first.
 - **`@folder:`, `@file:` and the file browser:** from LCM-X v0.32.1 on, the store
   is on Hermes' list of open databases, and these three leave its files alone.
-  While Hermes runs, the file browser refuses to open, download or rename them,
-  and to rename their folder. Tested with Hermes v0.23.6, v1.0.2 and v1.0.3. With
-  an older LCM-X or Hermes, do not use these three on the Hermes folder.
+  Until Hermes restarts, the file browser refuses to open, download or rename
+  them, and to rename their folder. Hermes compares the spelling of paths: on a
+  Mac, write the folder with its real upper and lower case. Tested with Hermes
+  v0.23.6, v1.0.2 and v1.0.3. With an older LCM-X or Hermes, do not use these
+  three on the Hermes folder.
 - **Exporting a named profile, or cloning a profile with all its state:** Hermes
   copies the store's files without looking at that list. Do not do it from a
   running Hermes (`/export`, or the profile page of Desktop and the dashboard).

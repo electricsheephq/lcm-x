@@ -75,8 +75,9 @@ def _refuses(path):
 
 @pytest.mark.parametrize("state", ["no Hermes", "no list", "list refuses", "no thread"])
 def test_without_the_list_the_store_opens_as_before(tmp_path, hermes, monkeypatch, state):
-    if state == "no Hermes":
+    if state == "no Hermes":  # both: with a real Hermes on the path, opening a store imports the package again
         monkeypatch.delitem(sys.modules, "hermes_cli")
+        monkeypatch.delitem(sys.modules, "hermes_cli.sqlite_safe_read")
     elif state == "no list":
         monkeypatch.setitem(sys.modules, "hermes_cli.sqlite_safe_read", None)  # the import fails
     elif state == "list refuses":
