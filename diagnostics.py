@@ -21,6 +21,18 @@ DOCTOR_ACTION_INSPECT = "inspect"
 DOCTOR_ACTION_BACKUP_FIRST_CLEANUP = "backup-first cleanup"
 
 
+def hidden_rows_left_estimate(rows: int | None) -> str:
+    return "unknown" if rows is None else f"about {rows:,}"
+
+
+def hidden_rows_left_observation(last_pass: dict[str, Any]) -> str:
+    return (
+        f"hidden_rows_left: {hidden_rows_left_estimate(last_pass.get('hidden_rows_left'))} "
+        "(compaction summarises these stored messages first; the chat gets shorter only after them. "
+        "/new starts a fresh chat, and this one stays searchable)"
+    )
+
+
 def _is_damage(exc: BaseException) -> bool:
     """SQLite says that the file itself is damaged; a lock or a full disk is another error."""
     name = getattr(exc, "sqlite_errorname", "")
@@ -352,12 +364,21 @@ def doctor_guidance_for_check(check: dict[str, Any]) -> dict[str, Any] | None:
         if isinstance(detail, dict) and (latest := detail.get("hidden_only_last_pass")):
             leaves = latest["leaves"]
             leaf_label = "leaf" if leaves == 1 else "leaves"
-            hidden_command = "inspect lcm_status hidden_only_streak and hidden_only_last_pass to track the frontier"
+            remaining = latest.get("hidden_rows_left")
+            hidden_command = (
+                "inspect lcm_status hidden_only_streak and hidden_only_last_pass to track the frontier, "
+                "or start a fresh chat with /new. The old chat stays searchable with lcm_recall "
+                "and with lcm_grep using session_scope=all"
+            )
             hidden_rationale = (
                 "Compaction is summarising stored rows the host no longer shows, so the host's context will not "
                 "shrink until the walk reaches rows the host still holds "
                 f"({detail['hidden_only_streak']} hidden-only passes, frontier store id {latest['frontier_store_id']}, "
                 f"latest pass published {leaves} {leaf_label}) (#3081)."
+            )
+            hidden_rationale += (
+                " The remaining stored message count is unknown." if remaining is None
+                else f" There are {hidden_rows_left_estimate(remaining)} stored messages left."
             )
             if detail.get("passes", 0) >= 3:
                 command = f"{hidden_command}. Also {command}"

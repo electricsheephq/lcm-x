@@ -244,6 +244,7 @@ def test_3081_a_third_hidden_only_pass_warns_with_latest_pass(engine):
         "frontier_store_id": max(latest_leaf.source_ids),
         "leaves": 1,
         "hidden_rows": len(latest_leaf.source_ids),
+        "hidden_rows_left": len(_history()) - 8 - sum(len(node.source_ids) for node in nodes),
     }
     assert status["hidden_only_last_pass"] == check["detail"]["hidden_only_last_pass"] == latest_pass
     item = next(item for item in guidance if item["check"] == "compaction_progress")
