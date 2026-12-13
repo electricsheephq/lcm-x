@@ -611,7 +611,7 @@ def test_a_row_without_a_stored_copy_leaves_only_if_the_prompt_held_it_whole(tmp
             elif case == "left-out-text":
                 gap = [{"role": "assistant", "content": "Acknowledged"}]
             elif case == "second-text":  # Hermes keeps another text beside the message, and the prompt does not show it
-                gap = [{"role": "assistant", "content": "the answer", "api_content": "the answer, and ONLY HERE"}]
+                gap = [{"role": "assistant", "content": "the answer", "api_content": "another text, ONLY HERE"}]
             else:
                 answer["content"] = "answer data\n<active_memory>\nONLY HERE\n</active_memory>"
             view[2:2] = gap
