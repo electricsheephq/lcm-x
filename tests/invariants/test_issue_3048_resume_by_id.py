@@ -1397,6 +1397,47 @@ def test_unsaved_pass_that_loses_one_more_message(scenario, monkeypatch, lost):
         engine.shutdown()
 
 
+@pytest.mark.parametrize("lose", ["stopped", "refused"])
+@pytest.mark.parametrize("words", ["", "\n\nand one thing more"], ids=["alone", "words-behind"])
+def test_host_task_list_among_the_covered_messages(scenario, monkeypatch, words, lose):
+    """The host's old task list stands among the covered messages, and the store has no row for it. After a restart
+    it can be the only copy: the host keeps it when its own task store is empty. So it never leaves the list
+    unnoticed. The first pass returns the host's list, the next one the repaired list with the task list in it."""
+    tasks = engine_module._PRESERVED_TODO_CONTEXT_PREFIX + "\n- [>] 1. first step (in_progress)\n- [ ] 2. second step (pending)"
+    kept = lambda view: [row["content"] for row in view if row.get("message_uid") == "task-list"]  # noqa: E731
+    stored = {}
+    for arm in ("base", "repair"):
+        path, engine = scenario(arm)
+        with monkeypatch.context() as patch:
+            if arm == "base":
+                patch.setattr(type(engine), "_interrupted_commit", lambda *_: False)
+            try:
+                old, node, _ = _interrupt(engine, _view(11)[:-3], "exact", lose=lose)
+                at = next(i for i, row in enumerate(old) if i > 6 and row["role"] == "user")
+                old.insert(at, {"role": "user", "content": tasks + words, "message_uid": "task-list",
+                                "timestamp": old[at]["timestamp"] - .5})
+                if lose == "stopped":
+                    engine.shutdown()
+                    engine = _reopen(path)
+                eligible = _check(engine, old)
+                first = _retry(engine, old)
+                assert not engine._last_compress_leaves[1]
+                second = _retry(engine, first)  # the host saved the first list
+                stored[arm] = _rows(engine)
+                assert len(first) == len(old) and kept(first) == kept(second) == [tasks + words]
+                if arm == "base":
+                    assert len(second) == len(old)
+                    continue
+                assert eligible and "task-list" not in eligible and eligible <= engine._row_uids(first)
+                # The first question stands joined behind the summary, as in the base.
+                assert eligible & engine._row_uids(second) == {old[0]["message_uid"]}
+                assert visible_nodes(engine, second) == [node] and len(second) == 4
+                assert_visible(engine, second)
+            finally:
+                engine.shutdown()
+    assert stored["repair"] == stored["base"]
+
+
 @pytest.mark.parametrize("message", ["merged-reply", "first-question"])
 def test_message_that_stands_in_another_one_is_not_lost(scenario, monkeypatch, message):
     """No new summary is saved. A plain message without an ID is merged into its neighbour or stands behind the
