@@ -1,0 +1,6 @@
+- Fix: one read of the store's files inside a Hermes process no longer lets another program delete the log in use (#3534).
+  SQLite's locks belong to the whole process, and any direct open and close of `lcm.db` or `lcm.db-shm` in it drops them:
+  an export or a full clone of a profile, or a script that copies the files. The next other program that closed the store
+  then deleted its log, and the store was damaged. LCM-X now holds the two long-lived locks itself as well, where no other
+  code can drop them (Linux and macOS). Restart every Hermes process after the update: one that still runs an older LCM-X
+  has no such protection. A read at the very moment of a write is still a danger, so the rules in the operator guide stay.
