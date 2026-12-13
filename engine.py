@@ -10488,8 +10488,8 @@ class LCMEngine(
             anchor_remainders=anchor_remainders,
         )
 
-        known = self._host_uid_known_rows(messages, reconcile_messages, [
-            (idx, row) for idx, row in messages_to_store_with_index if idx not in anchor_remainders])
+        known = self._host_uid_known_rows(
+            messages, reconcile_messages, messages_to_store_with_index, anchor_remainders)
         messages_to_store_with_index = [(idx, row) for idx, row in messages_to_store_with_index if idx not in known]
 
         if not messages_to_store_with_index:

@@ -19,12 +19,15 @@ import re
 import sqlite3
 from collections import Counter, defaultdict
 from contextvars import ContextVar
+from decimal import Decimal
 from functools import wraps
 from pathlib import Path
 from typing import Any, Optional
 
 from .config import host_message_uid_mode, host_uid_recognition_enabled
+from .externalize import extract_externalized_ref, load_externalized_payload
 from .host_uid_emit import engine_uid, identity_emit_enabled
+from .ingest_persisted import _is_hermes_persisted_output_marker
 from .message_analysis import _tool_call_id
 from .message_content import normalize_content_value
 from .reconcile import (
@@ -420,17 +423,17 @@ class HostUidShadowMixin:
 
     @staticmethod
     def _literal_tool_calls(calls) -> list:
-        """The calls by id, name and arguments. The arguments' own JSON is read once; every string in it stays exact."""
+        """The calls by id, name and arguments. The arguments' own JSON is read once; its strings and numbers stay exact."""
         out = []
         for call in calls or ():
-            function = call.get("function")
+            function = call.get("function") or call
             arguments = function.get("arguments")
             if isinstance(arguments, str):
                 try:
-                    arguments = json.loads(arguments)
+                    arguments = json.loads(arguments, parse_float=Decimal)
                 except ValueError:
                     arguments = [arguments]
-            out.append((_tool_call_id(call), function.get("name"), json.dumps(arguments, sort_keys=True)))
+            out.append((_tool_call_id(call), function.get("name"), json.dumps(arguments, sort_keys=True, default=repr)))
         return out
 
     def _host_uid_says_the_same(self, row, stored) -> bool:
@@ -444,9 +447,14 @@ class HostUidShadowMixin:
                 self._host_uid_restored(stored, "tool_calls")):
             return False
         content = normalize_content_value(row.get("content")) or ""
+        if row.get("role") == "tool" and _is_hermes_persisted_output_marker(content):
+            content = self._message_replay_identity(row, strip_carrier=False)[1]  # Hermes' pointer to a file: the file's text
         rewritten = self._host_rewrite_override_content(stored) if row.get("role") == "user" else None
         for text in (stored, *([{**stored, "content": rewritten}] if rewritten is not None else [])):
             text = self._host_uid_restored(text, "content") or ""
+            if row.get("role") == "tool" and content != text and (ref := extract_externalized_ref(text)):
+                # A large result is stored as a pointer to a file of ours.
+                text = (load_externalized_payload(ref, config=self._config, hermes_home=self._hermes_home) or {}).get("content")
             if content == text or (row.get("role") == "user" and text and content.startswith(text + "\n\n")
                                    and _WHOLE_TASK_LIST_RE.fullmatch(content, len(text) + 2)):
                 return True
@@ -461,13 +469,15 @@ class HostUidShadowMixin:
         end, nodes = self._verified_lcm_summary_prefix(text)
         return end == len(text) and len(set(nodes)) == len(nodes)
 
-    def _host_uid_known_rows(self, messages, identities, rows) -> set:
+    def _host_uid_known_rows(self, messages, identities, rows, remainders=()) -> set:
         """#1674, last look before the write, in the default ``shadow`` mode too: which of ``rows``, the (index, row) pairs
         about to be stored, a stored row with the same host id already says literally. The host keeps a message's id
-        when it writes the row anew with another time. Any doubt and any fault stores the row, as before."""
+        when it writes the row anew with another time. Any doubt and any fault stores the row, as before; so does one of
+        ``remainders``, the rows that hold only the new part of a message."""
         try:
             if host_message_uid_mode() != "shadow":
                 return set()
+            coming, rows = {idx for idx, _row in rows}, [(idx, row) for idx, row in rows if idx not in remainders]
             wanted = {uid for idx, _row in rows if _valid_uid(uid := messages[idx].get("message_uid"))}
             if not wanted or (lineage := self._host_uid_lineage_key()[0]) is None:
                 return set()
@@ -492,13 +502,13 @@ class HostUidShadowMixin:
             hits = set(held)
             self._identity_anchor_tool_segments(messages, 0, hits, {idx: [held[idx]] for idx in hits})
             known |= hits & about.keys()
-            first_new = min(about.keys() - known, default=len(messages))
+            first_new = min(coming - known, default=len(messages))
             for start in [idx for idx in known if messages[idx].get("tool_calls")
                           and (idx > first_new or held[idx].get("session_id") != self._session_id)]:
                 end = start + 1
                 while end < len(messages) and messages[end].get("role") == "tool":
                     end += 1
-                if any(idx in about and idx not in known for idx in range(start, end)):
+                if any(idx in coming and idx not in known for idx in range(start, end)):
                     # The new result would stand behind another new message or in another session than its call.
                     known.difference_update(range(start, end))
             if known:

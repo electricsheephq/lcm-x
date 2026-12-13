@@ -348,10 +348,9 @@ def test_raw_replay_after_no_leaf_cleanup(tmp_path, monkeypatch, caplog, uid_mod
         if unstamped:
             assert (len(before), len(after_compress), len(after)) == (27, 28, 30)
             assert [row["content"] for row in after[-2:]] == ["Done.", FOLLOW["content"]]
-        # #1674 skips the engine-owned summary on a warm shadow replay, leaving just the follow-up.
-        elif restart or host_message_uid_mode() == "shadow":
+        elif restart:
             assert (len(before), len(after_compress), len(after)) == (30, 30, 31)
-            assert [row["content"] for row in after[len(after_compress):]] == [FOLLOW["content"]]
+            assert after[-1]["content"] == FOLLOW["content"]
         else:
             assert (len(before), len(after_compress), len(after)) == (30, 30, 32)
             assert [row["content"] for row in after[-2:]] == [view[0]["content"], FOLLOW["content"]]

@@ -587,6 +587,21 @@ def test_a_difference_the_replay_identity_does_not_see(tmp_path, changed, stored
     assert [row[:3] for row in started(path, [new, *sent])] == keys([new, *(sent[at] for at in stored_again)])
 
 
+@pytest.mark.parametrize("stored_as, sent_as", [
+    ('{"value": 0.123456789012345678901}', '{"value": 0.123456789012345678902}'), ('{"value": 1.5}', '{"value": "1.5"}'),
+    ('{"value": 1}', '{"value": true}'), ("not JSON", "not JSON, either")])
+@pytest.mark.parametrize("flat", [False, True], ids=["function", "flat"])
+def test_the_arguments_of_a_call_are_compared_exactly(tmp_path, stored_as, sent_as, flat):
+    def calls(arguments):
+        function = {"name": "write", "arguments": arguments}
+        return [{"id": "a-call", "type": "function", **(function if flat else {"function": function})}]
+
+    with opened(tmp_path) as engine:
+        for sent, same in ((stored_as, True), (sent_as, False)):
+            assert engine._host_uid_says_the_same({"role": "assistant", "content": "", "tool_calls": calls(sent)}, {
+                "role": "assistant", "content": "", "tool_calls": calls(stored_as), "store_id": 1}) is same
+
+
 @pytest.mark.parametrize("other", [{"role": "assistant"}, {"tool_call_id": "another-call"}, {"content": "another text"}, {}])
 def test_literally_the_same(tmp_path, other):
     """The rule by itself: whatever finds the stored row, each of these differences keeps the new one."""
@@ -618,6 +633,46 @@ def test_a_late_result_behind_a_new_message_brings_its_call(tmp_path):
     rows.insert(3, chat.row("new-before", "user"))
     late = chat.result("late", "open-call")
     assert [row[:3] for row in started(path, [*rows, late])] == keys([rows[3], rows[-1], late])
+
+
+@pytest.mark.parametrize("follow_up, kept", [("a follow-up", "a follow-up"), ("a question", "a question\n\na question")],
+                         ids=["new-words", "the-same-words-again"])
+def test_a_late_result_behind_a_joined_follow_up_brings_its_call(tmp_path, follow_up, kept):
+    """The host joined the next message to the stored question. What is stored of it counts as a new message."""
+    chat, path = Chat(), tmp_path / "chat"
+    path.mkdir()
+    _state_db(path, [("S", None, None)])
+    turn = loaded(chat.turn("asked", texts=("a question", None, None)))
+    assert len(started(path, turn[:2])) == 2
+    turn[0]["content"] += "\n\n" + follow_up
+    assert [row[:3] for row in started(path, turn[:3])] == [("user", kept, None), *keys(turn[1:3])]
+
+
+@pytest.mark.parametrize("pointer", [False, True], ids=["whole-text", "hermes-own-file"])
+@pytest.mark.parametrize("changed", [False, True], ids=["same", "changed"])
+def test_a_large_result_that_is_stored_in_a_file(tmp_path, pointer, changed):
+    """The stored row only points to the text. Hermes sends the text, or its own pointer to a file with it."""
+    chat, path = Chat(), tmp_path / "chat"
+    path.mkdir()
+    _state_db(path, [("S", None, None)])
+    turn, text = loaded(chat.turn("read")), "".join(f"line {number} of the file\n" for number in range(2_000))
+    kept = path / "cache" / "spillover" / "read-call.txt"
+    kept.parent.mkdir(parents=True)
+
+    def result(text):
+        if not pointer:
+            return text
+        kept.write_text(text, encoding="utf-8")
+        return (f"<persisted-output>\nThis tool result was too large ({len(text):,} characters, 40.0 KB).\n"
+                f"Full output saved to: {kept}\n\nPreview (first 200 chars):\n{text[:200]}\n...\n</persisted-output>")
+
+    turn[2]["content"] = result(text)
+    first = started(path, turn)
+    assert len(first) == 4 and first[2][1].startswith("[Externalized tool output") and len(first[2][1]) < 1_000
+    if changed:
+        turn[2]["content"] = result(text.replace("line 3 ", "line three "))
+    new = chat.row("new", "user")
+    assert [row[0] for row in started(path, [new, *turn])] == ["user", *(["assistant", "tool"] if changed else [])]
 
 
 def test_a_late_result_in_a_child_session_brings_its_call(tmp_path, summaries):
