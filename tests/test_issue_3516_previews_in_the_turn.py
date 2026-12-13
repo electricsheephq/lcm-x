@@ -237,8 +237,8 @@ def _wordy_model(monkeypatch, share):
 @pytest.mark.parametrize("count", [8, 14, 20, 26, 27, 40, 100])
 @pytest.mark.parametrize("share", [0.4, 0.65, 0.9])
 def test_a_wordy_reply_is_still_accepted(make_engine, monkeypatch, count, share):
-    """The first level may refuse it. The second cannot where previews are shown: its limit (2,000 tokens) lies below
-    the smallest source that gets them."""
+    """Only the length of the reply counts here (the stand-in skips the other checks). The first level may refuse it; the
+    second level's limit, 2,000 tokens, lies below the smallest source that gets previews."""
     engine = make_engine()
     inputs = _wordy_model(monkeypatch, share)
     summary, level, attempts = engine._summarize_leaf_chunk_with_rescue(_small_source(engine, count))[2:]
