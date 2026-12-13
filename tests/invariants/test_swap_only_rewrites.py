@@ -32,6 +32,7 @@ import json
 import logging
 import os
 import socket
+import sqlite3
 import time
 from contextlib import ExitStack, nullcontext
 from dataclasses import dataclass, field, replace
@@ -49,6 +50,11 @@ from tests.behaviour.test_ingest_trace import reopen
 from tests.harness import pin_char_counter
 from tests.invariants.test_issue_1540_prefix_proof import CLEARED
 from tests.invariants.test_issue_3006_post_refusal import _host_flush
+from tests.invariants.test_issue_2815_uid_restart import _view
+from tests.invariants.test_issue_3048_resume_by_id import (
+    _eligible_uids, _interrupt, _reopen, _retry, assert_visible, visible_nodes as resume_visible_nodes,
+    scenario as scenario, summaries as summaries,
+)
 from tests.test_issue_671_stub_first_exit import STUB, payload_of, run, stop_line, text_view, tool_pair, tool_view
 
 WINDOW = 1_200_000
@@ -639,3 +645,93 @@ def test_swap_only_rewrites(exercise):
     if actual:
         pytest.fail(f"{exercise.cell}: expected {sorted(baseline)}, got {sorted(actual)}\n{details}")
     # Return normally when the failure is fixed so the strict marker reports XPASS.
+
+
+@pytest.mark.parametrize("event", ["stopped", "refused"])
+def test_interrupted_commit_rewrites_once(scenario, event):
+    path, engine = scenario("r-stable")
+    try:
+        old, _, _ = _interrupt(engine, _view(11)[:-3], "screenshot", lose=event)
+        if event == "stopped":
+            engine.shutdown()
+            engine = _reopen(path)
+        repaired = _retry(engine, old)
+        assert capture(repaired) != capture(old)
+        assert len(repaired) < len(old)
+        engine.note_turn_complete()
+        before = stored_nodes(engine)
+        for _ in range(3):
+            again = engine.compress(repaired)
+            assert stored_nodes(engine).keys() == before.keys()
+            assert capture(again) == capture(repaired)
+            engine.note_turn_complete()
+    finally:
+        engine.shutdown()
+
+
+@pytest.mark.parametrize("event", ["already-stuck", "overflow-first", "check-raises", "tail-moves"])
+def test_late_interrupted_commit_rewrites_once(scenario, monkeypatch, event):
+    _, engine = scenario("late")
+    try:
+        old, node, _ = _interrupt(engine, _view(11)[:-3], "screenshot", lose="stopped")
+        before = stored_nodes(engine)
+        active = []
+        check = engine._interrupted_commit
+
+        def capture_check(messages, tokens):
+            proof = check(messages, tokens)
+            active.append(bool(proof))
+            return proof
+
+        monkeypatch.setattr(engine, "_interrupted_commit", capture_check)
+        if event == "already-stuck":
+            with monkeypatch.context() as patch:
+                patch.setattr(engine, "_interrupted_commit", lambda *_: False)
+                for _ in range(4):
+                    _retry(engine, old)
+                    engine.record_rejected_compaction()
+                    engine.note_turn_complete()
+                    engine._no_progress_hold = None
+        else:
+            with monkeypatch.context() as patch:
+                if event == "overflow-first":
+                    patch.setattr(engine._config, "max_assembly_tokens", count_messages_tokens(old))
+                elif event == "check-raises":
+                    frontier = engine._summary_frontier_nodes
+
+                    def raise_once():
+                        patch.setattr(engine, "_summary_frontier_nodes", frontier)
+                        raise sqlite3.OperationalError("synthetic read failure")
+
+                    patch.setattr(engine, "_summary_frontier_nodes", raise_once)
+                else:
+                    patch.setattr(engine._config, "fresh_tail_count", len(old))
+                early = _retry(engine, old)
+                assert active == [False]
+                if capture(early) != capture(old):
+                    engine.record_rejected_compaction()
+                engine.note_turn_complete()
+                engine._no_progress_hold = None
+            if event == "tail-moves":
+                # With the same tail setting, enough new turns move the old rows out of it.
+                monkeypatch.setattr(engine._config, "fresh_tail_count", len(old))
+                old = [*old, *_view(40)[44:]]
+        eligible = _eligible_uids(engine, old)
+        assert eligible
+        before_repair = stored_nodes(engine)
+        repaired = _retry(engine, old)
+        assert len(repaired) < len(old)
+        assert eligible.isdisjoint(row.get("message_uid") for row in repaired)
+        assert_visible(engine, repaired)
+        assert resume_visible_nodes(engine, repaired).count(node) == 1
+        assert stored_nodes(engine).keys() == before_repair.keys()
+        assert before.keys() <= before_repair.keys()
+        engine.note_turn_complete()
+        for _ in range(3):
+            again = engine.compress(repaired)
+            assert stored_nodes(engine).keys() == before_repair.keys()
+            assert capture(again) == capture(repaired)
+            engine.note_turn_complete()
+        assert active.count(True) == 1
+    finally:
+        engine.shutdown()

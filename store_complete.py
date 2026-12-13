@@ -36,9 +36,13 @@ from .fresh_tail import tool_group_safe_end
 from .ingest_protection import quarantine_suspicious_assistant_messages
 from .lifecycle_state import provisional_publication_owners, select_unpublished_provisional_rows
 from .message_analysis import _tool_call_id
+from .message_content import _TEXT_PART_TYPES, _part_type, text_content_for_pattern_matching
 from .head_copy import is_known_head_copy
-from .reconcile import _HERMES_PRUNED_TOOL_PLACEHOLDER, _emission_identity, _has_lossy_redacted_identity
+from .reconcile import (
+    _HERMES_PRUNED_TOOL_PLACEHOLDER, _PRESERVED_OBJECTIVE_CONTEXT_PREFIX, _emission_identity, _has_lossy_redacted_identity,
+)
 from .store import _MESSAGE_SELECT_COLUMNS
+from .summary_prefix import complete_summary_coverage
 from .tokens import count_message_tokens
 
 logger = logging.getLogger(__name__)
@@ -147,9 +151,65 @@ class StoreCompleteMixin:
         ).fetchall()
         return {int(row[0]) for row in found}
 
-    def _drop_uid_covered_live_rows(self, messages):
-        if not uid_recognition_enabled(self):
-            return messages
+    def _uid_shown_summary_nodes(self, row):
+        text = row.get("content")
+        if isinstance(text, list) and all(_part_type(part) in _TEXT_PART_TYPES for part in text):
+            text = text_content_for_pattern_matching(text)
+        if row.get("role") not in ("user", "assistant") or not isinstance(text, str):
+            return ()
+        if text.startswith(_PRESERVED_OBJECTIVE_CONTEXT_PREFIX + "\n"):
+            separator, until, found = "\n\n---\n\n", 0, ()
+            for header in self._LCM_SUMMARY_PART_HEADER_RE.finditer(text):
+                start = header.start()
+                if start >= until and text.endswith(separator, 0, start):
+                    end, nodes = self._verified_lcm_summary_prefix(text[start:])
+                    if nodes:  # the kept request can quote an earlier run: the last one is this list's own
+                        found, until = nodes, start + end
+            if found:
+                return found
+        return self._verified_lcm_summary_prefix(text)[1]
+
+    def _interrupted_commit(self, messages, current_tokens):
+        """Host IDs an interrupted commit left in the list; empty if there is none, None if it cannot be checked."""
+        try:
+            if (not (self._last_compacted_store_id or self._store_complete_frontier())
+                    or not self._uid_recognition_allowed()
+                    or self._should_force_overflow_recovery(observed_tokens=current_tokens, messages=messages)
+                    or not (frontier := self._summary_frontier_nodes())):
+                return None
+            resolved, _, _, candidates = self._rows_covered_by_summaries(messages)
+            if not candidates:
+                return set() if resolved else None  # a failed lookup resolves nothing
+            shown = {node for i, row in enumerate(messages) if i not in resolved
+                     for node in self._uid_shown_summary_nodes(row)}
+            covered, all_shown = set(candidates.values()), all(node.node_id in shown for node in frontier)
+            if all_shown and not self._uid_replay_holds_leaf(covered):
+                return set()
+            # An escape keeps copies in the list on purpose and records them (#1162, #2819): ordinary selection's work.
+            readable, kept = self._retained_escape_memo_strict()
+            recorded = covered.intersection(kept.values())
+            if not readable or recorded and (all_shown or recorded == covered):
+                return None
+            if not self._uid_pretrim_replay_drops(messages, False)[3]:
+                return {messages[i]["message_uid"] for i in candidates}
+        except Exception:
+            logger.debug("LCM interrupted commit check failed", exc_info=True)
+            return None
+        return set()
+
+    def _uid_replay_holds_leaf(self, covered):
+        return bool(self._store.connection.execute(
+            "SELECT 1 FROM summary_nodes AS n, json_each(n.source_ids) AS source "
+            "WHERE n.session_id = ? AND n.source_type = 'messages' GROUP BY n.node_id "
+            "HAVING 2 * SUM(source.value IN (SELECT value FROM json_each(?))) > COUNT(*) LIMIT 1",
+            (self._session_id, str(sorted(covered))),
+        ).fetchone())
+
+    def _rows_covered_by_summaries(self, messages, leaves=None):
+        """Map indices to covered store IDs by host ID and stored bytes, for whole tool groups.
+        Skip leading anchors, the fresh tail, and rows kept by default. Limit coverage to
+        the given summary node IDs when supplied. Return the resolution and bounds alongside the map.
+        """
         resolved = self._host_uid_resolve(messages)
         frontier = self._store_complete_frontier()
         folded = self._load_folded_tail_lineage(messages)
@@ -157,7 +217,8 @@ class StoreCompleteMixin:
         leading, tail = self._leading_anchor_count(messages), self._fresh_tail_start(messages)
         candidates = {i: row["store_id"] for i, row in resolved.items()
                       if row["store_id"] <= frontier and row["store_id"] not in keep and leading <= i < tail}
-        covered = self._store_complete_node_covered(set(candidates.values()))
+        covered = (self._store_complete_node_covered(set(candidates.values())) if leaves is None
+                   else complete_summary_coverage(self._store.connection, list(leaves), list(candidates.values()))[1])
         drop = {i for i, sid in candidates.items() if sid in covered}
         owners, groups = {}, {}
         for i, message in enumerate(messages):
@@ -170,6 +231,13 @@ class StoreCompleteMixin:
             elif role == "tool" and (owner := owners.get(str(message.get("tool_call_id") or "").strip())) is not None:
                 groups[owner].add(i)
         drop.difference_update(*(group for group in groups.values() if not group <= drop))
+        return resolved, leading, tail, {i: candidates[i] for i in drop}
+
+    def _drop_uid_covered_live_rows(self, messages):
+        if not uid_recognition_enabled(self):
+            return messages
+        resolved, leading, tail, candidates = self._rows_covered_by_summaries(messages)
+        drop = set(candidates)
         scope = _UID_DROP_INPUT.get()
         owned = scope is not None and scope.owner is self
         if owned and not scope.matches_binding():
@@ -197,7 +265,7 @@ class StoreCompleteMixin:
             if len(absorbed) == 1 and (remainder := self._generated_context_carrier_remainder(row)) is not None:
                 present[(str(absorbed[0]), _emission_identity(row, content=remainder))] += 1
         system = result[0].get("content") if result and result[0].get("role") == "system" else None
-        missing, nodes = [], set()
+        missing, nodes, resuming = [], set(), self._uid_resuming()
         # Match surviving objects before falling back to emitted identity, so an equal
         # retained occurrence cannot stand in for a different recorded occurrence.
         for row in sorted(scope.before, key=lambda row: id(row) not in present_ids):
@@ -211,6 +279,9 @@ class StoreCompleteMixin:
         if not missing or not scope.matches_binding():
             return result
         for row in result:
+            if resuming:  # a summary that a message quotes is not shown by it
+                nodes.update(self._uid_shown_summary_nodes(row))
+                continue
             content = row.get("content")
             if row.get("role") in {"user", "assistant"} and isinstance(content, str):
                 for header in self._LCM_SUMMARY_PART_HEADER_RE.finditer(content):
@@ -228,6 +299,13 @@ class StoreCompleteMixin:
         if failing or unproven:
             logger.info("LCM UID covered drop: recorded=%d recorded_failing=%d other_missing=%d other_unproven=%d",
                         len(scope.removed), failing, len(other), unproven)
+        if resuming and not self._foreground_budget.leaves:  # nothing but the rows left out by ID may be gone
+            shown, texts = self._row_uids(result), [text for row in result if isinstance(text := row.get("content"), str)]
+            for row in other:  # a plain message without an ID can stand in another one: merged, or behind the summary
+                text, ids = row.get("content"), self._row_uids([row])
+                failing += not (ids <= shown if ids else (
+                    row.get("role") in ("user", "assistant") and not row.get("tool_calls")
+                    and isinstance(text, str) and bool(text := text.strip()) and any(text in longer for longer in texts)))
         if not failing:
             return result
         restored = self._sanitize_active_context_messages(scope.before, insert_missing_tool_stubs=False)

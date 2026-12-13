@@ -252,7 +252,8 @@ def test_budget_before_first_leaf_preserves_uncovered_rows(tmp_path, monkeypatch
         assert not missing
         assert _marked(output) or all(row in output for row in rows[:2])
         if slack == -500:
-            assert all(row in output for row in rows[:2])
+            # #3048 adopts the committed coverage before the exhausted leaf budget.
+            assert _marked(output) and {row["message_uid"] for row in rows[:2]}.isdisjoint(emitted)
 
 
 @pytest.mark.parametrize("blocks", [1, 2])
