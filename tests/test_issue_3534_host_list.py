@@ -99,7 +99,7 @@ def test_without_the_list_the_store_opens_as_before(tmp_path, hermes, monkeypatc
         store.close()
 
 
-@pytest.mark.parametrize("state", ["list refuses", "list does not load", "no thread"])
+@pytest.mark.parametrize("state", ["list refuses", "list does not load", "list is incomplete", "no thread"])
 def test_after_a_failure_the_next_opening_tries_again(tmp_path, hermes, monkeypatch, state):
     MessageStore(tmp_path / "lcm.db").close()
     _wait_for_entry()
@@ -110,6 +110,8 @@ def test_after_a_failure_the_next_opening_tries_again(tmp_path, hermes, monkeypa
             broken.setattr(hermes, "track_connection", _refuses)
         elif state == "list does not load":
             broken.setattr(hermes, "track_connection", _lacks_a_module)
+        elif state == "list is incomplete":
+            broken.delattr(hermes, "track_connection")
         else:
             broken.setattr(threading.Thread, "start", _refuses)
         MessageStore(tmp_path / "lcm.db").close()
