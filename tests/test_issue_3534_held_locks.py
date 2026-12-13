@@ -54,6 +54,7 @@ def test_after_a_direct_read_another_program_does_not_take_itself_for_the_last_o
     path = tmp_path / "lcm.db"
     store = MessageStore(path)
     try:
+        assert store._holds_store_locks is True
         assert not _would_be_last(path)
         _read_directly(path)
         assert not _would_be_last(path)

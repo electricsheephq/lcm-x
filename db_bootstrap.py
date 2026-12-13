@@ -263,10 +263,11 @@ if hasattr(os, "register_at_fork"):
 
 def _set_store_lock(fd: int, start: int, length: int, kind: int) -> None:
     """Set a lock that belongs to this open file (F_OFD_SETLK), not to the process."""
-    if sys.platform == "darwin":  # Python names the command on Linux only
+    # By number: the standalone Python that Hermes installs has no name for the command (F_OFD_SETLK).
+    if sys.platform == "darwin":
         command, record = 90, struct.pack("qqihh", start, length, 0, kind, 0)
     else:
-        command, record = fcntl.F_OFD_SETLK, struct.pack("hhqqi4x", kind, 0, start, length, 0)
+        command, record = 37, struct.pack("hhqqi4x", kind, 0, start, length, 0)
     fcntl.fcntl(fd, command, record)
 
 
