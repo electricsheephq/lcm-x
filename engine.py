@@ -3499,7 +3499,8 @@ class LCMEngine(
         def serialize(batch, **budget):  # #2007: a host-reordered leaf, or its rescue prefix, is read in store order
             if order and all(id(m) in order for m in batch):
                 batch = sorted(batch, key=lambda m: order[id(m)])
-            return self._serialize_messages_with_clip(batch, **budget)
+            self._leaf_prompt, clipped = self._serialize_messages_with_clip(batch, **budget)
+            return self._leaf_prompt, clipped
 
         result = summarize_leaf_chunk_with_rescue(
             initial_chunk,

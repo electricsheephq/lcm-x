@@ -4930,14 +4930,14 @@ class CompactionMixin:
         compacted, _, consumed_rows, sources, consumed = consumption
         direct_sources = set(sources).difference(leaf.aside_heads.values())
         read = {id(row) for row in compacted}
+        unproven = [row for row in consumed_rows if not (
+            placed.get(key := id(row)) in direct_sources or leaf.aside_heads.get(key) == 0
+            or bool((ids := claims.get(key)) and ids <= set(sources)))]
         proven = (
             not any(sid and read_claims.get(key) != [sid] for key, sid in leaf.aside_heads.items())
             and bool(consumed) and min(consumed) > leaf.aside_frontier and len(consumed_rows) > leaf.aside_prefix
-            and all(placed.get(key := id(row)) in direct_sources or leaf.aside_heads.get(key) == 0
-                    or bool((ids := claims.get(key)) and ids <= set(sources))
-                    or key in unclaimed and key in read and key not in placed and key not in claims
-                    and leaf.rescue_attempts < 2  # a second try after a size refusal can shorten it
-                    for row in consumed_rows)
+            and all(id(row) in unclaimed and id(row) in read and id(row) not in placed for row in unproven)
+            and self._prompt_holds_rows(leaf, unproven)
         )
         return consumption, rematched, proven
 
@@ -5458,30 +5458,38 @@ class CompactionMixin:
                 return None
             if pos >= second.aside_prefix and (placed.get(key, 0) > frontier or ids):
                 read_new = True
-        if (not read_new or not self._unplaced_rows_are_read(second, placed, read)
-                or not self._proven_leaf_consumption(second, second.summary_input_chunk, dependents)[2]):
+        if not read_new or not self._proven_leaf_consumption(second, second.summary_input_chunk, dependents)[2]:
             return None
         state.focus_topic = retry.focus_topic
         return second, set().union(*(covered[i] for i in drop))
 
 
-    def _unplaced_rows_are_read(self, leaf, placed, read) -> bool:
-        """A row of the choice without a proven stored row may exist only in the chat: the prompt has to hold it whole."""
-        claimed = {id(leaf.sources.get(id(row), row)) for row in leaf.summary_input_chunk if leaf.anchor_claims.get(id(row))}
-        prompt = None
-        for row in leaf.selected_raw_chunk:
-            if placed.get(id(row)) or id(row) in claimed or leaf.aside_heads.get(id(row)) is not None:
-                continue
-            # The row as the prompt writes it, with nothing shortened. A call is written only if its result is there.
-            results = [{"role": "tool", "tool_call_id": _tool_call_id(call), "content": ""} for call in row.get("tool_calls") or ()]
+    def _prompt_holds_rows(self, leaf, rows) -> bool:
+        """``rows`` have no proven stored row, so they may exist only in the chat. They may leave it only if the summariser
+        reads all of each: the prompt that was sent, or before the call the one that will be, has to hold every one whole."""
+        needed = Counter()
+        for row in rows:
+            calls, content = row.get("tool_calls") or (), row.get("content") or ""
+            texts = [content]
+            for call in calls:
+                arguments = (call.get("function") or {}).get("arguments") or ""
+                try:
+                    texts.append(json.dumps(json.loads(arguments), ensure_ascii=False))  # as the prompt spells them
+                except (TypeError, ValueError):
+                    texts.append(arguments)
+            # The row as the prompt writes it. A call is written only together with its result.
+            results = [{"role": "tool", "tool_call_id": _tool_call_id(call), "content": ""} for call in calls]
             whole = self._serialize_messages_with_clip([row, *results], budget_tokens=10 ** 9)[0]
             if results:
                 whole = whole.removesuffix("\n\n" + self._serialize_messages(results))
-            prompt = prompt or self._serialize_messages(leaf.summary_input_chunk)
-            if (id(row) not in read or self._has_independent_api_content(row) or not isinstance(row.get("content"), (str, type(None)))
-                    or not whole.partition("]: ")[2].strip() or whole not in prompt):
+            if self._has_independent_api_content(row) or not any(texts) or any(
+                    not isinstance(text, str) or text.strip() not in whole for text in texts):
                 return False
-        return True
+            needed[whole] += 1
+        if not needed:
+            return True
+        prompt = self._leaf_prompt if leaf.rescue_attempts else self._serialize_messages(leaf.summary_input_chunk)
+        return all(prompt.count(whole) >= times for whole, times in needed.items())
 
     def _skip_unprojected_summary_head(self, head: dict) -> bool:
         """Recognize a durable engine summary for this pass's candidate selection."""

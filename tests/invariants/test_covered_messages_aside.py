@@ -568,17 +568,24 @@ def test_nothing_leaves_unread_and_no_call_is_wasted(tmp_path, monkeypatch, summ
         engine.shutdown()
 
 
-@pytest.mark.parametrize("case", ["empty-call", "compact-arguments", "call-without-result", "left-out-text", "size-refusal"])
-def test_a_row_without_a_stored_copy_leaves_only_if_the_prompt_held_it_whole(tmp_path, monkeypatch, summaries, case):
+@pytest.mark.parametrize(("case", "leaves"), [
+    ("empty-call", True), ("compact-arguments", True), ("second-try-whole", True),
+    ("second-try-shortened", False), ("call-without-result", False), ("equal-calls", False), ("left-out-text", False),
+    ("hidden-block", False)])
+def test_a_row_without_a_stored_copy_leaves_only_if_the_prompt_held_it_whole(tmp_path, monkeypatch, summaries, case, leaves):
     _state_db(tmp_path, [("S", None, None)])
     engine = _open_aside(tmp_path)
     call, answer, prompts = _call(8), _result(8, "answer data"), summaries
     asked = _user("I got Acknowledged, with {}", 2)  # a later message that repeats what the prompt leaves out
     old = [_user("old covered " * 480, 0), _user("hidden", 1)]
     try:
-        if case == "size-refusal":  # the model refuses the first prompt for its size; the second one is shortened
-            answer["content"] = "before " * 130 + "ONLY HERE" + " after" * 70
+        if case.startswith("second-try"):  # the model refuses the first prompt for its size
             monkeypatch.setattr(lcm_engine, "_LEAF_RESCUE_FLOOR_TOKENS", 100)
+            answer["content"] = "answer data " * 60
+            if case == "second-try-shortened":  # only a text above 3,000 characters is ever shortened
+                engine._config.leaf_chunk_tokens = engine._config.dynamic_leaf_chunk_max = 1_500
+                old[0]["content"] *= 4
+                answer["content"] = "before " * 400 + "ONLY HERE" + " after" * 200
             prompts = []
 
             def refuse_first(**kwargs):
@@ -592,20 +599,28 @@ def test_a_row_without_a_stored_copy_leaves_only_if_the_prompt_held_it_whole(tmp
             view.insert(3, answer)
         else:
             view, ids = _staged_view(engine, [*old, asked, *_tail()], 2, (0, 2, 3, 4))
+            gap = [call, answer]
             if case == "empty-call":
                 call["content"] = None
             elif case == "compact-arguments":
                 call["tool_calls"][0]["function"]["arguments"] = '{"q":"blue"}'
+            elif case == "call-without-result":
+                gap = [call]
+            elif case == "equal-calls":  # the prompt writes the first one without its tool call
+                gap = [{**deepcopy(call), "tool_calls": [{**call["tool_calls"][0], "id": "lost"}]}, call, answer]
             elif case == "left-out-text":
-                call = {"role": "assistant", "content": "Acknowledged"}
-            view[2:2] = [call, answer] if case in {"empty-call", "compact-arguments"} else [call]
+                gap = [{"role": "assistant", "content": "Acknowledged"}]
+            else:
+                answer["content"] = "answer data\n<active_memory>\nONLY HERE\n</active_memory>"
+            view[2:2] = gap
         engine._ingest_cursor = len(view)  # Hermes has them in the list, the store does not
         result = engine.compress(view, current_tokens=count_messages_tokens(view))
-        if case in {"empty-call", "compact-arguments"}:
-            assert _covered(engine) == ids[:3] and "answer data" in prompts[0] and answer not in result
+        assert len(prompts) == (2 if case.startswith("second-try") else leaves)
+        if leaves:
+            assert _covered(engine) == ids[:3] and "answer data" in prompts[-1] and answer not in result
         else:
-            assert _covered(engine) == ids[:2] and (answer if case == "size-refusal" else call) in result
-            assert len(prompts) == (2 if case == "size-refusal" else 0)
+            assert _covered(engine) == ids[:2] and [row for row in result if row in view[2:-2]] == view[2:-2]
+            assert not any("ONLY HERE" in text for text in prompts[1:])
     finally:
         engine.shutdown()
 
