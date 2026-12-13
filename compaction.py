@@ -238,7 +238,8 @@ class _CompressionState:
     pre_leaf_condensation_reason: str = ""
     dropped_replayed_scaffold_messages: bool = False
     skipped_unprojected_summary_head: bool = False
-    head_in_order: bool = False  # #3548: the leaf loop chose again, without a late row for the first message's text
+    head_in_order: bool = False  # #3548: choose without a late row for the first message's text
+    head_order_changes: int = 0  # ... tried at most once, and at most once back
     resumed_prefix: bool = False
     resumed_ahead: int = 0
     noop_reason: str = ""
@@ -5315,13 +5316,23 @@ class CompactionMixin:
         logger.info("LCM skipped a DAG-verified summary head without an emission descriptor")
         return True
 
-    def _head_waits_for_a_late_row(self, state: _CompressionState, leaf: _LeafState) -> bool:
-        """#3548: the text behind our own summary is tied to a stored row behind the rows of later messages, and the
-        whole list waits for that row."""
-        working = state.working_messages[leaf.leading_anchor_count:]
-        late = (self._compress_run.store_ids_by_message_id or {}).get(id(working[0])) if working else None
-        return (late is not None and self._generated_context_carrier_remainder(working[0]) is not None
-                and self._get_store_id_map_for_messages(working, head_in_order=True).get(id(working[0])) != late)
+    def _change_head_order(self, state: _CompressionState, leaf: _LeafState) -> bool:
+        """#3548: the first message is our own summary with a text behind it, and that text is tied to a stored row
+        behind the rows of later messages. The walk cannot reach that row, so it found nothing, or only rows that the
+        list still shows. Choose once more without the tie; if that finds nothing, take what the first choice found."""
+        if state.head_order_changes == 0:
+            working = state.working_messages[leaf.leading_anchor_count:]
+            late = (self._compress_run.store_ids_by_message_id or {}).get(id(working[0])) if working else None
+            if (late is None or self._generated_context_carrier_remainder(working[0]) is None
+                    or self._get_store_id_map_for_messages(working, head_in_order=True).get(id(working[0])) == late):
+                return False
+            state.head_order_changes = 1 if self._store_complete_escaped else 2
+        elif state.head_order_changes == 1 and leaf.anchored_input == []:
+            state.head_order_changes = 2
+        else:
+            return False
+        state.head_in_order = not state.head_in_order
+        return True
 
     def _prepare_leaf_input(
         self, state: _CompressionState, leaf: _LeafState,
@@ -5350,10 +5361,10 @@ class CompactionMixin:
         if state.threshold_full_sweep_active and sweep_step_done("identity_anchor", step_started) >= state.budget.step_deadline:
             state.sweep_stop_reason = "time_budget_exhausted"
             return "break", None
+        if leaf.prepared is None and (leaf.anchored_input == [] or self._store_complete_escaped) and (
+                self._change_head_order(state, leaf)):
+            return "continue", None
         if leaf.anchored_input == []:
-            if leaf.prepared is None and not state.head_in_order and self._head_waits_for_a_late_row(state, leaf):
-                state.head_in_order = True
-                return "continue", None
             blocked = self._store_complete_blocked
             state.noop_reason = (_RETAINED_NOOP_REASON + " (store_id=%d role=%s kind=%s)" % blocked[:3]
                                  if blocked else self._store_complete_empty_reason or "leaf input is empty")
