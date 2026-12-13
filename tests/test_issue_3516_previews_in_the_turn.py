@@ -205,16 +205,16 @@ def _small_source(engine, count):
     return rows[:3] + [row for row in rows[3:] if row["role"] != "user"]
 
 
-@pytest.mark.parametrize("count", [1, 3, 8, 13, 20])
+@pytest.mark.parametrize("count", [1, 3, 8, 13, 27, 50])
 def test_small_source_stays_as_it_is(make_engine, monkeypatch, count):
     """#605, #722: a source of up to twice the no-call limit may be stored whole, and previews would make it grow. Up to
-    the size of the summary we ask for, a reply to the longer input could be longer than the rows."""
+    twice the summary we ask for, the reply to a longer input could be as long as the rows."""
     engine = make_engine()
     rows = _small_source(engine, count)
     reads = _record_reads(monkeypatch)
     serialized, clipped = engine._serialize_messages_with_clip(rows)
     limit = engine._config.l3_truncate_tokens
-    assert count_tokens(serialized) <= (limit if count < 8 else 2 * limit if count < 20 else 2_000)
+    assert count_tokens(serialized) <= (limit if count < 8 else 2 * limit if count < 27 else 4_000)
     assert not _previews(serialized) and not clipped and reads == []
     assert all(row["content"] in serialized for row in rows if row["role"] == "tool")
     if count < 8:
@@ -234,27 +234,33 @@ def _wordy_model(monkeypatch, share):
     return inputs
 
 
-@pytest.mark.parametrize("count", [8, 14, 20, 26, 27, 40, 100])
+@pytest.mark.parametrize("count", [8, 27, 50, 60, 100, 200])
 @pytest.mark.parametrize("share", [0.4, 0.65, 0.9])
 def test_a_wordy_reply_is_still_accepted(make_engine, monkeypatch, count, share):
-    """Only the length of the reply counts here (the stand-in skips the other checks). The first level may refuse it; the
-    second level's limit, 2,000 tokens, lies below the smallest source that gets previews."""
+    """Only the length of the reply counts here (the stand-in skips the other checks). Where previews are shown, the
+    rows are longer than the second level may write."""
     engine = make_engine()
     inputs = _wordy_model(monkeypatch, share)
     summary, level, attempts = engine._summarize_leaf_chunk_with_rescue(_small_source(engine, count))[2:]
-    if count >= 27 or share < 0.9:  # a small source and a reply of 90%: the same input and verdict as without previews
+    if count >= 60 or share < 0.9:  # a small source and a reply of 90%: the same input and verdict as without previews
         assert summary and level in (1, 2) and attempts == 1 and len(inputs) == level
-    assert bool(_previews(inputs[0])) == (count >= 27)
+    assert bool(_previews(inputs[0])) == (count >= 60)
 
 
-def test_a_small_turn_with_a_wordy_model_still_compacts(make_engine, monkeypatch, caplog):
-    """14 saved results, a little over twice the no-call limit. With previews in the input the replies of both levels
-    were longer than the rows, and the turn ended without a summary."""
-    engine = make_engine()
-    engine.threshold_tokens = 2_000
-    view = _small_source(engine, 14) + [{"role": "user", "content": "Fresh" + " alpha beta gamma delta" * 220},
-                                        {"role": "assistant", "content": "Fresh reply"}]
-    inputs = _wordy_model(monkeypatch, 0.65)
+@pytest.mark.parametrize("count, share, options", [
+    (14, 0.65, {}), (26, 0.8, {}), (27, 0.8, {"summary_prompt_version": 2}),
+], ids=["over the no-call limit", "over the summary asked for", "prompt version 2"])
+def test_a_small_turn_with_a_wordy_model_still_compacts(make_engine, monkeypatch, caplog, count, share, options):
+    """With previews in the input the replies of both levels were as long as the rows, and the turn ended without a
+    summary. A text of 2,001 tokens can stand for rows of 1,983; prompt version 2 lets the second level write more."""
+    engine = make_engine(**options)
+    rows = _small_source(engine, count)
+    while count == 26 and count_tokens(engine._serialize_messages_with_clip(rows)[0]) <= 2_000:
+        rows[0]["content"] += " x"
+    view = rows + [{"role": "user", "content": "Fresh" + " alpha beta gamma delta" * 220},
+                   {"role": "assistant", "content": "Fresh reply"}]
+    engine.threshold_tokens = count_messages_tokens(rows) + 400
+    inputs = _wordy_model(monkeypatch, share)
     engine.ingest(view)
     run(engine, view, caplog)
     assert len(engine._dag.get_session_nodes("S")) == 1 and len(inputs) == 1
@@ -273,17 +279,17 @@ def test_no_standalone_placeholder_keeps_text_without_reading(make_engine, monke
 def test_turn_stops_reading_at_first_oversized_preview(make_engine, monkeypatch):
     engine = make_engine()
     short = "old, short result"
-    contents = [short, _large(1), _large(2)]
+    contents = [short, *map(_large, range(1, 5))]
     rows = [row for i, content in enumerate(contents)
-            for row in _group(i, _payload(engine, i, content=content)["placeholder"], user=" alpha" * 700)]
-    budget = 8 * sum(count_tokens(externalized_preview(content)) for content in [short, contents[2]])
-    assert count_tokens(externalized_preview(contents[1])) > count_tokens(externalized_preview(short))
+            for row in _group(i, _payload(engine, i, content=content)["placeholder"], user=" alpha" * 1_000)]
+    budget = 8 * (count_tokens(externalized_preview(short)) + 3 * count_tokens("\n" + externalized_preview(_large(4))))
+    assert budget > 4_000 and count_tokens(externalized_preview(_large(1))) > count_tokens(externalized_preview(short))
     calls = _record_reads(monkeypatch)
     turned, _ = engine._serialize_messages_with_clip(rows, budget_tokens=budget)
-    assert len(calls) == 2
-    assert [i for i, _ in _previews(turned)] == [2]
+    assert len(calls) == 4
+    assert [i for i, _ in _previews(turned)] == [2, 3, 4]
     background, _ = _serialize(engine, rows, saved=True, budget=budget)
-    assert [i for i, _ in _previews(background)] == [0, 2]
+    assert [i for i, _ in _previews(background)] == [0, 2, 3, 4]
 
 
 def test_saved_result_goes_through_redaction_before_sanitize(make_engine, monkeypatch):

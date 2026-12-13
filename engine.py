@@ -652,12 +652,10 @@ def _serialize_leaf_input(
         return "\n\n".join("".join(values[x] if isinstance(x, int) else x for x in part) for part in parts)
 
     def preview_room(values, left):
-        # A summary must be shorter than the rows it stands for. Rows no larger than the summary we ask for stay as
-        # they are (a small source may also be stored whole, #605, #722): a longer input could bring a longer reply.
-        # Elsewhere previews take at most half as much room as the rest.
+        # A summary must be shorter than the rows it stands for, and a longer input can bring a longer reply. So a source
+        # up to twice the summary we ask for stays as it is (up to twice the no-call limit it may be stored whole, #722).
         base = count_tokens(render(values))
-        small = max(2 * config.l3_truncate_tokens, _leaf_target_tokens_for(config, base))
-        return min(left, base // 2) if base > small else 0
+        return left if base > 2 * max(config.l3_truncate_tokens, _leaf_target_tokens_for(config, base)) else 0
 
     clipped_texts = clip_to_budget(
         texts, config.leaf_chunk_tokens if budget_tokens is None else budget_tokens, kinds,
