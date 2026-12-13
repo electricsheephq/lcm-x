@@ -216,13 +216,16 @@ def test_a_large_fixed_load_does_not_keep_the_merge_away(chat):
     assert areas[-1] <= areas[7], areas  # the old summaries do not pile up
 
 
-@pytest.mark.parametrize("merge_seconds", [16.0, 65.0])
-def test_a_pass_without_a_leaf_goes_to_the_merge(chat, merge_seconds):
-    """Every message that is left is recent, so no leaf can be made: the merge does not wait for one."""
+@pytest.mark.parametrize("merge_seconds, waiting", [(16.0, 0), (65.0, 0), (65.0, 1_000_000)])
+def test_a_pass_without_a_leaf_goes_to_the_merge(chat, monkeypatch, merge_seconds, waiting):
+    """No leaf can be made, because every message that is left is recent or, in the last case, for another reason
+    although much text waits: the merge does not wait for one."""
     c = chat(65.0)
     _take_turns(c)
     c.answer = lambda merge: (SUMMARY, merge_seconds if merge else 65.0)
     c.engine._config.fresh_tail_count = 10_000
+    if waiting:
+        monkeypatch.setattr(c.engine, "_raw_backlog_tokens", lambda messages: waiting)
     c.engine._foreground_estimates.merge_waited = ""
     far = c.engine.threshold_tokens + 10 * c.engine._config.leaf_chunk_tokens
     calls = c.compact(tokens=far)
