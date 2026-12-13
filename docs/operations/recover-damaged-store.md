@@ -1,12 +1,12 @@
 # Recover a damaged store
 
-Use this when the Hermes log or an LCM-X answer says `database disk image is malformed`, or when `/lcm doctor` shows an
-error on its `sqlite_integrity` line. Your agent's `lcm_doctor` tool makes the same check. For the `/lcm` commands, start
+Use this when the Hermes log or an LCM-X answer says `database disk image is malformed` or `file is not a database`, or
+when `/lcm doctor` shows an error on its `sqlite_integrity` line. Your agent's `lcm_doctor` tool makes the same check. For the `/lcm` commands, start
 Hermes with `LCM_ENABLE_SLASH_COMMAND=true`.
 
 **Is only a search index damaged?** Then the `sqlite_integrity` line starts with `fts5:`, or it is `ok` and only
-`messages_fts` or `nodes_fts` fails. Your messages are fine. `/lcm doctor repair apply` makes a backup and rebuilds the
-index; you do not need this page.
+`messages_fts` or `nodes_fts` fails. Then your messages are usually fine: `/lcm doctor repair apply` makes a backup and
+rebuilds the index. You need this page only if the doctor still reports the error after that.
 
 Hermes keeps its own history in `state.db`. That is another file, and a damaged LCM-X store does not touch it.
 
@@ -24,13 +24,15 @@ Now choose one of the two ways.
 
 ## 2a. With a recent backup
 
-This is the safest way. `/lcm backup` writes to `backups/lcm/` in your Hermes folder. Copy the newest file back and check
-it. The second command must print `ok`:
+This is the safest way. `/lcm backup` writes to `backups/lcm/` in your Hermes folder. (If your store is in another folder,
+give `cp` the full path.) Copy the newest file back and check it. The second command must print `ok`:
 
 ```bash
 cp backups/lcm/lcm-YYYYMMDD_HHMMSS.sqlite3 lcm.db
 sqlite3 lcm.db "PRAGMA integrity_check;"
 ```
+
+**Not `ok`?** A backup of a damaged store is damaged too. Try the next older one. If none is `ok`, go on with 2b.
 
 LCM-X then lacks what it stored after the backup. If a file with the same name and the ending `.records` lies beside the
 backup, copy it back too, as `lcm.db.records`.
@@ -58,14 +60,22 @@ DELETE FROM lcm_chunk_meta WHERE NOT EXISTS (SELECT 1 FROM lcm_chunk_vectors v
 DELETE FROM lcm_embedding_meta WHERE NOT EXISTS (SELECT 1 FROM lcm_embedding_vectors v
   WHERE v.embedded_id = lcm_embedding_meta.embedded_id AND v.identity_hash = lcm_embedding_meta.identity_hash);
 PRAGMA integrity_check;
-SELECT count(*) || ' messages' FROM messages;
+SELECT count(*) || ' messages, the newest has number ' || coalesce(max(store_id), 0) FROM messages;
+SELECT count(*) || ' rows without a table' FROM lost_and_found;
 SQL
 ```
 
-- `no such table` for a name that starts with `lcm_` only means that you do not use that kind of embeddings.
-- The last two lines must be `ok` and a number of messages that fits your store.
-- **Stop if you see `no such table: messages`, or `0 messages`.** The recovery did not work, although the line above can
-  still say `ok`. Your files in `damaged` are unchanged.
+- `no such table` for a name that starts with `lcm_` only means that you do not use that kind of embeddings. For
+  `lost_and_found` it is good news: nothing was left over.
+- The check must say `ok`.
+- LCM-X numbers its messages. So there should be nearly as many messages as the number of the newest one; messages that were
+  deleted leave a gap.
+- **Stop if there are far fewer messages than that number, or none, or if you see `no such table: messages`,** although the
+  check says `ok`. The missing messages are then probably among the rows without a table: SQLite found them, but no longer
+  knows where they belong. Do not use this store. Keep the folder `damaged`, whose files are unchanged, and write to us in
+  [#3534](https://github.com/electricsheephq/lcm-x/issues/3534): they can usually be brought back.
+- **Nothing but `file is not a database`?** Then the beginning of the file is gone, and `.recover` cannot read it. Write to
+  us as well.
 
 If it worked, put the recovered store in place:
 

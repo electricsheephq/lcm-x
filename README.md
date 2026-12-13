@@ -1387,7 +1387,7 @@ view while an ignored or stateless side channel is bound. Before the first
 normal message constructs an agent, or in a genuinely sessionless process,
 `session_id: (unbound)` and `threshold_tokens: (uninitialized)` remain expected.
 
-### `database disk image is malformed`
+### `database disk image is malformed` or `file is not a database`
 
 The store is damaged. Stop every Hermes process and follow
 [Recover a damaged store](docs/operations/recover-damaged-store.md).

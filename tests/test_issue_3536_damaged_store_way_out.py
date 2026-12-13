@@ -83,7 +83,7 @@ def _command(plugin, engine: LCMEngine):
 
 
 @pytest.mark.parametrize("command", ["doctor", "status", "", "backup"])
-def test_a_command_on_an_unreadable_store_names_the_way_out(plugin, tmp_path, command):
+def test_a_command_on_an_unreadable_store_names_the_way_out(plugin, tmp_path, caplog, command):
     _unreadable(_store(tmp_path / "lcm.db"))
     engine = _engine(tmp_path / "lcm.db")
     try:
@@ -91,10 +91,11 @@ def test_a_command_on_an_unreadable_store_names_the_way_out(plugin, tmp_path, co
     finally:
         engine.shutdown()
     assert "malformed" in answer and str(tmp_path / "lcm.db") in answer and NAME in answer, answer
+    assert "LCM-X cannot read its store" in caplog.text  # the page sends the user to the log
 
 
 @pytest.mark.parametrize("tool", ["lcm_doctor", "lcm_grep"])
-def test_a_tool_on_an_unreadable_store_names_the_way_out(tmp_path, tool):
+def test_a_tool_on_an_unreadable_store_names_the_way_out(tmp_path, caplog, tool):
     _unreadable(_store(tmp_path / "lcm.db"))
     engine = _engine(tmp_path / "lcm.db")
     try:
@@ -102,6 +103,7 @@ def test_a_tool_on_an_unreadable_store_names_the_way_out(tmp_path, tool):
     finally:
         engine.shutdown()
     assert "malformed" in answer and NAME in answer, answer
+    assert "LCM-X cannot read its store" in caplog.text
 
 
 def test_other_database_errors_still_raise(plugin, tmp_path, monkeypatch):
@@ -135,8 +137,10 @@ def test_the_doctor_lists_the_damage_as_an_issue(plugin, tmp_path):
 ])
 def test_a_damaged_search_index_needs_only_the_repair(detail, expected):
     """Newer SQLite versions report a damaged search index in the integrity check too, after all tables."""
-    guidance = doctor_guidance_for_check({"check": "database_integrity", "status": "fail", "detail": detail})
-    assert expected in guidance["operator_action"], guidance
+    for check in ({"check": "database_integrity", "detail": detail}, {"check": "sqlite_storage", "detail": {"quick_check": detail}}):
+        guidance = doctor_guidance_for_check({"status": "fail", **check})
+        assert expected in guidance["operator_action"], guidance
+        assert (NAME in guidance["operator_action"]) == (expected == NAME), guidance
 
 
 def test_the_pages_statements_rebuild_what_the_recovery_leaves_open(tmp_path):
@@ -156,11 +160,13 @@ def test_the_pages_statements_rebuild_what_the_recovery_leaves_open(tmp_path):
     conn.execute("INSERT INTO messages_fts(messages_fts) VALUES('delete-all')")
     found = "SELECT count(*) FROM messages_fts WHERE messages_fts MATCH 'garden'"
     assert conn.execute(found).fetchone()[0] == 0
+    conn.execute("CREATE TABLE lost_and_found(rootpgno, pgno, nfield, id, c0)")  # .recover makes it when something is left over
+    conn.execute("INSERT INTO lost_and_found VALUES(1, 1, 1, 1, 'x')")
 
     statements = re.search(r"<<'SQL'\n(.*?)^SQL$", PAGE.read_text(), re.S | re.M).group(1)
     results = [conn.execute(one).fetchall() for one in statements.split(";\n") if one.strip()]
 
-    assert results[-2:] == [[("ok",)], [("5 messages",)]]
+    assert results[-3:] == [[("ok",)], [("5 messages, the newest has number 5",)], [("1 rows without a table",)]]
     assert conn.execute(found).fetchone()[0] == 5
     for table in ("lcm_chunk_meta", "lcm_embedding_meta"):
         assert conn.execute(f"SELECT count(*) FROM {table}").fetchone()[0] == 1

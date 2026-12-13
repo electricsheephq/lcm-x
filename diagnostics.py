@@ -27,6 +27,9 @@ def _is_damage(exc: BaseException) -> bool:
     return name.startswith("SQLITE_CORRUPT") or name == "SQLITE_NOTADB"
 
 
+DAMAGED_INDEX_STEP = "only a search index is damaged; `/lcm doctor repair apply` makes a backup and rebuilds it"
+
+
 def damaged_store_step() -> str:
     page = plugin_docs_url("docs/operations/recover-damaged-store.md", _plugin_metadata()["version"])
     return f"the user stops every Hermes process, then follows {page}"
@@ -39,6 +42,7 @@ def damaged_store_answer(engine: Any, exc: DatabaseError) -> str | None:
     """
     if not _is_damage(exc):
         return None
+    logger.warning("LCM-X cannot read its store %s: %s", engine._db_path, exc)
     return (f"LCM-X cannot read its store: {exc}\ndatabase_path: {engine._db_path}\n"
             f"next step: {damaged_store_step()}")
 
@@ -170,7 +174,7 @@ def doctor_guidance_for_check(check: dict[str, Any]) -> dict[str, Any] | None:
         if "long-lived connection; unconfirmed" in str(detail):
             command = "rerun on a fresh connection or after a restart; restore only if that check also fails"
         elif str(detail).startswith("fts5:"):  # SQLite checks the search indexes last: the tables themselves are fine
-            command = "only a search index is damaged; `/lcm doctor repair apply` makes a backup and rebuilds it"
+            command = DAMAGED_INDEX_STEP
         else:
             command = damaged_store_step()
     elif name == "schema_core_tables":
@@ -190,10 +194,13 @@ def doctor_guidance_for_check(check: dict[str, Any]) -> dict[str, Any] | None:
         warning_only = True
         rationale = "the linked SQLite version can lose whole recently committed transactions in WAL mode with several connections"
     elif name == "sqlite_storage":
-        command = ("rerun on a fresh connection or after a restart; restore only if that check also fails"
-                   if "long-lived connection; unconfirmed" in str(detail) else
-                   "inspect journal/quick_check output and database/WAL size; if SQLite reports corruption, "
-                   + damaged_store_step())
+        if "long-lived connection; unconfirmed" in str(detail):
+            command = "rerun on a fresh connection or after a restart; restore only if that check also fails"
+        elif isinstance(detail, dict) and str(detail.get("quick_check")).startswith("fts5:"):
+            command = DAMAGED_INDEX_STEP
+        else:
+            command = ("inspect journal/quick_check output and database/WAL size; if SQLite reports corruption, "
+                       + damaged_store_step())
     elif name == "payload_storage":
         missing_refs = 0
         heartbeat_rows = 0
