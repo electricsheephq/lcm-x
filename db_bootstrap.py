@@ -14,6 +14,7 @@ import os
 import re
 import shutil
 import sqlite3
+import sys
 import threading
 import time
 import uuid
@@ -26,6 +27,7 @@ from .schema_families import SchemaFinding
 
 logger = logging.getLogger(__name__)
 _wal_reset_warned = False  # no lock: a rare duplicate warning beats a lock a forked child could inherit held
+_stores_on_host_list: set[tuple[int, str]] = set()  # no lock either: an entry made twice does no harm
 SQLITE_WAL_RESET_ACTION = (
     "Upgrade to a Python whose SQLite is 3.51.3 or newer "
     "(or 3.50.7+ on the 3.50 branch, 3.44.6+ on the 3.44 branch)."
@@ -204,6 +206,42 @@ def _wal_holds(wal: str, pages: int) -> bool:
         file.seek(32 + (pages - 1) * (24 + int.from_bytes(header[8:12], "big")))
         page = file.read(24)
     return len(page) == 24 and page[8:16] == header[16:24]
+
+
+def put_store_on_host_list(path: str) -> None:
+    """Enter this store in Hermes' list of databases that are open in its process, once per process (#3534).
+
+    SQLite's locks on a file belong to the whole process. When any code in it opens the file directly and closes it
+    again, they are all gone, and SQLite does not notice: another process can write at the same time, and the store is
+    damaged. Hermes reads files in this process for ``@folder:``, ``@file:`` and its file browser, but leaves the files
+    of a database on this list alone.
+
+    The entry stays until the process ends. One entry too many costs the user a message, one too few can cost the store.
+    A thread makes it: Hermes holds the list's lock while it reads a file, and opening a store must not wait for that.
+    When it fails, the next opening tries again.
+    """
+    entry = (os.getpid(), path)  # a forked process has the parent's entries, but not its threads
+    if entry in _stores_on_host_list or "hermes_cli" not in sys.modules or not os.path.isfile(path):
+        return
+    _stores_on_host_list.add(entry)
+
+    def failed(exc: Exception) -> None:
+        _stores_on_host_list.discard(entry)
+        logger.debug("LCM store is not on Hermes' list of open databases: %s", exc)
+
+    def enter() -> None:
+        try:
+            from hermes_cli.sqlite_safe_read import track_connection
+
+            track_connection(path)
+        except Exception as exc:
+            if not (isinstance(exc, ModuleNotFoundError) and exc.name == "hermes_cli.sqlite_safe_read"):
+                failed(exc)  # an older Hermes without the list gets none while it runs
+
+    try:
+        threading.Thread(target=enter, name="lcm-host-list", daemon=True).start()
+    except RuntimeError as exc:  # no thread left, or the process is ending
+        failed(exc)
 
 
 def writer_connection(database: str, **kwargs) -> sqlite3.Connection:

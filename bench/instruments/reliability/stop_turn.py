@@ -34,10 +34,11 @@ def phase(run, first):
     from . import acp_driver as AD
     from .process_cell import graceful_exit
     run.first = first
-    run.proc = AD.AcpProcess(run.argv(), run.env(), run.work, run.d / f"host-{run.phase}.stderr")
     done, worker = threading.Event(), None
+    initialized = False
     try:
-        run.proc.initialize(run.budget())
+        run.initialize_host()
+        initialized = True
         if run.phase == "A":
             run.sid = run.proc.new_session(run.files, run.budget())
             run.turn(0)  # A completed prefix proves ownership before the stopped turn.
@@ -68,10 +69,11 @@ def phase(run, first):
         done.set()
         if worker:
             worker.join(2)
-        rc = run.proc.close()
-        run.event(event="host_exit", returncode=rc, killed=run.proc.killed)
-        if not graceful_exit(rc, run.proc.killed, run.proc.sent_term):
-            raise AD.DriverError("stop cell host did not exit gracefully")
+        if run.proc is not None:
+            rc = run.proc.close()
+            run.event(event="host_exit", returncode=rc, killed=run.proc.killed)
+            if initialized and not graceful_exit(rc, run.proc.killed, run.proc.sent_term):
+                raise AD.DriverError("stop cell host did not exit gracefully")
         if run.phase == "A" and (run.d / "stop-immediate.json").exists():
             snapshot(run, "end")
 
