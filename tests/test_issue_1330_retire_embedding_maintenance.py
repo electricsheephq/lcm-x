@@ -398,21 +398,32 @@ def test_quiesce_bounds_wait_drops_pending_and_closes(scheduler, caplog, short_p
     assert not pending_ran.is_set()
 
 
-def test_shutdown_retires_before_closing_stores(make_engine, monkeypatch):
+def test_shutdown_retires_before_closing_stores(make_engine, scheduler, monkeypatch):
     active, started, release = threading.Event(), threading.Event(), threading.Event()
 
     def run(*_args, **_kwargs):
         active.set()
         started.set()
         try:
-            release.wait(0.3)
+            release.wait(60)
         finally:
             active.clear()
 
     monkeypatch.setattr(engine_mod, "run_incremental_embedding_pass", run)
+    monkeypatch.setattr(engine_mod, "_EMBEDDING_RETIRE_TIMEOUT_S", 30.0)
     engine = make_engine()
     active_at_close = []
     close = engine._store.close
+    wait = scheduler._condition.wait
+    shutdown_thread = threading.current_thread()
+    waited = threading.Event()
+
+    def release_on_retire_wait(timeout=None):
+        if threading.current_thread() is shutdown_thread:
+            assert active.is_set()
+            waited.set()
+            release.set()
+        return wait(timeout)
 
     def close_store():
         active_at_close.append(active.is_set())
@@ -421,11 +432,13 @@ def test_shutdown_retires_before_closing_stores(make_engine, monkeypatch):
     monkeypatch.setattr(engine._store, "close", close_store)
     try:
         _bind(engine)
-        assert started.wait(5)
+        assert started.wait(30)
+        monkeypatch.setattr(scheduler._condition, "wait", release_on_retire_wait)
         before = time.monotonic()
         engine.shutdown()
-        assert 0.2 <= time.monotonic() - before < 2.5
         assert active_at_close == [False]
+        assert waited.is_set(), "shutdown did not wait for the active embedding pass"
+        assert time.monotonic() - before < 15  # half the retire timeout: the wait ended because the pass ended
         assert not active.is_set()
         assert engine.drain_embedding_maintenance(timeout=0)
     finally:
