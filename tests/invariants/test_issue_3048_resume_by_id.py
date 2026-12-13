@@ -16,6 +16,7 @@ from hermes_lcm.dag import SummaryNode
 from hermes_lcm.emission_projection import _emission_identity
 from hermes_lcm.externalize import is_externalized_placeholder
 from hermes_lcm.host_uid import _UID_RECOGNITION
+from hermes_lcm.lifecycle_state import LifecyclePublicationConflictError
 from hermes_lcm.message_analysis import _merge_adjacent_assistant_messages
 from hermes_lcm.summary_prefix import _summary_part_text
 from hermes_lcm.tokens import count_messages_tokens
@@ -651,6 +652,56 @@ def test_unproven_list_after_a_new_summary(scenario, monkeypatch, proof):
         engine.shutdown()
 
 
+@pytest.mark.parametrize("fault,proven", [
+    pytest.param(sqlite3.OperationalError("database is locked"), True, id="locked"),
+    pytest.param(LifecyclePublicationConflictError("synthetic"), True, id="conflict"),
+    pytest.param(sqlite3.OperationalError("database is locked"), False, id="locked-not-proven"),
+])
+def test_next_summary_that_cannot_be_saved(scenario, monkeypatch, fault, proven):
+    """One summary is shown, the next was lost, and an earlier fit took some of its messages out of the list. The pass
+    that cannot save a third one still shows the lost one, as today. Without the proof the host keeps its list."""
+    _, engine = scenario("not-saved")
+    try:
+        view = _view(11)[:-3]
+        engine._config.leaf_chunk_tokens = 700
+        engine.ingest(deepcopy(view[:16]))
+        first = _compress(engine, view[:17], force=True)
+        engine.note_turn_complete()
+        engine._config.leaf_chunk_tokens = SETTINGS["leaf_chunk_tokens"]
+        old, lost, _ = _interrupt(engine, first + view[17:], "text")
+        shown, cut = visible_nodes(engine, old), {row["message_uid"] for row in view[16:28]}
+        old = [*(row for row in old if row.get("message_uid") not in cut), *_view(40)[44:]]
+        assert len(shown) == 1 and lost not in shown and _check(engine, old)
+        failed = []
+
+        def fail(*args, **kwargs):
+            failed.append(1)
+            raise fault
+
+        with monkeypatch.context() as patch:
+            patch.setattr(engine, "_publish_leaf_node", fail)
+            if not proven:
+                patch.setattr(engine._dag, "source_message_ids", lambda *args, **kwargs: [])
+            result = _retry(engine, old)
+        assert failed and engine._last_compression_status == "error"
+        if not proven:
+            assert [row.get("message_uid") for row in result] == [row.get("message_uid") for row in old]
+            assert (engine._ingest_cursor, engine._compress_host_rows_consumed) == (len(result), 0)
+            return
+        assert visible_nodes(engine, result) == [*shown, lost]
+        assert_visible(engine, result)
+        assert not _eligible_uids(engine, result)
+        stored = _rows(engine)
+        engine.note_turn_complete()
+        engine._no_progress_hold = None
+        recovered = _retry(engine, result)
+        assert engine._last_compression_status == "compacted" and _rows(engine) == stored
+        assert visible_nodes(engine, recovered)[:2] == [*shown, lost] and len(visible_nodes(engine, recovered)) > 2
+        assert_visible(engine, recovered)
+    finally:
+        engine.shutdown()
+
+
 def test_fallback_does_not_spend_resume_attempts(scenario, monkeypatch):
     _, engine = scenario("fallback-attempts")
     try:
@@ -1057,9 +1108,10 @@ def test_shown_summary_ignores_quotes(scenario, monkeypatch, head):
         assert outcomes["repair"] == outcomes["base"]
 
 
-def test_resume_behind_an_old_summary_that_fills_a_chunk(scenario, monkeypatch):
-    """#3248: an old summary at the head can fill a chunk by itself, and a pass that skips it keeps the host's list. A
-    resumed pass does not meet it: the head leaves the list with the covered rows and is shown again once."""
+@pytest.mark.parametrize("resumes", [False, True], ids=["today", "resumed"])
+def test_resume_behind_old_summaries_larger_than_a_chunk(scenario, monkeypatch, resumes):
+    """Two old summaries fill the head of the list and a third was lost. Today the pass cannot save the next one and the
+    lost one stays out of the list; a resumed pass shows all three once."""
     _, engine = scenario("old-head")
     try:
         view = _view(14)
@@ -1088,11 +1140,12 @@ def test_resume_behind_an_old_summary_that_fills_a_chunk(scenario, monkeypatch):
         saved = [head, *view[16:]]
         covered = _check(engine, saved)
         assert covered
-        skipped = []
-        with monkeypatch.context() as patch:
-            patch.setattr(engine, "_skip_unprojected_summary_head", lambda row: skipped.append(row) or False)
-            result = _retry(engine, saved)
-        assert not skipped
+        if not resumes:
+            monkeypatch.setattr(engine, "_interrupted_commit", lambda *_: set())
+        result = _retry(engine, saved)
+        if not resumes:
+            assert (engine._last_compression_status, visible_nodes(engine, result)) == ("error", [1, 2])
+            return
         assert engine._last_compression_status == "compacted", engine._last_compression_noop_reason
         assert covered.isdisjoint(row.get("message_uid") for row in result)
         assert Counter(visible_nodes(engine, result)) == Counter({1: 1, 2: 1, 3: 1})

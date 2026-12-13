@@ -318,8 +318,9 @@ def test_helper_matches_unset_replay_on_entry_to_no_leaf_exit(tmp_path, monkeypa
         with _closing(_engine(tmp_path / mode)) as engine:
             view, _ = _reassembly_input(engine, monkeypatch, shape, resumed=resumed)
             captured, _ = _observe_replay_exit(engine, monkeypatch)
-            # #3048: the plain double list without exact replay uses IDs in both modes.
-            _compress(engine, view, on=mode == "on" or not resumed)
+            if mode == "unset":  # #3048 resumes the plain list by id; this arm is the replay without that
+                monkeypatch.setattr(engine, "_interrupted_commit", lambda *_: set())
+            _compress(engine, view, on=mode == "on")
             [entries[mode]] = captured
             progress[mode] = engine._no_progress_proof_complete
             if mode == "unset" and shape == "carrier":
@@ -331,10 +332,6 @@ def test_helper_matches_unset_replay_on_entry_to_no_leaf_exit(tmp_path, monkeypa
                 ]
 
     base = entries["unset"]
-    if not resumed:
-        assert base["trimmed"] == entries["on"]["trimmed"] is True
-        assert base["working"] == entries["on"]["working"]
-        (base["working"], base["dropped"], base["resumed"], base["ahead"]) = base["legacy"]
     working, dropped, resumed_prefix, ahead = entries["on"]["legacy"]
     assert [row["content"] for row in working] == [row["content"] for row in base["working"]]
     if shape == "carrier":

@@ -1167,13 +1167,7 @@ class CompactionMixin:
             if scope is not None and scope.matches_binding():
                 restore_trimmed = False
                 if budget.leaves:
-                    try:
-                        guarded = self._guard_uid_covered_drop(result)
-                    except Exception:
-                        if not self._uid_resuming():
-                            raise
-                        logger.debug("LCM interrupted commit proof failed", exc_info=True)
-                        guarded = scope.before
+                    guarded = self._prove_uid_drop(result, scope.before)
                     restore_trimmed = scope.uid_trimmed and guarded is not result
                     if restore_trimmed:
                         guarded_restore = guarded
@@ -1182,7 +1176,8 @@ class CompactionMixin:
                         return caller_messages
                 # The stub-first fallback assembles from pre-trim rows, as the ratio-0 immediate exit does.
                 elif scope.uid_trimmed and result is not messages and not self._stub_first_exit_now:
-                    restore_trimmed = True
+                    # A resumed pass whose next leaf could not be saved still shows the adopted summaries, as today.
+                    restore_trimmed = not self._uid_resuming() or self._prove_uid_drop(result, None) is not result
                 if restore_trimmed:
                     result = self._sanitize_active_context_messages(
                         scope.before,
@@ -4267,12 +4262,21 @@ class CompactionMixin:
                 return False
         return True
 
+    def _prove_uid_drop(self, result, unproven):
+        """The list the proof allows; in a resumed pass ``unproven`` when the proof itself fails."""
+        try:
+            return self._guard_uid_covered_drop(result)
+        except Exception:
+            if not self._uid_resuming():
+                raise
+            logger.debug("LCM interrupted commit proof failed", exc_info=True)
+            return unproven
+
     def _uid_resume_trimmed(self, state: _CompressionState) -> bool:
         """Whether this pass took covered rows out by id to adopt an interrupted commit."""
         scope = _UID_DROP_INPUT.get()
         return (self._uid_resuming() and scope is not None and scope.owner is self and scope.uid_trimmed
                 and scope.matches_binding() and not state.force_overflow
-                and not (state.window_reset is not None and state.window_reset.masked)
                 and any(by_id for _, by_id, _ in scope.removed.values()))
 
     def _finish_without_leaf(
@@ -4421,13 +4425,7 @@ class CompactionMixin:
                     self._ingest_cursor = len(sanitized_messages)
             if uid_base:
                 if not kept_host_view:
-                    try:
-                        guarded = self._guard_uid_covered_drop(sanitized_messages)
-                    except Exception:
-                        if not resume_uid:
-                            raise
-                        logger.debug("LCM interrupted commit proof failed", exc_info=True)
-                        guarded = None
+                    guarded = self._prove_uid_drop(sanitized_messages, None)
                     # The assembly cap cannot drop uncovered tail rows in a no-leaf pass.
                     tail_uids = {uid for row in state.working_messages[leading_anchor_count:]
                                  if isinstance(uid := row.get("message_uid"), str) and uid}
