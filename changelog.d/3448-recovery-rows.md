@@ -1,0 +1,1 @@
+- Fix: If a request is too large and summarization fails during a long turn, LCM-X can remove the oldest finished tool steps from the prompt to keep the turn going, while those steps stay stored and searchable.

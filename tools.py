@@ -42,6 +42,8 @@ from .embedding_provider import (
     resolve_provider,
 )
 from .diagnostics import (
+    DAMAGED_STORE,
+    damaged_store_answer,
     fresh_sqlite_check,
     _has_lifecycle_fragmentation,
     _state_db_path_for_engine,
@@ -1572,7 +1574,7 @@ def _lcm_grep_full_text(args: Dict[str, Any], **kwargs) -> str:
             # here previously reported coverage.fts='ok' with zero hits --
             # on an FTS-only install that made a crashed search arm
             # indistinguishable from an empty corpus (#256).
-            message_search_error = str(exc) or type(exc).__name__
+            message_search_error = damaged_store_answer(engine, exc) or str(exc) or type(exc).__name__
             logger.warning("Message search failed: %s", exc)
 
     # Summary-node search is intentionally current-session only. Cross-session
@@ -1604,7 +1606,7 @@ def _lcm_grep_full_text(args: Dict[str, Any], **kwargs) -> str:
                     continue
                 results.append(_shape_summary_hit(node))
         except Exception as exc:
-            summary_search_error = str(exc) or type(exc).__name__
+            summary_search_error = damaged_store_answer(engine, exc) or str(exc) or type(exc).__name__
             logger.warning("Node search failed: %s", exc)
 
     if reader_default_payloads and len(results) >= limit:
@@ -2140,7 +2142,7 @@ def _lcm_grep_full_text_with_deadline(
         )
     except Exception as exc:
         return {
-            "error": f"full-text fallback failed: {exc}",
+            "error": f"full-text fallback failed: {damaged_store_answer(engine, exc) or exc}",
             "mode": str(args.get("mode") or "semantic").lower(),
         }
 
@@ -5428,6 +5430,8 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
                 degraded_reasons.append(_LCM_RECALL_FTS_CAPPED_REASON)
             else:
                 degraded_reasons.append("full-text arm unavailable")
+                if DAMAGED_STORE in str(fts_error.get("error")):
+                    degraded_reasons.append(fts_error["error"])
                 timed_out = timed_out or bool(fts_error.get("timeout"))
         else:
             served_fts_index = getattr(hits, "fts_index", "plain")

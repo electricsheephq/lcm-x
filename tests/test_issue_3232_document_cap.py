@@ -49,6 +49,10 @@ def _indexed(documents):
     return [[next(pairs) for _ in document] for document in documents]
 
 
+# The whole operation gets 3 seconds by default; a slow CI machine needs longer for 1,000 chunks.
+_OWN_TIME = 120.0
+
+
 class _VoyageTransport:
     def __init__(self, texts, *, reject=lambda _inputs: False):
         self.vectors = {text: (float(i + 1), 1.0) for i, text in enumerate(texts)}
@@ -115,7 +119,7 @@ def test_provider_respects_document_cap_without_rejection():
     documents = [_long_chunks(), *[[f"Short message {i}"] for i in range(50)]]
     texts = [text for doc in documents for text in doc]
     transport = _VoyageTransport(texts)
-    provider = VoyageProvider(_MODEL, transport=transport)
+    provider = VoyageProvider(_MODEL, transport=transport, timeout=_OWN_TIME)
 
     batches = list(provider.embed_chunk_group_batches(_indexed(documents)))
 
@@ -129,7 +133,7 @@ def test_provider_splits_400_and_surfaces_the_terminal_rejection():
     documents = [["a", "poison", "b"], ["c"], ["d", "e"]]
     texts = [text for doc in documents for text in doc]
     transport = _VoyageTransport(texts, reject=_contains_poison)
-    provider = VoyageProvider(_MODEL, transport=transport)
+    provider = VoyageProvider(_MODEL, transport=transport, timeout=_OWN_TIME)
     provider.breaker.record_failure()
     dispatched = []
     accepted = []
@@ -205,7 +209,7 @@ def test_provider_isolates_bad_chunks_within_rejection_budget(
     transport = _VoyageTransport(
         texts, reject=lambda inputs: any(not bad_texts.isdisjoint(doc) for doc in inputs),
     )
-    provider = VoyageProvider(_MODEL, transport=transport)
+    provider = VoyageProvider(_MODEL, transport=transport, timeout=_OWN_TIME)
     record_failure = Mock(wraps=provider.breaker.record_failure)
     monkeypatch.setattr(provider.breaker, "record_failure", record_failure)
     accepted = []
@@ -232,7 +236,7 @@ def test_provider_isolates_bad_chunks_within_rejection_budget(
 def test_provider_caps_persistent_400s_and_records_one_breaker_failure(monkeypatch, chunk_count):
     texts = [f"chunk {index}" for index in range(chunk_count)]
     transport = _VoyageTransport(texts, reject=lambda _inputs: True)
-    provider = VoyageProvider(_MODEL, transport=transport)
+    provider = VoyageProvider(_MODEL, transport=transport, timeout=_OWN_TIME)
     record_failure = Mock(wraps=provider.breaker.record_failure)
     monkeypatch.setattr(provider.breaker, "record_failure", record_failure)
     accepted = []
@@ -258,7 +262,7 @@ def test_provider_counts_each_fully_rejected_request_once(
     texts = [f"chunk {index}" for index in range(chunk_count)]
     documents = _indexed([texts] if grouped else [[text] for text in texts])
     transport = _VoyageTransport(texts, reject=lambda _inputs: True)
-    provider = VoyageProvider(_MODEL, transport=transport)
+    provider = VoyageProvider(_MODEL, transport=transport, timeout=_OWN_TIME)
     record_failure = Mock(wraps=provider.breaker.record_failure)
     monkeypatch.setattr(provider.breaker, "record_failure", record_failure)
     callbacks = ChunkDispatchCallbacks(Mock(), Mock()) if with_callbacks else None
@@ -294,7 +298,7 @@ def test_one_bad_chunk_does_not_count_as_a_breaker_failure(monkeypatch, chunk_co
     bad_index = {"first": 0, "middle": chunk_count // 2, "last": chunk_count - 1}[position]
     texts[bad_index] = "poison"
     transport = _VoyageTransport(texts, reject=_contains_poison)
-    provider = VoyageProvider(_MODEL, transport=transport)
+    provider = VoyageProvider(_MODEL, transport=transport, timeout=_OWN_TIME)
     provider.breaker.record_failure()
     record_failure = Mock(wraps=provider.breaker.record_failure)
     monkeypatch.setattr(provider.breaker, "record_failure", record_failure)
@@ -315,7 +319,7 @@ def test_spending_budget_after_acceptance_does_not_count_as_a_breaker_failure(mo
     transport = _VoyageTransport(
         texts, reject=lambda inputs: any(not rejected.isdisjoint(group) for group in inputs),
     )
-    provider = VoyageProvider(_MODEL, transport=transport)
+    provider = VoyageProvider(_MODEL, transport=transport, timeout=_OWN_TIME)
     provider.breaker.record_failure()
     record_failure = Mock(wraps=provider.breaker.record_failure)
     monkeypatch.setattr(provider.breaker, "record_failure", record_failure)
@@ -336,7 +340,7 @@ def test_interrupted_rejection_tree_does_not_count_as_a_breaker_failure(monkeypa
     monkeypatch.setattr(embedding_provider, "time", SimpleNamespace(monotonic=lambda: now))
     texts = ["a", "b"]
     transport = _VoyageTransport(texts, reject=lambda inputs: sum(map(len, inputs)) == 2)
-    provider = VoyageProvider(_MODEL, transport=transport)
+    provider = VoyageProvider(_MODEL, transport=transport, timeout=_OWN_TIME)
     provider.breaker.record_failure()
     record_failure = Mock(wraps=provider.breaker.record_failure)
     monkeypatch.setattr(provider.breaker, "record_failure", record_failure)
@@ -441,7 +445,7 @@ def _runner(
     if use_real_resolver:
         monkeypatch.setattr(embedding_provider, "_default_http_transport", transport)
     else:
-        provider = VoyageProvider(_MODEL, transport=transport, timeout=15.0)
+        provider = VoyageProvider(_MODEL, transport=transport, timeout=_OWN_TIME)
         monkeypatch.setattr(command, "resolve_provider", lambda *_args, **_kwargs: provider)
     return engine, chunks, transport
 

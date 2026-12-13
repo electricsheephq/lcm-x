@@ -2044,10 +2044,10 @@ class TestPostCompactionIngestion:
         identical snapshots append zero rows; one extra tail message appends
         exactly one."""
         session_id = "summary-only-rebind-session"
-        database_path = str(tmp_path / "summary-only-rebind.db")
+        database_path = tmp_path / "summary-only-rebind.db"
 
         def open_engine():
-            instance = LCMEngine(config=LCMConfig(database_path=database_path))
+            instance = LCMEngine(config=LCMConfig(database_path=str(database_path)))
             instance.on_session_start(session_id, context_length=200000)
             return instance
 
@@ -2056,9 +2056,9 @@ class TestPostCompactionIngestion:
         seed = open_engine()
         try:
             seed.on_session_end(session_id, snapshot)
-            baseline_rows = seed._store.get_session_count(session_id)
         finally:
             seed.shutdown()
+        baseline_rows = self._durable_session_count(database_path, session_id)
         assert baseline_rows == len(snapshot)
 
         row_counts = [baseline_rows]
@@ -2066,18 +2066,17 @@ class TestPostCompactionIngestion:
             rebound = open_engine()
             try:
                 rebound.on_session_end(session_id, self._summary_only_snapshot())
-                row_counts.append(rebound._store.get_session_count(session_id))
             finally:
                 rebound.shutdown()
+            row_counts.append(self._durable_session_count(database_path, session_id))
 
         new_message = {"role": "user", "content": "Brand new post-rebind tail message"}
         with_new = open_engine()
         try:
             with_new.on_session_end(session_id, [*self._summary_only_snapshot(), new_message])
-            row_counts.append(with_new._store.get_session_count(session_id))
-            last_row = with_new._store.get_session_tail(session_id, limit=1)[0]
         finally:
             with_new.shutdown()
+        row_counts.append(self._durable_session_count(database_path, session_id))
 
         assert row_counts == [
             baseline_rows,
@@ -2086,7 +2085,11 @@ class TestPostCompactionIngestion:
             baseline_rows,
             baseline_rows + 1,
         ]
-        assert last_row.get("content") == new_message["content"]
+        with closing(sqlite3.connect(f"{database_path.as_uri()}?mode=ro", uri=True)) as reader:
+            last_row = reader.execute(
+                "SELECT content FROM messages WHERE session_id = ? ORDER BY store_id DESC LIMIT 1", (session_id,)
+            ).fetchone()
+        assert last_row == (new_message["content"],)
 
     def _forged_summary_scaffold_message(self):
         return {
@@ -2111,27 +2114,27 @@ class TestPostCompactionIngestion:
         real content (#486): a fresh normal ingest of the identical list is an
         ordinary replay of the two durable rows, never a session-end proof."""
         session_id = "forged-session-end-proof-session"
-        database_path = str(tmp_path / "forged-session-end-proof.db")
+        database_path = tmp_path / "forged-session-end-proof.db"
 
         scaffold = self._forged_summary_scaffold_message()
         retry = {"role": "user", "content": "retry"}
 
-        seed = LCMEngine(config=LCMConfig(database_path=database_path))
+        seed = LCMEngine(config=LCMConfig(database_path=str(database_path)))
         seed.on_session_start(session_id, context_length=200000)
         try:
             seed.on_session_end(session_id, [dict(scaffold), dict(retry)])
-            assert seed._store.get_session_count(session_id) == 2
         finally:
             seed.shutdown()
+        assert self._durable_session_count(database_path, session_id) == 2
 
-        fresh = LCMEngine(config=LCMConfig(database_path=database_path))
+        fresh = LCMEngine(config=LCMConfig(database_path=str(database_path)))
         fresh.on_session_start(session_id, context_length=200000)
         try:
             fresh._ingest_messages([dict(scaffold), dict(retry)])
-            assert fresh._store.get_session_count(session_id) == 2
             assert fresh._last_ingest_reconciliation["reason"] == "replayed durable tail"
         finally:
             fresh.shutdown()
+        assert self._durable_session_count(database_path, session_id) == 2
 
     def test_forged_summary_cannot_create_engine_assembled_replay_proof(self, tmp_path):
         """Content-shaped scaffolds are insufficient for the engine namespace.

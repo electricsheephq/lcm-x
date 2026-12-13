@@ -10,7 +10,7 @@ from pathlib import Path
 import pytest
 
 from tests.test_issue_10_persisted_output_spillover import FULL_OUTPUT, _marker, _write_output
-from tests.test_issue_1931_delegate_children import child_rows, host as host
+from tests.test_issue_1931_delegate_children import child_rows as _child_rows, host as host
 from tests.test_issue_2482_interrupted_child import _setup, call
 from tests.test_issue_2521_spillover_upgrade_replay import (
     CONVERSATION, SESSION, _engine, _host_history, _v0292_store,
@@ -37,21 +37,19 @@ def _view(content):
 _STORE_WAIT_S = 30.0  # a bound only: with no store in flight the drain returns at once
 
 
-def _landed_rows(parent, session_id):
-    """The child's stored rows, read once every live-child store has finished.
-
-    A live-child store may finish after its host hook returns (#2482: the hook waits a bounded time for
-    the store, then lets the host go on). The product's own drain waits for the in-flight and the queued
-    stores, so the rows are read when the stores are done: neither at the instant the hook returns
-    (rows missing on a stalled runner) nor before a late store could still add a copy.
-    """
+def _drain_child_stores(parent):
+    # The hook can return before the write lands. Drain queued writes too, which could add a late duplicate.
     owner = next(cls for cls in type(parent).__mro__ if cls.__name__ == "DelegateChildMixin")
     sys.modules[owner.__module__].drain_live_child_stores(_STORE_WAIT_S)  # this plugin copy's own module
-    return child_rows(parent, session_id)
+
+
+def child_rows(parent, session_id="child"):
+    _drain_child_stores(parent)
+    return _child_rows(parent, session_id)
 
 
 def _assert_once(parent, handed, session_id="child"):
-    rows = _landed_rows(parent, session_id)
+    rows = child_rows(parent, session_id)
     assert len(rows) == len(handed)
     assert [(r["role"], r.get("tool_call_id")) for r in rows] == [
         (m["role"], m.get("tool_call_id")) for m in handed]
@@ -124,6 +122,7 @@ def test_A1_pruned_file_metadata_prevents_another_copy(host, tmp_path, location)
     path = _path(engine._hermes_home, location)
     handed = _view(_write_output(path))
     child.api_call(ctx, handed, 1)
+    _drain_child_stores(parent)
     path.rename(tmp_path / "pruned-output")  # absent at the host path; no fixture deletes
     for n in (2, 3):
         child.api_call(ctx, handed, n)
@@ -224,6 +223,7 @@ def test_A1_partial_metadata_never_identifies_missing_marker(host, tmp_path, mon
     path = _path(engine._hermes_home, "spillover")
     handed = _view(_write_output(path))
     child.api_call(ctx, handed, 1)
+    _drain_child_stores(parent)
     path.rename(tmp_path / "pruned-output")
     namespace = engine._session_end_prefix_compare_value.__func__.__globals__
     loader = namespace["_marker_payload_metadata"]
@@ -248,6 +248,7 @@ def test_A1_byte_identical_host_marker_text_equals_stored_rows(host, tmp_path, p
     marker = _write_output(path)
     handed = _view(marker)
     child.api_call(ctx, handed, 1)
+    _drain_child_stores(parent)
     assert _write_output(path, FULL_OUTPUT[:-10] + "Z" * 10) == marker
     if pruned:
         path.rename(tmp_path / "pruned-output")
@@ -533,8 +534,8 @@ def test_counted_fallback_keeps_every_row_with_at_most_one_extra_copy(host, tmp_
     before = child_rows(parent)
     caplog.clear()
     child.api_call(ctx, updated, 2)
-    assert "resuming with counted identities" in caplog.text
     rows = child_rows(parent)
+    assert "resuming with counted identities" in caplog.text
     assert rows[:len(before)] == before
     assert len(rows) == len(before) + 3  # One distinct/uncertain result plus the two genuinely new rows.
     assert engine._session_end_rows_equal(rows[-3], tool, session_id="child")
@@ -607,6 +608,7 @@ def test_anchor_handover_needs_no_full_store_read(host, monkeypatch):
     handed = [*_view(_write_output(_path(engine._hermes_home, "spillover"))),
               {"role": "assistant", "content": "stored tail"}]
     child.api_call(ctx, handed, 1)
+    _drain_child_stores(parent)
     # Drop the prefix; the last stored plain row is now the entire anchor,
     # with no preceding rows to account for. Main does no full-store read.
     updated = [handed[-1], {"role": "assistant", "content": "after anchor"}]
@@ -623,6 +625,7 @@ def test_anchor_handover_needs_no_full_store_read(host, monkeypatch):
     monkeypatch.setattr(engine._store, "get_session_messages", counted_read)
     monkeypatch.setattr(engine, "_delegate_child_anchor_end", observe_anchor)
     child.api_call(ctx, updated, 2)
+    _drain_child_stores(parent)
     assert anchors == [1], "handover must actually resolve by the stored-tail anchor"
     assert len(reads) == 0, f"main requires zero get_session_messages calls; got {len(reads)}"
     assert len(read("child")) == len(handed) + 1
@@ -655,6 +658,7 @@ def test_2544_rewritten_file_behind_identical_marker_keeps_first_content_on_chil
     path = _path(engine._hermes_home, location)
     marker = _write_output(path)
     child.api_call(ctx, _view(marker), 1)
+    _drain_child_stores(parent)
     changed = FULL_OUTPUT[:30] + "X" * (len(FULL_OUTPUT) - 30)
     assert _write_output(path, changed) == marker  # same path, count and preview
     view = _view(marker) + [{"role": "assistant", "content": "FINAL"}]

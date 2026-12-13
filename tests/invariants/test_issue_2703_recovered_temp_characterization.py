@@ -203,7 +203,9 @@ def test_saved_file_removed_stores_each_row_once(shape, variant, replay_setup):
 # #2703 turns every list into zeros, and then this test and the xfail above change together.
 REMOVED_EXTRA_TODAY = {
     ('temp_plain_lf', 'V1'): [2, 2, 2, 2, 2, 3, 3, 3],
-    ('temp_data_uri', 'V1'): [2, 2, 2, 2, 2, 2, 2, 2],
+    # #3006: this chat stopped compacting at turn 5 and stayed at 2. It goes on now, and then has the same third row as
+    # temp_plain_lf: the plugin's own summary, which this host sends back in front of its list.
+    ('temp_data_uri', 'V1'): [2, 2, 2, 2, 2, 3, 3, 3],
     ('temp_plain_lf', 'V2'): [2, 2, 3, 3, 4, 4, 4, 4],
     ('temp_data_uri', 'V2'): [2, 2, 3, 3, 3, 3, 3, 3],
 }
