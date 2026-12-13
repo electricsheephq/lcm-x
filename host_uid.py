@@ -409,15 +409,21 @@ class HostUidShadowMixin:
             if host_message_uid_mode() != "shadow":
                 return set()
             wanted = {uid for idx in indexes if _valid_uid(uid := messages[idx].get("message_uid"))}
-            if not wanted or (lineage := self._host_uid_lineage_key()[0]) is None or not self._store.host_uid_bindings_for(
-                    lineage, wanted):
+            if not wanted or (lineage := self._host_uid_lineage_key()[0]) is None:
                 return set()
+            # LCM's own summary block: LCM gave out its id, and the whole text is still that of its stored summaries.
+            ours = self._host_uid_engine_uids(wanted)
+            known = {idx for idx in indexes if messages[idx].get("message_uid") in ours
+                     and isinstance(text := messages[idx].get("content"), str)
+                     and self._verified_lcm_summary_prefix_end(text) == len(text)}
+            if not self._store.host_uid_bindings_for(lineage, wanted):
+                return known
             token = _UID_RECOGNITION.set((self._uid_recognition_binding(), self._uid_recognition_allowed()))
             try:
                 resolved = self._host_uid_resolve(messages, identities, reowned=self._reowned_receipt_store_ids())
             finally:
                 _UID_RECOGNITION.reset(token)
-            known = {idx for idx in indexes if resolved.get(idx) is not None}
+            known |= {idx for idx in indexes if resolved.get(idx) is not None}
             if known:
                 logger.info("LCM host-uid: %d rows are known by their host id and not stored again", len(known))
             return known
