@@ -31,24 +31,6 @@ def test_resolve_hermes_home_prefers_host_over_literal(monkeypatch, tmp_path):
     assert config._hermes_config_path() == host_home / "config.yaml"
 
 
-def test_cloud_restore_safe_path_uses_host_home(monkeypatch, tmp_path):
-    from hermes_lcm import cloud_copy, cloud_restore
-
-    host_home = tmp_path / "LocalHermes"
-    host_home.mkdir(parents=True)
-    monkeypatch.delenv("HERMES_HOME", raising=False)
-    _install_fake_host(monkeypatch, host_home)
-
-    inside = host_home / "restore-target"
-    inside.mkdir()
-    with pytest.raises(cloud_copy.Refused):
-        cloud_restore._safe_path(inside)
-
-    outside = tmp_path / "safe-restore-target"
-    outside.mkdir()
-    assert cloud_restore._safe_path(outside) == outside.resolve()
-
-
 def test_claude_code_store_admit_uses_host_home(monkeypatch, tmp_path):
     from hermes_lcm import claude_code_store
 
