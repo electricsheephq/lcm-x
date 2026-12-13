@@ -246,6 +246,7 @@ class _CompressionState:
     sweep_stop_reason: str = ""
     sweep_raw_drained: bool = False
     no_call_only: bool = False
+    larger_leaf_tried: bool = False  # #3081: this pass asked for a larger leaf, or had no time left to ask
     refused_input: Optional[tuple[List[Dict[str, Any]], List[Dict[str, Any]], bool]] = None
 
     leaf_passes: int = 0
@@ -4373,7 +4374,10 @@ class CompactionMixin:
                 if (not state.force_overflow and state.pre_leaf_condensation_passes == 0
                         and state.budget.hung_route is None  # #909: stored condensation is progress
                         and not getattr(state.budget, "deadline_yield", False)):  # #2924: a yield arms no hold
-                    self._start_sweep_budget_hold()
+                    if state.larger_leaf_tried:  # #3081: the next pass asks for the usual size
+                        self._no_progress_candidate = False
+                    else:
+                        self._start_sweep_budget_hold()
             self._refresh_raw_backlog_debt(
                 state.working_messages,
                 observed_tokens=state.observed_prompt_tokens,
@@ -5388,6 +5392,7 @@ class CompactionMixin:
         )
         if state.threshold_full_sweep_active and sweep_step_done("identity_anchor", step_started) >= state.budget.step_deadline:
             if hidden_budget is not None:
+                state.larger_leaf_tried = True
                 self.__dict__.setdefault("_large_hidden_leaf_refusals", set()).add(conversation)
             state.sweep_stop_reason = "time_budget_exhausted"
             return "break", None
@@ -5422,7 +5427,7 @@ class CompactionMixin:
             if (count_messages_tokens(leaf.summary_input_chunk) <= hidden_budget
                     and not any(id(message) in shown_rows for message, _ in leaf.anchored_input)
                     and len(self._select_oldest_leaf_chunk(leaf.summary_input_chunk, budget)) < len(leaf.summary_input_chunk)):
-                leaf.hidden_summary_budget = hidden_budget
+                leaf.hidden_summary_budget, state.larger_leaf_tried = hidden_budget, True
                 self.__dict__.setdefault("_large_hidden_leaf_refusals", set()).add(conversation)
         rank = self._store_complete_order  # #2007: carrier rows are new dicts; rank their source rows
         order = {id(m): rank.get(id(leaf.sources.get(id(m), m))) for m in leaf.summary_input_chunk}

@@ -338,9 +338,8 @@ def test_masked_budget_cut_leaves_route_usable_and_next_pass_normal(make_engine,
     engine.compress(host, current_tokens=tokens.count_messages_tokens(host), force=force)
     assert _prompt_sizes(prompts) == [80]
     assert _sources(engine) == []
+    assert not engine._sweep_budget_hold_active()  # the usual size is not the cause, so it gets the next pass at once
     engine.note_turn_complete()
-    if not force:  # Ordinary budget stops keep their automatic compaction hold.
-        clock.seconds += 601
     engine.compress(host, current_tokens=tokens.count_messages_tokens(host), force=force)
     assert _prompt_sizes(prompts) == [80, 24]
     assert _sources(engine)[0] == ids[:24]
@@ -369,8 +368,8 @@ def test_budget_ends_before_request_and_next_pass_stores_normal_leaf(make_engine
     _compress(engine, host)
     assert prompts.call_count == 0
     assert _sources(engine) == []
+    assert not engine._sweep_budget_hold_active()
     engine.note_turn_complete()
-    clock.seconds += 601
     _compress(engine, host)
     assert _prompt_sizes(prompts)[:1] == [24]
     assert _sources(engine)[0] == ids[:24]

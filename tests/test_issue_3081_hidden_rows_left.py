@@ -179,6 +179,8 @@ def test_slash_doctor_observes_at_three_and_tool_gives_advice(engine):
 
 def test_failed_count_keeps_output_frontier_and_hold(engine, caplog, monkeypatch):
     instance, _ = engine
+    # The first chat's answers set the pace, so only the second one could ask for a larger summary.
+    monkeypatch.setattr(instance, "_larger_hidden_leaf_tokens", lambda budget: 0)
 
     def run_pass(session, chat, fail):
         instance.on_session_start(session, conversation_id=chat, context_length=128_000)
