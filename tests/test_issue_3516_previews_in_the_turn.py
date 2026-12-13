@@ -205,15 +205,16 @@ def _small_source(engine, count):
     return rows[:3] + [row for row in rows[3:] if row["role"] != "user"]
 
 
-@pytest.mark.parametrize("count", [1, 3, 8, 13])
+@pytest.mark.parametrize("count", [1, 3, 8, 13, 20])
 def test_small_source_stays_as_it_is(make_engine, monkeypatch, count):
-    """#605, #722: a source of up to twice the no-call limit may be stored whole. Previews would make it grow."""
+    """#605, #722: a source of up to twice the no-call limit may be stored whole, and previews would make it grow. Up to
+    the size of the summary we ask for, a reply to the longer input could be longer than the rows."""
     engine = make_engine()
     rows = _small_source(engine, count)
     reads = _record_reads(monkeypatch)
     serialized, clipped = engine._serialize_messages_with_clip(rows)
     limit = engine._config.l3_truncate_tokens
-    assert count_tokens(serialized) <= (limit if count < 8 else 2 * limit)
+    assert count_tokens(serialized) <= (limit if count < 8 else 2 * limit if count < 20 else 2_000)
     assert not _previews(serialized) and not clipped and reads == []
     assert all(row["content"] in serialized for row in rows if row["role"] == "tool")
     if count < 8:
@@ -221,21 +222,24 @@ def test_small_source_stays_as_it_is(make_engine, monkeypatch, count):
         assert engine._summarize_leaf_chunk_with_rescue(rows)[2:] == (serialized, 3, 1)
 
 
-@pytest.mark.parametrize("count", [8, 13, 14, 20, 40])
-def test_a_long_reply_is_still_accepted(make_engine, monkeypatch, count):
-    """A summary must be shorter than the rows it stands for. With every preview in the input of a source of this size,
-    a reply of 40% of the input was refused at both levels, and the turn ended without a summary."""
+@pytest.mark.parametrize("count", [8, 14, 20, 26, 27, 40, 100])
+@pytest.mark.parametrize("share", [0.4, 0.65, 0.9])
+def test_a_long_reply_never_leaves_the_turn_without_a_summary(make_engine, monkeypatch, count, share):
+    """The model writes a fixed share of what it reads, up to its limit. The first level may be refused; the second
+    cannot be, because its limit (2,000 tokens) lies below the smallest source that gets previews."""
     engine = make_engine()
     rows, calls = _small_source(engine, count), []
+    per_word = count_tokens("word " * 1_000) / 1_000
 
-    def long_reply(prompt, *args, **kwargs):
+    def long_reply(prompt, max_tokens, *args, **kwargs):
         calls.append(prompt)
-        return "word " * int(0.4 * count_tokens(prompt))
+        return "word " * int(min(max_tokens - 1, share * count_tokens(prompt)) / per_word)
 
     monkeypatch.setattr(escalation, "_invoke_summary_llm", long_reply)
-    summary, _, attempts = engine._summarize_leaf_chunk_with_rescue(rows)[2:]
-    assert summary and len(calls) == attempts == 1
-    assert bool(_previews(calls[0])) == (count > 13)
+    summary, level, attempts = engine._summarize_leaf_chunk_with_rescue(rows)[2:]
+    if count >= 27 or share < 0.9:  # a small source and a reply of 90%: the same input and verdict as without previews
+        assert summary and level in (1, 2) and attempts == 1 and len(calls) == level
+    assert bool(_previews(calls[0])) == (count >= 27)
 
 
 def test_no_standalone_placeholder_keeps_text_without_reading(make_engine, monkeypatch):
@@ -253,7 +257,7 @@ def test_turn_stops_reading_at_first_oversized_preview(make_engine, monkeypatch)
     short = "old, short result"
     contents = [short, _large(1), _large(2)]
     rows = [row for i, content in enumerate(contents)
-            for row in _group(i, _payload(engine, i, content=content)["placeholder"], user=" alpha" * 240)]
+            for row in _group(i, _payload(engine, i, content=content)["placeholder"], user=" alpha" * 700)]
     budget = 8 * sum(count_tokens(externalized_preview(content)) for content in [short, contents[2]])
     assert count_tokens(externalized_preview(contents[1])) > count_tokens(externalized_preview(short))
     calls = _record_reads(monkeypatch)

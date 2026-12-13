@@ -83,11 +83,12 @@ The worker restores media that was saved whole in a user or assistant message
 before choosing a chunk. Both the worker and the turn preview the beginning
 and end of saved tool results, newest first. The combined preview cap is one
 eighth of the active leaf input budget. In the turn they also take at most half
-as much room as the rest of the source, and a source of up to twice the no-call
-limit (`l3_truncate_tokens`) gets none, because it may be stored whole. The turn
-stops reading at the first preview that does not fit, so it can omit a smaller,
-older one. It leaves the placeholder in place when the file is missing or
-invalid. The worker stops before a row whose payload file is missing.
+as much room as the rest of the source. A source that is no larger than the
+summary asked for (`leaf_target_max_tokens`, 2,000 by default) gets none, because
+a summary must be shorter than its source. The turn stops reading at the first
+preview that does not fit, so it can omit a smaller, older one. It leaves the
+placeholder in place when the file is missing or invalid. The worker stops before
+a row whose payload file is missing.
 
 When both `LCM_BACKGROUND_LEAF_PREP_ENABLED` and
 `LCM_BACKGROUND_MERGE_PREP_ENABLED` are on, turn ends that already enqueue a
