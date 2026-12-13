@@ -6,8 +6,8 @@ import pytest
 
 import hermes_lcm.store_complete as store_complete
 from hermes_lcm.engine import _summary_part_text
-from hermes_lcm.tokens import count_messages_tokens
 from tests.invariants.test_issue_2815_uid_restart import _open
+from tests.invariants.test_issue_2819_escape_memo_eviction import _pass, lines  # noqa: F401
 from tests.test_host_uid_shadow import _state_db
 from tests.test_issue_581_582_store_complete_survival import (
     _covered,
@@ -57,7 +57,9 @@ def _chat(tmp_path, *, turns=20, words=60, chunk=600, between=(), late=True):
 
 @pytest.mark.parametrize("mode", ["shadow", "on", "off"])
 @pytest.mark.parametrize("form", ["out-of-reach", "hidden-between", "more-than-one-summary"])
-def test_chat_goes_on_compacting(tmp_path, monkeypatch, summaries, mode, form):  # noqa: F811
+def test_chat_goes_on_compacting(tmp_path, monkeypatch, summaries, lines, form, mode):  # noqa: F811
+    """The row of the text lies further on than a pass reads (with and without rows that the list does not show), or
+    behind more text than one summary holds. Without the second choice no message ever leaves the list."""
     monkeypatch.setenv("LCM_HOST_MESSAGE_UID", mode)
     monkeypatch.setattr(store_complete, "_SCAN_LIMIT", {"out-of-reach": 2, "hidden-between": 8}.get(form, 2000))
     size = dict(turns=60, words=1500, chunk=6000) if form == "more-than-one-summary" else {}
@@ -67,21 +69,49 @@ def test_chat_goes_on_compacting(tmp_path, monkeypatch, summaries, mode, form): 
         view = [head, *(deepcopy(m) for i, m in enumerate(waiting) if i not in hidden)]
         for _ in range(3):
             before = _covered(engine)
-            result = engine.compress(view, current_tokens=count_messages_tokens(view))
+            result, _seen = _pass(engine, view, lines)
             after = _covered(engine)
             assert len(after) > len(before) and len(after) == len(set(after))
             assert sorted(after) == list(range(1, len(after) + 1))  # in order, nothing left out
             assert late not in after  # it waits for the pass that gets there
-            assert len(result) <= len(view)
             view = result
+        assert len(view) < len(waiting) + 1 - len(hidden)
         assert [m["content"] for m in view[-4:]] == [m["content"] for m in waiting[-4:]]
     finally:
         engine.shutdown()
 
 
 @pytest.mark.parametrize("mode", ["shadow", "on", "off"])
-def test_text_keeps_the_row_that_stands_before_the_later_messages(tmp_path, monkeypatch, mode):
-    """Its row is not the next one (the list does not show the message before it), but it is in order: nothing changes."""
+def test_a_first_choice_that_works_is_kept(tmp_path, monkeypatch, summaries, mode):  # noqa: F811
+    """Here one summary reaches the late row. The pass covers it with everything before it, as without this change."""
+    monkeypatch.setenv("LCM_HOST_MESSAGE_UID", mode)
+    engine, head, waiting, late = _chat(tmp_path, turns=8)
+    try:
+        result = engine.compress([head, *deepcopy(waiting)], current_tokens=10_000)
+        assert late in _covered(engine) and len(summaries) == 1
+        assert [m["content"] for m in result[-3:]] == [m["content"] for m in waiting[-3:]]
+    finally:
+        engine.shutdown()
+
+
+@pytest.mark.parametrize("mode", ["shadow", "on", "off"])
+def test_order_rule_takes_the_late_row_away_and_gives_the_others_theirs(tmp_path, monkeypatch, mode):
+    monkeypatch.setenv("LCM_HOST_MESSAGE_UID", mode)
+    engine, head, waiting, late = _chat(tmp_path)
+    try:
+        view = [head, *deepcopy(waiting)]
+        stored = {row["content"]: row["store_id"] for row in _rows(engine)}
+        assert engine._get_store_id_map_for_messages(view)[id(view[0])] == late
+        mapped = engine._get_store_id_map_for_messages(view, head_in_order=True)
+        assert id(view[0]) not in mapped
+        assert [mapped.get(id(m)) for m in view[1:]] == [stored[m["content"]] for m in waiting]
+    finally:
+        engine.shutdown()
+
+
+@pytest.mark.parametrize("mode", ["shadow", "on", "off"])
+def test_order_rule_leaves_the_row_that_stands_before_the_later_messages(tmp_path, monkeypatch, mode):
+    """Its row is not the next one (the list does not show the message before it), but it is in order."""
     monkeypatch.setenv("LCM_HOST_MESSAGE_UID", mode)
     unseen = {"role": "assistant", "content": "a reply that the list does not show", "timestamp": 1003.5, "message_uid": "x"}
     own = {"role": "user", "content": TEXT, "timestamp": 1003.6, "message_uid": "own"}
@@ -89,7 +119,7 @@ def test_text_keeps_the_row_that_stands_before_the_later_messages(tmp_path, monk
     try:
         view = [head, *deepcopy(waiting)]
         stored = {row["content"]: row["store_id"] for row in reversed(_rows(engine))}  # the first of two equal rows
-        mapped = engine._get_store_id_map_for_messages(view)
+        mapped = engine._get_store_id_map_for_messages(view, head_in_order=True)
         assert mapped[id(view[0])] == stored[TEXT] == 6 < late
         assert [mapped.get(id(m)) for m in view[1:]] == [stored[m["content"]] for m in waiting]
     finally:
@@ -97,12 +127,29 @@ def test_text_keeps_the_row_that_stands_before_the_later_messages(tmp_path, monk
 
 
 @pytest.mark.parametrize("mode", ["shadow", "on", "off"])
-def test_text_takes_its_only_row_when_no_later_message_is_stored_before_it(tmp_path, monkeypatch, mode):
+def test_order_rule_leaves_the_only_row_when_no_later_message_is_stored_before_it(tmp_path, monkeypatch, mode):
     monkeypatch.setenv("LCM_HOST_MESSAGE_UID", mode)
     engine, head, _waiting, late = _chat(tmp_path)
     try:
         view = [head, {"role": "assistant", "content": "a reply that is not stored yet", "timestamp": 9001.0, "message_uid": "n"}]
-        mapped = engine._get_store_id_map_for_messages(view)
+        mapped = engine._get_store_id_map_for_messages(view, head_in_order=True)
         assert mapped.get(id(view[0])) == late and id(view[1]) not in mapped
+    finally:
+        engine.shutdown()
+
+
+def test_second_choice_never_pays_for_a_summary_that_cannot_be_stored(tmp_path, monkeypatch, summaries, lines):  # noqa: F811
+    """The first pass covers rows that the list still shows. The second choice would summarise only these again."""
+    monkeypatch.setenv("LCM_HOST_MESSAGE_UID", "shadow")
+    monkeypatch.setattr(store_complete, "_SCAN_LIMIT", 12)
+    engine, head, waiting, _late = _chat(tmp_path, turns=24)
+    try:
+        view = [head, *(deepcopy(m) for i, m in enumerate(waiting) if i not in range(3, 7))]
+        view, _seen = _pass(engine, view, lines)
+        paid, covered = len(summaries), _covered(engine)
+        for _ in range(3):
+            view, seen = _pass(engine, view, lines)
+            assert seen["reason"] == "selected leaf chunk lacks raw store lineage"
+        assert len(summaries) == paid and _covered(engine) == covered
     finally:
         engine.shutdown()
