@@ -627,6 +627,15 @@ def test_stamped_scope_yaml_absolute_threshold_uses_bound_home(host, scheduled_p
         assert resolved.config_sources["absolute_threshold_tokens"] == "config_yaml:lcm.context_threshold_tokens"
 
 
+def test_stamped_scope_enable_command_names_the_profile_of_the_chat(host, scheduled_profiles):
+    """``/lcm doctor`` in a chat of B must not print the command for the home that the gateway started with (#3398)."""
+    module, _, home, mapping = scheduled_profiles
+    config = importlib.import_module(module.__name__ + ".config")
+    with host.bind(None, mapping, bound_home=home):
+        printed = config.companion_enable_command()
+    assert str(home) in printed and str(home.parent / "launch") not in printed
+
+
 def test_stamped_scope_yaml_keys_use_bound_home(host, scheduled_profiles):
     """A stamped B scope reads all of B's config.yaml keys even with launch home A (#2051)."""
     module, _, home, mapping = scheduled_profiles

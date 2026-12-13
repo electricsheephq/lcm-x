@@ -998,7 +998,8 @@ def effective_embedding_model(provider: str, configured_model: str) -> str:
 
 def companion_enable_command() -> str:
     """Match install.sh's explicit root/profile target, including profile-shaped homes."""
-    home = resolve_hermes_home()
+    # The profile of this chat first: one gateway can serve several.
+    home = Path(lcm_env_get("HERMES_HOME") or resolve_hermes_home()).expanduser()
     profile = lcm_env_get("HERMES_PROFILE") or "default"
     if home.parent.name == "profiles":
         profile, home = home.name, home.parent.parent
