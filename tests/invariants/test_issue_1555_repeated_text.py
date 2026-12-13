@@ -11,6 +11,8 @@ Synthetic rows only. The summariser is a stub; ingest, selection, matching and p
 
 from __future__ import annotations
 
+import json
+
 import pytest
 
 from hermes_lcm import message_patterns
@@ -121,61 +123,109 @@ def test_a_chunk_of_covered_messages_alone_costs_no_summary_call(tmp_path, lines
         engine.shutdown()
 
 
-@pytest.mark.parametrize("turns_between", [0, 2])
-def test_an_uncovered_message_shown_twice_still_counts(tmp_path, lines, summaries, turns_between):
-    """The list shows one stored "continue" twice and no summary covers it. The whole list gives its row to the second copy.
-    A chunk with the first copy alone stands for that row, unless rows between the two copies would be skipped."""
+def _sources(engine) -> list[list[int]]:
+    return [json.loads(ids) for (ids,) in engine._store.connection.execute(
+        "SELECT source_ids FROM summary_nodes WHERE depth = 0 ORDER BY node_id")]
+
+
+def _shown_twice(tmp_path, monkeypatch, *, front, chunk_tokens, copy_in_front=False):
+    """One stored message that the list shows twice, the copy first (a merged turn leaves this, #563). No summary covers it."""
+    monkeypatch.setattr(message_patterns, "_regex_engine", _TimeoutRegex)
+    _state_db(tmp_path, [("S", None, None)])
+    engine = _engine(tmp_path, False, fresh_tail_count=2, leaf_chunk_tokens=chunk_tokens, dynamic_leaf_chunk_max=chunk_tokens)
+    twice = {"role": "user", "content": TEXT, "message_uid": "twice", "timestamp": 100.0}
+    tail = [row for i in range(5) for row in _turn(f"T{i}", 200.0 + 10 * i)]
+    engine.ingest([*front, twice, *tail])
+    if any(row["content"] == "PING" for row in front):  # the prompt is stored; the pattern comes later
+        engine._config.ignore_message_patterns = ["^PING$"]
+        engine._compiled_ignore_message_patterns = message_patterns.compile_message_patterns(["^PING$"])
+    view = [dict(twice), *front, twice, *tail] if copy_in_front else [*front, dict(twice), twice, *tail]
+    engine._ingest_cursor = len(view)
+    return engine, view
+
+
+START = {"role": "user", "content": "starter", "timestamp": 80.0}
+PROMPT = {"role": "user", "content": "PING", "timestamp": 81.0}
+REPLY = {"role": "assistant", "content": "pong", "timestamp": 82.0}
+
+
+@pytest.mark.parametrize("anchor", ["true", "false"])
+@pytest.mark.parametrize(("front", "chunk_tokens", "sources"), [
+    ([], 1, [1]),
+    ([START], 16, [1, 2]),
+    ([PROMPT], 1, [2]),
+    ([PROMPT, REPLY], 16, [3]),
+    ([START, PROMPT, REPLY], 24, [1, 4]),
+], ids=["nothing", "message", "ignored-prompt", "ignored-turn", "message-and-ignored-turn"])
+def test_a_message_shown_twice_is_covered_as_before(
+        tmp_path, lines, summaries, monkeypatch, front, chunk_tokens, sources, anchor):
+    """The whole list gives the row to the second copy, and the chunk ends between the two. The first copy still stands for
+    the row, whatever is left out of the summary on purpose in front of it. Three earlier forms of this fix did less here."""
+    monkeypatch.setenv("LCM_IDENTITY_ANCHOR", anchor)
+    engine, view = _shown_twice(tmp_path, monkeypatch, front=front, chunk_tokens=chunk_tokens)
+    try:
+        whole = engine._get_store_id_map_for_messages(view)
+        assert id(view[len(front)]) not in whole and whole[id(view[len(front) + 1])] == len(front) + 1
+        _view, step = _pass(engine, view, lines)
+        assert (step["reason"], step["frontier"], _sources(engine)) == ("", len(front) + 1, [sources])
+        _audit(engine)
+    finally:
+        engine.shutdown()
+
+
+def test_a_copy_far_in_front_costs_no_call(tmp_path, lines, summaries, monkeypatch):
+    """Two turns lie between the copies. The first copy alone would jump over their rows: no summary is paid for."""
+    front = [row for i in range(2) for row in _turn(f"B{i}", 50.0 + i)]
+    engine, view = _shown_twice(tmp_path, monkeypatch, front=front, chunk_tokens=1, copy_in_front=True)
+    try:
+        _view, step = _pass(engine, view, lines)
+        assert (step["reason"], step["frontier"], len(summaries), _sources(engine)) == (LINEAGE, 0, 0, [])
+    finally:
+        engine.shutdown()
+
+
+def test_a_copy_moves_on_when_the_next_row_has_its_text(tmp_path, lines, summaries):
+    """A covered "continue" is shown again in front, and the next uncovered row is another "continue". The copy stands for
+    it and no row is skipped: as before the fix."""
     _state_db(tmp_path, [("S", None, None)])
     engine = _engine(tmp_path, False, fresh_tail_count=2, leaf_chunk_tokens=1, dynamic_leaf_chunk_max=1)
     try:
-        twice = {"role": "user", "content": TEXT, "message_uid": "twice", "timestamp": 100.0}
-        between = [row for i in range(turns_between) for row in _turn(f"B{i}", 50.0 + i)]
-        tail = [row for i in range(5) for row in _turn(f"T{i}", 200.0 + 10 * i)]
-        engine.ingest([*between, twice, *tail])
-        view = [dict(twice), *between, twice, *tail]
+        old = {"role": "user", "content": TEXT, "message_uid": "old", "timestamp": 100.0}
+        again = {"role": "user", "content": TEXT, "message_uid": "again", "timestamp": 400.0}
+        view = [old, *_turn("T", 200.0), again, *[row for i in range(3) for row in _turn(f"N{i}", 500.0 + 10 * i)]]
+        engine.ingest(view)
         engine._ingest_cursor = len(view)
-        whole = engine._get_store_id_map_for_messages(view)
-        row = len(between) + 1
-        assert id(view[0]) not in whole and whole[id(twice)] == row
-        assert engine._get_store_ids_for_messages(view[:1], whole) == ([] if between else [row])
-        if not between:
-            _view, step = _pass(engine, view, lines)
-            assert (step["reason"], step["frontier"]) == ("", row)
+        while (frontier := _frontier(engine)) < 3:
+            view, step = _pass(engine, view, lines)
+            assert step["frontier"] > frontier, step
+        view = [view[0], dict(old), *view[1:]]
+        engine._ingest_cursor = len(view)
+        _view, step = _pass(engine, view, lines)
+        assert (step["reason"], step["frontier"], _sources(engine)[-1]) == ("", 4, [4])
+        _audit(engine)
     finally:
         engine.shutdown()
 
 
-def test_a_message_shown_twice_shortens_no_summary(tmp_path, lines, summaries, monkeypatch):
-    """A chunk that ends between the two copies covers as much as it did before the fix. A row in front that an ignore
-    pattern keeps out of every summary does not count as skipped."""
+def test_no_summary_is_stored_without_a_source(tmp_path, lines, summaries, monkeypatch):
+    """The host shows its whole list again. The chunk holds a covered "continue" and the reply to an ignored prompt, and
+    "continue" comes again later. Only the reply has a row of its own here, and it is left out of the summary on purpose."""
+    monkeypatch.setenv("LCM_IDENTITY_ANCHOR", "false")
     monkeypatch.setattr(message_patterns, "_regex_engine", _TimeoutRegex)
     _state_db(tmp_path, [("S", None, None)])
-    engine = _engine(tmp_path, False, fresh_tail_count=2)
+    engine = _engine(tmp_path, False, fresh_tail_count=2, leaf_chunk_tokens=1, dynamic_leaf_chunk_max=1,
+                     ignore_message_patterns=["^PING$"])
     try:
-        first = {"role": "user", "content": "starter", "timestamp": 80.0}
-        twice = {"role": "user", "content": TEXT, "message_uid": "twice", "timestamp": 100.0}
-        tail = [row for i in range(5) for row in _turn(f"T{i}", 200.0 + 10 * i)]
-        engine.ingest([first, twice, *tail])
-        view = [first, dict(twice), twice, *tail]
+        view = [{"role": "user", "content": TEXT, "message_uid": "old", "timestamp": 70.0}, PROMPT, REPLY, *_turn("M", 100.0),
+                {"role": "user", "content": TEXT, "message_uid": "later", "timestamp": 400.0},
+                *[row for i in range(3) for row in _turn(f"N{i}", 500.0 + 10 * i)]]
+        engine.ingest(view)
         engine._ingest_cursor = len(view)
-        whole = engine._get_store_id_map_for_messages(view)
-        assert (whole[id(first)], whole.get(id(view[1])), whole[id(twice)]) == (1, None, 2)
-        assert engine._get_store_ids_for_messages(view[:2], whole) == [1, 2]
-        assert engine._get_store_ids_for_messages(view[1:2], whole) == []  # row 1 would be skipped
-        engine._compiled_ignore_message_patterns = message_patterns.compile_message_patterns(["^starter$"])
-        assert engine._get_store_ids_for_messages(view[1:2], whole) == [2]
-    finally:
-        engine.shutdown()
-
-
-def test_a_chunk_takes_its_rows_from_the_whole_list(tmp_path, lines, summaries):
-    engine, view = _field_chat(tmp_path, lines, chunk_tokens=12_000)
-    try:
-        whole = engine._get_store_id_map_for_messages(view)
-        chunk = view[:1_200]
-        expected = [whole[id(m)] for m in chunk if id(m) in whole]
-        assert len(expected) > 400
-        assert engine._get_store_ids_for_messages(chunk, whole) == expected
-        assert engine._get_store_ids_for_messages(view[:60], whole) == []  # covered copies only
+        _view, step = _pass(engine, list(view), lines)
+        assert (step["frontier"], _sources(engine)) == (1, [[1]])
+        engine._config.leaf_chunk_tokens = engine._config.dynamic_leaf_chunk_max = 16
+        engine._ingest_cursor = len(view)
+        _view, step = _pass(engine, list(view), lines)
+        assert (step["reason"], step["frontier"], _sources(engine)) == (LINEAGE, 1, [[1]])
     finally:
         engine.shutdown()
