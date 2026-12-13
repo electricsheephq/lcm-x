@@ -7,6 +7,7 @@ import pytest
 
 import hermes_lcm.engine as engine_module
 import hermes_lcm.store_complete as store_complete
+from hermes_lcm.command import handle_lcm_command
 from hermes_lcm.engine import _summary_part_text
 from tests.invariants.test_issue_2815_uid_restart import _open
 from tests.invariants.test_issue_2819_escape_memo_eviction import _pass, lines  # noqa: F401
@@ -249,5 +250,24 @@ def test_second_choice_ends_with_its_own_summary(tmp_path, monkeypatch, summarie
         assert engine._last_threshold_full_sweep["leaf_passes"] > 2 and seen["frontier"] > 14
         assert any("an older summary that was not recognised" in prompt for prompt in summaries)
         assert not any("pong" in prompt or "HEARTBEAT" in prompt for prompt in summaries)
+    finally:
+        engine.shutdown()
+
+
+@pytest.mark.parametrize("mode", ["shadow", "off"])
+def test_chat_that_stays_stuck_says_so(tmp_path, monkeypatch, summaries, lines, mode):  # noqa: F811
+    """This form is not repaired: the first pass summarises messages that the list still shows, and after it the second
+    choice could not be stored either. No call is paid for it, and the status names the chat as stuck."""
+    monkeypatch.setenv("LCM_HOST_MESSAGE_UID", mode)
+    monkeypatch.setattr(store_complete, "_SCAN_LIMIT", 12)
+    engine, head, waiting, _late = _chat(tmp_path, turns=24)
+    view = [head, *(deepcopy(message) for n, message in enumerate(waiting) if n not in range(3, 7))]
+    try:
+        view, _seen = _pass(engine, view, lines)
+        paid = len(summaries)
+        for _ in range(2):
+            view, seen = _pass(engine, view, lines)
+            assert seen["reason"] == "selected leaf chunk lacks raw store lineage" and len(summaries) == paid
+        assert "compaction stuck: refused 2 times in a row" in handle_lcm_command("status", engine)
     finally:
         engine.shutdown()

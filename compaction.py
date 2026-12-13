@@ -5429,6 +5429,7 @@ class CompactionMixin:
             leaf.can_be_stored = lambda chunk: self._leaf_can_be_stored(leaf, chunk, dependent_reply_message_ids)
             if not leaf.can_be_stored(leaf.summary_input_chunk):
                 state.noop_reason, state.unattributed_leaf_refused = "selected leaf chunk lacks raw store lineage", True
+                self._remember_stuck_window_refusal(state)
                 return "break", None
         return "next", None
 
