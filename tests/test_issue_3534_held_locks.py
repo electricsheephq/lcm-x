@@ -270,6 +270,28 @@ fcntl.lockf(shm, fcntl.LOCK_EX | fcntl.LOCK_NB, 1, {WRITE_LOCK})
     helper.close()
 
 
+def test_a_connection_that_has_the_store_for_itself_keeps_it(tmp_path):
+    """The folder was replaced while the store was opening. The locks then go for the new file, and are refused there."""
+    folder, path = tmp_path / "profile", tmp_path / "profile" / "lcm.db"
+    folder.mkdir()
+    store = MessageStore(path)
+    folder.rename(tmp_path / "aside")
+    folder.mkdir()
+    MessageStore(path).close()
+    alone = sqlite3.connect(path)
+    alone.execute("PRAGMA locking_mode = EXCLUSIVE")
+    alone.execute("INSERT INTO metadata VALUES ('alone', '1')")
+    alone.commit()
+    (folder / "lcm.db-shm").touch()  # left over from a crash; this connection does not use it
+    store.hold_locks()
+    store.close()
+    other = subprocess.run([sys.executable, "-I", "-c", """import fcntl, os, sys
+fcntl.lockf(os.open(sys.argv[1], os.O_RDWR), fcntl.LOCK_SH | fcntl.LOCK_NB, 510, 0x40000002)
+""", path], capture_output=True, text=True, timeout=60)
+    assert "BlockingIOError" in other.stderr
+    alone.close()
+
+
 def test_it_never_asks_for_a_file_alone(tmp_path, monkeypatch):
     """Another program that opens the store at that moment would be told that it is locked."""
     kinds, lock_handles = [], bootstrap._lock_handles

@@ -337,6 +337,8 @@ def release_store_locks(locks: _StoreLocks) -> None:
         if last:
             with suppress(OSError):
                 # First give SQLite its own lock back. Other code may have dropped it, and the connection is still open.
+                # Only with ours in place: then nobody has the file for itself, so this never weakens a lock.
+                _lock_handles(last, fcntl.F_RDLCK)
                 _lock_handles(last, fcntl.F_RDLCK, for_process=True)
             with suppress(OSError):
                 _lock_handles(last, fcntl.F_UNLCK)
