@@ -261,10 +261,17 @@ def test_session_end_does_not_wait_and_cancels_follow_up(make_engine, scheduler,
         _publish_leaf(engine)
         assert started.wait(5)
         _publish_leaf(engine)  # Request the active key's single follow-up.
-        before = time.monotonic()
-        engine.on_session_end("session", [])
-        assert time.monotonic() - before < 0.5
-        assert active.is_set()  # Session rotation must not wait for this pass.
+        waits, caller, wait = [], threading.current_thread(), scheduler._condition.wait
+
+        def record_wait(timeout=None):
+            if threading.current_thread() is caller:
+                waits.append(timeout)
+            return wait(timeout)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(scheduler._condition, "wait", record_wait)
+            engine.on_session_end("session", [])
+        assert waits == [] and active.is_set()  # Session rotation must not wait for this pass.
         assert not any("timeout" in record.getMessage().lower() for record in caplog.records)
         _publish_leaf(engine)  # Retirement also suppresses new scheduling.
         assert engine.drain_embedding_maintenance(timeout=0)
