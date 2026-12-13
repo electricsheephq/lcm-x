@@ -94,10 +94,9 @@ def is_secret_name(name: str) -> bool:
 
 
 def _hermes_home(engine) -> Path:
-    from .config import lcm_env_get
+    from .config import resolve_hermes_home
 
-    home = engine.__dict__.get("_hermes_home") or lcm_env_get("HERMES_HOME") or "~/.hermes"
-    return Path(home).expanduser().resolve()
+    return resolve_hermes_home(engine.__dict__.get("_hermes_home")).resolve()
 
 
 class Tag:
