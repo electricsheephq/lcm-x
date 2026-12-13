@@ -451,6 +451,16 @@ def test_a_quote_of_the_summary_that_the_host_joined_to_it_is_stored(tmp_path, s
     assert [row[1] for row in got].count(block["content"]) == 1
 
 
+def test_what_the_own_block_is(tmp_path, summaries):
+    """The rule by itself, for a block of two summaries: a host row joined to it, a word more and another role end it."""
+    first, _, _ = _start_after_a_lost_compaction(tmp_path / "home")
+    two = {**first, "content": first["content"] + "\n\n---\n\n" + first["content"].replace("node 1)", "node 2)")}
+    with opened(tmp_path / "home") as engine:
+        assert engine._host_uid_own_block(first) and engine._host_uid_own_block(two)
+        for other in ({"_absorbed_message_uids": ["a-quote"]}, {"content": two["content"] + " more"}, {"role": "assistant"}):
+            assert not engine._host_uid_own_block({**two, **other})
+
+
 def test_a_user_who_pastes_the_summary_is_stored(tmp_path, summaries):
     chat = Chat()
     lived(tmp_path / "home", chat)
@@ -575,6 +585,29 @@ def test_a_difference_the_replay_identity_does_not_see(tmp_path, changed, stored
         sent[{"result": 2, "answer": 3}[changed]]["content"] += "\n\n" + TASKS
     new = chat.row("new", "user")
     assert [row[:3] for row in started(path, [new, *sent])] == keys([new, *(sent[at] for at in stored_again)])
+
+
+@pytest.mark.parametrize("other", [{"role": "assistant"}, {"tool_call_id": "another-call"}, {"content": "another text"}, {}])
+def test_literally_the_same(tmp_path, other):
+    """The rule by itself: whatever finds the stored row, each of these differences keeps the new one."""
+    row = {"role": "tool", "content": "the result", "tool_call_id": "a-call"}
+    with opened(tmp_path) as engine:
+        assert engine._host_uid_says_the_same({**row, **other}, {**row, "store_id": 1}) is (not other)
+
+
+def test_the_hosts_own_rewrite_is_no_new_message(tmp_path):
+    """Hermes takes the line break off the end of a prompt after the prompt is stored with it (#498)."""
+    chat, path = Chat(), tmp_path / "chat"
+    path.mkdir()
+    _state_db(path, [("S", None, None)])
+    turn = chat.turn("asked", texts=("a question\n", None, None))
+    with opened(path) as engine:
+        engine.ingest(turn[:1])
+        turn[0]["content"] = "a question"
+        engine.ingest(turn)
+        assert [row[1] for row in stored(engine)][0] == "a question\n"
+    new = chat.row("new", "user")
+    assert [row[:3] for row in started(path, [new, *loaded(turn)])] == keys([new])
 
 
 def test_a_late_result_behind_a_new_message_brings_its_call(tmp_path):

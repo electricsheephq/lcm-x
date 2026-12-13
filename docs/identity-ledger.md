@@ -18,7 +18,9 @@ An inventory at commit `9afb80d0` counts **460 rules in nine systems**.
 
 A host that stamps a `message_uid` on each message answers most of those questions directly. v0.26.0 records the
 uids in shadow mode only: it counts agreement and decides nothing. (Since #1674 it decides one thing: right before the
-write, a row whose uid is already bound to a stored row with the same bytes is not stored again.)
+write, a row whose uid is already bound to a stored row that says literally the same is not stored again. The limit:
+if a finished compaction never reaches the host, old messages can stay out of the model's sight for longer than before,
+until the next summary is saved. They stay in the store.)
 
 This ledger records two things:
 - for every rule, what happens to it once a uid decides identity (`LCM_HOST_MESSAGE_UID=on`, "slice C");
