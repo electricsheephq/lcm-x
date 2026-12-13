@@ -4,16 +4,21 @@ row with the same bytes is not stored again, also when the host wrote it anew wi
 The first test is the fault. All others name what must not change: a new message is never taken for an old one, a tool
 call stays with its results, and where the ids prove nothing the rows are stored exactly as with the ids switched off."""
 import json
+from collections import Counter
 from contextlib import contextmanager
 from copy import deepcopy
 from itertools import count
 
 import pytest
 
-from hermes_lcm import host_uid_emit
+from hermes_lcm import host_uid_emit, tools
 from hermes_lcm.config import LCMConfig
 from hermes_lcm.engine import LCMEngine
-from hermes_lcm.reconcile import _PRESERVED_OBJECTIVE_CONTEXT_PREFIX
+from hermes_lcm.reconcile import (
+    _HERMES_PRUNED_TOOL_PLACEHOLDER,
+    _PRESERVED_OBJECTIVE_CONTEXT_PREFIX,
+    _PRESERVED_TODO_CONTEXT_PREFIX,
+)
 from tests.test_host_uid_shadow import _state_db
 from tests.test_issue_581_582_store_complete_survival import _covered, summaries as summaries
 
@@ -42,7 +47,7 @@ def opened(path, session="S", **config):
 
 
 def stored(engine):
-    return [(row["role"], row["content"], row.get("tool_call_id"), row["store_id"])
+    return [(*_row_key(row), row["store_id"])
             for row in engine._store.get_session_messages(engine.current_session_id, limit=100_000)]
 
 
@@ -112,8 +117,14 @@ def started(path, rows, session="S", **config):
         return stored(engine)[before:]
 
 
+def _row_key(row):
+    calls = row.get("tool_calls")
+    call_id = tuple(call["id"] for call in calls) if calls else row.get("tool_call_id")
+    return row["role"], row["content"], call_id
+
+
 def keys(rows):
-    return [(row["role"], row["content"], row.get("tool_call_id")) for row in rows]
+    return [_row_key(row) for row in rows]
 
 
 def compare(path, build, monkeypatch, **config):
@@ -377,6 +388,15 @@ def test_own_older_summary_is_not_stored(tmp_path, summaries):
     assert [row[1] for row in got] == [row["content"] for row in turn]
 
 
+def test_own_summary_as_an_assistant_message_is_stored_as_before(tmp_path, summaries):
+    """Without a stored row behind it, an assistant message at the front would stop every later compaction (#3425)."""
+    def as_assistant(rows):
+        rows[0]["role"] = "assistant"
+
+    block, got, turn = _start_after_a_lost_compaction(tmp_path / "home", as_assistant)
+    assert [row[1] for row in got] == [block["content"], *(row["content"] for row in turn)]
+
+
 def test_a_changed_summary_is_stored_as_before(tmp_path, summaries):
     """Only the exact block is the plugin's own. One that somebody changed is text that the store does not have."""
     def edited(rows):
@@ -405,3 +425,175 @@ def test_the_users_text_behind_the_summary_is_stored(tmp_path, summaries, front)
               "timestamp": words["timestamp"], "_absorbed_message_uids": ["own-words"]}
     got = started(tmp_path / "home", [joined, chat.row("own-answer", "assistant")])
     assert any(words["content"] in row[1] for row in got)
+
+
+def _with_store_ids(rows, first_id):
+    return [(*key, store_id) for store_id, key in enumerate(keys(rows), first_id)]
+
+
+@pytest.mark.parametrize("known_id", [True, False], ids=["known-id", "unknown-id"])
+def test_pruned_tool_placeholder_keeps_expandable_original(tmp_path, summaries, known_id):
+    chat, path = Chat(), tmp_path / "chat"
+    before = lived(path, chat)
+    rows = question_taken_back(chat)
+    result_at = next(i for i, row in enumerate(rows) if row.get("tool_call_id") == "t6-call")
+    call, result = rows[result_at - 1:result_at + 1]
+    original_id = next(sid for role, content, call_id, sid in before
+                       if (role, content, call_id) == keys([result])[0])
+    rows[result_at] = dict(result, content=_HERMES_PRUNED_TOOL_PLACEHOLDER)
+    if not known_id:
+        # With no usable bindings in the replay, legacy placeholder recognition still applies.
+        rows = [dict(row, message_uid=f"unknown-{at}") for at, row in enumerate(rows)]
+    rows.append(chat.row("next-question", "user"))
+    with opened(path) as engine:
+        engine.ingest(deepcopy(rows))
+        after = stored(engine)
+        assert after[:len(before)] == before
+        original = json.loads(tools.lcm_expand({"store_id": original_id}, engine=engine))
+        caller = json.loads(tools.lcm_expand({"store_id": original_id - 1}, engine=engine))
+        assert (original["role"], original["content"], original["tool_call_id"], original["store_id"]) == (
+            "tool", result["content"], result["tool_call_id"], original_id,
+        )
+        stored_call = next(row for row in engine._store.get_session_messages("S") if row["store_id"] == original_id - 1)
+        assert (caller["role"], caller["content"], caller["store_id"], stored_call["tool_calls"]) == (
+            "assistant", call["content"], original_id - 1, call["tool_calls"],
+        )
+    # Main added these same six rows in the unbound replay.
+    expected = rows[-1:] if known_id else [rows[i] for i in (15, 17, 18, 19, 23, 24)]
+    assert after[len(before):] == _with_store_ids(expected, before[-1][3] + 1)
+
+
+@pytest.mark.parametrize("mode", ["on", "off"])
+def test_on_and_off_preserve_main_storage(tmp_path, monkeypatch, summaries, mode):
+    """Main (f73964fd1) adds 1/1/1 in on and 4/4/7 in off for dropped call, taken-back question and restamped summary."""
+    monkeypatch.setenv("LCM_HOST_MESSAGE_UID", mode)
+    shapes = (open_call_dropped, question_taken_back, new_times)
+    expected_indexes = {
+        "on": [(25,), (24,), (24,)],
+        "off": [(15, 19, 23, 25), (15, 19, 23, 24), (12, 15, 16, 19, 20, 23, 24)],
+    }
+    for shape, indexes in zip(shapes, expected_indexes[mode], strict=True):
+        chat, path = Chat(), tmp_path / shape.__name__
+        before = lived(path, chat)
+        rows = [*shape(chat), chat.row("next-question", "user")]
+        first_id = {"on": 32, "off": 33}[mode]
+        assert before[-1][3] + 1 == first_id
+        assert started(path, rows) == _with_store_ids([rows[i] for i in indexes], first_id)
+        with opened(path) as engine:
+            assert stored(engine)[:len(before)] == before
+
+
+@pytest.mark.parametrize("sent", [question_taken_back, open_call_dropped], ids=["answer", "trailing-user"])
+def test_folded_task_list_is_no_new_message(tmp_path, summaries, sent):
+    """Hermes joins its own task list to the last message. Without that list the message is the stored one (#516)."""
+    chat, path = Chat(), tmp_path / "chat"
+    lived(path, chat)
+    rows = sent(chat)
+    todo = chat.row("todo", "user", _PRESERVED_TODO_CONTEXT_PREFIX + "\n- [ ] 1. check the logs (pending)")
+    started(path, [*rows[:-1], todo, rows[-1], chat.row("taken-again", "user")])
+    folded = [dict(row, timestamp=1_795_000_000.0) for row in rows]
+    folded[-1]["content"] += "\n\n" + todo["content"]
+    with opened(path) as engine:
+        before = stored(engine)
+        assert _row_key(rows[-1]) in [row[:3] for row in before]
+    assert started(path, folded) == []
+
+
+@pytest.mark.parametrize("with_ids", [True, False], ids=["with-ids", "without-ids"])
+def test_pruned_result_at_second_session_end(tmp_path, with_ids):
+    """#2781's warm and cold second session ends each receive seven host messages."""
+    outcomes, expected = {}, {}
+    for restart in (False, True):
+        path = tmp_path / ("cold" if restart else "warm")
+        path.mkdir()
+        _state_db(path, [("S", None, None)])
+        chat = Chat()
+        rows = chat.turn("initial")[:3]
+        rows[2].pop("timestamp")
+        original = deepcopy(rows)
+
+        def view():
+            return deepcopy(rows) if with_ids else [{k: v for k, v in row.items() if k != "message_uid"} for row in rows]
+
+        def second_end(engine):
+            held = stored(engine)
+            rows[0]["timestamp"] += 100
+            rows[2]["content"] = _HERMES_PRUNED_TOOL_PLACEHOLDER
+            for name in ("next", "last"):
+                rows.extend([chat.row(f"{name}-question", "user"), chat.row(f"{name}-answer", "assistant")])
+            engine.on_session_end("S", view())
+            after = stored(engine)
+            assert after[:len(held)] == held
+            return after
+
+        with opened(path) as engine:
+            engine.ingest(view())
+            assert stored(engine) == _with_store_ids(rows, 1)
+            rows[0]["timestamp"] += 100
+            engine.on_session_end("S", view())
+            if not restart:
+                outcomes[restart] = second_end(engine)
+        if restart:
+            with opened(path) as engine:
+                outcomes[restart] = second_end(engine)
+        if with_ids:
+            expected[restart] = _with_store_ids([*original, *rows[3:]], 1)
+        else:
+            # Main stores the two re-stamped questions, the placeholder, and an extra call on cold end.
+            extra_call = [original[1]] if restart else []
+            expected[restart] = _with_store_ids(
+                [*original, original[0], original[0], *extra_call, rows[2], *rows[3:]], 1,
+            )
+    assert [len(outcomes[restart]) for restart in (False, True)] == ([7, 7] if with_ids else [10, 11])
+    assert outcomes == expected
+
+
+def test_legacy_copy_set_stops_growing_at_cold_starts(tmp_path):
+    """#2886: an old store has doubled replies and results without usable bindings."""
+    chat, path = Chat(), tmp_path / "chat"
+    path.mkdir()
+    _state_db(path, [("S", None, None)])
+    rows = chat.turn("old")
+    copies = loaded(rows[1:])
+    hidden = chat.row("taken-back", "user")
+    with opened(path) as engine:
+        for row in [*rows, *copies, hidden]:
+            engine._store.append("S", row, conversation_id="conv")
+        before = stored(engine)
+        assert before == _with_store_ids([*rows, *copies, hidden], 1)
+    rows[2].pop("tool_name")
+    deltas = []
+    for number in range(5):
+        turn = [chat.row(f"new-{number}-question", "user"), chat.row(f"new-{number}-answer", "assistant")]
+        rows = [*rows, *turn]
+        added = started(path, loaded(rows))
+        deltas.append(added)
+    assert [len(added) - 2 for added in deltas] == [3, 0, 0, 0, 0]
+    expected = [*copies, *rows[4:]]
+    assert [row for added in deltas for row in added] == _with_store_ids(expected, before[-1][3] + 1)
+    with opened(path) as engine:
+        assert stored(engine)[:len(before)] == before
+
+
+def test_next_turn_compacts_and_restarts_after_omitted_rows(tmp_path, summaries):
+    chat, path = Chat(), tmp_path / "chat"
+    before = lived(path, chat)
+    rows = question_taken_back(chat)
+    config = dict(fresh_tail_count=4, leaf_chunk_tokens=200, threshold_full_sweep_enabled=True, context_threshold=0.1)
+    turn = chat.turn("next")
+    with opened(path, **config) as engine:
+        engine.ingest(deepcopy(rows))
+        assert stored(engine) == before
+        rows += turn
+        engine.ingest(deepcopy(rows))
+        held = stored(engine)
+        assert held == [*before, *_with_store_ids(turn, before[-1][3] + 1)]
+        compacted = engine.compress(deepcopy(rows), current_tokens=40_000, force=True)
+        assert engine._last_compression_status == "compacted", engine._last_compression_noop_reason
+        assert stored(engine) == held
+        covered = Counter(_covered(engine))
+        assert covered == Counter(row[3] for row in held[:-len(turn)])
+        assert keys(compacted[-len(turn):]) == keys(turn)
+    assert started(path, loaded(compacted), **config) == []
+    with opened(path) as engine:
+        assert stored(engine) == held

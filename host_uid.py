@@ -412,8 +412,10 @@ class HostUidShadowMixin:
             if not wanted or (lineage := self._host_uid_lineage_key()[0]) is None:
                 return set()
             # LCM's own summary block: LCM gave out its id, and the whole text is still that of its stored summaries.
+            # Only as a user row: a compaction cannot pass over an assistant one that has no stored row (#3425).
             ours = self._host_uid_engine_uids(wanted)
             known = {idx for idx in indexes if messages[idx].get("message_uid") in ours
+                     and messages[idx].get("role") == "user"
                      and isinstance(text := messages[idx].get("content"), str)
                      and self._verified_lcm_summary_prefix_end(text) == len(text)}
             if not self._store.host_uid_bindings_for(lineage, wanted):
