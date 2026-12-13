@@ -30,8 +30,8 @@ def clip_to_budget(texts: List[str], budget_tokens: int, kinds: Optional[List[st
         # Labels and placeholders sit outside the text limit, so a chunk of many large results needs its own cap.
         # An eighth holds every preview of a chunk the turn builds from full results (900 of 12,000+ characters each).
         left = budget_tokens // 8
-        if preview_room is not None:
-            left = preview_room(out, left)
+        if preview_room is not None and not (left := preview_room(out, left)):
+            return out  # the turn's slots are still empty
         for index in reversed(range(len(kinds))):
             if kinds[index] == "saved_preview":
                 preview = out[index] if read_preview is None else read_preview(index)

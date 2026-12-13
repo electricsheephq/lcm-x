@@ -541,7 +541,6 @@ def _serialize_leaf_input(
     kinds: List[str] = []
     pending = {}
     unavailable = 0
-    small_limit = 0
 
     def text(value: str, kind: str = "message") -> int:
         texts.append(value)
@@ -653,12 +652,10 @@ def _serialize_leaf_input(
         return "\n\n".join("".join(values[x] if isinstance(x, int) else x for x in part) for part in parts)
 
     def preview_room(values, left):
-        nonlocal small_limit
-        # A small source keeps its own rule (#605: no call; up to twice that, #722: stored whole if the reply is not
-        # shorter). Previews only fill the room below that limit, less a margin for tokens across their boundaries.
-        base = count_tokens(render(["" if kind == "saved_preview" else value for kind, value in zip(kinds, values)]))
-        small_limit = next((limit for limit in (config.l3_truncate_tokens, 2 * config.l3_truncate_tokens) if base <= limit), 0)
-        return min(left, max(0, small_limit - base - 8)) if small_limit else left
+        # A small source may be stored whole (#605, #722): it stays as it is. Elsewhere previews take at most half as
+        # much room as the rest, so that a reply of ordinary length is still shorter than the rows it stands for.
+        base = count_tokens(render(values))
+        return min(left, base // 2) if base > 2 * config.l3_truncate_tokens else 0
 
     clipped_texts = clip_to_budget(
         texts, config.leaf_chunk_tokens if budget_tokens is None else budget_tokens, kinds,
@@ -666,11 +663,6 @@ def _serialize_leaf_input(
     )
     if unavailable:
         logger.debug("Saved tool previews unavailable for %d rows", unavailable)
-    # A mixed-script preview can change the fallback estimator for the whole source.
-    for index in (i for i, kind in enumerate(kinds) if small_limit and kind == "saved_preview" and clipped_texts[i]):
-        if verbatim_source(render(clipped_texts), small_limit):
-            break
-        clipped_texts[index] = ""
     clipped = any(before != after and kind != "saved_preview" for before, after, kind in zip(texts, clipped_texts, kinds))
     return render(clipped_texts), clipped
 

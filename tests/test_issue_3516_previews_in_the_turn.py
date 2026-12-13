@@ -5,7 +5,7 @@ import re
 import pytest
 
 from hermes_lcm import engine as engine_module
-from hermes_lcm import escalation, tokens
+from hermes_lcm import escalation
 from hermes_lcm.config import LCMConfig
 from hermes_lcm.engine import LCMEngine
 from hermes_lcm.externalize import build_transcript_gc_placeholder, maybe_externalize_tool_output
@@ -47,6 +47,11 @@ def _saved_groups(engine, count):
     return [row for i in range(count) for row in _group(i, _payload(engine, i)["placeholder"])]
 
 
+def _earlier(words=3200):
+    """An earlier question that makes the source large enough for previews."""
+    return {"role": "user", "content": "An earlier question." + " alpha beta gamma delta" * (words // 4)}
+
+
 def _previews(text):
     return [(int(call), preview) for call, preview in re.findall(
         r"^\[TOOL RESULT c(\d+)\]: [^\n]*\n(\[preview: [^\n]*\])$", text, re.MULTILINE,
@@ -57,8 +62,7 @@ def _previews(text):
 def test_stored_rows_match_background(make_engine, count):
     engine = make_engine()
     user = "Read the fixture carefully and describe the relevant findings. " * 5
-    # Five results: past twice the no-call limit, below which the turn shows fewer previews on purpose.
-    host = [row for i in range(count) for row in _group(i, _large(i), user=user * (3 if count == 5 else 1))]
+    host = [_earlier(6400), *(row for i in range(count) for row in _group(i, _large(i), user=user))]
     engine.ingest(host)
     rows = engine._store.get_session_messages("S")
     tool_rows = [row for row in rows if row["role"] == "tool"]
@@ -149,27 +153,25 @@ def test_unavailable_or_gc_stays_literal(make_engine, monkeypatch, caplog, case)
     placeholder = payload["placeholder"]
     if case == "gc":
         placeholder = build_transcript_gc_placeholder({**payload["payload"], "ref": payload["path"].name})
-    rows = _group(0, placeholder)
-    monkeypatch.setattr(escalation, "_invoke_summary_llm", _unexpected_model)
+    rows = [_earlier(), *_group(0, placeholder)]
     reads = _record_reads(monkeypatch)
     with caplog.at_level("DEBUG", logger=engine_module.__name__):
-        _, _, summary, level, _ = engine._summarize_leaf_chunk_with_rescue(rows)
-    assert (summary, level) == (_literal(placeholder), 3)
+        serialized, clipped = engine._serialize_messages_with_clip(rows)
+    assert serialized == f"[USER]: {rows[0]['content']}\n\n{_literal(placeholder)}" and not clipped
     failures = [r.getMessage() for r in caplog.records if r.getMessage().startswith("Saved tool previews unavailable")]
     assert failures == ([] if case == "gc" else ["Saved tool previews unavailable for 1 rows"])
     assert len(reads) == (0 if case == "gc" else 1)
 
 
-def test_unavailable_rows_share_one_debug_line(make_engine, monkeypatch, caplog):
+def test_unavailable_rows_share_one_debug_line(make_engine, caplog):
     engine = make_engine()
-    rows = []
+    rows = [_earlier()]
     for index in range(2):
         payload = _payload(engine, index)
         _damage(payload["path"], "absent")
         rows.extend(_group(index, payload["placeholder"]))
-    monkeypatch.setattr(escalation, "_invoke_summary_llm", _unexpected_model)
     with caplog.at_level("DEBUG", logger=engine_module.__name__):
-        engine._summarize_leaf_chunk_with_rescue(rows)
+        engine._serialize_messages_with_clip(rows)
     assert [r.getMessage() for r in caplog.records if r.getMessage().startswith("Saved tool previews unavailable")] == [
         "Saved tool previews unavailable for 2 rows",
     ]
@@ -203,38 +205,26 @@ def _small_source(engine, count):
     return rows[:3] + [row for row in rows[3:] if row["role"] != "user"]
 
 
-@pytest.mark.parametrize("count", [1, 3])
-def test_small_source_keeps_verbatim_without_call(make_engine, monkeypatch, count):
+@pytest.mark.parametrize("count", [1, 3, 8, 13])
+def test_small_source_stays_as_it_is(make_engine, monkeypatch, count):
+    """#605, #722: a source of up to twice the no-call limit may be stored whole. Previews would make it grow."""
     engine = make_engine()
     rows = _small_source(engine, count)
-    monkeypatch.setattr(escalation, "_invoke_summary_llm", _unexpected_model)
+    reads = _record_reads(monkeypatch)
     serialized, clipped = engine._serialize_messages_with_clip(rows)
-    shown = [i for i, _ in _previews(serialized)]
-    assert shown == [count - 1]
-    assert not clipped and count_tokens(serialized) <= engine._config.l3_truncate_tokens
-    assert engine._summarize_leaf_chunk_with_rescue(rows)[2:] == (serialized, 3, 1)
-    assert engine._last_leaf_level_3_verbatim
+    limit = engine._config.l3_truncate_tokens
+    assert count_tokens(serialized) <= (limit if count < 8 else 2 * limit)
+    assert not _previews(serialized) and not clipped and reads == []
+    assert all(row["content"] in serialized for row in rows if row["role"] == "tool")
+    if count < 8:
+        monkeypatch.setattr(escalation, "_invoke_summary_llm", _unexpected_model)
+        assert engine._summarize_leaf_chunk_with_rescue(rows)[2:] == (serialized, 3, 1)
 
 
-def test_small_source_caps_turn_previews_only(make_engine, monkeypatch):
-    engine = make_engine()
-    rows = _small_source(engine, 2)
-    monkeypatch.setattr(escalation, "_invoke_summary_llm", _unexpected_model)
-
-    _, _, summary, level, _ = engine._summarize_leaf_chunk_with_rescue(rows)
-    background, clipped = _serialize(engine, rows, saved=True)
-
-    assert level == 3 and engine._last_leaf_level_3_verbatim
-    assert [i for i, _ in _previews(summary)] == [1]
-    assert [i for i, _ in _previews(background)] == [0, 1]
-    assert count_tokens(summary) <= engine._config.l3_truncate_tokens < count_tokens(background)
-    assert not clipped
-
-
-@pytest.mark.parametrize("count", [8, 10, 13])
-def test_source_up_to_twice_the_limit_keeps_its_rule(make_engine, monkeypatch, count):
-    """#722: in this range a reply that is not shorter means that the source is stored whole. With every preview in the
-    input, a long reply was refused at both levels and the turn ended without a summary."""
+@pytest.mark.parametrize("count", [8, 13, 14, 20, 40])
+def test_a_long_reply_is_still_accepted(make_engine, monkeypatch, count):
+    """A summary must be shorter than the rows it stands for. With every preview in the input of a source of this size,
+    a reply of 40% of the input was refused at both levels, and the turn ended without a summary."""
     engine = make_engine()
     rows, calls = _small_source(engine, count), []
 
@@ -243,40 +233,9 @@ def test_source_up_to_twice_the_limit_keeps_its_rule(make_engine, monkeypatch, c
         return "word " * int(0.4 * count_tokens(prompt))
 
     monkeypatch.setattr(escalation, "_invoke_summary_llm", long_reply)
-    serialized, clipped = engine._serialize_messages_with_clip(rows)
-    limit = engine._config.l3_truncate_tokens
-    assert limit < count_tokens(serialized) <= 2 * limit and not clipped
-    _, _, summary, level, attempts = engine._summarize_leaf_chunk_with_rescue(rows)
+    summary, _, attempts = engine._summarize_leaf_chunk_with_rescue(rows)[2:]
     assert summary and len(calls) == attempts == 1
-
-
-def test_stopped_route_still_compacts_small_source(make_engine, monkeypatch):
-    engine = make_engine()
-    rows = _small_source(engine, 3)
-    view = [{"role": "system", "content": "system prompt"}, *rows,
-            {"role": "user", "content": "fresh user turn"}, {"role": "assistant", "content": "fresh reply"}]
-    monkeypatch.setattr(engine, "_summary_route_available", lambda: False)
-    monkeypatch.setattr(engine, "_fit_can_rescue", lambda force_overflow: True)
-    monkeypatch.setattr(escalation, "_invoke_summary_llm", _unexpected_model)
-    engine.ingest(view)
-    engine.compress(view, current_tokens=engine.threshold_tokens + 1)
-    leaves = engine._dag.get_session_nodes("S")
-    assert leaves
-    assert [i for i, _ in _previews(leaves[0].summary)] == [2]
-
-
-def test_mixed_script_preview_preserves_the_no_call_limit(make_engine, monkeypatch):
-    engine = make_engine()
-    monkeypatch.setattr(tokens, "_get_encoder", lambda: None)
-    monkeypatch.setattr(escalation, "_invoke_summary_llm", _unexpected_model)
-    saved = "漢" * 200
-    rows = _group(0, _payload(engine, 0, content=saved)["placeholder"], user="漢" * 200 + "a" * 800)
-    source, clipped = engine._serialize_messages_with_clip(rows)
-    limit = engine._config.l3_truncate_tokens
-    preview = externalized_preview(saved)
-    assert count_tokens(source) + count_tokens(preview) + 8 <= limit < count_tokens(source + preview)
-    assert not clipped and not _previews(source)
-    assert engine._summarize_leaf_chunk_with_rescue(rows)[2:] == (source, 3, 1)
+    assert bool(_previews(calls[0])) == (count > 13)
 
 
 def test_no_standalone_placeholder_keeps_text_without_reading(make_engine, monkeypatch):
@@ -308,7 +267,7 @@ def test_turn_stops_reading_at_first_oversized_preview(make_engine, monkeypatch)
 def test_saved_result_goes_through_redaction_before_sanitize(make_engine, monkeypatch):
     engine = make_engine()
     content = "client_secret=syntheticclientsecret1234567890 " + _large(0)
-    rows = _group(0, _payload(engine, 0, content=content)["placeholder"])
+    rows = [_earlier(), *_group(0, _payload(engine, 0, content=content)["placeholder"])]
     events = []
     redact = engine_module.redact_sensitive_value
     sanitize = engine_module.sanitize_pre_compaction_content
