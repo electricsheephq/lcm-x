@@ -1,6 +1,6 @@
-"""A compaction stopped after its summary is committed, with the session store and the dispatch of a real Hermes.
+"""A compaction cancelled after its summary is committed, with the session store and the dispatch of a real Hermes.
 
-Hermes drops the result of a stopped ``compress()`` and keeps its own list. When one covered row has changed by the
+Hermes drops the result of a cancelled ``compress()`` and keeps its own list. When one covered row has changed by the
 next call, exact replay finds nothing, so the retry leaves the covered rows out by their message id (#3006, #3048).
 """
 
@@ -18,6 +18,7 @@ _PROBE = textwrap.dedent(
     import importlib.util
     import inspect
     import os
+    import re
     import sys
     from contextlib import ExitStack
     from copy import deepcopy
@@ -88,6 +89,9 @@ _PROBE = textwrap.dedent(
     def uids(messages):
         return {uid for row in messages for uid in (row.get("message_uid"), *(row.get("_absorbed_message_uids") or ()))}
 
+    def stored(engine):
+        return [(row["role"], row["content"]) for row in engine._store.get_session_messages(sid, limit=10_000)]
+
     def check(db, reopen):
         held = db.get_messages_as_conversation(sid)
         assert [row["role"] for row in held] == [row["role"] for row in rows]
@@ -104,6 +108,8 @@ _PROBE = textwrap.dedent(
                 engine.shutdown()
                 engine = reopen()
                 held = db.get_messages_as_conversation(sid)
+            before = stored(engine)
+            assert before == [(row["role"], row["content"]) for row in held]  # every message once
             retry = deepcopy(held)
             at = next(i for i, row in enumerate(retry) if row["role"] == "tool")
             retry[at]["content"] = "the host changed this result"
@@ -111,12 +117,18 @@ _PROBE = textwrap.dedent(
             resumed = dispatch(engine, deepcopy(retry), 2)
             assert len(calls) == written, "the retry wrote a summary again"
             assert engine._last_compression_status == "compacted", engine._last_compression_noop_reason
-            assert any("[Recent Summary " in str(row.get("content")) for row in resumed)
+            heads = re.findall(r"\\[Recent Summary \\(d\\d+, node (\\d+)\\)", " ".join(str(row.get("content")) for row in resumed))
+            assert heads and len(heads) == len(set(heads)), heads  # each summary once
             assert uids(resumed).isdisjoint(uids(held[:covered]) - stays)
             assert uids(held[covered:]) | stays <= uids(resumed)
+            emitted = [row["message_uid"] for row in resumed if row.get("message_uid")]
+            assert len(emitted) == len(set(emitted)), "a message is twice in the list"
+            # The changed result is a new row, and its call is stored with it again, as without a resume (#2941).
+            after = stored(engine)
+            assert after == [*before, ("assistant", ""), ("tool", retry[at]["content"])]
             again = dispatch(engine, deepcopy(resumed), 3)
-            assert len(calls) == written and uids(again) == uids(resumed)
-            print(f"rows={len(held)} covered={covered} returned={len(resumed)} summaries={written}")
+            assert len(calls) == written and uids(again) == uids(resumed) and stored(engine) == after
+            print(f"rows={len(held)} covered={covered} returned={len(resumed)} summaries={written} stored={len(before)}+{len(after) - len(before)}")
         finally:
             engine.shutdown()
 
