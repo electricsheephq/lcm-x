@@ -1,0 +1,1 @@
+- Fix: Background summaries now see the text of messages with pictures and the start and end of large tool results.
