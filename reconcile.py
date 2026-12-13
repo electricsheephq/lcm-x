@@ -5031,6 +5031,7 @@ class ReconcileMixin:
 
     def _get_store_id_map_for_messages(
         self, messages: List[Dict[str, Any]], occurrences=None, *, exclude_store_ids=frozenset(), uid_first=True,
+        head_in_order=False,
     ) -> dict[int, int]:
         """Map current raw message objects back to store_ids in stable order.
 
@@ -5046,8 +5047,12 @@ class ReconcileMixin:
         the compaction frontier. It is admitted only when exactly one active
         message has its durable identity, so content duplication cannot make the
         old row hijack another occurrence.
+
+        ``head_in_order`` (#3548): the text behind our own summary at the top stands before every later message, so
+        it does not take a stored row that lies behind one of theirs (a copy, or a head that was stored again).
         """
         candidates: list[Dict[str, Any]] = []
+        head = self._leading_carrier_index(messages) if head_in_order else None
         active_lineage_identities = self._active_folded_tail_identity_overrides(
             messages
         )
@@ -5102,11 +5107,9 @@ class ReconcileMixin:
                     [messages[i] for i in fallback], [occurrences[i] for i in fallback] if occurrences else None,
                     exclude_store_ids=excluded.union(row["store_id"] for row in resolved.values()),
                     uid_first=False)
-                # #2815: as below, against the rows that the later messages have by their host id.
-                if (head := self._leading_carrier_index(messages)) in fallback:
-                    sid = ordered.get(id(messages[head]))
-                    if sid is not None and any(uid_map.get(id(m), sid) < sid for m in messages[head + 1:]):
-                        del ordered[id(messages[head])]
+                late = ordered.get(id(messages[head])) if head is not None else None
+                if late is not None and any(uid_map.get(id(m), late) < late for m in messages[head + 1:]):
+                    del ordered[id(messages[head])]
             return _UidStoreMap({**ordered, **uid_map}, lambda: self._get_store_id_map_for_messages(
                 messages, occurrences, exclude_store_ids=excluded, uid_first=False), held)
         next_candidate_after = self._last_compacted_store_id
@@ -5350,7 +5353,6 @@ class ReconcileMixin:
 
         ids_by_message_id: dict[int, int] = {}
         store_idx = 0
-        head = self._leading_carrier_index(messages)
         for msg_idx, msg in enumerate(messages):
             msg_content = normalize_content_value(msg.get("content")) or ""
             if msg.get("store_id") is None and self._content_has_externalized_placeholder_ref(msg_content):
@@ -5398,8 +5400,6 @@ class ReconcileMixin:
                 active_surplus_skips[message_identity] = surplus - 1
                 continue
             match_idx = find_message_match_index(msg, store_idx)
-            # #2815: the text behind our own summary stands before every later message. A copy of it that was stored
-            # behind their rows (#1674) is not its row: tied to it, the whole list would wait for that copy.
             if msg_idx == head and match_idx is not None and match_idx > store_idx and not (
                     matched_remaining_message_ids(msg_idx + 1, store_idx, active_surplus_skips)
                     <= matched_remaining_message_ids(msg_idx + 1, match_idx + 1, active_surplus_skips)):
