@@ -5392,9 +5392,6 @@ class LCMEngine(
                     )
 
     def _on_session_start_unlocked(self, session_id: str, **kwargs) -> None:
-        if kwargs.get("boundary_reason") != "compression" or (
-                kwargs.get("conversation_id") and kwargs["conversation_id"] != self._conversation_id):
-            self._recovery_streak = None
         if not (getattr(self, "_compress_refusal", None) or {}).get("refused"):
             self._compress_refusal = None
         sender_capture.retire(self)
@@ -5679,6 +5676,9 @@ class LCMEngine(
                 previous_session_id,
             )
             return
+        if boundary_reason != "compression" or (
+                kwargs.get("conversation_id") and kwargs["conversation_id"] != self._conversation_id):
+            self._recovery_streak = None  # #3448: a helper chat's start, above, leaves the count alone
         start_platform = str(kwargs.get("platform") or "")
         side_channel_rebind = self._session_id_matches_lcm_bypass_filters(
             session_id,

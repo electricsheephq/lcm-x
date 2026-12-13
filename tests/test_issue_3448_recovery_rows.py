@@ -104,31 +104,51 @@ def test_third_attempt_keeps_only_the_newest_step(tmp_path):
         assert _positions(third) == _positions(rows[:2] + rows[-4:])
 
 
+def _fail_with_unproved_row(engine, monkeypatch, uid):
+    """The pass fails, and the row with this id has no proven stored copy."""
+    original_map = engine._get_store_id_map_for_messages
+
+    def partial_map(view):
+        ids = original_map(view)
+        for row in view:
+            if row.get("message_uid") == uid:
+                ids.pop(id(row), None)
+        return ids
+
+    def fail(*args, **kwargs):
+        raise RuntimeError("synthetic compress failure")
+
+    monkeypatch.setattr(engine, "_get_store_id_map_for_messages", partial_map)
+    monkeypatch.setattr(engine, "_compress_impl", fail)
+
+
 def test_unproved_row_stops_at_its_whole_step_even_after_exception(tmp_path, monkeypatch):
     with engine_context(tmp_path, window=WINDOW) as engine:
         rows = _view()
         engine.ingest(rows)
-        original_map = engine._get_store_id_map_for_messages
-        blocked = rows[7]["message_uid"]  # result of step 2
-        def partial_map(view):
-            ids = original_map(view)
-            for row in view:
-                if row.get("message_uid") == blocked:
-                    ids.pop(id(row), None)
-            return ids
-
-        monkeypatch.setattr(engine, "_get_store_id_map_for_messages", partial_map)
-
-        def fail(*args, **kwargs):
-            raise RuntimeError("synthetic compress failure")
-
-        monkeypatch.setattr(engine, "_compress_impl", fail)
+        _fail_with_unproved_row(engine, monkeypatch, rows[7]["message_uid"])  # result of step 2
         first = _recover(engine, rows)
         second = _recover(engine, first)
         third = _recover(engine, second)
         assert len(first) == len(rows)
         assert _positions(second) == _positions(third) == _positions(rows[:2] + rows[6:])
         _assert_groups(third)
+
+
+def test_no_attempt_drops_a_reply_without_a_stored_copy(tmp_path, monkeypatch):
+    with engine_context(tmp_path, window=WINDOW) as engine:
+        system, *turn = _view()
+        rows = _stamp([system, user(prose(300_000)), user(prose(80_000)), assistant("An earlier answer."), *turn[:25]])
+        engine.ingest(rows)
+        reply = rows[3]["message_uid"]
+        _fail_with_unproved_row(engine, monkeypatch, reply)
+        view = rows
+        for _attempt in range(3):
+            shorter = _recover(engine, view)
+            assert engine._survival_measure(shorter) < engine._survival_measure(view)
+            assert reply in _positions(shorter)
+            _assert_groups(shorter)
+            view = shorter
 
 
 @pytest.mark.parametrize(("parallel", "expected"), [
@@ -261,6 +281,17 @@ def test_recovery_across_session_start(tmp_path, monkeypatch, session, boundary,
                                 boundary_reason=boundary, context_length=WINDOW, platform="cli")
         _recover(engine, first)
         assert attempts == [1, attempt]
+
+
+def test_helper_chat_leaves_the_count_alone(tmp_path, monkeypatch):
+    with engine_context(tmp_path, window=WINDOW) as engine:
+        attempts = _fit_attempts(engine, monkeypatch)
+        first = _recover(engine, _view())
+        engine._register_auxiliary_session("helper")
+        engine.on_session_start("helper-child", platform="subagent", parent_session_id="helper")
+        assert engine._session_id == "S"
+        _recover(engine, first)
+        assert attempts == [1, 2]
 
 
 def test_first_attempt_small_steps_fit_and_replay_once(tmp_path, caplog):

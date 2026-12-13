@@ -769,7 +769,8 @@ class SurvivalFitMixin:
                     continue  # scaffold alone is not cut; a longer region may add covered stored rows
             if not index:
                 continue
-            cut = index
+            if reply is None or durable(reply):
+                cut = index  # a retry builds this cut again without the reply
             if attempt >= 3:
                 continue
             fitted, count, ids, notice = build(index, kept, reply)
