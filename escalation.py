@@ -1271,8 +1271,10 @@ def _invoke_summary_llm_routes(
             note_error(None)
         elif error is not None and not catchup_refusal:
             note_error(error)
-        if budget is not None:  # #3081: a larger call says nothing about the pace of a normal one
-            budget.record_call(route_key, started, ended, sample=not catchup_refusal and retry_large_input is None)
+        if catchup_refusal or (budget is not None and retry_large_input is not None):
+            budget.record_call(route_key, started, ended, sample=False)  # #3081: a larger call is no normal sample
+        elif budget is not None:
+            budget.record_call(route_key, started, ended)
         # Non-empty results consult the acceptance callback after route bookkeeping.
         # A missing result may be a budget cut, which must stop before note_route.
         if result is not None and circuit_breaker is not None and route:
