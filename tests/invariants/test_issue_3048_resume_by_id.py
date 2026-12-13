@@ -972,6 +972,25 @@ def test_shown_summary_ignores_quotes(scenario, monkeypatch, head):
         assert outcomes["repair"] == outcomes["base"]
 
 
+def test_leading_system_message_never_leaves(scenario):
+    """The system message stays in front of the list, also if a committed summary covers its stored row."""
+    _, engine = scenario("leading")
+    try:
+        system = {"role": "system", "content": "Standing instructions.", "message_uid": "system-row", "timestamp": 999.0}
+        view = [system, *_view(8)]
+        engine.ingest(deepcopy(view))
+        _stage(engine, 0, [row[0] for row in _rows(engine)][:9])
+        resolved = engine._store.host_uid_bindings_for(engine._host_uid_lineage_key()[0], {"system-row"})
+        assert resolved  # the host's id leads to a stored row, so only its place protects it
+        eligible = _eligible_uids(engine, view)
+        assert eligible and "system-row" not in eligible
+        result = _retry(engine, view)
+        assert result[0]["role"] == "system" and "Standing instructions." in str(result[0]["content"])
+        assert_visible(engine, result)
+    finally:
+        engine.shutdown()
+
+
 def test_summary_coverage_limits_leaves_and_preserves_groups(scenario):
     _, engine = scenario("coverage")
     try:
