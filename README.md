@@ -462,7 +462,9 @@ Before upgrading to v0.23.1, resolve the effective database path from
 `LCM_ENABLE_SLASH_COMMAND=true` in the old runtime's launch environment,
 restart that runtime so `/lcm` is registered, then run `/lcm backup`.
 Otherwise stop every SQLite writer and copy that configured database with its
-WAL/SHM companions as one cold set. Check out the exact stable tag/SHA, restart
+WAL/SHM companions as one cold set. While Hermes runs, a script or plugin inside
+a Hermes process must not open, copy or hash these files itself
+([why](docs/operator-guide.md#while-hermes-runs-leave-the-stores-files-alone)). Check out the exact stable tag/SHA, restart
 Hermes, and verify the loaded path, version, database path, schema 5, and the
 tools advertised by that release and its enabled flags. No manual core migration
 is required for the upgrade itself. Existing cloud vectors from a pre-v0.23.1 identity require privacy-policy warmup, an

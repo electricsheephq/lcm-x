@@ -126,6 +126,27 @@ modules in memory and mixes them with the new files on disk the next time it
 imports one lazily. See
 [Troubleshooting](#errors-in-one-process-after-hermes-update-or-an-lcm-x-update).
 
+### While Hermes runs, leave the store's files alone
+
+On macOS and Linux, SQLite's file locks belong to the whole process. When any
+code in a Hermes process opens `lcm.db`, `lcm.db-wal` or `lcm.db-shm` directly
+and closes it again, all of that process' locks on the store are gone, and
+SQLite does not notice. If a second process writes to the same store, such as a
+gateway next to Desktop, a terminal chat or a backfill, the store can be damaged
+(#3534).
+
+- **Your own scripts and plugins:** do not open, copy, hash or zip these files in
+  a process that has the store open. A separate program such as `cp` does not
+  touch the locks, but its copy of a store in use can be incomplete.
+- **A copy of the store:** `/lcm backup`, or `sqlite3 lcm.db ".backup copy.db"`.
+- **Maintenance from a second process,** for example a chunk backfill: stop the
+  gateway first.
+- **Hermes' `@folder:`, `@file:` and file browser:** from LCM-X v0.32.1 on, the
+  store is on Hermes' list of open databases, and Hermes leaves its files alone.
+  The file browser then refuses to open, download or rename them while Hermes
+  runs. Tested with Hermes v0.23.6, v1.0.2 and v1.0.3. With an older LCM-X or
+  Hermes, do not use these three on the Hermes folder.
+
 ### Rollback
 
 Take a backup of the configured database file (by default `lcm.db`, with its

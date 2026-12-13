@@ -35,6 +35,7 @@ from .db_bootstrap import (
     ensure_message_stem_fts,
     held_checkpoint,
     mark_migration_step_complete,
+    put_store_on_host_list,
     refuse_schema_version_too_new,
     run_versioned_migrations,
 )
@@ -1044,6 +1045,7 @@ class MessageStore:
         self._transaction_owner = TransactionOwner(self._write_lock)
         self._manual_chunk_backlog_pending = False
         self._init_db()
+        put_store_on_host_list(self.db_identity)
 
     def _init_db(self):
         # #1159: reserve the write lock before FTS5 can read during re-prepare.
