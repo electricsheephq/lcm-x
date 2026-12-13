@@ -15,7 +15,7 @@ import json
 
 import pytest
 
-from hermes_lcm import message_patterns
+from hermes_lcm import engine as engine_module, message_patterns
 from tests.invariants.test_issue_2819_escape_memo_eviction import (
     ESCAPED, LINEAGE, _field, _later_budget, _new_turns, _pass,
 )
@@ -180,6 +180,33 @@ def test_a_copy_far_in_front_costs_no_call(tmp_path, lines, summaries, monkeypat
     try:
         _view, step = _pass(engine, view, lines)
         assert (step["reason"], step["frontier"], len(summaries), _sources(engine)) == (LINEAGE, 0, 0, [])
+    finally:
+        engine.shutdown()
+
+
+def test_a_part_that_a_rescue_can_shorten_is_not_refused_before_the_call(tmp_path, lines, summaries, monkeypatch):
+    """The host shows "first" and "last" twice, once in front of the rows between them. Together they skip those rows, but the
+    summariser refuses the two together, and "first" alone can be stored: as before the fix."""
+    _state_db(tmp_path, [("S", None, None)])
+    engine = _engine(tmp_path, False, fresh_tail_count=2, leaf_chunk_tokens=20, dynamic_leaf_chunk_max=20)
+    real = engine_module.summarize_with_escalation
+
+    def limited(**kwargs):
+        if "[first]" in kwargs["text"] and "[last]" in kwargs["text"]:
+            raise RuntimeError("maximum context length exceeded")
+        return real(**kwargs)
+
+    monkeypatch.setattr(engine_module, "summarize_with_escalation", limited)
+    try:
+        first, last = ({"role": "user", "content": f"[{name}] one two three", "message_uid": name, "timestamp": at}
+                       for name, at in (("first", 100.0), ("last", 300.0)))
+        stored = [first, *_turn("M", 200.0), last, *[row for i in range(3) for row in _turn(f"N{i}", 500.0 + 10 * i)]]
+        engine.ingest(stored)
+        view = [dict(first), dict(last), *stored]
+        engine._ingest_cursor = len(view)
+        _view, step = _pass(engine, view, lines)
+        assert (step["frontier"], _sources(engine)[:1]) == (1, [[1]]), step
+        _audit(engine)
     finally:
         engine.shutdown()
 
