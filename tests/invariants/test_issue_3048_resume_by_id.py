@@ -41,12 +41,12 @@ def visible_nodes(engine, view):
         text = row.get("content")
         if row["role"] in ("user", "assistant") and isinstance(text, str):
             if text.startswith(engine_module._PRESERVED_OBJECTIVE_CONTEXT_PREFIX + "\n"):
-                separator = "\n\n---\n\n"
+                until, parts = 0, ()
                 for header in engine._LCM_SUMMARY_PART_HEADER_RE.finditer(text):
-                    if text[:header.start()].endswith(separator):
-                        if parts := engine._verified_lcm_summary_prefix(text[header.start():])[1]:
-                            nodes.extend(parts)
-                            break
+                    if header.start() >= until and text[:header.start()].endswith("\n\n---\n\n"):
+                        length, found = engine._verified_lcm_summary_prefix(text[header.start():])
+                        until, parts = (header.start() + length, found) if found else (until, parts)
+                nodes.extend(parts)  # the last run: the kept request can quote an earlier one
                 continue
             nodes.extend(engine._verified_lcm_summary_prefix(text)[1])
     return nodes
@@ -1361,17 +1361,22 @@ def test_quoted_summaries_do_not_prove_the_list(scenario, monkeypatch, saved):
         engine.shutdown()
 
 
-@pytest.mark.parametrize("with_id", [True, False], ids=["id", "no-id"])
-def test_unsaved_pass_that_loses_one_more_message(scenario, monkeypatch, with_id):
-    """The earlier summary is shown and the next one cannot be saved. A list that lacks one uncovered message is not returned."""
+@pytest.mark.parametrize("lost", ["id", "no-id", "quoted-result"])
+def test_unsaved_pass_that_loses_one_more_message(scenario, monkeypatch, lost):
+    """The earlier summary is shown and the next one cannot be saved. A list that lacks one uncovered message is not
+    returned. A tool result is lost even if another message quotes it: its call would stand there without a result."""
     _, engine = scenario("one-more")
     try:
         old, node, _ = _interrupt(engine, _view(11)[:-3], "screenshot")
         old += _view(40)[44:]
         eligible = _check(engine, old)
-        victim = next(row for row in reversed(old[:-1]) if row["role"] == "assistant" and not row.get("tool_calls"))
+        if lost == "quoted-result":
+            victim = next(row for row in old if row["role"] == "tool" and row["content"] == GATEWAY_TEXT)
+            old[-1]["content"] += "\n" + GATEWAY_TEXT
+        else:
+            victim = next(row for row in reversed(old[:-1]) if row["role"] == "assistant" and not row.get("tool_calls"))
         assert victim["message_uid"] not in eligible
-        if not with_id:
+        if lost != "id":
             victim.pop("message_uid")
         guard, before = engine._guard_uid_covered_drop, []
 
@@ -1389,6 +1394,85 @@ def test_unsaved_pass_that_loses_one_more_message(scenario, monkeypatch, with_id
         assert before == [([node], 1)] and engine._last_compression_status == "error"
         assert sum(row.get("content") == victim["content"] for row in result) == 1
         assert eligible <= {row.get("message_uid") for row in result}
+    finally:
+        engine.shutdown()
+
+
+@pytest.mark.parametrize("message", ["merged-reply", "first-question"])
+def test_message_that_stands_in_another_one_is_not_lost(scenario, monkeypatch, message):
+    """No new summary is saved. A plain message without an ID is merged into its neighbour or stands behind the
+    summary: nothing is lost, and the repaired list is returned."""
+    _, engine = scenario("merged")
+    try:
+        old, node, _ = _interrupt(engine, _view(11)[:-3], "exact" if message == "first-question" else "screenshot")
+        text = "a message of its own"
+        if message == "first-question":
+            old[0]["content"] = text
+            old[0].pop("message_uid")
+        else:
+            old += [{"role": "assistant", "content": "first reply", "message_uid": "tail-1"}, {"role": "assistant", "content": text}]
+        eligible = _check(engine, old)
+        assert eligible
+        result = _retry(engine, old)
+        assert not engine._last_compress_leaves[1]
+        assert visible_nodes(engine, result) == [node] and not eligible & engine._row_uids(result)
+        assert sum(str(row.get("content")).count(text) for row in result) == 1 and len(result) < len(old) / 2
+    finally:
+        engine.shutdown()
+
+
+def test_request_that_quotes_earlier_summaries(scenario):
+    """The host joins the summary and the request into one message. A later list keeps that message as the request,
+    behind it stand the summaries of this list: they are the ones that count."""
+    _, engine = scenario("long-request", fresh_tail_count=4)
+    number = [0]
+
+    def row(role, content, **extra):
+        number[0] += 1
+        return {"role": role, "content": content, "message_uid": f"q{number[0]}", "timestamp": 1000.0 + number[0], **extra}
+
+    def step(k):
+        ids = [f"t{k}-{i}" for i in range(2)]
+        return [row("assistant", f"step {k}", tool_calls=[{"id": i, "type": "function", "function": {"name": "read_file", "arguments": "{}"}}
+                                                           for i in ids]),
+                *(row("tool", f"result {i} " + "data " * 300, tool_call_id=i, tool_name="read_file") for i in ids)]
+
+    def joined(view):
+        out = []
+        for message in view:
+            if out and message["role"] == out[-1]["role"] == "user":
+                absorbed = [*(out[-1].get("_absorbed_message_uids") or ()), message["message_uid"]]
+                out[-1] = {**out[-1], "content": out[-1]["content"] + "\n\n" + message["content"], "_absorbed_message_uids": absorbed}
+            else:
+                out.append(deepcopy(message))
+        return out
+
+    def pass_over(view):
+        engine.ingest(deepcopy(view))
+        result = _compress(engine, view, current_tokens=max(THRESHOLD + 1, count_messages_tokens(view)), force=True)
+        engine.note_turn_complete()
+        engine._no_progress_hold = None
+        return result
+
+    try:
+        view = []
+        for turn in range(3):
+            for k in range(4):
+                view += [row("user", f"question {turn}-{k} " + "words " * 200), row("assistant", f"answer {turn}-{k} " + "words " * 400)]
+            view += [row("user", "the long request"), *step(100)] if turn == 2 else []
+            view = joined(pass_over(view))
+        for k in range(8):
+            view += step(k)
+        pass_over(view)
+        engine.record_rejected_compaction()
+        view = deepcopy(view)
+        next(message for message in view if message["role"] == "tool")["content"] = "[cleared by the host]"
+        for k in range(8, 14):
+            view += step(k)
+        assert _check(engine, view)
+        result = pass_over(view)
+        assert len(result) < 12 < len(view), (len(view), len(result))
+        assert_visible(engine, result)
     finally:
         engine.shutdown()
 

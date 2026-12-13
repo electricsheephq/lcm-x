@@ -158,11 +158,15 @@ class StoreCompleteMixin:
         if row.get("role") not in ("user", "assistant") or not isinstance(text, str):
             return ()
         if text.startswith(_PRESERVED_OBJECTIVE_CONTEXT_PREFIX + "\n"):
-            separator = "\n\n---\n\n"
+            separator, until, found = "\n\n---\n\n", 0, ()
             for header in self._LCM_SUMMARY_PART_HEADER_RE.finditer(text):
                 start = header.start()
-                if text.endswith(separator, 0, start) and (nodes := self._verified_lcm_summary_prefix(text[start:])[1]):
-                    return nodes
+                if start >= until and text.endswith(separator, 0, start):
+                    end, nodes = self._verified_lcm_summary_prefix(text[start:])
+                    if nodes:  # the kept request can quote an earlier run: the last one is this list's own
+                        found, until = nodes, start + end
+            if found:
+                return found
         return self._verified_lcm_summary_prefix(text)[1]
 
     def _interrupted_commit(self, messages, current_tokens):
@@ -296,8 +300,12 @@ class StoreCompleteMixin:
             logger.info("LCM UID covered drop: recorded=%d recorded_failing=%d other_missing=%d other_unproven=%d",
                         len(scope.removed), failing, len(other), unproven)
         if resuming and not self._foreground_budget.leaves:  # nothing but the rows left out by ID may be gone
-            shown = self._row_uids(result)
-            failing += sum(not (ids := self._row_uids([row])) or not ids <= shown for row in other)
+            shown, texts = self._row_uids(result), [text for row in result if isinstance(text := row.get("content"), str)]
+            for row in other:  # a plain message without an ID can stand in another one: merged, or behind the summary
+                text, ids = row.get("content"), self._row_uids([row])
+                failing += not (ids <= shown if ids else (
+                    row.get("role") in ("user", "assistant") and not row.get("tool_calls")
+                    and isinstance(text, str) and bool(text) and any(text in longer for longer in texts)))
         if not failing:
             return result
         restored = self._sanitize_active_context_messages(scope.before, insert_missing_tool_stubs=False)
