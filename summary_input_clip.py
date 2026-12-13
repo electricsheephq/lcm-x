@@ -18,11 +18,25 @@ def externalized_preview(content: str) -> str:
 
 
 def clip_to_budget(texts: List[str], budget_tokens: int, kinds: Optional[List[str]] = None) -> List[str]:
-    """Keep message/argument legacy floors; previews share the budget with no floor.
+    """Keep legacy floors and cap whole saved previews separately.
 
     ``kinds`` distinguishes message contents, arguments and externalized previews.
     Labels, placeholders and share clip markers sit outside the text budget.
     """
+    if kinds and "saved_preview" in kinds:
+        other = [(text, kind) for text, kind in zip(texts, kinds) if kind != "saved_preview"]
+        regular = iter(clip_to_budget([text for text, _ in other], budget_tokens, [kind for _, kind in other]))
+        out = [text if kind == "saved_preview" else next(regular) for text, kind in zip(texts, kinds)]
+        # Labels and placeholders sit outside the text limit, so a chunk of many large results needs its own cap.
+        # An eighth holds every preview of a chunk the turn builds from full results (900 of 12,000+ characters each).
+        left = budget_tokens // 8
+        for index in reversed(range(len(kinds))):
+            if kinds[index] == "saved_preview":
+                if (size := count_tokens(out[index])) <= left:
+                    left -= size
+                else:
+                    out[index] = ""
+        return out
     # Messages and arguments keep at least as many characters as v0.26.0;
     # previews have no legacy floor. Text tokens are bounded by the legacy
     # total plus leaf_chunk_tokens (2% token-share allowance).
