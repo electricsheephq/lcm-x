@@ -33,7 +33,6 @@ from .reconcile import _has_lossy_redacted_identity as _lossy_identity
 logger = logging.getLogger(__name__)
 
 _UID_RECOGNITION = ContextVar("_UID_RECOGNITION", default=None)
-_UID_RESUME = ContextVar("_UID_RESUME", default=None)
 
 
 def _uid_recognition_pass(operation):
@@ -50,35 +49,6 @@ def _uid_recognition_pass(operation):
         try:
             return operation(self, *args, **kwargs)
         finally:
-            _UID_RECOGNITION.reset(token)
-    return wrapped
-
-
-def _uid_resume_scope(compress):
-    """Let one compaction adopt an interrupted commit by message id, in mode ``shadow`` too (#3006, #3048)."""
-    @wraps(compress)
-    def wrapped(self, messages, current_tokens, *args, **kwargs):
-        if host_message_uid_mode() == "off" or not any(_valid_uid(row.get("message_uid")) for row in messages):
-            return compress(self, messages, current_tokens, *args, **kwargs)
-        outer, binding = _UID_RECOGNITION.get(), self._uid_recognition_binding()
-        token, resume = _UID_RECOGNITION.set((binding, True)), _UID_RESUME.set(None)
-        try:
-            refusals = self.__dict__.setdefault("_uid_resume_refusals", {})
-            covered = self._interrupted_commit(messages, current_tokens)
-            if covered is not None and not covered:  # checked, and the state is gone
-                refusals.pop(binding, None)
-            if covered and refusals.get(binding, 0) < 2:
-                _UID_RESUME.set(binding)
-                result = compress(self, messages, current_tokens, *args, **kwargs)
-                before, after = (sum(uid in covered for row in rows for uid in (
-                    row.get("message_uid"), *(row.get("_absorbed_message_uids") or ()))) for rows in (messages, result))
-                if after < before and binding == self._uid_recognition_binding():
-                    refusals[binding] = refusals.get(binding, 0) + 1
-                return result
-            _UID_RECOGNITION.set(outer)
-            return compress(self, messages, current_tokens, *args, **kwargs)
-        finally:
-            _UID_RESUME.reset(resume)
             _UID_RECOGNITION.reset(token)
     return wrapped
 
@@ -134,9 +104,6 @@ class HostUidShadowMixin:
 
     def _uid_recognition_binding(self):
         return id(self), id(self._store), self._session_id, self._conversation_id
-
-    def _uid_resuming(self):
-        return _UID_RESUME.get() == self._uid_recognition_binding()
 
     def _uid_recognition_allowed(self):
         return not (self._config.ignore_message_patterns or self._load_generated_ignored_dependent_reply_records())
