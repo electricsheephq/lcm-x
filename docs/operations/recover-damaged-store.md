@@ -121,8 +121,8 @@ We damaged eight test stores with two processes that wrote at the same time (#35
 
 - 4,416 of 4,455 messages came back. Four stores were complete; the worst lost 26 of its 300 messages.
 - No message was changed, and none came back twice.
-- Summaries can be lost as well, and the numbers above do not show that. The messages that they covered are still there,
-  and search finds them.
+- Summaries can be lost as well, and the numbers above do not show that. Search still finds the messages that they
+  covered, if those came back.
 - A chat that was running goes on after the restart. If its newest messages are missing, LCM-X stores them again from
   Hermes' list. Gaps further back stay.
 

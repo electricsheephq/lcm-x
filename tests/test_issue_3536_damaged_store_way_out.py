@@ -20,6 +20,7 @@ from hermes_lcm.config import LCMConfig
 from hermes_lcm.dag import SummaryDAG
 from hermes_lcm.diagnostics import doctor_guidance_for_check
 from hermes_lcm.engine import LCMEngine
+from hermes_lcm.mcp_reader import StoreReader
 from hermes_lcm.store import MessageStore
 from hermes_lcm.vector_store import VectorStore
 
@@ -44,10 +45,10 @@ def _overwrite(path: Path, offset: int, data: bytes) -> None:
         file.write(data)
 
 
-def _unreadable(path: Path) -> None:
-    """Overwrite the first page of a table that every opening reads."""
+def _unreadable(path: Path, table: str = "metadata") -> None:
+    """Overwrite the first page of a table. Every opening reads ``metadata``."""
     conn = sqlite3.connect(path)
-    page = conn.execute("SELECT rootpage FROM sqlite_master WHERE name = 'metadata'").fetchone()[0]
+    page = conn.execute("SELECT rootpage FROM sqlite_master WHERE name = ?", (table,)).fetchone()[0]
     size = conn.execute("PRAGMA page_size").fetchone()[0]
     conn.close()
     _overwrite(path, (page - 1) * size, b"\xff" * size)
@@ -125,6 +126,20 @@ def test_a_search_names_the_way_out_when_the_store_breaks_while_hermes_runs(tmp_
     said = answer["degraded_reason"] if tool == "lcm_recall" else answer["message_search_error"]
     assert "malformed" in said and NAME in said, answer
     assert "LCM-X cannot read its store" in caplog.text
+
+
+def test_a_search_of_the_claude_code_reader_names_the_way_out(tmp_path):
+    """Its engine is a class of its own, with only the attributes that the tools read."""
+    path = _store(tmp_path / "lcm.db", rows=3)
+    SummaryDAG(path).close()
+    _unreadable(path, "messages")
+    with sqlite3.connect(path) as writer:
+        writer.execute("CREATE TABLE a_writer_has_the_store_open(x)")  # without one the reader stays offline
+    reader = StoreReader(path, tmp_path, config=LCMConfig(embeddings_enabled=False))
+    answer = json.loads(reader.call("lcm_grep", {"query": "garden"})[0])
+    writer.close()
+    assert "malformed" in answer["message_search_error"] and NAME in answer["message_search_error"], answer
+    assert str(path) in answer["message_search_error"]
 
 
 def test_other_database_errors_still_raise(plugin, tmp_path, monkeypatch):
