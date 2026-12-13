@@ -2,7 +2,11 @@
 
 from collections.abc import Iterator
 from contextlib import AbstractContextManager, contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
+
+# #3202: receives the messages as the last summary call of a leaf sent them.
+SENT_LEAF_PROMPT: ContextVar[list[str] | None] = ContextVar("sent_leaf_prompt", default=None)
 
 
 @dataclass

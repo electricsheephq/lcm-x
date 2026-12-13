@@ -33,6 +33,7 @@ from threading import get_ident
 from types import SimpleNamespace
 from typing import Any, Callable, Dict, List, Literal, Optional
 
+from .compress_run import SENT_LEAF_PROMPT
 from .config import identity_anchor_enabled, uid_recognition_enabled
 from .dag import SummaryNode
 from .config import ingest_ledger_mode
@@ -310,6 +311,7 @@ class _LeafState:
     summary_text: str = ""
     level: int = 0
     rescue_attempts: int = 0
+    sent_prompt: List[str] = field(default_factory=list)  # #3202: one text, the messages as the last call sent them
 
     summary_tokens: int = 0
     anchored_input: Any = None
@@ -4853,6 +4855,7 @@ class CompactionMixin:
             step_started = time.monotonic() if state.threshold_full_sweep_active else 0.0
             self._last_leaf_level_3_verbatim = False
             self._last_leaf_content_filter_error = False
+            sent_prompt = SENT_LEAF_PROMPT.set(leaf.sent_prompt)
             try:
                 full_map = self._compress_run.store_ids_by_message_id  # #1147 r1: use the full pass lineage.
                 self._leaf_rescue_admit = lambda chunk: any(anchor_claims.get(id(m)) for m in chunk) or bool(
@@ -4894,6 +4897,7 @@ class CompactionMixin:
                 raise
             finally:
                 self._leaf_rescue_admit = self._leaf_summary_order = None  # #1147 r1 / #2007: hooks for this call only
+                SENT_LEAF_PROMPT.reset(sent_prompt)
                 if state.threshold_full_sweep_active:
                     sweep_step_done("summariser", step_started)
             if self._compress_binding_changed() or self._compaction_is_closing():
@@ -5488,7 +5492,7 @@ class CompactionMixin:
             needed[whole] += 1
         if not needed:
             return True
-        prompt = self._leaf_prompt if leaf.rescue_attempts else self._serialize_messages(leaf.summary_input_chunk)
+        prompt = "".join(leaf.sent_prompt) if leaf.rescue_attempts else self._serialize_messages(leaf.summary_input_chunk)
         return all(prompt.count(whole) >= times for whole, times in needed.items())
 
     def _skip_unprojected_summary_head(self, head: dict) -> bool:

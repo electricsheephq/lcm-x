@@ -166,7 +166,7 @@ from .compaction import CompactionMixin, _strict_reset_attribution, select_oldes
 from .stuck_window import load_keys as load_stuck_window_keys
 from . import leaf_prep
 from .compaction_request import CompactionRequest
-from .compress_run import CompressRun
+from .compress_run import SENT_LEAF_PROMPT, CompressRun
 from .identity_anchor import IdentityAnchorMixin, _ROTATION_LINEAGE_UNRECORDED, _raw_remainder, _trip_key
 from .host_uid import HostUidShadowMixin, _uid_recognition_pass, _valid_uid
 from .host_row_recovery import HostPersistenceReader, HostRowRecoveryMixin
@@ -3499,8 +3499,10 @@ class LCMEngine(
         def serialize(batch, **budget):  # #2007: a host-reordered leaf, or its rescue prefix, is read in store order
             if order and all(id(m) in order for m in batch):
                 batch = sorted(batch, key=lambda m: order[id(m)])
-            self._leaf_prompt, clipped = self._serialize_messages_with_clip(batch, **budget)
-            return self._leaf_prompt, clipped
+            text, clipped = self._serialize_messages_with_clip(batch, **budget)
+            if (sent := SENT_LEAF_PROMPT.get()) is not None:
+                sent[:] = [text]
+            return text, clipped
 
         result = summarize_leaf_chunk_with_rescue(
             initial_chunk,

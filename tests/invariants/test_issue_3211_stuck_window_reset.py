@@ -483,7 +483,11 @@ def test_reset_real_window_shapes(tmp_path, monkeypatch, summaries, lines, shape
             monkeypatch.setattr(LCMEngine, "_retry_covered_leaf", SECOND_CHOICE)
             stored, frontier = _rows(engine), _frontier(engine)
             out, step = _pass(engine, view, lines)
-            assert step["reason"] == "" and step["frontier"] > frontier and len(out) < len(view) - 700
+            if shape == "externalized_changed":  # its text is stored nowhere, and the prompt held it only in part
+                assert step["reason"] == LINEAGE and step["frontier"] == frontier
+                assert all(copy in out for copy in copies)
+            else:
+                assert step["reason"] == "" and step["frontier"] > frontier and len(out) < len(view) - 700
             assert _rows(engine) == stored
             return
         view, step = _pass(engine, view, lines)
