@@ -1,1 +1,1 @@
-- Fix: Background summaries now see the text of messages with pictures and the start and end of large tool results.
+- Fix: Background summaries read saved lists and objects as they appeared in the turn. Large tool results sent as text still show the start and end.
