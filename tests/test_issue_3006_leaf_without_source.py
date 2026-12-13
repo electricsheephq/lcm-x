@@ -80,7 +80,7 @@ def _turn(i, uid):
 
 
 @contextmanager
-def _untaken_summary(tmp_path, monkeypatch, *, uid=True, end="restart", changed="cleared-result"):
+def _untaken_summary(tmp_path, monkeypatch, *, uid=False, end="restart", changed="cleared-result"):
     """A pass saves a summary, but the host keeps its old list and changes one message that the summary covers."""
     monkeypatch.delenv("LCM_HOST_MESSAGE_UID", raising=False)
     monkeypatch.setattr(host_uid_emit, "_host_uid_capability", True)

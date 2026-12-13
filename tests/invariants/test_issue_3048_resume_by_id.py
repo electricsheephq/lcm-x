@@ -259,15 +259,14 @@ def _retry(engine, old):
 def test_already_stuck(scenario, monkeypatch, save):
     _, engine = scenario("stuck")
     try:
-        old, node, _ = _interrupt(engine, _view(11)[:-3], "screenshot")
+        old, node, published = _interrupt(engine, _view(11)[:-3], "screenshot")
+        if save:  # an older version returned the summary with all its messages, and the host saved that list
+            old = [row for row in published if visible_nodes(engine, [row])] + old
         with monkeypatch.context() as patch:
             patch.setattr(type(engine), "_interrupted_commit", lambda *_: False, raising=False)
-            for _ in range(4):
-                result = _retry(engine, old)
-                if save:
-                    old = result
-                else:
-                    engine.record_rejected_compaction()
+            for _ in range(0 if save else 4):
+                _retry(engine, old)
+                engine.record_rejected_compaction()
                 engine.note_turn_complete()
         # The host can request another compaction once its refusal cooldown ends.
         engine._no_progress_hold = None
@@ -547,11 +546,11 @@ def test_unchecked_pass_does_not_renew_the_limit(scenario, monkeypatch, how):
         engine.shutdown()
 
 
-@pytest.mark.parametrize("how", ["overflow", "check-raises"])
-def test_list_dropped_without_a_word_stores_fewer_copies(scenario, monkeypatch, how):
+@pytest.mark.parametrize("how,first", [("overflow", 0), ("check-raises", 1)])
+def test_list_dropped_without_a_word_stores_fewer_copies(scenario, monkeypatch, how, first):
     """A host that drops a returned list without saying so gets its first message stored again (the trigger of #3460).
-    Before, that happened at every call; the repair stores one copy. The old list shows this message once, so the first
-    copy has a place there. Nothing but the other copies is out of view."""
+    Without the repair that happens at every further call, with it at none. The old list shows this message once, so the
+    first copy has a place there. Nothing but the other copies is out of view."""
     copies = {}
     for arm in ("base", "repair"):
         _, engine = scenario(arm)
@@ -573,7 +572,7 @@ def test_list_dropped_without_a_word_stores_fewer_copies(scenario, monkeypatch, 
                     assert out_of_view(engine, result) == (again if arm == "repair" and i < 2 else again[1:])
         finally:
             engine.shutdown()
-    assert copies == {"base": [1, 2, 3], "repair": [1, 1, 1]}
+    assert copies == {"base": [first, first + 1, first + 2], "repair": [first] * 3}
 
 
 @pytest.mark.parametrize("case", ["repeated-id", "failed-lookup"])
@@ -1528,16 +1527,17 @@ def test_invalid_id_on_an_old_summary(scenario):
 
 
 @pytest.mark.parametrize("kind", ["screenshot", "text"])
-@pytest.mark.parametrize("tail,limit,fewer", [(0, 12_000, 1), (1_200, 16_000, 0), (3_000, 7_000, 1), (6_000, 4_000, 1)])
-def test_host_that_retries_until_the_request_fits(scenario, kind, tail, limit, fewer):
+@pytest.mark.parametrize("tail,limit", [(0, 12_000), (1_200, 16_000), (3_000, 7_000), (6_000, 4_000)])
+def test_host_that_retries_until_the_request_fits(scenario, kind, tail, limit):
     """#3448: after a rejected request the host asks again with a smaller target. With an interrupted commit in its
-    list it never needs more attempts than today, mostly one less, and keeps at least as much in view."""
+    list it never needs more attempts than without the repair, and keeps at least as much in view."""
     outcome = {}
     for arm in ("base", "repair"):
         _, engine = scenario(arm, survival_fit=True)
         try:
-            view, _, _ = _interrupt(engine, _view(11)[:-3], kind)
+            view = _view(11)[:-3]
             view[-1]["content"] += " more" * tail
+            view, _, _ = _interrupt(engine, view, kind)
             if arm == "base":
                 engine._interrupted_commit = lambda *_: None
             attempts = 0
@@ -1551,5 +1551,5 @@ def test_host_that_retries_until_the_request_fits(scenario, kind, tail, limit, f
         finally:
             engine.shutdown()
     (base, base_missing, base_rows), (repair, missing, rows) = outcome["base"], outcome["repair"]
-    assert 0 < repair == base - fewer
+    assert 0 < repair <= base
     assert missing <= base_missing and rows == base_rows

@@ -199,6 +199,7 @@ class ReaderEngine:
         self._store = store
         self._dag = dag
         self._hermes_home = hermes_home
+        self._db_path = Path(config.database_path)
         self.current_session_id = ""
         self.current_conversation_id = None
         self._lifecycle = lifecycle
