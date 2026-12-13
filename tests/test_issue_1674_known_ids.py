@@ -702,7 +702,8 @@ def test_a_quoted_reference_to_a_file_proves_nothing(tmp_path, quoted_by):
     chat, path = Chat(), tmp_path / "chat"
     path.mkdir()
     _state_db(path, [("S", None, None)])
-    other, turn = loaded(chat.turn("other")), loaded(chat.turn("read"))
+    same_id = "other-call" if quoted_by == "the-stored-row" else None  # some providers use one call id again and again
+    other, turn = loaded(chat.turn("other")), loaded(chat.turn("read", call_id=same_id))
     other[2]["content"] = turn[2]["content"] = LARGE
     reference = started(path, other)[2][1]
     assert reference.startswith("[Externalized tool output")
