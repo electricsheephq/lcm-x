@@ -287,6 +287,7 @@ class _LeafState:
     leading_anchor_count: int = 0
     publication_excluded_store_ids: List[int] = field(default_factory=list)
     filter_exclusion_proofs: Dict[int, Any] = field(default_factory=dict)
+    can_be_stored: Any = None  # #3548: set for the second choice; asked before every call
     hidden_backlog: Any = False
     copy_lookup: List[Any] = field(default_factory=list)
     candidate_start: int = 0
@@ -4056,7 +4057,8 @@ class CompactionMixin:
                 else leaf.premapped_store_ids
                 if leaf.premapped_store_ids is not None and not state.head_in_order
                 else self._get_store_id_map_for_messages(
-                    state.working_messages[leaf.leading_anchor_count:], head_in_order=state.head_in_order)
+                    state.working_messages[leaf.leading_anchor_count:],
+                    **({"head_in_order": True} if state.head_in_order else {}))
             )
             if state.threshold_full_sweep_active and sweep_step_done("store_id_map", step_started) >= state.budget.step_deadline:
                 state.sweep_stop_reason = "time_budget_exhausted"
@@ -4805,8 +4807,8 @@ class CompactionMixin:
             self._last_leaf_content_filter_error = False
             try:
                 full_map = self._compress_run.store_ids_by_message_id  # #1147 r1: use the full pass lineage.
-                self._leaf_rescue_admit = lambda chunk: any(anchor_claims.get(id(m)) for m in chunk) or bool(
-                    self._get_store_ids_for_messages([sources.get(id(m), m) for m in chunk], full_map))
+                self._leaf_rescue_admit = leaf.can_be_stored or (lambda chunk: any(anchor_claims.get(id(m)) for m in chunk) or bool(
+                    self._get_store_ids_for_messages([sources.get(id(m), m) for m in chunk], full_map)))
                 self._leaf_summary_order = leaf.summary_order  # #2007: the serializer reads this leaf in store order
                 summary_kwargs: dict[str, Any] = {"focus_topic": state.focus_topic}
                 if state.threshold_full_sweep_active:
@@ -4869,6 +4871,11 @@ class CompactionMixin:
             # a later message with the same text. The rows behind it are then skipped, and the publication refuses the leaf.
             consumption = self._leaf_consumption(*arguments, placed_only=True)
         return consumption, rematched
+
+    def _leaf_can_be_stored(self, leaf: _LeafState, chunk, dependents: set[int]) -> bool:
+        """Ask before a call what the publication asks after it."""
+        (_, _, _, sources, consumed), rematched = self._matched_leaf_consumption(leaf, chunk, dependents)
+        return bool(consumed) and not (rematched and not sources) and not self._leaf_leaves_a_gap(leaf, consumed)
 
     def _build_leaf_publication(
         self, state: _CompressionState, leaf: _LeafState,
@@ -5417,10 +5424,9 @@ class CompactionMixin:
                     )
             return "continue", None
         if state.head_in_order:
-            (_, _, _, sources, consumed), rematched = self._matched_leaf_consumption(
-                leaf, leaf.summary_input_chunk, dependent_reply_message_ids)
-            if not consumed or (rematched and not sources) or self._leaf_leaves_a_gap(leaf, consumed):
-                # #3548: the second choice never pays for a summary that the publication would refuse.
+            # #3548: the second choice never pays for a summary that the publication would refuse, in no try.
+            leaf.can_be_stored = lambda chunk: self._leaf_can_be_stored(leaf, chunk, dependent_reply_message_ids)
+            if not leaf.can_be_stored(leaf.summary_input_chunk):
                 state.noop_reason, state.unattributed_leaf_refused = "selected leaf chunk lacks raw store lineage", True
                 return "break", None
         return "next", None

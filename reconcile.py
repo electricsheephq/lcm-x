@@ -5102,16 +5102,18 @@ class ReconcileMixin:
             ordered = {}
             excluded = set(exclude_store_ids) | held.keys()
             fallback = [i for i in range(len(messages)) if i not in resolved]
+            in_order = {"head_in_order": True} if head_in_order else {}
             if fallback:
                 ordered = self._get_store_id_map_for_messages(
                     [messages[i] for i in fallback], [occurrences[i] for i in fallback] if occurrences else None,
                     exclude_store_ids=excluded.union(row["store_id"] for row in resolved.values()),
-                    uid_first=False)
-                late = ordered.get(id(messages[head])) if head is not None else None
-                if late is not None and any(uid_map.get(id(m), late) < late for m in messages[head + 1:]):
-                    del ordered[id(messages[head])]
-            return _UidStoreMap({**ordered, **uid_map}, lambda: self._get_store_id_map_for_messages(
-                messages, occurrences, exclude_store_ids=excluded, uid_first=False), held)
+                    uid_first=False, **in_order)
+            found = {**ordered, **uid_map}
+            late = found.get(id(messages[head])) if head is not None else None
+            if late is not None and any(found.get(id(m), late) < late for m in messages[head + 1:]):
+                del found[id(messages[head])]
+            return _UidStoreMap(found, lambda: self._get_store_id_map_for_messages(
+                messages, occurrences, exclude_store_ids=excluded, uid_first=False, **in_order), held)
         next_candidate_after = self._last_compacted_store_id
         while True:
             page = self._store.get_session_messages_after(

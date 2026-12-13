@@ -4,6 +4,7 @@ from copy import deepcopy
 
 import pytest
 
+import hermes_lcm.engine as engine_module
 import hermes_lcm.store_complete as store_complete
 from hermes_lcm.engine import _summary_part_text
 from tests.invariants.test_issue_2815_uid_restart import _open
@@ -151,5 +152,67 @@ def test_second_choice_never_pays_for_a_summary_that_cannot_be_stored(tmp_path, 
             view, seen = _pass(engine, view, lines)
             assert seen["reason"] == "selected leaf chunk lacks raw store lineage"
         assert len(summaries) == paid and _covered(engine) == covered
+    finally:
+        engine.shutdown()
+
+
+def _goes_on(engine, view, lines, summaries, passes=3):  # noqa: F811
+    """Some pass covers more than the four rows of the start, without a gap, and the text behind the summary was read."""
+    for _ in range(passes):
+        view, seen = _pass(engine, view, lines)
+        if seen["frontier"] > 4:
+            break
+    assert sorted(_covered(engine)) == list(range(1, seen["frontier"] + 1)) and seen["frontier"] > 4, seen["reason"]
+    assert any("an older summary that was not recognised" in prompt for prompt in summaries)
+
+
+@pytest.mark.parametrize("mode", ["shadow", "on", "off"])
+def test_text_that_a_restart_stored_again_under_its_id(tmp_path, monkeypatch, summaries, lines, mode):  # noqa: F811
+    """With ids on, the restart stores the text once more and ties the first message to that row by its id."""
+    monkeypatch.setenv("LCM_HOST_MESSAGE_UID", mode)
+    monkeypatch.setattr(store_complete, "_SCAN_LIMIT", 2)
+    engine, head, waiting, _late = _chat(tmp_path, words=400)
+    engine.shutdown()
+    engine = _open(tmp_path, fresh_tail_count=4, leaf_chunk_tokens=600, survival_fit=False,
+                   dynamic_leaf_chunk_enabled=False, dynamic_leaf_chunk_max=600, temporal_rollups_enabled=False)
+    try:
+        _goes_on(engine, [head, *deepcopy(waiting)], lines, summaries)
+    finally:
+        engine.shutdown()
+
+
+@pytest.mark.parametrize("mode", ["shadow", "on", "off"])
+def test_older_messages_without_ids_before_newer_ones_with_ids(tmp_path, monkeypatch, summaries, lines, mode):  # noqa: F811
+    """The text lies behind the messages without ids and before those with ids."""
+    monkeypatch.setenv("LCM_HOST_MESSAGE_UID", mode)
+    monkeypatch.setattr(store_complete, "_SCAN_LIMIT", 2)
+    old = [{k: v for k, v in m.items() if k != "message_uid"} | {"timestamp": 1003.1 + n * .005}
+           for n, m in enumerate(_turns(100, 20))]
+    text = {"role": "user", "content": TEXT, "timestamp": 1003.9}
+    engine, head, waiting, _late = _chat(tmp_path, turns=5, between=[*old, text], late=False)
+    try:
+        _goes_on(engine, [head, *deepcopy(old), *deepcopy(waiting)], lines, summaries)
+    finally:
+        engine.shutdown()
+
+
+def test_shorter_second_try_is_asked_first_too(tmp_path, monkeypatch, lines):  # noqa: F811
+    """The call for two messages times out. The next try would hold only the first message, whose text has no row of its
+    own before the others, so its summary could not be stored."""
+    monkeypatch.setenv("LCM_HOST_MESSAGE_UID", "shadow")
+    monkeypatch.setattr(store_complete, "_SCAN_LIMIT", 2)
+    engine, head, waiting, _late = _chat(tmp_path, words=160)
+    asked = []
+
+    def respond(**kwargs):
+        asked.append(kwargs["text"].count("[USER]:") + kwargs["text"].count("[ASSISTANT]:"))
+        if asked[-1] > 1:
+            raise TimeoutError("request timed out")
+        return "The first message alone.", 1
+
+    monkeypatch.setattr(engine_module, "summarize_with_escalation", respond)
+    try:
+        _view, seen = _pass(engine, [head, *deepcopy(waiting)], lines)
+        assert asked and 1 not in asked and seen["frontier"] == 4
     finally:
         engine.shutdown()
