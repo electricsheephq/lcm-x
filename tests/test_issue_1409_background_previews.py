@@ -829,8 +829,8 @@ def test_worker_defers_unknown_media_to_turn(worker_engine, tmp_path, monkeypatc
 
 @pytest.mark.parametrize("restart", [False, True])
 @pytest.mark.parametrize("role", ["user", "assistant"])
-def test_worker_never_reads_less_of_a_large_raw_text_than_a_turn(worker_engine, tmp_path, monkeypatch, role, restart):
-    """A turn shows a user's large text as its placeholder until the engine restarts, then in full."""
+def test_worker_restores_a_large_raw_text_in_full(worker_engine, tmp_path, monkeypatch, role, restart):
+    """A turn shows a user's large text as its placeholder until the engine restarts, then in full. Both are cut later."""
     engine = worker_engine
     view, _ = _worker_case(monkeypatch, {})
     raw = "".join(f"raw-line-{i:04d} records a distinct observation.\n" for i in range(2_300))
