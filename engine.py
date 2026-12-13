@@ -43,7 +43,7 @@ from .dag import CondensationPublicationRejected, SummaryDAG, SummaryNode
 from . import ingest_ledger, sender_capture, survival_codec
 from . import maintenance_scheduler
 from . import tokens as _token_counter
-from .diagnostics import _enforce_state_db_containment
+from .diagnostics import _enforce_state_db_containment, damaged_store_answer
 from .engine_registry import (
     _ACTIVE_ENGINE_COLD_START_LOCK,
     _ACTIVE_ENGINE_REGISTRY_LOCK,
@@ -7008,8 +7008,14 @@ class LCMEngine(
                 if name == "lcm_recall" and "summary_event_time" not in tool_kwargs
                 else contextlib.nullcontext()
             )
-            with recall_timing:
-                result = handler(tool_args, engine=self, **tool_kwargs)
+            try:
+                with recall_timing:
+                    result = handler(tool_args, engine=self, **tool_kwargs)
+            except sqlite3.DatabaseError as exc:
+                answer = damaged_store_answer(self, exc)
+                if answer is None:
+                    raise
+                return json.dumps({"error": answer})
             return canonical_text(result)
         return json.dumps({"error": f"Unknown LCM tool: {name}"})
 
