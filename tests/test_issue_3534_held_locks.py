@@ -25,7 +25,7 @@ for suffix, start, length in (("", 0x40000002, 510), ("-shm", 128, 1)):
 """
 OTHER_PROGRAM = """import sqlite3, sys
 store = sqlite3.connect(sys.argv[1], timeout=30)
-store.execute("INSERT INTO metadata VALUES (?, 'x')", (sys.argv[2],))
+store.execute("INSERT INTO metadata VALUES (?, ?)", (sys.argv[2], "x" * 9000))  # enough to need new pages
 store.commit()
 store.close()
 """
@@ -63,7 +63,11 @@ def test_after_a_direct_read_another_program_does_not_take_itself_for_the_last_o
 
 
 def test_the_store_stays_whole_when_another_program_comes_and_goes(tmp_path):
-    """The gateway writes now and then, a script copies the files, a command line program writes and leaves."""
+    """The gateway writes now and then, a script copies the files, a command line program writes and leaves.
+
+    Without the locks it deletes the log in use when it leaves, and both programs give out the same new pages.
+    (Apple's SQLite never deletes the log, so there this test passes either way.)
+    """
     path = tmp_path / "lcm.db"
     store = MessageStore(path)
     expected = []
