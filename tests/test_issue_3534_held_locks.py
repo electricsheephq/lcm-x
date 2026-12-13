@@ -171,14 +171,15 @@ def test_a_close_that_fails_halfway_counts_once(tmp_path):
     assert _free(path) == BOTH
 
 
-def test_the_engine_holds_them_until_all_its_stores_are_closed(tmp_path, monkeypatch):
+def test_the_engine_holds_them_until_it_ends(tmp_path, monkeypatch):
     path = tmp_path / "lcm.db"
     engine = LCMEngine(config=LCMConfig(database_path=str(path)), hermes_home=str(tmp_path))
     engine.on_session_start("s", platform="cli", context_length=200_000)
     engine.ingest([{"role": "user", "content": "hello"}])
     _read_directly(path)
+    assert _free(path) == NONE
     seen = []
-    for store in (engine._dag, engine._lifecycle):
+    for store in (engine._dag, engine._lifecycle):  # they close after the message store
         close = store.close
         monkeypatch.setattr(store, "close", lambda close=close: (seen.append(_free(path)), close()))
     engine.shutdown()
@@ -347,12 +348,13 @@ def test_a_close_while_another_engine_takes_the_locks_takes_nothing_from_it(tmp_
 
 
 def test_not_outside_wal_mode(tmp_path):
-    """There every commit needs the database for itself."""
-    path = str(tmp_path / "plain.db")
-    conn = sqlite3.connect(path)
+    """There every commit needs the database for itself. A -shm file can still lie there from before."""
+    path = tmp_path / "plain.db"
+    conn = sqlite3.connect(path, timeout=0)
     conn.execute("CREATE TABLE t(x)")
+    (tmp_path / "plain.db-shm").touch()
     locks = {}
-    bootstrap.hold_store_locks(conn, path, locks)
+    bootstrap.hold_store_locks(conn, str(path), locks)
     assert not locks
     conn.execute("INSERT INTO t VALUES (1)")
     conn.commit()
