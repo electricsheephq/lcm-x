@@ -270,7 +270,8 @@ def test_real_hermes_construction_after_finalization_uses_fresh_engine(engine, m
     # Exercise the host's general-plugin selection branch, with the finalized
     # resident as its candidate. Named loading creates a new instance in register().
     monkeypatch.setitem(sys.modules, "plugins.context_engine", SimpleNamespace(
-        load_context_engine=lambda name: None))
+        load_context_engine=lambda name: None,
+        BUILTIN_ENGINE="compressor", configured_engine=lambda config: config["context"]["engine"]))  # from v1.0.3 on
     monkeypatch.setitem(sys.modules, "hermes_cli.plugins", SimpleNamespace(
         get_plugin_context_engine=lambda: engine))
     constructed = namespace["_select_context_engine"]({"context": {"engine": engine.name}})
