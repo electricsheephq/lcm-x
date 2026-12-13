@@ -221,7 +221,7 @@ Use only over exact cited evidence validated by the compiler for supported date 
 
 - `lcm_query_state` is hidden until `LCM_ASSERTIONS_ENABLED=true`, then queries the same-database assertion sidecar.
 - `lcm_retrieve` is hidden until `LCM_ADAPTIVE_RETRIEVAL_ENABLED=true`. It is the default-off bounded adaptive controller, is not required for ordinary recall, and must not replace the stable workflow above without measured benefit.
-- A search with `lcm_recent` uses individual summaries to provide source leads that can be opened with `lcm_expand`.
+- Its searches through `lcm_recent` answer with single summaries, which can be opened with `lcm_expand`, also when a ready day, week or month summary exists. A direct `lcm_recent` call still uses those.
 
 Both host paths advertise the other 13 schemas by default. `LCM_DISABLED_TOOLS`
 hides any named tool, including a flag-enabled one. Cached dormant calls still

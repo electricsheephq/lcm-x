@@ -1003,8 +1003,7 @@ def _read_recent_snapshot(engine, window, now, requested_limit, limit, deadline,
                         if not floor:
                             sections = _coarsen_recent(
                                 queries, window, now, days, legacy_sections, scope,
-                                enabled and not require_summary_leads,
-                                requested_limit, limit, newest, count, deadline,
+                                enabled, requested_limit, limit, newest, count, deadline,
                             )
                 except _RecentQueryDeadline:
                     if not days and rollups:
