@@ -157,6 +157,7 @@ def test_the_pages_statements_rebuild_what_the_recovery_leaves_open(tmp_path):
                      (chunk,))
     conn.execute("INSERT INTO lcm_chunk_vectors VALUES('1:0', 'h', x'00')")
     conn.execute("INSERT INTO lcm_embedding_vectors VALUES('1:0', 'h', x'00')")
+    conn.execute("DELETE FROM messages WHERE store_id = 5")  # the newest message is lost: the counter still knows its number
     conn.execute("INSERT INTO messages_fts(messages_fts) VALUES('delete-all')")
     found = "SELECT count(*) FROM messages_fts WHERE messages_fts MATCH 'garden'"
     assert conn.execute(found).fetchone()[0] == 0
@@ -166,8 +167,8 @@ def test_the_pages_statements_rebuild_what_the_recovery_leaves_open(tmp_path):
     statements = re.search(r"<<'SQL'\n(.*?)^SQL$", PAGE.read_text(), re.S | re.M).group(1)
     results = [conn.execute(one).fetchall() for one in statements.split(";\n") if one.strip()]
 
-    assert results[-3:] == [[("ok",)], [("5 messages, the newest has number 5",)], [("1 rows without a table",)]]
-    assert conn.execute(found).fetchone()[0] == 5
+    assert results[-3:] == [[("ok",)], [("4 messages, the last number given out was 5",)], [("1 rows without a table",)]]
+    assert conn.execute(found).fetchone()[0] == 4
     for table in ("lcm_chunk_meta", "lcm_embedding_meta"):
         assert conn.execute(f"SELECT count(*) FROM {table}").fetchone()[0] == 1
     conn.close()
