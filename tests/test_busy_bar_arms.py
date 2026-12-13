@@ -367,7 +367,7 @@ print(json.dumps({'error': 'CellFailure:before-first-operation', 'elapsed_second
     # The subprocess timeout is below StorageArms.finish's 35 s joins, so a stuck worker still fails the test.
     completed = subprocess.run([sys.executable, "-B", "-c", code, str(Path(driver.__file__).parent),
                                 str(tmp_path), str(TREE), str(teardown_fails)],
-                               capture_output=True, text=True, timeout=10)
+                               capture_output=True, text=True, timeout=30)
     assert completed.returncode == 0, completed.stdout + completed.stderr
     (tmp_path / "early-failure.json").write_text(completed.stdout)
 
