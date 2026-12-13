@@ -3733,6 +3733,20 @@ class CompactionMixin:
             state.max_leaf_passes = max(1, self._config.deferred_maintenance_max_passes)
         return "next", None
 
+    def _time_kept_for_leaf(self, state: _CompressionState) -> float:
+        """#909: what a merge before the leaves must leave: the usual time of one call. #3450: the first call of a pass
+        is tried without asking whether it fits, so on a route that needs more than half of a pass for one call the
+        merge was always cut. That counted as a hang, the route closed, and no pass came to its leaf. There the two
+        take turns: one pass keeps all its time for the leaf, the next one gives it all to the merge."""
+        budget = state.budget
+        estimate, left = budget.estimate(self._primary_summary_route()), budget.usable_deadline - time.monotonic()
+        if 2 * estimate <= left or budget.progress or state.promoted_leaves:
+            return estimate
+        if self.__dict__.pop("_merge_waited_a_pass", False):
+            return 0.0
+        self._merge_waited_a_pass = True
+        return max(estimate, left)
+
     def _condense_before_leaves(
         self, state: _CompressionState, focus_topic: Optional[str] = None, *,
         pre_promotion_messages: Optional[List[Dict[str, Any]]] = None,
@@ -3752,7 +3766,7 @@ class CompactionMixin:
         )
         if prepared_first or legacy_admitted:
             if legacy_admitted:
-                state.budget.leaf_reserve = state.budget.estimate(self._primary_summary_route())
+                state.budget.leaf_reserve = self._time_kept_for_leaf(state)
 
             def record_frontier(_before: int, after: int) -> None:
                 nonlocal frontier_after
@@ -3789,7 +3803,7 @@ class CompactionMixin:
                     started_oversized=state.started_oversized, still_oversized=frontier_after > state.sweep_target_tokens,
                 ) and (legacy_admitted or self._summary_route_available()):
                     if prepared_first:
-                        state.budget.leaf_reserve = state.budget.estimate(self._primary_summary_route())
+                        state.budget.leaf_reserve = self._time_kept_for_leaf(state)
                     passes, state.pre_leaf_condensation_reason = (
                         self._run_threshold_sweep_condensation(
                             target_tokens=state.sweep_target_tokens,
