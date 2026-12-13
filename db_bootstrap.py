@@ -14,6 +14,7 @@ import os
 import re
 import shutil
 import sqlite3
+import struct
 import sys
 import threading
 import time
@@ -21,6 +22,11 @@ import uuid
 from contextlib import closing, contextmanager
 from pathlib import Path
 from typing import Iterable, Sequence
+
+try:
+    import fcntl
+except ImportError:  # Windows
+    fcntl = None
 
 from .config import _parse_bool_env, lcm_env_get, sqlite_mmap_size
 from .schema_families import SchemaFinding
@@ -235,6 +241,93 @@ def put_store_on_host_list(path: str) -> None:
         threading.Thread(target=enter, name="lcm-host-list", daemon=True).start()
     except RuntimeError as exc:  # no thread left, or the process is ending
         logger.debug("LCM store is not on Hermes' list of open databases: %s", exc)
+
+
+# The two shared locks that SQLite keeps while a connection in WAL mode is open (os_unix.c): the byte of -shm that says
+# "somebody uses this file", and the shared range of the database.
+_STORE_LOCKS = (("-shm", 128, 1), ("", 0x40000000 + 2, 510))
+_held_store_locks: dict[str, dict] = {}
+_held_store_locks_guard = threading.Lock()
+
+
+def _forget_store_locks() -> None:
+    """In a forked process: the locks are its parent's, and the guard may have been taken when it forked."""
+    global _held_store_locks_guard
+    _held_store_locks_guard = threading.Lock()
+    _held_store_locks.clear()
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_forget_store_locks)
+
+
+def _set_store_lock(fd: int, start: int, length: int, kind: int) -> None:
+    """Set a lock that belongs to this open file (F_OFD_SETLK), not to the process."""
+    if sys.platform == "darwin":  # Python names the command on Linux only
+        command, record = 90, struct.pack("qqihh", start, length, 0, kind, 0)
+    else:
+        command, record = fcntl.F_OFD_SETLK, struct.pack("hhqqi4x", kind, 0, start, length, 0)
+    fcntl.fcntl(fd, command, record)
+
+
+def hold_store_locks(conn: sqlite3.Connection, path: str) -> bool:
+    """Hold SQLite's two long-lived locks on the store a second time, where no other code can drop them (#3534).
+
+    SQLite's own locks belong to the process. Any code in it that opens lcm.db or lcm.db-shm directly and closes it again
+    drops them. The next other process that closes the store then takes itself for the last one and deletes the WAL that
+    is in use here. What is written after that goes to a deleted file, and the store is damaged.
+
+    The locks set here belong to two file handles of their own. Those stay open until the process ends, because closing
+    one would drop SQLite's locks as well. Returns False, and changes nothing, outside WAL mode and where the system has
+    no such locks. After True, the caller calls ``release_store_locks`` once, right before it closes ``conn``.
+    """
+    if fcntl is None:
+        return False
+    try:
+        if conn.execute("PRAGMA journal_mode").fetchone()[0] != "wal":
+            return False  # every commit needs the database for itself then
+        with _held_store_locks_guard:
+            held = _held_store_locks.setdefault(path, {"stores": 0})
+            try:
+                for suffix, start, length in _STORE_LOCKS:
+                    fd, inode = held.get(suffix, (-1, None))
+                    if inode != os.stat(path + suffix).st_ino:
+                        new = os.open(path + suffix, os.O_RDONLY)
+                        if fd >= 0 and os.fstat(fd).st_nlink == 0:
+                            os.close(fd)  # a deleted file: no lock on it matters any more
+                        fd = new
+                        held[suffix] = fd, os.fstat(fd).st_ino
+                    _set_store_lock(fd, start, length, fcntl.F_RDLCK)
+            except Exception:
+                if not held["stores"]:
+                    _unlock_store(held)
+                raise
+            held["stores"] += 1
+            return True
+    except Exception as exc:
+        logger.debug("LCM store: no locks of its own: %s", exc)
+        return False
+
+
+def release_store_locks(path: str) -> None:
+    """Undo one ``hold_store_locks``. After the last one, SQLite can remove the WAL when it closes the store."""
+    with _held_store_locks_guard:
+        held = _held_store_locks.get(path)
+        if held is None:
+            return  # a forked process: the locks are its parent's
+        held["stores"] -= 1
+        if held["stores"] <= 0:
+            held["stores"] = 0
+            _unlock_store(held)
+
+
+def _unlock_store(held: dict) -> None:
+    for suffix, start, length in _STORE_LOCKS:
+        if suffix in held:
+            try:
+                _set_store_lock(held[suffix][0], start, length, fcntl.F_UNLCK)
+            except OSError:
+                pass
 
 
 def writer_connection(database: str, **kwargs) -> sqlite3.Connection:

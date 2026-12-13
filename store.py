@@ -35,7 +35,9 @@ from .db_bootstrap import (
     ensure_message_stem_fts,
     held_checkpoint,
     mark_migration_step_complete,
+    hold_store_locks,
     put_store_on_host_list,
+    release_store_locks,
     refuse_schema_version_too_new,
     run_versioned_migrations,
 )
@@ -1007,6 +1009,7 @@ class MessageStore:
     """SQLite-backed immutable message store."""
 
     _ingest_prelock = True
+    _holds_store_locks = False
 
     def __init__(self, db_path: str | Path, *, ingest_protection_config=None, hermes_home: str = "",
                  event_time_dates: bool | None = None):
@@ -1046,6 +1049,7 @@ class MessageStore:
         self._manual_chunk_backlog_pending = False
         self._init_db()
         put_store_on_host_list(self.db_identity)
+        self._holds_store_locks = hold_store_locks(self._conn, self.db_identity)
 
     def _init_db(self):
         # #1159: reserve the write lock before FTS5 can read during re-prepare.
@@ -3884,6 +3888,9 @@ class MessageStore:
                 held_checkpoint(conn)
             except sqlite3.Error:
                 pass  # best-effort only; don't let this mask the real close()
+            if self._holds_store_locks:
+                self._holds_store_locks = False
+                release_store_locks(self.db_identity)
             conn.close()
             self._conn = None
 
