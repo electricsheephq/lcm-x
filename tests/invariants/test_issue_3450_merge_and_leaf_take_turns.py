@@ -6,6 +6,7 @@ asked for, in every pass. The provider here only moves a fake clock.
 """
 
 import time
+from types import SimpleNamespace
 
 import pytest
 
@@ -13,7 +14,8 @@ import hermes_lcm.escalation as escalation
 import hermes_lcm.survival_fit as survival_fit
 import hermes_lcm.tokens as tokens
 from hermes_lcm.config import LCMConfig
-from hermes_lcm.engine import LCMEngine
+from hermes_lcm.engine import _PRESERVED_OBJECTIVE_CONTEXT_PREFIX, LCMEngine
+from tests.test_prepared_merges_pass_side import _seed
 
 TEXT = " alpha beta gamma delta" * 45
 TARGET = 1500  # the old summaries may take this much before they are merged
@@ -89,7 +91,7 @@ def chat(tmp_path, monkeypatch, clock):
             return self.calls[start:]
 
         def nodes(self, depth):
-            return [n for n in self.engine._dag.get_session_nodes("S", limit=None) if n.depth == depth]
+            return self.engine._dag.get_session_nodes("S", depth=depth)
 
     yield Chat
     for engine in engines:
@@ -131,10 +133,13 @@ def test_a_slow_route_keeps_summarising_and_merging(chat, seconds):
     assert not c.engine._summary_circuit_breaker._open_until
 
 
-def test_a_fast_route_still_does_both_in_one_pass(chat):
-    """57 s: both calls fit, and the merge leaves one call's time for the leaf, as before (#909)."""
+@pytest.mark.parametrize("last_slow_merge", [0.0, 110.0])
+def test_a_fast_route_still_does_both_in_one_pass(chat, last_slow_merge):
+    """57 s: both calls fit, and the merge leaves one call's time for the leaf, as before (#909). What a merge took in
+    an earlier slow phase does not matter any more."""
     c = chat(57.0, foreground_soft_seconds=0)
     _grow_past_target(c)
+    c.engine._foreground_estimates.merge_wall = last_slow_merge
     c.write(3)
     calls = c.compact()
     assert _kinds(calls) == ["merge", "leaf"], calls
@@ -169,18 +174,34 @@ def test_the_leaf_follows_a_cut_merge_and_then_the_two_take_turns(chat):
     assert _kinds(c.compact()) == ["leaf"]
 
 
-def test_merges_that_would_fit_again_end_the_turns(chat):
-    """A leaf leaves 50 s of a pass. The cut merge counts until eight later ones took less."""
+def test_a_merge_that_fits_again_ends_the_turns(chat):
+    """A leaf leaves 50 s of a pass. The first merge that has a pass of its own takes 40 s."""
     c = chat(65.0, foreground_soft_seconds=0)
     _take_turns(c)
     c.answer = lambda merge: (SUMMARY, 40.0 if merge else 65.0)
-    together = []
-    for _ in range(60):
+    kinds = []
+    for _ in range(4):
         c.write(3)
-        calls = c.compact()
-        assert all(end == "ok" for _kind, end, _timeout in calls), calls
-        together.append(_kinds(calls) == ["merge", "leaf"])
-    assert not any(together[:8]) and together[-1], together
+        kinds.append(_kinds(c.compact()))
+    assert set(kinds[0]) == {"merge"} and kinds[1:] == [["merge", "leaf"]] * 3, kinds
+
+
+@pytest.mark.parametrize("other_work", [0.0, 4.0])
+def test_a_merge_that_other_work_cut_short_is_no_hang(chat, clock, monkeypatch, other_work):
+    """57 s per call: the merge gets 58 s, or 54 when the pass has done something else before."""
+    c = chat(57.0, foreground_soft_seconds=0)
+    _grow_past_target(c)
+    prepare = c.engine._prepare_compression_sweep
+
+    def prepare_slowly(*args, **kwargs):
+        clock.offset += other_work
+        return prepare(*args, **kwargs)
+
+    monkeypatch.setattr(c.engine, "_prepare_compression_sweep", prepare_slowly)
+    c.write(3)
+    assert [(kind, end) for kind, end, _timeout in c.compact()] == [
+        ("merge", "cut" if other_work else "ok"), ("leaf", "ok")]
+    assert not c.engine._summary_circuit_breaker._open_until
 
 
 def _take_turns(c):
@@ -191,16 +212,22 @@ def _take_turns(c):
         assert _kinds(c.compact()) == expected
 
 
-def test_far_above_the_threshold_a_full_leaf_goes_first(chat):
-    """A full leaf frees several times as much as a merge, so a merge waits until half a leaf would be enough."""
-    c = chat(65.0)
+@pytest.mark.parametrize("later", [65.0, 16.0])
+def test_far_above_the_threshold_a_full_leaf_goes_first(chat, later):
+    """A full leaf frees several times as much as a merge, so a merge waits until half a leaf would be enough. Every
+    sixth pass tries it in the time that the leaf leaves, because merges may have become faster."""
+    c = chat(65.0, foreground_soft_seconds=0)
     _take_turns(c)
-    half = c.engine._config.leaf_chunk_tokens // 2
-    for _ in range(4):
+    c.answer = lambda merge: (SUMMARY, later if merge else 65.0)
+    half, kinds = c.engine._config.leaf_chunk_tokens // 2, []
+    for _ in range(10):
         c.write(3)
-        assert _kinds(c.compact(tokens=c.engine.threshold_tokens + half)) == ["leaf"]
-    c.write(3)
-    assert _kinds(c.compact(tokens=c.engine.threshold_tokens + half - 1)) == ["merge"]
+        kinds.append(_kinds(c.compact(tokens=c.engine.threshold_tokens + half)))
+    assert all(kind.count("leaf") == 1 for kind in kinds), kinds
+    assert [n for n, kind in enumerate(kinds) if "merge" in kind] == ([4] if later == 65.0 else [4, 5, 6, 7, 8, 9])
+    if later == 65.0:
+        c.write(3)
+        assert _kinds(c.compact(tokens=c.engine.threshold_tokens + half - 1)) == ["merge"]
 
 
 def test_a_large_fixed_load_does_not_keep_the_merge_away(chat):
@@ -216,6 +243,27 @@ def test_a_large_fixed_load_does_not_keep_the_merge_away(chat):
     assert areas[-1] <= areas[7], areas  # the old summaries do not pile up
 
 
+@pytest.mark.parametrize("head, due", [("summaries", True), ("task", True), ("joined", False), ("gone", False)])
+def test_only_text_that_a_leaf_can_take_counts_as_waiting(chat, head, due):
+    """Four short messages wait, less than a full leaf. The row with the old summaries can also hold LCM-X's copy of a
+    long task, which no leaf takes, or a long message that the host joined to it. Without it, eight messages wait."""
+    c = chat(65.0)
+    _take_turns(c)
+    old = c.rows[0]["content"]
+    old, long_text = old[:c.engine._verified_lcm_summary_prefix_end(old)], "a long text" + TEXT * 8
+    c.write(5)
+    rows = c.rows[-6:]
+    if head == "gone":
+        rows = c.rows[-10:]
+    else:
+        text = {"summaries": old, "joined": old + "\n\n" + long_text,
+                "task": _PRESERVED_OBJECTIVE_CONTEXT_PREFIX + "\n" + long_text + "\n\n---\n\n" + old}[head]
+        rows = [{"role": "user", "content": text}, *rows]
+    state = SimpleNamespace(
+        working_messages=rows, estimated_active_tokens=c.engine.threshold_tokens + 10 * c.engine._config.leaf_chunk_tokens)
+    assert c.engine._merge_is_due(state) is due
+
+
 @pytest.mark.parametrize("merge_seconds, waiting", [(16.0, 0), (65.0, 0), (65.0, 1_000_000)])
 def test_a_pass_without_a_leaf_goes_to_the_merge(chat, monkeypatch, merge_seconds, waiting):
     """No leaf can be made, because every message that is left is recent or, in the last case, for another reason
@@ -225,21 +273,48 @@ def test_a_pass_without_a_leaf_goes_to_the_merge(chat, monkeypatch, merge_second
     c.answer = lambda merge: (SUMMARY, merge_seconds if merge else 65.0)
     c.engine._config.fresh_tail_count = 10_000
     if waiting:
-        monkeypatch.setattr(c.engine, "_raw_backlog_tokens", lambda messages: waiting)
-    c.engine._foreground_estimates.merge_waited = ""
+        monkeypatch.setattr(c.engine, "_merge_is_due", lambda state: False)
+    c.engine._foreground_estimates.merges_waiting.clear()
     far = c.engine.threshold_tokens + 10 * c.engine._config.leaf_chunk_tokens
     calls = c.compact(tokens=far)
     assert calls and set(_kinds(calls)) == {"merge"} and calls[0][2] == pytest.approx(115, abs=1), calls
 
 
-def test_the_turn_belongs_to_one_chat(chat):
-    """The merge of one chat waited; the next pass on the same engine is another chat's, and its leaf goes first."""
+def test_after_a_failed_leaf_the_merge_waits_for_the_next_pass(chat):
+    """The leaf took part of the time and brought nothing: a merge would be cut now."""
     c = chat(65.0)
     _take_turns(c)
-    assert c.engine._foreground_estimates.merge_waited == c.engine._hold_conversation_key()
-    c.engine._foreground_estimates.merge_waited = "another chat"
+    c.answer = lambda merge: (SUMMARY, 65.0) if merge else ("", 5.0)
+    c.write(12)
+    calls = c.compact(tokens=c.engine.threshold_tokens + 4000)
+    assert set(_kinds(calls)) == {"leaf"}, calls
+
+
+def test_every_chat_has_its_own_turn(chat):
+    """Two chats on one engine: the merge of the one that waits gives the other no turn, and loses none to it."""
+    c = chat(65.0)
+    _take_turns(c)
+    waiting, own = c.engine._foreground_estimates.merges_waiting, c.engine._hold_conversation_key()
+    assert waiting.pop(own) == 1
+    waiting["another chat"] = 1
     c.write(3)
-    assert _kinds(c.compact()) == ["leaf"]
+    assert _kinds(c.compact()) == ["leaf"] and waiting == {"another chat": 1, own: 1}
+    c.write(3)
+    assert _kinds(c.compact()) == ["merge"] and waiting == {"another chat": 1}
+
+
+def test_a_prepared_merge_still_counts_when_no_leaf_follows(chat):
+    """It is published without a call, and no leaf can be made after it: the pass reports the merge, as before."""
+    c = chat(110.0)
+    _grow_past_target(c)
+    e = c.engine
+    e._config.background_merge_prep_enabled, e._config.fresh_tail_count = True, 10_000
+    _seed(e, e._select_threshold_sweep_condensation_group())
+    before = len(c.nodes(1))
+    assert c.compact() == [] and len(c.nodes(1)) == before + 1
+    status = e.get_status()["threshold_full_sweep"]
+    assert (status["condensation_passes"], status["status"]) == (1, "partial"), status
+    assert not e._sweep_budget_hold_active()
 
 
 @pytest.mark.parametrize("answer", ["no-answer", "never-answers"])

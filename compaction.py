@@ -378,6 +378,9 @@ def select_oldest_leaf_chunk(
     return list(candidate_raw[: tool_group_safe_end(candidate_raw, len(selected))])
 
 
+# #3450: after so many passes a merge that waits is tried beside the leaf again, whatever the last one took.
+_MERGE_RETRY_PASSES = 5
+
 # The host kinds a refusal log line may print; any other value prints "other" (the field is host data).
 _REFUSAL_LOG_DISPLAY_KINDS = frozenset({
     "internal_notification", "process_complete", "async_delegation_complete", "background_result", "steer",
@@ -3738,25 +3741,40 @@ class CompactionMixin:
 
     def _time_kept_for_leaf(self, state: _CompressionState) -> float:
         """#909: what a merge before the leaves must leave: the usual time of one call. #3450: on a slow route the rest
-        can be too short for a merge. Once one was cut there, or when none can start, the two take turns. The leaf
-        goes first, because it frees several times as much. The merge gets a whole pass after that, once the list is
-        less than half a leaf over its threshold or no full leaf waits, and at once in a pass that asked for no leaf."""
+        can be too short for a merge. Once one was cut there, or when none can start, the two take turns: the leaf goes
+        first, because it frees several times as much. A merge that waited gets a whole pass when it is due, or at once
+        in a pass that asked for no leaf; after some passes it is tried beside the leaf again."""
         budget = state.budget
         estimate, left = budget.estimate(self._primary_summary_route()), budget.usable_deadline - time.monotonic()
         if 2 * estimate <= left or budget.progress or state.promoted_leaves:
             return estimate
-        estimates, state.slow_leaf = budget.estimates, estimate
-        if not state.merge_waits and estimates.merge_estimate() <= left - estimate:
-            return estimate
-        conversation, leaf = self._hold_conversation_key(), self._working_leaf_chunk_tokens(0)
-        if state.merge_waits or (estimates.merge_waited == conversation and (
-            2 * (state.estimated_active_tokens - self.threshold_tokens) < leaf
-            or self._raw_backlog_tokens(state.working_messages) - state.sweep_summary_prefix_before < leaf
-        )):
-            state.merge_waits, estimates.merge_waited = False, ""
+        estimates, conversation, state.slow_leaf = budget.estimates, self._hold_conversation_key(), estimate
+        estimates.merges_waiting = waiting = estimates.merges_waiting or {}
+        waited = waiting.pop(conversation, 0)
+        if state.merge_waits or (waited and self._merge_is_due(state)):
+            state.merge_waits = False
             return 0.0
-        state.merge_waits, estimates.merge_waited = True, conversation
+        needs = _THRESHOLD_FULL_SWEEP_MIN_CALL_SECONDS
+        if waited < _MERGE_RETRY_PASSES:
+            needs = max(needs, estimates.merge_wall)
+        if needs <= left - estimate:
+            return estimate
+        state.merge_waits, waiting[conversation] = True, waited + 1
         return max(estimate, left)
+
+    def _merge_is_due(self, state: _CompressionState) -> bool:
+        """#3450: half a leaf is enough to get under the threshold, or less than a full one waits and would free little."""
+        leaf, waiting = self._working_leaf_chunk_tokens(0), 0
+        if 2 * (state.estimated_active_tokens - self.threshold_tokens) < leaf:
+            return True
+        for row in self._raw_backlog_messages(state.working_messages):
+            if (rest := self._generated_context_carrier_remainder(row)) is not None:
+                row = {**row, "content": rest}  # the host joined a message to the old summaries
+            elif self._is_replayed_context_scaffold_message(row):
+                continue
+            if (waiting := waiting + count_message_tokens(row)) >= leaf:
+                return False
+        return True
 
     @staticmethod
     def _note_merge_time(state: _CompressionState, merges: int) -> None:
@@ -3765,7 +3783,7 @@ class CompactionMixin:
         if state.slow_leaf and budget.first_call_started is not None:
             state.slow_merge_asked = True
             took = budget.last_call_ended - budget.first_call_started
-            budget.estimates.record_merge(took / merges if merges > 0 else max(took, state.slow_leaf))
+            budget.estimates.merge_wall = took / merges if merges > 0 else max(took, state.slow_leaf)
 
     def _condense_before_leaves(
         self, state: _CompressionState, focus_topic: Optional[str] = None, *,
@@ -5915,7 +5933,8 @@ class CompactionMixin:
         if (condensation_pending and (
             state.started_oversized or promotion_frontier is None
             or not leaf_prep.has_cached_leaf(*prepared_key, promotion_frontier)
-        )) or (state.merge_waits and not leaf_passes and budget.first_call_started is None):
+        )) or (state.merge_waits and not (leaf_passes or pre_leaf_condensation_passes)
+               and budget.first_call_started is None):
             action, result = condense_before_foreground()
             if action == "return":
                 return result
