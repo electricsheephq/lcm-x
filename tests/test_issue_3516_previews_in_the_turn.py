@@ -57,7 +57,8 @@ def _previews(text):
 def test_stored_rows_match_background(make_engine, count):
     engine = make_engine()
     user = "Read the fixture carefully and describe the relevant findings. " * 5
-    host = [row for i in range(count) for row in _group(i, _large(i), user=user)]
+    # Five results: past twice the no-call limit, below which the turn shows fewer previews on purpose.
+    host = [row for i in range(count) for row in _group(i, _large(i), user=user * (3 if count == 5 else 1))]
     engine.ingest(host)
     rows = engine._store.get_session_messages("S")
     tool_rows = [row for row in rows if row["role"] == "tool"]
@@ -228,6 +229,25 @@ def test_small_source_caps_turn_previews_only(make_engine, monkeypatch):
     assert [i for i, _ in _previews(background)] == [0, 1]
     assert count_tokens(summary) <= engine._config.l3_truncate_tokens < count_tokens(background)
     assert not clipped
+
+
+@pytest.mark.parametrize("count", [8, 10, 13])
+def test_source_up_to_twice_the_limit_keeps_its_rule(make_engine, monkeypatch, count):
+    """#722: in this range a reply that is not shorter means that the source is stored whole. With every preview in the
+    input, a long reply was refused at both levels and the turn ended without a summary."""
+    engine = make_engine()
+    rows, calls = _small_source(engine, count), []
+
+    def long_reply(prompt, *args, **kwargs):
+        calls.append(prompt)
+        return "word " * int(0.4 * count_tokens(prompt))
+
+    monkeypatch.setattr(escalation, "_invoke_summary_llm", long_reply)
+    serialized, clipped = engine._serialize_messages_with_clip(rows)
+    limit = engine._config.l3_truncate_tokens
+    assert limit < count_tokens(serialized) <= 2 * limit and not clipped
+    _, _, summary, level, attempts = engine._summarize_leaf_chunk_with_rescue(rows)
+    assert summary and len(calls) == attempts == 1
 
 
 def test_stopped_route_still_compacts_small_source(make_engine, monkeypatch):
