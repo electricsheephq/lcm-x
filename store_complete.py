@@ -174,13 +174,14 @@ class StoreCompleteMixin:
                 return set()
             shown = {node for i, row in enumerate(messages) if i not in resolved
                      for node in self._uid_shown_summary_nodes(row)}
-            if all(node.node_id in shown for node in frontier):
-                covered = set(candidates.values())
-                if not self._uid_replay_holds_leaf(covered):
-                    return set()
-                readable, kept = self._retained_escape_memo_strict()
-                if not readable or not covered.isdisjoint(kept.values()):
-                    return None  # an escape keeps copies in the list on purpose (#1162, #2819): ordinary selection's work
+            covered, all_shown = set(candidates.values()), all(node.node_id in shown for node in frontier)
+            if all_shown and not self._uid_replay_holds_leaf(covered):
+                return set()
+            # An escape keeps copies in the list on purpose and records them (#1162, #2819): ordinary selection's work.
+            readable, kept = self._retained_escape_memo_strict()
+            recorded = covered.intersection(kept.values())
+            if not readable or recorded and (all_shown or recorded == covered):
+                return None
             if not self._uid_pretrim_replay_drops(messages, False)[3]:
                 return {messages[i]["message_uid"] for i in candidates}
         except Exception:

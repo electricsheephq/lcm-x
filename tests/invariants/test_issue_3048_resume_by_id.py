@@ -18,6 +18,7 @@ from hermes_lcm.host_uid import _UID_RECOGNITION
 from hermes_lcm.message_analysis import _merge_adjacent_assistant_messages
 from hermes_lcm.summary_prefix import _summary_part_text
 from hermes_lcm.tokens import count_messages_tokens
+from tests import test_issue_1162_escape_v0291 as reorder
 from tests.invariants import test_issue_2819_escape_memo_eviction as escape
 from tests.invariants.test_issue_2819_escape_memo_eviction import lines as lines
 from tests.invariants.test_issue_2819_trimmed_store import _trim_like_older_build
@@ -622,6 +623,32 @@ def test_copies_kept_on_purpose_stay_with_ordinary_selection(tmp_path, monkeypat
                 engine.ingest(view)
                 engine._ingest_cursor = len(view)
                 view, _ = escape._pass(engine, view, lines)
+                passes.append((deepcopy(view), _rows(engine)))
+        finally:
+            engine.shutdown()
+    assert results["repair"] == results["base"]
+
+
+def test_kept_copy_of_a_summary_that_is_not_shown_stays(tmp_path, monkeypatch, summaries, lines):
+    """An escape can also summarise one message, keep its copy in the list and not show that summary (#1162). The record
+    explains every covered row there, so no commit was interrupted."""
+    results = {}
+    for arm in ("base", "repair"):
+        home = tmp_path / arm
+        home.mkdir()
+        engine, view = reorder._reorder(home, False)
+        try:
+            view, _ = reorder._passes(engine, view, 2, lines)
+            view = [*view, *(row for i in range(20, 23) for row in reorder._turn(f"C{i}", 100.0 * i))]
+            if arm == "repair":
+                assert len(_eligible_uids(engine, view)) == 1
+                assert any(node.node_id not in visible_nodes(engine, view) for node in engine._summary_frontier_nodes())
+                assert _check(engine, view) is None
+            else:
+                monkeypatch.setattr(engine, "_interrupted_commit", lambda *_: set())
+            passes = results[arm] = []
+            for _ in range(6):
+                view, _ = reorder._passes(engine, view, 1, lines)
                 passes.append((deepcopy(view), _rows(engine)))
         finally:
             engine.shutdown()
