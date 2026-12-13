@@ -56,8 +56,8 @@ target. It then returns the adopted summary and skips post-leaf condensation.
 In `shadow` and `on`, when exact replay finds no committed run, a retry can
 recognise an interrupted commit if a frontier summary is missing from the list,
 or if the list shows every summary and still holds more than half of a covered
-leaf. A retry leaves a row out only when its message ID and content match the
-stored row and a returned summary covers it. The host's own placeholder for a
+leaf. By message ID, a retry leaves out only a row whose ID and content match the
+stored row and which a returned summary covers. The host's own placeholder for a
 cleared tool result also matches. A summary that a message only quotes does not
 count as returned. If the pass saves no new summary, every other message has to
 be in the new list as well, or the host keeps its list.
