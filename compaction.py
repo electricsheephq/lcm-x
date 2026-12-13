@@ -1260,13 +1260,12 @@ class CompactionMixin:
                            and count_messages_tokens(comparison) >= count_messages_tokens(messages))
             if hidden_only:
                 # #904: published hidden leaves advance the frontier, not the host-visible list.
+                budget.hidden_only = True
                 sanitized = self._sanitize_active_context_messages(messages)
                 result = messages if sanitized == messages else sanitized
                 self._ingest_cursor = len(result)
                 if not force and not bypass_cooldown and not self._compress_forced_overflow:
                     self._start_no_progress_hold("hidden_only")
-                logger.info("LCM hidden-only compaction kept host list unchanged: leaves=%d hidden_rows=%d",
-                            budget.leaves, self._compress_hidden_rows_consumed)
             restore_no_progress_host_rows = (
                 budget.leaves == 0 and not budget.progress and not force and not bypass_cooldown
                 and not self._compress_forced_overflow and self._last_compression_status in {"sanitized", "noop"}
@@ -1302,6 +1301,15 @@ class CompactionMixin:
                 self._start_no_progress_hold("objective_only" if self._objective_only_noop else "no_progress",
                                              persist=self._no_progress_proof_complete)
             try:
+                if hidden_only:
+                    hidden_rows_left = self._count_hidden_rows_left(
+                        self._last_compacted_store_id, getattr(budget, "hidden_visible_ids", {}),
+                        getattr(budget, "hidden_count_ownership", None),
+                    )
+                    logger.info("LCM hidden-only compaction kept host list unchanged: "
+                                "leaves=%d hidden_rows=%d hidden_rows_left=%s",
+                                budget.leaves, self._compress_hidden_rows_consumed,
+                                "unknown" if hidden_rows_left is None else hidden_rows_left)
                 if budget.leaves:
                     streaks, key = self.__dict__.setdefault("_hidden_only_streaks", {}), self._hold_conversation_key()
                     if hidden_only:
@@ -1311,6 +1319,7 @@ class CompactionMixin:
                             "frontier_store_id": self._last_compacted_store_id,
                             "leaves": budget.leaves,
                             "hidden_rows": self._compress_hidden_rows_consumed,
+                            "hidden_rows_left": hidden_rows_left,
                         }
                     elif self._compress_host_rows_consumed > 0:
                         streaks.pop(key, None)
@@ -1690,6 +1699,13 @@ class CompactionMixin:
             store_ids = self._get_store_id_map_for_messages(
                 result, occurrences, **({"uid_first": False} if recognize else {}),
                 **({"exclude_store_ids": held} if held else {}))
+            budget = getattr(getattr(self, "_thread_context", None), "foreground_budget", None)
+            if getattr(budget, "hidden_only", False):
+                budget.hidden_visible_ids = store_ids
+                if recognize:  # the count below finds a visible row the way the leaf selection does, by message id first
+                    budget.hidden_visible_ids = None  # unknown, unless the mapping by id succeeds
+                    with suppress(Exception):
+                        budget.hidden_visible_ids = self._get_store_id_map_for_messages(result, occurrences)
             carried_rows = self._store.get_batch(sorted({store_ids[id(m)] for m in result if id(m) in store_ids}))
             proof = {
                 "version": _COMPACTION_COMMIT_PROOF_VERSION,
