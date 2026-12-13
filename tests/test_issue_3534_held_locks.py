@@ -157,6 +157,16 @@ def test_the_engine_holds_them_until_all_its_stores_are_closed(tmp_path, monkeyp
     assert _free(path) == BOTH
 
 
+def test_a_normal_end_leaves_the_same_files_as_without_the_locks(tmp_path):
+    """SQLite writes the log back and removes it. (Apple's keeps it, also without the locks.)"""
+    for folder, opened in (("without", MessageStore), ("with", _open)):
+        (tmp_path / folder).mkdir()
+        store = opened(tmp_path / folder / "lcm.db")
+        _append(store, "hello")
+        store.close()
+    assert sorted(os.listdir(tmp_path / "with")) == sorted(os.listdir(tmp_path / "without"))
+
+
 def test_closed_stores_leave_no_file_open(tmp_path):
     before = _open_files()
     for number in range(20):
@@ -177,8 +187,9 @@ def test_a_handle_stays_open_while_another_connection_uses_the_file(tmp_path):
     assert _open_files() <= before
 
 
-def test_a_garbage_collection_can_close_a_store_at_any_moment(tmp_path):
+def test_a_garbage_collection_can_close_a_store_at_any_moment(tmp_path, monkeypatch):
     store = _open(tmp_path / "lcm.db")
+    monkeypatch.setattr(bootstrap, "_file_locks_guard", type(bootstrap._file_locks_guard)())  # stays taken if this fails
 
     def collect():
         with bootstrap._file_locks_guard:
@@ -256,10 +267,11 @@ class TestFork:
         read, write = os.pipe()
 
         def parent():
-            _open(path)
+            store = _open(path)
             if not os.fork():
                 os.close(write)
                 os.read(read, 1)  # an idle process that lives on
+            assert store._file_locks  # still open when this process ends
             os._exit(0)
 
         assert _ended(_in_fork(parent)) == 0
