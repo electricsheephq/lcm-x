@@ -222,24 +222,42 @@ def test_small_source_stays_as_it_is(make_engine, monkeypatch, count):
         assert engine._summarize_leaf_chunk_with_rescue(rows)[2:] == (serialized, 3, 1)
 
 
-@pytest.mark.parametrize("count", [8, 14, 20, 26, 27, 40, 100])
-@pytest.mark.parametrize("share", [0.4, 0.65, 0.9])
-def test_a_long_reply_never_leaves_the_turn_without_a_summary(make_engine, monkeypatch, count, share):
-    """The model writes a fixed share of what it reads, up to its limit. The first level may be refused; the second
-    cannot be, because its limit (2,000 tokens) lies below the smallest source that gets previews."""
-    engine = make_engine()
-    rows, calls = _small_source(engine, count), []
-    per_word = count_tokens("word " * 1_000) / 1_000
+def _wordy_model(monkeypatch, share):
+    """The model writes a fixed share of what it reads, up to its limit. Returns the list of its inputs."""
+    inputs, per_word = [], count_tokens("word " * 1_000) / 1_000
 
-    def long_reply(prompt, max_tokens, *args, **kwargs):
-        calls.append(prompt)
+    def reply(prompt, max_tokens, *args, **kwargs):
+        inputs.append(prompt)
         return "word " * int(min(max_tokens - 1, share * count_tokens(prompt)) / per_word)
 
-    monkeypatch.setattr(escalation, "_invoke_summary_llm", long_reply)
-    summary, level, attempts = engine._summarize_leaf_chunk_with_rescue(rows)[2:]
+    monkeypatch.setattr(escalation, "_invoke_summary_llm", reply)
+    return inputs
+
+
+@pytest.mark.parametrize("count", [8, 14, 20, 26, 27, 40, 100])
+@pytest.mark.parametrize("share", [0.4, 0.65, 0.9])
+def test_a_wordy_reply_is_still_accepted(make_engine, monkeypatch, count, share):
+    """The first level may refuse it. The second cannot where previews are shown: its limit (2,000 tokens) lies below
+    the smallest source that gets them."""
+    engine = make_engine()
+    inputs = _wordy_model(monkeypatch, share)
+    summary, level, attempts = engine._summarize_leaf_chunk_with_rescue(_small_source(engine, count))[2:]
     if count >= 27 or share < 0.9:  # a small source and a reply of 90%: the same input and verdict as without previews
-        assert summary and level in (1, 2) and attempts == 1 and len(calls) == level
-    assert bool(_previews(calls[0])) == (count >= 27)
+        assert summary and level in (1, 2) and attempts == 1 and len(inputs) == level
+    assert bool(_previews(inputs[0])) == (count >= 27)
+
+
+def test_a_small_turn_with_a_wordy_model_still_compacts(make_engine, monkeypatch, caplog):
+    """14 saved results, a little over twice the no-call limit. With previews in the input the replies of both levels
+    were longer than the rows, and the turn ended without a summary."""
+    engine = make_engine()
+    engine.threshold_tokens = 2_000
+    view = _small_source(engine, 14) + [{"role": "user", "content": "Fresh" + " alpha beta gamma delta" * 220},
+                                        {"role": "assistant", "content": "Fresh reply"}]
+    inputs = _wordy_model(monkeypatch, 0.65)
+    engine.ingest(view)
+    run(engine, view, caplog)
+    assert len(engine._dag.get_session_nodes("S")) == 1 and len(inputs) == 1
 
 
 def test_no_standalone_placeholder_keeps_text_without_reading(make_engine, monkeypatch):
