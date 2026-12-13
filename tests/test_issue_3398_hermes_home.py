@@ -72,13 +72,22 @@ def test_companion_enable_command_uses_host_home_and_platform_syntax(monkeypatch
     monkeypatch.delenv("HERMES_PROFILE", raising=False)
     _install_fake_host(monkeypatch, host_home)
 
-    monkeypatch.setattr(config.os, "name", "nt")
+    class _OsProxy:
+        def __init__(self, real_os, name):
+            self._real_os = real_os
+            self.name = name
+
+        def __getattr__(self, item):
+            return getattr(self._real_os, item)
+
+    real_os = config.os
+    monkeypatch.setattr(config, "os", _OsProxy(real_os, "nt"))
     cmd_win = config.companion_enable_command()
     assert cmd_win.startswith("$env:HERMES_HOME='")
     assert str(host_home) in cmd_win
     assert "plugins enable hermes-lcm-x-local-embeddings" in cmd_win
 
-    monkeypatch.setattr(config.os, "name", "posix")
+    monkeypatch.setattr(config, "os", _OsProxy(real_os, "posix"))
     cmd_posix = config.companion_enable_command()
     assert cmd_posix.startswith("HERMES_HOME=")
     assert str(host_home) in cmd_posix
