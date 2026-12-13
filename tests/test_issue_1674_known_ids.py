@@ -329,6 +329,34 @@ def test_ignore_patterns_keep_todays_result(tmp_path, monkeypatch):
     assert default == off and default
 
 
+def test_a_read_error_of_the_own_ids_stores_as_before(tmp_path, monkeypatch):
+    """It comes before the other look-ups, so nothing is counted as an error and every row is stored."""
+    look = LCMEngine._host_uid_known_rows
+
+    def build(path, chat):
+        def without_own_ids(engine, *args):
+            read = engine._store.host_uid_bindings_for
+
+            def fault(lineage, uids, kinds=("canonical", "version")):
+                if kinds == ("engine",):
+                    raise OSError("read error")
+                return read(lineage, uids, kinds)
+
+            with monkeypatch.context() as patch:
+                patch.setattr(engine._store, "host_uid_bindings_for", fault)
+                return look(engine, *args)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(LCMEngine, "_host_uid_known_rows", without_own_ids)
+            added = started(path, question_taken_back(chat))
+        with opened(path) as engine:
+            assert not (engine._store.read_metadata_json("host_uid:counters") or {}).get("errors")
+        return added
+
+    default, off = compare(tmp_path, build, monkeypatch)
+    assert default == off and default
+
+
 @pytest.mark.parametrize("fault", ["_host_uid_resolve", "_host_uid_lineage_key"])
 def test_a_fault_in_the_lookup_stores_as_before(tmp_path, monkeypatch, fault):
     def build(path, chat):
@@ -363,16 +391,16 @@ def test_compactions_after_the_restart(tmp_path, summaries):
 
 # The plugin's own summary block. Its id was given out by the plugin and is bound to no stored message.
 
-def _start_after_a_lost_compaction(path, change=None):
+def _start_after_a_lost_compaction(path, change=None, **config):
     """A second compaction is finished and saved in the store, but the process ends before the host takes the list. The
     next start sends the list from before it, with the older block in front, and one new turn. ``change`` edits that list.
     Returns the block, what this start stored, and the turn."""
     chat = Chat()
-    lived(path, chat)
+    lived(path, chat, **config)
     chat.rows = chat.rows[:-2]  # without the turn that broke off at a call
     for name in ("more", "and-more"):
         chat.rows += chat.turn(name)
-    with opened(path) as engine:
+    with opened(path, **config) as engine:
         engine.ingest(loaded(chat.rows))
         engine.compress(loaded(chat.rows), current_tokens=40_000, force=True)
         assert engine._last_compression_status == "compacted", engine._last_compression_noop_reason
@@ -380,7 +408,7 @@ def _start_after_a_lost_compaction(path, change=None):
     assert rows[0]["content"].startswith("[Recent Summary (d0, node 1)]")
     if change:
         change(rows)
-    return rows[0], started(path, [*rows, *turn]), turn
+    return rows[0], started(path, [*rows, *turn], **config), turn
 
 
 def test_own_older_summary_is_not_stored(tmp_path, summaries):
@@ -403,6 +431,23 @@ def test_a_changed_summary_is_stored_as_before(tmp_path, summaries):
         rows[0]["content"] += " and one word more"
 
     block, got, _ = _start_after_a_lost_compaction(tmp_path / "home", edited)
+    assert [row[1] for row in got].count(block["content"]) == 1
+
+
+def test_own_older_summary_is_stored_as_before_where_patterns_decide(tmp_path, summaries):
+    block, got, turn = _start_after_a_lost_compaction(tmp_path / "home", ignore_message_patterns=["a pattern that no text has"])
+    assert [row[1] for row in got].count(block["content"]) == 1
+
+
+@pytest.mark.parametrize("told", [True, False], ids=["with-the-absorbed-id", "without"])
+def test_a_quote_of_the_summary_that_the_host_joined_to_it_is_stored(tmp_path, summaries, told):
+    """The user quotes the summary behind a rule, as the summaries of one block are separated. All of it is summary text."""
+    def joined(rows):
+        rows[0]["content"] += "\n\n---\n\n" + rows[0]["content"]
+        if told:
+            rows[0]["_absorbed_message_uids"] = ["the-quote"]
+
+    block, got, _ = _start_after_a_lost_compaction(tmp_path / "home", joined)
     assert [row[1] for row in got].count(block["content"]) == 1
 
 
@@ -483,20 +528,82 @@ def test_on_and_off_preserve_main_storage(tmp_path, monkeypatch, summaries, mode
             assert stored(engine)[:len(before)] == before
 
 
-@pytest.mark.parametrize("sent", [question_taken_back, open_call_dropped], ids=["answer", "trailing-user"])
-def test_folded_task_list_is_no_new_message(tmp_path, summaries, sent):
-    """Hermes joins its own task list to the last message. Without that list the message is the stored one (#516)."""
+TASKS = _PRESERVED_TODO_CONTEXT_PREFIX + "\n- [ ] 1. check the logs (pending)"
+WORDS = "please keep these words"
+
+
+@pytest.mark.parametrize("tasks", [TASKS, TASKS + "\n[End of preserved task list]"], ids=["open", "closed"])
+def test_the_hosts_task_list_is_no_new_message(tmp_path, summaries, tasks):
+    """Hermes joins its own list to the last user message. Without that list the message is the stored one (#516)."""
     chat, path = Chat(), tmp_path / "chat"
     lived(path, chat)
-    rows = sent(chat)
-    todo = chat.row("todo", "user", _PRESERVED_TODO_CONTEXT_PREFIX + "\n- [ ] 1. check the logs (pending)")
-    started(path, [*rows[:-1], todo, rows[-1], chat.row("taken-again", "user")])
-    folded = [dict(row, timestamp=1_795_000_000.0) for row in rows]
-    folded[-1]["content"] += "\n\n" + todo["content"]
+    rows = [dict(row, timestamp=1_795_000_000.0) for row in open_call_dropped(chat)]
+    rows[-1]["content"] += "\n\n" + tasks
+    assert started(path, rows) == []
+
+
+@pytest.mark.parametrize("behind", [
+    f"{TASKS}\n\n{WORDS}", f"{TASKS}\n{WORDS}", f"{TASKS}\n[End of preserved task list]\n\n{WORDS}",
+    TASKS.replace("\n", f" {WORDS}\n", 1), TASKS.replace(" (pending)", f"\n\n{WORDS}"), f"{TASKS}\n\n{WORDS}\n\n{TASKS}",
+    TASKS + "\n\n[Skills pruned during compression — reload before acting on these tasks]\n" + WORDS, WORDS,
+], ids=["behind", "next-line", "behind-the-closed-list", "header-line", "entry-without-status", "between-two", "notice", "no-list"])
+def test_words_around_the_task_list_are_stored(tmp_path, summaries, behind):
+    """The replay identity counts some of these forms as list text. A row that stays out of the store needs more."""
+    chat, path = Chat(), tmp_path / "chat"
+    lived(path, chat)
+    rows = [dict(row, timestamp=1_795_000_000.0) for row in open_call_dropped(chat)]
+    rows[-1]["content"] += "\n\n" + behind
+    assert [row[1] for row in started(path, rows)] == [rows[-1]["content"]]
+
+
+@pytest.mark.parametrize("changed, stored_again", [(None, []), ("argument", [1, 2]), ("result", [1, 2]), ("answer", [3])])
+def test_a_difference_the_replay_identity_does_not_see(tmp_path, changed, stored_again):
+    """It reads the JSON text in an argument, so a space there is nothing to it, and it leaves out the host's list in
+    every row, although only a user message gets one. Behind a new message the known turn needs the same words."""
+    chat, path = Chat(), tmp_path / "chat"
+    path.mkdir()
+    _state_db(path, [("S", None, None)])
+    turn = chat.turn("write")
+
+    def writes(text):
+        turn[1]["tool_calls"][0]["function"]["arguments"] = json.dumps({"path": "a.json", "content": text})
+        return loaded(turn)
+
+    assert len(started(path, writes('{"x":1}'))) == 4
+    sent = writes('{"x": 1}' if changed == "argument" else '{"x":1}')
+    if changed in ("result", "answer"):
+        sent[{"result": 2, "answer": 3}[changed]]["content"] += "\n\n" + TASKS
+    new = chat.row("new", "user")
+    assert [row[:3] for row in started(path, [new, *sent])] == keys([new, *(sent[at] for at in stored_again)])
+
+
+def test_a_late_result_behind_a_new_message_brings_its_call(tmp_path):
+    """Alone the result would stand behind the new message, away from its call."""
+    chat, path = Chat(), tmp_path / "chat"
+    lived(path, chat)
+    rows = loaded(chat.rows)
+    rows.insert(3, chat.row("new-before", "user"))
+    late = chat.result("late", "open-call")
+    assert [row[:3] for row in started(path, [*rows, late])] == keys([rows[3], rows[-1], late])
+
+
+def test_a_late_result_in_a_child_session_brings_its_call(tmp_path, summaries):
+    """The parent's newest row is the unanswered call. The host goes on in a child session and sends both."""
+    chat, path = Chat(), tmp_path / "chat"
+    path.mkdir()
+    _state_db(path, [("S", None, None)])
+    rows = [row for number in range(6) for row in chat.turn(f"t{number}")]
+    rows += [chat.row("open-question", "user"), chat.call("open-ask", "open-call")]
     with opened(path) as engine:
-        before = stored(engine)
-        assert _row_key(rows[-1]) in [row[:3] for row in before]
-    assert started(path, folded) == []
+        engine.ingest(deepcopy(rows))
+        out = engine.compress(deepcopy(rows), current_tokens=40_000, force=True)
+        assert [row["role"] for row in out[-2:]] == ["assistant", "tool"]
+        _state_db(path, [("S", None, "compression"), ("S2", "S", None)])
+        engine.on_session_start("S2", boundary_reason="compression", old_session_id="S", platform="telegram",
+                                context_length=48_000, conversation_id="conv")
+        engine.ingest([dict(row, timestamp=1_795_000_000.0, message_uid=row.get("message_uid") or f"host-{at}")
+                       for at, row in enumerate(out)])
+        assert [row[2] for row in stored(engine)] == [("open-call",), "open-call"]
 
 
 @pytest.mark.parametrize("with_ids", [True, False], ids=["with-ids", "without-ids"])
