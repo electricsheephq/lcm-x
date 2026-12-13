@@ -236,7 +236,8 @@ class Client:
     def pids(self, replica=None):
         return [int(p.stem) for p in self.log.glob('*.pid')
                 if p.stem not in self.before_pids
-                and (replica is None or Path(p.read_text()).name.startswith('view-') == replica)]
+                and (home := p.read_text())
+                and (replica is None or Path(home).name.startswith('view-') == replica)]
 
     def local_reply(self):
         pids = self.pids(False)
@@ -667,6 +668,18 @@ def test_13_late_replica(tmp_path, corpus, clients):
     client.body(query='marker')
     ready(client)
     assert len(client.pids(True)) == 2
+
+
+def test_pids_ignore_reader_that_has_not_written_its_home(tmp_path):
+    client = Client.__new__(Client)
+    client.log = tmp_path
+    client.before_pids = set()
+    (tmp_path / '1.pid').write_text('/local')
+    (tmp_path / '2.pid').write_text('/view-replica')
+    (tmp_path / '3.pid').touch()
+    assert client.pids(False) == [1]
+    assert client.pids(True) == [2]
+    assert set(client.pids()) == {1, 2}
 
 
 def test_14_bad_replicas(tmp_path, corpus, clients):
