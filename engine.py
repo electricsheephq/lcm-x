@@ -539,6 +539,9 @@ def _serialize_leaf_input(
     parts: List[List[Any]] = []  # per message: literal strings and indexes into texts
     texts: List[str] = []
     kinds: List[str] = []
+    pending = {}
+    unavailable = 0
+    small_source = False
 
     def text(value: str, kind: str = "message") -> int:
         texts.append(value)
@@ -557,7 +560,11 @@ def _serialize_leaf_input(
         )
         if role == "tool":
             tool_id = str(msg.get("tool_call_id") or "").strip()
-            if not externalize_write and isinstance(content, str) and content.lstrip().startswith("[Externalized tool output:") and _is_standalone_externalized_placeholder(content):
+            if isinstance(content, str) and content.lstrip().startswith("[Externalized tool output:") and _is_standalone_externalized_placeholder(content):
+                if externalize_write:
+                    pending[len(texts) + 1] = (msg, content, tool_id)
+                    parts.append([f"[TOOL RESULT {tool_id}]: ", text(sanitize_pre_compaction_content(content)), text("", "saved_preview")])
+                    continue
                 if saved_tool_payloads is not None and id(msg) in saved_tool_payloads:
                     saved = saved_tool_payloads[id(msg)]
                 else:
@@ -625,11 +632,46 @@ def _serialize_leaf_input(
 
         parts.append([f"[{role.upper()}]: ", text(content)])
 
+    saved_tool_payloads = saved_tool_payloads if saved_tool_payloads is not None else {}
+
+    def read_preview(index):
+        nonlocal unavailable
+        msg, content, tool_id = pending[index]
+        if id(msg) not in saved_tool_payloads:
+            try:
+                saved_tool_payloads[id(msg)] = _read_leaf_payload(
+                    content, config, hermes_home, kind="tool_result", tool_call_id=tool_id, session_id=session_id)
+            except LeafPrepUnavailable:
+                saved_tool_payloads[id(msg)] = None
+        if (saved := saved_tool_payloads[id(msg)]) is None:
+            unavailable += 1
+            return ""
+        saved = redact_sensitive_value(saved, config, parse_json_strings=False)
+        return externalized_preview(sanitize_pre_compaction_content(saved))
+
+    def render(values):
+        return "\n\n".join("".join(values[x] if isinstance(x, int) else x for x in part) for part in parts)
+
+    def preview_room(values, left):
+        nonlocal small_source
+        # Keep the whole-source no-call path, with room for tokenization across preview boundaries.
+        base = count_tokens(render(["" if kind == "saved_preview" else value for kind, value in zip(kinds, values)]))
+        small_source = base <= config.l3_truncate_tokens
+        return min(left, max(0, config.l3_truncate_tokens - base - 8)) if small_source else left
+
     clipped_texts = clip_to_budget(
-        texts, config.leaf_chunk_tokens if budget_tokens is None else budget_tokens, kinds)
+        texts, config.leaf_chunk_tokens if budget_tokens is None else budget_tokens, kinds,
+        preview_room=preview_room if pending else None, read_preview=read_preview if pending else None,
+    )
+    if unavailable:
+        logger.debug("Saved tool previews unavailable for %d rows", unavailable)
+    # A mixed-script preview can change the fallback estimator for the whole source.
+    for index in (i for i, kind in enumerate(kinds) if small_source and kind == "saved_preview" and clipped_texts[i]):
+        if verbatim_source(render(clipped_texts), config.l3_truncate_tokens):
+            break
+        clipped_texts[index] = ""
     clipped = any(before != after and kind != "saved_preview" for before, after, kind in zip(texts, clipped_texts, kinds))
-    texts = clipped_texts
-    return "\n\n".join("".join(texts[x] if isinstance(x, int) else x for x in part) for part in parts), clipped
+    return render(clipped_texts), clipped
 
 
 def summarize_leaf_chunk_with_rescue(

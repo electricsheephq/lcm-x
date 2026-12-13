@@ -1,0 +1,1 @@
+- Fix: a summary that is written during a turn now sees the start and the end of large tool results that are saved outside the chat, as background preparation already does. If such a file is missing, the note about it stays in place as before (#3516).

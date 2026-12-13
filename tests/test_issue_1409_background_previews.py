@@ -136,10 +136,10 @@ def test_gc_placeholder_is_literal(engine):
     assert gc in _serialize(engine, host)[0]
 
 
-def test_turn_placeholder_has_no_preview(engine):
+def test_turn_placeholder_has_saved_preview(engine):
     placeholder = _payload(engine)["placeholder"]
     serialized, clipped = _serialize(engine, _group(0, placeholder))
-    assert serialized.endswith(f"[TOOL RESULT c0]: {placeholder}") and not clipped
+    assert serialized.endswith(f"[TOOL RESULT c0]: {placeholder}" + externalized_preview(_large(900))) and not clipped
 
 
 def _damage(path, damage):
