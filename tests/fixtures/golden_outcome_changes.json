@@ -1067,8 +1067,8 @@
       "reason": "R3a: event-span columns written at publication (#3333)"
     },
     "publish-advance-hidden-drain": {
-      "outcome_sha": "9f9aa8e068202f884b62bcab586549c28c936891ebcab6b8a254e9cee5dd5b75",
-      "reason": "R3a: event-span columns written at publication (#3333)"
+      "outcome_sha": "4e1354aa0ba5e5508fa97d01c550ec11d35729f5da5f8c8cb18e9069e190b156",
+      "reason": "#3081: after the first normal call, messages that the chat no longer shows go in larger blocks: three calls and summaries instead of seven. Stored messages, lifecycle and cursor are unchanged."
     },
     "publish-advance-nonlock": {
       "outcome_sha": "4877947742649799b4353e218ad3674f710080c82fd3cdcdade7cf4a3a6582ca",
