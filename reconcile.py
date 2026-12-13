@@ -5102,6 +5102,15 @@ class ReconcileMixin:
                     [messages[i] for i in fallback], [occurrences[i] for i in fallback] if occurrences else None,
                     exclude_store_ids=excluded.union(row["store_id"] for row in resolved.values()),
                     uid_first=False)
+                later_uid_min: int | None = None
+                for i in range(len(messages) - 1, -1, -1):
+                    msg_id = id(messages[i])
+                    if msg_id in ordered and later_uid_min is not None and ordered[msg_id] > later_uid_min:
+                        if self._generated_context_carrier_remainder(messages[i]) is not None:
+                            ordered.pop(msg_id, None)
+                    uid_sid = uid_map.get(msg_id)
+                    if uid_sid is not None:
+                        later_uid_min = uid_sid if later_uid_min is None else min(later_uid_min, uid_sid)
             return _UidStoreMap({**ordered, **uid_map}, lambda: self._get_store_id_map_for_messages(
                 messages, occurrences, exclude_store_ids=excluded, uid_first=False), held)
         next_candidate_after = self._last_compacted_store_id
@@ -5188,14 +5197,15 @@ class ReconcileMixin:
             occurrences = occurrences if v4 else None
         stored_forms = {*stored_identities, *filter(None, stored_alt_identities)}
         merge_append_digests = None  # computed once, only if a merged composite needs its remainder (F2)
+        carrier_remainder_message_ids: set[int] = set()
         for msg, (entry, identity) in zip(messages, occurrences or [(None, None)] * len(messages)):
+            full_identity = self._message_replay_identity(msg, strip_carrier=False)
             if occurrences is None:  # no v4 proof in force (A5): lineage, full identity, else rc4's remainder
-                full = self._message_replay_identity(msg, strip_carrier=False)
                 identity = active_lineage_identities.get(id(msg)) or (
-                    full if full in stored_forms else self._message_replay_identity(msg)
+                    full_identity if full_identity in stored_forms else self._message_replay_identity(msg)
                 )
             elif identity is None:  # a proven scaffold, or unproven under v4: FULL identity, no DAG strip (F1)
-                identity = self._message_replay_identity(msg, strip_carrier=False)
+                identity = full_identity
             elif _merged_composite(entry):  # #499 (F2): its own whole row when stored; else its
                 whole = self._message_replay_identity(msg, stored_row=True)  # remainder only when the
                 if whole not in stored_forms and identity in stored_forms:  # proof's own output holds
@@ -5207,7 +5217,9 @@ class ReconcileMixin:
                 else:
                     identity = whole
             if live_identities.setdefault(id(msg), identity) != identity:  # one object, two occurrences (F6)
-                live_identities[id(msg)] = self._message_replay_identity(msg, strip_carrier=False)
+                live_identities[id(msg)] = full_identity
+            elif identity != full_identity and self._generated_context_carrier_remainder(msg) is not None:
+                carrier_remainder_message_ids.add(id(msg))
         active_identity_counts: dict[tuple[Any, ...], int] = {}
         for msg in messages:
             identity = active_lineage_identity(msg)
@@ -5343,6 +5355,35 @@ class ReconcileMixin:
                 probe_idx = match_idx + 1
             return matched_message_ids
 
+        def has_later_match_before(
+            msg_idx: int,
+            start_store_idx: int,
+            limit_idx: int,
+            surplus_skips: dict[tuple[Any, ...], int],
+        ) -> bool:
+            local_surplus_skips = dict(surplus_skips)
+            for remaining_msg in messages[msg_idx + 1:]:
+                rem_content = normalize_content_value(remaining_msg.get("content")) or ""
+                if (
+                    remaining_msg.get("store_id") is None
+                    and self._content_has_externalized_placeholder_ref(rem_content)
+                ):
+                    raw_id = self._raw_externalized_placeholder_replay_identity(remaining_msg)
+                    raw_idx = find_raw_placeholder_match_index(raw_id, start_store_idx)
+                    if raw_idx is not None and raw_idx < limit_idx:
+                        return True
+                rem_identity = active_lineage_identity(remaining_msg)
+                if id(remaining_msg) in generated_surplus_skip_message_ids:
+                    continue
+                rem_surplus = local_surplus_skips.get(rem_identity, 0)
+                if rem_surplus > 0:
+                    local_surplus_skips[rem_identity] = rem_surplus - 1
+                    continue
+                rem_idx = find_message_match_index(remaining_msg, start_store_idx)
+                if rem_idx is not None and rem_idx < limit_idx:
+                    return True
+            return False
+
         ids_by_message_id: dict[int, int] = {}
         store_idx = 0
         for msg_idx, msg in enumerate(messages):
@@ -5393,6 +5434,12 @@ class ReconcileMixin:
                 continue
             match_idx = find_message_match_index(msg, store_idx)
             if match_idx is not None:
+                if (
+                    id(msg) in carrier_remainder_message_ids
+                    and match_idx > store_idx
+                    and has_later_match_before(msg_idx, store_idx, match_idx, active_surplus_skips)
+                ):
+                    continue
                 ids_by_message_id[id(msg)] = candidates[match_idx]["store_id"]
                 store_idx = match_idx + 1
 
