@@ -146,6 +146,8 @@ gateway next to Desktop, a terminal chat or a backfill, the store can be damaged
   The file browser then refuses to open, download or rename them while Hermes
   runs. Tested with Hermes v0.23.6, v1.0.2 and v1.0.3. With an older LCM-X or
   Hermes, do not use these three on the Hermes folder.
+- **The store is already damaged:** see
+  [Recover a damaged store](operations/recover-damaged-store.md).
 
 ### Rollback
 

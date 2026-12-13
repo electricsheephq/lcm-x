@@ -1,0 +1,101 @@
+# Recover a damaged store
+
+Use this when the Hermes log or an LCM-X answer says `database disk image is malformed`, or when `/lcm doctor` shows an
+error on its `sqlite_integrity` line. Your agent's `lcm_doctor` tool makes the same check. For the `/lcm` commands, start
+Hermes with `LCM_ENABLE_SLASH_COMMAND=true`.
+
+**Is only a search index damaged?** Then the `sqlite_integrity` line starts with `fts5:`, or it is `ok` and only
+`messages_fts` or `nodes_fts` fails. Your messages are fine. `/lcm doctor repair apply` makes a backup and rebuilds the
+index; you do not need this page.
+
+Hermes keeps its own history in `state.db`. That is another file, and a damaged LCM-X store does not touch it.
+
+## 1. Stop Hermes and put the damaged files aside
+
+Stop every Hermes process that uses the store: Desktop, gateway, dashboard, terminal chats and backfills. Go to the
+folder of the store (your Hermes folder, unless you set `LCM_DATABASE_PATH`). There, `lsof lcm.db` must print nothing.
+Then move all files of the store together, and keep them until everything works again:
+
+```bash
+mkdir damaged && mv lcm.db* damaged/
+```
+
+Now choose one of the two ways.
+
+## 2a. With a recent backup
+
+This is the safest way. `/lcm backup` writes to `backups/lcm/` in your Hermes folder. Copy the newest file back and check
+it. The second command must print `ok`:
+
+```bash
+cp backups/lcm/lcm-YYYYMMDD_HHMMSS.sqlite3 lcm.db
+sqlite3 lcm.db "PRAGMA integrity_check;"
+```
+
+LCM-X then lacks what it stored after the backup.
+
+## 2b. Without a backup
+
+You need a `sqlite3` program that has the `.recover` command. The one in macOS has it. The one in Ubuntu 24.04 does not;
+it answers `no such table: sqlite_dbpage`. Take the command-line tools from [sqlite.org](https://sqlite.org/download.html)
+in that case. Plan for free disk space of the size of the store.
+
+```bash
+sqlite3 -readonly damaged/lcm.db ".recover" | sqlite3 recovered.db > /dev/null
+```
+
+Then rebuild the search index, which the recovery does not bring back in full. Also remove the entries of embeddings whose
+vector is gone, so that LCM-X can embed these texts again:
+
+```bash
+sqlite3 recovered.db <<'SQL'
+INSERT INTO messages_fts(messages_fts) VALUES('rebuild');
+INSERT INTO messages_fts_stem(messages_fts_stem) VALUES('rebuild');
+INSERT INTO nodes_fts(nodes_fts) VALUES('rebuild');
+DELETE FROM lcm_chunk_meta WHERE NOT EXISTS (SELECT 1 FROM lcm_chunk_vectors v
+  WHERE v.chunk_id = lcm_chunk_meta.chunk_id AND v.identity_hash = lcm_chunk_meta.identity_hash);
+DELETE FROM lcm_embedding_meta WHERE NOT EXISTS (SELECT 1 FROM lcm_embedding_vectors v
+  WHERE v.embedded_id = lcm_embedding_meta.embedded_id AND v.identity_hash = lcm_embedding_meta.identity_hash);
+PRAGMA integrity_check;
+SELECT count(*) || ' messages' FROM messages;
+SQL
+```
+
+- `no such table` for a name that starts with `lcm_` only means that you do not use that kind of embeddings.
+- The last two lines must be `ok` and a number of messages that fits your store.
+- **Stop if you see `no such table: messages`, or `0 messages`.** The recovery did not work, although the line above can
+  still say `ok`. Your files in `damaged` are unchanged.
+
+If it worked, put the recovered store in place:
+
+```bash
+chmod 600 recovered.db && mv recovered.db lcm.db
+```
+
+## 3. Start Hermes and check
+
+The doctor must say `sqlite_integrity: ok`. If you use embeddings, `/lcm embed backfill --corpus both` shows what has to be
+embedded again. Keep the folder `damaged` for a while.
+
+## What comes back
+
+We damaged eight test stores with two processes that wrote at the same time (#3534) and recovered them with these steps:
+
+- 4,416 of 4,455 messages came back. Four stores were complete; the worst lost 26 of its 300 messages.
+- No message was changed, and none came back twice.
+- A chat that was running goes on after the restart. If its newest messages are missing, LCM-X stores them again from
+  Hermes' list. Gaps further back stay.
+
+SQLite's own page is more careful: a recovered database can also have wrong or old content. See
+[sqlite.org/recovery.html](https://sqlite.org/recovery.html).
+
+## How a store gets damaged
+
+The two causes that we know both need a second process that writes to the same store:
+
+- Something in a Hermes process opened `lcm.db`, `lcm.db-wal` or `lcm.db-shm` directly (#3534). See
+  [While Hermes runs, leave the store's files alone](../operator-guide.md#while-hermes-runs-leave-the-stores-files-alone).
+- SQLite before 3.51.3 has a fault in its write-ahead log (#1085).
+
+Please tell us in [#3534](https://github.com/electricsheephq/lcm-x/issues/3534) when it happens to you: the doctor's output
+and what ran at that time help most.

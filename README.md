@@ -1387,6 +1387,11 @@ view while an ignored or stateless side channel is bound. Before the first
 normal message constructs an agent, or in a genuinely sessionless process,
 `session_id: (unbound)` and `threshold_tokens: (uninitialized)` remain expected.
 
+### `database disk image is malformed`
+
+The store is damaged. Stop every Hermes process and follow
+[Recover a damaged store](docs/operations/recover-damaged-store.md).
+
 ### Errors in one process after `hermes update` or an LCM-X update
 
 If one process fails after an update while others work, for example with

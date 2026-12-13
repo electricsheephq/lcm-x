@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from contextlib import closing
 import logging
-from sqlite3 import connect
+from sqlite3 import DatabaseError, connect
 from pathlib import Path
 from typing import Any
 
@@ -21,6 +21,28 @@ DOCTOR_ACTION_INSPECT = "inspect"
 DOCTOR_ACTION_BACKUP_FIRST_CLEANUP = "backup-first cleanup"
 
 
+def _is_damage(exc: BaseException) -> bool:
+    """SQLite says that the file itself is damaged; a lock or a full disk is another error."""
+    name = getattr(exc, "sqlite_errorname", "")
+    return name.startswith("SQLITE_CORRUPT") or name == "SQLITE_NOTADB"
+
+
+def damaged_store_step() -> str:
+    page = plugin_docs_url("docs/operations/recover-damaged-store.md", _plugin_metadata()["version"])
+    return f"the user stops every Hermes process, then follows {page}"
+
+
+def damaged_store_answer(engine: Any, exc: DatabaseError) -> str | None:
+    """What a tool or a ``/lcm`` command says when it fails on a damaged store; None for any other database error.
+
+    Hermes logs the error of a plugin command and shows the user nothing, so LCM-X has to answer itself.
+    """
+    if not _is_damage(exc):
+        return None
+    return (f"LCM-X cannot read its store: {exc}\ndatabase_path: {engine._db_path}\n"
+            f"next step: {damaged_store_step()}")
+
+
 def fresh_sqlite_check(engine: Any, pragma: str) -> tuple[bool, str]:
     """Avoid stale FTS state; label fallback results before giving restore advice."""
     try:
@@ -30,8 +52,7 @@ def fresh_sqlite_check(engine: Any, pragma: str) -> tuple[bool, str]:
             row = conn.execute(f"PRAGMA {pragma}").fetchone()
         return bool(row and row[0] == "ok"), str(row[0]) if row else "no response"
     except Exception as exc:
-        name = getattr(exc, "sqlite_errorname", "")
-        if name.startswith("SQLITE_CORRUPT") or name == "SQLITE_NOTADB":
+        if _is_damage(exc):
             return False, f"error: {exc}"
         try:
             row = engine._store.connection.execute(f"PRAGMA {pragma}").fetchone()
@@ -146,9 +167,12 @@ def doctor_guidance_for_check(check: dict[str, Any]) -> dict[str, Any] | None:
         warning_only = True
         rationale = "an inactive process is a configuration/load warning; no stored data is at risk"
     elif name == "database_integrity":
-        command = ("rerun on a fresh connection or after a restart; restore only if that check also fails"
-                   if "long-lived connection; unconfirmed" in str(detail) else
-                   "stop and inspect the SQLite database path; restore from backup if integrity_check is not ok")
+        if "long-lived connection; unconfirmed" in str(detail):
+            command = "rerun on a fresh connection or after a restart; restore only if that check also fails"
+        elif str(detail).startswith("fts5:"):  # SQLite checks the search indexes last: the tables themselves are fine
+            command = "only a search index is damaged; `/lcm doctor repair apply` makes a backup and rebuilds it"
+        else:
+            command = damaged_store_step()
     elif name == "schema_core_tables":
         command = "verify HERMES_HOME/LCM_DATABASE_PATH points at the intended LCM database before repair or restore"
     elif name in {"messages_fts_integrity", "nodes_fts_integrity", "fts_index_sync"}:

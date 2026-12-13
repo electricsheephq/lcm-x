@@ -576,7 +576,7 @@ def render_doctor(facts: DoctorFacts) -> str:
     recommended_actions: list[str] = []
     if facts.schema_missing_tables or facts.schema_health.get("error"):
         issues.append("schema_core_tables")
-    if "sqlite_integrity" in facts.probe_errors:
+    if not facts.integrity_ok:
         issues.append("sqlite_integrity")
     for status, key, table in ((facts.store_fts, "messages_fts", "messages"), (facts.node_fts, "nodes_fts", "nodes")):
         if status == "fail" or key in facts.probe_errors:
