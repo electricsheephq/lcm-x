@@ -1,5 +1,4 @@
-- Fix: a compaction no longer pays for a summary that it cannot save (#3006). When only messages without a stored row of
-  their own were left to summarise, for example messages that an earlier summary already covers, LCM-X read them, refused
-  the summary with "selected leaf chunk lacks raw store lineage" and did the same on the next turn. It now also takes in
-  the messages that the chat still shows further back, as it already did when nothing at all was left. A chat in which
-  every chosen message is already summarised can still stop.
+- Fix: compaction takes the next stored messages in when only messages without a stored row of their own would be left
+  to summarise, for example messages that an earlier summary already covers (#3006). Before, it paid for a summary of
+  them, usually refused it with "selected leaf chunk lacks raw store lineage", and did the same on the next turn. A chat
+  in which every chosen message is already summarised can still stop there, and can still pay for a refused summary.

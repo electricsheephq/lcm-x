@@ -29,15 +29,17 @@ def _user(text, ts):
     return {"role": "user", "content": text, "timestamp": ts}
 
 
-@pytest.mark.parametrize("front", ["covered", "nothing", "stored"])
+@pytest.mark.parametrize("front", ["nothing", "covered", "stored", "covered-stored", "stored-covered"])
 @pytest.mark.parametrize("route", ["shown", "gap"])
 def test_messages_without_a_stored_row_are_no_leaf(tmp_path, summaries, lines, monkeypatch, route, front):
     """``covered``: a message that a summary already covers stands in front. ``nothing`` is the control without it.
-    ``stored``: a message with a stored row stands in front, and the leaf ends behind it, as before."""
+    ``stored``: a message with a stored row stands in front, and the leaf ends behind it, as before. The summary reads
+    every message in front, because the list loses all of them."""
     engine = _engine(tmp_path, False)
     engine.context_length = 1_048_576
-    old = [] if front == "nothing" else [_user("first question" if front == "stored" else "already summarised", 0.5)]
-    stored = old if front == "stored" else []
+    old = [] if front == "nothing" else [
+        _user({"stored": "first question", "covered": "already summarised"}[kind], 0.5 + i / 10) for i, kind in enumerate(front.split("-"))]
+    stored = [message for message in old if message["content"] == "first question"]
     try:
         if route == "shown":  # the first stored message is shown again behind the chosen ones
             reply, question, later = {"role": "assistant", "content": "first reply", "timestamp": 1.0}, _user("q", 2.0), _user("z", 3.0)
@@ -46,18 +48,20 @@ def test_messages_without_a_stored_row_are_no_leaf(tmp_path, summaries, lines, m
             chunk = [*old, question]
             view, mapping, claims = [*chunk, reply, later], {id(question): ids[1], id(later): ids[2]}, {}
         else:  # the host shows the newest chosen message before the call it follows in the store
-            monkeypatch.setattr(store_complete, "_SCAN_LIMIT", 4)
+            monkeypatch.setattr(store_complete, "_SCAN_LIMIT", 4 + len(stored))  # every row but the question
             call, result, question = _call("call_1", 1.0), _res("call_1", "ok", 2.0), _user("next", 5.0)
             engine.ingest([*stored, call, result, _call("call_2", 3.0), _res("call_2", "output " * 40, 4.0), question])
             first, *ids = [0] * (not stored) + [int(row["store_id"]) for row in _rows(engine)]
             chunk = [*old, question, call, result]
             view, mapping, claims = chunk, {id(question): ids[-1]}, {id(call): [ids[0]], id(result): [ids[1]]}
         mapping.update((id(message), first) for message in stored)
-        budget = count_messages_tokens(chunk) * (3 if route == "shown" else 1)  # room for the shown message
+        room = 3 if route == "shown" else 8 if stored else 1  # for the shown message, or for the rows behind the gap
+        budget = count_messages_tokens(chunk) * room
         out = engine._store_complete_input(chunk, claims, mapping, view, chunk, 0, [], budget, allow_retained_escape=True)
         covered = sorted(sid for message, sids in out or () for sid in [*sids, *([mapping[id(message)]] if id(message) in mapping else [])])
         expected = [first] if stored else ids[:2]  # the shown reply and the question; the call and its result
         assert covered == expected, (out, engine._store_complete_empty_reason)
+        assert [message for message, _ in out if message in old] == old
     finally:
         engine.shutdown()
 
