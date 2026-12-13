@@ -5341,7 +5341,7 @@ class CompactionMixin:
         the time left even if the time grows with the text. Else a slow model loses the pass, and an engine that the
         host builds anew for every turn would lose each one."""
         run = self._foreground_call_budget()
-        walls = self._foreground_estimates.calls.get(self._primary_summary_route()) if run is not None else None
+        walls = run.estimates.calls.get(self._primary_summary_route()) if run is not None else None
         if not walls:
             return 0
         left = min(run.configured_timeout, run.usable_deadline - time.monotonic())
