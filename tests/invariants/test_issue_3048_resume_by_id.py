@@ -610,7 +610,7 @@ def test_copies_kept_on_purpose_stay_with_ordinary_selection(tmp_path, monkeypat
             engine.ingest(view)
             engine._ingest_cursor = len(view)
             if arm == "repair":
-                assert _check(engine, view) == (None if record == "unreadable" else set())
+                assert _check(engine, view) is None  # not checked, so the limit of two is not renewed either
                 with monkeypatch.context() as patch:  # without the escape record this list is a saved double list
                     patch.setattr(engine, "_retained_escape_memo_strict", lambda: (True, {}))
                     assert len(_check(engine, view)) == escape.ESCAPED - 1

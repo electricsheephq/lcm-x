@@ -174,9 +174,14 @@ class StoreCompleteMixin:
                 return set()
             shown = {node for i, row in enumerate(messages) if i not in resolved
                      for node in self._uid_shown_summary_nodes(row)}
-            if ((any(node.node_id not in shown for node in frontier)
-                 or self._uid_replay_holds_leaf(set(candidates.values())))
-                    and not self._uid_pretrim_replay_drops(messages, False)[3]):
+            if all(node.node_id in shown for node in frontier):
+                covered = set(candidates.values())
+                if not self._uid_replay_holds_leaf(covered):
+                    return set()
+                readable, kept = self._retained_escape_memo_strict()
+                if not readable or not covered.isdisjoint(kept.values()):
+                    return None  # an escape keeps copies in the list on purpose (#1162, #2819): ordinary selection's work
+            if not self._uid_pretrim_replay_drops(messages, False)[3]:
                 return {messages[i]["message_uid"] for i in candidates}
         except Exception:
             logger.debug("LCM interrupted commit check failed", exc_info=True)
@@ -184,12 +189,6 @@ class StoreCompleteMixin:
         return set()
 
     def _uid_replay_holds_leaf(self, covered):
-        """Whether the list holds more than half of a leaf it also shows, as a host saves it after an interruption."""
-        readable, kept = self._retained_escape_memo_strict()
-        if not readable:
-            raise ValueError("retained escape record is unreadable")
-        if not covered.isdisjoint(kept.values()):
-            return False  # copies that stay in the list on purpose (#1162, #2819) are ordinary selection's work
         return bool(self._store.connection.execute(
             "SELECT 1 FROM summary_nodes AS n, json_each(n.source_ids) AS source "
             "WHERE n.session_id = ? AND n.source_type = 'messages' GROUP BY n.node_id "
