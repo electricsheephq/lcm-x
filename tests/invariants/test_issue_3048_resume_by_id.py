@@ -1410,7 +1410,7 @@ def test_message_that_stands_in_another_one_is_not_lost(scenario, monkeypatch, m
             old[0]["content"] = text
             old[0].pop("message_uid")
         else:
-            old += [{"role": "assistant", "content": "first reply", "message_uid": "tail-1"}, {"role": "assistant", "content": text}]
+            old += [{"role": "assistant", "content": "first reply", "message_uid": "tail-1"}, {"role": "assistant", "content": text + " \n"}]
         eligible = _check(engine, old)
         assert eligible
         result = _retry(engine, old)

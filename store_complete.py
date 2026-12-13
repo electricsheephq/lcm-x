@@ -305,7 +305,7 @@ class StoreCompleteMixin:
                 text, ids = row.get("content"), self._row_uids([row])
                 failing += not (ids <= shown if ids else (
                     row.get("role") in ("user", "assistant") and not row.get("tool_calls")
-                    and isinstance(text, str) and bool(text) and any(text in longer for longer in texts)))
+                    and isinstance(text, str) and bool(text := text.strip()) and any(text in longer for longer in texts)))
         if not failing:
             return result
         restored = self._sanitize_active_context_messages(scope.before, insert_missing_tool_stubs=False)
