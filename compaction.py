@@ -1057,6 +1057,22 @@ class CompactionMixin:
                 self._compaction_inflight -= 1
                 self._compaction_gate.notify_all()
 
+    def _recovery_store_mark(self):
+        try:
+            return self._commit_proof_last_store_id()
+        except sqlite3.Error:
+            return None
+
+    def _recovery_attempt(self, messages, bypass_cooldown):
+        previous = getattr(self, "_recovery_streak", None)
+        same_conversation = previous and previous[0] == self._conversation_id
+        if not self._session_id or not (bypass_cooldown or same_conversation):
+            return None, None
+        mark = self._recovery_store_mark()
+        if same_conversation and mark is not None and mark == previous[1] and len(messages) <= previous[2]:
+            return previous[3] + 1, mark
+        return (1 if bypass_cooldown else None), mark
+
     @_uid_recognition_pass
     def _compress_owned(self, messages, current_tokens, focus_topic, force, bypass_cooldown, *,
                         host_pairs, caller_messages):
@@ -1082,6 +1098,7 @@ class CompactionMixin:
         if thread_context is not None:
             thread_context.foreground_budget = budget
         returned = None
+        attempt, mark = None, None
         exit_capture = None
         # #2344: the pass maps id() of its own working copies to store ids; those copies die with the pass, so the
         # map must too, or a later ingest can match a reused address and store a carried ignored placeholder.
@@ -1203,6 +1220,8 @@ class CompactionMixin:
                 )
             ):
                 result = messages
+            if not force:
+                attempt, mark = self._recovery_attempt(caller_messages, bypass_cooldown)
             reason = self._survival_fit_reason or str(self._last_compression_status or "unknown")
             def restore_escape_leaves(rows):
                 if not binding_changed() and (omission := getattr(budget, "escape_omission", None)):
@@ -1221,7 +1240,8 @@ class CompactionMixin:
                 return self._survival_fit(messages, candidate, current_tokens,
                     summary_failure=budget.summary_failure if not self._survival_fit_reason else "",
                     fit_cause=self._last_compression_noop_reason if not self._survival_fit_reason else "",
-                    **self._survival_fit_args(messages, current_tokens, reason, bypass_cooldown,
+                    **self._survival_fit_args(messages, current_tokens, reason, bypass_cooldown or attempt is not None,
+                                             attempt=attempt,
                                              automatic=not force and not self._compress_forced_overflow
                                              and self._last_compression_status != "error"), **kwargs)
 
@@ -1322,11 +1342,14 @@ class CompactionMixin:
                 try:
                     self._store.rollback_pending_write()
                     rolled_back = True
+                    if not force and attempt is None:
+                        attempt, mark = self._recovery_attempt(caller_messages, bypass_cooldown)
                     reason = self._survival_fit_reason
                     fitted = self._survival_fit(messages, messages, current_tokens, after_exception=True,
                                                 summary_failure=budget.summary_failure,
                                                 **self._survival_fit_args(messages, current_tokens, reason,
-                                                                          bypass_cooldown))
+                                                                          bypass_cooldown or attempt is not None,
+                                                                          attempt=attempt))
                 except Exception:
                     logger.debug("LCM survival fit after a compress exception failed", exc_info=True)
                     fitted = messages
@@ -1372,6 +1395,11 @@ class CompactionMixin:
                     self._ingest_cursor_needs_reconcile = True
                     logger.info("LCM compaction stopped because the session binding changed")
                 else:
+                    if not force:
+                        self._recovery_streak = (
+                            (self._conversation_id, mark, len(returned), attempt)
+                            if mark is not None and attempt is not None and returned is not None else None
+                        )
                     self._last_compress_leaves = (self._hold_conversation_key(), budget.leaves)
                     automatic = not force and not bypass_cooldown and not self._compress_forced_overflow
                     self._compress_forced_overflow = False
@@ -2136,11 +2164,25 @@ class CompactionMixin:
                 reowned_store_ids[0], reowned_store_ids[-1],
             )
 
+    def _leaf_leaves_a_gap(self, leaf: _LeafState, consumed_store_ids: List[int]) -> bool:
+        """#1555: True when a stored row above the frontier and below the last consumed row is neither consumed nor
+        left out on purpose. ``stage_compaction_publication`` refuses such a leaf, so it never could be stored."""
+        if not (consumed_store_ids and self._session_id and self._conversation_id):
+            return False
+        accounted = {*consumed_store_ids, *leaf.publication_excluded_store_ids}
+        rows, _truncated = self._store_complete_owned_rows(
+            self._store_complete_frontier(), max(consumed_store_ids), self._load_compression_carry_ranges(),
+            excluded_ids=accounted,
+        )
+        return any(int(row["store_id"]) not in accounted and not self._matches_ignore_message_patterns(row, stored_row=True)
+                   for row in rows)
+
     def _leaf_consumption(self, selected_raw_chunk, compacted_chunk, sources, anchored_input, anchor_claims,
-                          dependent_reply_message_ids):
+                          dependent_reply_message_ids, *, placed_only: bool = False):
         """What a leaf summarised from ``compacted_chunk`` consumes (the leaf loop's derivation; #787 promotion
         matches a prepared leaf with it): the compacted rows as host rows, their positions in the selected chunk,
-        the consumed host prefix, the summary lineage ids and the consumed store ids."""
+        the consumed host prefix, the summary lineage ids and the consumed store ids. ``placed_only`` matches
+        without the messages that the whole list leaves unplaced (#1555)."""
         anchor_claimed_ids = sorted({  # #436 R4: only claims whose text the summarizer actually read
             store_id for message in compacted_chunk for store_id in anchor_claims.get(id(message), ())
         })
@@ -2167,9 +2209,13 @@ class CompactionMixin:
             message for message in source_lookup_chunk if id(message) not in dependent_reply_message_ids
         ]
         full_map = self._compress_run.store_ids_by_message_id  # #535: the pass maps the whole list
+        consumed_chunk = source_lookup_chunk
+        if placed_only:
+            source_lineage_chunk, consumed_chunk = (
+                [message for message in rows if id(message) in full_map] for rows in (source_lineage_chunk, consumed_chunk))
         source_store_ids = self._get_store_ids_for_messages(source_lineage_chunk, full_map)
         source_store_ids = sorted(dict.fromkeys(source_store_ids + anchor_claimed_ids))
-        consumed_store_ids = self._get_store_ids_for_messages(source_lookup_chunk, full_map)
+        consumed_store_ids = self._get_store_ids_for_messages(consumed_chunk, full_map)
         consumed_store_ids = sorted(dict.fromkeys(consumed_store_ids + anchor_claimed_ids))
         return compacted_chunk, compacted_positions, source_lookup_chunk, source_store_ids, consumed_store_ids
 
@@ -4797,12 +4843,22 @@ class CompactionMixin:
         dependent_reply_message_ids: set[int],
     ) -> tuple[Literal["next", "break", "continue", "return"], Optional[List[Dict[str, Any]]]]:
         """Build publication inputs only after confirming durable leaf coverage."""
-        leaf.compacted_chunk, leaf.compacted_positions, leaf.source_lookup_chunk, leaf.source_store_ids, leaf.consumed_store_ids = (
-            self._leaf_consumption(leaf.selected_raw_chunk, leaf.compacted_chunk, leaf.sources, leaf.anchored_input, leaf.anchor_claims,
-                                   dependent_reply_message_ids))
+        arguments = (leaf.selected_raw_chunk, leaf.compacted_chunk, leaf.sources, leaf.anchored_input, leaf.anchor_claims,
+                     dependent_reply_message_ids)
+        consumption = self._leaf_consumption(*arguments)
+        placed = self._compress_run.store_ids_by_message_id or {}
+        rematched = (leaf.prepared is None and bool(leaf.summary_input_chunk)
+                     and any(id(message) not in placed for message in consumption[2])
+                     and self._leaf_leaves_a_gap(leaf, consumption[4]))
+        if rematched:
+            # #1555: the chunk alone is matched a second time, and a copy that a summary already covers can take the row of
+            # a later message with the same text. The rows behind it are then skipped, and the publication refuses the leaf.
+            consumption = self._leaf_consumption(*arguments, placed_only=True)
+        leaf.compacted_chunk, leaf.compacted_positions, leaf.source_lookup_chunk, leaf.source_store_ids, leaf.consumed_store_ids = consumption
         leaf.selected_raw_len = len(leaf.source_lookup_chunk)
         leaf.source_tokens = count_messages_tokens(leaf.source_lookup_chunk)
-        if not leaf.consumed_store_ids:  # #1141: oldest-prefix rescue can discard the last durable source.
+        if not leaf.consumed_store_ids or (rematched and not leaf.source_store_ids):
+            # #1141: oldest-prefix rescue can discard the last durable source.
             self._warn_unattributed_leaf(leaf.compacted_chunk)  # #1147 r1: keep the publication backstop.
             state.noop_reason, state.unattributed_leaf_refused = "selected leaf chunk lacks raw store lineage", True
             self._remember_stuck_window_refusal(state)
