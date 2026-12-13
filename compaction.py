@@ -5410,15 +5410,14 @@ class CompactionMixin:
         pace = max(samples)
         return int(min(cap, 0.8 * left / pace)) if pace else cap
 
-    def _is_whole_hidden_leaf(self, anchored, selected_input, budget: int, hidden_budget: int) -> bool | None:
-        """#3081: what a choice with the larger limit brought. None: no more than the usual size. True: more, and it holds
-        only hidden messages and fits whole. False: more, but not that, so it may not be sent."""
+    def _is_larger_leaf(self, anchored, budget: int, hidden_budget: int) -> bool | None:
+        """#3081: what a choice with the larger limit brought. None: no more than the usual size. True: more, and it can be
+        sent whole. False: too much for that, because no limit stops an unanswered tool result. The choice itself ends
+        before a message that the host shows."""
         rows = [message for message, _claims in anchored or ()]
         if len(self._select_oldest_leaf_chunk(rows, budget)) >= len(rows):
             return None
-        shown = {id(message) for message in selected_input}
-        return (not self._store_complete_escaped and not any(id(message) in shown for message in rows)
-                and count_messages_tokens(rows) <= hidden_budget)
+        return count_messages_tokens(rows) <= hidden_budget
 
     def _head_waits_for_a_late_row(self, state: _CompressionState, leaf: _LeafState) -> bool:
         """#3548: the text behind our own summary is tied to a stored row behind the rows of later messages, and the
@@ -5465,8 +5464,7 @@ class CompactionMixin:
             )
 
         leaf.anchored_input = select(hidden_budget)
-        larger = (self._is_whole_hidden_leaf(leaf.anchored_input, selected_input, budget, hidden_budget)
-                  if hidden_budget is not None else None)
+        larger = self._is_larger_leaf(leaf.anchored_input, budget, hidden_budget) if hidden_budget is not None else None
         if larger:
             leaf.hidden_summary_budget, state.larger_leaf_tried = hidden_budget, True
         elif larger is False:
