@@ -32,7 +32,8 @@ cp backups/lcm/lcm-YYYYMMDD_HHMMSS.sqlite3 lcm.db
 sqlite3 lcm.db "PRAGMA integrity_check;"
 ```
 
-LCM-X then lacks what it stored after the backup.
+LCM-X then lacks what it stored after the backup. If a file with the same name and the ending `.records` lies beside the
+backup, copy it back too, as `lcm.db.records`.
 
 ## 2b. Without a backup
 
@@ -71,6 +72,8 @@ If it worked, put the recovered store in place:
 ```bash
 chmod 600 recovered.db && mv recovered.db lcm.db
 ```
+
+Some stores have a second file, `lcm.db.records`. If it is in the folder `damaged`, copy it back too.
 
 ## 3. Start Hermes and check
 
