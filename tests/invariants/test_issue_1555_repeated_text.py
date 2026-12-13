@@ -107,17 +107,16 @@ def test_the_field_shape_compacts(tmp_path, lines, summaries):
         engine.shutdown()
 
 
-def test_a_chunk_of_covered_messages_alone_can_be_repaired(tmp_path, lines, summaries):
-    """Nothing in this chunk needs a summary. The pass still pays for one, as before the fix, but now it names the state, and
-    the recorded refusal lets ``/lcm doctor repair stuck-window`` reach the chat (#3211)."""
+def test_a_chunk_of_covered_messages_alone_does_not_stop_the_chat(tmp_path, lines, summaries):
+    """Nothing in this chunk needs a summary. The pass sets it aside and takes the first new messages behind it (#3202)."""
     engine, view = _field_chat(tmp_path, lines, chunk_tokens=0)
     try:
         calls, stored = len(summaries), len(_rows(engine))
         view, step = _pass(engine, view, lines)
-        assert step["reason"] == LINEAGE
+        assert step["reason"] == ""
         assert len(summaries) == calls + 1 and _sources(engine)[-1:] != [[]]
         assert engine._store.connection.execute(
-            "SELECT count(*) FROM metadata WHERE key LIKE 'stuck_window_candidate:%'").fetchone()[0] == 1
+            "SELECT count(*) FROM metadata WHERE key LIKE 'stuck_window_candidate:%'").fetchone()[0] == 0
         assert len(_rows(engine)) == stored
     finally:
         engine.shutdown()

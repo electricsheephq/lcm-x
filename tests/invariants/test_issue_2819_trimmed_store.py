@@ -46,12 +46,12 @@ def _stalled(tmp_path, lines):
     return engine, view, trace
 
 
-def test_trimmed_store_stalls_on_this_head(tmp_path, summaries, lines):
-    """The #3202 state after an upgrade: the fix keeps nothing it never saw, so the stall stays."""
+def test_trimmed_store_compacts_again(tmp_path, summaries, lines):
+    """The #3202 state after an upgrade: the covered messages in view have no proof left, and the passes go on behind them."""
     engine, _view, trace = _stalled(tmp_path, lines)
     try:
-        assert all(reason == LINEAGE for reason, _f in trace), trace
-        assert len({f for _r, f in trace}) == 1, trace
+        assert not any(reason for reason, _f in trace), trace
+        assert [f for _r, f in trace] == sorted({f for _r, f in trace}), trace
     finally:
         engine.shutdown()
 
