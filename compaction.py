@@ -5022,6 +5022,7 @@ class CompactionMixin:
         """Advance the committed leaf and choose the next loop transfer."""
         if self._compress_binding_changed():
             return "return", state.host_messages
+        state.head_in_order = False  # #3548: the second choice was for this leaf only
         self._last_compacted_store_id = leaf.published_frontier
         published_ids = set(leaf.source_store_ids)
         escaped = [row for row in leaf.pending_escapes if row[0] in published_ids]

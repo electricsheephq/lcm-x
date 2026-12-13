@@ -1,5 +1,6 @@
 """#3548. The text behind our own summary does not take a stored message that lies behind the messages that follow it."""
 
+import re
 from copy import deepcopy
 
 import pytest
@@ -214,5 +215,39 @@ def test_shorter_second_try_is_asked_first_too(tmp_path, monkeypatch, lines):  #
     try:
         _view, seen = _pass(engine, [head, *deepcopy(waiting)], lines)
         assert asked and 1 not in asked and seen["frontier"] == 4
+    finally:
+        engine.shutdown()
+
+
+@pytest.mark.parametrize("mode", ["shadow", "on", "off"])
+def test_second_choice_ends_with_its_own_summary(tmp_path, monkeypatch, summaries, lines, mode):  # noqa: F811
+    """One pass writes many summaries. A later part holds only the reply to an ignored prompt, which is put away without
+    a call. The second choice of the first part must not refuse it: the next pass would read that reply."""
+    monkeypatch.setenv("LCM_HOST_MESSAGE_UID", mode)
+    monkeypatch.setattr(store_complete, "_SCAN_LIMIT", 7)
+    _state_db(tmp_path, [("S", None, None)])
+    engine = _open(tmp_path, fresh_tail_count=4, leaf_chunk_tokens=600, survival_fit=False,
+                   dynamic_leaf_chunk_enabled=False, dynamic_leaf_chunk_max=600, temporal_rollups_enabled=False,
+                   threshold_full_sweep_enabled=True)
+
+    class Ignored:
+        def search(self, text, timeout=None):
+            return re.search("^HEARTBEAT", str(text))
+
+    engine._compiled_ignore_message_patterns = [Ignored()]
+    waiting = _turns(2, 30)
+    waiting[8]["content"], waiting[9]["content"] = "HEARTBEAT ping", "reply to ping " + "pong pong " * 900
+    engine.ingest(deepcopy([*_turns(0, 2), *waiting]))
+    covered = [row["store_id"] for row in _rows(engine)][:4]
+    _stage(engine, 0, covered)
+    engine._last_compacted_store_id = covered[-1]
+    _late_row(engine, TEXT)
+    head = {"role": "user", "content": _summary_part_text(engine._summary_frontier_nodes()[0]) + "\n\n" + TEXT,
+            "message_uid": "head"}
+    try:
+        _view, seen = _pass(engine, [head, *deepcopy(waiting)], lines)
+        assert engine._last_threshold_full_sweep["leaf_passes"] > 2 and seen["frontier"] > 14
+        assert any("an older summary that was not recognised" in prompt for prompt in summaries)
+        assert not any("pong" in prompt or "HEARTBEAT" in prompt for prompt in summaries)
     finally:
         engine.shutdown()
