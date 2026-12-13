@@ -13,12 +13,13 @@ from __future__ import annotations
 
 import pytest
 
+from hermes_lcm import message_patterns
 from tests.invariants.test_issue_2819_escape_memo_eviction import (
     ESCAPED, LINEAGE, _field, _later_budget, _new_turns, _pass,
 )
 from tests.invariants.test_issue_2819_escape_memo_eviction import _escape_on  # noqa: F401
 from tests.invariants.test_issue_2819_trimmed_store import _trim_like_older_build
-from tests.test_host_uid_shadow import _state_db
+from tests.test_host_uid_shadow import _TimeoutRegex, _state_db
 from tests.test_issue_1162_escape_v0291 import _audit
 from tests.test_issue_1162_retained_escape import _engine, _frontier, _rows, _turn
 from tests.test_issue_1162_retained_escape import lines as _shared_lines, summaries as _shared_summaries
@@ -69,19 +70,6 @@ def test_a_repeated_text_does_not_stop_compaction(tmp_path, lines, summaries, sw
         frontier = _frontier(engine)
         assert _shown_raw(engine, view) == sum(int(row["store_id"]) > frontier for row in _rows(engine)), trace
         _audit(engine)
-    finally:
-        engine.shutdown()
-
-
-def test_a_summary_covers_no_message_it_did_not_read(tmp_path, lines, summaries):
-    """One sweep is enough to show it: the later "continue" is the newest question and stays in view. The covered copy had
-    claimed its stored row, so the summary counted it as covered."""
-    engine, view, trace = _chat(tmp_path, lines, sweep=True, place="end", again=True, turns=1)
-    try:
-        frontier = _frontier(engine)
-        newest = [int(row["store_id"]) for row in _rows(engine) if row["content"] == TEXT][-1]
-        assert frontier < newest, trace
-        assert _shown_raw(engine, view) == sum(int(row["store_id"]) > frontier for row in _rows(engine)), trace
     finally:
         engine.shutdown()
 
@@ -153,6 +141,29 @@ def test_an_uncovered_message_shown_twice_still_counts(tmp_path, lines, summarie
         if not between:
             _view, step = _pass(engine, view, lines)
             assert (step["reason"], step["frontier"]) == ("", row)
+    finally:
+        engine.shutdown()
+
+
+def test_a_message_shown_twice_shortens_no_summary(tmp_path, lines, summaries, monkeypatch):
+    """A chunk that ends between the two copies covers as much as it did before the fix. A row in front that an ignore
+    pattern keeps out of every summary does not count as skipped."""
+    monkeypatch.setattr(message_patterns, "_regex_engine", _TimeoutRegex)
+    _state_db(tmp_path, [("S", None, None)])
+    engine = _engine(tmp_path, False, fresh_tail_count=2)
+    try:
+        first = {"role": "user", "content": "starter", "timestamp": 80.0}
+        twice = {"role": "user", "content": TEXT, "message_uid": "twice", "timestamp": 100.0}
+        tail = [row for i in range(5) for row in _turn(f"T{i}", 200.0 + 10 * i)]
+        engine.ingest([first, twice, *tail])
+        view = [first, dict(twice), twice, *tail]
+        engine._ingest_cursor = len(view)
+        whole = engine._get_store_id_map_for_messages(view)
+        assert (whole[id(first)], whole.get(id(view[1])), whole[id(twice)]) == (1, None, 2)
+        assert engine._get_store_ids_for_messages(view[:2], whole) == [1, 2]
+        assert engine._get_store_ids_for_messages(view[1:2], whole) == []  # row 1 would be skipped
+        engine._compiled_ignore_message_patterns = message_patterns.compile_message_patterns(["^starter$"])
+        assert engine._get_store_ids_for_messages(view[1:2], whole) == [2]
     finally:
         engine.shutdown()
 

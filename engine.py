@@ -11116,29 +11116,29 @@ class LCMEngine(
         if _strict_reset_attribution.get() is self:
             direct = full_map if full_map is not None else self._compress_run.store_ids_by_message_id or {}
             return [direct[id(message)] for message in messages if id(message) in direct]
-        ids_by_message_id = self._get_store_id_map_for_messages(messages)
+        chunk_map = self._get_store_id_map_for_messages(messages)
         if full_map is None:
-            return [ids_by_message_id[id(msg)] for msg in messages if id(msg) in ids_by_message_id]
-        taken = set(full_map.values())
-        ids = [ids_by_message_id[id(msg)] for msg in messages if id(msg) in ids_by_message_id]
-        loose = {id(msg): ids_by_message_id.get(id(msg)) for msg in messages if id(msg) not in full_map}
-        if taken.intersection(loose.values()):
+            return [chunk_map[id(msg)] for msg in messages if id(msg) in chunk_map]
+        taken, placed = set(full_map.values()), [msg for msg in messages if id(msg) in full_map]
+
+        def mismatches(matched):
+            """Messages with another row than in the whole list, plus rows of the whole list that the match jumps over.
+            A row that an ignore pattern keeps out of every summary does not count."""
+            last = max(matched.values(), default=0)
+            jumped = [store_id for store_id in taken.difference(matched.values()) if store_id < last]
+            if jumped and self._compiled_ignore_message_patterns:
+                rows = self._store.get_batch(jumped)
+                jumped = [i for i in jumped if not self._matches_ignore_message_patterns(rows.get(i) or {}, stored_row=True)]
+            return len(jumped) + sum(matched.get(id(msg)) != full_map[id(msg)] for msg in placed)
+
+        if len(placed) < len(messages) and mismatches(chunk_map):
             # #1555: a copy that a summary already covers matches nothing in the whole list. On its own it took the stored
-            # row of a later message with the same text, and the rows behind it were skipped. Match again without such
-            # copies, and keep the match that skips fewer rows of the whole list. The first match stays where nothing else
-            # is left: the list can show one uncovered row twice (#563), and then a copy stands for it.
-            keep = {key for key, store_id in loose.items() if store_id is not None and store_id not in taken}
-            kept = [msg for msg in messages if id(msg) in full_map or id(msg) in keep]
-            kept_map = self._get_store_id_map_for_messages(kept)
-            kept_ids = [kept_map[id(msg)] for msg in kept if id(msg) in kept_map]
-
-            def skipped(matched):
-                last = max(matched, default=0)
-                return sum(store_id < last for store_id in taken.difference(matched))
-
-            if skipped(kept_ids) < skipped(ids) + bool(kept_ids):
-                ids = kept_ids
-        return self._with_merge_append_bases(ids, taken)
+            # row of a later message with the same text, and the rows behind it were skipped. Match once more with only
+            # the messages that the whole list placed, and take that match if it agrees better with the whole list.
+            placed_map = self._get_store_id_map_for_messages(placed)
+            if mismatches(placed_map) < mismatches(chunk_map):
+                chunk_map = placed_map
+        return self._with_merge_append_bases([chunk_map[id(msg)] for msg in messages if id(msg) in chunk_map], taken)
 
     def _with_merge_append_bases(self, ids: List[int], mapped: set) -> List[int]:
         """#535: a consumed row the host built by merging a new user row behind the previous lineage
