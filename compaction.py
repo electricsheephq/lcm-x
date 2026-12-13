@@ -4869,10 +4869,10 @@ class CompactionMixin:
             self._last_leaf_content_filter_error = False
             try:
                 full_map = self._compress_run.store_ids_by_message_id  # #1147 r1: use the full pass lineage.
-                has_source = leaf.can_be_stored or (lambda chunk: any(anchor_claims.get(id(m)) for m in chunk) or bool(
-                    self._get_store_ids_for_messages([sources.get(id(m), m) for m in chunk], full_map)))
                 # A retry writes large results to files under the session of the moment: not after the chat has changed.
-                self._leaf_rescue_admit = lambda chunk: not self._compress_binding_changed() and has_source(chunk)
+                self._leaf_rescue_admit = leaf.can_be_stored or (lambda chunk: not self._compress_binding_changed() and (
+                    any(anchor_claims.get(id(m)) for m in chunk) or bool(
+                        self._get_store_ids_for_messages([sources.get(id(m), m) for m in chunk], full_map))))
                 self._leaf_summary_order = leaf.summary_order  # #2007: the serializer reads this leaf in store order
                 summary_kwargs: dict[str, Any] = {"focus_topic": state.focus_topic}
                 if leaf.hidden_summary_budget is not None:
@@ -4940,6 +4940,8 @@ class CompactionMixin:
 
     def _leaf_can_be_stored(self, leaf: _LeafState, chunk, dependents: set[int]) -> bool:
         """Ask before a call what the publication asks after it."""
+        if self._compress_binding_changed():
+            return False
         (_, _, _, sources, consumed), rematched = self._matched_leaf_consumption(leaf, chunk, dependents)
         return bool(consumed) and not (rematched and not sources) and not self._leaf_leaves_a_gap(leaf, consumed)
 
@@ -5410,15 +5412,6 @@ class CompactionMixin:
         pace = max(samples)
         return int(min(cap, 0.8 * left / pace)) if pace else cap
 
-    def _is_larger_leaf(self, anchored, budget: int, hidden_budget: int) -> bool | None:
-        """#3081: what a choice with the larger limit brought. None: no more than the usual size. True: more, and it can be
-        sent whole. False: too much for that, because no limit stops an unanswered tool result. The choice itself ends
-        before a message that the host shows."""
-        rows = [message for message, _claims in anchored or ()]
-        if len(self._select_oldest_leaf_chunk(rows, budget)) >= len(rows):
-            return None
-        return count_messages_tokens(rows) <= hidden_budget
-
     def _head_waits_for_a_late_row(self, state: _CompressionState, leaf: _LeafState) -> bool:
         """#3548: the text behind our own summary is tied to a stored row behind the rows of later messages, and the
         whole list waits for that row."""
@@ -5446,29 +5439,30 @@ class CompactionMixin:
             if target > budget and self._summary_route_available():
                 hidden_budget = target
 
-        def select(hidden_budget):
+        larger = False
+        for limit in (hidden_budget, None):
             self._store_complete_excluded, self._store_complete_cut, self._store_complete_blocked = [], False, None
             self._store_complete_copy_exclusion_proofs = {}
             self._store_complete_empty_reason = ""
             self._store_complete_hole = None  # Refs #2815: this leaf's diagnostic, including nested escape walks.
             self._store_complete_escaped = []
             self._store_complete_order = {}  # #2007: also when identity anchoring is off (a stale id() could recur)
+            self._store_complete_larger = False
             if uid_recognition_enabled(self):
                 self._store_complete_substitutes = {}
-            return self._identity_anchor_summary_input(
+            leaf.anchored_input = self._identity_anchor_summary_input(
                 selected_input, self._compress_run.store_ids_by_message_id, state.working_messages, leaf.selected_raw_chunk,
-                budget=budget, accounted_ids=leaf.publication_excluded_store_ids, hidden_budget=hidden_budget,
+                budget=budget, accounted_ids=leaf.publication_excluded_store_ids, hidden_budget=limit,
                 copy_lookup=leaf.copy_lookup[0] if leaf.copy_lookup else None,
                 **({"prepared_witnesses": witnesses, "prepared_end": leaf.prepared.covered_store_ids[-1],
                     "fresh_tail_start": leaf.fresh_tail_start or None} if leaf.prepared is not None else {}),
             )
-
-        leaf.anchored_input = select(hidden_budget)
-        larger = self._is_larger_leaf(leaf.anchored_input, budget, hidden_budget) if hidden_budget is not None else None
+            tokens = count_messages_tokens([row for row, _ in leaf.anchored_input or ()]) if self._store_complete_larger else 0
+            larger = tokens > budget
+            if not larger or tokens <= limit:
+                break  # #3081: no limit stops an unanswered tool result. What cannot be sent whole is chosen again as usual.
         if larger:
             leaf.hidden_summary_budget, state.larger_leaf_tried = hidden_budget, True
-        elif larger is False:
-            leaf.anchored_input = select(None)
         if state.threshold_full_sweep_active and sweep_step_done("identity_anchor", step_started) >= state.budget.step_deadline:
             if larger:
                 pause_larger_input(self._primary_summary_route())

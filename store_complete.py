@@ -650,6 +650,7 @@ class StoreCompleteMixin:
                          if sid > frontier and (calls([m]) & cross or results([m]) & cross)), default=None)
 
         out, used, excluded, dependent, index = [], 0, [], False, 0
+        self._store_complete_larger = False  # #3081: this walk took a row in that only ``hidden_budget`` allows
         group: list = []  # the open tool group: [call ids, its index in out, used before it, answered ids]
         has_shown = False
 
@@ -666,19 +667,23 @@ class StoreCompleteMixin:
                 str(message.get("tool_call_id") or "").strip() in group[0]
             if message.get("role") != "tool":
                 group = []
-                if prepared_end is None and used + tokens > limit and any(ids_of(m, i) for m, i in out):
-                    return False
+                if prepared_end is None and used + tokens > budget and any(ids_of(m, i) for m, i in out):
+                    if used + tokens > limit:
+                        return False
+                    self._store_complete_larger = True
                 if message.get("tool_calls"):
                     group = [{_tool_call_id(call) for call in message["tool_calls"]}, len(out), used, set()]
-            elif (prepared_end is None and answers and used + tokens > limit
+            elif (prepared_end is None and answers and used + tokens > budget
                   and any(ids_of(m, i) for m, i in out[:group[1]])):
-                # R6-5: a group is admitted whole or not at all, as _select_oldest_leaf_chunk and
-                # tool_group_safe_end admit it: its results cross the budget and the leaf already
-                # covers a stored row, so the leaf ends before the call (a first group is admitted whole).
-                del out[group[1]:]
-                admitted.intersection_update(s for m, i in out for s in ids_of(m, i))
-                used, group = group[2], []
-                return False
+                if used + tokens > limit:
+                    # R6-5: a group is admitted whole or not at all, as _select_oldest_leaf_chunk and
+                    # tool_group_safe_end admit it: its results cross the budget and the leaf already
+                    # covers a stored row, so the leaf ends before the call (a first group is admitted whole).
+                    del out[group[1]:]
+                    admitted.intersection_update(s for m, i in out for s in ids_of(m, i))
+                    used, group = group[2], []
+                    return False
+                self._store_complete_larger = True
             elif shown_row and not has_shown and not answers and hidden_budget is not None and hidden_budget > budget and used > budget:
                 return False
             if answers:

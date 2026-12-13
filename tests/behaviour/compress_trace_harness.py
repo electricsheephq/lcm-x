@@ -539,6 +539,7 @@ OBSERVED_ATTRIBUTES = (
     "_store_complete_escaped",
     "_store_complete_excluded",
     "_store_complete_hole",
+    "_store_complete_larger",
     "_store_complete_order",
     "_store_complete_substitutes",
     "_stored_publication_filter_exclusions",
@@ -892,6 +893,8 @@ def state(engine: Any, canonical: Canonical) -> dict[str, Any]:
             continue
         if name == "_recovery_streak" and not getattr(engine, name, None):
             continue
+        if name == "_store_complete_larger":
+            continue  # #3081: scratch of one choice. The larger leaf has its own regressions.
         value = observed_attribute(engine, name)
         if name == "_stuck_window_reset_enabled" and value is True:
             continue  # The trace records changes from the default switch position.
