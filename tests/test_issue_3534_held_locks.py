@@ -1,11 +1,13 @@
 """#3534: an engine keeps SQLite's two long-lived locks on its store where no other code in its process can drop them."""
 from __future__ import annotations
 
+import errno
 import os
 import sqlite3
 import subprocess
 import sys
 import threading
+import time
 import traceback
 
 import pytest
@@ -23,16 +25,19 @@ forks = [
 ]
 
 # SQLite asks for these two locks when it closes a store. It gets them only when nobody else has the store open, and then
-# deletes the log. The exit code says which of the two another process would get now.
-PROBE = """import fcntl, os, sys
+# deletes the log.
+LONG_LIVED = (("", 0x40000002, 510), ("-shm", 128, 1))
+WRITE_LOCK = (("-shm", 120, 1),)  # SQLite holds this one during a write
+# The exit code says which of these places another process could lock now.
+PROBE = """import ast, fcntl, os, sys
 free = 0
-for bit, suffix, start, length in ((1, "", 0x40000002, 510), (2, "-shm", 128, 1)):
+for number, (suffix, start, length) in enumerate(ast.literal_eval(sys.argv[2])):
     if os.path.exists(sys.argv[1] + suffix):
         try:
             fcntl.lockf(os.open(sys.argv[1] + suffix, os.O_RDWR), fcntl.LOCK_EX | fcntl.LOCK_NB, length, start)
         except OSError:
             continue
-    free |= bit
+    free |= 1 << number
 sys.exit(free)
 """
 NONE, BOTH = 0, 3
@@ -48,8 +53,8 @@ def _run(code, *args):
     return subprocess.run([sys.executable, "-I", "-c", code, *map(str, args)], timeout=60).returncode
 
 
-def _free(path):
-    return _run(PROBE, path)
+def _free(path, places=LONG_LIVED):
+    return _run(PROBE, path, places)
 
 
 def _read_directly(path):
@@ -187,6 +192,39 @@ def test_a_handle_stays_open_while_another_connection_uses_the_file(tmp_path):
     assert _open_files() <= before
 
 
+def test_a_handle_stays_open_while_another_connection_writes(tmp_path):
+    """A direct read has dropped that connection's long-lived locks already, but not the one that it took later."""
+    path = tmp_path / "lcm.db"
+    before = _open_files()
+    store, helper = _open(path), sqlite3.connect(path, isolation_level=None)
+    helper.execute("SELECT count(*) FROM metadata").fetchone()
+    _read_directly(path)
+    helper.execute("BEGIN IMMEDIATE")
+    store.close()
+    assert _free(path, WRITE_LOCK) == NONE
+    helper.execute("ROLLBACK")
+    helper.close()
+    MessageStore(tmp_path / "other.db").close()
+    assert _open_files() <= before
+
+
+def test_a_system_without_such_locks_is_asked_once(tmp_path, monkeypatch):
+    """Without them no handle can be closed safely, and SQLite makes a new -shm file each time."""
+    def refuse(*args):
+        raise OSError(errno.ENOTSUP, "Operation not supported")
+
+    monkeypatch.setattr(bootstrap, "_file_locks_refused", False)
+    monkeypatch.setattr(bootstrap._FileLock, "set", refuse)
+    before = _open_files()
+    for _ in range(10):
+        store = MessageStore(tmp_path / "lcm.db")
+        store.hold_locks()
+        assert not store._file_locks
+        _append(store, "hello")
+        store.close()
+    assert _open_files() <= before + 1
+
+
 def _without_a_deadlock(monkeypatch, function):
     monkeypatch.setattr(bootstrap, "_file_locks_guard", type(bootstrap._file_locks_guard)())  # stays taken if this fails
     done = []
@@ -220,9 +258,9 @@ def test_a_close_while_another_engine_takes_the_locks_takes_nothing_from_it(tmp_
         if len(moments) == step:
             old.close()
 
-    def observed(lock, kind):
+    def observed(lock, *args):
         moment()
-        set_lock(lock, kind)
+        set_lock(lock, *args)
         moment()
 
     monkeypatch.setattr(bootstrap._FileLock, "set", observed)
@@ -251,7 +289,8 @@ def test_without_such_locks_the_store_works_as_before(tmp_path, monkeypatch, sta
         monkeypatch.setattr(bootstrap, "fcntl", None)
     elif state == "not supported":
         def refuse(*args):
-            raise OSError(22, "Invalid argument")
+            raise OSError(errno.EINVAL, "Invalid argument")
+        monkeypatch.setattr(bootstrap, "_file_locks_refused", False)  # and back to that for the next test
         monkeypatch.setattr(bootstrap._FileLock, "set", refuse)
     store = MessageStore(":memory:" if state == "in memory" else tmp_path / "lcm.db")
     store.hold_locks()
@@ -294,6 +333,26 @@ class TestFork:
         assert _ended(process) == 0
         os.close(opened[0])
         os.close(closed[0])
+
+    def test_it_waits_until_a_handle_is_closed(self):
+        """In the middle, the child would keep it open, and with it the lock on the whole file."""
+        busy, finished = threading.Event(), []
+
+        def close_a_handle():
+            with bootstrap._file_locks_guard:
+                busy.set()
+                time.sleep(0.5)
+                finished.append(True)
+
+        def child():
+            assert finished
+
+        thread = threading.Thread(target=close_a_handle)
+        thread.start()
+        busy.wait()
+        process = _in_fork(child)
+        thread.join()
+        assert _ended(process) == 0
 
     def test_it_does_not_keep_them_after_its_parent_crashed(self, tmp_path):
         path = tmp_path / "lcm.db"
