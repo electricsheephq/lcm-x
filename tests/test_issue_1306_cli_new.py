@@ -4,11 +4,13 @@ import ast
 import contextlib
 from copy import deepcopy
 from datetime import datetime
+import inspect
 import logging
 import os
 from pathlib import Path
 import sys
 from types import SimpleNamespace
+from unittest.mock import patch
 import uuid
 
 import pytest
@@ -139,6 +141,19 @@ def test_finalized_foreground_rejects_unregistered_child_frame(engine):
     assert engine.bound_session_id == "old"
 
 
+def reset_helpers():
+    """What newer Hermes (v0.23.6, v1.0.2) imports inside its reset. The test Python has none of Hermes' packages, and
+    Hermes only logs a failed import there: without these the engine would silently keep its old session."""
+    return patch.dict(sys.modules, {
+        "agent.prompt_cache_lifecycle": SimpleNamespace(
+            session_totals_lock=lambda agent: contextlib.nullcontext(), reset_prompt_cache_session=lambda agent: None),
+        "agent.conversation_compression": SimpleNamespace(
+            context_engine_session_db=lambda agent, session_db: session_db,
+            context_engine_persistence=lambda hook, persistence: (
+                {"persistence": persistence} if "persistence" in inspect.signature(hook).parameters else {})),
+    })
+
+
 def test_real_hermes_bare_reset_supplies_new_id(engine):
     """Execute the installed host's two reset methods without booting services.
 
@@ -162,7 +177,8 @@ def test_real_hermes_bare_reset_supplies_new_id(engine):
     host = namespace["AIAgent"]()
     host.context_compressor, host.session_id = engine, "new"
     engine.on_session_end("old", [])
-    host.reset_session_state()
+    with reset_helpers():
+        host.reset_session_state()
     assert engine.bound_session_id == "new"
     engine.ingest([{"role": "user", "content": "alpha"}])
     assert engine._store.get_session_count("new") == 1
@@ -278,7 +294,8 @@ def real_reset(engine, target):
     namespace = host_namespace("run_agent.py", {"AIAgent", "_call_engine_hook"})
     host = namespace["AIAgent"]()
     host.context_compressor, host.session_id = engine, target
-    host.reset_session_state()
+    with reset_helpers():
+        host.reset_session_state()
 
 
 def test_real_background_review_keeps_compression_disabled(engine, caplog):
@@ -352,6 +369,9 @@ def test_real_cli_consecutive_new_stores_under_second_id(engine, monkeypatch):
     source = os.environ.get("LCM_REAL_HERMES_SRC")
     if not source:
         pytest.skip("set LCM_REAL_HERMES_SRC for the real CLI contract")
+    setup = Path(source) / "hermes_cli/cli_agent_setup_mixin.py"
+    if setup.exists() and "import GatewayAgent as AIAgent" in setup.read_text():
+        pytest.skip("this CLI only shows the chat: its gateway ends the session at /new and builds a new agent")
     path = Path(source) / "hermes_cli/cli_session_mixin.py"
     tree = ast.parse(path.read_text(), filename=str(path))
     cli = next(node for node in tree.body if isinstance(node, ast.ClassDef)
