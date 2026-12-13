@@ -43,6 +43,8 @@ from .escalation import (
     SweepBudgetExhausted,
     UnattributedRescueRefused,
     _summary_call,
+    larger_input_paused_until,
+    pause_larger_input,
 )
 from .externalize import (
     _is_standalone_externalized_placeholder,
@@ -4867,8 +4869,10 @@ class CompactionMixin:
             self._last_leaf_content_filter_error = False
             try:
                 full_map = self._compress_run.store_ids_by_message_id  # #1147 r1: use the full pass lineage.
-                self._leaf_rescue_admit = leaf.can_be_stored or (lambda chunk: any(anchor_claims.get(id(m)) for m in chunk) or bool(
+                has_source = leaf.can_be_stored or (lambda chunk: any(anchor_claims.get(id(m)) for m in chunk) or bool(
                     self._get_store_ids_for_messages([sources.get(id(m), m) for m in chunk], full_map)))
+                # A retry writes large results to files under the session of the moment: not after the chat has changed.
+                self._leaf_rescue_admit = lambda chunk: not self._compress_binding_changed() and has_source(chunk)
                 self._leaf_summary_order = leaf.summary_order  # #2007: the serializer reads this leaf in store order
                 summary_kwargs: dict[str, Any] = {"focus_topic": state.focus_topic}
                 if leaf.hidden_summary_budget is not None:
@@ -5390,9 +5394,14 @@ class CompactionMixin:
         return True
 
     def _larger_hidden_leaf_tokens(self, budget: int) -> int:
-        """#3081: use four fifths of the remaining time at the slowest recent leaf pace."""
+        """#3081: four fifths of the remaining time at the slowest recent leaf pace of the route that is asked next. 0: no
+        larger leaf, because the pace is not known or a larger one brought no summary on this route lately."""
         run = self._foreground_call_budget()
-        if run is None or not (samples := run.estimates.leaf_seconds_per_token):
+        if run is None or not run.estimates.leaf_seconds_per_token:
+            return 0
+        route = self._primary_summary_route()
+        if (not (samples := run.estimates.leaf_seconds_per_token.get(route))
+                or larger_input_paused_until.get(route, 0.0) > time.monotonic()):
             return 0
         left = min(run.configured_timeout, run.usable_deadline - time.monotonic())
         if left <= 0:
@@ -5400,6 +5409,16 @@ class CompactionMixin:
         cap = min(_HIDDEN_LEAF_MAX_TOKENS, budget * 10 // 3)
         pace = max(samples)
         return int(min(cap, 0.8 * left / pace)) if pace else cap
+
+    def _is_whole_hidden_leaf(self, anchored, selected_input, budget: int, hidden_budget: int) -> bool | None:
+        """#3081: what a choice with the larger limit brought. None: no more than the usual size. True: more, and it holds
+        only hidden messages and fits whole. False: more, but not that, so it may not be sent."""
+        rows = [message for message, _claims in anchored or ()]
+        if len(self._select_oldest_leaf_chunk(rows, budget)) >= len(rows):
+            return None
+        shown = {id(message) for message in selected_input}
+        return (not self._store_complete_escaped and not any(id(message) in shown for message in rows)
+                and count_messages_tokens(rows) <= hidden_budget)
 
     def _head_waits_for_a_late_row(self, state: _CompressionState, leaf: _LeafState) -> bool:
         """#3548: the text behind our own summary is tied to a stored row behind the rows of later messages, and the
@@ -5416,38 +5435,45 @@ class CompactionMixin:
         """Build attributed summary input and reject a changed prepared chunk."""
         leaf.selected_raw_chunk = leaf.to_compact
         selected_input = [message for message in leaf.selected_raw_chunk if id(message) not in dependent_reply_message_ids]
-        self._store_complete_excluded, self._store_complete_cut, self._store_complete_blocked = [], False, None
-        self._store_complete_copy_exclusion_proofs = {}
-        self._store_complete_empty_reason = ""
-        self._store_complete_hole = None  # Refs #2815: this leaf's diagnostic, including nested escape walks.
-        self._store_complete_escaped = []
-        self._store_complete_order = {}  # #2007: also when identity anchoring is off (a stale id() could recur)
-        if uid_recognition_enabled(self):
-            self._store_complete_substitutes = {}
         step_started = time.monotonic() if state.threshold_full_sweep_active else 0.0
         witnesses = {} if leaf.prepared is not None else None
         budget = max(1, int(self._config.leaf_chunk_tokens))
         hidden_budget = None
-        conversation = self._hold_conversation_key()
         if (leaf.prepared is None and not (state.window_reset is not None and state.window_reset.masked)
-                and conversation not in self.__dict__.get("_large_hidden_leaf_refusals", ())
                 and not (self._config.extraction_enabled or self._config.assertion_extraction_enabled)):
             target = self._larger_hidden_leaf_tokens(budget)
             if window := getattr(self, "context_length", 0):
                 target = min(target, int(window * 0.4))
             if target > budget and self._summary_route_available():
                 hidden_budget = target
-        leaf.anchored_input = self._identity_anchor_summary_input(
-            selected_input, self._compress_run.store_ids_by_message_id, state.working_messages, leaf.selected_raw_chunk,
-            budget=budget, accounted_ids=leaf.publication_excluded_store_ids, hidden_budget=hidden_budget,
-            copy_lookup=leaf.copy_lookup[0] if leaf.copy_lookup else None,
-            **({"prepared_witnesses": witnesses, "prepared_end": leaf.prepared.covered_store_ids[-1],
-                "fresh_tail_start": leaf.fresh_tail_start or None} if leaf.prepared is not None else {}),
-        )
+
+        def select(hidden_budget):
+            self._store_complete_excluded, self._store_complete_cut, self._store_complete_blocked = [], False, None
+            self._store_complete_copy_exclusion_proofs = {}
+            self._store_complete_empty_reason = ""
+            self._store_complete_hole = None  # Refs #2815: this leaf's diagnostic, including nested escape walks.
+            self._store_complete_escaped = []
+            self._store_complete_order = {}  # #2007: also when identity anchoring is off (a stale id() could recur)
+            if uid_recognition_enabled(self):
+                self._store_complete_substitutes = {}
+            return self._identity_anchor_summary_input(
+                selected_input, self._compress_run.store_ids_by_message_id, state.working_messages, leaf.selected_raw_chunk,
+                budget=budget, accounted_ids=leaf.publication_excluded_store_ids, hidden_budget=hidden_budget,
+                copy_lookup=leaf.copy_lookup[0] if leaf.copy_lookup else None,
+                **({"prepared_witnesses": witnesses, "prepared_end": leaf.prepared.covered_store_ids[-1],
+                    "fresh_tail_start": leaf.fresh_tail_start or None} if leaf.prepared is not None else {}),
+            )
+
+        leaf.anchored_input = select(hidden_budget)
+        larger = (self._is_whole_hidden_leaf(leaf.anchored_input, selected_input, budget, hidden_budget)
+                  if hidden_budget is not None else None)
+        if larger:
+            leaf.hidden_summary_budget, state.larger_leaf_tried = hidden_budget, True
+        elif larger is False:
+            leaf.anchored_input = select(None)
         if state.threshold_full_sweep_active and sweep_step_done("identity_anchor", step_started) >= state.budget.step_deadline:
-            if hidden_budget is not None:
-                state.larger_leaf_tried = True
-                self.__dict__.setdefault("_large_hidden_leaf_refusals", set()).add(conversation)
+            if larger:
+                pause_larger_input(self._primary_summary_route())
             state.sweep_stop_reason = "time_budget_exhausted"
             return "break", None
         if leaf.anchored_input == []:
@@ -5476,13 +5502,6 @@ class CompactionMixin:
             self._remember_stuck_window_refusal(state)
             return "break", None
         leaf.summary_input_chunk, leaf.sources, leaf.anchor_claims = self._leaf_summary_input(leaf.anchored_input, selected_input)
-        if hidden_budget is not None and leaf.anchored_input and not leaf.pending_escapes:
-            shown_rows = {id(message) for message in selected_input}
-            if (count_messages_tokens(leaf.summary_input_chunk) <= hidden_budget
-                    and not any(id(message) in shown_rows for message, _ in leaf.anchored_input)
-                    and len(self._select_oldest_leaf_chunk(leaf.summary_input_chunk, budget)) < len(leaf.summary_input_chunk)):
-                leaf.hidden_summary_budget, state.larger_leaf_tried = hidden_budget, True
-                self.__dict__.setdefault("_large_hidden_leaf_refusals", set()).add(conversation)
         rank = self._store_complete_order  # #2007: carrier rows are new dicts; rank their source rows
         order = {id(m): rank.get(id(leaf.sources.get(id(m), m))) for m in leaf.summary_input_chunk}
         leaf.summary_order = order if rank and None not in order.values() else None

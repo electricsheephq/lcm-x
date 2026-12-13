@@ -104,6 +104,17 @@ class UnattributedRescueRefused(Exception):
     """#1147 r1: the smaller leaf has no durable source and cannot be retried."""
 
 
+# #3081: until when a route gets no larger summary input after a try that brought no summary. Process-wide: a gateway
+# builds its engines anew, and a model that stalls on long texts would cost each of them a whole pass.
+_LARGER_INPUT_PAUSE_SECONDS = 86_400.0
+larger_input_paused_until: dict[str, float] = {}
+
+
+def pause_larger_input(route_key: str) -> None:
+    """Set where a larger input is tried; its accepted summary takes the entry away again."""
+    larger_input_paused_until[route_key] = time.monotonic() + _LARGER_INPUT_PAUSE_SECONDS
+
+
 def _p90(samples: list[float], cold: float) -> float:
     return sorted(samples)[math.ceil(0.9 * len(samples)) - 1] if samples else cold
 
@@ -117,7 +128,7 @@ class ForegroundEstimates:
     def __init__(self):
         self.calls: dict[str, list[float]] = {}
         self.finalize: list[float] = []
-        self.leaf_seconds_per_token: list[float] = []
+        self.leaf_seconds_per_token: dict[str, list[float]] = {}  # #3081: per route, of its last accepted leaves
 
     def record_call(self, route_key: str, wall: float) -> None:
         self.calls[route_key] = [*self.calls.get(route_key, []), wall][-8:]

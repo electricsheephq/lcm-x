@@ -67,6 +67,8 @@ from .escalation import (
     UnattributedRescueRefused,
     _summary_model_chain,
     closed_summary_route_status,
+    larger_input_paused_until,
+    pause_larger_input,
     summarize_with_escalation,
     summary_route_available,
     verbatim_source,
@@ -732,9 +734,9 @@ def summarize_leaf_chunk_with_rescue(
                 context_length_rescue=can_rescue,
                 **({"one_try": True} if large_attempt else {}),
             )
-            if sample_pace and level == 1 and summary_text:
-                rates = budget.estimates.leaf_seconds_per_token
-                rates[:] = [*rates, (time.monotonic() - started) / source_tokens][-8:]
+            if sample_pace and level == 1 and summary_text:  # the text sent is clipped to the budget
+                rates = budget.estimates.leaf_seconds_per_token.setdefault(provenance.get("model", ""), [])
+                rates[:] = [*rates, (time.monotonic() - started) / min(source_tokens, clip_budget)][-8:]
             if level == 3 and provenance.get("context_length_error") and summary_text != serialized and can_rescue:
                 if admit_rescue is not None and not admit_rescue(rescue_chunk):  # #1147 r1: refuse before retry.
                     raise UnattributedRescueRefused()
@@ -3516,7 +3518,8 @@ class LCMEngine(
                 batch = sorted(batch, key=lambda m: order[id(m)])
             return self._serialize_messages_with_clip(batch, **budget)
 
-        conversation = self._hold_conversation_key() if hidden_summary_budget is not None else None
+        if hidden_summary_budget is not None:  # #3081: one try; only its accepted summary allows the next one
+            pause_larger_input(route := self._primary_summary_route())
         result = summarize_leaf_chunk_with_rescue(
             initial_chunk,
             config=self._config,
@@ -3533,8 +3536,8 @@ class LCMEngine(
             admit_rescue=getattr(self, "_leaf_rescue_admit", None),
             hidden_summary_budget=hidden_summary_budget,
         )
-        if conversation is not None and result.level == result.attempts == 1:
-            self._large_hidden_leaf_refusals.discard(conversation)
+        if hidden_summary_budget is not None and result.level == result.attempts == 1:
+            larger_input_paused_until.pop(route, None)
         if not self._compress_binding_changed():
             self._last_leaf_summary_model = result.model
             self._last_leaf_content_filter_error = result.content_filter_error

@@ -31,6 +31,8 @@ def make_engine(tmp_path, monkeypatch):
     monkeypatch.setattr(summary_input_clip, "count_tokens", tokens.count_tokens)
     prompts = Mock(return_value=SUMMARY)
     monkeypatch.setattr(escalation, "_invoke_summary_llm", prompts)
+    if hasattr(escalation, "larger_input_paused_until"):  # kept for the whole process
+        escalation.larger_input_paused_until.clear()
     config = LCMConfig(
         database_path=str(tmp_path / "lcm.db"), context_threshold=0.001,
         fresh_tail_count=8, fresh_tail_max_tokens=0, leaf_chunk_tokens=N,
@@ -48,8 +50,9 @@ def make_engine(tmp_path, monkeypatch):
             engine.on_session_start("session", conversation_id="chat", context_length=window)
             engine.context_length = window
             if pace:  # an earlier call of the normal size took this many seconds
-                engine._foreground_estimates.record_call(engine._primary_summary_route(), pace)
-                getattr(engine._foreground_estimates, "leaf_seconds_per_token", []).append(pace / n)
+                route = engine._primary_summary_route()
+                engine._foreground_estimates.record_call(route, pace)
+                getattr(engine._foreground_estimates, "leaf_seconds_per_token", {})[route] = [pace / n]
             return engine
 
         yield make, prompts
@@ -164,7 +167,8 @@ def test_budget_does_not_split_a_hidden_tool_group(make_engine):
 
 @pytest.mark.parametrize("exception", [RuntimeError("context_length_exceeded"), TimeoutError("timed out")],
                          ids=["size", "timeout"])
-def test_large_failure_retries_at_n_and_disables_large_blocks_until_restart(make_engine, exception):
+def test_large_failure_retries_at_n_and_pauses_large_blocks_for_this_model(make_engine, clock, exception):
+    """The pause holds for the whole process, because a gateway builds a new engine for many a turn."""
     make, prompts = make_engine
     engine = make()
     host, ids = _seed(engine, _rows(150), hidden=115)
@@ -190,11 +194,17 @@ def test_large_failure_retries_at_n_and_disables_large_blocks_until_restart(make
     assert prompts.call_count == 1
     engine.shutdown()
 
-    restarted = make()
+    rebuilt = make()
     prompts.reset_mock()
-    _compress(restarted, host)
-    assert prompts.call_count == 2
-    assert _sources(restarted)[2] == ids[48:72]
+    _compress(rebuilt, host)
+    assert _prompt_sizes(prompts) == [24]
+    assert _sources(rebuilt)[2] == ids[48:72]
+
+    rebuilt.note_turn_complete()
+    clock.seconds += escalation._LARGER_INPUT_PAUSE_SECONDS
+    prompts.reset_mock()
+    _compress(rebuilt, host)
+    assert _prompt_sizes(prompts)[0] > 24
 
 
 @pytest.mark.parametrize("accepts", [24, 18, 8])
@@ -348,11 +358,15 @@ def test_masked_budget_cut_leaves_route_usable_and_next_pass_normal(make_engine,
     hang.assert_not_called()
 
 
-@pytest.mark.parametrize("cut", [True, False], ids=["cut", "answered"])
-def test_the_chat_changes_during_the_larger_call(make_engine, cut):
-    """Whatever the call brings back belongs to the first chat: the second one gets no summary and keeps its messages."""
+@pytest.mark.parametrize("error", [TimeoutError("timed out"), RuntimeError("413 - payload too large"), None],
+                         ids=["cut", "refused", "answered"])
+def test_the_chat_changes_during_the_larger_call(make_engine, monkeypatch, error):
+    """Whatever the call brings back belongs to the first chat: the second one gets no summary and keeps its messages.
+    Nor is the text built again for a retry: that writes large results to files under the second chat's name."""
     make, prompts = make_engine
     engine = make()
+    serialize = Mock(wraps=engine._serialize_messages_with_clip)
+    monkeypatch.setattr(engine, "_serialize_messages_with_clip", serialize)
     host, ids = _seed(engine, _rows(150), hidden=115)
     other = _rows(40)
 
@@ -360,8 +374,8 @@ def test_the_chat_changes_during_the_larger_call(make_engine, cut):
         if _prompt_sizes(prompts) == [80]:
             engine.on_session_start("second", conversation_id="second", context_length=200_000)
             engine._ingest_messages(other)
-            if cut:
-                raise TimeoutError("timed out")
+            if error:
+                raise error
         return SUMMARY
 
     prompts.side_effect = summary
@@ -370,6 +384,7 @@ def test_the_chat_changes_during_the_larger_call(make_engine, cut):
     assert [row["content"] for row in engine._store.get_session_messages("second")] == [row["content"] for row in other]
     covered = [sid for node in engine._dag.get_session_nodes("session") for sid in node.source_ids]
     assert covered == ids[:len(covered)]
+    assert serialize.call_count == 1
 
 
 @pytest.mark.parametrize("phase", ["selection", "serialization"])
@@ -419,6 +434,7 @@ def test_six_larger_refusals_never_fall_back_to_second_route_or_touch_circuit(ma
 
     prompts.side_effect = summary
     for chat in range(6):
+        escalation.larger_input_paused_until.clear()  # six days
         engine.on_session_start(f"chat-{chat}", conversation_id=f"chat-{chat}", context_length=200_000)
         host, ids = _seed(engine, _rows(125), hidden=84)
         prompts.reset_mock()
@@ -529,7 +545,7 @@ def test_all_routes_unavailable_leaves_no_larger_refusal(make_engine):
     _compress(engine, host)
     assert prompts.call_count == 0
     assert _sources(engine) == [ids[:24]]
-    assert not getattr(engine, "_large_hidden_leaf_refusals", ())
+    assert not escalation.larger_input_paused_until
 
 
 def test_larger_acceptance_reenables_larger_size_and_samples_its_pace(make_engine, clock):
@@ -539,7 +555,7 @@ def test_larger_acceptance_reenables_larger_size_and_samples_its_pace(make_engin
     reserved_during_call = []
 
     def summary(*args, **kwargs):
-        reserved_during_call.append(engine._hold_conversation_key() in getattr(engine, "_large_hidden_leaf_refusals", ()))
+        reserved_during_call.append(list(escalation.larger_input_paused_until))
         clock.seconds += 10
         return SUMMARY
 
@@ -549,6 +565,74 @@ def test_larger_acceptance_reenables_larger_size_and_samples_its_pace(make_engin
     _compress(engine, host)
     assert _prompt_sizes(prompts) == [80, 80]
     assert _sources(engine) == [ids[:80], ids[80:160]]
-    assert reserved_during_call == [True, True]
-    assert not engine._large_hidden_leaf_refusals
-    assert engine._foreground_estimates.leaf_seconds_per_token[-2:] == pytest.approx([10 / B] * 2, rel=0.01)
+    route = engine._primary_summary_route()
+    assert reserved_during_call == [[route], [route]]
+    assert not escalation.larger_input_paused_until
+    assert engine._foreground_estimates.leaf_seconds_per_token[route][-2:] == pytest.approx([10 / B] * 2, rel=0.01)
+
+
+def test_an_unanswered_result_behind_the_larger_limit_gives_the_usual_choice(make_engine):
+    """No limit stops a tool result without its call. A choice that grew too large for the larger call is made again."""
+    make, prompts = make_engine
+    observed = []
+    for chat, pace in (("usual", None), ("larger", 1.0)):
+        engine = make(pace=pace)
+        engine.on_session_start(chat, conversation_id=chat, context_length=200_000)
+        rows = _rows(150)
+        rows[69] = {**_rows(1, size=18_000)[0], "role": "tool", "tool_call_id": "gone", "message_uid": "row-69"}
+        host, ids = _seed(engine, rows, hidden=115)
+        prompts.reset_mock()
+        _compress(engine, host)
+        assert _sources(engine) == [ids[:24]]
+        observed.append(prompts.call_args.args[0])
+    assert observed[0] == observed[1]
+    assert not escalation.larger_input_paused_until
+
+
+def test_a_selection_without_hidden_messages_keeps_the_usual_pause(make_engine, clock, monkeypatch):
+    """The time ends while messages are chosen that the chat still shows: no larger leaf was asked for."""
+    make, prompts = make_engine
+    engine = make(threshold_full_sweep_enabled=True)
+    host, _ids = _seed(engine, _rows(150), hidden=0)
+    original = engine._identity_anchor_summary_input
+
+    def slow(*args, **kwargs):
+        clock.seconds += 121
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(engine, "_identity_anchor_summary_input", slow)
+    _compress(engine, host)
+    assert prompts.call_count == 0
+    assert engine._sweep_budget_hold_active()
+    assert not escalation.larger_input_paused_until
+
+
+def test_the_pace_of_one_model_says_nothing_about_another(make_engine):
+    """The first model's circuit is open: the second one gets the usual size until it has shown its own pace."""
+    make, prompts = make_engine
+    engine = make(summary_model="first", summary_fallback_models=["second"])
+    engine._summary_circuit_breaker.record_hang("first")
+    host, ids = _seed(engine, _rows(150), hidden=115)
+    _compress(engine, host)
+    engine.note_turn_complete()
+    _compress(engine, host)
+    assert [call.kwargs["model"] for call in prompts.call_args_list] == ["second", "second"]
+    assert _prompt_sizes(prompts) == [24, 80]
+    assert _sources(engine) == [ids[:24], ids[24:104]]
+
+
+def test_the_pace_counts_the_text_that_was_sent(make_engine, clock, monkeypatch):
+    """A leaf above the usual size is cut to it before the call."""
+    make, prompts = make_engine
+    engine = make(pace=None)
+
+    def summary(*args, **kwargs):
+        clock.seconds += 45
+        return SUMMARY
+
+    prompts.side_effect = summary
+    with monkeypatch.context() as foreground:
+        foreground.setattr(engine, "_foreground_budget", engine._new_foreground_budget(), raising=False)
+        engine._summarize_leaf_chunk_with_rescue(_rows(40))
+        route = engine._primary_summary_route()
+        assert engine._foreground_estimates.leaf_seconds_per_token[route] == pytest.approx([45 / N], rel=0.01)
