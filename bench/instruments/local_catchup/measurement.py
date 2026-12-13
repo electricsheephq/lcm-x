@@ -75,10 +75,8 @@ def prepare(a):
     estimate = 5*(pilot["database_bytes"]+len(pilot["expected"]["chunks"])*2048)*a.rows/pilot["rows"]
     import psutil
     pilot_files = {a.scratch/"pilot.db", *[a.scratch/("pilot.db"+s) for s in ("-wal", "-shm", "-journal")]}
-    # LCM-X keeps one handle per store file for its locks, until the file is gone (#3534). Every other one is a leak.
-    own = {lock.fd for lock in getattr(sys.modules.get("hermes_lcm.db_bootstrap"), "_file_locks", {}).values()}
     if any(Path(f.path).resolve() in {p.resolve() for p in pilot_files}
-           for f in psutil.Process().open_files() if f.fd not in own):
+           for f in psutil.Process().open_files()):
         raise RuntimeError("pilot store handles remain open")
     for path in pilot_files:
         path.unlink(missing_ok=True)

@@ -26,7 +26,6 @@ from pathlib import Path
 from typing import Any, Callable, Collection, Dict, Iterable, List, Optional
 
 from .db_bootstrap import (
-    close_handles_of_deleted_files,
     owned_conversation_clause,
     select_conversation_range,
     ExternalContentFtsSpec,
@@ -1010,7 +1009,7 @@ class MessageStore:
     """SQLite-backed immutable message store."""
 
     _ingest_prelock = True
-    _file_locks = ()
+    _file_locks = None
 
     def __init__(self, db_path: str | Path, *, ingest_protection_config=None, hermes_home: str = "",
                  event_time_dates: bool | None = None):
@@ -1055,7 +1054,8 @@ class MessageStore:
     def hold_locks(self) -> None:
         """For a process in which other code may open the store's files: see ``hold_store_locks``. ``close`` ends it."""
         if not self._file_locks:
-            self._file_locks = hold_store_locks(self._conn, self.db_identity)
+            self._file_locks = {}
+            hold_store_locks(self._conn, self.db_identity, self._file_locks)
 
     def _init_db(self):
         # #1159: reserve the write lock before FTS5 can read during re-prepare.
@@ -3894,12 +3894,10 @@ class MessageStore:
                 held_checkpoint(conn)
             except sqlite3.Error:
                 pass  # best-effort only; don't let this mask the real close()
-            locks, self._file_locks = self._file_locks, ()
-            release_store_locks(locks)
+            if self._file_locks:
+                release_store_locks(self._file_locks)
             conn.close()
             self._conn = None
-            if locks:
-                close_handles_of_deleted_files()
 
     def __del__(self) -> None:  # pragma: no cover - defensive resource cleanup
         try:

@@ -9,7 +9,6 @@ from pathlib import Path
 import pytest
 
 import benchmarking.longmemeval as lme
-import hermes_lcm.db_bootstrap as db_bootstrap
 import hermes_lcm.engine as engine_module
 import hermes_lcm.maintenance_scheduler as maintenance_scheduler
 from hermes_lcm.config import LCMConfig
@@ -22,8 +21,7 @@ def fd_count():
     fd_dir = next((p for p in (Path('/proc/self/fd'), Path('/dev/fd')) if p.is_dir()), None)
     if fd_dir is None:
         pytest.skip('no descriptor directory on this platform')
-    # Without the handles that keep a store's locks, one per store file (#3534).
-    return lambda: len(os.listdir(fd_dir)) - len(db_bootstrap._file_locks)
+    return lambda: len(os.listdir(fd_dir))
 
 
 @pytest.mark.parametrize('operation', ['initialize', 'miss', 'hit', 'lookup', 'corrupt-read'])

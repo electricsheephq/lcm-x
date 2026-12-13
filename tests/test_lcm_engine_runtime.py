@@ -11,7 +11,6 @@ from types import ModuleType, SimpleNamespace
 import pytest
 
 
-import hermes_lcm.db_bootstrap as db_bootstrap
 import hermes_lcm.tools as lcm_tools
 
 from tests.timing_helpers import ContentionProbe
@@ -480,14 +479,13 @@ def test_engine_deallocation_releases_sqlite_fds_without_gc(tmp_path):
     fd_dir = Path("/proc/self/fd")
     if not fd_dir.exists():
         pytest.skip("fd count is Linux-specific")
-    # Without the handles that keep a store's locks, one per store file (#3534).
-    before = len(list(fd_dir.iterdir())) - len(db_bootstrap._file_locks)
+    before = len(list(fd_dir.iterdir()))
 
     for idx in range(5):
         engine = LCMEngine(config=LCMConfig(database_path=str(tmp_path / f"engine-{idx}.db")))
         del engine
 
-    after = len(list(fd_dir.iterdir())) - len(db_bootstrap._file_locks)
+    after = len(list(fd_dir.iterdir()))
     assert after <= before + 2
 
 
