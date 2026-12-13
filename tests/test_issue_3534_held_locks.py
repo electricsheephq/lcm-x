@@ -244,7 +244,11 @@ def test_it_works_when_the_process_can_open_no_more_files(tmp_path):
                     others.append(os.open(os.devnull, os.O_RDONLY))
             if name == "with":
                 store.hold_locks()
-                assert len(store._file_locks) == 2
+                for _ in range(20):  # room for another process to look
+                    os.close(others.pop())
+                _read_directly(store.db_identity)
+                assert _free(store.db_identity) == NONE
+                others += [os.open(os.devnull, os.O_RDONLY) for _ in range(20)]
             store.close()
         finally:
             resource.setrlimit(resource.RLIMIT_NOFILE, limits)
