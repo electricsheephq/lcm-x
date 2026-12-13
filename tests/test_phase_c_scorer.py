@@ -238,19 +238,28 @@ def test_long_unmatched_run_cost():
 
 
 @pytest.mark.parametrize("missing,verdict", [(False, "PASS"), (True, "FAIL")])
-def test_long_target_split_cost(missing, verdict):
+def test_long_target_split_cost(missing, verdict, monkeypatch):
     parts = ("x" * 100,) * 1000
     expected = [("user", "prompt"), ("assistant", "".join(parts))]
     if missing:
         expected.append(("assistant", "y" * 100000))
     rows = split_rows(parts)
-    start = time.monotonic()
+    length_calls = 0
+    measure = multiset._nonspace_nfd_len
+
+    def count_length(text):
+        nonlocal length_calls
+        length_calls += 1
+        return measure(text)
+
+    monkeypatch.setattr(multiset, "_nonspace_nfd_len", count_length)
     out = multiset.phase_c_score(expected, rows)
-    elapsed = time.monotonic() - start
     assert out["verdict"] == verdict
     assert out["phase_c_split_matches"][0]["split_match"] == list(range(2, 1002))
     assert out["deficit_rows"] == int(missing)
-    assert elapsed < 10, f"phase_c_score took {elapsed:.3f}s"
+    # One target measurement and at most one measurement per visited fragment for each possible start.
+    per_target = 1 + len(parts) * (len(parts) + 1) // 2
+    assert length_calls <= (1 + missing) * per_target
 
 
 def test_two_twelve_fragment_answers_use_distinct_rows():
