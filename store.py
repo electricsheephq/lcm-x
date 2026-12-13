@@ -1044,8 +1044,9 @@ class MessageStore:
         self._write_lock = threading.RLock()
         self._transaction_owner = TransactionOwner(self._write_lock)
         self._manual_chunk_backlog_pending = False
+        put_store_on_host_list(self.db_identity)  # first: opening can wait for another writer
         self._init_db()
-        put_store_on_host_list(self.db_identity)
+        put_store_on_host_list(self.db_identity)  # a new store has its file only now
 
     def _init_db(self):
         # #1159: reserve the write lock before FTS5 can read during re-prepare.

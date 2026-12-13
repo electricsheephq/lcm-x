@@ -128,9 +128,9 @@ imports one lazily. See
 
 ### While Hermes runs, leave the store's files alone
 
-On macOS and Linux, SQLite's file locks belong to the whole process. When any
-code in a Hermes process opens `lcm.db`, `lcm.db-wal` or `lcm.db-shm` directly
-and closes it again, all of that process' locks on the store are gone, and
+On macOS and Linux, SQLite's locks on a file belong to the whole process. When
+any code in a Hermes process opens `lcm.db`, `lcm.db-wal` or `lcm.db-shm`
+directly and closes it again, that process has lost its locks on this file, and
 SQLite does not notice. If a second process writes to the same store, such as a
 gateway next to Desktop, a terminal chat or a backfill, the store can be damaged
 (#3534).
@@ -138,14 +138,24 @@ gateway next to Desktop, a terminal chat or a backfill, the store can be damaged
 - **Your own scripts and plugins:** do not open, copy, hash or zip these files in
   a process that has the store open. A separate program such as `cp` does not
   touch the locks, but its copy of a store in use can be incomplete.
-- **A copy of the store:** `/lcm backup`, or `sqlite3 lcm.db ".backup copy.db"`.
+- **A copy of the store:** `/lcm backup`. It also copies the `.records` file that
+  some setups have beside the store. Without the `/lcm` commands, give SQLite's
+  own program the full path, for example
+  `sqlite3 -readonly ~/.hermes/lcm.db ".backup copy.db"`. Keep `-readonly`: without
+  it, a wrong path makes an empty store and reports success.
 - **Maintenance from a second process,** for example a chunk backfill: stop the
   gateway first.
-- **Hermes' `@folder:`, `@file:` and file browser:** from LCM-X v0.32.1 on, the
-  store is on Hermes' list of open databases, and Hermes leaves its files alone.
-  The file browser then refuses to open, download or rename them while Hermes
-  runs. Tested with Hermes v0.23.6, v1.0.2 and v1.0.3. With an older LCM-X or
-  Hermes, do not use these three on the Hermes folder.
+- **`@folder:`, `@file:` and the file browser:** from LCM-X v0.32.1 on, the store
+  is on Hermes' list of open databases, and these three leave its files alone.
+  While Hermes runs, the file browser refuses to open, download or rename them,
+  and to rename their folder. Tested with Hermes v0.23.6, v1.0.2 and v1.0.3. With
+  an older LCM-X or Hermes, do not use these three on the Hermes folder.
+- **Exporting a named profile, or cloning a profile with all its state:** Hermes
+  copies the store's files without looking at that list. Do not do it from a
+  running Hermes (`/export`, or the profile page of Desktop and the dashboard).
+  Stop every Hermes process that uses the profile, then run
+  `hermes profile export <name>` or `hermes profile create <new> --clone-all` in
+  a terminal. Tested with the same three versions.
 
 ### Rollback
 
