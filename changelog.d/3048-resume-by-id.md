@@ -1,1 +1,1 @@
-- Fix: When the host retries an interrupted compaction, recover the saved summary and remove the older messages it already covers. Keep any message the host changed.
+- Fix: When the host retries an interrupted compaction, show the saved summary again and take out only the older messages it already covers.
