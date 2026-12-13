@@ -571,7 +571,7 @@ def test_nothing_leaves_unread_and_no_call_is_wasted(tmp_path, monkeypatch, summ
 @pytest.mark.parametrize(("case", "leaves"), [
     ("empty-call", True), ("compact-arguments", True), ("second-try-whole", True),
     ("second-try-shortened", False), ("call-without-result", False), ("equal-calls", False), ("left-out-text", False),
-    ("hidden-block", False)])
+    ("hidden-block", False), ("second-text", False)])
 def test_a_row_without_a_stored_copy_leaves_only_if_the_prompt_held_it_whole(tmp_path, monkeypatch, summaries, case, leaves):
     _state_db(tmp_path, [("S", None, None)])
     engine = _open_aside(tmp_path)
@@ -610,6 +610,8 @@ def test_a_row_without_a_stored_copy_leaves_only_if_the_prompt_held_it_whole(tmp
                 gap = [{**deepcopy(call), "tool_calls": [{**call["tool_calls"][0], "id": "lost"}]}, call, answer]
             elif case == "left-out-text":
                 gap = [{"role": "assistant", "content": "Acknowledged"}]
+            elif case == "second-text":  # Hermes keeps another text beside the message, and the prompt does not show it
+                gap = [{"role": "assistant", "content": "the answer", "api_content": "the answer, and ONLY HERE"}]
             else:
                 answer["content"] = "answer data\n<active_memory>\nONLY HERE\n</active_memory>"
             view[2:2] = gap
