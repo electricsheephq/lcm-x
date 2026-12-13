@@ -610,20 +610,34 @@ def test_a_row_without_a_stored_copy_leaves_only_if_the_prompt_held_it_whole(tmp
         engine.shutdown()
 
 
-def test_new_text_that_the_host_puts_behind_our_summary_is_not_taken_for_an_old_message(tmp_path, summaries):
-    """A summary covers an earlier "continue". The user writes it again, and the host joins it to the summary row."""
+def _emitted_carrier(engine, view, text, source):
+    """The view's first row as this engine writes it: the summary, and behind it the user's text from a stored row."""
+    head, span = view[0], view[0]["content"] + "\n\n"
+    head["content"], binding = span + text, engine._emission_binding()
+    engine._last_emission_descriptors = {**binding, "version": 4, "emissions": _finalize_emission_descriptors(view, [
+        {"kind": "carrier", "row": head, "span": span, "full_identity": _emission_identity(head),
+         "retained_source": {"store_id": source}}], binding)}
+
+
+@pytest.mark.parametrize("ours", ["", "continue"], ids=["bare-summary", "summary-with-a-question"])
+def test_new_text_that_the_host_puts_behind_our_summary_is_not_taken_for_an_old_message(tmp_path, summaries, ours):
+    """A summary covers an older message with the same text as the new one, alone or together with the question before it."""
     _state_db(tmp_path, [("S", None, None)])
     engine = _open_aside(tmp_path)
+    new = "use the revised draft"
     try:
-        rows = [_user("continue", 0), _user("covered old " * 480, 1), _user("hidden one", 2), _user("hidden two", 3),
-                _user("new source " * 320, 4), *_tail()]
-        view, _ = _staged_view(engine, rows, 4, (4, 5, 6))
+        rows = [_user(f"{ours}\n\n{new}" if ours else new, 0), _user("covered old " * 480, 1), _user("continue", 2),
+                _user("hidden two", 3), _user("new source " * 320, 4), *_tail()]
+        view, ids = _staged_view(engine, rows, 4, (4, 5, 6))
         engine._store.connection.execute("UPDATE summary_nodes SET summary = 's'")
         engine._store.connection.commit()
-        view[0] = {"role": "user", "timestamp": 1003.5,
-                   "content": _summary_part_text(engine._summary_frontier_nodes()[0]) + "\n\ncontinue"}
+        view[0] = {"role": "user", "content": _summary_part_text(engine._summary_frontier_nodes()[0]), "timestamp": 1003.5}
+        if ours:
+            _emitted_carrier(engine, view, ours, ids[2])
+        view[0]["content"] += "\n\n" + new
+        engine._ingest_cursor = len(view)  # the host joined it to a row that the store knows
         result = engine.compress(view, current_tokens=count_messages_tokens(view))
-        assert any("continue" in text for text in [*summaries, *(str(row["content"]) for row in result)])
+        assert any(new in text for text in [*summaries, *(str(row["content"]) for row in result)])
     finally:
         engine.shutdown()
 
@@ -638,12 +652,7 @@ def test_a_row_of_another_conversation_does_not_keep_the_pass_on_its_first_choic
                                  4, (0, 1, 2, 3, 5, 6, 7))
         engine._store.connection.execute("UPDATE messages SET conversation_id = 'other' WHERE store_id = ?", (ids[4],))
         engine._store.connection.commit()
-        head, span = view[0], view[0]["content"] + "\n\n"
-        head["content"] = span + "continue"
-        binding = engine._emission_binding()
-        engine._last_emission_descriptors = {**binding, "version": 4, "emissions": _finalize_emission_descriptors(view, [
-            {"kind": "carrier", "row": head, "span": span, "full_identity": _emission_identity(head),
-             "retained_source": {"store_id": ids[2]}}], binding)}
+        _emitted_carrier(engine, view, "continue", ids[2])
         engine.compress(view, current_tokens=count_messages_tokens(view))
         assert _covered(engine) == [*ids[:4], ids[5]] and len(summaries) == 1
     finally:

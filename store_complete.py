@@ -307,7 +307,8 @@ class StoreCompleteMixin:
                         else:
                             candidates.pop(i, None)
                         continue
-                if remainder is not None and i in candidates and entry and entry.kind == "carrier" and index is not None:
+                if (remainder is not None and i in candidates and entry and entry.kind == "carrier"
+                        and entry.suffix_length == len(remainder.strip().encode("utf-8"))):  # nothing was added to our row
                     heads[i] = max(candidates[i])  # by text: every stored row it can be lies at or below the frontier
                     continue
             candidates.pop(i, None)
