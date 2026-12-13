@@ -31,6 +31,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import NamedTuple, Optional
 
+from .aux_session import _DELEGATE_SOURCE
 from .config import host_message_uid_mode, identity_anchor_enabled, uid_recognition_enabled
 from .fresh_tail import tool_group_safe_end
 from .ingest_protection import quarantine_suspicious_assistant_messages
@@ -50,6 +51,8 @@ _SCAN_LIMIT = 2000  # owned rows per source page; a larger eligible backlog drai
 _SCAN_EXTEND = 4  # a first tool group open at the cap is re-read once with this many times the page
 _COPY_WINDOW = 8000  # store ids before the scanned prefix; a lookup miss leaves the row summarized
 _CONTIGUITY = "leaf input cannot form a contiguous stored prefix"
+# What Python's str.strip() takes off, as legacy padded conversation ids need it.
+_OWNER_WHITESPACE = "".join(char for char in map(chr, range(0x3001)) if char.isspace())
 
 
 @dataclass
@@ -108,6 +111,9 @@ class StoreCompleteMixin:
         ]
         conn = self._store.connection
         provisional_owners = provisional_publication_owners(conn, self._conversation_id, self._session_id)
+        budget = getattr(getattr(self, "_thread_context", None), "foreground_budget", None)
+        if budget is not None:
+            budget.hidden_count_ownership = carry, provisional_owners
         rows, reached = {}, None
         for source, start, stop in sources:
             page = []
@@ -136,6 +142,60 @@ class StoreCompleteMixin:
                 reached = last if reached is None else min(reached, last)
             rows.update((int(row["store_id"]), row) for row in page if self._identity_anchor_owned(row, carry))
         return [rows[key] for key in sorted(rows) if reached is None or key <= reached], reached is not None
+
+    def _count_hidden_rows_left(self, frontier: int, visible_ids: dict[int, int] | None, ownership) -> int | None:
+        """Bound the hidden backlog using the walk's ownership and the returned view."""
+        try:
+            first_visible = min((sid for sid in (visible_ids or {}).values() if sid > frontier), default=None)
+            if first_visible is None or ownership is None:
+                return None
+            carry, provisional_owners = ownership
+            session = str(self._session_id)
+            end = first_visible - 1
+            ranges = [(session, frontier, end, provisional_owners.get(session, []))]
+            ranges.extend(
+                (source, max(start, frontier), min(stop, end), provisional_owners.get(source, []))
+                for source, start, stop in carry
+                if source != session and max(start, frontier) < min(stop, end)
+            )
+            with self._store._write_lock:
+                return self._store.connection.execute(
+                    """
+                    WITH hidden_ranges AS (
+                        SELECT json_extract(value, '$[0]') AS session_id, json_extract(value, '$[1]') AS start_id,
+                               json_extract(value, '$[2]') AS end_id, json_extract(value, '$[3]') AS owners
+                        FROM json_each(:ranges)
+                    ),
+                    provisional AS (
+                        SELECT m.store_id FROM hidden_ranges AS r
+                        CROSS JOIN json_each(r.owners) AS owner
+                        CROSS JOIN messages AS m INDEXED BY idx_msg_conversation_session
+                        WHERE m.conversation_id = owner.value AND m.session_id = r.session_id
+                          AND m.store_id > r.start_id AND m.store_id <= r.end_id
+                          AND COALESCE(m.source, '') != :delegate AND m.role != 'system'
+                          AND COALESCE(TRIM(m.conversation_id, :whitespace), '') NOT IN ('', :chat)
+                    )
+                    SELECT COUNT(*) FROM (
+                        SELECT m.store_id FROM hidden_ranges AS r
+                        CROSS JOIN messages AS m INDEXED BY idx_msg_session
+                        WHERE m.session_id = r.session_id AND m.role != 'system'
+                          AND m.store_id > r.start_id AND m.store_id <= r.end_id
+                          AND COALESCE(TRIM(m.conversation_id, :whitespace), '') IN ('', :chat)
+                        UNION ALL
+                        SELECT store_id FROM provisional
+                        WHERE store_id NOT IN (
+                            SELECT source.value FROM summary_nodes AS node, json_each(node.source_ids) AS source
+                            WHERE node.source_type = 'messages' AND node.node_id != 0
+                              AND source.value IN (SELECT store_id FROM provisional)
+                        )
+                    )
+                    """,
+                    {"ranges": json.dumps(ranges), "chat": str(self._conversation_id or "").strip(),
+                     "whitespace": _OWNER_WHITESPACE, "delegate": _DELEGATE_SOURCE},
+                ).fetchone()[0]
+        except Exception:
+            logger.debug("LCM hidden rows left count failed", exc_info=True)
+            return None
 
     def _store_complete_node_covered(self, store_ids) -> set:
         """Rows an existing message-sourced summary (any session) already covers: never reclaimed."""
@@ -784,6 +844,11 @@ class StoreCompleteMixin:
                     answered.difference_update(opens)
             return pending
 
+        def sourced(leaf) -> bool:
+            return any(ids_of(m, ids) for m, ids in leaf)
+
+        if self._store_complete_blocked and not sourced(out):
+            out = []  # rows without a stored source cover nothing: the ways out below are for this leaf too
         hole_stop = None  # #1998: (hole, taken rows not emitted) of the cut that empties the leaf
         before_pending = None
         while out:
@@ -828,7 +893,8 @@ class StoreCompleteMixin:
                 break
             out = out[:cut]
             complete = False
-            if not out:
+            if not sourced(out):
+                out = []
                 self._store_complete_empty_reason = "leaf input cannot form a contiguous stored prefix"
                 hole_stop = (hole, len(taken - accounted))
         if copy_proofs and not any(ids_of(m, ids) for m, ids in out):

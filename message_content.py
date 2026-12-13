@@ -190,3 +190,13 @@ def stored_text_content_for_pattern_matching(content: Any) -> str | None:
         if isinstance(decoded, (list, dict)) and normalize_content_value(decoded) == content:
             return text_content_for_pattern_matching(decoded)
     return text_content_for_pattern_matching(content)
+
+
+def decode_canonical_content(text: str) -> list | dict | None:
+    """Recover structured content from its canonical stored JSON."""
+    try:
+        decoded = json.loads(text)
+        canonical = isinstance(decoded, (list, dict)) and normalize_content_value(decoded) == text
+    except (ValueError, RecursionError):
+        return None
+    return decoded if canonical else None

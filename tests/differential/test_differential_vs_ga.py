@@ -358,6 +358,24 @@ def test_i1123_delta_does_not_absorb_other_cells():
         assert not i1123_leaf_trade(case, {}, {}, dict(detail=detail))
 
 
+@pytest.mark.parametrize("change,accepted", [
+    ({}, True),
+    (dict(summarizer="ok"), False),  # a healthy summary model has to summarise
+    (dict(cand=[300]), False),  # cut far below half of the window
+    (dict(cand=[33_000]), False),  # still too large
+    (dict(ga=[31_000]), False),  # GA already fits
+    (dict(ga=[34_546, 31_000], cand=[22_404, 22_404]), False),  # GA fits in one of two requests
+    (dict(stored=["a"]), False),  # a row that is not stored
+])
+def test_i3448_delta_needs_an_outage_and_a_small_cut(change, accepted):
+    from .ACCEPTED_DELTAS import i3448_fits_after_a_rejection
+
+    ga, cand = ([dict(tokens=n) for n in change.get(side, default)] for side, default in (("ga", [34_546]), ("cand", [22_404])))
+    case = dict(window=32_000, summarizer=change.get("summarizer", "outage"))
+    candidate = dict(calls=cand, produced=["a", "b"], stored=change.get("stored", ["a", "b"]))
+    assert i3448_fits_after_a_rejection(case, dict(calls=ga), candidate, {}) is accepted
+
+
 def test_i1123_40k_delta_is_a_separate_exact_cell():
     from .ACCEPTED_DELTAS import i1123_40k_compress_trade
     case = dict(id="i1139_small_window_40k")

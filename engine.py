@@ -44,7 +44,7 @@ from .dag import CondensationPublicationRejected, SummaryDAG, SummaryNode
 from . import ingest_ledger, sender_capture, survival_codec
 from . import maintenance_scheduler
 from . import tokens as _token_counter
-from .diagnostics import _enforce_state_db_containment
+from .diagnostics import _enforce_state_db_containment, damaged_store_answer
 from .engine_registry import (
     _ACTIVE_ENGINE_COLD_START_LOCK,
     _ACTIVE_ENGINE_REGISTRY_LOCK,
@@ -73,6 +73,7 @@ from .escalation import (
 )
 from .externalize import (
     _build_externalized_placeholder,
+    _is_standalone_externalized_placeholder,
     extract_externalized_ref,
     find_externalized_payload_for_message,
     find_externalized_tool_result_content_for_call,
@@ -187,7 +188,7 @@ from .compaction_request import CompactionRequest
 from .compress_run import CompressRun
 from .identity_anchor import IdentityAnchorMixin, _ROTATION_LINEAGE_UNRECORDED, _raw_remainder, _trip_key
 from .host_uid import HostUidShadowMixin, _uid_recognition_pass, _valid_uid
-from .host_row_recovery import HostRowRecoveryMixin
+from .host_row_recovery import HostPersistenceReader, HostRowRecoveryMixin
 from .unended_catchup import UnendedCatchupMixin
 from .host_uid_emit import (
     ADDRESS_KEYS, IDENTITY_KEYS, carry_identity, identity_emit_enabled, record_absorbed_message,
@@ -207,6 +208,7 @@ from .lifecycle_state import HOST_OCCURRENCE_SNAPSHOT_PREFIX, LifecycleStateStor
 from .message_content import (
     canonical_text,
     canonical_value,
+    decode_canonical_content,
     normalize_content_value,
     stored_text_content_for_pattern_matching,
     text_content_for_pattern_matching,
@@ -540,6 +542,39 @@ def _primary_summary_route_for(config, circuit_breaker) -> str:
     return next((model for model in chain if circuit_breaker.allows(model)), chain[0])
 
 
+def _read_leaf_payload(content: str, config, hermes_home: str, *, kind: str, **owner: str) -> str | None:
+    try:
+        payload = load_externalized_payload(
+            extract_externalized_ref(content) or "", config=config, hermes_home=hermes_home)
+    except (OSError, ValueError, TypeError, AttributeError, RecursionError):
+        payload = None
+    if payload is None or not payload["content"]:
+        label = kind.removesuffix("_payload").replace("_", " ")
+        raise LeafPrepUnavailable(f"externalized {label} payload is missing or unreadable")
+    if payload["kind"] == kind and all(payload[key] == value for key, value in owner.items()):
+        return payload["content"]
+    return None
+
+
+def restore_saved_media(message, *, config, hermes_home, session_id, saved_tool_payloads=None):
+    """Restore media that was saved whole in a user or assistant message; read a saved tool result for its preview."""
+    content = message.get("content")
+    if not isinstance(content, str):
+        return message
+    role = message.get("role", "unknown")
+    if role == "tool" and content.lstrip().startswith("[Externalized tool output:") and _is_standalone_externalized_placeholder(content):
+        saved = _read_leaf_payload(content, config, hermes_home, kind="tool_result",
+                                   tool_call_id=str(message.get("tool_call_id") or "").strip(), session_id=session_id)
+        if saved_tool_payloads is not None:
+            saved_tool_payloads[id(message)] = saved
+    elif role != "tool" and content.startswith("[Externalized payload: kind=media_payload;") and _is_standalone_externalized_placeholder(content):
+        saved = _read_leaf_payload(content, config, hermes_home, kind="media_payload", role=role, session_id=session_id)
+        if saved is not None:
+            decoded = decode_canonical_content(saved)
+            return {**message, "content": saved if decoded is None else decoded}
+    return message
+
+
 def _serialize_leaf_input(
     messages: List[Dict[str, Any]],
     *,
@@ -549,6 +584,7 @@ def _serialize_leaf_input(
     externalize_write: bool = True,
     budget_tokens: Optional[int] = None,
     stamps: Sequence[Stamp | None] | None = None,
+    saved_tool_payloads: Optional[Dict[int, Optional[str]]] = None,
 ) -> Tuple[str, bool]:
     """Serialize messages into labeled text for the summarizer.
 
@@ -556,9 +592,8 @@ def _serialize_leaf_input(
     Message texts, tool arguments and previews share budget_tokens (#611), defaulting to leaf_chunk_tokens.
     Stamps align with the original messages, including skipped rows. The leaf selectors charge
     labels separately from the body clip budget.
-    ``externalize_write=False`` (#787,
-    background preparation) writes no payload file and raises LeafPrepUnavailable for a result whose file is not
-    already on disk.
+    Background preparation restores saved media before choosing a chunk.
+    ``externalize_write=False`` previews saved tool results without writing payload files.
     """
     parts: List[List[Any]] = []  # role label, body index, optional tool-call block
     texts: List[str] = []
@@ -583,12 +618,26 @@ def _serialize_leaf_input(
         prefix = stamp_label(stamp, zone) if zone is not None else ""
         sender = stamp[3] if tag_origins and stamp is not None and len(stamp) == 4 else None
         label = leaf_input_label(role, raw_tool_id, prefix, sender, stamped=stamps_enabled)
+        content = msg.get("content") or ""
         content = redact_sensitive_value(
-            msg.get("content") or "",
+            content,
             config,
             parse_json_strings=False,
         )
         if role == "tool":
+            if not externalize_write and isinstance(content, str) and content.lstrip().startswith("[Externalized tool output:") and _is_standalone_externalized_placeholder(content):
+                if saved_tool_payloads is not None and id(msg) in saved_tool_payloads:
+                    saved = saved_tool_payloads[id(msg)]
+                else:
+                    saved = _read_leaf_payload(content, config, hermes_home, kind="tool_result",
+                                               tool_call_id=raw_tool_id.strip(), session_id=session_id)
+                if saved is not None:
+                    saved = redact_sensitive_value(saved, config, parse_json_strings=False)
+                    preview = externalized_preview(sanitize_pre_compaction_content(saved))
+                    if track_labels:
+                        externalized_label_ends[len(parts)] = len(label) - len("]: ")
+                    parts.append([label + content, text(preview, "saved_preview")])
+                    continue
             externalized = maybe_externalize_tool_output(
                 content,
                 tool_call_id=raw_tool_id.strip(),
@@ -650,7 +699,7 @@ def _serialize_leaf_input(
 
     clipped_texts = clip_to_budget(
         texts, config.leaf_chunk_tokens if budget_tokens is None else budget_tokens, kinds)
-    clipped = any(before != after for before, after in zip(texts, clipped_texts))
+    clipped = any(before != after and kind != "saved_preview" for before, after, kind in zip(texts, clipped_texts, kinds))
     if not stamps_enabled:
         return "\n\n".join("".join(clipped_texts[x] if isinstance(x, int) else x for x in part) for part in parts), clipped
 
@@ -1031,6 +1080,8 @@ class LCMEngine(
         # and output identities, so the host's commit end call and the first
         # post-compaction ingest can be verified instead of trusted by position.
         self._compress_commit_proof: Optional[Dict[str, Any]] = None
+        self._compress_commit_call = 0  # the compress() that made the proof above
+        self._replaced_list_proof: Optional[Dict[str, Any]] = None  # #3513: for the end that follows a boundary
         self._compress_refusal = None
         self._emission_handle = None
         self._emission_handle_salt = None
@@ -2820,6 +2871,7 @@ class LCMEngine(
         snapshot.update(metadata={}, uids=[], pending_uids={},
                         cursor=self._ingest_cursor, reconcile=self._ingest_cursor_needs_reconcile,
                         proof=self._compress_commit_proof, descriptors=self._last_emission_descriptors,
+                        commit_call=self._compress_commit_call,
                         reason=self._compress_commit_reason, publication=self._compress_commit_publication,
                         identities=getattr(self, "_last_active_replay_source_identities", None),
                         watch={key: (identity, content, list(objects))
@@ -2877,6 +2929,7 @@ class LCMEngine(
         self._ingest_cursor_needs_reconcile = snapshot["reconcile"] or self._ingest_cursor_needs_reconcile
         self._frontier_holder().refused_input = snapshot["identities"]
         self._compress_commit_proof, self._last_emission_descriptors = snapshot["proof"], snapshot["descriptors"]
+        self._compress_commit_call = snapshot["commit_call"]
         self._compress_commit_reason = snapshot["reason"]
         self._compress_commit_publication = snapshot["publication"]
         self._host_rewrite_watch = snapshot["watch"]
@@ -4955,6 +5008,8 @@ class LCMEngine(
             # that ingested and finalized): the cursor does not index the list
             # the host adopts. Reconcile it against the store (#259).
             self._frontier_holder().invalidate(drop_proof=True)
+            # The gateway's /compress ends the session after this start, with the list compress() got (#3513).
+            self._replaced_list_proof = proof
         self._clear_pending_reset_boundary()
         self._log_session_filter_diagnostics()
         logger.info(
@@ -5248,6 +5303,13 @@ class LCMEngine(
             self._log_session_filter_diagnostics()
             return
 
+        if streak := getattr(self, "_recovery_streak", None):
+            # Raw rows stay in the parent. The next attempt checks the new segment.
+            self._recovery_streak = (
+                (conversation_id, 0, *streak[2:])
+                if source_session_id == previous_session_id and conversation_id == streak[0]
+                and self._recovery_store_mark() == streak[1] else None
+            )
         self._apply_session_start_metadata(session_id, kwargs)
         self._bind_lifecycle_state(session_id, conversation_id=conversation_id)
         if session_id != previous_session_id:
@@ -5284,8 +5346,11 @@ class LCMEngine(
             and commit_proof
             and commit_proof.get("session_id") == source_session_id
             and commit_proof.get("conversation_id") == self._conversation_id
-            # The gateway announces a cold commit before its only end callback.
-            and (commit_proof.get("end_consumed") or self._cold_compress_binding)
+            # Hermes passes a store handle only when moving this agent onto another agent's child.
+            and "session_db" not in kwargs
+            and "persistence" not in kwargs
+            # The gateway's /compress sends this start before the end; it has stored the list by then (#3506, #3513).
+            and (commit_proof.get("end_consumed") or self._compress_commit_call == self._compress_calls)
             and not self._ingest_cursor_needs_reconcile
             and self._ingest_cursor == len(commit_proof.get("output") or ())
         ):
@@ -5353,7 +5418,7 @@ class LCMEngine(
             "reset_epoch": state.last_reset_at if state is not None else None,
         }
 
-    def bind_session_state(self, session_db: Any = None, session_id: str = "") -> None:
+    def bind_session_state(self, session_db: Any = None, session_id: str = "", persistence: Any = None) -> None:
         """Handle Hermes' reset-only switch after an end or an empty /new.
 
         CLI /new omits on_session_start, but reset_session_state supplies the
@@ -5367,6 +5432,10 @@ class LCMEngine(
                 "keep compression off on this fork"
             )
         with self._exclusive_lifecycle("rebind"):
+            with contextlib.suppress(Exception):  # a closed store can raise on attribute lookup
+                if (callable(getattr(getattr(persistence, "messages", None), "read_conversation", None))
+                        and callable(getattr(getattr(persistence, "lineage", None), "tip", None))):
+                    session_db = HostPersistenceReader(persistence)
             if session_db is not None:  # a call without a handle keeps the one already held
                 self._host_session_db = session_db
             if not self._session_id and not self._stable_use_closed:
@@ -5781,6 +5850,9 @@ class LCMEngine(
                 previous_session_id,
             )
             return
+        if boundary_reason != "compression" or (
+                kwargs.get("conversation_id") and kwargs["conversation_id"] != self._conversation_id):
+            self._recovery_streak = None  # #3448: a helper chat's start, above, leaves the count alone
         start_platform = str(kwargs.get("platform") or "")
         side_channel_rebind = self._session_id_matches_lcm_bypass_filters(
             session_id,
@@ -6549,8 +6621,30 @@ class LCMEngine(
                 return
         else:
             self._compress_refusal = None
+
+        def replaced_binding_matches():
+            try:
+                with _temporary_sqlite_busy_timeout(
+                    [getattr(self._lifecycle, "_conn", None)], _SESSION_END_BUSY_TIMEOUT_MS
+                ):
+                    return self._emission_proof_matches_binding(proof, self._emission_binding(session_id))
+            except Exception:  # no answer in time is no proof: the end takes the ordinary, bounded path
+                return False
+
+        def newest_row_exchanged():
+            # A new message can repeat an old text; its own time or id shows it. compress() hands the newest rows back
+            # as they were, and the proof holds their times and ids.
+            for message, old, given, returned in zip(*map(reversed, (
+                    messages, proof.get("output_metadata") or (), proof["input"], proof["output"]))):
+                if given != returned:
+                    return False
+                if self._host_occurrence_changed(message, old):
+                    return True
+            return False
+
         with self._attribution_span("classifier"):
-            proof = getattr(self, "_compress_commit_proof", None)
+            replaced = getattr(self, "_replaced_list_proof", None)
+            proof = getattr(self, "_compress_commit_proof", None) or replaced
             reason = next((reason for reason, gate in (
                 ("no_proof", lambda: proof),
                 ("session_mismatch", lambda: proof.get("session_id") == session_id),
@@ -6560,6 +6654,9 @@ class LCMEngine(
                 ("length_mismatch", lambda: len(messages) == len(proof["input"])),
                 ("identity_mismatch", lambda: [self._proof_replay_identity(m, strip_carrier=False)
                                               for m in messages] == proof["input"]),
+                ("occurrence_mismatch", lambda: proof is not replaced or not newest_row_exchanged()),
+                # Last, because it reads the store: the replaced list is stored only where compress() stored it.
+                ("binding_mismatch", lambda: proof is not replaced or replaced_binding_matches()),
             ) if not gate()), "fast")
             if self._end_attribution is not None:
                 self._end_attribution["reason"] = reason
@@ -7030,6 +7127,7 @@ class LCMEngine(
                 "delivery_unit", "delivery_order", "adjacent_reply", "summary_event_time",
                 "snippet_window_hits", "extra_entries",
                 "later_statements", "min_sessions", "session_hints", "recall_guidance", "recency_floor",
+                "require_summary_leads",
             }}
             # Native and registered agent calls share this dispatch. Internal
             # recall through dispatch explicitly pins summary event time off.
@@ -7038,8 +7136,14 @@ class LCMEngine(
                 if name == "lcm_recall" and "summary_event_time" not in tool_kwargs
                 else contextlib.nullcontext()
             )
-            with recall_timing:
-                result = handler(tool_args, engine=self, **tool_kwargs)
+            try:
+                with recall_timing:
+                    result = handler(tool_args, engine=self, **tool_kwargs)
+            except sqlite3.DatabaseError as exc:
+                answer = damaged_store_answer(self, exc)
+                if answer is None:
+                    raise
+                return json.dumps({"error": answer})
             return canonical_text(result)
         return json.dumps({"error": f"Unknown LCM tool: {name}"})
 
@@ -8747,6 +8851,7 @@ class LCMEngine(
                 self._restore_refused_compaction(snapshot, store, deferred=True)
             else:
                 self._compress_refusal = None
+            self._replaced_list_proof = None  # The end it waits for comes before any other list.
             self._no_progress_replay = None  # A failed/unfinished ingest cannot reuse an older proof.
             self._no_progress_ingest_generation = self._ingest_failure_count
             self._ingest_replay_redaction_changes = {}

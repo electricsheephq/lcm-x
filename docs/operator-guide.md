@@ -126,6 +126,46 @@ modules in memory and mixes them with the new files on disk the next time it
 imports one lazily. See
 [Troubleshooting](#errors-in-one-process-after-hermes-update-or-an-lcm-x-update).
 
+### While Hermes runs, leave the store's files alone
+
+On macOS and Linux, SQLite's locks on a file belong to the whole process. When
+any code in a Hermes process opens `lcm.db`, `lcm.db-wal` or `lcm.db-shm`
+directly and closes it again, that process has lost its locks on this file, and
+SQLite does not notice. If a second process writes to the same store, such as a
+gateway next to Desktop, a terminal chat or a backfill, the store can be damaged
+(#3534).
+
+- **Your own scripts and plugins:** do not open, copy, hash or zip these files in
+  a process that has the store open. A separate program such as `cp` does not
+  touch the locks, but its copy of a store in use can be incomplete.
+- **A copy of the store:** `/lcm backup`. It also copies the `.records` file that
+  some setups have beside the store. Without the `/lcm` commands, give SQLite's
+  own program the full path, for example
+  `sqlite3 -readonly ~/.hermes/lcm.db ".backup copy.db"`. Keep `-readonly`: without
+  it, a wrong path makes an empty store and reports success. This command copies
+  only `lcm.db`. If there is an `lcm.db.records` file beside it, stop Hermes first
+  and copy that file with the same command too, as `copy.db.records`: the two
+  belong to each other.
+- **Maintenance from a second process,** for example a chunk backfill: first stop
+  every Hermes process that uses the store, not only the gateway.
+- **`@folder:`, `@file:` and the file browser:** from LCM-X v0.32.1 on, the
+  store goes on Hermes' list of open databases when it opens. Once it is there,
+  these three leave its files alone. If Hermes refuses the entry, the next
+  opening tries again. Until Hermes restarts, the file browser refuses to open,
+  download or rename them, and to rename their folder. Hermes compares the
+  spelling of paths: on a Mac, write the folder with its real upper and lower
+  case. Tested with Hermes v0.23.6, v1.0.2 and v1.0.3. With an older LCM-X or
+  Hermes, do not use these three on the Hermes folder.
+- **Exporting a named profile, or cloning a profile with all its state:** Hermes
+  copies the store's files without looking at that list. Do not do it from a
+  running Hermes (`/export`, or the profile page of Desktop and the dashboard).
+  Stop every Hermes process that uses the profile, then run
+  `hermes profile export <name>` or
+  `hermes profile create <new> --clone-from <name> --clone-all` in a terminal.
+  Tested with the same three versions.
+- **The store is already damaged:** see
+  [Recover a damaged store](operations/recover-damaged-store.md).
+
 ### Rollback
 
 Take a backup of the configured database file (by default `lcm.db`, with its
@@ -335,51 +375,51 @@ Provider Plugins:
 
 Older `v0.23.x` stable tags report `hermes-lcm v0.23.x (15 tools)` and
 engine `lcm`. Version text alone is not release proof; verify the loaded commit
-and tag. `0.30.0` is the forward identity of the next minor release: the `v0.30.0-rc1`
-tag carries it first, the gauntlet runs at the last rc tag, and the GA tree must be
-that rc tree plus the GA release-notes file. The rollback target for this candidate
-is the latest stable release (`v0.29.2`); take a SQLite-safe backup and verify ordered messages and summary
-provenance through rollback and re-upgrade. A rollback to v0.29.2 loses no rows; a tool result Hermes saved
-to a file is stored once more, with its tool call, at the first v0.29.2 replay, and the copy does not grow
-([#2552](https://github.com/electricsheephq/lcm-x/issues/2552)). This tree also stores
-recall-only rows for user messages that reach it only as a sidecar ([#3089](https://github.com/electricsheephq/lcm-x/pull/3089)), in a companion
-session whose id starts with `lcm-sidecar:`. A rollback target without that support keeps them as an ordinary
-stored session: before any cleanup there, check that no ignore or stateless session pattern you set matches that id,
-and take the backup first. With proactive recall or pre-answer evidence turned on there (both off by default), its
-rows can also come back as recall hits in a prompt. The current stable release is
-[v0.29.2](https://github.com/electricsheephq/lcm-x/releases/tag/v0.29.2)
-at `261d41ea928eec3dc5b8db13c70f044392adf124` (2026-11-09); see [project status](project-status.md).
-The rollback target for v0.29.2 is `v0.29.1`; it adds no schema change. Take a
-SQLite-safe backup first, and compare ordered raw messages and summary provenance
-through upgrade, rollback and re-upgrade.
+and tag. A `main` checkout reports the version in its `plugin.yaml`, which can be older than
+the latest release.
 
-For the previous release,
-[v0.29.1](https://github.com/electricsheephq/lcm-x/releases/tag/v0.29.1)
-at `3a4a08ff501347a79669fab51444c471b09b551d` (2026-11-03),
-the rollback target is `v0.29.0`; it adds no schema change. Take a SQLite-safe backup first, and
-compare ordered raw messages and summary provenance through upgrade, rollback and re-upgrade.
-v0.29.0 does not read the compaction escape record that v0.29.1 and later keep in the existing
-session metadata.
+### Going back to an earlier release
 
-For the release before that,
-[v0.29.0](https://github.com/electricsheephq/lcm-x/releases/tag/v0.29.0)
-at `c13dea3783bdbd1aab52d83dff5d009bfade0bd2` (2026-10-28),
-the rollback target is `v0.28.1`. Take a SQLite-safe backup first, and
-compare ordered raw messages and summary provenance through upgrade, rollback and
-re-upgrade. After a rollback to v0.28.1, the three chunk embedding triggers stay in
-the database and SQLite keeps running them; prefixed vectors use their own task names
-(`summary+prefix`, `chunk+prefix`), which v0.28.1 ignores (#1942); and v0.28.1
-ignores the `sender_id` and `sender_source` columns: values v0.29.0 stored stay in place, and rows
-v0.28.1 writes leave them empty.
+The current stable release is the one marked **Latest** on the
+[releases page](https://github.com/electricsheephq/lcm-x/releases/latest). The notes of each
+release name the release to go back to and what changes on the way. Take a SQLite-safe backup
+first, reinstall the earlier release (`--force --ref <its commit>`) and keep the database as it is:
+restoring the backup instead drops the rows stored since. Compare ordered raw messages and summary
+provenance through upgrade, rollback and re-upgrade.
 
-For the previous release,
-[v0.28.1](https://github.com/electricsheephq/lcm-x/releases/tag/v0.28.1)
-at `77b2b4f795fb6a4f84c55abf6d0441da4469971e` (2026-10-20),
-the rollback target is `v0.28.0`. Chunk gap-fill bookkeeping
-is additive metadata, not a SQL schema migration. An old reader ignores the new
-coverage and scan records; re-upgrade revalidates short-turn coverage (#1536, #1548).
-Raw rows and FTS remain available during rollback. Keep a SQLite-safe backup and
-verify ordered messages and the summary DAG through rollback and re-upgrade.
+- **If `scripts/install.sh` linked the plugin to a checkout,** Hermes refuses to replace it. Run
+  `git checkout <tag>` in that checkout instead.
+- **Restart every process** that runs Hermes or LCM-X afterwards, as after an
+  [update](#errors-in-one-process-after-hermes-update-or-an-lcm-x-update).
+- **A release before v0.27.0** may need the database moved aside, see [Rollback](#rollback).
+
+These points apply when you go back past the release they name. The notes of the releases in between
+can add more:
+
+- **v0.31.1.** After a rollback to v0.31.0 a compaction stall that v0.31.1 ended can form again; nothing is
+  lost ([#2819](https://github.com/electricsheephq/lcm-x/issues/2819)).
+- **v0.31.0.** After a rollback to v0.30.4, a chat window under the old session id can store a copy of
+  already moved rows at each restart; nothing is lost
+  ([#3136](https://github.com/electricsheephq/lcm-x/issues/3136)).
+- **v0.30.4.** It and later releases store recall-only rows for user messages that reach LCM-X only as a
+  sidecar ([#3089](https://github.com/electricsheephq/lcm-x/pull/3089)), in a companion
+  session whose id starts with `lcm-sidecar:`. An earlier release keeps them as an ordinary
+  stored session: before any cleanup there, check that no ignore or stateless session pattern you set
+  matches that id, and take the backup first. With proactive recall or pre-answer evidence turned on
+  there (both off by default), its rows can also come back as recall hits in a prompt.
+- **v0.30.0.** A rollback to v0.29.2 loses no rows; a tool result Hermes saved to a file is stored once more,
+  with its tool call, at the first v0.29.2 replay, and the copy does not grow
+  ([#2552](https://github.com/electricsheephq/lcm-x/issues/2552)).
+- **v0.29.1.** v0.29.0 does not read the compaction escape record that v0.29.1 and later keep in the existing
+  session metadata.
+- **v0.29.0.** After a rollback to v0.28.1, the three chunk embedding triggers stay in
+  the database and SQLite keeps running them; prefixed vectors use their own task names
+  (`summary+prefix`, `chunk+prefix`), which v0.28.1 ignores (#1942); and v0.28.1
+  ignores the `sender_id` and `sender_source` columns: values v0.29.0 stored stay in place, and rows
+  v0.28.1 writes leave them empty.
+- **v0.28.1.** Chunk gap-fill bookkeeping is additive metadata, not a SQL schema migration. v0.28.0 ignores the new
+  coverage and scan records; re-upgrade revalidates short-turn coverage (#1536, #1548).
+  Raw rows and FTS remain available during rollback.
 
 **Embedding prefixes and rollback (#1942).** After warming up on the updated build,
 prefixed identities are isolated from v0.28.1: old recall and incremental maintenance
@@ -615,7 +655,7 @@ Useful environment variables:
 | `LCM_DEPTH_TARGET_RATIO` | `0` | Whole-prompt target as a share of the model window for automatic threshold sweeps. Env only, off at `0`, and active only below the compaction trigger. While active (with the foreground settings at their defaults), it also enables a bounded catch-up: once the pass has stored progress, it may keep admitting summary calls up to about 210 s from `compress()` entry, minus the finalization reserve (at least 20 s); an enabled Hermes idle limit caps that window, and turns catch-up off when it leaves less than the 120 s hard bound; forced, overflow and recovery passes are not lengthened. Known issue with a target set: a pass can make more leaf calls, so each pass has more chances to meet [#2869](https://github.com/electricsheephq/lcm-x/issues/2869) (see the v0.31.0 release notes). |
 | `LCM_LARGE_OUTPUT_TRANSCRIPT_GC_ENABLED` | `false` | Removed in v0.30.0; parsed and ignored (#1246). Setting it true logs one warning per process; summarized tool rows are no longer rewritten |
 | `LCM_CRITICAL_BUDGET_PRESSURE_RATIO` | `0.0` | Disabled at `0.0`; when set, permits critical-pressure bypasses for bounded deferred catch-up only |
-| `LCM_SURVIVAL_FIT` | `true` | When compaction cannot bring the returned list under the model window (a publication failure, a sweep deadline, a lock), drop the oldest whole user turns from live context until it fits; an oversized newest turn gets a bounded projection. Nothing is deleted: the rows stay stored and reachable with `lcm_grep` / `lcm_load_session`. Logs `LCM survival fit applied`, warns the user once, and `/lcm doctor` reports `survival_fit` |
+| `LCM_SURVIVAL_FIT` | `true` | When compaction cannot bring the returned list under the model window (a publication failure, a sweep deadline, a lock), drop the oldest whole user turns from live context until it fits; an oversized newest turn gets a bounded projection. After the provider has rejected a request, finished tool steps of the newest turn can leave it too, oldest first. Nothing is deleted: the rows stay stored and reachable with `lcm_grep` / `lcm_load_session`. Logs `LCM survival fit applied`, warns the user once, and `/lcm doctor` reports `survival_fit` |
 | `LCM_SURVIVAL_RESERVE` | `0.15` | Share of the model window the survival fit keeps free for the response and host overhead (the fit target is window x (1 - reserve), minus the observed host overhead) |
 | `LCM_HOST_MESSAGE_UID` | `shadow` | `shadow`: on a host that sends `message_uid`, records the row each uid was bound to in the droppable `host_uid_bindings` table and counts agreement with the existing identity matching. It writes bindings and never skips a row on a uid alone, but its bindings are read as evidence: store-complete copy exclusion (#1124), the NULL-stamp audit proof (#1403), the tail-rewind veto for a bound stored row, and tool-segment replay binding. In every mode, an incoming `message_uid` on a row vetoes the stamp-tail rewind. `/lcm doctor` reports `host_uid_*` counts. `off`: no capture, no table writes, no counts and no log line. Under `shadow` and `on`, canonical uid evidence can also exclude a proven hidden re-ingest copy of an assistant message from leaf summary input (the row stays stored and searchable); `off` disables that. `on` is opt-in in this release. It adds byte-proven UID replay recognition, maps live rows to their bound store rows first, removes node-covered live rows when a leaf publishes, excludes UID-proven copies from summariser input, and bounds the cold cursor search. Both modes record count-only alias UID-conflict diagnostics. `off` performs no UID/binding reads on this diagnostic path. One read is not gated: bindings stored by an earlier `shadow` run are still read as occurrence proof for NULL-stamp audit copies (#1403) after a switch to `off`. Unknown values behave as `shadow` and log one warning. Bindings are deleted with their messages, and lineage keys are namespaced by Hermes home, so one database shared by several homes keeps them apart |
 | `LCM_SUMMARY_MODEL` | auxiliary | Override summarization model |
@@ -758,11 +798,14 @@ The INFO line remains `LCM summary contract shape: check=<check> last_line=<list
 For empty and reasoning-only replies, the result line adds only `fault=<code>` after `reason=no_content`.
 These diagnostics omit reply text and tag names.
 
+`hint_after_closer` is logged when the only `</lcm-summary>` is followed by a single recognized expansion hint.
+The hint becomes the last line of the summary body. If the body already ends with a hint, that hint is kept.
+
 | Fault | Meaning |
 |---|---|
 | `no_opener` | The reply did not start with the required opening tag. |
 | `wrong_nonce` | The reply started with an envelope opener that did not match this call. |
-| `text_after_closer` | The envelope closed before the end of the reply. |
+| `text_after_closer` | Text followed `</lcm-summary>` outside the single-hint exception above. |
 | `summary_tag` | A reply without its closing tag contained a summary wrapper tag. |
 | `second_opener` | This call's opening tag appeared more than once. |
 | `reasoning_tag` | A reply without its closing tag contained a reasoning marker or reserved tag name. |
@@ -1519,8 +1562,9 @@ raw payload previews.
 
 The `embedding_provider_health` check warns when the configured provider cannot run in this process; see the [embedding-dependency recovery note](embeddings-setup.md#install-consent-updates-and-recovery).
 
-`lcm_status` reports `hidden_only_streak`, which counts passes that publish summaries but free no host row. It clears on a session reset, a conversation change, a pass that consumes a host row, or when pressure falls under the trigger. While the streak is positive, `hidden_only_last_pass` gives the latest `frontier_store_id`, `leaves`, and `hidden_rows`.
-The `lcm_doctor` check `compaction_progress` warns at three hidden-only passes and shows the streak and latest pass. Compaction is summarising stored rows the host no longer shows, so this work cannot shrink host context until it reaches rows the host still holds.
+`lcm_status` reports `hidden_only_streak`, which counts passes that publish summaries but free no host row. It clears on a session reset, a conversation change, a pass that consumes a host row, or when pressure falls under the trigger. While the streak is positive, `hidden_only_last_pass` gives the latest `frontier_store_id`, `leaves`, `hidden_rows`, and `hidden_rows_left`. The latter is an upper bound that includes ignored messages and proven copies, or null when unknown. `/lcm status` shows the streak and how many messages are left from the first hidden-only pass.
+
+The `lcm_doctor` check `compaction_progress` warns at three hidden-only passes and shows the streak and latest pass, including `hidden_rows_left`. `/lcm doctor` shows the streak and estimate as an observation at the same point. Compaction works through these stored messages first, so the chat gets shorter only once the walk reaches messages the host still shows. Use `/new` to start a fresh chat while keeping this one searchable with `lcm_recall` or `lcm_grep` with `session_scope=all`.
 
 The `two_window_replay_copies` check counts unstamped repeats and exact stamped copies in sessions shared by multiple windows. The JSON detail includes `unstamped`, `stamped_exact`, total row and session counts, and samples of session and store IDs. A genuine new message with the same replay identity and no stamp or host UID can count as well. See the v0.30.5 known issue in [Exactly-once ingest](exactly-once-ingest.md#38-lineage-a8).
 The check scans at most 20,000 in-scope rows, the most recently written sessions first, and reports a partial count past that limit.
