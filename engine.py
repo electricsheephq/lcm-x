@@ -657,7 +657,7 @@ def summarize_leaf_chunk_with_rescue(
     level 3 flags returned. The foreground passes its live values; a background preparation passes a snapshot,
     its own breaker prefix and spend guard and no budget."""
     attempt_chunk = list(initial_chunk)
-    max_attempts = 3
+    max_attempts = 3 if hidden_summary_budget is None else 4  # #3081: a refused larger try costs no rescue step
     attempt_number = 0
     normal_budget = config.leaf_chunk_tokens
     clip_budget = hidden_summary_budget if hidden_summary_budget is not None else normal_budget

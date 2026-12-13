@@ -194,20 +194,28 @@ def test_large_failure_retries_at_n_and_disables_large_blocks_until_restart(make
     assert _sources(restarted)[2] == ids[48:72]
 
 
-def test_last_attempt_uses_existing_8000_token_floor(make_engine):
+@pytest.mark.parametrize("accepts", [24, 18, 8])
+def test_a_refused_larger_try_costs_no_rescue_step(make_engine, accepts):
+    """After it, the pass shrinks its input in the same steps, down to the same floor, as without it."""
     make, prompts = make_engine
-    engine = make()
-    host, ids = _seed(engine, _rows(125), hidden=84)
 
-    def refuse_above_floor(*args, **kwargs):
-        if _prompt_sizes(prompts)[-1] > 8:
+    def refuse(*args, **kwargs):
+        if _prompt_sizes(prompts)[-1] > accepts:
             raise RuntimeError("maximum context length exceeded")
         return SUMMARY
 
-    prompts.side_effect = refuse_above_floor
-    _compress(engine, host)
-    assert _prompt_sizes(prompts) == [80, 24, 24, 8]
-    assert _sources(engine) == [ids[:8]]
+    prompts.side_effect = refuse
+    seen = []
+    for session, pace in (("normal", None), ("larger", 1.0)):
+        engine = make(pace=pace)
+        engine.on_session_start(session, conversation_id=session, context_length=200_000)
+        host, ids = _seed(engine, _rows(125), hidden=84)
+        prompts.reset_mock()
+        _compress(engine, host)
+        seen.append((_prompt_sizes(prompts), [ids.index(source[-1]) + 1 for source in _sources(engine)]))
+    (normal, stored), (larger, stored_after) = seen
+    assert larger == [80, *normal]
+    assert stored_after == stored == [accepts]
 
 
 @pytest.mark.parametrize(("n", "window", "limit"), [

@@ -1649,7 +1649,6 @@ def summarize_with_escalation(
         budget=budget,
         verbatim_small_source=whole_if_not_shorter,
         context_length_rescue=context_length_rescue,
-        retry_large_input=retry_large_input,
     )
 
     if l2_result:
