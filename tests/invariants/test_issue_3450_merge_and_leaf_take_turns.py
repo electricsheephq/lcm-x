@@ -153,6 +153,18 @@ def test_the_leaf_goes_first_and_the_merge_gets_the_whole_next_pass(chat):
     assert _kinds(c.compact())[0] == "leaf" or c.engine._summary_frontier_tokens() <= TARGET
 
 
+def test_far_above_the_threshold_every_pass_is_the_leafs(chat):
+    """A leaf frees several times as much as a merge, so a merge waits until half a leaf would be enough."""
+    c = chat(65.0)
+    _grow_past_target(c)
+    half = c.engine._config.leaf_chunk_tokens // 2
+    for _ in range(4):
+        c.write(3)
+        assert _kinds(c.compact(tokens=c.engine.threshold_tokens + half)) == ["leaf"]
+    c.write(3)
+    assert _kinds(c.compact(tokens=c.engine.threshold_tokens + half - 1)) == ["merge"]
+
+
 @pytest.mark.parametrize("answer", ["", TimeoutError], ids=["no-answer", "never-answers"])
 def test_a_merge_that_always_fails_does_not_keep_the_leaf_away(chat, clock, answer):
     """#909's case on a slow route: the merge fails in its own turn, and the leaf still gets every other pass."""

@@ -111,6 +111,8 @@ def _p90(samples: list[float], cold: float) -> float:
 class ForegroundEstimates:
     """#605: process-local walls of the last 8 summariser calls per route and of the last 8 finalize steps."""
 
+    merge_waited = False  # #3450: the last pass that had a merge to make gave its time to a leaf
+
     def __init__(self):
         self.calls: dict[str, list[float]] = {}
         self.finalize: list[float] = []
