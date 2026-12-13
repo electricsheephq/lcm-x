@@ -6,7 +6,6 @@ same schema-version marker, PRAGMA settings, and FTS repair behavior.
 
 from __future__ import annotations
 
-import errno
 import json
 from functools import lru_cache
 import logging
@@ -252,44 +251,45 @@ def put_store_on_host_list(path: str) -> None:
 
 
 # The two shared locks that SQLite keeps while a connection in WAL mode is open (os_unix.c): the byte of -shm that says
-# "somebody uses this file", and the shared range of the database. Behind each, all places that it ever locks in that file.
-_STORE_LOCKS = (("-shm", (128, 1), (120, 9)), ("", (0x40000000 + 2, 510), (0x40000000, 512)))
+# "somebody uses this file", and the shared range of the database.
+_STORE_LOCKS = (("-shm", 128, 1), ("", 0x40000000 + 2, 510))
+_MAX_FILE_LOCKS = 128  # a process that opens hundreds of stores, such as a benchmark, has no such locks for the later ones
 
 
 class _FileLock:
-    """A lock on a part of one file that belongs to its own file handle (F_OFD_SETLK), not to the process."""
+    """A shared lock on a part of one file that belongs to its own file handle (F_OFD_SETLK), not to the process."""
 
-    def __init__(self, path: str, held: tuple[int, int], whole: tuple[int, int]) -> None:
-        self.held, self.whole, self.users = held, whole, 0
-        self.fd: int | None = os.open(path, os.O_RDWR)
+    def __init__(self, path: str, start: int, length: int) -> None:
+        self.start, self.length, self.users = start, length, 0
+        self.fd: int | None = os.open(path, os.O_RDONLY)
 
-    def set(self, kind: int, part: tuple[int, int] | None = None) -> None:
-        start, length = part or self.held
+    def set(self, kind: int) -> None:
         # By number: the standalone Python that Hermes installs has no name for the command.
         if sys.platform == "darwin":
-            command, record = 90, struct.pack("qqihh", start, length, 0, kind, 0)
+            command, record = 90, struct.pack("qqihh", self.start, self.length, 0, kind, 0)
         else:
-            command, record = 37, struct.pack("hhqqi4x", kind, 0, start, length, 0)
+            command, record = 37, struct.pack("hhqqi4x", kind, 0, self.start, self.length, 0)
         fcntl.fcntl(self.fd, command, record)
 
 
-_file_locks: dict[tuple[int, int], _FileLock] = {}  # by device and inode; one for all engines that use the file
+# By device and inode, one for all engines that use the file. Its handle stays open as long as the file exists, also without
+# an engine: closing it would drop every lock that this process has on the file, SQLite's own too, which is the very fault.
+_file_locks: dict[tuple[int, int], _FileLock] = {}
 _file_locks_guard = threading.RLock()  # reentrant: a garbage collection while it is held can close a store
-_file_locks_refused = False  # the system has no such locks: each new try would leave one more handle open
 
 
 def _drop_inherited_file_locks() -> None:
     """In a forked process: the handles are its parent's, and open here they would keep the locks when the parent ends."""
+    global _file_locks_guard
+    _file_locks_guard = threading.RLock()  # another thread may have held it at that moment
     for lock in _file_locks.values():
         os.close(lock.fd)
         lock.fd = None
     _file_locks.clear()
-    _file_locks_guard.release()
 
 
 if hasattr(os, "register_at_fork"):
-    os.register_at_fork(before=lambda: _file_locks_guard.acquire(), after_in_parent=lambda: _file_locks_guard.release(),
-                        after_in_child=_drop_inherited_file_locks)
+    os.register_at_fork(after_in_child=_drop_inherited_file_locks)
 
 
 def hold_store_locks(conn: sqlite3.Connection, path: str) -> list[_FileLock]:
@@ -301,61 +301,54 @@ def hold_store_locks(conn: sqlite3.Connection, path: str) -> list[_FileLock]:
 
     Returns the locks for ``release_store_locks``. There are none outside WAL mode, or where the system refuses them.
     """
-    global _file_locks_refused
     locks: list[_FileLock] = []
-    if fcntl is None or _file_locks_refused:
+    if fcntl is None:
         return locks
     try:
         if conn.execute("PRAGMA journal_mode").fetchone()[0] != "wal":
             return locks  # every commit needs the database for itself then
         with _file_locks_guard:
-            for suffix, held, whole in _STORE_LOCKS:
+            for suffix, start, length in _STORE_LOCKS:
                 file = os.stat(path + suffix)
                 key = file.st_dev, file.st_ino
                 lock = _file_locks.get(key)
                 if lock is None:
-                    lock = _file_locks[key] = _FileLock(path + suffix, held, whole)
+                    if len(_file_locks) >= _MAX_FILE_LOCKS:
+                        raise OSError("this process has opened too many stores")
+                    lock = _file_locks[key] = _FileLock(path + suffix, start, length)
                 lock.users += 1
                 locks.append(lock)
                 lock.set(fcntl.F_RDLCK)
     except Exception as exc:
         logger.debug("LCM store: no locks of its own: %s", exc)
-        if getattr(exc, "errno", None) in (errno.EINVAL, errno.ENOTSUP, errno.EOPNOTSUPP, errno.ENOSYS):
-            _file_locks_refused = True
         release_store_locks(locks)
+        return []
     return locks
 
 
-def release_store_locks(locks: list[_FileLock]) -> None:
+def release_store_locks(locks: Iterable[_FileLock]) -> None:
     """Undo one ``hold_store_locks``, right before the connection closes: SQLite's last one removes the WAL."""
     with _file_locks_guard:
-        while locks:
-            lock = locks.pop()
+        for lock in locks:
             lock.users -= 1
             if not lock.users and lock.fd is not None:
                 with suppress(OSError):
                     lock.set(fcntl.F_UNLCK)
 
 
-def close_idle_file_locks() -> None:
-    """Close the handles on files that no engine here uses any more.
-
-    Closing a handle drops every lock that this process has on the file, SQLite's too. So this first takes all places that
-    SQLite ever locks in it. That fails while any connection has a lock there, in this process or in another one, and the
-    handle then stays open for the next engine or the next try. A program that opens the store in that moment gets "busy",
-    as it does while SQLite closes the last connection.
-    """
+def close_handles_of_deleted_files() -> None:
+    """After a store has closed: SQLite removes the -shm file with the last connection and makes a new one the next time."""
     with _file_locks_guard:
-        for key, lock in list(_file_locks.items()):
-            if lock.users or lock.fd is None:
+        for key in tuple(_file_locks):
+            lock = _file_locks.pop(key, None)  # out of reach for a garbage collection that gets here in the middle
+            if lock is None:
                 continue
-            try:
-                lock.set(fcntl.F_WRLCK, lock.whole)
-            except OSError:
-                continue
-            fd, lock.fd = lock.fd, None
-            _file_locks.pop(key, None)
-            os.close(fd)
+            with suppress(OSError):
+                file = os.fstat(lock.fd)
+                if lock.users or file.st_nlink:
+                    _file_locks[key] = lock
+                elif (file.st_dev, file.st_ino) == key:  # else other code has closed it, and the number is another file now
+                    os.close(lock.fd)
 
 
 def writer_connection(database: str, **kwargs) -> sqlite3.Connection:

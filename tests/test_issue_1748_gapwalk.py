@@ -10,7 +10,7 @@ import time
 
 import pytest
 
-from hermes_lcm import command
+from hermes_lcm import command, db_bootstrap
 from hermes_lcm.db_bootstrap import ensure_chunk_tables
 from tests._issue_1748_base_gapfill import _chunk_gapfill_rows as base_gapfill
 from tests.test_issue_1586_gap_discovery import get, publish, seed
@@ -543,11 +543,12 @@ def seed_fd_guard(request):
     gc.collect()
     enabled = gc.isenabled()
     gc.disable()
-    before = len(os.listdir("/dev/fd"))
+    # Without the handles that keep a store's locks, one per store file (#3534).
+    before = len(os.listdir("/dev/fd")) - len(db_bootstrap._file_locks)
     try:
         yield
     finally:
-        after = len(os.listdir("/dev/fd"))
+        after = len(os.listdir("/dev/fd")) - len(db_bootstrap._file_locks)
         if enabled:
             gc.enable()
         print(f"GAPWALK_FDS seed={request.node.callspec.params['random_seed']} "

@@ -26,7 +26,7 @@ from pathlib import Path
 from typing import Any, Callable, Collection, Dict, Iterable, List, Optional
 
 from .db_bootstrap import (
-    close_idle_file_locks,
+    close_handles_of_deleted_files,
     owned_conversation_clause,
     select_conversation_range,
     ExternalContentFtsSpec,
@@ -3894,10 +3894,12 @@ class MessageStore:
                 held_checkpoint(conn)
             except sqlite3.Error:
                 pass  # best-effort only; don't let this mask the real close()
-            release_store_locks(self._file_locks)
+            locks, self._file_locks = self._file_locks, ()
+            release_store_locks(locks)
             conn.close()
             self._conn = None
-            close_idle_file_locks()
+            if locks:
+                close_handles_of_deleted_files()
 
     def __del__(self) -> None:  # pragma: no cover - defensive resource cleanup
         try:

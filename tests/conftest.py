@@ -91,6 +91,15 @@ def _check_real_host_environment(request):
         pytest.fail(f"{request.node.nodeid} leaked host environment: {', '.join(changes)}")
 
 
+@pytest.fixture(autouse=True)
+def _close_store_lock_handles():
+    """LCM-X keeps one file handle for each store that a process has opened (#3534); a test run opens thousands of them."""
+    yield
+    locks = getattr(sys.modules.get("hermes_lcm.db_bootstrap"), "_file_locks", {})
+    for key in [key for key, lock in locks.items() if not lock.users]:
+        os.close(locks.pop(key).fd)
+
+
 @pytest.fixture
 def fixed_sqlite(monkeypatch):
     """Run as on an SQLite without the WAL-reset bug (#1085), whatever this Python links.

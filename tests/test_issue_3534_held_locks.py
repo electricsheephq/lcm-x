@@ -3,11 +3,12 @@ from __future__ import annotations
 
 import errno
 import os
+import shutil
 import sqlite3
 import subprocess
 import sys
+import tempfile
 import threading
-import time
 import traceback
 
 import pytest
@@ -18,7 +19,7 @@ from hermes_lcm.dag import SummaryDAG
 from hermes_lcm.engine import LCMEngine
 from hermes_lcm.store import MessageStore
 
-pytest.importorskip("fcntl")
+fcntl = pytest.importorskip("fcntl")
 forks = [
     pytest.mark.skipif(not hasattr(os, "fork"), reason="needs fork"),
     pytest.mark.filterwarnings("ignore:.*multi-threaded.*:DeprecationWarning"),
@@ -172,30 +173,53 @@ def test_a_normal_end_leaves_the_same_files_as_without_the_locks(tmp_path):
     assert sorted(os.listdir(tmp_path / "with")) == sorted(os.listdir(tmp_path / "without"))
 
 
-def test_closed_stores_leave_no_file_open(tmp_path):
+def _still_there(*paths):
+    """One handle stays for each of these files. (Apple's SQLite keeps the -shm file too.)"""
+    return sum(os.path.exists(f"{path}{suffix}") for path in paths for suffix in ("", "-shm"))
+
+
+def test_a_closed_store_leaves_its_handle_to_the_next_engine(tmp_path):
+    """Closing it would drop SQLite's own locks on the file, if any connection of this process still uses it."""
+    before, paths = _open_files(), [tmp_path / f"{number}.db" for number in range(6)]
+    for _ in range(20):
+        _open(paths[0]).close()
+    assert _open_files() == before + _still_there(paths[0])
+    for path in paths:
+        _open(path).close()
+    assert _open_files() == before + _still_there(*paths)
+
+
+def test_a_handle_goes_with_its_file(tmp_path):
     before = _open_files()
-    for number in range(20):
-        _open(tmp_path / f"{number % 12}.db").close()
-    assert _open_files() <= before
+    (tmp_path / "profile").mkdir()
+    _open(tmp_path / "profile/lcm.db").close()
+    shutil.rmtree(tmp_path / "profile")
+    _open(tmp_path / "other.db").close()
+    assert _open_files() == before + _still_there(tmp_path / "other.db")
 
 
-def test_a_handle_stays_open_while_another_connection_uses_the_file(tmp_path):
-    """Closing it would drop that connection's own locks."""
+def test_a_handle_that_other_code_has_closed_is_not_closed_again(tmp_path):
+    _open(tmp_path / "lcm.db").close()
+    key, lock = next((key, lock) for key, lock in bootstrap._file_locks.items() if key[1] == (tmp_path / "lcm.db").stat().st_ino)
+    with tempfile.TemporaryFile() as foreign:  # a file without a name gets the number
+        os.dup2(foreign.fileno(), lock.fd)
+    bootstrap.close_handles_of_deleted_files()
+    assert key not in bootstrap._file_locks
+    os.close(lock.fd)  # still open
+
+
+def test_another_connection_keeps_its_locks_when_the_engine_closes(tmp_path):
     path = tmp_path / "lcm.db"
-    before = _open_files()
     store, dag = _open(path), SummaryDAG(path)
     store.close()
     assert _free(path) == NONE
     dag.close()
     assert _free(path) == BOTH
-    MessageStore(tmp_path / "other.db").close()  # the next close of any store tries again
-    assert _open_files() <= before
 
 
-def test_a_handle_stays_open_while_another_connection_writes(tmp_path):
+def test_another_connection_keeps_its_write_lock_when_the_engine_closes(tmp_path):
     """A direct read has dropped that connection's long-lived locks already, but not the one that it took later."""
     path = tmp_path / "lcm.db"
-    before = _open_files()
     store, helper = _open(path), sqlite3.connect(path, isolation_level=None)
     helper.execute("SELECT count(*) FROM metadata").fetchone()
     _read_directly(path)
@@ -204,25 +228,43 @@ def test_a_handle_stays_open_while_another_connection_writes(tmp_path):
     assert _free(path, WRITE_LOCK) == NONE
     helper.execute("ROLLBACK")
     helper.close()
-    MessageStore(tmp_path / "other.db").close()
-    assert _open_files() <= before
 
 
-def test_a_system_without_such_locks_is_asked_once(tmp_path, monkeypatch):
-    """Without them no handle can be closed safely, and SQLite makes a new -shm file each time."""
+def test_it_never_asks_for_a_file_alone(tmp_path, monkeypatch):
+    """Another program that opens the store at that moment would be told that it is locked."""
+    kinds, set_lock = [], bootstrap._FileLock.set
+    monkeypatch.setattr(bootstrap._FileLock, "set", lambda lock, kind: (kinds.append(kind), set_lock(lock, kind)))
+    for _ in range(3):
+        _open(tmp_path / "lcm.db").close()
+    assert set(kinds) == {fcntl.F_RDLCK, fcntl.F_UNLCK}
+
+
+def test_refused_locks_do_not_pile_up(tmp_path, monkeypatch):
     def refuse(*args):
         raise OSError(errno.ENOTSUP, "Operation not supported")
 
-    monkeypatch.setattr(bootstrap, "_file_locks_refused", False)
+    path = tmp_path / "lcm.db"
     monkeypatch.setattr(bootstrap._FileLock, "set", refuse)
     before = _open_files()
     for _ in range(10):
-        store = MessageStore(tmp_path / "lcm.db")
+        store = MessageStore(path)
         store.hold_locks()
         assert not store._file_locks
         _append(store, "hello")
         store.close()
-    assert _open_files() <= before + 1
+    bootstrap.close_handles_of_deleted_files()
+    assert _open_files() <= before + _still_there(path)
+
+
+def test_the_later_ones_of_very_many_stores_work_without_such_locks(tmp_path, monkeypatch):
+    monkeypatch.setattr(bootstrap, "_MAX_FILE_LOCKS", len(bootstrap._file_locks) + 2)
+    first, second = _open(tmp_path / "first.db"), MessageStore(tmp_path / "second.db")
+    second.hold_locks()
+    assert not second._file_locks
+    assert _append(second, "hello") == 1
+    same = _open(tmp_path / "first.db")  # needs no new handle
+    for store in (first, second, same):
+        store.close()
 
 
 def _without_a_deadlock(monkeypatch, function):
@@ -290,7 +332,6 @@ def test_without_such_locks_the_store_works_as_before(tmp_path, monkeypatch, sta
     elif state == "not supported":
         def refuse(*args):
             raise OSError(errno.EINVAL, "Invalid argument")
-        monkeypatch.setattr(bootstrap, "_file_locks_refused", False)  # and back to that for the next test
         monkeypatch.setattr(bootstrap._FileLock, "set", refuse)
     store = MessageStore(":memory:" if state == "in memory" else tmp_path / "lcm.db")
     store.hold_locks()
@@ -333,26 +374,6 @@ class TestFork:
         assert _ended(process) == 0
         os.close(opened[0])
         os.close(closed[0])
-
-    def test_it_waits_until_a_handle_is_closed(self):
-        """In the middle, the child would keep it open, and with it the lock on the whole file."""
-        busy, finished = threading.Event(), []
-
-        def close_a_handle():
-            with bootstrap._file_locks_guard:
-                busy.set()
-                time.sleep(0.5)
-                finished.append(True)
-
-        def child():
-            assert finished
-
-        thread = threading.Thread(target=close_a_handle)
-        thread.start()
-        busy.wait()
-        process = _in_fork(child)
-        thread.join()
-        assert _ended(process) == 0
 
     def test_it_does_not_keep_them_after_its_parent_crashed(self, tmp_path):
         path = tmp_path / "lcm.db"
