@@ -184,6 +184,12 @@ class StoreCompleteMixin:
         return set()
 
     def _uid_replay_holds_leaf(self, covered):
+        """Whether the list holds more than half of a leaf it also shows, as a host saves it after an interruption."""
+        readable, kept = self._retained_escape_memo_strict()
+        if not readable:
+            raise ValueError("retained escape record is unreadable")
+        if not covered.isdisjoint(kept.values()):
+            return False  # copies that stay in the list on purpose (#1162, #2819) are ordinary selection's work
         return bool(self._store.connection.execute(
             "SELECT 1 FROM summary_nodes AS n, json_each(n.source_ids) AS source "
             "WHERE n.session_id = ? AND n.source_type = 'messages' GROUP BY n.node_id "

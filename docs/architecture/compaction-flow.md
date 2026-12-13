@@ -54,12 +54,13 @@ compaction call, a reset or a conversation change comes first, the field stays
 A retry can stop as soon as it adopts a committed prefix that meets the depth
 target. It then returns the adopted summary and skips post-leaf condensation.
 In `shadow` and `on`, when exact replay finds no committed run, a retry can
-recognise an interrupted commit if a frontier summary is missing or the list
-still holds more than half of a covered leaf. A retry can leave a row out only
-when its message ID and bytes match the stored row and a returned summary
-covers it.
+recognise an interrupted commit if a frontier summary is missing from the list,
+or if the list shows every summary and still holds more than half of a covered
+leaf. Copies that an escape keeps in the list on purpose (#1162) do not count:
+ordinary selection handles them. A retry leaves a row out only when its message
+ID and bytes match the stored row and a returned summary covers it.
 After two proven repairs for the same binding, further calls use the ordinary
-path until a check finds the interrupted state gone.
+path until a check finds that state gone.
 
 While the depth target is active, the sweep scales positive token savings using
 the host prompt figure minus the booked fixed load, divided by the LCM-X count

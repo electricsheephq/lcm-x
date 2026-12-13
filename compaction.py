@@ -4431,7 +4431,7 @@ class CompactionMixin:
                             or (adopted_assembly_cap is not None
                                 and count_messages_tokens(sanitized_messages) > adopted_assembly_cap)):
                         if resume_uid:
-                            logger.info("LCM interrupted commit: the resumed list is not proven, rows kept")
+                            logger.info("LCM rows already summarised: the shorter list is not proven, rows kept")
                             if (exited := self._use_stub_first_fallback(state)) is not None:
                                 return "return", exited
                         sanitized_messages = self._sanitize_active_context_messages(
@@ -5563,7 +5563,7 @@ class CompactionMixin:
                 working_messages = pressure_messages = trimmed
                 dropped_replayed_scaffold_messages = True
                 if self._uid_resuming():
-                    logger.info("LCM interrupted commit: %d rows left out by message id",
+                    logger.info("LCM rows already summarised: %d left out by message id",
                                 sum(by_id for _, by_id, _ in scope.removed.values()))
         max_leaf_passes = state.max_leaf_passes
 

@@ -18,6 +18,9 @@ from hermes_lcm.host_uid import _UID_RECOGNITION
 from hermes_lcm.message_analysis import _merge_adjacent_assistant_messages
 from hermes_lcm.summary_prefix import _summary_part_text
 from hermes_lcm.tokens import count_messages_tokens
+from tests.invariants import test_issue_2819_escape_memo_eviction as escape
+from tests.invariants.test_issue_2819_escape_memo_eviction import lines as lines
+from tests.invariants.test_issue_2819_trimmed_store import _trim_like_older_build
 from tests.invariants.test_issue_2815_uid_restart import _open, _view
 from tests.test_host_uid_shadow import _bindings, _counts, _rows, _state_db
 from tests.test_issue_581_582_store_complete_survival import _stage, summaries as summaries
@@ -470,6 +473,7 @@ def test_eight_refusals(scenario, monkeypatch, summaries):
                     if eligible.isdisjoint(row.get("message_uid") for row in result):
                         assert Counter(visible_nodes(engine, result))[node] == 1
                         assert_visible(engine, result)
+                        assert engine._last_compression_status == "compacted"
                         repairs.append(i)
                     assert _rows(engine) == stored
                     engine.record_rejected_compaction()
@@ -585,6 +589,43 @@ def test_fallback_does_not_spend_resume_attempts(scenario, monkeypatch):
         assert_visible(engine, result)
     finally:
         engine.shutdown()
+
+
+@pytest.mark.parametrize("record", ["whole", "cut", "unreadable"])
+def test_copies_kept_on_purpose_stay_with_ordinary_selection(tmp_path, monkeypatch, summaries, lines, record):
+    """An escape also leaves a list with a summary and the rows it covers (#1162, #2819, #3202). Nothing was interrupted
+    there, so every list and every stored row is the same with and without the repair."""
+    results = {}
+    for arm in ("base", "repair"):
+        home = tmp_path / arm
+        home.mkdir()
+        engine, view, _ = escape._escape_once(home, lines)
+        try:
+            if record == "cut":
+                _trim_like_older_build(engine)
+            elif record == "unreadable":
+                engine._store.write_metadata_json([engine._replay_snapshot_metadata_key("retained_escape")], "{")
+                engine._retained_escape_memos = {}
+            view = [*view, *escape._new_turns("N", escape.TAIL // 2, 10_000.0)]
+            engine.ingest(view)
+            engine._ingest_cursor = len(view)
+            if arm == "repair":
+                assert _check(engine, view) == (None if record == "unreadable" else set())
+                with monkeypatch.context() as patch:  # without the escape record this list is a saved double list
+                    patch.setattr(engine, "_retained_escape_memo_strict", lambda: (True, {}))
+                    assert len(_check(engine, view)) == escape.ESCAPED - 1
+            else:
+                monkeypatch.setattr(engine, "_interrupted_commit", lambda *_: set())
+            passes = results[arm] = []
+            for turn in range(2):
+                view = [*view, *escape._new_turns(f"P{turn}-", 1, 30_000.0 + 10 * turn)]
+                engine.ingest(view)
+                engine._ingest_cursor = len(view)
+                view, _ = escape._pass(engine, view, lines)
+                passes.append((deepcopy(view), _rows(engine)))
+        finally:
+            engine.shutdown()
+    assert results["repair"] == results["base"]
 
 
 @pytest.mark.parametrize("n", [8, 82, 257])
