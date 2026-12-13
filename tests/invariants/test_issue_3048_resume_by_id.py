@@ -1313,9 +1313,10 @@ def test_no_room_for_the_summary(scenario, quote, mixed):
         engine.shutdown()
 
 
-def test_quoted_summaries_do_not_prove_an_unsaved_pass(scenario, monkeypatch):
-    """The next summary cannot be saved and the list has no room for the earlier ones, which the newest message quotes."""
-    _, engine = scenario("quoted-unsaved")
+@pytest.mark.parametrize("saved", [False, True], ids=["next-fails", "next-saved"])
+def test_quoted_summaries_do_not_prove_the_list(scenario, monkeypatch, saved):
+    """The list does not show the earlier summaries, but the newest message quotes them. The next one fails or is saved."""
+    _, engine = scenario("quoted")
     try:
         view = _view(11)[:-3]
         engine._config.leaf_chunk_tokens = 700
@@ -1330,17 +1331,64 @@ def test_quoted_summaries_do_not_prove_an_unsaved_pass(scenario, monkeypatch):
         old[-1]["content"] += "\nYou wrote this:\n\n" + "\n\n---\n\n".join(
             _summary_part_text(engine._dag.get_node(node)) for node in [*shown, lost])
         assert _check(engine, old)
-        failed = []
+        publish, calls = engine._publish_leaf_node, []
 
-        def fail(*args, **kwargs):
-            failed.append(1)
-            raise sqlite3.OperationalError("database is locked")
+        def next_summary(*args, **kwargs):
+            calls.append(1)
+            if not saved:
+                raise sqlite3.OperationalError("database is locked")
+            return publish(*args, **kwargs)
 
-        monkeypatch.setattr(engine, "_publish_leaf_node", fail)
+        guard = engine._guard_uid_covered_drop
+
+        def without_earlier(result):  # the pass that saves has room for all: take the earlier summaries out before the proof
+            text = result[0]["content"]
+            for node in [*shown, lost]:
+                part = "\n\n---\n\n" + _summary_part_text(engine._dag.get_node(node))
+                assert text.count(part) == 1
+                text = text.replace(part, "")
+            result[0] = {**result[0], "content": text}
+            return guard(result)
+
+        monkeypatch.setattr(engine, "_publish_leaf_node", next_summary)
+        if saved:
+            monkeypatch.setattr(engine, "_guard_uid_covered_drop", without_earlier)
         result = _retry(engine, old)
-        assert failed and engine._last_compression_status == "error"
+        assert calls and (engine._last_compression_status == "error") == (not saved)
         assert [row.get("message_uid") for row in result] == [row.get("message_uid") for row in old]
         assert engine._ingest_cursor == len(result)
+    finally:
+        engine.shutdown()
+
+
+@pytest.mark.parametrize("with_id", [True, False], ids=["id", "no-id"])
+def test_unsaved_pass_that_loses_one_more_message(scenario, monkeypatch, with_id):
+    """The earlier summary is shown and the next one cannot be saved. A list that lacks one uncovered message is not returned."""
+    _, engine = scenario("one-more")
+    try:
+        old, node, _ = _interrupt(engine, _view(11)[:-3], "screenshot")
+        old += _view(40)[44:]
+        eligible = _check(engine, old)
+        victim = next(row for row in reversed(old[:-1]) if row["role"] == "assistant" and not row.get("tool_calls"))
+        assert victim["message_uid"] not in eligible
+        if not with_id:
+            victim.pop("message_uid")
+        guard, before = engine._guard_uid_covered_drop, []
+
+        def lose(result):
+            before.append((visible_nodes(engine, result), sum(row.get("content") == victim["content"] for row in result)))
+            result[:] = [row for row in result if row.get("content") != victim["content"]]
+            return guard(result)
+
+        def locked(*args, **kwargs):
+            raise sqlite3.OperationalError("database is locked")
+
+        monkeypatch.setattr(engine, "_guard_uid_covered_drop", lose)
+        monkeypatch.setattr(engine, "_publish_leaf_node", locked)
+        result = _retry(engine, old)
+        assert before == [([node], 1)] and engine._last_compression_status == "error"
+        assert sum(row.get("content") == victim["content"] for row in result) == 1
+        assert eligible <= {row.get("message_uid") for row in result}
     finally:
         engine.shutdown()
 
