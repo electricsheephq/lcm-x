@@ -146,7 +146,8 @@ gateway next to Desktop, a terminal chat or a backfill, the store can be damaged
 - **Maintenance from a second process,** for example a chunk backfill: stop the
   gateway first.
 - **`@folder:`, `@file:` and the file browser:** from LCM-X v0.32.1 on, the store
-  is on Hermes' list of open databases, and these three leave its files alone.
+  is on Hermes' list of open databases shortly after it opens, and from then on
+  these three leave its files alone.
   Until Hermes restarts, the file browser refuses to open, download or rename
   them, and to rename their folder. Hermes compares the spelling of paths: on a
   Mac, write the folder with its real upper and lower case. Tested with Hermes
@@ -156,8 +157,8 @@ gateway next to Desktop, a terminal chat or a backfill, the store can be damaged
   copies the store's files without looking at that list. Do not do it from a
   running Hermes (`/export`, or the profile page of Desktop and the dashboard).
   Stop every Hermes process that uses the profile, then run
-  `hermes profile export <name>` or `hermes profile create <new> --clone-all` in
-  a terminal. Tested with the same three versions.
+  `hermes profile export <name>` or
+  `hermes profile create <new> --clone-from <name> --clone-all` in a terminal. Tested with the same three versions.
 
 ### Rollback
 
