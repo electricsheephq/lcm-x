@@ -533,8 +533,6 @@ def restore_saved_media(message, *, config, hermes_home, session_id, saved_tool_
         "[Externalized payload: kind=media_payload;", "[Externalized payload: kind=raw_payload;",
     )) and _is_standalone_externalized_placeholder(content):
         kind = content.partition(";")[0].removeprefix("[Externalized payload: kind=")
-        if kind == "raw_payload" and role != "assistant":
-            return message
         saved = _read_leaf_payload(content, config, hermes_home, kind=kind, role=role, session_id=session_id)
         if saved is not None:
             return {**message, "content": saved}

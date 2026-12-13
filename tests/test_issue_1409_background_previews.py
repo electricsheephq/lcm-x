@@ -150,10 +150,6 @@ def test_content_form_same_as_turn_or_inline_json(engine, role, form, large):
     elif large and role != "tool" and form == "sorted":
         with pytest.raises(LeafPrepUnavailable, match="media payload has unknown content form"):
             _serialize(engine, rows, saved=True, budget=200_000)
-    elif large and role == "user" and form in {"text", "parts"}:
-        placeholder = rows[-1]["content"]
-        assert placeholder.startswith("[Externalized payload: kind=raw_payload;")
-        assert _serialize(engine, rows, saved=True) == _serialize(engine, _host(role, placeholder))
     else:
         assert _serialize(engine, rows, saved=True, budget=200_000) == _serialize(engine, host, budget=200_000)
 
@@ -831,8 +827,10 @@ def test_worker_defers_unknown_media_to_turn(worker_engine, tmp_path, monkeypatc
             baseline.shutdown()
 
 
+@pytest.mark.parametrize("restart", [False, True])
 @pytest.mark.parametrize("role", ["user", "assistant"])
-def test_worker_raw_text_matches_compress_input(worker_engine, monkeypatch, role):
+def test_worker_never_reads_less_of_a_large_raw_text_than_a_turn(worker_engine, tmp_path, monkeypatch, role, restart):
+    """A turn shows a user's large text as its placeholder until the engine restarts, then in full."""
     engine = worker_engine
     view, _ = _worker_case(monkeypatch, {})
     raw = "".join(f"raw-line-{i:04d} records a distinct observation.\n" for i in range(2_300))
@@ -845,7 +843,6 @@ def test_worker_raw_text_matches_compress_input(worker_engine, monkeypatch, role
     engine.ingest(view)
     placeholder = _stored(engine)[index]["content"]
     assert placeholder.startswith("[Externalized payload: kind=raw_payload;")
-    expected = raw if role == "assistant" else placeholder
     inputs = {False: set(), True: set()}
     serialize = engine_module._serialize_leaf_input
 
@@ -858,10 +855,27 @@ def test_worker_raw_text_matches_compress_input(worker_engine, monkeypatch, role
 
     monkeypatch.setattr(engine_module, "_serialize_leaf_input", capture)
     _turn_end(engine, view, tokens_now=50_000)
+    assert inputs[False] == {raw}
+    if restart:
+        engine.shutdown()
+        engine = _engine(tmp_path, large_output_externalization_enabled=True)
+        engine._config.leaf_chunk_tokens = 8_000
     engine._config.background_leaf_prep_enabled = False  # exercise the actual foreground serializer
-    engine.compress(view, current_tokens=50_000)
-    assert inputs[True] == {expected}
-    assert inputs[False] == inputs[True]
+    try:
+        engine.compress(view, current_tokens=50_000)
+        assert inputs[True] == ({placeholder} if role == "user" and not restart else {raw})
+    finally:
+        engine.shutdown()
+
+
+@pytest.mark.parametrize("role", ["user", "assistant"])
+def test_large_json_text_without_a_picture_is_read_as_text(engine, role):
+    raw = json.dumps([{"reading": i, "text": "ordinary words " * 8} for i in range(1_200)])
+    payload = maybe_externalize_payload(raw, role=role, session_id="S",
+                                        config=engine._config, hermes_home=engine._hermes_home)
+    assert payload["placeholder"].startswith("[Externalized payload: kind=raw_payload;")
+    assert _serialize(engine, _host(role, payload["placeholder"]), saved=True, budget=200_000) == _serialize(
+        engine, _host(role, raw), budget=200_000)
 
 
 def test_worker_previews_are_promoted_without_turn_call(worker_engine, monkeypatch):
@@ -952,7 +966,7 @@ def test_turn_media_placeholder_is_literal(engine):
     assert _serialize(engine, [{"role": "user", "content": placeholder}]) == (f"[USER]: {placeholder}", False)
 
 
-def test_user_raw_payload_stays_literal_with_or_without_file(engine):
+def test_raw_payload_stays_literal_even_without_file(engine):
     raw = "ordinary text " * 1_000
     payload = maybe_externalize_payload(raw, role="user", session_id="S",
                                         config=engine._config, hermes_home=engine._hermes_home)
@@ -960,7 +974,7 @@ def test_user_raw_payload_stays_literal_with_or_without_file(engine):
     rows = _stored(engine)
     placeholder = rows[0]["content"]
     assert placeholder.startswith("[Externalized payload: kind=raw_payload;")
-    assert _serialize(engine, rows, saved=True) == (f"[USER]: {placeholder}", False)
+    assert _serialize(engine, rows, saved=True) == (f"[USER]: {raw}", False)
     _remove_payload_file(engine, rows[0])
     assert _serialize(engine, rows, saved=True) == (f"[USER]: {placeholder}", False)
 

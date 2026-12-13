@@ -87,9 +87,10 @@ row whose media or tool file cannot be read.
 
 For saved tool text, the worker keeps a preview of the beginning and end.
 Saved previews take at most an eighth of `LCM_LEAF_CHUNK_TOKENS` together,
-newest first. The worker keeps a user's raw text placeholder. It restores
-an assistant's raw text when the file is available and keeps the placeholder
-when the file is missing.
+newest first. The worker reads a large raw text in full when its file is
+available and keeps the placeholder when the file is missing. A turn shows a
+user's large text as its placeholder until the engine restarts, so the worker
+can read more of it than that turn, never less.
 
 When both `LCM_BACKGROUND_LEAF_PREP_ENABLED` and
 `LCM_BACKGROUND_MERGE_PREP_ENABLED` are on, turn ends that already enqueue a
