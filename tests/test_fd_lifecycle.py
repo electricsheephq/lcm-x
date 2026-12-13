@@ -22,7 +22,8 @@ def fd_count():
     fd_dir = next((p for p in (Path('/proc/self/fd'), Path('/dev/fd')) if p.is_dir()), None)
     if fd_dir is None:
         pytest.skip('no descriptor directory on this platform')
-    return lambda: len(os.listdir(fd_dir)) - len(db_bootstrap._file_locks)  # without the handles that keep a store's locks, one per store file (#3534)
+    # Without the handles that keep a store's locks, one per store file (#3534).
+    return lambda: len(os.listdir(fd_dir)) - len(db_bootstrap._file_locks)
 
 
 @pytest.mark.parametrize('operation', ['initialize', 'miss', 'hit', 'lookup', 'corrupt-read'])

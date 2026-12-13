@@ -283,7 +283,8 @@ def _drop_inherited_file_locks() -> None:
     global _file_locks_guard
     _file_locks_guard = threading.RLock()  # another thread may have held it at that moment
     for lock in _file_locks.values():
-        os.close(lock.fd)
+        with suppress(OSError):
+            os.close(lock.fd)
         lock.fd = None
     _file_locks.clear()
 
