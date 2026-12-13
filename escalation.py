@@ -111,7 +111,8 @@ def _p90(samples: list[float], cold: float) -> float:
 class ForegroundEstimates:
     """#605: process-local walls of the last 8 summariser calls per route and of the last 8 finalize steps."""
 
-    merge_waited = False  # #3450: the last pass that had a merge to make gave its time to a leaf
+    merge_waited = ""  # #3450: the conversation whose merge gave its last pass to a leaf
+    merge_walls: tuple[float, ...] = ()  # #3450: of the last 8 merges before a leaf on a slow route
 
     def __init__(self):
         self.calls: dict[str, list[float]] = {}
@@ -123,6 +124,13 @@ class ForegroundEstimates:
     def call_estimate(self, route_key: str, ceiling: float) -> float:
         """p90 of the route's last calls (30 s cold), at least 15 s, at most ``ceiling``."""
         return min(max(_p90(self.calls.get(route_key, []), 30.0), _THRESHOLD_FULL_SWEEP_MIN_CALL_SECONDS), ceiling)
+
+    def record_merge(self, wall: float) -> None:
+        self.merge_walls = (*self.merge_walls, wall)[-8:]
+
+    def merge_estimate(self) -> float:
+        """p90 of those merges, at least what any call needs to start; an unknown one is tried."""
+        return max(_p90(list(self.merge_walls), 0.0), _THRESHOLD_FULL_SWEEP_MIN_CALL_SECONDS)
 
     def record_finalize(self, wall: float) -> None:
         self.finalize = [*self.finalize, wall][-8:]

@@ -1,8 +1,8 @@
 """#3450: on a slow summary route the merge of old summaries and the new leaf take turns.
 
 The merge runs before the leaf and leaves the time of one call for it (#909). When one call needs more than half of
-the pass, the merge was started in a rest that it could not use: it was cut, counted as a hang, the route closed,
-and the leaf was never asked for, in every pass. The provider here only moves a fake clock.
+the pass, the merge was cut in the rest that it got. That counted as a hang, the route closed, and the leaf was never
+asked for, in every pass. The provider here only moves a fake clock.
 """
 
 import time
@@ -118,14 +118,15 @@ def test_a_slow_route_keeps_summarising_and_merging(chat, seconds):
     """Main: from 58 to 100 s every merge is cut and no leaf is made again; above, no merge ever starts."""
     c = chat(seconds)
     _grow_past_target(c)
-    kinds, areas = [], []
-    for _ in range(12):
+    kinds, areas, cut = [], [], []
+    for n in range(12):
         c.write(3)
         calls = c.compact()
-        assert all(end == "ok" for _kind, end, _timeout in calls), calls
+        cut += [(n, kind) for kind, end, _timeout in calls if end == "cut"]
         kinds += _kinds(calls)
         areas.append(c.engine._summary_frontier_tokens())
-    assert kinds.count("leaf") >= 5 and kinds.count("merge") >= 2, kinds
+    assert cut == ([(0, "merge")] if seconds <= 100 else []), cut  # one try shows that it does not fit
+    assert kinds.count("leaf") >= 6 and kinds.count("merge") >= 3, kinds
     assert max(areas) <= 4 * TARGET, areas
     assert not c.engine._summary_circuit_breaker._open_until
 
@@ -140,23 +141,60 @@ def test_a_fast_route_still_does_both_in_one_pass(chat):
     assert calls[0][2] == pytest.approx(115 - 57, abs=1)
 
 
-def test_the_leaf_goes_first_and_the_merge_gets_the_whole_next_pass(chat):
+def test_a_merge_that_fits_beside_a_slow_leaf_keeps_running_there(chat):
+    """65 s for a leaf, 16 s for a merge: nothing is ever cut, so every pass makes both, as before."""
+    c = chat(65.0, foreground_soft_seconds=0)
+    _grow_past_target(c)
+    c.answer = lambda merge: (SUMMARY, 16.0 if merge else 65.0)
+    for _ in range(6):
+        c.write(3)
+        assert _kinds(c.compact(tokens=c.engine.threshold_tokens + 1200)) == ["merge", "leaf"]
+    assert c.engine._summary_frontier_tokens() <= 1.5 * TARGET
+
+
+def test_the_leaf_follows_a_cut_merge_and_then_the_two_take_turns(chat):
     c = chat(65.0)
     _grow_past_target(c)
     c.write(3)
-    assert _kinds(c.compact()) == ["leaf"]
-    assert c.engine.get_status()["threshold_full_sweep"]["pre_leaf_condensation_stop_reason"] == "time_budget_exhausted"
+    calls = c.compact()
+    assert [(kind, end) for kind, end, _timeout in calls] == [("merge", "cut"), ("leaf", "ok")], calls
+    assert calls[0][2] == pytest.approx(50, abs=1) and calls[1][2] == pytest.approx(65, abs=1)
+    c.write(3)
+    calls = c.compact()
+    assert _kinds(calls) == ["leaf"] and calls[0][2] == pytest.approx(115, abs=1)
     c.write(3)
     calls = c.compact()
     assert _kinds(calls) == ["merge"] and calls[0][2] == pytest.approx(115, abs=1)
     c.write(3)
-    assert _kinds(c.compact())[0] == "leaf" or c.engine._summary_frontier_tokens() <= TARGET
+    assert _kinds(c.compact()) == ["leaf"]
+
+
+def test_merges_that_would_fit_again_end_the_turns(chat):
+    """A leaf leaves 50 s of a pass. The cut merge counts until eight later ones took less."""
+    c = chat(65.0, foreground_soft_seconds=0)
+    _take_turns(c)
+    c.answer = lambda merge: (SUMMARY, 40.0 if merge else 65.0)
+    together = []
+    for _ in range(60):
+        c.write(3)
+        calls = c.compact()
+        assert all(end == "ok" for _kind, end, _timeout in calls), calls
+        together.append(_kinds(calls) == ["merge", "leaf"])
+    assert not any(together[:8]) and together[-1], together
+
+
+def _take_turns(c):
+    """The first slow pass: the merge is cut beside the leaf. The second one gives its time to the leaf."""
+    _grow_past_target(c)
+    for expected in (["merge", "leaf"], ["leaf"]):
+        c.write(3)
+        assert _kinds(c.compact()) == expected
 
 
 def test_far_above_the_threshold_every_pass_is_the_leafs(chat):
     """A leaf frees several times as much as a merge, so a merge waits until half a leaf would be enough."""
     c = chat(65.0)
-    _grow_past_target(c)
+    _take_turns(c)
     half = c.engine._config.leaf_chunk_tokens // 2
     for _ in range(4):
         c.write(3)
@@ -165,34 +203,73 @@ def test_far_above_the_threshold_every_pass_is_the_leafs(chat):
     assert _kinds(c.compact(tokens=c.engine.threshold_tokens + half - 1)) == ["merge"]
 
 
-@pytest.mark.parametrize("answer", ["", TimeoutError], ids=["no-answer", "never-answers"])
+@pytest.mark.parametrize("merge_seconds", [16.0, 65.0])
+def test_a_pass_without_a_leaf_goes_to_the_merge(chat, merge_seconds):
+    """Every message that is left is recent, so no leaf can be made: the merge does not wait for one."""
+    c = chat(65.0)
+    _take_turns(c)
+    c.answer = lambda merge: (SUMMARY, merge_seconds if merge else 65.0)
+    c.engine._config.fresh_tail_count = 10_000
+    c.engine._foreground_estimates.merge_waited = ""
+    far = c.engine.threshold_tokens + 10 * c.engine._config.leaf_chunk_tokens
+    calls = c.compact(tokens=far)
+    assert calls and set(_kinds(calls)) == {"merge"} and calls[0][2] == pytest.approx(115, abs=1), calls
+
+
+def test_the_turn_belongs_to_one_chat(chat):
+    """The merge of one chat waited; the next pass on the same engine is another chat's, and its leaf goes first."""
+    c = chat(65.0)
+    _take_turns(c)
+    assert c.engine._foreground_estimates.merge_waited == c.engine._hold_conversation_key()
+    c.engine._foreground_estimates.merge_waited = "another chat"
+    c.write(3)
+    assert _kinds(c.compact()) == ["leaf"]
+
+
+@pytest.mark.parametrize("answer", ["no-answer", "never-answers"])
 def test_a_merge_that_always_fails_does_not_keep_the_leaf_away(chat, clock, answer):
     """#909's case on a slow route: the merge fails in its own turn, and the leaf still gets every other pass."""
     c = chat(65.0)
-    _grow_past_target(c)
-    c.answer = lambda merge: (SUMMARY if not merge else ("", 5.0) if answer == "" else ("", 10_000.0))
+    _take_turns(c)
+    c.answer = lambda merge: SUMMARY if not merge else ("", 75.0 if answer == "no-answer" else 10_000.0)
     leaves = []
     for _ in range(8):
         c.write(3)
-        clock.offset += 600  # longer than a closed route or a hold lasts
+        if answer == "never-answers":
+            clock.offset += 600  # longer than the closed route stays closed
         leaves.append(_kinds(c.compact()).count("leaf"))
     assert sum(leaves) >= 4 and all(a + b for a, b in zip(leaves, leaves[1:])), leaves
 
 
-def test_nothing_to_summarise_still_lets_the_merge_have_its_turn(chat, clock):
-    """The waiting pass is no proof that nothing can be done: after the usual pause the merge runs."""
+def test_a_dead_route_is_still_closed(chat):
+    """A call that is cut before the usual time of a call proves nothing, so the next pass may ask at once. There the
+    leaf gets a whole pass, and its silence closes the route."""
     c = chat(65.0)
     _grow_past_target(c)
-    c.engine._config.fresh_tail_count = 10_000  # every message that is left is recent
-    assert c.compact() == [] and not c.engine._no_progress_proof_complete
-    clock.offset += 600
-    assert _kinds(c.compact()) == ["merge"]
+    c.answer = lambda merge: (SUMMARY, 10_000.0)
+    c.write(3)
+    assert [end for _kind, end, _timeout in c.compact()] == ["cut", "cut"]
+    assert not c.engine._summary_circuit_breaker._open_until
+    c.write(3)
+    calls = c.compact()
+    assert _kinds(calls) == ["leaf"] and calls[0][2] == pytest.approx(115, abs=1)
+    assert c.engine._summary_circuit_breaker._open_until
+
+
+def test_an_unknown_route_that_hangs_on_the_merge_is_closed_as_before(chat):
+    c = chat(65.0)
+    _grow_past_target(c)
+    c.engine._foreground_estimates.calls.clear()  # a new process: a call is taken to need 30 s
+    c.answer = lambda merge: (SUMMARY, 10_000.0)
+    c.write(3)
+    assert [(kind, end) for kind, end, _timeout in c.compact()] == [("merge", "cut")]
+    assert c.engine._summary_circuit_breaker._open_until
 
 
 def test_a_list_over_the_window_gets_a_leaf_in_every_pass(chat, clock):
     """The provider refused the request: there every pass makes a leaf, which frees more than a merge."""
     c = chat(65.0)
-    _grow_past_target(c)
+    _take_turns(c)
     for _ in range(3):
         c.write(3)
         clock.offset += 400

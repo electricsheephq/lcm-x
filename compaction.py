@@ -253,6 +253,9 @@ class _CompressionState:
 
     level3_leaves: int = 0
     promoted_leaves: int = 0
+    slow_leaf: float = 0.0  # #3450: the usual time of one call, when two do not fit into this pass
+    merge_waits: bool = False  # #3450: the merge left this pass to a leaf
+    slow_merge_asked: bool = False  # #3450: a merge used time of this pass
 
     leaf_compacted_this_turn: bool = False
     prep_freed: int = 0
@@ -3734,21 +3737,35 @@ class CompactionMixin:
         return "next", None
 
     def _time_kept_for_leaf(self, state: _CompressionState) -> float:
-        """#909: what a merge before the leaves must leave: the usual time of one call. #3450: the first call of a pass
-        is tried without asking whether it fits, so on a route that needs more than half of a pass for one call the
-        merge was always cut. That counted as a hang, the route closed, and no pass came to its leaf. There the two
-        take turns: one pass keeps all its time for the leaf, the next one gives it all to the merge. Not while the
-        list is over its threshold by half a leaf or more: a leaf frees several times as much as a merge."""
+        """#909: what a merge before the leaves must leave: the usual time of one call. #3450: on a slow route the rest
+        can be too short for a merge. Once one was cut there, or when none can start, the two take turns. The leaf
+        goes first, because it frees several times as much. The merge gets a whole pass after that, once the list is
+        less than half a leaf over its threshold, and at once in a pass that asked for no leaf."""
         budget = state.budget
         estimate, left = budget.estimate(self._primary_summary_route()), budget.usable_deadline - time.monotonic()
         if 2 * estimate <= left or budget.progress or state.promoted_leaves:
             return estimate
-        over = state.estimated_active_tokens - self.threshold_tokens
-        if budget.estimates.merge_waited and 2 * over < self._working_leaf_chunk_tokens(0):
-            budget.estimates.merge_waited = False
+        estimates, state.slow_leaf = budget.estimates, estimate
+        if not state.merge_waits and estimates.merge_estimate() <= left - estimate:
+            return estimate
+        conversation = self._hold_conversation_key()
+        if state.merge_waits or (
+            estimates.merge_waited == conversation
+            and 2 * (state.estimated_active_tokens - self.threshold_tokens) < self._working_leaf_chunk_tokens(0)
+        ):
+            state.merge_waits, estimates.merge_waited = False, ""
             return 0.0
-        budget.estimates.merge_waited = True
+        state.merge_waits, estimates.merge_waited = True, conversation
         return max(estimate, left)
+
+    @staticmethod
+    def _note_merge_time(state: _CompressionState, merges: int) -> None:
+        """#3450: what a merge takes on a slow route. One that brought nothing counts at least as a usual call."""
+        budget = state.budget
+        if state.slow_leaf and budget.first_call_started is not None:
+            state.slow_merge_asked = True
+            took = budget.last_call_ended - budget.first_call_started
+            budget.estimates.record_merge(took / merges if merges > 0 else max(took, state.slow_leaf))
 
     def _condense_before_leaves(
         self, state: _CompressionState, focus_topic: Optional[str] = None, *,
@@ -3818,6 +3835,7 @@ class CompactionMixin:
                         )
                     )
                     state.pre_leaf_condensation_passes += passes
+                    self._note_merge_time(state, state.pre_leaf_condensation_passes - cached_passes)
             except Exception as exc:
                 if self._compress_binding_changed():
                     return "return", state.host_messages
@@ -4384,7 +4402,10 @@ class CompactionMixin:
                 if (not state.force_overflow and state.pre_leaf_condensation_passes == 0
                         and state.budget.hung_route is None  # #909: stored condensation is progress
                         and not getattr(state.budget, "deadline_yield", False)):  # #2924: a yield arms no hold
-                    self._start_sweep_budget_hold()
+                    if state.slow_merge_asked:  # #3450: the next pass keeps its time for a leaf
+                        self._no_progress_candidate = False
+                    else:
+                        self._start_sweep_budget_hold()
             self._refresh_raw_backlog_debt(
                 state.working_messages,
                 observed_tokens=state.observed_prompt_tokens,
@@ -5891,10 +5912,10 @@ class CompactionMixin:
             if action == "return":
                 return result
 
-        if condensation_pending and (
+        if (condensation_pending and (
             state.started_oversized or promotion_frontier is None
             or not leaf_prep.has_cached_leaf(*prepared_key, promotion_frontier)
-        ):
+        )) or (state.merge_waits and not leaf_passes and budget.first_call_started is None):
             action, result = condense_before_foreground()
             if action == "return":
                 return result
