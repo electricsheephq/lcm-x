@@ -168,7 +168,7 @@ class StoreCompleteMixin:
                                json_extract(value, '$[2]') AS end_id, json_extract(value, '$[3]') AS owners
                         FROM json_each(:ranges)
                     ),
-                    provisional AS MATERIALIZED (
+                    provisional AS (
                         SELECT m.store_id FROM hidden_ranges AS r
                         CROSS JOIN json_each(r.owners) AS owner
                         CROSS JOIN messages AS m INDEXED BY idx_msg_conversation_session

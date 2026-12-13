@@ -7,6 +7,7 @@ import sqlite3
 
 from hermes_lcm import command
 from hermes_lcm.aux_session import _DELEGATE_SOURCE
+from hermes_lcm.dag import SummaryNode
 from hermes_lcm.db_bootstrap import refresh_legacy_conversation_ids
 from tests.test_command_status import status_engine
 from tests.test_issue_581_582_store_complete_survival import _state_db
@@ -102,10 +103,30 @@ def test_count_includes_eligible_provisional_rows(engine):
         (session, session, row, _DELEGATE_SOURCE) for row in history[46:48]
     ])
     visible = _append_rows(instance, [(session, chat, row, "") for row in history[-8:]])
+    summarised = provisional[3:5]
+    instance._dag.add_node(SummaryNode(
+        session_id=session, summary="s", token_count=1, source_token_count=1, source_ids=summarised, source_type="messages",
+    ))
     _hidden_passes(instance, history[-8:], 1)
     frontier = instance._store_complete_frontier()
     assert frontier < provisional[0]
-    assert _rows_left(instance) == sum(frontier < row_id < visible[0] for row_id in owned + provisional)
+    expected = set(owned + provisional) - set(summarised)
+    assert _rows_left(instance) == sum(frontier < row_id < visible[0] for row_id in expected)
+
+
+def test_count_finds_the_first_visible_message_by_its_id_when_ids_decide(engine, tmp_path, monkeypatch):
+    """The first visible text also stands far back in the chat. The compaction tells the two apart by id; so does the count."""
+    monkeypatch.setenv("LCM_HOST_MESSAGE_UID", "on")
+    instance, _ = engine
+    _state_db(tmp_path, [(instance._session_id, None, None)])
+    history = [{**row, "message_uid": f"uid-{number:03d}"} for number, row in enumerate(_history())]
+    history[-8]["content"] = history[12]["content"]
+    instance._ingest_messages(history)
+    _hidden_passes(instance, history[-8:], 1)
+    frontier = instance._store_complete_frontier()
+    first_visible = len(history) - 8 + 1
+    assert 0 < frontier < 13
+    assert _rows_left(instance) == first_visible - 1 - frontier
 
 
 def test_slash_status_is_byte_identical_at_zero_and_shows_estimate_at_one(engine, tmp_path, monkeypatch):
