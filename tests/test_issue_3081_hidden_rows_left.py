@@ -18,7 +18,7 @@ from tests.test_issue_904_hidden_only_no_growth import engine as engine
 
 
 _EXPLANATION = (
-    "compaction summarises these stored messages first; the chat gets shorter only after them. "
+    "compaction works through these stored messages first; the chat gets shorter only after them. "
     "/new starts a fresh chat, and this one stays searchable"
 )
 
@@ -128,6 +128,17 @@ def test_count_finds_the_first_visible_message_by_its_id_when_ids_decide(engine,
     assert 0 < frontier < 13
     assert _rows_left(instance) == first_visible - 1 - frontier
 
+    whole = type(instance)._get_store_id_map_for_messages
+
+    def mapping_by_id_fails(self, *args, **options):
+        if options.get("uid_first", True) and getattr(self._thread_context.foreground_budget, "hidden_only", False):
+            raise RuntimeError("no map")
+        return whole(self, *args, **options)
+
+    monkeypatch.setattr(type(instance), "_get_store_id_map_for_messages", mapping_by_id_fails)
+    _hidden_passes(instance, history[-8:], 2)
+    assert _rows_left(instance) is None  # the text alone would name a row far back
+
 
 def test_slash_status_is_byte_identical_at_zero_and_shows_estimate_at_one(engine, tmp_path, monkeypatch):
     stable = status_engine(tmp_path, "bound", monkeypatch)
@@ -141,10 +152,10 @@ def test_slash_status_is_byte_identical_at_zero_and_shows_estimate_at_one(engine
     after = lines.index("last_compression_noop_reason: (none)") + 1
     assert lines[after:after + 2] == [
         "hidden_only_streak: 1",
-        f"hidden_rows_left: about {_rows_left(instance):,} ({_EXPLANATION})",
+        f"hidden_rows_left: at most {_rows_left(instance):,} ({_EXPLANATION})",
     ]
     stable.get_status().update(hidden_only_streak=5, hidden_only_last_pass={"hidden_rows_left": 1477})
-    assert f"hidden_rows_left: about 1,477 ({_EXPLANATION})" in command.handle_lcm_command("status", stable)
+    assert f"hidden_rows_left: at most 1,477 ({_EXPLANATION})" in command.handle_lcm_command("status", stable)
 
 
 def test_slash_doctor_observes_at_three_and_tool_gives_advice(engine):
@@ -157,11 +168,11 @@ def test_slash_doctor_observes_at_three_and_tool_gives_advice(engine):
     _hidden_passes(instance, host, 1)
     after = command.handle_lcm_command("doctor", instance)
     assert "status: ok" in after
-    assert f"- hidden_only_streak: 3; hidden_rows_left: about {_rows_left(instance):,} ({_EXPLANATION})" in after
+    assert f"- hidden_only_streak: 3; hidden_rows_left: at most {_rows_left(instance):,} ({_EXPLANATION})" in after
     check, guidance = _doctor_progress(instance)
     assert check["detail"]["hidden_only_last_pass"] == _status(instance)["hidden_only_last_pass"]
     item = next(item for item in guidance if item["check"] == "compaction_progress")
-    assert f"about {_rows_left(instance):,}" in item["rationale"]
+    assert f"at most {_rows_left(instance):,}" in item["rationale"]
     for phrase in ("/new", "lcm_recall", "lcm_grep", "session_scope=all"):
         assert phrase in item["operator_action"]
 

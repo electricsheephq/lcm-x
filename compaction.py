@@ -1703,6 +1703,7 @@ class CompactionMixin:
             if getattr(budget, "hidden_only", False):
                 budget.hidden_visible_ids = store_ids
                 if recognize:  # the count below finds a visible row the way the leaf selection does, by message id first
+                    budget.hidden_visible_ids = None  # unknown, unless the mapping by id succeeds
                     with suppress(Exception):
                         budget.hidden_visible_ids = self._get_store_id_map_for_messages(result, occurrences)
             carried_rows = self._store.get_batch(sorted({store_ids[id(m)] for m in result if id(m) in store_ids}))

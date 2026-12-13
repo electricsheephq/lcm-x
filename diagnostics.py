@@ -22,13 +22,13 @@ DOCTOR_ACTION_BACKUP_FIRST_CLEANUP = "backup-first cleanup"
 
 
 def hidden_rows_left_estimate(rows: int | None) -> str:
-    return "unknown" if rows is None else f"about {rows:,}"
+    return "unknown" if rows is None else f"at most {rows:,}"
 
 
 def hidden_rows_left_observation(last_pass: dict[str, Any]) -> str:
     return (
         f"hidden_rows_left: {hidden_rows_left_estimate(last_pass.get('hidden_rows_left'))} "
-        "(compaction summarises these stored messages first; the chat gets shorter only after them. "
+        "(compaction works through these stored messages first; the chat gets shorter only after them. "
         "/new starts a fresh chat, and this one stays searchable)"
     )
 

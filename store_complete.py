@@ -50,11 +50,8 @@ _SCAN_LIMIT = 2000  # owned rows per source page; a larger eligible backlog drai
 _SCAN_EXTEND = 4  # a first tool group open at the cap is re-read once with this many times the page
 _COPY_WINDOW = 8000  # store ids before the scanned prefix; a lookup miss leaves the row summarized
 _CONTIGUITY = "leaf input cannot form a contiguous stored prefix"
-# Python str.strip() whitespace, including legacy padded conversation IDs.
-_OWNER_WHITESPACE = (
-    "\t\n\v\f\r\x1c\x1d\x1e\x1f \x85\xa0\u1680"
-    "\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000"
-)
+# What Python's str.strip() takes off, as legacy padded conversation ids need it.
+_OWNER_WHITESPACE = "".join(char for char in map(chr, range(0x3001)) if char.isspace())
 
 
 @dataclass
@@ -145,10 +142,10 @@ class StoreCompleteMixin:
             rows.update((int(row["store_id"]), row) for row in page if self._identity_anchor_owned(row, carry))
         return [rows[key] for key in sorted(rows) if reached is None or key <= reached], reached is not None
 
-    def _count_hidden_rows_left(self, frontier: int, visible_ids: dict[int, int], ownership) -> int | None:
+    def _count_hidden_rows_left(self, frontier: int, visible_ids: dict[int, int] | None, ownership) -> int | None:
         """Bound the hidden backlog using the walk's ownership and the returned view."""
         try:
-            first_visible = min((sid for sid in visible_ids.values() if sid > frontier), default=None)
+            first_visible = min((sid for sid in (visible_ids or {}).values() if sid > frontier), default=None)
             if first_visible is None or ownership is None:
                 return None
             carry, provisional_owners = ownership
