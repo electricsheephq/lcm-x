@@ -130,8 +130,8 @@ _PROBE = textwrap.dedent(
             text = " ".join(str(row.get("content")) for row in resumed)
             heads = re.findall(r"\\[Recent Summary \\(d\\d+, node (\\d+)\\)", text)
             assert heads and len(heads) == len(set(heads)), heads  # each summary once
-            # The first message after the summary can stand in the summary's row: then its text counts, not its id.
-            seen = uids(resumed) | {row["message_uid"] for row in held if row["content"] and row["content"] in text}
+            first = held[covered]  # it can stand in the summary's row: then its text counts, not its id
+            seen = uids(resumed) | ({first["message_uid"]} if first["content"] and first["content"] in text else set())
             gone = uids(held) - seen
             assert gone == uids(held[:covered]) - stays, (len(gone), covered, len(stays))
             left = {row["store_id"] for row, host in zip(engine._store.get_session_messages(sid, limit=10_000), held)

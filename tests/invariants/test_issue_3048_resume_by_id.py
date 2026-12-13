@@ -63,7 +63,7 @@ def out_of_view(engine, view):
     stored = [row for row in engine._store.get_session_messages(engine._session_id) if row["store_id"] not in shown]
     present = Counter(engine._message_replay_identity(row, strip_carrier=False) for row in view)
     spare = present - Counter(engine._message_replay_identity(row, stored_row=True) for row in stored)
-    texts, used = [], Counter()
+    texts = []
     for row in view:
         identity = engine._message_replay_identity(row, strip_carrier=False)
         if spare[identity] and isinstance(row.get("content"), str):
@@ -72,7 +72,7 @@ def out_of_view(engine, view):
     stubs = {row.get("tool_call_id") for row in view if row["role"] == "tool"
              and isinstance(row.get("content"), str) and is_externalized_placeholder(row["content"])}
     missing = []
-    for row in stored:
+    for row in sorted(stored, key=lambda row: -len(str(row["content"]))):  # a short text must not take a longer one's place
         identity = engine._message_replay_identity(row, stored_row=True)
         if present[identity]:
             present[identity] -= 1
@@ -83,11 +83,11 @@ def out_of_view(engine, view):
               and (sources := _sources(engine, proof[1])) and sources <= shown):
             continue
         elif row["role"] in ("user", "assistant") and (text := row["content"]) and (
-                sum(longer.count(text) for longer in texts) > used[text]):
-            used[text] += 1
+                at := next((i for i, longer in enumerate(texts) if text in longer), None)) is not None:
+            texts[at] = texts[at].replace(text, "\0", 1)
         else:
             missing.append(row["store_id"])
-    return missing
+    return sorted(missing)
 
 
 def assert_visible(engine, view):
@@ -689,6 +689,7 @@ def test_next_summary_that_cannot_be_saved(scenario, monkeypatch, fault, proven)
             assert (engine._ingest_cursor, engine._compress_host_rows_consumed) == (len(result), 0)
             return
         assert visible_nodes(engine, result) == [*shown, lost]
+        assert engine._ingest_cursor == len(result)
         assert_visible(engine, result)
         assert not _eligible_uids(engine, result)
         stored = _rows(engine)
@@ -1272,3 +1273,151 @@ def test_normal_session(scenario, monkeypatch, mode, case):
         finally:
             engine.shutdown()
     assert outcomes["repair"] == outcomes["base"], hits
+
+
+def test_audit_counts_one_piece_of_text_once(scenario):
+    _, engine = scenario("audit")
+    try:
+        engine.ingest([{"role": "user", "content": "ship"}, {"role": "assistant", "content": "ship today"}])
+        assert out_of_view(engine, [{"role": "assistant", "content": "I said: ship today"}])
+        assert not out_of_view(engine, [{"role": "assistant", "content": "ship. I said: ship today"}])
+    finally:
+        engine.shutdown()
+
+
+@pytest.mark.parametrize("mixed", [False, True], ids=["ids", "some-without-id"])
+@pytest.mark.parametrize("quote", [False, True], ids=["plain", "quoted"])
+def test_no_room_for_the_summary(scenario, quote, mixed):
+    """After a restart with a small window the list has no room for the summary. A message that quotes the summary
+    does not show it, and a changed message that has no ID must not get lost unnoticed."""
+    path, engine = scenario("no-room")
+    try:
+        old, node, _ = _interrupt(engine, _view(11)[:-3], "screenshot")
+        part = _summary_part_text(engine._dag.get_node(node))
+        engine.shutdown()
+        engine = _reopen(path, context_length=4096, survival_fit=False)
+        engine.threshold_tokens = 3500
+        old[-1]["content"] = "detail " * 2050 + (f"\nYou wrote this:\n\n{part}" if quote else "")
+        eligible = _check(engine, old)
+        assert eligible
+        if mixed:
+            for row in old[:-1]:
+                if row["message_uid"] not in eligible:
+                    row.pop("message_uid")
+        result = _compress(engine, old)
+        assert [(row["role"], row.get("message_uid")) for row in result] == [
+            (row["role"], row.get("message_uid")) for row in old]
+        assert any(row.get("content") == GATEWAY_TEXT for row in result)
+        assert engine._uid_resume_refusals.get(engine._uid_recognition_binding(), 0) == 0
+    finally:
+        engine.shutdown()
+
+
+def test_quoted_summaries_do_not_prove_an_unsaved_pass(scenario, monkeypatch):
+    """The next summary cannot be saved and the list has no room for the earlier ones, which the newest message quotes."""
+    _, engine = scenario("quoted-unsaved")
+    try:
+        view = _view(11)[:-3]
+        engine._config.leaf_chunk_tokens = 700
+        engine.ingest(deepcopy(view[:16]))
+        first = _compress(engine, view[:17], force=True)
+        engine.note_turn_complete()
+        engine._config.leaf_chunk_tokens = SETTINGS["leaf_chunk_tokens"]
+        old, lost, _ = _interrupt(engine, first + view[17:], "text")
+        shown, cut = visible_nodes(engine, old), {row["message_uid"] for row in view[16:28]}
+        old = [*(row for row in old if row.get("message_uid") not in cut), *_view(40)[44:]]
+        engine.context_length = 8192
+        old[-1]["content"] += "\nYou wrote this:\n\n" + "\n\n---\n\n".join(
+            _summary_part_text(engine._dag.get_node(node)) for node in [*shown, lost])
+        assert _check(engine, old)
+        failed = []
+
+        def fail(*args, **kwargs):
+            failed.append(1)
+            raise sqlite3.OperationalError("database is locked")
+
+        monkeypatch.setattr(engine, "_publish_leaf_node", fail)
+        result = _retry(engine, old)
+        assert failed and engine._last_compression_status == "error"
+        assert [row.get("message_uid") for row in result] == [row.get("message_uid") for row in old]
+        assert engine._ingest_cursor == len(result)
+    finally:
+        engine.shutdown()
+
+
+def test_repeated_id_in_the_tail_spends_no_attempt(scenario, monkeypatch):
+    """Cleaning up the host's list merges two equal replies. With a proof that cannot run, that is no repaired list."""
+    _, engine = scenario("repeated-tail")
+    try:
+        old, _, _ = _interrupt(engine, _view(11)[:-3], "screenshot")
+        eligible = _check(engine, old)
+        reply = next(row for row in old if row["role"] == "assistant" and row.get("content")
+                     and not row.get("tool_calls") and row["message_uid"] in eligible)
+        old.extend([deepcopy(reply), deepcopy(reply)])
+        engine.ingest(deepcopy(old))
+        guard, failed = engine._guard_uid_covered_drop, []
+
+        def fail(result):
+            with monkeypatch.context() as patch:
+                patch.setattr(engine._dag, "source_message_ids", lambda *args, **kwargs: 1 / 0)
+                try:
+                    return guard(result)
+                except ZeroDivisionError:
+                    failed.append(1)
+                    raise
+
+        with monkeypatch.context() as patch:
+            patch.setattr(engine, "_guard_uid_covered_drop", fail)
+            for _ in range(2):
+                _retry(engine, old)
+                engine.record_rejected_compaction()
+                engine.note_turn_complete()
+                engine._no_progress_hold = None
+        assert failed and engine._uid_resume_refusals.get(engine._uid_recognition_binding(), 0) == 0
+        healthy = _retry(engine, old)
+        assert eligible.intersection(row.get("message_uid") for row in healthy) == {reply["message_uid"]}
+    finally:
+        engine.shutdown()
+
+
+def test_invalid_id_on_an_old_summary(scenario):
+    """A host value that is no valid ID counts as none, also where the attempts are counted."""
+    _, engine = scenario("invalid-id")
+    try:
+        old, node, _ = _interrupt(engine, _view(11)[:-3], "screenshot")
+        old.insert(0, {"role": "user", "content": _summary_part_text(engine._dag.get_node(node)), "message_uid": ["x"]})
+        eligible = _check(engine, old)
+        assert eligible
+        result = _retry(engine, old)
+        assert visible_nodes(engine, result) == [node]
+        assert eligible.isdisjoint(row.get("message_uid") for row in result)
+    finally:
+        engine.shutdown()
+
+
+@pytest.mark.parametrize("kind", ["screenshot", "text"])
+@pytest.mark.parametrize("tail,limit,fewer", [(0, 12_000, 1), (1_200, 16_000, 0), (3_000, 7_000, 1), (6_000, 4_000, 1)])
+def test_host_that_retries_until_the_request_fits(scenario, kind, tail, limit, fewer):
+    """#3448: after a rejected request the host asks again with a smaller target. With an interrupted commit in its
+    list it never needs more attempts than today, mostly one less, and keeps at least as much in view."""
+    outcome = {}
+    for arm in ("base", "repair"):
+        _, engine = scenario(arm, survival_fit=True)
+        try:
+            view, _, _ = _interrupt(engine, _view(11)[:-3], kind)
+            view[-1]["content"] += " more" * tail
+            if arm == "base":
+                engine._interrupted_commit = lambda *_: None
+            attempts = 0
+            while engine._survival_measure(view) + 1_000 > limit and attempts < 6:
+                attempts += 1
+                view = _compress(engine, view, current_tokens=engine._survival_measure(view) + 1_000, bypass_cooldown=True)
+                engine._no_progress_hold = None
+            calls = Counter(call["id"] for row in view for call in row.get("tool_calls") or ())
+            assert calls == Counter(row["tool_call_id"] for row in view if row["role"] == "tool")
+            outcome[arm] = attempts, set(out_of_view(engine, view)), _rows(engine)
+        finally:
+            engine.shutdown()
+    (base, base_missing, base_rows), (repair, missing, rows) = outcome["base"], outcome["repair"]
+    assert 0 < repair == base - fewer
+    assert missing <= base_missing and rows == base_rows

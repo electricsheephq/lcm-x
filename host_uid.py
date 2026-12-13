@@ -70,9 +70,7 @@ def _uid_resume_scope(compress):
             if covered and refusals.get(binding, 0) < 2:
                 _UID_RESUME.set(binding)
                 result = compress(self, messages, current_tokens, *args, **kwargs)
-                before, after = (sum(uid in covered for row in rows for uid in (
-                    row.get("message_uid"), *(row.get("_absorbed_message_uids") or ()))) for rows in (messages, result))
-                if after < before and binding == self._uid_recognition_binding():
+                if not covered & self._row_uids(messages) <= self._row_uids(result) and binding == self._uid_recognition_binding():
                     refusals[binding] = refusals.get(binding, 0) + 1
                 return result
             _UID_RECOGNITION.set(outer)
@@ -134,6 +132,12 @@ class HostUidShadowMixin:
 
     def _uid_recognition_binding(self):
         return id(self), id(self._store), self._session_id, self._conversation_id
+
+    @staticmethod
+    def _row_uids(rows) -> set:
+        """The valid host IDs the rows carry, also as parts of a merged row."""
+        return {uid for row in rows for uid in (row.get("message_uid"), *(row.get("_absorbed_message_uids") or ()))
+                if _valid_uid(uid)}
 
     def _uid_resuming(self):
         return _UID_RESUME.get() == self._uid_recognition_binding()

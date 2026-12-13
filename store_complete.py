@@ -261,7 +261,7 @@ class StoreCompleteMixin:
             if len(absorbed) == 1 and (remainder := self._generated_context_carrier_remainder(row)) is not None:
                 present[(str(absorbed[0]), _emission_identity(row, content=remainder))] += 1
         system = result[0].get("content") if result and result[0].get("role") == "system" else None
-        missing, nodes = [], set()
+        missing, nodes, resuming = [], set(), self._uid_resuming()
         # Match surviving objects before falling back to emitted identity, so an equal
         # retained occurrence cannot stand in for a different recorded occurrence.
         for row in sorted(scope.before, key=lambda row: id(row) not in present_ids):
@@ -275,6 +275,9 @@ class StoreCompleteMixin:
         if not missing or not scope.matches_binding():
             return result
         for row in result:
+            if resuming:  # a summary that a message quotes is not shown by it
+                nodes.update(self._uid_shown_summary_nodes(row))
+                continue
             content = row.get("content")
             if row.get("role") in {"user", "assistant"} and isinstance(content, str):
                 for header in self._LCM_SUMMARY_PART_HEADER_RE.finditer(content):
@@ -292,6 +295,9 @@ class StoreCompleteMixin:
         if failing or unproven:
             logger.info("LCM UID covered drop: recorded=%d recorded_failing=%d other_missing=%d other_unproven=%d",
                         len(scope.removed), failing, len(other), unproven)
+        if resuming and not self._foreground_budget.leaves:  # nothing but the rows left out by ID may be gone
+            shown = self._row_uids(result)
+            failing += sum(not (ids := self._row_uids([row])) or not ids <= shown for row in other)
         if not failing:
             return result
         restored = self._sanitize_active_context_messages(scope.before, insert_missing_tool_stubs=False)
