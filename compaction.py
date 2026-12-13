@@ -42,7 +42,6 @@ from .escalation import (
     ForegroundEstimates,
     SweepBudgetExhausted,
     UnattributedRescueRefused,
-    _p90,
     _summary_call,
 )
 from .externalize import (
@@ -4768,10 +4767,7 @@ class CompactionMixin:
             leaf.rescue_attempts = 0
         else:
             if state.no_call_only:
-                serialized, clipped = self._serialize_messages_with_clip(
-                    leaf.summary_input_chunk,
-                    **({"budget_tokens": leaf.hidden_summary_budget} if leaf.hidden_summary_budget else {}),
-                )
+                serialized, clipped = self._serialize_messages_with_clip(leaf.summary_input_chunk)
                 if self._summary_route_stop_applies(state.force_overflow, None if clipped else serialized):
                     state.sweep_stop_reason = "summary_route_unavailable"
                     return "break", None
@@ -5336,16 +5332,16 @@ class CompactionMixin:
         return True
 
     def _larger_hidden_leaf_tokens(self, budget: int) -> int:
-        """#3081: how many tokens a leaf of hidden rows may take beyond the normal ``budget``; 0: no more than that.
-        Only after a call of the normal size showed this engine the route's pace, and only what fits in four fifths of
-        the time left even if the time grows with the text. Else a slow model loses the pass, and an engine that the
-        host builds anew for every turn would lose each one."""
+        """#3081: use four fifths of the remaining time at the slowest recent leaf pace."""
         run = self._foreground_call_budget()
-        walls = run.estimates.calls.get(self._primary_summary_route()) if run is not None else None
-        if not walls:
+        if run is None or not (samples := run.estimates.leaf_seconds_per_token):
             return 0
         left = min(run.configured_timeout, run.usable_deadline - time.monotonic())
-        return min(_HIDDEN_LEAF_MAX_TOKENS, budget * 10 // 3, int(budget * 0.8 * left / max(1.0, _p90(walls, 0.0))))
+        if left <= 0:
+            return 0
+        cap = min(_HIDDEN_LEAF_MAX_TOKENS, budget * 10 // 3)
+        pace = max(samples)
+        return int(min(cap, 0.8 * left / pace)) if pace else cap
 
     def _head_waits_for_a_late_row(self, state: _CompressionState, leaf: _LeafState) -> bool:
         """#3548: the text behind our own summary is tied to a stored row behind the rows of later messages, and the
@@ -5374,13 +5370,14 @@ class CompactionMixin:
         witnesses = {} if leaf.prepared is not None else None
         budget = max(1, int(self._config.leaf_chunk_tokens))
         hidden_budget = None
+        conversation = self._hold_conversation_key()
         if (leaf.prepared is None and not (state.window_reset is not None and state.window_reset.masked)
-                and self._hold_conversation_key() not in self.__dict__.get("_large_hidden_leaf_refusals", ())):
+                and conversation not in self.__dict__.get("_large_hidden_leaf_refusals", ())
+                and not (self._config.extraction_enabled or self._config.assertion_extraction_enabled)):
             target = self._larger_hidden_leaf_tokens(budget)
-            window = getattr(self, "context_length", 0) or 0
-            # 40% of any known window; _context_aware_leaf_cap() sets no limit below 50,000 tokens.
-            target = min(target, int(window * 0.4)) if window else target
-            if target > budget:
+            if window := getattr(self, "context_length", 0):
+                target = min(target, int(window * 0.4))
+            if target > budget and self._summary_route_available():
                 hidden_budget = target
         leaf.anchored_input = self._identity_anchor_summary_input(
             selected_input, self._compress_run.store_ids_by_message_id, state.working_messages, leaf.selected_raw_chunk,
@@ -5390,6 +5387,8 @@ class CompactionMixin:
                 "fresh_tail_start": leaf.fresh_tail_start or None} if leaf.prepared is not None else {}),
         )
         if state.threshold_full_sweep_active and sweep_step_done("identity_anchor", step_started) >= state.budget.step_deadline:
+            if hidden_budget is not None:
+                self.__dict__.setdefault("_large_hidden_leaf_refusals", set()).add(conversation)
             state.sweep_stop_reason = "time_budget_exhausted"
             return "break", None
         if leaf.anchored_input == []:
@@ -5420,9 +5419,11 @@ class CompactionMixin:
         leaf.summary_input_chunk, leaf.sources, leaf.anchor_claims = self._leaf_summary_input(leaf.anchored_input, selected_input)
         if hidden_budget is not None and leaf.anchored_input and not leaf.pending_escapes:
             shown_rows = {id(message) for message in selected_input}
-            if (not any(id(message) in shown_rows for message, _ in leaf.anchored_input)
+            if (count_messages_tokens(leaf.summary_input_chunk) <= hidden_budget
+                    and not any(id(message) in shown_rows for message, _ in leaf.anchored_input)
                     and len(self._select_oldest_leaf_chunk(leaf.summary_input_chunk, budget)) < len(leaf.summary_input_chunk)):
                 leaf.hidden_summary_budget = hidden_budget
+                self.__dict__.setdefault("_large_hidden_leaf_refusals", set()).add(conversation)
         rank = self._store_complete_order  # #2007: carrier rows are new dicts; rank their source rows
         order = {id(m): rank.get(id(leaf.sources.get(id(m), m))) for m in leaf.summary_input_chunk}
         leaf.summary_order = order if rank and None not in order.values() else None

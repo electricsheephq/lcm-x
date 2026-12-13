@@ -679,7 +679,7 @@ class StoreCompleteMixin:
                 admitted.intersection_update(s for m, i in out for s in ids_of(m, i))
                 used, group = group[2], []
                 return False
-            elif hidden_budget is not None and shown_row and not has_shown and not answers and used > budget:
+            elif shown_row and not has_shown and not answers and hidden_budget is not None and hidden_budget > budget and used > budget:
                 return False
             if answers:
                 group[3].add(str(message.get("tool_call_id") or "").strip())

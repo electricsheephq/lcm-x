@@ -89,7 +89,6 @@ from .extraction import (
     sanitize_pre_compaction_tool_arguments,
     strip_injected_context_blocks,
 )
-from .summary_attempt import is_summary_context_length_error
 from .summary_input_clip import (
     clip_to_budget,
     externalized_preview,
@@ -651,7 +650,6 @@ def summarize_leaf_chunk_with_rescue(
     route_key_prefix: str = "",
     admit_rescue: Optional[Callable[[list], bool]] = None,
     hidden_summary_budget: int | None = None,
-    disable_large_leaf: Optional[Callable[[], None]] = None,
 ) -> LeafSummaryResult:
     """#787 D-2: the leaf summariser with its adaptive rescue (#751), every input explicit, the provenance and the
     level 3 flags returned. The foreground passes its live values; a background preparation passes a snapshot,
@@ -662,14 +660,6 @@ def summarize_leaf_chunk_with_rescue(
     normal_budget = config.leaf_chunk_tokens
     clip_budget = hidden_summary_budget if hidden_summary_budget is not None else normal_budget
     floor = min(normal_budget, _LEAF_RESCUE_FLOOR_TOKENS)
-
-    def retry_large_input(error: Exception) -> bool:
-        if not (isinstance(error, LargeSummaryInputRejected) or retry_worthy(error)
-                or is_summary_context_length_error(error)):
-            return False
-        if disable_large_leaf is not None:
-            disable_large_leaf()
-        return True
 
     while attempt_chunk and attempt_number < max_attempts:
         attempt_number += 1
@@ -715,6 +705,8 @@ def summarize_leaf_chunk_with_rescue(
                     raise SweepBudgetExhausted("threshold full sweep time budget exhausted")
                 timeout_seconds = min(timeout_seconds, remaining_seconds)
             provenance: dict[str, str] = {}
+            sample_pace = budget is not None and source_tokens * 2 >= normal_budget and source_tokens > 0
+            started = time.monotonic() if sample_pace else 0.0
             summary_text, level = summarize_with_escalation(
                 text=serialized,
                 source_tokens=source_tokens,
@@ -738,8 +730,11 @@ def summarize_leaf_chunk_with_rescue(
                 verbatim_small_source=not clipped,  # #605 F2; #947: clipped input is not whole
                 # #751: a refusal for size reaches the rescue below; without a smaller chunk it counts as before
                 context_length_rescue=can_rescue,
-                **({"retry_large_input": retry_large_input} if large_attempt else {}),
+                **({"one_try": True} if large_attempt else {}),
             )
+            if sample_pace and level == 1 and summary_text:
+                rates = budget.estimates.leaf_seconds_per_token
+                rates[:] = [*rates, (time.monotonic() - started) / source_tokens][-8:]
             if level == 3 and provenance.get("context_length_error") and summary_text != serialized and can_rescue:
                 if admit_rescue is not None and not admit_rescue(rescue_chunk):  # #1147 r1: refuse before retry.
                     raise UnattributedRescueRefused()
@@ -762,7 +757,7 @@ def summarize_leaf_chunk_with_rescue(
             if isinstance(exc, (SweepBudgetExhausted, UnattributedRescueRefused)):
                 raise  # #1147 r1: budget and lineage refusals cannot be retried.
             if (not can_rescue
-                    or not (retry_large_input(exc) if large_attempt else retry_worthy(exc))):
+                    or not (isinstance(exc, LargeSummaryInputRejected) if large_attempt else retry_worthy(exc))):
                 raise
             if admit_rescue is not None and not admit_rescue(rescue_chunk):  # #1147 r1: refuse before retry.
                 raise UnattributedRescueRefused()
@@ -3521,10 +3516,7 @@ class LCMEngine(
                 batch = sorted(batch, key=lambda m: order[id(m)])
             return self._serialize_messages_with_clip(batch, **budget)
 
-        def disable_large_leaf():
-            if not self._compress_binding_changed():
-                self.__dict__.setdefault("_large_hidden_leaf_refusals", set()).add(self._hold_conversation_key())
-
+        conversation = self._hold_conversation_key() if hidden_summary_budget is not None else None
         result = summarize_leaf_chunk_with_rescue(
             initial_chunk,
             config=self._config,
@@ -3540,8 +3532,9 @@ class LCMEngine(
             deadline=deadline,
             admit_rescue=getattr(self, "_leaf_rescue_admit", None),
             hidden_summary_budget=hidden_summary_budget,
-            disable_large_leaf=disable_large_leaf,
         )
+        if conversation is not None and result.level == result.attempts == 1:
+            self._large_hidden_leaf_refusals.discard(conversation)
         if not self._compress_binding_changed():
             self._last_leaf_summary_model = result.model
             self._last_leaf_content_filter_error = result.content_filter_error

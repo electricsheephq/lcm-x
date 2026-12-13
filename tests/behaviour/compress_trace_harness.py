@@ -608,7 +608,10 @@ class Canonical:
         if dataclasses.is_dataclass(value) and not isinstance(value, type):
             return {f.name: self.value(getattr(value, f.name), f"{path}.{f.name}")
                     for f in dataclasses.fields(value)}
-        if isinstance(value, (escalation.ForegroundBudget, escalation.ForegroundEstimates)):
+        if isinstance(value, escalation.ForegroundEstimates):
+            # #3081: the larger-leaf pace has its own regressions. Keep the legacy budget counters in the trace.
+            return self.value({k: v for k, v in vars(value).items() if k != "leaf_seconds_per_token"}, path)
+        if isinstance(value, escalation.ForegroundBudget):
             return self.value(vars(value), path)
         if isinstance(value, dict):
             # These keys are Python object identities, not durable store IDs.

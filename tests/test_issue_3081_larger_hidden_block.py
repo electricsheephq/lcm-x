@@ -3,6 +3,7 @@
 from contextlib import ExitStack
 from dataclasses import replace
 import re
+import time
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -11,6 +12,7 @@ import pytest
 from hermes_lcm import escalation, leaf_prep, summary_input_clip, survival_fit, tokens
 from hermes_lcm.compaction import _CompressionState, _LeafState
 from hermes_lcm.config import LCMConfig
+from hermes_lcm.dag import SummaryNode
 from hermes_lcm.engine import LCMEngine
 from tests.test_issue_904_hidden_only_no_growth import _compress
 
@@ -47,6 +49,7 @@ def make_engine(tmp_path, monkeypatch):
             engine.context_length = window
             if pace:  # an earlier call of the normal size took this many seconds
                 engine._foreground_estimates.record_call(engine._primary_summary_route(), pace)
+                getattr(engine._foreground_estimates, "leaf_seconds_per_token", []).append(pace / n)
             return engine
 
         yield make, prompts
@@ -303,3 +306,226 @@ def test_the_larger_block_follows_the_pace_of_the_model(make_engine, pace, rows)
     host, _ids = _seed(engine, _rows(125), hidden=84)
     _compress(engine, host)
     assert abs(len(_sources(engine)[0]) - rows) <= 1, [len(source) for source in _sources(engine)]
+
+
+@pytest.fixture
+def clock(monkeypatch):
+    offset = SimpleNamespace(seconds=0.0)
+    real = time.monotonic
+    monkeypatch.setattr(time, "monotonic", lambda: real() + offset.seconds)
+    return offset
+
+
+@pytest.mark.parametrize("force", [False, True], ids=["automatic", "forced"])
+@pytest.mark.parametrize("message", ["Connection error.", "402 insufficient credits", "upstream connection closed"])
+def test_masked_budget_cut_leaves_route_usable_and_next_pass_normal(make_engine, clock, message, force):
+    make, prompts = make_engine
+    engine = make(summary_timeout_ms=180_000)
+    host, ids = _seed(engine, _rows(150), hidden=115)
+    breaker = engine._summary_circuit_breaker
+    hang = Mock(wraps=breaker.record_hang)
+    breaker.record_hang = hang
+    budgets = []
+
+    def summary(*args, timeout, **kwargs):
+        if _prompt_sizes(prompts)[-1] > 24:
+            budgets.append(engine._foreground_budget)
+            clock.seconds += timeout
+            raise RuntimeError(message)
+        return SUMMARY
+
+    prompts.side_effect = summary
+    engine.compress(host, current_tokens=tokens.count_messages_tokens(host), force=force)
+    assert _prompt_sizes(prompts) == [80]
+    assert _sources(engine) == []
+    engine.note_turn_complete()
+    if not force:  # Ordinary budget stops keep their automatic compaction hold.
+        clock.seconds += 601
+    engine.compress(host, current_tokens=tokens.count_messages_tokens(host), force=force)
+    assert _prompt_sizes(prompts) == [80, 24]
+    assert _sources(engine)[0] == ids[:24]
+    assert engine._summary_route_available()
+    assert budgets[0].hung_route is None
+    hang.assert_not_called()
+
+
+@pytest.mark.parametrize("phase", ["selection", "serialization"])
+def test_budget_ends_before_request_and_next_pass_stores_normal_leaf(make_engine, clock, monkeypatch, phase):
+    make, prompts = make_engine
+    engine = make(threshold_full_sweep_enabled=phase == "selection", foreground_hard_seconds=22)
+    host, ids = _seed(engine, _rows(150), hidden=115)
+    if phase == "selection":
+        name, key = "_identity_anchor_summary_input", "hidden_budget"
+    else:
+        name, key = "_serialize_messages_with_clip", "budget_tokens"
+    original = getattr(engine, name)
+
+    def exhaust_on_large(*args, **kwargs):
+        if (kwargs.get(key) or 0) > N:
+            clock.seconds += 22
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(engine, name, exhaust_on_large)
+    _compress(engine, host)
+    assert prompts.call_count == 0
+    assert _sources(engine) == []
+    engine.note_turn_complete()
+    clock.seconds += 601
+    _compress(engine, host)
+    assert _prompt_sizes(prompts)[:1] == [24]
+    assert _sources(engine)[0] == ids[:24]
+
+
+@pytest.mark.parametrize("answer", ["", RuntimeError("500 internal server error")], ids=["empty", "error"])
+def test_six_larger_refusals_never_fall_back_to_second_route_or_touch_circuit(make_engine, answer):
+    make, prompts = make_engine
+    engine = make(summary_model="first", summary_fallback_models=["second"])
+    breaker = engine._summary_circuit_breaker
+    failure = Mock(wraps=breaker.record_failure)
+    rejection = Mock(wraps=breaker.record_rejection)
+    note_route = Mock(wraps=breaker.note_route)
+    breaker.record_failure, breaker.record_rejection, breaker.note_route = failure, rejection, note_route
+
+    def summary(*args, model, **kwargs):
+        if model == "first" and _prompt_sizes(prompts)[-1] > 24:
+            escalation._summary_call.route = {"provider": "fake", "model": model}
+            if isinstance(answer, Exception):
+                raise answer
+            return answer
+        return SUMMARY
+
+    prompts.side_effect = summary
+    for chat in range(6):
+        engine.on_session_start(f"chat-{chat}", conversation_id=f"chat-{chat}", context_length=200_000)
+        host, ids = _seed(engine, _rows(125), hidden=84)
+        prompts.reset_mock()
+        _compress(engine, host)
+        assert _prompt_sizes(prompts) == [80, 24]
+        assert [call.kwargs["model"] for call in prompts.call_args_list] == ["first", "first"]
+        assert _sources(engine) == [ids[:24]]
+    failure.assert_not_called()
+    rejection.assert_not_called()
+    note_route.assert_not_called()
+    assert breaker.allows("first")
+
+
+def test_large_503_does_not_open_a_route_with_one_prior_failure(make_engine):
+    make, prompts = make_engine
+    engine = make(summary_model="first")
+    engine._summary_circuit_breaker.record_failure("first")
+    host, ids = _seed(engine, _rows(125), hidden=84)
+    prompts.side_effect = [RuntimeError("503 service unavailable"), SUMMARY]
+    _compress(engine, host)
+    assert _prompt_sizes(prompts) == [80, 24]
+    assert _sources(engine) == [ids[:24]]
+    assert engine._summary_route_available()
+
+
+@pytest.mark.parametrize("prior", ["failures", "empty", "merge", "small", "level-2"])
+def test_only_accepted_substantial_level_one_leaves_set_pace(make_engine, clock, monkeypatch, prior):
+    make, prompts = make_engine
+    engine = make(pace=None)
+    host, ids = _seed(engine, _rows(150), hidden=115)
+    breaker = engine._summary_circuit_breaker
+    breaker.failure_threshold = 3
+
+    def answer(value, seconds):
+        clock.seconds += seconds
+        if isinstance(value, Exception):
+            raise value
+        return value
+
+    with monkeypatch.context() as fg:
+        fg.setattr(engine, "_foreground_budget", engine._new_foreground_budget(), raising=False)
+        if prior == "merge":
+            for sid in ids[:2]:
+                engine._dag.add_node(SummaryNode(session_id=engine._session_id, source_ids=[sid],
+                                                summary="Earlier facts. " * 200, token_count=700))
+            prompts.side_effect = lambda *a, **k: answer(SUMMARY, 1)
+            nodes = engine._dag.get_session_nodes(engine._session_id)
+            assert engine._condense_summary_nodes(nodes)[-1] == 1
+        else:
+            replies = {
+                "failures": [RuntimeError("503 service unavailable")] * 2,
+                "empty": ["", ""], "small": [SUMMARY], "level-2": ["", SUMMARY],
+            }
+            outcomes = iter(replies[prior])
+            prompts.side_effect = lambda *a, **k: answer(next(outcomes), 1)
+            chunk = _rows(1 if prior == "small" else 24)
+            assert engine._summarize_leaf_chunk_with_rescue(chunk)[3] == {
+                "failures": 3, "empty": 3, "small": 1, "level-2": 2,
+            }[prior]
+        assert engine._larger_hidden_leaf_tokens(N) == 0
+
+    # One successful normal-sized leaf now provides a usable pace sample.
+    prompts.reset_mock()
+    prompts.side_effect = lambda *a, **k: answer(SUMMARY, 40)
+    _compress(engine, host)
+    engine.note_turn_complete()
+    _compress(engine, host)
+    normal_rows, larger_rows = _prompt_sizes(prompts)[:2]
+    assert normal_rows == 24
+    assert 54 <= larger_rows <= 56
+
+
+def test_large_shown_row_keeps_the_normal_selection_and_prompt(make_engine):
+    make, prompts = make_engine
+    observed = []
+    for chat, pace in (("normal", None), ("larger", 1.0)):
+        engine = make(pace=pace)
+        engine.on_session_start(chat, conversation_id=chat, context_length=200_000)
+        rows = _rows(150)
+        rows[110]["content"] = _rows(1, size=110_000)[0]["content"]
+        host, ids = _seed(engine, rows, hidden=110)
+        prompts.reset_mock()
+        _compress(engine, host)
+        assert _sources(engine) == [ids[:110]]
+        observed.append(prompts.call_args.args[0])
+    assert observed[0] == observed[1]
+
+
+@pytest.mark.parametrize("option", ["extraction_enabled", "assertion_extraction_enabled"])
+def test_extraction_keeps_the_normal_leaf_size(make_engine, monkeypatch, option):
+    make, prompts = make_engine
+    engine = make(**{option: True})
+    extract = Mock()
+    name = "_run_pre_compaction_extraction" if option == "extraction_enabled" else "_schedule_pre_compaction_assertions"
+    monkeypatch.setattr(engine, name, extract)
+    host, ids = _seed(engine, _rows(125), hidden=84)
+    _compress(engine, host)
+    assert _prompt_sizes(prompts) == [24]
+    assert _sources(engine) == [ids[:24]]
+    assert len(extract.call_args.args[0]) == 24
+
+
+def test_all_routes_unavailable_leaves_no_larger_refusal(make_engine):
+    make, prompts = make_engine
+    engine = make()
+    engine._summary_circuit_breaker.record_hang(engine._primary_summary_route())
+    host, ids = _seed(engine, _rows(125), hidden=84)
+    _compress(engine, host)
+    assert prompts.call_count == 0
+    assert _sources(engine) == [ids[:24]]
+    assert not getattr(engine, "_large_hidden_leaf_refusals", ())
+
+
+def test_larger_acceptance_reenables_larger_size_and_samples_its_pace(make_engine, clock):
+    make, prompts = make_engine
+    engine = make()
+    host, ids = _seed(engine, _rows(210), hidden=170)
+    reserved_during_call = []
+
+    def summary(*args, **kwargs):
+        reserved_during_call.append(engine._hold_conversation_key() in getattr(engine, "_large_hidden_leaf_refusals", ()))
+        clock.seconds += 10
+        return SUMMARY
+
+    prompts.side_effect = summary
+    _compress(engine, host)
+    engine.note_turn_complete()
+    _compress(engine, host)
+    assert _prompt_sizes(prompts) == [80, 80]
+    assert _sources(engine) == [ids[:80], ids[80:160]]
+    assert reserved_during_call == [True, True]
+    assert not engine._large_hidden_leaf_refusals
+    assert engine._foreground_estimates.leaf_seconds_per_token[-2:] == pytest.approx([10 / B] * 2, rel=0.01)
