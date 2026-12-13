@@ -4940,8 +4940,6 @@ class CompactionMixin:
 
     def _leaf_can_be_stored(self, leaf: _LeafState, chunk, dependents: set[int]) -> bool:
         """Ask before a call what the publication asks after it."""
-        if self._compress_binding_changed():
-            return False
         (_, _, _, sources, consumed), rematched = self._matched_leaf_consumption(leaf, chunk, dependents)
         return bool(consumed) and not (rematched and not sources) and not self._leaf_leaves_a_gap(leaf, consumed)
 
@@ -5447,7 +5445,7 @@ class CompactionMixin:
             self._store_complete_hole = None  # Refs #2815: this leaf's diagnostic, including nested escape walks.
             self._store_complete_escaped = []
             self._store_complete_order = {}  # #2007: also when identity anchoring is off (a stale id() could recur)
-            self._store_complete_larger = False
+            self._store_complete_larger = False  # #3081: a row went in that only the larger limit allows
             if uid_recognition_enabled(self):
                 self._store_complete_substitutes = {}
             leaf.anchored_input = self._identity_anchor_summary_input(

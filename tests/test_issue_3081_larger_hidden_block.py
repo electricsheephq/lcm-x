@@ -587,6 +587,20 @@ def test_an_unanswered_result_behind_the_larger_limit_gives_the_usual_choice(mak
     assert not escalation.larger_input_paused_until
 
 
+def test_a_result_that_only_the_larger_limit_allows_is_sent_whole(make_engine):
+    """The hidden part ends with a tool call whose results cross the usual size: nothing behind them says so."""
+    make, prompts = make_engine
+    engine = make()
+    rows = _rows(60)
+    rows[20].update(role="assistant", tool_calls=[
+        {"id": "call", "type": "function", "function": {"name": "read", "arguments": "{}"}}])
+    rows[21] = {**_rows(1, size=10_000)[0], "role": "tool", "tool_call_id": "call", "message_uid": "row-21"}
+    host, ids = _seed(engine, rows, hidden=22)
+    _compress(engine, host)
+    assert _sources(engine) == [ids[:22]]
+    assert all(row["content"] in prompts.call_args.args[0] for row in rows[:22])
+
+
 def test_one_message_above_the_larger_limit_is_chosen_once(make_engine, monkeypatch):
     """The first message always goes in, whatever its size: that is the usual choice, not a larger one."""
     make, prompts = make_engine
@@ -597,12 +611,15 @@ def test_one_message_above_the_larger_limit_is_chosen_once(make_engine, monkeypa
         choose = Mock(wraps=engine._identity_anchor_summary_input)
         monkeypatch.setattr(engine, "_identity_anchor_summary_input", choose)
         rows = _rows(150)
-        rows[0]["content"] = _rows(1, size=90_000)[0]["content"]
+        first = 80 if pace else 24  # what the pass before it takes
+        rows[first]["content"] = _rows(1, size=90_000)[0]["content"]
         host, ids = _seed(engine, rows, hidden=115)
-        prompts.reset_mock()
         _compress(engine, host)
-        assert _sources(engine) == [ids[:1]] and choose.call_count == 1
-        observed.append(prompts.call_args.args[0])
+        engine.note_turn_complete()
+        choose.reset_mock()
+        _compress(engine, host)
+        assert _sources(engine) == [ids[:first], ids[first:first + 1]] and choose.call_count == 1
+        observed.append(prompts.call_args.args[0].replace("BEGIN-0080", "BEGIN-0024").replace("END-0080", "END-0024"))
     assert observed[0] == observed[1]
     assert not escalation.larger_input_paused_until
 

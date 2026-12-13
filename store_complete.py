@@ -650,7 +650,6 @@ class StoreCompleteMixin:
                          if sid > frontier and (calls([m]) & cross or results([m]) & cross)), default=None)
 
         out, used, excluded, dependent, index = [], 0, [], False, 0
-        self._store_complete_larger = False  # #3081: this walk took a row in that only ``hidden_budget`` allows
         group: list = []  # the open tool group: [call ids, its index in out, used before it, answered ids]
         has_shown = False
 

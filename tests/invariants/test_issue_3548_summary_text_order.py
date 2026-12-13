@@ -220,9 +220,10 @@ def test_shorter_second_try_is_asked_first_too(tmp_path, monkeypatch, lines):  #
         engine.shutdown()
 
 
-def test_no_shorter_try_after_the_chat_has_changed(tmp_path, monkeypatch):
+@pytest.mark.parametrize("mode", ["shadow", "on", "off"])
+def test_no_shorter_try_after_the_chat_has_changed(tmp_path, monkeypatch, mode):
     """A shorter try builds its text anew and writes large results to files under the chat of the moment (#3081)."""
-    monkeypatch.setenv("LCM_HOST_MESSAGE_UID", "shadow")
+    monkeypatch.setenv("LCM_HOST_MESSAGE_UID", mode)
     engine, head, waiting, _late = _chat(tmp_path, words=160)
     asked = []
 
