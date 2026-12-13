@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import threading
+from dataclasses import replace
 
 import pytest
 
@@ -146,19 +147,40 @@ def test_content_form_same_as_turn_or_inline_json(engine, role, form, large):
         assert _serialize(engine, rows, saved=True) == _serialize(engine, _host(role, inline))
         assert "first words" in inline and "last words" in inline
         assert inline in _serialize(engine, rows, saved=True)[0]
+    elif large and role != "tool" and form == "sorted":
+        with pytest.raises(LeafPrepUnavailable, match="media payload has unknown content form"):
+            _serialize(engine, rows, saved=True, budget=200_000)
+    elif large and role == "user" and form in {"text", "parts"}:
+        placeholder = rows[-1]["content"]
+        assert placeholder.startswith("[Externalized payload: kind=raw_payload;")
+        assert _serialize(engine, rows, saved=True) == _serialize(engine, _host(role, placeholder))
     else:
         assert _serialize(engine, rows, saved=True, budget=200_000) == _serialize(engine, host, budget=200_000)
 
 
 @pytest.mark.parametrize("role", ROLES)
-def test_legacy_file_without_form_is_read_as_text(engine, role):
+def test_legacy_picture_file_without_form(engine, role):
     pasted = _form_value("sorted", True)
     host = _host(role, pasted)
     engine.ingest(host)
     rows = _stored(engine)
     path, = _payload_files(engine)
     assert "structured" not in json.loads(path.read_bytes())
-    assert _serialize(engine, rows, saved=True) == _serialize(engine, host)
+    if role == "tool":
+        assert _serialize(engine, rows, saved=True) == _serialize(engine, host)
+    else:
+        with pytest.raises(LeafPrepUnavailable, match="media payload has unknown content form"):
+            _serialize(engine, rows, saved=True)
+
+
+def test_legacy_media_object_without_form_is_deferred(engine):
+    engine.ingest(_host("user", _form_value("envelope", True)))
+    path, = _payload_files(engine)
+    payload = json.loads(path.read_bytes())
+    assert payload.pop("structured") is True
+    path.write_text(json.dumps(payload))
+    with pytest.raises(LeafPrepUnavailable, match="media payload has unknown content form"):
+        _serialize(engine, _stored(engine), saved=True)
 
 
 @pytest.mark.parametrize("role", ROLES)
@@ -189,9 +211,14 @@ def test_reusing_identical_json_keeps_one_file_and_the_text(engine, role, list_f
     if not list_first:
         assert path.stat().st_mtime_ns == mtime
     assert json.loads(path.read_bytes())["content"] == pasted
-    assert _serialize(engine, before, saved=True) == _serialize(engine, _host(role, pasted))
     pasted_turn = [*next_turn[:-1], {**next_turn[-1], "content": pasted}]
-    assert _serialize(engine, after[-len(host):], saved=True) == _serialize(engine, pasted_turn[-len(host):])
+    if role == "tool":
+        assert _serialize(engine, before, saved=True) == _serialize(engine, _host(role, pasted))
+        assert _serialize(engine, after[-len(host):], saved=True) == _serialize(engine, pasted_turn[-len(host):])
+    else:
+        for rows in (before, after[-len(host):]):
+            with pytest.raises(LeafPrepUnavailable, match="media payload has unknown content form"):
+                _serialize(engine, rows, saved=True)
 
 
 def test_restart_replays_same_list_and_keeps_note(engine):
@@ -317,6 +344,27 @@ def test_foreign_payload_is_literal(engine, call, session):
     engine.ingest(host)
     turn = _serialize(engine, host)
     assert f"[TOOL RESULT c0]: {placeholder}" in turn[0] and "[preview:" not in turn[0]
+    assert _serialize(engine, _stored(engine), saved=True) == turn
+
+
+@pytest.mark.parametrize("mismatch", ["session", "role", "tool_call"])
+def test_noted_payload_requires_matching_owner(engine, mismatch):
+    picture = _form_value("picture", True)
+    owner_role = "tool" if mismatch == "tool_call" else ("assistant" if mismatch == "role" else "user")
+    owner_session = "foreign" if mismatch == "session" else "S"
+    payload = maybe_externalize_payload(
+        message_content.normalize_content_value(picture),
+        kind="tool_result" if owner_role == "tool" else "media_payload",
+        role=owner_role, session_id=owner_session, tool_call_id="other" if owner_role == "tool" else "",
+        config=engine._config, hermes_home=engine._hermes_home, structured=True,
+    )
+    assert load_externalized_payload(
+        extract_externalized_ref(payload["placeholder"]), config=engine._config, hermes_home=engine._hermes_home,
+    )["structured"] is True
+    host = _host("tool" if owner_role == "tool" else "user", payload["placeholder"])
+    engine.ingest(host)
+    turn = _serialize(engine, host)
+    assert payload["placeholder"] in turn[0]
     assert _serialize(engine, _stored(engine), saved=True) == turn
 
 
@@ -705,6 +753,117 @@ def test_worker_stops_at_missing_file_and_turn_finishes(worker_engine, monkeypat
     assert any(row["store_id"] in sources for sources in _leaf_sources(engine))
 
 
+@pytest.mark.parametrize("role", ["user", "assistant"])
+@pytest.mark.parametrize("form", ["legacy", "noted", "pasted", "list_then_pasted", "pasted_then_list"])
+def test_worker_defers_unknown_media_to_turn(worker_engine, tmp_path, monkeypatch, role, form):
+    engine = worker_engine
+    view, prompts = _worker_case(monkeypatch, {})
+    caption = "The lighthouse still signals after midnight"
+    closing = "The keeper checks the lens each morning"
+    picture = _picture(caption, IMAGE_BYTES)
+    if form in {"legacy", "noted"}:
+        picture[1] = {"type": "image", "source": {"type": "base64", "data": IMAGE_BYTES}}
+    picture.append({"type": "text", "text": closing})
+    pasted = message_content.normalize_content_value(picture)
+    first = 13 if role == "user" else 14
+    view[first]["content"] = pasted if form.startswith("pasted") else picture
+    indices = [first]
+    if "then" in form:
+        indices.append(first + 3)
+        view[indices[-1]]["content"] = pasted if form == "list_then_pasted" else picture
+    engine.ingest(view)
+    rows = _stored(engine)
+    targets = {rows[i]["store_id"] for i in indices}
+    assert all(rows[i]["content"].startswith("[Externalized payload: kind=media_payload;") for i in indices)
+    path, = _payload_files(engine)
+    payload = json.loads(path.read_bytes())
+    if form == "legacy":
+        assert payload.pop("structured") is True
+        path.write_text(json.dumps(payload))
+    assert payload.get("structured") is (True if form == "noted" else None)
+
+    measured = []
+    count = leaf_prep.count_message_tokens
+
+    def measure(message):
+        content = message.get("content")
+        if isinstance(content, str) and IMAGE_BYTES in content:
+            measured.append(content)
+        return count(message)
+
+    monkeypatch.setattr(leaf_prep, "count_message_tokens", measure)
+    _turn_end(engine, view, tokens_now=50_000)
+    prepared = leaf_prep.ready_chain(engine._store.db_path, "conv", _frontier(engine))
+    covered = {row_id for leaf in prepared for row_id in leaf.covered_store_ids}
+    assert covered and not measured
+    assert all(thread == "lcm-leaf-prep" and "xY4z" not in prompt for thread, prompt in prompts)
+    if form == "noted":
+        assert targets <= covered
+        assert any(caption in prompt and closing in prompt for _, prompt in prompts)
+    else:
+        assert max(covered) < min(targets)
+
+    engine.compress(view, current_tokens=50_000)
+    sources = _leaf_sources(engine)
+    assert targets <= {row_id for source in sources for row_id in source}
+    if form != "noted":
+        foreground = [prompt for thread, prompt in prompts if thread != "lcm-leaf-prep"]
+        assert sum(prompt.count(caption) for prompt in foreground) == len(indices)
+        assert sum(prompt.count(closing) for prompt in foreground) == len(indices)
+        baseline = LCMEngine(
+            config=replace(engine._config, database_path=str(tmp_path / "foreground.db"),
+                           background_leaf_prep_enabled=False),
+            hermes_home=str(tmp_path / "foreground"),
+        )
+        try:
+            baseline_start = len(prompts)
+            baseline.on_session_start("S", platform="telegram", context_length=60_000, conversation_id="conv")
+            _turn_end(baseline, view, tokens_now=50_000)
+            baseline.compress(view, current_tokens=50_000)
+            baseline_sources = _leaf_sources(baseline)
+            assert targets <= {row_id for source in baseline_sources for row_id in source}
+            assert sources[:len(baseline_sources)] == baseline_sources
+            baseline_prompts = [prompt for _, prompt in prompts[baseline_start:]]
+            assert [prompt for prompt in foreground if caption in prompt] == [
+                prompt for prompt in baseline_prompts if caption in prompt
+            ]
+        finally:
+            baseline.shutdown()
+
+
+@pytest.mark.parametrize("role", ["user", "assistant"])
+def test_worker_raw_text_matches_compress_input(worker_engine, monkeypatch, role):
+    engine = worker_engine
+    view, _ = _worker_case(monkeypatch, {})
+    raw = "".join(f"raw-line-{i:04d} records a distinct observation.\n" for i in range(2_300))
+    assert len(raw) > 100_000
+    view[1:1] = [{"role": "user", "content": "Review the long report." + PAD},
+                 {"role": "assistant", "content": "The report has been reviewed."}]
+    index = 1 if role == "user" else 2
+    view[index]["content"] = raw
+    engine._config.leaf_chunk_tokens = 8_000
+    engine.ingest(view)
+    placeholder = _stored(engine)[index]["content"]
+    assert placeholder.startswith("[Externalized payload: kind=raw_payload;")
+    expected = raw if role == "assistant" else placeholder
+    inputs = {False: set(), True: set()}
+    serialize = engine_module._serialize_leaf_input
+
+    def capture(messages, **kwargs):
+        for message in messages:
+            content = message.get("content")
+            if message["role"] == role and isinstance(content, str) and "raw-line-0000" in content:
+                inputs[kwargs.get("externalize_write", True)].add(content)
+        return serialize(messages, **kwargs)
+
+    monkeypatch.setattr(engine_module, "_serialize_leaf_input", capture)
+    _turn_end(engine, view, tokens_now=50_000)
+    engine._config.background_leaf_prep_enabled = False  # exercise the actual foreground serializer
+    engine.compress(view, current_tokens=50_000)
+    assert inputs[True] == {expected}
+    assert inputs[False] == inputs[True]
+
+
 def test_worker_previews_are_promoted_without_turn_call(worker_engine, monkeypatch):
     engine = worker_engine
     view, prompts = _worker_case(monkeypatch, {0: _large(0), 1: _large(1), 2: _picture("large landscape", IMAGE_BYTES)})
@@ -793,7 +952,7 @@ def test_turn_media_placeholder_is_literal(engine):
     assert _serialize(engine, [{"role": "user", "content": placeholder}]) == (f"[USER]: {placeholder}", False)
 
 
-def test_raw_payload_stays_literal_even_without_file(engine):
+def test_user_raw_payload_stays_literal_with_or_without_file(engine):
     raw = "ordinary text " * 1_000
     payload = maybe_externalize_payload(raw, role="user", session_id="S",
                                         config=engine._config, hermes_home=engine._hermes_home)
@@ -801,7 +960,7 @@ def test_raw_payload_stays_literal_even_without_file(engine):
     rows = _stored(engine)
     placeholder = rows[0]["content"]
     assert placeholder.startswith("[Externalized payload: kind=raw_payload;")
-    assert _serialize(engine, rows, saved=True) == (f"[USER]: {raw}", False)
+    assert _serialize(engine, rows, saved=True) == (f"[USER]: {placeholder}", False)
     _remove_payload_file(engine, rows[0])
     assert _serialize(engine, rows, saved=True) == (f"[USER]: {placeholder}", False)
 
