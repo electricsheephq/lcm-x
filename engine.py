@@ -5128,6 +5128,13 @@ class LCMEngine(
             self._log_session_filter_diagnostics()
             return
 
+        if streak := getattr(self, "_recovery_streak", None):
+            # Raw rows stay in the parent. The next attempt checks the new segment.
+            self._recovery_streak = (
+                (conversation_id, 0, *streak[2:])
+                if source_session_id == previous_session_id and conversation_id == streak[0]
+                and self._recovery_store_mark() == streak[1] else None
+            )
         self._apply_session_start_metadata(session_id, kwargs)
         self._bind_lifecycle_state(session_id, conversation_id=conversation_id)
         if session_id != previous_session_id:
@@ -5668,6 +5675,9 @@ class LCMEngine(
                 previous_session_id,
             )
             return
+        if boundary_reason != "compression" or (
+                kwargs.get("conversation_id") and kwargs["conversation_id"] != self._conversation_id):
+            self._recovery_streak = None  # #3448: a helper chat's start, above, leaves the count alone
         start_platform = str(kwargs.get("platform") or "")
         side_channel_rebind = self._session_id_matches_lcm_bypass_filters(
             session_id,
