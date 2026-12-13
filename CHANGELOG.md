@@ -8,6 +8,63 @@ including the `v1.0.0-beta.*` prereleases, have none. GitHub Releases are publis
 
 - Fix: Ollama embeddings default to `http://127.0.0.1:11434` to avoid IPv6 connection delays on Windows (#2126, PR #2162 by @phatloi0010).
 
+## v0.31.5 (more summary-head stall shapes compact again)
+A patch release on v0.31.4.
+- Two more summary-head shapes of the #3248 stall pass its skip, so a session stalled in one of them compacts
+  again (Refs #3360; #3423). Known issues that stay: heads with the host's uid matching off or unavailable (#3360), and
+  a head led by an objective whose proof is not exactly one plain stored row (#3437).
+- A pass that publishes no leaf after a skipped summary head returns the cleaned replay, not the host's raw list
+  (Refs #3382; #3423).
+
+## v0.31.4 (the plugin manifest lists every hook)
+
+A patch release on v0.31.3 that changes no code: one line of `plugin.yaml`, so that the Hermes plugin catalog can list
+the v0.31.x line.
+
+- Fix: plugin.yaml declares the `post_api_request` hook that the turn-start defer gate registers, so the manifest lists
+  every hook the plugin can register. Hermes reads `provides_hooks` only in its catalog code, so nothing changes at run
+  time (Refs #3407; #3408).
+
+## v0.31.3 (a session stalled after a re-bind compacts again)
+
+A patch release on v0.31.2 with one fix, on the default compaction path.
+
+- Fix: a session whose view starts with a one-row summary head that the store verifies but cannot trace to raw rows no
+  longer stops compacting for good after a re-bind. A pass refused with `selected leaf chunk lacks raw store lineage`
+  steps past such a head, only when its stored bytes verify, its sources belong to this conversation (or to the session
+  before its bind) and lie behind the compaction frontier, and its binding is durable; it builds its leaf from the rows
+  behind it. Nothing stored changes, and each step is logged at INFO (Refs #3248; #3355).
+
+## v0.31.2 (no summary of rows still in view, and cloud providers embed message chunks by themselves)
+
+A patch release on v0.31.1. The #1162 change is on the default prompt-assembly path. Automatic chunk embedding changes
+only installs whose cloud embedding provider has both a summary and a chunk profile registered. The merge-preparation
+changes act only with background preparation on, which stays off by default.
+
+- Fix: a compaction pass no longer adds a summary whose source rows are all still in view; such a summary covered nothing
+  the prompt was missing, so the prompt grew. It is left out while every source is visible (Refs #1162; #3233).
+- Changed: with a cloud embedding provider that has a summary and a chunk profile registered, message chunks are embedded
+  automatically and catch up in bounded passes after session bind, leaf publication and turn completion
+  (`LCM_EMBEDDING_AUTO_CATCHUP_ENABLED=false` restores manual chunk indexing). An install without a registered chunk
+  profile does not change until the one-step setup registers one (Refs #2898, #2724; #3257).
+- Fix: Voyage chunk requests respect the 32,000-token document limit, and a request rejected with HTTP 400 is retried in
+  smaller pieces so the other chunks are still embedded (Refs #3232; #3235).
+- New: manual Voyage chunk backfill can fill requests fuller with `LCM_EMBEDDING_REQUEST_FILL` (default 0, off), with a
+  fall-back to default batches after a rate limit (Refs #3029; #3243).
+- New: with background preparation on, summary merges can be prepared between turns and published without a foreground
+  model call, behind `LCM_BACKGROUND_MERGE_PREP_ENABLED` (off by default); with it on, a pass publishes its prepared
+  leaves, then its prepared merges, before it chooses its order (Refs #3239, #3240; #3245, #3246, #3247).
+- Changed: a refused prepared leaf logs counts-only detail on its unmapped host rows (Refs #3241; #3244).
+- Fix: when an all-terms keyword search (`lcm_grep`, full text) finds nothing, its any-term retry now also runs for a
+  question with prose in parentheses (#3261), and ranks by relevance unless the caller asked for an order (Refs #3265;
+  #3266).
+- Fix: with `LCM_HOST_MESSAGE_UID=on`, an empty compression child keeps the parent rows its UID prefix skips, so later
+  compaction can still reach them. This applies to children created from this release on; rows of older children stay
+  stored in the parent session (Refs #3299; #3301).
+- Fix: an empty compression child never rewrites another conversation's carry proof (Refs #3325; #3326).
+- Fix: a forced pass keeps the summary head and the original user turn when the host's carrier is a known head copy
+  (Refs #3309; #3311), and a carrier is kept unless its original and its head are both represented (Refs #3328; #3329).
+
 ## v0.31.1 (no stall after a large escape, skipped rows covered before compaction moves on, a reset for a stuck window, and prepared leaves that match more often)
 
 A patch release on v0.31.0. The #2819 fix, the #1250 skipped-rows fix and the refusal record behind the stuck-window

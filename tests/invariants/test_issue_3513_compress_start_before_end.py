@@ -1,11 +1,14 @@
 """I1: the gateway's /compress announces the compacted list before it ends the loaded agent's session (#3513)."""
 
 from collections import Counter
+from contextlib import closing
 import copy
 import sqlite3
+import time
 
 import pytest
 
+from hermes_lcm import db_bootstrap, engine as engine_module
 from tests.test_issue_3506_cold_compress import (  # noqa: F401
     SESSION, assert_summary, force, make, rows, start, turns,
 )
@@ -58,7 +61,7 @@ def stored(engine):
 @pytest.mark.parametrize("typed", ["", " ", "\n"], ids=["plain", "space", "newline"])
 @pytest.mark.parametrize("order", ["gateway", "automatic"])
 @pytest.mark.parametrize("rotated", [False, True], ids=["in-place", "rotated"])
-def test_each_message_is_stored_once(make, rotated, order, typed):  # noqa: F811
+def test_each_message_is_stored_once(make, caplog, rotated, order, typed):  # noqa: F811
     """One question that was typed with a space at its end was enough to store all earlier replies again."""
     targets = ("s2", "s3") if rotated else (SESSION, SESSION)
     sent, view, session = [], [], SESSION
@@ -67,7 +70,11 @@ def test_each_message_is_stored_once(make, rotated, order, typed):  # noqa: F811
     for number, target in enumerate(targets):
         new = trimmed_turns(12, f"part-{number}", 1_700_000_000 + 100_000 * number)
         view, sent = chat(engine, view, new, typed), [*sent, *new]
-        view = compress(engine, view, session, target, order)
+        caplog.clear()
+        with caplog.at_level("INFO"):
+            view = compress(engine, view, session, target, order)
+        if order == "gateway" and not rotated:
+            assert "as a compaction commit" in caplog.text
         assert stored(engine) == Counter(row["content"] for row in sent), "after /compress"
         engine.shutdown()  # Hermes drops the agent; the next turn builds one
         engine, session = make(), target
@@ -155,6 +162,61 @@ def test_an_end_of_the_same_length_with_another_text_is_stored(make, caplog, cha
         engine.on_session_end(SESSION, copy.deepcopy([*old_list[:-changed_rows], *new]))
     assert "as a compaction commit" not in caplog.text
     assert not {row["content"] for row in new} - set(stored(engine))
+
+
+def test_a_new_message_with_an_old_text_takes_the_ordinary_path(make, caplog):  # noqa: F811
+    """Same length, same texts, but the last reply is another message: it has its own id and its own time."""
+    engine = make()
+    start(engine, context_length=128_000)
+    view = chat(engine, [], trimmed_turns(12, "first", 1_700_000_000), " ")
+    assert_summary(force(engine, copy.deepcopy(view)))
+    start(engine, boundary_reason="compression", old_session_id=SESSION)
+    old_list, before = held_by_the_agent(view), stored(engine)
+    new = {**old_list[-1], "timestamp": 1_700_090_000, "message_uid": "new-reply"}
+    with caplog.at_level("INFO"):
+        engine.on_session_end(SESSION, copy.deepcopy([*old_list[:-1], new]))
+    assert "as a compaction commit" not in caplog.text
+    assert stored(engine)[new["content"].strip()] == before[new["content"].strip()] + 1
+
+
+def test_a_reply_saved_after_compress_is_still_the_old_one(make, caplog):  # noqa: F811
+    """Hermes writes a message's id and time into it when it saves it: that does not make it a new message."""
+    engine = make()
+    start(engine, context_length=128_000)
+    view = chat(engine, [], trimmed_turns(12, "first", 1_700_000_000), " ")
+    unsaved = {key: value for key, value in view[-1].items() if key not in ("timestamp", "message_uid")}
+    assert_summary(force(engine, copy.deepcopy([*view[:-1], unsaved])))
+    start(engine, boundary_reason="compression", old_session_id=SESSION)
+    before = stored(engine)
+    with caplog.at_level("INFO"):
+        engine.on_session_end(SESSION, held_by_the_agent(view))
+    assert "as a compaction commit" in caplog.text
+    assert stored(engine) == before
+
+
+def test_a_locked_binding_read_uses_the_bounded_end_and_saves_sidecars(make, monkeypatch):  # noqa: F811
+    # A rollback journal lets the writer block the binding SELECT itself.
+    monkeypatch.setattr(db_bootstrap, "_execute_wal_conversion_with_lock_retry", lambda conn: None)
+    engine, old_list = continued(make)
+    monkeypatch.setattr(engine_module, "_SESSION_END_BUSY_TIMEOUT_MS", 10)
+    block = "[OUT-OF-BAND USER MESSAGE]\nSynthetic steer\n[/OUT-OF-BAND USER MESSAGE]"
+    old_list[0]["api_content"] = block
+    before = stored(engine)
+    # Keep the failing run short while leaving the unbounded read above the test's limit.
+    lifecycle = engine._lifecycle.connection
+    lifecycle.execute("PRAGMA busy_timeout=1200")
+    with closing(sqlite3.connect(engine._store.db_path, timeout=0, isolation_level=None)) as writer:
+        writer.execute("BEGIN EXCLUSIVE")
+        started = time.monotonic()
+        engine.on_session_end(SESSION, old_list)
+        elapsed = time.monotonic() - started
+
+    assert elapsed < engine_module._SESSION_END_BUSY_TIMEOUT_MS / 1000 + 1
+    assert lifecycle.execute("PRAGMA busy_timeout").fetchone()[0] == 1200
+    engine._retry_session_end_tails()
+    sidecars = engine._store.get_session_messages(f"lcm-sidecar:{SESSION}")
+    assert [row["content"] for row in sidecars] == [block]
+    assert stored(engine) == before + Counter([block])
 
 
 def adopt(engine, child, handle_kw="session_db"):

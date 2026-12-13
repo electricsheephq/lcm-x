@@ -22,3 +22,4 @@ tests/invariants/test_portA_mode_unset_identity.py  # Needs PORTA_MAIN_REF / POR
 tests/test_real_host_cold_compress.py  # Needs a real Hermes with the gateway's cold plugin engine route; real-host.yml runs it, and its pinned hosts skip it because they are older. Run by hand on v0.23.6 and v1.0.2, with results in the PR (#3509).
 tests/test_real_host_persistence_handle.py  # Needs a real Hermes; real-host.yml runs it, and its pinned hosts check only the old handle because they are older. Run by hand on v0.23.6 and v1.0.2, which hand over the new one.
 tests/test_real_host_interrupted_commit.py  # Needs a real Hermes that gives message ids; real-host.yml runs it, and its pinned hosts skip it because they are older (#3006).
+tests/test_real_host_recovery_attempts.py  # Needs a real Hermes; real-host.yml runs it. Run by hand on v0.23.6 and v1.0.2, with results in the PR of #3448.
