@@ -143,8 +143,9 @@ gateway next to Desktop, a terminal chat or a backfill, the store can be damaged
   own program the full path, for example
   `sqlite3 -readonly ~/.hermes/lcm.db ".backup copy.db"`. Keep `-readonly`: without
   it, a wrong path makes an empty store and reports success. This command copies
-  only `lcm.db`. If there is an `lcm.db.records` file beside it, stop Hermes and
-  copy the two files together: they belong to each other.
+  only `lcm.db`. If there is an `lcm.db.records` file beside it, stop Hermes first
+  and copy that file with the same command too, as `copy.db.records`: the two
+  belong to each other.
 - **Maintenance from a second process,** for example a chunk backfill: first stop
   every Hermes process that uses the store, not only the gateway.
 - **`@folder:`, `@file:` and the file browser:** from LCM-X v0.32.1 on, the
