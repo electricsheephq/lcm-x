@@ -401,6 +401,30 @@ class HostUidShadowMixin:
             logger.debug("LCM host UID recognition unavailable", exc_info=True)
             return {}
 
+    def _host_uid_known_rows(self, messages, identities, indexes) -> set:
+        """#1674, last look before the write, in the default ``shadow`` mode too: the rows about to be stored whose
+        host id is already bound to a stored row with the same bytes. The host keeps a message's id when it writes
+        the row anew with another time. A fault stores the rows, as before."""
+        try:
+            if host_message_uid_mode() != "shadow":
+                return set()
+            wanted = {uid for idx in indexes if _valid_uid(uid := messages[idx].get("message_uid"))}
+            if not wanted or (lineage := self._host_uid_lineage_key()[0]) is None or not self._store.host_uid_bindings_for(
+                    lineage, wanted):
+                return set()
+            token = _UID_RECOGNITION.set((self._uid_recognition_binding(), self._uid_recognition_allowed()))
+            try:
+                resolved = self._host_uid_resolve(messages, identities, reowned=self._reowned_receipt_store_ids())
+            finally:
+                _UID_RECOGNITION.reset(token)
+            known = {idx for idx in indexes if resolved.get(idx) is not None}
+            if known:
+                logger.info("LCM host-uid: %d rows are known by their host id and not stored again", len(known))
+            return known
+        except Exception:
+            logger.debug("LCM host UID look before the write unavailable", exc_info=True)
+            return set()
+
     def _host_uid_capture(self, messages, identity_messages, start: int, cursor: int, plan, tool_segment,
                           session_id=None, *, store=None):
         """Read the uids off the HOST dicts after #436 decided and before the INSERT drops unknown keys."""
