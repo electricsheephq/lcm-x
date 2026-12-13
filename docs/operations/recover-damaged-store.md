@@ -27,7 +27,8 @@ Now choose one of the two ways.
 ## 2a. With a recent backup
 
 This is the safest way. `/lcm backup` writes to `backups/lcm/` in your Hermes folder. (If your store is in another folder,
-give `cp` the full path.) Copy the newest file back and check it. The second command must print `ok`:
+give `cp` the full path. If it has another name, the names of its backups start with that one.) Copy the newest file back
+and check it. The second command must print `ok`:
 
 ```bash
 cp backups/lcm/lcm-YYYYMMDD_HHMMSS.sqlite3 lcm.db
