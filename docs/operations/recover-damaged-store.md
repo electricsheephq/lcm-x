@@ -9,6 +9,10 @@ Hermes with `LCM_ENABLE_SLASH_COMMAND=true`.
 rebuilds the index. Wait a few minutes and look again: part of the index is rebuilt in the background. You need this page
 only if the doctor still reports the error then.
 
+**Does only `/lcm backup` say `file is not a database`?** Then a second file, `lcm.db.records`, is damaged. Very few stores
+have it. Stop Hermes, move the files whose names start with `lcm.db.records` to another folder, and start Hermes again.
+Your messages are in `lcm.db`.
+
 Hermes keeps its own history in `state.db`. That is another file, and a damaged LCM-X store does not touch it.
 
 ## 1. Stop Hermes and put the damaged files aside
