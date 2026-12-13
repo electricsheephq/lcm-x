@@ -12,6 +12,7 @@ from hermes_lcm.config import LCMConfig
 from hermes_lcm.dag import SummaryDAG, SummaryNode
 from hermes_lcm.engine import LCMEngine
 from hermes_lcm.lifecycle_state import LifecycleStateStore
+from hermes_lcm.rollup_builder import build_day
 from hermes_lcm.rollup_store import RollupStore
 from hermes_lcm.store import MessageStore
 from hermes_lcm.tools import lcm_expand, lcm_recent
@@ -294,18 +295,33 @@ def test_total_fits_at_cap_without_note(complete_recent_parts, monkeypatch):
     assert len(_extra_ids(result)) == 11
 
 
-def test_adaptive_recent_uses_eight_inline_leads_without_exhausting_budget(tmp_path):
+@pytest.mark.parametrize("rollup", [None, "model", "extract"], ids=["absent", "ready-model", "ready-extract"])
+def test_adaptive_recent_uses_eight_inline_leads_without_exhausting_budget(tmp_path, monkeypatch, rollup):
     engine = LCMEngine(config=LCMConfig(
         database_path=str(tmp_path / "adaptive-recent.db"),
         adaptive_retrieval_enabled=True,
         embeddings_enabled=False,
     ))
+    monkeypatch.setattr(engine, "_schedule_rollup_maintenance", lambda *args, **kwargs: None)
+    monkeypatch.setattr(recent, "monotonic", lambda: 0.0)
     try:
         engine.on_session_start("recent-session", conversation_id="recent-conversation")
         ids = [
             _add_leaf(engine, DAY + timedelta(minutes=minute), f"zindle {minute}")
             for minute in range(40)
         ]
+        if rollup:
+            def summarize(text, **kwargs):
+                return ("Zindle notes", 1) if rollup == "model" else (text, 3)
+
+            store = RollupStore(engine._dag.db_path)
+            try:
+                row = build_day(
+                    store, engine._dag, engine._config, engine.current_session_id, DAY.date(), summarizer=summarize,
+                )
+                assert row["status"] == "ready"
+            finally:
+                store.close()
         started = json.loads(engine.handle_tool_call("lcm_retrieve", {
             "action": "start",
             "question": "What did I record?",

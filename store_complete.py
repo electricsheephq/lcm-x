@@ -842,6 +842,11 @@ class StoreCompleteMixin:
                     answered.difference_update(opens)
             return pending
 
+        def sourced(leaf) -> bool:
+            return any(ids_of(m, ids) for m, ids in leaf)
+
+        if self._store_complete_blocked and not sourced(out):
+            out = []  # rows without a stored source cover nothing: the ways out below are for this leaf too
         hole_stop = None  # #1998: (hole, taken rows not emitted) of the cut that empties the leaf
         before_pending = None
         while out:
@@ -886,7 +891,8 @@ class StoreCompleteMixin:
                 break
             out = out[:cut]
             complete = False
-            if not out:
+            if not sourced(out):
+                out = []
                 self._store_complete_empty_reason = "leaf input cannot form a contiguous stored prefix"
                 hole_stop = (hole, len(taken - accounted))
         if copy_proofs and not any(ids_of(m, ids) for m, ids in out):

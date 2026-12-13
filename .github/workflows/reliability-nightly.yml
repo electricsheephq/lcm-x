@@ -88,7 +88,7 @@ jobs:
 
       - name: Upload results
         if: always()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: reliability-${{ matrix.host }}
           include-hidden-files: true
@@ -105,7 +105,7 @@ jobs:
       # Artifacts cannot be appended to from multiple matrix jobs. Stage these table shards for fan-in.
       - name: Stage tables for comparison
         if: ${{ !cancelled() && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') }}
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: reliability-table-shard-${{ matrix.host }}
           path: |
@@ -142,7 +142,7 @@ jobs:
           python-version: "3.12"
 
       - name: Collect current table shards
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: reliability-table-shard-*
           path: ${{ runner.temp }}/shards
@@ -156,6 +156,12 @@ jobs:
             host=${shard##*reliability-table-shard-}
             mv "$shard" "$RUNNER_TEMP/current/reliability-$host"
           done
+          # A download that finds exactly one artifact puts its files straight into the folder.
+          single=("$RUNNER_TEMP/shards"/*/results.jsonl)
+          if ((${#single[@]})); then
+            host=$(head -n 1 "${single[0]}" | jq -r .host)
+            mv "$RUNNER_TEMP/shards" "$RUNNER_TEMP/current/reliability-$host"
+          fi
 
       - name: Download comparison baselines
         id: baseline
@@ -212,7 +218,7 @@ jobs:
 
       - name: Upload dispatch tables
         if: ${{ !cancelled() && github.event_name == 'workflow_dispatch' }}
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: reliability-tables
           path: ${{ runner.temp }}/current/
@@ -224,7 +230,7 @@ jobs:
           ${{ !cancelled() && github.event_name == 'schedule' &&
               (steps.bootstrap.outcome == 'success' || steps.compare.outputs.status == '0' ||
                steps.compare.outputs.status == '1') }}
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: reliability-tables-pending
           path: ${{ runner.temp }}/current/
@@ -278,11 +284,11 @@ jobs:
     permissions:
       actions: read
     steps:
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: reliability-tables-pending
           path: ${{ runner.temp }}/tables
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: reliability-tables
           path: ${{ runner.temp }}/tables/
