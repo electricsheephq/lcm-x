@@ -193,3 +193,26 @@ def test_the_pages_statements_rebuild_what_the_recovery_leaves_open(tmp_path):
     for table in ("lcm_chunk_meta", "lcm_embedding_meta"):
         assert conn.execute(f"SELECT count(*) FROM {table}").fetchone()[0] == 1
     conn.close()
+
+
+@pytest.mark.parametrize("kind", ["chunk", "embedding"])
+def test_a_lost_vector_table_is_embedded_again(tmp_path, kind):
+    """SQLite names the list first. So an error about the vectors says that the list is there, and the page empties it."""
+    path = _store(tmp_path / "lcm.db", rows=2)
+    vectors = VectorStore(path)
+    vectors.ensure_chunk_schema()
+    vectors.close()
+    line = next(one for one in PAGE.read_text().split(";\n") if one.lstrip().startswith(f"DELETE FROM lcm_{kind}_meta"))
+    conn = sqlite3.connect(path, isolation_level=None)
+    conn.execute(f"DROP TABLE lcm_{kind}_vectors")
+    with pytest.raises(sqlite3.OperationalError, match=f"no such table: lcm_{kind}_vectors"):
+        conn.execute(line)
+    conn.execute(f"DROP TABLE lcm_{kind}_meta")
+    with pytest.raises(sqlite3.OperationalError, match=f"no such table: lcm_{kind}_meta"):
+        conn.execute(line)
+    conn.close()
+    assert f'"DELETE FROM lcm_{kind}_meta;"' in PAGE.read_text()
+    vectors = VectorStore(path)  # the next start makes both tables again
+    vectors.ensure_chunk_schema()
+    assert vectors.connection.execute(f"SELECT count(*) FROM lcm_{kind}_vectors").fetchone()[0] == 0
+    vectors.close()

@@ -73,9 +73,12 @@ SELECT count(*) || ' rows without a table' FROM lost_and_found;
 SQL
 ```
 
-- `no such table` for a name that starts with `lcm_` only means that you do not use that kind of embeddings. For
-  `messages_fts_stem` it means that your store has no second search index; LCM-X makes one when it needs it. For
-  `lost_and_found` it means that nothing more was found.
+- `no such table` is fine for these names. `lcm_chunk_meta` or `lcm_embedding_meta`: you do not use that kind of embeddings.
+  `messages_fts_stem`: your store has no second search index; LCM-X makes one when it needs it. `lost_and_found`: nothing
+  more was found.
+- `no such table` for `lcm_chunk_vectors` or `lcm_embedding_vectors` means that the recovery lost all vectors of that kind.
+  Then empty the list that belongs to them, so that LCM-X embeds these texts again:
+  `sqlite3 recovered.db "DELETE FROM lcm_chunk_meta;"` or `sqlite3 recovered.db "DELETE FROM lcm_embedding_meta;"`.
 - The check must say `ok`.
 - LCM-X numbers its messages. So there should be nearly as many messages as the last number given out. If you have deleted
   sessions, their messages are missing too, and that is fine.
