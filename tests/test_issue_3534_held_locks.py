@@ -187,18 +187,51 @@ def test_a_handle_stays_open_while_another_connection_uses_the_file(tmp_path):
     assert _open_files() <= before
 
 
+def _without_a_deadlock(monkeypatch, function):
+    monkeypatch.setattr(bootstrap, "_file_locks_guard", type(bootstrap._file_locks_guard)())  # stays taken if this fails
+    done = []
+    thread = threading.Thread(target=lambda: done.append(function()), daemon=True)
+    thread.start()
+    thread.join(30)
+    assert done, "the thread waits for itself, or failed"
+    return done[0]
+
+
 def test_a_garbage_collection_can_close_a_store_at_any_moment(tmp_path, monkeypatch):
     store = _open(tmp_path / "lcm.db")
-    monkeypatch.setattr(bootstrap, "_file_locks_guard", type(bootstrap._file_locks_guard)())  # stays taken if this fails
 
     def collect():
         with bootstrap._file_locks_guard:
             store.close()
 
-    thread = threading.Thread(target=collect, daemon=True)
-    thread.start()
-    thread.join(30)
-    assert not thread.is_alive()
+    _without_a_deadlock(monkeypatch, collect)
+    assert store._conn is None
+
+
+@pytest.mark.parametrize("step", [1, 2, 3, 4])
+def test_a_close_while_another_engine_takes_the_locks_takes_nothing_from_it(tmp_path, monkeypatch, step):
+    """The same collection in the middle of ``hold_store_locks``: before and after each of the two locks is set."""
+    path = tmp_path / "lcm.db"
+    old, new, moments = _open(path), MessageStore(path), []
+    set_lock = bootstrap._FileLock.set
+
+    def moment():
+        moments.append(None)
+        if len(moments) == step:
+            old.close()
+
+    def observed(lock, kind):
+        moment()
+        set_lock(lock, kind)
+        moment()
+
+    monkeypatch.setattr(bootstrap._FileLock, "set", observed)
+    _without_a_deadlock(monkeypatch, new.hold_locks)
+    monkeypatch.undo()
+    assert old._conn is None and len(new._file_locks) == 2
+    _read_directly(path)
+    assert _free(path) == NONE
+    new.close()
 
 
 def test_not_outside_wal_mode(tmp_path):
