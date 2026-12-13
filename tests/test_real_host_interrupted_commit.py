@@ -133,6 +133,7 @@ _PROBE = textwrap.dedent(
             # The first message after the summary can stand in the summary's row: then its text counts, not its id.
             seen = uids(resumed) | {row["message_uid"] for row in held if row["content"] and row["content"] in text}
             gone = uids(held) - seen
+            assert gone == uids(held[:covered]) - stays, (len(gone), covered, len(stays))
             left = {row["store_id"] for row, host in zip(engine._store.get_session_messages(sid, limit=10_000), held)
                     if host["message_uid"] in gone}
             shown = {store_id for node in heads for store_id in engine._dag.source_message_ids(int(node), limit=2**63 - 1)}
