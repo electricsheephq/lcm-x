@@ -344,11 +344,11 @@ def stamped_leaf_cost(
     if quote_charges is None:
         quote_charges = {}
 
-    def cost(message, charged=None):
+    def cost(message, charged=None, *, stamp_key=None, base_tokens=None):
         row = message if charged is None else charged
         role = row.get("role", "unknown")
         tool_id = str(row.get("tool_call_id") or "").strip() if role == "tool" else ""
-        stamp = stamps.get(id(message))
+        stamp = stamps.get(id(message) if stamp_key is None else stamp_key)
         if reserve_user_tag and stamp is not None:
             stamp = stamp[:3]
         sender = stamp[3] if tag_origins and stamp is not None and len(stamp) == 4 else None
@@ -366,7 +366,9 @@ def stamped_leaf_cost(
             return tuple(leaf_input_label(role, tool_id, prefix, variant) for variant in variants)
 
         quote_delta, rendered = _row_quote_tokens(row, config, labels, quote_charges)
-        return max(tokens.count_message_tokens(row) + label_tokens + quote_delta, rendered) + extra_label_tokens
+        if base_tokens is None:
+            base_tokens = tokens.count_message_tokens(row)
+        return max(base_tokens + label_tokens + quote_delta, rendered) + extra_label_tokens
 
     return cost
 

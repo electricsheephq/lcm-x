@@ -823,8 +823,8 @@
       "reason": "#2895: head no longer nests the summary prefix: the re-assembled head carries the summary prefix once, not twice; no other outcome changed. R3a: event-span columns written at publication (#3333)"
     },
     "stop-reason-retained-escape": {
-      "outcome_sha": "8c120e5031d2786085658d5773f48b5bdbe7b871f0195d3805b81779c1a76dd8",
-      "reason": "#2895: head no longer nests the summary prefix: the re-assembled head carries the summary prefix once, not twice; no other outcome changed. R3a: event-span columns written at publication (#3333)"
+      "outcome_sha": "1d09d640641fcbcaf7817f6ec028bf02ba68bc8b7b90a5c6a5370e8419981b25",
+      "reason": "#2895: head no longer nests the summary prefix: the re-assembled head carries the summary prefix once, not twice; no other outcome changed. R3a: event-span columns written at publication (#3333); #3006: the second pass read 2,727 characters of messages without a stored row, could not save the summary and only cleaned the list (17 rows to 16). Such a leaf now counts as empty, so the pass takes the shown messages in (#1162) and compacts."
     },
     "stub-first-exit": {
       "outcome_sha": "53a294c5cd980bb9f375840fbd0f627ca0ebc1608c347334088bbb5a864e6bec",

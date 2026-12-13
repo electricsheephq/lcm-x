@@ -3,6 +3,8 @@ import hashlib
 import json
 import sqlite3
 import time
+import types
+import unicodedata
 
 import pytest
 
@@ -238,19 +240,28 @@ def test_long_unmatched_run_cost():
 
 
 @pytest.mark.parametrize("missing,verdict", [(False, "PASS"), (True, "FAIL")])
-def test_long_target_split_cost(missing, verdict):
+def test_long_target_split_cost(missing, verdict, monkeypatch):
     parts = ("x" * 100,) * 1000
     expected = [("user", "prompt"), ("assistant", "".join(parts))]
     if missing:
         expected.append(("assistant", "y" * 100000))
     rows = split_rows(parts)
-    start = time.monotonic()
+    # NFD: one for each target, and one per visited fragment for each possible start. NFC: one per row and per fragment of a
+    # match, and the comparisons of the joined text, which the length check leaves to the starts that fit (#2214).
+    limits = {"NFD": (1 + missing) * (1 + len(parts) * (len(parts) + 1) // 2), "NFC": 3 * len(parts)}
+    calls = {"NFD": 0, "NFC": 0}
+
+    def normalize(form, text):
+        calls[form] += 1
+        assert calls[form] <= limits[form], f"too many {form} calls"  # at once, not after minutes
+        return unicodedata.normalize(form, text)
+
+    monkeypatch.setattr(multiset, "unicodedata", types.SimpleNamespace(normalize=normalize))
     out = multiset.phase_c_score(expected, rows)
-    elapsed = time.monotonic() - start
     assert out["verdict"] == verdict
     assert out["phase_c_split_matches"][0]["split_match"] == list(range(2, 1002))
     assert out["deficit_rows"] == int(missing)
-    assert elapsed < 10, f"phase_c_score took {elapsed:.3f}s"
+    assert calls["NFD"] > 0 < calls["NFC"]
 
 
 def test_two_twelve_fragment_answers_use_distinct_rows():

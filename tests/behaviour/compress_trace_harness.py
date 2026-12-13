@@ -513,6 +513,7 @@ OBSERVED_ATTRIBUTES = (
     "_primary_summary_route",
     "_rebind_after_unadopted_compaction_commit",
     "_record_successful_compaction_telemetry",
+    "_recovery_streak",
     "_refresh_raw_backlog_debt",
     "_remember_generated_ignored_dependent_reply",
     "_replay_occurrences",
@@ -612,7 +613,8 @@ class Canonical:
         if isinstance(value, dict):
             # These keys are Python object identities, not durable store IDs.
             identity_keys = path.endswith(("store_ids_by_message_id", "_compress_occurrences", "_no_progress_public_rows",
-                                           "_store_complete_substitutes"))
+                                           "_store_complete_substitutes")) or (
+                path.endswith("_store_complete_order") and value != {"absent": True})
             return {(f"<message-{i}>" if identity_keys else str(k)): self.value(v, f"{path}.{k}")
                     for i, (k, v) in enumerate(value.items(), 1)}
         if isinstance(value, (list, tuple)):
@@ -884,6 +886,8 @@ def state(engine: Any, canonical: Canonical) -> dict[str, Any]:
         if name == "_store_complete_substitutes" and not config.host_uid_recognition_enabled():
             continue  # Only UID-recognition passes can populate this scratch map.
         if name in THREAD_LOCAL_ATTRIBUTES:
+            continue
+        if name == "_recovery_streak" and not getattr(engine, name, None):
             continue
         value = observed_attribute(engine, name)
         if name == "_stuck_window_reset_enabled" and value is True:
