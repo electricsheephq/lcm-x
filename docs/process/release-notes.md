@@ -81,7 +81,9 @@ exists. The page ends with a **Full Changelog** compare link.
 **Full Changelog**: [vPREV...vX.Y.Z](https://github.com/electricsheephq/lcm-x/compare/vPREV...vX.Y.Z)
 ```
 
-Write the Contributors section before the GA tag exists. Find outside pull requests with
-`git log <previous GA tag>..<passing rc tag> --merges --format=%s | grep -v 'from electricsheephq/'` (for a page
-without an rc, end the range at the commit to be tagged), and outside reporters from the issues those pull requests
-fix. Build that issue list before the notes are written.
+Write the Contributors section before the GA tag exists, from every pull request in
+`git log <previous GA tag>..<passing rc tag> --merges` (for a page without an rc, end the range at the commit to be
+tagged). A branch name is not authorship: `grep -v 'from electricsheephq/'` finds the pull requests from forks, but a
+pull request from an `electricsheephq/` branch can carry an outside contributor's work. Check each pull request's
+author, the authors of its commits and the credit it gives. Take outside reporters from the issues that every pull
+request in the range fixes, not only the outside ones. Build that issue list before the notes are written.

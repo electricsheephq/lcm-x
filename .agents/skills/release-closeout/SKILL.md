@@ -29,8 +29,9 @@ the code owner. A `security` entry or a security reporter's name in the notes al
 On each issue whose fix this rc carries for the first time, comment: "In <rc tag> (PR #N). The release closeout checks
 it after the GA that ships it." Close nothing.
 
-The rc page takes the shape in `docs/process/release-notes.md` too. Check it once the rc is published: both parts in
-order, and the qualification marked pending. Correct the page where it falls short.
+The rc page takes the shape in `docs/process/release-notes.md` too. Check the notes file for it before the tag, and
+the page once the rc is published: both parts in order, and the qualification marked pending. Correct the page where
+it falls short.
 
 ## Before the GA tag: the GA notes
 
@@ -86,7 +87,8 @@ notes pull request before the tag:
    Close the milestone once nothing open remains on it except items left to the code owner.
 4. **Check the published notes.** If a known issue or a Contributors entry is missing, or the page does not have the
    shape in `docs/process/release-notes.md`, the tagged notes file cannot change. Edit only the GitHub release page,
-   and carry the correction into the next release's notes.
+   and carry the correction into the next release's notes. A rerun of the release workflow for that tag writes the
+   tagged file's text back over the page, so after a rerun apply the correction again.
 5. **Read back.**
    - Every issue closed in step 2 shows CLOSED with reason COMPLETED.
    - The milestone is closed and holds no open issue or pull request except items left to the code owner, and every
