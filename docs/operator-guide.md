@@ -675,7 +675,7 @@ Useful environment variables:
 | `LCM_SUMMARY_COVERAGE_LINE` | `false` | Prefix newly published leaf and condensed summaries with time and ID ranges computed from their stored source messages. |
 | `LCM_SUMMARY_TIME_ZONE` | `UTC` | IANA display time zone for stamps, the prompt date and coverage lines. Unknown or unavailable zones fall back to UTC with a config warning. |
 | `LCM_TEMPORAL_ROLLUPS_ENABLED` | `true` | Enable derived UTC day/week/month summary rollups and their maintenance hooks |
-| `LCM_ROLLUP_WINDOWED_READ_ENABLED` | `false` | Reserved for windowed reads by the rollup builder. Has no effect yet. Example: `LCM_ROLLUP_WINDOWED_READ_ENABLED=false`. |
+| `LCM_ROLLUP_WINDOWED_READ_ENABLED` | `false` | Enables paged reads in day, week and month rollup builds. Pages hold 4,096 rows, plus one where needed to detect another page or overflow. The build fails above 65,536 scope or aggregate sources, lineage roots, nodes or edges. Command inspection, recent retrieval and the maintenance existence check still read a rollup's sources in one statement. Off by default. |
 | `LCM_ROLLUP_DAILY_TARGET_TOKENS` | `5000` | Target size for daily rollup summarization |
 | `LCM_ROLLUP_DAILY_MAX_TOKENS` | `15000` | Hard token ceiling for a daily rollup |
 | `LCM_ROLLUP_AGGREGATE_MAX_TOKENS` | `20000` | Hard token ceiling for weekly and monthly rollups |

@@ -32,6 +32,7 @@ _FAILED_ROLLUP_BACKOFF = timedelta(seconds=30)
 _DAY_COVERAGE_GRACE = timedelta(hours=24)
 _ATTEMPT_COOLDOWN = timedelta(hours=1)
 _FRONTIER_WORK_LIMIT = 4_096
+_FRONTIER_TOTAL_LIMIT = 65_536
 _MAINTENANCE_CANDIDATE_WINDOW = 64
 # #669: rollups record circuit results under their own keys, never the live route's.
 _ROLLUP_ROUTE_KEY_PREFIX = "<rollup>:"
@@ -105,7 +106,7 @@ _FAILED_AGGREGATES_SQL = """
 
 
 class RollupWorkLimitExceeded(RuntimeError):
-    """Raised when correctness would require more than one bounded work pass."""
+    """Raised when a canonical rollup read would exceed its work budget."""
 
 
 class _ContinuationSpendGuard:
@@ -179,18 +180,37 @@ def _stable_hash(value: object) -> str:
     return hashlib.sha256(encoded).hexdigest()
 
 
-def _scope_frontier(dag: SummaryDAG, scope: str) -> list[dict[str, object]]:
+def _read_node_pages(
+    connection, sql, params, *, page_size: int, total_limit: int | None = None, label: str = "",
+):
+    """Read ascending node IDs from a caller-owned snapshot."""
+    rows = []
+    after = float("-inf")
+    fetch_limit = page_size if total_limit is None else page_size + 1
+    while True:
+        page = connection.execute(sql, (*params, after, fetch_limit)).fetchall()
+        if total_limit is not None and len(rows) + len(page) > total_limit:
+            raise RollupWorkLimitExceeded(f"{label} exceeds bounded work limit ({total_limit})")
+        rows.extend(page[:page_size])
+        if len(page) < fetch_limit:
+            return rows
+        after = page[page_size - 1][0]
+
+
+def _scope_frontier(
+    dag: SummaryDAG, scope: str, *, page_size: int | None = None, total_limit: int | None = None,
+) -> list[dict[str, object]]:
     """Load a scope frontier without retaining its TEMP-staging snapshot."""
     with dag._db_lock:
         connection = dag.connection
         if connection is None:
             return []
         with _sqlite_savepoint(connection):
-            return _scope_frontier_staged(dag, scope)
+            return _scope_frontier_staged(dag, scope, page_size=page_size, total_limit=total_limit)
 
 
 def _scope_frontier_staged(
-    dag: SummaryDAG, scope: str
+    dag: SummaryDAG, scope: str, *, page_size: int | None = None, total_limit: int | None = None,
 ) -> list[dict[str, object]]:
     """The scope's canonical frontier nodes with normalized interval bounds.
 
@@ -209,15 +229,21 @@ def _scope_frontier_staged(
         connection = dag.connection
         if connection is None:
             return []
-        # Probe without an expression ORDER BY first. The session index can stop
-        # at the sentinel row, so an oversized scope never scans/sorts its corpus.
-        id_rows = connection.execute(
-            "SELECT node_id FROM summary_nodes WHERE session_id = ? LIMIT ?",
-            (scope, _FRONTIER_WORK_LIMIT + 1),
-        ).fetchall()
-        if len(id_rows) > _FRONTIER_WORK_LIMIT:
-            raise RollupWorkLimitExceeded(
-                f"scope frontier exceeds bounded work limit ({_FRONTIER_WORK_LIMIT})"
+        limit = _FRONTIER_WORK_LIMIT if total_limit is None else total_limit
+        if page_size is None:
+            # The session index can stop at the sentinel without sorting.
+            id_rows = connection.execute(
+                "SELECT node_id FROM summary_nodes WHERE session_id = ? LIMIT ?",
+                (scope, limit + 1),
+            ).fetchall()
+            if len(id_rows) > limit:
+                raise RollupWorkLimitExceeded(f"scope frontier exceeds bounded work limit ({limit})")
+        else:
+            id_rows = _read_node_pages(
+                connection,
+                "SELECT node_id FROM summary_nodes WHERE session_id = ? AND node_id > ? "
+                "ORDER BY node_id LIMIT ?",
+                (scope,), page_size=page_size, total_limit=limit, label="scope frontier",
             )
         if not id_rows:
             return []
@@ -232,19 +258,24 @@ def _scope_frontier_staged(
                 "INSERT INTO temp.lcm_scope_frontier_ids(node_id) VALUES(?)",
                 ((int(row[0]),) for row in id_rows),
             )
-            # Any sort below is over a set already proven to contain at most
-            # 4,096 rows. The temp-table join also avoids a dynamic IN-list.
-            rows = connection.execute(
-                """
+            sql = """
                 SELECT node.node_id, node.depth, node.summary, node.source_ids,
                        node.source_type,
                        COALESCE(node.earliest_at, node.created_at) AS earliest_at,
                        COALESCE(node.latest_at, node.created_at) AS latest_at
                 FROM temp.lcm_scope_frontier_ids wanted
                 JOIN summary_nodes node ON node.node_id = wanted.node_id
-                ORDER BY COALESCE(node.latest_at, node.created_at), node.node_id
-                """
-            ).fetchall()
+            """
+            if page_size is None:
+                rows = connection.execute(
+                    sql + "ORDER BY COALESCE(node.latest_at, node.created_at), node.node_id"
+                ).fetchall()
+            else:
+                rows = _read_node_pages(
+                    connection, sql + "WHERE wanted.node_id > ? ORDER BY node.node_id LIMIT ?",
+                    (), page_size=page_size,
+                )
+                rows.sort(key=lambda row: (row[6] is not None, row[6], row[0]))
         finally:
             connection.execute("DELETE FROM temp.lcm_scope_frontier_ids")
 
@@ -289,7 +320,8 @@ def _scope_frontier_staged(
             source_lineage = load_source_lineage(
                 connection,
                 [candidate.node_id for candidate in candidates],
-                limit=_FRONTIER_WORK_LIMIT,
+                limit=limit,
+                **({"page_size": page_size} if page_size is not None else {}),
             )
         except RuntimeError as exc:
             raise RollupWorkLimitExceeded(str(exc)) from exc
@@ -308,7 +340,10 @@ def _scope_frontier_staged(
         return frontier
 
 
-def _daily_sources(dag: SummaryDAG, scope: str, day: date) -> list[dict[str, object]]:
+def _daily_sources(
+    dag: SummaryDAG, scope: str, day: date, *,
+    page_size: int | None = None, total_limit: int | None = None,
+) -> list[dict[str, object]]:
     """Return canonical frontier nodes whose full interval intersects ``day``.
 
     A condensed child and its condensing parent must not both feed rollups: the
@@ -324,7 +359,7 @@ def _daily_sources(dag: SummaryDAG, scope: str, day: date) -> list[dict[str, obj
     day_end = day_start + timedelta(days=1).total_seconds()
     return [
         {"node_id": node["node_id"], "summary": node["summary"]}
-        for node in _scope_frontier(dag, scope)
+        for node in _scope_frontier(dag, scope, page_size=page_size, total_limit=total_limit)
         if node["covered_start"] is not None
         and node["covered_end"] is not None
         and float(node["covered_start"]) < day_end
@@ -470,7 +505,9 @@ def build_day(
         )
         if token is None:
             return None
-        sources = _daily_sources(dag, scope, day)
+        page = {"page_size": _FRONTIER_WORK_LIMIT} if config.rollup_windowed_read_enabled else {}
+        read_options = dict(page, total_limit=_FRONTIER_TOTAL_LIMIT) if page else {}
+        sources = _daily_sources(dag, scope, day, **read_options)
         if not sources:
             # A stale day with no summary node to build from must resolve, not
             # linger stale forever consuming a per-pass build slot (maintainer
@@ -488,7 +525,7 @@ def build_day(
         if attempt_cutoff is not None and _restore_unchanged_rollup(
             store, token, source_ids, fingerprint, max_tokens=config.rollup_daily_max_tokens,
         ):
-            return store.get_rollup("day", day.isoformat(), scope)
+            return store.get_rollup("day", day.isoformat(), scope, **page)
         text = "\n\n".join(
             f"[Summary node {source['node_id']}]\n{source['summary']}"
             for source in sources
@@ -508,7 +545,7 @@ def build_day(
             # covered the previous daily outdated: stale them so they rebuild
             # from the new daily (maintainer #388 blocker 5 — aggregate rebuild).
             store.stale_aggregates_for_day(day, scope)
-        return store.get_rollup("day", day.isoformat(), scope)
+        return store.get_rollup("day", day.isoformat(), scope, **page)
     except RollupLevel3NotStored as exc:
         _defer_level3(store, token, "day", exc)
         return None
@@ -575,6 +612,9 @@ def _days_with_content(
     scope: str,
     start: date,
     end: date,
+    *,
+    page_size: int | None = None,
+    total_limit: int | None = None,
 ) -> set[str]:
     """UTC days in ``[start, end]`` that have canonical-frontier content for ``scope``.
 
@@ -584,7 +624,7 @@ def _days_with_content(
     day counts as content for that day, even without a leaf there. A day with
     no frontier content legitimately has no daily rollup.
     """
-    frontier = _scope_frontier(dag, scope)
+    frontier = _scope_frontier(dag, scope, page_size=page_size, total_limit=total_limit)
     result: set[str] = set()
     current = start
     while current <= end:
@@ -604,24 +644,33 @@ def _days_with_content(
     return result
 
 
-def _rollup_source_ids(store: RollupStore, rollup_ids: Sequence[int]) -> list[int]:
+def _rollup_source_ids(
+    store: RollupStore, rollup_ids: Sequence[int], *,
+    page_size: int | None = None, total_limit: int | None = None,
+) -> list[int]:
     if not rollup_ids or store.connection is None:
         return []
     placeholders = ",".join("?" for _ in rollup_ids)
-    rows = store.connection.execute(
-        f"""
+    params = [int(rollup_id) for rollup_id in rollup_ids]
+    sql = f"""
         SELECT DISTINCT node_id
         FROM lcm_rollup_sources
         WHERE rollup_id IN ({placeholders})
-        ORDER BY node_id
-        """,
-        [int(rollup_id) for rollup_id in rollup_ids],
-    ).fetchall()
+    """
+    if page_size is None:
+        rows = store.connection.execute(sql + "ORDER BY node_id", params).fetchall()
+    else:
+        with store._write_lock, _sqlite_savepoint(store.connection):
+            rows = _read_node_pages(
+                store.connection, sql + "AND node_id > ? ORDER BY node_id LIMIT ?", params,
+                page_size=page_size, total_limit=total_limit, label="aggregate source union",
+            )
     return [int(row[0]) for row in rows]
 
 
 def _canonical_aggregate_sources(
-    dag: SummaryDAG, source_ids: Sequence[int]
+    dag: SummaryDAG, source_ids: Sequence[int], *,
+    page_size: int | None = None, total_limit: int | None = None,
 ) -> list[dict[str, object]]:
     """Resolve aggregate sources without retaining a TEMP-staging snapshot."""
     with dag._db_lock:
@@ -629,17 +678,21 @@ def _canonical_aggregate_sources(
         if connection is None:
             return []
         with _sqlite_savepoint(connection):
-            return _canonical_aggregate_sources_staged(dag, source_ids)
+            return _canonical_aggregate_sources_staged(
+                dag, source_ids, page_size=page_size, total_limit=total_limit,
+            )
 
 
 def _canonical_aggregate_sources_staged(
-    dag: SummaryDAG, source_ids: Sequence[int]
+    dag: SummaryDAG, source_ids: Sequence[int], *,
+    page_size: int | None = None, total_limit: int | None = None,
 ) -> list[dict[str, object]]:
     """Resolve one bounded canonical node frontier for aggregate publication."""
     unique_ids = list(dict.fromkeys(int(node_id) for node_id in source_ids))
-    if len(unique_ids) > _FRONTIER_WORK_LIMIT:
+    limit = _FRONTIER_WORK_LIMIT if total_limit is None else total_limit
+    if len(unique_ids) > limit:
         raise RollupWorkLimitExceeded(
-            f"aggregate frontier exceeds bounded work limit ({_FRONTIER_WORK_LIMIT})"
+            f"aggregate frontier exceeds bounded work limit ({limit})"
         )
     if not unique_ids:
         return []
@@ -659,19 +712,24 @@ def _canonical_aggregate_sources_staged(
                 "INSERT INTO temp.lcm_aggregate_source_ids(node_id) VALUES(?)",
                 ((node_id,) for node_id in unique_ids),
             )
-            rows = connection.execute(
-                """
+            sql = """
                 SELECT node.node_id, node.depth, node.summary, node.source_ids,
                        node.source_type,
                        COALESCE(node.earliest_at, node.created_at),
                        COALESCE(node.latest_at, node.created_at)
                 FROM temp.lcm_aggregate_source_ids wanted
                 JOIN summary_nodes node ON node.node_id = wanted.node_id
-                ORDER BY node.node_id
-                """
-            ).fetchall()
+            """
+            if page_size is None:
+                rows = connection.execute(sql + "ORDER BY node.node_id").fetchall()
+            else:
+                rows = _read_node_pages(
+                    connection, sql + "WHERE wanted.node_id > ? ORDER BY node.node_id LIMIT ?",
+                    (), page_size=page_size,
+                )
             source_lineage = load_source_lineage(
-                connection, unique_ids, limit=_FRONTIER_WORK_LIMIT
+                connection, unique_ids, limit=limit,
+                **({"page_size": page_size} if page_size is not None else {}),
             )
         except RuntimeError as exc:
             raise RollupWorkLimitExceeded(str(exc)) from exc
@@ -764,7 +822,9 @@ def _build_aggregate(
         # aggregate, which is released back to stale (token-guarded) with a
         # recorded reason so it rebuilds once the daily catches up. Days with no
         # content do not block.
-        content_days = _days_with_content(dag, scope, start, end)
+        page = {"page_size": _FRONTIER_WORK_LIMIT} if config.rollup_windowed_read_enabled else {}
+        read_options = dict(page, total_limit=_FRONTIER_TOTAL_LIMIT) if page else {}
+        content_days = _days_with_content(dag, scope, start, end, **read_options)
         if _defer_for_pending_days(store, token, scope, content_days, statuses):
             return None
 
@@ -793,8 +853,9 @@ def _build_aggregate(
         constituent_source_ids = _rollup_source_ids(
             store,
             [int(row["rollup_id"]) for _day_key, row in ready],
+            **read_options,
         )
-        frontier_sources = _canonical_aggregate_sources(dag, constituent_source_ids)
+        frontier_sources = _canonical_aggregate_sources(dag, constituent_source_ids, **read_options)
         if not frontier_sources:
             store.defer_incomplete(token, "incomplete: no canonical aggregate sources")
             return None
@@ -802,7 +863,7 @@ def _build_aggregate(
         if attempt_cutoff is not None and _restore_unchanged_rollup(
             store, token, source_ids, fingerprint, max_tokens=config.rollup_aggregate_max_tokens,
         ):
-            return store.get_rollup(period_kind, start.isoformat(), scope)
+            return store.get_rollup(period_kind, start.isoformat(), scope, **page)
         text = "\n\n".join(
             f"[Summary node {source['node_id']}]\n{source['summary']}"
             for source in frontier_sources
@@ -818,11 +879,11 @@ def _build_aggregate(
         )
         # A merge during summarization can span an idle day without a leaf
         # invalidation. Recheck completeness before publishing the aggregate.
-        content_days = _days_with_content(dag, scope, start, end)
+        content_days = _days_with_content(dag, scope, start, end, **read_options)
         if _defer_for_pending_days(store, token, scope, content_days, _daily_statuses(store, start, end, scope)):
             return None
         store.mark_ready(token, summary, token_count, source_ids, fingerprint)
-        return store.get_rollup(period_kind, start.isoformat(), scope)
+        return store.get_rollup(period_kind, start.isoformat(), scope, **page)
     except RollupLevel3NotStored as exc:
         _defer_level3(store, token, period_kind, exc)
         return None

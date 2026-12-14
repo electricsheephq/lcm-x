@@ -51,21 +51,33 @@ def test_cli_arms_match_all_off(tmp_path, monkeypatch):
             "recall_exact_rerun_enabled": arm == "s2-on",
             "rollup_windowed_read_enabled": arm == "s3-on",
         }
-        assert card["counts"] == {"A": {"absent": 3}, "B": {"failed": 1, "built": 1}}
+        rollup_counts = {"built": 2} if arm == "s3-on" else {"failed": 1, "built": 1}
+        assert card["counts"] == {"A": {"absent": 3}, "B": rollup_counts}
         for checks in card["store_checks"].values():
             for check in checks:
                 assert [check[name] for name in ("lost", "changed", "duplicated")] == [0, 0, 0]
         for row in rows:
             if row["cell"] == "A":
                 assert row["elapsed_ms"] > 0
+            else:
+                assert set(row["elapsed_ms"]) == set(row["read_ms"]) == {"day", "week", "month"}
+                assert all(0 < row["read_ms"][period] <= row["elapsed_ms"][period]
+                           for period in row["elapsed_ms"])
         control = next(row["answer"] for row in rows if row.get("fixture") == "under-limit")
         assert control["outcome"] == control["week_outcome"] == control["month_outcome"] == "built"
+        assert control["day_status"] == control["week"] == control["month"] == "ready"
+        over_limit = next(row["answer"] for row in rows if row.get("fixture") == "over-limit")
+        status = "ready" if arm == "s3-on" else "failed"
+        assert over_limit["day_status"] == over_limit["week"] == over_limit["month"] == status
         hashes = control["summary_sha256"]
         assert set(hashes) == {"day", "week", "month"}
         assert all(len(digest) == 64 for digest in hashes.values())
-        answers[arm] = [{key: value for key, value in row.items() if key not in {"arm", "elapsed_ms"}}
+        answers[arm] = [{key: value for key, value in row.items() if key not in {"arm", "elapsed_ms", "read_ms"}}
                         for row in rows]
-    assert answers["s2-on"] == answers["s3-on"] == answers["all-off"]
+    assert answers["s2-on"] == answers["all-off"]
+    assert [row for row in answers["s3-on"] if row.get("fixture") != "over-limit"] == [
+        row for row in answers["all-off"] if row.get("fixture") != "over-limit"
+    ]
 
 
 def test_capped_recall_with_and_without_forced_rerun(cells, tmp_path, monkeypatch):
@@ -116,12 +128,16 @@ def test_rollup_at_original_and_raised_limit(cells, tmp_path, monkeypatch):
     failed = rows[0]["answer"]
     assert failed["day_status"] == "failed"
     assert failed["error"] == "RollupWorkLimitExceeded: scope frontier exceeds bounded work limit (4096)"
-    assert failed["failure_log_level"] == "DEBUG"
-    monkeypatch.setattr(cells.rollup_builder, "_FRONTIER_WORK_LIMIT", cells.OLD_SUMMARIES + 2)
-    rows, _ = cells.rollup_cell(tmp_path / "raised.db")
+    assert failed["failure_log_level"] == "WARNING"
+    with monkeypatch.context() as raised:
+        raised.setattr(cells.rollup_builder, "_FRONTIER_WORK_LIMIT", cells.OLD_SUMMARIES + 2)
+        rows, _ = cells.rollup_cell(tmp_path / "raised.db")
     built = rows[0]["answer"]
     assert built["outcome"] == "built"
     assert built["day_status"] == built["week"] == built["month"] == "ready"
+    monkeypatch.setenv("LCM_ROLLUP_WINDOWED_READ_ENABLED", "true")
+    paged, _ = cells.rollup_cell(tmp_path / "paged.db")
+    assert paged[0]["answer"]["source_node_ids"] == built["source_node_ids"]
 
 
 def test_under_limit_rollup_records_source_nodes(cells, tmp_path):
