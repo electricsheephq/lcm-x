@@ -247,14 +247,23 @@ def _host_summary_carrier_split():
     return split_user_originated_turn
 
 
+_HOST_JSON_CONTENT_PREFIX = "\x00json:"  # the host decodes such content before it classifies a row
+
+
 def _host_will_merge_user_rows(previous: Dict[str, Any], following: Any) -> bool:
     """Conservatively mirror pinned Hermes before stamping a row model-only."""
     if (previous.get("role") != "user" or not isinstance(following, dict)
             or following.get("role") != "user"):
         return False
-    split = _host_summary_carrier_split()
+    content = previous.get("content", "")
     try:
-        carrier = split is not None and split(previous)[0] is not None
+        split = _host_summary_carrier_split()
+        # A carrier verdict on raw sentinel text can be reversed once the host decodes it, so
+        # predict the merge there. Rows merged so far are joined with blank lines, so a sentinel
+        # anywhere in the text covers every row of the group.
+        carrier = (split is not None
+                   and not (isinstance(content, str) and _HOST_JSON_CONTENT_PREFIX in content)
+                   and split(previous)[0] is not None)
     except Exception:
         # Unknown, so predict the merge: a predicted merge that does not happen only leaves
         # generated context visible, while a missed one can hide a human row.

@@ -167,11 +167,19 @@ print(json.dumps(results))
 
 _SENTINEL = "\x00json:"  # the host's JSON content prefix
 _HUMAN = "Human request"
+_DELIMITER = "[END OF PRIOR CONTEXT \u2014 COMPACTION SUMMARY BELOW]"  # the host's merged-summary delimiter
 # Shapes the host merges only after decoding (reviewer findings on #3587); the leading rows are generated.
 _DECODE_LATER_SHAPES = [
     [{"role": "user", "content": "Generated context."},
      {"role": "user", "content": _SENTINEL + json.dumps(_SENTINEL + json.dumps(_HUMAN))}],
     [{"role": "user", "content": _SENTINEL + json.dumps("A")}, {"role": "user", "content": "B"},
+     {"role": "user", "content": _HUMAN}],
+    # A carrier verdict reached from raw sentinel text that the host's decode reverses.
+    [{"role": "user", "content": _SENTINEL + json.dumps(
+        _DELIMITER + " ordinary text " + _DELIMITER + " [CONTEXT SUMMARY]: earlier work",
+        ensure_ascii=False).replace("[", "\\u005b", 1)}, {"role": "user", "content": _HUMAN}],
+    [{"role": "user", "content": _SENTINEL + json.dumps(_DELIMITER + " ordinary text")},
+     {"role": "user", "content": _DELIMITER + " [CONTEXT SUMMARY]: earlier work"},
      {"role": "user", "content": _HUMAN}],
 ]
 
@@ -332,7 +340,7 @@ def test_issue_1370_real_host_merge_keeps_current_user_prompt_visible(engine, mo
     assert all(row["predicted"] or not row["repairs"] for row in results), results
     # Newer hosts may exempt sentinel strings; conservatively predict their merge.
     assert [row["predicted"] for row in results] == [
-        True, True, False, False, False, True, False, True, False, False, True, True, True, True, True,
+        True, True, False, False, False, True, False, True, False, False, True, True, True, True, True, True, True,
     ]
     results = results[:11]
     assert all(not row["summary"] and not row["carrier"] for row in results[:2])
@@ -352,9 +360,13 @@ def test_issue_1370_real_host_merge_keeps_current_user_prompt_visible(engine, mo
 
 
 @pytest.mark.skipif(not os.environ.get("LCM_REAL_HERMES_SRC"), reason="no real Hermes source supplied")
-@pytest.mark.parametrize("rows", _DECODE_LATER_SHAPES, ids=["double-encoded", "sentinel-chain"])
+@pytest.mark.parametrize("rows", _DECODE_LATER_SHAPES,
+                         ids=["double-encoded", "sentinel-chain", "escaped-delimiter", "delimiter-chain"])
 def test_issue_3587_real_host_decode_later_merge_keeps_human_visible(tmp_path, rows):
     [probed] = _run_probe(_REAL_STAMP_PROBE, [[deepcopy(rows), list(range(len(rows) - 1))]], tmp_path)
+    assert any(_HUMAN in str(row.get("content")) for row in probed["merged"]), probed
+    if probed["key"] is None:
+        pytest.skip("this host has no model-only display key")
     hidden = [row for row in probed["merged"] if _HUMAN in str(row.get("content"))
               and (row.get("display_metadata") or {}).get(probed["key"] or "model_only")]
     assert not hidden, probed
@@ -375,6 +387,22 @@ def test_issue_3587_carrier_split_lookup(monkeypatch, homes):
     if homes != "neither":
         sys.modules["agent.context_compressor"].split_user_originated_turn = old  # the autouse stub
     assert _REAL_CARRIER_SPLIT() is {"both": new, "neither": None}.get(homes, old)
+
+
+@pytest.mark.parametrize("sentinel", [True, False])
+def test_issue_3587_sentinel_text_voids_carrier_verdict(monkeypatch, sentinel):
+    monkeypatch.setattr(engine_module, "_host_summary_carrier_split", lambda: lambda row: (row, None))
+    previous = {"role": "user", "content": (_SENTINEL if sentinel else "") + '"Earlier work."'}
+    assert engine_module._host_will_merge_user_rows(previous, {"role": "user", "content": _HUMAN}) is sentinel
+
+
+def test_issue_3587_raising_lookup_predicts_merge(monkeypatch):
+    def lookup():
+        raise RuntimeError("host module failed to import")
+
+    monkeypatch.setattr(engine_module, "_host_summary_carrier_split", lookup)
+    assert engine_module._host_will_merge_user_rows({"role": "user", "content": "Generated."},
+                                                    {"role": "user", "content": _HUMAN}) is True
 
 
 def test_issue_3587_raising_carrier_split_predicts_merge(monkeypatch):
