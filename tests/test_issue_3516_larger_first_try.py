@@ -1,6 +1,4 @@
 """#3516 with #3081: previews in the turn stay under the budget of a larger first try, which is sized to time and window."""
-from dataclasses import replace
-
 import pytest
 
 from hermes_lcm import engine as engine_module, escalation, summary_input_clip, survival_fit, tokens
@@ -12,7 +10,6 @@ from tests.test_issue_3516_previews_in_the_turn import _payload, _previews
 from tests.test_issue_904_hidden_only_no_growth import _compress
 
 B = 80_000
-PROMPT = 400  # the summary prompt around the source text, the same with and without previews
 
 
 @pytest.fixture(autouse=True)
@@ -25,9 +22,15 @@ def offline_counts(monkeypatch):
     escalation.larger_input_paused_until.clear()
 
 
-def _run(path, monkeypatch, *, hidden=84, refuse_above=None, slow=None):
+def _run(path, monkeypatch, *, hidden=84, refuse_text_above=None, slow=None, pace=1.0):
     monkeypatch.setenv("HERMES_HOME", str(path))
-    calls, budgets = [], []
+    calls, budgets, rendered = [], [], []
+    real_serialize = engine_module._serialize_leaf_input
+
+    def serialize(*args, **kwargs):
+        out = real_serialize(*args, **kwargs)
+        rendered.append(tokens.count_tokens(out[0]))  # the source text that the summary model is given
+        return out
     real_rescue = engine_module.summarize_leaf_chunk_with_rescue
 
     def rescue(*args, **kwargs):
@@ -36,14 +39,15 @@ def _run(path, monkeypatch, *, hidden=84, refuse_above=None, slow=None):
 
     def reply(prompt, max_tokens, *args, **kwargs):
         size = tokens.count_tokens(prompt)
-        calls.append((size, len(_previews(prompt))))
-        if refuse_above is not None and size > refuse_above:
+        calls.append((size, len(_previews(prompt)), rendered[-1]))
+        if refuse_text_above is not None and rendered[-1] > refuse_text_above:
             raise RuntimeError("context_length_exceeded")
         if slow is not None and budgets[-1] and size * slow > budgets[-1] / 0.8:  # four fifths of the time left
             raise TimeoutError("timed out")
         return SUMMARY
 
     monkeypatch.setattr(engine_module, "summarize_leaf_chunk_with_rescue", rescue)
+    monkeypatch.setattr(engine_module, "_serialize_leaf_input", serialize)
     monkeypatch.setattr(escalation, "_invoke_summary_llm", reply)
     engine = LCMEngine(config=LCMConfig(
         database_path=str(path / "lcm.db"), context_threshold=0.001, fresh_tail_count=8, fresh_tail_max_tokens=0,
@@ -56,8 +60,8 @@ def _run(path, monkeypatch, *, hidden=84, refuse_above=None, slow=None):
         engine.on_session_start("session", conversation_id="chat", context_length=200_000)
         engine.context_length = 200_000
         route = engine._primary_summary_route()
-        engine._foreground_estimates.record_call(route, 1.0)
-        getattr(engine._foreground_estimates, "leaf_seconds_per_token", {})[route] = [1.0 / N]
+        engine._foreground_estimates.record_call(route, pace)
+        getattr(engine._foreground_estimates, "leaf_seconds_per_token", {})[route] = [pace / N]
         users, history = _rows(125), []
         for i, row in enumerate(users):
             history.append(row)
@@ -76,21 +80,24 @@ def _run(path, monkeypatch, *, hidden=84, refuse_above=None, slow=None):
 
 
 def test_a_model_that_takes_the_budget_keeps_the_larger_try(tmp_path, monkeypatch):
-    result = _run(tmp_path, monkeypatch, refuse_above=B + PROMPT)
+    result = _run(tmp_path, monkeypatch, refuse_text_above=B)
     assert result["budget"] == B
-    assert len(result["calls"]) == 1 and result["calls"][0][0] <= B + PROMPT
-    assert result["calls"][0][1] >= 1  # some previews still fit under the budget
+    (_size, previews, text), = result["calls"]
+    assert text <= B and previews >= 1  # some previews still fit under the budget
     assert result["rows"] == 190 and not result["paused"]
 
 
-def test_a_slower_model_keeps_the_larger_try(tmp_path, monkeypatch):
-    result = _run(tmp_path, monkeypatch, slow=1.15)
-    assert len(result["calls"]) == 1 and result["rows"] == 190 and not result["paused"]
+def test_a_try_sized_to_the_time_left_keeps_its_margin(tmp_path, monkeypatch):
+    """With #3081's pace of 60 the try is sized by time; a model 15% slower than that pace still fits four fifths."""
+    result = _run(tmp_path, monkeypatch, pace=60.0, slow=1.15)
+    assert N < result["budget"] < B
+    (_size, _previews_seen, text), = result["calls"]
+    assert text <= result["budget"] and not result["paused"]
 
 
 def test_a_smaller_larger_try_shows_every_preview(tmp_path, monkeypatch):
-    result = _run(tmp_path, monkeypatch, hidden=60, refuse_above=B + PROMPT)
-    (size, previews), = result["calls"]
-    assert result["budget"] == B and size <= B + PROMPT
+    result = _run(tmp_path, monkeypatch, hidden=60, refuse_text_above=B)
+    (_size, previews, text), = result["calls"]
+    assert result["budget"] == B and text <= B
     assert previews == 30  # one saved result for every second hidden row
     assert not result["paused"]
