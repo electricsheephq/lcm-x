@@ -87,6 +87,8 @@ CONFIG_ROWS = (
     ('background_leaf_prep_enabled', 'LCM_BACKGROUND_LEAF_PREP_ENABLED', 'bool', False),
     ('event_time_dates', 'LCM_EVENT_TIME_DATES', 'bool', True),
     ('background_merge_prep_enabled', 'LCM_BACKGROUND_MERGE_PREP_ENABLED', 'bool', False),
+    ('summary_input_stamps', 'LCM_SUMMARY_INPUT_STAMPS', 'bool', False),
+    ('summary_coverage_line', 'LCM_SUMMARY_COVERAGE_LINE', 'bool', False),
     ('recall_exact_rerun_enabled', 'LCM_RECALL_EXACT_RERUN_ENABLED', 'bool', False),
     ('rollup_windowed_read_enabled', 'LCM_ROLLUP_WINDOWED_READ_ENABLED', 'bool', False),
     # config._parse_float_env -> LCMConfig.from_env (construction time).
@@ -164,6 +166,7 @@ CONFIG_ROWS = (
     ('assertion_extraction_model', 'LCM_ASSERTION_EXTRACTION_MODEL', 'str', ''),
     ('large_output_externalization_path', 'LCM_LARGE_OUTPUT_EXTERNALIZATION_PATH', 'str', ''),
     ('summary_model', 'LCM_SUMMARY_MODEL', 'str', ''),
+    ('summary_time_zone', 'LCM_SUMMARY_TIME_ZONE', 'str', 'UTC'),
     ('expansion_model', 'LCM_EXPANSION_MODEL', 'str', ''),
     ('database_path', 'LCM_DATABASE_PATH', 'str', ''),
     ('rerank_model', 'LCM_RERANK_MODEL', 'str', 'rerank-2.5-lite'),
@@ -213,6 +216,7 @@ SPECIAL = {
     "leaf_target_min_tokens": (D, D, D, D, 1, D, D, D, D, D, D, D, D, D, D, D),
     "leaf_target_max_tokens": (D, D, D, D, D, D, D, D, D, D, D, D, D, D, D, HUGE),
     "summary_prompt_version": (1,) * 16,
+    "summary_time_zone": (D,) * 16,  # Every nonempty string in this grid is an unknown zone.
     "stub_first_exit_target_ratio": (D, D, D, D, 1.0, 0.0, D, D, D, D, D, D, D, D, 0.5, D),
     "depth_target_ratio": (D, D, D, D, D, 0.0, D, D, D, D, D, D, D, D, 0.5, D),
     "summary_prefix_target_ratio": (D, D, D, D, D, 0.0, D, D, D, D, D, D, D, D, 0.5, D),
