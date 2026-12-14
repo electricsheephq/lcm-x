@@ -2313,7 +2313,14 @@ class CompactionMixin:
             k_high, k_low = self._prepared_leaf_prefix_bounds(mapped, last)
             detail = _PreparedLeafRefusal()
             for k in dict.fromkeys((k_high, k_low)):
-                if k <= 0 or tool_group_safe_end(candidate_raw, k) != k:
+                # No host row is removed when a prepared slice precedes the live
+                # window. Still require the exact lineage and consumption below.
+                stored_only = (
+                    k == k_high == k_low == 0
+                    and mapped[0] is not None and mapped[0] > last
+                    and all(v is None or v > last or v <= leaf.start_frontier for v in full_map.values())
+                )
+                if not stored_only and (k <= 0 or tool_group_safe_end(candidate_raw, k) != k):
                     with detail.guard() as capture:
                         if capture and logger.isEnabledFor(logging.INFO):
                             detail.tried.append((k, "k<=0" if k <= 0 else "tool_group"))

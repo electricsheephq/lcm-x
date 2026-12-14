@@ -253,6 +253,33 @@ def test_prepared_leaves_publish_at_the_crossing_with_no_model_call(
     assert status["promoted"] == len(leaves) and status["prepared"] == prepared
 
 
+def test_contribution_promote_before_first_visible_row(engine, provider, _isolated):
+    history = _crossing_view(engine)[1:]
+    chain = _prepared(engine, _isolated, history)
+    view = history[-16:]
+    # More model work may be needed for later rows. No prepared row should be sent again.
+    prompts = []
+    provider.result = lambda prompt: prompts.append(prompt) or SUMMARY
+    result = engine.compress(view, current_tokens=engine.threshold_tokens + 1)
+    assert _isolated.counters["promoted"] == len(chain)
+    assert _leaf_sources(engine)[:len(chain)] == [list(leaf.covered_store_ids) for leaf in chain]
+    assert all("[T0]" not in prompt for prompt in prompts)
+    assert all(row in result for row in view)
+    assert _frontier(engine) < len(history) - len(view) + 1
+
+
+def test_contribution_reject_changed_stored_prefix(engine, provider, _isolated):
+    history = _crossing_view(engine)[1:]
+    leaf = _prepared(engine, _isolated, history)[0]
+    with engine._store.atomic(immediate=True):
+        engine._store.connection.execute(
+            "UPDATE messages SET content=? WHERE store_id=?", ("changed", leaf.covered_store_ids[0])
+        )
+    engine.compress(history[-16:], current_tokens=engine.threshold_tokens + 1)
+    assert not _isolated.counters["promoted"]
+    assert _isolated.counters["rejected_coverage_digest_mismatch"] >= 1
+
+
 def _prepared(engine, _isolated, view) -> list:
     _turn_end(engine, view)
     chain = leaf_prep.ready_chain(engine._store.db_path, "conv", _frontier(engine))

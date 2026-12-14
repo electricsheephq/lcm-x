@@ -1,0 +1,1 @@
+- Fix: A prepared summary covering only stored rows before the live window can be used after the normal coverage checks.
