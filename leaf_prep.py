@@ -895,7 +895,7 @@ class _LeafPrep:
 
         restored: set[int] = set()
         unavailable = len(messages)  # the first message whose saved file cannot be read; maybe behind the chosen leaf
-        saved_tools: dict[int, str | None] = {}  # reuse reads for saved previews and retries
+        saved_tools: dict[int, str | None] = {}  # keep only the preview text for retries
 
         def saved_key(index: int) -> tuple | None:
             message, content = messages[index], messages[index].get("content")
@@ -918,8 +918,11 @@ class _LeafPrep:
                 unavailable = index
                 self._saved_sizes.pop(saved_key(index), None)
 
+        def cached_size(index: int) -> int:
+            return count_message_tokens(messages[index]) + self._saved_sizes.get(saved_key(index), 0)
+
         def size(index: int) -> int:
-            """Tokens of one message: saved media as the turn counts it, a saved tool text as its placeholder.
+            """Count restored messages as the turn does and tool text as its placeholder.
             A saved file is opened once for this, over all jobs."""
             key = saved_key(index)
             stored = count_message_tokens(messages[index]) if key else 0
@@ -976,7 +979,7 @@ class _LeafPrep:
             if job.foreground_guard.remaining() < _MIN_FOREGROUND_SLOTS:
                 return
             if not guard.allows():
-                if chunk_end(lambda index: count_message_tokens(messages[index])) > position:  # opens no file
+                if chunk_end(cached_size) > position:  # opens no file
                     self._held_by_spend_guard((job.hermes_home, job.db_path), job.conversation_id, guard)
                 return
             if not self._call_slot.acquire(

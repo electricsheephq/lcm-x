@@ -490,22 +490,38 @@ def _primary_summary_route_for(config, circuit_breaker) -> str:
     return next((model for model in chain if circuit_breaker.allows(model)), chain[0])
 
 
-def _read_leaf_payload(content: str, config, hermes_home: str, *, kind: str, **owner: str) -> str | None:
+def _read_leaf_payload(
+    content: str, config, hermes_home: str, *, kind: str, **owner: str,
+) -> str | list | dict | None:
+    """Read owned content in its known form, or return just the preview for a tool text."""
     try:
         payload = load_externalized_payload(
             extract_externalized_ref(content) or "", config=config, hermes_home=hermes_home)
     except (OSError, ValueError, TypeError, AttributeError, RecursionError):
         payload = None
     if payload is None or not payload["content"]:
+        if kind == "raw_payload":
+            return None  # The raw text placeholder already has its own preview.
         label = kind.removesuffix("_payload").replace("_", " ")
         raise LeafPrepUnavailable(f"externalized {label} payload is missing or unreadable")
-    if payload["kind"] == kind and all(payload[key] == value for key, value in owner.items()):
-        return payload["content"]
-    return None
+    if payload["kind"] != kind or any(payload[key] != value for key, value in owner.items()):
+        return None
+    saved = payload["content"]
+    structured = payload.get("structured") is True
+    if structured or kind == "media_payload":
+        decoded = decode_canonical_content(saved)
+        if decoded is not None:
+            if not structured:
+                raise LeafPrepUnavailable("externalized media payload has unknown content form")
+            return decoded
+    if kind == "tool_result":
+        saved = redact_sensitive_value(saved, config, parse_json_strings=False)
+        return externalized_preview(sanitize_pre_compaction_content(saved))
+    return saved
 
 
 def restore_saved_media(message, *, config, hermes_home, session_id, saved_tool_payloads=None):
-    """Restore media that was saved whole in a user or assistant message; read a saved tool result for its preview."""
+    """Restore saved content for sizing and serialization, keeping only previews for tool text."""
     content = message.get("content")
     if not isinstance(content, str):
         return message
@@ -513,13 +529,17 @@ def restore_saved_media(message, *, config, hermes_home, session_id, saved_tool_
     if role == "tool" and content.lstrip().startswith("[Externalized tool output:") and _is_standalone_externalized_placeholder(content):
         saved = _read_leaf_payload(content, config, hermes_home, kind="tool_result",
                                    tool_call_id=str(message.get("tool_call_id") or "").strip(), session_id=session_id)
+        if isinstance(saved, (list, dict)):
+            return {**message, "content": saved}
         if saved_tool_payloads is not None:
             saved_tool_payloads[id(message)] = saved
-    elif role != "tool" and content.startswith("[Externalized payload: kind=media_payload;") and _is_standalone_externalized_placeholder(content):
-        saved = _read_leaf_payload(content, config, hermes_home, kind="media_payload", role=role, session_id=session_id)
+    elif role != "tool" and content.startswith((
+        "[Externalized payload: kind=media_payload;", "[Externalized payload: kind=raw_payload;",
+    )) and _is_standalone_externalized_placeholder(content):
+        kind = content.partition(";")[0].removeprefix("[Externalized payload: kind=")
+        saved = _read_leaf_payload(content, config, hermes_home, kind=kind, role=role, session_id=session_id)
         if saved is not None:
-            decoded = decode_canonical_content(saved)
-            return {**message, "content": saved if decoded is None else decoded}
+            return {**message, "content": saved}
     return message
 
 
@@ -563,16 +583,16 @@ def _serialize_leaf_input(
             tool_id = str(msg.get("tool_call_id") or "").strip()
             if not externalize_write and isinstance(content, str) and content.lstrip().startswith("[Externalized tool output:") and _is_standalone_externalized_placeholder(content):
                 if saved_tool_payloads is not None and id(msg) in saved_tool_payloads:
-                    saved = saved_tool_payloads[id(msg)]
+                    preview = saved_tool_payloads[id(msg)]
                 else:
-                    saved = _read_leaf_payload(content, config, hermes_home, kind="tool_result",
-                                               tool_call_id=tool_id, session_id=session_id)
-                if saved is not None:
-                    saved = redact_sensitive_value(saved, config, parse_json_strings=False)
-                    preview = externalized_preview(sanitize_pre_compaction_content(saved))
+                    preview = _read_leaf_payload(content, config, hermes_home, kind="tool_result",
+                                                 tool_call_id=tool_id, session_id=session_id)
+                if isinstance(preview, (list, dict)):
+                    content = redact_sensitive_value(preview, config, parse_json_strings=False)
+                elif preview is not None:
                     parts.append([f"[TOOL RESULT {tool_id}]: " + content, text(preview, "saved_preview")])
                     continue
-            externalized = maybe_externalize_tool_output(
+            externalized = isinstance(content, str) and maybe_externalize_tool_output(
                 content,
                 tool_call_id=tool_id,
                 session_id=session_id,
@@ -11739,6 +11759,7 @@ class LCMEngine(
             force=True,
             tool_name=str(message.get("tool_name") or tool_name or ""),
             write=write,
+            structured=isinstance(content, (list, dict)),
         )
         if externalized is None:
             return None
