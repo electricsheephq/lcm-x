@@ -347,6 +347,8 @@ gh api graphql -f query='mutation($id:ID!,$h:GitObjectID!){enqueuePullRequest(in
   its raw verdict.
 - Agents preparing a release produce the rc tag and receipts; the GA cut itself follows the
   maintainers-own-releases rule above, which the release-manager delegation meets.
+- Every release page, patch or minor, rc or GA, carries full notes in the shape of
+  `docs/process/release-notes.md`: a part for humans first, then the full record for AI agents and operators.
 - LCM-X for Claude Code is its own release unit: annotated `claude-code-v<version>` tags on a
   `main` commit, with its own gate (the unit's audit gate on real sessions R1-R10, the growth check
   and the CLI smoke) and no rc tag. The rc-first rule and Phases A-D above govern Hermes `v*`
