@@ -9091,8 +9091,6 @@ class TestLCMEngineCloning:
             assert clone.api_mode == prototype.api_mode
             assert clone.raw_context_length == prototype.raw_context_length
             assert clone.context_length == prototype.context_length
-            assert clone.effective_context_length_cap == prototype.effective_context_length_cap
-            assert clone.effective_context_length_reason == prototype.effective_context_length_reason
             assert clone._context_length_source == prototype._context_length_source
             assert clone._context_threshold_source == prototype._context_threshold_source
             assert clone._context_threshold_autoraised == prototype._context_threshold_autoraised
@@ -9129,11 +9127,9 @@ class TestLCMEngineCloning:
             assert clone.provider == "openai-codex"
             assert clone.api_key == "test-secret"
             assert clone.raw_context_length == 400_000
-            assert clone.context_length == 272_000
-            assert clone.effective_context_length_cap == 272_000
-            assert clone.effective_context_length_reason == "codex_oauth_context_cap"
+            assert clone.context_length == 400_000
             assert clone.context_threshold == 0.85
-            assert clone.threshold_tokens == int(272_000 * 0.85)
+            assert clone.threshold_tokens == int(400_000 * 0.85)
 
             clone.on_session_start(
                 "child-session",
@@ -9157,8 +9153,6 @@ class TestLCMEngineCloning:
             assert clone.api_mode == "chat"
             assert clone.raw_context_length == 128_000
             assert clone.context_length == 128_000
-            assert clone.effective_context_length_cap is None
-            assert clone.effective_context_length_reason == ""
             assert clone._context_length_source == "session_start"
             assert clone.threshold_tokens == int(128_000 * clone.context_threshold)
         finally:
@@ -9187,7 +9181,7 @@ class TestLCMEngineCloning:
             assert clone._update_model_pending_session_start is False
             assert clone.raw_context_length == 1_000_000
             assert clone.context_length == 1_000_000
-            assert clone.effective_context_length_cap is None
+            assert clone.threshold_tokens == int(1_000_000 * clone._config.context_threshold)
 
             clone.on_session_start(
                 "codex-session",
@@ -9205,11 +9199,9 @@ class TestLCMEngineCloning:
             assert clone.model == "gpt-5.5"
             assert clone.provider == "openai-codex"
             assert clone.raw_context_length == 1_000_000
-            assert clone.context_length == 272_000
-            assert clone.effective_context_length_cap == 272_000
-            assert clone.effective_context_length_reason == "codex_oauth_context_cap"
+            assert clone.context_length == 1_000_000
             assert clone.context_threshold == 0.85
-            assert clone.threshold_tokens == int(272_000 * 0.85)
+            assert clone.threshold_tokens == int(1_000_000 * 0.85)
         finally:
             prototype.shutdown()
             shutdown = getattr(clone, "shutdown", None)
@@ -9235,9 +9227,9 @@ class TestLCMEngineCloning:
             clone = copy.deepcopy(prototype)
             assert clone._update_model_pending_session_start is False
             assert clone.raw_context_length == 400_000
-            assert clone.context_length == 272_000
-            assert clone.effective_context_length_cap == 272_000
+            assert clone.context_length == 400_000
             assert clone.context_threshold == 0.85
+            assert clone.threshold_tokens == int(400_000 * 0.85)
 
             clone.on_session_start(
                 "custom-session",
@@ -9256,8 +9248,6 @@ class TestLCMEngineCloning:
             assert clone.provider == "custom"
             assert clone.raw_context_length == 400_000
             assert clone.context_length == 400_000
-            assert clone.effective_context_length_cap is None
-            assert clone.effective_context_length_reason == ""
             assert clone.context_threshold == clone._config.context_threshold
             assert clone.threshold_tokens == int(400_000 * clone._config.context_threshold)
         finally:
