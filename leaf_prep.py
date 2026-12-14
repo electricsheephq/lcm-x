@@ -1002,13 +1002,14 @@ class _LeafPrep:
                     focus_topic=job.focus_topic,
                     circuit_breaker=job.breaker,
                     spend_guard=_PrepCall(self, guard, job.conversation_id, len(chain) + 1, (job.hermes_home, job.db_path)),
-                    serialize=lambda batch, budget_tokens=None: _serialize_leaf_input(
+                    serialize=lambda batch, budget_tokens=None, previews=True: _serialize_leaf_input(
                         batch,
                         config=config,
                         hermes_home=job.hermes_home,
                         session_id=job.session_id,
                         externalize_write=False,
                         budget_tokens=budget_tokens,
+                        previews=previews,
                         saved_tool_payloads=saved_tools,
                     ),
                     leaf_target_tokens=lambda tokens: _leaf_target_tokens_for(
