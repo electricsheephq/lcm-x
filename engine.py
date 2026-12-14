@@ -57,6 +57,7 @@ from .engine_registry import (
     use_lcm_engine,
 )
 from .escalation import (
+    _STAMP_CODE_BUDGET_TAG,
     _THRESHOLD_FULL_SWEEP_MIN_CALL_SECONDS,
     ForegroundBudget,
     ForegroundEstimates,
@@ -65,6 +66,7 @@ from .escalation import (
     SummarySpendGuard,
     SweepBudgetExhausted,  # re-exported: compaction and tests import it from .engine
     UnattributedRescueRefused,
+    _add_stamp_codes,
     _build_l1_prompt,
     _summary_model_chain,
     closed_summary_route_status,
@@ -785,8 +787,8 @@ def _serialize_leaf_input(
                 label_ends.append(offset + externalized_label_ends.get(index, len(header) - len("]: ")))
             body = values[body_index]
             if extra and isinstance(extra[0], int):
-                # The validated placeholder is structural, like a freshly externalized one.
-                message = header + body + _quote_summary_label_lines(values[extra[0]])
+                # After stripping, a valid placeholder can break a line only before ref=.
+                message = header + body.strip() + _quote_summary_label_lines(values[extra[0]])
             else:
                 message = header + _quote_summary_label_lines(body)
                 if extra:
@@ -798,23 +800,31 @@ def _serialize_leaf_input(
         return "\n\n".join(serialized)
 
     budget = config.leaf_chunk_tokens if budget_tokens is None else budget_tokens
+    larger_try = budget > config.leaf_chunk_tokens
+
+    def count_rendered(values):
+        if not (larger_try and track_labels):
+            return count_tokens(render(values))
+        label_ends = []
+        transcript = render(values, label_ends)
+        return count_tokens(_add_stamp_codes(transcript, tuple(label_ends), 0, _STAMP_CODE_BUDGET_TAG))
 
     def preview_room(values, left):
         # A summary must be shorter than the rows it stands for, and a longer input can bring a longer reply. So a source
         # up to twice the summary we ask for stays as it is (up to twice the no-call limit it may be stored whole, #722).
-        base = count_tokens(render(values))
+        base = count_rendered(values)
         if base <= 2 * max(config.l3_truncate_tokens, _leaf_target_tokens_for(config, base)):
             return 0
         # #3081: a larger first try is sized to its budget (the time left and the window), so there previews only take
         # the room that is still free under that budget.
-        return min(left, max(0, budget - base)) if budget > config.leaf_chunk_tokens else left
+        return min(left, max(0, budget - base)) if larger_try else left
 
     shown = bool(pending) and previews  # #3516: a try after a failed one goes without them, as main sends none
     clipped_texts = clip_to_budget(
         texts, budget, kinds,
         preview_room=preview_room if shown else None, read_preview=read_preview if shown else None,
     )
-    if shown and budget > config.leaf_chunk_tokens and count_tokens(render(clipped_texts)) > budget:
+    if shown and larger_try and count_rendered(clipped_texts) > budget:
         # #3516: previews are counted one by one, but a larger try must fit its budget as one text (the offline counter
         # does not add up across scripts), so a larger try that the previews take over its budget goes without them.
         clipped_texts = clip_to_budget(texts, budget, kinds)
