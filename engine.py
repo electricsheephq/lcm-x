@@ -773,8 +773,8 @@ def _serialize_leaf_input(
         for header, body_index, *extra in parts:
             body = values[body_index]
             if extra and isinstance(extra[0], int):
-                # The validated placeholder is structural, like a freshly externalized one.
-                serialized.append(header + body + _quote_summary_label_lines(values[extra[0]]))
+                # After stripping, a valid placeholder can break a line only before ref=.
+                serialized.append(header + body.strip() + _quote_summary_label_lines(values[extra[0]]))
                 continue
             message = header + _quote_summary_label_lines(body)
             if extra:
