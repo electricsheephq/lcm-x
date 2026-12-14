@@ -1631,3 +1631,31 @@ def test_joined_task_list_stays_in_view(scenario, extra):
         assert stored or any(key in str(message.get("content")) for message in got), len(got)
     finally:
         engine.shutdown()
+
+
+@pytest.mark.parametrize("lose", ["stopped", "refused"])
+@pytest.mark.parametrize("shape", ["task-list", "model-switch"])
+def test_joined_text_survives_an_exact_replay(scenario, monkeypatch, lose, shape):
+    """With host IDs on, after an interrupted pass the host sends the same list again, but an older covered user
+    message now carries text its stored row does not hold. The replay rebuilt from the committed summary must not
+    take that message out of the list either: the store does not hold that text (#3532)."""
+    from tests.test_issue_1674_known_ids import TASKS
+
+    monkeypatch.setenv("LCM_HOST_MESSAGE_UID", "on")
+    path, engine = scenario("repair")
+    try:
+        old, _node, _ = _interrupt(engine, _view(11)[:-3], "exact", lose=lose)
+        if shape == "task-list":
+            old[4]["content"] += "\n\n" + TASKS
+            key = "check the logs"
+        else:
+            old[4]["content"] = "[Note: model was just switched from a to b.]\n\n" + old[4]["content"]
+            key = "model was just switched"
+        if lose == "stopped":
+            engine.shutdown()
+            engine = _reopen(path)
+        got = _retry(engine, old)
+        stored = [row for row in engine._store.get_session_messages("S") if key in str(row["content"])]
+        assert stored or any(key in str(message.get("content")) for message in got), len(got)
+    finally:
+        engine.shutdown()
