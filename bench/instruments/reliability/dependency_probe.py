@@ -39,6 +39,44 @@ def state() -> dict:
     }
 
 
+def stamp_inputs() -> dict:
+    """What the host's ``Venv.expected_stamp`` (pm/packages.py) hashes, read without a sync or a build: the
+    recorded and carried extras, the uv.lock and packaging digests, the Python lock and target, and each workspace
+    member with the identity or key ``members_stamp`` (pm/workspace.py) counts it under. Reported, never compared."""
+    try:
+        from pm.environments import runtime_facts_path
+        from pm.install import _carried
+        from pm.lock import Lockfile
+        from pm.packages import _layout_digest, _uv_lock_digest
+        from pm.paths import lockfile_path, repo_root
+        from pm.plugin_declarations import read_python_declaration
+        from pm.registry import get_package
+        from pm.store import current_target
+        from pm.workspace import _member_key, _shared_member_inputs, _shared_member_key, build_member_dirs, member_sources
+        facts = runtime_facts_path(repo_root())
+        fact = json.loads(facts.read_text()).get("packages", {}).get("venv", {}) if facts.exists() else {}
+        package = get_package("venv")
+        recorded = list(fact.get("extras", []))
+        enabled = sorted(set(_carried(package, recorded)))
+        lock, target = Lockfile(lockfile_path()), current_target()
+        members = []
+        for identity, entry in sorted(member_sources(build_member_dirs(enabled)).items()):
+            declaration = read_python_declaration(entry)
+            inputs = _shared_member_inputs(declaration)
+            members.append({"identity": str(identity), "source": str(entry), "shared": inputs is not None,
+                            "key": _member_key(identity) if inputs is None else _shared_member_key(identity, inputs),
+                            "requirements": [str(r) for r in declaration.install_requirements]})
+        return {"recorded_stamp": fact.get("stamp"), "expected_stamp": package.expected_stamp(enabled),
+                "recorded_extras": recorded, "carried_extras": enabled,
+                "uv_lock_sha256": _uv_lock_digest(package.project_root() / "uv.lock").hex(),
+                "layout_sha256": _layout_digest(package.project_root()).hex(),
+                "python_lock": [lock.version("python"), target,
+                                [a["sha256"] for a in lock.artifacts("python", target)]],
+                "members": members}
+    except Exception as exc:  # diagnostics only: a host without one of these names reports why
+        return {"error": f"{type(exc).__name__}: {exc}"}
+
+
 def main() -> None:
     mode = sys.argv[1]
     if mode == "scan":
@@ -86,6 +124,9 @@ def main() -> None:
         return
     if mode == "state":
         print(json.dumps(state()))
+        return
+    if mode == "stamp-inputs":
+        print(json.dumps(stamp_inputs()))
         return
     if mode == "lease":
         from hermes_cli.runtime_state import lease_generation

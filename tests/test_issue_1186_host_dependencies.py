@@ -40,6 +40,44 @@ def test_timed_out_command_shows_its_last_output_and_answered_prompts(tmp_path):
     assert b"waiting here" in (tmp_path / "out" / "001.stdout").read_bytes()
 
 
+@pytest.mark.parametrize("moved", [False, True])
+def test_profile_state_change_reports_stamp_inputs_without_comparing_them(tmp_path, monkeypatch, moved):
+    qualification = Qualification("upstream-main", Path("python"), REPO, tmp_path / "scratch", tmp_path / "out")
+    home = qualification.scratch / "native"
+    state = {"stamp": "s1", "environment": "e1", "state_dir": "d", "python": "p1", "committed": True}
+    calls = []
+
+    def probe(where, mode):
+        calls.append(mode)
+        named = where != home
+        if mode == "stamp-inputs":  # differ between homes on purpose: reported, never compared
+            return {"recorded_extras": ["acp"], "members": [{"key": "companion-profile" if named else "companion-home"}]}
+        if mode == "state" and named and moved:
+            return {**state, "stamp": "s2", "environment": "e2", "python": "p2"}
+        return dict(state)
+
+    monkeypatch.setattr(qualification, "probe", probe)
+    def cli(where, *args, **kwargs):  # the host's `profile create` makes the profile folder
+        if args[:2] == ("profile", "create"):
+            (where / "profiles" / args[2]).mkdir(parents=True)
+        return ""
+
+    monkeypatch.setattr(qualification, "cli", cli)
+    (home / "plugins").mkdir(parents=True)
+    if moved:
+        with pytest.raises(AssertionError) as error:
+            qualification.profiles(home)
+        message = str(error.value)
+        assert "'stamp': 's2'" in message and "'stamp_inputs'" in message
+        assert "companion-home" in message and "companion-profile" in message and "'recorded_extras': ['acp']" in message
+    else:
+        qualification.profiles(home)
+        cell = next(cell for cell in qualification.cells if cell["cell"] == "c")
+        assert cell["generation"] == state and set(cell["stamp_inputs"]) == {"before", "qualification-one",
+                                                                              "qualification-two"}
+    assert "stamp-inputs" in calls
+
+
 def test_allocated_measurement_counts_hardlinks_once(tmp_path):
     first = tmp_path / "one"
     first.write_bytes(b"x" * 8192)

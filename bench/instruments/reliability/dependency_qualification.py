@@ -318,6 +318,8 @@ class Qualification:
 
     def profiles(self, home: Path) -> None:
         before = self.probe(home, "state")
+        # What the stamp was computed from, reported beside the compared state (never compared itself).
+        inputs = {"before": self.probe(home, "stamp-inputs")}
         observations = [self.probe(home, "import")]
         for name in ("qualification-one", "qualification-two"):
             self.cli(home, "profile", "create", name, "--no-alias", "--no-skills")
@@ -331,9 +333,10 @@ class Qualification:
             self.cli(profile, "plugins", "enable", COMPANION)
             observations.append(self.probe(profile, "import"))
             after = self.probe(profile, "state")
-            assert after == before, (before, after)
+            inputs[name] = self.probe(profile, "stamp-inputs")
+            assert after == before, (before, after, {"stamp_inputs": inputs})
         assert self.probe(home, "state") == before
-        self.record("c", generation=before, observations=observations)
+        self.record("c", generation=before, observations=observations, stamp_inputs=inputs)
 
     def unattended_update(self, home: Path) -> None:
         before = self.probe(home, "state") if self.pm else None
