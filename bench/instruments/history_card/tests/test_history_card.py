@@ -92,7 +92,7 @@ def test_recall_records_query_routes(cells, tmp_path):
     rows, _ = cells.recall_cell(tmp_path / "routes.db")
     answers = {row["kind"]: row["answer"] for row in rows}
     assert answers["identifier"]["identifier_route"] is True
-    assert len(answers["quoted"]["quoted_phrases"]) == 1
+    assert answers["quoted"]["quoted_phrases"] == ["cobalt harbor"]
 
 
 @pytest.mark.parametrize("structured", [None, ["provider unavailable; retry later", "budget reached"]])
@@ -128,7 +128,9 @@ def test_under_limit_rollup_records_source_nodes(cells, tmp_path):
     rows, _ = cells.rollup_cell(tmp_path / "under.db", old_summaries=cells.UNDER_LIMIT_OLD_SUMMARIES)
     answer = rows[0]["answer"]
     sources = answer["source_node_ids"]
-    assert sources["day"] and sources["day"] == sorted(sources["day"])
+    assert sources["day"] == sorted(sources["day"])
+    # Exactly the new day's two leaves: none of the old July summaries feed August.
+    assert len(sources["day"]) == 2 and min(sources["day"]) > cells.UNDER_LIMIT_OLD_SUMMARIES
     # August has only one day with summaries, so all three periods use the same nodes.
     assert sources["day"] == sources["week"] == sources["month"]
     digest = sha256(json.dumps(sources["day"], separators=(",", ":")).encode("utf-8")).hexdigest()
