@@ -577,6 +577,7 @@ def _serialize_leaf_input(
     externalize_write: bool = True,
     budget_tokens: Optional[int] = None,
     saved_tool_payloads: Optional[Dict[int, Optional[str]]] = None,
+    previews: bool = True,
 ) -> Tuple[str, bool]:
     """Serialize messages into labeled text for the summarizer.
 
@@ -713,10 +714,15 @@ def _serialize_leaf_input(
         # the room that is still free under that budget.
         return min(left, max(0, budget - base)) if budget > config.leaf_chunk_tokens else left
 
+    shown = bool(pending) and previews  # #3516: a try after a failed one goes without them, as main sends none
     clipped_texts = clip_to_budget(
         texts, budget, kinds,
-        preview_room=preview_room if pending else None, read_preview=read_preview if pending else None,
+        preview_room=preview_room if shown else None, read_preview=read_preview if shown else None,
     )
+    if shown and budget > config.leaf_chunk_tokens and count_tokens(render(clipped_texts)) > budget:
+        # #3516: previews are counted one by one, but a larger try must fit its budget as one text (the offline counter
+        # does not add up across scripts), so a larger try that the previews take over its budget goes without them.
+        clipped_texts = clip_to_budget(texts, budget, kinds)
     if unavailable:
         logger.debug("Saved tool previews unavailable for %d rows", unavailable)
     clipped = any(before != after and kind != "saved_preview" for before, after, kind in zip(texts, clipped_texts, kinds))
@@ -751,15 +757,17 @@ def summarize_leaf_chunk_with_rescue(
     normal_budget = config.leaf_chunk_tokens
     clip_budget = hidden_summary_budget if hidden_summary_budget is not None else normal_budget
     floor = min(normal_budget, _LEAF_RESCUE_FLOOR_TOKENS)
+    previews = True  # #3516: a try after a failed one carries no saved previews, so it sends what main sends
 
     while attempt_chunk and attempt_number < max_attempts:
         attempt_number += 1
         large_attempt = attempt_number == 1 and hidden_summary_budget is not None
         source_tokens = count_messages_tokens(attempt_chunk)
+        options = {} if previews else {"previews": False}
         serialized, clipped = (
-            serialize(attempt_chunk)
+            serialize(attempt_chunk, **options)
             if clip_budget == config.leaf_chunk_tokens else
-            serialize(attempt_chunk, budget_tokens=clip_budget)
+            serialize(attempt_chunk, budget_tokens=clip_budget, **options)
         )
         token_budget = leaf_target_tokens(source_tokens)
         logger.info(  # #611 recorder: the serialized summariser input of this leaf call
@@ -865,6 +873,7 @@ def summarize_leaf_chunk_with_rescue(
                 )
                 attempt_chunk = rescue_chunk
                 clip_budget = rescue_budget
+                previews = False
                 continue
             return LeafSummaryResult(
                 attempt_chunk, source_tokens, summary_text, level, attempt_number,
@@ -891,6 +900,7 @@ def summarize_leaf_chunk_with_rescue(
             )
             attempt_chunk = rescue_chunk
             clip_budget = rescue_budget
+            previews = False
 
     raise RuntimeError("adaptive leaf rescue exhausted without a valid chunk")
 
@@ -11558,7 +11568,7 @@ class LCMEngine(
 
     def _serialize_messages_with_clip(
         self, messages: List[Dict[str, Any]], session_id: Optional[str] = None,
-        budget_tokens: Optional[int] = None,
+        budget_tokens: Optional[int] = None, previews: bool = True,
     ) -> Tuple[str, bool]:
         """Serialize messages into labeled text for the summarizer.
 
@@ -11573,6 +11583,7 @@ class LCMEngine(
             hermes_home=self._hermes_home,
             session_id=self._session_id if session_id is None else session_id,
             budget_tokens=budget_tokens,
+            previews=previews,
         )
 
     # -- Internal: tool-pair sanitization ------------------------------------
