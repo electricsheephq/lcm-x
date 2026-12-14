@@ -5475,7 +5475,8 @@ class CompactionMixin:
             larger = tokens > budget
             if not larger or tokens <= limit:
                 break  # #3081: no limit stops an unanswered tool result. What cannot be sent whole is chosen again as usual.
-            state.larger_leaf_tried = True  # If the two walks spend the budget, do not hold the next sweep.
+            with _LARGER_INPUT_PAUSE_LOCK:  # #3081: an overshoot is this model's larger try for the day
+                pause_larger_input(leaf.hidden_summary_route)
         if larger:
             leaf.hidden_summary_budget, state.larger_leaf_tried = hidden_budget, True
         # Charge the entire selection, including both walks if the first overshot.

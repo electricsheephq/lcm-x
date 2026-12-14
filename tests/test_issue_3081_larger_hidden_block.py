@@ -570,7 +570,8 @@ def test_larger_acceptance_reenables_larger_size_and_samples_its_pace(make_engin
 
 
 def test_an_unanswered_result_behind_the_larger_limit_gives_the_usual_choice(make_engine):
-    """No limit stops a tool result without its call. A choice that grew too large for the larger call is made again."""
+    """No limit stops a tool result without its call. A choice that grew too large for the larger call is made again,
+    and the larger try on that model waits a day."""
     make, prompts = make_engine
     observed = []
     for chat, pace in (("usual", None), ("larger", 1.0)):
@@ -584,7 +585,8 @@ def test_an_unanswered_result_behind_the_larger_limit_gives_the_usual_choice(mak
         assert _sources(engine) == [ids[:24]]
         observed.append(prompts.call_args.args[0])
     assert observed[0] == observed[1]
-    assert not escalation.larger_input_paused_until
+    # The overshoot is that model's larger try for the day (the readers' fourth round).
+    assert list(escalation.larger_input_paused_until) == [engine._primary_summary_route()]
 
 
 def test_a_result_that_only_the_larger_limit_allows_is_sent_whole(make_engine):
