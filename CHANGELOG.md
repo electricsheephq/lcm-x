@@ -34,6 +34,200 @@ main's next minor release, on v0.31.4. It includes every fix of v0.31.1 to v0.31
 - Schema change: three event-time columns on `summary_nodes` and a message-copy table. The rollback target is v0.31.4,
   reinstalled with `--force --ref <its commit>`, keeping the database.
 
+Change notes folded at this release (verbatim; each change is in v0.32.0, and no earlier section listed it):
+
+- Fix: Weekly and monthly rollups recheck daily coverage before publishing. A merge that adds a closed content day during summarization can defer the aggregate and seed the missing daily.
+- Fix: Restoring unchanged rollup text respects the current token ceiling for its period.
+- Fix: Rollup maintenance accepts periods at their closing instant, keeps catch-up requests tied to their originating database, and logs dropped catch-up requests and seeds.
+- Fix: Stateless `lcm_recent` reads skip background rollup requests.
+- Changed: Automatic rollup passes reserve their build slots for rows that start summarization. Restores share the pass's time budget.
+- Temporal rollups build closed UTC periods in the background after session bind, new leaf summaries, or recent-history requests. Merges leave published rollups ready, and automatic builds reuse unchanged text and observe a per-period cooldown (#1060).
+- New: Opt-in `LCM_RECALL_LATER_STATEMENTS` (default 0) places one later lexical match after each of up to five eligible message hits after final selection, with store-ID links and requested/searched/found/delivered/displaced/ms provenance. Children need an exact ref unseen by the caller in delta mode and a citable ref in reference-strict mode. They bypass the per-session limit; in a full window, the last plain hit moves to the undelivered tail, never a linked source, another child, or the FTS-anchored hit. Children hydrate around their own match with their own allowance, so expanded counts can exceed the expanded-hit limit; `response_char_cap` still applies. Read-only, deadline-bounded, and disabled for internal recall and session delivery.
+- Fix: A message holding a lone UTF-16 surrogate no longer makes ingest fail.
+  Each surrogate code point is stored as U+FFFD, the form the host itself uses,
+  so the raw message, the host's rewritten copy and a row stored by an earlier
+  version compare equal and are stored exactly once. When legacy tool-call JSON
+  decodes an escaped high/low surrogate pair to one astral character, the row is
+  stored once more on its first replay after upgrade. Colliding dictionary keys
+  get a deterministic suffix and keep every value.
+- Add opt-in Hermes host UID replay recognition and compaction attribution with `LCM_HOST_MESSAGE_UID=on` (#2815).
+- Fix: the ingest ledger's fallback for a packed run of ordinals searched windows at a cost that grew with the
+  cube of the run's width (minutes on a 25,000-row session). Each search is now bounded to windows of at most 256
+  labels; past that the lineage is re-spaced once at the normal step where space permits. Packing can form again
+  after many inserts at one spot and is handled the same bounded way. Applying a re-spacing uses set-based
+  statements (135 instead of 40,021 for 20,010 labels) (#2840).
+- Fix: a session switch on the same engine while a compaction pass waits for its summary no longer makes the
+  new session skip rows. The pass now notices the switch at each of its exits, drops its stale result, returns the
+  caller's own list unchanged, and flags the session the engine now serves to reconcile its ingest cursor at its
+  next ingest, which repairs a cursor the old pass moved. That repairs the cursor only: a condensed summary node
+  the old pass wrote under the new session can remain, and is tracked in #2865. (#2851)
+- Fix: active-context tool-pair repair keeps original tool results adjacent to their calls when an
+  API-only assistant row sits inside the group. The API-only row follows the tool results (#2854).
+- Fix: a compaction pass that publishes no summary and does no other real work now returns the caller's list
+  unchanged, so the host has nothing to commit. That removes one cause of a full prompt-cache rewrite on the next
+  turn; the effect on the provider's cache is measured separately, not by this change's tests. Two changes: an
+  assistant row with empty content that carries API-side content is kept (it was dropped on every exit that
+  made no leaf), and a pass with no leaf keeps the head the host replayed when the store has nothing newer to
+  show (it was re-rendered when a new user row had entered the recent tail) (#2854).
+- Fix: a kept row now mirrors the host row in both directions: a field the host removed is removed, and an
+  API-only assistant row survives when the host changes its empty content between "" and None (#2855).
+- Perf: looking up an externalized tool result by its call id now reads a small index of the payload
+  folder; an unchanged folder costs file stats only, where every lookup used to parse every file (#2856).
+- Fix: #2863 long-turn compaction recovery is inactive on Hermes hosts without post-tool turn re-anchoring. Update Hermes to enable it.
+- Fix: on a small context window, compaction now keeps making progress inside one long tool turn for the reported
+  shape (long hex tool results): LCM reports progress to the host when a pass changes the list and makes it smaller,
+  and clears the host's wait-for-usage flags on every main-path response, also when the provider omits usage, so the
+  host's post-tool check runs again. Clearing the wait does not re-arm the host's per-turn compaction budget: the host
+  re-arms it only on a positive prompt count below the threshold, after a committed pass that reported progress, so a
+  usage-less response does not restore the three attempts. Responses the engine classifies by thread as auxiliary do
+  not clear the foreground's flags. A pass that lands just under the trigger can re-arm that budget, as the host's own
+  compressor does (#2904). For turns of prose tool output the results were mixed, measured on a modelled host: one
+  shape (4,000-character steps) went from 7 to 10 requests over 64K, and the others improved (#2879). Tool results too
+  large for the window can arrive as pointers that name the tool and its size; the model reads the original with
+  `lcm_expand`. Installs without a tokenizer now size long hex payloads at 2 characters per token instead of 4: runs of
+  at least 65 hex characters that contain both a digit and an a-f letter, in ASCII text only; the tokenizer path is
+  unchanged (#2863, #2872).
+- Fix: the survival-fit notice now names every range of stored rows still out of view after the fit, not only the range
+  this fit dropped, so a second fit in a row no longer leaves the first fit's rows with no pointer.
+  - A row with a visible byte-equal copy (role, content, tool calls and call id) in the returned list, or under a
+    summary that list shows, is not named, except rows this fit dropped.
+  - The rows a fit drops are always named. A rotation's carried parent rows (its half-open carry ranges, read with one
+    indexed query per range) are named under the parent's session id on every fit while they are out of view.
+  - Each range gives `session_id`, `after_store_id`, its own `limit` (the range's width, at most 200) and where to
+    stop, for `lcm_load_session` with `next_cursor`. A row marked `content_truncated` is read whole with
+    `lcm_expand(store_id)`, following `next_content_offset` while `has_more` is set.
+  - The newest 8 ranges are named, and older ones are counted in one clause that points to lcm_grep.
+  - The notice holds no character JSON escapes. It stays within 300 tokens by the plugin's own counter: the oldest named
+    ranges fold into the counted clause, and a single range whose session id alone passes the cap gets the counted
+    notice with no call.
+  - Trade-off: every named range carries its explicit session id, so a longer id makes the notice longer than the
+    previous single-range notice and moves the fit's budget edge by about a quarter token per id character. Inside that
+    window the newest user row is shown mark-only, the same cliff the previous notice has at its own edge. This affects
+    the view only: no stored row is lost.
+  - The cut rule is unchanged, but the longer notice counts toward the fit's budget. At the budget's edge a fit can
+    drop one more turn, or take the emergency path that drops the summary prefix while keeping those rows in the list.
+  - The builder is `survival_fit_notice` in survival_fit.py.
+  - On a host whose list has no leading system row the notice is not placed, as before (#2896). (#2877)
+- Fix: The plugin's git identity probe for `/lcm status` and `/lcm doctor` in a source checkout now runs git with the `GIT_OPTIONAL_LOCKS=0` environment variable, so a probe stopped at its one-second timeout no longer leaves an empty `index.lock` that makes the next git write in that checkout fail (#2884). The reported commit, branch, dirty flag and remote are unchanged, including on git older than 2.15, which ignores the variable.
+- Fix: on a Hermes gateway restart, full-session replay can match a tool result whose name is missing on either side (#2886).
+  The result’s unique owning call supplies the missing name for comparison without changing stored rows.
+- Fix: the tool-pair repair keeps every real tool result of a multi-call assistant row, in call order: a result
+  that arrives before an earlier call's result, or after a call with no result, is no longer replaced by a stub (#2894).
+- Fix: a user row carried behind the summary head no longer leaves the list uncounted. When a compaction pass
+  summarised only rows the list does not carry, the assembly wrapped the incoming carrier (the summary with that
+  row behind it) inside the new one, so the head held two summaries; a survival-fit cut of that head then took
+  the row for generated text and dropped it without counting or naming it. The assembly now carries only the
+  real row behind the new summary, which keeps its single proven host uid and its stored-row mapping, and the
+  survival fit splits a nested carrier down to its real row so the row is counted and named if it is cut (#2895).
+  Assembly budgets the recovered row before selecting the summary and is byte-identical to main off the carrier path.
+- Fix: leaf selection charges a glued summary carrier (a host list with no leading system row) at the row the
+  summariser reads, not at its full size, so a carrier-led leaf no longer shrinks as the summary area grows, and leaf
+  selection no longer stalls on the glued carrier (#2901). Survival fits with no pointer can still occur on such lists
+  through throughput (#2896).
+- Fix: Finished temporal rollups can now wait for ingest to release the SQLite write lock within the existing busy timeout and then publish as ready (#2976).
+- Tests: Verify that shutdown preserves the visible session-end tail after a SQLite write lock defers ingestion.
+- Fix: When Hermes refuses a compaction before session end, LCM-X restores the replay state for the conversation Hermes kept, preventing its summary head from being stored as a new user message.
+- Fix: After Hermes refuses a compaction, LCM-X can reuse saved summaries for merged assistant replies, including replies separated by tool results. If marking the refusal fails, LCM-X retries it in the same session.
+- Fix: After Hermes refuses a compaction, LCM-X can reuse the saved leaves for adjacent plain-text assistant replies that it had merged into one. A clean shutdown attempts the deferred rollback and prevents a duplicate summary head on restart when the rollback succeeds. A busy store can leave the rollback pending, and a crash can still leave a duplicate summary head on restart.
+- Fix: Automatic cloud embedding catch-up honors `Retry-After` across triggers when rate limits persist, pauses failing chunk requests while summary embedding continues, and retries uncertain rows after a rate limit clears.
+- New: `/lcm doctor dedupe` reports exact-copy markers, and `/lcm doctor dedupe mark` backfills a stored content hash and a copy marker per row in resumable batches. It deletes nothing and changes no default recall; store search and chunk KNN accept a default-off option to leave marked copies out of their candidates (#3259).
+- Fix: Include the recall copy-filter receipt only when it fits alongside the delivered hits and event times.
+- Fix: Report the store ID and storage time used to rank each marked-copy hit.
+- New: `LCM_RECALL_HIDE_COPIES=all` groups marked message copies after fusion in agent-called `lcm_recall` under default delivery and reports their occurrence counts. The setting defaults to `off`. Grouping does not refill an arm's candidate slots (#3259).
+- Fix: `lcm_recent` fallback reports the full window count and truncation flag when they fit
+  alongside its sections. When there is room for a note, it explains how to open shortened
+  sections with `lcm_expand`.
+- New: `lcm_recall` accepts inclusive `time_from` and `time_to` bounds across
+  keyword, chunk, and summary retrieval. Summary spans match by overlap, and
+  bounded responses include the applied `time_window` (#3279).
+- Changed: a time-bounded semantic or hybrid `lcm_grep` still answers through the full-text fallback, whose
+  reason now reads "time-scoped queries use the full-text fallback"; with #3285 that fallback also returns
+  current-session summaries whose covered span overlaps the window, where it used to return raw messages only.
+  The `lcm_grep` `time_from`/`time_to` descriptions say so (one tool-schema change together with `lcm_recall`'s).
+- Fixed: `lcm_recall` keeps delivery neighbors, summary source references, and
+  copy occurrences inside the requested window. An empty window over a healthy
+  vector index reports full coverage, and routed replica responses retain the
+  applied window.
+- Fixed: On read-only stores whose summary table lacks a span column, summary
+  hydration no longer fails; `lcm_recall` there now returns summaries where it
+  silently returned none.
+- Fixed: `lcm_recall` and `lcm_grep` reject non-finite timestamps, including
+  numeric bounds that overflow to infinity.
+- Changed: `lcm_recent` now combines ready rollups for closed UTC days with summaries and
+  handles for uncovered messages. Composed responses show verified empty days and
+  coverage gaps, and accept anchored months and ISO weeks. Responses that were
+  already complete keep their existing bytes.
+- Fix: Manual chunk backfill checks the operation budget between predecessor
+  recovery pages. With request fill enabled, a dry run previews the same
+  whole-message selection as apply, and apply reports the batches it builds
+  under `outer_batches`.
+  Refs #3293
+- Fix: `lcm_grep` reports failed full-text summary searches via `summary_search_error` and retains message hits through any-term retries.
+- Fix: Replaying a host view with already stored sidecar messages skips the SQLite write lock for sidecar recovery. Refs #3307.
+- Fix: A delayed FTS integrity scan no longer creates the `metadata` table.
+  When its database file or `metadata` table is missing, because the path now
+  leads to a new database, it leaves that database to its initializer.
+  Otherwise it records its claim again and scans; a pass publishes only if
+  that claim is still there when the scan ends.
+- Fix: Recall omits the chunk catch-up warning when automatic catch-up is active and only the current turn follows a clean scan.
+- New: an `lcm_recall` tool call logs its per-stage timings, and the answer carries them in `provenance.elapsed_ms` when a deadline cuts the request or a search arm.
+- New: `lcm_status` reports active embedding profiles, recorded catch-up state, and the same backlog estimates as `/lcm status`.
+- Fix: Report malformed embedding catch-up records as null and unreadable or timed-out backlog estimates as unknown in `lcm_status`.
+- Fix: Status and doctor show embedding catch-up on a fresh store when a remembered setup is checked before the store has a profile table, and such a store registers on its first maintenance pass instead of being held back on every pass. The other changes cover test isolation and regressions (#3403).
+- Fix: overlapping managed compaction returns the caller's message list unchanged while the active pass
+  finishes. The host sees a temporary cooldown, and turn telemetry skips a busy store lock.
+- Fix: automatic cloud embedding registration backs off (10 minutes, doubling to an hour) and warns once when the profiles it has just registered do not match the configured setup. The log, the status line and the doctor name the differing fields. Before, it would have repeated the registration on every pass.
+- Fix: when another process has registered a different cloud embedding setup for a shared store, the doctor's guidance no longer says that the background pass handles registration. It says to restart this process or correct its settings.
+- Changed: a live row's replay identity is now computed once and remembered while the row reads no stored,
+  on-disk or DAG state (no summary, projection, pruned, out-of-band, persisted-output or externalized marker
+  in its content or tool calls). Every identity equals the one computed before; the memo is dropped when the
+  config, session, conversation or Hermes home changes and is bounded to 65,536 entries and 32 MB. An
+  ordinary turn now recomputes identities only for its new rows; no timing claim. Stored rows are not
+  remembered yet. `scripts/identity_row_classes.py` counts which memo class a list of messages falls in
+  (counts only).
+- Changed: a stored row's replay identity is now remembered under the same conditions as a live row's: no
+  summary, projection, pruned, out-of-band, persisted-output, externalized or ingest-payload marker in its
+  content or in any string of its tool calls, dict keys included. Every identity equals the one computed
+  before. The key holds the row's identity inputs by value, so a content update, a delete and re-insert or a
+  tool-call rewrite computes afresh. A compaction pass now computes each such stored identity about once,
+  where it used to compute it many times; no timing claim.
+- Fix: LCM-X leaves a proven extra copy of its own summary head in the message store and skips it when building the prompt and when compacting context. A user message with unique text remains available. Recall tools may still return such a copy; that part ships in a later patch.
+- New: Add a quick compaction scorecard for foreground passes, prepared-leaf decisions, and stored-row integrity.
+- Newly published summaries store their sources' event-time range alongside the existing write-time range. Store contract version 3 adds these fields and keeps earlier cloud replicas readable.
+  v0.30.0 and later read the upgraded store with full fidelity. v0.28.1 and v0.29.0 can open,
+  read, write and replay it without data loss. They rank summary search hits with populated spans
+  oldest event first in relevance mode. Hybrid mode applies recency weighting to that rank.
+  Hits with NULL spans sort last in both modes.
+- Fix: `LCM_EVENT_TIME_DATES=false` restores stored-time date filters for raw messages in `lcm_grep`, `lcm_recall`, and `lcm_load_session`. The default uses trusted host time.
+- Fix: Date bounds for raw messages in `lcm_grep`, `lcm_recall`, and `lcm_load_session` use the host's recorded message time when it is on or after January 1, 2000 UTC and at most five minutes after LCM stored the message. Other rows use their stored time. Operators can build or refresh the optional index with `/lcm doctor repair event-index apply`.
+- For a day that already has content, `lcm_recent` counts a row as a replay of
+  that day when its trusted host time falls in the day and it was stored at
+  least five minutes (300 seconds) after the day ended. A replay stored less
+  than five minutes into the next day is listed only on its stored day if the
+  event day already has content. A live row seen before midnight and stored
+  at least five minutes after midnight (a long turn) is listed on both days.
+  Days whose replay check reaches the deadline retain the content found and
+  report uncertain coverage.
+- Fix: Before reporting an empty day, `lcm_recent` checks for replayed raw messages on their trusted host day and follows up to 256 recorded rotation hops per family session. Stores without the observed-time index use the session's stored-time index. An incomplete chain or a fallback that runs out of time leaves an otherwise empty day uncertain. Set `LCM_EVENT_TIME_DATES=false` to use write-time coverage of the current conversation family.
+- Changed: Tests only, no behaviour change: the release line's regression tests for a compaction caller refused while another pass runs, UID-mode restamps, cold replays of a repeated turn (with the known residual #2962 as strict expected failures) and the name-only cold bind with UID recognition on.
+- Fix: Compare all scheduled reliability rounds with the latest published baseline, fail on new regressions, and track them in one issue. Release respins can dispatch the same workflow with an explicit baseline run.
+- Fix: Continue post-compaction daily rollups within a spend reserve and retry once when the first pass runs out of time before building.
+- Fix: Make rollup drain tests independent of the weekday (tests only).
+- Fix: Enforce the 64,000-character cap on the whole snippets recall response,
+  including the envelope, provenance and optional markers, with windows off or on,
+  skipped reads and extras. Cut an oversized no-hit envelope's query echo to its
+  first 4,096 characters and report `query_truncated`; drop full hits from the
+  end in rank order with `response_cap_truncated`. Responses that already fit
+  and stored rows are unchanged.
+- Fix: Use the default integer argument value when conversion overflows,
+  including non-finite per-call recall limits.
+- Fix: Ingest no longer stores the summary head as a new user message when Hermes stamps a same-length compaction rewrite.
+- Fix: Select release suites through the embedding-provider and bundled Hermes skill rows. The suite selector prints copy-ready skip lines and supports `--notes` for those lines alone.
+- New: Opt-in `LCM_SUMMARY_PROMPT_VERSION=3` asks merge summaries and their tighter retries to keep each name with its value, keep different names separate and prefer newer values, and list the names of whole pairs omitted for length. Version `1` remains the default.
+- Tests: the shared test setup points `HOME` at a per-test folder as well as `HERMES_HOME`, so a fallback to the home inside a test never reaches the runner's own home. FastEmbed now works out its default cache folder when a provider is built rather than when the module loads; the folder itself is unchanged.
+- New: A test-impact map (`bench/specs/test-impact-map.md` and `.json`) names, for each mechanism, the code paths and the suites that measure it. `scripts/release/suite_impact.py <base> <head>` prints which suites to run and which to skip, with a reason for each. A path that no row covers runs every mapped suite.
+- Fix: the cost estimate for `voyage-context-4`, the default Voyage chunk model, uses its listed price ($0.12 per million tokens) instead of the $0.18 fallback for unknown models.
+
 ## v0.31.5 (more summary-head stall shapes compact again)
 A patch release on v0.31.4.
 - Two more summary-head shapes of the #3248 stall pass its skip, so a session stalled in one of them compacts
