@@ -24,7 +24,8 @@ ALTERNATIVES = (
     (("session_rules.turns", "split_user_originated_turn"),
      ("agent.context_compressor", "split_user_originated_turn")),
 )
-# Imports a supported host lacks by design, each made in a guard that falls back.
+# Imports a supported host lacks by design, each made in a guard that falls back. An entry is exempt on every
+# host, so a later move of that name is not caught; the model-only key entry goes once the minimum Hermes has it.
 OPTIONAL = {
     ("agent.context_compressor", "MODEL_ONLY_DISPLAY_METADATA_KEY"):
         "engine.py _model_only_display_metadata_key: hosts before it (the 0.21.3 floor) keep the literal key only",
@@ -36,14 +37,22 @@ def _top_level_modules(tree):
 
 
 def collect_host_imports(repo, roots):
-    """(file:line, module, name) for each import of a module under ``roots``; name is "" for a module import."""
+    """(file:line, module, name) for each import of a module under ``roots``; name is "" for a module import.
+    A literal ``import_module("m")`` carries the name read straight off it: ``.name`` or ``getattr(.., "name")``."""
     sites = []
     for dirpath, dirnames, filenames in os.walk(repo):
         dirnames[:] = sorted(d for d in dirnames if d not in NON_PRODUCTION and not d.startswith("."))
         for filename in sorted(f for f in filenames if f.endswith(".py")):
             path = Path(dirpath, filename)
             where = path.relative_to(repo).as_posix()
-            for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"), filename=where)):
+            tree, read = ast.parse(path.read_text(encoding="utf-8"), filename=where), {}
+            for node in ast.walk(tree):  # breadth first: a parent comes before the call it reads from
+                if isinstance(node, ast.Attribute):
+                    read[id(node.value)] = node.attr
+                elif (isinstance(node, ast.Call) and getattr(node.func, "id", None) == "getattr"
+                      and len(node.args) >= 2 and isinstance(node.args[1], ast.Constant)
+                      and isinstance(node.args[1].value, str)):
+                    read[id(node.args[0])] = node.args[1].value
                 if isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
                     found = [(node.module, "" if a.name == "*" else a.name) for a in node.names]
                 elif isinstance(node, ast.Import):
@@ -51,7 +60,7 @@ def collect_host_imports(repo, roots):
                 elif (isinstance(node, ast.Call) and node.args and isinstance(node.args[0], ast.Constant)
                       and isinstance(node.args[0].value, str)
                       and getattr(node.func, "attr", getattr(node.func, "id", None)) == "import_module"):
-                    found = [(node.args[0].value, "")]
+                    found = [(node.args[0].value, read.get(id(node), ""))]
                 else:
                     continue
                 sites += [(f"{where}:{node.lineno}", module, name) for module, name in found
@@ -182,3 +191,14 @@ def test_collect_reads_production_code_only(tmp_path):
         "def f():\n    import importlib\n    importlib.import_module('agent.sub')\n")
     assert collect_host_imports(tmp_path, {"agent"}) == [
         ("engine.py:2", "agent.old", "moved"), ("engine.py:2", "agent.old", "VALUE"), ("engine.py:6", "agent.sub", "")]
+
+
+def test_names_read_off_import_module_are_checked(fake_host, tmp_path):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "uid.py").write_text(
+        "from importlib import import_module\ndef f():\n    a = import_module('agent.old').moved\n"
+        "    b = getattr(import_module('agent.old'), 'gone', None)\n    c = import_module('agent.sub')\n")
+    sites = sorted(collect_host_imports(repo, {"agent"}))
+    assert sites == [("uid.py:3", "agent.old", "moved"), ("uid.py:4", "agent.old", "gone"), ("uid.py:5", "agent.sub", "")]
+    assert unresolved(fake_host, sites, (), {}) == ["uid.py:4: host module agent.old does not define gone"]
