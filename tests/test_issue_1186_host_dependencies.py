@@ -28,6 +28,17 @@ def test_allocated_measurement_counts_hardlinks_once(tmp_path):
     assert allocated_bytes(tmp_path) == first.stat().st_blocks * 512
 
 
+def test_approved_archive_digests_cover_exactly_the_pinned_hosts():
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("dependency_probe", REPO / "bench/instruments/reliability/dependency_probe.py")
+    probe = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(probe)
+    pins = json.loads((REPO / "bench/instruments/reliability/hosts.ci.json").read_text())["hosts"]
+    assert set(probe.APPROVED_ARCHIVES) == {host["sha"] for host in pins.values()}
+    assert all(set(digests) == {"python", "uv"} and all(len(d) == 64 for d in digests.values())
+               for digests in probe.APPROVED_ARCHIVES.values())
+
+
 def test_workflow_keeps_exact_host_arms_and_failure_artifacts():
     workflow = (REPO / ".github/workflows/real-host.yml").read_text()
     assert "dependency-qualification:" in workflow

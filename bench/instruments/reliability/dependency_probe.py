@@ -10,6 +10,19 @@ import json
 from pathlib import Path
 import sys
 
+# Approved linux-x64 archive digests per pinned host commit (hosts.ci.json), read 2026-12-14 (#3586). Each equals the
+# host's pm/lock.json entry and the publisher's own checksum text; both pins lock the same two archives:
+# - python cpython-3.14.9+20261021-x86_64-unknown-linux-gnu-install_only.tar.gz, dfa4c5a4..., matches
+#   https://github.com/astral-sh/python-build-standalone/releases/download/20261021/SHA256SUMS
+# - uv uv-x86_64-unknown-linux-gnu.tar.gz (0.13.5), f68d291c..., matches
+#   https://github.com/astral-sh/uv/releases/download/0.13.5/uv-x86_64-unknown-linux-gnu.tar.gz.sha256
+_LOCK_20261021 = {"python": "dfa4c5a40c47f338f41658017be550c72247c391e6bfb1fa4da03ebc8451abdf",
+                  "uv": "f68d291c75783122dad58ab77def0e13f3233f358731db5d6d7e8715603b928f"}
+APPROVED_ARCHIVES = {
+    "0d1146454c1f98757ec420f14ab480c29dc8367e": _LOCK_20261021,  # upstream-v1.0.3
+    "60f02fd5d097727771f516774922ee6f319ee02f": _LOCK_20261021,  # upstream-main
+}
+
 
 def state() -> dict:
     from pm.environments import (
@@ -43,9 +56,12 @@ def main() -> None:
         from pm.install import ensure
         from pm.paths import store_root
         from pm.store import Store
+        import subprocess
+        from pm.paths import repo_root
         assert os.environ.get("LCM_1186_HOSTED") == "1", "hosted CI only"
-        expected = {"python": "0ab3305457051cd3e7c031857e005f1bda17c218a1990567dacaaac6dd1d14f0",
-                    "uv": "600cf9a742aca00d292673b16b5acffaa7b8c269a364ad0c2e79498dcb1fe101"}
+        host = subprocess.check_output(["git", "-C", str(repo_root()), "rev-parse", "HEAD"], text=True).strip()
+        assert host in APPROVED_ARCHIVES, f"no approved archive digests for host commit {host}"
+        expected = APPROVED_ARCHIVES[host]
         lock = json.loads((Path(__import__("pm").__file__).parent / "lock.json").read_text())
         for name, digest in expected.items():
             assert lock["packages"][name]["artifacts"]["linux-x64"]["sha256"] == digest
