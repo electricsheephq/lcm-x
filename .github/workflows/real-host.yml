@@ -65,6 +65,7 @@ jobs:
             tests/test_issue_524_gen2_replay.py \
             tests/test_issue_559_tool_group_boundary.py \
             tests/test_issue_631_not_a_pm_member.py \
+            tests/test_issue_1201_summary_model_only.py \
             tests/test_issue_1306_cli_new.py \
             tests/invariants/test_issue_1438_cli_new.py \
             tests/test_real_plugin_manager_identity.py \
@@ -74,6 +75,7 @@ jobs:
             tests/test_real_host_persistence_handle.py \
             tests/test_real_host_config_resolution.py \
             tests/test_real_host_recovery_attempts.py \
+            tests/test_real_host_saved_output.py \
             tests/test_real_turn_loop_acp_override.py \
             tests/test_session_end_attribution_host.py \
             tests/test_real_plugin_manager_compaction.py \

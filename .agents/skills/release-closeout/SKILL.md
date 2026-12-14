@@ -1,6 +1,6 @@
 ---
 name: release-closeout
-description: Close out an electricsheephq/lcm-x release. Before the GA tag, put the known issues and contributor thanks in the GA notes. After the GA is published, close the issues it fixes, move what stays open off the shipped milestone, and close the milestone. Use at every plugin GA tag (vX.Y.Z), patch or minor. At an rc tag, use only the comment step.
+description: Close out an electricsheephq/lcm-x release. Before the GA tag, write the GA notes in the shape of docs/process/release-notes.md, with the known issues and contributor thanks. After the GA is published, close the issues it fixes, move what stays open off the shipped milestone, and close the milestone. Use at every plugin GA tag (vX.Y.Z), patch or minor. At an rc tag, use only the comment step.
 ---
 
 # Release closeout
@@ -29,16 +29,25 @@ the code owner. A `security` entry or a security reporter's name in the notes al
 On each issue whose fix this rc carries for the first time, comment: "In <rc tag> (PR #N). The release closeout checks
 it after the GA that ships it." Close nothing.
 
+The rc page takes the shape in `docs/process/release-notes.md` too. Check the notes file for it before the tag, and
+the page once the rc is published: both parts in order, and the qualification marked pending. Correct the page where
+it falls short.
+
 ## Before the GA tag: the GA notes
 
 The GA commit may differ from the passing rc only by its release notes, so everything the notes need goes into the GA
 notes pull request before the tag:
 
+- The notes take the shape in `docs/process/release-notes.md`: a part for humans first (what got better and how it
+  works, how to upgrade, a short list of known issues with the way out, notable fixes, contributors), then the full
+  record for AI agents and operators. Every release gets full notes, patch or minor.
 - Each user-visible fix links its issue and pull request.
-- The known issues and the open P0s are listed and linked, with a link to the named-limits register (#3367).
-- A **Thanks** line names, by GitHub handle, each outside contributor whose pull request is in the release and each
-  outside reporter whose issue it fixes, unless they declined credit (SECURITY.md credits a security reporter only
-  when they want it). Keep upstream credit and links, as AGENTS.md requires.
+- The known issues and the open P0s are listed and linked in the second part, with a link to the named-limits register
+  (#3367).
+- The **Contributors** section names, by GitHub handle, each outside contributor whose pull request is in the release and each
+  outside reporter whose issue it fixes, unless they declined credit. A security reporter is credited only when they
+  want credit, crediting them does not increase risk (SECURITY.md) and the code owner approves the name. Keep
+  upstream credit and links, as AGENTS.md requires.
 
 ## After the GA is published
 
@@ -76,8 +85,10 @@ notes pull request before the tag:
 3. **Empty the release milestone.** Move every issue and pull request still open on it to the next release or theme
    milestone, with a one-line reason, except issues under private vulnerability handling, which the code owner moves.
    Close the milestone once nothing open remains on it except items left to the code owner.
-4. **Check the published notes.** If a known issue or a Thanks entry is missing, the tagged notes file cannot change.
-   Edit only the GitHub release page, and carry the correction into the next release's notes.
+4. **Check the published notes.** If a known issue or a Contributors entry is missing, or the page does not have the
+   shape in `docs/process/release-notes.md`, the tagged notes file cannot change. Edit only the GitHub release page,
+   and carry the correction into the next release's notes. A rerun of the release workflow for that tag writes the
+   tagged file's text back over the page, so after a rerun apply the correction again.
 5. **Read back.**
    - Every issue closed in step 2 shows CLOSED with reason COMPLETED.
    - The milestone is closed and holds no open issue or pull request except items left to the code owner, and every

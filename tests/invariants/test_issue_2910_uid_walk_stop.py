@@ -16,6 +16,7 @@ import pytest
 from hermes_lcm import reconcile
 from hermes_lcm.config import uid_recognition_enabled
 from tests.invariants.host_uid_fixtures import non_uid_host  # noqa: F401
+from tests.invariants.test_host_uid_saved_form import PARTS, SAVED
 from tests.invariants.test_issue_2781_placeholder_walk import (
     PRUNED,
     _bindings,
@@ -60,14 +61,17 @@ def _seed(engine, path, shape):
         offset = 0
     else:
         original = _group("target", 1, payload=FULL_OUTPUT)
-        if shape == "cleared-output":
+        if shape == "screenshot":
+            original[1]["content"] = PARTS
+            content = SAVED
+        elif shape == "cleared-output":
             content = PRUNED
         else:
             content = _write_output(path / "cache" / "spillover" / "target.txt", FULL_OUTPUT)
         edited = dict(original[1], content=content)
         offset = 1
 
-    engine._config.large_output_externalization_enabled = shape == "persisted-output"
+    engine._config.large_output_externalization_enabled = shape in {"persisted-output", "screenshot"}
     engine._config.large_output_externalization_threshold_chars = 200
     engine._config.large_output_externalization_path = str(path / "externalized")
     history = [*head, *original, *suffix]
@@ -80,11 +84,15 @@ def _seed(engine, path, shape):
     }
     stop = len(head) + offset
     target = baseline[stop]
-    if shape == "persisted-output":
+    if shape in {"persisted-output", "screenshot"}:
         assert target["content"].startswith("[Externalized tool output:")
         payloads = list((path / "externalized").glob("*.json"))
         assert len(payloads) == 1
-        assert json.loads(payloads[0].read_text())["content"] == FULL_OUTPUT
+        payload_content = json.loads(payloads[0].read_text())["content"]
+        if shape == "screenshot":
+            assert json.loads(payload_content) == PARTS
+        else:
+            assert payload_content == FULL_OUTPUT
     else:
         assert target["content"] == original[offset]["content"]
     assert target["content"] != edited["content"]
@@ -225,6 +233,9 @@ def _measure(engine, view, stop, target, shape, temperature, cut_budget, monkeyp
         copied = unchanged_copies[0]
         assert copied["role"] == "assistant" and host_indices[_stored_identity(engine, copied)] == stop - 1
         raise _UnchangedHostCopy(f"Saved {len(unchanged_copies)} extra unchanged host row(s)")
+    if shape == "screenshot":
+        assert inserted == [after[-1]] and after[-1]["role"] == "user"
+        assert not version_count and not version_ids
     if shape == "changed-version":
         if not version_count:
             raise _MissingEditedVersion("The edited assistant reply was not saved")
@@ -246,7 +257,9 @@ def _measure(engine, view, stop, target, shape, temperature, cut_budget, monkeyp
             ),
         ),
         pytest.param("cold", "changed-version", id="cold-changed-version"),
+        pytest.param("cold", "screenshot", id="cold-screenshot"),
         pytest.param("warm", "cleared-output", id="warm-cleared-output"),
+        pytest.param("warm", "screenshot", id="warm-screenshot"),
         pytest.param("warm", "persisted-output", id="warm-persisted-output"),
         pytest.param(
             "warm", "changed-version", id="warm-changed-version",
@@ -266,7 +279,7 @@ def test_uid_walk_stop(tmp_path, monkeypatch, caplog, shape, temperature, cut_bu
             return
 
     with _open(path, restart=True) as cold:
-        cold._config.large_output_externalization_enabled = shape == "persisted-output"
+        cold._config.large_output_externalization_enabled = shape in {"persisted-output", "screenshot"}
         cold._config.large_output_externalization_threshold_chars = 200
         cold._config.large_output_externalization_path = str(path / "externalized")
         _measure(cold, view, stop, target, shape, temperature, cut_budget, monkeypatch, caplog)
