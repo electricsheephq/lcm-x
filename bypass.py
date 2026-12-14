@@ -303,24 +303,6 @@ class BypassMixin:
         }
         try:
             compressor = ContextCompressor(**kwargs)
-        except TypeError:
-            # Older Hermes hosts may not expose all constructor kwargs. Keep the
-            # fallback deliberately conservative rather than failing open to an
-            # unbounded ignored/stateless transcript.
-            try:
-                compressor = ContextCompressor(
-                    route_model,
-                    threshold_percent=self.context_threshold or self.threshold_percent or 0.50,
-                    protect_first_n=self.protect_first_n,
-                    protect_last_n=self.protect_last_n,
-                    quiet_mode=True,
-                )
-            except Exception as exc:
-                logger.warning(
-                    "LCM could not initialize Hermes native ContextCompressor for bypassed session fallback; using deterministic trim: %s",
-                    exc,
-                )
-                return None
         except Exception as exc:
             logger.warning(
                 "LCM could not initialize Hermes native ContextCompressor for bypassed session fallback; using deterministic trim: %s",
@@ -347,13 +329,6 @@ class BypassMixin:
                     provider=self.provider,
                     api_mode=self.api_mode,
                 )
-            except TypeError:
-                try:
-                    update_model(route_model, context_length, self.base_url, self.api_key)
-                except TypeError:
-                    pass
-                except Exception:
-                    logger.debug("LCM host fallback compressor model sync failed", exc_info=True)
             except Exception:
                 logger.debug("LCM host fallback compressor model sync failed", exc_info=True)
         for attr, value in (
