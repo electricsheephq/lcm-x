@@ -317,6 +317,20 @@ class Qualification:
         self.record("a-profile-installer", profile=name, root_unchanged=True, **result)
 
     def profiles(self, home: Path) -> None:
+        # Let the default home settle first (#3586, release manager's A2): one plain sync through the public PM
+        # API rebuilds() also uses, no extra, plugin or setting named. Hermes 1.0.x's first sync after a generation
+        # holding huggingface_hub (the companion's fastembed requires it) records the trace-upload extra
+        # (pm/extras.py committed_generation_extras) and rebuilds once. That rebuild is measured here on its own,
+        # so cell c tests only Hermes's promise that a second profile builds nothing new.
+        settle = "from pm import sync_venv; sync_venv(explicit=True); print('SYNC_COMPLETE')"
+        settling = {"command": settle, "state_before": self.probe(home, "state"),
+                    "stamp_inputs_before": self.probe(home, "stamp-inputs")}
+        self.run(home, [str(self.python), "-c", settle])
+        settling.update(state_after=self.probe(home, "state"), stamp_inputs_after=self.probe(home, "stamp-inputs"))
+        settling["changed"] = sorted(
+            key for key in set(settling["stamp_inputs_before"]) | set(settling["stamp_inputs_after"])
+            if settling["stamp_inputs_before"].get(key) != settling["stamp_inputs_after"].get(key))
+        self.record("c-settle", **settling)
         before = self.probe(home, "state")
         # What the stamp was computed from, reported beside the compared state (never compared itself).
         inputs = {"before": self.probe(home, "stamp-inputs")}
@@ -334,9 +348,9 @@ class Qualification:
             observations.append(self.probe(profile, "import"))
             after = self.probe(profile, "state")
             inputs[name] = self.probe(profile, "stamp-inputs")
-            assert after == before, (before, after, {"stamp_inputs": inputs})
+            assert after == before, (before, after, {"stamp_inputs": inputs, "settling": settling})
         assert self.probe(home, "state") == before
-        self.record("c", generation=before, observations=observations, stamp_inputs=inputs)
+        self.record("c", generation=before, observations=observations, stamp_inputs=inputs, settling=settling)
 
     def unattended_update(self, home: Path) -> None:
         before = self.probe(home, "state") if self.pm else None
