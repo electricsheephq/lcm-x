@@ -28,6 +28,7 @@ def test_timed_out_command_shows_its_last_output_and_answered_prompts(tmp_path):
     import subprocess
     import sys
     qualification = Qualification("upstream-main", Path(sys.executable), REPO, tmp_path / "scratch", tmp_path / "out")
+    qualification.guard = lambda: None  # the 40 GiB free-space stop guards real rebuilds, not this fake command
     fake = ("import sys, time; print('Continue? [y/N]: ', end='', flush=True); sys.stdin.readline(); "
             "print('waiting' + ' here: Choice [1-3]: ', end='', flush=True); time.sleep(60)")  # not in the command
     with pytest.raises(subprocess.TimeoutExpired) as error:
