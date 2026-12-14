@@ -449,7 +449,7 @@ names its hosts in its own matrix (adding a `hosts.ci.json` entry alone adds no 
 |---|---|
 | ref-0.21.5, floor-0.21.3, r34.4-0.21.5, r34.10-0.21.5 | 3.11 |
 | r34.15-0.21.5 (fleet runtime candidate) | 3.12 |
-| upstream-main, upstream-uid, upstream-v1.0.2 | 3.14 |
+| upstream-main, upstream-uid, upstream-v1.0.2, upstream-v1.0.3 | 3.14 |
 
 The release manager updates the pins in `hosts.ci.json` with every minor release and at least monthly.
 On Hermes v0.23.6 and v1.0.2, `hermes-acp` is only a viewer: the agent and the plugin run in a gateway daemon. The
