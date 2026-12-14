@@ -68,6 +68,22 @@
       "python_version": "3.14",
       "extras": "acp,edge-tts,bedrock,vertex,anthropic",
       "pins": ["agent-client-protocol==0.9.0", "pip==24.0"]
+    },
+    "upstream-v1.0.3": {
+      "repo": "NousResearch/hermes-agent",
+      "sha": "0d1146454c1f98757ec420f14ab480c29dc8367e",
+      "hermes_version": "0.0.0",
+      "python_version": "3.14",
+      "extras": "acp,edge-tts,bedrock,vertex,anthropic",
+      "pins": ["agent-client-protocol==0.9.0", "pip==24.0"]
+    },
+    "upstream-head-20261213": {
+      "repo": "NousResearch/hermes-agent",
+      "sha": "60f02fd5d097727771f516774922ee6f319ee02f",
+      "hermes_version": "0.0.0",
+      "python_version": "3.14",
+      "extras": "acp,edge-tts,bedrock,vertex,anthropic",
+      "pins": ["agent-client-protocol==0.9.0", "pip==24.0"]
     }
   }
 }

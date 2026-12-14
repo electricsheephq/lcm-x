@@ -20,7 +20,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        host: [floor-0.21.3, r34.10-0.21.5, r34.15-0.21.5, ref-0.21.5, upstream-main, upstream-v1.0.2]
+        host: [floor-0.21.3, r34.10-0.21.5, r34.15-0.21.5, ref-0.21.5, upstream-main, upstream-v1.0.2, upstream-v1.0.3, upstream-head-20261213]
     env:
       HERMES_DISABLE_LAZY_INSTALLS: "1"
       PYTHONDONTWRITEBYTECODE: "1"
@@ -74,6 +74,7 @@ jobs:
             tests/test_real_host_open_store_list.py \
             tests/test_real_host_persistence_handle.py \
             tests/test_real_host_config_resolution.py \
+            tests/test_real_host_import_resolution.py \
             tests/test_real_host_recovery_attempts.py \
             tests/test_real_host_saved_output.py \
             tests/test_real_turn_loop_acp_override.py \
