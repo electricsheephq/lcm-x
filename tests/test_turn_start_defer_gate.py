@@ -451,10 +451,11 @@ def test_ceiling_field_is_appended_last_for_positional_construction():
 
     names = [f.name for f in dataclasses.fields(LCMConfig)]
     # #3239 appended the prepared-merge switch after the earlier fields.
-    assert names[-9:] == [
+    assert names[-13:] == [
         "turn_start_defer_ceiling", "embedding_auto_catchup_enabled", "event_time_dates",
         "hermes_context_timeout_seconds", "background_merge_prep_enabled",
         "summary_input_stamps", "summary_coverage_line", "summary_time_zone", "summary_sender_platforms",
+        "rule_check_enabled", "rule_check_model", "rule_check_timeout_ms", "rule_check_max_requests",
     ]
     assert names[names.index("context_threshold") + 1] == "model_thresholds"
     positional = [getattr(LCMConfig(), name) for name in names[: names.index("model_thresholds")]]

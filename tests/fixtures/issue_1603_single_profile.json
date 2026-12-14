@@ -315,6 +315,10 @@
     "rollup_daily_max_tokens": 15000,
     "rollup_daily_target_tokens": 5000,
     "rollup_maintenance_budget_ms": 5000,
+    "rule_check_enabled": false,
+    "rule_check_max_requests": 40,
+    "rule_check_model": "",
+    "rule_check_timeout_ms": 20000,
     "selective_compiler_enabled": false,
     "selective_compiler_model": "",
     "sensitive_patterns": [

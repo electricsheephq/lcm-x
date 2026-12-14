@@ -1,0 +1,1 @@
+- New: An opt-in background rule checker records explicitly expired and potentially ended rules from cited summary items. An explicit model enables two advisory judge passes. Findings and run outcomes go to a monthly JSONL file beside the store.

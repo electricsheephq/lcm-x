@@ -136,7 +136,9 @@ NON_TURN_PATH_FILES = {
     "occurrence_time.py",  # Retrieval metadata; never durable turn occurrence.
     "presets.py",  # Status/dry-run suggestions; no live config mutation.
     "query_view_store.py",  # Default-off query views; optional-schema verification.
-    "readonly_store.py",  # Read-only store views for the `lcm-x mcp` reader only.
+    "readonly_store.py",  # Read-only store views for the MCP reader and opt-in rule checker.
+    "rule_checker.py",  # Opt-in compaction follow-up reads summaries and records advisory findings.
+    "rule_checker_judge.py",  # Opt-in shadow judge sends evidence only from its background worker.
     "reasoning.py",  # Explicit computation or default-off pre-answer hook.
     "recall_delivery.py",  # Explicit recall; proactive assembly defaults off.
     "recall_session.py",  # Default-off session delivery for explicit recall only.

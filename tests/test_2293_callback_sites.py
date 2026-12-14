@@ -64,6 +64,7 @@ ALLOWLIST = (
     ('retrieval_core.py', 'hydrate_chunk_hits', 'set_progress_handler', 'local conn from sqlite3.connect(mode=ro) in this function; separate from MessageStore._conn'),
     ('retrieval_core.py', 'hydrate_semantic_nodes', 'set_progress_handler', 'local conn from sqlite3.connect(mode=ro) in this function; separate from MessageStore._conn'),
     ('retrieval_core.py', 'duplicate_identity_rows', 'set_progress_handler', 'local conn from sqlite3.connect(mode=ro) in this function; separate from MessageStore._conn'),
+    ('rule_checker.py', '_read_nodes', 'set_progress_handler', 'worker-owned mode=ro connection from open_readonly_connection, separate from MessageStore; checks the run deadline and stop event'),
     ('tools.py', '_lcm_recall_event_time_rows', 'set_progress_handler', 'local conn from sqlite3.connect(mode=ro) in this function; separate from MessageStore._conn'),
     ('tools.py', '_lcm_recall_summary_event_time_rows', 'set_progress_handler', 'local conn from sqlite3.connect(mode=ro) in this function; separate from MessageStore._conn'),
     ('tools.py', '_lcm_recall_snippet_windows', 'set_progress_handler', 'local conn from sqlite3.connect(mode=ro) in this function; separate from MessageStore._conn'),
