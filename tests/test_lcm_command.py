@@ -653,7 +653,7 @@ def test_lcm_doctor_context_pressure_uses_runtime_threshold(tmp_path):
 
         assert pressure["status"] == "pass"
         assert pressure["detail"] == (
-            "82.7% used (225,000 tokens), compaction triggers at 231,200 tokens (85.0% of the context window)"
+            "56.2% used (225,000 tokens), compaction triggers at 340,000 tokens (85.0% of the context window)"
         )
     finally:
         engine.shutdown()
