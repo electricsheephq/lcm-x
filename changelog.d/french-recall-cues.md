@@ -1,0 +1,1 @@
+- New: Selective pre-answer recall recognizes French questions about earlier personal choices, dates and preferences.

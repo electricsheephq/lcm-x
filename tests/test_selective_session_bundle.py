@@ -286,3 +286,17 @@ def test_invalid_date_error_and_no_progress_fail_to_unchanged_baseline(tmp_path)
     assert no_progress["status"] == "no_augmentation"
     assert no_progress["reason_code"] == "no_novel_exact_evidence"
     assert no_progress["context"] is None
+
+
+def test_contribution_french_recall_questions():
+    for question in (
+        "Quand avons-nous choisi ce nom ?",
+        "Combien de livres ai-je lus cette année ?",
+        "Quelles étaient mes préférences ?",
+        "Te souviens-tu du rendez-vous ?",
+        "Rappelle-moi notre décision.",
+    ):
+        assert route_selective_recall(question)["route"] == "session_bundle", question
+    for question in ("Quelle est la capitale du Japon ?", "Quand commence le printemps ?",
+                     "Combien font 2 + 2 ?", "Affiche la dernière ligne.", "Mets tout en bleu."):
+        assert route_selective_recall(question)["route"] == "ordinary", question
