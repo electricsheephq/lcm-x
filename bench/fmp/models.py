@@ -222,13 +222,16 @@ def render(messages):
 
 
 class Quota:
-    """In-run brakes: Codex stops at a share of the weekly window; Claude stops on a usage-limit error."""
-    def __init__(self, path, codex_stop=95.0):
-        self.path, self.codex_stop, self.lock = Path(path), float(codex_stop), threading.Lock()
+    """Stop a backend only after its provider reports a usage limit. Weekly share is telemetry only."""
+    def __init__(self, path):
+        self.path, self.lock = Path(path), threading.Lock()
         self.state = json.loads(self.path.read_text()) if self.path.exists() else {
             "codex": {"weekly_used_percent_first": None, "weekly_used_percent_last": None, "stopped": False},
             "claude": {"usage_limit_errors": 0, "stopped": False}}
         self.state.setdefault("glm", {"usage_limit_errors": 0, "stopped": False})
+        # #3584: a Codex stop is learned from the provider. One saved by an older rule on the weekly share, or by a
+        # usage limit before a reset, does not carry into a new run; the next call that meets a limit latches it again.
+        self.state["codex"]["stopped"] = False
 
     def check(self, kind):
         with self.lock:
@@ -248,7 +251,6 @@ class Quota:
             state["weekly_used_percent_first"] = state["weekly_used_percent_first"] if \
                 state["weekly_used_percent_first"] is not None else used
             state["weekly_used_percent_last"] = used
-            state["stopped"] |= used >= self.codex_stop
             write_json(self.path, self.state)
         return used
 

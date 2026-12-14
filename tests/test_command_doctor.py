@@ -669,8 +669,8 @@ def test_doctor_fresh_integrity(tmp_path, monkeypatch, scenario):
                 assert "long-lived connection" in detail and "unconfirmed" in detail
                 assert "only if" in guidance and "fresh" in guidance
                 assert guidance in text
-            else:
-                assert "restore from backup" in guidance
+            else:  # only the search index is damaged
+                assert "`/lcm doctor repair apply`" in guidance
                 assert guidance in text
 
 
@@ -694,11 +694,11 @@ def test_doctor_fresh_corruption_error(tmp_path, damage):
             for name in ("database_integrity", "sqlite_storage"):
                 assert checks[name]["status"] == "fail", checks[name]
                 assert "unconfirmed" not in str(checks[name]["detail"]), checks[name]
-                assert "restore from backup" in next(g["operator_action"] for g in payload["guidance"] if g["check"] == name)
+                assert "recover-damaged-store.md" in next(g["operator_action"] for g in payload["guidance"] if g["check"] == name)
             assert "status: issues-found" in text
             for prefix in ("sqlite_integrity: error:", "quick_check: error:"):
                 assert any(line.startswith(prefix) and "unconfirmed" not in line for line in text.splitlines()), text
-            assert "restore from backup" in text
+            assert "recover-damaged-store.md" in text
         finally:
             db.write_bytes(original)
 

@@ -217,7 +217,7 @@ jobs:
                   # unit-test fallback dependency-free. LCMEngine overrides it.
                   self.context_length = context_length
           STUB
-      - run: git fetch --no-tags --depth=1 origin 709099b3a397a7893a7abae8802ebe7bf605f79e c67d7633d963a2ffd24cf90995189ee58e2f88c7 6800cf45ad05280e6cf6fa9e1ad96c62b7132646 1c9ef0aed4923a07b5df2d5bba024918f79da781
+      - run: git fetch --no-tags --depth=1 origin 709099b3a397a7893a7abae8802ebe7bf605f79e c67d7633d963a2ffd24cf90995189ee58e2f88c7 6800cf45ad05280e6cf6fa9e1ad96c62b7132646 1c9ef0aed4923a07b5df2d5bba024918f79da781 4d73a51d1893e60a31714605f745199ab4012509
         if: steps.relevance.outputs.relevant == 'true'
       - name: Run and report differential
         if: steps.relevance.outputs.relevant == 'true'
@@ -237,6 +237,6 @@ jobs:
             done < <(find "$RUNNER_TEMP/differential" -name summary.md -type f | sort)
           } >> "$GITHUB_STEP_SUMMARY"
           exit "$status"
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always() && steps.relevance.outputs.relevant == 'true'
         with: {name: differential, path: '${{ runner.temp }}/differential', retention-days: 14}

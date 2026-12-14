@@ -293,9 +293,9 @@ def test_three_cold_replays_with_redaction_on(tmp_path, kind, body, stamps, shap
 
 # Stores a release candidate wrote (#2604, accepted by the release manager for v0.30.0): rc1 to rc5 stored such a row as
 # its externalized redacted text. A later occurrence with the same call id and the identical marker is stored as the
-# marker by this change, and the compare cannot pair the two forms: a delegated child stores one extra copy, and
-# compaction of that session cannot prove contiguous coverage. No row is lost. The typed compare planned for v0.30.1
-# (#2604) closes both. A candidate-written row is made here by turning this change's condition off for the first write.
+# marker by this change, and the compare cannot pair the two forms: a delegated child stores one extra copy. No row is
+# lost. The typed compare (#2604) closes it. Compaction of that session works since #1555's fix. A candidate-written row
+# is made here by turning this change's condition off for the first write.
 _CANDIDATE_REASON = ("#2604, accepted for v0.30.0: a store written by v0.30.0-rc1 to rc5 holding the externalized form, then "
                      "the same call id with the identical marker")
 _PAD = " alpha beta gamma delta" * 100
@@ -394,7 +394,6 @@ def test_a_candidate_written_store_compacts_when_no_call_id_comes_back(tmp_path,
     assert (status, rows, mapped, covered == unique, covered > 0) == ("compacted", 18, 18, True, True)
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=_CANDIDATE_REASON)
 def test_a_candidate_written_store_compacts_when_the_call_id_comes_back(tmp_path, monkeypatch):
     home = tmp_path / "hermes"
     marker = _write_output(_path("spillover", home, "m1"), BODIES["digest"])
@@ -410,7 +409,7 @@ def test_a_candidate_written_store_compacts_when_the_call_id_comes_back(tmp_path
     handed += _occurrence(marker, 1)
     status, rows, mapped, covered, unique = _compact(home, monkeypatch, handed)
     assert rows == 20  # nothing lost, nothing stored twice
-    assert status == "compacted"  # the candidate publishes nothing: "could not prove contiguous source coverage"
+    assert status == "compacted"  # until #1555's fix: "could not prove contiguous source coverage"
 
 
 @pytest.mark.xfail(strict=True, raises=AssertionError, reason=_CANDIDATE_REASON)

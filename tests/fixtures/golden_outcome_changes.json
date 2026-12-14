@@ -753,8 +753,8 @@
       "reason": "#1894: trace config fingerprints keep only values that differ from the pinned defaults; no other outcome changed. #2126 / PR #2162: add the IPv4 Ollama default observation to the pinned trace config"
     },
     "uid-bindings-new-occurrence": {
-      "outcome_sha": "5e0251513d8f8d91c0bf09e17aca564145bdb8a63a5f964e0a49807996fa0286",
-      "reason": "#1894: trace config fingerprints keep only values that differ from the pinned defaults; no other outcome changed. #2126 / PR #2162: add the IPv4 Ollama default observation to the pinned trace config"
+      "outcome_sha": "3084f3ba3a91751d2e78a99d1ef50cc133d2d93b9e48eaa702cd4eb3126c731e",
+      "reason": "#1674: a message with a known host id, the same text and another time is not stored a second time; one stored row less, the four bindings are unchanged."
     },
     "uid-bindings-replay": {
       "outcome_sha": "5cb88198d208de1573536a99ff2c89124be075a130e716184e342e9b2e093978",
@@ -823,8 +823,8 @@
       "reason": "#2895: head no longer nests the summary prefix: the re-assembled head carries the summary prefix once, not twice; no other outcome changed. R3a: event-span columns written at publication (#3333)"
     },
     "stop-reason-retained-escape": {
-      "outcome_sha": "8c120e5031d2786085658d5773f48b5bdbe7b871f0195d3805b81779c1a76dd8",
-      "reason": "#2895: head no longer nests the summary prefix: the re-assembled head carries the summary prefix once, not twice; no other outcome changed. R3a: event-span columns written at publication (#3333)"
+      "outcome_sha": "1d09d640641fcbcaf7817f6ec028bf02ba68bc8b7b90a5c6a5370e8419981b25",
+      "reason": "#2895: head no longer nests the summary prefix: the re-assembled head carries the summary prefix once, not twice; no other outcome changed. R3a: event-span columns written at publication (#3333); #3006: the second pass read 2,727 characters of messages without a stored row, could not save the summary and only cleaned the list (17 rows to 16). Such a leaf now counts as empty, so the pass takes the shown messages in (#1162) and compacts."
     },
     "stub-first-exit": {
       "outcome_sha": "53a294c5cd980bb9f375840fbd0f627ca0ebc1608c347334088bbb5a864e6bec",
@@ -1067,8 +1067,8 @@
       "reason": "R3a: event-span columns written at publication (#3333)"
     },
     "publish-advance-hidden-drain": {
-      "outcome_sha": "9f9aa8e068202f884b62bcab586549c28c936891ebcab6b8a254e9cee5dd5b75",
-      "reason": "R3a: event-span columns written at publication (#3333)"
+      "outcome_sha": "4e1354aa0ba5e5508fa97d01c550ec11d35729f5da5f8c8cb18e9069e190b156",
+      "reason": "#3081: after the first normal call, messages that the chat no longer shows go in larger blocks: three calls and summaries instead of seven. Stored messages, lifecycle and cursor are unchanged."
     },
     "publish-advance-nonlock": {
       "outcome_sha": "4877947742649799b4353e218ad3674f710080c82fd3cdcdade7cf4a3a6582ca",

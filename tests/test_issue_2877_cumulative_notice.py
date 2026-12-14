@@ -44,6 +44,8 @@ CELL = {"group": "S", "id": "s-600k-l40-prefix", "passes": 60, "raw_tokens": 150
         "growth_tokens": 26_000, "turn_gap": 60, "finalize": 32, "chunk": 24_000, "summary_tokens": 1_500,
         "window": 600_000, "pre": 37, "estimate": 44, "call": 40, "delta": 0, "prefix": "1-2x"}
 TODAY = "survival_fit.survival_fit_notice = lambda *args, **kwargs: None  # today's single-range notice\n"
+# one summary of the usual size per pass: with larger ones (#3081) this cell loses no row, also without the notice
+USUAL = "engine.LCMEngine._larger_hidden_leaf_tokens = lambda self, budget: 0\n"
 # the parsers also read the reviewed head's form (one limit for all ranges), so a cell fails there on its own claim
 NOTICE = re.compile(r"^\[LCM survival fit: (\d+) earlier messages \(store ids (\d+)\.\.(\d+)\) are stored verbatim but not "
                     r"in live context; read with lcm_load_session(?: limit=(\d+))?, next_cursor, and "
@@ -97,9 +99,9 @@ def _walk(tmp_path: Path, name: str, patch: str = "", *, cell: dict | None = Non
 
 
 def test_a_two_fits_in_a_row_leave_no_row_without_a_pointer(tmp_path):
-    today, n1 = _walk(tmp_path, "today", TODAY), _walk(tmp_path, "n1")
+    today, n1 = _walk(tmp_path, "today", TODAY + USUAL), _walk(tmp_path, "n1", USUAL)
     lost = {r["pass"]: r["loss"]["missing_count"] for r in today if r["loss"] and r["loss"]["missing_count"]}
-    assert sum(lost.values()) == 37, lost  # the premise: today's notice names only the newest fit's range
+    assert sum(lost.values()) == 91, lost  # the premise: today's notice names only the newest fit's range
     fits = [r["pass"] for r in n1 if r["loss"] and r["loss"]["survival_fit_notice"]]
     assert any(b == a + 1 for a, b in zip(fits, fits[1:])), fits  # fits in consecutive passes
     for t, r in zip(today, n1):

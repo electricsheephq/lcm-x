@@ -84,3 +84,22 @@ ACCEPTED_DELTAS.append(AcceptedDelta(
     i1123_40k_compress_trade,
     baselines=("v0.26.2",),
 ))
+
+
+def i3448_fits_after_a_rejection(case, ga, cand, failure):
+    """#3448: only without a summary model, where every request GA ends over the window ends inside it, at half or more."""
+    if case.get("summarizer") != "outage" or not ga["calls"]:  # some cases name no summary model
+        return False
+    window = case["window"]
+    return (all(a["tokens"] > window >= b["tokens"] >= window // 2 for a, b in zip(ga["calls"], cand["calls"], strict=True))
+            and not set(cand["produced"]) - set(cand["stored"]))
+
+
+ACCEPTED_DELTAS.append(AcceptedDelta(
+    "D3448_FITS_AFTER_A_REJECTION", "https://github.com/electricsheephq/lcm-x/issues/3448",
+    ("public",), "C1",
+    "#3448: one turn alone is over the window. GA sends it again too large; the candidate leaves out its oldest "
+    "finished tool steps, which stay stored.",
+    i3448_fits_after_a_rejection,
+    baselines=("v0.28.0",),
+))

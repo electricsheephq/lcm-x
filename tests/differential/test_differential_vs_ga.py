@@ -59,8 +59,8 @@ def test_v0315_host_view_regression(case, outputs):
 
 
 def test_previous_ga_pin():
-    assert PREVIOUS_GA == "v0.31.5"
-    assert BASELINES[PREVIOUS_GA] == "1c9ef0aed4923a07b5df2d5bba024918f79da781"
+    assert PREVIOUS_GA == "v0.32.0"
+    assert BASELINES[PREVIOUS_GA] == "4d73a51d1893e60a31714605f745199ab4012509"
     assert BASELINE_CONFIG[PREVIOUS_GA] == "bare"
 
 
@@ -356,6 +356,24 @@ def test_i1123_delta_does_not_absorb_other_cells():
     for detail in (dict(metric="compress_runs", ga=46, candidate=65),
                    dict(metric="summarizer_calls", ga=45, candidate=65)):
         assert not i1123_leaf_trade(case, {}, {}, dict(detail=detail))
+
+
+@pytest.mark.parametrize("change,accepted", [
+    ({}, True),
+    (dict(summarizer="ok"), False),  # a healthy summary model has to summarise
+    (dict(cand=[300]), False),  # cut far below half of the window
+    (dict(cand=[33_000]), False),  # still too large
+    (dict(ga=[31_000]), False),  # GA already fits
+    (dict(ga=[34_546, 31_000], cand=[22_404, 22_404]), False),  # GA fits in one of two requests
+    (dict(stored=["a"]), False),  # a row that is not stored
+])
+def test_i3448_delta_needs_an_outage_and_a_small_cut(change, accepted):
+    from .ACCEPTED_DELTAS import i3448_fits_after_a_rejection
+
+    ga, cand = ([dict(tokens=n) for n in change.get(side, default)] for side, default in (("ga", [34_546]), ("cand", [22_404])))
+    case = dict(window=32_000, summarizer=change.get("summarizer", "outage"))
+    candidate = dict(calls=cand, produced=["a", "b"], stored=change.get("stored", ["a", "b"]))
+    assert i3448_fits_after_a_rejection(case, dict(calls=ga), candidate, {}) is accepted
 
 
 def test_i1123_40k_delta_is_a_separate_exact_cell():

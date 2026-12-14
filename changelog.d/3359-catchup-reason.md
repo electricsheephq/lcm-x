@@ -1,1 +1,0 @@
-- Fix: Recall omits the chunk catch-up warning when automatic catch-up is active and only the current turn follows a clean scan.

@@ -631,7 +631,9 @@ def _externalized_summary(path: Path, payload: Dict[str, Any]) -> Dict[str, Any]
         "content_chars": payload.get("content_chars", len(payload.get("content", ""))),
         "content_bytes": payload.get("content_bytes", len((payload.get("content", "") or "").encode("utf-8"))),
         "created_at": payload.get("created_at"),
-    } | ({"tool_name": payload["tool_name"]} if payload.get("tool_name") else {})
+    } | ({"tool_name": payload["tool_name"]} if payload.get("tool_name") else {}) | (
+        {"structured": True} if payload.get("structured") is True else {}
+    )
 
 
 # #680: the tool name is capped so the stub stays one line within the 512-character
@@ -1575,6 +1577,7 @@ def maybe_externalize_tool_output(
     tool_name: str = "",
     write: bool = True,
     create_storage: bool = True,
+    structured: bool | None = None,
 ) -> Dict[str, Any] | None:
     return maybe_externalize_payload(
         content,
@@ -1587,6 +1590,7 @@ def maybe_externalize_tool_output(
         force=force,
         tool_name=tool_name,
         write=write,
+        structured=structured,
         **({} if create_storage else {"create_storage": False}),
     )
 
@@ -1605,9 +1609,12 @@ def maybe_externalize_payload(
     tool_name: str = "",
     write: bool = True,
     create_storage: bool = True,
+    structured: bool | None = None,
 ) -> Dict[str, Any] | None:
     """Externalize one normalized payload if configured (``write=False``: the placeholder it would get, no file;
     ``create_storage=False``, #787 background preparation only: no storage directory is created either).
+    ``structured`` records whether the original content was a list or dict. An unknown
+    form leaves the note alone, and a known text removes it when reusing a file.
 
     Returns a dict with a compact placeholder and the durable JSON payload path,
     or ``None`` when disabled, below threshold and not forced, or storage is
@@ -1643,13 +1650,17 @@ def maybe_externalize_payload(
     )
     if existing is not None:
         existing_path = storage_dir / existing["ref"]
-        existing_payload = None
-        if metadata:
+        forget_form = structured is False and existing.get("structured") is True
+        if write and (metadata or forget_form):
             try:
                 existing_payload = json.loads(existing_path.read_text(encoding="utf-8"))
             except (OSError, json.JSONDecodeError):
                 existing_payload = None
-            if existing_payload is not None and _merge_persisted_output_marker_metadata(existing_payload, metadata):
+            if existing_payload is not None:
+                updated = bool(metadata and _merge_persisted_output_marker_metadata(existing_payload, metadata))
+                if forget_form:
+                    updated = existing_payload.pop("structured", None) is not None or updated
+            if existing_payload is not None and updated:
                 try:
                     _replace_externalized_payload(existing_path, existing_payload)
                     existing = _externalized_summary(existing_path, existing_payload)
@@ -1690,6 +1701,8 @@ def maybe_externalize_payload(
     }
     if tool_name and kind == "tool_result":
         payload["tool_name"] = str(tool_name)
+    if structured is True:
+        payload["structured"] = True
     if metadata:
         payload.update(_safe_persisted_output_metadata(metadata))
         _merge_persisted_output_marker_metadata(payload, metadata)

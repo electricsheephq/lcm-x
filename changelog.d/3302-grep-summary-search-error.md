@@ -1,1 +1,0 @@
-- Fix: `lcm_grep` reports failed full-text summary searches via `summary_search_error` and retains message hits through any-term retries.
