@@ -29,6 +29,9 @@ the code owner. A `security` entry or a security reporter's name in the notes al
 On each issue whose fix this rc carries for the first time, comment: "In <rc tag> (PR #N). The release closeout checks
 it after the GA that ships it." Close nothing.
 
+The rc page takes the shape in `docs/process/release-notes.md` too. Check it once the rc is published: both parts in
+order, and the qualification marked pending. Correct the page where it falls short.
+
 ## Before the GA tag: the GA notes
 
 The GA commit may differ from the passing rc only by its release notes, so everything the notes need goes into the GA
@@ -41,8 +44,9 @@ notes pull request before the tag:
 - The known issues and the open P0s are listed and linked in the second part, with a link to the named-limits register
   (#3367).
 - The **Contributors** section names, by GitHub handle, each outside contributor whose pull request is in the release and each
-  outside reporter whose issue it fixes, unless they declined credit (SECURITY.md credits a security reporter only
-  when they want it). Keep upstream credit and links, as AGENTS.md requires.
+  outside reporter whose issue it fixes, unless they declined credit. A security reporter is credited only when they
+  want credit, crediting them does not increase risk (SECURITY.md) and the code owner approves the name. Keep
+  upstream credit and links, as AGENTS.md requires.
 
 ## After the GA is published
 

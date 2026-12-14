@@ -5,8 +5,8 @@ whether to upgrade, and agents and operators need the complete record, so a page
 humans, then one for AI agents and operators. The Hermes v1.0.0 release page is the model for the first part. A page
 never sends its readers to a later release for its notes.
 
-The release manager writes the notes in the GA notes pull request (`.agents/skills/release-closeout/SKILL.md`), and the
-GA commit adds only that file.
+The release manager writes the notes in the GA notes pull request, as `.agents/skills/release-closeout/SKILL.md`
+describes. The GA commit adds only the tagged notes file, `.github/release-notes/<tag>.md`.
 
 ## For humans
 
@@ -25,8 +25,9 @@ Plain words, for someone deciding whether to upgrade:
    with its details, is in the second part.
 7. **Notable bug fixes:** what no longer goes wrong, in a user's words.
 8. **Contributors:** every outside contributor whose pull request is in the release and every outside reporter whose
-   issue it fixes, by GitHub handle, unless they declined credit (SECURITY.md credits a security reporter only when
-   they want it); then the maintainers and testers.
+   issue it fixes, by GitHub handle, unless they declined credit; then the maintainers and testers. A security
+   reporter is credited only when they want credit and crediting them does not increase risk (SECURITY.md), and only
+   once the code owner approves the name. Items under private vulnerability handling stay out of the notes.
 
 Lead with what got better. Warnings belong under Before you upgrade, the safety step and Known issues, never above
 Highlights. Internal names, gate rows and decision numbers belong in the second part.
@@ -35,8 +36,9 @@ Highlights. Internal names, gate rows and decision numbers belong in the second 
 
 After a horizontal rule and a `# For AI agents and operators` heading comes the full record: every change with its
 settings and pull requests; every known issue with how to recognise it and work around it; the upgrade, schema and
-rollback details; and the qualification under `bench/specs/RELEASE-READINESS-V1.md`, with its receipts and any rows
-taken off the GA path. The page ends with a **Full Changelog** compare link.
+rollback details; and the qualification under `bench/specs/RELEASE-READINESS-V1.md`. A GA page gives its receipts and
+any rows taken off the GA path. An rc page lists the rows planned for that rc, each marked pending until its receipt
+exists. The page ends with a **Full Changelog** compare link.
 
 ## Skeleton
 
@@ -79,5 +81,7 @@ taken off the GA path. The page ends with a **Full Changelog** compare link.
 **Full Changelog**: [vPREV...vX.Y.Z](https://github.com/electricsheephq/lcm-x/compare/vPREV...vX.Y.Z)
 ```
 
-Find outside pull requests with `git log <previous tag>..<tag> --merges --format=%s | grep -v 'from electricsheephq/'`,
-and outside reporters from the issues that the release-closeout skill lists in its first step after the GA.
+Write the Contributors section before the GA tag exists. Find outside pull requests with
+`git log <previous GA tag>..<passing rc tag> --merges --format=%s | grep -v 'from electricsheephq/'` (for a page
+without an rc, end the range at the commit to be tagged), and outside reporters from the issues those pull requests
+fix. Build that issue list before the notes are written.
