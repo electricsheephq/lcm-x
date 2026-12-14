@@ -753,8 +753,8 @@
       "reason": "#1894: trace config fingerprints keep only values that differ from the pinned defaults; no other outcome changed. #2126 / PR #2162: add the IPv4 Ollama default observation to the pinned trace config"
     },
     "uid-bindings-new-occurrence": {
-      "outcome_sha": "5e0251513d8f8d91c0bf09e17aca564145bdb8a63a5f964e0a49807996fa0286",
-      "reason": "#1894: trace config fingerprints keep only values that differ from the pinned defaults; no other outcome changed. #2126 / PR #2162: add the IPv4 Ollama default observation to the pinned trace config"
+      "outcome_sha": "3084f3ba3a91751d2e78a99d1ef50cc133d2d93b9e48eaa702cd4eb3126c731e",
+      "reason": "#1674: a message with a known host id, the same text and another time is not stored a second time; one stored row less, the four bindings are unchanged."
     },
     "uid-bindings-replay": {
       "outcome_sha": "5cb88198d208de1573536a99ff2c89124be075a130e716184e342e9b2e093978",

@@ -15,15 +15,20 @@ import hashlib
 import json
 import logging
 import os
+import re
 import sqlite3
 from collections import Counter, defaultdict
 from contextvars import ContextVar
+from decimal import Decimal
 from functools import wraps
 from pathlib import Path
 from typing import Any, Optional
 
 from .config import host_message_uid_mode, host_uid_recognition_enabled
+from .externalize import _is_standalone_externalized_placeholder, extract_externalized_ref, load_externalized_payload
 from .host_uid_emit import engine_uid, identity_emit_enabled
+from .ingest_persisted import _is_hermes_persisted_output_marker, recover_hermes_persisted_output_with_file_stat
+from .message_analysis import _tool_call_id
 from .message_content import normalize_content_value
 from .reconcile import (
     _HERMES_PRUNED_TOOL_PLACEHOLDER, _OOB_MESSAGE_BLOCK_RE, _PRESERVED_TODO_CONTEXT_PREFIX, _todo_annotation_span,
@@ -31,6 +36,12 @@ from .reconcile import (
 from .reconcile import _has_lossy_redacted_identity as _lossy_identity
 
 logger = logging.getLogger(__name__)
+
+# #1674: the task list that Hermes joins to a user message, with nothing else in it.
+_WHOLE_TASK_LIST_RE = re.compile(
+    re.escape(_PRESERVED_TODO_CONTEXT_PREFIX)
+    + r"(?:\n(?:  )*- \[[ x>~?]\] \S[^\n]* \((?:pending|in_progress|completed|cancelled)\))+"
+    + r"(?:\n\[End of preserved task list\])?")
 
 _UID_RECOGNITION = ContextVar("_UID_RECOGNITION", default=None)
 
@@ -401,6 +412,120 @@ class HostUidShadowMixin:
             logger.debug("LCM host UID recognition unavailable", exc_info=True)
             return {}
 
+    def _host_uid_restored(self, row, key, hermes_home=None):
+        """A stored row's content or tool calls with their ingest placeholders restored."""
+        target = dict(session_id=str(row.get("session_id") or self._session_id or ""),
+                      **(dict(hermes_home=hermes_home) if hermes_home is not None else {}))
+        value = row.get(key)
+        if key != "content":
+            return self._restore_ingest_payload_placeholders_in_value(value or [], **target)
+        return self._restore_ingest_payload_placeholders_in_content_identity(value, **target) if isinstance(value, str) else None
+
+    @staticmethod
+    def _literal_tool_calls(calls) -> list:
+        """The calls by id, name and arguments. The arguments' own JSON is read once; its strings and numbers stay exact."""
+        out = []
+        for call in calls or ():
+            function = call.get("function") or call
+            arguments = function.get("arguments")
+            if isinstance(arguments, str):
+                try:
+                    arguments = json.loads(arguments, parse_float=Decimal)
+                except ValueError:
+                    arguments = [arguments]
+            out.append((_tool_call_id(call), function.get("name"), json.dumps(arguments, sort_keys=True, default=repr)))
+        return out
+
+    def _host_uid_says_the_same(self, row, stored) -> bool:
+        """#1674: whether ``row`` may stay out of the store for good because ``stored`` holds all that it says. The replay
+        identity, which found the stored row, also passes over differences that a person can make."""
+        if self._uid_placeholder_source(row, stored):
+            return True
+        if row.get("role") != stored.get("role") or (row.get("tool_call_id") or "") != (stored.get("tool_call_id") or ""):
+            return False
+        if self._literal_tool_calls(row.get("tool_calls")) != self._literal_tool_calls(
+                self._host_uid_restored(stored, "tool_calls")):
+            return False
+        content = normalize_content_value(row.get("content")) or ""
+        text = self._host_uid_restored(stored, "content") or ""
+        if content == text:
+            return True
+        if row.get("role") == "tool":  # a large result is stored as nothing but a pointer to a file of ours
+            ref = extract_externalized_ref(text) if _is_standalone_externalized_placeholder(text) else None
+            payload = load_externalized_payload(ref, config=self._config, hermes_home=self._hermes_home) if ref else None
+            if payload is None or payload["tool_call_id"] != row.get("tool_call_id"):
+                return False
+            if _is_hermes_persisted_output_marker(content):  # Hermes sends a pointer too: what its file holds counts
+                recovered = recover_hermes_persisted_output_with_file_stat(content, hermes_home=self._hermes_home)
+                content = recovered[0] if recovered else content
+            return content == payload["content"]
+        if row.get("role") != "user":
+            return False
+        texts, rewritten = [text], self._host_rewrite_override_content(stored)
+        if rewritten is not None:  # what the host made of the prompt later (#498): the same words, edge whitespace apart
+            rewritten = self._host_uid_restored({**stored, "content": rewritten}, "content") or ""
+            texts += [rewritten] if rewritten.strip() == text.strip() else []
+        return any(content == text or text and content.startswith(text + "\n\n")
+                   and _WHOLE_TASK_LIST_RE.fullmatch(content, len(text) + 2) for text in texts)
+
+    def _host_uid_own_block(self, message) -> bool:
+        """LCM's own summary block and nothing else: no row of the host in it, no summary twice (then one is quoted).
+        Only as a user row: a compaction cannot pass over an assistant one that has no stored row (#3425)."""
+        text = message.get("content")
+        if message.get("role") != "user" or message.get("_absorbed_message_uids") or not isinstance(text, str):
+            return False
+        end, nodes = self._verified_lcm_summary_prefix(text)
+        return end == len(text) and len(set(nodes)) == len(nodes)
+
+    def _host_uid_known_rows(self, messages, identities, rows, remainders=()) -> set:
+        """#1674, last look before the write, in the default ``shadow`` mode too: which of ``rows``, the (index, row) pairs
+        about to be stored, a stored row with the same host id already says literally. The host keeps a message's id
+        when it writes the row anew with another time. Any doubt and any fault stores the row, as before; so does one of
+        ``remainders``, the rows that hold only the new part of a message."""
+        try:
+            if host_message_uid_mode() != "shadow":
+                return set()
+            coming, rows = {idx for idx, _row in rows}, [(idx, row) for idx, row in rows if idx not in remainders]
+            wanted = {uid for idx, _row in rows if _valid_uid(uid := messages[idx].get("message_uid"))}
+            if not wanted or (lineage := self._host_uid_lineage_key()[0]) is None:
+                return set()
+            pending = self.__dict__.get("_engine_uids_pending", {})
+            ours = {uid for uid in wanted if pending.get(uid, (None,))[0] == lineage}
+            ours.update(self._store.host_uid_bindings_for(lineage, wanted, ("engine",)))
+            bound = self._store.host_uid_bindings_for(lineage, wanted)
+            if not (ours or bound) or not self._uid_recognition_allowed():
+                return set()
+            known = {idx for idx, _row in rows
+                     if messages[idx].get("message_uid") in ours and self._host_uid_own_block(messages[idx])}
+            if not bound:
+                return known
+            token = _UID_RECOGNITION.set((self._uid_recognition_binding(), True))
+            try:
+                resolved = self._host_uid_resolve(messages, identities, reowned=self._reowned_receipt_store_ids())
+            finally:
+                _UID_RECOGNITION.reset(token)
+            about = dict(rows)
+            held = {idx: stored for idx, stored in resolved.items() if stored is not None
+                    and (idx not in about or self._host_uid_says_the_same(about[idx], stored))}
+            hits = set(held)
+            self._identity_anchor_tool_segments(messages, 0, hits, {idx: [held[idx]] for idx in hits})
+            known |= hits & about.keys()
+            first_new = min(coming - known, default=len(messages))
+            for start in [idx for idx in known if messages[idx].get("tool_calls")
+                          and (idx > first_new or held[idx].get("session_id") != self._session_id)]:
+                end = start + 1
+                while end < len(messages) and messages[end].get("role") == "tool":
+                    end += 1
+                if any(idx in coming and idx not in known for idx in range(start, end)):
+                    # The new result would stand behind another new message or in another session than its call.
+                    known.difference_update(range(start, end))
+            if known:
+                logger.info("LCM host-uid: %d rows are known by their host id and not stored again", len(known))
+            return known
+        except Exception:
+            logger.debug("LCM host UID look before the write unavailable", exc_info=True)
+            return set()
+
     def _host_uid_capture(self, messages, identity_messages, start: int, cursor: int, plan, tool_segment,
                           session_id=None, *, store=None):
         """Read the uids off the HOST dicts after #436 decided and before the INSERT drops unknown keys."""
@@ -608,14 +733,7 @@ class HostUidShadowMixin:
         tool_calls = self._stable_tool_calls_identity(source.get("tool_calls"))
 
         def restored(sid: int, key: str):
-            row = fetched.get(sid) or {}
-            session = str(row.get("session_id") or self._session_id or "")
-            if key == "content":
-                value = row.get("content")
-                return self._restore_ingest_payload_placeholders_in_content_identity(
-                    value, session_id=session, **(dict(hermes_home=hermes_home) if hermes_home is not None else {})) if isinstance(value, str) else None
-            return self._restore_ingest_payload_placeholders_in_value(row.get(key) or [], session_id=session,
-                **(dict(hermes_home=hermes_home) if hermes_home is not None else {}))
+            return self._host_uid_restored(fetched.get(sid) or {}, key, hermes_home)
 
         def walk(pos: int, joined: str, picked: list) -> Optional[list]:
             if pos == len(uids):
