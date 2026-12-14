@@ -105,7 +105,15 @@ def state_db_path_for_engine(engine: Any) -> Path:
             Path(hermes_home) / "state.db",
             description=f"hermes_home {hermes_home}",
         )
-    db_path = Path(getattr(engine._store, "db_path", Path.home() / ".hermes" / "lcm.db"))
+    from .config import resolve_hermes_home
+
+    db_path = Path(
+        getattr(
+            engine._store,
+            "db_path",
+            resolve_hermes_home(getattr(engine, "_hermes_home", None)) / "lcm.db",
+        )
+    )
     return _enforce_state_db_containment(
         db_path.parent / "state.db",
         description=f"state database fallback from LCM database {db_path}",
