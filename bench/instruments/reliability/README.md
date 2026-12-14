@@ -93,7 +93,8 @@ absent when empty. Any other assistant row is surplus.
 On the September upstream-main pin (6f7a7991) and upstream-uid a restart resumed the parent session and abandoned the
 rotation child whose last row is the interrupted turn's reply, so the host kept a reply the plugin is never shown
 again; the scorer fails that run on B1 and B2, tracked in #2624. Both pins retired with the Hermes 1.0.3 floor
-(#3586), and #2624 now excuses that failure on no host.
+(#3586), and #2624 now excuses that failure on no host; on both current pins the acp-process cells that would show it
+are UNSUPPORTED (viewer-only), so no FAIL of this shape reaches the gate.
 - **B1** every `[Tnn]` user tag (`[A-Z]\d{2,3}`: T100-T103 on 100-turn cells) and `reply to Tnn` sits in
   exactly as many stored rows as expected,
   and every stored `continue` row has the reply of its own host occurrence.
@@ -454,9 +455,15 @@ names its hosts in its own matrix (adding a `hosts.ci.json` entry alone adds no 
 
 The release manager updates the pins in `hosts.ci.json` with every minor release and at least monthly.
 On Hermes v0.23.6, v1.0.2 and v1.0.3, `hermes-acp` is only a viewer: the agent and the plugin run in a gateway daemon.
-The `acp-process` cells neither kill that daemon at a crash nor end it after a cell, so on upstream-v1.0.3 they are
-UNSUPPORTED with that reason. The in-process cells cover the other crashes there, but not a crash between the reply and
-its storage (the `reply-held-crash/*` cells). Bar B9 is not scored there either: its hook does not know the new store yet.
+Both pinned hosts are viewer-only (`return GatewayACPAgent()` in `acp_adapter/server.py` of 0d114645 and 60f02fd5,
+which `process_cell.viewer_only` detects). The `acp-process` cells neither kill that daemon at a crash nor end it after
+a cell, so on both pinned hosts every `acp-process` cell is UNSUPPORTED with that reason. Until the R2 lane drives the
+gateway daemon, R2 gates nothing on the pinned hosts: the B9 rule of the acp-process exact cells, the retirement of
+#2624 and every other acp-process gate have no effect anywhere. The in-process cells cover the other crashes there,
+but not a crash between the reply and its storage (the `reply-held-crash/*` cells). In-process, Hermes 1.0.x keeps the
+P8 audit's resolvers in its store package (`persistence/sqlite/conversation/_store/transcript_repair.py`), where the
+audit now looks for them (#3586); whether it observes the host's flushes there, so that B9 and the `p8-control/*`
+cells score, is unproven until a nightly runs them.
 upstream-v1.0.3 is the oldest Hermes the plugin declares (`requires_hermes: ">=1.0.3"`, #3586); on an older Hermes,
 stay on LCM-X v0.32.x. upstream-main is a recent upstream main commit (60f02fd5), re-pinned with the floor; the
 September upstream-main pin (6f7a7991), upstream-uid, upstream-v1.0.2, a dated upstream head and the 0.21.x hosts
@@ -473,7 +480,9 @@ plugin sha) against that transport's `--cells all` list. Linux has no `sandbox-e
 A FAIL with empty or missing `failed_bars` always gates; an open target absent from `ISSUES` declares no bars, and a
 target listed in `cells.ISSUE_HOSTS` declares its bars only on hosts whose name starts with one of its prefixes (a
 target not listed there declares them on every host). `ISSUE_HOSTS` is empty since the Hermes 1.0.3 floor (#3586):
-every entry named only retired hosts, and each left together with its `ISSUES` entry (`cells.UNDECLARED_TARGETS`).
+every entry named only retired hosts, and each left together with its bars. The closed ones left `ISSUES` for
+`cells.UNDECLARED_TARGETS`; the open #871, #1506, #1508 and #2624 stay in `ISSUES` with no bars, so they excuse nothing
+on any host and the triage rule in AGENTS.md still keeps them open.
 G-REL-1 diagnostics list uncovered bars, targets and open targets.
 
 The scheduled comparison reads all three rounds, including default-window R1, against the latest completed scheduled run
@@ -493,8 +502,9 @@ Omit `baseline_run` to use the scheduled baseline selection for the candidate re
 `python -m bench.instruments.reliability.ci compare --mode respin --candidate <candidate-tables> --baseline <ga-tables>`
 with the candidate and previous GA runs.
 The exact-cell additions in `ci.CELL_GATE` are: R2 `continuity/forced-compaction-then-turn/{in-place,rotation}`
-on every pinned host at B1/B2/B3/B4/B8/F4 and B9 (B9 gated only on the retired upstream-uid before #3586; a host
-without the flush seams scores B9 UNSUPPORTED); R1 `native-on-off/{v0.23.3,v0.24.3}/in-place`
+at B1/B2/B3/B4/B8/F4 and B9 on every host (B9 gated only on the retired upstream-uid before #3586; a host without the
+flush seams scores B9 UNSUPPORTED). Both pinned hosts report these acp-process cells UNSUPPORTED (viewer-only), so they
+gate nothing there yet. R1 `native-on-off/{v0.23.3,v0.24.3}/in-place`
 at B3/B4/B8; and R1 `overflow-recovery-restart/{in-place,rotation}` and `upgrade-crash-after-rotation/rotation`
 at B1/B2, on every pinned host (the stamp-only excuses of #534/#1508 and #1501/#1506 were scoped to hosts the
 Hermes 1.0.3 floor retired). Other continuity cells remain outside the gate.
@@ -511,8 +521,9 @@ receipts even on a reported PASS. A B2S-gated row reported UNSUPPORTED, INCONCLU
 PASS or FAIL fails closed even when its counts are clean, because its scenario was not proven. This change promotes no `CELL_GATE` entry and does not prove that the P1 gate passes.
 
 ### Claim boundary
-R2 proves the plugin's behaviour through a real `hermes acp` process on the pinned host shas, with every model route
-at a deterministic localhost fake. It does not prove live-model behaviour, the gateway process, several sessions in
+R2 proves the plugin's behaviour through a real `hermes acp` process, with every model route at a deterministic
+localhost fake, only on a host whose `hermes acp` runs the agent itself. Both current pins are viewer-only, so R2 proves
+nothing about them until the lane drives the gateway daemon. It does not prove live-model behaviour, the gateway process, several sessions in
 one process, or the process-side publication-failure hook (R2b, #569), and it says nothing about customer boxes.
 
 P8 / B9 audits R1 in-process and R2 `acp-process` host flushes using the host's own resolvers and digests:

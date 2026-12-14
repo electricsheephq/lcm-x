@@ -201,7 +201,8 @@ The latest stable release is the one marked **Latest** on the
 [releases page](https://github.com/electricsheephq/lcm-x/releases/latest) (plugin
 `hermes-lcm-x`, engine `lcm-x`). Its notes say what changed, what is still open and how
 to go back. See [project status](docs/project-status.md) for how releases are made and qualified.
-It requires Hermes 1.0.3 or newer (#3586); on an older Hermes, stay on LCM-X v0.32.x. It carries
+From LCM-X v0.33.0, LCM-X requires Hermes 1.0.3 or newer (#3586); v0.32.x supports older Hermes, so on an older
+Hermes stay on LCM-X v0.32.x. The latest release carries
 the v0.23.2 lossless
 default (durable sensitive-pattern redaction is opt-in; cloud-embedding privacy
 is an independent flag that transforms only the provider-bound copy — see
