@@ -462,8 +462,8 @@ gateway daemon, R2 gates nothing on the pinned hosts: the B9 rule of the acp-pro
 #2624 and every other acp-process gate have no effect anywhere. The in-process cells cover the other crashes there,
 but not a crash between the reply and its storage (the `reply-held-crash/*` cells). In-process, Hermes 1.0.x keeps the
 P8 audit's resolvers in its store package (`persistence/sqlite/conversation/_store/transcript_repair.py`), where the
-audit now looks for them (#3586); whether it observes the host's flushes there, so that B9 and the `p8-control/*`
-cells score, is unproven until a nightly runs them.
+audit now looks for them (#3586). The audit observes the host's flushes there: in this change's own run on both
+pinned hosts, `p8-control/{archived,other-active,random-snapshot}` scored FAIL with B9 and `p8-control/none` PASS.
 upstream-v1.0.3 is the oldest Hermes the plugin declares (`requires_hermes: ">=1.0.3"`, #3586); on an older Hermes,
 stay on LCM-X v0.32.x. upstream-main is a recent upstream main commit (60f02fd5), re-pinned with the floor; the
 September upstream-main pin (6f7a7991), upstream-uid, upstream-v1.0.2, a dated upstream head and the 0.21.x hosts
@@ -539,7 +539,8 @@ keep their previous scoring. A flushed dict whose address resolves to no row is 
 On R2 the same controls inject after the second commit inside the ACP subprocess.
 The nightly gate checks this pattern per host and transport, with B9 required in each FAIL's failed bars.
 `controls.py` records the measured must-support pairs, where missing or UNSUPPORTED controls gate; other pairs
-may be UNSUPPORTED, but any PASS/FAIL must match.
+may be UNSUPPORTED, but any PASS/FAIL must match. Since #3586 both pinned hosts are required in-process, where the
+pattern was measured on both; acp-process requires no host, because both pins are viewer-only there.
 Disable wraps with `LCM_RELIABILITY_P8=off` or `--lcm-env LCM_RELIABILITY_P8=off`; faults stay.
 
 ## Held-reply crash (#2624)

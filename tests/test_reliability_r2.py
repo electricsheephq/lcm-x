@@ -1027,16 +1027,17 @@ def test_ci_gate_held_composite_issue_declares_nothing_on_the_pinned_hosts():
         assert len(ci.gate(rows, {821, 861})) == 1
 
 
-def test_p8_controls_must_be_scorable_on_the_uid_host():
-    """#866: upstream-uid carries the flush seams, so a missing or UNSUPPORTED P8 control row there gates on both
-    transports, while the pre-uid hosts may still report the controls UNSUPPORTED."""
-    assert controls.P8_MUST_SUPPORT == {None: ("upstream-uid",), "acp-process": ("upstream-uid",)}
-    for host, gates in (("upstream-uid", True), ("upstream-main", False), ("ref-0.21.5", False)):
+def test_p8_controls_must_be_scorable_in_process_on_the_pinned_hosts():
+    """#866, #3586: both pinned hosts showed the full in-process pattern, so a missing or UNSUPPORTED P8 control row
+    there gates in-process; on acp-process both are viewer-only and the controls may report UNSUPPORTED."""
+    assert controls.P8_MUST_SUPPORT == {None: ("upstream-v1.0.3", "upstream-main"), "acp-process": ()}
+    assert set(controls.P8_MUST_SUPPORT[None]) == set(json.loads(ci.CI_HOSTS.read_text())["hosts"])
+    for host, gates in (("upstream-v1.0.3", True), ("upstream-main", True), ("another-host", False)):
         for transport in (None, "acp-process"):
             unsupported = {cell: {"verdict": "UNSUPPORTED", "failed_bars": {}} for cell in controls.P8_CONTROLS}
             rows = [{**r, "host": host} for r in full_set(transport, **unsupported)]
             problems = ci.gate(rows, set())
-            assert bool(problems) is gates, (host, transport, problems)
+            assert bool(problems) is (gates and transport is None), (host, transport, problems)
 
 
 def test_provider_hold_waits_until_its_logical_deadline(monkeypatch):

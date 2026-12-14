@@ -7,9 +7,11 @@ from __future__ import annotations
 
 P8_CONTROLS = {"p8-control/archived": "FAIL", "p8-control/other-active": "FAIL",
                "p8-control/random-snapshot": "FAIL", "p8-control/none": "PASS"}
-# The four pre-uid CI hosts lack the flush seams (no scorable B9, measured at 2f4b7d54). upstream-uid (2667c960) shows
-# the full pattern on both transports (#866: local R1+R2 at main f0e38c61 and at 8ab4eb5b).
-P8_MUST_SUPPORT = {None: ("upstream-uid",), "acp-process": ("upstream-uid",)}
+# In-process, both pinned hosts show the full pattern: the reliability run of #3597 at f3dccaffb scored archived,
+# other-active and random-snapshot FAIL with B9 and none PASS on upstream-v1.0.3 and upstream-main. On acp-process both
+# hosts are viewer-only, so the controls are UNSUPPORTED there and requiring them would gate (ci.gate reads an empty
+# entry as "not required"). Before #3586 only upstream-uid (2667c960) was required, on both transports (#866).
+P8_MUST_SUPPORT = {None: ("upstream-v1.0.3", "upstream-main"), "acp-process": ()}
 
 CONTROLS = {
     # Differential: the host's post-commit-proof persist strip (#494), fixed by #498 (ae1fb16d; 47bd28e7 is its
