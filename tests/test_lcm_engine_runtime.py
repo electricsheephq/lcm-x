@@ -736,7 +736,7 @@ def test_update_model_updates_runtime_metadata_and_context_window(engine):
 
 
 
-def test_codex_gpt55_uses_route_cap_and_hermes_autoraise_threshold(tmp_path):
+def test_codex_gpt55_uses_host_window_and_hermes_autoraise_threshold(tmp_path):
     config = LCMConfig(
         context_threshold=0.68,
         database_path=str(tmp_path / "codex-gpt55.db"),
@@ -751,15 +751,13 @@ def test_codex_gpt55_uses_route_cap_and_hermes_autoraise_threshold(tmp_path):
         )
 
         assert engine.raw_context_length == 400_000
-        assert engine.context_length == 272_000
-        assert engine.effective_context_length_cap == 272_000
-        assert engine.effective_context_length_reason == "codex_oauth_context_cap"
+        assert engine.context_length == 400_000
         assert engine.context_threshold == 0.85
-        assert engine.threshold_tokens == int(272_000 * 0.85)
+        assert engine.threshold_tokens == int(400_000 * 0.85)
 
         status = engine.get_status()
         assert status["raw_context_length"] == 400_000
-        assert status["context_length"] == 272_000
+        assert status["context_length"] == 400_000
         assert status["configured_context_threshold"] == 0.68
         assert status["context_threshold"] == 0.85
         assert status["context_threshold_source"] == "codex_gpt55_autoraise"
@@ -769,7 +767,7 @@ def test_codex_gpt55_uses_route_cap_and_hermes_autoraise_threshold(tmp_path):
 
 
 
-def test_codex_gpt56_variants_share_272k_oauth_cap(engine):
+def test_codex_gpt56_variants_keep_host_context_window(engine):
     for model in ("gpt-5.6-sol", "gpt-5.6-luna"):
         engine.update_model(
             model=model,
@@ -778,13 +776,12 @@ def test_codex_gpt56_variants_share_272k_oauth_cap(engine):
         )
 
         assert engine.raw_context_length == 372_000
-        assert engine.context_length == 272_000
-        assert engine.effective_context_length_cap == 272_000
-        assert engine.effective_context_length_reason == "codex_oauth_context_cap"
+        assert engine.context_length == 372_000
+        assert engine.threshold_tokens == int(372_000 * engine._config.context_threshold)
 
 
 
-def test_codex_oauth_context_cap_keeps_explicit_lcm_threshold(tmp_path):
+def test_codex_gpt55_keeps_explicit_lcm_threshold(tmp_path):
     config = LCMConfig(
         context_threshold=0.68,
         database_path=str(tmp_path / "codex-explicit-threshold.db"),
@@ -799,9 +796,9 @@ def test_codex_oauth_context_cap_keeps_explicit_lcm_threshold(tmp_path):
         )
 
         assert engine.raw_context_length == 400_000
-        assert engine.context_length == 272_000
+        assert engine.context_length == 400_000
         assert engine.context_threshold == 0.68
-        assert engine.threshold_tokens == int(272_000 * 0.68)
+        assert engine.threshold_tokens == int(400_000 * 0.68)
         assert engine._effective_assembly_token_cap() is None
 
         status = engine.get_status()
@@ -812,7 +809,7 @@ def test_codex_oauth_context_cap_keeps_explicit_lcm_threshold(tmp_path):
 
 
 
-def test_codex_oauth_context_cap_keeps_lcm_config_yaml_threshold_override(tmp_path):
+def test_codex_gpt55_keeps_lcm_config_yaml_threshold_override(tmp_path):
     config = LCMConfig(
         context_threshold=0.62,
         database_path=str(tmp_path / "codex-lcm-yaml-threshold.db"),
@@ -827,9 +824,9 @@ def test_codex_oauth_context_cap_keeps_lcm_config_yaml_threshold_override(tmp_pa
         )
 
         assert engine.raw_context_length == 400_000
-        assert engine.context_length == 272_000
+        assert engine.context_length == 400_000
         assert engine.context_threshold == 0.62
-        assert engine.threshold_tokens == int(272_000 * 0.62)
+        assert engine.threshold_tokens == int(400_000 * 0.62)
         assert engine._context_threshold_source == "config_yaml:lcm.context_threshold"
         assert engine._context_threshold_autoraised is None
     finally:
@@ -853,9 +850,9 @@ def test_codex_gpt55_autoraise_can_be_disabled(tmp_path):
         )
 
         assert engine.raw_context_length == 400_000
-        assert engine.context_length == 272_000
+        assert engine.context_length == 400_000
         assert engine.context_threshold == 0.68
-        assert engine.threshold_tokens == int(272_000 * 0.68)
+        assert engine.threshold_tokens == int(400_000 * 0.68)
         assert engine._context_threshold_source == "config_yaml:compression.threshold"
         assert engine._context_threshold_autoraised is None
     finally:
@@ -863,7 +860,7 @@ def test_codex_gpt55_autoraise_can_be_disabled(tmp_path):
 
 
 
-def test_codex_oauth_context_cap_applies_without_gpt55_threshold_magic(tmp_path):
+def test_codex_spark_keeps_host_window_without_gpt55_threshold_magic(tmp_path):
     config = LCMConfig(
         context_threshold=0.68,
         database_path=str(tmp_path / "codex-spark-cap.db"),
@@ -878,11 +875,9 @@ def test_codex_oauth_context_cap_applies_without_gpt55_threshold_magic(tmp_path)
         )
 
         assert engine.raw_context_length == 400_000
-        assert engine.context_length == 128_000
-        assert engine.effective_context_length_cap == 128_000
-        assert engine.effective_context_length_reason == "codex_oauth_context_cap"
+        assert engine.context_length == 400_000
         assert engine.context_threshold == 0.68
-        assert engine.threshold_tokens == int(128_000 * 0.68)
+        assert engine.threshold_tokens == int(400_000 * 0.68)
         assert engine._context_threshold_source == "config_yaml:compression.threshold"
         assert engine._context_threshold_autoraised is None
     finally:
@@ -890,7 +885,7 @@ def test_codex_oauth_context_cap_applies_without_gpt55_threshold_magic(tmp_path)
 
 
 
-def test_codex_oauth_context_cap_constrains_reserve_based_assembly_cap(tmp_path):
+def test_codex_reserve_based_assembly_cap_uses_host_window(tmp_path):
     config = LCMConfig(
         context_threshold=0.85,
         database_path=str(tmp_path / "codex-assembly-cap.db"),
@@ -905,9 +900,9 @@ def test_codex_oauth_context_cap_constrains_reserve_based_assembly_cap(tmp_path)
             context_length=400_000,
         )
 
-        assert engine.context_length == 272_000
-        assert engine._effective_assembly_token_cap() == 248_000
-        assert engine.threshold_tokens == int(272_000 * 0.85)
+        assert engine.context_length == 400_000
+        assert engine._effective_assembly_token_cap() == 376_000
+        assert engine.threshold_tokens == int(400_000 * 0.85)
     finally:
         engine.shutdown()
 
@@ -928,8 +923,8 @@ def test_threshold_tokens_respects_lower_max_assembly_cap_for_host_preflight(tmp
             context_length=400_000,
         )
 
-        assert engine.context_length == 272_000
-        assert int(272_000 * 0.75) == 204_000
+        assert engine.context_length == 400_000
+        assert int(400_000 * 0.75) == 300_000
         assert engine._effective_assembly_token_cap() == 96_000
         assert engine.threshold_tokens == 96_000
         assert engine.should_compress(96_000)
@@ -969,7 +964,6 @@ def test_non_codex_gpt55_keeps_host_context_window(engine):
 
     assert engine.raw_context_length == 400_000
     assert engine.context_length == 400_000
-    assert engine.effective_context_length_cap is None
     assert engine.threshold_tokens == int(400_000 * engine._config.context_threshold)
 
 
@@ -995,7 +989,7 @@ def test_session_start_does_not_overwrite_update_model_context_length_with_stale
 
 
 
-def test_session_start_accepts_raw_context_length_for_capped_codex_runtime(tmp_path, caplog):
+def test_session_start_accepts_matching_context_length_for_codex_runtime(tmp_path, caplog):
     config = LCMConfig(
         context_threshold=0.68,
         database_path=str(tmp_path / "codex-session-start.db"),
@@ -1020,15 +1014,15 @@ def test_session_start_accepts_raw_context_length_for_capped_codex_runtime(tmp_p
         )
 
         assert engine.raw_context_length == 400_000
-        assert engine.context_length == 272_000
-        assert engine.threshold_tokens == int(272_000 * 0.85)
+        assert engine.context_length == 400_000
+        assert engine.threshold_tokens == int(400_000 * 0.85)
         assert "ignored stale session-start context_length" not in caplog.text
     finally:
         engine.shutdown()
 
 
 
-def test_session_start_only_uses_incoming_route_for_codex_gpt55_cap(tmp_path):
+def test_session_start_only_uses_incoming_route_for_codex_gpt55_autoraise(tmp_path):
     config = LCMConfig(
         context_threshold=0.68,
         database_path=str(tmp_path / "codex-session-start-only.db"),
@@ -1046,10 +1040,9 @@ def test_session_start_only_uses_incoming_route_for_codex_gpt55_cap(tmp_path):
         )
 
         assert engine.raw_context_length == 400_000
-        assert engine.context_length == 272_000
+        assert engine.context_length == 400_000
         assert engine.context_threshold == 0.85
-        assert engine.threshold_tokens == int(272_000 * 0.85)
-        assert engine.effective_context_length_reason == "codex_oauth_context_cap"
+        assert engine.threshold_tokens == int(400_000 * 0.85)
 
         engine.on_session_start(
             "telegram:chat-2:session-1",
@@ -1064,14 +1057,12 @@ def test_session_start_only_uses_incoming_route_for_codex_gpt55_cap(tmp_path):
         assert engine.context_length == 400_000
         assert engine.context_threshold == 0.68
         assert engine.threshold_tokens == int(400_000 * 0.68)
-        assert engine.effective_context_length_cap is None
-        assert engine.effective_context_length_reason == ""
     finally:
         engine.shutdown()
 
 
 
-def test_lcm_status_surfaces_capped_context_and_effective_threshold(tmp_path):
+def test_lcm_status_surfaces_host_context_and_effective_threshold(tmp_path):
     config = LCMConfig(
         context_threshold=0.68,
         database_path=str(tmp_path / "codex-status.db"),
@@ -1089,9 +1080,8 @@ def test_lcm_status_surfaces_capped_context_and_effective_threshold(tmp_path):
         payload = json.loads(lcm_tools.lcm_status({}, engine=engine))
 
         assert payload["raw_context_length"] == 400_000
-        assert payload["context_length"] == 272_000
-        assert payload["effective_context_length_cap"] == 272_000
-        assert payload["effective_context_length_reason"] == "codex_oauth_context_cap"
+        assert payload["context_length"] == 400_000
+        assert not any(key.startswith("effective_context_length") for key in payload)
         assert payload["configured_context_threshold"] == 0.68
         assert payload["context_threshold"] == 0.85
         assert payload["context_threshold_source"] == "codex_gpt55_autoraise"

@@ -247,16 +247,17 @@ def test_authoritative_update_model_publishes_after_metadata_early_returns(engin
     assert _rows(engine, "next-session")[0]["content"] == _text()
 
 
-def test_effective_provider_cap_and_clear_are_mirrored(engine_factory):
+def test_codex_host_window_and_clear_are_mirrored(engine_factory):
     engine = engine_factory(None)
     engine.update_model("gpt-5.5", LARGE, provider="openai-codex")
     engine.on_session_start(SESSION, platform="cli", conversation_id=SESSION, context_length=LARGE, model="gpt-5.5")
-    assert engine.raw_context_length == LARGE and engine.context_length == 272_000
-    assert engine._store.get_context_window_tokens(SESSION) == 272_000
+    # #3596: the Codex route budgets against the host window, so the store mirrors it unclamped.
+    assert engine.raw_context_length == LARGE and engine.context_length == LARGE
+    assert engine._store.get_context_window_tokens(SESSION) == LARGE
     engine.ingest([{"role": "user", "content": _text()}])
-    assert is_externalized_placeholder(_rows(engine)[0]["content"])
+    assert _rows(engine)[0]["content"] == _text()
     engine.update_model("fixture-model", 0)
-    assert engine._store.get_context_window_tokens(SESSION) == 272_000  # until the session's next protection
+    assert engine._store.get_context_window_tokens(SESSION) == LARGE  # until the session's next protection
     engine.ingest([{"role": "user", "content": _text()}, {"role": "assistant", "content": "ok"}])
     assert engine._store.get_context_window_tokens(SESSION) == 0
 

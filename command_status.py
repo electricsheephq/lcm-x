@@ -146,8 +146,6 @@ def render_status(facts: StatusFacts) -> str:
           if status.get("last_compression_failure_reason") else []),
         f"context_length: {facts.context_length if session_bound else '(uninitialized)'}",
         f"raw_context_length: {status.get('raw_context_length', 0) if session_bound else '(uninitialized)'}",
-        f"effective_context_length_cap: {status.get('effective_context_length_cap') or '(none)'}",
-        f"effective_context_length_reason: {status.get('effective_context_length_reason') or '(none)'}",
         f"context_length_source: {context_length_source}",
         f"configured_context_threshold: {status.get('configured_context_threshold', facts.context_threshold)}",
         f"context_threshold: {status.get('context_threshold', facts.context_threshold)}",
