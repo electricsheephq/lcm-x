@@ -470,13 +470,17 @@ def install_p8(cell_dir, phase, faults, fired, fire, cur, checkpoint=None):
     @contextlib.contextmanager
     def host_db(agent):
         """The host's connection under its lock; a Hermes 1.0.x SessionDB has none (it forwards to a store
-        handle), so there a read-only connection to the same state.db, which sees committed rows only."""
+        handle), so there a read-only connection to the same state.db, which sees committed rows only. Its path is the
+        handle's own profile (persistence_assembly._state_db: <scope.profile_dir>/state.db), else HERMES_HOME's; with
+        neither this raises and the audit records it as incomplete."""
         sdb = agent._session_db
         if hasattr(sdb, "_conn"):
             with sdb._lock:
                 yield sdb._conn
             return
-        conn = sqlite3.connect(f"file:{Path(os.environ['HERMES_HOME']) / 'state.db'}?mode=ro", uri=True)
+        scope = getattr(getattr(sdb, "_store", None), "scope", None)
+        home = Path(scope.profile_dir) if scope is not None else Path(os.environ["HERMES_HOME"])
+        conn = sqlite3.connect(f"file:{home / 'state.db'}?mode=ro", uri=True)
         conn.row_factory = sqlite3.Row
         try:
             yield conn

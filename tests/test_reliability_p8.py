@@ -358,7 +358,8 @@ def test_an_address_that_resolves_to_nothing_is_reported_unresolved_not_insert(m
     assert out["verdict"] == "PASS" and out["actions"] == {"UNRESOLVED": 1, "INSERT": 1}
 
 
-def test_hermes_1_0_store_path_resolvers_copies_and_read_only_connection(monkeypatch, tmp_path):
+@pytest.mark.parametrize("db_source", ["handle_scope", "hermes_home"])
+def test_hermes_1_0_store_path_resolvers_copies_and_read_only_connection(monkeypatch, tmp_path, db_source):
     """Hermes 1.0.x: the resolvers live in the store package, the batch write resolves copies of the batch rows, and
     the SessionDB has no connection of its own (#3586). The audit wraps the store's resolver, pairs each copy with its
     live dict by position, and reads committed rows through a read-only connection to the same state.db."""
@@ -384,6 +385,9 @@ def test_hermes_1_0_store_path_resolvers_copies_and_read_only_connection(monkeyp
     persistence._db_flush_write = lambda ag, rows, live, messages: store.resolve_and_repair_transcript_batch(
         host_conn, ag.session_id, [dict(r) for r in rows])
     ag._session_db = SimpleNamespace(_lock=threading.Lock())  # a forwarding SessionDB: no _conn
+    if db_source == "handle_scope":  # the handle's own profile wins over HERMES_HOME
+        ag._session_db._store = SimpleNamespace(scope=SimpleNamespace(profile_dir=tmp_path))
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path / "not-this-home"))
     original = repair.resolve_and_repair_transcript_batch
     state, pin, finish = probe.install_p8(tmp_path, "A", {}, set(), None, {})
     assert state["supported"] and store.resolve_and_repair_transcript_batch is not original
@@ -392,6 +396,7 @@ def test_hermes_1_0_store_path_resolvers_copies_and_read_only_connection(monkeyp
     row = dict(live, message_uid="other-uid")  # the batch row differs from its live dict, as in the other-active control
     assert persistence._db_flush_write(ag, [row], [live], [live]) is marker
     compression._commit_compaction(ag, [live])
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))  # the end-of-phase sweep reads the cell home, as before
     events = [json.loads(x) for x in (tmp_path / "p8-events.jsonl").read_text().splitlines()]
     flush = next(e for e in events if e["event"] == "flush_resolve")
     assert flush["uid"] == hashlib.sha256(b"fixture-uid").hexdigest() and flush["lcm"] is True
