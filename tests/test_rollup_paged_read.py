@@ -336,3 +336,41 @@ def test_many_sources_page_through_publication_and_unchanged_restore(parts, monk
     config.rollup_paged_read_enabled = False
     monkeypatch.setattr(builder, "_FRONTIER_WORK_LIMIT", 4_098)
     assert _sources(_build_all(store, dag, config, summarizer=_summarize)) == published
+
+
+def test_merged_parents_across_page_boundaries_match_unpaged(parts, monkeypatch):
+    # Parents get higher node ids than their children, so with small pages a parent
+    # and the children it suppresses are read on different pages.
+    store, dag, config = parts
+    _seed(store, dag, 40)
+    insert = (
+        "INSERT INTO summary_nodes(session_id, summary, created_at, depth, source_type, source_ids)"
+        " VALUES (?, ?, ?, ?, 'nodes', ?)"
+    )
+    with dag.connection:
+        dag.connection.execute(insert, (SCOPE, "Parent of 3-10", STAMP, 1, json.dumps(list(range(3, 11)))))
+        dag.connection.execute(insert, (SCOPE, "Parent of 20-25", STAMP, 1, json.dumps(list(range(20, 26)))))
+        first_parent = dag.connection.execute(
+            "SELECT node_id FROM summary_nodes WHERE summary = 'Parent of 3-10'"
+        ).fetchone()[0]
+        dag.connection.execute(insert, (SCOPE, "Grandparent", STAMP, 2, json.dumps([first_parent, 11, 12])))
+    store.drain_invalidations(event_limit=50, day_budget=50)
+    assert not store.has_pending_invalidations(SCOPE)
+
+    unpaged = builder._scope_frontier(dag, SCOPE)
+    raw = dag.connection
+    observed = ObservedConnection(raw)
+    monkeypatch.setattr(dag, "_conn", observed)
+    paged = builder._scope_frontier(dag, SCOPE, **_options(page_size=4))
+    monkeypatch.setattr(dag, "_conn", raw)
+
+    probes = [s for s in observed.statements if s.sql.startswith("SELECT node_id FROM summary_nodes")]
+    assert len(probes) > 5
+    assert paged == unpaged
+    frontier = sorted(row["node_id"] for row in paged)
+    assert first_parent not in frontier
+    assert not set(frontier) & (set(range(3, 13)) | set(range(20, 26)))
+    assert len(frontier) == 40 - 16 + 2
+
+    monkeypatch.setattr(builder, "_FRONTIER_WORK_LIMIT", 4)
+    assert _sources(_build_all(store, dag, config, summarizer=_summarize)) == [frontier] * 3
