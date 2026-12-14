@@ -352,12 +352,12 @@ def test_issue_1370_real_host_merge_keeps_current_user_prompt_visible(engine, mo
 
 
 @pytest.mark.skipif(not os.environ.get("LCM_REAL_HERMES_SRC"), reason="no real Hermes source supplied")
-def test_issue_3587_real_host_decode_later_merge_keeps_human_visible(tmp_path):
-    payload = [[deepcopy(rows), list(range(len(rows) - 1))] for rows in _DECODE_LATER_SHAPES]
-    for shape, probed in zip(("double-encoded", "sentinel-chain"), _run_probe(_REAL_STAMP_PROBE, payload, tmp_path)):
-        hidden = [row for row in probed["merged"] if _HUMAN in str(row.get("content"))
-                  and (row.get("display_metadata") or {}).get(probed["key"] or "model_only")]
-        assert not hidden, (shape, probed)
+@pytest.mark.parametrize("rows", _DECODE_LATER_SHAPES, ids=["double-encoded", "sentinel-chain"])
+def test_issue_3587_real_host_decode_later_merge_keeps_human_visible(tmp_path, rows):
+    [probed] = _run_probe(_REAL_STAMP_PROBE, [[deepcopy(rows), list(range(len(rows) - 1))]], tmp_path)
+    hidden = [row for row in probed["merged"] if _HUMAN in str(row.get("content"))
+              and (row.get("display_metadata") or {}).get(probed["key"] or "model_only")]
+    assert not hidden, probed
 
 
 @pytest.mark.parametrize("homes", ["both", "new-missing", "new-lacks-name", "neither"])
