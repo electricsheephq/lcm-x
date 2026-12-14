@@ -702,7 +702,8 @@ def test_codex_mcp_calls_through_code_mode_are_allowed(tmp_path):
     backend.close()
 
 
-def test_codex_model_mismatch_usage_limit_and_weekly_brake(tmp_path):
+@pytest.mark.parametrize("used", [95.0, 100.0])
+def test_codex_model_mismatch_usage_limit_and_no_weekly_brake(tmp_path, used):
     backend, _ = codex_backend(tmp_path, model="gpt-other")
     with pytest.raises(RuntimeError, match="model_mismatch"):
         backend.call(SOL, [{"role": "user", "content": "Q?"}], [])
@@ -712,11 +713,12 @@ def test_codex_model_mismatch_usage_limit_and_weekly_brake(tmp_path):
         backend.call(SOL, [{"role": "user", "content": "Q?"}], [])
     assert quota.state["codex"]["stopped"]
     backend.close()
-    backend, quota = codex_backend(tmp_path / "c", used=95.0)
-    backend.call(SOL, [{"role": "user", "content": "Q?"}], [])  # the call that crosses still answers
-    with pytest.raises(BudgetStopped):
-        backend.call(SOL, [{"role": "user", "content": "Q?"}], [])
-    assert len(backend.runner.commands) == 1
+    backend, quota = codex_backend(tmp_path / "c", used=used)
+    for _ in range(2):
+        assert backend.call(SOL, [{"role": "user", "content": "Q?"}], [])["content"] == "teal"
+    assert len(backend.runner.commands) == 2
+    assert quota.state["codex"]["stopped"] is False
+    assert quota.state["codex"]["weekly_used_percent_last"] == used
     backend.close()
 
 

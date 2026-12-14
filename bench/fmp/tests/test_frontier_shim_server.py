@@ -411,7 +411,7 @@ def test_unrecorded_answer_is_503(lane):
     assert invoke(shim)[0] == 503
 
 
-@pytest.mark.parametrize("recovered,used", [(True, 24.0), (False, 24.0), (True, 95.0)])
+@pytest.mark.parametrize("recovered,used", [(True, 24.0), (False, 24.0), (True, 100.0)])
 def test_reconnect_limit_text_uses_completed_turn_outcome(tmp_path, monkeypatch, recovered, used):
     monkeypatch.setattr(Path, "symlink_to", Mock(side_effect=AssertionError("no symlinks")))
     home = tmp_path / "lease"
@@ -439,11 +439,11 @@ def test_reconnect_limit_text_uses_completed_turn_outcome(tmp_path, monkeypatch,
     try:
         assert invoke(shim)[0] == (200 if recovered else 429)
         assert shim.stopped.is_set() is not recovered
-        assert quota.state["codex"]["stopped"] == (not recovered or used >= 95)
+        assert quota.state["codex"]["stopped"] == (not recovered)
         # Classification leaves the original FMP evidence unchanged.
         trace = next((tmp_path / "run").rglob("events.jsonl"))
         assert "reconnecting: usage limit" in trace.read_text()
-        assert invoke(shim)[0] == (200 if recovered and used < 95 else 429)
+        assert invoke(shim)[0] == (200 if recovered else 429)
     finally:
         backends.close()
 
