@@ -25,6 +25,8 @@ CORE = "hermes-lcm-x"
 COMPANION = "hermes-lcm-x-local-embeddings"
 SOURCE = "electricsheephq/lcm-x/companions/" + COMPANION
 GIB = 1024**3
+# The pinned CI hosts (hosts.ci.json). Both install plugin dependencies through the package manager (PM).
+HOSTS = ("upstream-v1.0.3", "upstream-main")
 ANSI = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
 
 
@@ -51,7 +53,7 @@ class Qualification:
                  *, route: str = "native", allow_locked_tools: bool = False):
         self.host, self.python, self.src = host, python, src
         self.scratch, self.out = scratch, out
-        self.pm = host == "upstream-main"
+        self.pm = host in HOSTS
         self.route = route
         self.allow_locked_tools = allow_locked_tools
         self.sequence = 0
@@ -442,7 +444,7 @@ class Qualification:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--host", choices=["ref-0.21.5", "upstream-main"], required=True)
+    parser.add_argument("--host", choices=HOSTS, required=True)
     parser.add_argument("--python", type=Path, required=True)
     parser.add_argument("--src", type=Path, required=True)
     parser.add_argument("--scratch", type=Path, required=True)

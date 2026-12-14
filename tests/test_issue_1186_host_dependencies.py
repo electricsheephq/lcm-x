@@ -32,7 +32,7 @@ def test_workflow_keeps_exact_host_arms_and_failure_artifacts():
     workflow = (REPO / ".github/workflows/real-host.yml").read_text()
     assert "dependency-qualification:" in workflow
     qualification = workflow.split("  dependency-qualification:", 1)[1]
-    assert "host: [ref-0.21.5, upstream-main]" in qualification
+    assert "host: [upstream-v1.0.3, upstream-main]" in qualification
     assert "route: [native, installer]" in qualification
     assert "bench.instruments.reliability.ci prep" in qualification
     assert "tests/test_issue_1186_host_dependencies.py" in qualification

@@ -31,8 +31,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # Keep r34.4 alongside r34.10 for one release to retain comparison coverage. r34.15 is the fleet runtime candidate (Python 3.12).
-        host: [ref-0.21.5, floor-0.21.3, r34.4-0.21.5, r34.10-0.21.5, r34.15-0.21.5, upstream-main, upstream-uid, upstream-v1.0.2, upstream-v1.0.3]
+        # upstream-v1.0.3 is the oldest Hermes LCM-X supports (plugin.yaml requires_hermes); upstream-main is a recent main.
+        host: [upstream-v1.0.3, upstream-main]
     env:
       OUT: ${{ github.workspace }}/reliability-out
     steps:
