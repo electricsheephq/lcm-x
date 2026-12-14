@@ -19,6 +19,82 @@ def test_test_user_declines_only_the_actual_host_dependency_question():
     assert answer_prompt("Enable 'companion' now? [y/N]: ", decline=True) == "y"
     assert answer_prompt("Prepare these with Hermes through PM now? [y/N]: ", decline=True) == "n"
     assert answer_prompt("Prepare these with Hermes through PM now? [y/N]: ", decline=False) == "y"
+    # Hermes 1.0.x's optional settings editor after an install: the host default, on both routes.
+    assert answer_prompt("Edit these now? [y/N]: ", decline=False) == "n"
+    assert answer_prompt("Edit these now? [y/N]: ", decline=True) == "n"
+
+
+def test_timed_out_command_shows_its_last_output_and_answered_prompts(tmp_path):
+    import subprocess
+    import sys
+    qualification = Qualification("upstream-main", Path(sys.executable), REPO, tmp_path / "scratch", tmp_path / "out")
+    fake = ("import sys, time; print('Continue? [y/N]: ', end='', flush=True); sys.stdin.readline(); "
+            "print('waiting' + ' here: Choice [1-3]: ', end='', flush=True); time.sleep(60)")  # not in the command
+    with pytest.raises(subprocess.TimeoutExpired) as error:
+        qualification.run(tmp_path / "home", [sys.executable, "-c", fake], tty=True, timeout=3)
+    message = str(error.value)
+    assert "timed out after 3 seconds" in message and "waiting here: Choice [1-3]: " in message
+    assert '"prompt": "Continue? [y/N]: ", "answer": "y"' in message
+    receipt = json.loads((tmp_path / "out" / "001.json").read_text())
+    assert receipt["status"] == "STOP_REBUILD_OVER_10_MINUTES" and receipt["prompts"] == error.value.prompts
+    assert b"waiting here" in (tmp_path / "out" / "001.stdout").read_bytes()
+
+
+@pytest.mark.parametrize("moved", [False, True])
+def test_profile_cell_settles_the_default_home_then_keeps_its_exact_check(tmp_path, monkeypatch, moved):
+    """A2 (#3586): one plain sync settles the default home before cell c probes it; the settling rebuild is recorded
+    with its stamp inputs, and cell c still asserts after == before."""
+    qualification = Qualification("upstream-main", Path("python"), REPO, tmp_path / "scratch", tmp_path / "out")
+    home = qualification.scratch / "native"
+    unsettled = {"stamp": "3805", "environment": "g1", "state_dir": "d", "python": "p1", "committed": True}
+    settled = {**unsettled, "stamp": "542c", "environment": "g2", "python": "p2"}
+    synced, calls = [], []
+
+    def run(where, command, **kwargs):  # the settling step: a plain sync in the default home
+        calls.append(("run", where, command[-1]))
+        synced.append(where)
+        return "SYNC_COMPLETE\n"
+
+    def probe(where, mode):
+        calls.append((mode, where))
+        named = where != home
+        if mode == "stamp-inputs":
+            extras = ["trace-upload", "web"] if synced else ["web"]
+            return {"recorded_extras": extras, "members": [{"key": "companion-profile" if named else "companion-home"}]}
+        if mode == "state":
+            state = settled if synced else unsettled
+            return {**state, "stamp": "9999"} if named and moved else dict(state)
+        return {"companion_enabled": True, "companion_error": None}
+
+    def cli(where, *args, **kwargs):  # the host's `profile create` makes the profile folder
+        if args[:2] == ("profile", "create"):
+            (where / "profiles" / args[2]).mkdir(parents=True)
+        return ""
+
+    monkeypatch.setattr(qualification, "run", run)
+    monkeypatch.setattr(qualification, "probe", probe)
+    monkeypatch.setattr(qualification, "cli", cli)
+    (home / "plugins").mkdir(parents=True)
+    if moved:
+        with pytest.raises(AssertionError) as error:
+            qualification.profiles(home)
+        assert "assert after == before" in str(error.traceback[-1].statement)  # the exact check, unchanged
+        message = str(error.value)
+        assert "'stamp': '9999'" in message and "'stamp_inputs'" in message and "'settling'" in message
+    else:
+        qualification.profiles(home)
+    settle = next(cell for cell in qualification.cells if cell["cell"] == "c-settle")
+    assert settle["command"] == "from pm import sync_venv; sync_venv(explicit=True); print('SYNC_COMPLETE')"
+    assert settle["stamp_inputs_before"]["recorded_extras"] == ["web"]
+    assert settle["stamp_inputs_after"]["recorded_extras"] == ["trace-upload", "web"]
+    assert settle["state_before"] == unsettled and settle["state_after"] == settled
+    assert settle["changed"] == ["recorded_extras"]
+    # The sync runs once, in the default home, after the first two probes and before cell c's "before".
+    assert synced == [home] and calls[:3] == [("state", home), ("stamp-inputs", home), ("run", home, settle["command"])]
+    if not moved:
+        cell = next(cell for cell in qualification.cells if cell["cell"] == "c")
+        assert cell["generation"] == settled
+        assert cell["settling"]["stamp_inputs_after"] == settle["stamp_inputs_after"]
 
 
 def test_allocated_measurement_counts_hardlinks_once(tmp_path):
@@ -28,11 +104,22 @@ def test_allocated_measurement_counts_hardlinks_once(tmp_path):
     assert allocated_bytes(tmp_path) == first.stat().st_blocks * 512
 
 
+def test_approved_archive_digests_cover_exactly_the_pinned_hosts():
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("dependency_probe", REPO / "bench/instruments/reliability/dependency_probe.py")
+    probe = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(probe)
+    pins = json.loads((REPO / "bench/instruments/reliability/hosts.ci.json").read_text())["hosts"]
+    assert set(probe.APPROVED_ARCHIVES) == {host["sha"] for host in pins.values()}
+    assert all(set(digests) == {"python", "uv"} and all(len(d) == 64 for d in digests.values())
+               for digests in probe.APPROVED_ARCHIVES.values())
+
+
 def test_workflow_keeps_exact_host_arms_and_failure_artifacts():
     workflow = (REPO / ".github/workflows/real-host.yml").read_text()
     assert "dependency-qualification:" in workflow
     qualification = workflow.split("  dependency-qualification:", 1)[1]
-    assert "host: [ref-0.21.5, upstream-main]" in qualification
+    assert "host: [upstream-v1.0.3, upstream-main]" in qualification
     assert "route: [native, installer]" in qualification
     assert "bench.instruments.reliability.ci prep" in qualification
     assert "tests/test_issue_1186_host_dependencies.py" in qualification

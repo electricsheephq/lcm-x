@@ -154,8 +154,9 @@ gateway next to Desktop, a terminal chat or a backfill, the store can be damaged
   opening tries again. Until Hermes restarts, the file browser refuses to open,
   download or rename them, and to rename their folder. Hermes compares the
   spelling of paths: on a Mac, write the folder with its real upper and lower
-  case. Tested with Hermes v0.23.6, v1.0.2 and v1.0.3. With an older LCM-X or
-  Hermes, do not use these three on the Hermes folder.
+  case. Tested with Hermes v0.23.6, v1.0.2 and v1.0.3; LCM-X now requires
+  Hermes 1.0.3 or newer. With an older LCM-X or Hermes, do not use these three
+  on the Hermes folder.
 - **Exporting a named profile, or cloning a profile with all its state:** Hermes
   copies the store's files without looking at that list. Do not do it from a
   running Hermes (`/export`, or the profile page of Desktop and the dashboard).
@@ -180,8 +181,10 @@ publication), and restoring the pre-upgrade backup does not avoid that and
 also drops rows stored since the backup. v0.23.3's native recovery needs a
 Hermes build that installs the compression cancellation check
 (`_compression_cancelled_check`); without it v0.23.3's native path returns the
-list unchanged. The Hermes builds LCM-X is tested against install it: 0.21.5
-(`f97608f1`), 0.21.2 (`2d10969e`) and upstream main (`6f7a7991`, `2667c960`). Rolling back
+list unchanged. The Hermes builds this rollback was tested on install it: 0.21.5
+(`f97608f1`), 0.21.2 (`2d10969e`) and upstream main (`6f7a7991`, `2667c960`), all older
+than the Hermes 1.0.3 that LCM-X now requires. Hermes 1.0.3 installs it too, but the
+rollback has no recorded test there. Rolling back
 to v0.23.3 (`hermes-lcm`) also reverts the v0.24.0 config migration before
 Hermes restarts: `plugins.enabled` back to `hermes-lcm` and `context.engine:
 lcm` (restore the `config.yaml` backup taken before the migration); otherwise
@@ -958,6 +961,7 @@ to opt out; tune the four `LCM_ROLLUP_*` controls above if needed, and restart H
 are UTC calendar periods. Enabling the feature creates its tables lazily; a
 disabled install creates no rollup tables and leaves the core schema untouched,
 so a base build still opens the database.
+A failed rollup build logs a warning naming the period.
 
 A new leaf summary marks every day it covers stale, along with the containing
 weeks and months. A merge leaves those rollups ready. Background passes build
