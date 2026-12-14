@@ -32,6 +32,7 @@ from .ingest_persisted import (
     _expected_persisted_output_chars,
     _is_hermes_persisted_output_marker,
     _persisted_output_saved_path,
+    _starts_with_persisted_preview,
 )
 from .sqlite_util import _is_ingest_busy_error
 from .tokens import count_message_tokens
@@ -203,7 +204,7 @@ class PrefixMatchingMixin:
                         prefix = prefix[:-4].removesuffix("\r")
                     if prefix:
                         return (expected >= 0 and expected == _expected_persisted_output_chars(incoming)
-                                and text.startswith(prefix))
+                                and _starts_with_persisted_preview(text, prefix))
         # The stored side is what storage kept; it is never re-read from the host's current file.
         return self._session_end_prefix_compare_identity(stored_row, session_id=session_id, hermes_home=hermes_home, recover_markers=False) == self._session_end_prefix_compare_identity(host_message, session_id=session_id, hermes_home=hermes_home)
 

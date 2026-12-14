@@ -146,6 +146,34 @@ def test_e_held_guard_and_cached_sizing(worker, monkeypatch):
         assert reads == first and not prompts
 
 
+def test_held_stamped_worker_counts_warm_media_and_labels(worker, monkeypatch):
+    engine, state = worker
+    view, prompts = _worker_case(monkeypatch, {})
+    view[1:1] = _dated_picture_rows("user", [True, True])
+    view = view[:12]
+    reads = _record_payload_reads(monkeypatch)
+    eligible = state._eligible_prefix
+    stored_sizes = []
+
+    def remember_stored_size(*args):
+        anchors, rows, messages = eligible(*args)
+        stored_sizes.append(tokens.count_messages_tokens(messages))
+        return anchors, rows, messages
+
+    monkeypatch.setattr(state, "_eligible_prefix", remember_stored_size)
+    engine._config.leaf_chunk_tokens = 20_000
+    _turn_end(engine, view, tokens_now=46_000)
+    assert len(reads) == len(state._saved_sizes) == 2 and not prompts
+    # Neither the cached content size alone nor labels on the placeholders fills this leaf.
+    engine._config.leaf_chunk_tokens = stored_sizes[-1] + sum(state._saved_sizes.values()) + 1
+    assert 0 < engine._config.leaf_chunk_tokens < 20_000
+    reads.clear()
+    monkeypatch.setattr(escalation.SummarySpendGuard, "allows", lambda _: False)
+    _turn_end(engine, view, tokens_now=46_000)
+    assert state.counters["held_by_spend_guard"] == 1
+    assert not reads and not prompts
+
+
 def test_f_merge_pair_next_to_saved_picture_is_not_split(worker, monkeypatch):
     engine, _ = worker
     view, prompts = _worker_case(monkeypatch, {})

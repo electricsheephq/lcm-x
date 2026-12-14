@@ -180,6 +180,14 @@ def _host_aux_client_resolves_through_sys_modules(monkeypatch):
         monkeypatch.delattr(package, "auxiliary_client", raising=False)
 
 
+@pytest.fixture(autouse=True)
+def _no_pause_of_larger_summaries():
+    """#3081: a larger summary request that fails pauses them for the whole process, so for later tests too."""
+    escalation = sys.modules.get("hermes_lcm.escalation")
+    if escalation is not None:
+        escalation.larger_input_paused_until.clear()
+
+
 _MAINTENANCE_SCHEDULERS = ("_ROLLUP_MAINTENANCE_SCHEDULER", "_EMBEDDING_MAINTENANCE_SCHEDULER")
 
 

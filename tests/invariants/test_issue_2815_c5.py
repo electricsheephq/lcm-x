@@ -56,21 +56,23 @@ def test_shadow_uses_base_path(tmp_path, monkeypatch, site):
 
 
 @pytest.mark.parametrize("cold", [False, True])
-def test_shadow_ingest_stores_the_base_occurrence(tmp_path, monkeypatch, cold):
+def test_shadow_ingest_keeps_one_copy_of_the_bound_occurrence(tmp_path, monkeypatch, cold):
     monkeypatch.setenv("LCM_HOST_MESSAGE_UID", "shadow")
     _state_db(tmp_path, [("S", None, None)])
     reply = {"role": "assistant", "content": "A known UID replayed after a fresh turn", "message_uid": "reply"}
     fresh = {"role": "user", "content": "Fresh turn", "timestamp": 1000.0}
+    # #1674 suppresses the late write of the byte-matching reply while the fresh user row is stored.
+    expected = [reply["content"], fresh["content"]]
     with _closing(_open(tmp_path)) as seed:
         seed.ingest([reply])
         if not cold:
             unstamped_prefix = {key: value for key, value in reply.items() if key != "message_uid"}
             seed.ingest([unstamped_prefix, fresh, reply])
-            assert [row["content"] for row in _rows(seed)] == [reply["content"], fresh["content"], reply["content"]]
+            assert [row["content"] for row in _rows(seed)] == expected
     if cold:
         with _closing(_open(tmp_path)) as replay:
             replay.ingest([fresh, reply])
-            assert [row["content"] for row in _rows(replay)] == [reply["content"], fresh["content"], reply["content"]]
+            assert [row["content"] for row in _rows(replay)] == expected
             assert "UID-bound" not in replay._last_ingest_reconciliation.get("reason", "")
 
 

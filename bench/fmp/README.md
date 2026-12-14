@@ -42,7 +42,7 @@ Reader and judge transport failures get at most three attempts, waiting 5 s then
 20 s. Retries reuse the frozen messages; single delivery retrieves once, retaining
 the same trace, labels and evidence digest even if every call fails. Rows with a
 transient failure record `attempts` and `attempt_errors`; successful first calls
-keep their existing output shape. Quota and usage-limit stops are never retried.
+keep their existing output shape. Usage-limit stops are never retried.
 `check-arms` fails closed with a distinct errored/not-run row reason, even when
 those rows retain valid delivery receipts.
 
@@ -69,7 +69,8 @@ GLM readers support `single`, `full_context` (a conservative 128k admission cap)
   route to MCP tools, and its JS runtime has no file
   system or imports. Any model call other than the code-mode wrapper, any executed item other than an
   lcmx MCP call (or an MCP resource listing), fails the question as `tool_violation`. Model, tokens and
-  `rate_limits` come from the rollout; the weekly window at `--quota-stop` (95%) stops new questions.
+  `rate_limits` come from the rollout. FMP records the weekly share per call and in the quota ledger.
+  The weekly share never stops a run.
 - Claude: isolated `CLAUDE_CONFIG_DIR` with `{}` settings, an allowlisted environment (no host-session
   markers), `CLAUDE_CODE_OAUTH_TOKEN` read from the keychain per call into the child only,
   `--tools '' --strict-mcp-config --system-prompt <reader/judge system>`, stream-json transcript. Agentic
@@ -111,8 +112,8 @@ For individual commands, use `nice -n 19 bash bench/fmp/run.sh COMMAND` with:
 - `--lcmx-repo CHECKOUT --dataset lme-s|lme-m|locomo --data FILE`
 - `--question-ids FILE --split-label LABEL` (JSON string array or one id per line)
 - `--config off|local|voyage[+rerank:MODEL] --summaries none|deterministic`
-- `--store-root DIR --output DIR --quota-ledger FILE --quota-stop PERCENT`
-  (quota ledger defaults to `<output>/quota.json`; Codex weekly stop defaults to 95%)
+- `--store-root DIR --output DIR --quota-ledger FILE`
+  (quota ledger defaults to `<output>/quota.json`)
 - `--max-spend USD --spend-ledger FILE` (both required only for the metered OpenRouter path)
 - `--reader MODEL --delivery agentic|single|full_context --workers N` (default 4)
 - `--allow-dirty` (permit an LCM-X tree with uncommitted changes; recorded as
@@ -420,7 +421,7 @@ and stream/protocol failures retry unchanged after 60, 180 and 600 seconds.
 Every retry rechecks the frozen deadline after sleeping, before recording or sending.
 Deadline expiry settles a partial PARK-INCOMPLETE with scoring snapshots; resume is a no-op.
 Usage limits match each backend, including GLM error-result 429 and rate-limit markers.
-Quota/usage stops return `PAUSED` without exclusions or a settled report. Rerun the
+Usage-limit stops return `PAUSED` without exclusions or a settled report. Rerun the
 same directory after reset to retry the paused call and reuse saved calls; paused
 wall time does not consume the frozen deadline.
 Exhausted questions are excluded from both arms and judges; more than 3% is INCOMPLETE.
