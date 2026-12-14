@@ -74,6 +74,7 @@ jobs:
             tests/test_real_host_persistence_handle.py \
             tests/test_real_host_config_resolution.py \
             tests/test_real_host_recovery_attempts.py \
+            tests/test_real_host_saved_output.py \
             tests/test_real_turn_loop_acp_override.py \
             tests/test_session_end_attribution_host.py \
             tests/test_real_plugin_manager_compaction.py \

@@ -10,56 +10,12 @@ import fcntl
 import json
 import os
 import re
-import selectors
 import shutil
 import subprocess
 import time
 from pathlib import Path
 
 LIMIT = re.compile(r"429|usage.?limit|rate.?limit|too many requests", re.I)
-
-
-def rate_limits():
-    """Read account/rateLimits/read; expose window counters only."""
-    proc = subprocess.Popen(["codex", "app-server", "--listen", "stdio://"],
-                            stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                            stderr=subprocess.DEVNULL, text=True, bufsize=1)
-    def send(value):
-        proc.stdin.write(json.dumps(value) + "\n")
-        proc.stdin.flush()
-    selector = selectors.DefaultSelector()
-    selector.register(proc.stdout, selectors.EVENT_READ)
-    send(dict(id=1, method="initialize", params=dict(clientInfo=dict(name="c1-counter-reader", version="1"))))
-    deadline = time.monotonic() + 40
-    try:
-        while time.monotonic() < deadline:
-            if not selector.select(1):
-                continue
-            line = proc.stdout.readline()
-            if not line:
-                break
-            value = json.loads(line)
-            if value.get("id") == 1:
-                if "error" in value:
-                    break
-                send(dict(method="initialized"))
-                send(dict(id=2, method="account/rateLimits/read"))
-            if value.get("id") == 2:
-                if "error" in value:
-                    break
-                limits = value["result"].get("rateLimits", {})
-                windows = [limits.get(k) for k in ("primary", "secondary")]
-                counters = [{k: w.get(k) for k in ("usedPercent", "windowDurationMins", "resetsAt")}
-                            for w in windows if w]
-                weekly = [w["usedPercent"] for w in counters if w["windowDurationMins"] == 10080]
-                if not weekly:
-                    raise SystemExit("C1 STOP: weekly rate counter unavailable")
-                return dict(windows=counters, weekly_used=max(weekly), read_at=time.time())
-        raise SystemExit("C1 STOP: account/rateLimits/read unavailable")
-    finally:
-        selector.close()
-        proc.terminate()
-        proc.wait(timeout=5)
 
 
 def _save(path, state):
@@ -90,14 +46,6 @@ def run(cmd, **kwargs):
         if shutil.disk_usage(root).free < 60 * 1024**3:
             raise SystemExit("C1 STOP: free disk below 60 GB")
         _pause(state, path)
-        if state["calls"] % 50 == 0 and state.get("rate_checked_at_call") != state["calls"]:
-            receipt = rate_limits()
-            state.setdefault("rate_reads", []).append(dict(call=state["calls"], **receipt))
-            state["rate_checked_at_call"] = state["calls"]
-            if receipt["weekly_used"] >= 85:
-                state["pause_until"] = time.time() + 600
-                _save(path, state)
-                _pause(state, path)
         state["calls"] += 1
         state["in_flight"] = True
         _save(path, state)

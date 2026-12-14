@@ -160,6 +160,7 @@ from .ingest_persisted import (
     _expected_persisted_output_chars as _expected_persisted_output_chars,
     _persisted_output_preview_prefix as _persisted_output_preview_prefix,
     _persisted_output_preview_prefix_digest as _persisted_output_preview_prefix_digest,
+    _starts_with_persisted_preview,
     _persisted_output_inline_preview_sha256 as _persisted_output_inline_preview_sha256,
     _inline_persisted_output_generation_metadata as _inline_persisted_output_generation_metadata,
     _has_inline_persisted_output_generation_metadata as _has_inline_persisted_output_generation_metadata,
@@ -790,10 +791,12 @@ def protect_message_for_ingest(
             preview_cut_by_redaction = bool(
                 raw_preview
                 and recovered_content != recovered_persisted_output
-                and recovered_persisted_output.startswith(raw_preview)
-                and not normalized_recovered_content.startswith(raw_preview)
+                and _starts_with_persisted_preview(recovered_persisted_output, raw_preview)
+                and not _starts_with_persisted_preview(normalized_recovered_content, raw_preview)
                 and persisted_output_source_path
-                and _safe_hermes_spillover_file(Path(persisted_output_source_path), hermes_home) is not None
+                # #3560: a preview with a gap was always stored as the marker, whatever the folder.
+                and (not recovered_persisted_output.startswith(raw_preview) or _safe_hermes_spillover_file(
+                    Path(persisted_output_source_path), hermes_home) is not None)
             )
         if normalized_recovered_content and not preview_cut_by_redaction:
             recovered_externalized = maybe_externalize_payload(

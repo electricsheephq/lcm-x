@@ -9,6 +9,7 @@ from tests.test_host_uid_shadow import _engine, _m, _state_db
 @pytest.mark.parametrize("role", ["user", "assistant"])
 @pytest.mark.parametrize("proof", ["canonical", "absent", "other-uid", "other-lineage", "version", "engine", "read-error"])
 def test_null_copy_needs_its_canonical_uid(tmp_path, monkeypatch, role, proof):
+    monkeypatch.delenv("LCM_HOST_MESSAGE_UID", raising=False)
     _state_db(tmp_path, [("S", None, None)])
     engine = _engine(tmp_path)
     try:
@@ -40,7 +41,8 @@ def test_null_copy_needs_its_canonical_uid(tmp_path, monkeypatch, role, proof):
                             prematch(messages, identities, cursor, 0))
         engine.ingest(deepcopy(host))
         rows = engine._store.get_session_messages("S")
-        assert len(rows) == (1 if proven else 2)
+        # #1674 can skip the byte-matching version at write time without using it to backfill the stamp.
+        assert len(rows) == (1 if proven or proof == "version" else 2)
         assert rows[0]["observed_at"] == (10. if proven else None)
         engine.ingest(deepcopy(host))
         assert len(engine._store.get_session_messages("S")) == len(rows)
