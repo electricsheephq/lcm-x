@@ -937,6 +937,7 @@ to opt out; tune the four `LCM_ROLLUP_*` controls above if needed, and restart H
 are UTC calendar periods. Enabling the feature creates its tables lazily; a
 disabled install creates no rollup tables and leaves the core schema untouched,
 so a base build still opens the database.
+A failed rollup build logs a warning naming the period.
 
 A new leaf summary marks every day it covers stale, along with the containing
 weeks and months. A merge leaves those rollups ready. Background passes build
