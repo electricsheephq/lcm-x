@@ -396,6 +396,9 @@ provenance through upgrade, rollback and re-upgrade.
 These points apply when you go back past the release they name. The notes of the releases in between
 can add more:
 
+- **v0.32.0.** It changes the store's schema. v0.31.5 and v0.31.4 run on the changed store; keep the database. If
+  v0.32.0 registered cloud embeddings on its own, the older release goes on sending message text to that
+  provider until you set `LCM_EMBEDDING_AUTO_CATCHUP_ENABLED=false`; the v0.32.0 notes say what else stays.
 - **v0.31.1.** After a rollback to v0.31.0 a compaction stall that v0.31.1 ended can form again; nothing is
   lost ([#2819](https://github.com/electricsheephq/lcm-x/issues/2819)).
 - **v0.31.0.** After a rollback to v0.30.4, a chat window under the old session id can store a copy of
