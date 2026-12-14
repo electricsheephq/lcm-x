@@ -17,8 +17,10 @@ is made by content rules built up release by release since #111:
 An inventory at commit `9afb80d0` counts **460 rules in nine systems**.
 
 A host that stamps a `message_uid` on each message answers most of those questions directly. v0.26.0 records the
-uids in shadow mode only: it counts agreement and decides nothing. (Since #1674 it decides one thing: right before the
-write, a row whose uid is already bound to a stored row that says literally the same is not stored again. The limit:
+uids in shadow mode only: it counts agreement and decides nothing. (Since #1674 it decides two things right before the
+write: a row whose uid is already bound to a stored row that says literally the same is not stored again, and LCM-X's own
+summary block that comes back as a user message under the id LCM-X gave it is not stored at all. Neither applies while
+`LCM_IGNORE_MESSAGE_PATTERNS` is set, or while the store still holds replies to messages it ignored. The limit:
 if a finished compaction never reaches the host, old messages can stay out of the model's sight for longer than before,
 until the next summary is saved. They stay in the store.)
 
