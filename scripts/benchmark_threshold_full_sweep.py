@@ -81,6 +81,7 @@ def _run_policy(
         chunk: list[dict[str, Any]],
         focus_topic: str | None = None,
         deadline: float | None = None,
+        **_kwargs: Any,
     ):
         nonlocal summary_calls
         del focus_topic, deadline

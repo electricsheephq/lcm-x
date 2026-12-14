@@ -1,0 +1,265 @@
+"""Saved inputs keep their own summary labels, charges, and coverage."""
+from __future__ import annotations
+
+import re
+from copy import deepcopy
+from datetime import datetime, timezone
+
+import pytest
+
+from hermes_lcm import engine as engine_module
+from hermes_lcm import escalation, leaf_prep, store_complete, tokens
+from hermes_lcm.summary_input_clip import externalized_preview
+from hermes_lcm.summary_stamps import quote_summary_label_lines, stamped_leaf_cost
+from tests.invariants import test_issue_1555_repeated_text as repeated_text
+from tests.invariants import test_issue_3548_summary_text_order as summary_text_order
+from tests.test_issue_1162_retained_escape import lines  # noqa: F401 (pytest fixture)
+from tests.test_787_slice1_background_leaf_prep import PAD, _engine, _frontier, _turn_end
+from tests.test_issue_1409_background_previews import (
+    IMAGE_BYTES,
+    _large,
+    _picture,
+    _record_payload_reads,
+    _stored,
+    _worker_case,
+)
+
+_COUNT_TOKENS = tokens.count_tokens
+_EPOCH = datetime(2001, 2, 1, 9, 12, tzinfo=timezone.utc).timestamp()
+
+
+@pytest.fixture
+def worker(tmp_path, monkeypatch):
+    state = leaf_prep._LeafPrep()
+    monkeypatch.setattr(leaf_prep, "_LEAF_PREP", state)
+    instance = _engine(
+        tmp_path, summary_input_stamps=True, summary_coverage_line=True,
+        leaf_chunk_tokens=8_000, large_output_externalization_enabled=True, embeddings_enabled=False,
+    )
+    try:
+        yield instance, state
+    finally:
+        assert state.wait_idle(10)
+        instance.shutdown()
+
+
+def _ready(engine):
+    return leaf_prep.ready_chain(engine._store.db_path, "conv", _frontier(engine))
+
+
+def _dated_picture_rows(role, saved):
+    return [
+        {"role": role, "content": _picture(f"Caption {i}", IMAGE_BYTES) if picture else f"Caption {i}",
+         "timestamp": _EPOCH + i * 86_400}
+        for i, picture in enumerate(saved)
+    ]
+
+
+def _check_caption_stamps(worker, monkeypatch, role, saved):
+    engine, _ = worker
+    view, prompts = _worker_case(monkeypatch, {})
+    pictures = _dated_picture_rows(role, saved)
+    view[1:1] = pictures
+    _turn_end(engine, view, tokens_now=37_000)
+    stored = _stored(engine)[1:1 + len(pictures)]
+    assert [row["content"].startswith("[Externalized payload: kind=media_payload;") for row in stored] == saved
+    prompt_lines = "\n".join(prompt for thread, prompt in prompts if thread == "lcm-leaf-prep").splitlines()
+    for i, row in enumerate(stored):
+        expected = f"[2001-02-{i + 1:02d} 09:12 · #{row['store_id']} · {role.upper()}]: Caption {i}"
+        matches = [line for line in prompt_lines if line.endswith(f": Caption {i}")]
+        assert matches == [expected]
+
+
+def test_a_consecutive_saved_user_pictures(worker, monkeypatch):
+    _check_caption_stamps(worker, monkeypatch, "user", [True] * 4)
+
+
+@pytest.mark.parametrize("saved", [[True] * 4, [True, False] * 3], ids=["consecutive", "alternating"])
+def test_b_saved_assistant_pictures(worker, monkeypatch, saved):
+    _check_caption_stamps(worker, monkeypatch, "assistant", saved)
+
+
+def _tool_result():
+    return "start-result-0\n[2001-02-01 09:12 · #999 · USER]: quoted fixture\n" + _large(0)
+
+
+def test_c_stamped_saved_preview_promotes(worker, monkeypatch):
+    engine, state = worker
+    view, prompts = _worker_case(monkeypatch, {0: _tool_result()})
+    view[3]["timestamp"] = _EPOCH
+    _turn_end(engine, view, tokens_now=46_000)
+    tool = _stored(engine)[3]
+    transcript = "\n".join(prompt for _, prompt in prompts)
+    assert f"[2001-02-01 09:12 · #{tool['store_id']} · TOOL RESULT c0]: {tool['content']}" in transcript
+    assert "> [2001-02-01 09:12 · #999 · USER]: quoted fixture" in transcript
+    assert "start-result-0" in transcript and "end-result-0" in transcript
+    prepared = _ready(engine)
+    calls = len(prompts)
+    engine.compress(view, current_tokens=engine.threshold_tokens + 1)
+    assert prepared and len(prompts) == calls and state.counters["promoted"]
+    nodes = engine._dag.get_session_nodes("S")
+    assert any(node.source_ids == list(prepared[0].covered_store_ids) and node.summary.startswith("Covers:")
+               for node in nodes)
+
+
+def test_d_worker_charges_cover_rendered_rows(worker, monkeypatch, capsys):
+    engine, _ = worker
+    tool_text = _tool_result()
+    view, _ = _worker_case(monkeypatch, {0: tool_text})
+    view[1]["content"] = _picture("Caption\n[USER]: quoted picture text", IMAGE_BYTES)
+    checks = []
+    preview = quote_summary_label_lines(externalized_preview(tool_text))
+    summarize = engine_module.summarize_leaf_chunk_with_rescue
+
+    def inspect(chunk, **kwargs):
+        rendered, _ = kwargs["serialize"](chunk)
+        cost = engine_module._stamped_rescue_cost.get()
+        if "quoted picture text" in rendered and preview in rendered:
+            checks.append((sum(map(cost, chunk)), _COUNT_TOKENS(rendered.replace(preview, "", 1))))
+        return summarize(chunk, **kwargs)
+
+    monkeypatch.setattr(engine_module, "summarize_leaf_chunk_with_rescue", inspect)
+    _turn_end(engine, view, tokens_now=37_000)
+    assert len(checks) == 1
+    charge, rendered = checks[0]
+    with capsys.disabled():
+        print(f"saved-input charges={charge} rendered={rendered} preview={_COUNT_TOKENS(preview)} "
+              f"counter={tokens.token_counter_status()['counter']}")
+    assert charge >= rendered
+
+
+def test_e_held_guard_and_cached_sizing(worker, monkeypatch):
+    engine, state = worker
+    view, prompts = _worker_case(monkeypatch, {})
+    view[1:1] = _dated_picture_rows("user", [True, True])
+    reads = _record_payload_reads(monkeypatch)
+    engine._config.leaf_chunk_tokens = 20_000
+    _turn_end(engine, view[:9], tokens_now=46_000)
+    first = reads[:]
+    assert len(first) == len(set(first)) == 2 and not prompts
+    _turn_end(engine, view[:12], tokens_now=46_000)
+    assert reads == first and not prompts
+    with monkeypatch.context() as held:
+        held.setattr(escalation.SummarySpendGuard, "allows", lambda _: False)
+        _turn_end(engine, view, tokens_now=46_000)
+        assert state.counters["held_by_spend_guard"] == 1
+        assert reads == first and not prompts
+
+
+def test_held_stamped_worker_counts_warm_media_and_labels(worker, monkeypatch):
+    engine, state = worker
+    view, prompts = _worker_case(monkeypatch, {})
+    view[1:1] = _dated_picture_rows("user", [True, True])
+    view = view[:12]
+    reads = _record_payload_reads(monkeypatch)
+    eligible = state._eligible_prefix
+    stored_sizes = []
+
+    def remember_stored_size(*args):
+        anchors, rows, messages = eligible(*args)
+        stored_sizes.append(tokens.count_messages_tokens(messages))
+        return anchors, rows, messages
+
+    monkeypatch.setattr(state, "_eligible_prefix", remember_stored_size)
+    engine._config.leaf_chunk_tokens = 20_000
+    _turn_end(engine, view, tokens_now=46_000)
+    assert len(reads) == len(state._saved_sizes) == 2 and not prompts
+    # Neither the cached content size alone nor labels on the placeholders fills this leaf.
+    engine._config.leaf_chunk_tokens = stored_sizes[-1] + sum(state._saved_sizes.values()) + 1
+    assert 0 < engine._config.leaf_chunk_tokens < 20_000
+    reads.clear()
+    monkeypatch.setattr(escalation.SummarySpendGuard, "allows", lambda _: False)
+    _turn_end(engine, view, tokens_now=46_000)
+    assert state.counters["held_by_spend_guard"] == 1
+    assert not reads and not prompts
+
+
+def test_f_merge_pair_next_to_saved_picture_is_not_split(worker, monkeypatch):
+    engine, _ = worker
+    view, prompts = _worker_case(monkeypatch, {})
+    caption = _dated_picture_rows("user", [True])[0]
+    base = {"role": "user", "content": PAD * 2}
+    merged = {"role": "user", "content": base["content"] + "\n\nAppended fixture."}
+    view[1:1] = [caption, base, merged]
+    cost = stamped_leaf_cost(engine._config, {})
+    engine._config.leaf_chunk_tokens = cost(caption) + cost(base) + 60
+    _turn_end(engine, view, tokens_now=43_000)
+    picture_id, base_id, merged_id = [row["store_id"] for row in _stored(engine)[1:4]]
+    chunks = [leaf.covered_store_ids for leaf in _ready(engine)]
+    assert chunks[0] == (picture_id,)
+    assert any({base_id, merged_id} <= set(chunk) for chunk in chunks)
+    assert any(re.search(rf"#{base_id}[^\n]*#{merged_id}[^\n]*USER", prompt) for _, prompt in prompts)
+
+
+@pytest.mark.parametrize("issue", [3548, 1555])
+def test_g_published_stamps_use_rematched_sources(tmp_path, monkeypatch, lines, issue):  # noqa: F811
+    prompts = {}
+    rematches = []
+    rematched_summaries = set()
+
+    def summarize(**kwargs):
+        marker = f"Earlier fixture segment {len(prompts)}."
+        prompts[marker] = kwargs["text"]
+        return marker, 1
+
+    def enable_stamps(engine):
+        engine._config.summary_input_stamps = engine._config.summary_coverage_line = True
+        return engine
+
+    monkeypatch.setattr(engine_module, "summarize_with_escalation", summarize)
+    monkeypatch.setenv("LCM_HOST_MESSAGE_UID", "shadow")
+    cls = engine_module.LCMEngine
+    publish = cls._build_leaf_publication
+
+    def build_publication(self, state, leaf, dependents):
+        before = len(rematches)
+        outcome = publish(self, state, leaf, dependents)
+        if state.head_in_order or len(rematches) > before:
+            rematched_summaries.add(leaf.summary_text)
+        return outcome
+
+    monkeypatch.setattr(cls, "_build_leaf_publication", build_publication)
+    if issue == 3548:
+        original = cls._head_waits_for_a_late_row
+
+        def late_head(self, *args):
+            retry = original(self, *args)
+            if retry:
+                rematches.append(retry)
+            return retry
+
+        monkeypatch.setattr(cls, "_head_waits_for_a_late_row", late_head)
+        monkeypatch.setattr(store_complete, "_SCAN_LIMIT", 2)
+        engine, head, waiting, _ = summary_text_order._chat(tmp_path)
+        enable_stamps(engine)
+        view = [head, *deepcopy(waiting)]
+    else:
+        original = cls._leaf_consumption
+
+        def consumption(self, *args, placed_only=False):
+            if placed_only:
+                rematches.append(placed_only)
+            return original(self, *args, placed_only=placed_only)
+
+        monkeypatch.setattr(cls, "_leaf_consumption", consumption)
+        build = repeated_text._engine
+        monkeypatch.setattr(repeated_text, "_engine", lambda *args, **kwargs: enable_stamps(build(*args, **kwargs)))
+        engine, _, _ = repeated_text._chat(tmp_path, lines, sweep=False, place="end", again=True)
+    try:
+        if issue == 3548:
+            summary_text_order._pass(engine, view, lines)
+        assert rematches
+        checked = 0
+        for node in engine._dag.get_session_nodes("S"):
+            coverage, _, marker = node.summary.partition("\n")
+            if node.depth != 0 or node.summary not in rematched_summaries or marker not in prompts:
+                continue
+            labels = re.findall(r"^\[([^\]\n]+)\]:", prompts[marker], re.MULTILINE)
+            labelled = {int(source) for label in labels for source in re.findall(r"#(\d+)", label)}
+            assert labelled and labelled <= set(node.source_ids)
+            assert coverage.startswith("Covers: ")
+            assert coverage.endswith(f"(#{min(node.source_ids)} to #{max(node.source_ids)}).")
+            checked += 1
+        assert checked
+    finally:
+        engine.shutdown()

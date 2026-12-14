@@ -1,7 +1,10 @@
 import json
+import os
+import socket
 import subprocess
 import sys
 from contextlib import closing
+from hashlib import sha256
 
 import pytest
 
@@ -10,10 +13,18 @@ from bench.instruments.history_card import run
 
 @pytest.fixture
 def cells(tmp_path, monkeypatch):
-    for key in run.ARMS["all-off"]:
-        monkeypatch.delenv(key, raising=False)
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    for key in list(os.environ):
+        if key != "HERMES_HOME" and key.startswith(("LCM_", "HERMES_")):
+            monkeypatch.delenv(key)
+    # Register the original socket functions so pytest restores them after the test.
+    for name in ("getaddrinfo", "gethostbyname", "gethostbyname_ex", "gethostbyaddr", "getnameinfo",
+                 "create_connection"):
+        monkeypatch.setattr(socket, name, getattr(socket, name))
+    for name in ("connect", "connect_ex", "sendto"):
+        monkeypatch.setattr(socket.socket, name, getattr(socket.socket, name))
+    run.rt.deny_network()
     return run.load_cells()
 
 
@@ -85,6 +96,29 @@ def test_capped_recall_with_and_without_forced_rerun(cells, tmp_path, monkeypatc
             assert after["answer"]["arms_called"] == ["fts", "summary", "chunk"]
 
 
+def test_recall_records_query_routes(cells, tmp_path):
+    rows, _ = cells.recall_cell(tmp_path / "routes.db")
+    answers = {row["kind"]: row["answer"] for row in rows}
+    assert answers["identifier"]["identifier_route"] is True
+    assert answers["quoted"]["quoted_phrases"] == ["cobalt harbor"]
+
+
+@pytest.mark.parametrize("structured", [None, ["provider unavailable; retry later", "budget reached"]])
+def test_recall_preserves_degraded_reasons(cells, tmp_path, monkeypatch, structured):
+    reason = "provider unavailable; retry later; budget reached"
+    payload = {"hits": [], "degraded_reason": reason}
+    if structured is not None:
+        payload["degraded_reasons"] = structured
+    monkeypatch.setattr(cells.tools, "lcm_recall", lambda *_args, **_kwargs: json.dumps(payload))
+    rows, _ = cells.recall_cell(tmp_path / "degraded.db")
+    for row in rows:
+        assert row["answer"]["degraded_reason"] == reason
+        if structured is None:
+            assert "degraded_reasons" not in row["answer"]
+        else:
+            assert row["answer"]["degraded_reasons"] == structured
+
+
 def test_rollup_at_original_and_raised_limit(cells, tmp_path, monkeypatch):
     rows, _ = cells.rollup_cell(tmp_path / "baseline.db")
     failed = rows[0]["answer"]
@@ -96,6 +130,19 @@ def test_rollup_at_original_and_raised_limit(cells, tmp_path, monkeypatch):
     built = rows[0]["answer"]
     assert built["outcome"] == "built"
     assert built["day_status"] == built["week"] == built["month"] == "ready"
+
+
+def test_under_limit_rollup_records_source_nodes(cells, tmp_path):
+    rows, _ = cells.rollup_cell(tmp_path / "under.db", old_summaries=cells.UNDER_LIMIT_OLD_SUMMARIES)
+    answer = rows[0]["answer"]
+    sources = answer["source_node_ids"]
+    assert sources["day"] == sorted(sources["day"])
+    # Exactly the new day's two leaves: none of the old July summaries feed August.
+    assert len(sources["day"]) == 2 and min(sources["day"]) > cells.UNDER_LIMIT_OLD_SUMMARIES
+    # August has only one day with summaries, so all three periods use the same nodes.
+    assert sources["day"] == sources["week"] == sources["month"]
+    digest = sha256(json.dumps(sources["day"], separators=(",", ":")).encode("utf-8")).hexdigest()
+    assert answer["source_node_ids_sha256"] == dict.fromkeys(("day", "week", "month"), digest)
 
 
 def test_store_check_detects_deleted_row(cells, tmp_path):
