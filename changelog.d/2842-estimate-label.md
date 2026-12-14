@@ -1,1 +1,0 @@
-- Changed: The missed depth-target log line ends with `figure=estimate`. `/lcm doctor` shows the estimate beside the provider's prompt count when available, and the `lcm_status` sweep block adds `provider_prompt_tokens_next_request`.
