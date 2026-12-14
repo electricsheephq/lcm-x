@@ -1269,7 +1269,14 @@ What the main knobs do:
   `LCM_FOREGROUND_SOFT_SECONDS` (`60`; `0` turns the soft target off); the stop
   reason is then `soft_target_reached`, a partial stop in `lcm_status`. Each call's timeout is at
   most the usable time left, and on a host that offers `aux_stream_deadline` a
-  streamed call runs under that deadline too. The
+  streamed call runs under that deadline too. A condensation before the first
+  leaf leaves that leaf the usual time of one call. Where the last condensation
+  did not fit into the rest, the two take turns: the leaf goes first, and the
+  condensation gets a whole pass when less than a full leaf is waiting or half a
+  leaf would be enough. After five passes without it, it is tried beside the leaf
+  again (#3450). If single calls regularly need more than a minute, set both the
+  hard bound and the soft target a little above twice the slowest one: then both
+  run in one pass. The hard bound alone is not enough. The
   plugin cannot interrupt a step that is already running (a store step, the
   host's stream read between two chunks, assembly, the fit), so a compaction can
   still end past the hard bound; the INFO line `LCM compaction stop:` gives the
