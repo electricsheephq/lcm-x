@@ -1,0 +1,100 @@
+import inspect
+import json
+import subprocess
+import sys
+from contextlib import closing
+
+import pytest
+
+from bench.instruments.history_card import run
+
+
+@pytest.fixture
+def cells(tmp_path, monkeypatch):
+    for key in run.ARMS["all-off"]:
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    return run.load_cells()
+
+
+def test_cli_arms_match_all_off(tmp_path, monkeypatch):
+    for key in run.ARMS["all-off"]:
+        monkeypatch.setenv(key, "true")
+    monkeypatch.setenv("LCM_TEMPORAL_ROLLUPS_ENABLED", "false")
+    expected_settings = {
+        "all-off": {"LCM_RECALL_EXACT_RERUN_ENABLED": "false", "LCM_ROLLUP_WINDOWED_READ_ENABLED": "false"},
+        "s2-on": {"LCM_RECALL_EXACT_RERUN_ENABLED": "true"},
+        "s3-on": {"LCM_ROLLUP_WINDOWED_READ_ENABLED": "true"},
+    }
+    answers = {}
+    for arm, settings in expected_settings.items():
+        out = tmp_path / arm
+        subprocess.run([sys.executable, "-m", "bench.instruments.history_card.run", "--arm", arm,
+                        "--out", str(out)], cwd=run.rt.REPO, check=True, timeout=120)
+        card = json.loads((out / "card.json").read_text())
+        rows = [json.loads(line) for line in (out / "results.jsonl").read_text().splitlines()]
+        assert len(rows) == 5
+        assert card["settings"] == settings
+        assert card["effective_switches"] == {
+            "recall_exact_rerun_enabled": arm == "s2-on",
+            "rollup_windowed_read_enabled": arm == "s3-on",
+        }
+        assert card["counts"] == {"A": {"absent": 3}, "B": {"failed": 1, "built": 1}}
+        for checks in card["store_checks"].values():
+            for check in checks:
+                assert [check[name] for name in ("lost", "changed", "duplicated")] == [0, 0, 0]
+        for row in rows:
+            if row["cell"] == "A":
+                assert row["elapsed_ms"] > 0
+        control = next(row["answer"] for row in rows if row.get("fixture") == "under-limit")
+        assert control["outcome"] == control["week_outcome"] == control["month_outcome"] == "built"
+        hashes = control["summary_sha256"]
+        assert set(hashes) == {"day", "week", "month"}
+        assert all(len(digest) == 64 for digest in hashes.values())
+        answers[arm] = [{key: value for key, value in row.items() if key not in {"arm", "elapsed_ms"}}
+                        for row in rows]
+    assert answers["s2-on"] == answers["s3-on"] == answers["all-off"]
+
+
+def test_capped_recall_with_and_without_forced_rerun(cells, tmp_path, monkeypatch):
+    tools = cells.tools
+    baseline, _ = cells.recall_cell(tmp_path / "baseline.db")
+    source = inspect.getsource(tools.lcm_recall)
+    guard = '        and not arm_hits.get("summary")\n        and not arm_hits.get("chunk")\n'
+    assert source.count(guard) == 1
+    # Keep the cap and deadline guard. Only bypass the two semantic-hit vetoes.
+    patched = {}
+    exec(compile(source.replace(guard, ""), tools.__file__, "exec"), vars(tools), patched)
+    monkeypatch.setattr(tools, "lcm_recall", patched["lcm_recall"])
+    forced, _ = cells.recall_cell(tmp_path / "forced.db")
+    for before, after in zip(baseline, forced, strict=True):
+        assert before["answer"]["first_fts_capped_expiry"] and after["answer"]["first_fts_capped_expiry"]
+        assert before["answer"]["semantic_hit_returned"] and after["answer"]["semantic_hit_returned"]
+        assert before["answer"]["arms_called"] == ["fts", "summary", "chunk"]
+        assert after["answer"]["arms_called"] == ["fts", "summary", "chunk", "fts"]
+        assert before["status"] == "absent"
+    assert any(row["kind"] in {"identifier", "quoted"} and row["status"] == "found" for row in forced)
+
+
+def test_rollup_at_original_and_raised_limit(cells, tmp_path, monkeypatch):
+    rows, _ = cells.rollup_cell(tmp_path / "baseline.db")
+    failed = rows[0]["answer"]
+    assert failed["day_status"] == "failed"
+    assert failed["error"] == "RollupWorkLimitExceeded: scope frontier exceeds bounded work limit (4096)"
+    assert failed["failure_log_level"] == "DEBUG"
+    monkeypatch.setattr(cells.rollup_builder, "_FRONTIER_WORK_LIMIT", cells.OLD_SUMMARIES + 2)
+    rows, _ = cells.rollup_cell(tmp_path / "raised.db")
+    built = rows[0]["answer"]
+    assert built["outcome"] == "built"
+    assert built["day_status"] == built["week"] == built["month"] == "ready"
+
+
+def test_store_check_detects_deleted_row(cells, tmp_path):
+    db = tmp_path / "loss.db"
+    with closing(cells.MessageStore(db)) as store:
+        row = cells._append(store, "fixture", "A planted message", cells._timestamp(cells.DAY))
+        with cells.store_check(db) as counts:
+            store._conn.execute("DELETE FROM messages WHERE store_id = ?", (row,))
+            store._conn.commit()
+    assert [counts[name] for name in ("lost", "changed", "duplicated")] == [1, 0, 0]

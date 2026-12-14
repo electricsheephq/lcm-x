@@ -87,6 +87,8 @@ CONFIG_ROWS = (
     ('background_leaf_prep_enabled', 'LCM_BACKGROUND_LEAF_PREP_ENABLED', 'bool', False),
     ('event_time_dates', 'LCM_EVENT_TIME_DATES', 'bool', True),
     ('background_merge_prep_enabled', 'LCM_BACKGROUND_MERGE_PREP_ENABLED', 'bool', False),
+    ('recall_exact_rerun_enabled', 'LCM_RECALL_EXACT_RERUN_ENABLED', 'bool', False),
+    ('rollup_windowed_read_enabled', 'LCM_ROLLUP_WINDOWED_READ_ENABLED', 'bool', False),
     # config._parse_float_env -> LCMConfig.from_env (construction time).
     ('critical_budget_pressure_ratio', 'LCM_CRITICAL_BUDGET_PRESSURE_RATIO', 'float', 0.0),
     ('foreground_soft_seconds', 'LCM_FOREGROUND_SOFT_SECONDS', 'float', 60.0),
