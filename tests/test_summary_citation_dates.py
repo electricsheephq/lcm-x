@@ -64,6 +64,39 @@ def test_undated_lines_get_the_cited_day(line, expected):
     assert annotate(expected, DAYS, BOUNDS) == expected
 
 
+@pytest.mark.parametrize(("line", "expected"), [
+    ("- Due 04/02 (#11).", "- Due 04/02 (#11)."),
+    ("- Took 2/3 tries (#11).", "- Took 2/3 tries (#11 on 04-01)."),
+    ("- Due soon (#11).", "- Due soon (#11 on 04-01)."),
+], ids=["padded-slash-date", "unpadded-fraction", "undated-prose"])
+def test_slash_dates_require_padding(line, expected):
+    assert summary_stamps._annotate_citation_dates(line, DAYS, BOUNDS) == expected
+
+
+@pytest.mark.parametrize(("text", "expected"), [
+    ("Use `url(#11)` here (#11).", "Use `url(#11)` here (#11 on 04-01)."),
+    ("Use ``wrap(`url(#11)`)`` here (#11).", "Use ``wrap(`url(#11)`)`` here (#11 on 04-01)."),
+    ("- Use `2031-04-02` here (#11).", "- Use `2031-04-02` here (#11 on 04-01)."),
+    ("Use `wrap(\r\n#11, (#11))` here (#11).", "Use `wrap(\r\n#11, (#11))` here (#11 on 04-01)."),
+], ids=["single-backticks", "double-backticks", "date-in-code", "multiline-span"])
+def test_inline_code_is_ignored_when_dating_citations(text, expected):
+    annotate = summary_stamps._annotate_citation_dates
+    assert annotate(text, DAYS, BOUNDS) == expected
+    assert annotate(expected, DAYS, BOUNDS) == expected
+
+
+@pytest.mark.parametrize(("code", "closing", "after"), [
+    ("````style\r\nfill: url(#11)\r\n```\r\n## 2031-04-01\r\n", "`````  \r\n", "- Ring (#11)."),
+    ("~~~ text\nfill: url(#11)\n```\n## 2031-04-01\n", "~~~\n", "- Ring (#11)."),
+    ("```text\nfill: url(#11)\n", "", "- Ring (#11)."),
+], ids=["backtick-fence", "tilde-fence", "unclosed-fence"])
+def test_fenced_code_is_ignored_when_dating_citations(code, closing, after):
+    expected_after = "- Ring (#11 on 04-01)." if closing else after
+    assert summary_stamps._annotate_citation_dates(code + closing + after, DAYS, BOUNDS) == (
+        code + closing + expected_after
+    )
+
+
 @pytest.mark.parametrize("separator", [", ", "; ", "–", "-", " to ", " and ", " & ", "+"])
 def test_message_number_separators(separator):
     bracket = f"(#11{separator}#19)"
