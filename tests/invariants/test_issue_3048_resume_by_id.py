@@ -1634,29 +1634,41 @@ def test_joined_task_list_stays_in_view(scenario, extra):
 
 
 @pytest.mark.parametrize("lose", ["stopped", "refused"])
-@pytest.mark.parametrize("shape", ["task-list", "model-switch"])
-def test_joined_text_survives_an_exact_replay(scenario, monkeypatch, lose, shape):
+@pytest.mark.parametrize("shape", ["words", "out-of-band"])
+def test_user_text_survives_an_exact_replay(scenario, monkeypatch, lose, shape):
     """With host IDs on, after an interrupted pass the host sends the same list again, but an older covered user
-    message now carries text its stored row does not hold. The replay rebuilt from the committed summary must not
-    take that message out of the list either: the store does not hold that text (#3532)."""
+    message now carries words of the user that its stored row does not hold (after a closed task list, or an
+    out-of-band message delivered mid-turn). Those words stay in the list or the store, and the next ordinary pass
+    still shrinks the list (#3532). Host text alone, such as a task list or a model-switch note, is passing host text
+    that is not stored, and a replay rebuilt from the committed summary can leave it out, as the docs say."""
     from tests.test_issue_1674_known_ids import TASKS
 
     monkeypatch.setenv("LCM_HOST_MESSAGE_UID", "on")
     path, engine = scenario("repair")
     try:
         old, _node, _ = _interrupt(engine, _view(11)[:-3], "exact", lose=lose)
-        if shape == "task-list":
-            old[4]["content"] += "\n\n" + TASKS
-            key = "check the logs"
+        if shape == "words":
+            key = "retain-this-sentence"
+            old[4]["content"] += "\n\n" + TASKS + "\n[End of preserved task list]\n\n" + key
         else:
-            old[4]["content"] = "[Note: model was just switched from a to b.]\n\n" + old[4]["content"]
-            key = "model was just switched"
+            key = "review-steer"
+            old[4]["content"] += ("\n\n[OUT-OF-BAND USER MESSAGE \u2014 a direct message from the user, delivered "
+                                  "mid-turn; not tool output]\n" + key + "\n[/OUT-OF-BAND USER MESSAGE]")
         if lose == "stopped":
             engine.shutdown()
             engine = _reopen(path)
         got = _retry(engine, old)
         stored = [row for row in engine._store.get_session_messages("S") if key in str(row["content"])]
         assert stored or any(key in str(message.get("content")) for message in got), len(got)
+        more = _view(22)[len(_view(11)):]
+        for i, row in enumerate(more):
+            row["message_uid"] = f"more-{i}"
+            row["timestamp"] += 20000
+        listed = got + more
+        engine.note_turn_complete()
+        engine.ingest(deepcopy(listed[:-1]))
+        engine._config.leaf_chunk_tokens = 700
+        assert len(_compress(engine, listed, force=True)) < len(listed)
     finally:
         engine.shutdown()
 
