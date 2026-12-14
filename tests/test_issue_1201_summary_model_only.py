@@ -148,7 +148,13 @@ for rows in json.load(sys.stdin):
     previous = rows[0]
     summary = is_compaction_summary_message(previous)
     carrier = split_user_originated_turn(previous)[0] is not None
-    predicted = all(_host_will_merge_user_rows(a, b) for a, b in zip(rows, rows[1:]))
+    predicted, group = True, dict(previous)  # grow the group as _stamp_generated_model_only does
+    for following in rows[1:]:
+        predicted = _host_will_merge_user_rows(group, following)
+        if not predicted:
+            break
+        before, after = group.get("content", ""), following.get("content", "")
+        group["content"] = before + "\\n\\n" + after if before and after else before or after
     merged, repairs = host_repair(rows)
     results.append(dict(summary=summary, carrier=carrier, predicted=predicted,
                         merged=merged, repairs=repairs))
