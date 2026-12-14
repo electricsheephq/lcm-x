@@ -352,6 +352,8 @@
     "survival_reserve": 0.15,
     "temporal_rollups_enabled": true,
     "threshold_full_sweep_enabled": true,
-    "turn_start_defer_ceiling": 0.0
+    "turn_start_defer_ceiling": 0.0,
+    "recall_exact_rerun_enabled": false,
+    "rollup_windowed_read_enabled": false
   }
 }
