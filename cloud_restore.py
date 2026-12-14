@@ -12,7 +12,7 @@ import sys
 import tempfile
 import unicodedata
 
-from . import cloud_copy, cloud_delta
+from . import cloud_copy, cloud_delta, config
 
 OWNER_FILE = 'capture-owner.json'
 HERMES_MARKERS = ('config.yaml', 'state.db')
@@ -133,7 +133,7 @@ def _within(path, parent):
 
 def _safe_path(path, *, cache=False):
     path = Path(path).resolve()
-    hermes = Path(os.environ.get('HERMES_HOME') or Path.home() / '.hermes').expanduser().resolve()
+    hermes = config.resolve_hermes_home().expanduser().resolve()
     if _within(path, hermes) or (cache and _within(hermes, path)) or any(
             (parent / name).exists() for parent in (path, *path.parents)
             for name in (OWNER_FILE, *HERMES_MARKERS)):

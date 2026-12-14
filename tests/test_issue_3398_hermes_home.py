@@ -85,3 +85,20 @@ def test_recorder_hermes_home_uses_host_home(monkeypatch, tmp_path):
 
     dummy_engine = types.SimpleNamespace()
     assert recorder._hermes_home(dummy_engine) == host_home.resolve()
+
+
+def test_cloud_restore_safe_path_uses_host_home(monkeypatch, tmp_path):
+    from hermes_lcm import cloud_copy, cloud_restore
+
+    host_home = tmp_path / "LocalHermes"
+    host_home.mkdir(parents=True)
+    monkeypatch.delenv("HERMES_HOME", raising=False)
+    _install_fake_host(monkeypatch, host_home)
+
+    with pytest.raises(cloud_copy.Refused) as exc:
+        cloud_restore._safe_path(host_home / "restore")
+    assert exc.value.args[0] == "restore_target_is_home"
+
+    with pytest.raises(cloud_copy.Refused) as exc_cache:
+        cloud_restore._safe_path(tmp_path, cache=True)
+    assert exc_cache.value.args[0] == "restore_target_is_home"
