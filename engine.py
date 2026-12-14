@@ -238,22 +238,47 @@ def _model_only_display_metadata_keys() -> frozenset:
     return frozenset(k for k in ("model_only", _model_only_display_metadata_key()) if k)
 
 
-def _host_will_merge_user_rows(previous: Dict[str, Any], following: Any) -> bool:
+def _host_summary_carrier_split():
+    """The host's ``split_user_originated_turn``, or None on a host without the carrier exemption."""
+    try:  # Hermes v1.0.0 moved the turn rules to session_rules.turns
+        from session_rules.turns import split_user_originated_turn
+    except (ImportError, AttributeError):
+        try:
+            from agent.context_compressor import split_user_originated_turn
+        except (ImportError, AttributeError):
+            # Older hosts lack the carrier exemption; retain their plain-user behavior.
+            return None
+    return split_user_originated_turn
+
+
+_HOST_JSON_CONTENT_PREFIX = "\x00json:"  # the host decodes such content before it classifies a row
+
+
+def _host_will_merge_user_rows(previous: Dict[str, Any], following: Any, *, joined: bool = False) -> bool:
     """Conservatively mirror pinned Hermes before stamping a row model-only."""
     if (previous.get("role") != "user" or not isinstance(following, dict)
             or following.get("role") != "user"):
         return False
+    content = previous.get("content", "")
     try:
-        from agent.context_compressor import split_user_originated_turn
-    except (ImportError, AttributeError):
-        # Older hosts lack the carrier exemption; retain their plain-user behavior.
-        split_user_originated_turn = None
+        split = _host_summary_carrier_split()
+        # The carrier verdict is the one "no merge" that depends on text, so trust it only for text
+        # the host classifies unchanged: a group's first row as it stands (not text joined here,
+        # because the host may refuse one of those merges) and never sentinel text (the host decodes
+        # it first). Otherwise predict the merge.
+        carrier = (split is not None and not joined
+                   and not (isinstance(content, str) and _HOST_JSON_CONTENT_PREFIX in content)
+                   and split(previous)[0] is not None)
+    except Exception:
+        # Unknown, so predict the merge: a predicted merge that does not happen only leaves
+        # generated context visible, while a missed one can hide a human row.
+        carrier = False
     try:
         from agent.prompt_builder import STEER_DISPLAY_KIND
     except (ImportError, AttributeError):
         STEER_DISPLAY_KIND = "steer"
     return (
-        (split_user_originated_turn is None or split_user_originated_turn(previous)[0] is None)
+        not carrier
         and previous.get("display_kind") != STEER_DISPLAY_KIND
         # Hermes 0.21.5 merges JSON-sentinel strings too. Predicting a merge on
         # newer hosts only leaves generated context visible; it cannot hide users.
@@ -276,7 +301,7 @@ def _stamp_generated_model_only(messages, generated_rows, *, copy_rows: bool = F
     while start < len(messages):
         previous = messages[start].copy()
         end = start + 1
-        while end < len(messages) and _host_will_merge_user_rows(previous, messages[end]):
+        while end < len(messages) and _host_will_merge_user_rows(previous, messages[end], joined=end - start > 1):
             following = messages[end]
             before, after = previous.get("content", ""), following.get("content", "")
             previous["content"] = before + "\n\n" + after if before and after else before or after
