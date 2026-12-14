@@ -353,6 +353,11 @@ def test_merged_parents_across_page_boundaries_match_unpaged(parts, monkeypatch)
         first_parent = dag.connection.execute(
             "SELECT node_id FROM summary_nodes WHERE summary = 'Parent of 3-10'"
         ).fetchone()[0]
+        # Three more leaves put the grandparent on a later page than the parent it suppresses.
+        dag.connection.executemany(
+            "INSERT INTO summary_nodes(session_id, summary, created_at) VALUES (?, ?, ?)",
+            [(SCOPE, f"Late leaf {index}", STAMP) for index in range(3)],
+        )
         dag.connection.execute(insert, (SCOPE, "Grandparent", STAMP, 2, json.dumps([first_parent, 11, 12])))
     store.drain_invalidations(event_limit=50, day_budget=50)
     assert not store.has_pending_invalidations(SCOPE)
@@ -365,12 +370,12 @@ def test_merged_parents_across_page_boundaries_match_unpaged(parts, monkeypatch)
     monkeypatch.setattr(dag, "_conn", raw)
 
     probes = [s for s in observed.statements if s.sql.startswith("SELECT node_id FROM summary_nodes")]
-    assert len(probes) > 5
+    assert len(probes) == 12
     assert paged == unpaged
     frontier = sorted(row["node_id"] for row in paged)
     assert first_parent not in frontier
     assert not set(frontier) & (set(range(3, 13)) | set(range(20, 26)))
-    assert len(frontier) == 40 - 16 + 2
+    assert len(frontier) == 40 - 16 + 3 + 2
 
     monkeypatch.setattr(builder, "_FRONTIER_WORK_LIMIT", 4)
     assert _sources(_build_all(store, dag, config, summarizer=_summarize)) == [frontier] * 3
