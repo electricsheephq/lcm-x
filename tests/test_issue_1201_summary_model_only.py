@@ -148,13 +148,7 @@ for rows in json.load(sys.stdin):
     previous = rows[0]
     summary = is_compaction_summary_message(previous)
     carrier = split_user_originated_turn(previous)[0] is not None
-    predicted, group = True, dict(previous)  # grow the group as _stamp_generated_model_only does
-    for following in rows[1:]:
-        predicted = _host_will_merge_user_rows(group, following)
-        if not predicted:
-            break
-        before, after = group.get("content", ""), following.get("content", "")
-        group["content"] = before + "\\n\\n" + after if before and after else before or after
+    predicted = _host_will_merge_user_rows(*rows)
     merged, repairs = host_repair(rows)
     results.append(dict(summary=summary, carrier=carrier, predicted=predicted,
                         merged=merged, repairs=repairs))
@@ -187,6 +181,11 @@ _DECODE_LATER_SHAPES = [
     [{"role": "user", "content": _SENTINEL + json.dumps(_DELIMITER + " ordinary text")},
      {"role": "user", "content": _DELIMITER + " [CONTEXT SUMMARY]: earlier work"},
      {"role": "user", "content": _HUMAN}],
+    # Text joined here reads as a carrier, but the host refuses that join (observed differs).
+    *[[{"role": "user", "content": _DELIMITER, "observed": True},
+       {"role": "user", "content": "[CONTEXT SUMMARY]: earlier work " + _DELIMITER + " ordinary text"},
+       {"role": "user", "content": human}]
+      for human in (_SENTINEL + json.dumps(_SENTINEL + json.dumps(_HUMAN)), _HUMAN)],
 ]
 
 
@@ -341,12 +340,12 @@ def test_issue_1370_real_host_merge_keeps_current_user_prompt_visible(engine, mo
              # Host-dependent shapes; only the safety assertion below applies to them.
              [marked, {**tail[0], "observed": True}],
              [marked, {"role": "user", "content": _SENTINEL + json.dumps("Decodes to plain text.")}],
-             *_DECODE_LATER_SHAPES]
+             *[rows for rows in _DECODE_LATER_SHAPES if len(rows) == 2]]
     results = _run_probe(_REAL_MERGE_PROBE, cases, tmp_path)
     assert all(row["predicted"] or not row["repairs"] for row in results), results
     # Newer hosts may exempt sentinel strings; conservatively predict their merge.
     assert [row["predicted"] for row in results] == [
-        True, True, False, False, False, True, False, True, False, False, True, True, True, True, True, True, True,
+        True, True, False, False, False, True, False, True, False, False, True, True, True, True, True,
     ]
     results = results[:11]
     assert all(not row["summary"] and not row["carrier"] for row in results[:2])
@@ -367,7 +366,8 @@ def test_issue_1370_real_host_merge_keeps_current_user_prompt_visible(engine, mo
 
 @pytest.mark.skipif(not os.environ.get("LCM_REAL_HERMES_SRC"), reason="no real Hermes source supplied")
 @pytest.mark.parametrize("rows", _DECODE_LATER_SHAPES,
-                         ids=["double-encoded", "sentinel-chain", "escaped-delimiter", "delimiter-chain"])
+                         ids=["double-encoded", "sentinel-chain", "escaped-delimiter", "delimiter-chain",
+                              "observed-boundary-decode-later", "observed-boundary"])
 def test_issue_3587_real_host_decode_later_merge_keeps_human_visible(tmp_path, rows):
     [probed] = _run_probe(_REAL_STAMP_PROBE, [[deepcopy(rows), list(range(len(rows) - 1))]], tmp_path)
     assert any(_HUMAN in str(row.get("content")) for row in probed["merged"]), probed
@@ -400,6 +400,22 @@ def test_issue_3587_sentinel_text_voids_carrier_verdict(monkeypatch, sentinel):
     monkeypatch.setattr(engine_module, "_host_summary_carrier_split", lambda: lambda row: (row, None))
     previous = {"role": "user", "content": (_SENTINEL if sentinel else "") + '"Earlier work."'}
     assert engine_module._host_will_merge_user_rows(previous, {"role": "user", "content": _HUMAN}) is sentinel
+
+
+def test_issue_3587_joined_text_voids_carrier_verdict(monkeypatch):
+    monkeypatch.setattr(engine_module, "_host_summary_carrier_split", lambda: lambda row: (row, None))
+    previous, following = {"role": "user", "content": "Earlier work."}, {"role": "user", "content": _HUMAN}
+    assert engine_module._host_will_merge_user_rows(previous, following) is False
+    assert engine_module._host_will_merge_user_rows(previous, following, joined=True) is True
+
+
+def test_issue_3587_stamp_does_not_split_at_joined_carrier(monkeypatch):
+    # Only the text LCM-X joined reads as a carrier; the group must still take the human row.
+    monkeypatch.setattr(engine_module, "_host_summary_carrier_split",
+                        lambda: lambda row: (row if "\n\n" in row["content"] else None, None))
+    rows = [{"role": "user", "content": "A"}, {"role": "user", "content": "B"}, {"role": "user", "content": _HUMAN}]
+    engine_module._stamp_generated_model_only(rows, rows[:2])
+    assert not any((row.get("display_metadata") or {}).get("model_only") for row in rows)
 
 
 def test_issue_3587_raising_lookup_predicts_merge(monkeypatch):
