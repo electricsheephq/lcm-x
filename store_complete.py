@@ -278,7 +278,8 @@ class StoreCompleteMixin:
         keep = {(self._load_retained_user_anchor_row() or {}).get("store_id"), folded[1]["store_id"] if folded else None}
         leading, tail = self._leading_anchor_count(messages), self._fresh_tail_start(messages)
         candidates = {i: row["store_id"] for i, row in resolved.items()
-                      if row["store_id"] <= frontier and row["store_id"] not in keep and leading <= i < tail}
+                      if row["store_id"] <= frontier and row["store_id"] not in keep and leading <= i < tail
+                      and self._uid_row_holds_message(messages[i], row)}
         covered = (self._store_complete_node_covered(set(candidates.values())) if leaves is None
                    else complete_summary_coverage(self._store.connection, list(leaves), list(candidates.values()))[1])
         drop = {i for i, sid in candidates.items() if sid in covered}
@@ -294,6 +295,14 @@ class StoreCompleteMixin:
                 groups[owner].add(i)
         drop.difference_update(*(group for group in groups.values() if not group <= drop))
         return resolved, leading, tail, {i: candidates[i] for i in drop}
+
+    def _uid_row_holds_message(self, message, row) -> bool:
+        """A user message leaves the list only if its stored row holds all of its text (#3532). A task list that Hermes
+        joins to an older message counts as known and is not stored, so the message that carries it stays."""
+        if message.get("role") != "user" or not isinstance(content := message.get("content"), str):
+            return True
+        stored = self._host_uid_restored(row, "content")
+        return isinstance(stored, str) and content.strip() == stored.strip()
 
     def _drop_uid_covered_live_rows(self, messages):
         if not uid_recognition_enabled(self):
