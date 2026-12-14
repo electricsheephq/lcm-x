@@ -195,7 +195,8 @@ def write(out: Path, results: list[dict], wall: float, lcm_env: dict | None = No
             cells_for = targeting.get(issue, [])
             for h in hosts:
                 hr = [r for r in rs if r["host"] == h and r["cell"] in cells_for]
-                status, sig = ("not run", "") if not hr and cells_for else issue_status(hr, capability, issue_bars)
+                status, sig = (("not run", "") if not hr and cells_for else
+                               ("no bars declared", "") if not issue_bars else issue_status(hr, capability, issue_bars))
                 im.append(f"| {issue} | {'/'.join(issue_bars)} | {', '.join(f'`{c}`' for c in cells_for) or '-'} "
                           f"| {h} | {status} | {sig} |")
         im += ["", "### Host-parity licences (D-A): licensed rows per cell", ""]
