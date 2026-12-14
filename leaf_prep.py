@@ -1220,7 +1220,7 @@ class _LeafPrep:
             covered_rows = rows[position : position + len(result.chunk)]
             # The stamped rescue can split a leading merge-append pair after a size refusal.
             # Its prefix must still end at a host boundary before it can be promoted.
-            if config.summary_input_stamps and not unit_end(
+            if not unit_end(
                 position + len(covered_rows), keep_merge_pair=stored_charges is None,
             ):
                 return  # a rescue prefix that ends inside a host unit could never be promoted
