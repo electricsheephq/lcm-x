@@ -538,8 +538,11 @@ def test_ci_gate_per_bar_nightly_553_replay(monkeypatch):
     assert len(problems) == 1 and "uncovered bars ['B5', 'B8']" in problems[0]
 
 
-def test_ci_gate_issue_hosts_scope_a_host_specific_exemption():
-    """#821 declares its bars on the r34.4 host only: the same rotation FAIL gates on every other host."""
+def test_ci_gate_issue_hosts_scope_a_host_specific_exemption(monkeypatch):
+    """#821 declared its bars on the r34.4 host only: the same rotation FAIL gates on every other host. The entry
+    retired with that host (#3586); it is restored here to keep the per-host scoping tested."""
+    monkeypatch.setitem(cells.ISSUES, 821, (("B1", "B2", "B3", "B4", "B5", "B8"), ""))
+    monkeypatch.setitem(cells.ISSUE_HOSTS, 821, ("r34.4-",))
     fail = {"verdict": "FAIL", "targets": [519, 549, 821], "failed_bars": {"B1": {}, "B3": {}}}
     for host, gated in (("r34.4-0.21.5", False), ("ref-0.21.5", True), ("customer-0.21.2", True)):
         rows = [{**r, "host": host} for r in full_set(**{"crash-after-rotation/rotation": fail})]
@@ -995,9 +998,13 @@ def test_drain_fixture_b_keeps_an_errored_call_failing_d2_when_nothing_was_archi
     assert set(unsure) == {"D1", "D3"} and all("archived no row" in why for why in unsure.values())
 
 
-def test_ci_gate_issue_transports_scope_an_acp_only_exemption():
-    """#861 declares B1/B2 on ref, customer, r34.4 and upstream-uid for acp-process rows only: the in-process row of the
-    same cell still gates, and so does an acp-process FAIL on upstream-main, where the race was not seen."""
+def test_ci_gate_issue_transports_scope_an_acp_only_exemption(monkeypatch):
+    """#861 declared B1/B2 on ref, customer, r34.4 and upstream-uid for acp-process rows only: the in-process row of the
+    same cell still gates, and so does an acp-process FAIL on upstream-main. The entry retired with those hosts
+    (#3586); it is restored here to keep the per-transport scoping tested."""
+    monkeypatch.setitem(cells.ISSUES, 861, (("B1", "B2"), ""))
+    monkeypatch.setitem(cells.ISSUE_HOSTS, 861, ("ref-", "customer-", "r34.4-", "r34.10-", "r34.15-", "upstream-uid"))
+    monkeypatch.setitem(cells.ISSUE_TRANSPORTS, 861, ("acp-process",))
     fail = {"verdict": "FAIL", "targets": [519, 549, 821, 861], "failed_bars": {"B1": {}, "B2": {}}}
     for host in ("ref-0.21.5", "customer-0.21.2", "r34.4-0.21.5", "upstream-uid"):
         acp = [{**r, "host": host} for r in full_set("acp-process", **{"crash-after-rotation/rotation": fail})]
@@ -1010,17 +1017,14 @@ def test_ci_gate_issue_transports_scope_an_acp_only_exemption():
 
 
 
-def test_ci_gate_issue_hosts_declare_the_held_composite_issue_on_upstream_uid():
-    """#821 (a held composite vs its durable parts after a crash on rotation) is reproduced on r34.4 and on upstream
-    from 2667c960 (upstream-uid), so its bars are declared there. upstream-main (6f7a7991) and the other release hosts
-    do not show it, so a FAIL there still gates."""
+def test_ci_gate_held_composite_issue_declares_nothing_on_the_pinned_hosts():
+    """#821 (a held composite vs its durable parts after a crash on rotation) was declared on r34.4 and upstream-uid
+    only. Both retired with the Hermes 1.0.3 floor (#3586), so a FAIL on either pinned host gates."""
     fail = {"verdict": "FAIL", "targets": [519, 549, 821, 861], "failed_bars": {"B1": {}, "B3": {}, "B4": {}, "B5": {}, "B8": {}}}
-    for host in ("r34.4-0.21.5", "upstream-uid"):
+    assert 821 not in cells.ISSUES and 821 not in cells.ISSUE_HOSTS
+    for host in json.loads(ci.CI_HOSTS.read_text())["hosts"]:
         rows = [{**r, "host": host} for r in full_set(**{"crash-after-rotation/rotation": fail})]
-        assert ci.gate(rows, {821}) == []
-    for host in ("upstream-main", "ref-0.21.5"):
-        rows = [{**r, "host": host} for r in full_set(**{"crash-after-rotation/rotation": fail})]
-        assert len(ci.gate(rows, {821})) == 1
+        assert len(ci.gate(rows, {821, 861})) == 1
 
 
 def test_p8_controls_must_be_scorable_on_the_uid_host():

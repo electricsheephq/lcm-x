@@ -14,8 +14,9 @@ P8_MUST_SUPPORT = {None: ("upstream-uid",), "acp-process": ("upstream-uid",)}
 CONTROLS = {
     # Differential: the host's post-commit-proof persist strip (#494), fixed by #498 (ae1fb16d; 47bd28e7 is its
     # parent). The baseline must stay green at both refs, the trailing-whitespace shape red only before the fix.
-    # customer-0.21.2 does not strip the persisted prompt, so it is not part of the pattern.
-    "PC-1": {"refs": ["47bd28e7", "ae1fb16d"], "hosts": ["ref-0.21.5", "rs34-0.21.5", "upstream-main"],
+    # customer-0.21.2 does not strip the persisted prompt, so it is not part of the pattern. Measured on ref-0.21.5,
+    # rs34-0.21.5 and the September upstream-main; #3586 requires it on both pinned hosts, where it has not run yet.
+    "PC-1": {"refs": ["47bd28e7", "ae1fb16d"], "hosts": ["upstream-v1.0.3", "rs34-0.21.5", "upstream-main"],
              "cells": ["baseline/in-place/acp", "acp-trailing/in-place"],
              "expect": {("47bd28e7", "baseline/in-place/acp"): "PASS", ("47bd28e7", "acp-trailing/in-place"): "FAIL",
                         ("ae1fb16d", "baseline/in-place/acp"): "PASS", ("ae1fb16d", "acp-trailing/in-place"): "PASS"},
