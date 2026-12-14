@@ -21,6 +21,22 @@ def test_test_user_declines_only_the_actual_host_dependency_question():
     assert answer_prompt("Prepare these with Hermes through PM now? [y/N]: ", decline=False) == "y"
 
 
+def test_timed_out_command_shows_its_last_output_and_answered_prompts(tmp_path):
+    import subprocess
+    import sys
+    qualification = Qualification("upstream-main", Path(sys.executable), REPO, tmp_path / "scratch", tmp_path / "out")
+    fake = ("import sys, time; print('Continue? [y/N]: ', end='', flush=True); sys.stdin.readline(); "
+            "print('waiting' + ' here: Choice [1-3]: ', end='', flush=True); time.sleep(60)")  # not in the command
+    with pytest.raises(subprocess.TimeoutExpired) as error:
+        qualification.run(tmp_path / "home", [sys.executable, "-c", fake], tty=True, timeout=3)
+    message = str(error.value)
+    assert "timed out after 3 seconds" in message and "waiting here: Choice [1-3]: " in message
+    assert '"prompt": "Continue? [y/N]: ", "answer": "y"' in message
+    receipt = json.loads((tmp_path / "out" / "001.json").read_text())
+    assert receipt["status"] == "STOP_REBUILD_OVER_10_MINUTES" and receipt["prompts"] == error.value.prompts
+    assert b"waiting here" in (tmp_path / "out" / "001.stdout").read_bytes()
+
+
 def test_allocated_measurement_counts_hardlinks_once(tmp_path):
     first = tmp_path / "one"
     first.write_bytes(b"x" * 8192)
