@@ -10253,6 +10253,13 @@ class LCMEngine(
                     for idx, row in self._host_uid_resolve(
                             messages, reconcile_messages, fetched=uid_fetched, avoid=other_claims,
                             reowned=self._reowned_receipt_store_ids()).items():
+                        # UID recognition can complete a tool group dropped during the stamp pre-match.
+                        prior = matched.get(idx) or ()
+                        if (row is not None and idx >= anchor_plan["cursor"] and idx not in anchor_plan["replayed"]
+                                and len(prior) == 1 and prior[0]["store_id"] == row["store_id"]):
+                            anchor_plan["replayed"].add(idx)
+                            anchor_plan.setdefault("explained", set()).add(idx)
+                            continue
                         if (idx >= anchor_plan["cursor"] and idx not in matched and idx not in anchor_plan["remainders"]
                                 and (row is None or row["store_id"] not in other_claims)):
                             if row is not None:
