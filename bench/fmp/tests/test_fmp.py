@@ -722,6 +722,23 @@ def test_codex_model_mismatch_usage_limit_and_no_weekly_brake(tmp_path, used):
     backend.close()
 
 
+def test_codex_stop_saved_in_a_ledger_does_not_carry_over(tmp_path):
+    # #3584: a stop an older rule latched on the weekly share (or a usage limit before a reset) starts open.
+    (tmp_path / "quota.json").write_text(json.dumps({
+        "codex": {"weekly_used_percent_first": 90.0, "weekly_used_percent_last": 96.0, "stopped": True},
+        "claude": {"usage_limit_errors": 0, "stopped": False}}))
+    backend, quota = codex_backend(tmp_path)
+    assert not quota.state["codex"]["stopped"]
+    backend.call(SOL, [{"role": "user", "content": "Q?"}], [])
+    assert len(backend.runner.commands) == 1
+    backend.close()
+    backend, quota = codex_backend(tmp_path / "limit", failure="You've hit your usage limit.")
+    with pytest.raises(BudgetStopped):
+        backend.call(SOL, [{"role": "user", "content": "Q?"}], [])
+    assert quota.state["codex"]["stopped"]  # a real usage limit still latches
+    backend.close()
+
+
 class FakeClaude:
     def __init__(self, models_seen=("claude-opus-5-5",), tools=(), limit=False, deny=False):
         self.models, self.tools, self.limit, self.deny, self.commands, self.envs = models_seen, tools, limit, deny, [], []

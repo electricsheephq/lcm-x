@@ -229,6 +229,9 @@ class Quota:
             "codex": {"weekly_used_percent_first": None, "weekly_used_percent_last": None, "stopped": False},
             "claude": {"usage_limit_errors": 0, "stopped": False}}
         self.state.setdefault("glm", {"usage_limit_errors": 0, "stopped": False})
+        # #3584: a Codex stop is learned from the provider. One saved by an older rule on the weekly share, or by a
+        # usage limit before a reset, does not carry into a new run; the next call that meets a limit latches it again.
+        self.state["codex"]["stopped"] = False
 
     def check(self, kind):
         with self.lock:
