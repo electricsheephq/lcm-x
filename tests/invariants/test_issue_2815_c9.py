@@ -235,7 +235,8 @@ def test_published_pass_skips_uid_guard_after_rebind(tmp_path, monkeypatch, capl
                                   seam="after-leaf")
     assert candidate[:2] == base[:2] == (0, [(_FIRST_ROWS[first]["role"], "Session B first synthetic row")])
     guard_logs = [r.message for r in caplog.records if r.message.startswith(_REBIND_LOG)]
-    assert guard_logs == [f"{_REBIND_LOG} input_rows=28"]
+    # #3048: both modes recognise the missing summary before the rebind.
+    assert guard_logs == [f"{_REBIND_LOG} input_rows=28"] * 2
 
 
 def test_published_pass_without_midpass_rebind_keeps_uid_drop(tmp_path, monkeypatch, caplog):

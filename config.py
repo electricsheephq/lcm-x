@@ -310,8 +310,10 @@ def host_message_uid_mode() -> str:
     store-complete copy exclusion (#1124), the tail-rewind veto for a bound stored row, tool-segment replay
     binding, the survival-fit carrier split and the alias-conflict count. It does not stop the NULL-stamp audit
     proof (#1403, ``identity_anchor``): bindings left from an earlier ``shadow`` run can still prove an
-    occurrence there after a switch to ``off``. ``shadow`` (default) writes bindings and never skips a row on a
-    UID alone, but its bindings are read as evidence by all of the above. In every mode, an incoming
+    occurrence there after a switch to ``off``. ``shadow`` (default) writes bindings and reads them as evidence
+    for the checks above. After a process stops or the host refuses the result of a compaction, a later pass
+    can use matching IDs and content to leave rows covered by the committed summary out of the returned list,
+    while keeping the stored rows. In every mode, an incoming
     ``message_uid`` on the row vetoes the stamp-tail rewind. ``on`` also recognises replay by a byte-proven
     UID binding, maps live rows to their bound store rows first, removes node-covered live rows from
     the returned list when a leaf publishes, excludes UID-proven copies from summariser input, and

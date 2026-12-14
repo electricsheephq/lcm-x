@@ -11,8 +11,9 @@ from tests.test_issue_628_summary_circuit import _open_circuit
 from tests.test_issue_671_stub_first_exit import exit_engine, make_engine as make_engine, tool_view
 
 
+@pytest.mark.parametrize("resume", [False, True], ids=["no-resume", "resume"])
 @pytest.mark.parametrize("stop", ["open-circuit", "leaf-error"])
-def test_uid_trim_keeps_stub_first_fallback(make_engine, monkeypatch, tmp_path, stop):
+def test_uid_trim_keeps_stub_first_fallback(make_engine, monkeypatch, tmp_path, stop, resume):
     monkeypatch.setenv("LCM_HOST_MESSAGE_UID", "on")
     home = tmp_path / "hermes"
     home.mkdir(exist_ok=True)
@@ -23,6 +24,8 @@ def test_uid_trim_keeps_stub_first_fallback(make_engine, monkeypatch, tmp_path, 
                              {"role": "assistant", "content": "earlier answer"}))
     for index, row in enumerate(view):
         row["message_uid"] = f"message-{index}"
+    if not resume:
+        monkeypatch.setattr(engine, "_interrupted_commit", lambda *_: False, raising=False)
     engine.ingest(view)
     session = engine._session_id
 
@@ -73,6 +76,13 @@ def test_uid_trim_keeps_stub_first_fallback(make_engine, monkeypatch, tmp_path, 
     assert any(row["content"] == "earlier answer" for row in pre_trim)
     assert len(trimmed) < len(pre_trim)
     assert all(row["content"] != "earlier answer" for row in trimmed)
+    if resume and stop == "open-circuit":
+        # #3048: the list misses the committed summary. Adopting it needs no model call, so it comes before the fallback.
+        assert not exits
+        texts = [str(row["content"]) for row in result]
+        assert sum("An earlier exchange about setup." in text for text in texts) == 1
+        assert not {"earlier ask", "earlier answer"}.intersection(texts)
+        return
     [(leaves, candidate)] = exits
     assert leaves == 0
     assert result is candidate and result != pre_trim, "host did not get the finalized stub-first candidate"

@@ -240,7 +240,8 @@ def test_unmapped_replay_row_uses_the_base_decision(tmp_path, monkeypatch, caplo
             assert _guard_counts(caplog)[:2] == (8, 1)
 
 
-def test_stub_first_exit_uses_the_base_replay_boundary(tmp_path, monkeypatch, summaries):  # noqa: F811
+@pytest.mark.parametrize("resumes", [False, True], ids=["no-resume", "resume"])
+def test_stub_first_exit_uses_the_base_replay_boundary(tmp_path, monkeypatch, summaries, resumes):  # noqa: F811
     # Keep generated payload references byte-identical across the two isolated homes.
     monkeypatch.setattr(externalize, "time", SimpleNamespace(
         time=lambda: 1_000, time_ns=lambda: 1_000_000_000_000,
@@ -275,14 +276,16 @@ def test_stub_first_exit_uses_the_base_replay_boundary(tmp_path, monkeypatch, su
                 if mode is None:
                     patch.delenv("LCM_HOST_MESSAGE_UID")
                 patch.setattr(engine, "_get_store_id_map_for_messages", boundary)
+                if not resumes:
+                    patch.setattr(engine, "_interrupted_commit", lambda *_: set())
                 return engine.compress(view, current_tokens=count_messages_tokens(view)), engine._last_stub_first_exit
 
     base, base_exit = run(None)
     output, on_exit = run("on")
-    assert base_exit is not None
+    assert (base_exit is None) is resumes  # #3048: a resumed pass saves one summary instead of the exit
     assert on_exit == base_exit
     assert output == base
-    assert not summaries
+    assert len(summaries) == 2 * resumes
 
 
 def test_restored_list_runs_through_survival_fit(tmp_path, monkeypatch, caplog, summaries):  # noqa: F811

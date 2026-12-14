@@ -318,6 +318,8 @@ def test_helper_matches_unset_replay_on_entry_to_no_leaf_exit(tmp_path, monkeypa
         with _closing(_engine(tmp_path / mode)) as engine:
             view, _ = _reassembly_input(engine, monkeypatch, shape, resumed=resumed)
             captured, _ = _observe_replay_exit(engine, monkeypatch)
+            if mode == "unset":  # #3048 resumes the plain list by id; this arm is the replay without that
+                monkeypatch.setattr(engine, "_interrupted_commit", lambda *_: set())
             _compress(engine, view, on=mode == "on")
             [entries[mode]] = captured
             progress[mode] = engine._no_progress_proof_complete

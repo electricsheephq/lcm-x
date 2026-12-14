@@ -53,6 +53,25 @@ compaction call, a reset or a conversation change comes first, the field stays
 
 A retry can stop as soon as it adopts a committed prefix that meets the depth
 target. It then returns the adopted summary and skips post-leaf condensation.
+In `shadow` and `on`, when exact replay finds no committed run, a retry can
+recognise an interrupted commit if a frontier summary is missing from the list,
+or if the list shows every summary and still holds more than half of a covered
+leaf. By message ID, a retry leaves out only a row whose ID and content match the
+stored row and which a returned summary covers. The host's own placeholder for a
+cleared tool result also matches. A summary that a message only quotes does not
+count as returned. If the pass saves no new summary, every other message has to
+be in the new list as well, on its own or as part of a merged one, or the host
+keeps its list. An old task list of the host counts too, because it can be the
+only copy; the repair then comes with a later pass. Earlier summaries are not
+part of this check: as in every other pass, a small window can push one out.
+An escape (#1162) also keeps copies of covered rows in the list, on purpose, and
+records them for ordinary selection. The check leaves the list alone if that
+record names every covered row in it, or any of them while every summary is
+shown, or if the record cannot be read.
+After two proven repairs for the same binding, further calls use the ordinary
+path until a check finds that state gone. If the proof fails after the pass has
+saved a new summary, the host gets its whole list back. A retry after a rejected
+request can still shorten that list to fit.
 
 While the depth target is active, the sweep scales positive token savings using
 the host prompt figure minus the booked fixed load, divided by the LCM-X count
