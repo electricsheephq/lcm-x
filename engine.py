@@ -31,7 +31,6 @@ from agent.context_engine import ContextEngine
 
 from .compaction_policy import (
     assembly_token_cap,
-    effective_context_length,
     resolve_threshold,
     threshold_tokens,
 )
@@ -1119,8 +1118,6 @@ class LCMEngine(
         self.api_mode = ""
         self.raw_context_length = 0
         self.context_length = 0
-        self.effective_context_length_cap: int | None = None
-        self.effective_context_length_reason = ""
         self._context_length_source = ""
         self._update_model_pending_session_start = False
         self.threshold_tokens = 0
@@ -1759,17 +1756,6 @@ class LCMEngine(
             self._config.codex_gpt55_autoraise_enabled, route_model, route_provider,
         )
 
-    def _effective_context_length(
-        self,
-        raw_context_length: int,
-        *,
-        model: str | None = None,
-        provider: str | None = None,
-    ) -> tuple[int, int | None, str]:
-        route_model = self.model if model is None else model
-        route_provider = self.provider if provider is None else provider
-        return effective_context_length(raw_context_length, route_model, route_provider)
-
     def _effective_threshold_tokens(self, context_threshold_tokens: int) -> int:
         """Return the host-visible preflight trigger token count.
 
@@ -1803,8 +1789,6 @@ class LCMEngine(
             )
             self.raw_context_length = 0
             self.context_length = 0
-            self.effective_context_length_cap = None
-            self.effective_context_length_reason = ""
             self._context_length_source = source
             self.threshold_tokens = 0
             self._window_anchored_trigger = None
@@ -1814,23 +1798,16 @@ class LCMEngine(
             self.threshold_percent = self.context_threshold
             return True
         self.raw_context_length = parsed_context_length
-        effective_context_length, cap, reason = self._effective_context_length(
-            parsed_context_length,
-            model=model,
-            provider=provider,
-        )
-        self.context_length = effective_context_length
-        self.effective_context_length_cap = cap
-        self.effective_context_length_reason = reason
+        self.context_length = parsed_context_length
         self._context_length_source = source
         self.context_threshold, self._context_threshold_source, self._context_threshold_autoraised = (
             self._runtime_context_threshold(model=model, provider=provider)
         )
         self.threshold_percent = self.context_threshold
         context_threshold_tokens = int(
-            effective_context_length * self.context_threshold
+            parsed_context_length * self.context_threshold
         )
-        self._window_anchored_trigger = (effective_context_length, context_threshold_tokens)
+        self._window_anchored_trigger = (parsed_context_length, context_threshold_tokens)
         self.threshold_tokens = self._effective_threshold_tokens(
             context_threshold_tokens
         )
@@ -4812,7 +4789,7 @@ class LCMEngine(
                     and parsed_context_length not in {self.context_length, self.raw_context_length}
                 ):
                     logger.warning(
-                        "LCM ignored stale session-start context_length=%s for model=%s; active update_model raw_context_length=%s effective_context_length=%s",
+                        "LCM ignored stale session-start context_length=%s for model=%s; active update_model raw_context_length=%s context_length=%s",
                         parsed_context_length,
                         self.model or str(kwargs.get("model") or ""),
                         self.raw_context_length,
@@ -7199,8 +7176,6 @@ class LCMEngine(
             "cache_read_ratio": round(self.cache_read_ratio, 4),
             "raw_context_length": self.raw_context_length,
             "context_length": self.context_length,
-            "effective_context_length_cap": self.effective_context_length_cap,
-            "effective_context_length_reason": self.effective_context_length_reason,
             "threshold_tokens": self.threshold_tokens,
             "last_compression_status": self.last_compression_status,
             "last_compression_noop_reason": self.last_compression_noop_reason,
