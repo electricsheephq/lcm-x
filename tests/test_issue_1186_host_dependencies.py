@@ -82,6 +82,9 @@ def test_profile_cell_settles_the_default_home_then_keeps_its_exact_check(tmp_pa
         assert "assert after == before" in str(error.traceback[-1].statement)  # the exact check, unchanged
         message = str(error.value)
         assert "'stamp': '9999'" in message and "'stamp_inputs'" in message and "'settling'" in message
+        # What the stamp was computed from, as e7e674f5e checked: member identities and recorded extras.
+        assert "companion-home" in message and "companion-profile" in message
+        assert "'recorded_extras': ['trace-upload', 'web']" in message
     else:
         qualification.profiles(home)
     settle = next(cell for cell in qualification.cells if cell["cell"] == "c-settle")
@@ -95,6 +98,7 @@ def test_profile_cell_settles_the_default_home_then_keeps_its_exact_check(tmp_pa
     if not moved:
         cell = next(cell for cell in qualification.cells if cell["cell"] == "c")
         assert cell["generation"] == settled
+        assert set(cell["stamp_inputs"]) == {"before", "qualification-one", "qualification-two"}
         assert cell["settling"]["stamp_inputs_after"] == settle["stamp_inputs_after"]
 
 
