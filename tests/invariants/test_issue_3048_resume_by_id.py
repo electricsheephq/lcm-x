@@ -1659,3 +1659,27 @@ def test_joined_text_survives_an_exact_replay(scenario, monkeypatch, lose, shape
         assert stored or any(key in str(message.get("content")) for message in got), len(got)
     finally:
         engine.shutdown()
+
+
+@pytest.mark.parametrize(("tail", "first", "step"), [(2, 33, 32), (24, 161, 160)])
+def test_a_joined_task_list_does_not_stop_ordinary_compaction(scenario, monkeypatch, tail, first, step):
+    from tests.test_issue_1674_known_ids import TASKS
+    monkeypatch.setenv("LCM_HOST_MESSAGE_UID", "on")
+    path, engine = scenario("ordinary", fresh_tail_count=tail, threshold_full_sweep_enabled=True,
+                            leaf_chunk_tokens=24000, survival_fit=True, dynamic_leaf_chunk_enabled=True)
+    try:
+        engine.threshold_tokens = 7000 if tail == 24 else 4000
+        turns, view = _view(162), []
+        for i in range(4):
+            view += turns[(first + (i - 1) * step if i else 0):first + i * step]
+            engine.ingest(deepcopy(view))
+            engine.note_turn_complete()
+            out = _compress(engine, view)
+            # The host joins a task list to the last user message once; later passes still shrink the list (#3532).
+            assert not i or len(out) < len(view), (i, len(view), len(out))
+            view = deepcopy(out)
+            if i == 0:
+                last = next(m for m in reversed(view) if m["role"] == "user")
+                last["content"] += "\n\n" + TASKS
+    finally:
+        engine.shutdown()
