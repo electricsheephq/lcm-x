@@ -655,14 +655,20 @@ def _serialize_leaf_input(
     def render(values):
         return "\n\n".join("".join(values[x] if isinstance(x, int) else x for x in part) for part in parts)
 
+    budget = config.leaf_chunk_tokens if budget_tokens is None else budget_tokens
+
     def preview_room(values, left):
         # A summary must be shorter than the rows it stands for, and a longer input can bring a longer reply. So a source
         # up to twice the summary we ask for stays as it is (up to twice the no-call limit it may be stored whole, #722).
         base = count_tokens(render(values))
-        return left if base > 2 * max(config.l3_truncate_tokens, _leaf_target_tokens_for(config, base)) else 0
+        if base <= 2 * max(config.l3_truncate_tokens, _leaf_target_tokens_for(config, base)):
+            return 0
+        # #3081: a larger first try is sized to its budget (the time left and the window), so there previews only take
+        # the room that is still free under that budget.
+        return min(left, max(0, budget - base)) if budget > config.leaf_chunk_tokens else left
 
     clipped_texts = clip_to_budget(
-        texts, config.leaf_chunk_tokens if budget_tokens is None else budget_tokens, kinds,
+        texts, budget, kinds,
         preview_room=preview_room if pending else None, read_preview=read_preview if pending else None,
     )
     if unavailable:

@@ -82,7 +82,9 @@ preparation off.
 The worker restores media that was saved whole in a user or assistant message
 before choosing a chunk. Both the worker and the turn preview the beginning
 and end of saved tool results, newest first. The combined preview cap is one
-eighth of the active leaf input budget. In the turn a source of up to twice the
+eighth of the active leaf input budget. On a larger first try for messages that the
+chat no longer shows, the turn's previews take only the room still free under that
+try's budget, because the try is sized to the time left and the window. In the turn a source of up to twice the
 summary asked for, or twice `LCM_L3_TRUNCATE_TOKENS` if that is more (4,000 tokens
 by default), gets none, because a summary must be shorter than its source. The
 turn stops reading at the first preview that does not fit, so it can omit a
