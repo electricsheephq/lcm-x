@@ -75,7 +75,8 @@ def test_provisional_rebind_suffix_requires_occurrence_evidence(open_engine, mon
         late = [dict(row, message_uid=f"new-{index}") for index, row in enumerate(late)]
     if shape == "stamps" or (shape == "same-uids" and mode == "on"):
         repeats_by_pass = [0] * 6
-    elif shape == "new-uids" and mode == "on":
+    elif shape == "new-uids" and mode in {"on", "shadow"}:
+        # #1674 lets shadow mode skip later replays of the suffix once its new UIDs are bound.
         repeats_by_pass = [1] * 6
     else:
         # v0.30.4 also re-stores this unproven suffix on every cold bind.

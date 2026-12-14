@@ -244,6 +244,7 @@ def test_3081_a_third_hidden_only_pass_warns_with_latest_pass(engine):
         "frontier_store_id": max(latest_leaf.source_ids),
         "leaves": 1,
         "hidden_rows": len(latest_leaf.source_ids),
+        "hidden_rows_left": len(_history()) - 8 - sum(len(node.source_ids) for node in nodes),
     }
     assert status["hidden_only_last_pass"] == check["detail"]["hidden_only_last_pass"] == latest_pass
     item = next(item for item in guidance if item["check"] == "compaction_progress")
@@ -322,8 +323,8 @@ def test_3081_e_zero_streak_before_and_after_normal_compaction(engine):
         "session_id", "compression_count", "total_compactions", "total_compactions_scope",
         "last_compression_status", "last_compression_noop_reason", "last_survival_fit",
         "threshold_full_sweep", "last_stub_first_exit", "no_progress_hold", "zero_leaf_streak",
-        "model", "provider", "raw_context_length", "context_length", "effective_context_length_cap",
-        "effective_context_length_reason", "context_length_source", "configured_context_threshold",
+        "model", "provider", "raw_context_length", "context_length",
+        "context_length_source", "configured_context_threshold",
         "context_threshold", "context_threshold_source", "context_threshold_autoraised", "threshold_tokens",
         "last_prompt_tokens", "last_input_tokens", "last_output_tokens", "last_cache_read_tokens",
         "last_cache_write_tokens", "last_reasoning_tokens", "cache_metrics_available", "cache_read_ratio",

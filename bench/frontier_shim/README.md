@@ -53,7 +53,7 @@ Pass `--skip-failed-answer 0` and `--skip-failed-judge 0` on all applicable shim
 runner stages (PersonaMem's runner has only the answer flag). Skipped failures
 are saved permanently and resume does not ask them again.
 
-A reported usage limit or FMP quota stop returns **429, Retry-After: 60** and
+A usage limit the provider reports returns **429, Retry-After: 60** and
 latches the shim stopped until restart. No reset wait and no internal retries.
 On the first `codex_stopped_restart_required`, kill the stage immediately; its
 per-item results files allow safe resume. Stop the shim with **SIGTERM**
@@ -81,9 +81,8 @@ Operator cautions:
   Requests refused before the shim reads them (403, 415, and 400 for bad framing)
   are not logged; every other request, including a rejected one, gets a receipt,
   so receipt counts are not model-call counts.
-- A record with no rollout returns 503, and without rollouts the weekly brake
-  cannot fire. If the call log shows one, stop the stage and check the leased
-  home before resuming.
+- A record with no rollout returns 503, and its weekly share is not recorded.
+  The weekly share never stops a run, so a missing reading needs no action.
 - A second SIGTERM or SIGINT is ignored. SIGKILL is the only hard stop, and it
   orphans a running Codex child.
 

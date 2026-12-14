@@ -520,7 +520,8 @@ def test_summary_handle_is_bounded_lead_progress_not_evidence(
 ):
     engine = _engine(tmp_path)
     try:
-        def summary_only(args, *, engine):
+        def summary_only(args, *, engine, require_summary_leads):
+            assert require_summary_leads is True
             return json.dumps({
                 "sections": [{
                     "node_id": "node-123",

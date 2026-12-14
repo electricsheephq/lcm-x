@@ -1,1 +1,0 @@
-- Fix: Select release suites through the embedding-provider and bundled Hermes skill rows. The suite selector prints copy-ready skip lines and supports `--notes` for those lines alone.

@@ -19,6 +19,11 @@ _PERSISTED_OUTPUT_PREVIEW_RE = re.compile(
     r"^Preview \(first \d+ chars\):\s*\r?\n(?P<preview>.*?)\r?\n</persisted-output>\s*$",
     re.MULTILINE | re.DOTALL,
 )
+# Hermes v0.23.4 and newer preview a result with an exit code (a command, the code tool) as its start and its end, with a
+# gap line between them (tools/results.py _head_tail_preview). Behind that end the file holds at most one metadata block.
+_PERSISTED_OUTPUT_ELISION_RE = re.compile(r"\n\[\.\.\. (?P<count>\d[\d,]{0,19}) chars elided \.\.\.\]\n")
+_PERSISTED_OUTPUT_REST_RE = re.compile(
+    r"(?:\n\n<tool-result-metadata>\n(?:(?!\n</tool-result-metadata>\n).)*\n</tool-result-metadata>\n)?\Z", re.DOTALL)
 _PERSISTED_OUTPUT_CHAR_COUNT_RE = re.compile(r"too large\s*\((?P<count>[\d,]+)\s+characters\b", re.IGNORECASE)
 _PERSISTED_OUTPUT_INLINE_PREVIEW_SHA256_RE = re.compile(
     r"\r?\n\[LCM persisted-output marker identity: preview_sha256=(?P<sha256>[0-9a-f]{64})\]"
@@ -68,6 +73,19 @@ def _persisted_output_preview_prefix(text: str | None) -> str | None:
     elif preview.endswith("\n..."):
         preview = preview[: -len("\n...")]
     return preview
+
+
+def _starts_with_persisted_preview(text: str, preview: str) -> bool:
+    """Whether ``text`` starts with the marker's preview. Where the host left characters out of it, the part
+    behind the gap must stand in ``text`` exactly that many characters further on, at the end of the output."""
+    if text.startswith(preview):
+        return True
+    for gap in _PERSISTED_OUTPUT_ELISION_RE.finditer(preview):
+        end, resumes = preview[gap.end():], gap.start() + int(gap["count"].replace(",", ""))
+        if (text.startswith(preview[:gap.start()]) and text.startswith(end, resumes)
+                and _PERSISTED_OUTPUT_REST_RE.match(text, resumes + len(end))):
+            return True
+    return False
 
 
 def _persisted_output_preview_prefix_digest(text: str | None) -> str | None:
@@ -264,7 +282,7 @@ def recover_hermes_persisted_output_with_file_stat(
     if not preview_prefix:
         return None
     # Exact content is authoritative when it already meets the marker's contract.
-    if len(recovered) == expected_chars and recovered.startswith(preview_prefix):
+    if len(recovered) == expected_chars and _starts_with_persisted_preview(recovered, preview_prefix):
         return recovered, file_stat
     # Hermes counts the in-memory text before a Windows text-mode write expands
     # every LF to CRLF. Try the LF form only when the file has no bare LF (every
@@ -278,7 +296,7 @@ def recover_hermes_persisted_output_with_file_stat(
         and not recovered.endswith("\r")
     ):
         canonical = recovered.replace("\r\n", "\n")
-        if len(canonical) == expected_chars and canonical.startswith(preview_prefix):
+        if len(canonical) == expected_chars and _starts_with_persisted_preview(canonical, preview_prefix):
             return canonical, file_stat
     return None
 

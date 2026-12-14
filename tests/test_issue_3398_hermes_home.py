@@ -1,0 +1,87 @@
+"""#3398: runtime sites must resolve Hermes home via the host helper before env/~/.hermes."""
+
+import sys
+import types
+from pathlib import Path
+
+import pytest
+
+if sys.platform == "win32" and "fcntl" not in sys.modules:
+    sys.modules["fcntl"] = types.ModuleType("fcntl")
+
+
+def _install_fake_host(monkeypatch, host_home: Path) -> None:
+    hermes_cli = types.ModuleType("hermes_cli")
+    hermes_cfg = types.ModuleType("hermes_cli.config")
+    hermes_cfg.get_hermes_home = lambda: str(host_home)
+    hermes_cli.config = hermes_cfg
+    monkeypatch.setitem(sys.modules, "hermes_cli", hermes_cli)
+    monkeypatch.setitem(sys.modules, "hermes_cli.config", hermes_cfg)
+
+
+def test_resolve_hermes_home_prefers_host_over_literal(monkeypatch, tmp_path):
+    from hermes_lcm import config
+
+    host_home = tmp_path / "AppData" / "Local" / "Hermes"
+    host_home.mkdir(parents=True)
+    monkeypatch.delenv("HERMES_HOME", raising=False)
+    _install_fake_host(monkeypatch, host_home)
+
+    assert config.resolve_hermes_home() == host_home
+    assert config._hermes_config_path() == host_home / "config.yaml"
+
+
+def test_claude_code_store_admit_uses_host_home(monkeypatch, tmp_path):
+    from hermes_lcm import claude_code_store
+
+    host_home = tmp_path / "LocalHermes"
+    host_home.mkdir(parents=True)
+    monkeypatch.delenv("HERMES_HOME", raising=False)
+    _install_fake_host(monkeypatch, host_home)
+
+    inside = host_home / "cc-store"
+    inside.mkdir()
+    with pytest.raises(claude_code_store.AdmissionError):
+        claude_code_store.admit(inside)
+
+
+def test_companion_enable_command_uses_host_home_and_platform_syntax(monkeypatch, tmp_path):
+    from hermes_lcm import config
+
+    host_home = tmp_path / "LocalHermes"
+    host_home.mkdir(parents=True)
+    monkeypatch.delenv("HERMES_HOME", raising=False)
+    monkeypatch.delenv("HERMES_PROFILE", raising=False)
+    _install_fake_host(monkeypatch, host_home)
+
+    class _OsProxy:
+        def __init__(self, real_os, name):
+            self._real_os = real_os
+            self.name = name
+
+        def __getattr__(self, item):
+            return getattr(self._real_os, item)
+
+    real_os = config.os
+    monkeypatch.setattr(config, "os", _OsProxy(real_os, "nt"))
+    cmd_win = config.companion_enable_command()
+    assert cmd_win.startswith("$env:HERMES_HOME='")
+    assert str(host_home) in cmd_win
+    assert "plugins enable hermes-lcm-x-local-embeddings" in cmd_win
+
+    monkeypatch.setattr(config, "os", _OsProxy(real_os, "posix"))
+    cmd_posix = config.companion_enable_command()
+    assert cmd_posix.startswith("HERMES_HOME=")
+    assert str(host_home) in cmd_posix
+
+
+def test_recorder_hermes_home_uses_host_home(monkeypatch, tmp_path):
+    from hermes_lcm import recorder
+
+    host_home = tmp_path / "LocalHermes"
+    host_home.mkdir(parents=True)
+    monkeypatch.delenv("HERMES_HOME", raising=False)
+    _install_fake_host(monkeypatch, host_home)
+
+    dummy_engine = types.SimpleNamespace()
+    assert recorder._hermes_home(dummy_engine) == host_home.resolve()

@@ -10,7 +10,7 @@ created.
 | Key | Default | Meaning |
 | --- | --- | --- |
 | `LCM_RECORDER_ENABLED` | `false` | Install the recorder at plugin registration. |
-| `LCM_RECORDER_DIR` | `$HERMES_HOME/lcm-recorder/` | Where recordings go. |
+| `LCM_RECORDER_DIR` | `<resolved Hermes home>/lcm-recorder/` | Where recordings go (via `resolve_hermes_home()`, falling back to `~/.hermes/lcm-recorder/` when no host or `HERMES_HOME` is available). |
 | `LCM_RECORDER_MAX_BYTES` | 20 GiB | Cap on all recorder writes under `LCM_RECORDER_DIR`: events, shared blobs, snapshots, payload copies, manifests, checkpoints and status files. |
 
 All three are read with the profile-scoped environment at registration; restart the host to change them. On Python

@@ -31,10 +31,12 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+from . import tokens
 from .config import LCMConfig, hermes_auxiliary_compression_max_concurrency
 from .dag import SummaryNode
 from .db_bootstrap import select_conversation_range
-from .fresh_tail import resolve_fresh_tail_boundary
+from .externalize import _is_standalone_externalized_placeholder
+from .fresh_tail import resolve_fresh_tail_boundary, tool_group_safe_end
 from .message_content import canonical_value, text_content_for_pattern_matching
 from .ingest_protection import (
     quarantine_suspicious_assistant_messages,
@@ -42,7 +44,7 @@ from .ingest_protection import (
 )
 from .sidecar_ingest import SIDECAR_SESSION_PREFIX
 from .summary_attempt import is_summary_quota_error
-from .tokens import count_messages_tokens, count_tokens
+from .tokens import count_message_tokens, count_messages_tokens, count_tokens
 
 logger = logging.getLogger(__name__)
 
@@ -365,6 +367,9 @@ class _LeafPrep:
         # #3443: (time, window) of each profile's last logged hold; kept across guard eviction, dropped a window later
         self._held_logged: dict[tuple[str, str], tuple[float, float]] = {}
         self._job_held = False  # the running job was held back by its own guard (counted once per job)
+        # tokens that a message's saved file adds to its placeholder; only the worker thread uses this. It decides
+        # where a chunk ends, never what a summary says: the chosen chunk's files are read again.
+        self._saved_sizes: dict[tuple, int] = {}
         self.counters: Counter = Counter()
 
     # -- turn thread ---------------------------------------------------------------------------------------
@@ -813,6 +818,7 @@ class _LeafPrep:
             _next_leaf_rescue_chunk_for,
             _primary_summary_route_for,
             _serialize_leaf_input,
+            restore_saved_media,
             summarize_leaf_chunk_with_rescue,
         )
         from .escalation import summary_route_available
@@ -886,30 +892,82 @@ class _LeafPrep:
         guard = self._guard(job)
         if guard is None:
             return
+
+        restored: set[int] = set()
+        unavailable = len(messages)  # the first message whose saved file cannot be read; maybe behind the chosen leaf
+        saved_tools: dict[int, str | None] = {}  # keep only the preview text for retries
+
+        def saved_key(index: int) -> tuple | None:
+            message, content = messages[index], messages[index].get("content")
+            if index in restored or not isinstance(content, str) or not _is_standalone_externalized_placeholder(content):
+                return None
+            return (job.db_path, job.session_id, message.get("role"), message.get("tool_call_id"), content,
+                    tokens.image_token_cost(), tokens._encoder_generation)
+
+        def restore(index: int) -> None:
+            nonlocal unavailable
+            if index in restored or index >= unavailable:
+                return
+            try:
+                messages[index] = restore_saved_media(
+                    messages[index], config=config, hermes_home=job.hermes_home,
+                    session_id=job.session_id, saved_tool_payloads=saved_tools,
+                )
+                restored.add(index)
+            except LeafPrepUnavailable:
+                unavailable = index
+                self._saved_sizes.pop(saved_key(index), None)
+
+        def cached_size(index: int) -> int:
+            return count_message_tokens(messages[index]) + self._saved_sizes.get(saved_key(index), 0)
+
+        def size(index: int) -> int:
+            """Count restored messages as the turn does and tool text as its placeholder.
+            A saved file is opened once for this, over all jobs."""
+            key = saved_key(index)
+            stored = count_message_tokens(messages[index]) if key else 0
+            if key in self._saved_sizes:
+                return stored + self._saved_sizes[key]
+            restore(index)
+            count = count_message_tokens(messages[index])
+            if key and index in restored:
+                if len(self._saved_sizes) >= 4096:
+                    self._saved_sizes.clear()
+                self._saved_sizes[key] = count - stored
+            return count
+
+        def unit_end(end: int) -> bool:
+            return host_unit_boundary(rows[end - 1], following.get(int(rows[end - 1]["store_id"])))
+
+        def align_end(end: int) -> int:
+            while end > position and not unit_end(end):  # back to a host-unit boundary,
+                end -= 1
+            if end == position:  # else forward to the next one inside the eligible rows
+                end += 1
+                while end < len(rows) and not unit_end(end):
+                    end += 1
+                if not unit_end(end):
+                    return position
+            return end
+
+        def chunk_end(measure) -> int:
+            used, end = 0, position
+            while end < len(messages):
+                used += measure(end)
+                if used > chunk_tokens and end > position:
+                    break
+                end += 1
+                if used >= chunk_tokens:
+                    break
+            if used < chunk_tokens:
+                return position  # never a partial chunk: the next turn brings more rows
+            return align_end(position + tool_group_safe_end(messages[position:], end - position))
+
         while freed < need and len(chain) < _PER_CONVERSATION and position < len(rows):
             if self._foreground_active():
                 return
             if _is_stored_preserved_context(rows[position]):
                 return  # the foreground decides whether to exclude or cover a preserved row at the head
-            remaining = messages[position:]
-            if count_messages_tokens(remaining) < chunk_tokens:
-                return  # never a partial chunk: the next turn brings more rows
-            end = position + len(select_oldest_leaf_chunk(remaining, chunk_tokens))
-
-            def unit_end(end: int) -> bool:
-                return host_unit_boundary(
-                    rows[end - 1], following.get(int(rows[end - 1]["store_id"]))
-                )
-
-            while end > position and not unit_end(end):  # back to a host-unit boundary,
-                end -= 1
-            if end == position:  # else forward to the next one inside the eligible rows
-                end = position + 1
-                while end < len(rows) and not unit_end(end):
-                    end += 1
-                if not unit_end(end):
-                    return
-            chunk = messages[position:end]
             # D-6: skip while the live route is open, the foreground guard is short or the own guard is spent
             if not summary_route_available(
                 config.summary_model,
@@ -921,7 +979,8 @@ class _LeafPrep:
             if job.foreground_guard.remaining() < _MIN_FOREGROUND_SLOTS:
                 return
             if not guard.allows():
-                self._held_by_spend_guard((job.hermes_home, job.db_path), job.conversation_id, guard)
+                if chunk_end(cached_size) > position:  # opens no file
+                    self._held_by_spend_guard((job.hermes_home, job.db_path), job.conversation_id, guard)
                 return
             if not self._call_slot.acquire(
                 blocking=False
@@ -930,19 +989,28 @@ class _LeafPrep:
             try:
                 if self.generation(job.db_path) != job.generation:
                     return
+                end = chunk_end(size)
+                if end == position or end > unavailable:
+                    return
+                for index in range(position, end):
+                    restore(index)
+                if end > unavailable:
+                    return
                 result = summarize_leaf_chunk_with_rescue(
-                    chunk,
+                    messages[position:end],
                     config=config,
                     focus_topic=job.focus_topic,
                     circuit_breaker=job.breaker,
                     spend_guard=_PrepCall(self, guard, job.conversation_id, len(chain) + 1, (job.hermes_home, job.db_path)),
-                    serialize=lambda batch, budget_tokens=None: _serialize_leaf_input(
+                    serialize=lambda batch, budget_tokens=None, previews=True: _serialize_leaf_input(
                         batch,
                         config=config,
                         hermes_home=job.hermes_home,
                         session_id=job.session_id,
                         externalize_write=False,
                         budget_tokens=budget_tokens,
+                        previews=previews,
+                        saved_tool_payloads=saved_tools,
                     ),
                     leaf_target_tokens=lambda tokens: _leaf_target_tokens_for(
                         config, tokens
@@ -994,6 +1062,8 @@ class _LeafPrep:
                 return  # D-9: the binding or frontier moved while the call ran
             if not self._cache_leaf(job, leaf):
                 return
+            for message in result.chunk:
+                saved_tools.pop(id(message), None)
             chain.append(leaf)
             position += len(covered_rows)
             freed += leaf.source_tokens - leaf.summary_tokens

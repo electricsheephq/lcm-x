@@ -24,6 +24,15 @@ repo_root = str(Path(__file__).resolve().parent.parent.parent.parent)
 if repo_root not in sys.path:
     sys.path.insert(0, repo_root)
 
+# Hermes has a tools package. This checkout's tools.py would hide it.
+if _host_src := os.environ.get("LCM_REAL_HERMES_SRC"):
+    _host_tools = Path(_host_src) / "tools" / "__init__.py"
+    if _host_tools.is_file() and "tools" not in sys.modules:
+        _host_spec = importlib.util.spec_from_file_location(
+            "tools", _host_tools, submodule_search_locations=[str(_host_tools.parent)])
+        sys.modules["tools"] = importlib.util.module_from_spec(_host_spec)
+        _host_spec.loader.exec_module(sys.modules["tools"])
+
 # Register the plugin directory as a proper package
 plugin_dir = Path(__file__).resolve().parent.parent
 pkg_name = "hermes_lcm"
@@ -169,6 +178,14 @@ def _host_aux_client_resolves_through_sys_modules(monkeypatch):
     package = sys.modules.get("agent")
     if package is not None:
         monkeypatch.delattr(package, "auxiliary_client", raising=False)
+
+
+@pytest.fixture(autouse=True)
+def _no_pause_of_larger_summaries():
+    """#3081: a larger summary request that fails pauses them for the whole process, so for later tests too."""
+    escalation = sys.modules.get("hermes_lcm.escalation")
+    if escalation is not None:
+        escalation.larger_input_paused_until.clear()
 
 
 _MAINTENANCE_SCHEDULERS = ("_ROLLUP_MAINTENANCE_SCHEDULER", "_EMBEDDING_MAINTENANCE_SCHEDULER")

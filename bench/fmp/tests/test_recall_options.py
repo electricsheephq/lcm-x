@@ -198,6 +198,8 @@ def test_recall_option_default_bytes_match_main(cli, tmp_path, monkeypatch):
     baseline_run, baseline_score = base_module("run"), base_module("score")
     for name in ("commit", "versions", "Backends", "canary"):
         monkeypatch.setattr(baseline_run, name, getattr(run, name))
+    # #3584: pinned main still passes --quota-stop to Quota; the option is gone and the weekly share never stops a run.
+    monkeypatch.setattr(baseline_run, "Quota", lambda path, _stop=None: run.Quota(path))
     # Harness provenance changes with source edits; pin it and all clocks equally.
     for module in (baseline_run, run):
         monkeypatch.setattr(module, "sha", lambda _: "pinned-provenance")
@@ -206,6 +208,8 @@ def test_recall_option_default_bytes_match_main(cli, tmp_path, monkeypatch):
     snapshots = []
     for module, scorer in ((baseline_run, baseline_score), (run, score)):
         args = cli.args()
+        if module is baseline_run:
+            args.quota_stop = 95.0
         args.output = tmp_path / "comparison"
         module.execute(args)
         assert "recall_options" not in json.loads((args.output / "run-manifest.json").read_text())

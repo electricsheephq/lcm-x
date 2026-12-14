@@ -31,7 +31,6 @@ from agent.context_engine import ContextEngine
 
 from .compaction_policy import (
     assembly_token_cap,
-    effective_context_length,
     resolve_threshold,
     threshold_tokens,
 )
@@ -43,7 +42,7 @@ from .dag import CondensationPublicationRejected, SummaryDAG, SummaryNode
 from . import ingest_ledger, sender_capture, survival_codec
 from . import maintenance_scheduler
 from . import tokens as _token_counter
-from .diagnostics import _enforce_state_db_containment
+from .diagnostics import _enforce_state_db_containment, damaged_store_answer
 from .engine_registry import (
     _ACTIVE_ENGINE_COLD_START_LOCK,
     _ACTIVE_ENGINE_REGISTRY_LOCK,
@@ -60,18 +59,23 @@ from .escalation import (
     _THRESHOLD_FULL_SWEEP_MIN_CALL_SECONDS,
     ForegroundBudget,
     ForegroundEstimates,
+    LargeSummaryInputRejected,
     SummaryCircuitBreaker,
     SummarySpendGuard,
     SweepBudgetExhausted,  # re-exported: compaction and tests import it from .engine
     UnattributedRescueRefused,
+    _build_l1_prompt,
     _summary_model_chain,
     closed_summary_route_status,
+    larger_input_paused_until,
+    pause_larger_input,
     summarize_with_escalation,
     summary_route_available,
     verbatim_source,
 )
 from .externalize import (
     _build_externalized_placeholder,
+    _is_standalone_externalized_placeholder,
     extract_externalized_ref,
     find_externalized_payload_for_message,
     find_externalized_tool_result_content_for_call,
@@ -161,7 +165,7 @@ from .reconcile import (
     _has_lossy_redacted_identity, _host_row_key, _merge_append_cut, _proof_user_identity,
 )
 from . import compaction
-from .compaction import CompactionMixin, _strict_reset_attribution, select_oldest_leaf_chunk
+from .compaction import CompactionMixin, _LARGER_INPUT_PAUSE_LOCK, _strict_reset_attribution, select_oldest_leaf_chunk
 from .stuck_window import load_keys as load_stuck_window_keys
 from . import leaf_prep
 from .compaction_request import CompactionRequest
@@ -188,6 +192,7 @@ from .lifecycle_state import HOST_OCCURRENCE_SNAPSHOT_PREFIX, LifecycleStateStor
 from .message_content import (
     canonical_text,
     canonical_value,
+    decode_canonical_content,
     normalize_content_value,
     stored_text_content_for_pattern_matching,
     text_content_for_pattern_matching,
@@ -232,22 +237,47 @@ def _model_only_display_metadata_keys() -> frozenset:
     return frozenset(k for k in ("model_only", _model_only_display_metadata_key()) if k)
 
 
-def _host_will_merge_user_rows(previous: Dict[str, Any], following: Any) -> bool:
+def _host_summary_carrier_split():
+    """The host's ``split_user_originated_turn``, or None on a host without the carrier exemption."""
+    try:  # Hermes v1.0.0 moved the turn rules to session_rules.turns
+        from session_rules.turns import split_user_originated_turn
+    except (ImportError, AttributeError):
+        try:
+            from agent.context_compressor import split_user_originated_turn
+        except (ImportError, AttributeError):
+            # Older hosts lack the carrier exemption; retain their plain-user behavior.
+            return None
+    return split_user_originated_turn
+
+
+_HOST_JSON_CONTENT_PREFIX = "\x00json:"  # the host decodes such content before it classifies a row
+
+
+def _host_will_merge_user_rows(previous: Dict[str, Any], following: Any, *, joined: bool = False) -> bool:
     """Conservatively mirror pinned Hermes before stamping a row model-only."""
     if (previous.get("role") != "user" or not isinstance(following, dict)
             or following.get("role") != "user"):
         return False
+    content = previous.get("content", "")
     try:
-        from agent.context_compressor import split_user_originated_turn
-    except (ImportError, AttributeError):
-        # Older hosts lack the carrier exemption; retain their plain-user behavior.
-        split_user_originated_turn = None
+        split = _host_summary_carrier_split()
+        # The carrier verdict is the one "no merge" that depends on text, so trust it only for text
+        # the host classifies unchanged: a group's first row as it stands (not text joined here,
+        # because the host may refuse one of those merges) and never sentinel text (the host decodes
+        # it first). Otherwise predict the merge.
+        carrier = (split is not None and not joined
+                   and not (isinstance(content, str) and _HOST_JSON_CONTENT_PREFIX in content)
+                   and split(previous)[0] is not None)
+    except Exception:
+        # Unknown, so predict the merge: a predicted merge that does not happen only leaves
+        # generated context visible, while a missed one can hide a human row.
+        carrier = False
     try:
         from agent.prompt_builder import STEER_DISPLAY_KIND
     except (ImportError, AttributeError):
         STEER_DISPLAY_KIND = "steer"
     return (
-        (split_user_originated_turn is None or split_user_originated_turn(previous)[0] is None)
+        not carrier
         and previous.get("display_kind") != STEER_DISPLAY_KIND
         # Hermes 0.21.5 merges JSON-sentinel strings too. Predicting a merge on
         # newer hosts only leaves generated context visible; it cannot hide users.
@@ -270,7 +300,7 @@ def _stamp_generated_model_only(messages, generated_rows, *, copy_rows: bool = F
     while start < len(messages):
         previous = messages[start].copy()
         end = start + 1
-        while end < len(messages) and _host_will_merge_user_rows(previous, messages[end]):
+        while end < len(messages) and _host_will_merge_user_rows(previous, messages[end], joined=end - start > 1):
             following = messages[end]
             before, after = previous.get("content", ""), following.get("content", "")
             previous["content"] = before + "\n\n" + after if before and after else before or after
@@ -484,6 +514,59 @@ def _primary_summary_route_for(config, circuit_breaker) -> str:
     return next((model for model in chain if circuit_breaker.allows(model)), chain[0])
 
 
+def _read_leaf_payload(
+    content: str, config, hermes_home: str, *, kind: str, **owner: str,
+) -> str | list | dict | None:
+    """Read owned content in its known form, or return just the preview for a tool text."""
+    try:
+        payload = load_externalized_payload(
+            extract_externalized_ref(content) or "", config=config, hermes_home=hermes_home)
+    except (OSError, ValueError, TypeError, AttributeError, RecursionError):
+        payload = None
+    if payload is None or not payload["content"]:
+        if kind == "raw_payload":
+            return None  # The raw text placeholder already has its own preview.
+        label = kind.removesuffix("_payload").replace("_", " ")
+        raise LeafPrepUnavailable(f"externalized {label} payload is missing or unreadable")
+    if payload["kind"] != kind or any(payload[key] != value for key, value in owner.items()):
+        return None
+    saved = payload["content"]
+    structured = payload.get("structured") is True
+    if structured or kind == "media_payload":
+        decoded = decode_canonical_content(saved)
+        if decoded is not None:
+            if not structured:
+                raise LeafPrepUnavailable("externalized media payload has unknown content form")
+            return decoded
+    if kind == "tool_result":
+        saved = redact_sensitive_value(saved, config, parse_json_strings=False)
+        return externalized_preview(sanitize_pre_compaction_content(saved))
+    return saved
+
+
+def restore_saved_media(message, *, config, hermes_home, session_id, saved_tool_payloads=None):
+    """Restore saved content for sizing and serialization, keeping only previews for tool text."""
+    content = message.get("content")
+    if not isinstance(content, str):
+        return message
+    role = message.get("role", "unknown")
+    if role == "tool" and content.lstrip().startswith("[Externalized tool output:") and _is_standalone_externalized_placeholder(content):
+        saved = _read_leaf_payload(content, config, hermes_home, kind="tool_result",
+                                   tool_call_id=str(message.get("tool_call_id") or "").strip(), session_id=session_id)
+        if isinstance(saved, (list, dict)):
+            return {**message, "content": saved}
+        if saved_tool_payloads is not None:
+            saved_tool_payloads[id(message)] = saved
+    elif role != "tool" and content.startswith((
+        "[Externalized payload: kind=media_payload;", "[Externalized payload: kind=raw_payload;",
+    )) and _is_standalone_externalized_placeholder(content):
+        kind = content.partition(";")[0].removeprefix("[Externalized payload: kind=")
+        saved = _read_leaf_payload(content, config, hermes_home, kind=kind, role=role, session_id=session_id)
+        if saved is not None:
+            return {**message, "content": saved}
+    return message
+
+
 def _serialize_leaf_input(
     messages: List[Dict[str, Any]],
     *,
@@ -492,18 +575,21 @@ def _serialize_leaf_input(
     session_id: str,
     externalize_write: bool = True,
     budget_tokens: Optional[int] = None,
+    saved_tool_payloads: Optional[Dict[int, Optional[str]]] = None,
+    previews: bool = True,
 ) -> Tuple[str, bool]:
     """Serialize messages into labeled text for the summarizer.
 
     *session_id* names the session that owns the rows. A large tool result is externalized under that session.
     Message texts, tool arguments and previews share budget_tokens (#611), defaulting to leaf_chunk_tokens.
-    ``externalize_write=False`` (#787,
-    background preparation) writes no payload file and raises LeafPrepUnavailable for a result whose file is not
-    already on disk.
+    Background preparation restores saved media before choosing a chunk.
+    ``externalize_write=False`` previews saved tool results without writing payload files.
     """
     parts: List[List[Any]] = []  # per message: literal strings and indexes into texts
     texts: List[str] = []
     kinds: List[str] = []
+    pending = {}
+    unavailable = 0
 
     def text(value: str, kind: str = "message") -> int:
         texts.append(value)
@@ -514,14 +600,30 @@ def _serialize_leaf_input(
     tool_result_names = _tool_result_names(messages)
     for index, msg in enumerate(messages):
         role = msg.get("role", "unknown")
+        content = msg.get("content") or ""
         content = redact_sensitive_value(
-            msg.get("content") or "",
+            content,
             config,
             parse_json_strings=False,
         )
         if role == "tool":
             tool_id = str(msg.get("tool_call_id") or "").strip()
-            externalized = maybe_externalize_tool_output(
+            if isinstance(content, str) and content.lstrip().startswith("[Externalized tool output:") and _is_standalone_externalized_placeholder(content):
+                if externalize_write:
+                    pending[len(texts) + 1] = (msg, content, tool_id)
+                    parts.append([f"[TOOL RESULT {tool_id}]: ", text(sanitize_pre_compaction_content(content)), text("", "saved_preview")])
+                    continue
+                if saved_tool_payloads is not None and id(msg) in saved_tool_payloads:
+                    preview = saved_tool_payloads[id(msg)]
+                else:
+                    preview = _read_leaf_payload(content, config, hermes_home, kind="tool_result",
+                                                 tool_call_id=tool_id, session_id=session_id)
+                if isinstance(preview, (list, dict)):
+                    content = redact_sensitive_value(preview, config, parse_json_strings=False)
+                elif preview is not None:
+                    parts.append([f"[TOOL RESULT {tool_id}]: " + content, text(preview, "saved_preview")])
+                    continue
+            externalized = isinstance(content, str) and maybe_externalize_tool_output(
                 content,
                 tool_call_id=tool_id,
                 session_id=session_id,
@@ -578,11 +680,52 @@ def _serialize_leaf_input(
 
         parts.append([f"[{role.upper()}]: ", text(content)])
 
+    saved_tool_payloads = saved_tool_payloads if saved_tool_payloads is not None else {}
+
+    def read_preview(index):
+        nonlocal unavailable
+        msg, content, tool_id = pending[index]
+        if id(msg) not in saved_tool_payloads:
+            try:
+                saved_tool_payloads[id(msg)] = _read_leaf_payload(
+                    content, config, hermes_home, kind="tool_result", tool_call_id=tool_id, session_id=session_id)
+            except LeafPrepUnavailable:
+                saved_tool_payloads[id(msg)] = None
+        if (preview := saved_tool_payloads[id(msg)]) is None:
+            unavailable += 1
+            return ""
+        # #1409: the reader returns saved tool text as its redacted preview. A saved list or object has no text preview,
+        # so the turn keeps its placeholder for it, as before; the worker restores it whole.
+        return preview if isinstance(preview, str) else ""
+
+    def render(values):
+        return "\n\n".join("".join(values[x] if isinstance(x, int) else x for x in part) for part in parts)
+
+    budget = config.leaf_chunk_tokens if budget_tokens is None else budget_tokens
+
+    def preview_room(values, left):
+        # A summary must be shorter than the rows it stands for, and a longer input can bring a longer reply. So a source
+        # up to twice the summary we ask for stays as it is (up to twice the no-call limit it may be stored whole, #722).
+        base = count_tokens(render(values))
+        if base <= 2 * max(config.l3_truncate_tokens, _leaf_target_tokens_for(config, base)):
+            return 0
+        # #3081: a larger first try is sized to its budget (the time left and the window), so there previews only take
+        # the room that is still free under that budget.
+        return min(left, max(0, budget - base)) if budget > config.leaf_chunk_tokens else left
+
+    shown = bool(pending) and previews  # #3516: a try after a failed one goes without them, as main sends none
     clipped_texts = clip_to_budget(
-        texts, config.leaf_chunk_tokens if budget_tokens is None else budget_tokens, kinds)
-    clipped = any(before != after for before, after in zip(texts, clipped_texts))
-    texts = clipped_texts
-    return "\n\n".join("".join(texts[x] if isinstance(x, int) else x for x in part) for part in parts), clipped
+        texts, budget, kinds,
+        preview_room=preview_room if shown else None, read_preview=read_preview if shown else None,
+    )
+    if shown and budget > config.leaf_chunk_tokens and count_tokens(render(clipped_texts)) > budget:
+        # #3516: previews are counted one by one, but a larger try must fit its budget as one text (the offline counter
+        # does not add up across scripts), so a larger try that the previews take over its budget goes without them.
+        clipped_texts = clip_to_budget(texts, budget, kinds)
+    if unavailable:
+        logger.debug("Saved tool previews unavailable for %d rows", unavailable)
+    clipped = any(before != after and kind != "saved_preview" for before, after, kind in zip(texts, clipped_texts, kinds))
+    return render(clipped_texts), clipped
 
 
 def summarize_leaf_chunk_with_rescue(
@@ -601,23 +744,29 @@ def summarize_leaf_chunk_with_rescue(
     deadline: Optional[float] = None,
     route_key_prefix: str = "",
     admit_rescue: Optional[Callable[[list], bool]] = None,
+    hidden_summary_budget: int | None = None,
+    hidden_summary_route: str | None = None,
 ) -> LeafSummaryResult:
     """#787 D-2: the leaf summariser with its adaptive rescue (#751), every input explicit, the provenance and the
     level 3 flags returned. The foreground passes its live values; a background preparation passes a snapshot,
     its own breaker prefix and spend guard and no budget."""
     attempt_chunk = list(initial_chunk)
-    max_attempts = 3
+    max_attempts = 3 if hidden_summary_budget is None else 4  # #3081: a refused larger try costs no rescue step
     attempt_number = 0
-    clip_budget = config.leaf_chunk_tokens
-    floor = min(clip_budget, _LEAF_RESCUE_FLOOR_TOKENS)
+    normal_budget = config.leaf_chunk_tokens
+    clip_budget = hidden_summary_budget if hidden_summary_budget is not None else normal_budget
+    floor = min(normal_budget, _LEAF_RESCUE_FLOOR_TOKENS)
+    previews = True  # #3516: a try after a failed one carries no saved previews, so it sends what main sends
 
     while attempt_chunk and attempt_number < max_attempts:
         attempt_number += 1
+        large_attempt = attempt_number == 1 and hidden_summary_budget is not None
         source_tokens = count_messages_tokens(attempt_chunk)
+        options = {} if previews else {"previews": False}
         serialized, clipped = (
-            serialize(attempt_chunk)
+            serialize(attempt_chunk, **options)
             if clip_budget == config.leaf_chunk_tokens else
-            serialize(attempt_chunk, budget_tokens=clip_budget)
+            serialize(attempt_chunk, budget_tokens=clip_budget, **options)
         )
         token_budget = leaf_target_tokens(source_tokens)
         logger.info(  # #611 recorder: the serialized summariser input of this leaf call
@@ -628,35 +777,59 @@ def summarize_leaf_chunk_with_rescue(
         # #751: a size refusal is excused only when a smaller chunk can still be tried
         rescue_chunk = (
             next_rescue_chunk(attempt_chunk, source_tokens, final=attempt_number + 1 >= max_attempts)
-            if attempt_number < max_attempts else []
+            if not large_attempt and attempt_number < max_attempts else []
         )
         can_rescue = bool(rescue_chunk) and len(rescue_chunk) < len(attempt_chunk)
         rescue_budget = clip_budget
         # #1132: an indivisible chunk, or an oversized final shrink, can still use #611's floor clip.
-        if (attempt_number < max_attempts and clip_budget > floor and count_tokens(serialized) > floor
+        if large_attempt:
+            rescue_chunk = select_oldest_leaf_chunk(attempt_chunk, normal_budget)
+            rescue_budget = normal_budget
+            can_rescue = True  # An indivisible first group can still use the normal clip budget.
+        elif (attempt_number < max_attempts and clip_budget > floor and count_tokens(serialized) > floor
                 and (not can_rescue or (attempt_number + 1 >= max_attempts
                                        and count_messages_tokens(rescue_chunk) > floor))):
             if not can_rescue:
                 rescue_chunk = attempt_chunk
             rescue_budget = floor
             can_rescue = True
+        reserved_until = None
+        if large_attempt:
+            with _LARGER_INPUT_PAUSE_LOCK:
+                if (
+                    hidden_summary_route is not None
+                    and primary_route() == hidden_summary_route
+                    and larger_input_paused_until.get(hidden_summary_route, 0.0) <= time.monotonic()
+                ):
+                    pause_larger_input(hidden_summary_route)
+                    reserved_until = larger_input_paused_until[hidden_summary_route]
+            if reserved_until is None:
+                if admit_rescue is not None and not admit_rescue(rescue_chunk):
+                    raise UnattributedRescueRefused()
+                attempt_chunk, clip_budget = rescue_chunk, normal_budget
+                hidden_summary_budget = None
+                attempt_number, max_attempts = 0, 3
+                continue
         try:
             timeout_seconds = config.summary_timeout_ms / 1000
             if budget is not None:  # #605: the chain caps each attempt; refuse here before any work
-                budget.admit(primary_route())
+                budget.admit(hidden_summary_route if large_attempt else primary_route())
             elif deadline is not None:
                 remaining_seconds = deadline - time.monotonic()
                 if remaining_seconds < _THRESHOLD_FULL_SWEEP_MIN_CALL_SECONDS:
                     raise SweepBudgetExhausted("threshold full sweep time budget exhausted")
                 timeout_seconds = min(timeout_seconds, remaining_seconds)
             provenance: dict[str, str] = {}
+            sample_pace = budget is not None and source_tokens * 2 >= normal_budget and source_tokens > 0
+            started = time.monotonic() if sample_pace else 0.0
+            prompt_version = getattr(config, "summary_prompt_version", 1)
             summary_text, level = summarize_with_escalation(
                 text=serialized,
                 source_tokens=source_tokens,
                 token_budget=token_budget,
                 depth=0,
-                model=config.summary_model,
-                fallback_models=config.summary_fallback_models,
+                model=hidden_summary_route if large_attempt else config.summary_model,
+                fallback_models=None if large_attempt else config.summary_fallback_models,
                 reasoning_effort=config.summary_reasoning_effort,
                 circuit_breaker=circuit_breaker,
                 spend_guard=spend_guard,
@@ -665,7 +838,7 @@ def summarize_leaf_chunk_with_rescue(
                 l3_truncate_tokens=config.l3_truncate_tokens,
                 focus_topic=focus_topic or "",
                 custom_instructions=config.custom_instructions,
-                prompt_version=getattr(config, "summary_prompt_version", 1),
+                prompt_version=prompt_version,
                 provenance=provenance,
                 **({"budget": budget} if budget is not None else
                    {"deadline": deadline} if deadline is not None else {}),  # #666/#605: every attempt
@@ -673,7 +846,22 @@ def summarize_leaf_chunk_with_rescue(
                 verbatim_small_source=not clipped,  # #605 F2; #947: clipped input is not whole
                 # #751: a refusal for size reaches the rescue below; without a smaller chunk it counts as before
                 context_length_rescue=can_rescue,
+                **({"one_try": True} if large_attempt else {}),
             )
+            if reserved_until is not None and level == 1 and summary_text:
+                with _LARGER_INPUT_PAUSE_LOCK:
+                    if larger_input_paused_until.get(hidden_summary_route) is reserved_until:
+                        larger_input_paused_until.pop(hidden_summary_route)
+            if sample_pace and level == 1 and summary_text:
+                elapsed = time.monotonic() - started
+                rate = 0.0
+                if elapsed > 0:
+                    sent_tokens = count_tokens(_build_l1_prompt(
+                        serialized, token_budget, 0, focus_topic or "", config.custom_instructions, prompt_version,
+                    ))
+                    rate = elapsed / max(1, sent_tokens)
+                rates = budget.estimates.leaf_seconds_per_token.setdefault(provenance.get("model", ""), [])
+                rates[:] = [*rates, rate][-8:]
             if level == 3 and provenance.get("context_length_error") and summary_text != serialized and can_rescue:
                 if admit_rescue is not None and not admit_rescue(rescue_chunk):  # #1147 r1: refuse before retry.
                     raise UnattributedRescueRefused()
@@ -684,6 +872,7 @@ def summarize_leaf_chunk_with_rescue(
                 )
                 attempt_chunk = rescue_chunk
                 clip_budget = rescue_budget
+                previews = False
                 continue
             return LeafSummaryResult(
                 attempt_chunk, source_tokens, summary_text, level, attempt_number,
@@ -695,9 +884,8 @@ def summarize_leaf_chunk_with_rescue(
         except Exception as exc:
             if isinstance(exc, (SweepBudgetExhausted, UnattributedRescueRefused)):
                 raise  # #1147 r1: budget and lineage refusals cannot be retried.
-            if attempt_number >= max_attempts or not retry_worthy(exc):
-                raise
-            if not can_rescue:
+            if (not can_rescue
+                    or not (isinstance(exc, LargeSummaryInputRejected) if large_attempt else retry_worthy(exc))):
                 raise
             if admit_rescue is not None and not admit_rescue(rescue_chunk):  # #1147 r1: refuse before retry.
                 raise UnattributedRescueRefused()
@@ -711,6 +899,7 @@ def summarize_leaf_chunk_with_rescue(
             )
             attempt_chunk = rescue_chunk
             clip_budget = rescue_budget
+            previews = False
 
     raise RuntimeError("adaptive leaf rescue exhausted without a valid chunk")
 
@@ -981,8 +1170,6 @@ class LCMEngine(
         self.api_mode = ""
         self.raw_context_length = 0
         self.context_length = 0
-        self.effective_context_length_cap: int | None = None
-        self.effective_context_length_reason = ""
         self._context_length_source = ""
         self._update_model_pending_session_start = False
         self.threshold_tokens = 0
@@ -1622,17 +1809,6 @@ class LCMEngine(
             self._config.codex_gpt55_autoraise_enabled, route_model, route_provider,
         )
 
-    def _effective_context_length(
-        self,
-        raw_context_length: int,
-        *,
-        model: str | None = None,
-        provider: str | None = None,
-    ) -> tuple[int, int | None, str]:
-        route_model = self.model if model is None else model
-        route_provider = self.provider if provider is None else provider
-        return effective_context_length(raw_context_length, route_model, route_provider)
-
     def _effective_threshold_tokens(self, context_threshold_tokens: int) -> int:
         """Return the host-visible preflight trigger token count.
 
@@ -1666,8 +1842,6 @@ class LCMEngine(
             )
             self.raw_context_length = 0
             self.context_length = 0
-            self.effective_context_length_cap = None
-            self.effective_context_length_reason = ""
             self._context_length_source = source
             self.threshold_tokens = 0
             self._window_anchored_trigger = None
@@ -1677,23 +1851,16 @@ class LCMEngine(
             self.threshold_percent = self.context_threshold
             return True
         self.raw_context_length = parsed_context_length
-        effective_context_length, cap, reason = self._effective_context_length(
-            parsed_context_length,
-            model=model,
-            provider=provider,
-        )
-        self.context_length = effective_context_length
-        self.effective_context_length_cap = cap
-        self.effective_context_length_reason = reason
+        self.context_length = parsed_context_length
         self._context_length_source = source
         self.context_threshold, self._context_threshold_source, self._context_threshold_autoraised = (
             self._runtime_context_threshold(model=model, provider=provider)
         )
         self.threshold_percent = self.context_threshold
         context_threshold_tokens = int(
-            effective_context_length * self.context_threshold
+            parsed_context_length * self.context_threshold
         )
-        self._window_anchored_trigger = (effective_context_length, context_threshold_tokens)
+        self._window_anchored_trigger = (parsed_context_length, context_threshold_tokens)
         self.threshold_tokens = self._effective_threshold_tokens(
             context_threshold_tokens
         )
@@ -3446,6 +3613,9 @@ class LCMEngine(
         initial_chunk: List[Dict[str, Any]],
         focus_topic: Optional[str] = None,
         deadline: Optional[float] = None,
+        *,
+        hidden_summary_budget: int | None = None,
+        hidden_summary_route: str | None = None,
     ) -> tuple[List[Dict[str, Any]], int, str, int, int]:
         """The foreground leaf summariser: the live values in, the provenance written back (#441, #652)."""
         order = getattr(self, "_leaf_summary_order", None)
@@ -3469,6 +3639,8 @@ class LCMEngine(
             budget=self._foreground_call_budget(),
             deadline=deadline,
             admit_rescue=getattr(self, "_leaf_rescue_admit", None),
+            hidden_summary_budget=hidden_summary_budget,
+            hidden_summary_route=hidden_summary_route,
         )
         if not self._compress_binding_changed():
             self._last_leaf_summary_model = result.model
@@ -4670,7 +4842,7 @@ class LCMEngine(
                     and parsed_context_length not in {self.context_length, self.raw_context_length}
                 ):
                     logger.warning(
-                        "LCM ignored stale session-start context_length=%s for model=%s; active update_model raw_context_length=%s effective_context_length=%s",
+                        "LCM ignored stale session-start context_length=%s for model=%s; active update_model raw_context_length=%s context_length=%s",
                         parsed_context_length,
                         self.model or str(kwargs.get("model") or ""),
                         self.raw_context_length,
@@ -5129,6 +5301,13 @@ class LCMEngine(
             self._log_session_filter_diagnostics()
             return
 
+        if streak := getattr(self, "_recovery_streak", None):
+            # Raw rows stay in the parent. The next attempt checks the new segment.
+            self._recovery_streak = (
+                (conversation_id, 0, *streak[2:])
+                if source_session_id == previous_session_id and conversation_id == streak[0]
+                and self._recovery_store_mark() == streak[1] else None
+            )
         self._apply_session_start_metadata(session_id, kwargs)
         self._bind_lifecycle_state(session_id, conversation_id=conversation_id)
         if session_id != previous_session_id:
@@ -5669,6 +5848,9 @@ class LCMEngine(
                 previous_session_id,
             )
             return
+        if boundary_reason != "compression" or (
+                kwargs.get("conversation_id") and kwargs["conversation_id"] != self._conversation_id):
+            self._recovery_streak = None  # #3448: a helper chat's start, above, leaves the count alone
         start_platform = str(kwargs.get("platform") or "")
         side_channel_rebind = self._session_id_matches_lcm_bypass_filters(
             session_id,
@@ -6943,6 +7125,7 @@ class LCMEngine(
                 "delivery_unit", "delivery_order", "adjacent_reply", "summary_event_time",
                 "snippet_window_hits", "extra_entries",
                 "later_statements", "min_sessions", "session_hints", "recall_guidance", "recency_floor",
+                "require_summary_leads",
             }}
             # Native and registered agent calls share this dispatch. Internal
             # recall through dispatch explicitly pins summary event time off.
@@ -6951,8 +7134,14 @@ class LCMEngine(
                 if name == "lcm_recall" and "summary_event_time" not in tool_kwargs
                 else contextlib.nullcontext()
             )
-            with recall_timing:
-                result = handler(tool_args, engine=self, **tool_kwargs)
+            try:
+                with recall_timing:
+                    result = handler(tool_args, engine=self, **tool_kwargs)
+            except sqlite3.DatabaseError as exc:
+                answer = damaged_store_answer(self, exc)
+                if answer is None:
+                    raise
+                return json.dumps({"error": answer})
             return canonical_text(result)
         return json.dumps({"error": f"Unknown LCM tool: {name}"})
 
@@ -7040,8 +7229,6 @@ class LCMEngine(
             "cache_read_ratio": round(self.cache_read_ratio, 4),
             "raw_context_length": self.raw_context_length,
             "context_length": self.context_length,
-            "effective_context_length_cap": self.effective_context_length_cap,
-            "effective_context_length_reason": self.effective_context_length_reason,
             "threshold_tokens": self.threshold_tokens,
             "last_compression_status": self.last_compression_status,
             "last_compression_noop_reason": self.last_compression_noop_reason,
@@ -10190,6 +10377,13 @@ class LCMEngine(
                     for idx, row in self._host_uid_resolve(
                             messages, reconcile_messages, fetched=uid_fetched, avoid=other_claims,
                             reowned=self._reowned_receipt_store_ids()).items():
+                        # UID recognition can complete a tool group dropped during the stamp pre-match.
+                        prior = matched.get(idx) or ()
+                        if (row is not None and idx >= anchor_plan["cursor"] and idx not in anchor_plan["replayed"]
+                                and len(prior) == 1 and prior[0]["store_id"] == row["store_id"]):
+                            anchor_plan["replayed"].add(idx)
+                            anchor_plan.setdefault("explained", set()).add(idx)
+                            continue
                         if (idx >= anchor_plan["cursor"] and idx not in matched and idx not in anchor_plan["remainders"]
                                 and (row is None or row["store_id"] not in other_claims)):
                             if row is not None:
@@ -10424,6 +10618,10 @@ class LCMEngine(
             anchor_plan=anchor_plan,
             anchor_remainders=anchor_remainders,
         )
+
+        known = self._host_uid_known_rows(
+            messages, reconcile_messages, messages_to_store_with_index, anchor_remainders)
+        messages_to_store_with_index = [(idx, row) for idx, row in messages_to_store_with_index if idx not in known]
 
         if not messages_to_store_with_index:
             if prepared is not None:
@@ -11346,7 +11544,7 @@ class LCMEngine(
 
     def _serialize_messages_with_clip(
         self, messages: List[Dict[str, Any]], session_id: Optional[str] = None,
-        budget_tokens: Optional[int] = None,
+        budget_tokens: Optional[int] = None, previews: bool = True,
     ) -> Tuple[str, bool]:
         """Serialize messages into labeled text for the summarizer.
 
@@ -11361,6 +11559,7 @@ class LCMEngine(
             hermes_home=self._hermes_home,
             session_id=self._session_id if session_id is None else session_id,
             budget_tokens=budget_tokens,
+            previews=previews,
         )
 
     # -- Internal: tool-pair sanitization ------------------------------------
@@ -11614,6 +11813,7 @@ class LCMEngine(
             force=True,
             tool_name=str(message.get("tool_name") or tool_name or ""),
             write=write,
+            structured=isinstance(content, (list, dict)),
         )
         if externalized is None:
             return None

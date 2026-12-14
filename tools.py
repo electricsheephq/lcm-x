@@ -42,6 +42,8 @@ from .embedding_provider import (
     resolve_provider,
 )
 from .diagnostics import (
+    DAMAGED_STORE,
+    damaged_store_answer,
     fresh_sqlite_check,
     _has_lifecycle_fragmentation,
     _state_db_path_for_engine,
@@ -272,6 +274,7 @@ def _get_externalized_payload(
     payload = load_externalized_payload(ref, config=engine._config, hermes_home=engine._hermes_home)
     if payload is None:
         return None
+    payload.pop("structured", None)
     payload_session_id = payload.get("session_id") or ""
     if require_profile_containment and not payload_session_id:
         return None
@@ -878,6 +881,7 @@ def _expand_message_sources(
                         hermes_home=engine._hermes_home,
                     )
                     if externalized is not None:
+                        externalized.pop("structured", None)
                         expanded["externalized"] = externalized
                         break
         messages.append(expanded)
@@ -1572,7 +1576,7 @@ def _lcm_grep_full_text(args: Dict[str, Any], **kwargs) -> str:
             # here previously reported coverage.fts='ok' with zero hits --
             # on an FTS-only install that made a crashed search arm
             # indistinguishable from an empty corpus (#256).
-            message_search_error = str(exc) or type(exc).__name__
+            message_search_error = damaged_store_answer(engine, exc) or str(exc) or type(exc).__name__
             logger.warning("Message search failed: %s", exc)
 
     # Summary-node search is intentionally current-session only. Cross-session
@@ -1604,7 +1608,7 @@ def _lcm_grep_full_text(args: Dict[str, Any], **kwargs) -> str:
                     continue
                 results.append(_shape_summary_hit(node))
         except Exception as exc:
-            summary_search_error = str(exc) or type(exc).__name__
+            summary_search_error = damaged_store_answer(engine, exc) or str(exc) or type(exc).__name__
             logger.warning("Node search failed: %s", exc)
 
     if reader_default_payloads and len(results) >= limit:
@@ -2140,7 +2144,7 @@ def _lcm_grep_full_text_with_deadline(
         )
     except Exception as exc:
         return {
-            "error": f"full-text fallback failed: {exc}",
+            "error": f"full-text fallback failed: {damaged_store_answer(engine, exc) or exc}",
             "mode": str(args.get("mode") or "semantic").lower(),
         }
 
@@ -5428,6 +5432,8 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
                 degraded_reasons.append(_LCM_RECALL_FTS_CAPPED_REASON)
             else:
                 degraded_reasons.append("full-text arm unavailable")
+                if DAMAGED_STORE in str(fts_error.get("error")):
+                    degraded_reasons.append(fts_error["error"])
                 timed_out = timed_out or bool(fts_error.get("timeout"))
         else:
             served_fts_index = getattr(hits, "fts_index", "plain")
@@ -6659,8 +6665,6 @@ def lcm_status(args: Dict[str, Any], **kwargs) -> str:
         "provider": full_status.get("provider", ""),
         "raw_context_length": full_status.get("raw_context_length", engine.context_length),
         "context_length": engine.context_length,
-        "effective_context_length_cap": full_status.get("effective_context_length_cap"),
-        "effective_context_length_reason": full_status.get("effective_context_length_reason", ""),
         "context_length_source": full_status.get("context_length_source", ""),
         "configured_context_threshold": full_status.get("configured_context_threshold", engine._config.context_threshold),
         "context_threshold": full_status.get("context_threshold", engine._config.context_threshold),
