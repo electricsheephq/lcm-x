@@ -19,6 +19,9 @@ def test_test_user_declines_only_the_actual_host_dependency_question():
     assert answer_prompt("Enable 'companion' now? [y/N]: ", decline=True) == "y"
     assert answer_prompt("Prepare these with Hermes through PM now? [y/N]: ", decline=True) == "n"
     assert answer_prompt("Prepare these with Hermes through PM now? [y/N]: ", decline=False) == "y"
+    # Hermes 1.0.x's optional settings editor after an install: the host default, on both routes.
+    assert answer_prompt("Edit these now? [y/N]: ", decline=False) == "n"
+    assert answer_prompt("Edit these now? [y/N]: ", decline=True) == "n"
 
 
 def test_timed_out_command_shows_its_last_output_and_answered_prompts(tmp_path):

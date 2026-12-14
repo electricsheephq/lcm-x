@@ -44,7 +44,12 @@ def allocated_bytes(root: Path) -> int:
 
 
 def answer_prompt(prompt: str, *, decline: bool) -> str:
-    """Test user input is sent only after an actual host y/N prompt appears."""
+    """Test user input is sent only after an actual host y/N prompt appears. The test user accepts every
+    question except the dependency question it declines, and the settings editor that Hermes 1.0.x offers
+    after an install (``plugins_settings/cli.py`` ``offer_settings_after_install``): it takes the host's
+    default No there, because a yes opens a menu that waits for keys no y/N answer gives."""
+    if "Edit these now?" in prompt:
+        return "n"
     return "n" if decline and "Prepare these with Hermes through PM now?" in prompt else "y"
 
 
