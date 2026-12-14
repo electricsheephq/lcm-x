@@ -56,6 +56,8 @@ jobs:
         run: python bench/instruments/reliability/run_matrix.py --hosts-file "$RUNNER_TEMP/hosts.json" --hosts "${{ matrix.host }}" --plugin-ref HEAD --cells all --jobs 4 --out "$OUT/r1" --keep-dbs fail
 
       - name: R2 acp-process, all cells
+        # Separate-process cells are unsupported on Hermes 1.0.x (#2498): on v1.0.2 they ran until the job timed out.
+        if: ${{ matrix.host != 'upstream-v1.0.2' }}
         run: python bench/instruments/reliability/run_matrix.py --transport acp-process --hosts-file "$RUNNER_TEMP/hosts.json" --hosts "${{ matrix.host }}" --plugin-ref HEAD --cells all --jobs 4 --out "$OUT/r2" --keep-dbs fail
 
       - name: Gate (ERROR, or a G-REL-1 FAIL without an open targeted issue)
