@@ -819,7 +819,7 @@ def test_stamp_code_cleanup_matches_previous_regex():
     pytest.param("A" + " " * 20_000 + "X", "A" + " " * 20_000 + "X", id="no-code"),
     pytest.param(" " * 20_000 + "k=3f9a2c", "", id="echoed-code"),
 ])
-def test_stamp_code_cleanup_speed(monkeypatch, capsys, reply, expected):
+def test_stamp_code_cleanup_speed(monkeypatch, capsys, latency_check, reply, expected):
     nonce = "3f9a2c" + "0" * 26
     label = "[#11 · USER"
     prompt = escalation._build_l1_prompt(
@@ -837,7 +837,8 @@ def test_stamp_code_cleanup_speed(monkeypatch, capsys, reply, expected):
     with capsys.disabled():
         print(f"\nstamp cleanup ({'no code' if expected else 'echoed code'}): {elapsed:.6f}s")
     assert result == expected
-    assert elapsed < 0.5, f"stamp cleanup took {elapsed:.6f}s"
+    if latency_check:  # wall-clock bounds run only in the nightly latency cell
+        assert elapsed < 0.5, f"stamp cleanup took {elapsed:.6f}s"
 
 
 def _capture_leaf_requests(monkeypatch, *, limit=None):
