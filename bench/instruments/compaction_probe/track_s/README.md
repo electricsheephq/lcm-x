@@ -23,8 +23,8 @@ remaining checkpoints are 600/900/1023, all zero-based and inclusive.
 `s2/run_c1.py --help` describes the explicit scratch, product, material, host
 and evidence roots. It pins v0.28.1 and uses `gpt-6.1-sol` low through
 `codex exec` for summary and reader calls. The shared C1 budget serializes calls,
-reads weekly counters every 50 calls, pauses ten minutes at 85% or on 429,
-and stops after three consecutive blocks. Completed matching runs are skipped.
+pauses ten minutes after a 429 or a usage-limit or rate-limit message,
+and stops after three consecutive blocks. It never reads the weekly share. Completed matching runs are skipped.
 Post-compaction probes require exact request/constraint/host quotes and an
 allowed audit action. Re-score retained snapshots with
 `decision/score_deep.py --run-root RUNS --material MATERIAL --logs LOGS --out OUT
