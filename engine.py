@@ -271,6 +271,7 @@ def _host_summary_carrier_split():
 
 
 _HOST_JSON_CONTENT_PREFIX = chr(0) + "json:"  # the host decodes such content before it classifies a row
+_STEER_DISPLAY_KIND = "steer"  # Hermes' agent.prompt_builder.STEER_DISPLAY_KIND on every supported host
 
 
 def _host_will_merge_user_rows(previous: Dict[str, Any], following: Any, *, joined: bool = False) -> bool:
@@ -292,13 +293,9 @@ def _host_will_merge_user_rows(previous: Dict[str, Any], following: Any, *, join
         # Unknown, so predict the merge: a predicted merge that does not happen only leaves
         # generated context visible, while a missed one can hide a human row.
         carrier = False
-    try:
-        from agent.prompt_builder import STEER_DISPLAY_KIND
-    except (ImportError, AttributeError):
-        STEER_DISPLAY_KIND = "steer"
     return (
         not carrier
-        and previous.get("display_kind") != STEER_DISPLAY_KIND
+        and previous.get("display_kind") != _STEER_DISPLAY_KIND
         # Hermes 0.21.5 merges JSON-sentinel strings too. Predicting a merge on
         # newer hosts only leaves generated context visible; it cannot hide users.
         and all(isinstance(row.get("content", ""), str) for row in (previous, following))
