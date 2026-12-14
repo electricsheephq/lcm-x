@@ -1,1 +1,1 @@
-- New: Enable optional paged reads for day, week and month rollup builds, raising the work cap from 4,096 to 65,536 when enabled.
+- New: Optional paged reads for day, week and month rollup builds (`LCM_ROLLUP_PAGED_READ_ENABLED`, off by default) raise the work cap from 4,096 to 65,536 summaries per session.

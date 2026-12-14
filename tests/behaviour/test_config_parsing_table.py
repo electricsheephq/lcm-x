@@ -90,7 +90,7 @@ CONFIG_ROWS = (
     ('summary_input_stamps', 'LCM_SUMMARY_INPUT_STAMPS', 'bool', False),
     ('summary_coverage_line', 'LCM_SUMMARY_COVERAGE_LINE', 'bool', False),
     ('recall_exact_rerun_enabled', 'LCM_RECALL_EXACT_RERUN_ENABLED', 'bool', False),
-    ('rollup_windowed_read_enabled', 'LCM_ROLLUP_WINDOWED_READ_ENABLED', 'bool', False),
+    ('rollup_paged_read_enabled', 'LCM_ROLLUP_PAGED_READ_ENABLED', 'bool', False),
     # config._parse_float_env -> LCMConfig.from_env (construction time).
     ('critical_budget_pressure_ratio', 'LCM_CRITICAL_BUDGET_PRESSURE_RATIO', 'float', 0.0),
     ('foreground_soft_seconds', 'LCM_FOREGROUND_SOFT_SECONDS', 'float', 60.0),

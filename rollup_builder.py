@@ -505,7 +505,7 @@ def build_day(
         )
         if token is None:
             return None
-        page = {"page_size": _FRONTIER_WORK_LIMIT} if config.rollup_windowed_read_enabled else {}
+        page = {"page_size": _FRONTIER_WORK_LIMIT} if config.rollup_paged_read_enabled else {}
         read_options = dict(page, total_limit=_FRONTIER_TOTAL_LIMIT) if page else {}
         sources = _daily_sources(dag, scope, day, **read_options)
         if not sources:
@@ -822,7 +822,7 @@ def _build_aggregate(
         # aggregate, which is released back to stale (token-guarded) with a
         # recorded reason so it rebuilds once the daily catches up. Days with no
         # content do not block.
-        page = {"page_size": _FRONTIER_WORK_LIMIT} if config.rollup_windowed_read_enabled else {}
+        page = {"page_size": _FRONTIER_WORK_LIMIT} if config.rollup_paged_read_enabled else {}
         read_options = dict(page, total_limit=_FRONTIER_TOTAL_LIMIT) if page else {}
         content_days = _days_with_content(dag, scope, start, end, **read_options)
         if _defer_for_pending_days(store, token, scope, content_days, statuses):

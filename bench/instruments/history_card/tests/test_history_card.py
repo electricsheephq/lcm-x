@@ -34,9 +34,9 @@ def test_cli_arms_match_all_off(tmp_path, monkeypatch):
         monkeypatch.setenv(key, "true")
     monkeypatch.setenv("LCM_TEMPORAL_ROLLUPS_ENABLED", "false")
     expected_settings = {
-        "all-off": {"LCM_RECALL_EXACT_RERUN_ENABLED": "false", "LCM_ROLLUP_WINDOWED_READ_ENABLED": "false"},
+        "all-off": {"LCM_RECALL_EXACT_RERUN_ENABLED": "false", "LCM_ROLLUP_PAGED_READ_ENABLED": "false"},
         "s2-on": {"LCM_RECALL_EXACT_RERUN_ENABLED": "true"},
-        "s3-on": {"LCM_ROLLUP_WINDOWED_READ_ENABLED": "true"},
+        "s3-on": {"LCM_ROLLUP_PAGED_READ_ENABLED": "true"},
     }
     answers = {}
     for arm, settings in expected_settings.items():
@@ -49,7 +49,7 @@ def test_cli_arms_match_all_off(tmp_path, monkeypatch):
         assert card["settings"] == settings
         assert card["effective_switches"] == {
             "recall_exact_rerun_enabled": arm == "s2-on",
-            "rollup_windowed_read_enabled": arm == "s3-on",
+            "rollup_paged_read_enabled": arm == "s3-on",
         }
         rollup_counts = {"built": 2} if arm == "s3-on" else {"failed": 1, "built": 1}
         assert card["counts"] == {"A": {"absent": 3}, "B": rollup_counts}
@@ -135,7 +135,7 @@ def test_rollup_at_original_and_raised_limit(cells, tmp_path, monkeypatch):
     built = rows[0]["answer"]
     assert built["outcome"] == "built"
     assert built["day_status"] == built["week"] == built["month"] == "ready"
-    monkeypatch.setenv("LCM_ROLLUP_WINDOWED_READ_ENABLED", "true")
+    monkeypatch.setenv("LCM_ROLLUP_PAGED_READ_ENABLED", "true")
     paged, _ = cells.rollup_cell(tmp_path / "paged.db")
     assert paged[0]["answer"]["source_node_ids"] == built["source_node_ids"]
 

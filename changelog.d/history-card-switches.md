@@ -1,1 +1,1 @@
-- New: Declared default-off switches for exact-query full-text reruns and windowed rollup reads. Both are reserved and have no effect yet.
+- New: Declared a default-off switch for exact-query full-text reruns. It is reserved and has no effect yet.

@@ -77,7 +77,7 @@ class ObservedConnection:
 def parts(tmp_path):
     path = tmp_path / "paged-rollups.db"
     with closing(SummaryDAG(path)) as dag, closing(RollupStore(path)) as store:
-        yield store, dag, LCMConfig(database_path=str(path), rollup_windowed_read_enabled=True)
+        yield store, dag, LCMConfig(database_path=str(path), rollup_paged_read_enabled=True)
 
 
 def _seed(store, dag, count, *, in_day=None):
@@ -295,7 +295,7 @@ def test_lineage_pages_repeated_edges_and_checks_zero_remaining_budget(parts):
 
 def test_switch_off_preserves_failure(parts):
     store, dag, config = parts
-    config.rollup_windowed_read_enabled = False
+    config.rollup_paged_read_enabled = False
     _seed(store, dag, 4_097, in_day=2)
     assert builder.build_day(store, dag, config, SCOPE, DAY, summarizer=_summarize) is None
     failed = store.get_rollup("day", DAY.isoformat(), SCOPE)
@@ -333,6 +333,6 @@ def test_many_sources_page_through_publication_and_unchanged_restore(parts, monk
     assert any(s.sql.startswith("SELECT DISTINCT node_id") and s.count == 4_097 for s in store_reads.statements)
     assert any(s.sql.startswith("SELECT node_id FROM lcm_rollup_sources") and s.count == 4_096
                for s in store_reads.statements)
-    config.rollup_windowed_read_enabled = False
+    config.rollup_paged_read_enabled = False
     monkeypatch.setattr(builder, "_FRONTIER_WORK_LIMIT", 4_098)
     assert _sources(_build_all(store, dag, config, summarizer=_summarize)) == published
