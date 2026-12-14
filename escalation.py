@@ -867,6 +867,25 @@ def _stamp_code_tag_pattern(code: str) -> str:
     return rf"\bk[^\S\r\n]*=[^\S\r\n]*{re.escape(code)}"
 
 
+def _remove_stamp_codes(text: str, code: str) -> tuple[str, int]:
+    parts = []
+    previous_end = count = 0
+    for match in re.finditer(_stamp_code_tag_pattern(code), text, flags=re.IGNORECASE):
+        start = match.start()
+        # The previous match bounds both scans so no whitespace run is revisited.
+        while start > previous_end and text[start - 1].isspace() and text[start - 1] not in "\r\n":
+            start -= 1
+        if start > previous_end and text[start - 1] == "·":
+            start -= 1
+            while start > previous_end and text[start - 1].isspace() and text[start - 1] not in "\r\n":
+                start -= 1
+        parts.append(text[previous_end:start])
+        previous_end = match.end()
+        count += 1
+    parts.append(text[previous_end:])
+    return "".join(parts), count
+
+
 def _summary_error_text(error: Exception, stamp_code: str) -> str:
     text = re.sub(_stamp_code_tag_pattern(stamp_code), "k=…", str(error), flags=re.IGNORECASE)
     return re.sub(re.escape(stamp_code), "…", text, flags=re.IGNORECASE)
@@ -927,10 +946,7 @@ def _call_llm_for_summary(prompt: str, max_tokens: int,
             )
         removed_codes = 0
         if stamp_code:
-            sanitized, removed_codes = re.subn(
-                rf"(?:[^\S\r\n]*·)?[^\S\r\n]*{_stamp_code_tag_pattern(stamp_code)}",
-                "", sanitized, flags=re.IGNORECASE,
-            )
+            sanitized, removed_codes = _remove_stamp_codes(sanitized, stamp_code)
         faults: list[str] = []
         source = prompt.partition(_SUMMARY_CONTENT_SEPARATOR)[2] if contract_nonce else ""
         validated, failed_check, tolerated = _check_summary_contract(sanitized, contract_nonce, max_tokens, source, faults)
