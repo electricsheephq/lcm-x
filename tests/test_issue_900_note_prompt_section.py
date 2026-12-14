@@ -341,3 +341,26 @@ def test_u5_assembly_does_not_append_second_note(plugin, blocks):
     assert assembled[0]["content"] == content
     assert text.count(PHRASE) == 1
     assert system["content"] == content
+
+
+def test_engine_only_context_logs_each_missing_registration_and_continues(plugin, caplog):
+    """#3586: registrations are no longer probed first; each one's try/except logs a missing method and moves on."""
+    _, register = plugin
+
+    class EngineOnlyContext:
+        context_engine_tool_handlers_receive_messages = True
+
+        def __init__(self):
+            self.engine = None
+            self.calls = []
+
+        def register_context_engine(self, engine):
+            self.engine = engine
+            self.calls.append(("engine", engine.name))
+
+    with caplog.at_level(logging.DEBUG):
+        ctx = register(EngineOnlyContext())
+    assert ctx.calls == [("engine", ctx.engine.name)]
+    assert "LCM bundled skill registration did not complete" in caplog.text
+    assert "system-prompt section unavailable" in caplog.text
+    assert "LCM could not register post_llm_call hook" in caplog.text
