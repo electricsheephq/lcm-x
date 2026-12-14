@@ -24,6 +24,7 @@ def rows_for(cell, host, transport, failed):
 CI_HOST_NAMES = list(json.loads(ci.CI_HOSTS.read_text())["hosts"])
 # #3586: issues whose bars were declared only on hosts that the Hermes 1.0.3 floor retired.
 RETIRED = {534, 821, 861, 871, 1501, 1506, 1508, 1797, 1799, 2624}
+PROTECTED = {871, 1506, 1508, 2624}  # open: kept in ISSUES with no bars, so triage never closes them (AGENTS.md)
 FIXTURE_HOST = "fixture-host"
 
 
@@ -47,8 +48,28 @@ def test_each_promoted_bar_gates(cell, host):
 
 def test_retired_host_excuses_are_gone():
     assert cells.ISSUE_HOSTS == {}
-    assert not RETIRED & (set(cells.ISSUES) | set(cells.ISSUE_TRANSPORTS))
-    assert RETIRED <= set(cells.UNDECLARED_TARGETS)
+    assert not RETIRED & set(cells.ISSUE_TRANSPORTS)
+    assert not (RETIRED - PROTECTED) & set(cells.ISSUES) and RETIRED - PROTECTED <= set(cells.UNDECLARED_TARGETS)
+    assert PROTECTED <= set(cells.ISSUES) and not PROTECTED & set(cells.UNDECLARED_TARGETS)
+    assert all(cells.ISSUES[issue][0] == () for issue in PROTECTED)
+
+
+PROTECTED_CASES = [(c["id"], transport) for c in cells.registry() if PROTECTED & set(c["targets"])
+                   for transport in ("in-process", "acp-process")]
+
+
+@pytest.mark.parametrize("host", CI_HOST_NAMES)
+@pytest.mark.parametrize("cell,transport", PROTECTED_CASES)
+def test_protected_open_issues_excuse_nothing(cell, transport, host):
+    """Every failed bar of a cell they target stays uncovered with all four open, on both hosts and transports."""
+    rows = rows_for(cell, host, transport, ["B1", "B2", "B4", "B8"])
+    lane = ci.CELL_GATE.get(cell, (transport,))[0]
+    problems = ci.gate(rows, PROTECTED)
+    if lane != transport:  # an exact-cell gate on another lane: the row never gates, open targets or not
+        assert problems == [] == ci.gate(rows, set())
+    else:
+        closed = ci.gate(rows, set())  # the same uncovered bars as with every target closed
+        assert len(problems) == 1 and [p.split(" (targets")[0] for p in problems] == [p.split(" (targets")[0] for p in closed]
 
 
 RETIRED_CASES = [(c["id"], transport) for c in cells.registry() if RETIRED & set(c["targets"]) and ci.in_gate_set(c["id"])
@@ -243,7 +264,7 @@ def test_held_reply_errors_gate_every_host(cell, host):
 def test_2624_targets_and_licences_are_exact():
     assert sorted(c["id"] for c in cells.registry() if 2624 in c["targets"]) == sorted(
         ["crash-after-rotation/rotation", *HELD_TARGETS])
-    assert 2624 not in cells.ISSUES and 2624 in cells.UNDECLARED_TARGETS  # #3586: no pinned host declares it
+    assert cells.ISSUES[2624][0] == () and 2624 not in cells.ISSUE_TRANSPORTS  # #3586: it declares no bar anywhere
 
 
 @pytest.mark.parametrize("host,gates_b9", [(host, True) for host in CI_HOST_NAMES])

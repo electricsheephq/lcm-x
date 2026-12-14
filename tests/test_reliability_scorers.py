@@ -160,8 +160,10 @@ def test_overflow_cell_restart_and_bars_contract():
         assert c["faults"][2] == {"kind": "clean_exit_before_turn", "after_restart": 1}
         assert set(c["lcm_env"]) == set(cells.tight(c["window"]))
     assert cells.ISSUES[1505][0] == ("B1", "B2")
-    # #3586: #534 and #1508 were declared only on retired hosts, so they declare nothing on any host.
-    assert not {534, 1508} & (set(cells.ISSUES) | set(cells.ISSUE_HOSTS)) and {534, 1508} <= set(cells.UNDECLARED_TARGETS)
+    # #3586: #534 and #1508 were declared only on retired hosts, so they declare nothing on any host (open #1508 stays
+    # in ISSUES with no bars).
+    assert 534 not in cells.ISSUES and 534 in cells.UNDECLARED_TARGETS and cells.ISSUES[1508][0] == ()
+    assert not {534, 1508} & set(cells.ISSUE_HOSTS)
 
 
 @pytest.mark.parametrize("stored_result,verdict", [("real host result", "PASS"), ("wrong result", "FAIL")])

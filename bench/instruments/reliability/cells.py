@@ -42,16 +42,23 @@ ISSUES = {
     916: (("F4",), "acp-process continuity: survival projection removes the current user tag"),
     1505: (("B1", "B2"), "forced-recovery user turn stored twice after the crash and cold restart (since #1328)"),
     1931: (("B1", "B2", "B10"), "delegated (subagent) children stored once under their own session id with a parent link"),
+    # Open issues whose bars were declared only on hosts the Hermes 1.0.3 floor retired (#3586). Listed with no bars, so
+    # they excuse nothing on any host, and stay open while their shapes are unproven on the pinned hosts (AGENTS.md).
+    871: ((), "0.21.5 rotation hosts: crash between parent end and child start, the crash turn's user row unstored"),
+    1506: ((), "previous-GA composite of T12+T13 kept next to the replayed parts after the restart (stamp-only hosts)"),
+    1508: ((), "T34 duplicate after the recovery crash on stamp-only rotation"),
+    2624: ((), "legacy rotating compaction over acp-process: the restart resumes the parent and abandons the rotation "
+                "child, so the interrupted turn's host-kept reply is never shown to the plugin"),
 }
 # issue -> host-name prefixes on which its bars are declared (absent: every host); ci.gate reads it. Never remove an
-# entry without its ISSUES entry: the issue would then declare its bars on every host. With the Hermes 1.0.3 floor
-# (#3586) every entry named only retired hosts, so they went with their ISSUES entries (UNDECLARED_TARGETS).
+# entry without its ISSUES bars: the issue would then declare them on every host. With the Hermes 1.0.3 floor (#3586)
+# every entry named only retired hosts, so each went with its bars (UNDECLARED_TARGETS, or no bars in ISSUES).
 ISSUE_HOSTS: dict[int, tuple[str, ...]] = {}
 # issue -> transports on which its bars are declared (absent: every transport); ci.gate reads it
 ISSUE_TRANSPORTS = {1798: ("acp-process",), 1931: ("acp-process",)}
-# Cell targets that declare no bars (not in ISSUES): #483/#494/#519, and the issues whose bars were declared only on
-# hosts retired by the Hermes 1.0.3 floor (#3586). They excuse no failed bar on any host.
-UNDECLARED_TARGETS = (483, 494, 519, 534, 821, 861, 871, 1501, 1506, 1508, 1797, 1799, 2624)
+# Cell targets that declare no bars (not in ISSUES): #483/#494/#519, and the closed issues whose bars were declared
+# only on hosts retired by the Hermes 1.0.3 floor (#3586). They excuse no failed bar on any host.
+UNDECLARED_TARGETS = (483, 494, 519, 534, 821, 861, 1501, 1797, 1799)
 
 
 # #1013 changed the product defaults; a cell sized for the earlier trigger pins the old values here.
