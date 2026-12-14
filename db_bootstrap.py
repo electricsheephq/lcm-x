@@ -385,8 +385,9 @@ def _watch_for_replaced_stores() -> None:
     """Once per process, with the first locks: every SQLite opening asks ``_let_go_of_a_replaced_store`` first."""
     global _watching_for_replaced_stores
     if not _watching_for_replaced_stores:
+        # Cannot be removed; it does nothing while no store is held. If it cannot be added, the store gets no locks.
+        sys.addaudithook(_let_go_of_a_replaced_store)
         _watching_for_replaced_stores = True
-        sys.addaudithook(_let_go_of_a_replaced_store)  # cannot be removed; it does nothing while no store is held
 
 
 def writer_connection(database: str, **kwargs) -> sqlite3.Connection:

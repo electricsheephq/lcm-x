@@ -633,3 +633,18 @@ def test_the_check_never_stops_an_opening(tmp_path, database):
     bootstrap._let_go_of_a_replaced_store("sqlite3.connect", ())
     assert len(store._file_locks) == 2
     store.close()
+
+
+def test_no_locks_without_the_check_for_a_replaced_store(tmp_path, monkeypatch):
+    def refuse(hook):
+        raise ValueError("no more hooks")
+
+    monkeypatch.setattr(bootstrap, "_watching_for_replaced_stores", False)
+    monkeypatch.setattr(bootstrap.sys, "addaudithook", refuse)
+    path = tmp_path / "lcm.db"
+    store = MessageStore(path)
+    store.hold_locks()
+    assert store._file_locks == {} and bootstrap._watching_for_replaced_stores is False
+    _read_directly(path)
+    assert _free(path) == BOTH  # as without the guard
+    store.close()
