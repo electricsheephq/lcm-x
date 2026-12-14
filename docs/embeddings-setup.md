@@ -162,10 +162,13 @@ later, run the host's printed command:
 HERMES_HOME=<root> hermes -p <profile> plugins enable hermes-lcm-x-local-embeddings
 ```
 
-The reference Hermes 0.21.5 pin uses its legacy dependency installer, without a
-separate dependency-consent question on enable. Its first session may need a
-restart before fastembed becomes available. Restart Hermes after enable on either
-host, then run `/lcm doctor` to check provider health. Use the root and profile
+Both qualified host pins, Hermes v1.0.3 and the pinned upstream main, have the
+shared plugin manager, so the questions and the printed command above apply to
+both. An older Hermes with the legacy dependency installer (for LCM-X v0.32.x,
+the last release line that supports it) asks no separate dependency-consent
+question on enable, and its first session may need a restart before fastembed
+becomes available. Restart Hermes after enable, then run `/lcm doctor` to check
+provider health. Use the root and profile
 printed by the installer (`default` for the root profile); a profile-shaped home
 is normalized to its root and profile. Doctor names the same enable command when
 the companion is disabled. No model download is part of companion installation;

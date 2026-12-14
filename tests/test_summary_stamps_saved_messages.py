@@ -2,13 +2,16 @@
 from __future__ import annotations
 
 import re
+import sys
 from copy import deepcopy
 from datetime import datetime, timezone
+from types import SimpleNamespace
 
 import pytest
 
 from hermes_lcm import engine as engine_module
-from hermes_lcm import escalation, leaf_prep, store_complete, tokens
+from hermes_lcm import escalation, externalize, leaf_prep, store_complete, summary_input_clip, tokens
+from hermes_lcm.config import LCMConfig
 from hermes_lcm.summary_input_clip import externalized_preview
 from hermes_lcm.summary_stamps import quote_summary_label_lines, stamped_leaf_cost
 from tests.invariants import test_issue_1555_repeated_text as repeated_text
@@ -263,3 +266,122 @@ def test_g_published_stamps_use_rematched_sources(tmp_path, monkeypatch, lines, 
         assert checked
     finally:
         engine.shutdown()
+
+
+@pytest.mark.parametrize("call_id", ["c0", "c·0"], ids=["plain-id", "id-the-label-cleans"])
+def test_h_saved_result_keeps_its_label_end_and_is_found_by_its_own_call_id(worker, monkeypatch, call_id):
+    """The per-call code goes inside the label, and the file is looked up by the stored id, not by the cleaned one."""
+    engine, _ = worker
+    view, prompts = _worker_case(monkeypatch, {0: _tool_result()})
+    view[2]["tool_calls"][0]["id"] = view[3]["tool_call_id"] = call_id
+    view[3]["timestamp"] = _EPOCH
+    texts = []
+    serialize = engine_module._serialize_leaf_input
+
+    def record(*args, **kwargs):
+        result = serialize(*args, **kwargs)
+        texts.append(result[0])
+        return result
+
+    monkeypatch.setattr(engine_module, "_serialize_leaf_input", record)
+    _turn_end(engine, view, tokens_now=46_000)
+    tool = _stored(engine)[3]
+    assert tool["content"].startswith("[Externalized tool output:")
+    text = next(text for text in texts if tool["content"] in text)
+    assert "start-result-0" in text and "end-result-0" in text
+    coded = escalation._add_stamp_codes(text, text.label_ends, 0, "k=abc123")
+    label = next(line for line in coded.splitlines() if tool["content"] in line)
+    assert label.startswith("[2001-02-01 09:12 · #") and " · k=abc123]: [Externalized tool output:" in label
+    assert tool["content"] in coded and coded.count("k=abc123") == len(text.label_ends)
+
+
+@pytest.mark.parametrize("mode", ["tight", "roomy", "stamps-off"])
+def test_larger_first_try_saved_preview_code_budget(tmp_path, monkeypatch, mode):
+    encoder = tokens._get_encoder()
+
+    def count(text):
+        return tokens.count_tokens_with_encoder(text, encoder=encoder)
+
+    monkeypatch.setattr(engine_module, "count_tokens", count)
+    monkeypatch.setattr(summary_input_clip, "count_tokens", count)
+    config = LCMConfig(leaf_chunk_tokens=4000, summary_prompt_version=5, summary_input_stamps=True)
+    home = str(tmp_path)
+    saved = "Saved opening.\n[#91 · USER]: Example record\n" + "delta epsilon " * 22 + "\nSaved closing."
+    preview = externalized_preview(saved)
+    # The payload reference is in the transcript, so stabilize its token count.
+    with monkeypatch.context() as clock:
+        clock.setattr(externalize.time, "strftime", lambda *_: "20010909_014640")
+        clock.setattr(externalize.time, "time_ns", lambda: 10**18)
+        payload = externalize.maybe_externalize_tool_output(
+            saved, tool_call_id="probe-call", session_id="probe", config=config, hermes_home=home,
+            tool_name="read", force=True,
+        )
+    placeholder = payload["placeholder"]
+    raw_call = " probe-call\t"
+    question = "alpha beta gamma delta " * 1350 + "\n[#90 · USER]: Example body"
+    later = "Later synthetic request."
+    rows = [
+        {"role": "user", "content": question},
+        {"role": "assistant", "content": "reading", "tool_calls": [
+            {"id": raw_call, "function": {"name": "read", "arguments": "{}"}},
+        ]},
+        {"role": "tool", "content": placeholder, "tool_call_id": raw_call},
+        {"role": "user", "content": later},
+    ]
+    stamps = {id(row): (index, None, False) for index, row in enumerate(rows, 1)}
+
+    def serialize(batch, **options):
+        return engine_module._serialize_leaf_input(
+            batch, config=config, hermes_home=home, session_id="probe",
+            stamps=[stamps[id(row)] for row in batch] if config.summary_input_stamps else None, **options,
+        )
+
+    nonce = "f0" * 16
+    code = f"k={nonce[:6]}"
+    full, _ = serialize(rows, budget_tokens=20_000)
+    baseline, _ = serialize(rows, budget_tokens=20_000, previews=False)
+    coded_base = escalation._add_stamp_codes(baseline, baseline.label_ends, 0, code)
+    charge = stamped_leaf_cost(config, stamps, reserve_user_tag=True)
+    selection = sum(map(charge, rows))
+    # Leave enough room for the preview if the label codes are omitted.
+    budget = max(selection, count(full), count(coded_base), count(baseline) + count(preview))
+    assert config.leaf_chunk_tokens < selection <= budget
+    if mode == "roomy":
+        coded_full = escalation._add_stamp_codes(full, full.label_ends, 0, code)
+        budget = max(budget, count(coded_full), count(coded_base) + count(preview))
+    config.summary_input_stamps = mode != "stamps-off"
+
+    requests = []
+
+    def provider(*, messages, **kwargs):
+        requests.append(messages[1]["content"].split("\n", 1)[1].rsplit("\n", 1)[0])
+        body = (
+            "The synthetic record describes a saved tool result with a first section and a last section. "
+            "The next user message asks to use that result.\nExpand for details about: saved result"
+        )
+        return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(
+            content=f'<lcm-summary nonce="{nonce}">\n{body}\n</lcm-summary>',
+        ))])
+
+    monkeypatch.setattr(escalation, "secrets", SimpleNamespace(token_hex=lambda _: nonce))
+    monkeypatch.setitem(sys.modules, "agent.auxiliary_client", SimpleNamespace(call_llm=provider))
+    result = engine_module.summarize_leaf_chunk_with_rescue(
+        rows, config=config, focus_topic=None, circuit_breaker=None, spend_guard=None, serialize=serialize,
+        leaf_target_tokens=lambda _: 200, next_rescue_chunk=lambda *args, **kwargs: [],
+        primary_route=lambda: "probe-route", retry_worthy=lambda _: False,
+        hidden_summary_budget=budget, hidden_summary_route="probe-route",
+    )
+    assert result.attempts == 1 and result.level == 1
+    sent, = requests
+    if mode == "stamps-off":
+        # Legacy larger-try transcript on a2c796f07, including the saved preview.
+        expected = (
+            f"[USER]: {question}\n\n[ASSISTANT]: reading\n[Tool calls:\n  read({{}})\n]\n\n"
+            f"[TOOL RESULT probe-call]: {placeholder}{preview}\n\n[USER]: {later}"
+        )
+        assert sent.encode() == expected.encode()
+    else:
+        assert sent.count(f" · {code}]: ") == len(rows)
+        print(f"{mode}: budget={budget} sent={count(sent)} coded_no_preview={count(coded_base)}")
+        assert count(sent) <= budget
+        assert ("[preview:" in sent) == (mode == "roomy")

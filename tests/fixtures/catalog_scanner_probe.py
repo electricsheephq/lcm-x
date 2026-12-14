@@ -29,7 +29,10 @@ def observe(*args, **kwargs):
     events.append(dict(verdict=result.verdict, scanner=guard.PLUGIN_SCANNER_VERSION, findings=findings))
     assert result.verdict != "dangerous"
     medium = [list(f) for f in findings if f[1] in {"medium", "high", "critical"}]
+    # The 0.28.1 payload's ingest_pem_scan.py docstring names a PEM header line, which Hermes 1.0.x's
+    # embedded_private_key rule flags (high in a docstring); later payloads reword it.
     baseline = json.loads(Path(expected).read_text()) if phase == "candidate" or len(events) > 1 else [
+        ["embedded_private_key", "high", "ingest_pem_scan.py", 1],
         ["python_subprocess", "medium", "inactive_record.py", 1],
         ["python_subprocess", "medium", "runtime_identity.py", 1],
         ["unpinned_pip_install", "medium", "diagnostics.py", 1]]
