@@ -636,6 +636,17 @@ def test_stamped_scope_enable_command_names_the_profile_of_the_chat(host, schedu
     assert str(home) in printed and str(home.parent / "launch") not in printed
 
 
+@pytest.mark.parametrize("value", ["  {home}  ", "$LCM_TEST_HOME_ROOT/B"])
+def test_enable_command_reads_the_home_as_hermes_does(host, scheduled_profiles, monkeypatch, value):
+    """Spaces around the value and an unexpanded variable (#3398)."""
+    module, _, home, _ = scheduled_profiles
+    config = importlib.import_module(module.__name__ + ".config")
+    host.routed = False
+    monkeypatch.setenv("LCM_TEST_HOME_ROOT", str(home.parent))
+    monkeypatch.setenv("HERMES_HOME", value.format(home=home))
+    assert f"HERMES_HOME={home} " in config.companion_enable_command()
+
+
 def test_stamped_scope_yaml_keys_use_bound_home(host, scheduled_profiles):
     """A stamped B scope reads all of B's config.yaml keys even with launch home A (#2051)."""
     module, _, home, mapping = scheduled_profiles
