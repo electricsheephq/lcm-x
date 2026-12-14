@@ -652,6 +652,19 @@ def test_a_late_result_behind_a_new_message_brings_its_call(tmp_path):
     assert [row[:3] for row in started(path, [*rows, late])] == keys([rows[3], rows[-1], late])
 
 
+def test_a_result_one_list_later_still_stands_next_to_its_call(tmp_path):
+    """The new message comes in one list, the open call's result in the next: the call goes in with the message."""
+    chat, path = Chat(), tmp_path / "chat"
+    lived(path, chat)
+    rows = loaded(chat.rows)
+    rows.insert(3, chat.row("new-before", "user"))
+    assert [row[:3] for row in started(path, rows)] == keys([rows[3], rows[-1]])
+    late = chat.result("late", "open-call")
+    assert [row[:3] for row in started(path, [*rows, late])] == keys([late])
+    with opened(path) as engine:
+        assert [row[:3] for row in stored(engine)[-3:]] == keys([rows[3], rows[-1], late])
+
+
 @pytest.mark.parametrize("follow_up, kept", [("a follow-up", "a follow-up"), ("a question", "a question\n\na question")],
                          ids=["new-words", "the-same-words-again"])
 def test_a_late_result_behind_a_joined_follow_up_brings_its_call(tmp_path, follow_up, kept):
