@@ -683,12 +683,6 @@
     "context_threshold": [
       "engine.py"
     ],
-    "effective_context_length_cap": [
-      "engine.py"
-    ],
-    "effective_context_length_reason": [
-      "engine.py"
-    ],
     "emit_automatic_compaction_status": [
       "engine.py",
       "survival_fit.py"
@@ -1916,6 +1910,7 @@
     "tests/test_issue_24_condensation_lock_count.py": 57,
     "tests/test_issue_255_post_compaction_ingest.py": 322,
     "tests/test_issue_2_trust_boundary.py": 41,
+    "tests/test_issue_3596_host_codex_window.py": 44,
     "tests/test_issue_387_stale_identity_degrade.py": 540,
     "tests/test_issue_3_atomic_provenance.py": 133,
     "tests/test_issue_3_retained_anchor_lineage.py": 160,
@@ -15078,13 +15073,6 @@
       "loc": 2,
       "statements": 0
     },
-    "codex_routing.py::_codex_oauth_context_cap": {
-      "branches": 4,
-      "cc": 5,
-      "line": 48,
-      "loc": 19,
-      "statements": 5
-    },
     "codex_routing.py::_is_codex_gpt55_route": {
       "branches": 1,
       "cc": 2,
@@ -18304,13 +18292,6 @@
       "line": 8630,
       "loc": 27,
       "statements": 11
-    },
-    "engine.py::LCMEngine._effective_context_length": {
-      "branches": 1,
-      "cc": 2,
-      "line": 1170,
-      "loc": 17,
-      "statements": 4
     },
     "engine.py::LCMEngine._effective_fresh_tail_max_tokens": {
       "branches": 3,
@@ -46263,19 +46244,19 @@
       "loc": 16,
       "statements": 15
     },
+    "tests/test_issue_1055_window_aware_floor.py::test_codex_host_window_and_clear_are_mirrored": {
+      "branches": 0,
+      "cc": 1,
+      "line": 250,
+      "loc": 13,
+      "statements": 11
+    },
     "tests/test_issue_1055_window_aware_floor.py::test_dense_script_reaches_token_floor_before_char_floor": {
       "branches": 0,
       "cc": 1,
       "line": 116,
       "loc": 7,
       "statements": 6
-    },
-    "tests/test_issue_1055_window_aware_floor.py::test_effective_provider_cap_and_clear_are_mirrored": {
-      "branches": 0,
-      "cc": 1,
-      "line": 250,
-      "loc": 12,
-      "statements": 11
     },
     "tests/test_issue_1055_window_aware_floor.py::test_exact_char_and_token_boundaries": {
       "branches": 2,
@@ -47467,6 +47448,27 @@
       "loc": 8,
       "statements": 5
     },
+    "tests/test_issue_2231_codex_variant.py::_PoisonedMetadata.__getattr__": {
+      "branches": 1,
+      "cc": 2,
+      "line": 19,
+      "loc": 5,
+      "statements": 4
+    },
+    "tests/test_issue_2231_codex_variant.py::_PoisonedMetadata.__init__": {
+      "branches": 0,
+      "cc": 1,
+      "line": 15,
+      "loc": 3,
+      "statements": 2
+    },
+    "tests/test_issue_2231_codex_variant.py::test_codex_900k_variant_window_passes_through_without_host_metadata": {
+      "branches": 1,
+      "cc": 1,
+      "line": 27,
+      "loc": 12,
+      "statements": 11
+    },
     "tests/test_issue_240_escalation_text.py::contract": {
       "branches": 2,
       "cc": 2,
@@ -47627,6 +47629,27 @@
       "line": 12,
       "loc": 9,
       "statements": 1
+    },
+    "tests/test_issue_3596_host_codex_window.py::_engine": {
+      "branches": 0,
+      "cc": 1,
+      "line": 7,
+      "loc": 5,
+      "statements": 0
+    },
+    "tests/test_issue_3596_host_codex_window.py::test_codex_route_keeps_host_window_above_old_fallback_table": {
+      "branches": 1,
+      "cc": 1,
+      "line": 14,
+      "loc": 13,
+      "statements": 12
+    },
+    "tests/test_issue_3596_host_codex_window.py::test_lower_update_model_window_replaces_higher_on_same_codex_route": {
+      "branches": 1,
+      "cc": 1,
+      "line": 29,
+      "loc": 16,
+      "statements": 13
     },
     "tests/test_issue_387_stale_identity_degrade.py::CloudProvider.__init__": {
       "branches": 0,
@@ -73073,45 +73096,45 @@
       "loc": 23,
       "statements": 14
     },
-    "tests/test_lcm_engine_runtime.py::test_codex_gpt55_uses_route_cap_and_hermes_autoraise_threshold": {
+    "tests/test_lcm_engine_runtime.py::test_codex_gpt55_keeps_explicit_lcm_threshold": {
       "branches": 1,
       "cc": 1,
-      "line": 733,
-      "loc": 30,
-      "statements": 21
-    },
-    "tests/test_lcm_engine_runtime.py::test_codex_gpt56_variants_share_272k_oauth_cap": {
-      "branches": 1,
-      "cc": 2,
-      "line": 765,
-      "loc": 12,
-      "statements": 5
-    },
-    "tests/test_lcm_engine_runtime.py::test_codex_oauth_context_cap_applies_without_gpt55_threshold_magic": {
-      "branches": 1,
-      "cc": 1,
-      "line": 855,
-      "loc": 24,
-      "statements": 16
-    },
-    "tests/test_lcm_engine_runtime.py::test_codex_oauth_context_cap_constrains_reserve_based_assembly_cap": {
-      "branches": 1,
-      "cc": 1,
-      "line": 881,
-      "loc": 20,
-      "statements": 10
-    },
-    "tests/test_lcm_engine_runtime.py::test_codex_oauth_context_cap_keeps_explicit_lcm_threshold": {
-      "branches": 1,
-      "cc": 1,
-      "line": 779,
+      "line": 784,
       "loc": 25,
       "statements": 16
     },
-    "tests/test_lcm_engine_runtime.py::test_codex_oauth_context_cap_keeps_lcm_config_yaml_threshold_override": {
+    "tests/test_lcm_engine_runtime.py::test_codex_gpt55_keeps_lcm_config_yaml_threshold_override": {
       "branches": 1,
       "cc": 1,
-      "line": 806,
+      "line": 812,
+      "loc": 22,
+      "statements": 14
+    },
+    "tests/test_lcm_engine_runtime.py::test_codex_gpt55_uses_host_window_and_hermes_autoraise_threshold": {
+      "branches": 1,
+      "cc": 1,
+      "line": 739,
+      "loc": 28,
+      "statements": 19
+    },
+    "tests/test_lcm_engine_runtime.py::test_codex_gpt56_variants_keep_host_context_window": {
+      "branches": 1,
+      "cc": 2,
+      "line": 770,
+      "loc": 11,
+      "statements": 4
+    },
+    "tests/test_lcm_engine_runtime.py::test_codex_reserve_based_assembly_cap_uses_host_window": {
+      "branches": 1,
+      "cc": 1,
+      "line": 888,
+      "loc": 20,
+      "statements": 10
+    },
+    "tests/test_lcm_engine_runtime.py::test_codex_spark_keeps_host_window_without_gpt55_threshold_magic": {
+      "branches": 1,
+      "cc": 1,
+      "line": 863,
       "loc": 22,
       "statements": 14
     },
@@ -73220,19 +73243,19 @@
       "loc": 21,
       "statements": 9
     },
-    "tests/test_lcm_engine_runtime.py::test_lcm_status_surfaces_capped_context_and_effective_threshold": {
-      "branches": 1,
-      "cc": 1,
-      "line": 1055,
-      "loc": 27,
-      "statements": 18
-    },
     "tests/test_lcm_engine_runtime.py::test_lcm_status_surfaces_configured_reasoning_efforts": {
       "branches": 1,
       "cc": 1,
       "line": 1084,
       "loc": 15,
       "statements": 11
+    },
+    "tests/test_lcm_engine_runtime.py::test_lcm_status_surfaces_host_context_and_effective_threshold": {
+      "branches": 1,
+      "cc": 1,
+      "line": 1065,
+      "loc": 26,
+      "statements": 17
     },
     "tests/test_lcm_engine_runtime.py::test_lcm_tool_status_forwards_filter_config_to_agent_surface": {
       "branches": 0,
@@ -73325,10 +73348,10 @@
       "loc": 41,
       "statements": 27
     },
-    "tests/test_lcm_engine_runtime.py::test_session_start_accepts_raw_context_length_for_capped_codex_runtime": {
+    "tests/test_lcm_engine_runtime.py::test_session_start_accepts_matching_context_length_for_codex_runtime": {
       "branches": 1,
       "cc": 1,
-      "line": 981,
+      "line": 992,
       "loc": 30,
       "statements": 14
     },
@@ -73374,12 +73397,12 @@
       "loc": 20,
       "statements": 6
     },
-    "tests/test_lcm_engine_runtime.py::test_session_start_only_uses_incoming_route_for_codex_gpt55_cap": {
+    "tests/test_lcm_engine_runtime.py::test_session_start_only_uses_incoming_route_for_codex_gpt55_autoraise": {
       "branches": 1,
       "cc": 1,
-      "line": 1013,
-      "loc": 40,
-      "statements": 20
+      "line": 1025,
+      "loc": 37,
+      "statements": 17
     },
     "tests/test_lcm_engine_runtime.py::test_shutdown_attempts_all_cleanup_and_remains_retryable_after_failure": {
       "branches": 0,
@@ -95374,7 +95397,7 @@
     "c901_over_10": 320,
     "config_getattr": 131,
     "ddl_modules": 8,
-    "engine_attributes": 216,
+    "engine_attributes": 214,
     "engine_loc": 9232,
     "import_violations": 0,
     "private_refs": 7791
@@ -102213,17 +102236,17 @@
       "detail": "engine._store",
       "line": 246
     },
-    "tests/test_issue_1055_window_aware_floor.py::test_effective_provider_cap_and_clear_are_mirrored::engine._store#1": {
+    "tests/test_issue_1055_window_aware_floor.py::test_codex_host_window_and_clear_are_mirrored::engine._store#1": {
       "detail": "engine._store",
-      "line": 255
+      "line": 256
     },
-    "tests/test_issue_1055_window_aware_floor.py::test_effective_provider_cap_and_clear_are_mirrored::engine._store#2": {
+    "tests/test_issue_1055_window_aware_floor.py::test_codex_host_window_and_clear_are_mirrored::engine._store#2": {
       "detail": "engine._store",
-      "line": 259
+      "line": 260
     },
-    "tests/test_issue_1055_window_aware_floor.py::test_effective_provider_cap_and_clear_are_mirrored::engine._store#3": {
+    "tests/test_issue_1055_window_aware_floor.py::test_codex_host_window_and_clear_are_mirrored::engine._store#3": {
       "detail": "engine._store",
-      "line": 261
+      "line": 262
     },
     "tests/test_issue_1055_window_aware_floor.py::test_host_whitespace_rewrite_reuse_and_non_reuse::engine._store#1": {
       "detail": "engine._store",
@@ -122177,29 +122200,33 @@
       "detail": "engine._context_threshold_source",
       "line": 849
     },
-    "tests/test_lcm_engine_runtime.py::test_codex_oauth_context_cap_applies_without_gpt55_threshold_magic::engine._context_threshold_autoraised#1": {
-      "detail": "engine._context_threshold_autoraised",
-      "line": 876
-    },
-    "tests/test_lcm_engine_runtime.py::test_codex_oauth_context_cap_applies_without_gpt55_threshold_magic::engine._context_threshold_source#1": {
-      "detail": "engine._context_threshold_source",
-      "line": 875
-    },
-    "tests/test_lcm_engine_runtime.py::test_codex_oauth_context_cap_constrains_reserve_based_assembly_cap::engine._effective_assembly_token_cap#1": {
+    "tests/test_lcm_engine_runtime.py::test_codex_gpt55_keeps_explicit_lcm_threshold::engine._effective_assembly_token_cap#1": {
       "detail": "engine._effective_assembly_token_cap",
-      "line": 897
+      "line": 802
     },
-    "tests/test_lcm_engine_runtime.py::test_codex_oauth_context_cap_keeps_explicit_lcm_threshold::engine._effective_assembly_token_cap#1": {
-      "detail": "engine._effective_assembly_token_cap",
-      "line": 797
-    },
-    "tests/test_lcm_engine_runtime.py::test_codex_oauth_context_cap_keeps_lcm_config_yaml_threshold_override::engine._context_threshold_autoraised#1": {
+    "tests/test_lcm_engine_runtime.py::test_codex_gpt55_keeps_lcm_config_yaml_threshold_override::engine._context_threshold_autoraised#1": {
       "detail": "engine._context_threshold_autoraised",
-      "line": 825
+      "line": 831
     },
-    "tests/test_lcm_engine_runtime.py::test_codex_oauth_context_cap_keeps_lcm_config_yaml_threshold_override::engine._context_threshold_source#1": {
+    "tests/test_lcm_engine_runtime.py::test_codex_gpt55_keeps_lcm_config_yaml_threshold_override::engine._context_threshold_source#1": {
       "detail": "engine._context_threshold_source",
-      "line": 824
+      "line": 830
+    },
+    "tests/test_lcm_engine_runtime.py::test_codex_gpt56_variants_keep_host_context_window::engine._config#1": {
+      "detail": "engine._config",
+      "line": 780
+    },
+    "tests/test_lcm_engine_runtime.py::test_codex_reserve_based_assembly_cap_uses_host_window::engine._effective_assembly_token_cap#1": {
+      "detail": "engine._effective_assembly_token_cap",
+      "line": 904
+    },
+    "tests/test_lcm_engine_runtime.py::test_codex_spark_keeps_host_window_without_gpt55_threshold_magic::engine._context_threshold_autoraised#1": {
+      "detail": "engine._context_threshold_autoraised",
+      "line": 882
+    },
+    "tests/test_lcm_engine_runtime.py::test_codex_spark_keeps_host_window_without_gpt55_threshold_magic::engine._context_threshold_source#1": {
+      "detail": "engine._context_threshold_source",
+      "line": 881
     },
     "tests/test_lcm_engine_runtime.py::test_compress_exception_sets_terminal_error_status_and_reraises_same_exception::engine._last_compression_noop_reason#1": {
       "detail": "engine._last_compression_noop_reason",
@@ -122245,9 +122272,9 @@
       "detail": "engine._dag",
       "line": 1563
     },
-    "tests/test_lcm_engine_runtime.py::test_lcm_status_surfaces_capped_context_and_effective_threshold::engine._session_id#1": {
+    "tests/test_lcm_engine_runtime.py::test_lcm_status_surfaces_host_context_and_effective_threshold::engine._session_id#1": {
       "detail": "engine._session_id",
-      "line": 1063
+      "line": 1073
     },
     "tests/test_lcm_engine_runtime.py::test_lcm_tool_status_forwards_filter_config_to_agent_surface::engine._ingest_messages#1": {
       "detail": "engine._ingest_messages",
