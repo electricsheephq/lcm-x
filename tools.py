@@ -6665,8 +6665,6 @@ def lcm_status(args: Dict[str, Any], **kwargs) -> str:
         "provider": full_status.get("provider", ""),
         "raw_context_length": full_status.get("raw_context_length", engine.context_length),
         "context_length": engine.context_length,
-        "effective_context_length_cap": full_status.get("effective_context_length_cap"),
-        "effective_context_length_reason": full_status.get("effective_context_length_reason", ""),
         "context_length_source": full_status.get("context_length_source", ""),
         "configured_context_threshold": full_status.get("configured_context_threshold", engine._config.context_threshold),
         "context_threshold": full_status.get("context_threshold", engine._config.context_threshold),

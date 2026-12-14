@@ -1213,7 +1213,8 @@ LCM_LEAF_TARGET_MAX_TOKENS=2000
 
 Move quality-first Codex-auth workloads to `gpt-5.6-sol` and cost-first
 workloads to `gpt-5.6-luna`. The `codex_gpt_long_context` preset applies
-unchanged: its 272K window assumption is correct for both gpt-5.6 routes.
+unchanged. LCM-X budgets against the window Hermes reports for the route
+(`context_length` in `/lcm status`); 272K is the window the preset was measured at.
 [FINDING-F59](../bench/FINDING-F59-COMPACTION-PILOT-P0.md) recommends
 single-session LCM for long runs and records the measured regime guidance.
 

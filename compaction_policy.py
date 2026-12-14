@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 
-from .codex_routing import _codex_oauth_context_cap, _is_codex_gpt55_route
+from .codex_routing import _is_codex_gpt55_route
 
 _CODEX_GPT55_COMPACTION_THRESHOLD = 0.85
 
@@ -48,15 +48,6 @@ def resolve_threshold(
             {"from": configured, "to": _CODEX_GPT55_COMPACTION_THRESHOLD},
         )
     return configured, source, None
-
-
-def effective_context_length(
-    raw_context_length: int, model: str | None, provider: str | None,
-) -> tuple[int, int | None, str]:
-    cap = _codex_oauth_context_cap(model, provider)
-    if cap is not None and raw_context_length > cap:
-        return cap, cap, "codex_oauth_context_cap"
-    return raw_context_length, None, ""
 
 
 def assembly_token_cap(
