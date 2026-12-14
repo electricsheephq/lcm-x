@@ -1418,3 +1418,19 @@ def test_r5_reconcile_metadata_change_does_not_rewrite_prepared_rows(
     assert engine._message_replay_identity(changed[index]) != (
         engine._message_replay_identity(before[index], stored_row=True)
     )
+
+
+@pytest.mark.parametrize("size", [1999, 2000, 2509, 4096, 4097])
+def test_contribution_prep_scan_preserves_tail(engine, provider, _isolated, size):
+    rows = _view((size + 1) // 2)[1:][:size]
+    engine._store.append_batch("S", rows, conversation_id="conv")
+    engine.last_prompt_tokens = engine.threshold_tokens
+    engine._prepare_leaves_after_turn(rows)
+    assert _isolated.wait_idle(10)
+    chain = leaf_prep.ready_chain(engine._store.db_path, "conv", 0)
+    assert bool(chain) == (size <= 4096)
+    assert all(max(leaf.covered_store_ids) <= size - 2 for leaf in chain)
+    assert _frontier(engine) == 0
+    assert _isolated.counters["failed"] == 0
+    if size > 4096:
+        assert not provider.calls

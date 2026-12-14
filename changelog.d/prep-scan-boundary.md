@@ -1,0 +1,1 @@
+- Fix: Background leaf preparation can read up to 4,096 outstanding rows. A longer backlog still skips preparation to protect the recent tail.
