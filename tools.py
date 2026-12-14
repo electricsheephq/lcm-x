@@ -5695,8 +5695,9 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
 
     # -- Retry capped FTS once within the request deadline if the semantic arms
     # returned no hits (#265). With exact reruns enabled, identifier and quoted
-    # queries can also retry with semantic hits in hand. Proactive recall opts
-    # out of that extension so it keeps the original per-turn behavior.
+    # queries can also retry with semantic hits in hand. Per-turn recall (proactive
+    # recall and the pre-answer evidence hook) opts out of that extension so it
+    # keeps the original per-turn behavior.
     fts_rerun = (
         fts_capped_expiry
         and not arm_hits.get("summary")
