@@ -62,7 +62,7 @@ _PER_CONVERSATION = 16
 _PER_PROCESS = 64
 _MERGES_PER_CONVERSATION = 4
 _MERGE_CONVERSATIONS_PER_PROCESS = 64
-_SCAN_LIMIT = 2000
+_SCAN_LIMIT = 4096
 _MIN_FOREGROUND_SLOTS = 2
 _TURN_MARK_MAX_SECONDS = 3600
 _ROW_COLUMNS = (
@@ -834,9 +834,9 @@ class _LeafPrep:
             job.conversation_id,
             job.frontier,
             None,
-            _SCAN_LIMIT,
+            _SCAN_LIMIT + 1,  # distinguish a complete scan at the cap from a truncated prefix
         )
-        if len(raw) >= _SCAN_LIMIT:
+        if len(raw) > _SCAN_LIMIT:
             return  # the newest rows (the fresh tail) were not read
         rows = [row for raw_row in raw if not is_known_head_copy(conn, row := _decode_row(raw_row))]
         following = {  # the next stored row, tail included: what the host could merge a chunk end with
