@@ -12,6 +12,11 @@ on:
         required: false
         default: all
         type: string
+      one_process:
+        description: Run each host's whole suite as one process instead of four shards
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -57,17 +62,21 @@ jobs:
     needs: hosts
     runs-on: ubuntu-latest
     # One serial run of the whole suite takes about 5.2 hours, so a quarter shard
-    # needs about 80 minutes; 240 leaves three times that and stays under
-    # GitHub's 360-minute job limit.
-    timeout-minutes: 240
+    # needs about 80 minutes; 240 leaves three times that. The one-process run
+    # gets 355, just under GitHub's 360-minute job limit.
+    timeout-minutes: ${{ inputs.one_process && 355 || 240 }}
     strategy:
       fail-fast: false
       matrix:
         host: ${{ fromJSON(needs.hosts.outputs.matrix).host }}
-        shard: [1, 2, 3, 4]
+        # Shards are the default. one_process keeps a deliberate single-process run
+        # per host (shard 0, #2639): only it shows a test leaking state into a later
+        # test that lands in another shard (#2636).
+        shard: ${{ fromJSON(inputs.one_process && '[0]' || '[1, 2, 3, 4]') }}
     env:
       HOST: ${{ matrix.host }}
       SHARD: ${{ matrix.shard }}
+      PART: ${{ matrix.shard == 0 && 'all' || format('shard-{0}', matrix.shard) }}
       HERMES_DISABLE_LAZY_INSTALLS: "1"
       PYTHONDONTWRITEBYTECODE: "1"
     steps:
@@ -123,32 +132,34 @@ jobs:
           "$LCM_REAL_HERMES_PYTHON" -c "import sqlite3; print('sqlite', sqlite3.sqlite_version)"
 
       - name: Collect deterministic test shards with the host Python
+        if: matrix.shard != 0
         shell: bash
         env:
           PYTEST_SHARD_DIR: ${{ runner.temp }}/pytest-shards
           PYTEST_SHARD_FINGERPRINT: ${{ runner.temp }}/host-suite-out/suite-${{ matrix.host }}-shard-${{ matrix.shard }}.collection
         run: |
           mkdir -p "$HERMES_HOME" "$OUT"
-          # 8192: one process runs a quarter of the suite; at 1024 a whole-suite
-          # run died on "Too many open files".
+          # 8192: a whole-suite run died on "Too many open files" at 1024.
           ulimit -n 8192
           # The collector's own folder goes first: Hermes ships a scripts/ tree too.
           PYTHONPATH="$GITHUB_WORKSPACE/scripts/ci:$PYTHONPATH" "$LCM_REAL_HERMES_PYTHON" -m pytest tests \
             --collect-only -q -p no:xdist -p no:cacheprovider -p collect_test_shards
-          cp "$PYTEST_SHARD_DIR/shard-$SHARD.txt" "$OUT/suite-$HOST-shard-$SHARD.ids"
+          cp "$PYTEST_SHARD_DIR/shard-$SHARD.txt" "$OUT/suite-$HOST-$PART.ids"
 
-      - name: Run this shard with the host Python
+      - name: Run this shard, or the whole suite, with the host Python
         shell: bash
         run: |
+          mkdir -p "$HERMES_HOME" "$OUT"
           ulimit -n 8192
-          "$LCM_REAL_HERMES_PYTHON" -m pytest @"$OUT/suite-$HOST-shard-$SHARD.ids" -q -p no:xdist -p no:cacheprovider -ra \
-            --junitxml="$OUT/suite-$HOST-shard-$SHARD.xml" 2>&1 | tee "$OUT/suite-$HOST-shard-$SHARD.log"
+          if [ "$SHARD" = 0 ]; then target=tests; else target="@$OUT/suite-$HOST-$PART.ids"; fi
+          "$LCM_REAL_HERMES_PYTHON" -m pytest "$target" -q -p no:xdist -p no:cacheprovider -ra \
+            --junitxml="$OUT/suite-$HOST-$PART.xml" 2>&1 | tee "$OUT/suite-$HOST-$PART.log"
 
       - name: Record tested identities and pytest summary
         if: always()
         run: |
           {
-            echo "### Full host suite: $HOST, shard $SHARD/4"
+            echo "### Full host suite: $HOST, $PART"
             echo "Product SHA: $(git rev-parse HEAD)"
             echo "Host SHA: ${LCM_REAL_HERMES_SHA:-not prepared}"
           } >> "$GITHUB_STEP_SUMMARY"
@@ -157,7 +168,7 @@ jobs:
           import re
           from pathlib import Path
 
-          log = Path(os.environ["OUT"]) / f"suite-{os.environ['HOST']}-shard-{os.environ['SHARD']}.log"
+          log = Path(os.environ["OUT"]) / f"suite-{os.environ['HOST']}-{os.environ['PART']}.log"
           lines = log.read_text(errors="replace").splitlines() if log.exists() else []
           summaries = [line for line in lines if re.search(r"\b\d+ (?:passed|failed|skipped|error|errors|deselected|xfailed|xpassed)\b.*\bin \d", line)]
           with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as summary:
@@ -168,7 +179,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: host-suite-${{ matrix.host }}-shard-${{ matrix.shard }}
+          name: host-suite-${{ matrix.host }}-${{ env.PART }}
           path: ${{ runner.temp }}/host-suite-out/
           if-no-files-found: warn
 
@@ -189,21 +200,22 @@ jobs:
       - name: Download shard results
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          pattern: host-suite-*-shard-*
+          pattern: host-suite-*
           path: ${{ runner.temp }}/results
 
       - name: Write the per-host and cross-host report
         if: always()
         env:
           HOSTS_MATRIX: ${{ needs.hosts.outputs.matrix }}
+          SHARDS: ${{ inputs.one_process && '0' || '4' }}
         run: |
-          python scripts/ci/host_suite_report.py --results "$RUNNER_TEMP/results" --shards 4 \
+          python scripts/ci/host_suite_report.py --results "$RUNNER_TEMP/results" --shards "$SHARDS" \
             --hosts "$(jq -r '.host | join(",")' <<<"$HOSTS_MATRIX")" --out host-suite-report.md
 
       - name: Upload the report
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: host-suite-report
+          name: report-host-suite
           path: host-suite-report.md
           if-no-files-found: warn
