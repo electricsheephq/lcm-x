@@ -31,7 +31,7 @@ _PROBE = textwrap.dedent('''
     text = "\\n".join(f"line {i}: value {i * 37 % 1009} checked" for i in range(4_000))
     results = {
         "plain text": text,
-        "command": json.dumps({"output": text, "exit_code": 0, "error": None}),
+        "command": json.dumps({"output": text + "\\n", "exit_code": 0, "error": None}),
         "failed command": json.dumps({"output": text + "\\nFAILED", "exit_code": 1, "error": "1 failed", "files": ["a"]}),
         "command with one long line": json.dumps({"output": "x7 " * 40_000, "exit_code": 0}),
         "code": json.dumps({"status": "success", "output": text, "exit_code": 0, "tool_calls_made": 0,

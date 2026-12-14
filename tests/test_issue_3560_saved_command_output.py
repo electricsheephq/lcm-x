@@ -47,9 +47,11 @@ def _saved(home, output=OUTPUT, *, trail="", newline="\n", path=None):
     (OUTPUT, "", "\n"),
     (OUTPUT, TRAIL, "\n"),
     (OUTPUT, "", "\r\n"),
+    (OUTPUT + "\n\n", TRAIL, "\n"),
     ("a log that quotes the line:\n[... 12 chars elided ...]\nnext\n" + OUTPUT, "", "\n"),
     (OUTPUT + "\n[... 1,234 chars elided ...]\nend of the log", "", "\n"),
-], ids=["command", "more fields behind the output", "Windows file", "quoted at the start", "quoted at the end"])
+], ids=["command", "more fields behind the output", "Windows file", "line breaks at the end", "quoted at the start",
+        "quoted at the end"])
 def test_the_full_output_is_recovered(tmp_path, output, trail, newline):
     _, full, note = _saved(tmp_path, output, trail=trail, newline=newline)
     assert recover_hermes_persisted_output(note, hermes_home=tmp_path) == full
@@ -71,9 +73,9 @@ def test_a_file_that_the_note_does_not_show_is_refused(tmp_path, change):
     assert recover_hermes_persisted_output(note, hermes_home=tmp_path) is None
 
 
-@pytest.mark.parametrize("lead", ["", LEAD.replace('"exit_code": 1,\n ', "")], ids=["plain text", "no exit code"])
-def test_a_quoted_gap_line_in_any_other_note_is_text(tmp_path, lead):
-    """Only a result with an exit code is shown with a gap. Every other note shows the start of the file as it is."""
+@pytest.mark.parametrize("lead", ["", LEAD], ids=["plain text", "a copied command log"])
+def test_a_quoted_gap_line_in_a_note_without_a_gap_is_text(tmp_path, lead):
+    """Every other result is shown by its start only. Such a line then stands in the file as it stands in the note."""
     path, quoted = tmp_path / "cache" / "spillover" / "call_1.txt", "\n[... 27 chars elided ...]\n"
     path.parent.mkdir(parents=True)
     full = f"{lead}a report{quoted}its next line\n" + "more\n" * 5_000
