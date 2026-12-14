@@ -396,7 +396,6 @@ def test_hermes_1_0_store_path_resolvers_copies_and_read_only_connection(monkeyp
     row = dict(live, message_uid="other-uid")  # the batch row differs from its live dict, as in the other-active control
     assert persistence._db_flush_write(ag, [row], [live], [live]) is marker
     compression._commit_compaction(ag, [live])
-    monkeypatch.setenv("HERMES_HOME", str(tmp_path))  # the end-of-phase sweep reads the cell home, as before
     events = [json.loads(x) for x in (tmp_path / "p8-events.jsonl").read_text().splitlines()]
     flush = next(e for e in events if e["event"] == "flush_resolve")
     assert flush["uid"] == hashlib.sha256(b"fixture-uid").hexdigest() and flush["lcm"] is True

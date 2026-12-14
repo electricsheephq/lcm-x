@@ -405,7 +405,7 @@ def child_reply(t: int) -> str:
 def install_p8(cell_dir, phase, faults, fired, fire, cur, checkpoint=None):
     """Read-only, fail-open audit of the host's own resolution and commit seams (R1)."""
     state = {"supported": False, "notes": [], "duplicates": []}
-    pinned, emitted, local = {}, set(), threading.local()
+    pinned, emitted, local, seen_db = {}, set(), threading.local(), {}
     enabled = os.environ.get("LCM_RELIABILITY_P8") != "off"
 
     def safe(fn, *args):
@@ -438,7 +438,9 @@ def install_p8(cell_dir, phase, faults, fired, fire, cur, checkpoint=None):
 
     def end_sweep():
         if state["supported"]:
-            with sqlite3.connect(f"file:{Path(os.environ['HERMES_HOME']) / 'state.db'}?mode=ro", uri=True) as conn:
+            # The database host_db last read for the agent, so both sweeps audit the one the agent writes.
+            path = seen_db["path"] if "path" in seen_db else Path(os.environ["HERMES_HOME"]) / "state.db"
+            with sqlite3.connect(f"file:{path}?mode=ro", uri=True) as conn:
                 state["duplicates"] = sweep(conn)
         return state
 
@@ -480,7 +482,8 @@ def install_p8(cell_dir, phase, faults, fired, fire, cur, checkpoint=None):
             return
         scope = getattr(getattr(sdb, "_store", None), "scope", None)
         home = Path(scope.profile_dir) if scope is not None else Path(os.environ["HERMES_HOME"])
-        conn = sqlite3.connect(f"file:{home / 'state.db'}?mode=ro", uri=True)
+        seen_db["path"] = home / "state.db"
+        conn = sqlite3.connect(f"file:{seen_db['path']}?mode=ro", uri=True)
         conn.row_factory = sqlite3.Row
         try:
             yield conn
