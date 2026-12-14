@@ -5781,18 +5781,15 @@ class LCMEngine(
             ):
                 compressor = state.get("_host_fallback_compressor")
                 fallback_session_id = state.get("_host_fallback_session_id", "") or previous_session_id
-                on_session_end = getattr(compressor, "on_session_end", None)
-                if callable(on_session_end) and fallback_session_id:
+                if fallback_session_id:
                     try:
-                        on_session_end(fallback_session_id, [])
+                        compressor.on_session_end(fallback_session_id, [])
                     except Exception:
                         logger.debug("LCM host fallback compressor session-start reset failed", exc_info=True)
-                on_session_reset = getattr(compressor, "on_session_reset", None)
-                if callable(on_session_reset):
-                    try:
-                        on_session_reset()
-                    except Exception:
-                        logger.debug("LCM host fallback compressor reset failed", exc_info=True)
+                try:
+                    compressor.on_session_reset()
+                except Exception:
+                    logger.debug("LCM host fallback compressor reset failed", exc_info=True)
                 self._clear_host_fallback_state(state)
         if (
             boundary_reason == "compression"
@@ -6962,12 +6959,10 @@ class LCMEngine(
         for state in self._host_fallback_states():
             if state.get("_host_fallback_compressor") is not None:
                 compressor = state.get("_host_fallback_compressor")
-                on_session_reset = getattr(compressor, "on_session_reset", None)
-                if callable(on_session_reset):
-                    try:
-                        on_session_reset()
-                    except Exception:
-                        logger.debug("LCM host fallback compressor reset failed", exc_info=True)
+                try:
+                    compressor.on_session_reset()
+                except Exception:
+                    logger.debug("LCM host fallback compressor reset failed", exc_info=True)
                 self._clear_host_fallback_state(state)
         self._pending_reset_session_id = self._session_id
         self._pending_reset_conversation_id = self._conversation_id

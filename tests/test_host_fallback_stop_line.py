@@ -152,3 +152,25 @@ def test_concurrent_host_wait_stays_on_its_own_thread(tmp_path, monkeypatch, cap
     assert float(lines[child_thread["id"]].group(9)) == pytest.approx(0.4, abs=0.2)
     assert lines[threading.get_ident()].group(8) is None, "the foreground line must not carry the child's host wait"
     eng.shutdown()
+
+
+def test_fallback_compressor_disposal_calls_host_methods_without_probing_them(caplog):
+    """#3586: every supported host's ContextCompressor has on_session_end and on_session_reset; a stub without them
+    is logged at debug, never raised."""
+    from hermes_lcm.bypass import BypassMixin
+
+    calls = []
+
+    class Host:
+        def on_session_end(self, session_id, messages):
+            calls.append(("end", session_id, messages))
+
+        def on_session_reset(self):
+            calls.append(("reset",))
+
+    BypassMixin._dispose_host_fallback_compressor(Host(), "s1")
+    BypassMixin._dispose_host_fallback_compressor(Host(), "")
+    assert calls == [("end", "s1", []), ("reset",), ("reset",)]
+    with caplog.at_level(logging.DEBUG, logger="hermes_lcm.bypass"):
+        BypassMixin._dispose_host_fallback_compressor(object(), "s1")
+    assert "session-end reset failed" in caplog.text and "fallback compressor reset failed" in caplog.text
