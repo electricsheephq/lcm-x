@@ -5,11 +5,12 @@ from copy import deepcopy
 
 import pytest
 
-from hermes_lcm import ingest_persisted
+from hermes_lcm import host_uid_emit, ingest_persisted
 from hermes_lcm.config import LCMConfig
 from hermes_lcm.engine import LCMEngine
 from hermes_lcm.externalize import extract_externalized_ref, load_externalized_payload
 from hermes_lcm.ingest_protection import recover_hermes_persisted_output
+from tests import test_issue_1674_known_ids as known_ids
 from tests import test_issue_2539_child_marker_compare as child_end
 from tests.invariants import test_issue_2539_offcurrent_marker_end as older_end
 from tests.test_issue_1931_delegate_children import host  # noqa: F401
@@ -160,6 +161,15 @@ def test_the_end_of_an_older_session_keeps_the_last_reply(engines, monkeypatch, 
 def test_a_delegated_child_stores_the_result_once(host, monkeypatch, tmp_path, grows):  # noqa: F811
     monkeypatch.setattr(child_end, "_write_output", lambda path: _saved(tmp_path, path=path)[2])
     child_end.test_three_handovers_and_child_end_store_once(host, "spillover", grows)
+
+
+@pytest.mark.parametrize("changed", [False, True], ids=["same", "changed"])
+def test_a_result_sent_again_behind_a_new_message_is_stored_once(tmp_path, monkeypatch, changed):
+    """#1674's scenario with the note's current form: the message id names the stored row, and Hermes' file holds its text."""
+    monkeypatch.delenv("LCM_HOST_MESSAGE_UID", raising=False)
+    monkeypatch.setattr(host_uid_emit, "_host_uid_capability", True)
+    monkeypatch.setattr(known_ids, "_in_hermes_file", lambda path, text: _saved(path, text)[2])
+    known_ids.test_a_large_result_that_is_stored_in_a_file(tmp_path, True, changed)
 
 
 @pytest.mark.parametrize("stamped", [True, False], ids=["message times", "no message times"])
