@@ -276,25 +276,30 @@ if hasattr(os, "register_at_fork"):
     os.register_at_fork(after_in_child=_forget_inherited_store_locks)
 
 
-def _lock_handles(locks: _StoreLocks, kind: int, *, for_process: bool = False) -> None:
-    """Set or lift a lock through every handle that this process has of these files. SQLite's own handles are among them.
+def _lock_handles(locks: _StoreLocks, kind: int) -> None:
+    """Set or lift our lock on every handle that this process has of these files. SQLite's own handles are among them.
 
-    It belongs to the open handle and ends with it, or ``for_process``, like SQLite's own, to the process.
+    The lock belongs to the open handle and ends with it. SQLite's own locks belong to the process; nothing here changes
+    them.
     """
     for handle in range(8192):  # they are given out lowest first, and Hermes allows itself 4,096 open files
         try:
+            os.get_inheritable(handle)  # fails for a number that is not open; os.fstat would let other threads run each time
             file = os.fstat(handle)
-            place = locks.get((file.st_dev, file.st_ino))
-            if place is None:
-                continue
-            # F_OFD_SETLK by number: the standalone Python that Hermes installs has no name for it.
-            if sys.platform == "darwin":
-                command, record = 90, struct.pack("qqihh", *place, 0, kind, 0)
-            else:
-                command, record = 37, struct.pack("hhqqi4x", kind, 0, *place, 0)
-            fcntl.fcntl(handle, fcntl.F_SETLK if for_process else command, record)
+        except OSError:  # not open, or not a file of ours
+            continue
+        place = locks.get((file.st_dev, file.st_ino))
+        if place is None:
+            continue
+        # F_OFD_SETLK by number: the standalone Python that Hermes installs has no name for it.
+        if sys.platform == "darwin":
+            command, record = 90, struct.pack("qqihh", *place, 0, kind, 0)
+        else:
+            command, record = 37, struct.pack("hhqqi4x", kind, 0, *place, 0)
+        try:
+            fcntl.fcntl(handle, command, record)
         except OSError as exc:
-            if exc.errno != errno.EBADF:  # not open, closed in the meantime, or open for writing only
+            if exc.errno != errno.EBADF:  # closed in the meantime, or open for writing only
                 raise
 
 
@@ -334,11 +339,6 @@ def release_store_locks(locks: _StoreLocks) -> None:
         last = {file: place for file, place in locks.items()
                 if file not in _inherited_files and not any(file in other for other in _store_locks)}
         if last:
-            with suppress(OSError):
-                # First give SQLite its own lock back. Other code may have dropped it, and the connection is still open.
-                # Only with ours in place: then nobody has the file for itself, so this never weakens a lock.
-                _lock_handles(last, fcntl.F_RDLCK)
-                _lock_handles(last, fcntl.F_RDLCK, for_process=True)
             with suppress(OSError):
                 _lock_handles(last, fcntl.F_UNLCK)
         locks.clear()

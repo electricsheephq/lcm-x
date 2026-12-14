@@ -135,12 +135,13 @@ SQLite does not notice. If a second process writes to the same store, such as a
 gateway next to Desktop, a terminal chat or a backfill, the store can be damaged
 (#3534).
 
-From LCM-X v0.32.1 on, LCM-X also holds the two long-lived ones of these locks
-itself, in a way that such a read cannot take away (Linux and macOS). Another
-program then no longer deletes the log that is in use, which is how a store
-usually got damaged. The short locks of a write or a search that is just running
-can still be lost, and a Hermes process with an older LCM-X has no protection at
-all. So restart every Hermes process after the update, and keep to these rules:
+While an agent has the store open, LCM-X also holds the two long-lived ones of
+these locks itself, in a way that such a read cannot take away (Linux and macOS).
+Another program then no longer deletes the log that is in use, which is how a
+store usually got damaged. The short locks of a write or a search that is just
+running can still be lost, a short moment remains while the last agent on a
+store closes, and a Hermes process with an older LCM-X has no protection at all.
+So restart every Hermes process after an update, and keep to these rules:
 
 - **Your own scripts and plugins:** do not open, copy, hash or zip these files in
   a process that has the store open. A separate program such as `cp` does not

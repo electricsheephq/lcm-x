@@ -174,20 +174,30 @@ def test_a_close_that_fails_halfway_counts_once(tmp_path):
     assert _free(path) == BOTH
 
 
-def test_the_engine_holds_them_until_it_ends(tmp_path, monkeypatch):
-    path = tmp_path / "lcm.db"
-    engine = LCMEngine(config=LCMConfig(database_path=str(path)), hermes_home=str(tmp_path))
-    engine.on_session_start("s", platform="cli", context_length=200_000)
+@pytest.mark.parametrize("change", ["the end", "another profile"])
+def test_the_engine_holds_them_until_its_last_connection_closes(tmp_path, monkeypatch, change):
+    homes = [tmp_path / "one", tmp_path / "two"]
+    for home in homes:
+        home.mkdir()
+    path = homes[0] / "lcm.db"
+    engine = LCMEngine(config=LCMConfig(), hermes_home=str(homes[0]))
+    engine.on_session_start("s", platform="cli", context_length=200_000, hermes_home=str(homes[0]))
     engine.ingest([{"role": "user", "content": "hello"}])
     _read_directly(path)
     assert _free(path) == NONE
     seen = []
-    for store in (engine._dag, engine._lifecycle):  # they close after the message store
+    for store in (engine._dag, engine._lifecycle):  # they close before the message store
         close = store.close
         monkeypatch.setattr(store, "close", lambda close=close: (seen.append(_free(path)), close()))
+    if change == "another profile":
+        engine.on_session_start("t", platform="cli", context_length=200_000, hermes_home=str(homes[1]))
+        engine.ingest([{"role": "user", "content": "hello"}])
+        _read_directly(homes[1] / "lcm.db")
+        assert _free(homes[1] / "lcm.db") == NONE
+    assert (seen, _free(path)) == (([NONE, NONE], BOTH) if change == "another profile" else ([], NONE))
     engine.shutdown()
     assert seen == [NONE, NONE]
-    assert _free(path) == BOTH
+    assert [_free(home / "lcm.db") for home in homes if (home / "lcm.db").exists()] in ([BOTH], [BOTH, BOTH])
 
 
 def test_a_recall_does_not_give_them_back(tmp_path, monkeypatch):
@@ -256,17 +266,6 @@ def test_it_works_when_the_process_can_open_no_more_files(tmp_path):
                 os.close(handle)
         closed[name] = sorted(os.listdir(tmp_path / name))
     assert closed["with"] == closed["without"]
-
-
-def test_the_connection_is_never_without_a_lock(tmp_path):
-    """``close`` gives the extra locks back before SQLite closes. A direct read has dropped SQLite's own before that."""
-    path = tmp_path / "lcm.db"
-    store = _open(path)
-    _read_directly(path)
-    bootstrap.release_store_locks(store._file_locks)
-    assert _free(path) == NONE
-    store.close()
-    assert _free(path) == BOTH
 
 
 def test_another_connection_keeps_its_locks_when_the_engine_closes(tmp_path):
@@ -342,6 +341,37 @@ def test_a_handle_that_takes_no_lock_is_left_out(tmp_path):
     os.close(foreign)  # this drops SQLite's own locks, like any other close
     assert _free(path) == NONE
     store.close()
+
+
+def test_the_search_stops_other_threads_only_for_open_handles(tmp_path, monkeypatch):
+    """``os.fstat`` gives up the interpreter lock, and beside busy threads it can take long to get it back."""
+    asked, fstat = [], os.fstat
+    store = MessageStore(tmp_path / "lcm.db")
+    monkeypatch.setattr(bootstrap.os, "fstat", lambda handle: (asked.append(handle), fstat(handle))[1])
+    store.hold_locks()
+    monkeypatch.undo()
+    assert len(store._file_locks) == 2 and len(asked) <= _open_files()
+    store.close()
+
+
+def test_a_foreign_handle_that_cannot_be_asked_does_not_matter(tmp_path, monkeypatch):
+    """For example a file on a network folder that is gone."""
+    path = tmp_path / "lcm.db"
+    foreign, fstat = os.open(os.devnull, os.O_RDONLY), os.fstat
+
+    def ask(handle):
+        if handle == foreign:
+            raise OSError(errno.ESTALE, "Stale file handle")
+        return fstat(handle)
+
+    monkeypatch.setattr(bootstrap.os, "fstat", ask)
+    store = _open(path)
+    _read_directly(path)
+    assert _free(path) == NONE
+    store.close()
+    monkeypatch.undo()
+    assert _free(path) == BOTH
+    os.close(foreign)
 
 
 def _at_lock(monkeypatch, action):
