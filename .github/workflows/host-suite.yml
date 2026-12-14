@@ -81,7 +81,12 @@ jobs:
       PYTHONDONTWRITEBYTECODE: "1"
     steps:
       - name: Name the shard's result folder
-        run: echo "OUT=$RUNNER_TEMP/host-suite-out" >> "$GITHUB_ENV"
+        # The attempt marker means the upload below always has a file, so it always replaces the
+        # earlier attempt's artifact; a re-run that dies before its tests then reads as incomplete.
+        run: |
+          echo "OUT=$RUNNER_TEMP/host-suite-out" >> "$GITHUB_ENV"
+          mkdir -p "$RUNNER_TEMP/host-suite-out"
+          echo "$GITHUB_RUN_ATTEMPT" > "$RUNNER_TEMP/host-suite-out/suite-$HOST-$PART.attempt"
 
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
@@ -200,7 +205,8 @@ jobs:
           name: host-suite-${{ matrix.host }}-${{ env.PART }}
           path: ${{ runner.temp }}/host-suite-out/
           if-no-files-found: warn
-          # A re-run job replaces the artifact its earlier attempt uploaded under the same name.
+          # A re-run job replaces the artifact its earlier attempt uploaded under the same name
+          # (the attempt marker from the first step makes sure there is always a file).
           overwrite: true
 
   report:

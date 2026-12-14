@@ -137,6 +137,18 @@ def test_unreadable_fingerprint_marks_only_that_host_incomplete(tmp_path, monkey
     assert "fine | 2 | 0 | 0 | 0 | 2 / 2 | clean" in text
 
 
+def test_attempt_marker_alone_marks_the_part_incomplete(tmp_path, monkeypatch):
+    # A re-run that dies before its tests uploads only the attempt marker; that replaces the earlier
+    # attempt's artifact, and the part must then read as missing, not as the old results.
+    results = tmp_path / "results"
+    folder = results / "host-suite-h-shard-1"
+    folder.mkdir(parents=True)
+    (folder / "suite-h-shard-1.attempt").write_text("2\n")
+    shard(results, "h", 2, {"test_c": "passed", "test_d": "passed"})
+    code, text = run(tmp_path, "h", monkeypatch)
+    assert code == 1 and "INCOMPLETE: shard 1: no exit status, JUnit file, id list, fingerprint" in text
+
+
 def test_id_lists_short_of_the_declared_total(tmp_path, monkeypatch):
     results = tmp_path / "results"
     shard(results, "h", 1, {"test_a": "passed", "test_b": "passed"}, fingerprint="5 abc")
