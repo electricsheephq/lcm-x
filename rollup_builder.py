@@ -400,18 +400,23 @@ def _mark_failed(
     kind: str,
     period: date | None,
 ) -> None:
+    recorded = None
     if token is not None:
         try:
             # Generation-guarded: a superseded builder's late exception must not
             # flip a newer ready/stale row to failed (maintainer #387 blocker 2).
-            store.mark_failed(token, f"{type(exc).__name__}: {exc}")
+            recorded = store.mark_failed(token, f"{type(exc).__name__}: {exc}")
         except Exception:
             logger.debug("LCM temporal rollup failure state could not be persisted", exc_info=True)
     rollup = f", rollup {token.rollup_id}" if token is not None else ""
-    logger.warning(
-        "LCM temporal rollup build failed for %s %s (%s%s)",
-        kind, period if period is not None else "unknown", type(exc).__name__, rollup,
-    )
+    details = (kind, period if period is not None else "unknown", type(exc).__name__, rollup)
+    if recorded is False:
+        logger.debug(
+            "LCM temporal rollup build failure was not recorded for %s %s (%s%s)",
+            *details, exc_info=True,
+        )
+        return
+    logger.warning("LCM temporal rollup build failed for %s %s (%s%s)", *details)
     logger.debug("LCM temporal rollup build failed", exc_info=True)
 
 
