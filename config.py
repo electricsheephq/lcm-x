@@ -998,8 +998,10 @@ def effective_embedding_model(provider: str, configured_model: str) -> str:
 
 def companion_enable_command() -> str:
     """Match install.sh's explicit root/profile target, including profile-shaped homes."""
-    # The profile of this chat first: one gateway can serve several. Hermes too strips the value and expands variables.
-    raw = str(lcm_env_get("HERMES_HOME") or "").strip()
+    # A routed chat names its own profile: one gateway can serve several (Hermes too strips and expands the value).
+    # Without routing, Hermes' own resolver knows the home in use, a bound profile before the launch variable.
+    env = lcm_env()  # a routed chat's view is read-only; the process environment is not
+    raw = str(env.get("HERMES_HOME") or "").strip() if isinstance(env, MappingProxyType) else ""
     home = Path(os.path.expandvars(raw)).expanduser() if raw else resolve_hermes_home()
     profile = lcm_env_get("HERMES_PROFILE") or "default"
     if home.parent.name == "profiles":

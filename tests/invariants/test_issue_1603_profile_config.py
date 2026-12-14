@@ -636,16 +636,17 @@ def test_stamped_scope_enable_command_names_the_profile_of_the_chat(host, schedu
     assert str(home) in printed and str(home.parent / "launch") not in printed
 
 
-@pytest.mark.parametrize("value", ["  {home}  ", "$LCM_TEST_HOME_ROOT/B"])
-def test_enable_command_reads_the_home_as_hermes_does(host, scheduled_profiles, monkeypatch, value):
-    """Spaces around the value and an unexpanded variable (#3398)."""
+def test_enable_command_without_routing_names_the_home_hermes_uses(host, scheduled_profiles, monkeypatch):
+    """Without routing, a profile bound in Hermes wins over the launch variable, as Hermes' own resolver says."""
     module, _, home, _ = scheduled_profiles
     config = importlib.import_module(module.__name__ + ".config")
     host.routed = False
-    monkeypatch.setenv("LCM_TEST_HOME_ROOT", str(home.parent))
-    monkeypatch.setenv("HERMES_HOME", value.format(home=home))
-    printed = config.companion_enable_command()
-    assert str(home) in printed and "$LCM_TEST_HOME_ROOT" not in printed and f"  {home}" not in printed
+    launch = home.parent / "launch"
+    monkeypatch.setenv("HERMES_HOME", str(launch))
+    with host.bind(home):
+        printed = config.companion_enable_command()
+    assert str(home) in printed and str(launch) not in printed
+    assert str(launch) in config.companion_enable_command()
 
 
 def test_stamped_scope_yaml_keys_use_bound_home(host, scheduled_profiles):
