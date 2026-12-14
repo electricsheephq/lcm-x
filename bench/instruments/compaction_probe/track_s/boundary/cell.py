@@ -468,6 +468,15 @@ def _replay_result(cells, shape):
     return result
 
 
+def _check_local_day_fields(field_names):
+    for name in field_names:
+        # display-only: summary stamps, coverage line and date audit; no day boundary reads it; RM 2026-12-09
+        if name == "summary_time_zone":
+            continue
+        if re.search(r"(?:^|_)(?:time_?zone|tz)(?:_|$)", name):
+            raise RuntimeError(f"Local-day config field {name!r} exists; arm S needs a design decision")
+
+
 def _offline_report(scratch, seed):
     _load_checkout()
     from hermes_lcm import recent, rollup_builder, store
@@ -478,15 +487,19 @@ def _offline_report(scratch, seed):
     from tests.behaviour.voyage_stub import VoyageStub
     from tests.harness import ScriptedSummarizer, engine_context, host_call, pin_char_counter
 
-    for name in LCMConfig.__dataclass_fields__:
-        if re.search(r"(?:^|_)(?:time_?zone|tz)(?:_|$)", name):
-            raise RuntimeError(f"Local-day config field {name!r} exists; arm S needs a design decision")
+    _check_local_day_fields(LCMConfig.__dataclass_fields__)
     cells, builds = [], []
     with MonkeyPatch.context() as patch:
         patch.setenv("HERMES_HOME", str(scratch / "host"))
         with patch.context() as setting:
             setting.setenv("LCM_TEMPORAL_ROLLUPS_ENABLED", "false")
-            rollups_off = LCMConfig.from_env().temporal_rollups_enabled
+            env_config = LCMConfig.from_env()
+            rollups_off = env_config.temporal_rollups_enabled
+        summary_settings = {
+            "time_zone": env_config.summary_time_zone,
+            "input_stamps": env_config.summary_input_stamps,
+            "coverage_line": env_config.summary_coverage_line,
+        }
         pin_char_counter(patch)
         clock = FixtureClock()
         patch.setattr(store, "time", SimpleNamespace(time=clock.now, perf_counter=perf_counter))
@@ -508,6 +521,9 @@ def _offline_report(scratch, seed):
                     summary_prefix_target_tokens=187 if fixture["store"] == "BKK" else 75,
                     l3_truncate_tokens=24,
                     large_output_externalization_enabled=False, temporal_rollups_enabled=True,
+                    summary_time_zone=summary_settings["time_zone"],
+                    summary_input_stamps=summary_settings["input_stamps"],
+                    summary_coverage_line=summary_settings["coverage_line"],
                     embeddings_enabled=compacted, embedding_provider="voyage", embedding_model="voyage-4-lite",
                 ) as engine:
                     if compacted:
@@ -519,7 +535,7 @@ def _offline_report(scratch, seed):
                                        roles=roles, summaries=summaries))
                     cells.extend(_arms(engine, fixture, level, rows, summaries, rollups_off, patch))
     result = pass_rule(cells)
-    return dict(result, seed=seed, builds=builds, cells=cells,
+    return dict(result, seed=seed, summary_settings=summary_settings, builds=builds, cells=cells,
                 replay={shape: _replay_result(cells, shape) for shape in ("timed", "untimed")})
 
 
@@ -556,6 +572,13 @@ def _tool_label(cell):
 def _markdown(report):
     verdict, *details = _verdict_lines(report)
     lines = ["# Track S day-boundary cell", "", f"**{verdict}**", "", *details, ""]
+    settings = report["summary_settings"]
+    lines += [
+        f"Summary settings · time_zone={settings['time_zone']}, "
+        f"input_stamps={str(settings['input_stamps']).lower()}, "
+        f"coverage_line={str(settings['coverage_line']).lower()}",
+        "",
+    ]
     for tool in TOOLS:
         groups = {
             (cell["store"], cell["shape"], cell["level"], cell["rollups"]): cell

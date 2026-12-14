@@ -18,6 +18,7 @@ from .escalation import (
 )
 from .maintenance import backup_database
 from .message_content import canonical_text
+from .summary_stamps import warn_summary_annotation, with_coverage_line
 from .tokens import count_messages_tokens, count_tokens
 from .vector_store import VectorStore
 
@@ -128,6 +129,7 @@ def _groups(conn, scan: dict[str, Any]) -> tuple[dict[int, tuple], list[list[int
 def _summarise_group(engine, rows, group, result, spend_guard) -> tuple[dict[int, tuple[str, int, int, int | None, str]], str]:
     """New (text, tokens, level, source tokens, model) per node, leaves first and each ancestor from its repaired children."""
     cfg, new = engine._config, {}
+    version = getattr(cfg, "summary_prompt_version", 1)
     for node_id in group:
         depth, source_ids, source_type = rows[node_id][2], json.loads(rows[node_id][5] or "[]"), rows[node_id][6]
         if source_type == "messages":
@@ -153,7 +155,8 @@ def _summarise_group(engine, rows, group, result, spend_guard) -> tuple[dict[int
                 text=text, source_tokens=source_tokens, token_budget=budget, depth=depth, model=cfg.summary_model,
                 fallback_models=cfg.summary_fallback_models, reasoning_effort=cfg.summary_reasoning_effort,
                 circuit_breaker=engine._summary_circuit_breaker, spend_guard=spend_guard,  # never the live budget
-                prompt_version=getattr(cfg, "summary_prompt_version", 1), provenance=provenance,
+                prompt_version=version, provenance=provenance,
+                **({"prompt_scope": "repair"} if version in (4, 5) else {}),
                 timeout=cfg.summary_timeout_ms / 1000, l2_budget_ratio=cfg.l2_budget_ratio,
                 l3_truncate_tokens=cfg.l3_truncate_tokens, custom_instructions=cfg.custom_instructions,
                 route_key_prefix="repair:",  # repair rejections never count against the live route's keys
@@ -169,9 +172,29 @@ def _summarise_group(engine, rows, group, result, spend_guard) -> tuple[dict[int
 def _commit_group(engine, rows, group, new) -> str:
     """Replace the group's texts in place in one transaction; return why it was rolled back, or "" once committed."""
     conn, group_json = engine._dag.connection, json.dumps(group)
+    cfg = engine._config
     tables = {row[0] for row in conn.execute(
         "SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('nodes_fts', ?)", (_PROVENANCE_TABLE,))}
     with engine._dag._db_lock:
+        # A failed optional coverage query can make SQLite roll back the transaction.
+        # Finish annotations before opening the transaction for the group.
+        updates = []
+        for node_id in group:
+            text, tokens, level, source_tokens, model = new[node_id]
+            text = canonical_text(text)
+            expand_hint = engine._extract_expand_hint(text)
+            if getattr(cfg, "summary_coverage_line", False):
+                try:
+                    source_ids, source_type = rows[node_id][5:7]
+                    annotated = with_coverage_line(
+                        conn, json.loads(source_ids), source_type, text, getattr(cfg, "summary_time_zone", "UTC"),
+                    )
+                    tokens = count_tokens(annotated)
+                    text = annotated
+                except Exception as exc:
+                    warn_summary_annotation("repair coverage line", exc)
+            updates.append((node_id, text, tokens, expand_hint, level, source_tokens, model))
+
         conn.execute("BEGIN IMMEDIATE")
         try:
             current = {node_id: (owner, text) for node_id, owner, text in conn.execute(
@@ -195,13 +218,11 @@ def _commit_group(engine, rows, group, new) -> str:
                 if not ids or stored < len(ids):
                     conn.rollback()
                     return "a source was removed during the repair"
-            for node_id in group:
-                text, tokens, level, source_tokens, model = new[node_id]
-                text = canonical_text(text)
+            for node_id, text, tokens, expand_hint, level, source_tokens, model in updates:
                 conn.execute(
                     "UPDATE summary_nodes SET summary = ?, token_count = ?, expand_hint = ?, "
                     "source_token_count = COALESCE(?, source_token_count) WHERE node_id = ?",
-                    (text, tokens, engine._extract_expand_hint(text), source_tokens, node_id))
+                    (text, tokens, expand_hint, source_tokens, node_id))
                 if _PROVENANCE_TABLE in tables:  # #649 sidecar: the repair's level and model; created_at kept
                     updated = conn.execute(
                         f"UPDATE {_PROVENANCE_TABLE} SET escalation_level = ?, model = ? WHERE node_id = ?",

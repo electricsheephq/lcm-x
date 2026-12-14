@@ -184,7 +184,7 @@ def test_v3_escalation_passes_merge_depth_to_retry_and_keeps_v1_ceilings(monkeyp
 def test_prompt_version_uses_only_the_environment(monkeypatch, tmp_path, profile_env):
     (tmp_path / "config.yaml").write_text("lcm:\n  summary_prompt_version: 2\n", encoding="utf-8")
     selector = "LCM_SUMMARY_PROMPT_VERSION"
-    for raw, expected in ((None, 1), ("0", 1), ("4", 1), ("3", 3)):
+    for raw, expected in ((None, 1), ("0", 1), ("6", 1), ("3", 3)):
         if profile_env:
             env = {"HOME": os.environ["HOME"], "HERMES_HOME": str(tmp_path)}
             if raw is not None:
@@ -199,7 +199,7 @@ def test_prompt_version_uses_only_the_environment(monkeypatch, tmp_path, profile
         assert loaded.config_sources["summary_prompt_version"] == (f"env:{selector}" if expected == 3 else "default")
         warnings = [warning for warning in loaded.config_source_warnings if selector in warning]
         assert warnings == (
-            [f"unsupported env {selector}={int(raw)!r} ignored; using 1"] if raw in ("0", "4") else []
+            [f"unsupported env {selector}={int(raw)!r} ignored; using 1"] if raw in ("0", "6") else []
         )
 
 
