@@ -20,10 +20,8 @@ FAULTS = {"crash_after_compaction_before_reply", "clean_exit_before_turn", "cras
 ISSUES = {
     1623: (("B1", "B2"), "acp-process stopped-turn immediate persistence"),
     1588: (("B8",), "native rotation expected-negative: #592 not-planned ruling; #1588 receipt audit"),
-    1797: (("B1", "B2"), "exact-content preservation under permanent child-publication failure; never require publication success"),
     926: (("B5",), "sole-user tool loop makes no publication progress"),
     1798: (("B2",), "same tool id has a different durable result hash"),
-    1799: (("B2",), "survival-fit exact-content deficits on floor-0.21.3"),
     7: (("B1", "B2"), ""),  # #493 (positional cursor misses an in-process rewrite of the last row) folded into #7
     # B5/B8 are downstream of #553 duplication in acp-history rotation (ref-0.21.5 vs customer-0.21.2,
     # nightly aa84e61d); re-check when #553 is fixed.
@@ -33,7 +31,7 @@ ISSUES = {
     496: (("B1", "B2"), "real gateway process with message timestamps rendered (gateway.message_timestamps.enabled)"),
     497: (("B6",), ""), 499: (("B1", "B2"), "fresh_tail 0 + objective-head merge + restart x3"),
     500: (("B7",), "native ON + dropped call + tool_call_id reuse"), 501: (("B1", "B2"), "fresh_tail 0 + restart x3"),
-    503: (("B2",), ""), 534: (("B1", "B2"), ""),
+    503: (("B2",), ""),
     538: (("B1", "B2"), "merge behind the todo annotation"), 540: (("B1", "B2"), "folded carrier across rotation restart"),
     541: (("B1", "B2", "B4"), ""), 544: (("B1", "B2", "B4"), ""), 545: (("B1", "B2", "B3", "B4"), ""),
     546: (("B1", "B2", "B3", "B4"), ""), 547: (("B1", "B2", "B3", "B4"), ""), 549: (("B1", "B2"), ""),
@@ -41,30 +39,26 @@ ISSUES = {
     559: (("B6", "B4"), ""), 566: (("B1", "B2", "B5"), ""),  # B5: a cross-lineage summary is recorded only there
     581: (("B3", "B4"), ""), 582: (("B8",), ""),  # native-on-off: every candidate event after the plugin switch
     597: (("D1", "D2"), ""), 626: (("D3",), ""),  # drain/hidden-backlog: data cells (ci.NON_GATE)
-    # r34.4 and upstream-uid (2667c960), rotation: the host keeps a held composite AND its parts active in one
-    # session; LCM stores the parts only
-    821: (("B1", "B2", "B3", "B4", "B5", "B8"), "r34.4/upstream-uid host: held composite vs durable parts after a crash on rotation"),
-    871: (("B2",), "r34.4 rotation: crash between parent end and child start, the crash turn's user row unstored"),
-    # acp-process, crash after rotation: the scorer now expects an in-flight reply the host kept, so #861 covers only
-    # the crash turn's user row left unstored; a host-kept reply in an abandoned rotation child is #2624
-    861: (("B1", "B2"), "acp-process: intermittent around the crash after rotation"),
-    2624: (("B1", "B2"), "upstream-main and upstream-uid acp-process: the restart resumes the parent and abandons the rotation child, so the interrupted turn's host-kept reply is never shown to the plugin"),
     916: (("F4",), "acp-process continuity: survival projection removes the current user tag"),
-    1501: (("B1", "B2"), "rotation replay after a carried host stamp, including a previous-GA store"),
     1505: (("B1", "B2"), "forced-recovery user turn stored twice after the crash and cold restart (since #1328)"),
-    1508: (("B1", "B2"), "T34 duplicate after the recovery crash on stamp-only rotation"),
-    1506: (("B1", "B2"), "previous-GA composite of T12+T13 kept next to the replayed parts after the restart"),
     1931: (("B1", "B2", "B10"), "delegated (subagent) children stored once under their own session id with a parent link"),
+    # Open issues whose bars were declared only on hosts the Hermes 1.0.3 floor retired (#3586). Listed with no bars, so
+    # they excuse nothing on any host, and stay open while their shapes are unproven on the pinned hosts (AGENTS.md).
+    871: ((), "0.21.5 rotation hosts: crash between parent end and child start, the crash turn's user row unstored"),
+    1506: ((), "previous-GA composite of T12+T13 kept next to the replayed parts after the restart (stamp-only hosts)"),
+    1508: ((), "T34 duplicate after the recovery crash on stamp-only rotation"),
+    2624: ((), "legacy rotating compaction over acp-process: the restart resumes the parent and abandons the rotation "
+                "child, so the interrupted turn's host-kept reply is never shown to the plugin"),
 }
-# issue -> host-name prefixes on which its bars are declared (absent: every host); ci.gate reads it
-ISSUE_HOSTS = {534: ("ref-", "floor-", "upstream-main"), 1501: ("ref-", "floor-", "upstream-main"),
-               2624: ("upstream-main", "upstream-uid"),
-               1797: ("r34.4-", "r34.10-", "r34.15-"), 1799: ("floor-",), 821: ("r34.4-", "upstream-uid"), 861: ("ref-", "customer-", "r34.4-", "r34.10-", "r34.15-", "upstream-uid"),
-               871: ("r34.4-", "r34.10-", "r34.15-"), 1506: ("ref-", "floor-", "upstream-main"), 1508: ("ref-", "floor-", "upstream-main")}
+# issue -> host-name prefixes on which its bars are declared (absent: every host); ci.gate reads it. Never remove an
+# entry without its ISSUES bars: the issue would then declare them on every host. With the Hermes 1.0.3 floor (#3586)
+# every entry named only retired hosts, so each went with its bars (UNDECLARED_TARGETS, or no bars in ISSUES).
+ISSUE_HOSTS: dict[int, tuple[str, ...]] = {}
 # issue -> transports on which its bars are declared (absent: every transport); ci.gate reads it
-ISSUE_TRANSPORTS = {1797: ("in-process",), 1798: ("acp-process",), 1799: ("acp-process",), 861: ("acp-process",),
-                    2624: ("acp-process",),
-                    1931: ("acp-process",)}
+ISSUE_TRANSPORTS = {1798: ("acp-process",), 1931: ("acp-process",)}
+# Cell targets that declare no bars (not in ISSUES): #483/#494/#519, and the closed issues whose bars were declared
+# only on hosts retired by the Hermes 1.0.3 floor (#3586). They excuse no failed bar on any host.
+UNDECLARED_TARGETS = (483, 494, 519, 534, 821, 861, 1501, 1797, 1799)
 
 
 # #1013 changed the product defaults; a cell sized for the earlier trigger pins the old values here.
@@ -373,7 +367,7 @@ def validate(c: dict) -> None:
     assert not set(c["bars"]) & set(CHILD_BARS) or c.get("delegate_plan"), c["id"]
     assert {f["kind"] for f in c["faults"]} <= FAULTS, c["id"]
     assert c["window"] in (32000, 32768, 64000, 128000, 1000000), c["id"]
-    assert all(t in ISSUES or t in (483, 494, 519) for t in c["targets"]), c["id"]
+    assert all(t in ISSUES or t in UNDECLARED_TARGETS for t in c["targets"]), c["id"]
     # Native recovery was removed (O2): only a native-on-off cell (an older lcm-x ref with it ON) may set it.
     assert not c["native_recovery"] or c.get("from_ref"), c["id"]
     for g in c["tool_plan"] + c.get("delegate_plan", []):

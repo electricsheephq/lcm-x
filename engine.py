@@ -57,6 +57,7 @@ from .engine_registry import (
     use_lcm_engine,
 )
 from .escalation import (
+    _STAMP_CODE_BUDGET_TAG,
     _THRESHOLD_FULL_SWEEP_MIN_CALL_SECONDS,
     ForegroundBudget,
     ForegroundEstimates,
@@ -65,6 +66,7 @@ from .escalation import (
     SummarySpendGuard,
     SweepBudgetExhausted,  # re-exported: compaction and tests import it from .engine
     UnattributedRescueRefused,
+    _add_stamp_codes,
     _build_l1_prompt,
     _summary_model_chain,
     closed_summary_route_status,
@@ -96,6 +98,7 @@ from .summary_stamps import (
     DateAudit,
     LeafPolicyContext,
     Stamp,
+    StampedLeafText,
     leaf_input_label,
     leaf_policy_context,
     origin_tags_enabled,
@@ -660,13 +663,16 @@ def _serialize_leaf_input(
     tool_result_names = _tool_result_names(messages)
     zone = summary_zone(getattr(config, "summary_time_zone", "UTC")) if stamps is not None else None
     tag_origins = stamps is not None and origin_tags_enabled(config)
+    stamps_enabled = getattr(config, "summary_input_stamps", False)
+    track_labels = stamps_enabled and stamps is not None
+    externalized_label_ends = {}
     for index, msg in enumerate(messages):
         stamp = stamps[index] if stamps is not None else None
         role = msg.get("role", "unknown")
-        tool_id = str(msg.get("tool_call_id") or "").strip() if role == "tool" else ""
+        raw_tool_id = str(msg.get("tool_call_id") or "") if role == "tool" else ""
         prefix = stamp_label(stamp, zone) if zone is not None else ""
         sender = stamp[3] if tag_origins and stamp is not None and len(stamp) == 4 else None
-        label = leaf_input_label(role, tool_id, prefix, sender)
+        label = leaf_input_label(role, raw_tool_id, prefix, sender, stamped=stamps_enabled)
         content = msg.get("content") or ""
         content = redact_sensitive_value(
             content,
@@ -676,22 +682,24 @@ def _serialize_leaf_input(
         if role == "tool":
             if isinstance(content, str) and content.lstrip().startswith("[Externalized tool output:") and _is_standalone_externalized_placeholder(content):
                 if externalize_write:
-                    pending[len(texts) + 1] = (msg, content, tool_id)
+                    pending[len(texts) + 1] = (msg, content, raw_tool_id.strip())
                     parts.append([label, text(sanitize_pre_compaction_content(content)), text("", "saved_preview")])
                     continue
                 if saved_tool_payloads is not None and id(msg) in saved_tool_payloads:
                     preview = saved_tool_payloads[id(msg)]
                 else:
                     preview = _read_leaf_payload(content, config, hermes_home, kind="tool_result",
-                                                 tool_call_id=tool_id, session_id=session_id)
+                                                 tool_call_id=raw_tool_id.strip(), session_id=session_id)
                 if isinstance(preview, (list, dict)):
                     content = redact_sensitive_value(preview, config, parse_json_strings=False)
                 elif preview is not None:
+                    if track_labels:
+                        externalized_label_ends[len(parts)] = len(label) - len("]: ")
                     parts.append([label + content, text(preview, "saved_preview")])
                     continue
             externalized = isinstance(content, str) and maybe_externalize_tool_output(
                 content,
-                tool_call_id=tool_id,
+                tool_call_id=raw_tool_id.strip(),
                 session_id=session_id,
                 config=config,
                 hermes_home=hermes_home,
@@ -702,6 +710,8 @@ def _serialize_leaf_input(
                 raise LeafPrepUnavailable("externalized tool result payload is not on disk")
             if externalized:
                 preview = externalized_preview(sanitize_pre_compaction_content(content))
+                if track_labels:
+                    externalized_label_ends[len(parts)] = len(label) - len("]: ")
                 parts.append([label + externalized["placeholder"], text(preview, "preview")])
             else:
                 parts.append([label, text(sanitize_pre_compaction_content(content))])
@@ -764,51 +774,65 @@ def _serialize_leaf_input(
         # so the turn keeps its placeholder for it, as before; the worker restores it whole.
         return preview if isinstance(preview, str) else ""
 
-    def render(values):
-        if not getattr(config, "summary_input_stamps", False):
+    def render(values, label_ends=None):
+        if not stamps_enabled:
             return "\n\n".join("".join(values[x] if isinstance(x, int) else x for x in part) for part in parts)
 
         # Quote after clipping, keeping the code-written headers outside the body scan.
         serialized = []
-        for header, body_index, *extra in parts:
+        offset = 0
+        for index, (header, body_index, *extra) in enumerate(parts):
+            if label_ends is not None:
+                label_ends.append(offset + externalized_label_ends.get(index, len(header) - len("]: ")))
             body = values[body_index]
             if extra and isinstance(extra[0], int):
                 # After stripping, a valid placeholder can break a line only before ref=.
-                serialized.append(header + body.strip() + _quote_summary_label_lines(values[extra[0]]))
-                continue
-            message = header + _quote_summary_label_lines(body)
-            if extra:
-                opening, *calls, closing = extra
-                rendered_calls = "".join(values[x] if isinstance(x, int) else x for x in calls)
-                message += opening + _quote_summary_label_lines(rendered_calls) + closing
+                message = header + body.strip() + _quote_summary_label_lines(values[extra[0]])
+            else:
+                message = header + _quote_summary_label_lines(body)
+                if extra:
+                    opening, *calls, closing = extra
+                    rendered_calls = "".join(values[x] if isinstance(x, int) else x for x in calls)
+                    message += opening + _quote_summary_label_lines(rendered_calls) + closing
             serialized.append(message)
+            offset += len(message) + len("\n\n")
         return "\n\n".join(serialized)
 
     budget = config.leaf_chunk_tokens if budget_tokens is None else budget_tokens
+    larger_try = budget > config.leaf_chunk_tokens
+
+    def count_rendered(values):
+        if not (larger_try and track_labels):
+            return count_tokens(render(values))
+        label_ends = []
+        transcript = render(values, label_ends)
+        return count_tokens(_add_stamp_codes(transcript, tuple(label_ends), 0, _STAMP_CODE_BUDGET_TAG))
 
     def preview_room(values, left):
         # A summary must be shorter than the rows it stands for, and a longer input can bring a longer reply. So a source
         # up to twice the summary we ask for stays as it is (up to twice the no-call limit it may be stored whole, #722).
-        base = count_tokens(render(values))
+        base = count_rendered(values)
         if base <= 2 * max(config.l3_truncate_tokens, _leaf_target_tokens_for(config, base)):
             return 0
         # #3081: a larger first try is sized to its budget (the time left and the window), so there previews only take
         # the room that is still free under that budget.
-        return min(left, max(0, budget - base)) if budget > config.leaf_chunk_tokens else left
+        return min(left, max(0, budget - base)) if larger_try else left
 
     shown = bool(pending) and previews  # #3516: a try after a failed one goes without them, as main sends none
     clipped_texts = clip_to_budget(
         texts, budget, kinds,
         preview_room=preview_room if shown else None, read_preview=read_preview if shown else None,
     )
-    if shown and budget > config.leaf_chunk_tokens and count_tokens(render(clipped_texts)) > budget:
+    if shown and larger_try and count_rendered(clipped_texts) > budget:
         # #3516: previews are counted one by one, but a larger try must fit its budget as one text (the offline counter
         # does not add up across scripts), so a larger try that the previews take over its budget goes without them.
         clipped_texts = clip_to_budget(texts, budget, kinds)
     if unavailable:
         logger.debug("Saved tool previews unavailable for %d rows", unavailable)
     clipped = any(before != after and kind != "saved_preview" for before, after, kind in zip(texts, clipped_texts, kinds))
-    return render(clipped_texts), clipped
+    label_ends = [] if track_labels else None
+    transcript = render(clipped_texts, label_ends)
+    return (StampedLeafText(transcript, tuple(label_ends)) if label_ends else transcript), clipped
 
 
 def summarize_leaf_chunk_with_rescue(
@@ -856,10 +880,11 @@ def summarize_leaf_chunk_with_rescue(
             if clip_budget == config.leaf_chunk_tokens else
             serialize(attempt_chunk, budget_tokens=clip_budget, **options)
         )
+        source_text = str(serialized) if isinstance(serialized, StampedLeafText) else serialized
         token_budget = leaf_target_tokens(source_tokens)
         logger.info(  # #611 recorder: the serialized summariser input of this leaf call
             "LCM leaf summary input: input_tokens=%d source_tokens=%d messages=%d",
-            count_tokens(serialized), source_tokens, len(attempt_chunk),
+            count_tokens(source_text), source_tokens, len(attempt_chunk),
         )
 
         # #751: a size refusal is excused only when a smaller chunk can still be tried
@@ -883,7 +908,7 @@ def summarize_leaf_chunk_with_rescue(
                     rescue_chunk = attempt_chunk[:end]
             rescue_budget = normal_budget
             can_rescue = True  # An indivisible first group can still use the normal clip budget.
-        elif (attempt_number < max_attempts and clip_budget > floor and count_tokens(serialized) > floor
+        elif (attempt_number < max_attempts and clip_budget > floor and count_tokens(source_text) > floor
                 and (not can_rescue or (attempt_number + 1 >= max_attempts
                                        and (count_messages_tokens(rescue_chunk) if cost is None
                                             else sum(cost(row) for row in rescue_chunk)) > floor))):
@@ -969,7 +994,7 @@ def summarize_leaf_chunk_with_rescue(
                     rate = elapsed / max(1, sent_tokens)
                 rates = budget.estimates.leaf_seconds_per_token.setdefault(provenance.get("model", ""), [])
                 rates[:] = [*rates, rate][-8:]
-            if level == 3 and provenance.get("context_length_error") and summary_text != serialized and can_rescue:
+            if level == 3 and provenance.get("context_length_error") and summary_text != source_text and can_rescue:
                 if admit_rescue is not None and not admit_rescue(rescue_chunk):  # #1147 r1: refuse before retry.
                     raise UnattributedRescueRefused()
                 logger.warning(
@@ -982,7 +1007,7 @@ def summarize_leaf_chunk_with_rescue(
                 previews = False
                 continue
             if date_audit_out is not None:
-                audit = summary_date_audit(summary_text, serialized)
+                audit = summary_date_audit(summary_text, source_text)
                 if audit is not None:
                     date_audit_out.append(audit)
             return LeafSummaryResult(
@@ -990,7 +1015,7 @@ def summarize_leaf_chunk_with_rescue(
                 model=provenance.get("model", ""),
                 content_filter_error=bool(provenance.get("content_filter_error")),
                 # #652: no fragment; #947: a clipped source returned unchanged by the level-3 fallback is a fragment
-                level_3_verbatim=level == 3 and not clipped and summary_text == serialized,
+                level_3_verbatim=level == 3 and not clipped and summary_text == source_text,
             )
         except Exception as exc:
             if isinstance(exc, (SweepBudgetExhausted, UnattributedRescueRefused)):

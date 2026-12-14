@@ -25,11 +25,9 @@ ALTERNATIVES = (
      ("agent.context_compressor", "split_user_originated_turn")),
 )
 # Imports a supported host lacks by design, each made in a guard that falls back. An entry is exempt on every
-# host, so a later move of that name is not caught; the model-only key entry goes once the minimum Hermes has it.
-OPTIONAL = {
-    ("agent.context_compressor", "MODEL_ONLY_DISPLAY_METADATA_KEY"):
-        "engine.py _model_only_display_metadata_key: hosts before it (the 0.21.3 floor) keep the literal key only",
-}
+# host, so a later move of that name is not caught. Empty since the Hermes 1.0.3 floor (#3586): every pinned host
+# has the model-only key, the one entry it held.
+OPTIONAL = {}
 
 
 def _top_level_modules(tree):
