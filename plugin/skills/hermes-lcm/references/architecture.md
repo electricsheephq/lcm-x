@@ -44,7 +44,10 @@ and fails closed before transport on any invalid state. The default
 dispatches unfiltered input under the `privacy:off` revision. Optional
 Voyage reranking is covered by the same resolution. A privacy-policy error on the
 `lcm_recall` path (an invalid catalog, a residual match, dispatch-time drift) raises; it is
-never a silent degrade to full-text. A stale vector identity is different: when no active
+never a silent degrade to full-text. The one exception is a rerank candidate snippet that the
+residual detector refuses during preparation: no rerank request is sent, the incoming order
+is kept, and `provenance.rerank` reports `skipped: privacy-withheld candidate (N of M)`
+(#3122). Query embedding may already have run. A stale vector identity is different: when no active
 cloud profile matches, or the stored vectors carry an older privacy revision, `lcm_recall`
 answers from its full-text arm (for every `include`) with `degraded=true` and an
 `embedding_identity_stale:` reason, sends no query to the stale arm, and reads none of its

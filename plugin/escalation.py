@@ -104,6 +104,17 @@ class UnattributedRescueRefused(Exception):
     """#1147 r1: the smaller leaf has no durable source and cannot be retried."""
 
 
+# #3081: until when a route gets no larger summary input after a try that brought no summary. Process-wide: a gateway
+# builds its engines anew, and a model that stalls on long texts would cost each of them a whole pass.
+_LARGER_INPUT_PAUSE_SECONDS = 86_400.0
+larger_input_paused_until: dict[str, float] = {}
+
+
+def pause_larger_input(route_key: str) -> None:
+    """Set where a larger input is tried; its accepted summary takes the entry away again."""
+    larger_input_paused_until[route_key] = time.monotonic() + _LARGER_INPUT_PAUSE_SECONDS
+
+
 def _p90(samples: list[float], cold: float) -> float:
     return sorted(samples)[math.ceil(0.9 * len(samples)) - 1] if samples else cold
 
@@ -111,9 +122,13 @@ def _p90(samples: list[float], cold: float) -> float:
 class ForegroundEstimates:
     """#605: process-local walls of the last 8 summariser calls per route and of the last 8 finalize steps."""
 
+    merge_wall = 0.0  # #3450: of the last merge before a leaf on a slow route
+    merges_waiting: dict[str, int] | None = None  # #3450: per conversation, the passes a merge has left to leaves
+
     def __init__(self):
         self.calls: dict[str, list[float]] = {}
         self.finalize: list[float] = []
+        self.leaf_seconds_per_token: dict[str, list[float]] = {}  # #3081: per route, of its last accepted leaves
 
     def record_call(self, route_key: str, wall: float) -> None:
         self.calls[route_key] = [*self.calls.get(route_key, []), wall][-8:]
@@ -138,6 +153,7 @@ class ForegroundBudget:
     compaction ("leaf" or "condensation"; empty before it); ``slot_taken`` its one spend-guard slot."""
 
     catchup_open = catchup_ended = False
+    summary_reply_rejected = False
 
     def __init__(self, *, soft: float, hard: float, configured_timeout: float, estimates: ForegroundEstimates,
                  host_hard: float = float("inf")):
@@ -155,6 +171,13 @@ class ForegroundBudget:
         self.host = 0.0  # D5: seconds inside the host's native compressor (a bypassed session), not LCM work
         self.selected = False  # #1162: this compaction selected a leaf chunk (its zero-leaf pass counts)
         self.summary_failure = ""  # #1162: sticky across every summary call/route in this pass
+
+    def summary_rejection_reason(self) -> str:
+        if not self.summary_failure:
+            return "summary result rejected"
+        if self.summary_reply_rejected:
+            return f"summary result rejected; {self.summary_failure}"
+        return self.summary_failure
 
     @property
     def usable_deadline(self) -> float:
@@ -394,11 +417,16 @@ class SummarySpendGuard:
     calls clear(): automatic forced-overflow compaction deliberately keeps the
     guard (see the NOTE in compaction.py), and the level-3 repair command uses
     its own guard instance, so a tripped compaction guard never blocks it.
+
+    ``backoff_on_limit=False`` (#3443, background preparation's own guard)
+    makes it a plain rate limit: at the limit it refuses until the oldest call
+    leaves the window; it starts no backoff and keeps the window.
     """
 
     max_calls: int = 24
     window_seconds: float = 600.0
     backoff_seconds: float = 1800.0
+    backoff_on_limit: bool = True
     _calls: list[float] = field(default_factory=list)
     _backoff_until: float = 0.0
     _lock: threading.Lock = field(
@@ -438,6 +466,8 @@ class SummarySpendGuard:
 
     def _record_call_locked(self, current_time: float) -> None:
         self._calls.append(current_time)
+        if not self.backoff_on_limit:
+            return
         if len(self._calls) >= self.max_calls and self._backoff_until <= current_time:
             self._backoff_until = current_time + max(0.0, self.backoff_seconds)
             # Backoff is the penalty; start the window fresh so the guard allows
@@ -638,25 +668,62 @@ _UNCLOSED_BODY_TAG_RE = re.compile(
     # Spaced spellings that _REASONING_START_RE accepts only at a line start, found anywhere in the body.
     r"|<\s*(?:/\s*)?(?:think|thinking|reasoning|thought|REASONING_SCRATCHPAD)\b[^<>]*>"
     r"|<\|\s*(?:start_of_)?(?:think|thinking|reasoning|thought)\s*\|>", re.IGNORECASE)
+_PLAIN_TAG_RE = re.compile(r"</?([A-Za-z][\w:.-]*)(?:\s[^<>]*)?/?>")
+# Never taken for a quote: our own tags and the names models give to reasoning or channels.
+_RESERVED_TAG_NAME_RE = re.compile(
+    r"^summary$|lcm-|think|thought|reason|scratchpad|reflect|analysis|channel", re.IGNORECASE)
 
 
-def _check_summary_contract(content: str, nonce: str, max_tokens: int) -> tuple[str, str, tuple[str, ...]]:
+def _unclosed_body_tags(body: str, source: str) -> str:
+    """Name what the tags in an unclosed reply are: "" (none), quoted_tags, unknown_tag or reasoning_tag."""
+    tags = [_PLAIN_TAG_RE.fullmatch(match[0]) for match in _UNCLOSED_BODY_TAG_RE.finditer(body)]
+    if not all(tag and not _RESERVED_TAG_NAME_RE.search(tag[1]) for tag in tags):
+        return "reasoning_tag"
+    names = {tag[1].lower() for tag in tags}
+    if not names:
+        return ""
+    for match in _PLAIN_TAG_RE.finditer(source):  # can be long: stop when every name was found
+        names.discard(match[1].lower())
+        if not names:
+            return "quoted_tags"
+    return "unknown_tag"
+
+
+def _check_summary_contract(
+    content: str, nonce: str, max_tokens: int, source: str = "", faults: list[str] | None = None,
+) -> tuple[str, str, tuple[str, ...]]:
     """Return ``(body, failed_check, tolerated)`` for a reply under the nonce contract.
 
     ``failed_check`` is "" when accepted, else ``envelope``, ``nonce_count``, ``short_body`` or ``closing_hint``.
     ``tolerated`` names the known formatting mistakes that were accepted (#612): the ``</summary>`` closer, one
     ``<summary>`` wrapper around the whole body, one layer of quotes or emphasis on the closing hint,
-    ``unclosed_envelope`` (#1163) and ``repeated_closer`` (a run of ``</lcm-summary>`` closers at the very end). A missing closer is safe because it carries no nonce and the closing-hint check
-    still anchors the body; it is not accepted when a closer appears anywhere after the opener (text written past
-    a closed envelope) or when the body holds any tag-like token or a reasoning header line (an unclosed reasoning block). The
-    nonce opening tag, its uniqueness, the body minimum and a recognised closing hint are still required.
+    ``unclosed_envelope`` (#1163), ``repeated_closer`` (a run of ``</lcm-summary>`` closers at the very end),
+    and ``hint_after_closer`` (a single closing hint after the only ``</lcm-summary>``).
+    A missing closer is safe because it carries no nonce and the closing-hint check still anchors the body. It is not
+    accepted when a closer appears anywhere after the opener (text written past a closed envelope), or when the body
+    holds a reasoning header line or a tag that is not a quote from ``source`` (an unclosed reasoning block). The nonce
+    opening tag, its uniqueness, the body minimum and a recognised closing hint are still required.
+    A rejection appends one code to ``faults`` when supplied.
     """
+    def reject(check: str, fault: str) -> tuple[str, str, tuple[str, ...]]:
+        if faults is not None:
+            faults.append(fault)
+        return "", check, ()
+
     if not nonce:
         return content, "", ()
     opening_tag = f'<lcm-summary nonce="{nonce}">'
     closing_tag = "</lcm-summary>"
     tolerated: list[str] = []
     stripped = content.strip()
+    trailing_hint = ""
+    if not stripped.endswith(closing_tag) and stripped.count(closing_tag) == 1:
+        before, _, after = stripped.partition(closing_tag)
+        hint = after.strip()
+        if len(hint.splitlines()) == 1 and opening_tag not in hint and _normalize_expand_hint(hint)[0]:
+            stripped = before + closing_tag
+            trailing_hint = hint
+            tolerated.append("hint_after_closer")
     if not stripped.endswith(closing_tag) and stripped.endswith("</summary>"):
         closing_tag = "</summary>"
         tolerated.append("summary_closer")
@@ -679,34 +746,41 @@ def _check_summary_contract(content: str, nonce: str, max_tokens: int) -> tuple[
     # is kept because it is nonce-bearing, so a second occurrence is genuinely
     # anomalous rather than ordinary transcript content.
     if not stripped.startswith(opening_tag):
-        return "", "envelope", ()
+        return reject("envelope", "wrong_nonce" if stripped.startswith("<lcm-summary") else "no_opener")
     unclosed_envelope = not stripped.endswith(closing_tag)
     if unclosed_envelope:
         # #1163: tolerate a missing closer only if every remaining check passes. A closer anywhere after the
         # opener means the envelope was closed and text followed it, which is not a missing closer; an unmatched
         # <summary> opener is not a tolerated shape and would hide a reasoning marker from the check below.
-        if "</lcm-summary>" in stripped or "</summary>" in stripped or "<summary>" in stripped:
-            return "", "envelope", ()
+        if "</lcm-summary>" in stripped:
+            return reject("envelope", "text_after_closer")
+        if "</summary>" in stripped or "<summary>" in stripped:
+            return reject("envelope", "summary_tag")
         tolerated.append("unclosed_envelope")
     if stripped.count(opening_tag) != 1:
-        return "", "envelope" if unclosed_envelope else "nonce_count", ()
+        return reject("envelope" if unclosed_envelope else "nonce_count", "second_opener")
     body = stripped[len(opening_tag) :].strip() if unclosed_envelope else (
         stripped[len(opening_tag) : -len(closing_tag)].strip())
     wrapper = _SUMMARY_WRAPPER_RE.match(body)
     if wrapper and "<summary>" not in wrapper.group("inner") and "</summary>" not in wrapper.group("inner"):
         body = wrapper.group("inner").strip()
         tolerated.append("summary_wrapper")
-    if unclosed_envelope and (_UNCLOSED_BODY_TAG_RE.search(body) or any(
-        _REASONING_START_RE.match(re.sub(r"^(?:\s*(?:[>*_`]+|[-•]|\d+\.)\s*)+", "", line)) for line in body.splitlines()
-    )):
-        # The opener hides an unclosed reasoning block from _sanitize_reasoning_summary. The missing-closer tolerance
-        # therefore applies only to a body with no tag-like token (any <name>, </name>, <|name|> or [think]: reasoning
-        # tags of any provider, a second envelope opener) and no reasoning header line, also behind Markdown emphasis,
-        # quote or list prefixes. Any other reply keeps the base result, envelope.
-        return "", "envelope", ()
+    if trailing_hint:
+        last_line = body.splitlines()[-1].strip() if body else ""
+        if not _normalize_expand_hint(last_line)[0]:
+            body = f"{body}\n{trailing_hint}" if body else trailing_hint
+    if unclosed_envelope:
+        tag_check = _unclosed_body_tags(body, source)
+        if tag_check == "quoted_tags":
+            tolerated.append(tag_check)
+        elif tag_check:
+            return reject("envelope", tag_check)
+        if any(_REASONING_START_RE.match(re.sub(r"^(?:\s*(?:[>*_`]+|[-•]|\d+\.)\s*)+", "", line))
+               for line in body.splitlines()):
+            return reject("envelope", "reasoning_header")
     minimum_body_tokens = max(4, min(16, max(1, int(max_tokens) // 16)))
     if count_tokens(body) < minimum_body_tokens:
-        return "", "envelope" if unclosed_envelope else "short_body", ()
+        return reject("envelope" if unclosed_envelope else "short_body", "short_body")
     lines = body.splitlines()
     nonempty = [i for i, line in enumerate(lines) if line.strip()]
     controls = 0
@@ -724,14 +798,14 @@ def _check_summary_contract(content: str, nonce: str, max_tokens: int) -> tuple[
         if not plain:
             plain, hint_tags = _normalize_expand_hint(raw_last_line.strip())
         if not plain:
-            return "", "envelope" if unclosed_envelope else "closing_hint", ()
+            return reject("envelope" if unclosed_envelope else "closing_hint", "no_hint")
         body = body[: len(body) - len(raw_last_line)] + plain
         if count_tokens(body) < minimum_body_tokens:
             # Accept a decorated reply only if its plain form would be accepted.
-            return "", "envelope" if unclosed_envelope else "short_body", ()
+            return reject("envelope" if unclosed_envelope else "short_body", "short_body")
         tolerated.extend(hint_tags)
     if count_tokens(body) < minimum_body_tokens:
-        return "", "envelope" if unclosed_envelope else "short_body", ()
+        return reject("envelope" if unclosed_envelope else "short_body", "short_body")
     return body, "", tuple(tolerated)
 
 
@@ -747,7 +821,7 @@ def _call_llm_for_summary(prompt: str, max_tokens: int,
     """Call the Hermes auxiliary LLM with transcript/output integrity guards."""
     route_info: dict = {}
     _summary_call.route, _summary_call.error = route_info, None
-    _summary_call.contract = ""
+    _summary_call.contract = _summary_call.fault = ""
     try:
         from agent.auxiliary_client import call_llm
         messages, contract_nonce = _summary_contract_messages(prompt)
@@ -765,26 +839,33 @@ def _call_llm_for_summary(prompt: str, max_tokens: int,
             call_kwargs["route_info"] = route_info
         with _host_stream_deadline_scope(getattr(_summary_call, "stream_deadline", None)):
             response = call_llm(**call_kwargs)
-        if getattr(response.choices[0], "finish_reason", None) == "content_filter":
+        finish_reason = getattr(response.choices[0], "finish_reason", None)
+        if finish_reason == "content_filter":
             raise SummaryContentFilterError("content_filter")
         content = response.choices[0].message.content
         if not isinstance(content, str):
             content = str(content) if content else ""
         if not content.strip():
+            _summary_call.fault = "empty_reply"
             logger.warning("LCM summary discarded empty output (model=%s); escalating", model or "<default>")
         sanitized = _sanitize_reasoning_summary(content)
         if content.strip() and not sanitized:
+            _summary_call.fault = "reasoning_only"
             logger.warning(
                 "LCM summary discarded reasoning-only output (model=%s); escalating",
                 model or "<default>",
             )
-        validated, failed_check, tolerated = _check_summary_contract(sanitized, contract_nonce, max_tokens)
+        faults: list[str] = []
+        source = prompt.partition(_SUMMARY_CONTENT_SEPARATOR)[2] if contract_nonce else ""
+        validated, failed_check, tolerated = _check_summary_contract(sanitized, contract_nonce, max_tokens, source, faults)
         if sanitized and contract_nonce and not validated:
             _summary_call.contract = failed_check
+            _summary_call.fault = faults[0]
             logger.warning(
                 "LCM summary discarded output that violated the integrity contract "
-                "(model=%s, check=%s); escalating",
-                model or "<default>", failed_check,
+                "(model=%s, check=%s, fault=%s, reply_tokens=%d%s); escalating",
+                model or "<default>", failed_check, _summary_call.fault, count_tokens(sanitized),
+                ", finish=length" if finish_reason == "length" else "",
             )
             logger.info("LCM summary contract shape: check=%s last_line=%s", failed_check, _summary_contract_shape(sanitized))
         elif validated and tolerated:
@@ -819,7 +900,7 @@ def _invoke_summary_attempt(
 ) -> SummaryAttempt:
     """Collect one invocation without changing the provider or invocation seams."""
     _summary_call.route, _summary_call.error = {}, None  # #682: filled by _call_llm_for_summary
-    _summary_call.contract = ""
+    _summary_call.contract = _summary_call.fault = ""
     _summary_call.stream_deadline = budget.usable_deadline if budget is not None else None
     catchup_deadline = getattr(budget, "catchup_call_deadline", None)
     if catchup_deadline is not None:
@@ -844,7 +925,7 @@ def _invoke_summary_attempt(
     ended = time.monotonic() if budget is not None else None
     return SummaryAttempt(
         text=result, error=error, route=route, contract=_summary_call.contract,
-        timing=SummaryTiming(started, ended, deadline_installed),
+        timing=SummaryTiming(started, ended, deadline_installed), fault=_summary_call.fault,
     )
 
 
@@ -1083,6 +1164,7 @@ def _invoke_summary_llm_chain(
     budget: ForegroundBudget | None = None,
     verbatim_small_source: bool = False,
     context_length_rescue: bool = False,
+    one_try: bool = False,
 ) -> Optional[str]:
     """Record failures only when the whole route chain ends without a usable result."""
     chain_error = None
@@ -1094,6 +1176,8 @@ def _invoke_summary_llm_chain(
             context_length_handoff = True
         else:
             chain_error = type(error).__name__
+            if is_summary_quota_error(error):
+                chain_error += ", rate or quota limit"
 
     try:
         result = _invoke_summary_llm_routes(
@@ -1102,7 +1186,7 @@ def _invoke_summary_llm_chain(
             accepts_result=accepts_result, source_tokens=source_tokens, provenance=provenance,
             deadline=deadline, route_key_prefix=route_key_prefix, budget=budget,
             verbatim_small_source=verbatim_small_source, context_length_rescue=context_length_rescue,
-            note_error=note_error,
+            note_error=note_error, one_try=one_try,
         )
     except Exception:
         if budget is not None and chain_error:
@@ -1132,6 +1216,7 @@ def _invoke_summary_llm_routes(
     budget: ForegroundBudget | None = None,
     verbatim_small_source: bool = False,
     context_length_rescue: bool = False,
+    one_try: bool = False,
 ) -> Optional[str]:
     """``deadline`` (absolute ``time.monotonic()``) bounds every route attempt (#666); a foreground ``budget``
     (#605) replaces it: it admits each attempt and caps its timeout at the usable time left.
@@ -1195,24 +1280,29 @@ def _invoke_summary_llm_routes(
                 del budget.catchup_call_deadline
         result, route, error = attempt.text, attempt.route, attempt.error
         started, ended = attempt.timing.started, attempt.timing.ended
-        if error is not None and not catchup_refusal:
+        if error is not None and not (one_try or catchup_refusal):
             note_error(error)
-        if catchup_refusal:
+        if catchup_refusal or (one_try and budget is not None):
             budget.record_call(route_key, started, ended, sample=False)
         elif budget is not None:
             budget.record_call(route_key, started, ended)
         # Non-empty results consult the acceptance callback after route bookkeeping.
         # A missing result may be a budget cut, which must stop before note_route.
-        if result is not None and circuit_breaker is not None and route:
+        if not one_try and result is not None and circuit_breaker is not None and route:
             circuit_breaker.note_route(route_key, route)
         accepted = bool(result) and (accepts_result is None or accepts_result(result))
         now = time.monotonic() if budget is not None and result is None and error is not None else 0.0
-        if catchup_refusal and result is None and is_budget_cut(
-            error, budget_bound=True, wall=ended - started, call_timeout=call_timeout,
-            deadline_installed=attempt.timing.deadline_installed, now=now, usable_deadline=catchup_deadline,
+        if (catchup_refusal or (one_try and budget is not None)) and result is None and is_budget_cut(
+            error, budget_bound=budget_bound, wall=ended - started, call_timeout=call_timeout,
+            deadline_installed=attempt.timing.deadline_installed, now=now,
+            usable_deadline=catchup_deadline if catchup_refusal else budget.usable_deadline,
         ):
-            budget.end_catchup()
+            if catchup_refusal:
+                budget.end_catchup()
             raise budget.stop("summariser call cut by the foreground budget")
+        # A refused larger input says nothing about the health of the route.
+        if one_try and (error is not None or not accepted):
+            break
         outcome = classify_summary_outcome(attempt, SummaryOutcomeFacts(
             budget_present=budget is not None and not catchup_refusal,
             budget_bound=budget_bound,
@@ -1246,7 +1336,7 @@ def _invoke_summary_llm_routes(
                     budget.hung_route = route_key
             # #605 F4: still stop this compaction, with no time left for a fallback.
             raise budget.stop("summariser call cut by the foreground budget")
-        if result is None and circuit_breaker is not None and route:
+        if (one_try or result is None) and circuit_breaker is not None and route:
             circuit_breaker.note_route(route_key, route)
         if outcome.kind is SummaryOutcomeKind.ACCEPTED:
             if circuit_breaker is not None:
@@ -1264,10 +1354,13 @@ def _invoke_summary_llm_routes(
                 provenance["model"] = "deterministic"
             return result
         if outcome.kind in (SummaryOutcomeKind.REJECTED, SummaryOutcomeKind.REJECTION):
+            if budget is not None:
+                budget.summary_reply_rejected = True
             logger.warning(
                 "LCM summary result rejected (reason=%s, source_tokens=%s, result_tokens=%d, model=%s)",
                 "not_shorter" if result else "no_content" + (
-                    f" contract={attempt.contract}" if attempt.contract else ""),
+                    f" contract={attempt.contract}" if attempt.contract else "") + (
+                    f" fault={attempt.fault}" if attempt.fault else ""),
                 "unknown" if source_tokens is None else source_tokens,
                 count_tokens(result) if result else 0,
                 candidate_model or _DEFAULT_ROUTE_KEY,
@@ -1462,6 +1555,10 @@ def verbatim_source(text: str, l3_truncate_tokens: int) -> bool:
     return count_tokens(text) <= l3_truncate_tokens
 
 
+class LargeSummaryInputRejected(RuntimeError):
+    """#3081: the larger first input brought no accepted summary. The caller goes on with the normal size."""
+
+
 def summarize_with_escalation(
     text: str,
     source_tokens: int,
@@ -1485,6 +1582,7 @@ def summarize_with_escalation(
     budget: ForegroundBudget | None = None,
     verbatim_small_source: bool = False,
     context_length_rescue: bool = False,
+    one_try: bool = False,
 ) -> tuple[str, int]:
     """Run 3-level escalation. Returns (summary, level_used).
 
@@ -1504,6 +1602,7 @@ def summarize_with_escalation(
     ``context_length_rescue`` (#751; the leaf rescue only): a context-length refusal is no circuit failure, and
     ``provenance["context_length_error"]`` is set so the caller can retry a smaller chunk.
     """
+    verbatim_small_source = verbatim_small_source and not one_try
     if verbatim_small_source and verbatim_source(text, l3_truncate_tokens):
         if provenance is not None:
             provenance["model"] = "deterministic"
@@ -1532,6 +1631,7 @@ def summarize_with_escalation(
         budget=budget,
         verbatim_small_source=whole_if_not_shorter,
         context_length_rescue=context_length_rescue,
+        one_try=one_try,
     )
 
     if l1_result:
@@ -1539,6 +1639,9 @@ def summarize_with_escalation(
             return text, 3
         logger.debug("L1 summarization succeeded (%d tokens)", count_tokens(l1_result))
         return l1_result, 1
+
+    if one_try:
+        raise LargeSummaryInputRejected("no accepted summary of the larger input")  # #3081: never level 2 or 3 for it
 
     # Level 2: aggressive bullets at reduced budget
     l2_budget = int(token_budget * l2_budget_ratio)

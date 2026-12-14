@@ -10,6 +10,7 @@ import sqlite3
 from typing import Any
 
 from .db_bootstrap import SQLITE_WAL_RESET_ACTION, sqlite_wal_reset_affected, sqlite_wal_reset_warning
+from .diagnostics import hidden_rows_left_observation
 
 
 logger = logging.getLogger(__name__)
@@ -78,6 +79,7 @@ def render_status(facts: StatusFacts) -> str:
     from .command import _fmt_bool, _fmt_size
 
     status = facts.status
+    hidden_streak = status.get("hidden_only_streak", 0)
     defer_ceiling = status.get("turn_start_defer_ceiling")
     db_path = facts.db_path
     db_exists = facts.db_exists
@@ -136,6 +138,10 @@ def render_status(facts: StatusFacts) -> str:
         *facts.stuck_window_lines,
         f"last_compression_status: {status.get('last_compression_status', 'idle')}",
         f"last_compression_noop_reason: {status.get('last_compression_noop_reason', '') or '(none)'}",
+        *([
+            f"hidden_only_streak: {hidden_streak}",
+            hidden_rows_left_observation(status.get("hidden_only_last_pass") or {}),
+        ] if hidden_streak >= 1 else []),
         *([f"last_compression_failure_reason: {status['last_compression_failure_reason']}"]
           if status.get("last_compression_failure_reason") else []),
         f"context_length: {facts.context_length if session_bound else '(uninitialized)'}",

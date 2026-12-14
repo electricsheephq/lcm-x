@@ -44,6 +44,7 @@ from .db_bootstrap import (
     remediate_interim_schema_stamp,
     repair_external_content_fts,
     sqlite_wal_reset_affected as sqlite_wal_reset_affected,
+    writer_connection,
 )
 from .diagnostics import (
     _has_lifecycle_fragmentation as _has_lifecycle_fragmentation,
@@ -1056,7 +1057,7 @@ def _doctor_repair_level3_text(engine) -> str:
 
 
 def _doctor_repair_level3_apply_text(engine) -> str:
-    """#667: backup-first in-place repair; one line per group, totals, then a second scan."""
+    """Report in-place repair outcomes, totals, and a second scan."""
     join_background_integrity_scans()
     result = repair_level3_fragments(engine)
     lines = ["LCM doctor repair level3 apply", f"status: {result['status']}"]
@@ -1065,6 +1066,8 @@ def _doctor_repair_level3_apply_text(engine) -> str:
     backup = result["backup"]
     if backup and backup["ok"]:
         lines += [f"backup_path: {backup['backup_path']}", f"backup_size: {_fmt_size(int(backup['backup_size']))}"]
+    elif backup is None and result["groups"]:
+        lines.append("backup: none (no repaired text was saved)")
     for number, group in enumerate(result["groups"], 1):
         head = f"group {number} (session {group['session_id']}, top node {group['top']}): {group['outcome']}"
         if group["outcome"] == "repaired":
@@ -1214,7 +1217,7 @@ def _doctor_repair_schema_stamp_apply_text(engine) -> str:
             "note: schema-stamp apply aborted before any schema change",
         ])
 
-    conn = sqlite3.connect(str(db_path))
+    conn = writer_connection(str(db_path))
     try:
         result = remediate_interim_schema_stamp(conn, apply=True)
     except sqlite3.Error as exc:
@@ -3683,7 +3686,7 @@ def _record_embedding_catchup(db_path, task: str, identity: str, remaining: int 
                               scan_state=None) -> None:
     """Best-effort advisory state after publication; never fail embedding work."""
     try:
-        conn = sqlite3.connect(db_path, timeout=5.0)
+        conn = writer_connection(db_path, timeout=5.0)
         try:
             with conn:
                 if scan_state is None:

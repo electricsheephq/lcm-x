@@ -11,6 +11,7 @@ import importlib.util
 import json
 import logging
 import os
+import sqlite3
 import sys
 import time
 from datetime import datetime, timezone
@@ -201,14 +202,22 @@ def _make_command_handler(handle_lcm_command, engine, resolve_active_lcm_engine)
         active_engine, resolved, context_present = _command_engine_for_current_session(
             engine, resolve_active_lcm_engine, with_resolution=True,
         )
-        return handle_lcm_command(
-            raw_args, active_engine,
-            session_engine_resolved=resolved, session_context_present=context_present,
-            session_profile=_session_context_value("HERMES_SESSION_PROFILE"),
-            engine_profile=_command_engine_profile(active_engine),
-            context_session_id=_session_context_value("HERMES_SESSION_ID"),
-            context_conversation_id=_session_context_value("HERMES_SESSION_KEY"),
-        )
+        try:
+            return handle_lcm_command(
+                raw_args, active_engine,
+                session_engine_resolved=resolved, session_context_present=context_present,
+                session_profile=_session_context_value("HERMES_SESSION_PROFILE"),
+                engine_profile=_command_engine_profile(active_engine),
+                context_session_id=_session_context_value("HERMES_SESSION_ID"),
+                context_conversation_id=_session_context_value("HERMES_SESSION_KEY"),
+            )
+        except sqlite3.DatabaseError as exc:
+            from .diagnostics import damaged_store_answer
+
+            answer = damaged_store_answer(active_engine, exc)
+            if answer is None:
+                raise
+            return answer
 
     return _handler
 def _hook_question_date(payload: dict) -> object:

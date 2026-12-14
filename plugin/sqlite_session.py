@@ -10,6 +10,8 @@ import sqlite3
 import threading
 import logging
 
+from .db_bootstrap import writer_connection
+
 
 @dataclass(frozen=True)
 class ConnectionPolicy:
@@ -32,7 +34,9 @@ class ConnectionPolicy:
 
 def open_connection(policy: ConnectionPolicy) -> sqlite3.Connection:
     """Run exactly the supplied recipe, preserving caller-owned error cleanup."""
-    conn = sqlite3.connect(policy.database, **dict(policy.connect_kwargs))
+    kwargs = dict(policy.connect_kwargs)
+    read_only = kwargs.get("uri") and "mode=ro" in policy.database
+    conn = (sqlite3.connect if read_only else writer_connection)(policy.database, **kwargs)
     # Some stores publish the handle (and create their lock) before setup.
     # Those operations were outside their setup exception handler as well.
     if policy.on_open is not None:

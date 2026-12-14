@@ -44,7 +44,9 @@ class ResetStateMixin:
         self._last_compression_status = "idle"
         self._last_compression_noop_reason = ""
         self._last_stub_first_exit = None  # #671: the record describes the latest compaction of this binding
+        self._pending_after_pass_prompt = None
         self._last_survival_fit = None  # #1162: status must not expose the previous binding's fit
+        self._recovery_streak = None
         self._last_boundary_skip_time = 0
         self._compaction_telemetry_counter_rebaseline_pending = True
         self._compaction_telemetry_turn_reset_pending = False
@@ -72,6 +74,7 @@ class ResetStateMixin:
         # A commit proof is valid only through the compression handoff of the
         # session that produced it (#483); any other reset drops it.
         self._frontier_holder().reset_proofs()
+        self._replaced_list_proof = None
         self._compress_commit_reason, self._compress_commit_publication = "no_proof", "local"
         self._retired_durable_proof = None  # #671: a stale durable proof retired by reconcile, by created_at
         self._clear_fresh_tail_pressure_yield_state()

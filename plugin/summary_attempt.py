@@ -30,6 +30,7 @@ class SummaryAttempt:
     route: dict[str, object]
     contract: str
     timing: SummaryTiming
+    fault: str = ""
 
 
 # #682: a summary route that cannot serve its model is host/profile config, not a transient failure.

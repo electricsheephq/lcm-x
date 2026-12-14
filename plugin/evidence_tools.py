@@ -577,6 +577,8 @@ def lcm_retrieve(args: Dict[str, Any], **kwargs: Any) -> str:
 
     action = str(args.get("action") or "").strip().casefold()
     def dispatch(name: str, payload: dict[str, Any]) -> str:
+        if name == "lcm_recent":
+            return engine.handle_tool_call(name, payload, require_summary_leads=True)
         return engine.handle_tool_call(name, payload,
             **({"delivery_unit": "hits", "delivery_order": "score", "adjacent_reply": False, "later_statements": 0, "min_sessions": 0, "session_hints": False, "recall_guidance": "v1", "summary_event_time": False} if name == "lcm_recall" else {}))
     try:

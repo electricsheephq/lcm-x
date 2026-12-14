@@ -43,7 +43,7 @@ from .dag import CondensationPublicationRejected, SummaryDAG, SummaryNode
 from . import ingest_ledger, sender_capture, survival_codec
 from . import maintenance_scheduler
 from . import tokens as _token_counter
-from .diagnostics import _enforce_state_db_containment
+from .diagnostics import _enforce_state_db_containment, damaged_store_answer
 from .engine_registry import (
     _ACTIVE_ENGINE_COLD_START_LOCK,
     _ACTIVE_ENGINE_REGISTRY_LOCK,
@@ -60,18 +60,23 @@ from .escalation import (
     _THRESHOLD_FULL_SWEEP_MIN_CALL_SECONDS,
     ForegroundBudget,
     ForegroundEstimates,
+    LargeSummaryInputRejected,
     SummaryCircuitBreaker,
     SummarySpendGuard,
     SweepBudgetExhausted,  # re-exported: compaction and tests import it from .engine
     UnattributedRescueRefused,
+    _build_l1_prompt,
     _summary_model_chain,
     closed_summary_route_status,
+    larger_input_paused_until,
+    pause_larger_input,
     summarize_with_escalation,
     summary_route_available,
     verbatim_source,
 )
 from .externalize import (
     _build_externalized_placeholder,
+    _is_standalone_externalized_placeholder,
     extract_externalized_ref,
     find_externalized_payload_for_message,
     find_externalized_tool_result_content_for_call,
@@ -161,14 +166,14 @@ from .reconcile import (
     _has_lossy_redacted_identity, _host_row_key, _merge_append_cut, _proof_user_identity,
 )
 from . import compaction
-from .compaction import CompactionMixin, _strict_reset_attribution, select_oldest_leaf_chunk
+from .compaction import CompactionMixin, _LARGER_INPUT_PAUSE_LOCK, _strict_reset_attribution, select_oldest_leaf_chunk
 from .stuck_window import load_keys as load_stuck_window_keys
 from . import leaf_prep
 from .compaction_request import CompactionRequest
 from .compress_run import CompressRun
 from .identity_anchor import IdentityAnchorMixin, _ROTATION_LINEAGE_UNRECORDED, _raw_remainder, _trip_key
 from .host_uid import HostUidShadowMixin, _uid_recognition_pass, _valid_uid
-from .host_row_recovery import HostRowRecoveryMixin
+from .host_row_recovery import HostPersistenceReader, HostRowRecoveryMixin
 from .unended_catchup import UnendedCatchupMixin
 from .host_uid_emit import (
     ADDRESS_KEYS, IDENTITY_KEYS, carry_identity, identity_emit_enabled, record_absorbed_message,
@@ -188,6 +193,7 @@ from .lifecycle_state import HOST_OCCURRENCE_SNAPSHOT_PREFIX, LifecycleStateStor
 from .message_content import (
     canonical_text,
     canonical_value,
+    decode_canonical_content,
     normalize_content_value,
     stored_text_content_for_pattern_matching,
     text_content_for_pattern_matching,
@@ -484,6 +490,39 @@ def _primary_summary_route_for(config, circuit_breaker) -> str:
     return next((model for model in chain if circuit_breaker.allows(model)), chain[0])
 
 
+def _read_leaf_payload(content: str, config, hermes_home: str, *, kind: str, **owner: str) -> str | None:
+    try:
+        payload = load_externalized_payload(
+            extract_externalized_ref(content) or "", config=config, hermes_home=hermes_home)
+    except (OSError, ValueError, TypeError, AttributeError, RecursionError):
+        payload = None
+    if payload is None or not payload["content"]:
+        label = kind.removesuffix("_payload").replace("_", " ")
+        raise LeafPrepUnavailable(f"externalized {label} payload is missing or unreadable")
+    if payload["kind"] == kind and all(payload[key] == value for key, value in owner.items()):
+        return payload["content"]
+    return None
+
+
+def restore_saved_media(message, *, config, hermes_home, session_id, saved_tool_payloads=None):
+    """Restore media that was saved whole in a user or assistant message; read a saved tool result for its preview."""
+    content = message.get("content")
+    if not isinstance(content, str):
+        return message
+    role = message.get("role", "unknown")
+    if role == "tool" and content.lstrip().startswith("[Externalized tool output:") and _is_standalone_externalized_placeholder(content):
+        saved = _read_leaf_payload(content, config, hermes_home, kind="tool_result",
+                                   tool_call_id=str(message.get("tool_call_id") or "").strip(), session_id=session_id)
+        if saved_tool_payloads is not None:
+            saved_tool_payloads[id(message)] = saved
+    elif role != "tool" and content.startswith("[Externalized payload: kind=media_payload;") and _is_standalone_externalized_placeholder(content):
+        saved = _read_leaf_payload(content, config, hermes_home, kind="media_payload", role=role, session_id=session_id)
+        if saved is not None:
+            decoded = decode_canonical_content(saved)
+            return {**message, "content": saved if decoded is None else decoded}
+    return message
+
+
 def _serialize_leaf_input(
     messages: List[Dict[str, Any]],
     *,
@@ -492,14 +531,14 @@ def _serialize_leaf_input(
     session_id: str,
     externalize_write: bool = True,
     budget_tokens: Optional[int] = None,
+    saved_tool_payloads: Optional[Dict[int, Optional[str]]] = None,
 ) -> Tuple[str, bool]:
     """Serialize messages into labeled text for the summarizer.
 
     *session_id* names the session that owns the rows. A large tool result is externalized under that session.
     Message texts, tool arguments and previews share budget_tokens (#611), defaulting to leaf_chunk_tokens.
-    ``externalize_write=False`` (#787,
-    background preparation) writes no payload file and raises LeafPrepUnavailable for a result whose file is not
-    already on disk.
+    Background preparation restores saved media before choosing a chunk.
+    ``externalize_write=False`` previews saved tool results without writing payload files.
     """
     parts: List[List[Any]] = []  # per message: literal strings and indexes into texts
     texts: List[str] = []
@@ -514,13 +553,25 @@ def _serialize_leaf_input(
     tool_result_names = _tool_result_names(messages)
     for index, msg in enumerate(messages):
         role = msg.get("role", "unknown")
+        content = msg.get("content") or ""
         content = redact_sensitive_value(
-            msg.get("content") or "",
+            content,
             config,
             parse_json_strings=False,
         )
         if role == "tool":
             tool_id = str(msg.get("tool_call_id") or "").strip()
+            if not externalize_write and isinstance(content, str) and content.lstrip().startswith("[Externalized tool output:") and _is_standalone_externalized_placeholder(content):
+                if saved_tool_payloads is not None and id(msg) in saved_tool_payloads:
+                    saved = saved_tool_payloads[id(msg)]
+                else:
+                    saved = _read_leaf_payload(content, config, hermes_home, kind="tool_result",
+                                               tool_call_id=tool_id, session_id=session_id)
+                if saved is not None:
+                    saved = redact_sensitive_value(saved, config, parse_json_strings=False)
+                    preview = externalized_preview(sanitize_pre_compaction_content(saved))
+                    parts.append([f"[TOOL RESULT {tool_id}]: " + content, text(preview, "saved_preview")])
+                    continue
             externalized = maybe_externalize_tool_output(
                 content,
                 tool_call_id=tool_id,
@@ -580,7 +631,7 @@ def _serialize_leaf_input(
 
     clipped_texts = clip_to_budget(
         texts, config.leaf_chunk_tokens if budget_tokens is None else budget_tokens, kinds)
-    clipped = any(before != after for before, after in zip(texts, clipped_texts))
+    clipped = any(before != after and kind != "saved_preview" for before, after, kind in zip(texts, clipped_texts, kinds))
     texts = clipped_texts
     return "\n\n".join("".join(texts[x] if isinstance(x, int) else x for x in part) for part in parts), clipped
 
@@ -601,18 +652,22 @@ def summarize_leaf_chunk_with_rescue(
     deadline: Optional[float] = None,
     route_key_prefix: str = "",
     admit_rescue: Optional[Callable[[list], bool]] = None,
+    hidden_summary_budget: int | None = None,
+    hidden_summary_route: str | None = None,
 ) -> LeafSummaryResult:
     """#787 D-2: the leaf summariser with its adaptive rescue (#751), every input explicit, the provenance and the
     level 3 flags returned. The foreground passes its live values; a background preparation passes a snapshot,
     its own breaker prefix and spend guard and no budget."""
     attempt_chunk = list(initial_chunk)
-    max_attempts = 3
+    max_attempts = 3 if hidden_summary_budget is None else 4  # #3081: a refused larger try costs no rescue step
     attempt_number = 0
-    clip_budget = config.leaf_chunk_tokens
-    floor = min(clip_budget, _LEAF_RESCUE_FLOOR_TOKENS)
+    normal_budget = config.leaf_chunk_tokens
+    clip_budget = hidden_summary_budget if hidden_summary_budget is not None else normal_budget
+    floor = min(normal_budget, _LEAF_RESCUE_FLOOR_TOKENS)
 
     while attempt_chunk and attempt_number < max_attempts:
         attempt_number += 1
+        large_attempt = attempt_number == 1 and hidden_summary_budget is not None
         source_tokens = count_messages_tokens(attempt_chunk)
         serialized, clipped = (
             serialize(attempt_chunk)
@@ -628,35 +683,59 @@ def summarize_leaf_chunk_with_rescue(
         # #751: a size refusal is excused only when a smaller chunk can still be tried
         rescue_chunk = (
             next_rescue_chunk(attempt_chunk, source_tokens, final=attempt_number + 1 >= max_attempts)
-            if attempt_number < max_attempts else []
+            if not large_attempt and attempt_number < max_attempts else []
         )
         can_rescue = bool(rescue_chunk) and len(rescue_chunk) < len(attempt_chunk)
         rescue_budget = clip_budget
         # #1132: an indivisible chunk, or an oversized final shrink, can still use #611's floor clip.
-        if (attempt_number < max_attempts and clip_budget > floor and count_tokens(serialized) > floor
+        if large_attempt:
+            rescue_chunk = select_oldest_leaf_chunk(attempt_chunk, normal_budget)
+            rescue_budget = normal_budget
+            can_rescue = True  # An indivisible first group can still use the normal clip budget.
+        elif (attempt_number < max_attempts and clip_budget > floor and count_tokens(serialized) > floor
                 and (not can_rescue or (attempt_number + 1 >= max_attempts
                                        and count_messages_tokens(rescue_chunk) > floor))):
             if not can_rescue:
                 rescue_chunk = attempt_chunk
             rescue_budget = floor
             can_rescue = True
+        reserved_until = None
+        if large_attempt:
+            with _LARGER_INPUT_PAUSE_LOCK:
+                if (
+                    hidden_summary_route is not None
+                    and primary_route() == hidden_summary_route
+                    and larger_input_paused_until.get(hidden_summary_route, 0.0) <= time.monotonic()
+                ):
+                    pause_larger_input(hidden_summary_route)
+                    reserved_until = larger_input_paused_until[hidden_summary_route]
+            if reserved_until is None:
+                if admit_rescue is not None and not admit_rescue(rescue_chunk):
+                    raise UnattributedRescueRefused()
+                attempt_chunk, clip_budget = rescue_chunk, normal_budget
+                hidden_summary_budget = None
+                attempt_number, max_attempts = 0, 3
+                continue
         try:
             timeout_seconds = config.summary_timeout_ms / 1000
             if budget is not None:  # #605: the chain caps each attempt; refuse here before any work
-                budget.admit(primary_route())
+                budget.admit(hidden_summary_route if large_attempt else primary_route())
             elif deadline is not None:
                 remaining_seconds = deadline - time.monotonic()
                 if remaining_seconds < _THRESHOLD_FULL_SWEEP_MIN_CALL_SECONDS:
                     raise SweepBudgetExhausted("threshold full sweep time budget exhausted")
                 timeout_seconds = min(timeout_seconds, remaining_seconds)
             provenance: dict[str, str] = {}
+            sample_pace = budget is not None and source_tokens * 2 >= normal_budget and source_tokens > 0
+            started = time.monotonic() if sample_pace else 0.0
+            prompt_version = getattr(config, "summary_prompt_version", 1)
             summary_text, level = summarize_with_escalation(
                 text=serialized,
                 source_tokens=source_tokens,
                 token_budget=token_budget,
                 depth=0,
-                model=config.summary_model,
-                fallback_models=config.summary_fallback_models,
+                model=hidden_summary_route if large_attempt else config.summary_model,
+                fallback_models=None if large_attempt else config.summary_fallback_models,
                 reasoning_effort=config.summary_reasoning_effort,
                 circuit_breaker=circuit_breaker,
                 spend_guard=spend_guard,
@@ -665,7 +744,7 @@ def summarize_leaf_chunk_with_rescue(
                 l3_truncate_tokens=config.l3_truncate_tokens,
                 focus_topic=focus_topic or "",
                 custom_instructions=config.custom_instructions,
-                prompt_version=getattr(config, "summary_prompt_version", 1),
+                prompt_version=prompt_version,
                 provenance=provenance,
                 **({"budget": budget} if budget is not None else
                    {"deadline": deadline} if deadline is not None else {}),  # #666/#605: every attempt
@@ -673,7 +752,22 @@ def summarize_leaf_chunk_with_rescue(
                 verbatim_small_source=not clipped,  # #605 F2; #947: clipped input is not whole
                 # #751: a refusal for size reaches the rescue below; without a smaller chunk it counts as before
                 context_length_rescue=can_rescue,
+                **({"one_try": True} if large_attempt else {}),
             )
+            if reserved_until is not None and level == 1 and summary_text:
+                with _LARGER_INPUT_PAUSE_LOCK:
+                    if larger_input_paused_until.get(hidden_summary_route) is reserved_until:
+                        larger_input_paused_until.pop(hidden_summary_route)
+            if sample_pace and level == 1 and summary_text:
+                elapsed = time.monotonic() - started
+                rate = 0.0
+                if elapsed > 0:
+                    sent_tokens = count_tokens(_build_l1_prompt(
+                        serialized, token_budget, 0, focus_topic or "", config.custom_instructions, prompt_version,
+                    ))
+                    rate = elapsed / max(1, sent_tokens)
+                rates = budget.estimates.leaf_seconds_per_token.setdefault(provenance.get("model", ""), [])
+                rates[:] = [*rates, rate][-8:]
             if level == 3 and provenance.get("context_length_error") and summary_text != serialized and can_rescue:
                 if admit_rescue is not None and not admit_rescue(rescue_chunk):  # #1147 r1: refuse before retry.
                     raise UnattributedRescueRefused()
@@ -695,9 +789,8 @@ def summarize_leaf_chunk_with_rescue(
         except Exception as exc:
             if isinstance(exc, (SweepBudgetExhausted, UnattributedRescueRefused)):
                 raise  # #1147 r1: budget and lineage refusals cannot be retried.
-            if attempt_number >= max_attempts or not retry_worthy(exc):
-                raise
-            if not can_rescue:
+            if (not can_rescue
+                    or not (isinstance(exc, LargeSummaryInputRejected) if large_attempt else retry_worthy(exc))):
                 raise
             if admit_rescue is not None and not admit_rescue(rescue_chunk):  # #1147 r1: refuse before retry.
                 raise UnattributedRescueRefused()
@@ -864,6 +957,8 @@ class LCMEngine(
         self._storage_open_warning_logged = False
 
         self._session_id: str = ""
+        self._pending_host_session_id = ""
+        self._cold_compress_binding = False
         self._session_platform: str = ""
         # Tracks the most recent non-ignored, non-stateless binding so that
         # user-facing tools (lcm_status, lcm_grep default scope, lcm_describe,
@@ -922,6 +1017,8 @@ class LCMEngine(
         # and output identities, so the host's commit end call and the first
         # post-compaction ingest can be verified instead of trusted by position.
         self._compress_commit_proof: Optional[Dict[str, Any]] = None
+        self._compress_commit_call = 0  # the compress() that made the proof above
+        self._replaced_list_proof: Optional[Dict[str, Any]] = None  # #3513: for the end that follows a boundary
         self._compress_refusal = None
         self._emission_handle = None
         self._emission_handle_salt = None
@@ -1069,6 +1166,7 @@ class LCMEngine(
             "stop_reason": "",
             "budget_exhausted": False,
         }
+        self._pending_after_pass_prompt: Optional[tuple[dict[str, Any], int, int]] = None
         # #671: the latest stub-first exit (tokens before/after, target, backlog rows) and this compress()'s.
         self._last_stub_first_exit: Optional[dict[str, int]] = None
         self._stub_first_exit_now: Optional[dict[str, int]] = None
@@ -1490,6 +1588,7 @@ class LCMEngine(
         # R6-4: survival-fit warnings belong to the store they were raised on.
         self._survival_fit_pending_warning, self._survival_fit_warned = None, set()
         self._survival_overhead_observation = None  # #1012 F4: an overhead peak never crosses profile homes
+        self._pending_after_pass_prompt = None
         self.__dict__.pop("_retained_stop_backoffs", None)  # #2815: retained-stop holds never cross homes
         self.emit_automatic_compaction_status = False
         adaptive = self.__dict__.get("_adaptive_retrieval")
@@ -1497,6 +1596,7 @@ class LCMEngine(
             adaptive.clear()
         self._unregister_active_engine_binding()
         self._host_session_db = None  # #2624: a host reader never crosses profile homes
+        self._pending_host_session_id = ""
         self._session_id = ""
         self._session_platform = ""
         self._foreground_session_id = ""
@@ -2044,7 +2144,19 @@ class LCMEngine(
                     if generation_matches:
                         self._auxiliary_last_prompt_tokens[auxiliary_session_id] = prompt_tokens
             return
-        self.last_prompt_tokens = int(usage.get("prompt_tokens", 0) or 0)
+        prompt_tokens = int(usage.get("prompt_tokens", 0) or 0)
+        self.last_prompt_tokens = prompt_tokens
+        # With a shared engine, a side channel's main-path response can fill this, as with the flags below.
+        pending = self._pending_after_pass_prompt
+        if pending is not None and prompt_tokens > 0:
+            sweep, estimate, depth_target = pending
+            if self._last_threshold_full_sweep is sweep:
+                sweep["provider_prompt_tokens_next_request"] = prompt_tokens
+                logger.info(
+                    "LCM after-pass prompt: provider_prompt_tokens=%d whole_prompt_after_estimate=%d depth_target=%d",
+                    prompt_tokens, estimate, depth_target,
+                )
+            self._pending_after_pass_prompt = None
         self.last_completion_tokens = int(usage.get("completion_tokens", 0) or 0)
         self.last_total_tokens = int(usage.get("total_tokens", 0) or 0)
         self._note_turn_start_defer_response(usage.get("stop_reason") or usage.get("finish_reason"))
@@ -2696,6 +2808,7 @@ class LCMEngine(
         snapshot.update(metadata={}, uids=[], pending_uids={},
                         cursor=self._ingest_cursor, reconcile=self._ingest_cursor_needs_reconcile,
                         proof=self._compress_commit_proof, descriptors=self._last_emission_descriptors,
+                        commit_call=self._compress_commit_call,
                         reason=self._compress_commit_reason, publication=self._compress_commit_publication,
                         identities=getattr(self, "_last_active_replay_source_identities", None),
                         watch={key: (identity, content, list(objects))
@@ -2753,6 +2866,7 @@ class LCMEngine(
         self._ingest_cursor_needs_reconcile = snapshot["reconcile"] or self._ingest_cursor_needs_reconcile
         self._frontier_holder().refused_input = snapshot["identities"]
         self._compress_commit_proof, self._last_emission_descriptors = snapshot["proof"], snapshot["descriptors"]
+        self._compress_commit_call = snapshot["commit_call"]
         self._compress_commit_reason = snapshot["reason"]
         self._compress_commit_publication = snapshot["publication"]
         self._host_rewrite_watch = snapshot["watch"]
@@ -3424,6 +3538,9 @@ class LCMEngine(
         initial_chunk: List[Dict[str, Any]],
         focus_topic: Optional[str] = None,
         deadline: Optional[float] = None,
+        *,
+        hidden_summary_budget: int | None = None,
+        hidden_summary_route: str | None = None,
     ) -> tuple[List[Dict[str, Any]], int, str, int, int]:
         """The foreground leaf summariser: the live values in, the provenance written back (#441, #652)."""
         order = getattr(self, "_leaf_summary_order", None)
@@ -3447,6 +3564,8 @@ class LCMEngine(
             budget=self._foreground_call_budget(),
             deadline=deadline,
             admit_rescue=getattr(self, "_leaf_rescue_admit", None),
+            hidden_summary_budget=hidden_summary_budget,
+            hidden_summary_route=hidden_summary_route,
         )
         if not self._compress_binding_changed():
             self._last_leaf_summary_model = result.model
@@ -3790,6 +3909,9 @@ class LCMEngine(
                 scopes.add(scope)
 
     def _register_active_engine_binding(self) -> None:
+        # A gateway compression clone must not replace a resident tool engine.
+        if self._cold_compress_binding:
+            return
         session_id = str(self._session_id or "")
         conversation_id = str(self._conversation_id or "")
         if not session_id:
@@ -4809,6 +4931,8 @@ class LCMEngine(
             # that ingested and finalized): the cursor does not index the list
             # the host adopts. Reconcile it against the store (#259).
             self._frontier_holder().invalidate(drop_proof=True)
+            # The gateway's /compress ends the session after this start, with the list compress() got (#3513).
+            self._replaced_list_proof = proof
         self._clear_pending_reset_boundary()
         self._log_session_filter_diagnostics()
         logger.info(
@@ -5102,6 +5226,13 @@ class LCMEngine(
             self._log_session_filter_diagnostics()
             return
 
+        if streak := getattr(self, "_recovery_streak", None):
+            # Raw rows stay in the parent. The next attempt checks the new segment.
+            self._recovery_streak = (
+                (conversation_id, 0, *streak[2:])
+                if source_session_id == previous_session_id and conversation_id == streak[0]
+                and self._recovery_store_mark() == streak[1] else None
+            )
         self._apply_session_start_metadata(session_id, kwargs)
         self._bind_lifecycle_state(session_id, conversation_id=conversation_id)
         if session_id != previous_session_id:
@@ -5138,7 +5269,11 @@ class LCMEngine(
             and commit_proof
             and commit_proof.get("session_id") == source_session_id
             and commit_proof.get("conversation_id") == self._conversation_id
-            and commit_proof.get("end_consumed")
+            # Hermes passes a store handle only when moving this agent onto another agent's child.
+            and "session_db" not in kwargs
+            and "persistence" not in kwargs
+            # The gateway's /compress sends this start before the end; it has stored the list by then (#3506, #3513).
+            and (commit_proof.get("end_consumed") or self._compress_commit_call == self._compress_calls)
             and not self._ingest_cursor_needs_reconcile
             and self._ingest_cursor == len(commit_proof.get("output") or ())
         ):
@@ -5206,7 +5341,7 @@ class LCMEngine(
             "reset_epoch": state.last_reset_at if state is not None else None,
         }
 
-    def bind_session_state(self, session_db: Any = None, session_id: str = "") -> None:
+    def bind_session_state(self, session_db: Any = None, session_id: str = "", persistence: Any = None) -> None:
         """Handle Hermes' reset-only switch after an end or an empty /new.
 
         CLI /new omits on_session_start, but reset_session_state supplies the
@@ -5220,8 +5355,15 @@ class LCMEngine(
                 "keep compression off on this fork"
             )
         with self._exclusive_lifecycle("rebind"):
+            with contextlib.suppress(Exception):  # a closed store can raise on attribute lookup
+                if (callable(getattr(getattr(persistence, "messages", None), "read_conversation", None))
+                        and callable(getattr(getattr(persistence, "lineage", None), "tip", None))):
+                    session_db = HostPersistenceReader(persistence)
             if session_db is not None:  # a call without a handle keeps the one already held
                 self._host_session_db = session_db
+            if not self._session_id and not self._stable_use_closed:
+                # Normal agent init follows this with on_session_start.
+                self._pending_host_session_id = session_id
             if (
                 self._stable_use_closed
                 or not self._session_id
@@ -5288,13 +5430,57 @@ class LCMEngine(
                 self._foreground_session_platform = self._session_platform
                 self._foreground_conversation_id = self._conversation_id
 
+    def _bind_cold_compress_session(self) -> str:
+        """Bind the chat the host named for a one-off compaction without a session start (#3506).
+
+        Return a refusal reason, or an empty string when the pass can proceed."""
+        try:
+            with self._exclusive_lifecycle("rebind"):
+                session_id = self._pending_host_session_id
+                if self._session_id or not session_id or self._bypasses_lcm_context_management():
+                    return ""
+                if self._stable_use_closed:
+                    return "engine is closed"
+                if (
+                    self._thread_context_has_auxiliary_session(session_id)
+                    or self._is_live_auxiliary_child_session(session_id, self._session_id, {})
+                ):
+                    return "session is auxiliary"
+                row = self._store.connection.execute(
+                    "SELECT source FROM messages WHERE session_id = ? ORDER BY store_id DESC LIMIT 1",
+                    (session_id,),
+                ).fetchone()
+                if row is None:
+                    return "session has no stored messages"
+                position = self._lifecycle.get_by_session(session_id)
+                if position is None:
+                    return "session has no compaction position"
+                if position.current_session_id not in (None, session_id):
+                    return "another session holds the compaction position"
+                self._cold_compress_binding = True
+                try:
+                    self._on_session_start_unlocked(session_id, conversation_id=position.conversation_id, platform=row[0])
+                except Exception:
+                    self._session_id = self._foreground_session_id = ""
+                    self._conversation_id = self._foreground_conversation_id = ""
+                    raise
+                self._pending_host_session_id = ""
+        except Exception as exc:
+            logger.warning("LCM could not bind the chat for this compaction", exc_info=True)
+            return f"could not bind the session ({type(exc).__name__})"
+        return ""
+
     def on_session_start(self, session_id: str, **kwargs) -> None:
         with self._exclusive_lifecycle("rebind"):
             if self._stable_use_closed:
                 raise RuntimeError("LCM engine is closed")
+            if kwargs.get("boundary_reason") != "compression":
+                self._cold_compress_binding = False
             self._on_session_start_unlocked(session_id, **kwargs)
-            self._enqueue_host_row_recovery(session_id, kwargs)
-            self._enqueue_unended_catchup(session_id, kwargs)
+            self._pending_host_session_id = ""
+            if not self._cold_compress_binding:
+                self._enqueue_host_row_recovery(session_id, kwargs)
+                self._enqueue_unended_catchup(session_id, kwargs)
             binding = self._emission_binding()
             for name in ("_compress_commit_proof", "_last_emission_descriptors"):
                 if not self._emission_proof_matches_binding(getattr(self, name), binding):
@@ -5587,6 +5773,9 @@ class LCMEngine(
                 previous_session_id,
             )
             return
+        if boundary_reason != "compression" or (
+                kwargs.get("conversation_id") and kwargs["conversation_id"] != self._conversation_id):
+            self._recovery_streak = None  # #3448: a helper chat's start, above, leaves the count alone
         start_platform = str(kwargs.get("platform") or "")
         side_channel_rebind = self._session_id_matches_lcm_bypass_filters(
             session_id,
@@ -5685,6 +5874,7 @@ class LCMEngine(
         sender_capture.retire(self)
         admission_started = time.perf_counter()
         with self._exclusive_lifecycle("end"):
+            self._pending_host_session_id = ""
             if self._stable_use_closed:
                 return
             with self._session_end_diagnostic(messages, started, time.perf_counter(), admission_started):
@@ -6354,8 +6544,30 @@ class LCMEngine(
                 return
         else:
             self._compress_refusal = None
+
+        def replaced_binding_matches():
+            try:
+                with _temporary_sqlite_busy_timeout(
+                    [getattr(self._lifecycle, "_conn", None)], _SESSION_END_BUSY_TIMEOUT_MS
+                ):
+                    return self._emission_proof_matches_binding(proof, self._emission_binding(session_id))
+            except Exception:  # no answer in time is no proof: the end takes the ordinary, bounded path
+                return False
+
+        def newest_row_exchanged():
+            # A new message can repeat an old text; its own time or id shows it. compress() hands the newest rows back
+            # as they were, and the proof holds their times and ids.
+            for message, old, given, returned in zip(*map(reversed, (
+                    messages, proof.get("output_metadata") or (), proof["input"], proof["output"]))):
+                if given != returned:
+                    return False
+                if self._host_occurrence_changed(message, old):
+                    return True
+            return False
+
         with self._attribution_span("classifier"):
-            proof = getattr(self, "_compress_commit_proof", None)
+            replaced = getattr(self, "_replaced_list_proof", None)
+            proof = getattr(self, "_compress_commit_proof", None) or replaced
             reason = next((reason for reason, gate in (
                 ("no_proof", lambda: proof),
                 ("session_mismatch", lambda: proof.get("session_id") == session_id),
@@ -6365,6 +6577,9 @@ class LCMEngine(
                 ("length_mismatch", lambda: len(messages) == len(proof["input"])),
                 ("identity_mismatch", lambda: [self._proof_replay_identity(m, strip_carrier=False)
                                               for m in messages] == proof["input"]),
+                ("occurrence_mismatch", lambda: proof is not replaced or not newest_row_exchanged()),
+                # Last, because it reads the store: the replaced list is stored only where compress() stored it.
+                ("binding_mismatch", lambda: proof is not replaced or replaced_binding_matches()),
             ) if not gate()), "fast")
             if self._end_attribution is not None:
                 self._end_attribution["reason"] = reason
@@ -6543,6 +6758,7 @@ class LCMEngine(
             self._on_session_reset_unlocked()
 
     def _on_session_reset_unlocked(self) -> None:
+        self._pending_host_session_id = ""
         for state in self._host_fallback_states():
             if state.get("_host_fallback_compressor") is not None:
                 compressor = state.get("_host_fallback_compressor")
@@ -6834,6 +7050,7 @@ class LCMEngine(
                 "delivery_unit", "delivery_order", "adjacent_reply", "summary_event_time",
                 "snippet_window_hits", "extra_entries",
                 "later_statements", "min_sessions", "session_hints", "recall_guidance", "recency_floor",
+                "require_summary_leads",
             }}
             # Native and registered agent calls share this dispatch. Internal
             # recall through dispatch explicitly pins summary event time off.
@@ -6842,8 +7059,14 @@ class LCMEngine(
                 if name == "lcm_recall" and "summary_event_time" not in tool_kwargs
                 else contextlib.nullcontext()
             )
-            with recall_timing:
-                result = handler(tool_args, engine=self, **tool_kwargs)
+            try:
+                with recall_timing:
+                    result = handler(tool_args, engine=self, **tool_kwargs)
+            except sqlite3.DatabaseError as exc:
+                answer = damaged_store_answer(self, exc)
+                if answer is None:
+                    raise
+                return json.dumps({"error": answer})
             return canonical_text(result)
         return json.dumps({"error": f"Unknown LCM tool: {name}"})
 
@@ -8549,6 +8772,7 @@ class LCMEngine(
                 self._restore_refused_compaction(snapshot, store, deferred=True)
             else:
                 self._compress_refusal = None
+            self._replaced_list_proof = None  # The end it waits for comes before any other list.
             self._no_progress_replay = None  # A failed/unfinished ingest cannot reuse an older proof.
             self._no_progress_ingest_generation = self._ingest_failure_count
             self._ingest_replay_redaction_changes = {}
@@ -10080,6 +10304,13 @@ class LCMEngine(
                     for idx, row in self._host_uid_resolve(
                             messages, reconcile_messages, fetched=uid_fetched, avoid=other_claims,
                             reowned=self._reowned_receipt_store_ids()).items():
+                        # UID recognition can complete a tool group dropped during the stamp pre-match.
+                        prior = matched.get(idx) or ()
+                        if (row is not None and idx >= anchor_plan["cursor"] and idx not in anchor_plan["replayed"]
+                                and len(prior) == 1 and prior[0]["store_id"] == row["store_id"]):
+                            anchor_plan["replayed"].add(idx)
+                            anchor_plan.setdefault("explained", set()).add(idx)
+                            continue
                         if (idx >= anchor_plan["cursor"] and idx not in matched and idx not in anchor_plan["remainders"]
                                 and (row is None or row["store_id"] not in other_claims)):
                             if row is not None:
@@ -10314,6 +10545,10 @@ class LCMEngine(
             anchor_plan=anchor_plan,
             anchor_remainders=anchor_remainders,
         )
+
+        known = self._host_uid_known_rows(
+            messages, reconcile_messages, messages_to_store_with_index, anchor_remainders)
+        messages_to_store_with_index = [(idx, row) for idx, row in messages_to_store_with_index if idx not in known]
 
         if not messages_to_store_with_index:
             if prepared is not None:
@@ -14889,6 +15124,7 @@ class LCMEngine(
             self._compaction_closing = True
         sender_capture.retire(self)
         with self._exclusive_lifecycle("shutdown"):
+            self._pending_host_session_id = ""
             if self._stable_use_closed:
                 return
             wait_s = _shutdown_compaction_wait_s()

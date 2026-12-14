@@ -10,7 +10,7 @@ from typing import Any
 
 from .config import companion_enable_command
 from .db_bootstrap import SQLITE_WAL_RESET_ACTION, sqlite_wal_reset_warning
-from .diagnostics import fresh_sqlite_check, sqlite_wal_reset_check
+from .diagnostics import fresh_sqlite_check, hidden_rows_left_observation, sqlite_wal_reset_check
 from .lifecycle_state import LifecycleOtherWindowConflictError
 from .store import _MESSAGE_SELECT_COLUMNS
 
@@ -150,6 +150,7 @@ class DoctorFacts:
     fit_count: int | None
     projection_floor: bool
     survival_counter_write_lost: bool
+    hidden_only: dict[str, Any]
     other_window_compaction: str
     stub_first_exit: dict[str, Any] | None
     inactive_process: str | None
@@ -164,6 +165,7 @@ class DoctorFacts:
     token_counter: dict[str, str]
     # Exception text remains in the corresponding result; flags preserve branch identity.
     probe_errors: dict[str, bool]
+    after_pass_prompt: tuple[int, int | str] | None = None
 
 
 def collect_doctor(engine: Any) -> DoctorFacts:
@@ -429,7 +431,16 @@ def collect_doctor(engine: Any) -> DoctorFacts:
     projection_floor = command.survival_fit_projection_floor_applies(survival_fit) if fit_count != 0 else False
     if fit_count != 0:
         triage_checks.append({"check": "survival_fit", "status": "warn", "detail": survival_fit})
+    hidden_only = getattr(engine, "_hidden_only_streak_status", lambda: {})()
     stub_first_exit = getattr(engine, "_last_stub_first_exit", None)
+    sweep = getattr(engine, "_last_threshold_full_sweep", {})
+    after_pass_prompt = None
+    if "provider_prompt_tokens_next_request" in sweep:
+        provider_next_request = sweep["provider_prompt_tokens_next_request"]
+        if provider_next_request is None:
+            pending = getattr(engine, "_pending_after_pass_prompt", None)
+            provider_next_request = "pending" if pending is not None and pending[0] is sweep else "unavailable"
+        after_pass_prompt = (sweep["whole_prompt_tokens_after"], provider_next_request)
     other_window_compaction = ""
     if getattr(engine, "_last_compression_failure_reason", "") == LifecycleOtherWindowConflictError.reason:
         other_window_compaction = engine.last_compression_noop_reason
@@ -500,8 +511,10 @@ def collect_doctor(engine: Any) -> DoctorFacts:
         fit_count=fit_count,
         projection_floor=projection_floor,
         survival_counter_write_lost=lost is not None,
+        hidden_only=hidden_only,
         other_window_compaction=other_window_compaction,
         stub_first_exit=stub_first_exit,
+        after_pass_prompt=after_pass_prompt,
         inactive_process=inactive_process,
         inactive_action=inactive_action,
         embedding_check=embedding_check,
@@ -566,7 +579,7 @@ def render_doctor(facts: DoctorFacts) -> str:
     recommended_actions: list[str] = []
     if facts.schema_missing_tables or facts.schema_health.get("error"):
         issues.append("schema_core_tables")
-    if "sqlite_integrity" in facts.probe_errors:
+    if not facts.integrity_ok:
         issues.append("sqlite_integrity")
     for status, key, table in ((facts.store_fts, "messages_fts", "messages"), (facts.node_fts, "nodes_fts", "nodes")):
         if status == "fail" or key in facts.probe_errors:
@@ -763,11 +776,17 @@ def render_doctor(facts: DoctorFacts) -> str:
     )
     if fit_observation is not None:
         observations.append(fit_observation)
+    if (hidden_streak := facts.hidden_only.get("hidden_only_streak", 0)) >= 3:
+        remaining = hidden_rows_left_observation(facts.hidden_only.get("hidden_only_last_pass") or {})
+        observations.append(f"hidden_only_streak: {hidden_streak}; {remaining}")
     if facts.other_window_compaction:
         observations.append(f"compaction: {facts.other_window_compaction}")
     if facts.stub_first_exit:  # #671: a partial stop; the rows no leaf summarised stay stored as backlog
         observations.append("stub_first_exit: the last threshold compaction stopped on its free cuts without a "
                             "model call (partial); " + " ".join(f"{k}={v}" for k, v in facts.stub_first_exit.items()))
+    if facts.after_pass_prompt is not None:
+        estimate, provider_next_request = facts.after_pass_prompt
+        observations.append(f"after_pass_prompt: estimate={estimate} provider_next_request={provider_next_request}")
     if facts.inactive_process:
         issues.append("inactive_process")
         recommended_actions.append(facts.inactive_action)
