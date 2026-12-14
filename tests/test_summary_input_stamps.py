@@ -3,10 +3,12 @@
 import copy
 import pickle
 import json
+import random
 import re
 import sys
 from collections import Counter
 from datetime import datetime, timezone
+from time import perf_counter
 from types import SimpleNamespace
 from unittest.mock import Mock
 from zoneinfo import ZoneInfo, available_timezones
@@ -797,6 +799,45 @@ def test_provider_stamp_echo_preserves_labels_and_bare_code(tmp_path, monkeypatc
         assert stored and all(summary == body.replace(label, expected) for summary in stored)
     finally:
         instance.shutdown()
+
+
+def test_stamp_code_cleanup_matches_previous_regex():
+    code = "3f9a2c"
+    previous_pattern = rf"(?:[^\S\r\n]*·)?[^\S\r\n]*{escalation._stamp_code_tag_pattern(code)}"
+    rng = random.Random(3457)
+    chunks = ("a", "Z", " ", "\t", "\n", "\r", "\xa0", "\v", "\u2003", "·", "k", "K", "=",
+              f"k={code}", f"K={code.upper()}", f"k \t= {code}", f"\u212a={code}")
+    cases = ["", f"k={code} · k={code}", f"A · ·\tk={code}", f"\xa0\r ·\nk={code}", f"ak={code}"]
+    for _ in range(5_000):
+        cases.append("".join(rng.choices(chunks, k=rng.randrange(1, 41))))
+    for reply in cases:
+        expected = re.subn(previous_pattern, "", reply, flags=re.IGNORECASE)
+        assert escalation._remove_stamp_codes(reply, code) == expected, repr(reply)
+
+
+@pytest.mark.parametrize(("reply", "expected"), [
+    pytest.param("A" + " " * 20_000 + "X", "A" + " " * 20_000 + "X", id="no-code"),
+    pytest.param(" " * 20_000 + "k=3f9a2c", "", id="echoed-code"),
+])
+def test_stamp_code_cleanup_speed(monkeypatch, capsys, reply, expected):
+    nonce = "3f9a2c" + "0" * 26
+    label = "[#11 · USER"
+    prompt = escalation._build_l1_prompt(
+        summary_stamps.StampedLeafText(f"{label}]: Question.", (len(label),)), 80, 0,
+    )
+    monkeypatch.setattr(escalation, "secrets", SimpleNamespace(token_hex=lambda _size: nonce))
+    # Feed the exact payload to code cleanup, then read the result at contract validation.
+    monkeypatch.setattr(escalation, "_sanitize_reasoning_summary", lambda content: content)
+    monkeypatch.setattr(escalation, "_check_summary_contract", lambda content, *_args: (content, "", ()))
+    response = SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content=reply))])
+    _stub_summary_provider(monkeypatch, lambda **_kwargs: response)
+    start = perf_counter()
+    result = escalation._call_llm_for_summary(prompt, 160)
+    elapsed = perf_counter() - start
+    with capsys.disabled():
+        print(f"\nstamp cleanup ({'no code' if expected else 'echoed code'}): {elapsed:.6f}s")
+    assert result == expected
+    assert elapsed < 0.5, f"stamp cleanup took {elapsed:.6f}s"
 
 
 def _capture_leaf_requests(monkeypatch, *, limit=None):
