@@ -1126,3 +1126,35 @@ def test_r4_the_lineage_cache_keeps_the_newest_512_entries(tmp_path):
         assert [key[1] for key in cache][:1] == ["s88"] and list(cache)[-1][1] == "s599"
     finally:
         engine.shutdown()
+
+
+def test_contribution_exact_externalized_tool_replay(tmp_path, monkeypatch):
+    from hermes_lcm.externalize import maybe_externalize_tool_output
+
+    monkeypatch.setenv("LCM_HOST_MESSAGE_UID", "on")
+    _state_db(tmp_path, [("S", None, None)])
+    engine = _engine(tmp_path)
+    try:
+        config = engine._config
+        config.large_output_externalization_enabled = True
+        text = PAD * 20 + "[OUT-OF-BAND USER MESSAGE]quoted example[/OUT-OF-BAND USER MESSAGE]" + PAD * 20
+        saved = maybe_externalize_tool_output(
+            text, tool_call_id="call-1", session_id="S", config=config,
+            hermes_home=str(tmp_path), force=True, tool_name="read_file",
+        )
+        live = _m("tool", text, uid="r-1", tool_call_id="call-1", tool_name="read_file")
+        stored = dict(live, content=saved["placeholder"])
+        idx = engine._store.append("S", stored, conversation_id="conv")
+        capture = engine._host_uid_capture([live], [live], 0, 0, None, ())
+        engine._host_uid_shadow(capture, {0: idx})
+        assert engine._host_uid_resolve([live])[0]["store_id"] == idx
+        for changes in ({"message_uid": "new"}, {"tool_name": "other"},
+                        {"tool_call_id": "other"}, {"content": text + " edit"}):
+            assert not engine._host_uid_resolve([dict(live, **changes)])
+        row = engine._store.get_batch([idx])[idx]
+        assert not engine._exact_bound_tool_result(live, dict(row, session_id="unrelated"))
+        assert not engine._exact_bound_tool_result(live, dict(row, content=row["content"] + " extra"))
+        os.unlink(saved["path"])
+        assert not engine._host_uid_resolve([live])
+    finally:
+        engine.shutdown()
