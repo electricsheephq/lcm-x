@@ -56,15 +56,24 @@ jobs:
   suite:
     needs: hosts
     runs-on: ubuntu-latest
-    timeout-minutes: 120
+    # One serial run of the whole suite takes about 5.2 hours, so a quarter shard
+    # needs about 80 minutes; 240 leaves three times that and stays under
+    # GitHub's 360-minute job limit.
+    timeout-minutes: 240
     strategy:
       fail-fast: false
-      matrix: ${{ fromJSON(needs.hosts.outputs.matrix) }}
+      matrix:
+        host: ${{ fromJSON(needs.hosts.outputs.matrix).host }}
+        shard: [1, 2, 3, 4]
     env:
       HOST: ${{ matrix.host }}
+      SHARD: ${{ matrix.shard }}
       HERMES_DISABLE_LAZY_INSTALLS: "1"
       PYTHONDONTWRITEBYTECODE: "1"
     steps:
+      - name: Name the shard's result folder
+        run: echo "OUT=$RUNNER_TEMP/host-suite-out" >> "$GITHUB_ENV"
+
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           ref: ${{ needs.hosts.outputs.sha }}
@@ -113,19 +122,33 @@ jobs:
         run: |
           "$LCM_REAL_HERMES_PYTHON" -c "import sqlite3; print('sqlite', sqlite3.sqlite_version)"
 
-      - name: Run the full suite with the host Python
+      - name: Collect deterministic test shards with the host Python
+        shell: bash
+        env:
+          PYTEST_SHARD_DIR: ${{ runner.temp }}/pytest-shards
+          PYTEST_SHARD_FINGERPRINT: ${{ runner.temp }}/host-suite-out/suite-${{ matrix.host }}-shard-${{ matrix.shard }}.collection
+        run: |
+          mkdir -p "$HERMES_HOME" "$OUT"
+          # 8192: one process runs a quarter of the suite; at 1024 a whole-suite
+          # run died on "Too many open files".
+          ulimit -n 8192
+          # The collector's own folder goes first: Hermes ships a scripts/ tree too.
+          PYTHONPATH="$GITHUB_WORKSPACE/scripts/ci:$PYTHONPATH" "$LCM_REAL_HERMES_PYTHON" -m pytest tests \
+            --collect-only -q -p no:xdist -p no:cacheprovider -p collect_test_shards
+          cp "$PYTEST_SHARD_DIR/shard-$SHARD.txt" "$OUT/suite-$HOST-shard-$SHARD.ids"
+
+      - name: Run this shard with the host Python
         shell: bash
         run: |
-          mkdir -p "$HERMES_HOME"
-          ulimit -n 1024
-          "$LCM_REAL_HERMES_PYTHON" -m pytest tests -q -p no:xdist -p no:cacheprovider -ra \
-            --junitxml="suite-$HOST.xml" 2>&1 | tee "$RUNNER_TEMP/suite-$HOST.log"
+          ulimit -n 8192
+          "$LCM_REAL_HERMES_PYTHON" -m pytest @"$OUT/suite-$HOST-shard-$SHARD.ids" -q -p no:xdist -p no:cacheprovider -ra \
+            --junitxml="$OUT/suite-$HOST-shard-$SHARD.xml" 2>&1 | tee "$OUT/suite-$HOST-shard-$SHARD.log"
 
       - name: Record tested identities and pytest summary
         if: always()
         run: |
           {
-            echo "### Full host suite: $HOST"
+            echo "### Full host suite: $HOST, shard $SHARD/4"
             echo "Product SHA: $(git rev-parse HEAD)"
             echo "Host SHA: ${LCM_REAL_HERMES_SHA:-not prepared}"
           } >> "$GITHUB_STEP_SUMMARY"
@@ -134,7 +157,7 @@ jobs:
           import re
           from pathlib import Path
 
-          log = Path(os.environ["RUNNER_TEMP"]) / f"suite-{os.environ['HOST']}.log"
+          log = Path(os.environ["OUT"]) / f"suite-{os.environ['HOST']}-shard-{os.environ['SHARD']}.log"
           lines = log.read_text(errors="replace").splitlines() if log.exists() else []
           summaries = [line for line in lines if re.search(r"\b\d+ (?:passed|failed|skipped|error|errors|deselected|xfailed|xpassed)\b.*\bin \d", line)]
           with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as summary:
@@ -145,6 +168,42 @@ jobs:
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: host-suite-${{ matrix.host }}
-          path: suite-${{ matrix.host }}.xml
+          name: host-suite-${{ matrix.host }}-shard-${{ matrix.shard }}
+          path: ${{ runner.temp }}/host-suite-out/
+          if-no-files-found: warn
+
+  report:
+    # Reads every shard's results, including when shards fail or are cancelled. It
+    # only reports: the shard jobs keep the run red, and this job fails too when a
+    # host has failures or an incomplete result.
+    needs: [hosts, suite]
+    if: always() && needs.hosts.result == 'success'
+    runs-on: ubuntu-latest
+    steps:
+      # The workflow's own commit, which carries the report script; the product
+      # ref under test may predate it.
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+
+      - name: Download shard results
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: host-suite-*-shard-*
+          path: ${{ runner.temp }}/results
+
+      - name: Write the per-host and cross-host report
+        if: always()
+        env:
+          HOSTS_MATRIX: ${{ needs.hosts.outputs.matrix }}
+        run: |
+          python scripts/ci/host_suite_report.py --results "$RUNNER_TEMP/results" --shards 4 \
+            --hosts "$(jq -r '.host | join(",")' <<<"$HOSTS_MATRIX")" --out host-suite-report.md
+
+      - name: Upload the report
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: host-suite-report
+          path: host-suite-report.md
           if-no-files-found: warn
