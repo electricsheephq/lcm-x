@@ -1,6 +1,7 @@
 """#3560: what Hermes saves outside the chat, LCM-X takes into the store: every kind of result, saved by the host's own
 function. A host that changes the form of its note turns this red."""
 import json
+import os
 import subprocess
 import textwrap
 from pathlib import Path
@@ -52,6 +53,8 @@ _PROBE = textwrap.dedent('''
 
 
 def test_every_kind_of_saved_result_is_recovered(tmp_path):
+    if not os.environ.get("LCM_REAL_HERMES_PYTHON"):  # an explicit opt-in, as real-host.yml sets it
+        pytest.skip("set LCM_REAL_HERMES_PYTHON to a real Hermes runtime")
     host = _hermes_python()
     if host is None:
         pytest.skip("no real Hermes runtime available")

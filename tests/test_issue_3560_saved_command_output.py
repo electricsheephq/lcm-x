@@ -73,6 +73,13 @@ def test_a_file_that_the_note_does_not_show_is_refused(tmp_path, change):
     assert recover_hermes_persisted_output(note, hermes_home=tmp_path) is None
 
 
+@pytest.mark.parametrize("trail", [TRAIL + "more of the log\n" + TRAIL, TRAIL + "more of the log"],
+                         ids=["two blocks with text between", "text behind the block"])
+def test_behind_the_shown_end_the_file_holds_one_block_of_fields_at_most(tmp_path, trail):
+    _, full, note = _saved(tmp_path, trail=trail)
+    assert recover_hermes_persisted_output(note, hermes_home=tmp_path) is None
+
+
 @pytest.mark.parametrize("lead", ["", LEAD], ids=["plain text", "a copied command log"])
 def test_a_quoted_gap_line_in_a_note_without_a_gap_is_text(tmp_path, lead):
     """Every other result is shown by its start only. Such a line then stands in the file as it stands in the note."""

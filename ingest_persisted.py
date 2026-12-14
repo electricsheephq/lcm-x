@@ -23,7 +23,7 @@ _PERSISTED_OUTPUT_PREVIEW_RE = re.compile(
 # gap line between them (tools/results.py _head_tail_preview). Behind that end the file holds at most one metadata block.
 _PERSISTED_OUTPUT_ELISION_RE = re.compile(r"\n\[\.\.\. (?P<count>\d[\d,]{0,19}) chars elided \.\.\.\]\n")
 _PERSISTED_OUTPUT_REST_RE = re.compile(
-    r"(?:\n\n<tool-result-metadata>\n.*\n</tool-result-metadata>\n)?\Z", re.DOTALL)
+    r"(?:\n\n<tool-result-metadata>\n(?:(?!</tool-result-metadata>).)*\n</tool-result-metadata>\n)?\Z", re.DOTALL)
 _PERSISTED_OUTPUT_CHAR_COUNT_RE = re.compile(r"too large\s*\((?P<count>[\d,]+)\s+characters\b", re.IGNORECASE)
 _PERSISTED_OUTPUT_INLINE_PREVIEW_SHA256_RE = re.compile(
     r"\r?\n\[LCM persisted-output marker identity: preview_sha256=(?P<sha256>[0-9a-f]{64})\]"
