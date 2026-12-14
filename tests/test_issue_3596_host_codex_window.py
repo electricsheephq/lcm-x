@@ -27,7 +27,7 @@ def test_codex_route_keeps_host_window_above_old_fallback_table(tmp_path):
 
 
 def test_lower_update_model_window_replaces_higher_on_same_codex_route(tmp_path):
-    # Hermes lowers the window with a second update_model() after a provider overflow error.
+    # When a provider overflow error states a lower limit, Hermes passes it in a second update_model().
     engine = _engine(tmp_path)
     try:
         engine.update_model(model="gpt-5.6-sol", provider="openai-codex", context_length=500_000)

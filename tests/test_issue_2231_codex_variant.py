@@ -27,12 +27,12 @@ class _PoisonedMetadata(ModuleType):
 def test_codex_900k_variant_window_passes_through_without_host_metadata(monkeypatch, tmp_path, model):
     metadata = _PoisonedMetadata()
     monkeypatch.setitem(sys.modules, "agent.model_metadata", metadata)
-    engine = LCMEngine(config=LCMConfig(database_path=str(tmp_path / "codex-900k.db")))
+    engine = LCMEngine(config=LCMConfig(context_threshold=0.75, database_path=str(tmp_path / "codex-900k.db")))
     try:
         engine.update_model(model=model, provider="openai-codex", context_length=900_000)
 
         assert engine.context_length == 900_000
-        assert engine.threshold_tokens == int(900_000 * engine.context_threshold)
+        assert engine.threshold_tokens == 675_000
         assert metadata.lookups == []
     finally:
         engine.shutdown()
