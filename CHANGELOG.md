@@ -34,7 +34,7 @@ main's next minor release, on v0.31.4. It includes every fix of v0.31.1 to v0.31
 - Schema change: three event-time columns on `summary_nodes` and a message-copy table. The rollback target is v0.31.4,
   reinstalled with `--force --ref <its commit>`, keeping the database.
 
-Change notes folded at this release (verbatim; each change is in v0.32.0, and no earlier section listed it):
+Change notes folded at this release (verbatim; each change is in v0.32.0):
 
 - New: Opt-in `LCM_RECALL_LATER_STATEMENTS` (default 0) places one later lexical match after each of up to five eligible message hits after final selection, with store-ID links and requested/searched/found/delivered/displaced/ms provenance. Children need an exact ref unseen by the caller in delta mode and a citable ref in reference-strict mode. They bypass the per-session limit; in a full window, the last plain hit moves to the undelivered tail, never a linked source, another child, or the FTS-anchored hit. Children hydrate around their own match with their own allowance, so expanded counts can exceed the expanded-hit limit; `response_char_cap` still applies. Read-only, deadline-bounded, and disabled for internal recall and session delivery.
 - Fix: A message holding a lone UTF-16 surrogate no longer makes ingest fail.
@@ -149,7 +149,6 @@ Change notes folded at this release (verbatim; each change is in v0.32.0, and no
   before. The key holds the row's identity inputs by value, so a content update, a delete and re-insert or a
   tool-call rewrite computes afresh. A compaction pass now computes each such stored identity about once,
   where it used to compute it many times; no timing claim.
-- Fix: LCM-X leaves a proven extra copy of its own summary head in the message store and skips it when building the prompt and when compacting context. A user message with unique text remains available. Recall tools may still return such a copy; that part ships in a later patch.
 - New: Add a quick compaction scorecard for foreground passes, prepared-leaf decisions, and stored-row integrity.
 - For a day that already has content, `lcm_recent` counts a row as a replay of
   that day when its trusted host time falls in the day and it was stored at
