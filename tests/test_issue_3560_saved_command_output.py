@@ -48,9 +48,10 @@ def _saved(home, output=OUTPUT, *, trail="", newline="\n", path=None):
     (OUTPUT, TRAIL, "\n"),
     (OUTPUT, "", "\r\n"),
     (OUTPUT + "\n\n", TRAIL, "\n"),
+    (OUTPUT, TRAIL.replace('"a.txt"', '"a.txt </tool-result-metadata> quoted"'), "\n"),
     ("a log that quotes the line:\n[... 12 chars elided ...]\nnext\n" + OUTPUT, "", "\n"),
     (OUTPUT + "\n[... 1,234 chars elided ...]\nend of the log", "", "\n"),
-], ids=["command", "more fields behind the output", "Windows file", "line breaks at the end", "quoted at the start",
+], ids=["command", "more fields behind the output", "Windows file", "line breaks at the end", "a quoted closing tag in the fields", "quoted at the start",
         "quoted at the end"])
 def test_the_full_output_is_recovered(tmp_path, output, trail, newline):
     _, full, note = _saved(tmp_path, output, trail=trail, newline=newline)
