@@ -222,6 +222,30 @@ def test_ci_stub_and_lcm_overrides_match_real_host(monkeypatch):
     assert not differences, "ContextEngine parity differences:\n" + "\n".join(differences)
 
 
+def _public_method_differences(real, stub):
+    """Every public method the real ContextEngine defines, with its parameters (#3586)."""
+    differences = []
+    for name, method in inspect.getmembers(real, inspect.isfunction):
+        if name.startswith("_"):
+            continue
+        stub_method = getattr(stub, name, None)
+        if not inspect.isfunction(stub_method):
+            differences.append(f"stub lacks real public method: {name}{_signature(method)}")
+        elif _signature(stub_method) != _signature(method):
+            differences.append(
+                f"stub signature {name}: real {_signature(method)}; stub {_signature(stub_method)}"
+            )
+    return differences
+
+
+@pytest.mark.skipif(
+    not os.environ.get("LCM_REAL_HERMES_SRC"), reason="LCM_REAL_HERMES_SRC is not set"
+)
+def test_ci_stub_has_every_real_public_method(monkeypatch):
+    differences = _public_method_differences(_real_engine(monkeypatch), _stub_engine())
+    assert not differences, "ContextEngine stand-in method differences:\n" + "\n".join(differences)
+
+
 def test_optional_completion_still_checks_override_call_shapes():
     class Host:
         __abstractmethods__ = frozenset()
