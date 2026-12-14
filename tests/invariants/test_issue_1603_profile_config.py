@@ -644,7 +644,8 @@ def test_enable_command_reads_the_home_as_hermes_does(host, scheduled_profiles, 
     host.routed = False
     monkeypatch.setenv("LCM_TEST_HOME_ROOT", str(home.parent))
     monkeypatch.setenv("HERMES_HOME", value.format(home=home))
-    assert f"HERMES_HOME={home} " in config.companion_enable_command()
+    printed = config.companion_enable_command()
+    assert str(home) in printed and "$LCM_TEST_HOME_ROOT" not in printed and f"  {home}" not in printed
 
 
 def test_stamped_scope_yaml_keys_use_bound_home(host, scheduled_profiles):
