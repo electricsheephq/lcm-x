@@ -657,7 +657,7 @@ def test_the_pace_of_one_model_says_nothing_about_another(make_engine):
 
 
 def test_the_pace_counts_the_text_that_was_sent(make_engine, clock, monkeypatch):
-    """A leaf above the usual size is cut to it before the call."""
+    """A leaf above the usual size is cut to it before the call; the pace counts the whole prompt that was sent."""
     make, prompts = make_engine
     engine = make(pace=None)
 
@@ -670,4 +670,6 @@ def test_the_pace_counts_the_text_that_was_sent(make_engine, clock, monkeypatch)
         foreground.setattr(engine, "_foreground_budget", engine._new_foreground_budget(), raising=False)
         engine._summarize_leaf_chunk_with_rescue(_rows(40))
         route = engine._primary_summary_route()
-        assert engine._foreground_estimates.leaf_seconds_per_token[route] == pytest.approx([45 / N], rel=0.01)
+        sent = tokens.count_tokens(prompts.call_args.args[0])
+        assert N <= sent < 2 * N
+        assert engine._foreground_estimates.leaf_seconds_per_token[route] == pytest.approx([45 / sent], rel=0.02)

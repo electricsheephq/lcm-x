@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import json
 import logging
+import time
 from bisect import bisect_right
 from collections import Counter
 from contextvars import ContextVar
@@ -33,6 +34,7 @@ from typing import NamedTuple, Optional
 
 from .aux_session import _DELEGATE_SOURCE
 from .config import host_message_uid_mode, identity_anchor_enabled, uid_recognition_enabled
+from .escalation import _THRESHOLD_FULL_SWEEP_MIN_CALL_SECONDS
 from .fresh_tail import tool_group_safe_end
 from .ingest_protection import quarantine_suspicious_assistant_messages
 from .lifecycle_state import provisional_publication_owners, select_unpublished_provisional_rows
@@ -649,12 +651,28 @@ class StoreCompleteMixin:
                                            *[(position(m), m) for m in chunk]]
                          if sid > frontier and (calls([m]) & cross or results([m]) & cross)), default=None)
 
+        if hidden_budget is not None and (run := self._foreground_call_budget()) is not None:
+            now = time.monotonic()
+            deadline = run.usable_deadline
+            call_seconds = _THRESHOLD_FULL_SWEEP_MIN_CALL_SECONDS
+            if run.progress:
+                call_seconds = run.estimate(self._primary_summary_route())
+                if run.soft > 0:
+                    deadline = min(deadline, run.t0 + run.soft)
+            left = deadline - now
+            # The common scan is already paid for. When the usual call still fits but another
+            # walk may not, finish this walk at the usual limit. Use elapsed pass time to
+            # reserve for a repeat scan, including the attribution work before this walk.
+            if call_seconds <= left < call_seconds + (now - run.t0):
+                hidden_budget = None
+
         out, used, excluded, dependent, index = [], 0, [], False, 0
         group: list = []  # the open tool group: [call ids, its index in out, used before it, answered ids]
         has_shown = False
+        larger_from = None  # index of the first row that only fit under the larger limit
 
         def take(message, ids, *, shown_row=False) -> bool:  # cut at a group boundary after the first source
-            nonlocal used, group, has_shown
+            nonlocal used, group, has_shown, larger_from
             charged = substitutes.get(id(message))
             if charged is None:
                 remainder = self._generated_context_carrier_remainder(message) if recognize else None
@@ -669,7 +687,8 @@ class StoreCompleteMixin:
                 if prepared_end is None and used + tokens > budget and any(ids_of(m, i) for m, i in out):
                     if used + tokens > limit:
                         return False
-                    self._store_complete_larger = True
+                    if larger_from is None:
+                        larger_from = len(out)
                 if message.get("tool_calls"):
                     group = [{_tool_call_id(call) for call in message["tool_calls"]}, len(out), used, set()]
             elif (prepared_end is None and answers and used + tokens > budget
@@ -682,7 +701,8 @@ class StoreCompleteMixin:
                     admitted.intersection_update(s for m, i in out for s in ids_of(m, i))
                     used, group = group[2], []
                     return False
-                self._store_complete_larger = True
+                if larger_from is None:
+                    larger_from = len(out)
             elif shown_row and not has_shown and not answers and hidden_budget is not None and hidden_budget > budget and used > budget:
                 return False
             if answers:
@@ -968,6 +988,7 @@ class StoreCompleteMixin:
                 self._store_complete_empty_reason = (
                     f"leaf input has no stored source rows (input_rows_without_source={len(out)})")
             return []  # nothing to cover: at most a host summary of rows already at or below the frontier
+        self._store_complete_larger = larger_from is not None and larger_from < len(out)
         emitted = sum(1 for message, _ids in out if id(message) in in_chunk)
         self._store_complete_escaped = [(sid, m.get("role"), escaped[sid])
                                         for m, ids in out for sid in ids if sid in escaped]

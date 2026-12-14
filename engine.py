@@ -65,6 +65,7 @@ from .escalation import (
     SummarySpendGuard,
     SweepBudgetExhausted,  # re-exported: compaction and tests import it from .engine
     UnattributedRescueRefused,
+    _build_l1_prompt,
     _summary_model_chain,
     closed_summary_route_status,
     larger_input_paused_until,
@@ -165,7 +166,7 @@ from .reconcile import (
     _has_lossy_redacted_identity, _host_row_key, _merge_append_cut, _proof_user_identity,
 )
 from . import compaction
-from .compaction import CompactionMixin, _strict_reset_attribution, select_oldest_leaf_chunk
+from .compaction import CompactionMixin, _LARGER_INPUT_PAUSE_LOCK, _strict_reset_attribution, select_oldest_leaf_chunk
 from .stuck_window import load_keys as load_stuck_window_keys
 from . import leaf_prep
 from .compaction_request import CompactionRequest
@@ -652,6 +653,7 @@ def summarize_leaf_chunk_with_rescue(
     route_key_prefix: str = "",
     admit_rescue: Optional[Callable[[list], bool]] = None,
     hidden_summary_budget: int | None = None,
+    hidden_summary_route: str | None = None,
 ) -> LeafSummaryResult:
     """#787 D-2: the leaf summariser with its adaptive rescue (#751), every input explicit, the provenance and the
     level 3 flags returned. The foreground passes its live values; a background preparation passes a snapshot,
@@ -697,10 +699,27 @@ def summarize_leaf_chunk_with_rescue(
                 rescue_chunk = attempt_chunk
             rescue_budget = floor
             can_rescue = True
+        reserved_until = None
+        if large_attempt:
+            with _LARGER_INPUT_PAUSE_LOCK:
+                if (
+                    hidden_summary_route is not None
+                    and primary_route() == hidden_summary_route
+                    and larger_input_paused_until.get(hidden_summary_route, 0.0) <= time.monotonic()
+                ):
+                    pause_larger_input(hidden_summary_route)
+                    reserved_until = larger_input_paused_until[hidden_summary_route]
+            if reserved_until is None:
+                if admit_rescue is not None and not admit_rescue(rescue_chunk):
+                    raise UnattributedRescueRefused()
+                attempt_chunk, clip_budget = rescue_chunk, normal_budget
+                hidden_summary_budget = None
+                attempt_number, max_attempts = 0, 3
+                continue
         try:
             timeout_seconds = config.summary_timeout_ms / 1000
             if budget is not None:  # #605: the chain caps each attempt; refuse here before any work
-                budget.admit(primary_route())
+                budget.admit(hidden_summary_route if large_attempt else primary_route())
             elif deadline is not None:
                 remaining_seconds = deadline - time.monotonic()
                 if remaining_seconds < _THRESHOLD_FULL_SWEEP_MIN_CALL_SECONDS:
@@ -709,13 +728,14 @@ def summarize_leaf_chunk_with_rescue(
             provenance: dict[str, str] = {}
             sample_pace = budget is not None and source_tokens * 2 >= normal_budget and source_tokens > 0
             started = time.monotonic() if sample_pace else 0.0
+            prompt_version = getattr(config, "summary_prompt_version", 1)
             summary_text, level = summarize_with_escalation(
                 text=serialized,
                 source_tokens=source_tokens,
                 token_budget=token_budget,
                 depth=0,
-                model=config.summary_model,
-                fallback_models=config.summary_fallback_models,
+                model=hidden_summary_route if large_attempt else config.summary_model,
+                fallback_models=None if large_attempt else config.summary_fallback_models,
                 reasoning_effort=config.summary_reasoning_effort,
                 circuit_breaker=circuit_breaker,
                 spend_guard=spend_guard,
@@ -724,7 +744,7 @@ def summarize_leaf_chunk_with_rescue(
                 l3_truncate_tokens=config.l3_truncate_tokens,
                 focus_topic=focus_topic or "",
                 custom_instructions=config.custom_instructions,
-                prompt_version=getattr(config, "summary_prompt_version", 1),
+                prompt_version=prompt_version,
                 provenance=provenance,
                 **({"budget": budget} if budget is not None else
                    {"deadline": deadline} if deadline is not None else {}),  # #666/#605: every attempt
@@ -734,9 +754,20 @@ def summarize_leaf_chunk_with_rescue(
                 context_length_rescue=can_rescue,
                 **({"one_try": True} if large_attempt else {}),
             )
-            if sample_pace and level == 1 and summary_text:  # the text sent is clipped to the budget
+            if reserved_until is not None and level == 1 and summary_text:
+                with _LARGER_INPUT_PAUSE_LOCK:
+                    if larger_input_paused_until.get(hidden_summary_route) is reserved_until:
+                        larger_input_paused_until.pop(hidden_summary_route)
+            if sample_pace and level == 1 and summary_text:
+                elapsed = time.monotonic() - started
+                rate = 0.0
+                if elapsed > 0:
+                    sent_tokens = count_tokens(_build_l1_prompt(
+                        serialized, token_budget, 0, focus_topic or "", config.custom_instructions, prompt_version,
+                    ))
+                    rate = elapsed / max(1, sent_tokens)
                 rates = budget.estimates.leaf_seconds_per_token.setdefault(provenance.get("model", ""), [])
-                rates[:] = [*rates, (time.monotonic() - started) / min(source_tokens, clip_budget)][-8:]
+                rates[:] = [*rates, rate][-8:]
             if level == 3 and provenance.get("context_length_error") and summary_text != serialized and can_rescue:
                 if admit_rescue is not None and not admit_rescue(rescue_chunk):  # #1147 r1: refuse before retry.
                     raise UnattributedRescueRefused()
@@ -3509,6 +3540,7 @@ class LCMEngine(
         deadline: Optional[float] = None,
         *,
         hidden_summary_budget: int | None = None,
+        hidden_summary_route: str | None = None,
     ) -> tuple[List[Dict[str, Any]], int, str, int, int]:
         """The foreground leaf summariser: the live values in, the provenance written back (#441, #652)."""
         order = getattr(self, "_leaf_summary_order", None)
@@ -3518,8 +3550,6 @@ class LCMEngine(
                 batch = sorted(batch, key=lambda m: order[id(m)])
             return self._serialize_messages_with_clip(batch, **budget)
 
-        if hidden_summary_budget is not None:  # #3081: one try; only its accepted summary allows the next one
-            pause_larger_input(route := self._primary_summary_route())
         result = summarize_leaf_chunk_with_rescue(
             initial_chunk,
             config=self._config,
@@ -3535,9 +3565,8 @@ class LCMEngine(
             deadline=deadline,
             admit_rescue=getattr(self, "_leaf_rescue_admit", None),
             hidden_summary_budget=hidden_summary_budget,
+            hidden_summary_route=hidden_summary_route,
         )
-        if hidden_summary_budget is not None and result.level == result.attempts == 1:
-            larger_input_paused_until.pop(route, None)
         if not self._compress_binding_changed():
             self._last_leaf_summary_model = result.model
             self._last_leaf_content_filter_error = result.content_filter_error

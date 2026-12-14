@@ -29,7 +29,7 @@ from decimal import Decimal
 from functools import lru_cache, partial, wraps
 from inspect import signature
 from itertools import zip_longest
-from threading import get_ident
+from threading import Lock, get_ident
 from types import SimpleNamespace
 from typing import Any, Callable, Dict, List, Literal, Optional
 
@@ -96,11 +96,13 @@ _NO_LEAF_ASSEMBLY_SELECTION_ROOM = sys.maxsize
 logger = logging.getLogger(__name__)
 _strict_reset_attribution = ContextVar("_strict_reset_attribution", default=None)
 _compaction_binding_check = ContextVar("_compaction_binding_check", default=(None, None))
+_hidden_leaf_sizing = ContextVar("_hidden_leaf_sizing", default=None)
 
 _THRESHOLD_FULL_SWEEP_MAX_PASSES = 12
 _THRESHOLD_FULL_SWEEP_MAX_SECONDS = 120.0
 _EXTRACTION_HEADROOM_SECONDS = 2.0  # overhead between the extraction timeout and the next admit
 _HIDDEN_LEAF_MAX_TOKENS = 80_000  # Upper target for a leaf made entirely of hidden rows.
+_LARGER_INPUT_PAUSE_LOCK = Lock()
 _DEFAULT_SWEEP_TARGET_THRESHOLD_SHARE = 0.25
 # Bound host row savings between the local count and four times that count.
 _DEPTH_TOKEN_SCALE_MIN = 1.0
@@ -302,6 +304,7 @@ class _LeafState:
 
     summary_input_chunk: List[Dict[str, Any]] = field(default_factory=list)
     hidden_summary_budget: int | None = None
+    hidden_summary_route: str | None = None
     summary_order: Optional[Dict[int, int]] = None  # #2007: id(summary input row) -> store-order rank
     selected_raw_chunk: List[Dict[str, Any]] = field(default_factory=list)
     prepared: Any = None
@@ -4870,13 +4873,20 @@ class CompactionMixin:
             try:
                 full_map = self._compress_run.store_ids_by_message_id  # #1147 r1: use the full pass lineage.
                 # A retry writes large results to files under the session of the moment: not after the chat has changed.
-                self._leaf_rescue_admit = leaf.can_be_stored or (lambda chunk: not self._compress_binding_changed() and (
-                    any(anchor_claims.get(id(m)) for m in chunk) or bool(
-                        self._get_store_ids_for_messages([sources.get(id(m), m) for m in chunk], full_map))))
+                def admit_rescue(chunk):
+                    if self._compress_binding_changed():
+                        return False
+                    if leaf.can_be_stored is not None:
+                        return leaf.can_be_stored(chunk)
+                    return any(anchor_claims.get(id(m)) for m in chunk) or bool(
+                        self._get_store_ids_for_messages([sources.get(id(m), m) for m in chunk], full_map))
+
+                self._leaf_rescue_admit = admit_rescue
                 self._leaf_summary_order = leaf.summary_order  # #2007: the serializer reads this leaf in store order
                 summary_kwargs: dict[str, Any] = {"focus_topic": state.focus_topic}
                 if leaf.hidden_summary_budget is not None:
                     summary_kwargs["hidden_summary_budget"] = leaf.hidden_summary_budget
+                    summary_kwargs["hidden_summary_route"] = leaf.hidden_summary_route
                 if state.threshold_full_sweep_active:
                     summary_kwargs["deadline"] = state.sweep_deadline
                 (
@@ -5408,6 +5418,8 @@ class CompactionMixin:
             return 0
         cap = min(_HIDDEN_LEAF_MAX_TOKENS, budget * 10 // 3)
         pace = max(samples)
+        if (leaf := _hidden_leaf_sizing.get()) is not None:
+            leaf.hidden_summary_route = route
         return int(min(cap, 0.8 * left / pace)) if pace else cap
 
     def _head_waits_for_a_late_row(self, state: _CompressionState, leaf: _LeafState) -> bool:
@@ -5431,10 +5443,14 @@ class CompactionMixin:
         hidden_budget = None
         if (leaf.prepared is None and not (state.window_reset is not None and state.window_reset.masked)
                 and not (self._config.extraction_enabled or self._config.assertion_extraction_enabled)):
-            target = self._larger_hidden_leaf_tokens(budget)
+            sizing = _hidden_leaf_sizing.set(leaf)
+            try:
+                target = self._larger_hidden_leaf_tokens(budget)
+            finally:
+                _hidden_leaf_sizing.reset(sizing)
             if window := getattr(self, "context_length", 0):
                 target = min(target, int(window * 0.4))
-            if target > budget and self._summary_route_available():
+            if target > budget and leaf.hidden_summary_route is not None and self._summary_route_available():
                 hidden_budget = target
 
         larger = False
@@ -5459,11 +5475,14 @@ class CompactionMixin:
             larger = tokens > budget
             if not larger or tokens <= limit:
                 break  # #3081: no limit stops an unanswered tool result. What cannot be sent whole is chosen again as usual.
+            state.larger_leaf_tried = True  # If the two walks spend the budget, do not hold the next sweep.
         if larger:
             leaf.hidden_summary_budget, state.larger_leaf_tried = hidden_budget, True
+        # Charge the entire selection, including both walks if the first overshot.
         if state.threshold_full_sweep_active and sweep_step_done("identity_anchor", step_started) >= state.budget.step_deadline:
             if larger:
-                pause_larger_input(self._primary_summary_route())
+                with _LARGER_INPUT_PAUSE_LOCK:
+                    pause_larger_input(leaf.hidden_summary_route)
             state.sweep_stop_reason = "time_budget_exhausted"
             return "break", None
         if leaf.anchored_input == []:
