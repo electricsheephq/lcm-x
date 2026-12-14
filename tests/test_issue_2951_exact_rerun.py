@@ -1,10 +1,13 @@
 """Issue #2951: retry capped full-text recall for exact queries."""
 
+import importlib.util
 import json
+from pathlib import Path
 
 import pytest
 
 import hermes_lcm.tools as lcm_tools
+from hermes_lcm import evidence_compiler
 
 from .test_issue_265_recall_fts_rerun import (
     CAPPED_REASON,
@@ -114,5 +117,46 @@ def test_proactive_quoted_recall_does_not_retry_with_semantic_hits(tmp_path, mon
         assert deadlines == [102.0]
         assert message is not None
         assert "kanban board dashboard sprint plan" in message["content"]
+    finally:
+        engine.shutdown()
+
+
+def test_preanswer_quoted_recall_does_not_retry_with_semantic_hits(tmp_path, monkeypatch):
+    spec = importlib.util.spec_from_file_location(
+        "hermes_lcm.issue2951_plugin", Path(__file__).parents[1] / "__init__.py",
+    )
+    plugin = importlib.util.module_from_spec(spec)
+    plugin.__package__ = "hermes_lcm"
+    spec.loader.exec_module(plugin)
+    engine = _make_engine(
+        tmp_path, preanswer_evidence_enabled=True, preanswer_evidence_mode="requirements_v1",
+        recall_exact_rerun_enabled=True, recall_query_timeout_s=8.0,
+    )
+    clock = [100.0]
+    deadlines = []
+
+    def expire_fts(*_args, deadline, **_kwargs):
+        deadlines.append(deadline)
+        clock[0] = deadline
+        return [], {"timeout": True}
+
+    def compile_evidence(question, *, retrieve, **_kwargs):
+        return {"context": retrieve({"query": question, "include": "all"})}
+
+    try:
+        node = _seed_cross_session_hit(engine)
+        with monkeypatch.context() as patch:
+            patch.setattr(lcm_tools.time, "monotonic", lambda: clock[0])
+            _freeze_vector_store_clock(patch, clock)
+            patch.setattr(lcm_tools, "resolve_provider", lambda _config: MockProvider())
+            patch.setattr(lcm_tools, "_lcm_recall_fts_arm", expire_fts)
+            patch.setattr(evidence_compiler, "compile_preanswer_evidence", compile_evidence)
+            result = plugin._pre_llm_context(
+                engine, {"user_message": f"Who manages the {QUOTED} launch?", "baseline_refs": []},
+            )
+        payload = json.loads(result["context"])
+        assert node in {hit.get("node_id") for hit in payload["hits"]}
+        assert CAPPED_REASON in _reasons(payload)
+        assert deadlines == [102.0]
     finally:
         engine.shutdown()
