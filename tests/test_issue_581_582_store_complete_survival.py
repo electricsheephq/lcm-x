@@ -1437,3 +1437,23 @@ def test_h_identity_anchor_off_leaves_the_eva_shape_unchanged(tmp_path, summarie
         assert len(result) == len(view) and _covered(engine) == []
     finally:
         engine.shutdown()
+
+
+def test_contribution_bound_hidden_prefix_before_large_live_group(tmp_path, summaries):
+    engine = _engine(tmp_path, leaf_chunk_tokens=400, dynamic_leaf_chunk_max=400,
+                     background_leaf_prep_enabled=True, temporal_rollups_enabled=False,
+                     large_output_externalization_enabled=False, l3_truncate_tokens=2)
+    try:
+        old = [row for i in range(20) for row in _turn(f"H{i}", i + 1)]
+        group = _turn("live", 100, tool=True)[1:]
+        group[1]["content"] = "large result " * 4000
+        live = [*group, *_turn("tail", 101)]
+        engine.ingest([*old, *live])
+        result = engine.compress(live, force=True)
+        assert _covered(engine)
+        assert _frontier(engine) < len(old)
+        _assert_contiguous(engine)
+        assert all(m in result for m in live)
+        assert len(_rows(engine)) == len(old) + len(live)
+    finally:
+        engine.shutdown()

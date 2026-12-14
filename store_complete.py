@@ -535,7 +535,8 @@ class StoreCompleteMixin:
                               escape_retained: bool = False, allow_retained_escape: bool = False,
                               lift_allowed: bool = True, prefix_retry: bool = True,
                               retry_allowed: Optional[bool] = None, retry_budget: Optional[int] = None, *,
-                              prepared_end: Optional[int] = None, fresh_tail_start: Optional[int] = None) -> Optional[list]:
+                              prepared_end: Optional[int] = None, fresh_tail_start: Optional[int] = None,
+                              prefix_budget: Optional[int] = None) -> Optional[list]:
         """``[(input_row, [store_id, ...]), ...]`` in walk order (when the host reordered the leaf,
         ``_store_complete_order`` holds each input row's store-order rank); ``[]`` when the leaf cannot start
         (a retained occurrence, no source rows, or a contiguity cut); None: today's input."""
@@ -605,6 +606,13 @@ class StoreCompleteMixin:
             else:  # a retained occurrence: never hidden, the leaf ends before it
                 blocked.add(store_id)
         hidden = [row for row in candidates if int(row["store_id"]) not in taken | blocked]
+        # A large live group can raise the minimum for a leaf that never
+        # reaches that group. Use the original budget for a leading run of
+        # stored rows. The walk still admits its first tool group whole.
+        # Explicit escape retries and prepared slices have their own bounds.
+        if (hidden and prefix_budget and prefix_budget < budget and prepared_end is None
+                and int(hidden[0]["store_id"]) < min(taken, default=0)):
+            budget = prefix_budget
         if copy_lookup is None and hidden:
             copy_lookup = (self._store_complete_copy_twins(rows, carry, placeholder_twins)
                            if placeholder_twins else self._store_complete_copy_twins(rows, carry))

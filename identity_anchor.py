@@ -1839,6 +1839,7 @@ class IdentityAnchorMixin:
         floor = count_messages_tokens(charged_chunk)
         return self._store_complete_input(chunk, claims, full_map, view, raw_chunk, frontier, carry,
                                           floor if budget is None else max(budget, floor), accounted_ids,
+                                          prefix_budget=budget,
                                           copy_lookup=copy_lookup, allow_retained_escape=self._retained_escape_enabled,
                                           prepared_end=prepared_end, fresh_tail_start=fresh_tail_start)
 

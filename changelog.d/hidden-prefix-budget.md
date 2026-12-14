@@ -1,0 +1,1 @@
+- Fix: A large live tool group no longer inflates the target for a preceding run of hidden messages. The first indivisible tool group can still exceed the target.
