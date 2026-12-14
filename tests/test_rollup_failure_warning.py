@@ -141,3 +141,21 @@ def test_failure_with_superseded_token_is_debug_only(rollup_parts, caplog):
     row = store.get_rollup("day", DAY.isoformat(), SCOPE)
     assert row["status"] == "building"
     _assert_unrecorded_failure(caplog, row, RuntimeError)
+
+
+def test_failure_state_not_saved_still_logs_one_warning(rollup_parts, caplog, monkeypatch):
+    store, dag, config = rollup_parts
+    _add_node(dag, SCOPE, DAY, SOURCE)
+    monkeypatch.setattr(store, "mark_failed", _raise_store_error)
+
+    with caplog.at_level(logging.DEBUG, logger=LOGGER):
+        assert build_day(store, dag, config, SCOPE, DAY, summarizer=_raise_summary_error) is None
+
+    row = store.get_rollup("day", DAY.isoformat(), SCOPE)
+    assert row["status"] == "building"
+    warnings = [record for record in caplog.records if record.levelno == logging.WARNING]
+    assert [record.getMessage() for record in warnings] == [
+        f"LCM temporal rollup build failed for day {DAY} (RuntimeError, rollup {row['rollup_id']})"
+    ]
+    traces = [(record.levelno, record.exc_info[0]) for record in caplog.records if record.exc_info]
+    assert traces == [(logging.DEBUG, OSError), (logging.DEBUG, RuntimeError)]
