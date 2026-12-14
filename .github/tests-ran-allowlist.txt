@@ -24,3 +24,4 @@ tests/test_real_host_cold_compress.py  # Needs a real Hermes with the gateway's 
 tests/test_real_host_open_store_list.py  # Needs a real Hermes; real-host.yml runs it, and it skips on pinned hosts whose @folder does not ask the list of open databases. Run by hand on v0.23.6, v1.0.2 and v1.0.3.
 tests/test_real_host_persistence_handle.py  # Needs a real Hermes; real-host.yml runs it, and its pinned hosts check only the old handle because they are older. Run by hand on v0.23.6 and v1.0.2, which hand over the new one.
 tests/test_real_host_recovery_attempts.py  # Needs a real Hermes; real-host.yml runs it. Run by hand on v0.23.6 and v1.0.2, with results in the PR of #3448.
+tests/test_real_host_saved_output.py  # Needs a real Hermes (its own function saves the results); real-host.yml runs it on every pinned host.
