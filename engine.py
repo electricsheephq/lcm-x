@@ -3446,9 +3446,7 @@ class LCMEngine(
             if not self._bypasses_lcm_context_management():
                 self._turn_start_defer_mid_turn_id = None
                 self._end_turn_start_defer_episode()
-            base = getattr(super(), "on_turn_complete", None)
-            if callable(base):
-                base(messages, usage=usage, **meta)
+            super().on_turn_complete(messages, usage=usage, **meta)
             # The pinned hosts skip post_llm_call when interrupted. Failed-only
             # turns may still fire it; meta has no final-response/hook-fired bit.
             if not meta.get("interrupted"):
