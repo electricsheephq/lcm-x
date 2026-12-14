@@ -785,7 +785,9 @@ local day, because the coverage line already shows the day of the others. A line
 date such as `2026-12-04`, `12-04`, `12/04` or `4 December` gets none, and neither does a line whose nearest
 heading shows that very day. LCM-X leaves message numbers between backticks or in fenced code blocks
 as written. When the model copied a day in this form beside a message number, LCM-X checks it against
-the stored message and corrects it. A tilde marks a day known only from the save time.
+the stored message and corrects it. In a summary that covers one day it removes such a day instead,
+because the coverage line shows that day, and it also removes a day beside a message without a usable
+time. A tilde marks a day known only from the save time.
 The year appears only when the summary covers more than one year.
 The setting has an effect only with the coverage line, input stamps and prompt version `4` or `5`:
 without stamps the messages reach the model without their numbers. For the same reason LCM-X adds no
