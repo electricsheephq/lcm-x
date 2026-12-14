@@ -89,9 +89,9 @@ For saved tool text, the worker and the turn keep a preview of the beginning
 and end. Saved previews take at most an eighth of the active leaf input budget
 together, newest first. On a larger first try for messages that the chat no
 longer shows, the turn's previews take only the room still free under that
-try's budget, because the try is sized to the time left and the window. Its whole text is counted again before it is
-sent, and if the previews take it over that budget, it goes without them. A try that follows a failed one shows no
-previews, so it sends what it sent before previews existed. In the
+try's budget, because the try is sized to the time left and the window. The turn counts that try's whole text again
+before sending it, and sends it without previews if they would take it over that budget. A try in the turn that
+follows a failed one shows no previews; the worker keeps its previews on such a try. In the
 turn a source of up to twice the summary asked for, or twice
 `LCM_L3_TRUNCATE_TOKENS` if that is more (4,000 tokens by default), gets none,
 because a summary must be shorter than its source. The turn stops reading at
