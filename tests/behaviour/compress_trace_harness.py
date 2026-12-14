@@ -539,6 +539,7 @@ OBSERVED_ATTRIBUTES = (
     "_store_complete_escaped",
     "_store_complete_excluded",
     "_store_complete_hole",
+    "_store_complete_larger",
     "_store_complete_order",
     "_store_complete_substitutes",
     "_stored_publication_filter_exclusions",
@@ -608,7 +609,10 @@ class Canonical:
         if dataclasses.is_dataclass(value) and not isinstance(value, type):
             return {f.name: self.value(getattr(value, f.name), f"{path}.{f.name}")
                     for f in dataclasses.fields(value)}
-        if isinstance(value, (escalation.ForegroundBudget, escalation.ForegroundEstimates)):
+        if isinstance(value, escalation.ForegroundEstimates):
+            # #3081: the larger-leaf pace has its own regressions. Keep the legacy budget counters in the trace.
+            return self.value({k: v for k, v in vars(value).items() if k != "leaf_seconds_per_token"}, path)
+        if isinstance(value, escalation.ForegroundBudget):
             return self.value(vars(value), path)
         if isinstance(value, dict):
             # These keys are Python object identities, not durable store IDs.
@@ -889,6 +893,8 @@ def state(engine: Any, canonical: Canonical) -> dict[str, Any]:
             continue
         if name == "_recovery_streak" and not getattr(engine, name, None):
             continue
+        if name == "_store_complete_larger":
+            continue  # #3081: scratch of one choice. The larger leaf has its own regressions.
         value = observed_attribute(engine, name)
         if name == "_stuck_window_reset_enabled" and value is True:
             continue  # The trace records changes from the default switch position.

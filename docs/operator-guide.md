@@ -1232,6 +1232,13 @@ What the main knobs do:
   starts. With the default `LCM_DYNAMIC_LEAF_CHUNK_ENABLED=false`, one leaf takes
   the oldest non-tail raw backlog up to max(`LCM_LEAF_CHUNK_TOKENS`,
   `LCM_DYNAMIC_LEAF_CHUNK_MAX`), capped at 40% of a known window (see below).
+  When old messages are still stored but no longer shown in the chat, a recovery
+  summary that covers only those messages can use up to 80,000 input tokens by
+  default, capped at 40% of a known window. It uses the pace of the model's recent
+  successful leaf summaries to size the request for the time left. Each larger
+  block gets one model request. If it brings no summary for any reason, this
+  model gets the normal size in all chats for a day, or until Hermes restarts.
+  Larger blocks are disabled when fact or assertion extraction is enabled.
 - `LCM_DYNAMIC_LEAF_CHUNK_ENABLED=true` changes leaf passes into chunk-sized
   work. In that mode `LCM_LEAF_CHUNK_TOKENS` is the base target and
   `LCM_DYNAMIC_LEAF_CHUNK_MAX` is the upper bound for a dynamic chunk target.

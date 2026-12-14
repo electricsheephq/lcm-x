@@ -104,6 +104,17 @@ class UnattributedRescueRefused(Exception):
     """#1147 r1: the smaller leaf has no durable source and cannot be retried."""
 
 
+# #3081: until when a route gets no larger summary input after a try that brought no summary. Process-wide: a gateway
+# builds its engines anew, and a model that stalls on long texts would cost each of them a whole pass.
+_LARGER_INPUT_PAUSE_SECONDS = 86_400.0
+larger_input_paused_until: dict[str, float] = {}
+
+
+def pause_larger_input(route_key: str) -> None:
+    """Set where a larger input is tried; its accepted summary takes the entry away again."""
+    larger_input_paused_until[route_key] = time.monotonic() + _LARGER_INPUT_PAUSE_SECONDS
+
+
 def _p90(samples: list[float], cold: float) -> float:
     return sorted(samples)[math.ceil(0.9 * len(samples)) - 1] if samples else cold
 
@@ -117,6 +128,7 @@ class ForegroundEstimates:
     def __init__(self):
         self.calls: dict[str, list[float]] = {}
         self.finalize: list[float] = []
+        self.leaf_seconds_per_token: dict[str, list[float]] = {}  # #3081: per route, of its last accepted leaves
 
     def record_call(self, route_key: str, wall: float) -> None:
         self.calls[route_key] = [*self.calls.get(route_key, []), wall][-8:]
@@ -1152,6 +1164,7 @@ def _invoke_summary_llm_chain(
     budget: ForegroundBudget | None = None,
     verbatim_small_source: bool = False,
     context_length_rescue: bool = False,
+    one_try: bool = False,
 ) -> Optional[str]:
     """Record failures only when the whole route chain ends without a usable result."""
     chain_error = None
@@ -1173,7 +1186,7 @@ def _invoke_summary_llm_chain(
             accepts_result=accepts_result, source_tokens=source_tokens, provenance=provenance,
             deadline=deadline, route_key_prefix=route_key_prefix, budget=budget,
             verbatim_small_source=verbatim_small_source, context_length_rescue=context_length_rescue,
-            note_error=note_error,
+            note_error=note_error, one_try=one_try,
         )
     except Exception:
         if budget is not None and chain_error:
@@ -1203,6 +1216,7 @@ def _invoke_summary_llm_routes(
     budget: ForegroundBudget | None = None,
     verbatim_small_source: bool = False,
     context_length_rescue: bool = False,
+    one_try: bool = False,
 ) -> Optional[str]:
     """``deadline`` (absolute ``time.monotonic()``) bounds every route attempt (#666); a foreground ``budget``
     (#605) replaces it: it admits each attempt and caps its timeout at the usable time left.
@@ -1266,24 +1280,29 @@ def _invoke_summary_llm_routes(
                 del budget.catchup_call_deadline
         result, route, error = attempt.text, attempt.route, attempt.error
         started, ended = attempt.timing.started, attempt.timing.ended
-        if error is not None and not catchup_refusal:
+        if error is not None and not (one_try or catchup_refusal):
             note_error(error)
-        if catchup_refusal:
+        if catchup_refusal or (one_try and budget is not None):
             budget.record_call(route_key, started, ended, sample=False)
         elif budget is not None:
             budget.record_call(route_key, started, ended)
         # Non-empty results consult the acceptance callback after route bookkeeping.
         # A missing result may be a budget cut, which must stop before note_route.
-        if result is not None and circuit_breaker is not None and route:
+        if not one_try and result is not None and circuit_breaker is not None and route:
             circuit_breaker.note_route(route_key, route)
         accepted = bool(result) and (accepts_result is None or accepts_result(result))
         now = time.monotonic() if budget is not None and result is None and error is not None else 0.0
-        if catchup_refusal and result is None and is_budget_cut(
-            error, budget_bound=True, wall=ended - started, call_timeout=call_timeout,
-            deadline_installed=attempt.timing.deadline_installed, now=now, usable_deadline=catchup_deadline,
+        if (catchup_refusal or (one_try and budget is not None)) and result is None and is_budget_cut(
+            error, budget_bound=budget_bound, wall=ended - started, call_timeout=call_timeout,
+            deadline_installed=attempt.timing.deadline_installed, now=now,
+            usable_deadline=catchup_deadline if catchup_refusal else budget.usable_deadline,
         ):
-            budget.end_catchup()
+            if catchup_refusal:
+                budget.end_catchup()
             raise budget.stop("summariser call cut by the foreground budget")
+        # A refused larger input says nothing about the health of the route.
+        if one_try and (error is not None or not accepted):
+            break
         outcome = classify_summary_outcome(attempt, SummaryOutcomeFacts(
             budget_present=budget is not None and not catchup_refusal,
             budget_bound=budget_bound,
@@ -1317,7 +1336,7 @@ def _invoke_summary_llm_routes(
                     budget.hung_route = route_key
             # #605 F4: still stop this compaction, with no time left for a fallback.
             raise budget.stop("summariser call cut by the foreground budget")
-        if result is None and circuit_breaker is not None and route:
+        if (one_try or result is None) and circuit_breaker is not None and route:
             circuit_breaker.note_route(route_key, route)
         if outcome.kind is SummaryOutcomeKind.ACCEPTED:
             if circuit_breaker is not None:
@@ -1536,6 +1555,10 @@ def verbatim_source(text: str, l3_truncate_tokens: int) -> bool:
     return count_tokens(text) <= l3_truncate_tokens
 
 
+class LargeSummaryInputRejected(RuntimeError):
+    """#3081: the larger first input brought no accepted summary. The caller goes on with the normal size."""
+
+
 def summarize_with_escalation(
     text: str,
     source_tokens: int,
@@ -1559,6 +1582,7 @@ def summarize_with_escalation(
     budget: ForegroundBudget | None = None,
     verbatim_small_source: bool = False,
     context_length_rescue: bool = False,
+    one_try: bool = False,
 ) -> tuple[str, int]:
     """Run 3-level escalation. Returns (summary, level_used).
 
@@ -1578,6 +1602,7 @@ def summarize_with_escalation(
     ``context_length_rescue`` (#751; the leaf rescue only): a context-length refusal is no circuit failure, and
     ``provenance["context_length_error"]`` is set so the caller can retry a smaller chunk.
     """
+    verbatim_small_source = verbatim_small_source and not one_try
     if verbatim_small_source and verbatim_source(text, l3_truncate_tokens):
         if provenance is not None:
             provenance["model"] = "deterministic"
@@ -1606,6 +1631,7 @@ def summarize_with_escalation(
         budget=budget,
         verbatim_small_source=whole_if_not_shorter,
         context_length_rescue=context_length_rescue,
+        one_try=one_try,
     )
 
     if l1_result:
@@ -1613,6 +1639,9 @@ def summarize_with_escalation(
             return text, 3
         logger.debug("L1 summarization succeeded (%d tokens)", count_tokens(l1_result))
         return l1_result, 1
+
+    if one_try:
+        raise LargeSummaryInputRejected("no accepted summary of the larger input")  # #3081: never level 2 or 3 for it
 
     # Level 2: aggressive bullets at reduced budget
     l2_budget = int(token_budget * l2_budget_ratio)
