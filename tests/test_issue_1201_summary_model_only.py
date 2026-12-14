@@ -40,9 +40,16 @@ def _host(monkeypatch, key="model_only"):
         resolver.cache_clear()
 
 
+_REAL_CARRIER_SPLIT = engine_module._host_summary_carrier_split
+
+
 @pytest.fixture(autouse=True)
 def host(monkeypatch):
     _host(monkeypatch)
+    # One seam: in-process tests read the carrier test from the stub compressor even when a real
+    # Hermes (whose session_rules.turns would win the lookup) is on the path.
+    monkeypatch.setattr(engine_module, "_host_summary_carrier_split", lambda: getattr(
+        sys.modules.get("agent.context_compressor"), "split_user_originated_turn", None))
     yield
     resolver = getattr(engine_module, "_model_only_display_metadata_key", None)
     if resolver is not None:
@@ -115,27 +122,76 @@ def _summary_rows(output):
             and "System instructions." not in str(row.get("content"))]
 
 
-_REAL_MERGE_PROBE = """
-import importlib.util, json, os, sys
+_HOST_IMPORTS = """
+import copy, importlib.util, json, os, sys
 sys.path.insert(0, os.environ["LCM_REAL_HERMES_SRC"])
-from agent.agent_runtime_helpers import _merge_consecutive_users
-from agent.context_compressor import is_compaction_summary_message, split_user_originated_turn
-root = sys.argv[1]
-spec = importlib.util.spec_from_file_location("lcm_merge_probe", root + "/__init__.py",
-                                            submodule_search_locations=[root])
-sys.modules["lcm_merge_probe"] = importlib.util.module_from_spec(spec)
+try:  # Hermes v1.0.0 moved the turn rules to session_rules.turns
+    from session_rules.turns import _merge_consecutive_users, repair_message_sequence, split_user_originated_turn
+except ImportError:
+    from agent.agent_runtime_helpers import _merge_consecutive_users, repair_message_sequence
+    from agent.context_compressor import split_user_originated_turn
+root = sys.argv[1] if len(sys.argv) > 1 else None
+if root:
+    spec = importlib.util.spec_from_file_location("lcm_merge_probe", root + "/__init__.py",
+                                                submodule_search_locations=[root])
+    sys.modules["lcm_merge_probe"] = importlib.util.module_from_spec(spec)
+
+def host_repair(rows):  # the host's pre-call repair runs on every call, so twice covers a second decode
+    rows = copy.deepcopy(rows)
+    return rows, repair_message_sequence(None, rows) + repair_message_sequence(None, rows)
+"""
+_REAL_MERGE_PROBE = _HOST_IMPORTS + """
+from agent.context_compressor import is_compaction_summary_message
 from lcm_merge_probe.engine import _host_will_merge_user_rows
 results = []
 for rows in json.load(sys.stdin):
     previous = rows[0]
     summary = is_compaction_summary_message(previous)
     carrier = split_user_originated_turn(previous)[0] is not None
-    predicted = _host_will_merge_user_rows(*rows)
-    merged, repairs = _merge_consecutive_users(rows)
+    predicted = all(_host_will_merge_user_rows(a, b) for a, b in zip(rows, rows[1:]))
+    merged, repairs = host_repair(rows)
     results.append(dict(summary=summary, carrier=carrier, predicted=predicted,
                         merged=merged, repairs=repairs))
 print(json.dumps(results))
 """
+_REAL_STAMP_PROBE = _HOST_IMPORTS + """
+from lcm_merge_probe.engine import _model_only_display_metadata_key, _stamp_generated_model_only
+results = []
+for rows, generated in json.load(sys.stdin):
+    _stamp_generated_model_only(rows, [rows[i] for i in generated])
+    merged, repairs = host_repair(rows)
+    results.append(dict(key=_model_only_display_metadata_key(), merged=merged, repairs=repairs))
+print(json.dumps(results))
+"""
+
+
+_SENTINEL = "\x00json:"  # the host's JSON content prefix
+_HUMAN = "Human request"
+# Shapes the host merges only after decoding (reviewer findings on #3587); the leading rows are generated.
+_DECODE_LATER_SHAPES = [
+    [{"role": "user", "content": "Generated context."},
+     {"role": "user", "content": _SENTINEL + json.dumps(_SENTINEL + json.dumps(_HUMAN))}],
+    [{"role": "user", "content": _SENTINEL + json.dumps("A")}, {"role": "user", "content": "B"},
+     {"role": "user", "content": _HUMAN}],
+]
+
+
+def _real_python():
+    return os.environ.get("LCM_REAL_HERMES_PYTHON") or sys.executable
+
+
+def _run_probe(probe, payload, tmp_path):
+    home = tmp_path / "real-hermes-home"
+    home.mkdir(exist_ok=True)
+    completed = subprocess.run(
+        [_real_python(), "-c", probe, str(Path(__file__).resolve().parents[1])],
+        input=json.dumps(payload), capture_output=True, text=True, timeout=60, check=False,
+        env={"PATH": "/usr/bin:/bin", "HOME": str(tmp_path), "HERMES_HOME": str(home),
+             "LCM_REAL_HERMES_SRC": os.environ["LCM_REAL_HERMES_SRC"],
+             "PYTHONDONTWRITEBYTECODE": "1", "HERMES_DISABLE_LAZY_INSTALLS": "1"},
+    )
+    assert completed.returncode == 0, completed.stderr[-4000:]
+    return json.loads(completed.stdout.strip().splitlines()[-1])
 
 
 def _real_merge(rows, tmp_path):
@@ -143,15 +199,12 @@ def _real_merge(rows, tmp_path):
         pytest.skip("no real Hermes source supplied")
     home = tmp_path / "merge-home"
     home.mkdir(exist_ok=True)
-    probe = """
-import json, os, sys
-sys.path.insert(0, os.environ["LCM_REAL_HERMES_SRC"])
-from agent.agent_runtime_helpers import _merge_consecutive_users
+    probe = _HOST_IMPORTS + """
 merged, repairs = _merge_consecutive_users(json.load(sys.stdin))
 print(json.dumps(dict(merged=merged, repairs=repairs)))
 """
     completed = subprocess.run(
-        [sys.executable, "-c", probe], input=json.dumps(rows), capture_output=True,
+        [_real_python(), "-c", probe], input=json.dumps(rows), capture_output=True,
         text=True, timeout=60, check=False,
         env={"PATH": "/usr/bin:/bin", "HOME": str(tmp_path), "HERMES_HOME": str(home),
              "PYTHONPATH": os.environ["LCM_REAL_HERMES_SRC"],
@@ -270,23 +323,18 @@ def test_issue_1370_real_host_merge_keeps_current_user_prompt_visible(engine, mo
              [marked, {"role": "user", "content": "\x00json:undecodable"}],
              [marked, {"role": "user", "content": [{"type": "text", "text": "Human request."}]}],
              [marked, {"role": "assistant", "content": "Reply."}],
-             [{"role": "user"}, tail[0]]]
-    home = tmp_path / "real-hermes-home"
-    home.mkdir()
-    completed = subprocess.run(
-        [sys.executable, "-c", _REAL_MERGE_PROBE, str(Path(__file__).resolve().parents[1])],
-        input=json.dumps(cases), capture_output=True, text=True, timeout=60, check=False,
-        env={"PATH": "/usr/bin:/bin", "HOME": str(tmp_path), "HERMES_HOME": str(home),
-             "LCM_REAL_HERMES_SRC": os.environ["LCM_REAL_HERMES_SRC"],
-             "PYTHONDONTWRITEBYTECODE": "1", "HERMES_DISABLE_LAZY_INSTALLS": "1"},
-    )
-    assert completed.returncode == 0, completed.stderr[-4000:]
-    results = json.loads(completed.stdout.strip().splitlines()[-1])
+             [{"role": "user"}, tail[0]],
+             # Host-dependent shapes; only the safety assertion below applies to them.
+             [marked, {**tail[0], "observed": True}],
+             [marked, {"role": "user", "content": _SENTINEL + json.dumps("Decodes to plain text.")}],
+             *_DECODE_LATER_SHAPES]
+    results = _run_probe(_REAL_MERGE_PROBE, cases, tmp_path)
     assert all(row["predicted"] or not row["repairs"] for row in results), results
     # Newer hosts may exempt sentinel strings; conservatively predict their merge.
     assert [row["predicted"] for row in results] == [
-        True, True, False, False, False, True, False, True, False, False, True,
+        True, True, False, False, False, True, False, True, False, False, True, True, True, True, True,
     ]
+    results = results[:11]
     assert all(not row["summary"] and not row["carrier"] for row in results[:2])
     assert [row["summary"] for row in results[2:7]] == [True, True, False, False, False]
     sentinel_repairs = results[5]["repairs"]  # pinned host merges; newer hosts may exempt
@@ -301,6 +349,41 @@ def test_issue_1370_real_host_merge_keeps_current_user_prompt_visible(engine, mo
     assert visible == merged, "the host merge must not hide the current user request"
     assert results[1]["merged"][0]["display_metadata"]["model_only"] is True
     assert all(row["merged"][0]["display_metadata"]["model_only"] is True for row in results[2:7])
+
+
+@pytest.mark.skipif(not os.environ.get("LCM_REAL_HERMES_SRC"), reason="no real Hermes source supplied")
+def test_issue_3587_real_host_decode_later_merge_keeps_human_visible(tmp_path):
+    payload = [[deepcopy(rows), list(range(len(rows) - 1))] for rows in _DECODE_LATER_SHAPES]
+    for shape, probed in zip(("double-encoded", "sentinel-chain"), _run_probe(_REAL_STAMP_PROBE, payload, tmp_path)):
+        hidden = [row for row in probed["merged"] if _HUMAN in str(row.get("content"))
+                  and (row.get("display_metadata") or {}).get(probed["key"] or "model_only")]
+        assert not hidden, (shape, probed)
+
+
+@pytest.mark.parametrize("homes", ["both", "new-missing", "new-lacks-name", "neither"])
+def test_issue_3587_carrier_split_lookup(monkeypatch, homes):
+    def new(row):
+        return None, row
+
+    def old(row):
+        return None, row
+
+    turns = ModuleType("session_rules.turns")
+    if homes == "both":
+        turns.split_user_originated_turn = new
+    monkeypatch.setitem(sys.modules, "session_rules.turns", None if homes == "new-missing" else turns)
+    if homes != "neither":
+        sys.modules["agent.context_compressor"].split_user_originated_turn = old  # the autouse stub
+    assert _REAL_CARRIER_SPLIT() is {"both": new, "neither": None}.get(homes, old)
+
+
+def test_issue_3587_raising_carrier_split_predicts_merge(monkeypatch):
+    def split(row):
+        raise RuntimeError("host refused")
+
+    monkeypatch.setattr(engine_module, "_host_summary_carrier_split", lambda: split)
+    assert engine_module._host_will_merge_user_rows({"role": "user", "content": "Generated."},
+                                                    {"role": "user", "content": "Human."}) is True
 
 
 @pytest.mark.parametrize("key", ["model_only", "host_model_only"])
