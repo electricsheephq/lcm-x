@@ -579,6 +579,37 @@ class HostUidShadowMixin:
         for start in range(0, len(missing), 500):
             fetched.update((self._store if store is None else store).get_batch(missing[start:start + 500]))
 
+    def _exact_bound_tool_result(self, message, row) -> bool:
+        """Only for a candidate already selected by UID, ownership and occurrence."""
+        from .externalize import (
+            _is_standalone_externalized_placeholder, extract_externalized_ref, load_externalized_payload,
+        )
+
+        name = message.get("tool_name") or message.get("name")
+        call = message.get("tool_call_id")
+        text = message.get("content")
+        if not (name and call and isinstance(text, str) and text and self._session_id):
+            return False
+
+        def same_call(value):
+            return (value.get("session_id") == self._session_id and value.get("role") == "tool"
+                    and value.get("tool_call_id") == call and value.get("tool_name") == name
+                    and not value.get("tool_calls"))
+
+        if not same_call(row):
+            return False
+        stored = row.get("content")
+        if not isinstance(stored, str):
+            return False
+        if not _is_standalone_externalized_placeholder(stored):
+            return stored == text and not extract_externalized_ref(stored)
+        ref = extract_externalized_ref(stored)
+        if not ref:
+            return False
+        payload = load_externalized_payload(ref, config=self._config, hermes_home=self._hermes_home)
+        return bool(payload and payload.get("kind") == "tool_result" and same_call(payload)
+                    and payload.get("content") == text)
+
     def _host_uid_bytes_match(self, store_ids, identity_message, fetched: dict, *, store=None, hermes_home=None,
                               session_id=None, conversation_id=None, lossless=False) -> Optional[int]:
         """The first bound row holding this dict's payload (its stored or host-rewrite form), else None."""
@@ -588,13 +619,22 @@ class HostUidShadowMixin:
         identity = self._message_replay_identity(identity_message, strip_carrier=False, **target)
         if lossless and _lossy_identity(identity):
             return None
+        candidates = store_ids
         if lossless:
             content = normalize_content_value(identity_message.get("content")) or ""
             blocks = Counter(_OOB_MESSAGE_BLOCK_RE.findall(content))
-            store_ids = [sid for sid in store_ids if blocks == Counter(_OOB_MESSAGE_BLOCK_RE.findall(
+            candidates = [sid for sid in store_ids if blocks == Counter(_OOB_MESSAGE_BLOCK_RE.findall(
                 normalize_content_value((fetched.get(int(sid)) or {}).get("content")) or ""))]
-        return next((int(sid) for sid in store_ids if fetched.get(int(sid)) is not None
-                     and identity in self._stored_row_forms(fetched[int(sid)], **target)), None)
+        hit = next((int(sid) for sid in candidates if fetched.get(int(sid)) is not None
+                    and identity in self._stored_row_forms(fetched[int(sid)], **target)), None)
+        if hit is None and lossless and identity_message.get("role") == "tool" and not identity_message.get("tool_calls"):
+            # A preview can omit a quoted out-of-band span. Require the complete
+            # original bytes on this fallback, after the ordinary comparison.
+            for sid in store_ids:
+                row = fetched.get(int(sid))
+                if row and self._exact_bound_tool_result(identity_message, row):
+                    return int(sid)
+        return hit
 
     def _host_uid_lcm_merge(self, message, uids, bindings, fetched, identity_message=None, *, hermes_home=None) -> Optional[list]:
         """Site 1: one bound row per uid, in order, whose stripped non-empty contents newline-join to this

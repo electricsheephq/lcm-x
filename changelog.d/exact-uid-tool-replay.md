@@ -1,0 +1,1 @@
+- Fix: UID recognition can match an identical tool result when its externalized preview omits a quoted out-of-band span.
