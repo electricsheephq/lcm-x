@@ -249,7 +249,14 @@ def test_first_retry(scenario, monkeypatch, caplog, lose, mode, later, kind, sma
             print(f"bindings/counters differ in {mode}/{lose}/{later}/{kind}/{small}/{background}")
         if kind in ("text", "screenshot"):
             changed = GATEWAY_TEXT if kind == "screenshot" else "host changed this result"
-            assert any(row["content"] == changed for row in repair[0]) or changed_covered
+            if mode == "on" and kind == "screenshot":
+                # #2910: with ids on, Hermes' saved text of the screenshot is the stored row itself. No copy of it is
+                # stored, and the stored screenshot is covered by the summary shown.
+                assert not any(text == changed for _sid, _role, text, *_ in repair[1])
+                assert any(sid in shown and role == "tool" and "settings screenshot" in str(text)
+                           for sid, role, text, *_ in repair[1])
+            else:
+                assert any(row["content"] == changed for row in repair[0]) or changed_covered
 
 def _retry(engine, old):
     return _compress(engine, old, current_tokens=THRESHOLD + 1)
@@ -549,8 +556,8 @@ def test_unchecked_pass_does_not_renew_the_limit(scenario, monkeypatch, how):
 @pytest.mark.parametrize("how,first", [("overflow", 0), ("check-raises", 1)])
 def test_list_dropped_without_a_word_stores_fewer_copies(scenario, monkeypatch, how, first):
     """A host that drops a returned list without saying so gets its first message stored again (the trigger of #3460).
-    Without the repair that happens at every further call, with it at none. The old list shows this message once, so the
-    first copy has a place there. Nothing but the other copies is out of view."""
+    Without the repair that happened at every further call, with it at none. Since #1674 neither arm stores it again: a
+    stored row with the same host id says literally the same. Nothing but the other copies is out of view."""
     copies = {}
     for arm in ("base", "repair"):
         _, engine = scenario(arm)
@@ -572,7 +579,7 @@ def test_list_dropped_without_a_word_stores_fewer_copies(scenario, monkeypatch, 
                     assert out_of_view(engine, result) == (again if arm == "repair" and i < 2 else again[1:])
         finally:
             engine.shutdown()
-    assert copies == {"base": [first, first + 1, first + 2], "repair": [first] * 3}
+    assert copies == {"base": [0] * 3, "repair": [0] * 3}, first  # before #1674: base [first, first + 1, first + 2]
 
 
 @pytest.mark.parametrize("case", ["repeated-id", "failed-lookup"])
@@ -831,7 +838,7 @@ def test_check_statements(scenario, monkeypatch, n):
 
 
 def _check(engine, view):
-    token = _UID_RECOGNITION.set((engine._uid_recognition_binding(), True))
+    token = _UID_RECOGNITION.set((engine._uid_recognition_binding(), True, {}))
     try:
         return getattr(engine, "_interrupted_commit", lambda *_: False)(view, count_messages_tokens(view))
     finally:
@@ -839,7 +846,7 @@ def _check(engine, view):
 
 
 def _eligible_uids(engine, view):
-    token = _UID_RECOGNITION.set((engine._uid_recognition_binding(), True))
+    token = _UID_RECOGNITION.set((engine._uid_recognition_binding(), True, {}))
     try:
         return {view[index]["message_uid"] for index in engine._rows_covered_by_summaries(view)[3]}
     finally:
@@ -1205,7 +1212,7 @@ def test_summary_coverage_limits_leaves_and_preserves_groups(scenario):
         assert engine._write_retained_user_anchor(request)
         raw[4] = dict(raw[4], content="changed request")
         raw[6] = dict(raw[6], content="changed tool result")
-        token = _UID_RECOGNITION.set((engine._uid_recognition_binding(), True))
+        token = _UID_RECOGNITION.set((engine._uid_recognition_binding(), True, {}))
         try:
             _, _, tail, covered = engine._rows_covered_by_summaries(raw, leaves={1})
             assert covered == {i: ids[i] for i in [1, 2, 3, 7, 8, 9, 10, 11]}
