@@ -339,7 +339,8 @@ def _sweep_state(engine, target=TARGET):
     return _CompressionState(
         threshold_full_sweep_active=True, max_leaf_passes=_THRESHOLD_FULL_SWEEP_MAX_PASSES,
         sweep_summary_prefix_before=engine._summary_frontier_tokens(), sweep_target_tokens=target,
-        sweep_deadline=float("inf"), budget=SimpleNamespace(estimate=lambda _route: 0.0, step_deadline=float("inf")),
+        sweep_deadline=float("inf"), budget=SimpleNamespace(
+            estimate=lambda _route: 0.0, step_deadline=float("inf"), usable_deadline=float("inf")),
     )
 
 

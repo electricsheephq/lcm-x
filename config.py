@@ -421,13 +421,19 @@ def _config_bool_disabled(value) -> bool:
     return False
 
 
-def _hermes_config_path() -> Path:
+def resolve_hermes_home(engine_home: Any = None) -> Path:
+    """Resolve the Hermes home directory via engine override, host API, env, or ~/.hermes."""
+    if engine_home:
+        return Path(engine_home).expanduser()
     try:
         from hermes_cli.config import get_hermes_home
-        home = Path(get_hermes_home())
+        return Path(get_hermes_home()).expanduser()
     except Exception:
-        home = Path(lcm_env_get("HERMES_HOME") or Path.home() / ".hermes")
-    return home / "config.yaml"
+        return Path(lcm_env_get("HERMES_HOME") or Path.home() / ".hermes").expanduser()
+
+
+def _hermes_config_path() -> Path:
+    return resolve_hermes_home() / "config.yaml"
 
 
 _YAML_QUOTED_SCALAR = r""""(?:\\.|[^"\\])*"|'(?:''|[^'])*'"""
@@ -1000,10 +1006,18 @@ def effective_embedding_model(provider: str, configured_model: str) -> str:
 
 def companion_enable_command() -> str:
     """Match install.sh's explicit root/profile target, including profile-shaped homes."""
-    home = Path(lcm_env_get("HERMES_HOME") or str(Path.home() / ".hermes"))
+    # A routed chat names its own profile: one gateway can serve several (Hermes too strips and expands the value).
+    # Without routing, Hermes' own resolver knows the home in use, a bound profile before the launch variable.
+    env = lcm_env()  # a routed chat's view is read-only; the process environment is not
+    raw = str(env.get("HERMES_HOME") or "").strip() if isinstance(env, MappingProxyType) else ""
+    home = Path(os.path.expandvars(raw)).expanduser() if raw else resolve_hermes_home()
     profile = lcm_env_get("HERMES_PROFILE") or "default"
     if home.parent.name == "profiles":
         profile, home = home.name, home.parent.parent
+    if os.name == "nt":
+        ps_home = str(home).replace("'", "''")
+        ps_profile = str(profile).replace("'", "''")
+        return f"$env:HERMES_HOME='{ps_home}'; hermes -p '{ps_profile}' plugins enable hermes-lcm-x-local-embeddings"
     return f"HERMES_HOME={shlex.quote(str(home))} hermes -p {shlex.quote(profile)} plugins enable hermes-lcm-x-local-embeddings"
 
 
