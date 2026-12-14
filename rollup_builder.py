@@ -392,26 +392,13 @@ def _summarize_capped(
         previous_tokens = summary_tokens
 
 
-def _publish_rollup(
-    store: RollupStore,
-    token: RollupBuildToken,
-    summary: str,
-    token_count: int,
-    source_ids: Sequence[int],
-    fingerprint: str,
-) -> bool:
-    try:
-        return store.mark_ready(token, summary, token_count, source_ids, fingerprint)
-    except Exception as exc:
-        logger.warning(
-            "LCM temporal rollup publication failed for rollup %d (%s)",
-            token.rollup_id, type(exc).__name__,
-        )
-        raise
-
-
 def _mark_failed(
-    store: RollupStore, token: "RollupBuildToken | None", exc: Exception
+    store: RollupStore,
+    token: RollupBuildToken | None,
+    exc: Exception,
+    *,
+    kind: str,
+    period: date | None,
 ) -> None:
     if token is not None:
         try:
@@ -420,6 +407,11 @@ def _mark_failed(
             store.mark_failed(token, f"{type(exc).__name__}: {exc}")
         except Exception:
             logger.debug("LCM temporal rollup failure state could not be persisted", exc_info=True)
+    rollup = f", rollup {token.rollup_id}" if token is not None else ""
+    logger.warning(
+        "LCM temporal rollup build failed for %s %s (%s%s)",
+        kind, period if period is not None else "unknown", type(exc).__name__, rollup,
+    )
     logger.debug("LCM temporal rollup build failed", exc_info=True)
 
 
@@ -439,9 +431,7 @@ def _restore_unchanged_rollup(
     ):
         return False
     # A rejected publication on a superseded lease needs no provider call.
-    _publish_rollup(
-        store, token, token.summary, token.token_count, source_ids, fingerprint,
-    )
+    store.mark_ready(token, token.summary, token.token_count, source_ids, fingerprint)
     return True
 
 
@@ -460,6 +450,7 @@ def build_day(
 ) -> dict[str, object] | None:
     """Build one UTC daily rollup without allowing failures into the caller."""
     token: RollupBuildToken | None = None
+    day: date | None = None
     try:
         summarizer = summarizer or summarize_with_escalation
         day = _as_date(period_date)
@@ -506,7 +497,7 @@ def build_day(
             circuit_breaker=circuit_breaker,
             spend_guard=spend_guard,
         )
-        published = _publish_rollup(store, token, summary, token_count, source_ids, fingerprint)
+        published = store.mark_ready(token, summary, token_count, source_ids, fingerprint)
         if published:
             # A (re)built daily makes any already-published week/month that
             # covered the previous daily outdated: stale them so they rebuild
@@ -517,7 +508,7 @@ def build_day(
         _defer_level3(store, token, "day", exc)
         return None
     except Exception as exc:
-        _mark_failed(store, token, exc)
+        _mark_failed(store, token, exc, kind="day", period=day)
         return None
 
 
@@ -745,6 +736,7 @@ def _build_aggregate(
     catchup: bool,
 ) -> dict[str, object] | None:
     token: RollupBuildToken | None = None
+    start: date | None = None
     try:
         summarizer = summarizer or summarize_with_escalation
         start, end = _period_window(period_kind, period_start)
@@ -824,13 +816,13 @@ def _build_aggregate(
         content_days = _days_with_content(dag, scope, start, end)
         if _defer_for_pending_days(store, token, scope, content_days, _daily_statuses(store, start, end, scope)):
             return None
-        _publish_rollup(store, token, summary, token_count, source_ids, fingerprint)
+        store.mark_ready(token, summary, token_count, source_ids, fingerprint)
         return store.get_rollup(period_kind, start.isoformat(), scope)
     except RollupLevel3NotStored as exc:
         _defer_level3(store, token, period_kind, exc)
         return None
     except Exception as exc:
-        _mark_failed(store, token, exc)
+        _mark_failed(store, token, exc, kind=period_kind, period=start)
         return None
 
 
