@@ -185,6 +185,15 @@ jobs:
             --junitxml=1186-qualification/results.xml \
             > 1186-qualification/pytest.stdout 2> 1186-qualification/pytest.stderr
 
+      - name: Show the qualification failure
+        if: failure()
+        run: |
+          for f in 1186-qualification/pytest.stdout 1186-qualification/pytest.stderr; do
+            echo "::group::last 150 lines of $f"
+            tail -n 150 "$f" || echo "($f is missing)"
+            echo "::endgroup::"
+          done
+
       - name: Upload raw qualification receipts even on failure
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
