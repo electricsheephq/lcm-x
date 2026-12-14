@@ -8,7 +8,7 @@ https://github.com/user-attachments/assets/c215bf7f-e8c8-428f-9510-ba1da3571f53
 [![CI](https://github.com/electricsheephq/lcm-x/actions/workflows/ci.yml/badge.svg)](https://github.com/electricsheephq/lcm-x/actions/workflows/ci.yml)
 [![Latest release](https://img.shields.io/github/v/release/electricsheephq/lcm-x)](https://github.com/electricsheephq/lcm-x/releases/latest)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
-[![Hermes >= 0.21.3](https://img.shields.io/badge/Hermes-%3E%3D0.21.3-blue)](plugin.yaml)
+[![Hermes >= 1.0.3](https://img.shields.io/badge/Hermes-%3E%3D1.0.3-blue)](plugin.yaml)
 
 ## Install
 
@@ -201,7 +201,8 @@ The latest stable release is the one marked **Latest** on the
 [releases page](https://github.com/electricsheephq/lcm-x/releases/latest) (plugin
 `hermes-lcm-x`, engine `lcm-x`). Its notes say what changed, what is still open and how
 to go back. See [project status](docs/project-status.md) for how releases are made and qualified.
-It requires Hermes 0.21.3 or newer (#1080). It carries
+From LCM-X v0.33.0, LCM-X requires Hermes 1.0.3 or newer (#3586); v0.32.x supports older Hermes, so on an older
+Hermes stay on LCM-X v0.32.x. The latest release carries
 the v0.23.2 lossless
 default (durable sensitive-pattern redaction is opt-in; cloud-embedding privacy
 is an independent flag that transforms only the provider-bound copy — see
@@ -264,7 +265,7 @@ claim that Hermes core has no persisted record of pre-compression history.
 
 ### Prerequisites
 
-- Hermes Agent 0.21.3 or later (`requires_hermes` in `plugin.yaml`; LCM-X needs the plugin `register_hook` API)
+- Hermes Agent 1.0.3 or later (`requires_hermes` in `plugin.yaml`); on an older Hermes, stay on LCM-X v0.32.x
 - Python 3.11+
 - No required third-party runtime dependencies
 
@@ -547,13 +548,15 @@ The catalog build follows the plugin-catalog admission rules: no self-updater
 `register()` can register (`pre_llm_call`, `pre_api_request`, `post_api_request`,
 `post_llm_call`, `subagent_start` and `subagent_stop`, all through
 `ctx.register_hook`; `post_api_request` only when the turn-start defer gate is
-set with `LCM_TURN_START_DEFER_CEILING`). The install scanner's verdict is
-`caution`, not `safe`. Its medium-or-higher findings in plugin code are the
-committed baseline in `tests/fixtures/catalog-scanner-findings.json`:
-`proc_access` (high) in `cpu_capacity.py`, the CPU detector's read-only `/proc`
-discovery, and `python_subprocess` (medium) in `inactive_record.py` and
-`runtime_identity.py`. `docs/operations/catalog-payload.md` explains them, and
-the real-host cell fails when a medium-or-higher occurrence is added or removed.
+set with `LCM_TURN_START_DEFER_CEILING`). On Hermes 1.0.3 and the pinned upstream
+main, the install scanner's verdict is `safe`. Its medium-or-higher findings in
+plugin code are the committed baseline in `tests/fixtures/catalog-scanner-findings.json`:
+`python_subprocess` (medium) in `inactive_record.py` and `runtime_identity.py`.
+Hermes 1.0.3 and later treat the CPU detector's read-only `/proc/self/cgroup` and
+`/proc/self/mountinfo` reads in `cpu_capacity.py` as benign; older hosts reported
+them as `proc_access` (high), which made the verdict `caution`.
+`docs/operations/catalog-payload.md` explains them, and the real-host cell fails
+when a medium-or-higher occurrence is added or removed.
 Planted-secret fixtures build their PEM markers by string concatenation, so test
 data is not read as a real key.
 

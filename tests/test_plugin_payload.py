@@ -379,13 +379,11 @@ def test_untracked_receipt_does_not_change_payload(builder, source, tmp_path):
 def test_scanner_occurrence_mutations_fail(tmp_path, mutation):
     probe = ast.parse((ROOT / "tests/fixtures/catalog_scanner_probe.py").read_text())
     function = next(node for node in probe.body if isinstance(node, ast.FunctionDef) and node.name == "observe")
-    rows = [("proc_access", "high", "cpu_capacity.py")] * 2 + [
-        ("python_subprocess", "medium", "inactive_record.py"),
-        ("python_subprocess", "medium", "runtime_identity.py")]
+    rows = [("python_subprocess", "medium", "inactive_record.py"), ("python_subprocess", "medium", "runtime_identity.py")]
     namespace = dict(Counter=Counter, json=json, Path=Path, phase="candidate", events=[],
                      expected=ROOT / "tests/fixtures/catalog-scanner-findings.json",
                      guard=SimpleNamespace(PLUGIN_SCANNER_VERSION="fixture"))
-    result = SimpleNamespace(verdict="caution", findings=[])
+    result = SimpleNamespace(verdict="safe", findings=[])
     namespace["original"] = lambda *a, **kw: result
     exec(compile(ast.Module(body=[function], type_ignores=[]), "observe", "exec"), namespace)
 

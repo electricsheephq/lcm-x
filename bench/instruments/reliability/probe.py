@@ -9,6 +9,7 @@ cited as ``file:line`` in the current host tree (``citations`` in phase-<X>.json
 Last stdout line: ``{"exit": done|crash|clean_exit|tip_switch|unsupported, "next_turn": N, ...}``.
 """
 import argparse
+import contextlib
 import hashlib
 import importlib
 import inspect
@@ -404,7 +405,7 @@ def child_reply(t: int) -> str:
 def install_p8(cell_dir, phase, faults, fired, fire, cur, checkpoint=None):
     """Read-only, fail-open audit of the host's own resolution and commit seams (R1)."""
     state = {"supported": False, "notes": [], "duplicates": []}
-    pinned, emitted, local = {}, set(), threading.local()
+    pinned, emitted, local, seen_db = {}, set(), threading.local(), {}
     enabled = os.environ.get("LCM_RELIABILITY_P8") != "off"
 
     def safe(fn, *args):
@@ -437,12 +438,19 @@ def install_p8(cell_dir, phase, faults, fired, fire, cur, checkpoint=None):
 
     def end_sweep():
         if state["supported"]:
-            with sqlite3.connect(f"file:{Path(os.environ['HERMES_HOME']) / 'state.db'}?mode=ro", uri=True) as conn:
+            # The database host_db last read for the agent, so both sweeps audit the one the agent writes.
+            path = seen_db["path"] if "path" in seen_db else Path(os.environ["HERMES_HOME"]) / "state.db"
+            with sqlite3.connect(f"file:{path}?mode=ro", uri=True) as conn:
                 state["duplicates"] = sweep(conn)
         return state
 
     try:
-        import agent.transcript_repair as repair
+        # Hermes 1.0.x moved the resolvers to the store package, whose batch write looks the resolver up there
+        # at call time (_store/messages.py _append_messages_in_transaction); older hosts keep them in agent.
+        try:
+            import persistence.sqlite.conversation._store.transcript_repair as repair
+        except ImportError:
+            import agent.transcript_repair as repair
         import agent.session_persistence as persistence
         import agent.conversation_compression as compression
         resolve, write, commit = repair.resolve_and_repair_transcript_batch, persistence._db_flush_write, compression._commit_compaction
@@ -460,6 +468,31 @@ def install_p8(cell_dir, phase, faults, fired, fire, cur, checkpoint=None):
             emitted.update(tuple(k) for k in history)
         except (OSError, ValueError, TypeError, AttributeError):
             state["notes"].append("phase_history_unreadable")
+
+    @contextlib.contextmanager
+    def host_db(agent):
+        """The host's connection under its lock; a Hermes 1.0.x SessionDB has none (it forwards to a store
+        handle), so there a read-only connection to the same state.db, which sees committed rows only. Its path is the
+        handle's own profile (persistence_assembly._state_db: <scope.profile_dir>/state.db), else HERMES_HOME's; with
+        neither this raises and the audit records it as incomplete."""
+        sdb = agent._session_db
+        if hasattr(sdb, "_conn"):
+            with sdb._lock:
+                yield sdb._conn
+            return
+        scope = getattr(getattr(sdb, "_store", None), "scope", None)
+        home = Path(scope.profile_dir) if scope is not None else Path(os.environ["HERMES_HOME"])
+        seen_db["path"] = home / "state.db"
+        conn = sqlite3.connect(f"file:{seen_db['path']}?mode=ro", uri=True)
+        conn.row_factory = sqlite3.Row
+        try:
+            yield conn
+        finally:
+            conn.close()
+
+    def flush_sweep(agent):
+        with host_db(agent) as conn:
+            safe(log, {"event": "sweep", "duplicates": safe(sweep, conn) or []})
 
     def before(conn, sid, rows):
         records = []
@@ -507,6 +540,10 @@ def install_p8(cell_dir, phase, faults, fired, fire, cur, checkpoint=None):
         log({"event": "sweep", "duplicates": sweep(conn)})
 
     def resolved(conn, session_id, messages, *args, **kwargs):
+        pairs = getattr(local, "pairs", None)
+        if pairs is not None and not any(id(m) in pairs for m in messages) and len(messages) == len(local.live):
+            # Hermes 1.0.x resolves copies of the batch rows (the store's message dicts), in batch order.
+            local.pairs = {**pairs, **dict(zip(map(id, messages), local.live))}
         records = safe(before, conn, session_id, messages) if enabled else None
         result = resolve(conn, session_id, messages, *args, **kwargs)
         if records is not None:
@@ -514,20 +551,19 @@ def install_p8(cell_dir, phase, faults, fired, fire, cur, checkpoint=None):
         return result
 
     def flushed(agent, batch_rows, batch_msgs, messages):
-        local.pairs, local.records = dict(zip(map(id, batch_rows), batch_msgs)), []
+        local.pairs, local.records, local.live = dict(zip(map(id, batch_rows), batch_msgs)), [], list(batch_msgs)
         try:
             result = write(agent, batch_rows, batch_msgs, messages)
             if enabled:
                 for msg, rec in local.records:
                     rec["row_id"] = msg.get("_row_id")
                     safe(log, rec)
-                with agent._session_db._lock:
-                    safe(log, {"event": "sweep", "duplicates": safe(sweep, agent._session_db._conn) or []})
+                safe(flush_sweep, agent)
             if checkpoint:
                 safe(checkpoint)
             return result
         finally:
-            del local.pairs, local.records
+            del local.pairs, local.records, local.live
 
     def committed(agent, *args, **kwargs):
         result = commit(agent, *args, **kwargs)
@@ -539,8 +575,8 @@ def install_p8(cell_dir, phase, faults, fired, fire, cur, checkpoint=None):
 
     def check_commit(agent, messages):
         injection = None
-        with agent._session_db._lock:
-            conn, sid = agent._session_db._conn, agent.session_id
+        with host_db(agent) as conn:
+            sid = agent.session_id
             for msg in messages:
                 row = conn.execute("SELECT * FROM messages WHERE session_id=? AND id=?", (sid, msg.get("_row_id"))).fetchone()
                 if id(msg) in pinned:

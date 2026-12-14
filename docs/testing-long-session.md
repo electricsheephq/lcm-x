@@ -10,7 +10,7 @@ Prepare a host and export `LCM_REAL_HERMES_PYTHON` and `LCM_REAL_HERMES_SRC`
 from the resulting JSON, using the same preparation as `real-host.yml`:
 
 ```sh
-python -m bench.instruments.reliability.ci prep --host ref-0.21.5 --root "$RUNNER_TEMP/hosts" --out "$RUNNER_TEMP/hosts.json"
+python -m bench.instruments.reliability.ci prep --host upstream-v1.0.3 --root "$RUNNER_TEMP/hosts" --out "$RUNNER_TEMP/hosts.json"
 nice -n 19 python -m pytest -p no:cacheprovider -q tests/test_real_long_session.py
 ```
 
