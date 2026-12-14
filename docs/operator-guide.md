@@ -396,6 +396,9 @@ provenance through upgrade, rollback and re-upgrade.
 These points apply when you go back past the release they name. The notes of the releases in between
 can add more:
 
+- **v0.32.0.** It changes the store's schema. v0.31.5 and v0.31.4 run on the changed store; keep the database. If
+  v0.32.0 registered cloud embeddings on its own, the older release goes on sending message text to that
+  provider until you set `LCM_EMBEDDING_AUTO_CATCHUP_ENABLED=false`; the v0.32.0 notes say what else stays.
 - **v0.31.1.** After a rollback to v0.31.0 a compaction stall that v0.31.1 ended can form again; nothing is
   lost ([#2819](https://github.com/electricsheephq/lcm-x/issues/2819)).
 - **v0.31.0.** After a rollback to v0.30.4, a chat window under the old session id can store a copy of
@@ -657,7 +660,7 @@ Useful environment variables:
 | `LCM_CRITICAL_BUDGET_PRESSURE_RATIO` | `0.0` | Disabled at `0.0`; when set, permits critical-pressure bypasses for bounded deferred catch-up only |
 | `LCM_SURVIVAL_FIT` | `true` | When compaction cannot bring the returned list under the model window (a publication failure, a sweep deadline, a lock), drop the oldest whole user turns from live context until it fits; an oversized newest turn gets a bounded projection. After the provider has rejected a request, finished tool steps of the newest turn can leave it too, oldest first. Nothing is deleted: the rows stay stored and reachable with `lcm_grep` / `lcm_load_session`. Logs `LCM survival fit applied`, warns the user once, and `/lcm doctor` reports `survival_fit` |
 | `LCM_SURVIVAL_RESERVE` | `0.15` | Share of the model window the survival fit keeps free for the response and host overhead (the fit target is window x (1 - reserve), minus the observed host overhead) |
-| `LCM_HOST_MESSAGE_UID` | `shadow` | `shadow`: on a host that sends `message_uid`, records the row each uid was bound to in the droppable `host_uid_bindings` table and counts agreement with the existing identity matching. It reads those bindings as evidence for store-complete copy exclusion (#1124), the NULL-stamp audit proof (#1403), the tail-rewind veto for a bound stored row, and tool-segment replay binding. After a process stops or the host refuses the result of a compaction, a later pass can use matching IDs and bytes to leave rows covered by the committed summary out of the returned list, while keeping the stored rows. In every mode, an incoming `message_uid` on a row vetoes the stamp-tail rewind. `/lcm doctor` reports `host_uid_*` counts. `off`: no capture, no table writes, no counts and no log line. Under `shadow` and `on`, canonical uid evidence can also exclude a proven hidden re-ingest copy of an assistant message from leaf summary input (the row stays stored and searchable); `off` disables that. `on` is opt-in in this release. It adds byte-proven UID replay recognition, maps live rows to their bound store rows first, removes node-covered live rows when a leaf publishes, excludes UID-proven copies from summariser input, and bounds the cold cursor search. Both modes record count-only alias UID-conflict diagnostics. `off` performs no UID/binding reads on this diagnostic path. One read is not gated: bindings stored by an earlier `shadow` run are still read as occurrence proof for NULL-stamp audit copies (#1403) after a switch to `off`. Unknown values behave as `shadow` and log one warning. Bindings are deleted with their messages, and lineage keys are namespaced by Hermes home, so one database shared by several homes keeps them apart |
+| `LCM_HOST_MESSAGE_UID` | `shadow` | `shadow`: on a host that sends `message_uid`, records the row each uid was bound to in the droppable `host_uid_bindings` table and counts agreement with the existing identity matching. It writes bindings and never skips a row on a uid alone. Right before messages are stored, one whose uid is already bound to a stored row that says literally the same (the forms the host itself makes of a text count as the same: its task list joined behind a message, its own rewrite of a prompt, and a large output that LCM-X or Hermes keeps in a file) is left out, a tool call and its results only together (#1674). LCM-X's own summary block, when it comes back as a user message under the id LCM-X gave it, is left out too. Neither applies while `LCM_IGNORE_MESSAGE_PATTERNS` is set, or while the store still holds replies to messages it ignored. The bindings are also read as evidence: store-complete copy exclusion (#1124), the NULL-stamp audit proof (#1403), the tail-rewind veto for a bound stored row, and tool-segment replay binding. After a process stops or the host refuses the result of a compaction, a later pass can use matching IDs and bytes to leave rows covered by the committed summary out of the returned list, while keeping the stored rows. In every mode, an incoming `message_uid` on a row vetoes the stamp-tail rewind. `/lcm doctor` reports `host_uid_*` counts. `off`: no capture, no table writes, no counts and no log line. Under `shadow` and `on`, canonical uid evidence can also exclude a proven hidden re-ingest copy of an assistant message from leaf summary input (the row stays stored and searchable); `off` disables that. `on` is opt-in in this release. It adds byte-proven UID replay recognition, maps live rows to their bound store rows first, removes node-covered live rows when a leaf publishes, excludes UID-proven copies from summariser input, and bounds the cold cursor search. With `on`, a tool result that comes back under the same message id with text equal to Hermes' saved form of the stored image result is kept once. When you edit an earlier message in Hermes' terminal interface, Hermes can give a new tool result the id of an older one. If the new result has exactly the same text, LCM-X keeps it once, as Hermes does. This match applies only to tool results. If Hermes sends back a user message with pictures and changed content under the same id, LCM-X stores it again, as before. Both modes record count-only alias UID-conflict diagnostics. `off` performs no UID/binding reads on this diagnostic path. One read is not gated: bindings stored by an earlier `shadow` run are still read as occurrence proof for NULL-stamp audit copies (#1403) after a switch to `off`. Unknown values behave as `shadow` and log one warning. Bindings are deleted with their messages, and lineage keys are namespaced by Hermes home, so one database shared by several homes keeps them apart |
 | `LCM_SUMMARY_MODEL` | auxiliary | Override summarization model |
 | `LCM_INGEST_LEDGER` | `shadow` | Foreground ingest records bindings, stamp observations and view vectors inside its transaction. On a cold or reconciled start, `shadow` also uses the ledger's occurrence-proven prefix as a cursor candidate. It can only move the cursor forward past rows proven stored or skipped by `LCM_IGNORE_MESSAGE_PATTERNS`, so it can change which incoming rows are stored. Ordinary isolated ledger failures fail open; busy errors still retry the ingest, and a lost owner transaction or savepoint error still rolls it back. `off` disables setup, ledger writes and the candidate, and restores the legacy cursor choice; unknown values mean `shadow` with one warning per process. Tail drain, delegated children and compaction do not write the ledger at P1b-2b. |
 | `LCM_SUMMARY_FALLBACK_MODELS` | empty | Comma-separated summarization models tried after `LCM_SUMMARY_MODEL` or the auxiliary task default fails |
@@ -1229,6 +1232,13 @@ What the main knobs do:
   starts. With the default `LCM_DYNAMIC_LEAF_CHUNK_ENABLED=false`, one leaf takes
   the oldest non-tail raw backlog up to max(`LCM_LEAF_CHUNK_TOKENS`,
   `LCM_DYNAMIC_LEAF_CHUNK_MAX`), capped at 40% of a known window (see below).
+  When old messages are still stored but no longer shown in the chat, a recovery
+  summary that covers only those messages can use up to 80,000 input tokens by
+  default, capped at 40% of a known window. It uses the pace of the model's recent
+  successful leaf summaries to size the request for the time left. Each larger
+  block gets one model request. If it brings no summary for any reason, this
+  model gets the normal size in all chats for a day, or until Hermes restarts.
+  Larger blocks are disabled when fact or assertion extraction is enabled.
 - `LCM_DYNAMIC_LEAF_CHUNK_ENABLED=true` changes leaf passes into chunk-sized
   work. In that mode `LCM_LEAF_CHUNK_TOKENS` is the base target and
   `LCM_DYNAMIC_LEAF_CHUNK_MAX` is the upper bound for a dynamic chunk target.
@@ -1269,7 +1279,14 @@ What the main knobs do:
   `LCM_FOREGROUND_SOFT_SECONDS` (`60`; `0` turns the soft target off); the stop
   reason is then `soft_target_reached`, a partial stop in `lcm_status`. Each call's timeout is at
   most the usable time left, and on a host that offers `aux_stream_deadline` a
-  streamed call runs under that deadline too. The
+  streamed call runs under that deadline too. A condensation before the first
+  leaf leaves that leaf the usual time of one call. Where the last condensation
+  did not fit into the rest, the two take turns: the leaf goes first, and the
+  condensation gets a whole pass when less than a full leaf is waiting or half a
+  leaf would be enough. After five passes without it, it is tried beside the leaf
+  again (#3450). If single calls regularly need more than a minute, set both the
+  hard bound and the soft target a little above twice the slowest one: then both
+  run in one pass. The hard bound alone is not enough. The
   plugin cannot interrupt a step that is already running (a store step, the
   host's stream read between two chunks, assembly, the fit), so a compaction can
   still end past the hard bound; the INFO line `LCM compaction stop:` gives the

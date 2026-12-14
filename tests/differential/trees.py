@@ -11,14 +11,15 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_BASELINE = "v0.28.0"
 # Host-view cases use the newest GA. Move this with each GA; repin DEFAULT_BASELINE separately.
-PREVIOUS_GA = "v0.31.5"
+PREVIOUS_GA = "v0.32.0"
 BASELINES = {
     "v0.26.2": "6800cf45ad05280e6cf6fa9e1ad96c62b7132646",
     "v0.27.0": "c67d7633d963a2ffd24cf90995189ee58e2f88c7",
     "v0.28.0": "709099b3a397a7893a7abae8802ebe7bf605f79e",
     "v0.31.5": "1c9ef0aed4923a07b5df2d5bba024918f79da781",
+    "v0.32.0": "4d73a51d1893e60a31714605f745199ab4012509",
 }
-BASELINE_CONFIG = {"v0.26.2": "managed", "v0.27.0": "bare", "v0.28.0": "bare", "v0.31.5": "bare"}
+BASELINE_CONFIG = {"v0.26.2": "managed", "v0.27.0": "bare", "v0.28.0": "bare", "v0.31.5": "bare", "v0.32.0": "bare"}
 
 
 class PrerequisiteUnavailable(RuntimeError):

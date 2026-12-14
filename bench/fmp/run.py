@@ -62,7 +62,6 @@ def parser():
     p.add_argument("--agreement-seed", type=int, default=1189)
     p.add_argument("--workers", type=int, default=4, help="concurrent questions per backend")
     p.add_argument("--codex-home", type=Path, help="existing absolute leased Codex home (requires --workers 1)")
-    p.add_argument("--quota-stop", type=float, default=95.0, help="Codex weekly used percent that stops new questions")
     p.add_argument("--quota-ledger", type=Path, help="shared quota state (default: <output>/quota.json)")
     p.add_argument("--max-spend", type=float)
     p.add_argument("--spend-ledger", type=Path)
@@ -321,7 +320,7 @@ def _execute(args):
         if args.max_spend is None or args.spend_ledger is None:
             raise ValueError("OpenRouter is opt-in: pass --max-spend and --spend-ledger")
         openrouter = OpenRouter(Spend(args.spend_ledger, args.max_spend))
-    quota = Quota(args.quota_ledger or args.output / "quota.json", args.quota_stop)
+    quota = Quota(args.quota_ledger or args.output / "quota.json")
     backend_options = {}
     if getattr(args, "codex_home", None) is not None and any(parse_spec(s)[0] == "codex" for s in specs(args)):
         backend_options["codex"] = Codex(args.output, quota, codex_home=args.codex_home)

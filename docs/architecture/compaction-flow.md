@@ -98,11 +98,19 @@ publish them without a model call. A prepared leaf is used only when the pass
 would have built the same leaf itself. Otherwise the whole prepared chain is
 dropped and the pass summarises that range in the foreground, as it does with
 preparation off.
-The worker restores media that was saved whole in a user or assistant message
-before choosing a chunk. For a saved tool result it reads the beginning and end
-of the payload. Saved previews take at most an eighth of
-`LCM_LEAF_CHUNK_TOKENS` together, newest first. The worker stops before a row
-whose payload file is missing.
+Before choosing a chunk, the worker restores saved lists and objects when
+the file marks their form. It reads unmarked media files as text unless the
+text has the form of a saved list or object. Then it stops before the row
+and lets a later compaction read the live message. It also stops before a
+row whose media or tool file cannot be read.
+
+For saved tool text, the worker keeps a preview of the beginning and end.
+Saved previews take at most an eighth of `LCM_LEAF_CHUNK_TOKENS` together,
+newest first. The worker reads a large raw text from its file and keeps the
+placeholder when the file is missing. A turn shows a user's large text as its
+placeholder until the engine restarts, so the worker can read more of it than
+that turn. Both cut it to the chunk limit, and a long reply beside it can be
+cut too.
 
 When both `LCM_BACKGROUND_LEAF_PREP_ENABLED` and
 `LCM_BACKGROUND_MERGE_PREP_ENABLED` are on, turn ends that already enqueue a

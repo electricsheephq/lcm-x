@@ -274,6 +274,7 @@ def _get_externalized_payload(
     payload = load_externalized_payload(ref, config=engine._config, hermes_home=engine._hermes_home)
     if payload is None:
         return None
+    payload.pop("structured", None)
     payload_session_id = payload.get("session_id") or ""
     if require_profile_containment and not payload_session_id:
         return None
@@ -880,6 +881,7 @@ def _expand_message_sources(
                         hermes_home=engine._hermes_home,
                     )
                     if externalized is not None:
+                        externalized.pop("structured", None)
                         expanded["externalized"] = externalized
                         break
         messages.append(expanded)
