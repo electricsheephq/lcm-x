@@ -74,7 +74,8 @@ def _uid_resume_scope(compress):
         if host_message_uid_mode() == "off" or not any(_valid_uid(row.get("message_uid")) for row in messages):
             return compress(self, messages, current_tokens, *args, **kwargs)
         outer, binding = _UID_RECOGNITION.get(), self._uid_recognition_binding()
-        token, resume = _UID_RECOGNITION.set((binding, True)), _UID_RESUME.set(None)
+        # The third part is the pass's memo of saved forms (#2910); a resume reads it in mode ``on``.
+        token, resume = _UID_RECOGNITION.set((binding, True, {})), _UID_RESUME.set(None)
         try:
             refusals = self.__dict__.setdefault("_uid_resume_refusals", {})
             covered = self._interrupted_commit(messages, current_tokens)
