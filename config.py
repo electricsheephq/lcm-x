@@ -85,8 +85,7 @@ def lcm_env():
         from hermes_cli.config import get_hermes_home
         home = get_hermes_home()
         home = _resolved_profile_home(str(home)) if home else None
-        current_scope = getattr(secret_scope, "current_secret_scope", lambda: None)
-        mapping = current_scope()
+        mapping = secret_scope.current_secret_scope()
         if mapping is not None and bound_home:
             try:
                 from hermes_constants import get_hermes_home_override
