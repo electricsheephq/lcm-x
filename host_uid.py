@@ -25,6 +25,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 from .config import host_message_uid_mode, host_uid_recognition_enabled
+from .externalize import _content_digest_prefix, is_generated_payload_ref_name
 from .externalize import _is_standalone_externalized_placeholder, extract_externalized_ref, load_externalized_payload
 from .host_uid_emit import engine_uid, identity_emit_enabled
 from .ingest_persisted import _is_hermes_persisted_output_marker, recover_hermes_persisted_output_with_file_stat
@@ -33,6 +34,7 @@ from .message_content import normalize_content_value
 from .reconcile import (
     _HERMES_PRUNED_TOOL_PLACEHOLDER, _OOB_MESSAGE_BLOCK_RE, _PRESERVED_TODO_CONTEXT_PREFIX, _todo_annotation_span,
 )
+from .reconcile import _EXTERNALIZED_PLACEHOLDER_PREFIX
 from .reconcile import _has_lossy_redacted_identity as _lossy_identity
 
 logger = logging.getLogger(__name__)
@@ -56,7 +58,7 @@ def _uid_recognition_pass(operation):
         current = _UID_RECOGNITION.get()
         if current is not None and current[0] == key:
             return operation(self, *args, **kwargs)
-        token = _UID_RECOGNITION.set((key, self._uid_recognition_allowed()))
+        token = _UID_RECOGNITION.set((key, self._uid_recognition_allowed(), {}))
         try:
             return operation(self, *args, **kwargs)
         finally:
@@ -629,7 +631,8 @@ class HostUidShadowMixin:
             if bound:  # BOUND: compared against the payload-matching version (R1-1); the gate marks that binding
                 detached = dict(store=store, hermes_home=hermes_home, session_id=capture["session_id"],
                                 conversation_id=capture["conversation_id"]) if hermes_home is not None else {}
-                hit = self._host_uid_bytes_match(bound, identity[idx], fetched, **detached) if not rows else None
+                hit = None if rows else self._host_uid_bytes_match(
+                    bound, identity[idx], fetched, saved_form=stored is None, **detached)
                 lossy = not rows and stored is None and _lossy_identity(self._message_replay_identity(identity[idx], **detached))
                 if stored is not None:  # VERSION_NEW is an event only; a stored duplicate is a replay check
                     delta["bound.disagree.stored_despite_match" if hit is not None else "bound.version_new"] += 1
@@ -705,7 +708,7 @@ class HostUidShadowMixin:
             fetched.update((self._store if store is None else store).get_batch(missing[start:start + 500]))
 
     def _host_uid_bytes_match(self, store_ids, identity_message, fetched: dict, *, store=None, hermes_home=None,
-                              session_id=None, conversation_id=None, lossless=False) -> Optional[int]:
+                              session_id=None, conversation_id=None, lossless=False, saved_form=True) -> Optional[int]:
         """The first bound row holding this dict's payload (its stored or host-rewrite form), else None."""
         if any(int(sid) not in fetched for sid in store_ids):
             self._host_uid_fetch(store_ids, fetched, **(dict(store=store) if store is not None else {}))
@@ -718,8 +721,49 @@ class HostUidShadowMixin:
             blocks = Counter(_OOB_MESSAGE_BLOCK_RE.findall(content))
             store_ids = [sid for sid in store_ids if blocks == Counter(_OOB_MESSAGE_BLOCK_RE.findall(
                 normalize_content_value((fetched.get(int(sid)) or {}).get("content")) or ""))]
-        return next((int(sid) for sid in store_ids if fetched.get(int(sid)) is not None
-                     and identity in self._stored_row_forms(fetched[int(sid)], **target)), None)
+        hit = next((int(sid) for sid in store_ids if fetched.get(int(sid)) is not None
+                    and identity in self._stored_row_forms(fetched[int(sid)], **target)), None)
+        if (hit is not None or not saved_form or store is not None or not host_uid_recognition_enabled()
+                or not self._uid_recognition_enabled() or not _valid_uid(identity_message.get("message_uid"))):
+            return hit
+        return next((int(sid) for sid in store_ids
+                     if self._uid_saved_form_matches(identity_message, fetched.get(int(sid)))), None)
+
+    def _uid_saved_form_matches(self, message, row) -> bool:
+        """Check Hermes' text projection of a bound tool result in the current session."""
+        content, call_id = message.get("content"), message.get("tool_call_id")
+        if (not row or not isinstance(content, str) or message.get("role") != "tool" or row.get("role") != "tool"
+                or row.get("session_id") != self._session_id or not call_id or row.get("tool_call_id") != call_id):
+            return False
+        name = message.get("tool_name") or message.get("name")
+        if name and row.get("tool_name") and row["tool_name"] != name:
+            return False
+        current = _UID_RECOGNITION.get()
+        memo = current[2] if current is not None and current[0] == self._uid_recognition_binding() else {}
+        key = (int(row["store_id"]), row.get("content"))
+        if key not in memo:
+            memo[key] = self._uid_saved_forms(row)
+        return content in memo[key]
+
+    def _uid_saved_forms(self, row) -> tuple[str, ...]:
+        source = row.get("content") or ""
+        try:
+            if ref := extract_externalized_ref(source):
+                if not _is_standalone_externalized_placeholder(source):
+                    return ()
+                payload = load_externalized_payload(ref, config=self._config, hermes_home=self._hermes_home)
+                if payload is None or payload["tool_call_id"] != row.get("tool_call_id") or not isinstance(source := payload.get("content"), str):
+                    return ()
+                if (is_generated_payload_ref_name(ref)
+                        and ref.rsplit("_", 2)[-2] != _content_digest_prefix(source)):
+                    return ()
+            if _EXTERNALIZED_PLACEHOLDER_PREFIX in source:
+                source = self._host_uid_restored({**row, "content": source}, "content")
+            if _EXTERNALIZED_PLACEHOLDER_PREFIX not in source and not extract_externalized_ref(source):
+                return _hermes_durable_image_text(source)
+        except (AttributeError, OSError, TypeError, ValueError, RecursionError):
+            pass
+        return ()
 
     def _host_uid_lcm_merge(self, message, uids, bindings, fetched, identity_message=None, *, hermes_home=None) -> Optional[list]:
         """Site 1: one bound row per uid, in order, whose stripped non-empty contents newline-join to this
@@ -871,3 +915,52 @@ def host_uid_doctor_lines(engine: Any) -> list[str]:
         f"host_uid_bindings_rows: {'absent' if rows is None else rows}",
         f"host_uid_engine_rows: {'absent' if engine_rows is None else engine_rows}",
     ]
+
+
+_HERMES_SCREENSHOT_MARKER = "[screenshot]"
+_HERMES_IMAGE_PART_TYPES = ("image", "image_url", "input_image")
+
+
+def _hermes_durable_image_text(source: str) -> tuple[str, ...]:
+    """The saved text for this image result in current and October Hermes."""
+    if not source.startswith(("[", "{")):
+        return ()
+    try:
+        parts = json.loads(source)
+    except (ValueError, RecursionError):
+        return ()
+    envelope = isinstance(parts, dict) and parts.get("_multimodal") is True
+    summary = parts.get("text_summary") if envelope else None
+    parts = parts.get("content") if envelope else parts
+    if not isinstance(parts, list):
+        return ()
+
+    text, legacy = [], []
+    has_image = False
+    for part in parts:
+        if not isinstance(part, dict):
+            continue
+        kind = part.get("type")
+        if isinstance(kind, (dict, list)):
+            return ()
+        if kind in _HERMES_IMAGE_PART_TYPES:
+            has_image = True
+            if not envelope:
+                url = part.get("image_url")
+                detail = part.get("detail") or (url.get("detail") if isinstance(url, dict) else None)
+                text.append(f"[screenshot detail={detail}]" if detail in ("low", "high", "auto") else _HERMES_SCREENSHOT_MARKER)
+                legacy.append(_HERMES_SCREENSHOT_MARKER)
+        elif kind == "text" and not summary:
+            value = part.get("text", "")
+            # JSON storage sorts object keys, so a container's original str() is unprovable.
+            if isinstance(value, (dict, list)):
+                return ()
+            text.append(str(value))
+            legacy.append(text[-1])
+    if not has_image:
+        return ()
+    if envelope:
+        if summary:
+            return () if isinstance(summary, (dict, list)) else (str(summary),)
+        return ("\n".join(text) if text else "[multimodal tool result]",)
+    return "\n".join(text), "\n".join(legacy)

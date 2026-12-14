@@ -24,6 +24,12 @@ summary block that comes back as a user message under the id LCM-X gave it is no
 if a finished compaction never reaches the host, old messages can stay out of the model's sight for longer than before,
 until the next summary is saved. They stay in the store.)
 
+With `LCM_HOST_MESSAGE_UID=on`, a tool result that comes back under the same message id with text equal to
+Hermes' saved form of the stored image result is kept once. Editing an earlier message in Hermes' terminal
+interface can give a new tool result the id of an older one. If the new result has exactly the same text,
+LCM-X keeps it once, as Hermes does. This match applies only to tool results. If Hermes sends back a user
+message with pictures and changed content under the same id, LCM-X stores it again, as before.
+
 This ledger records two things:
 - for every rule, what happens to it once a uid decides identity (`LCM_HOST_MESSAGE_UID=on`, "slice C");
 - which rules are dead code today.
