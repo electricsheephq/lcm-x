@@ -197,10 +197,11 @@ copy-paste setups per agent type. Externalization and temporal rollups are on by
 
 ## Project status
 
-The latest stable release is the one marked **Latest** on the
-[releases page](https://github.com/electricsheephq/lcm-x/releases/latest) (plugin
-`hermes-lcm-x`, engine `lcm-x`). Its notes say what changed, what is still open and how
-to go back. See [project status](docs/project-status.md) for how releases are made and qualified.
+This tree is v0.32.1 (plugin `hermes-lcm-x`, engine `lcm-x`), a patch release on
+[v0.32.0](https://github.com/electricsheephq/lcm-x/releases/tag/v0.32.0). The
+[releases page](https://github.com/electricsheephq/lcm-x/releases/latest) marks the latest
+stable release. See [project status](docs/project-status.md) for the release summary
+and how releases are made and qualified.
 It requires Hermes 0.21.3 or newer (#1080). It carries
 the v0.23.2 lossless
 default (durable sensitive-pattern redaction is opt-in; cloud-embedding privacy
@@ -214,8 +215,8 @@ Stable release identity and the continuing `main` development line are
 separate proof planes; do not describe an arbitrary `main` checkout as the
 installed stable product.
 
-Releases are cut from a `release/*` branch, so the version a `main` checkout reports
-(`plugin.yaml`) can be older than the latest release. Verify a release by its tag and commit.
+The `release/v0.32.1` branch, cut from `main` at `ff226682`, carries the identity
+`hermes-lcm-x v0.32.1`. The `v0.32.1-rc1` tag carries it first. Verify a release by its tag and commit.
 The manifest declares 16 tools; runtime discovery advertises 13 by default.
 `LCM_ASSERTIONS_ENABLED` adds `lcm_query_state`, `LCM_ADAPTIVE_RETRIEVAL_ENABLED`
 adds `lcm_retrieve`, and `LCM_ENTITIES_ENABLED` adds `lcm_memory`: 16 with all three on,
@@ -384,11 +385,11 @@ Expected signals:
 - the normal available-skills index includes `hermes-lcm`; current hosts can
   also resolve the explicit plugin-qualified skill `hermes-lcm-x:hermes-lcm`
 
-On the `main` line, output with all three opt-in flags enabled is:
+For v0.32.1, output with all three opt-in flags enabled is:
 
 ```text
 Plugins (1):
-  ✓ hermes-lcm-x v0.30.0 (16 tools)
+  ✓ hermes-lcm-x v0.32.1 (16 tools)
 
 Provider Plugins:
   Context Engine: lcm-x
@@ -1499,8 +1500,9 @@ See [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md) for project conduct expectations
 and [SECURITY.md](SECURITY.md) for vulnerability reporting.
 See the [releases page](https://github.com/electricsheephq/lcm-x/releases),
 [tags page](https://github.com/electricsheephq/lcm-x/tags), and
-[CHANGELOG](CHANGELOG.md) for version history. The release marked **Latest** is the current
-stable one; verify its exact SHA before installation.
+[CHANGELOG](CHANGELOG.md) for version history. At the v0.32.1 cut, the latest stable
+release was `v0.32.0` (`4d73a51d1893e60a31714605f745199ab4012509`, 2026-12-14).
+Verify the exact SHA before installation.
 
 ## License
 

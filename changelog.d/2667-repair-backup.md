@@ -1,1 +1,0 @@
-- Fix: Level 3 repair makes one backup just before its first attempt to save repaired text, so a run that skips every group makes no copy.

@@ -363,11 +363,11 @@ Expected signals:
 - ordinary skill discovery includes `hermes-lcm`; plugin-qualified explicit
   loading is `hermes-lcm-x:hermes-lcm` on hosts that support plugin skills
 
-On the `main` line, output with all three opt-in flags enabled is:
+For v0.32.1, output with all three opt-in flags enabled is:
 
 ```text
 Plugins (1):
-  ✓ hermes-lcm-x v0.30.0 (16 tools)
+  ✓ hermes-lcm-x v0.32.1 (16 tools)
 
 Provider Plugins:
   Context Engine: lcm-x
@@ -375,14 +375,18 @@ Provider Plugins:
 
 Older `v0.23.x` stable tags report `hermes-lcm v0.23.x (15 tools)` and
 engine `lcm`. Version text alone is not release proof; verify the loaded commit
-and tag. A `main` checkout reports the version in its `plugin.yaml`, which can be older than
-the latest release.
+and tag. v0.32.1 is a patch release on [v0.32.0](https://github.com/electricsheephq/lcm-x/releases/tag/v0.32.0),
+cut from `main` at `ff226682` on `release/v0.32.1`. The `v0.32.1-rc1` tag carries it
+first. The gauntlet runs at the last rc tag, and the GA tree must be that rc tree plus
+the GA release-notes file.
 
 ### Going back to an earlier release
 
-The current stable release is the one marked **Latest** on the
-[releases page](https://github.com/electricsheephq/lcm-x/releases/latest). The notes of each
-release name the release to go back to and what changes on the way. Take a SQLite-safe backup
+At the v0.32.1 cut, the latest stable release was v0.32.0, tagged 2026-12-14 at
+`4d73a51d1893e60a31714605f745199ab4012509`. v0.32.1 keeps schema version 5 and
+the same defaults. To roll back, reinstall v0.32.0 with
+`--force --ref 4d73a51d1893e60a31714605f745199ab4012509` and keep the database.
+Each release's notes name its rollback target and what changes on the way. Take a SQLite-safe backup
 first, reinstall the earlier release (`--force --ref <its commit>`) and keep the database as it is:
 restoring the backup instead drops the rows stored since. Compare ordered raw messages and summary
 provenance through upgrade, rollback and re-upgrade.

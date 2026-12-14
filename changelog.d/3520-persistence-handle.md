@@ -1,1 +1,0 @@
-- Fix: Host-row recovery (`LCM_HOST_ROW_RECOVERY_ENABLED`, off by default) works again on Hermes 0.23.3 and newer. LCM-X now reads Hermes' sessions through the store handle that Hermes offers to plugins, so this and the catch-up for unfinished chats also keep working when Hermes removes the old one (#3520).
