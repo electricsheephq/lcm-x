@@ -89,6 +89,17 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
+      # The collector comes from the workflow's own commit, so product refs older than it
+      # still run; collection and the run use the product checkout above.
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          path: host-suite-tools
+          sparse-checkout: scripts/ci
+          persist-credentials: false
+
+      - name: Move the collector out of the product checkout
+        run: mv host-suite-tools "$RUNNER_TEMP/host-suite-tools"
+
       - name: Fetch the rollback-reader commits
         run: git fetch --no-tags --depth=1 origin f3cc8de918ba14c21ae246099652762a26255554 77b2b4f795fb6a4f84c55abf6d0441da4469971e
 
@@ -132,19 +143,20 @@ jobs:
           "$LCM_REAL_HERMES_PYTHON" -c "import sqlite3; print('sqlite', sqlite3.sqlite_version)"
 
       - name: Collect deterministic test shards with the host Python
-        if: matrix.shard != 0
         shell: bash
         env:
           PYTEST_SHARD_DIR: ${{ runner.temp }}/pytest-shards
-          PYTEST_SHARD_FINGERPRINT: ${{ runner.temp }}/host-suite-out/suite-${{ matrix.host }}-shard-${{ matrix.shard }}.collection
+          PYTEST_SHARD_FINGERPRINT: ${{ runner.temp }}/host-suite-out/suite-${{ matrix.host }}-${{ env.PART }}.collection
         run: |
           mkdir -p "$HERMES_HOME" "$OUT"
           # 8192: a whole-suite run died on "Too many open files" at 1024.
           ulimit -n 8192
           # The collector's own folder goes first: Hermes ships a scripts/ tree too.
-          PYTHONPATH="$GITHUB_WORKSPACE/scripts/ci:$PYTHONPATH" "$LCM_REAL_HERMES_PYTHON" -m pytest tests \
+          PYTHONPATH="$RUNNER_TEMP/host-suite-tools/scripts/ci:$PYTHONPATH" "$LCM_REAL_HERMES_PYTHON" -m pytest tests \
             --collect-only -q -p no:xdist -p no:cacheprovider -p collect_test_shards
-          cp "$PYTEST_SHARD_DIR/shard-$SHARD.txt" "$OUT/suite-$HOST-$PART.ids"
+          # The one-process run expects every id; a shard expects its own list.
+          if [ "$SHARD" = 0 ]; then cat "$PYTEST_SHARD_DIR"/shard-[1-4].txt; else cat "$PYTEST_SHARD_DIR/shard-$SHARD.txt"; fi \
+            > "$OUT/suite-$HOST-$PART.ids"
 
       - name: Run this shard, or the whole suite, with the host Python
         shell: bash
@@ -152,8 +164,14 @@ jobs:
           mkdir -p "$HERMES_HOME" "$OUT"
           ulimit -n 8192
           if [ "$SHARD" = 0 ]; then target=tests; else target="@$OUT/suite-$HOST-$PART.ids"; fi
+          set +e
           "$LCM_REAL_HERMES_PYTHON" -m pytest "$target" -q -p no:xdist -p no:cacheprovider -ra \
             --junitxml="$OUT/suite-$HOST-$PART.xml" 2>&1 | tee "$OUT/suite-$HOST-$PART.log"
+          status=${PIPESTATUS[0]}
+          set -e
+          # The report counts the part as finished only for 0 (passed) or 1 (tests failed).
+          echo "$status" > "$OUT/suite-$HOST-$PART.exit"
+          exit "$status"
 
       - name: Record tested identities and pytest summary
         if: always()
