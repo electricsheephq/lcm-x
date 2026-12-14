@@ -159,10 +159,11 @@ def test_overflow_cell_restart_and_bars_contract():
         assert c["faults"][1] == {"kind": "crash_after_compaction_before_reply", "after_status": "overflow_recovery", "offset": 1}
         assert c["faults"][2] == {"kind": "clean_exit_before_turn", "after_restart": 1}
         assert set(c["lcm_env"]) == set(cells.tight(c["window"]))
-    assert cells.ISSUES[534] == (("B1", "B2"), "")
     assert cells.ISSUES[1505][0] == ("B1", "B2")
-    assert cells.ISSUES[1508][0] == ("B1", "B2")
-    assert cells.ISSUE_HOSTS[1508] == ("ref-", "floor-", "upstream-main")
+    # #3586: #534 and #1508 were declared only on retired hosts, so they declare nothing on any host (open #1508 stays
+    # in ISSUES with no bars).
+    assert 534 not in cells.ISSUES and 534 in cells.UNDECLARED_TARGETS and cells.ISSUES[1508][0] == ()
+    assert not {534, 1508} & set(cells.ISSUE_HOSTS)
 
 
 @pytest.mark.parametrize("stored_result,verdict", [("real host result", "PASS"), ("wrong result", "FAIL")])
@@ -363,9 +364,11 @@ def sha(text):
     return hashlib.sha256(text.encode()).hexdigest()
 
 
-# floor-0.21.3 (345cd2b0): after a post-tool compaction the request copy carries the host's dangling-tail notice in
+# 0.21.4 (d337b736): after a post-tool compaction the request copy carries the host's dangling-tail notice in
 # place of this turn's live results; the host persists the dispatched result (tool_calls.bind wire_notices).
-FLOOR_SHA, REF_SHA = "345cd2b057a452236de401d3534b8502a7465e8d", "f97608f178d1ffeca59860195ab7da295f7c8e5f"
+# The 0.21.3 floor pin (345cd2b0) left the licensed set with the Hermes 1.0.3 floor (#3586).
+NO_REANCHOR_SHA, FLOOR_SHA = "d337b736aa1e8ebecfab043842d13e4a2d2f48a3", "345cd2b057a452236de401d3534b8502a7465e8d"
+REF_SHA = "f97608f178d1ffeca59860195ab7da295f7c8e5f"
 
 
 @pytest.mark.parametrize("flagged,dispatch_sha,stored,verdict,licensed,dispatch_ok,lost", [
@@ -378,7 +381,7 @@ FLOOR_SHA, REF_SHA = "345cd2b057a452236de401d3534b8502a7465e8d", "f97608f178d1ff
     (True, True, ("r0", "r1"), "FAIL", 2, True, True),  # a licensed call whose stored row is lost still fails
 ])
 def test_b2_scores_the_dispatched_result_behind_a_host_wire_notice(tmp_path, flagged, dispatch_sha, stored, verdict, licensed,
-                                                                  dispatch_ok, lost, host_sha=FLOOR_SHA):
+                                                                  dispatch_ok, lost, host_sha=NO_REANCHOR_SHA):
     events, rows, kw = tool_cell()
     for e in events:
         k = e.get("id", "")[-1:]
@@ -399,9 +402,10 @@ def test_b2_scores_the_dispatched_result_behind_a_host_wire_notice(tmp_path, fla
         assert "B2" not in out["failed_bars"], out["failed_bars"]
 
 
-@pytest.mark.parametrize("host_sha", [REF_SHA, None])
+@pytest.mark.parametrize("host_sha", [REF_SHA, FLOOR_SHA, None])
 def test_b2_wire_notice_licence_is_scoped_to_the_hosts_without_the_reanchor(tmp_path, host_sha):
-    """The PASS case on 0.21.5 (which re-anchors) or on a cell with no host sha: a notice there is a regression."""
+    """The PASS case on 0.21.5 (which re-anchors), on the retired 0.21.3 floor pin or on a cell with no host sha: a
+    notice there is a regression."""
     test_b2_scores_the_dispatched_result_behind_a_host_wire_notice(tmp_path, True, True, ("r0", "r1"), "FAIL", 0, True,
                                                                   False, host_sha=host_sha)
 

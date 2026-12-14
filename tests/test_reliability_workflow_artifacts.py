@@ -107,7 +107,7 @@ def test_scheduled_tables_publish_only_after_judgment_or_bootstrap():
     assert "name: reliability-tables\n" in publish
 
 
-@pytest.mark.parametrize("hosts", [("ref-0.21.5",), ("ref-0.21.5", "upstream-main")])
+@pytest.mark.parametrize("hosts", [("upstream-v1.0.3",), ("upstream-v1.0.3", "upstream-main")])
 def test_tables_are_assembled_from_one_shard_or_several(tmp_path, hosts):
     """actions/download-artifact v5 and newer puts a single match straight into the folder, without its name."""
     workflow = WORKFLOW.read_text(encoding="utf-8")
