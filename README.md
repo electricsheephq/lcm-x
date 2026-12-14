@@ -8,7 +8,7 @@ https://github.com/user-attachments/assets/c215bf7f-e8c8-428f-9510-ba1da3571f53
 [![CI](https://github.com/electricsheephq/lcm-x/actions/workflows/ci.yml/badge.svg)](https://github.com/electricsheephq/lcm-x/actions/workflows/ci.yml)
 [![Latest release](https://img.shields.io/github/v/release/electricsheephq/lcm-x)](https://github.com/electricsheephq/lcm-x/releases/latest)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
-[![Hermes >= 0.21.3](https://img.shields.io/badge/Hermes-%3E%3D0.21.3-blue)](plugin.yaml)
+[![Hermes >= 1.0.3](https://img.shields.io/badge/Hermes-%3E%3D1.0.3-blue)](plugin.yaml)
 
 ## Install
 
@@ -201,7 +201,7 @@ The latest stable release is the one marked **Latest** on the
 [releases page](https://github.com/electricsheephq/lcm-x/releases/latest) (plugin
 `hermes-lcm-x`, engine `lcm-x`). Its notes say what changed, what is still open and how
 to go back. See [project status](docs/project-status.md) for how releases are made and qualified.
-It requires Hermes 0.21.3 or newer (#1080). It carries
+It requires Hermes 1.0.3 or newer (#3586); on an older Hermes, stay on LCM-X v0.32.x. It carries
 the v0.23.2 lossless
 default (durable sensitive-pattern redaction is opt-in; cloud-embedding privacy
 is an independent flag that transforms only the provider-bound copy — see
@@ -264,7 +264,7 @@ claim that Hermes core has no persisted record of pre-compression history.
 
 ### Prerequisites
 
-- Hermes Agent 0.21.3 or later (`requires_hermes` in `plugin.yaml`; LCM-X needs the plugin `register_hook` API)
+- Hermes Agent 1.0.3 or later (`requires_hermes` in `plugin.yaml`); on an older Hermes, stay on LCM-X v0.32.x
 - Python 3.11+
 - No required third-party runtime dependencies
 

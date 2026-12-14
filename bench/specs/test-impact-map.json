@@ -716,7 +716,7 @@
   {
    "id": "M18",
    "name": "Hermes host integration",
-   "behaviour": "Plugs into Hermes hosts from the supported floor through upstream main: hook registration, capability probes, the host-fallback compressor and Hermes config reads.",
+   "behaviour": "Plugs into Hermes hosts from the supported floor (Hermes 1.0.3) through upstream main: hook registration, capability probes, the host-fallback compressor and Hermes config reads.",
    "paths": [
     "plugin.yaml",
     "__init__.py",
