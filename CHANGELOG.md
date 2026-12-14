@@ -6,8 +6,6 @@ including the `v1.0.0-beta.*` prereleases, have none. GitHub Releases are publis
 
 ## Unreleased
 
-- Fix: Ollama embeddings default to `http://127.0.0.1:11434` to avoid IPv6 connection delays on Windows (#2126, PR #2162 by @phatloi0010).
-
 ## v0.32.0 (recall within a time window, a day-by-day `lcm_recent`, dates from a message's own time, and cloud embeddings that set themselves up)
 
 main's next minor release, on v0.31.4. It includes every fix of v0.31.1 to v0.31.4, plus v0.31.5's summary-head fix (#3427).
@@ -20,6 +18,7 @@ main's next minor release, on v0.31.4. It includes every fix of v0.31.1 to v0.31
   background without `/lcm embed warmup` (#3303, refs #3270); a mismatched registration backs off and is reported (#3332).
 - Fix: a store recreated after a remembered embedding setup registers again (#3411); automatic catch-up honours
   `Retry-After` across triggers (#3297); the manual backfill's review follow-ups (#3402).
+- Fix: Ollama embeddings default to `http://127.0.0.1:11434` to avoid IPv6 connection delays on Windows (#2126, PR #2162 by @phatloi0010).
 - Changed: `lcm_recent` combines ready daily rollups with summaries and handles for uncovered rows, reports verified
   empty days and coverage gaps (#3294), and never calls a day empty while its raw rows exist (#3346).
 - New: temporal rollups build closed UTC periods in the background (#3298, #3334, #3343). A closed day's daily summary is
