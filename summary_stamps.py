@@ -594,8 +594,10 @@ _CITATION_NUMBER = re.compile(r"[0-9]+")
 _CITATION_HEADING = re.compile(r"[ \t]*(?:#{1,6}[ \t]|\*\*[^*]+\*\*:?[ \t\r]*$)")
 _CITATION_SHORT_DATE = re.compile(r"(?<![0-9./-])#?[0-9]{1,2}[-/][0-9]{1,2}(?:st|nd|rd|th)?(?![0-9/-])", re.IGNORECASE)
 _CITATION_PADDED_DATE = re.compile(r"[0-9]{2}[-/][0-9]{2}")
-_CITATION_FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
-_CITATION_LIST_ITEM = re.compile(r"^ {0,3}(?:[-*+]|[0-9]{1,9}[.)])(?:[ \t]|$)")
+_CITATION_LIST_MARKER = r"(?:[-*+]|[0-9]{1,9}[.)])"
+_CITATION_FENCE = re.compile(rf"^ {{0,3}}(?:{_CITATION_LIST_MARKER}[ \t]+)?(`{{3,}}|~{{3,}})(.*)$")
+_CITATION_LIST_ITEM = re.compile(rf"^ {{0,3}}{_CITATION_LIST_MARKER}(?:[ \t]|$)")
+_CITATION_BLOCKQUOTE = re.compile(r"^ {0,3}>")
 _CITATION_BACKTICKS = re.compile(r"(?<!\\)(\\*)(`+)")
 _CITATION_CODE_CHAR = re.compile(r"[^\n]")
 
@@ -635,12 +637,14 @@ def _citation_prose_lines(lines: list[str]) -> Iterator[str | None]:
     fence = ""
     paragraph: list[str] = []
     for line in lines:
-        marker = _CITATION_FENCE.match(line)
         if fence:
-            if marker and marker[1].startswith(fence) and not marker[2].strip(" \t\r"):
+            stripped = line.strip()
+            if stripped.startswith(fence) and not stripped.strip(fence[0]):
                 fence = ""
             yield None
-        elif marker and (marker[1][0] == "~" or "`" not in marker[2]):
+            continue
+        marker = _CITATION_FENCE.match(line)
+        if marker and (marker[1][0] == "~" or "`" not in marker[2]):
             yield from _mask_citation_code_spans(paragraph)
             paragraph.clear()
             fence = marker[1]
@@ -650,7 +654,10 @@ def _citation_prose_lines(lines: list[str]) -> Iterator[str | None]:
             paragraph.clear()
             yield from _mask_citation_code_spans([line])
         else:
-            if _CITATION_LIST_ITEM.match(line):
+            if _CITATION_LIST_ITEM.match(line) or (
+                paragraph and _CITATION_BLOCKQUOTE.match(line)
+                and not _CITATION_BLOCKQUOTE.match(paragraph[-1])
+            ):
                 yield from _mask_citation_code_spans(paragraph)
                 paragraph.clear()
             paragraph.append(line)

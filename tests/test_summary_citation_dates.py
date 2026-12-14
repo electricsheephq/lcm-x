@@ -102,6 +102,37 @@ def test_inline_code_continues_within_a_list_item():
     )
 
 
+def test_blockquote_starts_a_new_inline_code_paragraph():
+    text = "A stray ` tick (#11)\n> Use `example` here (#19)."
+    assert summary_stamps._annotate_citation_dates(text, DAYS, BOUNDS) == (
+        "A stray ` tick (#11 on 04-01)\n> Use `example` here (#19 on 04-03)."
+    )
+
+
+def test_inline_code_continues_across_consecutive_blockquote_lines():
+    text = "> Use `example (#11)\n   > across lines` here (#19)."
+    assert summary_stamps._annotate_citation_dates(text, DAYS, BOUNDS) == (
+        "> Use `example (#11)\n   > across lines` here (#19 on 04-03)."
+    )
+
+
+@pytest.mark.parametrize("code", [
+    "- ~~~css\n  fill: url(#11);\n  ~~~\n",
+    "1. ```text\n   Keep (#11 on 04-09).\n   ```\n",
+], ids=["bulleted-tilde", "numbered-backtick"])
+def test_fenced_code_inside_list_items_is_preserved(code):
+    assert summary_stamps._annotate_citation_dates(code + "- Ring (#19).", DAYS, BOUNDS) == (
+        code + "- Ring (#19 on 04-03)."
+    )
+
+
+def test_fence_closes_only_on_a_bare_run_even_at_deeper_indent():
+    code = "~~~text\n  ~~~~ still code\nKeep (#11 on 04-09).\n      ~~~~  \n"
+    assert summary_stamps._annotate_citation_dates(code + "- Ring (#19).", DAYS, BOUNDS) == (
+        code + "- Ring (#19 on 04-03)."
+    )
+
+
 def test_list_marker_inside_fenced_code_is_ignored():
     code = "```text\n- Ring (#11 on 04-09)\n```\n"
     assert summary_stamps._annotate_citation_dates(code + "- Knock (#19)", DAYS, BOUNDS) == (
