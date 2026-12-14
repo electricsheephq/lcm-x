@@ -58,7 +58,13 @@ def read_host(results, host, shards):
                     keep_worst(ids, key, outcome)
             except (OSError, ET.ParseError) as exc:
                 problems.append(f"{label}: unreadable JUnit ({exc})")
-    total = int(next(iter(prints)).split()[0]) if len(prints) == 1 else None
+    total = None
+    if len(prints) == 1:
+        # The collector writes this file directly, so an interrupted run can leave it empty or cut short.
+        try:
+            total = int(next(iter(prints)).split()[0])
+        except (IndexError, ValueError):
+            problems.append("unreadable fingerprint")
     if len(prints) > 1:
         problems.append("parts collected different test lists")
     if len(set(listed)) != len(listed):

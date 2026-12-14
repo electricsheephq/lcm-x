@@ -200,6 +200,8 @@ jobs:
           name: host-suite-${{ matrix.host }}-${{ env.PART }}
           path: ${{ runner.temp }}/host-suite-out/
           if-no-files-found: warn
+          # A re-run job replaces the artifact its earlier attempt uploaded under the same name.
+          overwrite: true
 
   report:
     # Reads every shard's results, including when shards fail or are cancelled. It
@@ -237,3 +239,5 @@ jobs:
           name: report-host-suite
           path: host-suite-report.md
           if-no-files-found: warn
+          # A re-run job replaces the artifact its earlier attempt uploaded under the same name.
+          overwrite: true

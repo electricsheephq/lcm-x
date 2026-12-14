@@ -124,6 +124,19 @@ def test_missing_fingerprint(tmp_path, monkeypatch):
     assert code == 1 and "h | 4 | 0 | 0 | 0 | 4 / 4 | INCOMPLETE: shard 1: no fingerprint" in text
 
 
+def test_unreadable_fingerprint_marks_only_that_host_incomplete(tmp_path, monkeypatch):
+    # An interrupted collector can leave the fingerprint empty or cut short; the report must still be written.
+    results = tmp_path / "results"
+    shard(results, "empty", None, {"test_a": "passed", "test_b": "passed"}, fingerprint="")
+    shard(results, "garbled", None, {"test_a": "passed", "test_b": "passed"}, fingerprint="2x abc")
+    shard(results, "fine", None, {"test_a": "passed", "test_b": "passed"}, fingerprint="2 abc")
+    code, text = run(tmp_path, "empty,garbled,fine", monkeypatch, shards="0")
+    assert code == 1
+    assert "empty | 2 | 0 | 0 | 0 | 2 / unknown | INCOMPLETE: unreadable fingerprint" in text
+    assert "garbled | 2 | 0 | 0 | 0 | 2 / unknown | INCOMPLETE: unreadable fingerprint" in text
+    assert "fine | 2 | 0 | 0 | 0 | 2 / 2 | clean" in text
+
+
 def test_id_lists_short_of_the_declared_total(tmp_path, monkeypatch):
     results = tmp_path / "results"
     shard(results, "h", 1, {"test_a": "passed", "test_b": "passed"}, fingerprint="5 abc")
