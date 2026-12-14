@@ -840,3 +840,14 @@ def test_assertion_worker_profile_model(host, scheduled_profiles, monkeypatch):
     assert engine._assertion_extraction_idle.wait(3)
     assert seen == [("fixture/B", "fixture/B")]
     assert engine._assertion_extraction_sources_failed == 0
+
+
+def test_routed_read_without_the_host_home_accessor_fails_closed(host, load_profile, tmp_path, monkeypatch):
+    """#3586: every supported host has hermes_cli.config.get_hermes_home. A routed read that cannot resolve the
+    home fails closed instead of trusting the bound home."""
+    module, _ = load_profile(register=False)
+    config = importlib.import_module(module.__name__ + ".config")
+    monkeypatch.setenv("VOYAGE_API_KEY", "fixture-launch")
+    monkeypatch.setitem(sys.modules, "hermes_cli.config", None)
+    with host.bind(tmp_path, {"VOYAGE_API_KEY": "fixture-profile"}):
+        assert config.lcm_env_get("VOYAGE_API_KEY", "missing") == "missing"

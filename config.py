@@ -82,11 +82,8 @@ def lcm_env():
     try:
         scope_home = getattr(secret_scope, "current_secret_scope_home", lambda: None)
         bound_home = scope_home()
-        try:
-            from hermes_cli.config import get_hermes_home
-            home = get_hermes_home()
-        except ImportError:
-            home = bound_home
+        from hermes_cli.config import get_hermes_home
+        home = get_hermes_home()
         home = _resolved_profile_home(str(home)) if home else None
         current_scope = getattr(secret_scope, "current_secret_scope", lambda: None)
         mapping = current_scope()
