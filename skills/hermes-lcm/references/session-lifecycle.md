@@ -44,8 +44,8 @@ than that for an interrupted child.
 The minimum Hermes capability for CLI `/new` rebinding is a reset-time call to
 `bind_session_state(session_db, session_id)` with the new, nonempty session id,
 after `on_session_reset`. This is a capability requirement, not a version-only
-check: the pinned 0.21.3 floor and 0.21.5 hosts implement it in
-`AIAgent.reset_session_state` (`run_agent.py`).
+check. LCM-X requires Hermes 1.0.3 or newer, and the pinned
+Hermes 1.0.3 host implements it in `AIAgent.reset_session_state` (`run_agent.py`).
 
 For nonempty history, `CLISessionMixin.new_session`
 (`hermes_cli/cli_session_mixin.py`) calls `on_session_end(old, history)`, changes

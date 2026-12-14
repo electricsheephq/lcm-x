@@ -356,3 +356,49 @@ def test_an_address_that_resolves_to_nothing_is_reported_unresolved_not_insert(m
     assert [e["action"] for e in events if e["event"] == "flush_resolve"] == ["UNRESOLVED", "INSERT"]
     out = host_rewrite.score({}, tmp_path, [{"p8": {"supported": True}}])
     assert out["verdict"] == "PASS" and out["actions"] == {"UNRESOLVED": 1, "INSERT": 1}
+
+
+@pytest.mark.parametrize("db_source", ["handle_scope", "hermes_home"])
+def test_hermes_1_0_store_path_resolvers_copies_and_read_only_connection(monkeypatch, tmp_path, db_source):
+    """Hermes 1.0.x: the resolvers live in the store package, the batch write resolves copies of the batch rows, and
+    the SessionDB has no connection of its own (#3586). The audit wraps the store's resolver, pairs each copy with its
+    live dict by position, and reads committed rows through a read-only connection to the same state.db."""
+    import sys
+    import types
+    repair, persistence, compression, ag, live, calls, marker = fake_host(monkeypatch, tmp_path)
+    store = types.ModuleType("persistence.sqlite.conversation._store.transcript_repair")
+    for name in ("message_uid_or_none", "transcript_row_snapshot", "_active_message_row", "_active_logical_message_row",
+                 "resolve_and_repair_transcript_batch"):
+        setattr(store, name, getattr(repair, name))
+    parent = None
+    for name in ("persistence", "persistence.sqlite", "persistence.sqlite.conversation",
+                 "persistence.sqlite.conversation._store"):
+        package = types.ModuleType(name)
+        package.__path__ = []
+        monkeypatch.setitem(sys.modules, name, package)
+        if parent is not None:
+            setattr(parent, name.rsplit(".", 1)[1], package)
+        parent = package
+    parent.transcript_repair = store
+    monkeypatch.setitem(sys.modules, store.__name__, store)
+    host_conn = ag._session_db._conn
+    persistence._db_flush_write = lambda ag, rows, live, messages: store.resolve_and_repair_transcript_batch(
+        host_conn, ag.session_id, [dict(r) for r in rows])
+    ag._session_db = SimpleNamespace(_lock=threading.Lock())  # a forwarding SessionDB: no _conn
+    if db_source == "handle_scope":  # the handle's own profile wins over HERMES_HOME
+        ag._session_db._store = SimpleNamespace(scope=SimpleNamespace(profile_dir=tmp_path))
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path / "not-this-home"))
+    original = repair.resolve_and_repair_transcript_batch
+    state, pin, finish = probe.install_p8(tmp_path, "A", {}, set(), None, {})
+    assert state["supported"] and store.resolve_and_repair_transcript_batch is not original
+    assert repair.resolve_and_repair_transcript_batch is original  # the old home is left alone
+    pin([live])
+    row = dict(live, message_uid="other-uid")  # the batch row differs from its live dict, as in the other-active control
+    assert persistence._db_flush_write(ag, [row], [live], [live]) is marker
+    compression._commit_compaction(ag, [live])
+    events = [json.loads(x) for x in (tmp_path / "p8-events.jsonl").read_text().splitlines()]
+    flush = next(e for e in events if e["event"] == "flush_resolve")
+    assert flush["uid"] == hashlib.sha256(b"fixture-uid").hexdigest() and flush["lcm"] is True
+    assert flush["target_uid"] == hashlib.sha256(b"fixture-uid").hexdigest()
+    assert [e["event"] for e in events].count("sweep") >= 2 and any(e["event"] == "commit" for e in events)
+    assert finish()["notes"] == [] and len(calls) == 1
