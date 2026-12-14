@@ -23,29 +23,31 @@ def outcomes(report):
 
 
 def read_host(results, host, shards):
-    """Return (outcome per id, collected count or None, problems that make the host incomplete)."""
+    """Return (outcome per id, collected count or None, problems that make the host incomplete).
+
+    shards=0 reads one unsharded run (`suite-<host>-all.xml`), which collects no separate id list."""
     def find(name):
         return next(results.rglob(name), None) if results.is_dir() else None
 
     ids, problems, prints = {}, [], set()
-    for shard in range(1, shards + 1):
-        stem = f"suite-{host}-shard-{shard}"
-        listed, report, fingerprint = (find(stem + suffix) for suffix in (".ids", ".xml", ".collection"))
+    for part in [f"shard-{shard}" for shard in range(1, shards + 1)] or ["all"]:
+        label = part.replace("-", " ") if shards else "one-process run"
+        listed, report, fingerprint = (find(f"suite-{host}-{part}{suffix}") for suffix in (".ids", ".xml", ".collection"))
         if fingerprint:
             prints.add(fingerprint.read_text().strip())
         if report is None:
-            problems.append(f"shard {shard}: no JUnit file")
+            problems.append(f"{label}: no JUnit file")
             continue
         try:
             recorded = outcomes(report)
         except (OSError, ET.ParseError) as exc:
-            problems.append(f"shard {shard}: unreadable JUnit ({exc})")
+            problems.append(f"{label}: unreadable JUnit ({exc})")
             continue
         expected = len([line for line in listed.read_text().splitlines() if line.strip()]) if listed else None
-        if expected is None:
-            problems.append(f"shard {shard}: no id list")
-        elif len(recorded) < expected:
-            problems.append(f"shard {shard}: {len(recorded)} of {expected} ids recorded")
+        if expected is None and shards:
+            problems.append(f"{label}: no id list")
+        elif expected is not None and len(recorded) < expected:
+            problems.append(f"{label}: {len(recorded)} of {expected} ids recorded")
         ids.update(recorded)
     if len(prints) > 1:
         problems.append("shards collected different test lists")
@@ -80,7 +82,9 @@ def build(results, hosts, shards):
         if partial:
             lines += [f"Partial: {', '.join(partial)} did not record every test.", ""]
         lines += [f"{len(differ)} tests.", "", "Test | " + " | ".join(hosts), "--- | " + " | ".join("---" for _ in hosts)]
-        lines += [f"`{key}` | " + " | ".join(data[host][0].get(key, "not recorded") for host in hosts) for key in differ]
+        for key in differ:
+            cell = key.replace("|", "\\|")  # parametrized ids can hold "|", which would split the cell
+            lines.append(f"`{cell}` | " + " | ".join(data[host][0].get(key, "not recorded") for host in hosts))
     return "\n".join(lines) + "\n", clean
 
 
@@ -88,7 +92,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--results", type=Path, required=True, help="folder holding the downloaded shard artifacts")
     parser.add_argument("--hosts", required=True, help="comma-separated host keys the run selected")
-    parser.add_argument("--shards", type=int, default=4)
+    parser.add_argument("--shards", type=int, default=4, help="shards per host; 0 for one unsharded run")
     parser.add_argument("--out", type=Path, required=True)
     args = parser.parse_args(argv)
     hosts = [host.strip() for host in args.hosts.split(",") if host.strip()]
