@@ -548,13 +548,15 @@ The catalog build follows the plugin-catalog admission rules: no self-updater
 `register()` can register (`pre_llm_call`, `pre_api_request`, `post_api_request`,
 `post_llm_call`, `subagent_start` and `subagent_stop`, all through
 `ctx.register_hook`; `post_api_request` only when the turn-start defer gate is
-set with `LCM_TURN_START_DEFER_CEILING`). The install scanner's verdict is
-`caution`, not `safe`. Its medium-or-higher findings in plugin code are the
-committed baseline in `tests/fixtures/catalog-scanner-findings.json`:
-`proc_access` (high) in `cpu_capacity.py`, the CPU detector's read-only `/proc`
-discovery, and `python_subprocess` (medium) in `inactive_record.py` and
-`runtime_identity.py`. `docs/operations/catalog-payload.md` explains them, and
-the real-host cell fails when a medium-or-higher occurrence is added or removed.
+set with `LCM_TURN_START_DEFER_CEILING`). On Hermes 1.0.3 and the pinned upstream
+main, the install scanner's verdict is `safe`. Its medium-or-higher findings in
+plugin code are the committed baseline in `tests/fixtures/catalog-scanner-findings.json`:
+`python_subprocess` (medium) in `inactive_record.py` and `runtime_identity.py`.
+Hermes 1.0.3 and later treat the CPU detector's read-only `/proc/self/cgroup` and
+`/proc/self/mountinfo` reads in `cpu_capacity.py` as benign; older hosts reported
+them as `proc_access` (high), which made the verdict `caution`.
+`docs/operations/catalog-payload.md` explains them, and the real-host cell fails
+when a medium-or-higher occurrence is added or removed.
 Planted-secret fixtures build their PEM markers by string concatenation, so test
 data is not read as a real key.
 
