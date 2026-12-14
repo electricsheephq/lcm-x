@@ -23,6 +23,7 @@ import uuid
 from contextlib import closing, contextmanager, suppress
 from pathlib import Path
 from typing import Iterable, Sequence
+from urllib.parse import unquote, urlsplit
 
 try:
     import fcntl
@@ -325,6 +326,7 @@ def hold_store_locks(conn: sqlite3.Connection, path: str, locks: _StoreLocks) ->
             files[file.st_dev, file.st_ino] = place
         with _store_locks_guard:
             _store_locks.append(locks)
+            _watch_for_replaced_stores()
             locks.update(files)  # before the first lock is set: the close cleans up after an interrupt
             _lock_handles(locks, fcntl.F_RDLCK)
     except Exception as exc:
@@ -342,6 +344,49 @@ def release_store_locks(locks: _StoreLocks) -> None:
             with suppress(OSError):
                 _lock_handles(last, fcntl.F_UNLCK)
         locks.clear()
+
+
+def _let_go_of_a_replaced_store(event: str, args: tuple) -> None:
+    """Before SQLite opens a file in this process: let go of our locks on a store that somebody replaced (#3534).
+
+    Somebody put a backup over ``lcm.db`` while an agent had the store open, and its ``-shm`` stayed. SQLite resets an
+    old ``-shm`` only when no lock is set on its byte 128, and it does not see its own process' locks there, but it sees
+    ours. So the opening would use the old index with the new file, and the store would be damaged. The locks belong to
+    a file that is gone from the path: without them, this process is where it is without the guard.
+
+    Only ``os.stat``: opening and closing the files would drop SQLite's locks, which is the fault itself.
+    """
+    if event != "sqlite3.connect" or not _store_locks:
+        return
+    try:
+        path = os.fsdecode(args[0])
+        if path.startswith("file:"):
+            path = unquote(urlsplit(path).path)
+        shm = os.stat(path + "-shm")
+        try:
+            database = os.stat(path)
+            file = (database.st_dev, database.st_ino)
+        except FileNotFoundError:
+            file = None  # SQLite makes a new one
+        with _store_locks_guard:
+            if any(file in locks for locks in _store_locks):
+                return  # the store at the path is one we hold
+            for locks in [locks for locks in _store_locks if (shm.st_dev, shm.st_ino) in locks]:
+                logger.warning("LCM store %s was replaced while it was open; its old locks are released", path)
+                release_store_locks(locks)
+    except Exception as exc:  # an audit hook that raises would stop every opening in the process
+        logger.debug("LCM store: no check for a replaced store: %s", exc)
+
+
+_watching_for_replaced_stores = False
+
+
+def _watch_for_replaced_stores() -> None:
+    """Once per process, with the first locks: every SQLite opening asks ``_let_go_of_a_replaced_store`` first."""
+    global _watching_for_replaced_stores
+    if not _watching_for_replaced_stores:
+        _watching_for_replaced_stores = True
+        sys.addaudithook(_let_go_of_a_replaced_store)  # cannot be removed; it does nothing while no store is held
 
 
 def writer_connection(database: str, **kwargs) -> sqlite3.Connection:

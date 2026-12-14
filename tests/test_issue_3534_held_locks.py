@@ -547,3 +547,89 @@ class TestFork:
         with sqlite3.connect(path) as check:
             assert check.execute("PRAGMA integrity_check").fetchall() == [("ok",)]
             assert check.execute("SELECT count(*) FROM metadata WHERE key LIKE 'visit-%'").fetchone() == (3,)
+
+
+BACKUP = """import sqlite3, sys
+store, backup = sqlite3.connect(sys.argv[1]), sqlite3.connect(sys.argv[2])
+store.backup(backup)
+backup.execute("PRAGMA journal_mode=DELETE")
+backup.close()
+store.close()
+"""
+CHECK = """import sqlite3, sys
+store = sqlite3.connect(sys.argv[1])
+whole = store.execute("PRAGMA integrity_check").fetchall() == [("ok",)]
+sys.exit(0 if whole and (sys.argv[2] == "any" or store.execute("SELECT count(*) FROM messages").fetchone()[0] == int(sys.argv[2])) else 1)
+"""
+
+
+def _replace_under(store, path, how):
+    """Somebody restores a backup over the store, or deletes it, while ``store`` has it open, and deletes the log only."""
+    for n in range(30):
+        _append(store, f"message {n} " * 300)
+    assert _run(BACKUP, path, f"{path}.backup") == 0
+    for n in range(40):
+        _append(store, f"later {n} " * 300)
+    if how == "a backup":
+        os.replace(f"{path}.backup", path)
+    else:
+        os.unlink(path)
+    os.unlink(f"{path}-wal")
+    return 30 if how == "a backup" else 0
+
+
+@pytest.mark.parametrize("how", ["a backup", "nothing"])
+@pytest.mark.parametrize("closes_first", ["the old one", "the new one"])
+def test_a_store_replaced_under_an_open_one_opens_as_without_the_guard(tmp_path, how, closes_first):
+    """SQLite resets an old -shm only when nobody holds its byte 128; it does not see its own process' locks there, but
+    it sees ours. The old store's locks are on a file that is gone from the path, so the next opening lets go of them.
+
+    When the old store closes first, SQLite's close of the moved store removes the new one's log: the new turn is lost,
+    as without the guard. Only the file is checked then."""
+    path = tmp_path / "lcm.db"
+    old = _open(path)
+    rows = _replace_under(old, path, how)
+    new = _open(path)
+    assert old._file_locks == {}
+    _append(new, "after the restore")
+    for store in ((old, new) if closes_first == "the old one" else (new, old)):
+        store.close()
+    assert _free(path) == BOTH
+    assert _run(CHECK, path, rows + 1 if closes_first == "the new one" else "any") == 0
+
+
+def test_any_connection_by_path_lets_go_of_a_replaced_store(tmp_path):
+    """Not only an engine: a checkpoint's own connection or a recall opens the path too."""
+    path = tmp_path / "lcm.db"
+    old = _open(path)
+    rows = _replace_under(old, path, "a backup")
+    with sqlite3.connect(f"{path.as_uri()}?mode=rw", uri=True) as conn:
+        assert conn.execute("SELECT count(*) FROM messages").fetchone()[0] == rows
+    conn.close()
+    assert old._file_locks == {}
+    old.close()
+    assert _run(CHECK, path, rows) == 0
+
+
+def test_another_opening_of_the_same_store_keeps_the_locks(tmp_path):
+    path = tmp_path / "lcm.db"
+    first = _open(path)
+    second = MessageStore(path)
+    second.close()
+    with sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True) as conn:
+        conn.execute("SELECT 1")
+    conn.close()
+    assert len(first._file_locks) == 2
+    _read_directly(path)
+    assert _free(path) == NONE
+    first.close()
+    assert _free(path) == BOTH
+
+
+@pytest.mark.parametrize("database", [object(), ":memory:", "", b"\xff/lcm.db", "file:?mode=memory"])
+def test_the_check_never_stops_an_opening(tmp_path, database):
+    store = _open(tmp_path / "lcm.db")
+    bootstrap._let_go_of_a_replaced_store("sqlite3.connect", (database,))
+    bootstrap._let_go_of_a_replaced_store("sqlite3.connect", ())
+    assert len(store._file_locks) == 2
+    store.close()
