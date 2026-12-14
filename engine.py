@@ -12630,6 +12630,7 @@ class LCMEngine(
                 # relevance floor below filters the 6 hits without refill, so an
                 # FTS-only anchor under the floor would displace an eligible hit.
                 fts_anchor=False,
+                exact_rerun=False,
                 delivery_unit="hits",
                 delivery_order="score", adjacent_reply=False, later_statements=0, min_sessions=0, session_hints=False, recall_guidance="v1", recency_floor=0.5,
                 snippet_window_hits=0, extra_entries=0,

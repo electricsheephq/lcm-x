@@ -40,7 +40,8 @@ def test_cli_arms_match_all_off(tmp_path, monkeypatch):
             "recall_exact_rerun_enabled": arm == "s2-on",
             "rollup_windowed_read_enabled": arm == "s3-on",
         }
-        assert card["counts"] == {"A": {"absent": 3}, "B": {"failed": 1, "built": 1}}
+        recall_counts = {"found": 2, "absent": 1} if arm == "s2-on" else {"absent": 3}
+        assert card["counts"] == {"A": recall_counts, "B": {"failed": 1, "built": 1}}
         for checks in card["store_checks"].values():
             for check in checks:
                 assert [check[name] for name in ("lost", "changed", "duplicated")] == [0, 0, 0]
@@ -54,7 +55,13 @@ def test_cli_arms_match_all_off(tmp_path, monkeypatch):
         assert all(len(digest) == 64 for digest in hashes.values())
         answers[arm] = [{key: value for key, value in row.items() if key not in {"arm", "elapsed_ms"}}
                         for row in rows]
-    assert answers["s2-on"] == answers["s3-on"] == answers["all-off"]
+    assert answers["s3-on"] == answers["all-off"]
+    for before, after in zip(answers["all-off"], answers["s2-on"], strict=True):
+        if before["kind"] in {"identifier", "quoted"}:
+            assert after["status"] == "found"
+            assert after["answer"]["fts_rerun"] is True
+        else:
+            assert after == before
 
 
 def test_capped_recall_with_and_without_forced_rerun(cells, tmp_path, monkeypatch):
