@@ -6,9 +6,10 @@ from copy import deepcopy
 import pytest
 
 from hermes_lcm.externalize import extract_externalized_ref, load_externalized_payload
+from hermes_lcm.tokens import count_messages_tokens
 from tests.invariants.host_uid_fixtures import non_uid_host  # noqa: F401
 from tests.invariants.test_issue_2781_placeholder_walk import PRUNED, _bindings, _group, _msg, _open
-from tests.test_issue_581_582_store_complete_survival import _rows
+from tests.test_issue_581_582_store_complete_survival import _rows, summaries as summaries
 
 IMAGE = "data:image/png;base64," + "iVBORw0KGgoAAAANSUhEUgAA" * 400
 CAPTION = "The login page shows two buttons"
@@ -298,3 +299,33 @@ def test_externalized_saved_form_is_read_once_per_ingest(tmp_path, monkeypatch):
         fresh = ingest_new_rows(engine, view)
         assert [row["content"] for row in fresh if row["role"] == "tool"] == ["A different screen\n[screenshot]"]
         assert len(reads) == before + 1
+
+
+@pytest.mark.parametrize("mode", ["on", "shadow", "off"])
+def test_the_saved_form_rule_runs_only_with_host_ids_on(tmp_path, monkeypatch, summaries, mode):
+    """With ids `shadow` or `off`, restarts and compactions never reach the saved-form match; `on` does."""
+    from hermes_lcm import host_uid
+
+    monkeypatch.setenv("LCM_HOST_MESSAGE_UID", mode)
+    calls = []
+    match = host_uid.HostUidShadowMixin._uid_saved_form_matches
+
+    def counted(self, message, row):
+        calls.append(mode)
+        return match(self, message, row)
+
+    monkeypatch.setattr(host_uid.HostUidShadowMixin, "_uid_saved_form_matches", counted)
+    path = tmp_path / "store"
+    call, tool = _group("target", 1, payload=PARTS)
+    head, tail = talk("prefix", 10), talk("suffix", 4)
+    with _open(path) as engine:
+        configure(engine, path)
+        engine.ingest(deepcopy([*head, call, tool, *tail]))
+    for turn in range(2):
+        with _open(path, restart=True) as engine:
+            configure(engine, path)
+            view = [*head, call, dict(tool, content=SAVED), *tail, _msg(f"new-{turn}", "user")]
+            engine.ingest(deepcopy(view))
+            engine.note_turn_complete()
+            engine.compress(deepcopy(view), current_tokens=count_messages_tokens(view), force=True)
+    assert bool(calls) == (mode == "on"), calls
