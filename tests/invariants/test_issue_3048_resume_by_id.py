@@ -1601,3 +1601,26 @@ def test_host_that_retries_until_the_request_fits(scenario, kind, tail, limit):
     (base, base_missing, base_rows), (repair, missing, rows) = outcome["base"], outcome["repair"]
     assert 0 < repair <= base
     assert missing <= base_missing and rows == base_rows
+
+
+@pytest.mark.parametrize("extra", ["", "\n\nplease retain these new words"], ids=["task-list", "task-list-and-words"])
+def test_joined_task_list_stays_in_view(scenario, extra):
+    """A task list that Hermes joins to an older covered user message counts as known and is not stored, so the repair
+    keeps the message that carries it in the list: what the store does not hold must not leave the chat (#3532)."""
+    from tests.test_issue_1674_known_ids import TASKS
+
+    path, engine = scenario("repair")
+    try:
+        old, _node, _ = _interrupt(engine, _view(11)[:-3], "screenshot", lose="stopped")
+        old[4]["content"] += "\n\n" + TASKS + extra
+        for row in old:
+            row["timestamp"] += 10000
+        engine.shutdown()
+        engine = _reopen(path)
+        _check(engine, old)
+        got = _retry(engine, old)
+        key = extra.strip() or "check the logs"
+        stored = [row for row in engine._store.get_session_messages("S") if key in str(row["content"])]
+        assert stored or any(key in str(message.get("content")) for message in got), len(got)
+    finally:
+        engine.shutdown()
