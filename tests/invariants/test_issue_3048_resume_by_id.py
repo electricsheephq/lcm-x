@@ -553,11 +553,15 @@ def test_unchecked_pass_does_not_renew_the_limit(scenario, monkeypatch, how):
         engine.shutdown()
 
 
+@pytest.mark.parametrize("mode", ["shadow", "on"])
 @pytest.mark.parametrize("how,first", [("overflow", 0), ("check-raises", 1)])
-def test_list_dropped_without_a_word_stores_fewer_copies(scenario, monkeypatch, how, first):
+def test_list_dropped_without_a_word_stores_fewer_copies(scenario, monkeypatch, how, first, mode):
     """A host that drops a returned list without saying so gets its first message stored again (the trigger of #3460).
     Without the repair that happened at every further call, with it at none. Since #1674 neither arm stores it again: a
-    stored row with the same host id says literally the same. Nothing but the other copies is out of view."""
+    stored row with the same host id says literally the same. With ids on that rule does not apply, so the arms still
+    differ there as before. Nothing but the other copies is out of view."""
+    if mode == "on":
+        monkeypatch.setenv("LCM_HOST_MESSAGE_UID", "on")
     copies = {}
     for arm in ("base", "repair"):
         _, engine = scenario(arm)
@@ -579,7 +583,10 @@ def test_list_dropped_without_a_word_stores_fewer_copies(scenario, monkeypatch, 
                     assert out_of_view(engine, result) == (again if arm == "repair" and i < 2 else again[1:])
         finally:
             engine.shutdown()
-    assert copies == {"base": [0] * 3, "repair": [0] * 3}, first  # before #1674: base [first, first + 1, first + 2]
+    if mode == "on":  # without the repair one more copy at every call; with it none after the first
+        assert copies == {"base": [1, 2, 3], "repair": [1, 1, 1]}
+    else:
+        assert copies == {"base": [0] * 3, "repair": [0] * 3}, first  # before #1674: as with ids on
 
 
 @pytest.mark.parametrize("case", ["repeated-id", "failed-lookup"])
