@@ -40,7 +40,7 @@ def _host(monkeypatch, key="model_only"):
         resolver.cache_clear()
 
 
-_REAL_CARRIER_SPLIT = engine_module._host_summary_carrier_split
+_REAL_CARRIER_SPLIT = getattr(engine_module, "_host_summary_carrier_split", None)  # absent before #3587
 
 
 @pytest.fixture(autouse=True)
@@ -49,7 +49,7 @@ def host(monkeypatch):
     # One seam: in-process tests read the carrier test from the stub compressor even when a real
     # Hermes (whose session_rules.turns would win the lookup) is on the path.
     monkeypatch.setattr(engine_module, "_host_summary_carrier_split", lambda: getattr(
-        sys.modules.get("agent.context_compressor"), "split_user_originated_turn", None))
+        sys.modules.get("agent.context_compressor"), "split_user_originated_turn", None), raising=False)
     yield
     resolver = getattr(engine_module, "_model_only_display_metadata_key", None)
     if resolver is not None:
