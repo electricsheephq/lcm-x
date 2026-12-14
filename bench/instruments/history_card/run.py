@@ -53,6 +53,9 @@ def run_card(out, arm, runs):
                 results.extend(dict(row, arm=arm, seed=SEED, run=iteration) for row in rows)
                 stores[cell].append(dict(counts, run=iteration))
         commit = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=rt.REPO, text=True).strip()
+        dirty = bool(subprocess.check_output(
+            ["git", "--no-optional-locks", "status", "--porcelain"], cwd=rt.REPO, text=True,
+        ).strip())
 
     card = {
         "arm": arm,
@@ -60,6 +63,7 @@ def run_card(out, arm, runs):
         "effective_switches": {name: getattr(config, name) for name in SWITCHES},
         "embedding_stub": cells.StubProvider.provider_id,
         "git_commit": commit,
+        "dirty": dirty,
         "counts": {cell: dict(Counter(row["status"] for row in results if row["cell"] == cell)) for cell in stores},
         "store_checks": stores,
     }

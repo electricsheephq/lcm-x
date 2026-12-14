@@ -18,6 +18,7 @@ from hermes_lcm import rollup_builder, tools, vector_store
 from hermes_lcm.config import LCMConfig
 from hermes_lcm.dag import SummaryDAG, SummaryNode
 from hermes_lcm.rollup_store import RollupStore
+from hermes_lcm.search_query import extract_quoted_phrases, is_identifier_shaped_query
 from hermes_lcm.store import MessageStore
 
 QUERIES = (
@@ -92,14 +93,19 @@ def _recall_answer(engine, provider, query, target, semantic_node):
         elapsed_ms = (time.perf_counter() - started) * 1000
     payload = json.loads(response)
     hits = payload["hits"]
-    return {
+    answer = {
         "target_rank": next((rank for rank, hit in enumerate(hits, 1) if hit.get("store_id") == target), "absent"),
         "arms_called": calls,
         "first_fts_capped_expiry": first_expired,
         "fts_rerun": calls.count("fts") > 1,
         "semantic_hit_returned": any(hit.get("node_id") == semantic_node for hit in hits),
-        "degraded_reasons": [reason for reason in payload.get("degraded_reason", "").split("; ") if reason],
-    }, elapsed_ms
+        "degraded_reason": payload.get("degraded_reason", ""),
+        "identifier_route": is_identifier_shaped_query(query),
+        "quoted_phrases": extract_quoted_phrases(query),
+    }
+    if isinstance(payload.get("degraded_reasons"), list):
+        answer["degraded_reasons"] = payload["degraded_reasons"]
+    return answer, elapsed_ms
 
 
 def recall_cell(db):
@@ -196,10 +202,11 @@ def _build_rollups(store, dag, config, scope):
     month = store.get_rollup("month", DAY.replace(day=1).isoformat(), scope)
     error = day["error"] if day else None
     ready = {
-        period: sha256(row["summary"].encode("utf-8")).hexdigest()
+        period: row
         for period, row in (("day", day), ("week", week), ("month", month))
         if row and row["status"] == "ready"
     }
+    source_node_ids = {period: row["source_node_ids"] for period, row in ready.items()}
     return {
         "day": DAY.isoformat(),
         "outcome": "built" if "day" in ready else "failed",
@@ -211,7 +218,14 @@ def _build_rollups(store, dag, config, scope):
         "month": month["status"] if month else "missing",
         "week_outcome": "built" if "week" in ready else "failed",
         "month_outcome": "built" if "month" in ready else "failed",
-        "summary_sha256": ready,
+        "summary_sha256": {
+            period: sha256(row["summary"].encode("utf-8")).hexdigest() for period, row in ready.items()
+        },
+        "source_node_ids": source_node_ids,
+        "source_node_ids_sha256": {
+            period: sha256(json.dumps(ids, separators=(",", ":")).encode("utf-8")).hexdigest()
+            for period, ids in source_node_ids.items()
+        },
     }
 
 
