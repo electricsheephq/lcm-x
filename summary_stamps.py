@@ -595,6 +595,7 @@ _CITATION_HEADING = re.compile(r"[ \t]*(?:#{1,6}[ \t]|\*\*[^*]+\*\*:?[ \t\r]*$)"
 _CITATION_SHORT_DATE = re.compile(r"(?<![0-9./-])#?[0-9]{1,2}[-/][0-9]{1,2}(?:st|nd|rd|th)?(?![0-9/-])", re.IGNORECASE)
 _CITATION_PADDED_DATE = re.compile(r"[0-9]{2}[-/][0-9]{2}")
 _CITATION_FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
+_CITATION_LIST_ITEM = re.compile(r"^ {0,3}(?:[-*+]|[0-9]{1,9}[.)])(?:[ \t]|$)")
 _CITATION_BACKTICKS = re.compile(r"(?<!\\)(\\*)(`+)")
 _CITATION_CODE_CHAR = re.compile(r"[^\n]")
 
@@ -649,6 +650,9 @@ def _citation_prose_lines(lines: list[str]) -> Iterator[str | None]:
             paragraph.clear()
             yield from _mask_citation_code_spans([line])
         else:
+            if _CITATION_LIST_ITEM.match(line):
+                yield from _mask_citation_code_spans(paragraph)
+                paragraph.clear()
             paragraph.append(line)
     yield from _mask_citation_code_spans(paragraph)
 

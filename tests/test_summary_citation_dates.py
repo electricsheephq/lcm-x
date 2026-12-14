@@ -85,6 +85,30 @@ def test_inline_code_is_ignored_when_dating_citations(text, expected):
     assert annotate(expected, DAYS, BOUNDS) == expected
 
 
+@pytest.mark.parametrize(("first", "second"), [
+    ("-", "-"), ("1.", "2)"), ("*", "+"),
+], ids=["dash", "numbered", "star-plus"])
+def test_inline_code_does_not_cross_list_items(first, second):
+    second_line = f"{second} Use `url(#19 on 04-09)` here"
+    text = f"{first} A stray ` tick (#11)\n{second_line}"
+    expected = f"{first} A stray ` tick (#11 on 04-01)\n{second_line}"
+    assert summary_stamps._annotate_citation_dates(text, DAYS, BOUNDS) == expected
+
+
+def test_inline_code_continues_within_a_list_item():
+    text = "- One item with `code\nacross a lazy line (#11)` and then (#19)"
+    assert summary_stamps._annotate_citation_dates(text, DAYS, BOUNDS) == (
+        "- One item with `code\nacross a lazy line (#11)` and then (#19 on 04-03)"
+    )
+
+
+def test_list_marker_inside_fenced_code_is_ignored():
+    code = "```text\n- Ring (#11 on 04-09)\n```\n"
+    assert summary_stamps._annotate_citation_dates(code + "- Knock (#19)", DAYS, BOUNDS) == (
+        code + "- Knock (#19 on 04-03)"
+    )
+
+
 @pytest.mark.parametrize(("code", "closing", "after"), [
     ("````style\r\nfill: url(#11)\r\n```\r\n## 2031-04-01\r\n", "`````  \r\n", "- Ring (#11)."),
     ("~~~ text\nfill: url(#11)\n```\n## 2031-04-01\n", "~~~\n", "- Ring (#11)."),
