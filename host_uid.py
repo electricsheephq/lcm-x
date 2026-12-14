@@ -516,9 +516,8 @@ class HostUidShadowMixin:
                 end = start + 1
                 while end < len(messages) and messages[end].get("role") == "tool":
                     end += 1
-                if end == start + 1 or any(idx in coming and idx not in known for idx in range(start, end)):
-                    # The new result would stand behind another new message or in another session than its call. An
-                    # open call goes in too: its result can come in the next list, and must find its call next to it.
+                if any(idx in coming and idx not in known for idx in range(start, end)):
+                    # The new result would stand behind another new message or in another session than its call.
                     known.difference_update(range(start, end))
             if known:
                 logger.info("LCM host-uid: %d rows are known by their host id and not stored again", len(known))
