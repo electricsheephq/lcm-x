@@ -302,7 +302,7 @@ class StoreCompleteMixin:
         if message.get("role") != "user" or not isinstance(content := message.get("content"), str):
             return True
         stored = self._host_uid_restored(row, "content")
-        return isinstance(stored, str) and content.strip() in stored
+        return isinstance(stored, str) and content.strip() == stored.strip()
 
     def _drop_uid_covered_live_rows(self, messages):
         if not uid_recognition_enabled(self):
@@ -366,9 +366,6 @@ class StoreCompleteMixin:
             if (record := scope.removed.get(id(row))) is not None:
                 sid, check_uid, exempt = record
                 failing += not exempt and (sid not in covered or (check_uid and resolved.get(id(row)) != sid))
-        # The rule of _uid_row_holds_message holds on every path: a replay rebuilt from the committed summary may not
-        # take out a user message whose stored row does not hold all of its text either (#3532).
-        failing += sum(not self._uid_row_holds_message(missing[i], row) for i, row in self._host_uid_resolve(missing).items())
         unproven = len(other) - sum(row["store_id"] in covered for row in self._host_uid_resolve(other).values())
         if failing or unproven:
             logger.info("LCM UID covered drop: recorded=%d recorded_failing=%d other_missing=%d other_unproven=%d",
