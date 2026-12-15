@@ -12,7 +12,7 @@ from unittest.mock import patch
 import pytest
 
 from hermes_lcm import host_uid_emit, store
-from hermes_lcm.engine import _model_only_display_metadata_key, _model_only_display_metadata_keys
+from hermes_lcm.engine import _model_only_display_metadata_keys
 from hermes_lcm.store_complete import _UID_DROP_INPUT
 from hermes_lcm.tokens import count_messages_tokens
 from tests.invariants.test_issue_2815_c4 import _closing
@@ -67,7 +67,7 @@ def _reassembly_input(engine, monkeypatch, shape, *, resumed=True):
     ids = [row["store_id"] for row in _rows(engine)]
     assert len(ids) == len(rows)
     _set_frontier(engine, ids[:covered])
-    head = dict(_summary_head(engine), message_uid="engine-head", display_metadata={"host_model_only": True})
+    head = dict(_summary_head(engine), message_uid="engine-head", display_metadata={"model_only": True})
     engine._store.add_host_uid_bindings(engine._host_uid_lineage_key()[0],
                                         [(0, "engine-head", "engine", "summary")])
     if shape == "carrier":
@@ -365,9 +365,7 @@ def test_mode_controls(tmp_path, monkeypatch, summaries, mode, shape):
 
 @pytest.fixture
 def display_host(monkeypatch):
-    _host(monkeypatch, "host_model_only")
-    yield
-    _model_only_display_metadata_key.cache_clear()
+    _host(monkeypatch, "model_only")
 
 
 @pytest.mark.parametrize("shape", ["plain", "carrier"])
