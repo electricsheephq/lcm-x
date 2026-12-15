@@ -12,7 +12,7 @@ import tempfile
 
 SCRIPT = Path(__file__).resolve()
 BASE = "9209bea90d419c87cc71ef5728e45cc576ca5749"
-CELLS = tuple(f"G{number}" for number in range(1, 15))
+CELLS = tuple(f"G{number}" for number in range(1, 16))
 
 
 def isolated_env(root):

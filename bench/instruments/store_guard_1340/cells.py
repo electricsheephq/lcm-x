@@ -132,6 +132,7 @@ class World:
 
     def attempt(self, engine, name, *, home=None, compact=True, warm=False, view=None):
         stamp, refusal, opened = "none", "", False
+        retryable = False
         prior = engine.__dict__.get("_store")
         with (patch.object(self.store, "put_store_on_host_list", wraps=self.store.put_store_on_host_list) as register,
               patch.object(self.store, "hold_store_locks", wraps=self.store.hold_store_locks) as hold,
@@ -146,6 +147,7 @@ class World:
                     engine.compress(view, current_tokens=7000, force=True, bypass_cooldown=True)
             except self.refused as exc:
                 refusal = str(exc)
+                retryable = isinstance(exc, self.owner.StoreOwnerUnverified)
             if self.candidate:
                 decision = engine._storage_owner
                 stamp = decision.stamp_status
@@ -153,7 +155,8 @@ class World:
             else:
                 row = "unguarded"
             bound = engine.__dict__.get("_store")
-            return dict(row=row, stamp_outcome=stamp, opened=opened, refusal=refusal, warm=warm, compacts=compact,
+            return dict(row=row, stamp_outcome=stamp, opened=opened, refusal=refusal, retryable=retryable,
+                        warm=warm, compacts=compact,
                         host_entries=register.call_count, lock_calls=hold.call_count,
                         probe_connects=sum(str(call.args[0]).endswith("?mode=ro") for call in connect.call_args_list),
                         bound_locks=bool(bound and bound._file_locks),
@@ -399,6 +402,53 @@ class World:
                 self.operation("stat-error", "D3", "owner", home=self.root / "work", path=path, explicit=True)
         else:
             self.operation("stat-error", "D3", "owner", home=self.root / "work", path=path, explicit=True)
+
+    @contextmanager
+    def busy_stamp_probe(self, path):
+        if not self.candidate:
+            yield
+            return
+        connect, read_stamp = sqlite3.connect, self.owner.read_stamp
+        probe_uri = path.as_uri() + "?mode=ro"
+        probe = None
+        fired = False
+
+        def capture_probe(database, *args, **kwargs):
+            nonlocal probe
+            connection = connect(database, *args, **kwargs)
+            if database == probe_uri:
+                probe = connection
+            return connection
+
+        def read(connection):
+            nonlocal fired
+            if connection is probe and not fired:
+                fired = True
+                raise sqlite3.OperationalError("database is locked")
+            return read_stamp(connection)
+
+        with patch.object(sqlite3, "connect", capture_probe), patch.object(self.owner, "read_stamp", read):
+            yield
+
+    def g15(self):
+        home = self.root / "owner"
+        db = seed(self.root / "explicit.db", "owner")
+        before = snapshot(db)
+        engine = self.make(home, db)
+        try:
+            with self.busy_stamp_probe(db):
+                busy = self.attempt(engine, "explicit-stamp-busy", compact=False, view=[])
+            after_busy = snapshot(db)
+            self.record("explicit-stamp-busy", "D3", "owner", before, after_busy, busy,
+                        expect_probes=1, expect_retryable=True)
+            retry = self.attempt(engine, "explicit-stamp-retry")
+        finally:
+            engine.shutdown()
+        self.record("explicit-stamp-retry", "D6", "owner", after_busy, snapshot(db), retry)
+
+        own_db = seed(home / "lcm.db", "owner")
+        with self.busy_stamp_probe(own_db):
+            self.operation("own-path-stamp-busy-armed", "D1", "owner", home=home, path=own_db, explicit=True)
 
     def ensure_fixture_stamp(self, db, owner):
         if not self.candidate:

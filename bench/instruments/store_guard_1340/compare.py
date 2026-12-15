@@ -9,22 +9,25 @@ from grid import CELLS
 
 REFUSED = {"D3", "D7"}
 DECLARATIONS = ("expect", "expect_stamp", "expect_stamp_outcome", "compacts", "warm")
+OPTIONAL_DECLARATIONS = ("expect_probes", "expect_retryable")
 
 
 def load(path):
     with path.open(encoding="utf-8") as source:
         cells = [json.loads(line) for line in source]
     if tuple(cell["cell"] for cell in cells) != CELLS:
-        raise ValueError(f"{path} must contain G1–G14 in order")
+        raise ValueError(f"{path} must contain {CELLS[0]}–{CELLS[-1]} in order")
     return {cell["cell"]: cell["operations"] for cell in cells}
 
 
 def refusal_checks(operation):
     if operation["opened"] or not operation["refusal"] or operation["host_entries"] or operation["lock_calls"]:
         yield "refusal must precede registration and held locks"
-    expected_probes = int(operation["expect"] == "D7" and not operation["warm"])
+    expected_probes = operation.get("expect_probes", int(operation["expect"] == "D7" and not operation["warm"]))
     if operation["probe_connects"] != expected_probes or operation["bound_locks"]:
         yield "unexpected ownership probe or locks on the refused binding"
+    if operation.get("expect_retryable") and not operation["retryable"]:
+        yield "refusal must be retryable"
     keep_tail = operation.get("expect_pending", False)
     if operation["prior_open"] != keep_tail or operation["pending_tails"] != int(keep_tail):
         yield "old store should stay open only for its pending tail"
@@ -57,7 +60,8 @@ def score(base, candidate):
             continue
         for control, observed in zip(base_ops, candidate_ops):
             prefix = f"{cell}/{observed['name']}"
-            if any(control[field] != observed[field] for field in DECLARATIONS):
+            if (any(control[field] != observed[field] for field in DECLARATIONS)
+                    or any(control.get(field) != observed.get(field) for field in OPTIONAL_DECLARATIONS)):
                 failures.append(f"{prefix}: declarations differ")
                 continue
             expected = observed["expect"]
@@ -68,7 +72,11 @@ def score(base, candidate):
                 failures.append(f"{prefix}: stamp value or outcome differs from the declared result")
             if expected in REFUSED:
                 failures.extend(f"{prefix}: {reason}" for reason in refusal_checks(observed))
+                if observed.get("expect_retryable") and not control["opened"]:
+                    failures.append(f"{prefix}: main must open without the stamp probe fault")
                 continue
+            if expected == "D1" and observed["probe_connects"] != 0:
+                failures.append(f"{prefix}: a path owner must open without an ownership probe")
             if (not control["opened"] or not observed["opened"] or observed["refusal"]
                     or any(observed[key] < control[key] for key in ("rows_stored", "leaves_published"))):
                 failures.append(f"{prefix}: accepted operation made less progress than main")
