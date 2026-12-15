@@ -120,6 +120,7 @@ def test_complete_recall_logs_timing_without_changing_answer(timed_recall, caplo
     fields = dict(part.split("=", 1) for part in timing.message.removeprefix("LCM recall timing: ").split())
     assert fields.pop("timeout") == fields.pop("fts_capped") == "False"
     assert fields.pop("arms_run") == ",".join(result["provenance"]["arms_run"])
+    assert fields.pop("fts_runs") == "ok"
     assert QUERY not in timing.message and "session-cur" not in timing.message
     stages = STAGES if enabled else {"total", "scope", "fts", "fusion"}
     assert all(key.endswith("_ms") for key in fields)
