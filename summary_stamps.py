@@ -1,6 +1,7 @@
 """Time and source annotations for newly generated summaries."""
 
 from collections import OrderedDict
+from collections.abc import Iterator
 from dataclasses import dataclass
 import json
 import logging
@@ -592,7 +593,75 @@ _CITATION = re.compile(
 _CITATION_NUMBER = re.compile(r"[0-9]+")
 _CITATION_HEADING = re.compile(r"[ \t]*(?:#{1,6}[ \t]|\*\*[^*]+\*\*:?[ \t\r]*$)")
 _CITATION_SHORT_DATE = re.compile(r"(?<![0-9./-])#?[0-9]{1,2}[-/][0-9]{1,2}(?:st|nd|rd|th)?(?![0-9/-])", re.IGNORECASE)
-_CITATION_PADDED_DATE = re.compile(r"[0-9]{2}-[0-9]{2}")
+_CITATION_PADDED_DATE = re.compile(r"[0-9]{2}[-/][0-9]{2}")
+_CITATION_LIST_MARKER = r"(?:[-*+]|[0-9]{1,9}[.)])"
+_CITATION_FENCE = re.compile(rf"^ {{0,3}}(?:{_CITATION_LIST_MARKER}[ \t]+)?(`{{3,}}|~{{3,}})(.*)$")
+_CITATION_LIST_ITEM = re.compile(rf"^ {{0,3}}{_CITATION_LIST_MARKER}(?:[ \t]|$)")
+_CITATION_BLOCKQUOTE = re.compile(r"^ {0,3}>")
+_CITATION_BACKTICKS = re.compile(r"(?<!\\)(\\*)(`+)")
+_CITATION_CODE_CHAR = re.compile(r"[^\n]")
+
+
+def _mask_citation_code_spans(lines: list[str]) -> list[str]:
+    """Hide inline code while retaining the original line and column offsets."""
+    text = "\n".join(lines)
+    runs = list(_CITATION_BACKTICKS.finditer(text))
+    if not runs:
+        return lines
+
+    # A span closes at the next run of the same length. Backslashes can
+    # escape the first tick of an opener, but have no effect inside a span.
+    closing_ends: dict[int, int] = {}
+    spans = []
+    for run in reversed(runs):
+        start = run.start(2) + len(run[1]) % 2
+        if end := closing_ends.get(run.end() - start):
+            spans.append((start, end))
+        closing_ends[len(run[2])] = run.end()
+
+    parts = []
+    offset = 0
+    for start, end in reversed(spans):
+        if start < offset:
+            continue
+        parts.append(text[offset:start])
+        # A non-space mask also prevents dates from matching across code.
+        parts.append(_CITATION_CODE_CHAR.sub("\0", text[start:end]))
+        offset = end
+    parts.append(text[offset:])
+    return "".join(parts).split("\n")
+
+
+def _citation_prose_lines(lines: list[str]) -> Iterator[str | None]:
+    """Yield masked prose lines and None for each line of a fenced block."""
+    fence = ""
+    paragraph: list[str] = []
+    for line in lines:
+        if fence:
+            stripped = line.strip()
+            if stripped.startswith(fence) and not stripped.strip(fence[0]):
+                fence = ""
+            yield None
+            continue
+        marker = _CITATION_FENCE.match(line)
+        if marker and (marker[1][0] == "~" or "`" not in marker[2]):
+            yield from _mask_citation_code_spans(paragraph)
+            paragraph.clear()
+            fence = marker[1]
+            yield None
+        elif not line.strip() or _CITATION_HEADING.match(line):
+            yield from _mask_citation_code_spans(paragraph)
+            paragraph.clear()
+            yield from _mask_citation_code_spans([line])
+        else:
+            if _CITATION_LIST_ITEM.match(line) or (
+                paragraph and _CITATION_BLOCKQUOTE.match(line)
+                and not _CITATION_BLOCKQUOTE.match(paragraph[-1])
+            ):
+                yield from _mask_citation_code_spans(paragraph)
+                paragraph.clear()
+            paragraph.append(line)
+    yield from _mask_citation_code_spans(paragraph)
 
 
 def citation_dates_enabled(config) -> bool:
@@ -622,22 +691,25 @@ def _annotate_citation_dates(
 
     lines = []
     heading_days: set[tuple[int | None, int, int]] = set()
-    for line in summary.split("\n"):
-        if line.startswith("Covers:") or line.lstrip().startswith("Expand for details about:"):
+    original_lines = summary.split("\n")
+    for line, visible in zip(original_lines, _citation_prose_lines(original_lines), strict=True):
+        if visible is None or line.startswith("Covers:") or line.lstrip().startswith("Expand for details about:"):
             lines.append(line)
             continue
         # A known citation like (#11-12) is a range, even if it looks like a date.
-        prose = _CITATION.sub(lambda match: "()" if own(match) else match[0], line)
+        prose = _CITATION.sub(lambda match: "()" if own(match) else match[0], visible)
         prose = _CITATION_SHORT_DATE.sub(
             lambda match: match[0] if _CITATION_PADDED_DATE.fullmatch(match[0]) else " ", prose,
         )
         prose_days = {(year, month, day) for year, month, day in _source_date_keys(prose)
                       if 1 <= month <= 12 and 1 <= day <= 31}
-        if _CITATION_HEADING.match(line):
+        if _CITATION_HEADING.match(visible):
             heading_days = prose_days
         shown: set[str] = set()
 
         def annotate(match: re.Match[str]) -> str:
+            if visible[match.start()] != "(":
+                return match[0]
             numbers = _citation_numbers(match)
             if not all(number in cited_days for number in numbers):
                 return match[0]
