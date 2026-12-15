@@ -125,6 +125,63 @@ def test_cold_foreign_refusal_is_cached_before_registration(tmp_path, bind, monk
     assert sum("refused database" in record.message for record in caplog.records) == 1
 
 
+@pytest.mark.parametrize("shared", [False, True])
+def test_competing_explicit_creators_keep_first_stamp(tmp_path, bind, monkeypatch, shared):
+    path = tmp_path / "competing.db"
+    first, second = bind("owner", path), bind("visitor", path, shared)
+    calls = trace_open(monkeypatch)
+    decide, init_db = store_owner.StoreGuard.__call__, store.MessageStore._init_db
+    observed = SimpleNamespace()
+
+    def interleave(guard, identity, connection=None):
+        decide(guard, identity, connection)
+        if connection is not None:
+            return
+        assert not path.exists()
+        assert guard.pending_creator == guard.profile
+        if guard.profile == "visitor":
+            first.on_session_start("first")
+            first.ingest([{"role": "user", "content": "keep this row"}])
+            assert first.get_runtime_identity()["database_owner"]["stamp_status"] == "written"
+            winner_connection = first._store.connection
+            observed.rows = winner_connection.execute("SELECT * FROM messages ORDER BY store_id").fetchall()
+            assert len(observed.rows) == 1
+
+    def capture_connection(message_store):
+        init_db(message_store)
+        if message_store._hermes_home == str(tmp_path / "visitor"):
+            observed.loser = message_store
+            observed.connection = message_store.connection
+
+    with monkeypatch.context() as drive:
+        drive.setattr(store_owner.StoreGuard, "__call__", interleave)
+        drive.setattr(store.MessageStore, "_init_db", capture_connection)
+        if shared:
+            second.on_session_start("second")
+        else:
+            with pytest.raises(StoreOwnerRefused, match="foreign") as error:
+                second.on_session_start("second")
+            assert "stamp profile: owner, opener profile: visitor" in str(error.value)
+            assert second.__dict__["_store"] is None
+            assert observed.loser._conn is None
+            assert not observed.loser._file_locks
+            with pytest.raises(sqlite3.ProgrammingError, match="closed database"):
+                observed.connection.execute("SELECT 1")
+
+    owner = second.get_runtime_identity()["database_owner"]
+    assert owner["decision"] == ("shared" if shared else "foreign")
+    assert owner["stamp"] == "owner" and owner["stamp_status"] == "none"
+    assert len(calls.hold) == (2 if shared else 1)
+    winner_connection = first._store.connection
+    assert read_stamp(winner_connection) == "owner"
+    assert winner_connection.execute("SELECT * FROM messages ORDER BY store_id").fetchall() == observed.rows
+
+    second.shutdown()
+    first.shutdown()
+    reopened = bind("owner", path)
+    assert reopened.get_runtime_identity()["database_owner"]["decision"] == "stamp-match"
+
+
 @pytest.mark.parametrize("stage", ["stat", "read"])
 def test_unverified_is_retryable(tmp_path, bind, monkeypatch, caplog, stage):
     path = stamped_file(tmp_path / "external.db", "owner")
@@ -295,11 +352,11 @@ def test_failed_stamp_write_is_best_effort_and_retries_with_evidence(tmp_path, b
     engine = bind(db=path if explicit else None)
     write = store_owner._write_stamp
 
-    def denied(connection, profile):
+    def denied(connection, profile, **kwargs):
         connection.set_authorizer(lambda action, *_: sqlite3.SQLITE_DENY if action == sqlite3.SQLITE_INSERT
                                   else sqlite3.SQLITE_OK)
         try:
-            write(connection, profile)
+            return write(connection, profile, **kwargs)
         finally:
             connection.set_authorizer(None)
 

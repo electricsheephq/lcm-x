@@ -42,16 +42,19 @@ def read_stamp(connection: sqlite3.Connection) -> str | None:
     return (row[0] or None) if row else None
 
 
-def _write_stamp(connection: sqlite3.Connection, profile: str) -> None:
+def _write_stamp(connection: sqlite3.Connection, profile: str, *, claim: bool = False) -> str | None:
     if connection.in_transaction:
         raise sqlite3.OperationalError("the store already has a transaction")
     connection.execute("SAVEPOINT lcm_profile_owner")
     try:
+        on_conflict = "DO NOTHING" if claim else "DO UPDATE SET value = excluded.value"
         connection.execute(
-            "INSERT INTO metadata(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            f"INSERT INTO metadata(key, value) VALUES(?, ?) ON CONFLICT(key) {on_conflict}",
             (STAMP_KEY, profile),
         )
+        stamp = read_stamp(connection) if claim else profile
         connection.execute("RELEASE lcm_profile_owner")
+        return stamp
     except sqlite3.Error:
         if connection.in_transaction:
             connection.execute("ROLLBACK TO lcm_profile_owner")
@@ -170,18 +173,31 @@ class StoreGuard:
                 if self.path_owner or (warm and self.pending_creator and self.shared_allowed):
                     self.stamp = read_stamp(connection)
                 creator = bool(profile and self.pending_creator == profile and self.stamp is None)
-                if (self.path_owner and profile and self.stamp != profile) or creator:
+                if self.path_owner and profile and self.stamp != profile:
                     with _temporary_sqlite_busy_timeout([connection], 250):
                         _write_stamp(connection, profile)
                     if self.stamp is not None:
                         logger.warning("LCM-X re-stamped %s from profile %r to %r", self.identity, self.stamp, profile)
                     self.stamp = profile
                     self.stamp_status = "written"
+                elif creator:
+                    with _temporary_sqlite_busy_timeout([connection], 250):
+                        self.stamp = _write_stamp(connection, profile, claim=True)
+                    if self.stamp == profile:
+                        self.stamp_status = "written"
+                    elif self.stamp is None:
+                        self.stamp_status = "pending"
                 if self.stamp is not None:
                     self.pending_creator = None
             except sqlite3.Error as exc:
                 self.stamp_status = "pending"
                 logger.warning("LCM-X could not update the ownership stamp for %s: %s", self.identity, exc)
+            else:
+                if creator and self.stamp is not None and self.stamp != profile and not self.shared_allowed:
+                    # The engine owns warm cleanup, including any pending tails.
+                    if not warm:
+                        store.close()
+                    self._refuse("foreign")  # D7: another creator claimed the store first.
         if self.decision in {"shared", "unstamped"}:
             key = (self.decision, self.identity)
             with _log_lock:
