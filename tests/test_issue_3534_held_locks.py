@@ -4,6 +4,7 @@ from __future__ import annotations
 import errno
 import gc
 import json
+import logging
 import os
 import sqlite3
 import subprocess
@@ -631,6 +632,18 @@ def test_the_check_never_stops_an_opening(tmp_path, database):
     store = _open(tmp_path / "lcm.db")
     bootstrap._let_go_of_a_replaced_store("sqlite3.connect", (database,))
     bootstrap._let_go_of_a_replaced_store("sqlite3.connect", ())
+    assert len(store._file_locks) == 2
+    store.close()
+
+
+def test_the_check_logs_nothing_for_other_files(tmp_path, caplog):
+    store = _open(tmp_path / "lcm.db")
+    caplog.set_level(logging.DEBUG, logger="hermes_lcm")
+    caplog.set_level(logging.DEBUG, logger=bootstrap.__name__)
+    other = tmp_path / "state.db"  # no -shm next to it, as in Hermes' own database before its first opening
+    sqlite3.connect(other).close()
+    sqlite3.connect(tmp_path / "lcm.db").close()
+    assert [r for r in caplog.records if r.name == bootstrap.__name__] == []
     assert len(store._file_locks) == 2
     store.close()
 

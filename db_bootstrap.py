@@ -362,7 +362,10 @@ def _let_go_of_a_replaced_store(event: str, args: tuple) -> None:
         path = os.fsdecode(args[0])
         if path.startswith("file:"):
             path = unquote(urlsplit(path).path)
-        shm = os.stat(path + "-shm")
+        try:
+            shm = os.stat(path + "-shm")
+        except FileNotFoundError:
+            return  # SQLite makes a new -shm, which none of our locks is on
         try:
             database = os.stat(path)
             file = (database.st_dev, database.st_ino)
@@ -372,10 +375,10 @@ def _let_go_of_a_replaced_store(event: str, args: tuple) -> None:
             if any(file in locks for locks in _store_locks):
                 return  # the store at the path is one we hold
             for locks in [locks for locks in _store_locks if (shm.st_dev, shm.st_ino) in locks]:
-                logger.warning("LCM store %s was replaced while it was open; its old locks are released", path)
+                logger.warning("LCM store was replaced while it was open; its old locks are released")
                 release_store_locks(locks)
     except Exception as exc:  # an audit hook that raises would stop every opening in the process
-        logger.debug("LCM store: no check for a replaced store: %s", exc)
+        logger.debug("LCM store: no check for a replaced store: %s", type(exc).__name__)  # no path in a log
 
 
 _watching_for_replaced_stores = False
