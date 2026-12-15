@@ -99,6 +99,7 @@ from .summary_stamps import (
     LeafPolicyContext,
     Stamp,
     StampedLeafText,
+    citation_dates_enabled,
     leaf_input_label,
     leaf_policy_context,
     origin_tags_enabled,
@@ -12304,6 +12305,7 @@ class LCMEngine(
                         self._dag.connection, source_ids, "nodes", summary_text,
                         getattr(self._config, "summary_time_zone", "UTC"),
                         **({"deterministic": True} if level == 3 else {}),
+                        **({"citation_dates": True} if citation_dates_enabled(self._config) else {}),
                     )
             except Exception as exc:
                 warn_summary_annotation("merged coverage line", exc)
