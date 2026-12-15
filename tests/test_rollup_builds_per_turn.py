@@ -364,6 +364,31 @@ def test_turn_request_yields_at_compaction_threshold(
         schedule.assert_not_called()
 
 
+def test_turn_end_uses_last_reported_prompt_size(turn_path, monkeypatch):
+    engine, module, end_turn, _ = turn_path
+    builder = module("rollup_builder")
+    key = engine._rollup_maintenance_key(_SESSION)
+    engine.threshold_tokens = 10_000
+    threshold_usage = {"prompt_tokens": 10_000}
+    schedule = Mock()
+    monkeypatch.setattr(engine, "_schedule_rollup_maintenance", schedule)
+
+    engine.update_from_response(threshold_usage)
+    engine.update_from_response({})
+    end_turn()
+
+    assert builder._remaining_turn_allowance(key) == 1
+    schedule.assert_called_once_with(_SESSION)
+    schedule.reset_mock()
+
+    engine.update_from_response({})
+    engine.update_from_response(threshold_usage)
+    end_turn()
+
+    assert key not in builder._TURN_ALLOWANCES
+    schedule.assert_not_called()
+
+
 def test_no_candidate_turn_pass_skips_frontier_and_model(turn_path, monkeypatch):
     engine, module, end_turn, calls = turn_path
     frontier = Mock()

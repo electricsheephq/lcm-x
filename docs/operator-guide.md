@@ -730,6 +730,7 @@ Useful environment variables:
 | `LCM_ROLLUP_AGGREGATE_MAX_TOKENS` | `20000` | Hard token ceiling for weekly and monthly rollups |
 | `LCM_ROLLUP_BUILDS_PER_PASS` | `2` | Maximum rollups built by one automatic pass or `/lcm rollups rebuild` command |
 | `LCM_ROLLUP_BUILDS_PER_TURN` | `0` | A positive value enables turn-end requests and sets the session's build-start allowance. Zero and negative values keep the default behavior. |
+| `LCM_ROLLUP_LOOKBACK_DAYS` | `90` | With per-turn builds on, bounds how far back automatic catch-up looks, measured from today's UTC date. Zero or negative removes the limit. |
 | `LCM_EXPANSION_TIMEOUT_MS` | `120000` | Timeout for one `lcm_expand_query` synthesis call |
 | `LCM_DATABASE_PATH` | auto | SQLite database path. Empty config resolves to `HERMES_HOME/lcm.db`; plugin installs or operators may set this env var to another profile-scoped path such as `${HOME}/.hermes/hermes-lcm.db`. |
 | `LCM_ALLOW_SHARED_DATABASE` | false | Allow a profile to deliberately open a database outside its own default path, even if the store has another profile's stamp. |
@@ -1027,7 +1028,7 @@ provider-reported usage.
 
 A new leaf summary marks every day it covers stale, along with the containing
 weeks and months. A merge leaves those rollups ready. Background passes build
-closed UTC periods for the session. They try days first, then weeks and months,
+closed UTC periods for the session. By default they try days first, then weeks and months,
 with the newest periods first in each group. Up to `LCM_ROLLUP_BUILDS_PER_PASS`
 rows can start summarization per pass. Restores use the same time budget and
 leave those slots available. A closed day is eligible once a check proves that
@@ -1062,25 +1063,29 @@ deletions of rollup rows with no sources, and re-parks use no slot. With no
 allowance, a pass can still drain invalidations, reclaim expired leases and
 seed rows. The per-pass build limit, time budget and spend guard still apply.
 
-At turn end, LCM-X uses the prompt size the provider reported for the turn's last
-request. With a positive compaction threshold, LCM-X withdraws the allowance and
+At turn end, LCM-X uses the last prompt size the engine recorded.
+With a positive compaction threshold, LCM-X withdraws the allowance and
 skips the background pass request when that size reaches the threshold. A
 threshold of zero or less leaves the allowance available.
 
 The reported size excludes the turn's final answer and the next user message.
 If their addition brings the prompt to the threshold, the pause misses that
 crossing and a rollup model call can run alongside compaction. The per-turn
-allowance still applies. A provider that reports no prompt size never triggers
-the pause. A paused session whose compaction makes no progress stays paused and
+allowance still applies. Every response the host reports updates the recorded
+prompt size. A response reported without a prompt size sets it to zero. If the
+provider never reports a prompt size, or the turn's last reported response has
+none, the pause does not start and the turn's allowance is granted.
+A paused session whose compaction makes no progress stays paused and
 builds no rollups in this mode.
 
 An admitted build that has yet to call the summarizer defers. A model call
 already running finishes, and a pass still makes short store transactions for
 claims, publication and invalidation drains.
 
-In per-turn mode, all automatic passes use the allowance. They check for early
-retries in the same order as other eligible work, so a newer day may use the
-slot first. They request no follow-up passes. Work still pending after the
+In per-turn mode, all automatic passes use the allowance. Builds and early
+retries go by most recent period end first. When periods end on the same day,
+the day goes first, then the week, then the month.
+Passes request no follow-ups. Work still pending after the
 session's last turn waits for its next completed turn. A session bind has no
 allowance of its own. Each process keeps allowances for at most 256 sessions.
 If the process drops a session's allowance, automatic passes for that session
@@ -1092,10 +1097,37 @@ per session and can be refused when the 64-job queue is full. A day requested
 by `lcm_recent` is lost from the request if the queue refuses it or the pass
 expires before seeding it ([#3640](https://github.com/electricsheephq/lcm-x/issues/3640)).
 
-Rollups use the summaries as they stand when the build runs. An old day whose
+With per-turn builds on, catch-up discovers missing closed days with summary content
+inside `LCM_ROLLUP_LOOKBACK_DAYS`. The window includes its edge day, today's UTC
+date minus the look-back. A look-back of 1 covers yesterday, 13 covers the last
+full week on any weekday, and 61 covers the last full month. If a session can sit
+idle for days, add that many days to the look-back.
+A pass checks up to 31 days and creates up to 16 missing rows during discovery.
+Coverage is kept in memory per session and database, so a restart walks the dates
+again. Existing day rows, reader requests and invalidation remain eligible outside
+the window.
+
+Automatic weeks and months must lie entirely inside the window and the dates
+discovery has covered. They need at least one day row, with all day rows ready.
+A parked or failed day blocks the period. In per-turn mode, automatic maintenance skips
+building or rebuilding a week or month outside the window or crossing its edge, even if a
+day rebuild makes it stale. Readers fall back to its days.
+
+`/lcm rollups rebuild` builds directly at any age. In per-turn mode, automatic
+passes finish a week or month that the rebuild deferred or did not attempt only
+if the period lies entirely inside the window. For a period outside the window,
+run the rebuild for that week or month again once its days are ready, or set the
+look-back to 0.
+
+An idle week spanned only by a merged summary has no day row and gets no rollup.
+Discovery checks the day's sources and a builder checks the summary frontier.
+If the builder finds an additional content day, it defers and seeds the missing row as before.
+
+Catch-up builds old days from the summaries as they stand. An old day whose
 summaries have already been merged is built from that merged text. A later
-merge by itself leaves the existing rollup ready. Use `/lcm rollups rebuild`
-to redo a range. Rebuilds can start with an empty allowance.
+merge by itself leaves the existing rollup ready without rebuilding it.
+Use `/lcm rollups rebuild` to redo a range. Rebuilds can start with an empty
+allowance.
 
 When every route in the summary model chain is tried at both level 1 and
 level 2 and refuses each request solely for size, the rollup stays stale and is
