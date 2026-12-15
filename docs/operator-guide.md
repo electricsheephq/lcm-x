@@ -1075,8 +1075,11 @@ allowance still applies. Every response the host reports updates the recorded
 prompt size. A response reported without a prompt size sets it to zero. If the
 provider never reports a prompt size, or the turn's last reported response has
 none, the pause does not start and the turn's allowance is granted.
-A paused session whose compaction makes no progress stays paused and
-builds no rollups in this mode.
+Hermes reports a response that carries no usage only when it is the first
+response reported since a compaction. Any other response without usage is
+not reported, and the recorded size stays as it was.
+A session whose turns keep ending with a reported prompt size at or over the
+threshold stays paused and builds no rollups in this mode.
 
 An admitted build that has yet to call the summarizer defers. A model call
 already running finishes, and a pass still makes short store transactions for
