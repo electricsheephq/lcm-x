@@ -405,10 +405,10 @@ best-effort git identity:
 `plugin_git_commit`, `plugin_git_branch`, and `plugin_git_dirty`.
 
 If startup logs say LCM tools are available through `context-engine schemas` or
-mention the `Path B fallback`, that is expected on older Hermes hosts such as
-Hermes Agent v0.16. The 13 default `lcm_*` tools and any flag-enabled tools
-remain available through the context-engine path; standalone plugin-registry registration is not required
-there.
+mention the `Path B fallback`, that is expected: it is the normal path on every
+supported Hermes (1.0.3 and later), none of which advertises the registry route.
+The 13 default `lcm_*` tools and any flag-enabled tools are served through the
+context-engine path; standalone plugin-registry registration is not required.
 
 ### Update it
 

@@ -124,8 +124,8 @@ def _remove_registry_entries_for_engine(
 def resolve_active_lcm_engine(session_id: str = "", conversation_id: str = "") -> Any:
     """Return a point-in-time LCM runtime clone bound to a session/lane.
 
-    Newer Hermes Agent hosts pass the active per-agent context engine directly
-    to ``post_llm_call`` hooks. Older hosts may only pass session/lane ids. LCM
+    Hermes passes ``post_llm_call`` hooks session/lane ids, not the active
+    per-agent context engine (v1.0.3 ``agent/turn_finalizer.py``). LCM
     clones register their own session binding when ``on_session_start`` runs so
     post-turn ingest can still follow the active clone instead of rebinding the
     process-wide plugin singleton. Mutation callers must use

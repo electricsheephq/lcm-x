@@ -28,6 +28,7 @@ def test_timed_out_command_shows_its_last_output_and_answered_prompts(tmp_path):
     import subprocess
     import sys
     qualification = Qualification("upstream-main", Path(sys.executable), REPO, tmp_path / "scratch", tmp_path / "out")
+    qualification.guard = lambda: None  # the 40 GiB free-space stop guards real rebuilds, not this fake command
     fake = ("import sys, time; print('Continue? [y/N]: ', end='', flush=True); sys.stdin.readline(); "
             "print('waiting' + ' here: Choice [1-3]: ', end='', flush=True); time.sleep(60)")  # not in the command
     with pytest.raises(subprocess.TimeoutExpired) as error:
@@ -81,6 +82,9 @@ def test_profile_cell_settles_the_default_home_then_keeps_its_exact_check(tmp_pa
         assert "assert after == before" in str(error.traceback[-1].statement)  # the exact check, unchanged
         message = str(error.value)
         assert "'stamp': '9999'" in message and "'stamp_inputs'" in message and "'settling'" in message
+        # What the stamp was computed from, as e7e674f5e checked: member identities and recorded extras.
+        assert "companion-home" in message and "companion-profile" in message
+        assert "'recorded_extras': ['trace-upload', 'web']" in message
     else:
         qualification.profiles(home)
     settle = next(cell for cell in qualification.cells if cell["cell"] == "c-settle")
@@ -94,6 +98,7 @@ def test_profile_cell_settles_the_default_home_then_keeps_its_exact_check(tmp_pa
     if not moved:
         cell = next(cell for cell in qualification.cells if cell["cell"] == "c")
         assert cell["generation"] == settled
+        assert set(cell["stamp_inputs"]) == {"before", "qualification-one", "qualification-two"}
         assert cell["settling"]["stamp_inputs_after"] == settle["stamp_inputs_after"]
 
 
