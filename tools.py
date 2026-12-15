@@ -2144,7 +2144,7 @@ def _lcm_grep_full_text_with_deadline(
             str(args.get("mode") or "semantic").lower(), "full_text"
         )
         if args.get("mode") == "recall" and isinstance(exc, _WorkerCapacityError):
-            payload["_workers_busy"] = True  # Private to recall's optional rerun.
+            payload["_workers_busy"] = True  # Private to recall.
         return payload
     except Exception as exc:
         return {
@@ -5119,6 +5119,7 @@ class _RecallTiming:
         self.fusion_started: float | None = None
         self.timeout = False
         self.fts_capped = False
+        self.fts_runs: list[str] = []
         self.vector_cut = False
         self.completed_vector_scans: set[str] = set()
         self.arms: list[str] = []
@@ -5161,8 +5162,9 @@ class _RecallTiming:
 
     def log(self) -> None:
         fields = " ".join(f"{key}_ms={value}" for key, value in self.snapshot().items())
-        logger.info("LCM recall timing: %s timeout=%s fts_capped=%s arms_run=%s",
-                    fields, self.timeout, self.fts_capped, ",".join(self.arms))
+        logger.info("LCM recall timing: %s timeout=%s fts_capped=%s arms_run=%s fts_runs=%s",
+                    fields, self.timeout, self.fts_capped, ",".join(self.arms),
+                    ",".join(self.fts_runs) or "none")
 
 
 _recall_dispatch_timing: ContextVar[list[_RecallTiming] | None] = ContextVar(
@@ -5394,6 +5396,7 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
             fts_deadline = now + fts_budget_s
             fts_sub_budget_applied = fts_deadline < deadline
         fts_started = time.monotonic()
+        fts_raised_timeout = False
         try:
             hits, fts_error = _lcm_recall_fts_arm(
                 engine,
@@ -5403,37 +5406,35 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
                 excluded_session_ids=excluded_session_ids,
                 **(time_window or {}),
             )
-        except (_WorkerCapacityError, TimeoutError) as exc:
+        except _WorkerCapacityError:
+            hits, fts_error = [], {"_workers_busy": True}
+        except TimeoutError as exc:
+            fts_raised_timeout = True
             hits, fts_error = [], {"error": str(exc)}
+        except Exception:
+            timing.fts_runs.append("error")
+            raise
         finally:
             timing.record("fts", fts_started)
-        if optional_rerun and fts_error is not None and fts_error.get("timeout"):
+        if fts_error is not None and fts_error.pop("_workers_busy", False):
             coverage["fts"] = "none"
-            if fts_error.pop("_workers_busy", False):
+            timing.fts_runs.append("busy")
+            if fallback and fts_capped_expiry:
                 degraded_reasons.append("full-text rerun skipped: workers busy")
             else:
-                degraded_reasons.append("full-text rerun expired")
+                degraded_reasons.append("full-text arm skipped: workers busy")
+            return
+        if optional_rerun and fts_error is not None and fts_error.get("timeout"):
+            coverage["fts"] = "none"
+            timing.fts_runs.append("expired")
+            degraded_reasons.append("full-text rerun expired")
             return
         if fallback and fts_capped_expiry:
             degraded_reasons.remove(_LCM_RECALL_FTS_CAPPED_REASON)
         if fts_error is not None:
             coverage["fts"] = "none"
-            # The sub-budget above is a DELIBERATE cap, so its expiry is not
-            # budget exhaustion: the request still has time left and the vector
-            # arms are about to spend it. Reporting it as the request-level
-            # ``timeout`` would tell the agent its whole recall was cut short
-            # when in fact only this arm was fenced -- an assertion the run
-            # itself refutes. It degrades as missing FTS coverage instead
-            # (coverage stays in the none/ok vocabulary, with its own reason),
-            # and a genuine request-deadline overrun still falls through to the
-            # exhaustion branch below.
-            # ``timeout``-shaped errors are not all deadline expiries: worker
-            # saturation returns the same shape (``_run_within_deadline``
-            # raises ``_WorkerCapacityError``; ``_lcm_grep_full_text_with_
-            # deadline`` converts both causes to the deadline payload). The
-            # cap may only take credit when the sub-deadline actually elapsed
-            # -- otherwise an arm that never ran would be reported as
-            # deliberately fenced.
+            # A timeout at the deliberate FTS cap leaves time for semantic
+            # recall. Only classify it as capped while the request has time left.
             capped_expiry = (
                 fts_sub_budget_applied
                 and bool(fts_error.get("timeout"))
@@ -5443,13 +5444,16 @@ def lcm_recall(args: Dict[str, Any], **kwargs) -> str:
             if capped_expiry:
                 fts_capped_expiry = True
                 timing.fts_capped = True
+                timing.fts_runs.append("capped")
                 degraded_reasons.append(_LCM_RECALL_FTS_CAPPED_REASON)
             else:
+                timing.fts_runs.append("expired" if fts_raised_timeout or fts_error.get("timeout") else "error")
                 degraded_reasons.append("full-text arm unavailable")
                 if DAMAGED_STORE in str(fts_error.get("error")):
                     degraded_reasons.append(fts_error["error"])
                 timed_out = timed_out or bool(fts_error.get("timeout"))
         else:
+            timing.fts_runs.append("ok")
             served_fts_index = getattr(hits, "fts_index", "plain")
             arm_hits["fts"] = hits
             coverage["fts"] = "ok"
