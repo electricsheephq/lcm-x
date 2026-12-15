@@ -58,8 +58,8 @@ def load_arm(folder, name):
             expected = [(cycle, i) for cycle in numbers for i in range(1, length + 1)]
             if [(row["cycle"], row[index]) for row in arm.rows[table]] != expected:
                 raise ValueError(f"incomplete or out-of-order {table}")
-    except (OSError, ValueError, KeyError, TypeError) as exc:
-        arm.error = str(exc)
+    except Exception as exc:
+        arm.error = str(exc) or type(exc).__name__
     return arm
 
 
@@ -210,9 +210,21 @@ def timeout_probe(arm, emit):
 
 
 def lookback_gates(arm):
+    shortfalls = []
+    for child in arm.children():
+        cycle = child["cycle"]
+        expected = child.get("expected_day_rows")
+        total = child.get("final_day_rows")
+        covered = child.get("final_fixture_day_rows")
+        if any(type(count) is not int for count in (expected, total, covered)) or expected <= 0:
+            shortfalls.append(f"cycle {cycle}: missing or invalid day-row counts")
+        elif min(total, covered) < expected:
+            shortfalls.append(f"cycle {cycle}: {covered}/{expected} fixture days have rows ({total} day rows total)")
     regular = [row for row in arm.rows.get("passes", []) if row["discovery_finished"] is False]
     missing = sorted(set(range(1, arm.meta["cycles"] + 1)) - {row["cycle"] for row in regular})
-    if not regular or missing:
+    if shortfalls:
+        yield "G7", None, "; ".join(shortfalls)
+    elif not regular or missing:
         yield "G7", None, f"no pre-discovery passes in regular cycles {missing}"
     else:
         p95 = percentile(regular, "own_ms", 0.95)
@@ -231,7 +243,7 @@ def lookback_gates(arm):
 
 def tree_errors(arms, base_commit, candidate_commit):
     resolved = {True: set(), False: set()}
-    host_hashes = set()
+    harness_hashes = set()
     for name, arm in arms.items():
         base = name in BASE
         expected = base_commit if base else candidate_commit
@@ -244,17 +256,18 @@ def tree_errors(arms, base_commit, candidate_commit):
             resolved[base].add(commit)
         if arm.meta.get("git_checkout") is True and arm.meta.get("git_clean") is not True:
             yield f"{name} tree has local changes or its clean status is unknown"
-        host_hash = arm.meta.get("host_sha256")
-        if host_hash:
-            host_hashes.add(host_hash)
-        else:
-            yield f"{name} stand-in host hash is missing"
+        for child in arm.meta["children"]:
+            harness_hash = child.get("harness_sha256")
+            if isinstance(harness_hash, str) and re.fullmatch(r"[a-f0-9]{64}", harness_hash):
+                harness_hashes.add(harness_hash)
+            else:
+                yield f"{name} {child['kind']} cycle {child['cycle']} harness hash is missing or invalid"
     if base_commit == candidate_commit or resolved[True] & resolved[False]:
         yield "base and candidate commits must differ"
     if any(len(commits) > 1 for commits in resolved.values()):
         yield "arms for the same pin recorded different commits"
-    if len(host_hashes) > 1:
-        yield "stand-in host hashes differ across arms"
+    if len(harness_hashes) > 1:
+        yield "harness hashes differ between children"
 
 
 def fixture_errors(arms):
@@ -350,14 +363,14 @@ def report_gates(arms, base_commit, candidate_commit, emit):
 
 def report(arms, base_commit, candidate_commit):
     print(f"Base commit {base_commit}, candidate commit {candidate_commit}")
-    errors = [f"{name}: {arm.error}" for name, arm in arms.items() if arm.error]
-    if errors:
-        print("Outcome: VOID — could not parse arm: " + "; ".join(errors))
-        return 3
     lines = []
     try:
+        errors = [f"{name}: {arm.error}" for name, arm in arms.items() if arm.error]
+        if errors:
+            print("Outcome: VOID — could not parse arm: " + "; ".join(errors))
+            return 3
         code = report_gates(arms, base_commit, candidate_commit, lines.append)
-    except (KeyError, TypeError, ValueError) as exc:
+    except Exception as exc:
         print(f"Outcome: VOID — could not parse arm metadata or rows: {exc}")
         return 3
     print("\n".join(lines))

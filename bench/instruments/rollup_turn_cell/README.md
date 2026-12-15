@@ -4,12 +4,14 @@ This offline cell measures how much time the host spends in the registered
 `post_llm_call` hook and `compress()`. It compares the base tree with the
 candidate at setting 0, then compares setting 1 with setting 0.
 
-Each child seeds 1,386 summary nodes across the 60 UTC days ending three days
-before today. The fixture models history written before the rollup triggers
-existed. The child clears the synthetic session's pending source events before
+Each child seeds 1,386 first-depth summary nodes across the 60 UTC days ending
+three days before today. Each summary has one source message stored with its
+fixture day's timestamp. The fixture models history written before the rollup
+triggers existed. The child clears the synthetic session's pending source events before
 seeding stale day rows for the 30 most recent populated days, or all populated
 days if there are fewer than 30. It verifies those exact rows, zero pending
-events and zero other rollup rows before driving turns.
+events and zero other rollup rows before driving turns. It also checks that
+the product's day-content test finds content on every populated day.
 
 The child sends 40 exchanges, two seconds apart, and calls
 `compress(force=True)` after turns 10, 20, 30 and 40. It
@@ -33,9 +35,10 @@ foreground compaction stand-in answers immediately.
 
 The runner records each tree's commit, checkout status and clean status.
 Each child imports the stand-in host from its product tree's
-`bench/instruments/gate_kit/live_rows/`. The runner hashes the source files there
-by relative name and content in sorted order, skipping `__pycache__/` folders
-and `*.pyc` files. The reader voids a reading if the recorded hashes differ.
+`bench/instruments/gate_kit/live_rows/`. At exit each child hashes the files
+actually loaded from that tree's `bench/` directory, using the paths and
+contents of modules in `sys.modules`, sorted by relative path. The reader
+voids a reading if any child's hash is missing or the hashes differ.
 The reader takes two distinct commit hashes or prefixes of at least nine
 characters, prints them with each arm's recorded commit, and voids a run if an
 arm has a commit mismatch, is outside a Git checkout or has local changes.
@@ -74,8 +77,10 @@ path. The runner requires an empty output directory. Set `--cycles`, `--turns`,
 `--spacing`, `--sleep` and `--nodes` for a rehearsal. The reader returns 3 for a
 rehearsal or a void result, 1 for a failure and 0 for a pass.
 
-`meta.json` records each child's starting one-minute load, fixture counts
-and whether it wrote a traceback. A full-size reading is VOID if any child's
+`meta.json` records each child's starting one-minute load, fixture counts,
+harness hash, and whether it wrote a traceback. It also records the expected
+number of fixture days and, after the final drain, the total number of day rows
+for the session and how many fixture days have rows. A full-size reading is VOID if any child's
 fixture counts are missing or differ from zero pending events, 30 stale day
 rows and zero other rollup rows. `DONE` marks a completed arm. `turns.jsonl` and
 `compactions.jsonl` record elapsed times and whether a build was already in
@@ -105,7 +110,7 @@ repeats.
 | G4 | No writer or DAG lock hold overlaps a rollup model call in the same child and thread. The longest on writer hold is under 250 ms. The longest DAG hold is reported without a duration bar. Overlap and duration checks include the extra cycles. VOID if any arm's regular cycles record zero writer holds or zero DAG holds. |
 | G5 | In each regular on cycle, at least 20 builds start, at least half that cycle's turns start with a build in flight, and at least one of its compactions starts with a build in flight. Base and off start zero builds from turn ends. |
 | G6 | Every arm has four regular cycles. Every child's starting load is at most 2.0 and zero children wrote a traceback. |
-| G7 | In regular on passes started before discovery finished, the p95 of time outside the builders is under 100 ms. VOID if any regular cycle has no such pass. |
+| G7 | In regular on passes started before discovery finished, the p95 of time outside the builders is under 100 ms. VOID if any regular cycle has no such pass or ends without a day row for every populated fixture day. |
 | G8 | In idle passes started after discovery finished, wall time p95 is under 20 ms and there are zero frontier reads. VOID if fewer than 20 such passes ran or any of them started a build. |
 
 G7 and G8 are measured when the candidate has look-back discovery, set to 90 days. Discovery
@@ -133,4 +138,6 @@ by side. The counts show whether on's compactions did less work.
 
 The cell calls the plugin directly, uses a stand-in model, and covers one
 synthetic session size. Real host overhead, provider latency and rate limits,
-and sessions larger than 1,386 summaries are outside this measurement.
+and sessions larger than 1,386 summaries are outside this measurement. The
+fixture uses first-depth summaries, so G7 does not measure the cost of the
+day-content test on merged summaries.

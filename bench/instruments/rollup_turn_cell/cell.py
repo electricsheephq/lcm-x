@@ -1,6 +1,7 @@
 """One real-clock cycle against the product tree selected by the parent."""
 
 import argparse
+import hashlib
 import importlib.util
 import json
 import logging
@@ -257,6 +258,8 @@ def stale_periods(days):
 
 
 def seed(engine, node_class, store_class, count):
+    from hermes_lcm import store as message_store, tokens
+
     today = datetime.now(timezone.utc).replace(hour=12, minute=0, second=0, microsecond=0)
     days = [today - timedelta(days=offset) for offset in range(3, 63)]
     populated = set()
@@ -265,10 +268,13 @@ def seed(engine, node_class, store_class, count):
         populated.add(day.date())
         stamp = day.timestamp()
         text = f"Synthetic historical summary {index}. " + "The group reviewed planning notes and discussed next steps. " * 4
-        source = engine._store.append(SESSION, {"role": "user", "content": text, "timestamp": stamp})
+        token_count = tokens.count_tokens(text)
+        with patch.object(message_store, "time", SimpleNamespace(time=lambda: stamp)):
+            source = engine._store.append(SESSION, {"role": "user", "content": text, "timestamp": stamp})
         engine._dag.add_node(node_class(
             session_id=SESSION, depth=0, summary=text, source_ids=[source], source_type="messages",
-            token_count=12, source_token_count=12, created_at=stamp, earliest_at=stamp, latest_at=stamp,
+            token_count=token_count, source_token_count=token_count,
+            created_at=stamp, earliest_at=stamp, latest_at=stamp,
         ))
     with closing(store_class(engine._dag.db_path)) as store:
         # Model history written before the rollup triggers existed.
@@ -279,6 +285,8 @@ def seed(engine, node_class, store_class, count):
 
 
 def check_fixture(engine, days, launch):
+    from hermes_lcm.rollup_builder import _FRONTIER_WORK_LIMIT, day_sources
+
     conn = engine._dag.connection
     pending = conn.execute(
         "SELECT count(*) FROM lcm_rollup_invalidations WHERE scope = ?", (SESSION,),
@@ -290,6 +298,14 @@ def check_fixture(engine, days, launch):
     expected = stale_periods(days)
     if pending or stale != set(expected) or counts["other_rows"]:
         raise RuntimeError(f"unexpected fixture counts {counts}, expected {len(expected)} stale days on the seeded dates")
+    missing = 0
+    for day in days:
+        start = datetime.combine(day, datetime.min.time(), timezone.utc)
+        end = start + timedelta(days=1)
+        sources = day_sources(conn, (SESSION,), start.timestamp(), end.timestamp(), cap=_FRONTIER_WORK_LIMIT)
+        missing += not sources.nodes
+    if missing:
+        raise RuntimeError(f"{missing} of {len(days)} fixture days have no content")
 
 
 def prepare_idle(engine, builder, store_class, days):
@@ -370,6 +386,7 @@ def run(args, launch):
                 raise RuntimeError("initial session bind did not drain")
             days = seed(engine, SummaryNode, RollupStore, args.nodes)
             check_fixture(engine, days, launch)
+            launch["expected_day_rows"] = len(days)
             if args.idle:
                 prepare_idle(engine, rollup_builder, RollupStore, days)
             with probe.installed(engine_module, rollup_builder, RollupStore, auxiliary, args.limited):
@@ -378,10 +395,35 @@ def run(args, launch):
                 finally:
                     if not engine.drain_rollup_maintenance(60 + args.turns * args.sleep * 2):
                         raise RuntimeError("cycle did not drain rollup maintenance")
+            day_rows = {row[0] for row in engine._dag.connection.execute(
+                "SELECT period_start FROM lcm_rollups WHERE scope = ? AND period_kind = 'day'", (SESSION,),
+            )}
+            launch["final_day_rows"] = len(day_rows)
+            launch["final_fixture_day_rows"] = sum(day.isoformat() in day_rows for day in days)
         finally:
             engine.shutdown()
     launch["lookback"] = lookback
     return probe.observations(turns, compactions)
+
+
+def harness_sha256(tree):
+    root = (tree / "bench").resolve()
+    files = set()
+    for module in tuple(sys.modules.values()):
+        filename = getattr(module, "__file__", None)
+        if filename:
+            path = Path(filename).resolve()
+            if path.is_relative_to(root):
+                files.add(path.relative_to(root).as_posix())
+    if not files:
+        return None
+    digest = hashlib.sha256()
+    for name in sorted(files):
+        content = (root / name).read_bytes()
+        digest.update(name.encode() + b"\0")
+        digest.update(len(content).to_bytes(8, "big"))
+        digest.update(content)
+    return digest.hexdigest()
 
 
 def main():
@@ -404,6 +446,7 @@ def main():
         rows = run(args, launch)
         (args.scratch / "rows.json").write_text(json.dumps(rows))
     finally:
+        launch["harness_sha256"] = harness_sha256(args.tree)
         launch_path.write_text(json.dumps(launch))
 
 

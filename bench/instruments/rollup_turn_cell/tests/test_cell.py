@@ -3,21 +3,25 @@ import os
 import subprocess
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
 
-from bench.instruments.rollup_turn_cell.cell import sleep_for_call
+from bench.instruments.rollup_turn_cell.cell import harness_sha256, sleep_for_call
 from bench.instruments.rollup_turn_cell.read import load_arm
-from bench.instruments.rollup_turn_cell.run import CELL, host_sha256, main
+from bench.instruments.rollup_turn_cell.run import CELL, main
 
 TREE = Path(__file__).resolve().parents[4]
 # Drain after each hook so the worker runs one real pass per turn without clock sleeps.
 NO_WAIT_CHILD = """
+import os
 import sys
+from contextlib import ExitStack
 from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(sys.argv[1]).parent))
 sys.argv = sys.argv[1:]
@@ -35,7 +39,48 @@ def drive_and_drain(engine, hook, probe, args):
         hook(**kwargs)
         if not engine.drain_rollup_maintenance(10):
             raise RuntimeError("test turn did not drain")
-    return drive(engine, turn, probe, args)
+    if args.idle or args.limited or os.environ["LCM_ROLLUP_BUILDS_PER_TURN"] == "0":
+        return drive(engine, turn, probe, args)
+
+    from hermes_lcm import rollup_builder as builder
+
+    conn = engine._dag.connection
+    fixture_days = {row[0] for row in conn.execute(
+        "SELECT DISTINCT date(created_at, 'unixepoch') FROM summary_nodes WHERE session_id = ?",
+        (cell.SESSION,),
+    )}
+
+    def day_rows():
+        return {row[0] for row in conn.execute(
+            "SELECT period_start FROM lcm_rollups WHERE scope = ? AND period_kind = 'day'",
+            (cell.SESSION,),
+        )} & fixture_days
+
+    def track_new_rows(original, added):
+        def observe(*args, **kwargs):
+            before = day_rows()
+            result = original(*args, **kwargs)
+            added.update(day_rows() - before)
+            return result
+        return observe
+
+    seeded = day_rows()
+    discovered, deferred = set(), set()
+    lookback = hasattr(builder, "_discover_closed_periods")
+    with ExitStack() as stack:
+        for name, added in (("_discover_closed_periods", discovered), ("_defer_for_pending_days", deferred)):
+            if hasattr(builder, name):
+                stack.enter_context(patch.object(builder, name, track_new_rows(getattr(builder, name), added)))
+        result = drive(engine, turn, probe, args)
+        assert engine.drain_rollup_maintenance(10)
+
+    final = day_rows()
+    if lookback:
+        assert final == fixture_days, f"{len(final)} of {len(fixture_days)} fixture days have rows"
+        assert discovered - seeded, "discovery created no new fixture day row"
+    else:
+        assert final == seeded | deferred
+    return result
 
 cell.drive = drive_and_drain
 cell.main()
@@ -49,7 +94,7 @@ from unittest.mock import patch
 
 cell_path, tree, home, count, mode = sys.argv[1:]
 sys.path.insert(0, cell_path)
-from cell import HostContext, SESSION, WINDOW, load_plugin, prepare_idle, seed
+from cell import HostContext, SESSION, WINDOW, check_fixture, load_plugin, prepare_idle, seed
 
 plugin, _ = load_plugin(Path(tree), Path(home))
 from hermes_lcm import rollup_builder, tokens
@@ -64,29 +109,27 @@ with patch.object(tokens, "_get_encoder", lambda: None):
         engine.on_session_start(SESSION, platform="telegram", conversation_id=SESSION, context_length=WINDOW)
         assert engine.drain_rollup_maintenance(10)
         days = seed(engine, SummaryNode, RollupStore, int(count))
+        assert len(days) == min(int(count), 60)
+        launch = {}
+        check_fixture(engine, days, launch)
+        assert launch["fixture"] == dict(pending_events=0, stale_days=min(int(count), 30), other_rows=0)
+        nodes = engine._dag.connection.execute(
+            "SELECT summary, token_count, source_token_count FROM summary_nodes WHERE session_id = ?",
+            (SESSION,),
+        ).fetchall()
+        assert len(nodes) == int(count)
+        assert all(stored == source == tokens.count_tokens(text) for text, stored, source in nodes)
         if mode == "idle":
             prepare_idle(engine, rollup_builder, RollupStore, days)
-        with closing(RollupStore(engine._dag.db_path)) as store:
-            if mode == "idle":
+            with closing(RollupStore(engine._dag.db_path)) as store:
                 assert all(store.get_rollup("day", day.isoformat(), SESSION)["status"] == "ready" for day in days)
-            else:
-                pending = store.connection.execute(
-                    "SELECT count(*) FROM lcm_rollup_invalidations WHERE scope = ?", (SESSION,),
-                ).fetchone()[0]
-                assert pending == 0, f"{pending} pending source events"
-                actual = {tuple(row) for row in store.connection.execute(
-                    "SELECT period_kind, period_start, status FROM lcm_rollups WHERE scope = ?", (SESSION,),
-                )}
-                expected = {("day", day.isoformat(), "stale") for day in sorted(days, reverse=True)[:30]}
-                assert len(expected) == min(int(count), 30)
-                assert actual == expected
     finally:
         engine.shutdown()
 """
 
 
-def run_fixture(tmp_path, count, mode):
-    tree = Path(os.environ.get("ROLLUP_CELL_TREE_WITH_LOOKBACK", TREE))
+def run_fixture(tmp_path, count, mode, tree_variable="ROLLUP_CELL_TREE_WITH_LOOKBACK"):
+    tree = Path(os.environ.get(tree_variable, TREE))
     home = tmp_path / "home"
     home.mkdir()
     result = subprocess.run(
@@ -100,8 +143,9 @@ def run_fixture(tmp_path, count, mode):
     assert result.returncode == 0, result.stderr
 
 
-def test_seed_large_fixture_has_only_expected_stale_days(tmp_path):
-    run_fixture(tmp_path, 600, "seed")
+@pytest.mark.parametrize("tree_variable", ["ROLLUP_CELL_BASE_TREE", "ROLLUP_CELL_TREE_WITH_LOOKBACK"])
+def test_seed_large_fixture_has_only_expected_stale_days(tmp_path, tree_variable):
+    run_fixture(tmp_path, 1386, "seed", tree_variable)
 
 
 def test_prepare_idle_makes_every_large_fixture_day_ready(tmp_path):
@@ -157,7 +201,9 @@ def test_cycle_uses_registered_turn_hook_and_real_compaction(tmp_path, no_wait_c
     arm = load_arm(out, name)
     assert not arm.error
     assert arm.meta["rollup_builds_per_turn"] == int(name == "on")
-    assert arm.meta["host_sha256"] == host_sha256(tree)
+    hashes = {child["harness_sha256"] for child in arm.meta["children"]}
+    assert len(hashes) == 1
+    assert len(hashes.pop()) == 64
     assert all(child["fixture"] == dict(pending_events=0, stale_days=30, other_rows=0)
                for child in arm.meta["children"])
     assert len(arm.rows["turns"]) == 10
@@ -170,6 +216,9 @@ def test_cycle_uses_registered_turn_hook_and_real_compaction(tmp_path, no_wait_c
     assert bool(turn_builds) == (name == "on")
     if name == "on":
         assert arm.meta["lookback"] is lookback
+        regular, = arm.children()
+        assert regular["expected_day_rows"] == 36
+        assert regular["final_day_rows"] >= regular["final_fixture_day_rows"]
         assert all(row["own_ms"] == pytest.approx(row["wall_ms"] - row["builder_ms"])
                    for row in arm.rows["passes"])
         assert sum(row["builds_started"] for row in arm.rows["passes"]) == len(
@@ -180,6 +229,7 @@ def test_cycle_uses_registered_turn_hook_and_real_compaction(tmp_path, no_wait_c
         assert any(hold["build"] in {row["build"] for row in turn_builds} for hold in arm.rows["holds"])
         assert all("Synthetic historical summary" not in json.dumps(row) for row in arm.rows["builds"])
         if lookback:
+            assert regular["final_fixture_day_rows"] == 36
             assert any(row["discovery_finished"] is False for row in arm.rows["passes"])
             assert len(arm.idle["turns"]) == 40
             assert arm.idle["compactions"] == []
@@ -187,6 +237,7 @@ def test_cycle_uses_registered_turn_hook_and_real_compaction(tmp_path, no_wait_c
             assert len(after_discovery) >= 20
             assert all(row["builds_started"] == row["frontier_reads"] == 0 for row in after_discovery)
         else:
+            assert 30 <= regular["final_fixture_day_rows"] < 36
             assert all(row["discovery_finished"] is None for row in arm.rows["passes"])
             assert not (out / "idle").exists()
 
@@ -200,22 +251,33 @@ def test_runner_refuses_nonempty_output(tmp_path):
     assert list(tmp_path.iterdir()) == [sentinel]
 
 
-def test_host_hash_includes_relative_names_and_file_contents(tmp_path):
-    roots = [tmp_path / tree / "bench/instruments/gate_kit/live_rows" for tree in ("base", "candidate")]
-    for root, order in zip(roots, (("a.py", "b.py"), ("b.py", "a.py")), strict=True):
-        root.mkdir(parents=True)
-        for name in order:
-            (root / name).write_bytes(name.encode())
-    base = host_sha256(tmp_path / "base")
-    second = roots[1]
-    cache = second / "__pycache__"
-    cache.mkdir()
-    (cache / "a.cpython-312.pyc").write_bytes(b"cached bytecode")
-    (cache / "ignored.py").write_bytes(b"ignored even with a source extension")
-    (second / "b.pyc").write_bytes(b"legacy bytecode")
-    assert base == host_sha256(tmp_path / "candidate")
-    (second / "b.py").write_bytes(b"changed")
-    assert base != host_sha256(tmp_path / "candidate")
-    (second / "b.py").write_bytes(b"b.py")
-    (second / "b.py").rename(second / "c.py")
-    assert base != host_sha256(tmp_path / "candidate")
+def test_harness_hash_includes_only_loaded_bench_files_by_path_and_content(tmp_path, monkeypatch):
+    bench = tmp_path / "bench"
+    bench.mkdir()
+    first, second = bench / "a.py", bench / "b.py"
+    first.write_bytes(b"a")
+    second.write_bytes(b"b")
+    assert harness_sha256(tmp_path) is None
+
+    def loaded(name, path):
+        monkeypatch.setitem(sys.modules, name, SimpleNamespace(__file__=str(path)))
+
+    loaded("test_harness_b", second)
+    loaded("test_harness_a", first)
+    original = harness_sha256(tmp_path)
+    monkeypatch.delitem(sys.modules, "test_harness_b")
+    loaded("test_harness_b", second)
+    loaded("test_harness_b_alias", second)
+    outside = tmp_path / "outside.py"
+    outside.write_bytes(b"outside bench")
+    loaded("test_harness_external", outside)
+    (bench / "unused.py").write_bytes(b"not imported")
+    assert original == harness_sha256(tmp_path)
+
+    second.write_bytes(b"changed")
+    assert original != harness_sha256(tmp_path)
+    second.write_bytes(b"b")
+    renamed = second.rename(bench / "c.py")
+    loaded("test_harness_b", renamed)
+    loaded("test_harness_b_alias", renamed)
+    assert original != harness_sha256(tmp_path)

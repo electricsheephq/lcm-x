@@ -10,6 +10,8 @@ from bench.instruments.rollup_turn_cell.run import ARMS, BASE, DEFAULTS
 BASE_COMMIT = "a" * 40
 CANDIDATE_COMMIT = "b" * 40
 FIXTURE = dict(pending_events=0, stale_days=30, other_rows=0)
+HARNESS_HASH = "c" * 64
+DAY_ROWS = dict(expected_day_rows=60, final_day_rows=61, final_fixture_day_rows=60)
 
 
 def hold(lock, hold_ms, cycle=1, thread=1, start=0, end=0.25):
@@ -35,11 +37,13 @@ def arms():
             "passes": [],
         }
         children = [dict(cycle=c, kind="regular", started_ns=c * 10 + position,
-                         load_1m=2.0, traceback=False, returncode=0, fixture=FIXTURE.copy()) for c in cycles]
+                         load_1m=2.0, traceback=False, returncode=0, fixture=FIXTURE.copy(),
+                         harness_sha256=HARNESS_HASH, **DAY_ROWS) for c in cycles]
         limited = {}
         if on:
             children.append(dict(cycle=5, kind="timeout", started_ns=100,
-                                 load_1m=2.0, traceback=False, returncode=0, fixture=FIXTURE.copy()))
+                                 load_1m=2.0, traceback=False, returncode=0, fixture=FIXTURE.copy(),
+                                 harness_sha256=HARNESS_HASH, **DAY_ROWS))
             limited = {"builds": [dict(cycle=5, calls=[dict(thread=1, start=1.0, end=2.0,
                                                           timeout_s=1.0, timed_out=True)])],
                        "turns": [{"hook_ms": 100000}],
@@ -47,7 +51,7 @@ def arms():
         commit = BASE_COMMIT if name in BASE else CANDIDATE_COMMIT
         result[name] = read.Arm(
             meta={**DEFAULTS, "git_commit": commit, "git_checkout": True, "git_clean": True,
-                  "children": children, "lookback": False, "host_sha256": "c" * 64,
+                  "children": children, "lookback": False,
                   "arm": name, "rollup_builds_per_turn": int(on)},
             rows=rows, limited=limited,
         )
@@ -250,13 +254,18 @@ def test_noninterleaved_rounds_void_even_with_a_failed_gate(arms, capsys):
     assert "regular cycles were not interleaved by round" in verdict(arms, capsys, 3, gate="G2 FAIL")[-1]
 
 
-@pytest.mark.parametrize("missing", ["spacing", "hook_ms", "turn"])
-def test_reader_voids_an_arm_with_missing_metadata_or_row_key(arms, tmp_path, capsys, missing):
+@pytest.mark.parametrize(("invalid", "error"), [
+    ("spacing", "'spacing'"), ("hook_ms", "'hook_ms'"), ("turn", "'turn'"),
+    ("git_commit", "'int' object has no attribute 'startswith'"),
+])
+def test_reader_voids_an_arm_with_invalid_metadata_or_rows(arms, tmp_path, capsys, invalid, error):
     arm = arms["base-1"]
-    if missing == "spacing":
-        del arm.meta[missing]
+    if invalid == "spacing":
+        del arm.meta[invalid]
+    elif invalid == "git_commit":
+        arm.meta[invalid] = 123
     else:
-        del arm.rows["turns"][0][missing]
+        del arm.rows["turns"][0][invalid]
     set_time(arms["on"], "turns", "hook_ms", 99)
     folders = []
     for name, arm in arms.items():
@@ -273,7 +282,7 @@ def test_reader_voids_an_arm_with_missing_metadata_or_row_key(arms, tmp_path, ca
     assert read.main(["--base-commit", BASE_COMMIT, "--candidate-commit", CANDIDATE_COMMIT, *folders]) == 3
     output = capsys.readouterr().out
     assert "Outcome: VOID — could not parse arm" in output
-    assert repr(missing) in output
+    assert error in output
     assert "FAIL" not in output
 
 
@@ -285,11 +294,18 @@ def test_report_includes_overlap_and_off_minus_base_compaction_p95_without_a_gat
     assert "Larger off minus larger base compaction p95 — +10.000 ms, larger base/off noise 20.000 ms" in lines
 
 
-def test_standin_host_hash_mismatch_voids_even_with_a_failed_gate(arms, capsys):
-    for name in (*read.OFF, "on"):
-        arms[name].meta["host_sha256"] = "d" * 64
+@pytest.mark.parametrize(("hash_value", "reason"), [
+    (None, "on timeout cycle 5 harness hash is missing"),
+    ("d" * 64, "harness hashes differ between children"),
+])
+def test_missing_or_different_child_harness_hash_voids_even_with_a_failed_gate(arms, capsys, hash_value, reason):
+    child = arms["on"].children("timeout")[0]
+    if hash_value is None:
+        del child["harness_sha256"]
+    else:
+        child["harness_sha256"] = hash_value
     set_time(arms["on"], "turns", "hook_ms", 99)
-    assert "stand-in host hashes differ" in verdict(arms, capsys, 3, gate="G2 FAIL")[-1]
+    assert reason in verdict(arms, capsys, 3, gate="G2 FAIL")[-1]
 
 
 @pytest.mark.parametrize(("change", "reason"), [
@@ -327,7 +343,8 @@ def lookback_arms(arms):
     on = arms["on"]
     on.meta["lookback"] = True
     on.meta["children"].append(dict(cycle=6, kind="idle", started_ns=101, load_1m=2.0,
-                                    traceback=False, returncode=0, fixture=FIXTURE.copy()))
+                                    traceback=False, returncode=0, fixture=FIXTURE.copy(),
+                                    harness_sha256=HARNESS_HASH, **DAY_ROWS))
     on.rows["passes"] = [dict(cycle=c, discovery_finished=False, own_ms=99.99, wall_ms=3000)
                          for c in range(1, 5)]
     on.rows["passes"].append(dict(cycle=1, discovery_finished=True, own_ms=1000))
@@ -357,6 +374,17 @@ def test_g7_own_time_bar_and_missing_regular_cycle(lookback_arms, capsys, exerci
     else:
         passes.pop(1)
     verdict(lookback_arms, capsys, code, gate=f"G7 {label}")
+
+
+@pytest.mark.parametrize("total", [59, 60])
+@pytest.mark.parametrize("own_ms", [99.99, 100])
+def test_g7_voids_a_regular_cycle_missing_fixture_day_rows(lookback_arms, capsys, total, own_ms):
+    on = lookback_arms["on"]
+    on.children()[1].update(final_day_rows=total, final_fixture_day_rows=59)
+    on.rows["passes"][1]["own_ms"] = own_ms
+    lines = verdict(lookback_arms, capsys, 3, gate="G7 VOID")
+    assert f"G7 VOID — cycle 2: 59/60 fixture days have rows ({total} day rows total)" in lines
+    assert any(line.startswith("G8 PASS — ") for line in lines)
 
 
 @pytest.mark.parametrize(("change", "code", "label"), [
