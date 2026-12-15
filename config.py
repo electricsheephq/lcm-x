@@ -1260,6 +1260,7 @@ ENV_FIELD_SPECS: tuple[_EnvFieldSpec, ...] = (
     _EnvFieldSpec("rollup_daily_max_tokens", "LCM_ROLLUP_DAILY_MAX_TOKENS", int),
     _EnvFieldSpec("rollup_aggregate_max_tokens", "LCM_ROLLUP_AGGREGATE_MAX_TOKENS", int),
     _EnvFieldSpec("rollup_builds_per_pass", "LCM_ROLLUP_BUILDS_PER_PASS", int),
+    _EnvFieldSpec("rollup_builds_per_turn", "LCM_ROLLUP_BUILDS_PER_TURN", int),
     _EnvFieldSpec("rollup_maintenance_budget_ms", "LCM_ROLLUP_MAINTENANCE_BUDGET_MS", int),
     _EnvFieldSpec("background_leaf_prep_enabled", "LCM_BACKGROUND_LEAF_PREP_ENABLED", bool),
     _EnvFieldSpec("background_leaf_prep_max_calls", "LCM_BACKGROUND_LEAF_PREP_MAX_CALLS", int),
@@ -1793,6 +1794,7 @@ class LCMConfig:
     rollup_paged_read_enabled: bool = True
     # The citation-date switch came after the history switches; appended last for the same reason.
     summary_citation_dates: bool = False
+    rollup_builds_per_turn: int = 0
 
     @staticmethod
     def _checked_summary_sender_platforms(raw: object, warnings: list[str]) -> str:

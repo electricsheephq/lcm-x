@@ -149,6 +149,7 @@ CONFIG_ROWS = (
     ('rollup_daily_max_tokens', 'LCM_ROLLUP_DAILY_MAX_TOKENS', 'int', 15000),
     ('rollup_aggregate_max_tokens', 'LCM_ROLLUP_AGGREGATE_MAX_TOKENS', 'int', 20000),
     ('rollup_builds_per_pass', 'LCM_ROLLUP_BUILDS_PER_PASS', 'int', 2),
+    ('rollup_builds_per_turn', 'LCM_ROLLUP_BUILDS_PER_TURN', 'int', 0),
     ('rollup_maintenance_budget_ms', 'LCM_ROLLUP_MAINTENANCE_BUDGET_MS', 'int', 5000),
     ('background_leaf_prep_max_calls', 'LCM_BACKGROUND_LEAF_PREP_MAX_CALLS', 'int', 8),
     # config._parse_int_env_with_source -> LCMConfig.from_env (construction time).

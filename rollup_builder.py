@@ -7,6 +7,8 @@ import json
 import logging
 from calendar import monthrange
 from datetime import date, datetime, timedelta, timezone
+from pathlib import Path
+from threading import Lock
 from time import monotonic
 from typing import Callable, Sequence
 
@@ -1096,6 +1098,10 @@ def run_rollup_maintenance(
         connection = dag.connection
         if limit <= 0 or budget_ms <= 0 or connection is None:
             return 0
+        turn_key = None
+        count = getattr(config, "rollup_builds_per_turn", 0)
+        if type(count) is int and count > 0:
+            turn_key = (str(Path(dag.db_path).resolve()), str(scope))
         remaining_at_start = spend_guard.remaining() if spend_guard is not None else float("inf")
         made_progress = False
 
@@ -1103,7 +1109,7 @@ def run_rollup_maintenance(
             return (monotonic() - started_at) * 1000 < budget_ms
 
         def request_follow_up() -> None:
-            if not after_compaction or on_catchup_remaining is None:
+            if turn_key is not None or not after_compaction or on_catchup_remaining is None:
                 return
             if spend_guard is not None and remaining_at_start != float("inf"):
                 remaining = spend_guard.remaining()
@@ -1154,7 +1160,7 @@ def run_rollup_maintenance(
                 return 0
             rows.extend((kind, start, False) for kind, start in connection.execute(query, params))
         catchup_remaining = set()
-        if after_compaction:
+        if after_compaction or turn_key is not None:
             # Check one extra row per query for work beyond this pass's candidate
             # window. Determine eligibility before building so a slow summary
             # cannot leave us doing coverage reads after the deadline.
@@ -1187,6 +1193,12 @@ def run_rollup_maintenance(
         def summarize(text: str, **kwargs: object) -> tuple[str, int]:
             nonlocal summarization_started
             nonlocal level, passes, requests, input_tokens_est, output_tokens_est
+            if turn_key is not None and not summarization_started and not _charge_turn_allowance(turn_key):
+                source_tokens = kwargs.get("source_tokens")
+                raise RollupLevel3NotStored(
+                    source_tokens if isinstance(source_tokens, int) else 1,
+                    reason="turn allowance withdrawn",
+                )
             summarization_started = True
             passes += 1
             outcomes = None
@@ -1232,6 +1244,8 @@ def run_rollup_maintenance(
                 if made_progress and follow_up_needed:
                     request_follow_up()
                 return builds_started
+            if turn_key is not None and not _remaining_turn_allowance(turn_key):
+                break
             if time_budget_reached(follow_up_needed=follow_up_needed):
                 return builds_started
             if not catchup:
@@ -1304,3 +1318,33 @@ def run_rollup_maintenance(
     finally:
         if store is not None:
             store.close()
+
+
+_TURN_ALLOWANCE_LIMIT = 256
+_TURN_ALLOWANCE_LOCK = Lock()
+_TURN_ALLOWANCES: dict[tuple[str, str], int] = {}
+
+
+def _set_turn_allowance(key: tuple[str, str], count: int) -> None:
+    with _TURN_ALLOWANCE_LOCK:
+        # A new turn makes this entry the newest, even when replacing a balance.
+        _TURN_ALLOWANCES.pop(key, None)
+        if count > 0:
+            _TURN_ALLOWANCES[key] = count
+            if len(_TURN_ALLOWANCES) > _TURN_ALLOWANCE_LIMIT:
+                del _TURN_ALLOWANCES[next(iter(_TURN_ALLOWANCES))]
+
+
+def _remaining_turn_allowance(key: tuple[str, str]) -> int:
+    with _TURN_ALLOWANCE_LOCK:
+        return _TURN_ALLOWANCES.get(key, 0)
+
+
+def _charge_turn_allowance(key: tuple[str, str]) -> bool:
+    with _TURN_ALLOWANCE_LOCK:
+        remaining = _TURN_ALLOWANCES.get(key, 0)
+        if remaining == 1:
+            del _TURN_ALLOWANCES[key]
+        elif remaining > 1:
+            _TURN_ALLOWANCES[key] = remaining - 1
+        return remaining > 0

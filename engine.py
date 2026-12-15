@@ -15438,3 +15438,26 @@ class LCMEngine(
     def _bound_store_unopened(self):
         """The bound store object, read without a lazy open (#2152): a failed rebind stays failed."""
         return self.__dict__.get("_store")
+
+    def _schedule_rollups_after_turn(self) -> None:
+        """Replace this session's build allowance and request a background pass."""
+        count = getattr(self._config, "rollup_builds_per_turn", 0)
+        if (
+            type(count) is not int or count <= 0
+            or not self._config.temporal_rollups_enabled
+            or not self._session_id
+            or self._bypasses_lcm_context_management()
+            or str(self._dag.db_path) == ":memory:"
+        ):
+            return
+
+        from .rollup_builder import _set_turn_allowance
+
+        scope = self._session_id
+        key = self._rollup_maintenance_key(scope)
+        threshold = int(self.threshold_tokens or 0)
+        if threshold > 0 and int(self.last_prompt_tokens or 0) >= threshold:
+            _set_turn_allowance(key, 0)
+            return
+        _set_turn_allowance(key, count)
+        self._schedule_rollup_maintenance(scope)
