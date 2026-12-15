@@ -1142,6 +1142,17 @@ def run_rollup_maintenance(
             return 0
         now = datetime.now(timezone.utc)
         _seed_closed_periods(connection, store, scope, seed, now, within_budget)
+        coverage = None
+        if turn_key is not None and within_budget():
+            lookback = getattr(config, "rollup_lookback_days", 90)
+            if type(lookback) is not int:
+                lookback = 90
+            try:
+                coverage = _discover_closed_periods(
+                    connection, store, turn_key, now.date(), lookback, within_budget,
+                )
+            except Exception:
+                logger.debug("LCM rollup discovery failed", exc_info=True)
         today = now.date().isoformat()
         retry_before = (now - _FAILED_ROLLUP_BACKOFF).isoformat()
         attempt_cutoff = (now - _ATTEMPT_COOLDOWN).isoformat()
@@ -1156,6 +1167,8 @@ def run_rollup_maintenance(
             (_FAILED_ROLLUPS_SQL, (scope, retry_before, *bounds)),
             (_FAILED_AGGREGATES_SQL, (scope, retry_before, *bounds)),
         ):
+            if turn_key is not None and query in (_PENDING_AGGREGATES_SQL, _FAILED_AGGREGATES_SQL):
+                continue
             if time_budget_reached():
                 return 0
             rows.extend((kind, start, False) for kind, start in connection.execute(query, params))
@@ -1165,7 +1178,8 @@ def run_rollup_maintenance(
             # window. Determine eligibility before building so a slow summary
             # cannot leave us doing coverage reads after the deadline.
             params = (scope, today, attempt_cutoff, CATCHUP_FINGERPRINT_GLOB, candidates_per_query + 1)
-            for query in (_CATCHUP_DAYS_SQL, _CATCHUP_AGGREGATES_SQL):
+            queries = (_CATCHUP_DAYS_SQL, _CATCHUP_AGGREGATES_SQL) if turn_key is None else (_CATCHUP_DAYS_SQL,)
+            for query in queries:
                 if time_budget_reached():
                     return 0
                 for index, (kind, start) in enumerate(connection.execute(query, params)):
@@ -1177,9 +1191,22 @@ def run_rollup_maintenance(
                     catchup_remaining.add((kind, start))
                     if index < candidates_per_query:
                         rows.append((kind, start, True))
+        if turn_key is not None and coverage is not None:
+            if time_budget_reached():
+                return 0
+            aggregates = connection.execute(
+                _COVERED_AGGREGATES_SQL,
+                dict(scope=scope, lower=coverage[0], upper=coverage[1], cutoff=attempt_cutoff,
+                     retry_before=retry_before, catchup=CATCHUP_FINGERPRINT_GLOB, limit=candidates_per_query),
+            ).fetchall()
+            rows.extend((kind, start, bool(early)) for kind, start, early in aggregates)
+            catchup_remaining.update((kind, start) for kind, start, early in aggregates if early)
         # Materialize before claiming. An open SQLite cursor on the DAG
         # connection could pin an older source snapshot across the claim.
-        rows.sort(key=lambda row: (row[0] == "day", row[1]), reverse=True)
+        if turn_key is None:
+            rows.sort(key=lambda row: (row[0] == "day", row[1]), reverse=True)
+        else:
+            rows.sort(key=_nearest_rollup_first, reverse=True)
         if time_budget_reached():
             return 0
         builders: dict[str, Callable[..., dict[str, object] | None]] = {
@@ -1348,3 +1375,145 @@ def _charge_turn_allowance(key: tuple[str, str]) -> bool:
         elif remaining > 1:
             _TURN_ALLOWANCES[key] = remaining - 1
         return remaining > 0
+
+
+_LOOKBACK_LOCK = Lock()
+# Inclusive lower and upper bounds, followed by the session's earliest summary day.
+_LOOKBACK_COVERAGE: dict[tuple[str, str], tuple[date, date, date]] = {}
+_DISCOVERY_DAYS = 31
+_DISCOVERY_ROWS = 16
+_ONE_DAY = timedelta(days=1)
+
+_AGGREGATE_LAST_DAY_SQL = """
+    CASE period_kind
+        WHEN 'week' THEN date(period_start, '+6 days')
+        ELSE date(period_start, '+1 month', '-1 day')
+    END
+"""
+
+_MISSING_AGGREGATES_SQL = f"""
+    WITH periods AS (
+        SELECT DISTINCT k.kind AS period_kind,
+            CASE k.kind
+                WHEN 'week' THEN date(d.period_start, 'weekday 0', '-6 days')
+                ELSE date(d.period_start, 'start of month')
+            END AS period_start
+        FROM lcm_rollups d
+        CROSS JOIN (SELECT 'week' AS kind UNION ALL SELECT 'month') k
+        WHERE d.period_kind = 'day' AND d.scope = :scope
+            AND d.period_start BETWEEN :lower AND :upper
+    ), spans AS (
+        SELECT *, {_AGGREGATE_LAST_DAY_SQL} AS last_day FROM periods
+    )
+    SELECT p.period_kind, p.period_start, :scope
+    FROM spans p
+    WHERE p.period_start >= :lower AND p.last_day <= :upper
+        AND NOT EXISTS (
+            SELECT 1 FROM lcm_rollups r
+            WHERE r.scope = :scope AND r.period_kind = p.period_kind AND r.period_start = p.period_start
+        )
+    ORDER BY p.last_day DESC, p.period_kind DESC
+    LIMIT :limit
+"""
+
+_COVERED_AGGREGATES_SQL = f"""
+    WITH spans AS (
+        SELECT period_kind, period_start, scope, built_at, {_AGGREGATE_LAST_DAY_SQL} AS last_day
+        FROM lcm_rollups
+        WHERE period_kind IN ('week', 'month') AND scope = :scope
+            AND period_start BETWEEN :lower AND :upper
+            AND (
+                (status = 'stale' AND (built_at IS NULL OR built_at <= :cutoff
+                    OR (failed_at IS NULL AND source_fingerprint GLOB :catchup)))
+                OR (status = 'failed' AND (failed_at IS NULL OR failed_at <= :retry_before)
+                    AND (built_at IS NULL OR built_at <= :cutoff))
+            )
+    )
+    SELECT a.period_kind, a.period_start, COALESCE(a.built_at > :cutoff, 0)
+    FROM spans a
+    WHERE a.last_day <= :upper
+        AND EXISTS (
+            SELECT 1 FROM lcm_rollups d
+            WHERE d.scope = a.scope AND d.period_kind = 'day'
+                AND d.period_start BETWEEN a.period_start AND a.last_day AND d.status = 'ready'
+        )
+        AND NOT EXISTS (
+            SELECT 1 FROM lcm_rollups d
+            WHERE d.scope = a.scope AND d.period_kind = 'day'
+                AND d.period_start BETWEEN a.period_start AND a.last_day AND d.status <> 'ready'
+        )
+    ORDER BY a.last_day DESC, a.period_kind DESC
+    LIMIT :limit
+"""
+
+
+def _discover_closed_periods(connection, store, key, today, lookback, within_budget) -> tuple[str, str] | None:
+    scope = key[1]
+    yesterday = today - _ONE_DAY
+    edge = date.fromordinal(max(1, today.toordinal() - lookback)) if lookback > 0 else date.min
+    with _LOOKBACK_LOCK:
+        entry = _LOOKBACK_COVERAGE.get(key)
+    if entry is None:
+        (timestamp,) = connection.execute(
+            "SELECT MIN(COALESCE(earliest_at, created_at)) FROM summary_nodes WHERE session_id = ?",
+            (scope,),
+        ).fetchall()[0]
+        if timestamp is None:
+            return None
+        earliest = datetime.fromtimestamp(timestamp, timezone.utc).date()
+        lower, upper = today, yesterday
+    else:
+        lower, upper, earliest = entry
+        if (yesterday - upper).days > _DISCOVERY_DAYS or (edge - upper).days > 1 or lower > today:
+            # Resume near the present after a gap, keeping the cached summary bound.
+            lower, upper = today, yesterday
+
+    floor = max(edge, earliest)
+    forward = min(_DISCOVERY_DAYS, max(0, (yesterday - upper).days))
+    backward = min(_DISCOVERY_DAYS - forward, max(0, (lower - floor).days))
+    days = [upper + n * _ONE_DAY for n in range(1, forward + 1)]
+    days.extend(lower - n * _ONE_DAY for n in range(1, backward + 1))
+    targets = []
+    if days and within_budget():
+        existing = {row[0] for row in connection.execute(
+            "SELECT period_start FROM lcm_rollups WHERE scope = ? AND period_kind = 'day' "
+            "AND (period_start BETWEEN ? AND ? OR period_start BETWEEN ? AND ?)",
+            (scope, (lower - backward * _ONE_DAY).isoformat(), lower.isoformat(), upper.isoformat(),
+             (upper + forward * _ONE_DAY).isoformat()),
+        )}
+        for day in days:
+            if not within_budget() or len(targets) >= _DISCOVERY_ROWS:
+                break
+            start = day.isoformat()
+            if start not in existing:
+                end = _period_end("day", day)
+                if day_sources(
+                    connection, (scope,), (end - _ONE_DAY).timestamp(), end.timestamp(), cap=_FRONTIER_WORK_LIMIT,
+                ).nodes:
+                    targets.append(("day", start, scope))
+            if day > upper:
+                upper = day
+            else:
+                lower = day
+        store.seed_missing(targets)
+    if lower <= floor:
+        lower = edge  # No summary can have content on the skipped older days.
+    bounds = max(edge, lower).isoformat(), min(yesterday, upper).isoformat()
+    if len(targets) < _DISCOVERY_ROWS and within_budget():
+        missing = connection.execute(
+            _MISSING_AGGREGATES_SQL,
+            dict(scope=scope, lower=bounds[0], upper=bounds[1], limit=_DISCOVERY_ROWS - len(targets)),
+        ).fetchall()
+        if within_budget():
+            store.seed_missing(missing)
+    with _LOOKBACK_LOCK:
+        _LOOKBACK_COVERAGE.pop(key, None)
+        _LOOKBACK_COVERAGE[key] = (lower, upper, earliest)
+        if len(_LOOKBACK_COVERAGE) > _TURN_ALLOWANCE_LIMIT:
+            del _LOOKBACK_COVERAGE[next(iter(_LOOKBACK_COVERAGE))]
+    return bounds
+
+
+def _nearest_rollup_first(row) -> tuple[datetime, int]:
+    kind, start, _ = row
+    return _period_end(kind, start), ("month", "week", "day").index(kind)

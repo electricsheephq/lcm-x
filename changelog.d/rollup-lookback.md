@@ -1,0 +1,1 @@
+- New: Automatic rollup catch-up discovers closed days within `LCM_ROLLUP_LOOKBACK_DAYS` and builds eligible periods nearest first when `LCM_ROLLUP_BUILDS_PER_TURN` is above zero.
