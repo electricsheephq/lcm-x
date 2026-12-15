@@ -138,9 +138,11 @@ Use [docs/operator-guide.md](https://github.com/electricsheephq/lcm-x/blob/main/
   window. A nonzero setting must be finite, positive and below `1 - LCM_SURVIVAL_RESERVE`.
   Invalid values disable deferral and appear once in `config_source_warnings`. The tool-turn
   phase comes from the Hermes `post_api_request` hook: a `finish_reason` of `tool_use` or
-  `tool_calls` for the host's current turn arms it. Each response's usage clears it until the
-  hook re-arms it, so without that signal (a dropped or refused hook) the gate uses normal
-  trigger behavior. The usual gates apply at turn start,
+  `tool_calls` for the host's current turn arms it. Each response that reports usage clears it
+  until the hook re-arms it, so without that signal (a dropped or refused hook) the gate uses
+  normal trigger behavior. Hermes skips that usage call for a response without usage (unless a
+  compaction verdict is pending), so such a response leaves the phase the previous tool response
+  armed. The usual gates apply at turn start,
   at or above the ceiling and during forced overflow.
   Starting a foreground compaction pass clears the tool-use phase until the next tool-use response.
   So if a foreground pass at or above the ceiling, or on forced overflow, leaves the prompt above the
@@ -157,8 +159,8 @@ Use [docs/operator-guide.md](https://github.com/electricsheephq/lcm-x/blob/main/
   token values and name the cap when it limits deferral. Global and per-model
   ratio triggers below the effective ceiling are quiet while they retain their
   window-derived value. The first deferral in each episode logs at INFO and
-  subsequent deferrals log at DEBUG. An episode runs from its first deferral until a gate check
-  that does not defer, the turn's final response, the turn end, a foreground pass or a session
+  subsequent deferrals log at DEBUG. An episode runs from its first deferral until a foreground gate
+  check that does not defer, the turn's final response, the turn end, a foreground pass or a session
   reset. When enabled, `/lcm status` shows the
   configured ceiling as a share and in tokens beside the trigger, plus
   `turn_start_deferred_checks`, the number of gate checks deferred since the

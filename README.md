@@ -985,7 +985,7 @@ ceiling above an absolute or lowered trigger warns as unanchored. Global and
 per-model ratio triggers below the effective ceiling are quiet while they
 retain their window-derived value. Both warnings show the effective ceiling and
 trigger in tokens and name the cap when it limits deferral. The first deferral
-in an episode logs at INFO and subsequent deferrals log at DEBUG. An episode runs from its first deferral until a gate check that does not defer, the turn's final response, the turn end, a foreground pass or a session reset. With the
+in an episode logs at INFO and subsequent deferrals log at DEBUG. An episode runs from its first deferral until a foreground gate check that does not defer, the turn's final response, the turn end, a foreground pass or a session reset. With the
 ceiling enabled, `/lcm status` shows the configured share and its token value
 alongside `turn_start_deferred_checks`, the number of gate checks deferred
 since the last session bind or reset (a side-channel session's bind resets it

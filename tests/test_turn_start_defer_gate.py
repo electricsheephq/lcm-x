@@ -426,7 +426,7 @@ def test_missing_relay_import_is_cached(make_engine, monkeypatch):
 
     monkeypatch.setattr(builtins, "__import__", missing_relay)
     for _ in range(2):
-        model.respond(eng, {}, "tool_calls")
+        model.respond(eng, {}, "tool_calls", idless=True)
         assert eng.should_compress(TRIGGER) is False
     assert imports == ["agent.relay_runtime"]
 

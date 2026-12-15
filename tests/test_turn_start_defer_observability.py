@@ -50,8 +50,8 @@ def deferral_levels(caplog):
     return [r.levelno for r in caplog.records if r.getMessage().startswith("LCM automatic compaction deferred:")]
 
 
-def defer(eng):
-    host_model.respond(eng, {"prompt_tokens": TRIGGER}, "tool_use")
+def defer(eng, *, idless=False):
+    host_model.respond(eng, {"prompt_tokens": TRIGGER}, "tool_use", idless=idless)
     assert eng.should_compress() is False
 
 
@@ -271,11 +271,11 @@ def test_e_idless_host_starts_a_new_episode_at_turn_completion(make_engine, capl
     monkeypatch.setattr(eng, "_relay_current_turn", None)
     assert eng._host_turn_id_for_deferral() == ""
     with caplog.at_level(logging.DEBUG):
-        defer(eng)
-        defer(eng)
+        defer(eng, idless=True)
+        defer(eng, idless=True)
         eng.note_turn_complete()
-        defer(eng)
-        defer(eng)
+        defer(eng, idless=True)
+        defer(eng, idless=True)
     assert deferral_levels(caplog) == [logging.INFO, logging.DEBUG, logging.INFO, logging.DEBUG]
 
 
