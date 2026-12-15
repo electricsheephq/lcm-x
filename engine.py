@@ -1810,14 +1810,9 @@ class LCMEngine(
 
     def _check_bound_store_owner(self, db_path: Path, home: str) -> None:
         store = self.__dict__["_store"]
-        previous = self._storage_owner
-        owner = StoreGuard(
-            self._config.database_path, home, self._config.allow_shared_database,
-            pending_creator=previous.pending_creator if previous is not None else None,
-        )
+        owner = StoreGuard(self._config.database_path, home, self._config.allow_shared_database)
         try:
             owner(store.db_identity, store.connection)
-            owner.finish(store, warm=True)
         except StoreOwnerRefused:
             self._reset_profile_runtime_state()
             self._close_storage()
@@ -1827,6 +1822,7 @@ class LCMEngine(
             self._storage_owner = owner
             self._warn_storage_refusal(owner)
             raise
+        owner.finish(store)
         self._storage_owner = owner
 
     def _assertion_extraction_model(self) -> str:

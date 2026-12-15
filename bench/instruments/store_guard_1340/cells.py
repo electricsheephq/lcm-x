@@ -324,9 +324,10 @@ class World:
 
     def g10(self):
         db = self.root / "explicit.db"
-        self.operation("creator", "D4", "owner", home=self.root / "owner", path=db, explicit=True, outcome="written")
-        self.ensure_fixture_stamp(db, "owner")
-        self.operation("creator-visitor", "D7", "owner", home=self.root / "work", path=db, explicit=True)
+        home = self.root / "owner"
+        self.operation("creator", "D4", None, home=home, path=db, explicit=True)
+        self.operation("creator-reopen", "D5", None, home=home, path=db, explicit=True)
+        self.operation("creator-visitor", "D5", None, home=self.root / "work", path=db, explicit=True)
 
     def g11(self):
         self.naming = False
@@ -337,20 +338,20 @@ class World:
             self.operation(name, row, stamp, home=self.root / "work", path=db, explicit=True, shared=shared)
 
     def g12(self):
-        db = self.root / "roundtrip.db"
         home = self.root / "owner"
-        self.operation("roundtrip", "D4", "owner", home=home, path=db, explicit=True, outcome="written")
+        db = home / "lcm.db"
+        self.operation("roundtrip", "D1", "owner", home=home, outcome="written")
         if not self.candidate:
             self.ensure_fixture_stamp(db, "owner")
         replay = self.worker(self.base_tree, self.root / "base-replay", "--replay", db)
         self.operations[-1]["roundtrip"] = replay
-        engine = self.make(home, db)
+        engine = self.make(home)
         try:
             data = self.attempt(engine, "roundtrip", view=history("roundtrip", stop=48))
         finally:
             engine.shutdown()
         before, after = replay["after"], snapshot(db)
-        self.record("after-roundtrip", "D6", "owner", before, after, data,
+        self.record("after-roundtrip", "D1", "owner", before, after, data,
                     expect_new_rows=16, continued_history=no_copies(before, after))
 
     def replay(self, db):

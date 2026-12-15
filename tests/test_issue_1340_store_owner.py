@@ -79,8 +79,8 @@ def trace_open(monkeypatch):
     ("home", True, "previous", False, "own-path", "owner"),  # D1
     ("own-explicit", True, "previous", True, "own-path", "owner"),
     ("explicit", True, "previous", True, "shared", "previous"),  # D2
-    ("explicit", False, None, True, "shared", "owner"),
-    ("explicit", False, None, False, "new", "owner"),  # D4
+    ("explicit", False, None, True, "shared", None),
+    ("explicit", False, None, False, "new", None),  # D4
     ("fallback", False, None, False, "new", None),
     ("explicit", True, None, False, "unstamped", None),  # D5
     ("explicit", True, "owner", False, "stamp-match", "owner"),  # D6
@@ -104,6 +104,8 @@ def test_accepted_table(tmp_path, bind, monkeypatch, caplog, kind, existing, sta
     probes = [args[0] for args, _ in calls.connect if str(args[0]).endswith("?mode=ro")]
     assert probes == ([path.as_uri() + "?mode=ro"] if decision in {"unstamped", "stamp-match"} else [])
     assert ("re-stamped" in caplog.text) == (decision == "own-path" and stamp is not None and stamp != new_stamp)
+    warnings = [record for record in caplog.records if "will not claim it" in record.message]
+    assert [record.levelname for record in warnings] == (["WARNING"] if decision in {"new", "unstamped"} else [])
 
 
 def test_cold_foreign_refusal_is_cached_before_registration(tmp_path, bind, monkeypatch, caplog):
@@ -123,63 +125,6 @@ def test_cold_foreign_refusal_is_cached_before_registration(tmp_path, bind, monk
                         "path_owner": False, "shared_allowed": False, "refusal": str(error.value)}
     assert len(calls.connect) == 1
     assert sum("refused database" in record.message for record in caplog.records) == 1
-
-
-@pytest.mark.parametrize("shared", [False, True])
-def test_competing_explicit_creators_keep_first_stamp(tmp_path, bind, monkeypatch, shared):
-    path = tmp_path / "competing.db"
-    first, second = bind("owner", path), bind("visitor", path, shared)
-    calls = trace_open(monkeypatch)
-    decide, init_db = store_owner.StoreGuard.__call__, store.MessageStore._init_db
-    observed = SimpleNamespace()
-
-    def interleave(guard, identity, connection=None):
-        decide(guard, identity, connection)
-        if connection is not None:
-            return
-        assert not path.exists()
-        assert guard.pending_creator == guard.profile
-        if guard.profile == "visitor":
-            first.on_session_start("first")
-            first.ingest([{"role": "user", "content": "keep this row"}])
-            assert first.get_runtime_identity()["database_owner"]["stamp_status"] == "written"
-            winner_connection = first._store.connection
-            observed.rows = winner_connection.execute("SELECT * FROM messages ORDER BY store_id").fetchall()
-            assert len(observed.rows) == 1
-
-    def capture_connection(message_store):
-        init_db(message_store)
-        if message_store._hermes_home == str(tmp_path / "visitor"):
-            observed.loser = message_store
-            observed.connection = message_store.connection
-
-    with monkeypatch.context() as drive:
-        drive.setattr(store_owner.StoreGuard, "__call__", interleave)
-        drive.setattr(store.MessageStore, "_init_db", capture_connection)
-        if shared:
-            second.on_session_start("second")
-        else:
-            with pytest.raises(StoreOwnerRefused, match="foreign") as error:
-                second.on_session_start("second")
-            assert "stamp profile: owner, opener profile: visitor" in str(error.value)
-            assert second.__dict__["_store"] is None
-            assert observed.loser._conn is None
-            assert not observed.loser._file_locks
-            with pytest.raises(sqlite3.ProgrammingError, match="closed database"):
-                observed.connection.execute("SELECT 1")
-
-    owner = second.get_runtime_identity()["database_owner"]
-    assert owner["decision"] == ("shared" if shared else "foreign")
-    assert owner["stamp"] == "owner" and owner["stamp_status"] == "none"
-    assert len(calls.hold) == (2 if shared else 1)
-    winner_connection = first._store.connection
-    assert read_stamp(winner_connection) == "owner"
-    assert winner_connection.execute("SELECT * FROM messages ORDER BY store_id").fetchall() == observed.rows
-
-    second.shutdown()
-    first.shutdown()
-    reopened = bind("owner", path)
-    assert reopened.get_runtime_identity()["database_owner"]["decision"] == "stamp-match"
 
 
 @pytest.mark.parametrize("stage", ["stat", "read"])
@@ -247,9 +192,76 @@ def test_legacy_warning_once_and_no_claim(tmp_path, bind, caplog):
     assert caplog.text.count("will not claim it") == 1
 
 
+def test_visitor_opens_new_explicit_store_before_creator_finishes(tmp_path, bind, monkeypatch):
+    path = tmp_path / "outside" / "lcm.db"
+    path.parent.mkdir()
+    creator, visitor = bind("owner", path), bind("visitor", path)
+    init_db = store.MessageStore._init_db
+
+    def interleave(message_store):
+        init_db(message_store)
+        if message_store._hermes_home == str(tmp_path / "owner"):
+            # The creator has committed its schema and has yet to call finish.
+            visitor.on_session_start("visitor-session")
+            visitor.ingest([{"role": "user", "content": "visitor row"}])
+
+    monkeypatch.setattr(store.MessageStore, "_init_db", interleave)
+    creator.on_session_start("creator-session")
+    creator.ingest([{"role": "user", "content": "creator row"}])
+
+    for engine, decision in ((creator, "new"), (visitor, "unstamped")):
+        assert engine._storage_ready
+        ownership = engine.get_runtime_identity()["database_owner"]
+        assert ownership["decision"] == decision
+        assert not ownership["refusal"]
+    connection = creator._store.connection
+    rows = connection.execute("SELECT session_id, content FROM messages ORDER BY store_id").fetchall()
+    assert [tuple(row) for row in rows] == [("visitor-session", "visitor row"), ("creator-session", "creator row")]
+    assert read_stamp(connection) is None
+
+
+def test_warm_recheck_of_new_explicit_store_warns_once(tmp_path, bind, caplog):
+    engine = bind(db=tmp_path / "external.db")
+    engine.on_session_start("first")
+    assert engine.get_runtime_identity()["database_owner"]["decision"] == "new"
+    original = engine._store
+
+    engine.on_session_start("second", hermes_home=str(tmp_path / "owner"))
+
+    assert engine._store is original
+    assert engine.get_runtime_identity()["database_owner"]["decision"] == "unstamped"
+    assert caplog.text.count("will not claim it") == 1
+
+
+def test_finish_keeps_non_owner_store_open_with_stamp_faults(tmp_path, monkeypatch, profiles):
+    def busy(*args, **kwargs):
+        raise sqlite3.OperationalError("database is locked")
+
+    for existing, decision in ((False, "new"), (True, "unstamped")):
+        path = tmp_path / f"{decision}.db"
+        if existing:
+            stamped_file(path)
+        guard = store_owner.StoreGuard(str(path), str(tmp_path / "owner"), False)
+        guard(str(path))
+        assert guard.decision == decision
+        message_store = store.MessageStore(path)
+        try:
+            connection = message_store.connection
+            with monkeypatch.context() as inject:
+                inject.setattr(store_owner, "read_stamp", busy)
+                inject.setattr(store_owner, "_write_stamp", busy)
+                guard.finish(message_store)
+            assert message_store.connection is connection
+            assert connection.execute("SELECT value FROM metadata WHERE key = ?", (STAMP_KEY,)).fetchone() is None
+            assert not guard.refusal
+            assert guard.stamp_status == "none"
+        finally:
+            message_store.close()
+
+
 @pytest.mark.parametrize("pending", [False, True])
 def test_warm_rebind_detaches_old_store_and_preserves_pending_tail(tmp_path, bind, monkeypatch, pending):
-    path = tmp_path / "external.db"
+    path = stamped_file(tmp_path / "external.db", "owner")
     engine = bind(db=path)
     engine.on_session_start("old", hermes_home=str(tmp_path / "owner"))
     original = engine._store
@@ -346,38 +358,29 @@ def test_default_path_symlink_is_decided_by_stamp(tmp_path, bind, foreign):
     assert identity["decision"] == ("foreign" if foreign else "stamp-match")
 
 
-@pytest.mark.parametrize("explicit", [True, False])
-def test_failed_stamp_write_is_best_effort_and_retries_with_evidence(tmp_path, bind, monkeypatch, explicit):
-    path = tmp_path / "external" / "lcm.db" if explicit else tmp_path / "owner" / "lcm.db"
-    engine = bind(db=path if explicit else None)
+def test_failed_path_owner_stamp_write_is_best_effort_and_retries(bind, monkeypatch):
+    engine = bind()
     write = store_owner._write_stamp
 
-    def denied(connection, profile, **kwargs):
+    def denied(connection, profile):
         connection.set_authorizer(lambda action, *_: sqlite3.SQLITE_DENY if action == sqlite3.SQLITE_INSERT
                                   else sqlite3.SQLITE_OK)
         try:
-            return write(connection, profile, **kwargs)
+            return write(connection, profile)
         finally:
             connection.set_authorizer(None)
 
     with monkeypatch.context() as inject:
         inject.setattr(store_owner, "_write_stamp", denied)
         first = engine.get_runtime_identity()["database_owner"]
-        assert first["decision"] == ("new" if explicit else "own-path")
+        assert first["decision"] == "own-path"
         assert first["stamp_status"] == "pending" and first["stamp"] is None
         assert not engine._store.connection.in_transaction
         engine.on_session_start("progress")
         engine.ingest([{"role": "user", "content": "store remains writable"}])
         assert engine._store.get_session_count("progress") == 1
-        if explicit:
-            other_engine = bind("visitor", path)
-            assert other_engine.get_runtime_identity()["database_owner"]["decision"] == "unstamped"
-            other_engine.shutdown()
-    if explicit:
-        engine.on_session_start("retry", hermes_home=str(tmp_path / "owner"))
-    else:
-        engine.shutdown()
-        engine = bind()
+    engine.shutdown()
+    engine = bind()
     owner = engine.get_runtime_identity()["database_owner"]
     assert owner["stamp"] == "owner" and owner["stamp_status"] == "written"
 
