@@ -612,7 +612,11 @@ profile's home and point `LCM_DATABASE_PATH` there or unset it; or set
 home keeps that stamp when it is opened from a custom path: other profiles are
 refused, and so is that profile after a rename. Then move the store into the
 renamed profile's home and point `LCM_DATABASE_PATH` there or unset it, or set
-`LCM_ALLOW_SHARED_DATABASE=true`.
+`LCM_ALLOW_SHARED_DATABASE=true`. Move a store only with every process that uses
+it stopped, and move every file whose name starts with the store's file name
+(its `-wal`, `-shm` and `.records` files among them), as
+[While Hermes runs, leave the store's files alone](#while-hermes-runs-leave-the-stores-files-alone)
+describes.
 
 Malformed boolean, integer, or float values in the uniform `LCM_*` field loader
 keep the default and appear in `config_source_warnings` in `lcm_status` JSON,
